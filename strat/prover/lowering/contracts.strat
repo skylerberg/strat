@@ -1273,6 +1273,91 @@ fn build_callee_recursion_guard(
   None
 }
 
+fn extract_non_recursive_facts(
+  arena: mut logic.Arena,
+  term: logic.Term,
+  full_symbol: logic.Symbol,
+  limited_symbol: logic.Symbol,
+  call_term: logic.Term,
+  limited_call: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let mentions_rec = logic.exists_subterm(arena, term, predicate: fn(subterm) {
+    subterm != call_term && match arena.read_term(subterm) {
+      Apply(symbol, ..) => symbol == full_symbol || symbol == limited_symbol
+      _ => false
+    }
+  })
+  if !mentions_rec {
+    return logic.map_bottom_up(mut arena, term, transform: fn(_, subterm) {
+      if subterm == call_term { limited_call } else { subterm }
+    })
+  }
+  match arena.read_term(term).copy() {
+    Operation(operator: And, arguments) if arguments.length() == 2 => {
+      let left = extract_non_recursive_facts(mut arena, arguments[0], full_symbol, limited_symbol, call_term, limited_call)
+      let right = extract_non_recursive_facts(mut arena, arguments[1], full_symbol, limited_symbol, call_term, limited_call)
+      logic.conjoin_condition(mut arena, left, right)
+    }
+    Operation(operator: Implies, arguments) if arguments.length() == 2 => {
+      let premise_has_rec = logic.exists_subterm(arena, arguments[0], predicate: fn(subterm) {
+        subterm != call_term && match arena.read_term(subterm) {
+          Apply(symbol, ..) => symbol == full_symbol || symbol == limited_symbol
+          _ => false
+        }
+      })
+      if premise_has_rec {
+        return logic.true_term()
+      }
+      let prem = logic.map_bottom_up(mut arena, arguments[0], transform: fn(_, subterm) {
+        if subterm == call_term { limited_call } else { subterm }
+      })
+      let conc = extract_non_recursive_facts(mut arena, arguments[1], full_symbol, limited_symbol, call_term, limited_call)
+      if conc == logic.true_term() {
+        logic.true_term()
+      } else {
+        logic.implies(mut arena, premise: prem, conclusion: conc)
+      }
+    }
+    Operation(operator: Equal, arguments) if arguments.length() == 2 && arguments[0] == call_term => {
+      match arena.read_term(arguments[1]).copy() {
+        Operation(operator: Ite, arguments: ite_args) if ite_args.length() == 3 => {
+          let cond_has_rec = logic.exists_subterm(arena, ite_args[0], predicate: fn(subterm) {
+            subterm != call_term && match arena.read_term(subterm) {
+              Apply(symbol, ..) => symbol == full_symbol || symbol == limited_symbol
+              _ => false
+            }
+          })
+          if cond_has_rec {
+            return logic.true_term()
+          }
+          let cond = logic.map_bottom_up(mut arena, ite_args[0], transform: fn(_, subterm) {
+            if subterm == call_term { limited_call } else { subterm }
+          })
+          let then_eq = logic.equal(mut arena, left: call_term, right: ite_args[1])
+          let else_eq = logic.equal(mut arena, left: call_term, right: ite_args[2])
+          let then_fact = extract_non_recursive_facts(mut arena, then_eq, full_symbol, limited_symbol, call_term, limited_call)
+          let else_fact = extract_non_recursive_facts(mut arena, else_eq, full_symbol, limited_symbol, call_term, limited_call)
+          let then_guarded = if then_fact == logic.true_term() {
+            logic.true_term()
+          } else {
+            logic.implies(mut arena, premise: cond, conclusion: then_fact)
+          }
+          let else_guarded = if else_fact == logic.true_term() {
+            logic.true_term()
+          } else {
+            logic.implies(mut arena, premise: logic.not(mut arena, cond), conclusion: else_fact)
+          }
+          logic.conjoin_condition(mut arena, then_guarded, else_guarded)
+        }
+        _ => logic.true_term()
+      }
+    }
+    _ => logic.true_term()
+  }
+}
+
 fn emit_callee_axiom(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1438,7 +1523,7 @@ fn emit_callee_axiom(
       }
     })
     let symbol_node = symbols.arena.read_symbol(full_symbol).copy()
-    let rewritten_conclusion = match own symbol_node {
+    let (rewritten_conclusion, limited_info) = match own symbol_node {
       Function(callee, type_arguments) if is_self_recursive => {
         let limited = mut symbols.arena.intern_symbol(
           logic.SymbolNode.ForCallee(
@@ -1455,7 +1540,16 @@ fn emit_callee_axiom(
             term: logic.make_forall(mut symbols.arena, variables: param_vars.copy(), body: link_body, trigger: [call_term]),
           ),
         )
-        logic.map_bottom_up(mut symbols.arena, term: conclusion, transform: fn(inner: mut logic.Arena, subterm: logic.Term) {
+        let limited_range = encoding.make_in_range(mut symbols.arena, axiom.result_type, term: limited_call)
+        if limited_range != logic.true_term() {
+          let range_body = logic.implies(mut symbols.arena, premise: arg_premise, conclusion: limited_range)
+          mut commands.push(
+            ir.Command.Assume(
+              term: logic.make_forall(mut symbols.arena, variables: param_vars.copy(), body: range_body, trigger: [limited_call]),
+            ),
+          )
+        }
+        let rewritten = logic.map_bottom_up(mut symbols.arena, term: conclusion, transform: fn(inner: mut logic.Arena, subterm: logic.Term) {
           if subterm == call_term {
             return subterm
           }
@@ -1466,8 +1560,9 @@ fn emit_callee_axiom(
             _ => subterm
           }
         })
+        (rewritten, Some((limited, limited_call)))
       }
-      _ => conclusion
+      _ => (conclusion, None)
     }
     let post_body = logic.implies(mut symbols.arena, premise: full_premise, conclusion: rewritten_conclusion)
     mut commands.push(
@@ -1475,6 +1570,20 @@ fn emit_callee_axiom(
         term: logic.make_forall(mut symbols.arena, variables: param_vars.copy(), body: post_body, trigger: [call_term]),
       ),
     )
+    if limited_info is Some((limited_sym, limited_call)) {
+      let base_conclusion = extract_non_recursive_facts(
+        mut symbols.arena, term: rewritten_conclusion, full_symbol: full_symbol,
+        limited_symbol: limited_sym, call_term: call_term, limited_call: limited_call,
+      )
+      if base_conclusion != logic.true_term() {
+        let base_body = logic.implies(mut symbols.arena, premise: full_premise, conclusion: base_conclusion)
+        mut commands.push(
+          ir.Command.Assume(
+            term: logic.make_forall(mut symbols.arena, variables: param_vars.copy(), body: base_body, trigger: [limited_call]),
+          ),
+        )
+      }
+    }
   }
 }
 
