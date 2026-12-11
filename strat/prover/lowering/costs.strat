@@ -2349,6 +2349,301 @@ fn collect_nonlinear_product_facts(
   }
 }
 
+fn expr_mentions_run_seed(expr: tree.Expr, run_seed_id: names.DefinitionId) -> Bool {
+  var mentions = false
+  tree.iter_run_block_exprs(tree.Block(statements: [], value: Some(expr.copy())), fn(sub) modifies mentions {
+    if sub.kind is Call(call) && call.callee.target is Function(callee, ..) && callee == run_seed_id {
+      mentions = true
+    }
+  })
+  mentions
+}
+
+fn replace_run_seed_in_place(
+  place: tree.Place,
+  run_seed_id: names.DefinitionId,
+  seed_local: core.Local,
+  seed_type: types.Type,
+) -> tree.Place
+  uses RunForever
+{
+  let next_root = match place.root {
+    Entry(local, local_type, origin) => tree.Root.Local(local: local.copy(), local_type: local_type.copy(), origin)
+    Value(expression) => tree.Root.Value(expression: replace_run_seed_in_expr(expression, run_seed_id, seed_local, seed_type))
+    _ => place.root.copy()
+  }
+  var next_projections: List[tree.Projection] = List.with_capacity(place.projections.length())
+  for projection in place.projections {
+    let next_proj = match projection {
+      Element(node, index, value_type, origin) => tree.Projection.Element(
+        node, index: replace_run_seed_in_expr(index, run_seed_id, seed_local, seed_type), value_type: value_type.copy(), origin,
+      )
+      Range(node, start, stop, value_type, origin) => tree.Projection.Range(
+        node,
+        start: replace_run_seed_in_expr(start, run_seed_id, seed_local, seed_type),
+        stop: match stop {
+          Some(stop_expr) => Some(replace_run_seed_in_expr(stop_expr, run_seed_id, seed_local, seed_type))
+          None => None
+        },
+        value_type: value_type.copy(),
+        origin,
+      )
+      _ => projection.copy()
+    }
+    mut next_projections.push(own next_proj)
+  }
+  tree.Place(root: own next_root, projections: own next_projections)
+}
+
+fn replace_run_seed_in_expr(
+  expr: tree.Expr,
+  run_seed_id: names.DefinitionId,
+  seed_local: core.Local,
+  seed_type: types.Type,
+) -> tree.Expr
+  uses RunForever
+{
+  let next_kind = match expr.kind {
+    Call(call) => match call.callee.target {
+      Function(callee, ..) if callee == run_seed_id => tree.ExprKind.Read(
+        place: tree.Place(
+          root: tree.Root.Local(local: seed_local.copy(), local_type: seed_type.copy(), origin: expr.origin),
+          projections: [],
+        ),
+      )
+      _ => {
+        let next_args = call.arguments.map(fn(arg) {
+          tree.Argument(
+            mode: arg.mode,
+            value: replace_run_seed_in_expr(arg.value, run_seed_id, seed_local, seed_type),
+            function_argument: arg.function_argument.copy(),
+            is_borrowed_capture: arg.is_borrowed_capture,
+          )
+        })
+        tree.ExprKind.Call(
+          call: tree.Call(
+            callee: call.callee.copy(),
+            arguments: own next_args,
+            evaluation_order: call.evaluation_order.copy(),
+            origin: call.origin,
+          ),
+        )
+      }
+    }
+    Read(place) => tree.ExprKind.Read(place: replace_run_seed_in_place(place, run_seed_id, seed_local, seed_type))
+    Operator(Operation(operation, arguments, type_arguments)) => tree.ExprKind.Operator(
+      operator: tree.OperatorExpr.Operation(
+        operation,
+        arguments: arguments.map(fn(arg) { replace_run_seed_in_expr(arg, run_seed_id, seed_local, seed_type) }),
+        type_arguments: type_arguments.copy(),
+      ),
+    )
+    _ => expr.kind.copy()
+  }
+  tree.Expr(origin: expr.origin, expr_type: expr.expr_type.copy(), kind: own next_kind)
+}
+
+fn collect_expr_seed_captures(expr: tree.Expr, seed_local: core.Local) -> List[tree.Capture] {
+  var captures: List[tree.Capture] = []
+  var seen: Set[core.Local] = Set.with_capacity(4)
+  tree.iter_expr_places(expr, fn(_, place) modifies captures, seen {
+    match place.root {
+      Local(local, local_type, ..) | Entry(local, local_type, ..) if local != seed_local => {
+        if mut seen.insert_new(local.copy()) {
+          mut captures.push(tree.Capture(local: local.copy(), capture_type: local_type.copy(), is_modified: false))
+        }
+      }
+      _ => {}
+    }
+  })
+  captures
+}
+
+fn denote_seed_total_expr(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  env: SpecEnv,
+  expr: tree.Expr,
+  run_seed_id: names.DefinitionId,
+  seed_total_id: names.DefinitionId,
+  seed_type: types.Type,
+  seed_count_term: logic.Term,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  if !expr_mentions_run_seed(expr, run_seed_id) {
+    var builder = FormulaBuilder.create()
+    let typed = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: expr)?
+    let val_term = builder.finish(typed.term).emit(mut symbols, mut path)
+    return Some(logic.multiply(mut symbols.arena, left: val_term, right: seed_count_term))
+  }
+  if expr.kind is Operator(Operation(operation, arguments, ..)) && arguments.length() == 2 {
+    if operation is Add {
+      let left_total = denote_seed_total_expr(mut symbols, mut axioms, mut path, model, env, expr: arguments[0], run_seed_id: run_seed_id, seed_total_id: seed_total_id, seed_type: seed_type, seed_count_term: seed_count_term)?
+      let right_total = denote_seed_total_expr(mut symbols, mut axioms, mut path, model, env, expr: arguments[1], run_seed_id: run_seed_id, seed_total_id: seed_total_id, seed_type: seed_type, seed_count_term: seed_count_term)?
+      return Some(logic.add(mut symbols.arena, left: left_total, right: right_total))
+    }
+    if operation is Multiply {
+      if !expr_mentions_run_seed(arguments[0], run_seed_id) {
+        var builder = FormulaBuilder.create()
+        let left_typed = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: arguments[0])?
+        let left_term = builder.finish(left_typed.term).emit(mut symbols, mut path)
+        let right_total = denote_seed_total_expr(mut symbols, mut axioms, mut path, model, env, expr: arguments[1], run_seed_id: run_seed_id, seed_total_id: seed_total_id, seed_type: seed_type, seed_count_term: seed_count_term)?
+        return Some(logic.multiply(mut symbols.arena, left: left_term, right: right_total))
+      }
+      if !expr_mentions_run_seed(arguments[1], run_seed_id) {
+        let left_total = denote_seed_total_expr(mut symbols, mut axioms, mut path, model, env, expr: arguments[0], run_seed_id: run_seed_id, seed_total_id: seed_total_id, seed_type: seed_type, seed_count_term: seed_count_term)?
+        var builder = FormulaBuilder.create()
+        let right_typed = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: arguments[1])?
+        let right_term = builder.finish(right_typed.term).emit(mut symbols, mut path)
+        return Some(logic.multiply(mut symbols.arena, left: left_total, right: right_term))
+      }
+    }
+  }
+  let seed_local = core.Local.Synthetic(id: 987654321)
+  let replaced_expr = replace_run_seed_in_expr(expr, run_seed_id, seed_local, seed_type)
+  let captures = collect_expr_seed_captures(replaced_expr, seed_local)
+  let measure_fn_type = types.FunctionType(
+    parameters: [types.FunctionParameter(mode: language.Mode.Read, type: seed_type.copy())],
+    return_type: types.Type.Integer,
+    uses: types.no_capabilities(),
+    costs: [],
+    modifies: [],
+    may_modify_captures: false,
+  )
+  let measure_type = types.Type.Function(function_type: own measure_fn_type)
+  let measure_body = tree.Body(
+    parameters: [tree.LocalBinding(local: own seed_local, mode: language.Mode.Read, local_type: seed_type.copy(), origin: expr.origin)],
+    captures: own captures,
+    code: tree.Block(statements: [], value: Some(own replaced_expr)),
+    end_origin: expr.origin,
+    is_functional: true,
+  )
+  var builder = FormulaBuilder.create()
+  let measure_term = denote_lambda_value(
+    mut symbols, mut axioms, mut builder, model, env, fn_type: measure_type, lambda_body: measure_body, lambdas: [],
+  )
+  let emitted_measure = builder.finish(measure_term).emit(mut symbols, mut path)
+  let resolved_seed_total = ResolvedCall(
+    callee: seed_total_id,
+    substitution: types.Substitution.default(),
+    clauses: collect_clauses(
+      model.tables.declaration_table, model.tables.interface_table, model.member_table, env.scope.bounds,
+      entries: [(seed_total_id, types.Substitution.default())],
+    ),
+    uses: types.no_capabilities(),
+    trait_method: None,
+    impl_definition: None,
+  )
+  let total_symbol = resolve_pure_call_symbol(
+    mut symbols, mut axioms, model, scope: env.scope, resolved: resolved_seed_total,
+    arg_types: [own measure_type], result_type: types.Type.Integer,
+  )
+  Some(mut symbols.arena.apply(symbol: total_symbol, arguments: [emitted_measure]))
+}
+
+fn check_expected_cost_clause(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  allowed: AllowedCapabilities,
+  env: SpecEnv,
+  expected_cost: tree.Cost,
+  all_costs: List[tree.Cost],
+)
+  uses Panic, RunForever
+{
+  let expected_quoted = quote(env.scope.source, expected_cost.origin)
+  let location = locate(env.scope.source, expected_cost.origin)
+  var plain_candidates: List[tree.Cost] = []
+  for candidate in all_costs {
+    if !candidate.is_expected
+      && candidate.resource == expected_cost.resource
+      && candidate.is_amortized == expected_cost.is_amortized
+      && candidate.bound is OrderOf(_)
+      && formula_when_holds(env.scope, model.tables.interface_table, candidate.when)
+    {
+      mut plain_candidates.push(candidate.copy())
+    }
+  }
+  if plain_candidates.is_empty() {
+    mut path.assert_check(
+      allowed,
+      ir.Check(
+        location,
+        obligation: diagnostics.Obligation.ExpectedCostPromise(clause: expected_quoted, plain: None),
+        goal: logic.false_term(),
+        cited: Some(expected_quoted),
+        is_refutable: false,
+      ),
+    )
+    return
+  }
+  let expected_term = denote_formula(mut symbols, mut axioms, model, env, formula: expected_cost.bound.formula()).emit(mut symbols, mut path)
+  let run_seed_id = names.make_well_known_id(well_known.Item.RunSeed)
+  let seed_total_id = names.make_well_known_id(well_known.Item.SeedTotal)
+  let seed_type = types.make_declared(names.make_well_known_id(well_known.Item.Seed), [])
+  let prime = math.BigInteger.from(2305843009213693951)
+  let seed_count_term = mut symbols.arena.integer(prime * prime * prime)
+  var cited_plain = plain_candidates[0].copy()
+  for candidate in plain_candidates {
+    if expr_mentions_run_seed(candidate.bound.formula().value, run_seed_id) {
+      cited_plain = candidate.copy()
+      break
+    }
+  }
+  var candidate_goals: List[logic.Term] = []
+  var seen_products: Set[logic.Term] = Set.with_capacity(8)
+  var product_facts: List[logic.Term] = []
+  for candidate in plain_candidates {
+    let plain_expr = candidate.bound.formula().value
+    if expr_mentions_run_seed(plain_expr, run_seed_id) {
+      if denote_seed_total_expr(
+        mut symbols, mut axioms, mut path, model, env, expr: plain_expr,
+        run_seed_id: run_seed_id, seed_total_id: seed_total_id, seed_type: seed_type, seed_count_term: seed_count_term,
+      ) is Some(total_term) {
+        let rhs = logic.multiply(mut symbols.arena, left: expected_term, right: seed_count_term)
+        collect_nonlinear_product_facts(mut symbols.arena, total_term, mut seen_products, mut product_facts)
+        collect_nonlinear_product_facts(mut symbols.arena, rhs, mut seen_products, mut product_facts)
+        mut candidate_goals.push(logic.less_equal(mut symbols.arena, left: total_term, right: rhs))
+      }
+    } else {
+      let plain_term = denote_formula(mut symbols, mut axioms, model, env, formula: candidate.bound.formula()).emit(mut symbols, mut path)
+      collect_nonlinear_product_facts(mut symbols.arena, plain_term, mut seen_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, expected_term, mut seen_products, mut product_facts)
+      mut candidate_goals.push(logic.less_equal(mut symbols.arena, left: plain_term, right: expected_term))
+    }
+  }
+  let goal = if candidate_goals.is_empty() {
+    logic.false_term()
+  } else {
+    logic.disjunction(mut symbols.arena, candidate_goals)
+  }
+  let check = ir.Check(
+    location,
+    obligation: diagnostics.Obligation.ExpectedCostPromise(
+      clause: expected_quoted,
+      plain: Some(quote(env.scope.source, cited_plain.origin)),
+    ),
+    goal: goal,
+    cited: Some(expected_quoted),
+    is_refutable: true,
+  )
+  if product_facts.is_empty() {
+    mut path.assert_check(allowed, check: own check)
+  } else if path.fork_branch() is Some(forked) {
+    var check_path = own forked
+    for fact in product_facts {
+      mut check_path.assume(fact)
+    }
+    mut check_path.assert_check(allowed, check: own check)
+    append_checked_commands(target: mut path, commands: check_path.commands)
+  }
+}
+
 fn check_cost_clauses(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -2369,7 +2664,13 @@ fn check_cost_clauses(
     None => return
   }
   for cost in costs {
-    if cost.is_expected || !formula_when_holds(env.scope, model.tables.interface_table, cost.when) {
+    if !formula_when_holds(env.scope, model.tables.interface_table, cost.when) {
+      continue
+    }
+    if cost.is_expected {
+      if kind is ReturnCost {
+        check_expected_cost_clause(mut symbols, mut axioms, mut path, model, allowed, env, expected_cost: cost, all_costs: costs)
+      }
       continue
     }
     let bound_term = denote_formula(mut symbols, mut axioms, model, env, formula: cost.bound.formula()).emit(
