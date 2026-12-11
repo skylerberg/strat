@@ -41,6 +41,64 @@ fn is_known_valid(
   false
 }
 
+fn inline_validity_term(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+  term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(substitute_type(scope, model.tables.interface_table, value_type))
+  if !has_type_invariants(model, tree_table, scope, value_type: resolved) {
+    return logic.true_term()
+  }
+  var conjuncts: List[logic.Term] = []
+  if encoding.find_constructors(scope.home, model.tables.declaration_table, model.tables.interface_table, value_type: resolved) is Some(shapes) {
+    for shape in shapes {
+      let variant_guard = match shape.variant {
+        Some(variant) => encoding.test_variant(
+          mut symbols.arena, scope.home, model.tables.declaration_table, model.tables.interface_table,
+          value_type: resolved, variant: variant, term: term,
+        ).term
+        None => logic.true_term()
+      }
+      for field in shape.fields {
+        if has_type_invariants(model, tree_table, scope, value_type: field.field_type) {
+          let field_term = encoding.select_field(
+            mut symbols.arena, scope.home, model.tables.declaration_table, model.tables.interface_table,
+            value_type: resolved, variant: shape.variant, field: field.field, term: term,
+          )
+          if valid_or_range_term(mut symbols, mut axioms, model, tree_table, scope, value_type: field.field_type, term: field_term) is Some(field_valid) {
+            mut conjuncts.push(logic.implies(mut symbols.arena, premise: variant_guard, conclusion: field_valid))
+          }
+        }
+      }
+    }
+  }
+  let (direct_formulas, has_hidden_clause) = denote_direct_invariants(
+    mut symbols, mut axioms, model, tree_table, scope, resolved: resolved, term: term,
+  )
+  if has_hidden_clause {
+    mut conjuncts.push(hidden_invariants_predicate_term(mut symbols.arena, value_type: resolved, term: term))
+  }
+  for formula in own direct_formulas {
+    let emitted = formula.emit(mut symbols, mut path)
+    if emitted != logic.true_term() {
+      mut conjuncts.push(emitted)
+    }
+  }
+  if conjuncts.is_empty() {
+    valid_or_range_term(mut symbols, mut axioms, model, tree_table, scope, value_type: resolved, term: term).unwrap_or(logic.true_term())
+  } else {
+    logic.conjunction(mut symbols.arena, conjuncts)
+  }
+}
+
 fn assume_valid(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -50,20 +108,25 @@ fn assume_valid(
   scope: TypeScope,
   value_type: types.Type,
   term: logic.Term,
+  premise: logic.Term = logic.true_term(),
 )
   uses Panic, RunForever
 {
-  if !path.is_live() {
+  if !path.is_live() || premise == logic.false_term() {
     return
   }
   let resolved = types.erase_views(substitute_type(scope, model.tables.interface_table, value_type))
-  if path.is_noted_valid(resolved, term) {
+  if premise == logic.true_term() && path.is_noted_valid(resolved, term) {
     return
   }
   if valid_or_range_term(mut symbols, mut axioms, model, tree_table, scope, value_type: resolved, term: term) is Some(fact) {
-    mut path.assume(fact)
-    if encoding.find_bounds(resolved) is None {
-      mut path.note_valid(resolved, term)
+    if premise == logic.true_term() {
+      mut path.assume(fact)
+      if encoding.find_bounds(resolved) is None {
+        mut path.note_valid(resolved, term)
+      }
+    } else {
+      mut path.assume(logic.implies(mut symbols.arena, premise, conclusion: fact))
     }
   }
 }
@@ -231,17 +294,18 @@ fn check_preserved_valid(
   obligation: diagnostics.Obligation,
   value_type: types.Type,
   term: logic.Term,
+  guard: logic.Term = logic.true_term(),
 )
   uses Panic, RunForever
 {
-  if !path.is_live() || !has_type_invariants(model, tree_table, scope, value_type) {
+  if !path.is_live() || guard == logic.false_term() || !has_type_invariants(model, tree_table, scope, value_type) {
     return
   }
   var enclosing_types: Set[types.Type] = Set.with_capacity(4)
   check_invariants_bottom_up(
     mut symbols, mut axioms, mut path, model, tree_table, scope, allowed,
     location: locate(scope.source, origin), obligation: obligation,
-    guard: logic.true_term(), enclosing_types: mut enclosing_types, value_type: value_type, term: term,
+    guard: guard, enclosing_types: mut enclosing_types, value_type: value_type, term: term,
   )
 }
 
@@ -1047,6 +1111,58 @@ fn name_updated_aggregate(
   }
 }
 
+fn formula_reads_field(formula: tree.Formula, field_index: types.FieldIndex) -> Bool {
+  var reads = false
+  tree.iter_formula_exprs(formula, fn(expr) modifies reads {
+    match expr.kind {
+      Read(place) | BorrowMut(place) if place.root is Local(local: SelfLocal, ..) => {
+        let reads_other_field = match place.projections.first() {
+          Some(Field(field: other_field, ..)) => other_field != field_index
+          _ => false
+        }
+        if !reads_other_field {
+          reads = true
+        }
+      }
+      _ => {}
+    }
+  })
+  reads
+}
+
+fn field_update_preserves_direct_invariants(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  record_type: types.Type,
+  field_index: types.FieldIndex,
+) -> Bool
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(substitute_type(scope, model.tables.interface_table, record_type))
+  match resolved {
+    AnonymousTuple(..) | Mut(..) => true
+    Declared(definition: definition_id, ..) => {
+      let Some(part) = tree_table.find_contract_part(definition_id) else {
+        return true
+      }
+      let Some(clauses) = part.type_clauses else {
+        return true
+      }
+      if clauses.invariants.is_empty() {
+        return true
+      }
+      let current_module = model.tables.declaration_table.read_declaration(scope.home).module_path
+      let type_module = model.tables.declaration_table.read_declaration(definition_id).module_path
+      if current_module != type_module {
+        return false
+      }
+      clauses.invariants.all(fn(inv) { !formula_reads_field(inv.clause, field_index) })
+    }
+    _ => false
+  }
+}
+
 fn update_chain(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1075,6 +1191,7 @@ fn update_chain(
         _ => encoding.mut_current_field
       }
       var fields: List[types.FieldIndex] = [first_field]
+      var step_types: List[(types.Type, types.FieldIndex)] = [(base.value_type.copy(), first_field)]
       var inner_base = read_projection(mut symbols, mut axioms, current: scope.source, tables: model.tables, base: base, projection: projections[position])
       var next_position = position + 1
       while next_position < projections.length()
@@ -1088,6 +1205,7 @@ fn update_chain(
           VariantField(..) | Element(..) | Range(..) => break
         }
         mut fields.push(field_index)
+        mut step_types.push((inner_base.value_type.copy(), field_index))
         inner_base = read_projection(mut symbols, mut axioms, current: scope.source, tables: model.tables, base: inner_base, projection: projections[next_position])
         next_position += 1
       }
@@ -1108,7 +1226,18 @@ fn update_chain(
         Ok(Some(replaced)) => replaced
         Ok(None) | Err(_) => Panic.crash("Prover: unable to update field of `${types.show(model.tables.declaration_table, base.value_type)}`")
       }
-      name_updated_aggregate(mut symbols, mut path, value_type: base.value_type, updated: replaced)
+      let named = name_updated_aggregate(mut symbols, mut path, value_type: base.value_type, updated: replaced)
+      if is_known_valid(symbols.arena, path, value_type: base.value_type, term: base.term)
+        && (!has_type_invariants(model, tree_table, scope, value_type: inner_base.value_type)
+          || is_known_valid(symbols.arena, path, value_type: inner_base.value_type, term: updated_part))
+        && step_types.all(fn(step) {
+          let (step_type, step_field) = step
+          field_update_preserves_direct_invariants(model, tree_table, scope, record_type: step_type, field_index: step_field)
+        })
+      {
+        assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: base.value_type, term: named)
+      }
+      named
     }
     VariantField(variant, field, ..) => {
       let inner_base = read_projection(mut symbols, mut axioms, current: scope.source, tables: model.tables, base: base, projection: projections[position])
@@ -1221,6 +1350,7 @@ fn havoc_evaluated_place(
   scope: TypeScope,
   allowed: AllowedCapabilities,
   place: EvaluatedPlace,
+  assume_root_valid: Bool = true,
 )
   uses Panic, RunForever
 {
@@ -1259,7 +1389,9 @@ fn havoc_evaluated_place(
     mut prefix_projections.push(projection.copy())
   }
   let fresh_value = mut path.arrive(mut symbols, label: "havoc", value_type: current_term.value_type)
-  assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: current_term.value_type, term: fresh_value)
+  if assume_root_valid || !place.projections.is_empty() {
+    assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: current_term.value_type, term: fresh_value)
+  }
   write_evaluated_place(mut symbols, mut axioms, mut path, model, tree_table, scope, allowed, place, new_value: fresh_value)
 }
 
@@ -1272,6 +1404,7 @@ fn havoc_place(
   scope: TypeScope,
   allowed: AllowedCapabilities,
   place: tree.Place,
+  assume_root_valid: Bool = true,
 )
   uses Panic, RunForever
 {
@@ -1302,6 +1435,7 @@ fn havoc_place(
   havoc_evaluated_place(
     mut symbols, mut axioms, mut path, model, tree_table, scope, allowed,
     place: EvaluatedPlace(root: place.root.copy(), projections: own evaluated_projections),
+    assume_root_valid: assume_root_valid,
   )
 }
 
