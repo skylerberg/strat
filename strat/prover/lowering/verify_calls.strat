@@ -67,6 +67,237 @@ type ExpectedCallback(
   callee_parameters: List[tree.Parameter],
 )
 
+fn extract_command_facts(
+  arena: mut logic.Arena,
+  commands: List[ir.Command],
+) -> (List[logic.Term], Bool)
+  uses Panic, RunForever
+{
+  var facts: List[logic.Term] = []
+  for command in commands {
+    match command {
+      Assume(term) => if term != logic.true_term() {
+        mut facts.push(term)
+      }
+      Define(defined, value) => mut facts.push(logic.equal(mut arena, left: defined, right: value))
+      Specify(fact, ..) => if fact != logic.true_term() {
+        mut facts.push(fact)
+      }
+      Branch(condition, then_branch, else_branch) => {
+        let (then_facts, then_reaches) = extract_command_facts(mut arena, then_branch)
+        let (else_facts, else_reaches) = extract_command_facts(mut arena, else_branch)
+        if !then_reaches && !else_reaches {
+          return (own facts, false)
+        }
+        if then_reaches && !else_reaches {
+          mut facts.push(condition)
+          mut facts.append(own then_facts)
+        } else if !then_reaches && else_reaches {
+          mut facts.push(logic.not(mut arena, condition))
+          mut facts.append(own else_facts)
+        } else {
+          let then_conj = logic.conjunction(mut arena, then_facts)
+          if then_conj != logic.true_term() {
+            mut facts.push(logic.implies(mut arena, premise: condition, conclusion: then_conj))
+          }
+          let else_conj = logic.conjunction(mut arena, else_facts)
+          if else_conj != logic.true_term() {
+            mut facts.push(logic.implies(mut arena, premise: logic.not(mut arena, condition), conclusion: else_conj))
+          }
+        }
+      }
+      Stop => return (own facts, false)
+      Assert(_) | IsolatedAssert(..) | Scope(_) | CatchBreak(_) | Break => {}
+    }
+  }
+  (own facts, true)
+}
+
+fn assume_verified_lambda_summary(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  fn_term: logic.Term,
+  function_type: types.FunctionType,
+  lambda_body: tree.Body,
+  param_typed: List[encoding.TypedTerm],
+  exit_valuation: Option[Valuation],
+  result_value: Option[encoding.TypedTerm],
+  body_commands: List[ir.Command],
+  symbols_before_lambda: UInt64,
+  symbols_before_body: UInt64,
+)
+  uses Panic, RunForever
+{
+  if param_typed.length() != function_type.parameters.length()
+    || lambda_body.parameters.length() != function_type.parameters.length()
+  {
+    return
+  }
+  var cb_vars: List[logic.BoundVariable] = []
+  var pre_bound_typed: List[encoding.TypedTerm] = List.with_capacity(param_typed.length())
+  var post_bound_typed: List[encoding.TypedTerm] = List.with_capacity(param_typed.length())
+  var substitution: List[logic.SubstitutionEntry] = []
+  var mapped_symbols: Set[logic.Symbol] = Set.with_capacity(param_typed.length() + 2)
+  var extra_equalities: List[logic.Term] = []
+  for index, parameter in function_type.parameters.enumerate() {
+    let param_sort = encoding.sort_of(mut symbols.arena, parameter.type)
+    let bound_param_sym = mut symbols.make_fresh_symbol("lambda.summary.param")
+    let bound_param_term = mut symbols.arena.symbol_term(bound_param_sym)
+    mut cb_vars.push(logic.BoundVariable(symbol: bound_param_sym, sort: param_sort))
+    let pre_typed = encoding.TypedTerm(value_type: param_typed[index].value_type.copy(), term: bound_param_term)
+    mut pre_bound_typed.push(pre_typed.copy())
+    if symbols.arena.read_term(param_typed[index].term) is Symbol(raw_param_sym) {
+      if mut mapped_symbols.insert_new(raw_param_sym) {
+        mut substitution.push(logic.SubstitutionEntry(symbol: raw_param_sym, replacement: bound_param_term))
+      }
+    }
+    if parameter.mode is Mut {
+      let bound_post_sym = mut symbols.make_fresh_symbol("lambda.summary.post")
+      let bound_post_term = mut symbols.arena.symbol_term(bound_post_sym)
+      mut cb_vars.push(logic.BoundVariable(symbol: bound_post_sym, sort: param_sort))
+      mut post_bound_typed.push(encoding.TypedTerm(value_type: param_typed[index].value_type.copy(), term: bound_post_term))
+      if exit_valuation is Some(valuation)
+        && valuation.read_local(lambda_body.parameters[index].local) is Some(exit_typed)
+      {
+        match symbols.arena.read_term(exit_typed.term) {
+          Symbol(exit_sym) if exit_sym.index >= symbols_before_body && !mapped_symbols.contains(exit_sym) => {
+            let _ = mut mapped_symbols.insert_new(exit_sym)
+            mut substitution.push(logic.SubstitutionEntry(symbol: exit_sym, replacement: bound_post_term))
+          }
+          _ => mut extra_equalities.push(logic.equal(mut symbols.arena, left: bound_post_term, right: exit_typed.term))
+        }
+      }
+    } else {
+      mut post_bound_typed.push(own pre_typed)
+    }
+  }
+  let is_unit_return = function_type.return_type == types.unit_type()
+  let res_bound_term = if !is_unit_return {
+    let res_sort = encoding.sort_of(mut symbols.arena, function_type.return_type)
+    let bound_res_sym = mut symbols.make_fresh_symbol("lambda.summary.result")
+    let bound_res_term = mut symbols.arena.symbol_term(bound_res_sym)
+    mut cb_vars.push(logic.BoundVariable(symbol: bound_res_sym, sort: res_sort))
+    if result_value is Some(ret_typed) {
+      match symbols.arena.read_term(ret_typed.term) {
+        Symbol(ret_sym) if ret_sym.index >= symbols_before_body && !mapped_symbols.contains(ret_sym) => {
+          let _ = mut mapped_symbols.insert_new(ret_sym)
+          mut substitution.push(logic.SubstitutionEntry(symbol: ret_sym, replacement: bound_res_term))
+        }
+        _ => mut extra_equalities.push(logic.equal(mut symbols.arena, left: bound_res_term, right: ret_typed.term))
+      }
+    }
+    bound_res_term
+  } else {
+    mut symbols.arena.symbol_term(logic.unit_symbol())
+  }
+  let Some(cb_applied) = make_callback_ensures_term(
+    mut symbols.arena,
+    function_type,
+    callee_term: fn_term,
+    pre_params: pre_bound_typed,
+    post_params: post_bound_typed,
+    result_term: res_bound_term,
+  ) else {
+    return
+  }
+  let (raw_facts, reaches_end) = extract_command_facts(mut symbols.arena, body_commands)
+  if !reaches_end {
+    let unreachable_body = logic.implies(mut symbols.arena, premise: cb_applied, conclusion: logic.false_term())
+    mut path.assume(
+      logic.make_forall(mut symbols.arena, variables: own cb_vars, body: unreachable_body, trigger: [cb_applied]),
+    )
+    return
+  }
+  let is_canonical_lambda = match symbols.arena.read_term(fn_term) {
+    Symbol(symbol) | Apply(symbol, ..) => symbols.arena.read_symbol(symbol) is Lambda(..)
+    _ => false
+  }
+  if is_canonical_lambda && raw_facts.is_empty() {
+    return
+  }
+  var reachable_symbols: Set[logic.Symbol] = mapped_symbols.copy()
+  for eq_fact in extra_equalities {
+    for constant in logic.list_free_constants(symbols.arena, eq_fact) {
+      if constant.index >= symbols_before_lambda {
+        let _ = mut reachable_symbols.insert_new(constant)
+      }
+    }
+  }
+  var fact_constants: List[List[logic.Symbol]] = List.with_capacity(raw_facts.length())
+  for index in 0..raw_facts.length()
+    invariant fact_constants.length() == index
+  {
+    mut fact_constants.push(logic.list_free_constants(symbols.arena, raw_facts[index]))
+  }
+  var selected = List.filled(false, count: raw_facts.length())
+  var changed = true
+  while changed
+    invariant selected.length() == raw_facts.length()
+    invariant fact_constants.length() == raw_facts.length()
+  {
+    changed = false
+    for index in 0..raw_facts.length()
+      invariant selected.length() == raw_facts.length()
+      invariant fact_constants.length() == raw_facts.length()
+    {
+      if !selected[index] && fact_constants[index].any(fn(sym) { reachable_symbols.contains(sym) }) {
+        selected[index] = true
+        changed = true
+        for sym in fact_constants[index] {
+          if sym.index >= symbols_before_lambda {
+            let _ = mut reachable_symbols.insert_new(sym)
+          }
+        }
+      }
+    }
+  }
+  var connected_facts: List[logic.Term] = []
+  for index, fact in raw_facts.enumerate() {
+    if index < selected.length() && selected[index] {
+      mut connected_facts.push(fact)
+    }
+  }
+  mut connected_facts.append(own extra_equalities)
+  if connected_facts.is_empty() {
+    return
+  }
+  var existential_vars: List[logic.BoundVariable] = []
+  var existential_seen: Set[logic.Symbol] = Set.with_capacity(4)
+  for fact in connected_facts {
+    for constant in logic.list_free_constants(symbols.arena, fact) {
+      if constant.index >= symbols_before_lambda
+        && !mapped_symbols.contains(constant)
+        && mut existential_seen.insert_new(constant)
+      {
+        let existential_sort_opt = match symbols.declared.get(constant) {
+          Some(signature) if signature.inputs.is_empty() => Some(signature.output)
+          _ => None
+        }
+        if existential_sort_opt is Some(existential_sort) {
+          let ex_sym = mut symbols.make_fresh_symbol("lambda.summary.exists")
+          let ex_term = mut symbols.arena.symbol_term(ex_sym)
+          mut existential_vars.push(logic.BoundVariable(symbol: ex_sym, sort: existential_sort))
+          mut substitution.push(logic.SubstitutionEntry(symbol: constant, replacement: ex_term))
+        }
+      }
+    }
+  }
+  var substituted_facts: List[logic.Term] = List.with_capacity(connected_facts.length())
+  for fact in connected_facts {
+    mut substituted_facts.push(logic.substitute(mut symbols.arena, substitution, term: fact))
+  }
+  let raw_conclusion = logic.conjunction(mut symbols.arena, substituted_facts)
+  let conclusion = if existential_vars.is_empty() {
+    raw_conclusion
+  } else {
+    mut symbols.arena.exists_term(variables: own existential_vars, body: raw_conclusion)
+  }
+  let summary_body = logic.implies(mut symbols.arena, premise: cb_applied, conclusion: conclusion)
+  mut path.assume(
+    logic.make_forall(mut symbols.arena, variables: own cb_vars, body: summary_body, trigger: [cb_applied]),
+  )
+}
+
 fn verify_lambda_body(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -151,6 +382,7 @@ fn verify_lambda_body(
     substitution: types.combine_substitutions(body_spec.scope.substitution, right: callback_scope.substitution),
     bounds: body_spec.scope.bounds.copy(),
   )
+  let has_modified_captures = !modified_captures.is_empty()
   let inner_spec = BodySpec(
     scope: own inner_scope,
     entry: own lambda_entry,
@@ -166,10 +398,17 @@ fn verify_lambda_body(
     tables: body_spec.tables.copy(),
   )
   var inner_lexical = LexicalScope.empty()
+  let commands_before_body = branch_path.commands.length()
+  let symbols_before_body = symbols.arena.symbol_count()
   let result_value = verify_block(
     mut symbols, mut axioms, mut unit_diagnostics, mut branch_path, mut inner_lexical,
     model, tree_table, allowed: lambda_allowed, body_spec: inner_spec, active_loop: None, block: lambda_body.code,
   )
+  let commands_after_body = branch_path.commands.length()
+  let exit_valuation_opt = match branch_path.view_store() {
+    Some(branch_store) => Some(branch_store.valuation.copy())
+    None => None
+  }
   let lambda_has_recursive = block_has_recursive_call(model, body_spec.scope, body_spec.tables.lambdas, block: lambda_body.code)
   var lambda_metric_uppers: List[(language.Metric, logic.Term)] = []
   if !lambda_has_recursive && !block_may_return(lambda_body.code) && branch_path.view_store() is Some(branch_store) {
@@ -208,6 +447,26 @@ fn verify_lambda_body(
     for entry in lambda_metric_uppers {
       let (metric, upper) = entry
       assume_callback_cost_upper(mut symbols, mut path, metric, fn_type, fn_term, upper_bound: upper)
+    }
+    if lambda_type is Some(function_type)
+      && !has_modified_captures
+      && !block_may_return(lambda_body.code)
+      && commands_before_body <= commands_after_body
+      && commands_after_body <= branch_path.commands.length()
+    {
+      assume_verified_lambda_summary(
+        mut symbols,
+        mut path,
+        fn_term,
+        function_type,
+        lambda_body,
+        param_typed,
+        exit_valuation: exit_valuation_opt,
+        result_value: result_value,
+        body_commands: branch_path.commands[commands_before_body..commands_after_body].copy(),
+        symbols_before_lambda: symbols_before_lambda,
+        symbols_before_body: symbols_before_body,
+      )
     }
   }
 }
