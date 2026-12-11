@@ -1,18 +1,14 @@
-use codegen.backend
-use codegen.diagnostics
-use codegen.lowered
-use codegen.profile
+use evaluator
 use mir.mir
 use prover.ir
 use prover.lowering
 use prover.tree
-use standard.files
 use standard.math
-use support.path
-use support.x86_64_level
+use standard_library.libc
 use type_checker.interface
 use type_checker.names
 use type_checker.resolve
+use type_checker.types
 
 fn locate_evaluation(evaluation: ir.Evaluation) -> names.DefinitionId {
   match evaluation {
@@ -21,27 +17,18 @@ fn locate_evaluation(evaluation: ir.Evaluation) -> names.DefinitionId {
   }
 }
 
-fn make_evaluated_item(evaluation: ir.Evaluation) -> lowered.Item {
-  match evaluation {
-    ConstantValue(constant) => lowered.Item.Constant(constant, arguments: [])
-    Assertion(definition, condition) => lowered.Item.Assertion(definition, condition: condition)
-  }
-}
-
-fn make_evaluated_value(value: lowered.StaticValue) -> ir.EvaluatedValue
+fn make_evaluated_value(value: evaluator.Value) -> ir.EvaluatedValue
   uses Panic, RunForever
 {
   match value {
-    StaticScalar(constant) => match constant {
-      Bool(value: holds) => ir.EvaluatedValue.BooleanValue(value: holds)
-      Integer(value: number, ..) => ir.EvaluatedValue.IntegerValue(value: number.copy())
-      Character(code_point) => ir.EvaluatedValue.IntegerValue(value: math.BigInteger.from(code_point))
-      Float32(bits) =>
-        ir.EvaluatedValue.FloatValue(value: Float32.from_bits(bits.to_unsigned_bits()).to_float64())
-      Float64(bits) => ir.EvaluatedValue.FloatValue(value: Float64.from_bits(bits.to_unsigned_bits()))
-      _ => Panic.crash("Driver: an evaluation gave a scalar that is no value")
-    }
-    StaticConstruct(variant, fields) => {
+    Unit => ir.EvaluatedValue.ConstructedValue(variant: None, fields: [])
+    Bool(value: holds) => ir.EvaluatedValue.BooleanValue(value: holds)
+    Integer(value: number, ..) => ir.EvaluatedValue.IntegerValue(value: number.copy())
+    Character(code_point) => ir.EvaluatedValue.IntegerValue(value: math.BigInteger.from(code_point))
+    Float32(bits) =>
+      ir.EvaluatedValue.FloatValue(value: Float32.from_bits(bits).to_float64())
+    Float64(bits) => ir.EvaluatedValue.FloatValue(value: Float64.from_bits(bits))
+    Construct(variant, fields) => {
       ir.EvaluatedValue.ConstructedValue(
         variant: variant,
         fields: fields.map(fn(field) {
@@ -49,26 +36,45 @@ fn make_evaluated_value(value: lowered.StaticValue) -> ir.EvaluatedValue
         }),
       )
     }
-    StaticArray(elements) | StaticStorage(elements, ..) => {
+    Array(elements) | Storage(elements, ..) => {
       ir.EvaluatedValue.ElementsValue(elements: elements.map(make_evaluated_value))
     }
-    StaticPointer(value: pointee, ..) => make_evaluated_value(pointee)
+    Function(_) | Lambda(_) | Reference(_) | Uninitialized =>
+      Panic.crash("Driver: an evaluation gave a non-storable value")
   }
 }
 
 fn make_evaluation_run(
   declaration_table: names.DeclarationTable,
-  run: backend.Ran[lowered.StaticValue],
+  run: evaluator.Evaluation,
 ) -> Option[ir.EvaluationRun]
   uses Panic, RunForever
 {
   match run {
-    Ran(value) => Some(ir.EvaluationRun.Evaluated(value: make_evaluated_value(value)))
+    Evaluated(value) => Some(ir.EvaluationRun.Evaluated(value: make_evaluated_value(value)))
     Unfinished(stop) =>
-      Some(ir.EvaluationRun.Unfinished(reason: diagnostics.describe_stop(declaration_table, stop)))
-    Stopped(stop) => Some(ir.EvaluationRun.Failed(reason: diagnostics.describe_stop(declaration_table, stop)))
+      Some(ir.EvaluationRun.Unfinished(reason: evaluator.describe_stop(declaration_table, stop)))
+    Stopped(stop) =>
+      Some(ir.EvaluationRun.Failed(reason: evaluator.describe_stop(declaration_table, stop)))
     ComputedAtStart => None
   }
+}
+
+fn host_system() -> Result[libc.System, String]
+  uses Environment
+{
+  let platform = Environment.platform()
+  let os_name = match platform.operating_system {
+    Linux => "linux"
+    MacOs => "macosx"
+    _ => "unsupported"
+  }
+  let architecture_name = match platform.architecture {
+    X86With64Bits => "amd64"
+    Arm64 => "arm64"
+    _ => "unsupported"
+  }
+  libc.parse_host(os_name, architecture_name)
 }
 
 fn list_owned_evaluations_for(
@@ -143,51 +149,44 @@ fn list_evaluations_and_lower_run_closure_for(
 
 fn run_evaluation_pass(
   interface_table: interface.InterfaceTable,
-  file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   default_table: names.DefaultTable,
-  impl_table: names.ImplTable,
   mir_table: mir.MirTable,
   evaluations: List[ir.Evaluation],
-  project_root: files.Path,
-  x86_64: x86_64_level.Level,
   report_progress: (fn(Progress) uses generic Granted),
-  evaluation_cpu_time_limit_ms: UInt64 = backend.default_evaluation_cpu_time_limit_ms,
-  object_touch_time: Option[Instant] = None,
+  evaluation_step_limit: UInt64 = evaluator.default_step_limit,
 ) -> Result[Map[ir.Evaluation, ir.EvaluationRun], String]
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+  uses Environment, Panic, RunForever, generic Granted
 {
   var runs: Map[ir.Evaluation, ir.EvaluationRun] = Map.with_capacity(evaluations.length())
   if evaluations.is_empty() {
     return Ok(own runs)
   }
-  let evaluated = evaluations.map(make_evaluated_item)
-  let setup = prepare_backend_setup(project_root, x86_64, touch_time: object_touch_time)?
-  var code_backend = backend.Backend.create(
+  let system = host_system()?
+  var mir_evaluator = evaluator.Evaluator.create(
     interface_table,
-    file_table,
     declaration_table,
     member_table,
     default_table,
-    impl_table,
     mir_table,
-    setup.compiler,
-    profile.Profile.Development,
-    setup.programs_dir,
-    is_worked_on: Some(fn(package) { package != path.standard_package() }),
-    evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+    system,
+    step_limit: evaluation_step_limit,
   )
-  let evaluated_runs = mut code_backend.evaluate(
-    evaluated,
-    report_progress: fn(progress) { report_progress(Progress.Building(progress: progress.copy())) },
-  )
-  report_progress(Progress.StageEnded)
-  for evaluation, run in evaluations.zip(evaluated_runs) {
+  let total = evaluations.length()
+  for index, evaluation in evaluations.enumerate() {
+    report_progress(Progress.Step(activity: "running evaluations", completed: index, total: total))
+    let run = match evaluation {
+      ConstantValue(constant) =>
+        mut mir_evaluator.evaluate_constant(constant, types.Substitution.default())
+      Assertion(definition, condition) =>
+        mut mir_evaluator.evaluate_assertion(definition, condition)
+    }
     match make_evaluation_run(declaration_table, run) {
       Some(evaluation_run) => mut runs.insert(evaluation, own evaluation_run)
       None => {}
     }
   }
+  report_progress(Progress.StageEnded)
   Ok(own runs)
 }
