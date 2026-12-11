@@ -136,6 +136,7 @@ fn resolve_pure_call_symbol(
   resolved: ResolvedCall,
   arg_types: List[types.Type],
   result_type: types.Type,
+  enqueue_axiom: Bool = true,
 ) -> logic.Symbol
   uses Panic, RunForever
   ensures symbols.next_fresh == old(symbols.next_fresh)
@@ -170,7 +171,7 @@ fn resolve_pure_call_symbol(
     let output_sort = encoding.sort_of(mut symbols.arena, result_type)
     mut symbols.declare_function(symbol, inputs: input_sorts, output: output_sort)
   }
-  if may_emit_callee_axiom_ignoring_recursion(
+  if enqueue_axiom && may_emit_callee_axiom_ignoring_recursion(
     model.tables.declaration_table,
     model.recursion,
     callee: resolved.callee,
@@ -1504,20 +1505,27 @@ fn denote_scalar_operation(
   result_term
 }
 
-fn expr_is_simple_fixing_rhs(expr: tree.Expr, allow_comparisons: Bool) -> Bool {
+fn expr_is_simple_fixing_rhs(expr: tree.Expr, allow_comparisons: Bool, allow_branches: Bool) -> Bool {
   var simple = true
   tree.iter_run_block_exprs(tree.Block(statements: [], value: Some(expr.copy())), fn(sub) modifies simple {
     match sub.kind {
       Specification(Result | Quantified(..))
-      | Control(Block(_) | If(..) | Match(..) | Return(_) | Break | Continue | Todo | Unreachable) => simple = false
+      | Control(Block(_) | Match(..) | Return(_) | Break | Continue | Todo | Unreachable) => simple = false
+      Control(If(..)) if !allow_branches => simple = false
       Call(call) => {
-        let is_comparison = allow_comparisons && match call.callee.target {
-          TraitMethod(method, ..) =>
+        let is_allowed = match call.callee.target {
+          Intrinsic(..) => allow_branches
+          Function(callee, ..) => allow_comparisons && (
+            names.is_well_known_method(well_known.Method.SequenceLength, callee)
+          )
+          TraitMethod(method, ..) => allow_comparisons && (
             names.is_well_known_method(well_known.Method.EqualEqual, method)
               || names.is_well_known_method(well_known.Method.OrderedCompare, method)
+              || names.is_well_known_method(well_known.Method.IndexAt, method)
+          )
           _ => false
         }
-        if !is_comparison {
+        if !is_allowed {
           simple = false
         }
       }
@@ -1529,12 +1537,12 @@ fn expr_is_simple_fixing_rhs(expr: tree.Expr, allow_comparisons: Bool) -> Bool {
   simple
 }
 
-fn find_result_fixing_rhs(expr: tree.Expr, allow_comparisons: Bool) -> Option[tree.Expr] {
+fn find_result_fixing_rhs(expr: tree.Expr, allow_comparisons: Bool, allow_branches: Bool) -> Option[tree.Expr] {
   match expr.kind {
     Operator(Compare(comparison: Equal, left, right)) | Specification(Identical(left, right)) => {
-      if left.kind is Specification(Result) && expr_is_simple_fixing_rhs(right, allow_comparisons) {
+      if left.kind is Specification(Result) && expr_is_simple_fixing_rhs(right, allow_comparisons, allow_branches) {
         Some(right.copy())
-      } else if right.kind is Specification(Result) && expr_is_simple_fixing_rhs(left, allow_comparisons) {
+      } else if right.kind is Specification(Result) && expr_is_simple_fixing_rhs(left, allow_comparisons, allow_branches) {
         Some(left.copy())
       } else {
         None
@@ -1585,7 +1593,8 @@ fn try_denote_fixing_postcondition(
         continue
       }
       let is_transparent = contract.transparent_body == Some(post.origin)
-      if find_result_fixing_rhs(post.value, allow_comparisons: is_transparent) is Some(rhs_expr) {
+      let allow_branches = contract.preconditions.is_empty()
+      if find_result_fixing_rhs(post.value, allow_comparisons: is_transparent, allow_branches: allow_branches) is Some(rhs_expr) {
         let post_val = bind_matching_locals(Valuation.empty(), contract.parameters, arg_typed)
         let post_env = SpecEnv.at(scope: post_scope, valuation: post_val, ghosts: empty_ghost_scope())
         var rhs_builder = FormulaBuilder.create()
@@ -2907,6 +2916,76 @@ fn denote_block(
     Some((formula, _)) => Some(own formula)
     None => None
   }
+}
+
+fn denote_goal_formula(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  env: SpecEnv,
+  formula: tree.Formula,
+) -> Formula
+  uses Panic, RunForever
+{
+  if formula.value.kind is Call(call)
+    && resolve_call(model.tables, model.member_table, env.scope, callee: call.callee) is Some(resolved)
+    && !is_definition_aborting(model.recursion, definition_id: resolved.callee)
+    && !is_in_same_recursion_group(model.recursion, first: env.scope.home, second: resolved.callee)
+    && !is_in_same_recursion_group(model.recursion, first: resolved.callee, second: resolved.callee)
+  {
+    let current_module = model.tables.declaration_table.read_declaration(env.scope.home).module_path
+    for entry in resolved.clauses {
+      let (clause_source, clause_sub) = entry
+      let Some(part) = model.tree_table.find_contract_part(clause_source) else { continue }
+      let Some(contract) = part.contract else { continue }
+      if contract.postconditions.length() != 1 {
+        continue
+      }
+      let post = contract.postconditions[0]
+      let post_scope = TypeScope(home: env.scope.home, source: clause_source, substitution: clause_sub.copy(), bounds: env.scope.bounds.copy())
+      if contract.transparent_body != Some(post.origin)
+        || !formula_when_holds(post_scope, model.tables.interface_table, post.when)
+        || names_hidden_definition(model, current_module, post)
+      {
+        continue
+      }
+      let rhs_opt = match post.value.kind {
+        Operator(Compare(comparison: Equal, left, right)) | Specification(Identical(left, right)) => {
+          if left.kind is Specification(Result) && right.kind is Specification(Quantified(quantifier: Forall, ..)) {
+            Some(right.copy())
+          } else if right.kind is Specification(Result) && left.kind is Specification(Quantified(quantifier: Forall, ..)) {
+            Some(left.copy())
+          } else {
+            None
+          }
+        }
+        _ => None
+      }
+      if rhs_opt is Some(rhs_expr) {
+        var arg_builder = FormulaBuilder.create()
+        let param_args = tree.list_parameter_arguments(call)
+        var arg_typed: List[encoding.TypedTerm] = List.with_capacity(param_args.length())
+        var all_args_ok = true
+        for argument in param_args {
+          match denote_expr(mut symbols, mut axioms, mut arg_builder, model, env, expr: argument.value, lambdas: formula.lambdas) {
+            Some(typed) => mut arg_typed.push(own typed)
+            None => {
+              all_args_ok = false
+              break
+            }
+          }
+        }
+        if all_args_ok {
+          let post_val = bind_matching_locals(Valuation.empty(), contract.parameters, arg_typed)
+          let post_env = SpecEnv.at(scope: post_scope, valuation: post_val, ghosts: empty_ghost_scope())
+          if denote_expr(mut symbols, mut axioms, mut arg_builder, model, env: post_env, expr: rhs_expr) is Some(goal_typed) {
+            return arg_builder.finish(goal_typed.term)
+          }
+        }
+      }
+    }
+  }
+  denote_formula(mut symbols, mut axioms, model, env, formula)
 }
 
 fn denote_formula(
