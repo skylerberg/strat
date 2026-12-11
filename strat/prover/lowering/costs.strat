@@ -432,55 +432,103 @@ fn measure_structural_body_allocations(
   }
 }
 
+fn resolve_static_or_bound_method_cost(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  metric: language.Metric,
+  trait_definition: names.DefinitionId,
+  trait_arguments: List[types.Argument],
+  method: names.DefinitionId,
+  self_type: types.Type,
+  depth: UInt64,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  if depth >= 8 {
+    return None
+  }
+  if find_static_impl_bound(
+    mut symbols, mut axioms, model, tree_table, scope, metric,
+    trait_definition, trait_arguments, method, self_type, depth: depth + 1,
+  ) is Some(bound_term) {
+    return Some(bound_term)
+  }
+  let trait_reference = types.make_trait_reference(trait_definition, arguments: trait_arguments.copy())
+  if interface.resolve_evidence(
+    model.tables.interface_table,
+    scope.substitution,
+    self_type,
+    trait_reference,
+    evidence: types.Evidence.Bound,
+  ) is Ok(Bound) {
+    return Some(
+      method_cost_term(
+        mut symbols, mut axioms, model, tree_table, scope, metric,
+        method, trait_arguments, self_type,
+      ),
+    )
+  }
+  None
+}
+
 fn eval_static_cost_bound(
-  arena: mut logic.Arena,
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
   model: ProgramModel,
   tree_table: tree.TreeTable,
   scope: TypeScope,
   expr: tree.Expr,
   depth: UInt64,
-) -> Option[math.BigInteger]
+) -> Option[logic.Term]
   uses Panic, RunForever
 {
   if depth >= 8 {
     return None
   }
   match expr.kind {
-    Constant(Integer(literal_value)) => Some(literal_value.copy())
+    Constant(Integer(literal_value)) => Some(mut symbols.arena.integer(literal_value.copy()))
+    ValueParameter(parameter) => {
+      var visited: List[names.GenericParameter] = []
+      Some(denote_value_parameter(mut symbols.arena, scope.substitution, parameter, mut visited))
+    }
     Read(place) if place.projections.is_empty() => match place.root {
-      Constant(constant, ..) => find_constant_integer_value(model.tables.interface_table, constant)
+      Constant(constant, ..) => match find_constant_integer_value(model.tables.interface_table, constant) {
+        Some(value) => Some(mut symbols.arena.integer(own value))
+        None => None
+      }
       _ => None
     }
     Specification(MethodCost(metric: inner_metric, method_target)) => match method_target.target {
       TraitMethod(trait: inner_trait, method: inner_method, self_type: inner_self, ..) => {
         let sub_trait = substitute_trait_in_scope(scope, model.tables.interface_table, inner_trait)
         let sub_self = types.erase_views(substitute_type(scope, model.tables.interface_table, inner_self))
-        if find_static_impl_bound(
-          mut arena, model, tree_table, scope, metric: inner_metric,
+        resolve_static_or_bound_method_cost(
+          mut symbols, mut axioms, model, tree_table, scope, metric: inner_metric,
           trait_definition: sub_trait.trait_definition, trait_arguments: sub_trait.trait_arguments,
           method: inner_method, self_type: sub_self, depth: depth + 1,
-        ) is Some(bound_term) {
-          match arena.read_term(bound_term).copy() {
-            Integer(value) => Some(own value)
-            _ => None
-          }
-        } else {
-          None
-        }
+        )
       }
       _ => None
     }
-    Operator(Operation(operation: Add, arguments, ..)) if arguments.length() == 2 => {
-      let left = eval_static_cost_bound(mut arena, model, tree_table, scope, expr: arguments[0], depth: depth + 1)?
-      let right = eval_static_cost_bound(mut arena, model, tree_table, scope, expr: arguments[1], depth: depth + 1)?
-      Some(left + right)
+    Operator(Operation(operation, arguments, ..)) if operation is Add | Multiply && arguments.length() == 2 => {
+      let left = eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope, expr: arguments[0], depth: depth + 1)?
+      let right = eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope, expr: arguments[1], depth: depth + 1)?
+      let combined = match operation {
+        Add => logic.add(mut symbols.arena, left, right)
+        _ => logic.multiply(mut symbols.arena, left, right)
+      }
+      Some(logic.normalize_linear(mut symbols.arena, combined))
     }
     _ => None
   }
 }
 
 fn find_static_impl_bound(
-  arena: mut logic.Arena,
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
   model: ProgramModel,
   tree_table: tree.TreeTable,
   scope: TypeScope,
@@ -525,11 +573,14 @@ fn find_static_impl_bound(
         && cost_metric == metric
         && formula_when_holds(impl_scope, model.tables.interface_table, cost.when)
       {
-        if eval_static_cost_bound(mut arena, model, tree_table, scope: impl_scope, expr: cost.bound.formula().value, depth: depth + 1) is Some(literal_value) {
-          let nonneg = logic.at_least_zero(mut arena, mut arena.integer(own literal_value))
+        if eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope: impl_scope, expr: cost.bound.formula().value, depth: depth + 1) is Some(raw_bound) {
+          let folded = logic.normalize_linear(mut symbols.arena, raw_bound)
           return match cost.bound {
-            OrderOf(_) => Some(logic.one_term())
-            AtMost(_) | Exactly(_) => Some(nonneg)
+            OrderOf(_) => match symbols.arena.read_term(folded) {
+              Integer(_) => Some(logic.one_term())
+              _ => Some(logic.at_least_zero(mut symbols.arena, folded))
+            }
+            AtMost(_) | Exactly(_) => Some(logic.at_least_zero(mut symbols.arena, folded))
           }
         }
       }
@@ -541,33 +592,38 @@ fn find_static_impl_bound(
   {
     let erased_self = types.erase_views(self_type)
     if encoding.find_constructors(scope.home, model.tables.declaration_table, model.tables.interface_table, value_type: erased_self) is Some(shapes) {
-      var all_constant = true
+      var has_bound = true
+      var symbolic_sum: Option[logic.Term] = None
       for shape in shapes {
         for field in shape.fields {
           let field_type = types.erase_views(field.field_type)
           if !(field_type is Primitive(_)) && field_type != types.unit_type() {
-            if find_static_impl_bound(
-              mut arena,
-              model,
-              tree_table,
-              scope,
-              metric,
-              trait_definition,
-              trait_arguments,
-              method,
-              self_type: field_type,
-            ) is None {
-              all_constant = false
-              break
+            match resolve_static_or_bound_method_cost(
+              mut symbols, mut axioms, model, tree_table, scope, metric,
+              trait_definition, trait_arguments, method, self_type: field_type, depth: depth + 1,
+            ) {
+              Some(field_bound) => if field_bound != logic.one_term() {
+                symbolic_sum = match symbolic_sum {
+                  Some(accumulated) => Some(logic.add(mut symbols.arena, left: accumulated, right: field_bound))
+                  None => Some(field_bound)
+                }
+              }
+              None => {
+                has_bound = false
+                break
+              }
             }
           }
         }
-        if !all_constant {
+        if !has_bound {
           break
         }
       }
-      if all_constant {
-        return Some(logic.one_term())
+      if has_bound {
+        return match symbolic_sum {
+          Some(total) => Some(total)
+          None => Some(logic.one_term())
+        }
       }
     }
   }
@@ -582,7 +638,7 @@ fn find_static_impl_bound(
       impl_method,
     ) is Some(body_tree) {
       if measure_structural_body_allocations(model, tree_table, scope: impl_scope, code: body_tree) is Some(count) {
-        return Some(mut arena.integer(math.BigInteger.from(count)))
+        return Some(mut symbols.arena.integer(math.BigInteger.from(count)))
       }
     }
   }
@@ -613,7 +669,8 @@ fn method_cost_term(
   }
   let static_bound_opt = match member_opt {
     Some(member) => find_static_impl_bound(
-      mut symbols.arena,
+      mut symbols,
+      mut axioms,
       model,
       tree_table,
       scope,
@@ -2331,29 +2388,46 @@ fn build_cost_comparison_goal(
 fn distribute_product(arena: mut logic.Arena, left: logic.Term, right: logic.Term) -> logic.Term
   uses Panic, RunForever
 {
+  if left == logic.zero_term() || right == logic.zero_term() {
+    return logic.zero_term()
+  }
   match arena.read_term(left).copy() {
     Operation(operator: Add, arguments) if arguments.length() == 2 => {
-      let a = distribute_product(mut arena, arguments[0], right)
-      let b = distribute_product(mut arena, arguments[1], right)
-      return logic.add(mut arena, left: a, right: b)
+      let first = distribute_product(mut arena, arguments[0], right)
+      let second = distribute_product(mut arena, arguments[1], right)
+      return logic.add(mut arena, left: first, right: second)
     }
     Operation(operator: Subtract, arguments) if arguments.length() == 2 => {
-      let a = distribute_product(mut arena, arguments[0], right)
-      let b = distribute_product(mut arena, arguments[1], right)
-      return logic.subtract(mut arena, left: a, right: b)
+      let first = distribute_product(mut arena, arguments[0], right)
+      let second = distribute_product(mut arena, arguments[1], right)
+      return logic.subtract(mut arena, left: first, right: second)
+    }
+    Operation(operator: Ite, arguments) if arguments.length() == 3
+      && (arguments[1] == logic.zero_term() || arguments[2] == logic.zero_term()) =>
+    {
+      let then_branch = distribute_product(mut arena, arguments[1], right)
+      let else_branch = distribute_product(mut arena, arguments[2], right)
+      return logic.ite(mut arena, condition: arguments[0], then_branch: then_branch, else_branch: else_branch)
     }
     _ => {}
   }
   match arena.read_term(right).copy() {
     Operation(operator: Add, arguments) if arguments.length() == 2 => {
-      let a = distribute_product(mut arena, left, arguments[0])
-      let b = distribute_product(mut arena, left, arguments[1])
-      return logic.add(mut arena, left: a, right: b)
+      let first = distribute_product(mut arena, left, arguments[0])
+      let second = distribute_product(mut arena, left, arguments[1])
+      return logic.add(mut arena, left: first, right: second)
     }
     Operation(operator: Subtract, arguments) if arguments.length() == 2 => {
-      let a = distribute_product(mut arena, left, arguments[0])
-      let b = distribute_product(mut arena, left, arguments[1])
-      return logic.subtract(mut arena, left: a, right: b)
+      let first = distribute_product(mut arena, left, arguments[0])
+      let second = distribute_product(mut arena, left, arguments[1])
+      return logic.subtract(mut arena, left: first, right: second)
+    }
+    Operation(operator: Ite, arguments) if arguments.length() == 3
+      && (arguments[1] == logic.zero_term() || arguments[2] == logic.zero_term()) =>
+    {
+      let then_branch = distribute_product(mut arena, left, arguments[1])
+      let else_branch = distribute_product(mut arena, left, arguments[2])
+      return logic.ite(mut arena, condition: arguments[0], then_branch: then_branch, else_branch: else_branch)
     }
     _ => {}
   }
@@ -2376,6 +2450,7 @@ fn collect_nonlinear_product_facts(
   arena: mut logic.Arena,
   term: logic.Term,
   seen: mut Set[logic.Term],
+  products: mut List[(logic.Term, logic.Term, logic.Term)],
   facts: mut List[logic.Term],
 )
   uses Panic, RunForever
@@ -2386,12 +2461,13 @@ fn collect_nonlinear_product_facts(
   match arena.read_term(term).copy() {
     Operation(operator, arguments) => {
       for arg in arguments {
-        collect_nonlinear_product_facts(mut arena, arg, mut seen, mut facts)
+        collect_nonlinear_product_facts(mut arena, arg, mut seen, mut products, mut facts)
       }
       if operator is Multiply && arguments.length() == 2 {
         let left = arguments[0]
         let right = arguments[1]
         if !(arena.read_term(left) is Integer(_)) && !(arena.read_term(right) is Integer(_)) {
+          mut products.push((term, left, right))
           let zero = logic.zero_term()
           let one = logic.one_term()
           let left_nonneg = logic.less_equal(mut arena, left: zero, right: left)
@@ -2406,10 +2482,49 @@ fn collect_nonlinear_product_facts(
     }
     Apply(arguments, ..) => {
       for arg in arguments {
-        collect_nonlinear_product_facts(mut arena, arg, mut seen, mut facts)
+        collect_nonlinear_product_facts(mut arena, arg, mut seen, mut products, mut facts)
       }
     }
     _ => {}
+  }
+}
+
+fn collect_shared_factor_monotonicity_facts(
+  arena: mut logic.Arena,
+  spent_products: List[(logic.Term, logic.Term, logic.Term)],
+  bound_products: List[(logic.Term, logic.Term, logic.Term)],
+  facts: mut List[logic.Term],
+)
+  uses Panic
+{
+  let zero = logic.zero_term()
+  for spent_entry in spent_products {
+    let (spent_prod, spent_left, spent_right) = spent_entry
+    for bound_entry in bound_products {
+      let (bound_prod, bound_left, bound_right) = bound_entry
+      if spent_prod == bound_prod {
+        continue
+      }
+      let pair_opt: Option[(logic.Term, logic.Term, logic.Term)] = if spent_left == bound_left {
+        Some((spent_left, spent_right, bound_right))
+      } else if spent_right == bound_right {
+        Some((spent_right, spent_left, bound_left))
+      } else if spent_left == bound_right {
+        Some((spent_left, spent_right, bound_left))
+      } else if spent_right == bound_left {
+        Some((spent_right, spent_left, bound_right))
+      } else {
+        None
+      }
+      if pair_opt is Some((shared, spent_other, bound_other)) {
+        let premise = logic.and(
+          mut arena,
+          left: logic.less_equal(mut arena, left: zero, right: shared),
+          right: logic.less_equal(mut arena, left: spent_other, right: bound_other),
+        )
+        mut facts.push(logic.implies(mut arena, premise, conclusion: logic.less_equal(mut arena, left: spent_prod, right: bound_prod)))
+      }
+    }
   }
 }
 
@@ -2661,6 +2776,7 @@ fn check_expected_cost_clause(
   }
   var candidate_goals: List[logic.Term] = []
   var seen_products: Set[logic.Term] = Set.with_capacity(8)
+  var ignored_products: List[(logic.Term, logic.Term, logic.Term)] = []
   var product_facts: List[logic.Term] = []
   for candidate in plain_candidates {
     let plain_expr = candidate.bound.formula().value
@@ -2670,14 +2786,14 @@ fn check_expected_cost_clause(
         run_seed_id: run_seed_id, seed_total_id: seed_total_id, seed_type: seed_type, seed_count_term: seed_count_term,
       ) is Some(total_term) {
         let rhs = logic.multiply(mut symbols.arena, left: expected_term, right: seed_count_term)
-        collect_nonlinear_product_facts(mut symbols.arena, total_term, mut seen_products, mut product_facts)
-        collect_nonlinear_product_facts(mut symbols.arena, rhs, mut seen_products, mut product_facts)
+        collect_nonlinear_product_facts(mut symbols.arena, total_term, mut seen_products, mut ignored_products, mut product_facts)
+        collect_nonlinear_product_facts(mut symbols.arena, rhs, mut seen_products, mut ignored_products, mut product_facts)
         mut candidate_goals.push(logic.less_equal(mut symbols.arena, left: total_term, right: rhs))
       }
     } else {
       let plain_term = denote_formula(mut symbols, mut axioms, model, env, formula: candidate.bound.formula()).emit(mut symbols, mut path)
-      collect_nonlinear_product_facts(mut symbols.arena, plain_term, mut seen_products, mut product_facts)
-      collect_nonlinear_product_facts(mut symbols.arena, expected_term, mut seen_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, plain_term, mut seen_products, mut ignored_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, expected_term, mut seen_products, mut ignored_products, mut product_facts)
       mut candidate_goals.push(logic.less_equal(mut symbols.arena, left: plain_term, right: expected_term))
     }
   }
@@ -2775,11 +2891,15 @@ fn check_cost_clauses(
     )
     let (location, obligation, cited) = build_cost_obligation(model, env.scope, cost, kind)
     let check = ir.Check(location, obligation: own obligation, goal: goal, cited: Some(cited), is_refutable: true)
-    var seen_products: Set[logic.Term] = Set.with_capacity(8)
+    var seen_spent_products: Set[logic.Term] = Set.with_capacity(8)
+    var seen_bound_products: Set[logic.Term] = Set.with_capacity(8)
+    var spent_products: List[(logic.Term, logic.Term, logic.Term)] = []
+    var bound_products: List[(logic.Term, logic.Term, logic.Term)] = []
     var product_facts: List[logic.Term] = []
     if relation is OrderOfBound | AtMostBound {
-      collect_nonlinear_product_facts(mut symbols.arena, spent, mut seen_products, mut product_facts)
-      collect_nonlinear_product_facts(mut symbols.arena, expanded_bound, mut seen_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, spent, mut seen_spent_products, mut spent_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, expanded_bound, mut seen_bound_products, mut bound_products, mut product_facts)
+      collect_shared_factor_monotonicity_facts(mut symbols.arena, spent_products, bound_products, mut product_facts)
     }
     if product_facts.is_empty() {
       mut path.assert_check(allowed, check: own check)
