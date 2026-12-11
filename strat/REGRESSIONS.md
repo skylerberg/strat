@@ -170,7 +170,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 | "a program waits for the signals it is sent" | stage1's program ends with the signal it is sent instead of waiting for it. |
 | "Shared's operations need Tasks except directly in a method of a capability's impl, and its value must be Storable" | stage1 reports only the unmet `Storable` bound, and not the uses of `Tasks` outside a method of a capability's impl. |
 | "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments. |
-| "branches use the enclosing capabilities and bind lets for the code after the block" | stage1's program runs out of memory. |
 | "on threads, a task that leaves its thread in a coroutine resumes with any number of threads" | stage1 rejects the `provide` of `SeededTasks` with `capabilities.not_an_implementation`. |
 | "a test that reaches a constant whose evaluation reaches a todo is incomplete, and the others run" | stage1 does not report the expected incomplete outcome for a test reading a constant whose evaluation hits `todo`. |
 | "a derived equal stops at the first field that differs" | stage1 emits two branches instead of one in derived `Equal.equal` for a two-field record. |
