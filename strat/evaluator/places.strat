@@ -1,0 +1,288 @@
+use type_checker.types
+
+fn take_slot(slots: mut List[RuntimeValue], slot: UInt64) -> RuntimeValue
+  ensures slots.length() == old(slots.length())
+  uses Panic
+{
+  if slot >= slots.length() {
+    Panic.crash("Evaluator: slot ${slot} out of bounds")
+  }
+  mut slots.push(RuntimeValue.Uninitialized)
+  let last = slots.length() - 1
+  mut slots.swap(slot, last)
+  match mut slots.pop() {
+    Some(value) => own value
+    None => Panic.crash("Evaluator: empty slots after push")
+  }
+}
+
+fn put_slot(slots: mut List[RuntimeValue], slot: UInt64, value: own RuntimeValue)
+  uses Panic
+{
+  if slot >= slots.length() {
+    Panic.crash("Evaluator: slot ${slot} out of bounds")
+  }
+  slots[slot] = own value
+}
+
+fn find_field_index(fields: List[RuntimeField], target: types.FieldIndex) -> Option[UInt64]
+  ensures match result {
+    Some(position) => position < fields.length()
+    None => true
+  }
+{
+  for index in 0..fields.length() {
+    if fields[index].field == target {
+      return Some(index)
+    }
+  }
+  None
+}
+
+fn read_field_value(fields: List[RuntimeField], target: types.FieldIndex) -> view RuntimeValue
+  uses Panic
+  views fields
+{
+  match find_field_index(fields, target) {
+    Some(position) => fields[position].value
+    None => Panic.crash("Evaluator: missing field ${target.index}")
+  }
+}
+
+fn extract_sequence_elements(value: RuntimeValue) -> view List[RuntimeValue]
+  uses Panic
+  views value
+{
+  match value {
+    Array(elements) | Storage(elements, ..) => elements
+    Construct(variant: None, fields) if fields.length() == 1 => match fields[0].value {
+      Storage(elements, ..) => elements
+      _ => Panic.crash("Evaluator: expected sequence record wrapping Storage")
+    }
+    _ => Panic.crash("Evaluator: expected sequence value")
+  }
+}
+
+fn slice_sequence_value(
+  sequence: RuntimeValue,
+  start_index: UInt64,
+  stop_index: Option[UInt64],
+) -> Result[RuntimeValue, Stop]
+  uses Panic
+{
+  let elements = extract_sequence_elements(sequence)
+  let end_index = stop_index.unwrap_or(elements.length())
+  if end_index > elements.length() || start_index > end_index {
+    return Err(Stop.Panicked(message: "range out of bounds"))
+  }
+  Ok(
+    RuntimeValue.Construct(
+      variant: None,
+      fields: [
+        RuntimeField(
+          field: types.FieldIndex(index: 0),
+          value: RuntimeValue.Storage(elements: elements[start_index..end_index].copy(), capacity: 0),
+        ),
+      ],
+    ),
+  )
+}
+
+fn read_single_step(root: RuntimeValue, step: PathStep) -> Result[RuntimeValue, Stop]
+  uses Panic
+{
+  match step {
+    Field(field) => match root {
+      Construct(variant: None, fields) => Ok(read_field_value(fields, field).copy())
+      _ => Panic.crash("Evaluator: Field projection on non-record")
+    }
+    TupleElement(index) => match root {
+      Construct(variant: None, fields) => Ok(read_field_value(fields, target: types.FieldIndex(index: index)).copy())
+      _ => Panic.crash("Evaluator: TupleElement projection on non-tuple")
+    }
+    VariantField(variant, field) => match root {
+      Construct(variant: Some(active), fields) if active == variant => Ok(read_field_value(fields, field).copy())
+      _ => Panic.crash("Evaluator: VariantField projection mismatch")
+    }
+    Element(index) => {
+      let elements = extract_sequence_elements(root)
+      if index >= elements.length() {
+        Err(Stop.Panicked(message: "index out of bounds"))
+      } else {
+        Ok(elements[index].copy())
+      }
+    }
+  }
+}
+
+fn read_at_path(root: RuntimeValue, path: List[PathStep]) -> Result[RuntimeValue, Stop]
+  uses Panic
+{
+  var current = root.copy()
+  for step in path {
+    current = read_single_step(current, step)?
+  }
+  Ok(own current)
+}
+
+fn read_location(slots: List[RuntimeValue], location: Location) -> Result[RuntimeValue, Stop]
+  uses Panic
+{
+  if location.slot >= slots.length() {
+    Panic.crash("Evaluator: slot ${location.slot} out of bounds")
+  }
+  read_at_path(slots[location.slot], location.path)
+}
+
+type PathUpdateResult[Output](updated: RuntimeValue, output: Output)
+
+fn update_list_element[Output](
+  elements: own List[RuntimeValue],
+  index: UInt64,
+  path: List[PathStep],
+  depth: UInt64,
+  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses Panic, RunForever),
+) -> Result[(List[RuntimeValue], Output), Stop]
+  uses Panic, RunForever
+{
+  var updated_elements = own elements
+  if index >= updated_elements.length() {
+    return Err(Stop.Panicked(message: "index out of bounds"))
+  }
+  let current = take_slot(mut updated_elements, index)
+  let stepped = update_at_path(own current, path, depth: depth + 1, transform: transform)?
+  updated_elements[index] = own stepped.updated
+  Ok((own updated_elements, own stepped.output))
+}
+
+fn update_field_value[Output](
+  fields: own List[RuntimeField],
+  target: types.FieldIndex,
+  path: List[PathStep],
+  depth: UInt64,
+  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses Panic, RunForever),
+) -> Result[(List[RuntimeField], Output), Stop]
+  uses Panic, RunForever
+{
+  var updated_fields = own fields
+  let Some(position) = find_field_index(updated_fields, target) else {
+    Panic.crash("Evaluator: missing field ${target.index} during update")
+  }
+  mut updated_fields.push(RuntimeField(field: target, value: RuntimeValue.Uninitialized))
+  let last = updated_fields.length() - 1
+  mut updated_fields.swap(position, last)
+  let removed = match mut updated_fields.pop() {
+    Some(entry) => own entry
+    None => Panic.crash("Evaluator: empty fields after push")
+  }
+  let stepped = update_at_path(own removed.value, path, depth: depth + 1, transform: transform)?
+  if position >= updated_fields.length() {
+    Panic.crash("Evaluator: field position ${position} out of bounds")
+  }
+  updated_fields[position] = RuntimeField(field: removed.field, value: own stepped.updated)
+  Ok((own updated_fields, own stepped.output))
+}
+
+fn update_at_path[Output](
+  root: own RuntimeValue,
+  path: List[PathStep],
+  depth: UInt64,
+  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses Panic, RunForever),
+) -> Result[PathUpdateResult[Output], Stop]
+  uses Panic, RunForever
+{
+  if depth >= path.length() {
+    return transform(own root)
+  }
+  match path[depth] {
+    Field(field) => match own root {
+      Construct(variant: None, fields) => {
+        let (updated_fields, output) = update_field_value(own fields, field, path, depth, transform)?
+        Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant: None, fields: own updated_fields), output: own output))
+      }
+      _ => Panic.crash("Evaluator: Field update on non-record")
+    }
+    TupleElement(index) => match own root {
+      Construct(variant: None, fields) => {
+        let (updated_fields, output) = update_field_value(
+          own fields,
+          target: types.FieldIndex(index: index),
+          path: path,
+          depth: depth,
+          transform: transform,
+        )?
+        Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant: None, fields: own updated_fields), output: own output))
+      }
+      _ => Panic.crash("Evaluator: TupleElement update on non-tuple")
+    }
+    VariantField(variant, field) => match own root {
+      Construct(variant: Some(active), fields) if active == variant => {
+        let (updated_fields, output) = update_field_value(own fields, field, path, depth, transform)?
+        Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant: Some(active), fields: own updated_fields), output: own output))
+      }
+      _ => Panic.crash("Evaluator: VariantField update mismatch")
+    }
+    Element(index) => match own root {
+      Array(elements) => {
+        let (updated_elements, output) = update_list_element(own elements, index, path, depth, transform)?
+        Ok(PathUpdateResult(updated: RuntimeValue.Array(elements: own updated_elements), output: own output))
+      }
+      Storage(elements, capacity) => {
+        let (updated_elements, output) = update_list_element(own elements, index, path, depth, transform)?
+        Ok(PathUpdateResult(updated: RuntimeValue.Storage(elements: own updated_elements, capacity: capacity), output: own output))
+      }
+      Construct(variant: None, fields) if fields.length() == 1 => {
+        var updated_fields = own fields
+        let removed_field = match mut updated_fields.pop() {
+          Some(entry) => own entry
+          None => Panic.crash("Evaluator: empty sequence wrapper")
+        }
+        match own removed_field.value {
+          Storage(elements, capacity) => {
+            let (updated_elements, output) = update_list_element(own elements, index, path, depth, transform)?
+            mut updated_fields.push(
+              RuntimeField(
+                field: removed_field.field,
+                value: RuntimeValue.Storage(elements: own updated_elements, capacity: capacity),
+              ),
+            )
+            Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant: None, fields: own updated_fields), output: own output))
+          }
+          _ => Panic.crash("Evaluator: Element update on non-sequence record")
+        }
+      }
+      _ => Panic.crash("Evaluator: Element update on non-sequence value")
+    }
+  }
+}
+
+fn write_location(slots: mut List[RuntimeValue], location: Location, new_value: own RuntimeValue) -> Result[Unit, Stop]
+  uses Panic, RunForever
+{
+  if location.path.is_empty() {
+    put_slot(mut slots, location.slot, own new_value)
+    return Ok(Unit)
+  }
+  let root = take_slot(mut slots, location.slot)
+  let updated_entry = update_at_path(
+    own root,
+    location.path,
+    depth: 0,
+    transform: fn(_) { Ok(PathUpdateResult(updated: new_value.copy(), output: Unit)) },
+  )?
+  put_slot(mut slots, location.slot, own updated_entry.updated)
+  Ok(Unit)
+}
+
+fn mutate_location[Output](
+  slots: mut List[RuntimeValue],
+  location: Location,
+  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses Panic, RunForever),
+) -> Result[Output, Stop]
+  uses Panic, RunForever
+{
+  let root = take_slot(mut slots, location.slot)
+  let updated_entry = update_at_path(own root, location.path, depth: 0, transform: transform)?
+  put_slot(mut slots, location.slot, own updated_entry.updated)
+  Ok(own updated_entry.output)
+}
