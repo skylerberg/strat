@@ -158,9 +158,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 
 | stage0 test | Divergence |
 |---|---|
-| "a test that reaches a type defined as todo is incomplete, and the others run" | stage1 stops with the compiler bug "todo type" when it lowers a type defined as `todo`. |
-| "build refuses a program whose main can reach a type defined as todo" | As above. |
-| "build refuses a todo that main reaches beside a type defined as todo" | As above. |
 | "a call of a function value in a copy that assumes its condition is unreachable" | stage1 does not compile a copy of the callee that assumes its condition, so the code a caller without `Panic` runs still panics. |
 | "a caller without `Panic` calls a copy of a callee with a condition on values that panics nowhere" | As above. |
 | "a release unit puts each call on the line of the Strat call" | stage1's release unit puts a call's `#line` on the line of the enclosing function, not the line of the Strat call. |
