@@ -1426,11 +1426,11 @@ test "generics" {
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
 - **Orphan / coherence rules:** an `impl` must live in the module of the
-  trait, the target type, or the outermost type of one of the trait's type
-  arguments. Each type has at most one `impl` per trait.
-- **Method lookup:** dot calls search the type's own methods and all traits it
-  implements across `standard`, the current package, and manifest dependencies
-  (no trait import required). Disambiguate colliding names with the trait
+  trait or the target type. Each type has at most one `impl` per trait.
+- **Method lookup:** dot calls search the type's own methods, traits
+  implemented in the target type's own module, prelude traits, traits in the
+  current module, and traits in modules imported with `use` (along with their
+  supertraits). Disambiguate colliding names with the trait
   (`Ordered.compare(first, second)`).
 
 ```strat
