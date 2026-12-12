@@ -1,0 +1,929 @@
+use standard_library.intrinsic
+use support.language
+use support.source
+use syntax
+use type_checker.core
+use type_checker.interface
+use type_checker.resolve
+use type_checker.types
+
+fn apply_conversion_step(
+  next_node_id: mut UInt64,
+  id: source.NodeId,
+  inner: own core.Expression,
+  step: ConversionStep,
+) -> core.Expression
+  uses Panic
+{
+  let origin = make_rewrite_origin(id)
+  match step.conversion {
+    FromNever => own inner
+    DerefMut => {
+      let place = make_place(own inner)
+      make_synthetic_expression(mut next_node_id, origin, step.expected, core.ExpressionKind.Use(place: own place))
+    }
+    FunctionWidening => if inner.expression_type == step.expected {
+      own inner
+    } else {
+      make_synthetic_expression(
+        mut next_node_id,
+        origin,
+        step.expected,
+        core.ExpressionKind.Convert(conversion: core.Conversion.Widen, value: own inner),
+      )
+    }
+    ToInteger => make_synthetic_expression(
+      mut next_node_id,
+      origin,
+      step.expected,
+      core.ExpressionKind.Convert(conversion: core.Conversion.ToInteger, value: own inner),
+    )
+    FromInteger => make_synthetic_expression(
+      mut next_node_id,
+      origin,
+      step.expected,
+      core.ExpressionKind.Convert(conversion: core.Conversion.FromInteger, value: own inner),
+    )
+    ToView => make_synthetic_expression(
+      mut next_node_id,
+      origin,
+      step.expected,
+      core.ExpressionKind.Convert(conversion: core.Conversion.ToView, value: own inner),
+    )
+    ArrayAsList => {
+      let list_type = match types.find_list_of_array(inner.expression_type) {
+        Some(list_type) => own list_type
+        None => Panic.crash("Infer: `${types.show_unnamed(inner.expression_type)}` is passed as a list and is no array")
+      }
+      let base = make_place(own inner)
+      let range_kind = make_range_expression_kind(
+        mut next_node_id,
+        origin,
+        own base,
+        start: None,
+        stop: None,
+        is_inclusive: false,
+      )
+      make_synthetic_expression(mut next_node_id, origin, list_type, own range_kind)
+    }
+  }
+}
+
+fn build_expression(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let evaluated = if !sources.holes.expressions.is_empty() {
+    list_operands(sources.tables.types, value)
+  } else {
+    []
+  }
+  if evaluated.any(fn(operand) { sources.holes.expressions.contains(operand.id.number()) }) {
+    var statements: List[core.Statement] = []
+    for operand in evaluated {
+      if !(operand.syntax is Lambda(..)) {
+        let node = build_expression(interface_table, sources, mut counters, env, operand)
+        let origin = make_rewrite_origin(operand.id)
+        let wildcard = make_core_pattern(
+          mut counters.next_node_id,
+          origin,
+          node.expression_type,
+          kind: core.PatternKind.Wildcard,
+        )
+        mut statements.push(
+          make_core_statement(
+            mut counters.next_node_id,
+            origin,
+            core.StatementKind.Let(
+              pattern: own wildcard,
+              value: build_operand(language.Mode.Read, node),
+              else_branch: None,
+            ),
+          ),
+        )
+      }
+    }
+    let origin = make_rewrite_origin(value.id)
+    let todo_expr = make_synthetic_expression(
+      mut counters.next_node_id,
+      origin,
+      expression_type: types.Type.Never,
+      kind: core.ExpressionKind.Todo,
+    )
+    return make_synthetic_expression(
+      mut counters.next_node_id,
+      origin,
+      expression_type: types.Type.Never,
+      kind: core.ExpressionKind.Block(block: core.Block(statements: own statements, value: Some(own todo_expr))),
+    )
+  }
+  var built = match value.syntax {
+    Mode(mode: Mut, inner) if find_keyword_operation(inner) is None && is_mut_typed(sources.tables.types, value) => {
+      let built_inner = build_expression(interface_table, sources, mut counters, env, inner)
+      if types.is_mut(built_inner.expression_type) && !(built_inner.kind is Use(_)) {
+        own built_inner
+      } else {
+        let value_type = read_expression_type(sources.tables.types, value)
+        let place = make_place(own built_inner)
+        core.Expression(
+          id: allocate_node_id(mut counters.next_node_id),
+          origin: core.Origin.Written(node_id: value.id),
+          expression_type: own value_type,
+          kind: core.ExpressionKind.BorrowMut(place: own place),
+        )
+      }
+    }
+    Parenthesized(inner) | Mode(inner, ..) =>
+      build_expression(interface_table, sources, mut counters, env, inner)
+    _ => {
+      let id = allocate_node_id(mut counters.next_node_id)
+      let value_type = read_expression_type(sources.tables.types, value)
+      let kind = build_expression_kind(interface_table, sources, mut counters, env, value)
+      core.Expression(
+        id,
+        origin: compute_expression_origin(value, kind),
+        expression_type: own value_type,
+        kind: own kind,
+      )
+    }
+  }
+  for step in read_entry(sources.tables.conversions, value.id.number()) {
+    built = apply_conversion_step(mut counters.next_node_id, value.id, own built, step)
+  }
+  built
+}
+
+fn build_with_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  base: syntax.Node[syntax.Expression],
+  written_updates: List[syntax.Node[syntax.Update]],
+  paths: List[FieldPathEntry],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  let built_base = build_expression(interface_table, sources, mut counters, env, base)
+  var updates: List[core.FieldUpdate] = List.with_capacity(written_updates.length())
+  for update in written_updates {
+    let written_value = update.syntax.value
+    let Some(entry) = paths.find(fn(candidate) { candidate.node_id == written_value.id }) else {
+      Panic.crash("Infer: an update that names no field is built")
+    }
+    mut updates.push(
+      core.FieldUpdate(
+        field_path: entry.field_path.copy(),
+        value: build_expression(interface_table, sources, mut counters, env, written_value),
+      ),
+    )
+  }
+  core.ExpressionKind.RecordUpdate(base: own built_base, updates: own updates)
+}
+
+fn build_quantified_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  quantifier: language.Quantifier,
+  binder: syntax.Binder,
+  body: syntax.Node[syntax.Expression],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match binder {
+    BinderType(name, ..) => {
+      let local_type = read_local_type(sources.tables.local_types, name.id)
+      let built_body = build_expression(interface_table, sources, mut counters, env, body)
+      core.ExpressionKind.Quantified(
+        quantifier,
+        binder: core.Binder.OverType(
+          local: core.Local.Declared(origin: name.id, name: name.syntax.text.copy()),
+          value_type: own local_type,
+        ),
+        body: own built_body,
+      )
+    }
+    BinderIn(pattern: written, collection) => match read_entry(sources.tables.elaborations, value.id.number()) {
+      Some(Loop(Elements(count, element, mode: access_mode))) => {
+        let pattern = build_pattern(interface_table, sources, mut counters, env.bounds, written)
+        quantify_over_elements(
+          interface_table,
+          sources,
+          mut counters,
+          env,
+          value,
+          collection,
+          count,
+          element,
+          access_mode,
+          quantifier,
+          own pattern,
+          body,
+        )
+      }
+      Some(Loop(IntegerRange(is_inclusive, ..))) => match collection.syntax {
+        Range(start: Some(start), stop: Some(stop), ..) => {
+          let pattern = build_pattern(interface_table, sources, mut counters, env.bounds, written)
+          let built_start = build_expression(interface_table, sources, mut counters, env, start)
+          let built_stop = build_expression(interface_table, sources, mut counters, env, stop)
+          let built_body = build_expression(interface_table, sources, mut counters, env, body)
+          core.ExpressionKind.Quantified(
+            quantifier,
+            binder: core.Binder.OverRange(
+              pattern: own pattern,
+              start: own built_start,
+              stop: own built_stop,
+              is_inclusive,
+            ),
+            body: own built_body,
+          )
+        }
+        _ => Panic.crash("Infer: the checker recorded no iteration for a quantifier over a collection")
+      }
+      _ => Panic.crash("Infer: the checker recorded no iteration for a quantifier over a collection")
+    }
+  }
+}
+
+fn build_lambda_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  parameters: List[syntax.LambdaParameter],
+  body: syntax.Node[syntax.Block],
+  capture_entries: List[CaptureEntry],
+  modified: List[source.NodeId],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  var built_parameters: List[core.Pattern] = List.with_capacity(parameters.length())
+  for parameter in parameters {
+    mut built_parameters.push(build_pattern(interface_table, sources, mut counters, env.bounds, parameter.pattern))
+  }
+  let result_type = match read_expression_type(sources.tables.types, value) {
+    Function(function_type) => function_type.return_type.copy()
+    other => Panic.crash("Infer: a lambda of type `${types.show_unnamed(other)}`")
+  }
+  var captures: List[core.Capture] = List.with_capacity(capture_entries.length())
+  for entry in capture_entries {
+    let is_listed = modified.contains(entry.node_id)
+    match entry.local {
+      SelfLocal => mut captures.push(
+        core.Capture(
+          local: core.Local.SelfLocal,
+          value_type: read_form_self_type(env),
+          is_modified: is_listed,
+        ),
+      )
+      _ => if !sources.holes.locals.contains(entry.node_id.number()) {
+        let value_type = read_local_type(sources.tables.local_types, entry.node_id)
+        let is_modified = is_listed && !types.may_modify_captures(value_type)
+        mut captures.push(core.Capture(local: entry.local.copy(), own value_type, is_modified))
+      }
+    }
+  }
+  let lambda_env = env.copy() with (output: Some(result_type.copy()))
+  let built_body = build_block(interface_table, sources, mut counters, lambda_env, body)
+  let ordered_captures = order_by_first_read(built_body, captures)
+  core.ExpressionKind.Lambda(
+    parameters: own built_parameters,
+    captures: own ordered_captures,
+    body: own built_body,
+    result_type: own result_type,
+  )
+}
+
+fn build_match_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  scrutinees: List[syntax.Node[syntax.Expression]],
+  arms: List[syntax.Node[syntax.Arm]],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  var built_scrutinees: List[core.Operand] = List.with_capacity(scrutinees.length())
+  for scrutinee in scrutinees {
+    let mode = classify_scrutinee_mode(sources.resolved, sources.tables, scrutinee)
+    let built = build_expression(interface_table, sources, mut counters, env, scrutinee)
+    mut built_scrutinees.push(build_operand(mode, node: built))
+  }
+  var built_arms: List[core.Arm] = List.with_capacity(arms.length())
+  for arm in arms {
+    var arm_patterns: List[core.Pattern] = List.with_capacity(arm.syntax.patterns.length())
+    for pattern in arm.syntax.patterns {
+      mut arm_patterns.push(build_scrutinee_pattern(interface_table, sources, mut counters, env.bounds, pattern))
+    }
+    let built_guard = match arm.syntax.guard {
+      Some(guard) => Some(build_expression(interface_table, sources, mut counters, env, guard))
+      None => None
+    }
+    let built_body = build_single_statement_block(interface_table, sources, mut counters, env, arm.syntax.body)
+    mut built_arms.push(
+      core.Arm(
+        patterns: own arm_patterns,
+        guard: own built_guard,
+        body: own built_body,
+        origin: core.Origin.Written(node_id: arm.id),
+      ),
+    )
+  }
+  core.ExpressionKind.Match(scrutinees: own built_scrutinees, arms: own built_arms)
+}
+
+fn build_expression_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match value.syntax {
+    Integer(_) | Float(_) => match read_entry(sources.tables.elaborations, value.id.number()) {
+      Some(Literal(literal)) => build_literal_kind(literal)
+      _ => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+    }
+    String(literal) => match read_entry(sources.tables.elaborations, value.id.number()) {
+      Some(Literal(literal_value)) => build_literal_kind(literal_value)
+      Some(Template(Tagged(from_template, interpolation_type, conversions))) => build_tagged_string(
+        interface_table,
+        sources,
+        mut counters,
+        env,
+        value,
+        literal,
+        from_template,
+        interpolation_type,
+        conversions,
+      )
+      Some(Template(Interpolated(displays))) => build_interpolated_string(
+        interface_table,
+        sources,
+        mut counters,
+        env,
+        make_rewrite_origin(value.id),
+        literal,
+        displays,
+      )
+      None if literal.syntax.tag is None && literal.syntax.rest.is_empty() =>
+        core.ExpressionKind.Literal(literal: language.Literal.Text(text: literal.syntax.first.syntax.copy()))
+      _ => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+    }
+    True => core.ExpressionKind.Boolean(value: true)
+    False => core.ExpressionKind.Boolean(value: false)
+    Todo => core.ExpressionKind.Todo
+    Unreachable => core.ExpressionKind.Unreachable
+    Break => core.ExpressionKind.Break
+    Continue => core.ExpressionKind.Continue
+    SelfValue => core.ExpressionKind.Use(place: build_self_local(env, core.Origin.Written(node_id: value.id)))
+    ValueName(_) | TypeName(_) | ItemReference(..) | TypeItemReference(..) =>
+      build_name_kind(interface_table, sources, mut counters, env, value)
+    Member(base, ..) | TypeMember(base, ..) => if resolve.find_head(sources.resolved, expression: value) is Some(_) {
+      build_name_kind(interface_table, sources, mut counters, env, value)
+    } else {
+      build_member_kind(interface_table, sources, mut counters, env, value, base)
+    }
+    Bracket(base, items) => match sources.resolved.find_bracket(value) {
+      Some(TypeArguments) => build_name_kind(interface_table, sources, mut counters, env, value)
+      _ => build_index_kind(interface_table, sources, mut counters, env, value, base, items)
+    }
+    Call(callee, arguments) => match read_entry(sources.tables.elaborations, value.id.number()) {
+      Some(Call(call)) => {
+        let function_value: Option[view syntax.Node[syntax.Expression]] = if call.callee is Indirect {
+          Some(callee)
+        } else {
+          None
+        }
+        build_call_kind(interface_table, sources, mut counters, env, value, call, function_value)
+      }
+      Some(SpecificationCall(specification_call)) =>
+        build_specification_call(interface_table, sources, mut counters, env, value, arguments, specification_call)
+      _ => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+    }
+    Try(inner) => match env.output {
+      Some(output) => build_try_kind(interface_table, sources, mut counters, env, value, inner, output)
+      None => Panic.crash("Infer: `?` where nothing is returned")
+    }
+    With(base, updates: written_updates) => match read_entry(sources.tables.elaborations, value.id.number()) {
+      Some(RecordUpdate(paths)) => build_with_kind(interface_table, sources, mut counters, env, base, written_updates, paths)
+      _ => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+    }
+    Prefix(operator: Not, operand: inner) =>
+      core.ExpressionKind.Not(value: build_expression(interface_table, sources, mut counters, env, inner))
+    Prefix(operator: Complement, ..) =>
+      build_operator_kind(interface_table, sources, mut counters, env, value, operation: intrinsic.Scalar.Complement)
+    Prefix(operator: Negate, ..) => match read_entry(sources.tables.elaborations, value.id.number()) {
+      Some(Literal(literal)) => build_literal_kind(literal)
+      Some(Call(call)) => build_call_kind(interface_table, sources, mut counters, env, value, call, function_value: None)
+      None => build_operator_kind(interface_table, sources, mut counters, env, value, operation: intrinsic.Scalar.Negate)
+      Some(_) => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+    }
+    Binary(operator: Connective(connective), left, right, ..) => {
+      let built_left = build_expression(interface_table, sources, mut counters, env, left)
+      let built_right = build_expression(interface_table, sources, mut counters, env, right)
+      core.ExpressionKind.Connective(connective, left: own built_left, right: own built_right)
+    }
+    Binary(operator: Operation(operation), ..) => match operation {
+      Bitwise(_) | Shift(_) =>
+        build_operator_kind(interface_table, sources, mut counters, env, value, convert_to_operation(operation))
+      Arithmetic(_) => match read_entry(sources.tables.elaborations, value.id.number()) {
+        Some(Call(call)) => build_call_kind(interface_table, sources, mut counters, env, value, call, function_value: None)
+        None => build_operator_kind(interface_table, sources, mut counters, env, value, convert_to_operation(operation))
+        Some(_) => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+      }
+    }
+    Binary(operator: Comparison(comparison), left, right, ..) =>
+      match read_entry(sources.tables.elaborations, value.id.number()) {
+        Some(Call(call)) =>
+          build_comparison_kind(interface_table, sources, mut counters, env, value, comparison, left, right, call)
+        None => build_built_in_comparison(interface_table, sources, mut counters, env, comparison, left, right)
+        Some(_) => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+      }
+    Is(value: tested, pattern: written, ..) => {
+      let scrutinee_mode = classify_scrutinee_mode(sources.resolved, sources.tables, tested)
+      let built_tested = build_expression(interface_table, sources, mut counters, env, tested)
+      core.ExpressionKind.Matches(
+        value: build_operand(scrutinee_mode, node: built_tested),
+        pattern: build_scrutinee_pattern(interface_table, sources, mut counters, env.bounds, written),
+      )
+    }
+    Range(start, stop, is_inclusive, ..) =>
+      build_range_record(interface_table, sources, mut counters, env, value, start, stop, is_inclusive)
+    Quantified(quantifier, binder, body) =>
+      build_quantified_kind(interface_table, sources, mut counters, env, value, quantifier, binder, body)
+    Echo(inner) =>
+      core.ExpressionKind.Echo(value: build_expression(interface_table, sources, mut counters, env, inner))
+    Return(inner) => {
+      let built_inner = match inner {
+        Some(inner_value) => Some(build_expression(interface_table, sources, mut counters, env, inner_value))
+        None => None
+      }
+      core.ExpressionKind.Return(value: own built_inner)
+    }
+    Tuple(elements) => {
+      var built_elements: List[core.Expression] = List.with_capacity(elements.length())
+      for element in elements {
+        mut built_elements.push(build_expression(interface_table, sources, mut counters, env, element))
+      }
+      core.ExpressionKind.Tuple(elements: own built_elements)
+    }
+    List(items) => {
+      var built_items: List[core.Expression] = List.with_capacity(items.length())
+      for item in items {
+        mut built_items.push(build_expression(interface_table, sources, mut counters, env, item))
+      }
+      match read_entry(sources.tables.elaborations, value.id.number()) {
+        Some(ConvertedLiteral(elements: ListElement(element), call)) =>
+          build_converted_literal(interface_table, mut counters, env.bounds, value, element, call, own built_items)
+        None => build_collection_literal(interface_table, sources, mut counters, env.bounds, value, own built_items)
+        Some(_) => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+      }
+    }
+    Map(entries) => {
+      var built_entries: List[core.MapEntry] = List.with_capacity(entries.length())
+      for entry in entries {
+        let built_key = build_expression(interface_table, sources, mut counters, env, entry.key)
+        let built_value = build_expression(interface_table, sources, mut counters, env, entry.value)
+        mut built_entries.push(core.MapEntry(key: own built_key, value: own built_value))
+      }
+      match read_entry(sources.tables.elaborations, value.id.number()) {
+        Some(ConvertedLiteral(elements: MapEntry(key, value: value_type), call)) =>
+          build_converted_map_literal(
+            interface_table,
+            mut counters,
+            env.bounds,
+            value,
+            key,
+            value_type,
+            call,
+            own built_entries,
+          )
+        None => core.ExpressionKind.MapLiteral(entries: own built_entries)
+        Some(_) => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+      }
+    }
+    Lambda(parameters, body, ..) => match read_entry(sources.tables.elaborations, value.id.number()) {
+      Some(Lambda(captures: capture_entries, modified)) =>
+        build_lambda_kind(interface_table, sources, mut counters, env, value, parameters, body, capture_entries, modified)
+      _ => Panic.crash("Infer: ${show_node_id(value.id.number())} has no elaboration of its form")
+    }
+    If(condition, then_block, else_block) => {
+      let built_condition = build_expression(interface_table, sources, mut counters, env, condition)
+      let built_then = build_block(interface_table, sources, mut counters, env, then_block)
+      let built_else = match else_block {
+        Some(block) => Some(build_block(interface_table, sources, mut counters, env, block))
+        None => None
+      }
+      core.ExpressionKind.If(condition: own built_condition, then_branch: own built_then, else_branch: own built_else)
+    }
+    Match(scrutinees, arms) => build_match_kind(interface_table, sources, mut counters, env, scrutinees, arms)
+    Provide(implementations, body) => build_provide_kind(interface_table, sources, mut counters, env, implementations, body)
+    Block(body) => core.ExpressionKind.Block(block: build_block(interface_table, sources, mut counters, env, body))
+    Parenthesized(_) | Mode(..) => Panic.crash("Infer: a wrapper has no node of its own")
+    SelfTypeValue => Panic.crash("Infer: ${show_node_id(value.id.number())} is not a value and has no core node")
+  }
+}
+
+fn build_name_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  let Some(head) = resolve.find_head(sources.resolved, expression: value) else {
+    Panic.crash("Infer: ${show_node_id(value.id.number())} is not a value and has no core node")
+  }
+  match head.target {
+    Local(id) => if sources.holes.locals.contains(id.number()) {
+      core.ExpressionKind.Todo
+    } else {
+      let local_type = read_local_type(sources.tables.local_types, id)
+      let origin = core.Origin.Written(node_id: value.id)
+      let local_place = core.Place.Local(
+        local: core.Local.Declared(origin: id, name: head.name.syntax.text.copy()),
+        value_type: local_type.copy(),
+        origin,
+      )
+      let place = match types.find_mut_inner(local_type) {
+        Some(inner) => core.Place.Deref(base: own local_place, value_type: inner.copy(), origin)
+        None => own local_place
+      }
+      core.ExpressionKind.Use(place: own place)
+    }
+    LawParameter(index) => match sources.law_parameters.get(index) {
+      Some(entry) => core.ExpressionKind.Use(
+        place: core.Place.Local(
+          local: core.Local.TraitParameter(index, name: entry.name.copy()),
+          value_type: entry.value_type.copy(),
+          origin: core.Origin.Written(node_id: value.id),
+        ),
+      )
+      None => Panic.crash("Infer: the law has no parameter at ${show_node_id(value.id.number())}")
+    }
+    ValueParameter(parameter) => core.ExpressionKind.ValueParameter(parameter)
+    Definition(kind: Function, ..) =>
+      build_function_value(interface_table, sources, mut counters, env.bounds, value)
+    Definition(kind: Constant, definition) => core.ExpressionKind.Use(
+      place: build_constant_place(
+        definition,
+        read_expression_type(sources.tables.types, value),
+        core.Origin.Written(node_id: value.id),
+      ),
+    )
+    Definition(kind: Type, ..) => core.ExpressionKind.Construct(variant: None, fields: [])
+    Variant(..) => match read_entry(sources.tables.resolutions, value.id.number()) {
+      Some(VariantValue(variant, ..)) =>
+        build_variant_value(interface_table, sources, mut counters, env.bounds, value, variant)
+      _ => Panic.crash("Infer: ${show_node_id(value.id.number())} is a variant with no recorded resolution")
+    }
+    Field(_) => {
+      let Some(FieldAccess(field, ..)) = read_entry(sources.tables.resolutions, value.id.number()) else {
+        Panic.crash("Infer: ${show_node_id(value.id.number())} is a field with no recorded resolution")
+      }
+      let origin = core.Origin.Written(node_id: value.id)
+      core.ExpressionKind.Use(
+        place: core.Place.Field(
+          base: build_self_local(env, origin),
+          field,
+          value_type: read_expression_type(sources.tables.types, value),
+          origin,
+        ),
+      )
+    }
+    ResultValue => match env.output {
+      Some(output) if types.is_mut(output) => {
+        let raw = make_synthetic_expression(
+          mut counters.next_node_id,
+          core.Origin.Written(node_id: value.id),
+          output,
+          core.ExpressionKind.Result,
+        )
+        core.ExpressionKind.Use(place: make_place(own raw))
+      }
+      _ => core.ExpressionKind.Result
+    }
+    Visited => core.ExpressionKind.Visited
+    _ => Panic.crash("Infer: ${show_node_id(value.id.number())} is not a value and has no core node")
+  }
+}
+
+fn build_member_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match read_entry(sources.tables.resolutions, value.id.number()) {
+    Some(FieldAccess(field, ..)) => {
+      let built_base = build_expression(interface_table, sources, mut counters, env, base)
+      core.ExpressionKind.Use(
+        place: core.Place.Field(
+          base: make_place(own built_base),
+          field,
+          value_type: read_expression_type(sources.tables.types, value),
+          origin: core.Origin.Written(node_id: value.id),
+        ),
+      )
+    }
+    Some(MemberConstant(constant)) => core.ExpressionKind.Use(
+      place: build_constant_place(
+        constant,
+        read_expression_type(sources.tables.types, value),
+        core.Origin.Written(node_id: value.id),
+      ),
+    )
+    Some(Global(definition, instantiation)) => core.ExpressionKind.FunctionValue(
+      function: definition,
+      instantiation: instantiation.copy(),
+    )
+    Some(VariantValue(owner_type: Declared(..), variant)) =>
+      build_variant_value(interface_table, sources, mut counters, env.bounds, value, variant)
+    Some(TraitMethodValue(method_info)) =>
+      build_trait_method_value(interface_table, sources, mut counters, env.bounds, value, method_info)
+    _ => Panic.crash("Infer: ${show_node_id(value.id.number())} is a member with no recorded resolution")
+  }
+}
+
+fn build_index_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+  items: List[syntax.BracketItem],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  if items.length() != 1 {
+    Panic.crash("Infer: ${show_node_id(value.id.number())} is indexed with other than one item")
+  }
+  match items[0] {
+    Item(key) => match key.syntax {
+      Range(start, stop, is_inclusive, ..) => {
+        let built_base = make_place(build_expression(interface_table, sources, mut counters, env, base))
+        let built_start = match start {
+          Some(start_expr) => Some(build_expression(interface_table, sources, mut counters, env, start_expr))
+          None => None
+        }
+        let built_stop = match stop {
+          Some(stop_expr) => Some(build_expression(interface_table, sources, mut counters, env, stop_expr))
+          None => None
+        }
+        make_range_expression_kind(
+          mut counters.next_node_id,
+          core.Origin.Written(node_id: value.id),
+          own built_base,
+          own built_start,
+          own built_stop,
+          is_inclusive,
+        )
+      }
+      _ => match find_call(sources.tables.elaborations, value.id.number()) {
+        Some(call) => {
+          let kind = build_call_kind(interface_table, sources, mut counters, env, value, call, function_value: None)
+          if types.is_mut(call.callee_result) && !types.is_mut(read_expression_type(sources.tables.types, value)) {
+            let call_origin = compute_expression_origin(value, kind)
+            let call_expr = make_synthetic_expression(
+              mut counters.next_node_id,
+              call_origin,
+              call.callee_result,
+              own kind,
+            )
+            core.ExpressionKind.Use(place: make_place(own call_expr))
+          } else {
+            own kind
+          }
+        }
+        None => match types.find_sequence_element(read_expression_type(sources.tables.types, base)) {
+          Some(element) => {
+            let built_base = make_place(build_expression(interface_table, sources, mut counters, env, base))
+            let built_index = build_expression(interface_table, sources, mut counters, env, key)
+            core.ExpressionKind.Use(
+              place: core.Place.Element(
+                id: allocate_node_id(mut counters.next_node_id),
+                base: own built_base,
+                index: own built_index,
+                value_type: element.copy(),
+                origin: core.Origin.Written(node_id: value.id),
+              ),
+            )
+          }
+          None => Panic.crash("Infer: ${show_node_id(value.id.number())} is indexed and has no elements")
+        }
+      }
+    }
+    _ => Panic.crash("Infer: ${show_node_id(value.id.number())} is indexed with other than one item")
+  }
+}
+
+fn build_provide_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  implementations: List[syntax.Node[syntax.Expression]],
+  body: syntax.Node[syntax.Block],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  var built_implementations: List[core.Implementation] = List.with_capacity(implementations.length())
+  for implementation in implementations {
+    let mode = if implementation.syntax is Mode(mode: Mut, ..) {
+      language.Mode.Mut
+    } else {
+      language.Mode.Read
+    }
+    let node = build_expression(interface_table, sources, mut counters, env, implementation)
+    let capability_impls = list_capability_impls(interface_table, env.bounds, node.expression_type)
+    var provides: List[core.Provided] = List.with_capacity(capability_impls.length())
+    for entry in own capability_impls {
+      mut provides.push(own entry.provided)
+    }
+    mut built_implementations.push(
+      core.Implementation(
+        origin: core.Origin.Written(node_id: implementation.id),
+        mode,
+        value: build_operand(mode, node),
+        value_type: node.expression_type.copy(),
+        provides: own provides,
+      ),
+    )
+  }
+  core.ExpressionKind.Provide(
+    implementations: own built_implementations,
+    body: build_block(interface_table, sources, mut counters, env, body),
+  )
+}
+
+type BoundVariantFields(pattern: core.Pattern, fields: List[core.Expression])
+
+fn bind_try_variant_fields(
+  interface_table: interface.InterfaceTable,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  origin: core.Origin,
+  scrutinee_type: types.Type,
+  variant_index: types.VariantIndex,
+  variant: types.Variant,
+) -> BoundVariantFields
+  uses Panic, RunForever
+{
+  var field_patterns: List[core.FieldPattern] = []
+  var field_uses: List[core.Expression] = []
+  if variant.fields is Some(declared_fields) {
+    for index, field in declared_fields.enumerate() {
+      let local = allocate_synthetic_local(mut counters.next_synthetic_local)
+      mut field_patterns.push(
+        core.FieldPattern(
+          field: types.FieldIndex(index),
+          pattern: make_binding_pattern(
+            bounds,
+            mut counters.next_node_id,
+            interface_table,
+            origin,
+            is_var: false,
+            mode: language.Mode.Own,
+            value_type: field.type,
+            local: local,
+          ),
+        ),
+      )
+      mut field_uses.push(make_local_use(mut counters.next_node_id, origin, field.type, local))
+    }
+  }
+  let pattern = make_core_pattern(
+    mut counters.next_node_id,
+    origin,
+    scrutinee_type,
+    core.PatternKind.Variant(variant: variant_index, fields: own field_patterns),
+  )
+  BoundVariantFields(pattern: own pattern, fields: own field_uses)
+}
+
+let try_variant_count: UInt64 = 2
+let try_success_variant_index: types.VariantIndex = types.VariantIndex(index: 0)
+let try_failure_variant_index: types.VariantIndex = types.VariantIndex(index: 1)
+
+type TryVariants(success: types.Variant, failure: types.Variant)
+
+fn read_try_variants(interface_table: interface.InterfaceTable, value_type: types.Type) -> TryVariants
+  uses Panic
+{
+  match value_type {
+    Declared(definition, arguments) => match find_variants(interface_table, definition, arguments) {
+      Some(variants) if variants.length() == try_variant_count => TryVariants(
+        success: variants[try_success_variant_index.index].copy(),
+        failure: variants[try_failure_variant_index.index].copy(),
+      )
+      _ => Panic.crash("Infer: `?` on `${types.show_unnamed(value_type)}`")
+    }
+    _ => Panic.crash("Infer: `?` on `${types.show_unnamed(value_type)}`")
+  }
+}
+
+fn build_try_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  inner: syntax.Node[syntax.Expression],
+  output: types.Type,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Desugared(construct: value.id, desugaring: core.Desugaring.Try)
+  let scrutinee = build_expression(interface_table, sources, mut counters, env, inner)
+  let scrutinee_variants = read_try_variants(interface_table, scrutinee.expression_type)
+  let output_variants = read_try_variants(interface_table, value_type: output)
+  let bound_success = bind_try_variant_fields(
+    interface_table,
+    mut counters,
+    env.bounds,
+    origin,
+    scrutinee.expression_type,
+    try_success_variant_index,
+    scrutinee_variants.success,
+  )
+  let bound_failure = bind_try_variant_fields(
+    interface_table,
+    mut counters,
+    env.bounds,
+    origin,
+    scrutinee.expression_type,
+    try_failure_variant_index,
+    scrutinee_variants.failure,
+  )
+  let success_value = if bound_success.fields.length() == 1 {
+    Some(bound_success.fields[0].copy())
+  } else {
+    None
+  }
+  let returned_failure_count = match output_variants.failure.fields {
+    Some(fields) => fields.length()
+    None => 0
+  }
+  if returned_failure_count != bound_failure.fields.length() {
+    Panic.crash(
+      "Infer: `?` returns a failure of ${returned_failure_count} fields from a failure of ${bound_failure.fields.length()}",
+    )
+  }
+  var constructed_failure_fields: List[core.FieldValue] = List.with_capacity(bound_failure.fields.length())
+  var field_index: UInt64 = 0
+  for bound_field in own bound_failure.fields {
+    mut constructed_failure_fields.push(
+      core.FieldValue(field: types.FieldIndex(index: field_index), value: own bound_field),
+    )
+    field_index += 1
+  }
+  let failure_value = make_synthetic_expression(
+    mut counters.next_node_id,
+    origin,
+    output,
+    core.ExpressionKind.Construct(variant: Some(try_failure_variant_index), fields: own constructed_failure_fields),
+  )
+  let return_failure = make_synthetic_expression(
+    mut counters.next_node_id,
+    origin,
+    expression_type: types.Type.Never,
+    kind: core.ExpressionKind.Return(value: Some(own failure_value)),
+  )
+  core.ExpressionKind.Match(
+    scrutinees: [build_operand(language.Mode.Own, node: scrutinee)],
+    arms: [
+      core.Arm(
+        patterns: [own bound_success.pattern],
+        guard: None,
+        body: core.Block(statements: [], value: own success_value),
+        origin,
+      ),
+      core.Arm(
+        patterns: [own bound_failure.pattern],
+        guard: None,
+        body: core.Block(statements: [], value: Some(own return_failure)),
+        origin,
+      ),
+    ],
+  )
+}

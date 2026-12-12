@@ -1,0 +1,635 @@
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use type_checker.core
+use type_checker.core_walk
+use type_checker.interface
+use type_checker.resolve
+use type_checker.types
+
+fn build_cursor_next(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  cursor: types.Type,
+) -> core.Callee
+  uses Panic, RunForever
+{
+  let target = make_method_target(
+    bounds,
+    interface_table,
+    method_item: well_known.Method.CursorNext,
+    self_type: cursor,
+  )
+  make_core_callee(interface_table, bounds, target: own target)
+}
+
+fn convert_resource(
+  resolved: resolve.Resolved,
+  elaborations: List[Option[Elaboration]],
+  written: syntax.Resource,
+) -> core.Resource
+  uses Panic
+{
+  match written {
+    Metric(metric) => core.Resource.Metric(metric)
+    Calls(CallParameter(name)) => match resolved.find_target(name) {
+      Some(Local(id)) => core.Resource.Calls(
+        target: core.CallsTarget.FunctionParameter(
+          local: core.Local.Declared(origin: id, name: name.syntax.text.copy()),
+        ),
+      )
+      _ => Panic.crash("Infer: `calls(${name.syntax.text})` names no parameter")
+    }
+    Calls(CallCapability(path_type)) => match resolved.find_target(path_type.syntax.path.last()) {
+      Some(Definition(kind: Capability, definition)) => core.Resource.Calls(
+        target: core.CallsTarget.Capability(capability: definition),
+      )
+      _ => Panic.crash("Infer: `calls` names something that is not a capability")
+    }
+    Calls(CallMethod(path_type, name: method_name)) => match resolved.find_target(path_type.syntax.path.last()) {
+      Some(Definition(kind: Capability, definition)) => match read_entry(elaborations, method_name.id.number()) {
+        Some(CapabilityMethodResource(method)) => core.Resource.Calls(
+          target: core.CallsTarget.CapabilityMethod(capability: definition, method),
+        )
+        _ => Panic.crash("Infer: `calls` names a capability method that was not recorded")
+      }
+      _ => Panic.crash("Infer: `calls` names something that is not a capability")
+    }
+  }
+}
+
+type PendingCollectionBinding(
+  origin: core.Origin,
+  scrutinee: core.Operand,
+  pattern: core.Pattern,
+)
+
+type CollectionPlace(place: core.Place, binding: Option[PendingCollectionBinding])
+
+fn build_collection_place(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  iterable: syntax.Node[syntax.Expression],
+  mode: language.Mode,
+  desugaring: core.Desugaring,
+) -> CollectionPlace
+  uses Panic, RunForever
+{
+  let collection = build_expression(interface_table, sources, mut counters, env, iterable)
+  if collection.kind is Use(place) && is_fixed_place(place) {
+    return CollectionPlace(place: place.copy(), binding: None)
+  }
+  let local = allocate_synthetic_local(mut counters.next_synthetic_local)
+  let origin = core.Origin.Desugared(construct: iterable.id, desugaring)
+  let scrutinee = build_operand(mode, node: collection)
+  let binding_mode = match scrutinee {
+    Place(_) => mode
+    Value(_) => language.Mode.Own
+  }
+  let pattern = make_binding_pattern(
+    env.bounds,
+    mut counters.next_node_id,
+    interface_table,
+    origin,
+    is_var: false,
+    mode: binding_mode,
+    value_type: collection.expression_type,
+    local: local,
+  )
+  CollectionPlace(
+    place: core.Place.Local(local: own local, value_type: collection.expression_type.copy(), origin),
+    binding: Some(PendingCollectionBinding(origin, scrutinee: own scrutinee, pattern: own pattern)),
+  )
+}
+
+fn wrap_loop_statement(
+  next_node_id: mut UInt64,
+  written_id: source.NodeId,
+  loop_origin: core.Origin,
+  loop_kind: own core.StatementKind,
+  binding: own PendingCollectionBinding,
+) -> core.StatementKind
+  uses Panic
+{
+  let statement = make_core_statement(mut next_node_id, core.Origin.Written(node_id: written_id), own loop_kind)
+  let match_kind = make_binding_match(
+    binding.origin,
+    own binding.scrutinee,
+    own binding.pattern,
+    core.Block(statements: [own statement], value: None),
+  )
+  core.StatementKind.Evaluate(
+    expression: make_synthetic_expression(
+      mut next_node_id,
+      loop_origin,
+      expression_type: types.unit_type(),
+      kind: own match_kind,
+    ),
+  )
+}
+
+fn build_elements(
+  interface_table: interface.InterfaceTable,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  origin: core.Origin,
+  collection: core.Place,
+  count: Call,
+  element: ElementAccess,
+  access_mode: language.Mode,
+) -> core.Elements
+  uses Panic, RunForever
+{
+  let uint64 = types.make_primitive(language.Primitive.UInt64)
+  let local = allocate_synthetic_local(mut counters.next_synthetic_local)
+  let position = make_local_use(mut counters.next_node_id, origin, uint64, local)
+  let count_expr = make_call_expression(
+    interface_table,
+    bounds,
+    mut counters.next_node_id,
+    origin,
+    result_type: uint64,
+    callee: count.callee,
+    arguments: [core.Argument(mode: language.Mode.Read, value: core.Operand.Place(place: collection.copy()))],
+  )
+  let position_pattern = make_core_pattern(
+    mut counters.next_node_id,
+    origin,
+    uint64,
+    core.PatternKind.Bind(local: own local, is_var: false, mode: language.Mode.Own, may_alias: false),
+  )
+  let element_place = match element {
+    SequenceElement => {
+      let sequence = core_walk.compute_place_type(collection)
+      let Some(element_type) = types.find_sequence_element(sequence) else {
+        Panic.crash("Infer: the checker visits the elements of `${types.show_unnamed(sequence)}` as places")
+      }
+      core.Place.Element(
+        id: allocate_node_id(mut counters.next_node_id),
+        base: collection.copy(),
+        index: own position,
+        value_type: element_type.copy(),
+        origin,
+      )
+    }
+    FromCall(element_call) => {
+      let element_expr = make_call_expression(
+        interface_table,
+        bounds,
+        mut counters.next_node_id,
+        origin,
+        result_type: element_call.callee_result,
+        callee: element_call.callee,
+        arguments: [
+          core.Argument(mode: access_mode, value: core.Operand.Place(place: collection.copy())),
+          build_argument(language.Mode.Read, node: position),
+        ],
+      )
+      make_place(own element_expr)
+    }
+  }
+  core.Elements(
+    count: own count_expr,
+    position: own position_pattern,
+    element: own element_place,
+    mode: access_mode,
+  )
+}
+
+fn quantify_over_elements(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  quantified: syntax.Node[syntax.Expression],
+  collection: syntax.Node[syntax.Expression],
+  count: Call,
+  element: ElementAccess,
+  access_mode: language.Mode,
+  quantifier: language.Quantifier,
+  pattern: own core.Pattern,
+  body: syntax.Node[syntax.Expression],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  let collection_place = build_collection_place(
+    interface_table,
+    sources,
+    mut counters,
+    env,
+    iterable: collection,
+    mode: access_mode,
+    desugaring: core.Desugaring.Quantifier,
+  )
+  let elements = build_elements(
+    interface_table,
+    mut counters,
+    env.bounds,
+    core.Origin.Desugared(construct: collection.id, desugaring: core.Desugaring.Quantifier),
+    collection_place.place,
+    count,
+    element,
+    access_mode,
+  )
+  let built_body = build_expression(interface_table, sources, mut counters, env, body)
+  let kind = core.ExpressionKind.Quantified(
+    quantifier,
+    binder: core.Binder.OverElements(pattern: own pattern, elements: own elements),
+    body: own built_body,
+  )
+  match own collection_place.binding {
+    None => own kind
+    Some(binding) => {
+      let quantified_expr = make_synthetic_expression(
+        mut counters.next_node_id,
+        core.Origin.Written(node_id: quantified.id),
+        expression_type: types.bool_type(),
+        kind: own kind,
+      )
+      make_binding_match(
+        binding.origin,
+        own binding.scrutinee,
+        own binding.pattern,
+        core.Block(statements: [], value: Some(own quantified_expr)),
+      )
+    }
+  }
+}
+
+fn make_cursor_loop(
+  interface_table: interface.InterfaceTable,
+  counters: mut FormCounters,
+  env: FormEnv,
+  iterable_origin: core.Origin,
+  pattern: own core.Pattern,
+  clauses: own List[core.Conditional[core.LoopClause]],
+  body: own core.Block,
+  mode: language.LoopMode,
+  next: own core.Callee,
+  remaining: Option[RemainingCheck],
+  place: own core.Place,
+) -> core.StatementKind
+  uses Panic, RunForever
+{
+  var loop_clauses = own clauses
+  if remaining is Some(remaining_check) {
+    let remaining_env = env.with_condition(interface_table, remaining_check.condition)
+    let remaining_expr = make_call_expression(
+      interface_table,
+      remaining_env.bounds,
+      mut counters.next_node_id,
+      iterable_origin,
+      result_type: types.make_primitive(language.Primitive.UInt64),
+      callee: remaining_check.call.callee,
+      arguments: [core.Argument(mode: language.Mode.Read, value: core.Operand.Place(place: place.copy()))],
+    )
+    mut loop_clauses.push(
+      core.Conditional(
+        when: remaining_check.condition.copy(),
+        clause: core.LoopClause.Decreases(expressions: [own remaining_expr]),
+      ),
+    )
+  }
+  core.StatementKind.For(
+    pattern: own pattern,
+    iteration: core.Iteration.Cursor(cursor: own place, next: own next, next_origin: iterable_origin),
+    clauses: own loop_clauses,
+    body: own body,
+    mode,
+  )
+}
+
+fn build_for_loop(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  written: syntax.Node[syntax.Statement],
+  iterable: syntax.Node[syntax.Expression],
+  pattern: own core.Pattern,
+  clauses: own List[core.Conditional[core.LoopClause]],
+  body: own core.Block,
+  mode: language.LoopMode,
+) -> core.StatementKind
+  uses Panic, RunForever
+{
+  let loop_origin = core.Origin.Desugared(construct: written.id, desugaring: core.Desugaring.ForLoop)
+  let iterable_origin = core.Origin.Desugared(construct: iterable.id, desugaring: core.Desugaring.ForLoop)
+  match read_entry(sources.tables.elaborations, written.id.number()) {
+    Some(Loop(IntegerRange(is_inclusive, ..))) => match iterable.syntax {
+      Range(start: Some(start), stop: Some(stop), ..) => {
+        let built_start = build_expression(interface_table, sources, mut counters, env, start)
+        let built_stop = build_expression(interface_table, sources, mut counters, env, stop)
+        core.StatementKind.For(
+          pattern: own pattern,
+          iteration: core.Iteration.IntegerRange(start: own built_start, stop: own built_stop, is_inclusive),
+          clauses: own clauses,
+          body: own body,
+          mode,
+        )
+      }
+      _ => Panic.crash("Infer: the checker recorded no iteration for a `for` loop")
+    }
+    Some(Loop(Elements(count, element, mode: access_mode))) => {
+      let collection_place = build_collection_place(
+        interface_table,
+        sources,
+        mut counters,
+        env,
+        iterable,
+        access_mode,
+        desugaring: core.Desugaring.ForLoop,
+      )
+      let elements = build_elements(
+        interface_table,
+        mut counters,
+        env.bounds,
+        iterable_origin,
+        collection_place.place,
+        count,
+        element,
+        access_mode,
+      )
+      let elements_loop = core.StatementKind.For(
+        pattern: own pattern,
+        iteration: core.Iteration.Elements(elements: own elements),
+        clauses: own clauses,
+        body: own body,
+        mode,
+      )
+      match own collection_place.binding {
+        None => own elements_loop
+        Some(binding) => wrap_loop_statement(mut counters.next_node_id, written.id, loop_origin, own elements_loop, own binding)
+      }
+    }
+    Some(Loop(Pulled(cursor, cursor_call, remaining))) => {
+      let collection = build_expression(interface_table, sources, mut counters, env, iterable)
+      let pulled = match cursor_call {
+        None => own collection
+        Some(call) => make_call_expression(
+          interface_table,
+          env.bounds,
+          mut counters.next_node_id,
+          iterable_origin,
+          result_type: cursor,
+          callee: call.callee,
+          arguments: [build_argument(language.Mode.Own, node: collection)],
+        )
+      }
+      let next = build_cursor_next(interface_table, env.bounds, cursor)
+      let has_measure = clauses.any(fn(clause) { clause.clause is Decreases(_) })
+      let effective_remaining = if has_measure { None } else { remaining.copy() }
+      if pulled.kind is Use(place) && is_fixed_place(place) {
+        return make_cursor_loop(
+          interface_table,
+          mut counters,
+          env,
+          iterable_origin,
+          own pattern,
+          own clauses,
+          own body,
+          mode,
+          own next,
+          effective_remaining,
+          place.copy(),
+        )
+      }
+      match effective_remaining {
+        None => make_cursor_loop(
+          interface_table,
+          mut counters,
+          env,
+          iterable_origin,
+          own pattern,
+          own clauses,
+          own body,
+          mode,
+          own next,
+          remaining: None,
+          place: make_place(own pulled),
+        )
+        Some(_) => {
+          let local = allocate_synthetic_local(mut counters.next_synthetic_local)
+          let binding_pattern = make_binding_pattern(
+            env.bounds,
+            mut counters.next_node_id,
+            interface_table,
+            iterable_origin,
+            is_var: true,
+            mode: language.Mode.Own,
+            value_type: pulled.expression_type,
+            local: local,
+          )
+          let cursor_place = core.Place.Local(
+            local: own local,
+            value_type: pulled.expression_type.copy(),
+            origin: iterable_origin,
+          )
+          let loop_kind = make_cursor_loop(
+            interface_table,
+            mut counters,
+            env,
+            iterable_origin,
+            own pattern,
+            own clauses,
+            own body,
+            mode,
+            own next,
+            effective_remaining,
+            own cursor_place,
+          )
+          wrap_loop_statement(
+            mut counters.next_node_id,
+            written.id,
+            loop_origin,
+            own loop_kind,
+            PendingCollectionBinding(
+              origin: iterable_origin,
+              scrutinee: build_operand(language.Mode.Own, node: pulled),
+              pattern: own binding_pattern,
+            ),
+          )
+        }
+      }
+    }
+    _ => Panic.crash("Infer: the checker recorded no iteration for a `for` loop")
+  }
+}
+
+fn build_cost(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  origin: core.Origin,
+  written: syntax.CostClause,
+) -> core.Cost
+  uses Panic, RunForever
+{
+  let bound = match written.bound {
+    BigO(value) => core.Bound.OrderOf(expression: build_expression(interface_table, sources, mut counters, env, value))
+    AtMost(value) => core.Bound.AtMost(expression: build_expression(interface_table, sources, mut counters, env, value))
+    Exactly(value) => core.Bound.Exactly(expression: build_expression(interface_table, sources, mut counters, env, value))
+  }
+  core.Cost(
+    origin,
+    is_amortized: written.is_amortized,
+    is_expected: written.is_expected,
+    resource: convert_resource(sources.resolved, sources.tables.elaborations, written.resource),
+    bound: own bound,
+  )
+}
+
+fn resolve_clause_condition(
+  conditions: List[Option[List[types.BoundCondition]]],
+  id: UInt64,
+  written: List[syntax.Node[syntax.BoundCondition]],
+) -> Option[List[types.BoundCondition]] {
+  match conditions.get(id) {
+    Some(Some(holds_when)) => Some(holds_when.copy())
+    _ => if written.is_empty() { Some([]) } else { None }
+  }
+}
+
+fn build_loop_clauses(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  clauses: List[syntax.Node[syntax.LoopClause]],
+) -> List[core.Conditional[core.LoopClause]]
+  uses Panic, RunForever
+{
+  var built: List[core.Conditional[core.LoopClause]] = []
+  for clause in clauses {
+    if resolve_clause_condition(sources.tables.conditions, clause.id.number(), clause.syntax.condition()) is Some(holds_when) {
+      let clause_env = env.with_condition(interface_table, holds_when)
+      let built_clause = match clause.syntax {
+        Invariant(value, ..) =>
+          core.LoopClause.Invariant(expression: build_expression(interface_table, sources, mut counters, clause_env, value))
+        LoopDecreases(measures, ..) => {
+          var built_measures: List[core.Expression] = List.with_capacity(measures.length())
+          for measure in measures {
+            mut built_measures.push(build_expression(interface_table, sources, mut counters, clause_env, measure))
+          }
+          core.LoopClause.Decreases(expressions: own built_measures)
+        }
+        LoopCost(cost: written, ..) => core.LoopClause.Cost(
+          cost: build_cost(
+            interface_table,
+            sources,
+            mut counters,
+            clause_env,
+            core.Origin.Written(node_id: clause.id),
+            written,
+          ),
+        )
+      }
+      mut built.push(core.Conditional(when: own holds_when, clause: own built_clause))
+    }
+  }
+  built
+}
+
+fn build_specification_call(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  arguments: List[syntax.Argument],
+  specification: SpecificationCall,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match specification {
+    SpecificationFunction(function) => {
+      var built_arguments: List[core.Expression] = []
+      if function is CallbackEnsures && value.syntax is Call(callee, ..) {
+        if callee.syntax is Member(base: callback, ..) {
+          mut built_arguments.push(build_expression(interface_table, sources, mut counters, env, callback))
+        }
+      }
+      for argument in arguments {
+        mut built_arguments.push(build_expression(interface_table, sources, mut counters, env, argument.value))
+      }
+      core.ExpressionKind.SpecificationFunction(function, arguments: own built_arguments)
+    }
+    MethodCost(metric, trait_reference, method, self_type) => core.ExpressionKind.MethodCost(
+      metric,
+      method: core.Target.TraitMethod(
+        trait: trait_reference.copy(),
+        method,
+        self_type: self_type.copy(),
+        instantiation: types.Instantiation.default(),
+        evidence: types.Evidence.Bound,
+      ),
+    )
+    Old => if arguments.length() == 1 {
+      core.ExpressionKind.Old(value: build_expression(interface_table, sources, mut counters, env, arguments[0].value))
+    } else {
+      Panic.crash("Infer: `old` does not have one argument")
+    }
+    Identical => if arguments.length() == 2 {
+      let first = build_expression(interface_table, sources, mut counters, env, arguments[0].value)
+      let second = build_expression(interface_table, sources, mut counters, env, arguments[1].value)
+      core.ExpressionKind.Identical(left: own first, right: own second)
+    } else {
+      Panic.crash("Infer: `identical` does not have two arguments")
+    }
+    Final => if arguments.length() == 1 {
+      let argument = arguments[0].value
+      let borrowed_operand: Option[core.Expression] = match argument.syntax {
+        ValueName(name) => match resolve.find_head(sources.resolved, expression: argument) {
+          Some(head) => match head.target {
+            ResultValue => match env.output {
+              Some(output) => Some(
+                make_synthetic_expression(
+                  mut counters.next_node_id,
+                  core.Origin.Written(node_id: argument.id),
+                  output,
+                  core.ExpressionKind.Result,
+                ),
+              )
+              None => Panic.crash("Infer: `final(result)` where nothing is returned")
+            }
+            Local(id) => {
+              let local_type = read_local_type(sources.tables.local_types, id)
+              if types.is_mut(local_type) {
+                Some(
+                  make_synthetic_expression(
+                    mut counters.next_node_id,
+                    core.Origin.Written(node_id: argument.id),
+                    local_type,
+                    core.ExpressionKind.Use(
+                      place: core.Place.Local(
+                        local: core.Local.Declared(origin: id, name: name.syntax.text.copy()),
+                        value_type: local_type.copy(),
+                        origin: core.Origin.Written(node_id: argument.id),
+                      ),
+                    ),
+                  ),
+                )
+              } else {
+                None
+              }
+            }
+            _ => None
+          }
+          None => None
+        }
+        _ => None
+      }
+      let operand = match own borrowed_operand {
+        Some(built) => own built
+        None => build_expression(interface_table, sources, mut counters, env, argument)
+      }
+      core.ExpressionKind.Final(value: own operand)
+    } else {
+      Panic.crash("Infer: `final` does not have one argument")
+    }
+  }
+}

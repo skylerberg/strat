@@ -1,0 +1,305 @@
+use standard_library.well_known
+use support.language
+use syntax
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+fn make_binding_pattern(
+  bounds: interface.Bounds,
+  next_node_id: mut UInt64,
+  interface_table: interface.InterfaceTable,
+  origin: core.Origin,
+  is_var: Bool,
+  mode: language.Mode,
+  value_type: types.Type,
+  local: core.Local,
+) -> core.Pattern
+  uses Panic, RunForever
+{
+  let may_alias = interface.binding_may_alias(interface_table, bounds, mode, value_type)
+  make_core_pattern(
+    mut next_node_id,
+    origin,
+    value_type,
+    core.PatternKind.Bind(
+      local: local.copy(),
+      is_var,
+      mode,
+      may_alias,
+    ),
+  )
+}
+
+fn decide_binding_mode(
+  bounds: interface.Bounds,
+  interface_table: interface.InterfaceTable,
+  mode: language.Mode,
+  value_type: types.Type,
+) -> language.Mode
+  uses Panic, RunForever
+{
+  match mode {
+    Read => if interface.is_plain(interface_table, bounds, value_type) {
+      language.Mode.Own
+    } else {
+      language.Mode.Read
+    }
+    Mut | Own => mode
+  }
+}
+
+fn copy_plain_bindings(
+  bounds: interface.Bounds,
+  interface_table: interface.InterfaceTable,
+  pattern: own core.Pattern,
+) -> core.Pattern
+  uses Panic, RunForever
+{
+  let id = pattern.id
+  let origin = pattern.origin
+  let pattern_type = own pattern.pattern_type
+  let kind = match own pattern.kind {
+    Bind(local, is_var, mode, may_alias) => core.PatternKind.Bind(
+      local: own local,
+      is_var,
+      mode: decide_binding_mode(bounds, interface_table, mode, pattern_type),
+      may_alias,
+    )
+    Variant(variant, fields) => {
+      var mapped: List[core.FieldPattern] = List.with_capacity(fields.length())
+      for field in own fields {
+        mut mapped.push(
+          core.FieldPattern(
+            field: field.field,
+            pattern: copy_plain_bindings(bounds, interface_table, own field.pattern),
+          ),
+        )
+      }
+      core.PatternKind.Variant(variant, fields: own mapped)
+    }
+    Record(fields) => {
+      var mapped: List[core.FieldPattern] = List.with_capacity(fields.length())
+      for field in own fields {
+        mut mapped.push(
+          core.FieldPattern(
+            field: field.field,
+            pattern: copy_plain_bindings(bounds, interface_table, own field.pattern),
+          ),
+        )
+      }
+      core.PatternKind.Record(fields: own mapped)
+    }
+    Tuple(elements) => {
+      var mapped: List[core.Pattern] = List.with_capacity(elements.length())
+      for element in own elements {
+        mut mapped.push(copy_plain_bindings(bounds, interface_table, own element))
+      }
+      core.PatternKind.Tuple(elements: own mapped)
+    }
+    Alternatives(alternatives) => {
+      var mapped: List[core.Pattern] = List.with_capacity(alternatives.length())
+      for alternative in own alternatives {
+        mut mapped.push(copy_plain_bindings(bounds, interface_table, own alternative))
+      }
+      core.PatternKind.Alternatives(patterns: own mapped)
+    }
+    other => own other
+  }
+  core.Pattern(id, origin, pattern_type: own pattern_type, kind: own kind)
+}
+
+fn build_constant_pattern(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  pattern_type: types.Type,
+  value: own core.PatternConstant,
+) -> core.PatternKind
+  uses Panic, RunForever
+{
+  if is_built_in_scalar(pattern_type) || pattern_type is Integer {
+    core.PatternKind.Literal(constant: own value)
+  } else {
+    let target = make_method_target(
+      bounds,
+      interface_table,
+      method_item: well_known.Method.EqualEqual,
+      self_type: pattern_type,
+    )
+    let equal = make_core_callee(interface_table, bounds, target: own target)
+    core.PatternKind.EqualTo(value: own value, equal: own equal)
+  }
+}
+
+fn build_literal_constant(
+  patterns: List[Option[PatternElaboration]],
+  id: UInt64,
+  written: syntax.Literal,
+) -> core.PatternConstant
+  uses Panic
+{
+  match patterns.get(id) {
+    Some(Some(LiteralPattern(value))) => core.PatternConstant.IntegerConstant(value: value.copy())
+    _ => match written {
+      LiteralTrue => core.PatternConstant.BooleanConstant(value: true)
+      LiteralFalse => core.PatternConstant.BooleanConstant(value: false)
+      LiteralString(literal) => core.PatternConstant.StringConstant(
+        value: literal.syntax.first.syntax.copy(),
+      )
+      LiteralInteger(_) => Panic.crash("Infer: an integer pattern has no value")
+    }
+  }
+}
+
+fn build_range_bound(patterns: List[Option[PatternElaboration]], bound: syntax.Node[syntax.RangeEnd]) -> core.RangeBound
+  uses Panic
+{
+  let recorded = read_entry(patterns, bound.id.number())
+  match bound.syntax {
+    EndLiteral(_) => match recorded {
+      Some(LiteralPattern(value)) => core.RangeBound.IntegerBound(value: value.copy())
+      _ => Panic.crash("Infer: a range bound was not recorded")
+    }
+    EndConstant(_) => match recorded {
+      Some(ConstantPattern(constant)) => core.RangeBound.ConstantBound(constant)
+      _ => Panic.crash("Infer: a range bound was not recorded")
+    }
+  }
+}
+
+fn build_pattern(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  written: syntax.Node[syntax.Pattern],
+) -> core.Pattern
+  uses Panic, RunForever
+{
+  if sources.holes.scrutinees.contains(written.id.number()) {
+    make_core_pattern(
+      mut counters.next_node_id,
+      make_rewrite_origin(written.id),
+      pattern_type: types.Type.Never,
+      kind: core.PatternKind.Wildcard,
+    )
+  } else {
+    let id = allocate_node_id(mut counters.next_node_id)
+    let pattern_type = match sources.tables.scrutinee_types.get(written.id.number()) {
+      Some(Some(scrutinee_type)) => scrutinee_type.copy()
+      _ => Panic.crash("Infer: ${show_node_id(written.id.number())} has a node and no type")
+    }
+    let kind = build_pattern_kind(interface_table, sources, mut counters, bounds, pattern_type, written)
+    core.Pattern(
+      id,
+      origin: core.Origin.Written(node_id: written.id),
+      pattern_type: own pattern_type,
+      kind: own kind,
+    )
+  }
+}
+
+fn build_pattern_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  pattern_type: types.Type,
+  written: syntax.Node[syntax.Pattern],
+) -> core.PatternKind
+  uses Panic, RunForever
+{
+  match written.syntax {
+    Wildcard => core.PatternKind.Wildcard
+    Binding(bound) => match read_entry(sources.tables.patterns, written.id.number()) {
+      Some(BindingPattern(local, is_var, mode, is_mut_borrow)) => {
+        let effective_mode = if is_mut_borrow { language.Mode.Own } else { mode }
+        core.PatternKind.Bind(
+          local: core.Local.Declared(origin: local, name: bound.syntax.text.copy()),
+          is_var,
+          mode: effective_mode,
+          may_alias: !is_mut_borrow
+            && interface.binding_may_alias(interface_table, bounds, effective_mode, pattern_type),
+        )
+      }
+      _ => Panic.crash("Infer: ${show_node_id(written.id.number())} is a pattern the checker did not record")
+    }
+    QualifiedConstant(_) => match read_entry(sources.tables.patterns, written.id.number()) {
+      Some(ConstantPattern(constant)) =>
+        build_constant_pattern(interface_table, bounds, pattern_type, core.PatternConstant.NamedConstant(constant))
+      _ => Panic.crash("Infer: ${show_node_id(written.id.number())} is a pattern the checker did not record")
+    }
+    Literal(literal) => build_constant_pattern(
+      interface_table,
+      bounds,
+      pattern_type,
+      build_literal_constant(sources.tables.patterns, written.id.number(), literal),
+    )
+    PatternRange(start, stop, is_inclusive) => core.PatternKind.Range(
+      start: build_range_bound(sources.tables.patterns, start),
+      stop: build_range_bound(sources.tables.patterns, stop),
+      is_inclusive,
+    )
+    Variant(..) => match read_entry(sources.tables.patterns, written.id.number()) {
+      Some(VariantPattern(variant, fields, ..)) => core.PatternKind.Variant(
+        variant,
+        fields: build_pattern_fields(interface_table, sources, mut counters, bounds, fields),
+      )
+      _ => Panic.crash("Infer: ${show_node_id(written.id.number())} is a pattern the checker did not record")
+    }
+    Record(..) | Tuple(..) => match read_entry(sources.tables.patterns, written.id.number()) {
+      Some(RecordPattern(fields, ..)) => core.PatternKind.Record(
+        fields: build_pattern_fields(interface_table, sources, mut counters, bounds, fields),
+      )
+      Some(TuplePattern(elements)) => {
+        var built_elements: List[core.Pattern] = List.with_capacity(elements.length())
+        for element in elements {
+          mut built_elements.push(build_pattern(interface_table, sources, mut counters, bounds, element))
+        }
+        core.PatternKind.Tuple(elements: own built_elements)
+      }
+      _ => Panic.crash("Infer: ${show_node_id(written.id.number())} is a pattern the checker did not record")
+    }
+    Alternatives(alternatives) => {
+      var built_alternatives: List[core.Pattern] = List.with_capacity(alternatives.length())
+      for alternative in alternatives {
+        mut built_alternatives.push(build_pattern(interface_table, sources, mut counters, bounds, alternative))
+      }
+      core.PatternKind.Alternatives(patterns: own built_alternatives)
+    }
+  }
+}
+
+fn build_pattern_fields(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  fields: List[FieldPatternEntry],
+) -> List[core.FieldPattern]
+  uses Panic, RunForever
+{
+  var built: List[core.FieldPattern] = List.with_capacity(fields.length())
+  for entry in fields {
+    mut built.push(
+      core.FieldPattern(
+        field: entry.field,
+        pattern: build_pattern(interface_table, sources, mut counters, bounds, entry.pattern),
+      ),
+    )
+  }
+  built
+}
+
+fn build_scrutinee_pattern(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  written: syntax.Node[syntax.Pattern],
+) -> core.Pattern
+  uses Panic, RunForever
+{
+  let pattern = build_pattern(interface_table, sources, mut counters, bounds, written)
+  copy_plain_bindings(bounds, interface_table, own pattern)
+}
