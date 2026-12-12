@@ -159,13 +159,14 @@ fn collect_blocks_effects(
   skip_iteration_end_of: Option[UInt64] = None,
   iteration_pattern_locals: Set[place.LocalId] = [],
 ) -> BranchEffects
+  requires entries.length() == scope.body.blocks.length()
   uses Panic, RunForever
 {
   var mutations: List[PlaceEffect] = []
   var calls: List[PlaceEffect] = []
   var reads: List[place.Place] = []
   for block in blocks.sorted_unique() {
-    if block >= entries.length() || block >= scope.body.blocks.length() {
+    if block >= scope.body.blocks.length() {
       continue
     }
     let Some(entry) = entries[block] else {
@@ -248,6 +249,173 @@ fn is_outside_iteration(
   }
 }
 
+fn check_concurrent_fork(
+  definition: DefinitionContext,
+  scope: BodyScope,
+  body_kind: BodyKind,
+  type_facts: mut facts.TypeFacts,
+  output: mut CheckOutput,
+  tables: Tables,
+  moves_analysis: moves.Analysis,
+  entries: List[Option[state.BorrowState]],
+  branches: List[mir.GraphBranch],
+)
+  requires entries.length() == scope.body.blocks.length()
+  uses Panic, RunForever
+{
+  var branch_effects: List[BranchEffects] = []
+  for branch in branches {
+    mut branch_effects.push(
+      collect_blocks_effects(
+        definition,
+        scope,
+        body_kind,
+        mut type_facts,
+        tables,
+        moves_analysis,
+        entries,
+        blocks: branch.blocks,
+      ),
+    )
+  }
+  var branch_used: List[List[place.Place]] = []
+  for effect in branch_effects {
+    var used = effect.reads.copy()
+    for mutation in effect.mutations {
+      mut used.push(mutation.place.copy())
+    }
+    mut branch_used.push(own used)
+  }
+  for index, branch_effect in branch_effects.enumerate() {
+    var reported_origins: Set[core.Origin] = Set.with_capacity(4)
+    for is_call in [false, true] {
+      let accesses = if is_call { branch_effect.calls } else { branch_effect.mutations }
+      for other, used in branch_used.enumerate() {
+        if other == index {
+          continue
+        }
+        for access in accesses {
+          for used_place in used {
+            if !reported_origins.contains(access.origin)
+              && mut output.check_overlap(first: access.place, second: used_place)
+            {
+              mut reported_origins.insert(access.origin)
+              let formatted = scope.format_place(tables.interfaces, access.place)
+              let item = if is_call {
+                diagnostics.RaceDiagnostic.BranchCallRace(
+                  origin: access.origin.node(),
+                  function_place: own formatted,
+                )
+              } else {
+                diagnostics.RaceDiagnostic.BranchDataRace(
+                  origin: access.origin.node(),
+                  place: own formatted,
+                )
+              }
+              mut output.record_race(own item)
+            }
+          }
+        }
+      }
+    }
+    if branch_effect.calls.first() is Some(call) && !reported_origins.contains(call.origin) {
+      for other, peer in branch_effects.enumerate() {
+        if other != index && peer.calls.first() is Some(other_call) {
+          mut output.record_race(
+            diagnostics.RaceDiagnostic.ConcurrentModifyingCalls(
+              origin: call.origin.node(),
+              function_place: scope.format_place(tables.interfaces, call.place),
+              other: scope.format_place(tables.interfaces, other_call.place),
+            ),
+          )
+          break
+        }
+      }
+    }
+  }
+}
+
+fn check_concurrent_loop(
+  definition: DefinitionContext,
+  scope: BodyScope,
+  body_kind: BodyKind,
+  type_facts: mut facts.TypeFacts,
+  output: mut CheckOutput,
+  tables: Tables,
+  moves_analysis: moves.Analysis,
+  entries: List[Option[state.BorrowState]],
+  loop_block: UInt64,
+  head: mir.LoopHead,
+)
+  requires entries.length() == scope.body.blocks.length()
+  uses Panic, RunForever
+{
+  var pattern_locals: Set[place.LocalId] = Set.with_capacity(4)
+  var iteration_locals: Set[place.LocalId] = Set.with_capacity(8)
+  if head.body < scope.body.blocks.length() {
+    for statement in scope.body.blocks[head.body].statements {
+      if statement.kind is Basic(Live(local)) {
+        let id = place.LocalId(index: local)
+        if scope.is_source(id) {
+          mut pattern_locals.insert(id)
+          mut iteration_locals.insert(id)
+        }
+      }
+    }
+  }
+  for inside_block in head.blocks {
+    if inside_block < scope.body.blocks.length() {
+      let block_body = scope.body.blocks[inside_block]
+      let start = if inside_block == head.body { find_loop_body_start(block_body) } else { 0 }
+      let is_reachable = entries[inside_block] is Some(_)
+      for index, statement in block_body.statements.enumerate() {
+        if is_reachable && index >= start && statement.kind is Basic(Live(local)) {
+          let id = place.LocalId(index: local)
+          if scope.is_source(id) {
+            mut iteration_locals.insert(id)
+          }
+        }
+        for path in moves.list_initialized_by(statement) {
+          let id = place.LocalId(index: path.local)
+          if scope.is_temporary(id) {
+            mut iteration_locals.insert(id)
+          }
+        }
+      }
+    }
+  }
+  let effects = collect_blocks_effects(
+    definition,
+    scope,
+    body_kind,
+    mut type_facts,
+    tables,
+    moves_analysis,
+    entries,
+    blocks: head.blocks,
+    loop_body_block: Some(head.body),
+    skip_iteration_end_of: Some(loop_block),
+    iteration_pattern_locals: pattern_locals,
+  )
+  for mutation in effects.mutations {
+    if is_outside_iteration(scope, mutation.place, iteration_locals) {
+      mut output.record_race(
+        diagnostics.RaceDiagnostic.IterationDataRace(origin: mutation.origin.node()),
+      )
+    }
+  }
+  for call in effects.calls {
+    if is_outside_iteration(scope, call.place, iteration_locals) {
+      mut output.record_race(
+        diagnostics.RaceDiagnostic.IterationCallRace(
+          origin: call.origin.node(),
+          function_place: scope.format_place(tables.interfaces, call.place),
+        ),
+      )
+    }
+  }
+}
+
 fn check_concurrency(
   definition: DefinitionContext,
   scope: BodyScope,
@@ -258,148 +426,34 @@ fn check_concurrency(
   moves_analysis: moves.Analysis,
   entries: List[Option[state.BorrowState]],
 )
+  requires entries.length() == scope.body.blocks.length()
   uses Panic, RunForever
 {
   for loop_block, basic in scope.body.blocks.enumerate() {
     match basic.terminator {
-      Fork(branches, ..) => {
-        var branch_effects: List[BranchEffects] = []
-        for branch in branches {
-          mut branch_effects.push(
-            collect_blocks_effects(
-              definition,
-              scope,
-              body_kind,
-              mut type_facts,
-              tables,
-              moves_analysis,
-              entries,
-              blocks: branch.blocks,
-            ),
-          )
-        }
-        var branch_used: List[List[place.Place]] = []
-        for effect in branch_effects {
-          var used = effect.reads.copy()
-          for mutation in effect.mutations {
-            mut used.push(mutation.place.copy())
-          }
-          mut branch_used.push(own used)
-        }
-        for index, branch_effect in branch_effects.enumerate() {
-          var reported_origins: Set[core.Origin] = Set.with_capacity(4)
-          for is_call in [false, true] {
-            let accesses = if is_call { branch_effect.calls } else { branch_effect.mutations }
-            for other, used in branch_used.enumerate() {
-              if other == index {
-                continue
-              }
-              for access in accesses {
-                for used_place in used {
-                  if !reported_origins.contains(access.origin)
-                    && mut output.check_overlap(first: access.place, second: used_place)
-                  {
-                    mut reported_origins.insert(access.origin)
-                    let formatted = scope.format_place(tables.interfaces, access.place)
-                    let item = if is_call {
-                      diagnostics.RaceDiagnostic.BranchCallRace(
-                        origin: access.origin.node(),
-                        function_place: own formatted,
-                      )
-                    } else {
-                      diagnostics.RaceDiagnostic.BranchDataRace(
-                        origin: access.origin.node(),
-                        place: own formatted,
-                      )
-                    }
-                    mut output.record_race(own item)
-                  }
-                }
-              }
-            }
-          }
-          if branch_effect.calls.first() is Some(call) && !reported_origins.contains(call.origin) {
-            for other, peer in branch_effects.enumerate() {
-              if other != index && peer.calls.first() is Some(other_call) {
-                mut output.record_race(
-                  diagnostics.RaceDiagnostic.ConcurrentModifyingCalls(
-                    origin: call.origin.node(),
-                    function_place: scope.format_place(tables.interfaces, call.place),
-                    other: scope.format_place(tables.interfaces, other_call.place),
-                  ),
-                )
-                break
-              }
-            }
-          }
-        }
-      }
-      For(head) if head.loop.schedule is Concurrent => {
-        var pattern_locals: Set[place.LocalId] = Set.with_capacity(4)
-        var iteration_locals: Set[place.LocalId] = Set.with_capacity(8)
-        if head.body < scope.body.blocks.length() {
-          for statement in scope.body.blocks[head.body].statements {
-            if statement.kind is Basic(Live(local)) {
-              let id = place.LocalId(index: local)
-              if scope.is_source(id) {
-                mut pattern_locals.insert(id)
-                mut iteration_locals.insert(id)
-              }
-            }
-          }
-        }
-        for inside_block in head.blocks {
-          if inside_block < scope.body.blocks.length() {
-            let block_body = scope.body.blocks[inside_block]
-            let start = if inside_block == head.body { find_loop_body_start(block_body) } else { 0 }
-            let is_reachable = inside_block < entries.length() && entries[inside_block] is Some(_)
-            for index, statement in block_body.statements.enumerate() {
-              if is_reachable && index >= start && statement.kind is Basic(Live(local)) {
-                let id = place.LocalId(index: local)
-                if scope.is_source(id) {
-                  mut iteration_locals.insert(id)
-                }
-              }
-              for path in moves.list_initialized_by(statement) {
-                let id = place.LocalId(index: path.local)
-                if scope.is_temporary(id) {
-                  mut iteration_locals.insert(id)
-                }
-              }
-            }
-          }
-        }
-        let effects = collect_blocks_effects(
-          definition,
-          scope,
-          body_kind,
-          mut type_facts,
-          tables,
-          moves_analysis,
-          entries,
-          blocks: head.blocks,
-          loop_body_block: Some(head.body),
-          skip_iteration_end_of: Some(loop_block),
-          iteration_pattern_locals: pattern_locals,
-        )
-        for mutation in effects.mutations {
-          if is_outside_iteration(scope, mutation.place, iteration_locals) {
-            mut output.record_race(
-              diagnostics.RaceDiagnostic.IterationDataRace(origin: mutation.origin.node()),
-            )
-          }
-        }
-        for call in effects.calls {
-          if is_outside_iteration(scope, call.place, iteration_locals) {
-            mut output.record_race(
-              diagnostics.RaceDiagnostic.IterationCallRace(
-                origin: call.origin.node(),
-                function_place: scope.format_place(tables.interfaces, call.place),
-              ),
-            )
-          }
-        }
-      }
+      Fork(branches, ..) => check_concurrent_fork(
+        definition,
+        scope,
+        body_kind,
+        mut type_facts,
+        mut output,
+        tables,
+        moves_analysis,
+        entries,
+        branches,
+      )
+      For(head) if head.loop.schedule is Concurrent => check_concurrent_loop(
+        definition,
+        scope,
+        body_kind,
+        mut type_facts,
+        mut output,
+        tables,
+        moves_analysis,
+        entries,
+        loop_block,
+        head,
+      )
       _ => {}
     }
   }
