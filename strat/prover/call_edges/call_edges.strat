@@ -1,7 +1,7 @@
-use type_checker.callee
 use prover.tree
 use standard.serialization
 use standard_library.intrinsic
+use type_checker.callee
 use type_checker.core
 use type_checker.interface
 use type_checker.names
@@ -60,6 +60,13 @@ public type NodeFacts(
   contract_targets: List[names.DefinitionId],
 )
 
+public type RunSite =
+  | Call(target: core.Target[types.Type], creates_empty_storage: Bool)
+  | FunctionValue(function: names.DefinitionId, instantiation: types.Instantiation)
+  | Provide(provides: List[core.Provided])
+  derives serialization.Serialize
+
+public type RunFacts(callees: List[names.DefinitionId], has_abort_site: Bool)
 
 type ThroughDefault(origin: core.Origin, default_constant: names.DefinitionId)
 
@@ -75,12 +82,38 @@ type InheritedFormulas(
   formulas: List[tree.Formula],
 )
 
+type NamedPartCollector(parts: List[types.Type])
 
-public type RunSite =
-  | Call(target: core.Target[types.Type], creates_empty_storage: Bool)
-  | FunctionValue(function: names.DefinitionId, instantiation: types.Instantiation)
-  | Provide(provides: List[core.Provided])
-  derives serialization.Serialize
+impl types.TypeVisitor for NamedPartCollector {
+  fn visit_type(mut self, type_value: types.Type) -> types.Descent {
+    if type_value is Declared(..) {
+      mut self.parts.push(type_value.copy())
+    }
+    types.Descent.VisitParts
+  }
+}
+
+type FactLookup(
+  interface_table: view interface.InterfaceTable,
+  declaration_table: view names.DeclarationTable,
+  member_table: view names.MemberTable,
+  default_table: view names.DefaultTable,
+  tree_table: view tree.TreeTable,
+)
+
+fn empty_collector_state() -> CollectorState {
+  CollectorState(dependencies: [], laws: [], entered_defaults: Set.with_capacity(0), contract_targets: [])
+}
+
+fn list_definitions(dependencies: List[Dependency]) -> List[names.DefinitionId] {
+  dependencies.map(fn(dependency) { dependency.definition })
+}
+
+fn list_declared_parts(type_value: types.Type) -> List[types.Type] {
+  var collector = NamedPartCollector(parts: [])
+  types.walk_type(mut collector, type_value)
+  collector.parts
+}
 
 fn project_target(target: core.Target[tree.Expr]) -> core.Target[types.Type] {
   match target {
@@ -102,15 +135,11 @@ fn project_target(target: core.Target[tree.Expr]) -> core.Target[types.Type] {
 }
 
 fn creates_empty_storage(call: Option[tree.Call]) -> Bool {
-  if call is Some(call_value)
+  call is Some(call_value)
     && call_value.callee.target is Intrinsic(operation: Buffer(StorageWithCapacity), ..)
     && call_value.arguments.length() == 1
-  {
-    if call_value.arguments[0].value.kind is Constant(Integer(capacity)) {
-      return capacity.is_zero()
-    }
-  }
-  false
+    && call_value.arguments[0].value.kind is Constant(Integer(capacity))
+    && capacity.is_zero()
 }
 
 fn project_run_site(site: tree.EdgeSite) -> Option[RunSite] {
@@ -138,6 +167,101 @@ public fn list_run_sites(code: tree.Tree) -> List[RunSite] {
   run_sites
 }
 
+internal fn locate_edge_site(site: tree.EdgeSite) -> core.Origin {
+  match site {
+    CallSite(origin, ..)
+    | FunctionValueSite(origin, ..)
+    | ProvideSite(origin, ..)
+    | LambdaSite(origin, ..) => origin
+  }
+}
+
+fn list_contract_formulas(contract: tree.Contract) -> List[tree.Formula] {
+  var formulas: List[tree.Formula] = []
+  for conditional in contract.conditional_uses {
+    mut formulas.append_items(conditional.unless)
+  }
+  for requirement in contract.preconditions {
+    mut formulas.push(requirement.clause.copy())
+  }
+  mut formulas.append_items(contract.postconditions)
+  mut formulas.append_items(contract.decreases)
+  for cost_entry in contract.costs {
+    mut formulas.push(cost_entry.bound.formula().copy())
+  }
+  for entry in contract.callbacks {
+    mut formulas.append_items(entry.callback.preconditions)
+    mut formulas.append_items(entry.callback.postconditions)
+  }
+  formulas
+}
+
+fn record_dependency(
+  through: Option[ThroughDefault],
+  origin: core.Origin,
+  kind: DependencyKind,
+  definition: names.DefinitionId,
+  state: mut CollectorState,
+) {
+  let (effective_origin, through_default) = match through {
+    Some(default_info) => (default_info.origin, Some(default_info.default_constant))
+    None => (origin, None)
+  }
+  mut state.dependencies.push(Dependency(definition, kind, origin: effective_origin, through_default))
+}
+
+fn append_assumed_laws(
+  assumed: mut List[AssumedLaws],
+  laws: own List[AssumedLaws],
+  proven: Option[names.DefinitionId],
+  is_origin_cleared: Bool,
+) {
+  for entry in own laws {
+    let is_proven_here = proven is Some(proven_impl) && proven_impl == entry.impl_definition
+    if entry.is_assumed_by_the_callee || !is_proven_here {
+      if is_origin_cleared {
+        mut assumed.push(own entry with (origin: None))
+      } else {
+        mut assumed.push(own entry)
+      }
+    }
+  }
+}
+
+fn append_trait_targets(bound: types.TraitReference, targets: mut List[names.DefinitionId]) {
+  mut targets.push(bound.trait_definition)
+  for argument in bound.trait_arguments {
+    if argument is Type(arg_type) {
+      mut targets.append(interface.list_named_definitions(arg_type))
+    }
+  }
+}
+
+fn append_signature_bound_targets(
+  interface_table: interface.InterfaceTable,
+  definition: names.DefinitionId,
+  targets: mut List[names.DefinitionId],
+) {
+  let Some(signature) = interface.find_signature(interface_table, definition) else {
+    return
+  }
+  for generic in signature.generics {
+    if generic.kind is TypeGeneric(bounds) {
+      for bound in bounds {
+        append_trait_targets(bound, mut targets)
+      }
+    }
+  }
+  for capability_use in types.list_uses(signature.uses) {
+    if capability_use.condition is UnlessBounds(conditions) {
+      for condition in conditions {
+        mut targets.append(interface.list_named_definitions(condition.subject))
+        append_trait_targets(condition.bound, mut targets)
+      }
+    }
+  }
+}
+
 fn list_run_site_edges(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
@@ -150,13 +274,7 @@ fn list_run_site_edges(
   var edges: List[Edge] = []
   match site {
     Call(target, ..) => {
-      let resolution = callee.resolve_callee(
-        interface_table,
-        declaration_table,
-        member_table,
-        instance,
-        target,
-      )
+      let resolution = callee.resolve_callee(interface_table, declaration_table, member_table, instance, target)
       if resolution.target is Some(resolved) {
         mut edges.push(Edge.Calls(target: resolved))
       }
@@ -169,16 +287,10 @@ fn list_run_site_edges(
     }
     FunctionValue(function, instantiation) => {
       var passed: List[names.DefinitionId] = [function]
-      mut passed.append(callee.list_code_passed_with_function_value(
-        interface_table,
-        member_table,
-        instance,
-        function,
-        instantiation,
-      ))
-      mut edges.push(
-        Edge.Passes(argument: HigherOrderArgument.FunctionValue(function), code: own passed),
+      mut passed.append(
+        callee.list_code_passed_with_function_value(interface_table, member_table, instance, function, instantiation),
       )
+      mut edges.push(Edge.Passes(argument: HigherOrderArgument.FunctionValue(function), code: own passed))
     }
     Provide(provides) => {
       var handler_code: List[names.DefinitionId] = []
@@ -188,10 +300,7 @@ fn list_run_site_edges(
             interface_table,
             member_table,
             provided_capability.capability,
-            types.Evidence.Impl(
-              impl: provided_capability.impl,
-              substitution: provided_capability.arguments.copy(),
-            ),
+            types.Evidence.Impl(impl: provided_capability.impl, substitution: provided_capability.arguments.copy()),
           ),
         )
       }
@@ -218,47 +327,6 @@ internal fn list_edge_site_edges(
   }
 }
 
-internal fn locate_edge_site(site: tree.EdgeSite) -> core.Origin {
-  match site {
-    CallSite(origin, ..)
-    | FunctionValueSite(origin, ..)
-    | ProvideSite(origin, ..)
-    | LambdaSite(origin, ..) => origin
-  }
-}
-
-fn states_laws(interface_table: interface.InterfaceTable, trait_definition: names.DefinitionId) -> Bool
-  uses Panic
-{
-  !interface.read_trait_interface(interface_table, trait_definition).laws.is_empty()
-}
-
-fn find_assumed_laws(
-  interface_table: interface.InterfaceTable,
-  is_assumed_by_the_callee: Bool,
-  bound: callee.SatisfiedBound,
-) -> Option[AssumedLaws]
-  uses Panic
-{
-  match bound.evidence {
-    Bound | DerivedForTuple(..) => None
-    Impl(impl: impl_definition, ..) | DerivedForView(viewed_impl: impl_definition, ..) =>
-      if states_laws(interface_table, bound.satisfied.trait_definition) {
-        Some(
-          AssumedLaws(
-            impl_definition,
-            trait_reference: bound.satisfied.copy(),
-            type_value: bound.of_type.copy(),
-            origin: None,
-            is_assumed_by_the_callee: is_assumed_by_the_callee || bound.is_assumed_by_an_impl,
-          ),
-        )
-      } else {
-        None
-      }
-  }
-}
-
 fn list_laws_of_bound(
   interface_table: interface.InterfaceTable,
   self_type: types.Type,
@@ -272,7 +340,23 @@ fn list_laws_of_bound(
     [types.BoundCondition(subject: self_type.copy(), bound: trait_reference.copy())],
   )
   collected.satisfied_bounds.filter_map(fn(bound) {
-    find_assumed_laws(interface_table, is_assumed_by_the_callee, bound)
+    match bound.evidence {
+      Bound | DerivedForTuple(..) => None
+      Impl(impl: impl_definition, ..) | DerivedForView(viewed_impl: impl_definition, ..) =>
+        if !interface.read_trait_interface(interface_table, bound.satisfied.trait_definition).laws.is_empty() {
+          Some(
+            AssumedLaws(
+              impl_definition,
+              trait_reference: bound.satisfied.copy(),
+              type_value: bound.of_type.copy(),
+              origin: None,
+              is_assumed_by_the_callee: is_assumed_by_the_callee || bound.is_assumed_by_an_impl,
+            ),
+          )
+        } else {
+          None
+        }
+    }
   })
 }
 
@@ -291,17 +375,8 @@ fn list_laws_of_generics(
     if types.find_argument(generic.generic, arguments) is Some(Type(argument)) {
       let self_type = callee.substitute_type(interface_table, instance, argument)
       for bound in types.list_bounds(signature.generics, parameter: generic.generic) {
-        let substituted_bound = callee.substitute_trait(
-          interface_table,
-          instance,
-          types.substitute_trait(arguments, bound),
-        )
-        mut laws.append(list_laws_of_bound(
-          interface_table,
-          self_type,
-          is_assumed_by_the_callee: true,
-          trait_reference: substituted_bound,
-        ))
+        let substituted_bound = callee.substitute_trait(interface_table, instance, types.substitute_trait(arguments, bound))
+        mut laws.append(list_laws_of_bound(interface_table, self_type, is_assumed_by_the_callee: true, trait_reference: substituted_bound))
       }
     }
   }
@@ -319,301 +394,25 @@ fn list_laws_assumed_at(
   match site {
     CallSite(callee: call_target, ..) => match call_target.target {
       TraitMethod(trait: trait_reference, method, self_type, instantiation, ..) => {
-        mut laws.append(list_laws_of_bound(
-          interface_table,
-          callee.substitute_type(interface_table, instance, self_type),
-          is_assumed_by_the_callee: false,
-          trait_reference: callee.substitute_trait(
+        mut laws.append(
+          list_laws_of_bound(
             interface_table,
-            instance,
-            trait_reference,
+            callee.substitute_type(interface_table, instance, self_type),
+            is_assumed_by_the_callee: false,
+            trait_reference: callee.substitute_trait(interface_table, instance, trait_reference),
           ),
-        ))
-        for assumed in list_laws_of_generics(
-          interface_table,
-          instance,
-          method,
-          instantiation,
-        ) {
-          mut laws.push(assumed.copy())
-        }
+        )
+        mut laws.append(list_laws_of_generics(interface_table, instance, method, instantiation))
       }
-      Function(callee: function, instantiation) => {
-        for assumed in list_laws_of_generics(
-          interface_table,
-          instance,
-          function,
-          instantiation,
-        ) {
-          mut laws.push(assumed.copy())
-        }
-      }
+      Function(callee: function, instantiation) =>
+        mut laws.append(list_laws_of_generics(interface_table, instance, function, instantiation))
       CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
     }
-    FunctionValueSite(function, instantiation, ..) => {
-      for assumed in list_laws_of_generics(
-        interface_table,
-        instance,
-        function,
-        instantiation,
-      ) {
-        mut laws.push(assumed.copy())
-      }
-    }
+    FunctionValueSite(function, instantiation, ..) =>
+      mut laws.append(list_laws_of_generics(interface_table, instance, function, instantiation))
     ProvideSite(..) | LambdaSite(..) => {}
   }
   laws
-}
-
-fn record_dependency(
-  through: Option[ThroughDefault],
-  origin: core.Origin,
-  kind: DependencyKind,
-  definition: names.DefinitionId,
-  state: mut CollectorState,
-) {
-  let effective_origin = match through {
-    Some(default_info) => default_info.origin
-    None => origin
-  }
-  let through_default = match through {
-    Some(default_info) => Some(default_info.default_constant)
-    None => None
-  }
-  mut state.dependencies.push(
-    Dependency(
-      definition,
-      kind: kind,
-      origin: effective_origin,
-      through_default,
-    ),
-  )
-}
-
-fn visit_constant_place(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  through: Option[ThroughDefault],
-  instance: types.Substitution,
-  origin: core.Origin,
-  place: tree.Place,
-  state: mut CollectorState,
-)
-  uses Panic, RunForever
-{
-  match place.root {
-    Constant(constant, substitution, ..) => match default_table.find_default_name(constant) {
-      Some(_) => {
-        if mut state.entered_defaults.insert_new(constant) {
-          if tree_table.find_initializer(
-            interface_table,
-            declaration_table,
-            member_table,
-            default_table,
-            constant,
-          ) is Some(initializer) {
-            let next_through = match through {
-              Some(existing) => Some(existing)
-              None => Some(ThroughDefault(origin: origin, default_constant: constant))
-            }
-            visit_code_for_collector(
-              interface_table,
-              declaration_table,
-              member_table,
-              default_table,
-              tree_table,
-              next_through,
-              types.substitute_substitution(instance, inner: substitution),
-              initializer.form,
-              mut state,
-            )
-          }
-        }
-      }
-      None => record_dependency(
-        through,
-        origin,
-        kind: DependencyKind.Read,
-        definition: constant,
-        state: mut state,
-      )
-    }
-    Local(..) | Entry(..) | Literal(..) | Value(_) => {}
-  }
-}
-
-fn visit_edge_site_for_collector(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  through: Option[ThroughDefault],
-  instance: types.Substitution,
-  site: tree.EdgeSite,
-  state: mut CollectorState,
-)
-  uses Panic, RunForever
-{
-  let origin = locate_edge_site(site)
-  if site is CallSite(callee: call_target, ..) {
-    match call_target.target {
-      CapabilityMethod(capability, method, ..) => {
-        mut state.contract_targets.push(capability)
-        mut state.contract_targets.push(method)
-      }
-      TraitMethod(trait: trait_reference, method, ..) => {
-        mut state.contract_targets.push(trait_reference.trait_definition)
-        mut state.contract_targets.push(method)
-      }
-      Function(..) | Intrinsic(..) | Indirect(_) => {}
-    }
-  }
-  for edge in list_edge_site_edges(
-    interface_table,
-    declaration_table,
-    member_table,
-    instance,
-    site,
-  ) {
-    match edge {
-      Calls(target) =>
-        record_dependency(
-          through,
-          origin,
-          kind: DependencyKind.DirectCall,
-          definition: target,
-          state: mut state,
-        )
-      Passes(argument, code) => {
-        for passed in code {
-          record_dependency(
-            through,
-            origin,
-            DependencyKind.Passed(argument: argument),
-            passed,
-            mut state,
-          )
-        }
-      }
-    }
-  }
-  for assumed in list_laws_assumed_at(interface_table, instance, site) {
-    let law_origin = match through {
-      Some(default_info) => default_info.origin
-      None => origin
-    }
-    mut state.laws.push(
-      AssumedLaws(
-        impl_definition: assumed.impl_definition,
-        trait_reference: assumed.trait_reference.copy(),
-        type_value: assumed.type_value.copy(),
-        origin: Some(law_origin),
-        is_assumed_by_the_callee: assumed.is_assumed_by_the_callee,
-      ),
-    )
-  }
-}
-
-fn visit_code_for_collector(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  through: Option[ThroughDefault],
-  instance: types.Substitution,
-  code: tree.Tree,
-  state: mut CollectorState,
-)
-  uses Panic, RunForever
-{
-  tree.iter_places(
-    code,
-    fn(origin, place) modifies state {
-      visit_constant_place(
-        interface_table,
-        declaration_table,
-        member_table,
-        default_table,
-        tree_table,
-        through,
-        instance,
-        origin,
-        place,
-        mut state,
-      )
-    },
-  )
-  tree.iter_code_edges(
-    code,
-    fn(site) modifies state {
-      visit_edge_site_for_collector(
-        interface_table,
-        declaration_table,
-        member_table,
-        through,
-        instance,
-        site,
-        mut state,
-      )
-    },
-  )
-}
-
-fn visit_formula_for_collector(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  through: Option[ThroughDefault],
-  instance: types.Substitution,
-  formula: tree.Formula,
-  state: mut CollectorState,
-)
-  uses Panic, RunForever
-{
-  tree.iter_formula_places(
-    formula,
-    fn(origin, place) modifies state {
-      visit_constant_place(
-        interface_table,
-        declaration_table,
-        member_table,
-        default_table,
-        tree_table,
-        through,
-        instance,
-        origin,
-        place,
-        mut state,
-      )
-    },
-  )
-  tree.iter_formula_edges(
-    formula,
-    fn(site) modifies state {
-      visit_edge_site_for_collector(
-        interface_table,
-        declaration_table,
-        member_table,
-        through,
-        instance,
-        site,
-        mut state,
-      )
-    },
-  )
-}
-
-fn empty_collector_state() -> CollectorState {
-  CollectorState(dependencies: [], laws: [], entered_defaults: Set.with_capacity(4), contract_targets: [])
-}
-
-fn list_definitions(dependencies: List[Dependency]) -> List[names.DefinitionId] {
-  dependencies.map(fn(dependency) { dependency.definition })
 }
 
 internal fn find_instance(
@@ -630,31 +429,10 @@ internal fn find_instance(
   }
 }
 
-public fn is_proof_only(
-  interface_table: interface.InterfaceTable,
-  definition: names.DefinitionId,
-) -> Bool {
+public fn is_proof_only(interface_table: interface.InterfaceTable, definition: names.DefinitionId) -> Bool {
   match interface.find_signature(interface_table, definition) {
     Some(signature) => signature.is_proof_only
     None => false
-  }
-}
-
-fn list_invariant_clauses(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  tree_table: tree.TreeTable,
-  type_definition: names.DefinitionId,
-) -> List[tree.Formula]
-  uses Panic
-{
-  match tree_table.find_source_type_clauses(interface_table, declaration_table, member_table, type_definition) {
-    Some(clauses) => {
-      let formulas: List[tree.Formula] = clauses.invariants.map(fn(requirement) { requirement.clause.copy() })
-      formulas
-    }
-    None => []
   }
 }
 
@@ -676,17 +454,11 @@ fn is_abort_site(
       let substituted_type = callee.substitute_type(interface_table, instance, called_type)
       match substituted_type {
         Function(function_type) => !types.never_allocates(function_type)
-        _ => Panic.crash("a call through a value of type `${types.show(declaration_table, substituted_type)}`")
+        _ => Panic.crash("a call through a value of type `${types.show_unnamed(substituted_type)}`")
       }
     }
     TraitMethod(method, ..) => {
-      let resolved = callee.resolve_callee_target(
-        interface_table,
-        declaration_table,
-        member_table,
-        instance,
-        target,
-      )
+      let resolved = callee.resolve_callee_target(interface_table, declaration_table, member_table, instance, target)
       match resolved.target {
         Some(resolved_method) if resolved_method != method => false
         Some(_) | None => {
@@ -698,8 +470,6 @@ fn is_abort_site(
     Function(..) | CapabilityMethod(..) => false
   }
 }
-
-public type RunFacts(callees: List[names.DefinitionId], has_abort_site: Bool)
 
 public fn list_run_facts(
   interface_table: interface.InterfaceTable,
@@ -719,20 +489,18 @@ public fn list_run_facts(
   }
   if is_trait_method {
     if interface.find_signature(interface_table, definition) is Some(signature) {
-      let trait_may_abort = !(signature.is_proof_only || types.states_no_allocation(signature.costs))
-      if trait_may_abort {
+      if !(signature.is_proof_only || types.states_no_allocation(signature.costs)) {
         return RunFacts(callees: [], has_abort_site: true)
       }
     }
   }
-  let instance = find_instance(interface_table, declaration_table, member_table, definition)
-  let run_sites = match tree_table.find_source_code(interface_table, declaration_table, member_table, definition) {
-    Some(code) => list_run_sites(code)
-    None => []
+  let Some(code) = tree_table.find_source_code(interface_table, declaration_table, member_table, definition) else {
+    return RunFacts(callees: [], has_abort_site: false)
   }
+  let instance = find_instance(interface_table, declaration_table, member_table, definition)
   var callees: List[names.DefinitionId] = []
   var has_abort_site = false
-  for site in run_sites {
+  for site in list_run_sites(code) {
     if !has_abort_site && is_abort_site(interface_table, declaration_table, member_table, instance, site) {
       has_abort_site = true
     }
@@ -740,7 +508,7 @@ public fn list_run_facts(
       for edge in list_run_site_edges(interface_table, declaration_table, member_table, instance, site) {
         match edge {
           Calls(target: called) => mut callees.push(called)
-          Passes(code, ..) => mut callees.append_items(code)
+          Passes(code: passed_code, ..) => mut callees.append_items(passed_code)
         }
       }
     }
@@ -749,93 +517,33 @@ public fn list_run_facts(
   RunFacts(own callees, has_abort_site)
 }
 
-fn list_contract_formulas(contract: tree.Contract) -> List[tree.Formula] {
-  var formulas: List[tree.Formula] = []
-  for conditional in contract.conditional_uses {
-    mut formulas.append_items(conditional.unless)
-  }
-  for requirement in contract.preconditions {
-    mut formulas.push(requirement.clause.copy())
-  }
-  mut formulas.append_items(contract.postconditions)
-  mut formulas.append_items(contract.decreases)
-  for cost_entry in contract.costs {
-    mut formulas.push(cost_entry.bound.formula().copy())
-  }
-  for entry in contract.callbacks {
-    mut formulas.append_items(entry.callback.preconditions)
-    mut formulas.append_items(entry.callback.postconditions)
-  }
-  formulas
+internal fn list_law_proofs(
+  declaration_table: names.DeclarationTable,
+  impl_definition: names.DefinitionId,
+) -> List[LawProofMatch]
+  uses Panic
+{
+  declaration_table.read_declaration(impl_definition).methods.filter_map(fn(member) {
+    if declaration_table.read_declaration(member).item_path is LawProof(law_name, ..) {
+      Some(LawProofMatch(law_name: law_name.copy(), definition_id: member))
+    } else {
+      None
+    }
+  })
 }
 
-fn list_inherited_contract_formulas(
+fn find_proven_impl(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  tree_table: tree.TreeTable,
   definition: names.DefinitionId,
-) -> List[InheritedFormulas]
-  uses Panic
-{
-  var inherited: List[InheritedFormulas] = []
-  if interface.find_implemented_method(
-    interface_table,
-    declaration_table,
-    member_table,
-    definition,
-  ) is Some(implemented) {
-    let formulas = match tree_table.find_source_contract(
-      interface_table,
-      declaration_table,
-      member_table,
-      implemented.declared.method_definition,
-    ) {
-      Some(contract) => list_contract_formulas(contract)
-      None => []
-    }
-    mut inherited.push(
-      InheritedFormulas(
-        substitution: implemented.implementation.substitution.copy(),
-        formulas: own formulas,
-      ),
-    )
+) -> Option[names.DefinitionId] {
+  if declaration_table.find_declaration(definition) is Some(declaration) && declaration.item_path is LawProof(..) {
+    return declaration.container
   }
-  for added in interface.list_added_clauses(interface_table, declaration_table, member_table, definition) {
-    let formulas = match tree_table.find_source_contract(
-      interface_table,
-      declaration_table,
-      member_table,
-      added.restating_method,
-    ) {
-      Some(contract) => list_contract_formulas(contract)
-      None => []
-    }
-    mut inherited.push(
-      InheritedFormulas(
-        substitution: added.substitution.copy(),
-        formulas: own formulas,
-      ),
-    )
-  }
-  inherited
-}
-
-fn list_potential_clauses(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  tree_table: tree.TreeTable,
-  type_definition: names.DefinitionId,
-) -> List[tree.Formula]
-  uses Panic
-{
-  match tree_table.find_source_type_clauses(interface_table, declaration_table, member_table, type_definition) {
-    Some(clauses) => match clauses.potential {
-      Some(formula) => [formula.copy()]
-      None => []
-    }
-    None => []
+  if interface.find_impl_interface(interface_table, definition) is Some(_) {
+    Some(definition)
+  } else {
+    None
   }
 }
 
@@ -851,7 +559,7 @@ fn list_signature_types(
     | Some(TestInterface(signature))
     | Some(TestProvideInterface(signature, ..))
     | Some(TheoremInterface(signature)) => {
-      var signature_types: List[types.Type] = []
+      var signature_types: List[types.Type] = List.with_capacity(signature.parameters.length() + 2)
       if signature.receiver is Some(receiver) {
         mut signature_types.push(receiver.type.copy())
       }
@@ -863,24 +571,15 @@ fn list_signature_types(
     }
     Some(ConstantInterface(_)) => [interface.read_constant_type(interface_table, default_table, definition)]
     Some(TypeInterface(type_interface)) => types.list_field_types(type_interface.shape)
-    Some(TraitInterface(_) | ImplInterface(_) | LawProofInterface(..)) | None =>
-      []
+    Some(TraitInterface(_) | ImplInterface(_) | LawProofInterface(..)) | None => []
   }
 }
 
-type NamedPartCollector(parts: List[types.Type])
-
-impl types.TypeVisitor for NamedPartCollector {
-  fn visit_type(mut self, type_value: types.Type) -> types.Descent {
-    if type_value is Declared(..) {
-      mut self.parts.push(type_value.copy())
-    }
-    types.Descent.VisitParts
+fn has_fields(interface_table: interface.InterfaceTable, type_definition: names.DefinitionId) -> Bool {
+  match interface.find_type_interface(interface_table, type_definition) {
+    Some(type_interface) => type_interface.shape is Record(_) | Sum(_)
+    None => false
   }
-}
-
-fn has_type_use(ordered: List[TypeUse], type_value: types.Type) -> Bool {
-  ordered.any(fn(used) { used.type_value == type_value })
 }
 
 fn note_type_use(
@@ -888,328 +587,162 @@ fn note_type_use(
   instance: types.Substitution,
   origin: Option[core.Origin],
   type_value: types.Type,
+  seen: mut Set[types.Type],
   ordered: mut List[TypeUse],
 )
   uses Panic, RunForever
 {
   let substituted = callee.substitute_type(interface_table, instance, type_value)
-  var collector = NamedPartCollector(parts: [])
-  types.walk_type(mut collector, substituted)
-  for part in own collector.parts {
-    if !has_type_use(ordered, part) {
-      mut ordered.push(TypeUse(type_value: own part, origin: origin))
+  let parts = list_declared_parts(substituted)
+  for part in own parts {
+    if mut seen.insert_new(part.copy()) {
+      mut ordered.push(TypeUse(type_value: own part, origin))
     }
   }
 }
 
-fn list_type_uses(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  definition: names.DefinitionId,
-  instance: types.Substitution,
-) -> List[TypeUse]
-  uses Panic, RunForever
-{
-  var ordered: List[TypeUse] = []
-  if find_node_code(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    definition,
-  ) is Some(code) {
-    tree.iter_types(
-      code,
-      fn(origin, type_value) modifies ordered {
-        note_type_use(
-          interface_table,
-          instance,
-          Some(origin),
-          type_value,
-          mut ordered,
-        )
-      },
-    )
-  }
-  if tree_table.find_source_contract(interface_table, declaration_table, member_table, definition) is Some(contract) {
-    for formula in list_contract_formulas(contract) {
-      tree.iter_formula_types(
-        formula,
-        fn(origin, type_value) modifies ordered {
-          note_type_use(
-            interface_table,
-            instance,
-            Some(origin),
-            type_value,
-            mut ordered,
-          )
-        },
-      )
-      note_type_use(
-        interface_table,
-        instance,
-        origin: None,
-        type_value: formula.formula_type,
-        ordered: mut ordered,
-      )
-    }
-    for parameter in contract.parameters {
-      note_type_use(
-        interface_table,
-        instance,
-        origin: None,
-        type_value: parameter.type,
-        ordered: mut ordered,
-      )
-    }
-  }
-  for signature_type in list_signature_types(interface_table, default_table, definition) {
-    note_type_use(
-      interface_table,
-      instance,
-      origin: None,
-      type_value: signature_type,
-      ordered: mut ordered,
-    )
-  }
-  ordered
-}
-
-fn collect_instance_dependencies(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  enclosing: List[names.DefinitionId],
-  type_value: types.Type,
-  entered: mut Set[types.Type],
-) -> List[names.DefinitionId]
-  uses Panic, RunForever
-{
-  match type_value {
-    Declared(definition, arguments) if !arguments.is_empty() => {
-      if !mut entered.insert_new(type_value.copy()) {
-        return []
-      }
-      let type_interface = interface.read_type_interface(interface_table, definition)
-      let substitution = callee.bind_generics(
-        types.Substitution.default(),
-        type_interface.type_generics,
-        arguments,
-      )
-      if enclosing.contains(definition) {
-        callee.list_code_passed_to_generics(
-          interface_table,
-          member_table,
-          type_interface.type_generics,
-          substitution,
-        )
-      } else {
-        var clauses = list_invariant_clauses(
-          interface_table,
-          declaration_table,
-          member_table,
-          tree_table,
-          definition,
-        )
-        mut clauses.append(list_potential_clauses(
-          interface_table,
-          declaration_table,
-          member_table,
-          tree_table,
-          definition,
-        ))
-        let clause_state = collect_formulas(
-          interface_table,
-          declaration_table,
-          member_table,
-          default_table,
-          tree_table,
-          substitution,
-          clauses,
-        )
-        var dependencies = list_definitions(clause_state.dependencies)
-        var next_enclosing = enclosing.copy()
-        mut next_enclosing.push(definition)
-        for field_type in types.list_field_types(type_interface.shape) {
-          let substituted = callee.substitute_type(
-            interface_table,
-            substitution,
-            field_type,
-          )
-          var collector = NamedPartCollector(parts: [])
-          types.walk_type(mut collector, substituted)
-          for part in own collector.parts {
-            mut dependencies.append(collect_instance_dependencies(
-              interface_table,
-              declaration_table,
-              member_table,
-              default_table,
-              tree_table,
-              next_enclosing,
-              type_value: part,
-              entered: mut entered,
-            ))
-          }
-        }
-        dependencies
-      }
-    }
-    _ => []
-  }
-}
-
-fn list_instance_dependencies(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  instance: types.Type,
-) -> List[names.DefinitionId]
-  uses Panic, RunForever
-{
-  var entered: Set[types.Type] = Set.with_capacity(8)
-  collect_instance_dependencies(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    enclosing: [],
-    type_value: instance,
-    entered: mut entered,
-  )
-}
-
-fn has_fields(interface_table: interface.InterfaceTable, type_definition: names.DefinitionId) -> Bool {
-  match interface.find_type_interface(interface_table, type_definition) {
-    Some(type_interface) => match type_interface.shape {
-      Record(_) | Sum(_) => true
-      TodoType => false
-    }
-    None => false
-  }
-}
-
-internal fn list_law_proofs(
-  declaration_table: names.DeclarationTable,
-  impl_definition: names.DefinitionId,
-) -> List[LawProofMatch]
+fn FactLookup.find_node_instance(self, definition: names.DefinitionId) -> types.Substitution
   uses Panic
 {
-  declaration_table.read_declaration(impl_definition).methods.filter_map(fn(member) {
-    let declaration = declaration_table.read_declaration(member)
-    if declaration.item_path is LawProof(law_name, ..) {
-      Some(LawProofMatch(law_name: law_name.copy(), definition_id: member))
-    } else {
-      None
-    }
-  })
+  let owner = match self.default_table.find_default_name(definition) {
+    Some(default_name) => default_name.owner
+    None => definition
+  }
+  find_instance(self.interface_table, self.declaration_table, self.member_table, owner)
 }
 
-fn find_proven_impl(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  definition: names.DefinitionId,
-) -> Option[names.DefinitionId] {
-  if declaration_table.find_declaration(definition) is Some(declaration) {
-    if declaration.item_path is LawProof(..) {
-      return declaration.container
-    }
-  }
-  match interface.find_impl_interface(interface_table, definition) {
-    Some(_) => Some(definition)
-    None => None
-  }
-}
-
-fn find_proven_law_formulas(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  tree_table: tree.TreeTable,
-  definition: names.DefinitionId,
-) -> Option[InheritedFormulas]
+fn FactLookup.find_node_code(self, definition: names.DefinitionId) -> Option[view tree.Tree]
   uses Panic
+  views self
 {
-  match interface.find_impl_interface(interface_table, definition) {
-    Some(impl_interface) => {
-      let substitution = types.make_trait_substitution(
-        interface.read_trait_interface(
-          interface_table,
-          impl_interface.trait.trait_definition,
-        ).trait_generics,
-        impl_interface.for_type,
-        impl_interface.trait,
-      )
-      var formulas: List[tree.Formula] = []
-      if tree_table.find_source_contract_part(
-        interface_table,
-        declaration_table,
-        member_table,
-        impl_interface.trait.trait_definition,
-      ) is Some(trait_part) {
-        for trait_law in trait_part.laws {
-          mut formulas.append_items(trait_law.preconditions)
-          mut formulas.push(trait_law.states.copy())
-        }
-      }
-      Some(InheritedFormulas(substitution: own substitution, formulas: own formulas))
-    }
-    None => None
-  }
-}
-
-fn list_own_law_proofs(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  definition: names.DefinitionId,
-) -> List[names.DefinitionId]
-  uses Panic
-{
-  match interface.find_impl_interface(interface_table, definition) {
-    Some(_) => list_law_proofs(declaration_table, definition).map(fn(matched) { matched.definition_id })
-    None => []
-  }
-}
-
-fn find_node_code(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  definition: names.DefinitionId,
-) -> Option[view tree.Tree]
-  uses Panic
-{
-  match default_table.find_default_name(definition) {
-    Some(_) => match tree_table.find_initializer(
-      interface_table,
-      declaration_table,
-      member_table,
-      default_table,
-      definition,
+  if self.default_table.find_default_name(definition) is Some(_) {
+    match self.tree_table.find_initializer(
+      self.interface_table, self.declaration_table, self.member_table, self.default_table, definition,
     ) {
       Some(initializer) => Some(initializer.form)
       None => None
     }
-    None => tree_table.find_source_code(interface_table, declaration_table, member_table, definition)
+  } else {
+    self.tree_table.find_source_code(self.interface_table, self.declaration_table, self.member_table, definition)
   }
 }
 
-fn collect_formulas(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
+fn FactLookup.list_source_contract_formulas(self, definition: names.DefinitionId) -> List[tree.Formula]
+  uses Panic
+{
+  match self.tree_table.find_source_contract(self.interface_table, self.declaration_table, self.member_table, definition) {
+    Some(contract) => list_contract_formulas(contract)
+    None => []
+  }
+}
+
+fn FactLookup.visit_constant_place(
+  self,
+  through: Option[ThroughDefault],
+  instance: types.Substitution,
+  origin: core.Origin,
+  place: tree.Place,
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  let Constant(constant, substitution, ..) = place.root else {
+    return
+  }
+  if self.default_table.find_default_name(constant) is None {
+    record_dependency(through, origin, kind: DependencyKind.Read, definition: constant, state: mut state)
+    return
+  }
+  if mut state.entered_defaults.insert_new(constant) {
+    if self.tree_table.find_initializer(
+      self.interface_table, self.declaration_table, self.member_table, self.default_table, constant,
+    ) is Some(initializer) {
+      let next_through = match through {
+        Some(existing) => Some(existing)
+        None => Some(ThroughDefault(origin, default_constant: constant))
+      }
+      self.visit_code(next_through, types.substitute_substitution(instance, inner: substitution), initializer.form, mut state)
+    }
+  }
+}
+
+fn FactLookup.visit_edge_site(
+  self,
+  through: Option[ThroughDefault],
+  instance: types.Substitution,
+  site: tree.EdgeSite,
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  let origin = locate_edge_site(site)
+  if site is CallSite(callee: call_target, ..) {
+    match call_target.target {
+      CapabilityMethod(capability, method, ..) => {
+        mut state.contract_targets.push(capability)
+        mut state.contract_targets.push(method)
+      }
+      TraitMethod(trait: trait_reference, method, ..) => {
+        mut state.contract_targets.push(trait_reference.trait_definition)
+        mut state.contract_targets.push(method)
+      }
+      Function(..) | Intrinsic(..) | Indirect(_) => {}
+    }
+  }
+  for edge in list_edge_site_edges(self.interface_table, self.declaration_table, self.member_table, instance, site) {
+    match edge {
+      Calls(target) => record_dependency(through, origin, kind: DependencyKind.DirectCall, definition: target, state: mut state)
+      Passes(argument, code) => for passed in code {
+        record_dependency(through, origin, DependencyKind.Passed(argument), passed, mut state)
+      }
+    }
+  }
+  let law_origin = match through {
+    Some(default_info) => default_info.origin
+    None => origin
+  }
+  let assumed_list = list_laws_assumed_at(self.interface_table, instance, site)
+  for assumed in own assumed_list {
+    mut state.laws.push(own assumed with (origin: Some(law_origin)))
+  }
+}
+
+fn FactLookup.visit_code(
+  self,
+  through: Option[ThroughDefault],
+  instance: types.Substitution,
+  code: tree.Tree,
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  tree.iter_places(code, fn(origin, place) modifies state {
+    self.visit_constant_place(through, instance, origin, place, mut state)
+  })
+  tree.iter_code_edges(code, fn(site) modifies state {
+    self.visit_edge_site(through, instance, site, mut state)
+  })
+}
+
+fn FactLookup.visit_formula(
+  self,
+  through: Option[ThroughDefault],
+  instance: types.Substitution,
+  formula: tree.Formula,
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  tree.iter_formula_places(formula, fn(origin, place) modifies state {
+    self.visit_constant_place(through, instance, origin, place, mut state)
+  })
+  tree.iter_formula_edges(formula, fn(site) modifies state {
+    self.visit_edge_site(through, instance, site, mut state)
+  })
+}
+
+fn FactLookup.collect_formulas(
+  self,
   instance: types.Substitution,
   formulas: List[tree.Formula],
 ) -> CollectorState
@@ -1217,90 +750,136 @@ fn collect_formulas(
 {
   var state = empty_collector_state()
   for formula in formulas {
-    visit_formula_for_collector(
-      interface_table,
-      declaration_table,
-      member_table,
-      default_table,
-      tree_table,
-      through: None,
-      instance: instance,
-      formula: formula,
-      state: mut state,
-    )
+    self.visit_formula(through: None, instance: instance, formula: formula, state: mut state)
   }
   state
 }
 
-fn append_assumed_laws(
-  assumed: mut List[AssumedLaws],
-  laws: own List[AssumedLaws],
-  proven: Option[names.DefinitionId],
-  is_origin_cleared: Bool,
-) {
-  for entry in own laws {
-    let is_proven_here = match proven {
-      Some(proven_impl) => proven_impl == entry.impl_definition
-      None => false
-    }
-    if entry.is_assumed_by_the_callee || !is_proven_here {
-      if is_origin_cleared {
-        mut assumed.push(own entry with (origin: None))
-      } else {
-        mut assumed.push(own entry)
-      }
-    }
-  }
-}
-
-fn find_node_instance(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  definition: names.DefinitionId,
-) -> types.Substitution
+fn FactLookup.list_inherited_contract_formulas(self, definition: names.DefinitionId) -> List[InheritedFormulas]
   uses Panic
 {
-  match default_table.find_default_name(definition) {
-    Some(default_name) => find_instance(interface_table, declaration_table, member_table, default_name.owner)
-    None => find_instance(interface_table, declaration_table, member_table, definition)
-  }
-}
-
-fn collect_code(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: tree.TreeTable,
-  definition: names.DefinitionId,
-  instance: types.Substitution,
-) -> CollectorState
-  uses Panic, RunForever
-{
-  var state = empty_collector_state()
-  if find_node_code(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    definition,
-  ) is Some(code) {
-    visit_code_for_collector(
-      interface_table,
-      declaration_table,
-      member_table,
-      default_table,
-      tree_table,
-      through: None,
-      instance: instance,
-      code: code,
-      state: mut state,
+  var inherited: List[InheritedFormulas] = []
+  if interface.find_implemented_method(self.interface_table, self.declaration_table, self.member_table, definition)
+    is Some(implemented)
+  {
+    mut inherited.push(
+      InheritedFormulas(
+        substitution: implemented.implementation.substitution.copy(),
+        formulas: self.list_source_contract_formulas(implemented.declared.method_definition),
+      ),
     )
   }
-  state
+  for added in interface.list_added_clauses(self.interface_table, self.declaration_table, self.member_table, definition) {
+    mut inherited.push(
+      InheritedFormulas(
+        substitution: added.substitution.copy(),
+        formulas: self.list_source_contract_formulas(added.restating_method),
+      ),
+    )
+  }
+  inherited
+}
+
+fn FactLookup.find_proven_law_formulas(self, impl_interface: types.ImplInterface) -> InheritedFormulas
+  uses Panic
+{
+  let trait_definition = impl_interface.trait.trait_definition
+  let substitution = types.make_trait_substitution(
+    interface.read_trait_interface(self.interface_table, trait_definition).trait_generics,
+    impl_interface.for_type,
+    impl_interface.trait,
+  )
+  var formulas: List[tree.Formula] = []
+  if self.tree_table.find_source_contract_part(self.interface_table, self.declaration_table, self.member_table, trait_definition)
+    is Some(trait_part)
+  {
+    for trait_law in trait_part.laws {
+      mut formulas.append_items(trait_law.preconditions)
+      mut formulas.push(trait_law.states.copy())
+    }
+  }
+  InheritedFormulas(substitution: own substitution, formulas: own formulas)
+}
+
+fn FactLookup.list_type_uses(
+  self,
+  definition: names.DefinitionId,
+  instance: types.Substitution,
+  code_opt: Option[view tree.Tree],
+  contract_opt: Option[view tree.Contract],
+  contract_formulas: List[tree.Formula],
+) -> List[TypeUse]
+  uses Panic, RunForever
+{
+  var seen: Set[types.Type] = Set.with_capacity(8)
+  var ordered: List[TypeUse] = []
+  if code_opt is Some(code) {
+    tree.iter_types(code, fn(origin, type_value) modifies seen, ordered {
+      note_type_use(self.interface_table, instance, Some(origin), type_value, mut seen, mut ordered)
+    })
+  }
+  for formula in contract_formulas {
+    tree.iter_formula_types(formula, fn(origin, type_value) modifies seen, ordered {
+      note_type_use(self.interface_table, instance, Some(origin), type_value, mut seen, mut ordered)
+    })
+    note_type_use(self.interface_table, instance, origin: None, type_value: formula.formula_type, seen: mut seen, ordered: mut ordered)
+  }
+  if contract_opt is Some(contract) {
+    for parameter in contract.parameters {
+      note_type_use(self.interface_table, instance, origin: None, type_value: parameter.type, seen: mut seen, ordered: mut ordered)
+    }
+  }
+  for signature_type in list_signature_types(self.interface_table, self.default_table, definition) {
+    note_type_use(self.interface_table, instance, origin: None, type_value: signature_type, seen: mut seen, ordered: mut ordered)
+  }
+  ordered
+}
+
+fn FactLookup.collect_instance_dependencies(
+  self,
+  enclosing: List[names.DefinitionId],
+  type_value: types.Type,
+  entered: mut Set[types.Type],
+) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  let Declared(definition, arguments) = type_value else {
+    return []
+  }
+  if arguments.is_empty() || !mut entered.insert_new(type_value.copy()) {
+    return []
+  }
+  let type_interface = interface.read_type_interface(self.interface_table, definition)
+  let substitution = callee.bind_generics(types.Substitution.default(), type_interface.type_generics, arguments)
+  if enclosing.contains(definition) {
+    return callee.list_code_passed_to_generics(self.interface_table, self.member_table, type_interface.type_generics, substitution)
+  }
+  var clauses: List[tree.Formula] = []
+  if self.tree_table.find_source_type_clauses(self.interface_table, self.declaration_table, self.member_table, definition)
+    is Some(type_clauses)
+  {
+    for requirement in type_clauses.invariants {
+      mut clauses.push(requirement.clause.copy())
+    }
+    if type_clauses.potential is Some(potential) {
+      mut clauses.push(potential.copy())
+    }
+  }
+  var dependencies = if clauses.is_empty() {
+    []
+  } else {
+    list_definitions(self.collect_formulas(substitution, clauses).dependencies)
+  }
+  var next_enclosing = enclosing.copy()
+  mut next_enclosing.push(definition)
+  for field_type in types.list_field_types(type_interface.shape) {
+    let substituted = callee.substitute_type(self.interface_table, substitution, field_type)
+    let parts = list_declared_parts(substituted)
+    for part in own parts {
+      mut dependencies.append(self.collect_instance_dependencies(next_enclosing, type_value: part, entered: mut entered))
+    }
+  }
+  dependencies
 }
 
 public fn list_code_references(
@@ -1313,53 +892,15 @@ public fn list_code_references(
 ) -> List[names.DefinitionId]
   uses Panic, RunForever
 {
-  let code_state = collect_code(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    definition,
-    find_node_instance(interface_table, declaration_table, member_table, default_table, definition),
-  )
-  var dependencies = list_definitions(code_state.dependencies)
+  let lookup = FactLookup(interface_table, declaration_table, member_table, default_table, tree_table)
+  let Some(code) = lookup.find_node_code(definition) else {
+    return []
+  }
+  var state = empty_collector_state()
+  lookup.visit_code(through: None, instance: lookup.find_node_instance(definition), code: code, state: mut state)
+  var dependencies = list_definitions(state.dependencies)
   mut dependencies.sort_unique()
   dependencies
-}
-
-fn append_signature_bound_targets(
-  interface_table: interface.InterfaceTable,
-  definition: names.DefinitionId,
-  targets: mut List[names.DefinitionId],
-) {
-  let Some(signature) = interface.find_signature(interface_table, definition) else {
-    return
-  }
-  for generic in signature.generics {
-    if generic.kind is TypeGeneric(bounds) {
-      for bound in bounds {
-        mut targets.push(bound.trait_definition)
-        for argument in bound.trait_arguments {
-          if argument is Type(arg_type) {
-            mut targets.append(interface.list_named_definitions(arg_type))
-          }
-        }
-      }
-    }
-  }
-  for capability_use in types.list_uses(signature.uses) {
-    if capability_use.condition is UnlessBounds(conditions) {
-      for condition in conditions {
-        mut targets.push(condition.bound.trait_definition)
-        mut targets.append(interface.list_named_definitions(condition.subject))
-        for argument in condition.bound.trait_arguments {
-          if argument is Type(arg_type) {
-            mut targets.append(interface.list_named_definitions(arg_type))
-          }
-        }
-      }
-    }
-  }
 }
 
 public fn collect_facts(
@@ -1372,97 +913,62 @@ public fn collect_facts(
 ) -> NodeFacts
   uses Panic, RunForever
 {
-  let instance = find_node_instance(interface_table, declaration_table, member_table, default_table, definition)
-  var code_state = collect_code(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    definition,
-    instance,
-  )
-  var read_defaults: List[names.DefinitionId] = []
+  let lookup = FactLookup(interface_table, declaration_table, member_table, default_table, tree_table)
+  let instance = lookup.find_node_instance(definition)
+  let code_opt = lookup.find_node_code(definition)
+  var code_state = empty_collector_state()
+  if code_opt is Some(code) {
+    lookup.visit_code(through: None, instance: instance, code: code, state: mut code_state)
+  }
+  var read_defaults: List[names.DefinitionId] = List.with_capacity(code_state.entered_defaults.length())
   for default_constant in code_state.entered_defaults {
     mut read_defaults.push(default_constant)
   }
-  var contract_state = match tree_table.find_source_contract(
-    interface_table,
-    declaration_table,
-    member_table,
-    definition,
-  ) {
-    Some(contract) => collect_formulas(
-      interface_table,
-      declaration_table,
-      member_table,
-      default_table,
-      tree_table,
-      instance,
-      list_contract_formulas(contract),
-    )
-    None => empty_collector_state()
+  let contract_opt = tree_table.find_source_contract(interface_table, declaration_table, member_table, definition)
+  let contract_formulas = match contract_opt {
+    Some(contract) => list_contract_formulas(contract)
+    None => []
+  }
+  var contract_state = if contract_formulas.is_empty() {
+    empty_collector_state()
+  } else {
+    lookup.collect_formulas(instance, contract_formulas)
   }
   var inherited_dependencies: List[Dependency] = []
   var inherited_laws: List[AssumedLaws] = []
   var contract_targets: List[names.DefinitionId] = []
   mut contract_targets.append(own code_state.contract_targets)
   mut contract_targets.append(own contract_state.contract_targets)
-  for entry in list_inherited_contract_formulas(
-    interface_table,
-    declaration_table,
-    member_table,
-    tree_table,
-    definition,
-  ) {
-    var inherited_state = collect_formulas(
-      interface_table,
-      declaration_table,
-      member_table,
-      default_table,
-      tree_table,
-      entry.substitution,
-      entry.formulas,
-    )
+  for entry in lookup.list_inherited_contract_formulas(definition) {
+    var inherited_state = lookup.collect_formulas(entry.substitution, entry.formulas)
     mut inherited_dependencies.append(own inherited_state.dependencies)
     mut inherited_laws.append(own inherited_state.laws)
     mut contract_targets.append(own inherited_state.contract_targets)
   }
-  var invariant_state = collect_formulas(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    types.Substitution.default(),
-    list_invariant_clauses(interface_table, declaration_table, member_table, tree_table, definition),
-  )
-  var potential_state = collect_formulas(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    types.Substitution.default(),
-    list_potential_clauses(interface_table, declaration_table, member_table, tree_table, definition),
-  )
-  var law_state = match find_proven_law_formulas(
-    interface_table,
-    declaration_table,
-    member_table,
-    tree_table,
-    definition,
-  ) {
-    Some(entry) => collect_formulas(
-      interface_table,
-      declaration_table,
-      member_table,
-      default_table,
-      tree_table,
-      entry.substitution,
-      entry.formulas,
-    )
+  var invariant_state = empty_collector_state()
+  var potential_state = empty_collector_state()
+  if tree_table.find_source_type_clauses(interface_table, declaration_table, member_table, definition)
+    is Some(type_clauses)
+  {
+    if !type_clauses.invariants.is_empty() {
+      let invariant_formulas: List[tree.Formula] = type_clauses.invariants.map(fn(requirement) { requirement.clause.copy() })
+      invariant_state = lookup.collect_formulas(types.Substitution.default(), invariant_formulas)
+    }
+    if type_clauses.potential is Some(potential_formula) {
+      potential_state = lookup.collect_formulas(types.Substitution.default(), [potential_formula.copy()])
+    }
+  }
+  let impl_interface_opt = interface.find_impl_interface(interface_table, definition)
+  var law_state = match impl_interface_opt {
+    Some(impl_interface) => {
+      let law_entry = lookup.find_proven_law_formulas(impl_interface)
+      lookup.collect_formulas(law_entry.substitution, law_entry.formulas)
+    }
     None => empty_collector_state()
+  }
+  let own_law_proofs = match impl_interface_opt {
+    Some(_) => list_law_proofs(declaration_table, definition).map(fn(matched) { matched.definition_id })
+    None => []
   }
   let proven = find_proven_impl(interface_table, declaration_table, definition)
   var assumed_laws: List[AssumedLaws] = []
@@ -1475,37 +981,20 @@ public fn collect_facts(
   mut contract_targets.append(own invariant_state.contract_targets)
   mut contract_targets.append(own potential_state.contract_targets)
   mut contract_targets.append(own law_state.contract_targets)
-  append_signature_bound_targets(
-    interface_table,
-    definition,
-    targets: mut contract_targets,
-  )
+  append_signature_bound_targets(interface_table, definition, targets: mut contract_targets)
   let package = declaration_table.locate_package(definition)
   var instance_uses: List[InstanceUse] = []
   var used_package_types: List[names.DefinitionId] = []
-  for used in list_type_uses(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    tree_table,
-    definition,
-    instance,
-  ) {
+  for used in lookup.list_type_uses(definition, instance, code_opt, contract_opt, contract_formulas) {
     mut contract_targets.append(interface.list_named_definitions(used.type_value))
-    if used.type_value is Declared(definition: head, ..) {
-      if declaration_table.locate_package(head) == package && has_fields(interface_table, type_definition: head) {
-        mut used_package_types.push(head)
-      }
+    if used.type_value is Declared(definition: head, ..)
+      && declaration_table.locate_package(head) == package
+      && has_fields(interface_table, type_definition: head)
+    {
+      mut used_package_types.push(head)
     }
-    let dependencies = list_instance_dependencies(
-      interface_table,
-      declaration_table,
-      member_table,
-      default_table,
-      tree_table,
-      used.type_value,
-    )
+    var entered: Set[types.Type] = Set.with_capacity(8)
+    let dependencies = lookup.collect_instance_dependencies(enclosing: [], type_value: used.type_value, entered: mut entered)
     if !dependencies.is_empty() {
       mut instance_uses.push(InstanceUse(used: used.copy(), dependencies: own dependencies))
     }
@@ -1523,7 +1012,7 @@ public fn collect_facts(
     assumed_laws: own assumed_laws,
     instance_uses: own instance_uses,
     used_package_types: own used_package_types,
-    own_law_proofs: list_own_law_proofs(interface_table, declaration_table, definition),
+    own_law_proofs: own own_law_proofs,
     contract_targets: own contract_targets,
   )
 }
@@ -1550,17 +1039,10 @@ public fn NodeFacts.list_assumed(self) -> List[names.DefinitionId] {
   assumed
 }
 
-fn is_dictionary_method(dependency: Dependency) -> Bool {
-  match dependency.kind {
-    Passed(argument: Dictionary) => true
-    Read | DirectCall | Passed(..) => false
-  }
-}
-
 internal fn NodeFacts.list_relied_on(self) -> List[names.DefinitionId] {
   var relied_on = self.list_assumed()
   for dependency in self.code_dependencies {
-    if !is_dictionary_method(dependency) {
+    if !(dependency.kind is Passed(argument: Dictionary)) {
       mut relied_on.push(dependency.definition)
     }
   }
