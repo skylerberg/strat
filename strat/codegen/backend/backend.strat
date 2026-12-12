@@ -61,17 +61,17 @@ public type Progress =
   | Linking(objects: UInt64)
   | Running(ended: UInt64, total: UInt64)
 
-public type UnshippableFailure =
-  | Todo
-  | Echo
-  derives Equal, Hash, Ordered
-
 public type Unshippable(
-  failure: UnshippableFailure,
+  unfinished: lowered.Unfinished,
   location: diagnostics.Location,
   way: List[names.DefinitionId],
 )
   derives Equal
+
+public type LoweredItem =
+  | Compiled(fragment: emit_c.Fragment)
+  | Unfinished(stop: evaluator.Stop)
+  | Stopped(stop: evaluator.Stop)
 
 public type ProgramTrace(reached_definitions: List[names.DefinitionId], unshippable: List[Unshippable])
 
@@ -100,9 +100,8 @@ public type Backend(
   file_table: view names.FileTable,
   lowering_context: lowering.LoweringContext,
   mir_evaluator: evaluator.Evaluator,
-  drop_and_copy_cache: lowering.DropAndCopyCache,
   layout_cache: memory_layout.LayoutCache,
-  lowered_items: Map[lowered.Item, lowering.LoweredItem],
+  lowered_items: Map[lowered.Item, LoweredItem],
 )
 
 public fn Backend.create(
@@ -149,7 +148,6 @@ public fn Backend.create(
     file_table,
     lowering_context: own lowering_context,
     mir_evaluator: own mir_evaluator,
-    drop_and_copy_cache: lowering.DropAndCopyCache.create(),
     layout_cache: memory_layout.LayoutCache.create(),
     lowered_items: Map.with_capacity(64),
   )
@@ -185,7 +183,7 @@ fn compare_location(left: diagnostics.Location, right: diagnostics.Location) -> 
 }
 
 fn compare_unshippable(left: Unshippable, right: Unshippable) -> Ordering {
-  compare_location(left.location, right.location).then(left.failure.compare(right.failure))
+  compare_location(left.location, right.location).then(left.unfinished.compare(right.unfinished))
 }
 
 public fn Backend.describe_failure(self, failure: diagnostics.Failure) -> String {
@@ -208,9 +206,8 @@ public fn Backend.make_program_path(mut self) -> files.Path
 fn lower_with_caches[Value: Storable](
   context: lowering.LoweringContext,
   system: libc.System,
-  drop_and_copy_cache: mut lowering.DropAndCopyCache,
   layout_cache: mut memory_layout.LayoutCache,
-  body: (fn(lowering.LoweringContext, mut lowering.DropAndCopyCache, mut memory_layout.LayoutEnvironment) -> Value uses Panic, RunForever),
+  body: (fn(lowering.LoweringContext, mut memory_layout.LayoutEnvironment) -> Value uses Panic, RunForever),
 ) -> Value
   uses Panic, RunForever
 {
@@ -226,41 +223,64 @@ fn lower_with_caches[Value: Storable](
       )
     },
   )
-  let value = body(context, mut drop_and_copy_cache, mut layout_env)
+  let value = body(context, mut layout_env)
   layout_cache = own layout_env.into_cache()
   value
+}
+
+fn lower_item(
+  context: lowering.LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  item: lowered.Item,
+) -> LoweredItem
+  uses Panic, RunForever
+{
+  let definition = lowering.lower_with_context(context, mut layout_env, item)
+  LoweredItem.Compiled(fragment: emit_c.render_definition(context.declaration_table, mut layout_env, definition))
+}
+
+fn lower_constant(
+  context: lowering.LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  constant: names.DefinitionId,
+  arguments: List[lowered.ParameterArgument],
+  outcome: own evaluator.Evaluation,
+) -> LoweredItem
+  uses Panic, RunForever
+{
+  let definition = match own outcome {
+    Evaluated(value) => lowering.lower_evaluated_constant(context, constant, arguments, own value)
+    ComputedAtStart => lowering.lower_constant_computed_at_start(context, constant, arguments)
+    Unfinished(stop) => return LoweredItem.Unfinished(stop: own stop)
+    Stopped(stop) => return LoweredItem.Stopped(stop: own stop)
+  }
+  LoweredItem.Compiled(fragment: emit_c.render_definition(context.declaration_table, mut layout_env, definition))
 }
 
 fn Backend.ensure_lowered(mut self, item: lowered.Item)
   uses Panic, RunForever
 {
-  if !self.lowered_items.contains(item) {
-    let lowered_item = match item {
-      Constant(constant, arguments) => {
-        let substitution = lowering.make_constant_substitution(arguments)
-        let outcome = mut self.mir_evaluator.evaluate_constant(constant, substitution)
-        lower_with_caches(
-          self.lowering_context,
-          self.compiler.system,
-          mut self.drop_and_copy_cache,
-          mut self.layout_cache,
-          fn(context, _, layout_env) {
-            lowering.lower_constant_item(context, mut layout_env, constant, arguments, outcome.copy())
-          },
-        )
-      }
-      _ => lower_with_caches(
+  if self.lowered_items.contains(item) {
+    return
+  }
+  let lowered_item = match item {
+    Constant(constant, arguments) => {
+      let outcome = mut self.mir_evaluator.evaluate_constant(constant, lowering.make_constant_substitution(arguments))
+      lower_with_caches(
         self.lowering_context,
         self.compiler.system,
-        mut self.drop_and_copy_cache,
         mut self.layout_cache,
-        fn(context, cache, layout_env) {
-          lowering.lower_with_context(context, mut cache, mut layout_env, item)
-        },
+        fn(context, layout_env) { lower_constant(context, mut layout_env, constant, arguments, outcome.copy()) },
       )
     }
-    mut self.lowered_items.insert(item.copy(), own lowered_item)
+    _ => lower_with_caches(
+      self.lowering_context,
+      self.compiler.system,
+      mut self.layout_cache,
+      fn(context, layout_env) { lower_item(context, mut layout_env, item) },
+    )
   }
+  mut self.lowered_items.insert(item.copy(), own lowered_item)
 }
 
 fn Backend.collect_linked(mut self, roots: List[lowered.Item]) -> List[LinkedItem]
@@ -547,7 +567,7 @@ fn Backend.render_unit_batches(
             mut local_layout_env,
             build_profile,
             resolve_position: fn(site) {
-              lowering.resolve_position(declaration_table, file_table, site)
+              lowered.resolve_position(declaration_table, file_table, site)
             },
             is_worked_on: fn(package) { is_worked_on(package) },
             find_fragment: fn(called) {
@@ -653,7 +673,7 @@ fn Backend.build_executable_from_roots(
     declaration_table,
     all_sites,
     resolve_position: fn(site) {
-      lowering.resolve_position(declaration_table, file_table, site)
+      lowered.resolve_position(declaration_table, file_table, site)
     },
   )
 
@@ -871,12 +891,12 @@ fn Backend.make_incomplete_record(self, failure: diagnostics.Failure) -> TestRec
 public fn Backend.insert_lowered(
   mut self,
   item: own lowered.Item,
-  lowered_item: own lowering.LoweredItem,
+  lowered_item: own LoweredItem,
 ) {
   mut self.lowered_items.insert(own item, own lowered_item)
 }
 
-public fn Backend.lowered_entries(self) -> view Map[lowered.Item, lowering.LoweredItem] {
+public fn Backend.lowered_entries(self) -> view Map[lowered.Item, LoweredItem] {
   self.lowered_items
 }
 
@@ -1122,48 +1142,43 @@ fn order_initializers(declaration_table: names.DeclarationTable, units: List[Com
   })
 }
 
-fn Backend.trace_item(mut self, root_item: lowered.Item) -> List[emit_c.ReachableFragment]
+fn find_traced_links(lowered_items: Map[lowered.Item, LoweredItem], item: lowered.Item) -> Option[view lowered.Links]
+  views lowered_items
+{
+  match lowered_items.get(item) {
+    Some(Compiled(fragment)) => Some(fragment.links())
+    Some(Unfinished(_) | Stopped(_)) => match item {
+      Constant(constant, arguments) => match lowered_items.get(lowered.Item.Initializer(constant, arguments: arguments.copy())) {
+        Some(Compiled(fragment)) => Some(fragment.links())
+        _ => None
+      }
+      _ => None
+    }
+    None => None
+  }
+}
+
+fn Backend.trace_item(mut self, root_item: lowered.Item) -> List[lowered.Reached]
   uses Panic, RunForever
 {
   var visited: Set[lowered.Item] = Set.with_capacity(256)
   var queue: List[lowered.Item] = [root_item.copy()]
   var head: UInt64 = 0
   while head < queue.length() {
-    let item = queue[head]
+    let item = queue[head].copy()
     head += 1
-    if !visited.contains(item) {
-      mut visited.insert(item.copy())
+    if mut visited.insert_new(item.copy()) {
       mut self.ensure_lowered(item)
-      match self.lowered_items.get(item) {
-        Some(Compiled(fragment)) => mut queue.append_items(fragment.references())
-        Some(Unfinished(_) | Stopped(_)) => if item is Constant(constant, arguments) {
-          let initializer = lowered.Item.Initializer(constant, arguments: arguments.copy())
-          mut self.ensure_lowered(initializer)
-          if self.lowered_items.get(initializer) is Some(Compiled(fragment)) {
-            mut queue.append_items(fragment.references())
-          }
-        }
-        None => {}
+      if item is Constant(constant, arguments) && self.lowered_items.get(item) is Some(Unfinished(_) | Stopped(_)) {
+        mut self.ensure_lowered(lowered.Item.Initializer(constant, arguments: arguments.copy()))
+      }
+      if find_traced_links(self.lowered_items, item) is Some(links) {
+        mut queue.append_items(links.references)
       }
     }
   }
   let lowered_items = self.lowered_items
-  emit_c.trace_reachable(
-    [root_item.copy()],
-    lookup: fn(item) {
-      match lowered_items.get(item) {
-        Some(Compiled(fragment)) => Some(fragment)
-        Some(Unfinished(_) | Stopped(_)) => match item {
-          Constant(constant, arguments) => match lowered_items.get(lowered.Item.Initializer(constant, arguments: arguments.copy())) {
-            Some(Compiled(fragment)) => Some(fragment)
-            _ => None
-          }
-          _ => None
-        }
-        None => None
-      }
-    },
-  )
+  lowered.trace_reachable([root_item.copy()], lookup: fn(item) { find_traced_links(lowered_items, item) })
 }
 
 fn extend_way(way: mut List[names.DefinitionId], definition: names.DefinitionId) {
@@ -1227,23 +1242,19 @@ public fn Backend.trace_program(
       main,
       entry.chain,
     )
-    for failure_site in entry.failures {
-      let failure = match failure_site.failure {
-        Echo => UnshippableFailure.Echo
-        Todo => UnshippableFailure.Todo
-      }
-      let location = lowering.locate_in_file(
+    for unfinished_site in entry.unfinished {
+      let location = lowered.locate_in_file(
         self.file_table,
         self.lowering_context.declaration_table,
-        failure_site.site,
+        unfinished_site.site,
       )
-      var failure_way = way.copy()
-      extend_way(mut failure_way, failure_site.site.definition)
+      var unfinished_way = way.copy()
+      extend_way(mut unfinished_way, unfinished_site.site.definition)
       mut reports.push(
         Unshippable(
-          failure: failure,
+          unfinished: unfinished_site.unfinished,
           location: own location,
-          way: own failure_way,
+          way: own unfinished_way,
         ),
       )
     }
