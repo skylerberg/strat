@@ -1,0 +1,171 @@
+use mir.mir
+use mir.moves
+use pipeline
+use support.path
+use support.source
+use type_checker.interface
+use type_checker.names
+
+type OwnParameter(local: UInt64, origin: source.NodeId, name: String)
+
+fn list_own_parameters(body: mir.GraphBody) -> List[OwnParameter] {
+  body.parameters.filter_map(fn(local) {
+    if body.locals[local].kind is Source(local: Declared(origin, name), mode, ..)
+      && mode is Own {
+      Some(OwnParameter(local, origin, name: name.copy()))
+    } else {
+      None
+    }
+  })
+}
+
+fn find_root_local(place: mir.Place) -> Option[UInt64] {
+  match place.root {
+    Local(local) => Some(local)
+    Constant(..) | Literal(..) => None
+  }
+}
+
+fn mark_uses(place_uses: List[moves.Use], used_locals: mut Set[UInt64], owning_locals: mut Set[UInt64]) {
+  for place_use in place_uses {
+    if find_root_local(place_use.place) is Some(local) {
+      mut used_locals.insert(local)
+      let is_owning = place_use.moves
+        || place_use.passed is Some(Mut | Own)
+        || (place_use.operand is Some(Borrow(mode: Mut, ..)))
+      if is_owning {
+        mut owning_locals.insert(local)
+      }
+    }
+  }
+}
+
+fn mark_written(place: mir.Place, owning_locals: mut Set[UInt64]) {
+  if find_root_local(place) is Some(local) {
+    mut owning_locals.insert(local)
+  }
+}
+
+fn mark_statement_writes(statement: mir.GraphStatement, owning_locals: mut Set[UInt64]) {
+  match statement.kind {
+    Basic(Assign(target, value)) => {
+      mark_written(target, mut owning_locals)
+      if value is Lambda(captures, ..) {
+        for capture in captures {
+          if capture.is_modified {
+            mark_written(capture.place, mut owning_locals)
+          }
+        }
+      }
+    }
+    Basic(Call(destination: Some(target), ..)) => mark_written(target, mut owning_locals)
+    _ => {}
+  }
+}
+
+fn mark_terminator_writes(basic: mir.BasicBlock, owning_locals: mut Set[UInt64]) {
+  if basic.terminator is For(head) {
+    if head.iteration is Pull(cursor, ..) {
+      mark_written(cursor, mut owning_locals)
+    }
+    if head.elements is Some(elements)
+      && elements.element is SequenceElement(mode, ..)
+      && !(mode is Read)
+    {
+      mark_written(elements.collection, mut owning_locals)
+    }
+  }
+}
+
+fn list_needless_own_parameters(
+  analysis: moves.Analysis,
+  body: mir.GraphBody,
+  own_parameters: List[OwnParameter],
+) -> List[OwnParameter]
+  uses Panic
+{
+  var used_locals: Set[UInt64] = Set.with_capacity(8)
+  var owning_locals: Set[UInt64] = Set.with_capacity(8)
+  for basic in body.blocks {
+    for statement in basic.statements {
+      mark_uses(moves.list_statement_uses(analysis, statement), mut used_locals, mut owning_locals)
+      mark_statement_writes(statement, mut owning_locals)
+    }
+    mark_uses(moves.list_terminator_uses(analysis, basic), mut used_locals, mut owning_locals)
+    mark_terminator_writes(basic, mut owning_locals)
+  }
+  own_parameters.filter(fn(parameter) { used_locals.contains(parameter.local) && !owning_locals.contains(parameter.local) })
+}
+
+fn analyse_body_moves(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  body: mir.GraphBody,
+) -> moves.Analysis
+  uses Panic, RunForever
+{
+  moves.analyse_with(
+    body,
+    tracks: fn(_) { true },
+    find_passed: fn(_) { None },
+    is_moving: fn(operand_type) {
+      !interface.is_plain(interface_table, bounds, operand_type)
+    },
+  )
+}
+
+public fn check_needless_own(
+  frontend: pipeline.FrontendOutput,
+  mir_table: mut mir.MirTable,
+  packages: List[path.Package],
+) -> List[Finding]
+  uses Panic, RunForever
+{
+  let function_values = list_function_values(frontend.file_table, frontend.inferences)
+  var candidates: List[names.DefinitionId] = []
+  for function in list_written_definitions(frontend.declaration_table, packages) {
+    let declaration = frontend.declaration_table.read_declaration(function)
+    if
+      !is_function_kind(declaration.kind)
+        || has_fixed_parameters(frontend.declaration_table, function_values, declaration)
+        || interface.is_specification(frontend.interface_table.read_interface(function))
+    {
+      continue
+    }
+    if frontend.inferences.find_checked(function) is Some(checked)
+      && checked.form.kind is Function(parameters, body: Some(_), ..)
+      && parameters.any(fn(parameter) { parameter.mode is Own })
+    {
+      mut candidates.push(function)
+    }
+  }
+  lower_definitions(frontend, mut mir_table, candidates)
+  var findings: List[Finding] = []
+  for function in candidates {
+    if mir_table.find_body_part(function) is Some(Body(code)) && code.graph is Some(graph) {
+      let own_parameters = list_own_parameters(graph.body)
+      if own_parameters.is_empty() || graph_has_todo(graph) {
+        continue
+      }
+      let scope = interface.read_scope(frontend.interface_table, function)
+      let analysis = analyse_body_moves(
+        frontend.interface_table,
+        interface.Bounds.of_known(scope.bounds),
+        graph.body,
+      )
+      let function_name = frontend.declaration_table.show(function)
+      for parameter in list_needless_own_parameters(analysis, graph.body, own_parameters) {
+        mut findings.push(
+          Finding(
+            lint: Lint.NeedlessOwn,
+            source_path: read_source_path(frontend.file_table, frontend.declaration_table, function),
+            message: "`${function_name}` only reads `${parameter.name}`; remove `own` so callers keep ownership",
+            primary: Label(span: frontend.file_table.locate(function, node: parameter.origin), text: ""),
+            secondary: [],
+          ),
+        )
+      }
+    }
+  }
+  findings
+}

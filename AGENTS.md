@@ -178,11 +178,13 @@ the tools.
   inference. These tests load the standard library from disk, which needs
   `FileRead` and `Environment` granted to `packages`, and `probes` keeps
   that grant out of every other package.
-- **A probe loads only the standard library that it needs.** Where a few
-  small files of the `standard` package serve the claim, the probe gives
-  the package those files alone. Loading the whole library from disk costs
-  far more, most of it in declaring, resolving, and elaborating the
-  library.
+- **A probe adds no file to the `standard` package.** A probe is a
+  program in a package of its own that depends on the prebuilt standard
+  library. A rule that only code in `standard` can reach, such as the
+  obligation of a call of an intrinsic, is a unit test of the pass that
+  enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`. A file
+  added to `standard` makes the whole library the checked package, so the
+  probe declares the library and loads its MIR and prover trees again.
 - **A probe runs the pipeline once for each source.** Every run parses
   and declares the standard library again (reusing its resolutions,
   interfaces, and MIR from the shared probe database). A test that
@@ -195,10 +197,6 @@ the tools.
   checking, so a probe cannot compare two runs. A test of a result that is
   computed again after an edit is in the database tests of `pipeline`,
   such as `codegen_database.tests.strat`.
-- **A probe of unused definitions selects `package_passes`.** The compiler
-  reports unused definitions and unused parameters under
-  `Pass.PackageUsage`, which `fragment_passes` leaves out and
-  `package_passes` includes.
 - **A check of a package checks its dependencies' test files.**
   `strat check -C strat/driver` checks the tests of every
   package that the driver reaches, but not those of `probes`, which no
