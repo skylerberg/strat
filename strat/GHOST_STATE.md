@@ -149,7 +149,7 @@ that check guards the producer, and it runs in every compilation.
 | Definition | The prover |
 |---|---|
 | `Defined(body)` | Defines one function symbol for the definition, with the body as its definition |
-| `Abstract(ensures, witness, reason)` | Declares one function symbol for the definition and assumes its `ensures` of every call. In the definition's own proof, it first obliges the `ensures` of the witness for fresh arguments, so the assumptions have a model. Wherever else the prover runs the definition's code, such as a callee's body read for its cost, it assumes the `ensures` without the witness, which the definition's own proof checks. |
+| `Abstract(ensures, witness, reason)` | Declares one function symbol for the definition and assumes its `ensures` of every call. In the definition's own proof, it first obliges the `ensures` of the witness for fresh arguments, so the assumptions have a model. Wherever else the prover runs the definition's code, such as a constant's initializer read by another proof, it assumes the `ensures` without the witness, which the definition's own proof checks. |
 
 A function's symbol is the same at every call in the definition, so
 equal arguments give equal results, and `f(v) - f(v)` is zero.
@@ -245,7 +245,7 @@ the prover's handling as probes.
 
 | Question | Decision |
 |---|---|
-| When an abstract function's witness is obliged | In the definition's own proof, when the prover enters its tree: a function's body, a constant's initializer, a default, or a law proof. Elsewhere, such as a callee's body read for its cost or a constant's value read by another proof, the `ensures` are assumed without it. |
+| When an abstract function's witness is obliged | In the definition's own proof, when the prover enters its tree: a function's body, a constant's initializer, a default, or a law proof. Elsewhere, such as a constant's value read by another proof, the `ensures` are assumed without it. |
 | A ghost function whose definition or `ensures` reads a value that its parameters do not determine | Unsupported, as the construct `GhostFunctionDefinition`, since it cannot be one symbol for the definition |
 | What a failed generated invariant says | The check's message, plus the moment, as a written invariant's message has: "It is a loop invariant, which must hold on entry to the loop." |
 | What a failed written choice or abstract witness says | `AssertionMayFail`, quoting the condition or the witness. No source produces either yet. |
