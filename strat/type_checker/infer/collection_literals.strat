@@ -1,0 +1,621 @@
+use standard_library.well_known
+use support.language
+use syntax
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type CheckedInterpolation(expression: syntax.Node[syntax.Expression], value_type: types.Type)
+
+type CheckedItem(expression: syntax.Node[syntax.Expression], actual: types.Type)
+
+fn resolve_literal_target(
+  unifier: Unifier,
+  interface_table: interface.InterfaceTable,
+  collection: types.Type,
+  trait_reference: types.TraitReference,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  match collection {
+    Declared(..) | Primitive(_) | Array(..) | Storage(_) | Shared(_) | GenericParameter(_) | Projection(..) =>
+      if state_find_evidence(unifier, interface_table, value_type: collection, trait_reference: trait_reference) is Some(_) {
+        Some(collection.copy())
+      } else if state_find_evidence(
+        unifier,
+        interface_table,
+        value_type: collection,
+        trait_reference: trait_reference,
+        checks_conditions: false,
+      ) is Some(Evidence(_)) {
+        Some(types.erase_views(collection))
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+fn record_literal_conversion(
+  tables: mut Tables,
+  solver: mut SolverState,
+  interface_table: interface.InterfaceTable,
+  value: syntax.Node[syntax.Expression],
+  elements: LiteralElements,
+  collection: types.Type,
+  trait_reference: types.TraitReference,
+  method_item: well_known.Method,
+) -> Result[Unit, Stopped]
+  uses Panic, RunForever
+{
+  elaborate(
+    mut tables.elaborations,
+    value.id,
+    Elaboration.ConvertedLiteral(
+      elements: elements.copy(),
+      call: make_method_call(
+        trait_reference,
+        method_item,
+        self_type: collection,
+        callee_result: collection,
+        arguments: [],
+      ),
+    ),
+  )
+  require_trait(
+    mut solver.diagnostics,
+    mut solver.unifier,
+    mut solver.goals,
+    interface_table,
+    Cause.MethodCall(origin: core.Origin.Written(node_id: value.id)),
+    subject: collection,
+    trait_reference: trait_reference,
+  )
+}
+
+fn check_string_literal(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  literal: syntax.Node[syntax.StringLiteral],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  var interpolations: List[CheckedInterpolation] = List.with_capacity(literal.syntax.rest.length())
+  for entry in literal.syntax.rest {
+    let interp_type = check_expression(mut state, program, env, entry.value, None)?
+    mut interpolations.push(CheckedInterpolation(expression: entry.value.copy(), value_type: own interp_type))
+  }
+  match literal.syntax.tag {
+    None => {
+      if !interpolations.is_empty() {
+        check_when_final(
+          state.solver.unifier.mode,
+          mut state.solver.final_type_checks,
+          FinalCheckKind.InterpolatedString(expression_id: value.id, interpolations: own interpolations),
+        )
+      }
+      Ok(types.string_type())
+    }
+    Some(tag) => match state.context.resolved.find_target(tag.last()) {
+      Some(Definition(kind: Type, definition: tag_path)) => {
+        let type_args = instantiate_type(
+          mut state.solver.diagnostics,
+          mut state.solver.unifier,
+          mut state.solver.goals,
+          mut state.solver.final_type_checks,
+          program.interfaces,
+          written: tag.last().id,
+          definition: tag_path,
+        )?
+        let tag_type = make_named_or_builtin_type(tag_path, type_args)
+        for interp in interpolations {
+          note_owned_value(
+            state.context.resolved,
+            state.tables.resolutions,
+            state.tables.types,
+            mut state.modes.places_without_keyword,
+            env,
+            interp.expression,
+          )
+        }
+        if expected is Some(expected_type) {
+          let _ = state_unify(mut state.solver.unifier, program.interfaces, left: tag_type, right: expected_type)
+        }
+        check_when_final(
+          state.solver.unifier.mode,
+          mut state.solver.final_type_checks,
+          FinalCheckKind.TaggedString(
+            expression_id: value.id,
+            literal_id: literal.id,
+            tag_type: tag_type.copy(),
+            interpolations: own interpolations,
+            env: env.copy(),
+          ),
+        )
+        Ok(own tag_type)
+      }
+      _ => Err(
+        fail(mut state.solver.diagnostics, inference_diagnostics.InferenceDiagnostic.TagNotAType(origin: tag.last().id)),
+      )
+    }
+  }
+}
+
+fn check_owned_element(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  expected: types.Type,
+) -> Result[Unit, Stopped]
+  uses Panic, RunForever
+{
+  let actual = check_expression(mut state, program, env, value, Some(expected.copy()))?
+  infer_view_of_borrowed_place(
+    state.context.resolved,
+    state.tables,
+    mut state.solver,
+    program.interfaces,
+    env,
+    value,
+    actual,
+    expected,
+  )
+  coerce_expression(
+    mut state.tables,
+    mut state.solver.diagnostics,
+    mut state.solver.unifier,
+    mut state.solver.goals,
+    mut state.solver.capability_constraints,
+    program.interfaces,
+    env,
+    value,
+    actual,
+    expected,
+  )
+  note_owned_value(
+    state.context.resolved,
+    state.tables.resolutions,
+    state.tables.types,
+    mut state.modes.places_without_keyword,
+    env,
+    value,
+  )
+  Ok(Unit)
+}
+
+fn is_deferred_element(written: syntax.Node[syntax.Expression]) -> Bool {
+  match written.syntax {
+    If(..) | Match(..) | Block(_) | Lambda(..) => true
+    Parenthesized(inner) | Mode(inner, ..) => is_deferred_element(inner)
+    _ => false
+  }
+}
+
+fn could_match_viewable(
+  unifier: Unifier,
+  interface_table: interface.InterfaceTable,
+  viewed: types.Type,
+  actual: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let norm_viewed = state_normalize(unifier, interface_table, value_type: viewed)
+  let norm_actual = state_normalize(unifier, interface_table, value_type: actual)
+  match norm_actual {
+    Never | Hole => return true
+    Variable(index) => return unifier.domains.get(index) is None
+    _ => {}
+  }
+  let unwrapped_actual = match types.find_viewed(norm_actual) {
+    Some(inner) => own inner
+    None => match types.find_list_of_array(norm_actual) {
+      Some(list_type) => own list_type
+      None => norm_actual.copy()
+    }
+  }
+  match norm_viewed, unwrapped_actual {
+    Declared(definition: exp_path, arguments: exp_args), Declared(definition: act_path, arguments: act_args) if exp_path == act_path
+      && exp_args.length() == act_args.length() =>
+    {
+      for exp_arg, act_arg in exp_args.zip(act_args) {
+        let matched = match exp_arg, act_arg {
+          Type(left_type), Type(right_type) =>
+            could_match_viewable(unifier, interface_table, viewed: left_type, actual: right_type)
+          Value(_), Value(_) => true
+          _, _ => false
+        }
+        if !matched {
+          return false
+        }
+      }
+      true
+    }
+    Array(element: exp_inner, ..), Array(element: act_inner, ..) =>
+      could_match_viewable(unifier, interface_table, viewed: exp_inner, actual: act_inner)
+    Storage(element: exp_inner), Storage(element: act_inner) =>
+      could_match_viewable(unifier, interface_table, viewed: exp_inner, actual: act_inner)
+    Shared(element: exp_inner), Shared(element: act_inner) =>
+      could_match_viewable(unifier, interface_table, viewed: exp_inner, actual: act_inner)
+    View(inner: exp_inner), View(inner: act_inner) =>
+      could_match_viewable(unifier, interface_table, viewed: exp_inner, actual: act_inner)
+    Mut(inner: exp_inner), Mut(inner: act_inner) =>
+      could_match_viewable(unifier, interface_table, viewed: exp_inner, actual: act_inner)
+    AnonymousTuple(exp_elements), AnonymousTuple(act_elements) if exp_elements.length() == act_elements.length() => {
+      for exp_element, act_element in exp_elements.zip(act_elements) {
+        if !could_match_viewable(unifier, interface_table, viewed: exp_element, actual: act_element) {
+          return false
+        }
+      }
+      true
+    }
+    _, _ => types.erase_views(norm_viewed) == types.erase_views(unwrapped_actual)
+  }
+}
+
+fn check_owned_elements(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  values: List[syntax.Node[syntax.Expression]],
+  expected: types.Type,
+) -> Result[Unit, Stopped]
+  uses Panic, RunForever
+{
+  let expected_head = read_head(
+    mut state.solver.diagnostics,
+    mut state.solver.unifier,
+    mut state.solver.goals,
+    program.interfaces,
+    value_type: expected,
+  )
+  let Variable(undecided) = expected_head else {
+    for item in values {
+      check_owned_element(mut state, program, env, value: item, expected: expected)?
+    }
+    return Ok(Unit)
+  }
+  if values.is_empty() {
+    return Ok(Unit)
+  }
+  var deferred: List[syntax.Node[syntax.Expression]] = []
+  var direct: List[syntax.Node[syntax.Expression]] = []
+  for item in values {
+    if is_deferred_element(item) {
+      mut deferred.push(item.copy())
+    } else {
+      mut direct.push(item.copy())
+    }
+  }
+  var checked: List[CheckedItem] = List.with_capacity(direct.length())
+  for item in own direct {
+    let actual = check_expression(mut state, program, env, item, None)?
+    mut checked.push(CheckedItem(expression: own item, actual: own actual))
+  }
+  var view_candidate: Option[types.Type] = None
+  for entry in checked {
+    let normalized = state_normalize(state.solver.unifier, program.interfaces, value_type: entry.actual)
+    let candidate = if types.is_view(normalized) {
+      Some(own normalized)
+    } else {
+      find_view_of_borrowed_place(
+        state.context.resolved,
+        state.tables.resolutions,
+        state.tables.types,
+        state.solver.unifier,
+        program.interfaces,
+        env,
+        entry.expression,
+        actual: normalized,
+      )
+    }
+    if own candidate is Some(view_type) {
+      view_candidate = Some(own view_type)
+      break
+    }
+  }
+  if view_candidate is Some(view_type)
+    && view_satisfies_goals(state.solver.unifier, state.solver.goals, program.interfaces, undecided, view_type)
+  {
+    let stripped = types.strip_view(view_type)
+    if checked.all(fn(entry) {
+      could_match_viewable(state.solver.unifier, program.interfaces, viewed: stripped, actual: entry.actual)
+    }) {
+      let _ = state_unify(mut state.solver.unifier, program.interfaces, left: expected, right: view_type)
+    }
+  }
+  for entry in checked {
+    infer_view_of_borrowed_place(
+      state.context.resolved,
+      state.tables,
+      mut state.solver,
+      program.interfaces,
+      env,
+      entry.expression,
+      entry.actual,
+      expected,
+    )
+    coerce_expression(
+      mut state.tables,
+      mut state.solver.diagnostics,
+      mut state.solver.unifier,
+      mut state.solver.goals,
+      mut state.solver.capability_constraints,
+      program.interfaces,
+      env,
+      entry.expression,
+      entry.actual,
+      expected,
+    )
+    note_owned_value(
+      state.context.resolved,
+      state.tables.resolutions,
+      state.tables.types,
+      mut state.modes.places_without_keyword,
+      env,
+      entry.expression,
+    )
+  }
+  for item in deferred {
+    check_owned_element(mut state, program, env, value: item, expected: expected)?
+  }
+  Ok(Unit)
+}
+
+fn check_tuple_literal(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  items: List[syntax.Node[syntax.Expression]],
+  expected: Option[types.Type],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let expected_elements = match expected {
+    Some(expected_type) => match types.strip_view(
+      read_head(
+        mut state.solver.diagnostics,
+        mut state.solver.unifier,
+        mut state.solver.goals,
+        program.interfaces,
+        expected_type,
+      ),
+    ) {
+      AnonymousTuple(elements) if elements.length() == items.length() => Some(elements.copy())
+      _ => None
+    }
+    None => None
+  }
+  match expected_elements {
+    Some(elements) => {
+      for item, element in items.zip(elements) {
+        check_owned_element(mut state, program, env, value: item, expected: element)?
+      }
+      Ok(types.Type.AnonymousTuple(elements: elements.copy()))
+    }
+    None => {
+      var element_types: List[types.Type] = List.with_capacity(items.length())
+      for item in items {
+        let actual = check_expression(mut state, program, env, item, None)?
+        note_owned_value(
+          state.context.resolved,
+          state.tables.resolutions,
+          state.tables.types,
+          mut state.modes.places_without_keyword,
+          env,
+          item,
+        )
+        mut element_types.push(own actual)
+      }
+      Ok(types.Type.AnonymousTuple(elements: own element_types))
+    }
+  }
+}
+
+fn check_list_literal(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  items: List[syntax.Node[syntax.Expression]],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let from_elements = types.make_trait_reference(names.make_well_known_id(well_known.Item.FromElements), arguments: [])
+  let stripped_expected = match expected {
+    Some(expected_type) => Some(
+      types.strip_view(
+        read_head(
+          mut state.solver.diagnostics,
+          mut state.solver.unifier,
+          mut state.solver.goals,
+          program.interfaces,
+          expected_type,
+        ),
+      ),
+    )
+    None => None
+  }
+  if stripped_expected is Some(collection) {
+    match collection {
+      Declared(definition, arguments) if (names.is_well_known(well_known.Item.List, definition)
+        || names.is_well_known(well_known.Item.Sequence, definition)
+        || names.is_well_known(well_known.Item.FiniteSet, definition))
+        && arguments.length() == 1 =>
+        if arguments[0] is Type(element) {
+          check_owned_elements(mut state, program, env, values: items, expected: element)?
+          return Ok(collection.copy())
+        }
+      Array(element, count: array_count) => {
+        if array_count is Known(count) {
+          let matches_length = match language.big_integer_to_uint64(count) {
+            Some(n) => n == items.length()
+            None => false
+          }
+          if !matches_length {
+            report(
+              mut state.solver.diagnostics,
+              inference_diagnostics.InferenceDiagnostic.ArrayLength(
+                origin: value.id,
+                supplied: items.length(),
+                count: count.copy(),
+              ),
+            )
+          }
+        }
+        check_owned_elements(mut state, program, env, values: items, expected: element)?
+        return Ok(collection.copy())
+      }
+      _ => {}
+    }
+    if resolve_literal_target(state.solver.unifier, program.interfaces, collection, trait_reference: from_elements)
+      is Some(target)
+    {
+      let element = resolve_associated_type(
+        mut state.solver.diagnostics,
+        mut state.solver.unifier,
+        mut state.solver.goals,
+        program.interfaces,
+        target,
+        trait_reference: from_elements,
+        associated: well_known.Associated.FromElementsElement,
+        origin: core.Origin.Written(node_id: value.id),
+      )?
+      check_owned_elements(mut state, program, env, values: items, expected: element)?
+      record_literal_conversion(
+        mut state.tables,
+        mut state.solver,
+        program.interfaces,
+        value,
+        LiteralElements.ListElement(element: own element),
+        collection: target,
+        trait_reference: from_elements,
+        method_item: well_known.Method.FromElementsFromElements,
+      )?
+      return Ok(own target)
+    }
+  }
+  let element = make_fresh_type(mut state.solver.unifier)
+  check_owned_elements(mut state, program, env, values: items, expected: element)?
+  Ok(types.make_declared(names.make_well_known_id(well_known.Item.List), [own element]))
+}
+
+fn check_map_entries(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  entries: List[syntax.Entry],
+  key_type: types.Type,
+  value_type: types.Type,
+) -> Result[Unit, Stopped]
+  uses Panic, RunForever
+{
+  let key_head = read_head(mut state.solver.diagnostics, mut state.solver.unifier, mut state.solver.goals, program.interfaces, key_type)
+  let val_head = read_head(mut state.solver.diagnostics, mut state.solver.unifier, mut state.solver.goals, program.interfaces, value_type)
+  if key_head is Variable(_) || val_head is Variable(_) {
+    var keys: List[syntax.Node[syntax.Expression]] = List.with_capacity(entries.length())
+    var vals: List[syntax.Node[syntax.Expression]] = List.with_capacity(entries.length())
+    for entry in entries {
+      mut keys.push(entry.key.copy())
+      mut vals.push(entry.value.copy())
+    }
+    check_owned_elements(mut state, program, env, values: keys, expected: key_type)?
+    check_owned_elements(mut state, program, env, values: vals, expected: value_type)?
+  } else {
+    for entry in entries {
+      check_owned_element(mut state, program, env, value: entry.key, expected: key_type)?
+      check_owned_element(mut state, program, env, value: entry.value, expected: value_type)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_map_literal(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  entries: List[syntax.Entry],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let from_entries = types.make_trait_reference(names.make_well_known_id(well_known.Item.FromEntries), arguments: [])
+  let stripped_expected = match expected {
+    Some(expected_type) => Some(
+      types.strip_view(
+        read_head(
+          mut state.solver.diagnostics,
+          mut state.solver.unifier,
+          mut state.solver.goals,
+          program.interfaces,
+          expected_type,
+        ),
+      ),
+    )
+    None => None
+  }
+  if stripped_expected is Some(Declared(definition, arguments))
+    && names.is_well_known(well_known.Item.FiniteMap, definition)
+    && arguments.length() == 2
+  {
+    if arguments[0] is Type(key_type) && arguments[1] is Type(value_type) {
+      check_map_entries(mut state, program, env, entries, key_type, value_type)?
+      return Ok(types.Type.Declared(definition, arguments: arguments.copy()))
+    }
+  }
+  let map_type = match stripped_expected {
+    Some(collection) => match resolve_literal_target(state.solver.unifier, program.interfaces, collection, trait_reference: from_entries) {
+      Some(target) => own target
+      None => {
+        let fresh_key = make_fresh_type(mut state.solver.unifier)
+        let fresh_val = make_fresh_type(mut state.solver.unifier)
+        types.make_declared(names.make_well_known_id(well_known.Item.Map), [own fresh_key, own fresh_val])
+      }
+    }
+    None => {
+      let fresh_key = make_fresh_type(mut state.solver.unifier)
+      let fresh_val = make_fresh_type(mut state.solver.unifier)
+      types.make_declared(names.make_well_known_id(well_known.Item.Map), [own fresh_key, own fresh_val])
+    }
+  }
+  let origin = core.Origin.Written(node_id: value.id)
+  let key_type = resolve_associated_type(
+    mut state.solver.diagnostics,
+    mut state.solver.unifier,
+    mut state.solver.goals,
+    program.interfaces,
+    map_type,
+    trait_reference: from_entries,
+    associated: well_known.Associated.FromEntriesKey,
+    origin: origin,
+  )?
+  let value_type = resolve_associated_type(
+    mut state.solver.diagnostics,
+    mut state.solver.unifier,
+    mut state.solver.goals,
+    program.interfaces,
+    map_type,
+    trait_reference: from_entries,
+    associated: well_known.Associated.FromEntriesValue,
+    origin: origin,
+  )?
+  check_map_entries(mut state, program, env, entries, key_type, value_type)?
+  record_literal_conversion(
+    mut state.tables,
+    mut state.solver,
+    program.interfaces,
+    value,
+    LiteralElements.MapEntry(key: own key_type, value: own value_type),
+    collection: map_type,
+    trait_reference: from_entries,
+    method_item: well_known.Method.FromEntriesFromEntries,
+  )?
+  Ok(own map_type)
+}
