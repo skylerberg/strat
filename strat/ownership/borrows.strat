@@ -24,8 +24,6 @@ type BorrowedArgument(
   position: UInt64,
 )
 
-type ViewArgument(position: UInt64, views: List[state.View], origin: core.Origin)
-
 fn modifies_through_captures(argument: BorrowedArgument) -> Bool {
   match argument.access {
     ModifiedByLambda | ModifyingFunction => true
@@ -39,15 +37,10 @@ fn list_aliased_places(
   target: place.Place,
 ) -> List[place.Place] {
   if scope.aliases_place(target.root) {
-    if borrow_state.views.get(target.root) is Some(known) && !known.is_empty() {
-      var aliased: List[place.Place] = []
-      for view_value in known {
-        mut aliased.push(view_value.place().append_steps(target.steps))
-      }
-      return aliased
-    }
+    borrow_state.list_aliased_places(target)
+  } else {
+    [target.copy()]
   }
-  [target.copy()]
 }
 
 fn list_viewed_places(
@@ -116,26 +109,6 @@ fn list_covering_loans(
   covering
 }
 
-fn find_covering_mut_borrow(
-  liveness: moves.Liveness,
-  point: ProgramPoint,
-  borrow_state: state.BorrowState,
-  target: place.Place,
-) -> Option[place.Root]
-  uses Panic
-{
-  for holder, borrows in borrow_state.mut_borrows {
-    if holder != target.root && is_holder_live(liveness, point, holder) {
-      for borrow in borrows {
-        if !borrow.borrowed.is_disjoint_from(target) {
-          return Some(holder)
-        }
-      }
-    }
-  }
-  None
-}
-
 fn report_mut_borrow_conflict(
   interfaces: interface.InterfaceTable,
   scope: BodyScope,
@@ -184,7 +157,10 @@ fn check_use_against_loans(
       return true
     }
   }
-  if find_covering_mut_borrow(liveness, point, borrow_state, target) is Some(holder) {
+  if borrow_state.find_covering_mut_borrow(
+    target,
+    is_holder_live: fn(holder) { is_holder_live(liveness, point, holder) },
+  ) is Some(holder) {
     mut reported_use_origins.insert(origin)
     report_mut_borrow_conflict(interfaces, scope, mut output, origin, target, holder, verb: diagnostics.Verb.BeUsed)
     return true
@@ -223,7 +199,10 @@ fn check_mutations_against_state(
     }
   }
   for target in places {
-    if find_covering_mut_borrow(liveness, point, borrow_state, target) is Some(holder) {
+    if borrow_state.find_covering_mut_borrow(
+      target,
+      is_holder_live: fn(holder) { is_holder_live(liveness, point, holder) },
+    ) is Some(holder) {
       report_mut_borrow_conflict(interfaces, scope, mut output, origin, target, holder, verb)
       return
     }
@@ -237,34 +216,26 @@ fn check_mutations_against_state(
     )
     return
   }
-  for holder, views in borrow_state.views {
-    let in_use = match holder {
-      Local(id) if scope.is_temporary(id) => false
-      Local(id) if !scope.outlives_body(place.Place.of_local(id)) =>
-        liveness.is_live_after(point.block, step: point.step, local: id.index)
-      Local(_) | Constant(_) | Environment => true
-    }
-    if in_use {
-      for target in places {
-        let overlaps_view = views.any(fn(view_value) {
-          match view_value {
-            CopyOfViewIn(_) => false
-            BorrowOf(_) | CaptureOf(_) => !view_value.place().is_disjoint_from(target)
-          }
-        })
-        if overlaps_view {
-          mut output.record_loan(
-            diagnostics.LoanDiagnostic.MutatedWhileViewed(
-              origin: origin.node(),
-              place: scope.format_place(interfaces, target),
-              verb: verb,
-              holder: scope.format_root(holder),
-            ),
-          )
-          break
-        }
+  let view_conflicts = borrow_state.list_viewing_conflicts(
+    targets: places,
+    is_holder_in_use: fn(holder) {
+      match holder {
+        Local(id) if scope.is_temporary(id) => false
+        Local(id) if !scope.outlives_body(place.Place.of_local(id)) =>
+          liveness.is_live_after(point.block, step: point.step, local: id.index)
+        Local(_) | Constant(_) | Environment => true
       }
-    }
+    },
+  )
+  for conflict in view_conflicts {
+    mut output.record_loan(
+      diagnostics.LoanDiagnostic.MutatedWhileViewed(
+        origin: origin.node(),
+        place: scope.format_place(interfaces, conflict.target),
+        verb: verb,
+        holder: scope.format_root(conflict.holder),
+      ),
+    )
   }
 }
 
@@ -382,75 +353,6 @@ fn check_access(
   }
 }
 
-fn find_mut_borrows_overlap(
-  output: mut CheckOutput,
-  held_mut_borrows: Map[place.Root, Set[state.MutBorrow]],
-  first: place.Place,
-  second: place.Place,
-) -> Bool {
-  if first.root == second.root {
-    return false
-  }
-  if held_mut_borrows.get(second.root) is Some(borrows) {
-    for borrow in borrows {
-      if mut output.check_overlap(first, second: borrow.borrowed) {
-        return true
-      }
-    }
-  }
-  if held_mut_borrows.get(first.root) is Some(borrows) {
-    for borrow in borrows {
-      if mut output.check_overlap(first: borrow.borrowed, second: second) {
-        return true
-      }
-    }
-  }
-  false
-}
-
-fn find_mut_operand_conflict(
-  output: mut CheckOutput,
-  held_mut_borrows: Map[place.Root, Set[state.MutBorrow]],
-  first_sources: List[state.MutBorrowSource],
-  second_sources: List[state.MutBorrowSource],
-) -> Option[place.Place] {
-  for first_source in first_sources {
-    for second_source in second_sources {
-      match first_source, second_source {
-        Reborrow(first), Reborrow(second) => {
-          if first.borrowed.root == second.borrowed.root {
-            if mut output.check_overlap(first: first.borrowed, second: second.borrowed) {
-              return Some(second.borrowed.copy())
-            }
-          } else if find_mut_borrows_overlap(mut output, held_mut_borrows, first.borrowed, second.borrowed) {
-            return Some(second.borrowed.copy())
-          }
-        }
-        Reborrow(first), InheritOf(second_root) => {
-          if held_mut_borrows.get(second_root) is Some(borrows) {
-            for borrow in borrows {
-              if mut output.check_overlap(first: first.borrowed, second: borrow.borrowed) {
-                return Some(borrow.borrowed.copy())
-              }
-            }
-          }
-        }
-        InheritOf(first_root), Reborrow(second) => {
-          if held_mut_borrows.get(first_root) is Some(borrows) {
-            for borrow in borrows {
-              if mut output.check_overlap(first: borrow.borrowed, second: second.borrowed) {
-                return Some(second.borrowed.copy())
-              }
-            }
-          }
-        }
-        InheritOf(_), InheritOf(_) => {}
-      }
-    }
-  }
-  None
-}
-
 fn check_rvalue_mut_conflicts(
   type_facts: mut facts.TypeFacts,
   interfaces: interface.InterfaceTable,
@@ -481,11 +383,10 @@ fn check_rvalue_mut_conflicts(
   }
   for first_index in 0..mut_operands.length() {
     for second_index in (first_index + 1)..mut_operands.length() {
-      if find_mut_operand_conflict(
-        mut output,
-        borrow_state.mut_borrows,
+      if borrow_state.find_mut_operand_conflict(
         mut_operands[first_index].sources,
         mut_operands[second_index].sources,
+        check_overlap: fn(first, second) modifies output { mut output.check_overlap(first, second) },
       ) is Some(conflict) {
         mut output.record_loan(
           diagnostics.LoanDiagnostic.ConflictingLoan(
@@ -515,7 +416,7 @@ fn report_dangling_view(
   uses Panic
 {
   for view_value in views {
-    if scope.lifetime_ends_at_return(borrow_state.mut_borrows, view_value) {
+    if scope.lifetime_ends_at_return(borrow_state, view_value) {
       let viewed_place = view_value.place()
       let viewed = match viewed_place.root {
         Environment => diagnostics.DanglingView.CapturedVariables
@@ -629,54 +530,23 @@ fn check_store(
   }
 }
 
-fn find_viewing_holder(
+fn is_viewing_holder_live(
   scope: BodyScope,
   liveness: moves.Liveness,
   point: ProgramPoint,
-  borrow_state: state.BorrowState,
-  root: place.Root,
-  is_owner: Bool,
-) -> Option[place.Root]
+  holder: place.Root,
+) -> Bool
   uses Panic
 {
-  for holder, views in borrow_state.views {
-    let is_live = match holder {
-      Local(holder_id) if scope.is_temporary(holder_id) =>
-        !scope.returned_temporaries.contains(holder_id)
-          && liveness.is_live_after(point.block, step: point.step, local: holder_id.index)
-      Local(holder_id) =>
-        liveness.is_live_after(point.block, step: point.step, local: holder_id.index)
-          && !scope.outlives_body(place.Place.of_local(holder_id))
-      Constant(_) | Environment => false
-    }
-    if is_live
-      && views.any(fn(view_value) {
-        if is_owner { view_value.is_borrow_of_root(root) } else { view_value.is_capture_of_root(root) }
-      })
-    {
-      return Some(holder)
-    }
+  match holder {
+    Local(holder_id) if scope.is_temporary(holder_id) =>
+      !scope.returned_temporaries.contains(holder_id)
+        && liveness.is_live_after(point.block, step: point.step, local: holder_id.index)
+    Local(holder_id) =>
+      liveness.is_live_after(point.block, step: point.step, local: holder_id.index)
+        && !scope.outlives_body(place.Place.of_local(holder_id))
+    Constant(_) | Environment => false
   }
-  None
-}
-
-fn find_borrowing_holder(
-  liveness: moves.Liveness,
-  point: ProgramPoint,
-  borrow_state: state.BorrowState,
-  root: place.Root,
-) -> Option[place.Root]
-  uses Panic
-{
-  for holder, borrows in borrow_state.mut_borrows {
-    if holder != root
-      && is_holder_live(liveness, point, holder)
-      && borrows.any(fn(borrow) { borrow.borrowed.root == root })
-    {
-      return Some(holder)
-    }
-  }
-  None
 }
 
 fn check_end_scopes(
@@ -700,7 +570,11 @@ fn check_end_scopes(
     let end_origin = info.origin
     let is_owner = scope.binding_mode(root) is Own
     if !reported_owners.contains(end_origin)
-      && find_viewing_holder(scope, liveness, point, borrow_state, root, is_owner) is Some(holder)
+      && borrow_state.find_viewing_holder(
+        root,
+        captures_only: !is_owner,
+        is_holder_live: fn(holder) { is_viewing_holder_live(scope, liveness, point, holder) },
+      ) is Some(holder)
     {
       mut reported_owners.insert(end_origin)
       let holder_name = scope.find_holder_name(holder)
@@ -732,7 +606,10 @@ fn check_end_scopes(
     }
     if is_owner
       && !reported_owners.contains(end_origin)
-      && find_borrowing_holder(liveness, point, borrow_state, root) is Some(holder)
+      && borrow_state.find_borrowing_holder(
+        root,
+        is_holder_live: fn(holder) { is_holder_live(liveness, point, holder) },
+      ) is Some(holder)
     {
       mut reported_owners.insert(end_origin)
       mut output.record_escape(
@@ -777,7 +654,11 @@ fn check_argument_pair_overlap(
         }
       }
     }
-    if find_mut_borrows_overlap(mut output, borrow_state.mut_borrows, exclusive, other_arg.place) {
+    if borrow_state.find_mut_borrows_overlap(
+      exclusive,
+      other_arg.place,
+      check_overlap: fn(first, second) modifies output { mut output.check_overlap(first, second) },
+    ) {
       mut output.record_loan(
         diagnostics.LoanDiagnostic.ArgumentsOverlap(
           range: definition.cover_with_mode_keyword(report_origin),
@@ -793,21 +674,8 @@ fn check_argument_pair_overlap(
   false
 }
 
-fn check_call_overlaps(
-  definition: DefinitionContext,
-  scope: BodyScope,
-  type_facts: mut facts.TypeFacts,
-  output: mut CheckOutput,
-  interfaces: interface.InterfaceTable,
-  reported_use_origins: Set[core.Origin],
-  borrow_state: state.BorrowState,
-  call_origin: core.Origin,
-  summary: CallSummary,
-)
-  uses Panic, RunForever
-{
-  var borrowed_arguments: List[BorrowedArgument] = []
-  var view_arguments: List[ViewArgument] = []
+fn collect_borrowed_arguments(summary: CallSummary) -> List[BorrowedArgument] {
+  var borrowed: List[BorrowedArgument] = []
   for arg in summary.arguments {
     let Some(argument_origin) = arg.origin else {
       continue
@@ -818,7 +686,7 @@ fn check_call_overlaps(
       } else {
         diagnostics.ArgumentAccess.PassedMut
       }
-      mut borrowed_arguments.push(
+      mut borrowed.push(
         BorrowedArgument(
           place: tracked.copy(),
           modified: arg.modified.copy(),
@@ -829,7 +697,7 @@ fn check_call_overlaps(
       )
     }
     for fn_place in arg.modifying_functions {
-      mut borrowed_arguments.push(
+      mut borrowed.push(
         BorrowedArgument(
           place: fn_place.copy(),
           modified: [fn_place.copy()],
@@ -839,27 +707,22 @@ fn check_call_overlaps(
         ),
       )
     }
-    if arg.is_view {
-      let reach = access_operand(
-        mut type_facts,
-        interfaces,
-        scope,
-        borrow_state,
-        is_use_by_reference: !(arg.mode is Own),
-        operand: arg.value,
-      )
-      var filtered: List[state.View] = match own reach {
-        PlaceOf(BorrowOf(viewed)) if arg.borrowed_place is Some(borrowed_place) && borrowed_place == viewed => []
-        other => own other.resolve_views(scope, borrow_state)
-      }
-      mut filtered.retain(fn(view_value) { !scope.is_modifying_function(view_value.place()) })
-      if !filtered.is_empty() {
-        mut view_arguments.push(
-          ViewArgument(position: arg.position, views: own filtered, origin: argument_origin),
-        )
-      }
-    }
   }
+  borrowed
+}
+
+fn check_mut_argument_overlaps(
+  definition: DefinitionContext,
+  scope: BodyScope,
+  output: mut CheckOutput,
+  interfaces: interface.InterfaceTable,
+  reported_use_origins: Set[core.Origin],
+  borrow_state: state.BorrowState,
+  call_origin: core.Origin,
+  borrowed_arguments: List[BorrowedArgument],
+)
+  uses Panic
+{
   for first_index in 0..borrowed_arguments.length() {
     let first = borrowed_arguments[first_index]
     for second_index in (first_index + 1)..borrowed_arguments.length() {
@@ -898,11 +761,28 @@ fn check_call_overlaps(
       }
     }
   }
-  for argument in view_arguments {
-    if reported_use_origins.contains(argument.origin) {
+}
+
+fn check_view_argument_overlaps(
+  definition: DefinitionContext,
+  scope: BodyScope,
+  output: mut CheckOutput,
+  interfaces: interface.InterfaceTable,
+  reported_use_origins: Set[core.Origin],
+  call_origin: core.Origin,
+  summary: CallSummary,
+  borrowed_arguments: List[BorrowedArgument],
+)
+  uses Panic
+{
+  for argument in summary.arguments {
+    let Some(argument_origin) = argument.origin else {
       continue
     }
-    let viewed = argument.views.filter_map(fn(view_value) {
+    if argument.overlap_views.is_empty() || reported_use_origins.contains(argument_origin) {
+      continue
+    }
+    let viewed = argument.overlap_views.filter_map(fn(view_value) {
       match view_value {
         CopyOfViewIn(_) => None
         BorrowOf(_) | CaptureOf(_) => Some(view_value.place().copy())
@@ -917,7 +797,7 @@ fn check_call_overlaps(
               reported_argument = true
               mut output.record_loan(
                 diagnostics.LoanDiagnostic.ViewArgumentOverlap(
-                  range: definition.cover_with_mode_keyword(argument.origin),
+                  range: definition.cover_with_mode_keyword(argument_origin),
                   passed: scope.format_place(interfaces, modified),
                   access: passed.access,
                   call: call_origin.node(),
@@ -929,6 +809,41 @@ fn check_call_overlaps(
       }
     }
   }
+}
+
+fn check_call_overlaps(
+  definition: DefinitionContext,
+  scope: BodyScope,
+  output: mut CheckOutput,
+  interfaces: interface.InterfaceTable,
+  reported_use_origins: Set[core.Origin],
+  borrow_state: state.BorrowState,
+  call_origin: core.Origin,
+  summary: CallSummary,
+)
+  uses Panic
+{
+  let borrowed_arguments = collect_borrowed_arguments(summary)
+  check_mut_argument_overlaps(
+    definition,
+    scope,
+    mut output,
+    interfaces,
+    reported_use_origins,
+    borrow_state,
+    call_origin,
+    borrowed_arguments,
+  )
+  check_view_argument_overlaps(
+    definition,
+    scope,
+    mut output,
+    interfaces,
+    reported_use_origins,
+    call_origin,
+    summary,
+    borrowed_arguments,
+  )
 }
 
 fn check_call_owned_functions(
@@ -983,15 +898,13 @@ fn check_call_owned_functions(
 
 fn is_view_permitted(
   scope: BodyScope,
-  held_mut_borrows: Map[place.Root, Set[state.MutBorrow]],
+  borrow_state: state.BorrowState,
   allowed: List[types.Viewed],
   view_value: state.View,
 ) -> Bool {
   let viewed = view_value.place()
-  if view_value is BorrowOf(_) {
-    if held_mut_borrows.get(viewed.root) is Some(borrows) && !borrows.is_empty() {
-      return true
-    }
+  if view_value is BorrowOf(_) && borrow_state.has_mut_borrows(viewed.root) {
+    return true
   }
   match viewed.root {
     Constant(_) => true
@@ -1064,7 +977,7 @@ fn check_return_escapes(
     }
     if !is_dangling && !reported_impl && allowed_views is Some(allowed) {
       for view_value in resolved {
-        if !is_view_permitted(scope, borrow_state.mut_borrows, allowed, view_value) {
+        if !is_view_permitted(scope, borrow_state, allowed, view_value) {
           mut output.record_contract(
             diagnostics.ContractDiagnostic.UndeclaredView(
               origin: located,
@@ -1143,7 +1056,6 @@ fn check_and_transfer_statement(
     check_call_overlaps(
       definition,
       scope,
-      mut type_facts,
       mut output,
       tables.interfaces,
       reported_use_origins,
@@ -1151,7 +1063,7 @@ fn check_and_transfer_statement(
       origin,
       summary,
     )
-    for store in list_call_stores(definition.package, mut type_facts, tables, scope, borrow_state, called, summary) {
+    for store in list_call_stores(mut type_facts, tables, scope, borrow_state, called, summary) {
       check_store(scope, body_kind, mut type_facts, mut output, tables.interfaces, borrow_state, origin, store.place, store.views)
       mut borrow_state.add_views(store.place.root, own store.views)
     }
