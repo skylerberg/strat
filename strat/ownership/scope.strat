@@ -1,0 +1,386 @@
+use mir.mir
+use ownership.diagnostics
+use ownership.place
+use support.diagnostic
+use support.language
+use support.path
+use support.source
+use type_checker.core
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type DefinitionContext(
+  package: path.Package,
+  mode_keywords: Map[source.NodeId, source.NodeId],
+  places_without_keyword: Map[source.NodeId, language.Mode],
+)
+
+fn DefinitionContext.create(
+  package: own path.Package,
+  places_without_keyword: List[infer.PlaceWithoutKeyword],
+  mode_keywords: List[infer.ModeKeyword],
+) -> DefinitionContext {
+  var keyword_map: Map[source.NodeId, source.NodeId] = Map.with_capacity(mode_keywords.length())
+  for entry in mode_keywords {
+    mut keyword_map.insert(entry.expression_id, entry.keyword_id)
+  }
+  var missing_map: Map[source.NodeId, language.Mode] = Map.with_capacity(
+    places_without_keyword.length(),
+  )
+  for entry in places_without_keyword {
+    mut missing_map.insert(entry.node_id, entry.mode)
+  }
+  DefinitionContext(
+    package: own package,
+    mode_keywords: own keyword_map,
+    places_without_keyword: own missing_map,
+  )
+}
+
+fn DefinitionContext.cover_with_mode_keyword(
+  self,
+  origin: core.Origin,
+) -> diagnostic.NodeRange[source.NodeId] {
+  let node_id = origin.node()
+  match self.mode_keywords.get(node_id) {
+    Some(written) => diagnostic.make_node_range(written, rest: [node_id])
+    None => diagnostic.make_node_range(node_id)
+  }
+}
+
+fn DefinitionContext.missing_keyword(self, origin: core.Origin) -> Option[language.Mode] {
+  self.places_without_keyword.get(origin.node())
+}
+
+type BodyKind =
+  | FunctionBody(callee: names.DefinitionId, implements_capability: Bool)
+  | ConstantBody
+  | LambdaBody
+  | NonReturningBody
+
+fn BodyKind.checks_return_escapes(self) -> Bool {
+  match self {
+    FunctionBody(..) | ConstantBody | LambdaBody => true
+    NonReturningBody => false
+  }
+}
+
+fn BodyKind.checks_return_reinitialization(self) -> Bool {
+  match self {
+    FunctionBody(..) | ConstantBody => true
+    LambdaBody | NonReturningBody => false
+  }
+}
+
+fn BodyKind.is_constant(self) -> Bool {
+  self is ConstantBody
+}
+
+fn BodyKind.implements_capability(self) -> Bool {
+  match self {
+    FunctionBody(implements_capability, ..) => implements_capability
+    ConstantBody | LambdaBody | NonReturningBody => false
+  }
+}
+
+fn BodyKind.callee(self) -> Option[names.DefinitionId] {
+  match self {
+    FunctionBody(callee, ..) => Some(callee)
+    ConstantBody | LambdaBody | NonReturningBody => None
+  }
+}
+
+fn BodyKind.dangling_return_act(self) -> diagnostics.DanglingAct {
+  match self {
+    ConstantBody => diagnostics.DanglingAct.Is
+    FunctionBody(..) | LambdaBody | NonReturningBody => diagnostics.DanglingAct.Returns
+  }
+}
+
+type OwnedScrutinee(scrutinee: diagnostics.Root, is_part: Bool)
+  derives Equal
+
+type BodyScope(
+  parameters: Set[core.Local],
+  captures: Set[core.Local],
+  binding_modes: Map[core.Local, language.Mode],
+  origins: Map[core.Local, core.Origin],
+  types: Map[core.Local, types.Type],
+  literal_views: Set[core.Local],
+  owned_scrutinees: Map[core.Local, OwnedScrutinee],
+)
+
+fn all_projections_are_fields(projections: List[mir.Projection]) -> Bool {
+  projections.all(fn(projection) {
+    match projection {
+      Field(_) | TupleElement(_) | VariantField(..) => true
+      Element(..) | Range(..) | Deref => false
+    }
+  })
+}
+
+fn note_owned_scrutinee(
+  binding_modes: Map[core.Local, language.Mode],
+  origins: Map[core.Local, core.Origin],
+  owned_scrutinees: mut Map[core.Local, OwnedScrutinee],
+  body: mir.GraphBody,
+  bound: UInt64,
+  viewed: mir.Place,
+)
+  uses Panic
+{
+  if bound >= body.locals.length() {
+    Panic.crash("compiler bug in Ownership: local ${bound} is out of range")
+  }
+  let bound_info = body.locals[bound]
+  match bound_info.kind, viewed.root {
+    Source(local: binding, mode: Read, is_binding: true, ..), Local(scrutinee_local) if bound_info.is_bound_from_a_local && !body.captures.contains(scrutinee_local) && scrutinee_local < body.locals.length() => {
+      match body.locals[scrutinee_local].kind {
+        Source(local: scrutinee, ..) if binding_modes.get(scrutinee) is Some(Own) && all_projections_are_fields(viewed.projections) => {
+          let scrutinee_root = place.Root.Local(local: scrutinee.copy()).to_diagnostic(origins)
+          mut owned_scrutinees.insert(
+            binding.copy(),
+            OwnedScrutinee(
+              scrutinee: own scrutinee_root,
+              is_part: !viewed.projections.is_empty(),
+            ),
+          )
+        }
+        Source(..) | Temporary | Alias => {}
+      }
+    }
+    _, _ => {}
+  }
+}
+
+fn BodyScope.collect(
+  body: mir.GraphBody,
+  enclosing_scrutinees: Map[core.Local, OwnedScrutinee] = [:],
+) -> BodyScope
+  uses Panic
+{
+  var origins: Map[core.Local, core.Origin] = Map.with_capacity(body.locals.length())
+  var binding_modes: Map[core.Local, language.Mode] = Map.with_capacity(body.locals.length())
+  var local_types: Map[core.Local, types.Type] = Map.with_capacity(body.locals.length())
+  var literal_views: Set[core.Local] = Set.with_capacity(4)
+  var owned_scrutinees: Map[core.Local, OwnedScrutinee] = Map.with_capacity(4)
+
+  for info in body.locals {
+    match info.kind {
+      Source(local: core_local, ..) => mut origins.insert(core_local.copy(), info.origin)
+      Temporary | Alias => {}
+    }
+    match info.kind {
+      Source(local: core_local, mode, is_binding: true, ..) => {
+        let effective_mode = if types.is_mut(info.local_type) {
+          language.Mode.Mut
+        } else {
+          mode
+        }
+        mut binding_modes.insert(core_local.copy(), effective_mode)
+        mut local_types.insert(core_local.copy(), info.local_type.copy())
+      }
+      Source(..) | Temporary | Alias => {}
+    }
+  }
+
+  var parameters: Set[core.Local] = Set.with_capacity(body.parameters.length())
+  for local in body.parameters {
+    if body.locals[local].kind is Source(local: core_local, ..) {
+      mut parameters.insert(core_local.copy())
+    }
+  }
+
+  var captures: Set[core.Local] = Set.with_capacity(body.captures.length())
+  for local in body.captures {
+    if body.locals[local].kind is Source(local: core_local, ..) {
+      mut captures.insert(core_local.copy())
+      if enclosing_scrutinees.get(core_local) is Some(scrutinee) {
+        mut owned_scrutinees.insert(core_local.copy(), scrutinee.copy())
+      }
+    }
+  }
+
+  for basic in body.blocks {
+    for statement in basic.statements {
+      match statement.kind {
+        Basic(Assign(target, value: Operand(Borrow(place: borrowed, mode, ..)))) if target.projections.is_empty() => {
+          match target.root {
+            Local(local) => match borrowed.root {
+              Literal(..) if local < body.locals.length() => match body.locals[local].kind {
+                Source(local: core_local, is_binding: true, ..) =>
+                  mut literal_views.insert(core_local.copy())
+                Source(is_binding: false, ..) | Temporary | Alias => {}
+              }
+              _ if mode is Read =>
+                note_owned_scrutinee(
+                  binding_modes,
+                  origins,
+                  mut owned_scrutinees,
+                  body,
+                  bound: local,
+                  viewed: borrowed,
+                )
+              _ => {}
+            }
+            Constant(..) | Literal(..) => {}
+          }
+        }
+        Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+      }
+    }
+  }
+
+  BodyScope(
+    parameters: own parameters,
+    captures: own captures,
+    binding_modes: own binding_modes,
+    origins: own origins,
+    types: own local_types,
+    literal_views: own literal_views,
+    owned_scrutinees: own owned_scrutinees,
+  )
+}
+
+fn BodyScope.binding_mode(self, root: place.Root) -> language.Mode {
+  match root {
+    Constant(_) => language.Mode.Read
+    Environment | Temporary(_) => language.Mode.Own
+    Local(local) => match self.binding_modes.get(local) {
+      Some(mode) => mode
+      None => language.Mode.Own
+    }
+  }
+}
+
+fn BodyScope.aliases_place(self, root: place.Root) -> Bool {
+  match root {
+    Local(local) =>
+      !(local is SelfLocal)
+        && !self.parameters.contains(local)
+        && !self.captures.contains(local)
+        && !(self.binding_mode(root) is Own)
+    Temporary(_) | Constant(_) | Environment => false
+  }
+}
+
+fn BodyScope.outlives_body(self, target: place.Place) -> Bool {
+  self.binding_mode(target.root) is Mut
+    && match target.root {
+      Local(local) =>
+        local is SelfLocal
+          || self.parameters.contains(local)
+          || self.captures.contains(local)
+      Temporary(_) | Constant(_) | Environment => false
+    }
+}
+
+fn BodyScope.lifetime_ends_at_return(
+  self,
+  held_mut_borrows: Map[place.Root, List[MutBorrow]],
+  view_value: View,
+) -> Bool {
+  let viewed_place = extract_viewed_place(view_value)
+  if held_mut_borrows.contains_key(viewed_place.root) {
+    return false
+  }
+  match viewed_place.root {
+    Constant(_) => false
+    Temporary(_) | Environment => true
+    Local(local) => {
+      if self.captures.contains(local) {
+        false
+      } else if local is SelfLocal || self.parameters.contains(local) {
+        self.binding_mode(viewed_place.root) is Own
+          && is_borrow_of_root(viewed_place.root, view_value)
+      } else {
+        true
+      }
+    }
+  }
+}
+
+fn BodyScope.views_literal(self, root: place.Root) -> Bool {
+  match root {
+    Local(local) => self.literal_views.contains(local)
+    Temporary(_) | Constant(_) | Environment => false
+  }
+}
+
+fn BodyScope.find_owned_scrutinee(self, root: place.Root) -> Option[diagnostics.Scrutinee] {
+  match root {
+    Local(local) => self.owned_scrutinees.get(local).map(fn(owned) {
+      diagnostics.Scrutinee(scrutinee: owned.scrutinee.copy(), is_part: owned.is_part)
+    })
+    Temporary(_) | Constant(_) | Environment => None
+  }
+}
+
+fn BodyScope.format_root(self, root: place.Root) -> diagnostics.Root
+  uses Panic
+{
+  root.to_diagnostic(self.origins)
+}
+
+fn BodyScope.format_place(
+  self,
+  interface_table: interface.InterfaceTable,
+  tracked: place.Place,
+) -> diagnostics.Place
+  uses Panic
+{
+  tracked.to_diagnostic(interface_table, self.types, self.origins)
+}
+
+type CheckOutput(
+  diagnostics: Set[diagnostics.OwnershipDiagnostic],
+  must_be_disjoint: Set[place.DisjointRequirement],
+)
+
+fn CheckOutput.new() -> CheckOutput {
+  CheckOutput(diagnostics: [], must_be_disjoint: [])
+}
+
+fn CheckOutput.record_loan(mut self, item: own diagnostics.LoanDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Loan(own item))
+}
+
+fn CheckOutput.record_escape(mut self, item: own diagnostics.EscapeDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Escape(own item))
+}
+
+fn CheckOutput.record_race(mut self, item: own diagnostics.RaceDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Race(own item))
+}
+
+fn CheckOutput.record_move(mut self, item: own diagnostics.MoveDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Move(own item))
+}
+
+fn CheckOutput.record_contract(mut self, item: own diagnostics.ContractDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Contract(own item))
+}
+
+fn CheckOutput.check_overlap(mut self, first: place.Place, second: place.Place) -> Bool {
+  match first.overlap(second) {
+    Overlapping => true
+    MaybeDisjoint(left, right) => {
+      mut self.must_be_disjoint.insert(
+        place.DisjointRequirement.ordered(own left, own right),
+      )
+      false
+    }
+    Disjoint => false
+  }
+}
+
+fn CheckOutput.into_result(own self) -> OwnershipResult {
+  var disjoint: List[place.DisjointRequirement] = []
+  for requirement in own self.must_be_disjoint {
+    mut disjoint.push(own requirement)
+  }
+  mut disjoint.sort_unique()
+  OwnershipResult(diagnostics: own self.diagnostics, must_be_disjoint: own disjoint)
+}
