@@ -9,10 +9,6 @@ use type_checker.interface
 use type_checker.names
 use type_checker.types
 
-type Requirement =
-  | Implements(trait_reference: types.TraitReference)
-  | Within(allowed: List[language.BuiltinType])
-
 type ExclusionKind =
   | NotAnInteger(origin: source.NodeId, subject: inference_diagnostics.IntegerSubject)
   | NotAnIntegerOperand(origin: source.NodeId, operator: inference_diagnostics.IntegerOperator)
@@ -27,24 +23,34 @@ type Cause =
   | MethodCall(origin: core.Origin)
   | Loop(origin: core.Origin)
   | Quantifier(origin: core.Origin)
-  | Excluded(exclusion: ExclusionKind)
 
 type GoalOutput(name: String, output_type: types.Type)
 
-type NeededBy =
-  | NoParent
-  | indirect ParentGoal(goal: Goal)
+type RootGoal(
+  subject: types.Type,
+  trait_reference: types.TraitReference,
+  cause: Cause,
+)
+
+type TraitGoal(
+  trait_reference: types.TraitReference,
+  outputs: List[GoalOutput],
+  cause: Cause,
+  needed_by: Option[RootGoal],
+)
+
+type GoalKind =
+  | Implements(trait_goal: TraitGoal)
+  | Within(allowed: List[language.BuiltinType], exclusion: ExclusionKind)
 
 type Goal(
   id: UInt64,
   subject: types.Type,
-  requirement: Requirement,
-  outputs: List[GoalOutput],
-  cause: Cause,
+  kind: GoalKind,
   mode: UnifyMode,
-  depth: UInt64,
-  needed_by: NeededBy,
 )
+
+type Goals(items: List[Goal], next_id: UInt64)
 
 type GoalFailure =
   | Unmet
@@ -57,59 +63,54 @@ type GoalDecision =
   | Fails(failure: GoalFailure)
   | Becomes(conditions: List[Goal])
 
-fn read_cause_origin(cause: Cause) -> core.Origin
-  uses Panic
-{
+fn read_cause_origin(cause: Cause) -> core.Origin {
   match cause {
     Bound(origin, ..) | Operator(origin, ..) | MethodCall(origin) | Loop(origin) | Quantifier(origin) =>
       origin
-    Excluded(_) => Panic.crash("Infer: a requirement of a set has no origin of its own")
   }
 }
 
-fn list_goal_arguments(subject: types.Type, requirement: Requirement) -> List[types.Argument] {
-  var arguments: List[types.Argument] = [types.Argument.Type(value: subject.copy())]
-  if requirement is Implements(trait_reference) {
-    mut arguments.append_items(trait_reference.trait_arguments)
+fn list_goal_arguments(goal: Goal) -> List[types.Argument] {
+  var arguments: List[types.Argument] = [types.Argument.Type(value: goal.subject.copy())]
+  if goal.kind is Implements(trait_goal) {
+    mut arguments.append_items(trait_goal.trait_reference.trait_arguments)
   }
   arguments
 }
 
 fn fail_goal(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: Unifier,
-  final_type_checks: List[SavedFinalCheck],
   interface_table: interface.InterfaceTable,
   goal: Goal,
   failure: GoalFailure,
 ) -> Stopped
   uses Panic, RunForever
 {
-  match failure {
-    Unmet => report_failure(node_ids, order, tables, mut diagnostics, unifier, final_type_checks, interface_table, goal, goal.subject)
-    UnmetAssociated(mismatch) => report_failure(
-      node_ids,
-      order,
-      tables,
+  match goal.kind {
+    Within(exclusion, ..) => run_exclusion(
       mut diagnostics,
       unifier,
-      final_type_checks,
       interface_table,
-      goal,
-      goal.subject,
-      Some(mismatch.copy()),
+      exclusion,
+      excluded: state_normalize(unifier, interface_table, value_type: goal.subject),
     )
-    Refused(root) => report_decided_in_specification(
-      node_ids,
-      tables.local_types,
-      mut diagnostics,
-      unifier,
-      read_cause_origin(goal.cause),
-      root,
-    )
+    Implements(trait_goal) => match failure {
+      Unmet => report_failure(mut diagnostics, unifier, interface_table, goal.subject, trait_goal)
+      UnmetAssociated(mismatch) => report_failure(
+        mut diagnostics,
+        unifier,
+        interface_table,
+        goal.subject,
+        trait_goal,
+        Some(mismatch.copy()),
+      )
+      Refused(root) => report_decided_in_specification(
+        mut diagnostics,
+        read_cause_origin(trait_goal.cause),
+        root,
+      )
+    }
   }
   Stopped.Stopped
 }
@@ -121,13 +122,14 @@ fn fail_unification(refused_code_unknown: Option[UInt64]) -> GoalDecision {
   }
 }
 
-fn make_goal(
+fn make_trait_goal(
   mode: UnifyMode,
   next_goal_id: mut UInt64,
   subject: types.Type,
-  requirement: Requirement,
+  trait_reference: types.TraitReference,
   outputs: List[GoalOutput],
   cause: Cause,
+  needed_by: Option[RootGoal] = None,
 ) -> Goal
   uses Panic
 {
@@ -136,12 +138,15 @@ fn make_goal(
   Goal(
     id: id,
     subject: subject.copy(),
-    requirement: requirement.copy(),
-    outputs: outputs.copy(),
-    cause: cause.copy(),
+    kind: GoalKind.Implements(
+      trait_goal: TraitGoal(
+        trait_reference: trait_reference.copy(),
+        outputs: outputs.copy(),
+        cause: cause.copy(),
+        needed_by: needed_by.copy(),
+      ),
+    ),
     mode: mode.copy(),
-    depth: 0,
-    needed_by: NeededBy.NoParent,
   )
 }
 
@@ -155,6 +160,7 @@ type Flattener(
   unifier: Unifier,
   next_goal_id: UInt64,
   cause: view Cause,
+  needed_by: view Option[RootGoal],
   projections: Map[types.Type, types.Type],
   goals: List[Goal],
 )
@@ -178,13 +184,14 @@ impl types.TypeFolder for Flattener {
     mut self.projections.insert(type_value.copy(), output.copy())
     let flat_base = types.fold_type(mut self, base)
     let flat_trait = types.fold_trait_reference(mut self, trait_reference)
-    let goal = make_goal(
+    let goal = make_trait_goal(
       self.unifier.mode,
       mut self.next_goal_id,
       subject: flat_base,
-      requirement: Requirement.Implements(trait_reference: own flat_trait),
+      trait_reference: flat_trait,
       outputs: [GoalOutput(name: name.copy(), output_type: output.copy())],
       cause: self.cause,
+      needed_by: self.needed_by.copy(),
     )
     mut self.goals.push(own goal)
     Some(own output)
@@ -198,6 +205,7 @@ fn flatten_type_into(
   projections: mut Map[types.Type, types.Type],
   collected_goals: mut List[Goal],
   value_type: types.Type,
+  needed_by: Option[RootGoal] = None,
 ) -> types.Type
   uses Panic, RunForever
 {
@@ -205,6 +213,7 @@ fn flatten_type_into(
     unifier: own unifier,
     next_goal_id: next_goal_id,
     cause: cause,
+    needed_by: needed_by,
     projections: own projections,
     goals: [],
   )
@@ -223,6 +232,7 @@ fn flatten_trait_into(
   projections: mut Map[types.Type, types.Type],
   collected_goals: mut List[Goal],
   trait_reference: types.TraitReference,
+  needed_by: Option[RootGoal] = None,
 ) -> types.TraitReference
   uses Panic, RunForever
 {
@@ -230,6 +240,7 @@ fn flatten_trait_into(
     unifier: own unifier,
     next_goal_id: next_goal_id,
     cause: cause,
+    needed_by: needed_by,
     projections: own projections,
     goals: [],
   )
@@ -242,7 +253,6 @@ fn flatten_trait_into(
 }
 
 fn project_associated(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: Unifier,
   interface_table: interface.InterfaceTable,
   subject: types.Type,
@@ -253,23 +263,16 @@ fn project_associated(
 {
   let bounds = unifier.mode.bounds
   let zonked_wanted = zonk_trait(unifier, wanted)
-  match interface.project_associated_type(
+  interface.project_associated_type(
     interface_table,
     bounds,
     subject,
     trait_reference: zonked_wanted,
     name: name,
-  ) {
-    Ok(projected) => projected
-    Err(diagnostic_item) => {
-      record_interface_diagnostic(mut diagnostics, diagnostic_item)
-      None
-    }
-  }
+  )
 }
 
 fn unify_associated_with_constant(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   interface_table: interface.InterfaceTable,
   outputs: List[GoalOutput],
@@ -280,7 +283,6 @@ fn unify_associated_with_constant(
 {
   for binding in trait_reference.associated {
     if !state_unify(
-      mut diagnostics,
       mut unifier,
       interface_table,
       left: constant_type,
@@ -299,7 +301,6 @@ fn unify_associated_with_constant(
   }
   for output in outputs {
     if !state_unify(
-      mut diagnostics,
       mut unifier,
       interface_table,
       left: constant_type,
@@ -320,7 +321,6 @@ fn unify_associated_with_constant(
 }
 
 fn unify_associated_by_projection(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   interface_table: interface.InterfaceTable,
   outputs: List[GoalOutput],
@@ -332,7 +332,6 @@ fn unify_associated_by_projection(
 {
   for binding in trait_reference.associated {
     if project_associated(
-      mut diagnostics,
       unifier,
       interface_table,
       subject,
@@ -342,7 +341,6 @@ fn unify_associated_by_projection(
       is Some(actual)
     {
       if !state_unify(
-        mut diagnostics,
         mut unifier,
         interface_table,
         left: actual,
@@ -362,7 +360,6 @@ fn unify_associated_by_projection(
   }
   for output in outputs {
     if project_associated(
-      mut diagnostics,
       unifier,
       interface_table,
       subject,
@@ -372,7 +369,6 @@ fn unify_associated_by_projection(
       is Some(actual)
     {
       if !state_unify(
-        mut diagnostics,
         mut unifier,
         interface_table,
         left: actual,
@@ -415,7 +411,6 @@ fn narrow_variable(
 }
 
 fn decide_within(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   interface_table: interface.InterfaceTable,
   subject: types.Type,
@@ -424,7 +419,6 @@ fn decide_within(
   uses Panic, RunForever
 {
   match state_normalize(
-    mut diagnostics,
     unifier,
     interface_table,
     value_type: subject,
@@ -439,7 +433,6 @@ fn decide_within(
       }
     }
     resolved => if state_is_within(
-      mut diagnostics,
       unifier,
       interface_table,
       value_type: resolved,
@@ -453,7 +446,6 @@ fn decide_within(
 }
 
 fn decide_by_bounds(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   interface_table: interface.InterfaceTable,
   outputs: List[GoalOutput],
@@ -464,18 +456,12 @@ fn decide_by_bounds(
   uses Panic, RunForever
 {
   let bounds = unifier.mode.bounds
-  let matching = match interface.list_matching_bounds(
+  let matching = interface.list_matching_bounds(
     interface_table,
     bounds,
     type_value: subject,
     wanted: wanted,
-  ) {
-    Ok(items) => items
-    Err(diagnostic_item) => {
-      record_interface_diagnostic(mut diagnostics, diagnostic_item)
-      []
-    }
-  }
+  )
   if has_unknowns(unifier, wanted.trait_arguments) {
     var unique_arg_lists: List[List[types.Argument]] = []
     for bound in matching {
@@ -492,7 +478,6 @@ fn decide_by_bounds(
         right: arguments,
       ) {
         unify_associated_by_projection(
-          mut diagnostics,
           mut unifier,
           interface_table,
           outputs,
@@ -508,7 +493,6 @@ fn decide_by_bounds(
     }
   } else if !matching.is_empty() {
     unify_associated_by_projection(
-      mut diagnostics,
       mut unifier,
       interface_table,
       outputs,
@@ -582,7 +566,6 @@ fn arguments_join_without_narrowing(
 }
 
 fn decide_number(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   interface_table: interface.InterfaceTable,
   outputs: List[GoalOutput],
@@ -653,7 +636,6 @@ fn decide_number(
         for binding in trait_reference.associated {
           if interface.find_associated_type(bound.associated, binding.name) is Some(actual) {
             if !state_unify(
-              mut diagnostics,
               mut unifier,
               interface_table,
               left: actual,
@@ -674,7 +656,6 @@ fn decide_number(
         for output in outputs {
           if interface.find_associated_type(bound.associated, output.name) is Some(actual) {
             if !state_unify(
-              mut diagnostics,
               mut unifier,
               interface_table,
               left: actual,
@@ -702,23 +683,16 @@ fn decide_number(
 }
 
 fn select_impl(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   next_goal_id: mut UInt64,
   interface_table: interface.InterfaceTable,
-  goal: Goal,
-  trait_reference: types.TraitReference,
+  goal_subject: types.Type,
+  trait_goal: TraitGoal,
   subject: types.Type,
   wanted: types.TraitReference,
 ) -> GoalDecision
   uses Panic, RunForever
 {
-  if interface.check_recursion_depth(goal.depth, type_value: subject, trait_reference: wanted)
-    is Err(diagnostic_item)
-  {
-    record_interface_diagnostic(mut diagnostics, diagnostic_item)
-    return GoalDecision.Holds
-  }
   let matching = interface.list_matching_impls(interface_table, type_value: subject, wanted: wanted)
   if matching.is_empty() {
     return GoalDecision.Fails(failure: GoalFailure.Unmet)
@@ -747,7 +721,6 @@ fn select_impl(
     left: substituted_implements.trait_arguments,
     right: wanted.trait_arguments,
   ) || !state_unify(
-    mut diagnostics,
     mut unifier,
     interface_table,
     left: substituted_for_type,
@@ -757,13 +730,18 @@ fn select_impl(
     return fail_unification(unifier.refused_code_unknown)
   }
   var conditions: List[Goal] = []
-  let parent_goal = match goal.needed_by {
-    NoParent => NeededBy.ParentGoal(goal: goal.copy())
-    ParentGoal(existing) => NeededBy.ParentGoal(goal: existing.copy())
+  let parent_goal: Option[RootGoal] = match trait_goal.needed_by {
+    None => Some(
+      RootGoal(
+        subject: goal_subject.copy(),
+        trait_reference: trait_goal.trait_reference.copy(),
+        cause: trait_goal.cause.copy(),
+      ),
+    )
+    Some(existing) => Some(existing.copy())
   }
-  let cause = Cause.Bound(origin: read_cause_origin(goal.cause), of_type: None)
+  let cause = Cause.Bound(origin: read_cause_origin(trait_goal.cause), of_type: None)
   var projections: Map[types.Type, types.Type] = Map.with_capacity(4)
-  var raw_goals: List[Goal] = []
   let required_bounds = interface.list_required_bounds_of_parameters(
     impl_interface.impl_generics,
     substitution,
@@ -774,28 +752,31 @@ fn select_impl(
       mut next_goal_id,
       cause,
       mut projections,
-      mut raw_goals,
+      mut conditions,
       required.argument,
+      needed_by: parent_goal,
     )
     let flat_bound = flatten_trait_into(
       mut unifier,
       mut next_goal_id,
       cause,
       mut projections,
-      mut raw_goals,
+      mut conditions,
       required.bound,
+      needed_by: parent_goal,
     )
-    let subgoal = make_goal(
+    let subgoal = make_trait_goal(
       unifier.mode,
       mut next_goal_id,
       subject: flat_arg,
-      requirement: Requirement.Implements(trait_reference: own flat_bound),
+      trait_reference: flat_bound,
       outputs: [],
       cause: cause,
+      needed_by: parent_goal,
     )
-    mut raw_goals.push(own subgoal)
+    mut conditions.push(own subgoal)
   }
-  for binding in trait_reference.associated {
+  for binding in trait_goal.trait_reference.associated {
     let actual_opt = match interface.find_associated_type(
       impl_interface.trait.associated,
       binding.name,
@@ -806,12 +787,12 @@ fn select_impl(
           mut next_goal_id,
           cause,
           mut projections,
-          mut raw_goals,
+          mut conditions,
           types.substitute(substitution, type_value: chosen),
+          needed_by: parent_goal,
         ),
       )
       None => project_associated(
-        mut diagnostics,
         unifier,
         interface_table,
         subject,
@@ -821,7 +802,6 @@ fn select_impl(
     }
     if actual_opt is Some(actual) {
       if !state_unify(
-        mut diagnostics,
         mut unifier,
         interface_table,
         left: actual,
@@ -839,7 +819,7 @@ fn select_impl(
       }
     }
   }
-  for output in goal.outputs {
+  for output in trait_goal.outputs {
     let actual_opt = match interface.find_associated_type(
       impl_interface.trait.associated,
       output.name,
@@ -850,12 +830,12 @@ fn select_impl(
           mut next_goal_id,
           cause,
           mut projections,
-          mut raw_goals,
+          mut conditions,
           types.substitute(substitution, type_value: chosen),
+          needed_by: parent_goal,
         ),
       )
       None => project_associated(
-        mut diagnostics,
         unifier,
         interface_table,
         subject,
@@ -865,7 +845,6 @@ fn select_impl(
     }
     if actual_opt is Some(actual) {
       if !state_unify(
-        mut diagnostics,
         mut unifier,
         interface_table,
         left: actual,
@@ -883,64 +862,49 @@ fn select_impl(
       }
     }
   }
-  for raw in own raw_goals {
-    mut conditions.push(
-      own raw with (depth: goal.depth + 1, needed_by: parent_goal.copy()),
-    )
-  }
   GoalDecision.Becomes(conditions: own conditions)
 }
 
 fn decide_implements(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   next_goal_id: mut UInt64,
   interface_table: interface.InterfaceTable,
-  goal: Goal,
-  trait_reference: types.TraitReference,
+  goal_subject: types.Type,
+  trait_goal: TraitGoal,
 ) -> GoalDecision
   uses Panic, RunForever
 {
   let subject = state_normalize(
-    mut diagnostics,
     unifier,
     interface_table,
-    value_type: goal.subject,
+    value_type: goal_subject,
   )
   let bare_trait = types.TraitReference(
-    trait_definition: trait_reference.trait_definition,
-    trait_arguments: trait_reference.trait_arguments.copy(),
+    trait_definition: trait_goal.trait_reference.trait_definition,
+    trait_arguments: trait_goal.trait_reference.trait_arguments.copy(),
     associated: [],
   )
   let wanted = state_normalize_trait(
-    mut diagnostics,
     unifier,
     interface_table,
     bare_trait,
   )
   if subject is Hole {
     return unify_associated_with_constant(
-      mut diagnostics,
       mut unifier,
       interface_table,
-      goal.outputs,
-      trait_reference,
+      trait_goal.outputs,
+      trait_goal.trait_reference,
       subject,
     )
   }
   let bounds = unifier.mode.bounds
-  let property_decision = match interface.decide_property_trait(
+  let property_decision = interface.decide_property_trait(
     interface_table,
     bounds,
     wanted.trait_definition,
     type_value: subject,
-  ) {
-    Ok(decision) => decision
-    Err(diagnostic_item) => {
-      record_interface_diagnostic(mut diagnostics, diagnostic_item)
-      Some(interface.Decision.Fails)
-    }
-  }
+  )
   if property_decision is Some(decision) {
     return match decision {
       Holds => GoalDecision.Holds
@@ -955,11 +919,10 @@ fn decide_implements(
       match subject_domain {
         None => GoalDecision.Waits
         Some(domain) => decide_number(
-          mut diagnostics,
           mut unifier,
           interface_table,
-          goal.outputs,
-          trait_reference,
+          trait_goal.outputs,
+          trait_goal.trait_reference,
           subject,
           wanted,
           domain,
@@ -971,7 +934,6 @@ fn decide_implements(
         GoalDecision.Waits
       } else {
         match state_find_evidence(
-          mut diagnostics,
           unifier,
           interface_table,
           value_type: subject,
@@ -979,28 +941,25 @@ fn decide_implements(
         ) {
           Some(_) => {
             let normalized_viewed = state_normalize(
-              mut diagnostics,
               unifier,
               interface_table,
               value_type: viewed,
             )
             match normalized_viewed {
               GenericParameter(_) | Projection(..) => decide_by_bounds(
-                mut diagnostics,
                 mut unifier,
                 interface_table,
-                goal.outputs,
-                trait_reference,
+                trait_goal.outputs,
+                trait_goal.trait_reference,
                 subject: normalized_viewed,
                 wanted: wanted,
               )
               _ => select_impl(
-                mut diagnostics,
                 mut unifier,
                 mut next_goal_id,
                 interface_table,
-                goal,
-                trait_reference,
+                goal_subject,
+                trait_goal,
                 subject: normalized_viewed,
                 wanted: wanted,
               )
@@ -1019,23 +978,21 @@ fn decide_implements(
         GoalDecision.Waits
       } else {
         select_impl(
-          mut diagnostics,
           mut unifier,
           mut next_goal_id,
           interface_table,
-          goal,
-          trait_reference,
+          goal_subject,
+          trait_goal,
           subject,
           wanted,
         )
       }
     }
     GenericParameter(_) | Projection(..) => decide_by_bounds(
-      mut diagnostics,
       mut unifier,
       interface_table,
-      goal.outputs,
-      trait_reference,
+      trait_goal.outputs,
+      trait_goal.trait_reference,
       subject,
       wanted,
     )
@@ -1050,13 +1007,13 @@ fn decide_implements(
         var conditions: List[Goal] = []
         for element in elements {
           mut conditions.push(
-            make_goal(
+            make_trait_goal(
               unifier.mode,
               mut next_goal_id,
               subject: element,
-              requirement: Requirement.Implements(trait_reference: wanted.copy()),
+              trait_reference: wanted,
               outputs: [],
-              cause: goal.cause,
+              cause: trait_goal.cause,
             ),
           )
         }
@@ -1070,7 +1027,6 @@ fn decide_implements(
 }
 
 fn decide_goal(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
   next_goal_id: mut UInt64,
   interface_table: interface.InterfaceTable,
@@ -1078,34 +1034,27 @@ fn decide_goal(
 ) -> GoalDecision
   uses Panic, RunForever
 {
-  match goal.requirement {
-    Within(allowed) => decide_within(
-      mut diagnostics,
+  match goal.kind {
+    Within(allowed, ..) => decide_within(
       mut unifier,
       interface_table,
       goal.subject,
       allowed,
     )
-    Implements(trait_reference) => decide_implements(
-      mut diagnostics,
+    Implements(trait_goal) => decide_implements(
       mut unifier,
       mut next_goal_id,
       interface_table,
-      goal,
-      trait_reference,
+      goal.subject,
+      trait_goal,
     )
   }
 }
 
 fn add_goal(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   goal: Goal,
 ) -> Result[Unit, Stopped]
@@ -1114,26 +1063,22 @@ fn add_goal(
   if !diagnostics.is_empty() {
     return Err(Stopped.Stopped)
   }
-  match decide_goal(mut diagnostics, mut unifier, mut next_goal_id, interface_table, goal) {
+  match decide_goal(mut unifier, mut goals.next_id, interface_table, goal) {
     Holds => Ok(Unit)
     Waits => {
-      mut goals.push(goal.copy())
+      mut goals.items.push(goal.copy())
       Ok(Unit)
     }
     Fails(failure) => Err(fail_goal(
-      node_ids,
-      order,
-      tables,
       mut diagnostics,
       unifier,
-      final_type_checks,
       interface_table,
       goal,
       failure,
     ))
     Becomes(conditions) => {
       for condition in conditions {
-        add_goal(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table, condition)?
+        add_goal(mut diagnostics, mut unifier, mut goals, interface_table, condition)?
       }
       Ok(Unit)
     }
@@ -1141,14 +1086,9 @@ fn add_goal(
 }
 
 fn flatten_type(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   cause: Cause,
   value_type: types.Type,
@@ -1157,22 +1097,17 @@ fn flatten_type(
 {
   var projections: Map[types.Type, types.Type] = Map.with_capacity(4)
   var flattened_goals: List[Goal] = []
-  let result = flatten_type_into(mut unifier, mut next_goal_id, cause, mut projections, mut flattened_goals, value_type)
+  let result = flatten_type_into(mut unifier, mut goals.next_id, cause, mut projections, mut flattened_goals, value_type)
   for goal in flattened_goals {
-    add_goal(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table, goal)?
+    add_goal(mut diagnostics, mut unifier, mut goals, interface_table, goal)?
   }
   Ok(own result)
 }
 
 fn require_trait(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   cause: Cause,
   subject: types.Type,
@@ -1183,31 +1118,26 @@ fn require_trait(
 {
   var projections: Map[types.Type, types.Type] = Map.with_capacity(4)
   var flattened_goals: List[Goal] = []
-  let flat_subject = flatten_type_into(mut unifier, mut next_goal_id, cause, mut projections, mut flattened_goals, subject)
-  let flat_trait = flatten_trait_into(mut unifier, mut next_goal_id, cause, mut projections, mut flattened_goals, trait_reference)
+  let flat_subject = flatten_type_into(mut unifier, mut goals.next_id, cause, mut projections, mut flattened_goals, subject)
+  let flat_trait = flatten_trait_into(mut unifier, mut goals.next_id, cause, mut projections, mut flattened_goals, trait_reference)
   for subgoal in flattened_goals {
-    add_goal(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table, subgoal)?
+    add_goal(mut diagnostics, mut unifier, mut goals, interface_table, subgoal)?
   }
-  let goal = make_goal(
+  let goal = make_trait_goal(
     unifier.mode,
-    mut next_goal_id,
+    mut goals.next_id,
     flat_subject,
-    Requirement.Implements(trait_reference: own flat_trait),
+    flat_trait,
     outputs,
     cause,
   )
-  add_goal(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table, goal)
+  add_goal(mut diagnostics, mut unifier, mut goals, interface_table, goal)
 }
 
 fn resolve_associated_type(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   value_type: types.Type,
   trait_reference: types.TraitReference,
@@ -1223,20 +1153,14 @@ fn resolve_associated_type(
     name: name.copy(),
   )
   let flattened = flatten_type(
-    node_ids,
-    order,
-    tables,
     mut diagnostics,
     mut unifier,
     mut goals,
-    mut next_goal_id,
-    final_type_checks,
     interface_table,
     Cause.Bound(origin: origin, of_type: None),
     projected,
   )?
   let normalized = state_normalize(
-    mut diagnostics,
     unifier,
     interface_table,
     value_type: flattened,
@@ -1255,14 +1179,9 @@ fn resolve_associated_type(
 }
 
 fn require_within(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   subject: types.Type,
   allowed: List[language.BuiltinType],
@@ -1270,27 +1189,22 @@ fn require_within(
 ) -> Result[types.Type, Stopped]
   uses Panic, RunForever
 {
-  let goal = make_goal(
-    unifier.mode,
-    mut next_goal_id,
-    subject,
-    Requirement.Within(allowed: allowed.copy()),
-    outputs: [],
-    cause: Cause.Excluded(exclusion: exclusion.copy()),
+  let id = goals.next_id
+  goals.next_id += 1
+  let goal = Goal(
+    id: id,
+    subject: subject.copy(),
+    kind: GoalKind.Within(allowed: allowed.copy(), exclusion: exclusion.copy()),
+    mode: unifier.mode.copy(),
   )
-  add_goal(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table, goal)?
+  add_goal(mut diagnostics, mut unifier, mut goals, interface_table, goal)?
   Ok(subject.copy())
 }
 
 fn solve_selected_goals(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   selected_ids: Option[Set[UInt64]],
 )
@@ -1298,8 +1212,8 @@ fn solve_selected_goals(
 {
   while diagnostics.is_empty() {
     let count = unifier.type_solutions.length()
-    let pending = own goals
-    goals = []
+    let pending = own goals.items
+    goals.items = []
     let pending_count = pending.length()
     var retained: List[Goal] = []
     for goal in own pending {
@@ -1315,16 +1229,16 @@ fn solve_selected_goals(
         mut retained.push(own goal)
       } else {
         let previous = push_mode(mut unifier.mode, goal.mode.copy())
-        let decision = decide_goal(mut diagnostics, mut unifier, mut next_goal_id, interface_table, goal)
+        let decision = decide_goal(mut unifier, mut goals.next_id, interface_table, goal)
         match decision {
           Waits => mut retained.push(own goal)
           Holds => {}
           Fails(failure) => {
-            let _ = fail_goal(node_ids, order, tables, mut diagnostics, unifier, final_type_checks, interface_table, goal, failure)
+            let _ = fail_goal(mut diagnostics, unifier, interface_table, goal, failure)
           }
           Becomes(conditions) => {
             for condition in conditions {
-              let _ = add_goal(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table, condition)
+              let _ = add_goal(mut diagnostics, mut unifier, mut goals, interface_table, condition)
             }
           }
         }
@@ -1332,8 +1246,8 @@ fn solve_selected_goals(
       }
     }
     let retained_count = retained.length()
-    mut retained.append(own goals)
-    goals = own retained
+    mut retained.append(own goals.items)
+    goals.items = own retained
     if !(retained_count < pending_count || unifier.type_solutions.length() != count) {
       break
     }
@@ -1341,31 +1255,30 @@ fn solve_selected_goals(
 }
 
 fn solve_all(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
 )
   uses Panic, RunForever
 {
-  solve_selected_goals(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table, selected_ids: None)
+  solve_selected_goals(mut diagnostics, mut unifier, mut goals, interface_table, selected_ids: None)
 }
 
-fn list_goal_inputs(unifier: Unifier, requirement: Requirement, subject: types.Type) -> List[Unknown]
+fn list_goal_inputs(unifier: Unifier, goal: Goal) -> List[Unknown]
   uses RunForever
 {
-  list_goal_arguments(subject, requirement).flat_map(fn(argument) { list_argument_unknowns(unifier, argument: argument) })
+  list_goal_arguments(goal).flat_map(fn(argument) { list_argument_unknowns(unifier, argument: argument) })
 }
 
-fn goal_gives(unifier: Unifier, index: UInt64, outputs: List[GoalOutput]) -> Bool
+fn goal_gives(unifier: Unifier, index: UInt64, goal: Goal) -> Bool
   uses RunForever
 {
-  outputs.any(fn(output) { resolve_type(unifier, output.output_type) is Variable(output_id) && output_id == index })
+  match goal.kind {
+    Implements(trait_goal) =>
+      trait_goal.outputs.any(fn(output) { resolve_type(unifier, output.output_type) is Variable(output_id) && output_id == index })
+    Within(..) => false
+  }
 }
 
 type WalkedGivers(giver_ids: Set[UInt64], waited: List[types.Type])
@@ -1381,7 +1294,7 @@ fn walk_givers(unifier: Unifier, goals: List[Goal], initial: List[Unknown]) -> W
     let current = worklist[cursor]
     cursor += 1
     if current is UnknownType(index) {
-      let matching = goals.filter(fn(goal) { goal_gives(unifier, index, goal.outputs) })
+      let matching = goals.filter(fn(goal) { goal_gives(unifier, index, goal) })
       if matching.is_empty() {
         if may_decide(unifier.mode, unifier.specification_unknowns, index) {
           mut waited.push(types.Type.Variable(id: index))
@@ -1390,7 +1303,7 @@ fn walk_givers(unifier: Unifier, goals: List[Goal], initial: List[Unknown]) -> W
         for goal in matching {
           if !giver_ids.contains(goal.id) {
             mut giver_ids.insert(goal.id)
-            mut worklist.append_items(list_goal_inputs(unifier, requirement: goal.requirement, subject: goal.subject))
+            mut worklist.append_items(list_goal_inputs(unifier, goal))
           }
         }
       }
@@ -1438,9 +1351,7 @@ fn default_quietly(unifier: mut Unifier, interface_table: interface.InterfaceTab
 }
 
 fn decide_default(
-  node_ids: List[source.NodeId],
-  local_types: List[Option[types.Type]],
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
   interface_table: interface.InterfaceTable,
   origin: core.Origin,
@@ -1462,10 +1373,7 @@ fn decide_default(
           [TypePair(side: value_type.copy(), wanted: default_type.copy())],
         ) is Some(refused) {
           report_decided_in_specification(
-            node_ids,
-            local_types,
             mut diagnostics,
-            unifier,
             origin,
             root: refused,
           )
@@ -1479,43 +1387,31 @@ fn decide_default(
 }
 
 fn solve_head(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   index: UInt64,
   default_at: Option[core.Origin] = None,
 )
   uses Panic, RunForever
 {
-  let walked = walk_givers(unifier, goals, [Unknown.UnknownType(id: index)])
+  let walked = walk_givers(unifier, goals.items, [Unknown.UnknownType(id: index)])
   if !walked.giver_ids.is_empty() {
     solve_selected_goals(
-      node_ids,
-      order,
-      tables,
       mut diagnostics,
       mut unifier,
       mut goals,
-      mut next_goal_id,
-      final_type_checks,
       interface_table,
       Some(own walked.giver_ids),
     )
   }
   if diagnostics.is_empty() && default_at is Some(origin) {
-    let second = walk_givers(unifier, goals, [Unknown.UnknownType(id: index)])
+    let second = walk_givers(unifier, goals.items, [Unknown.UnknownType(id: index)])
     if !second.giver_ids.is_empty() {
       let count = unifier.type_solutions.length()
       for input in second.waited {
         let _ = decide_default(
-          node_ids,
-          tables.local_types,
           mut diagnostics,
           mut unifier,
           interface_table,
@@ -1524,17 +1420,12 @@ fn solve_head(
         )
       }
       if diagnostics.is_empty() && unifier.type_solutions.length() != count {
-        let third = walk_givers(unifier, goals, [Unknown.UnknownType(id: index)])
+        let third = walk_givers(unifier, goals.items, [Unknown.UnknownType(id: index)])
         if !third.giver_ids.is_empty() {
           solve_selected_goals(
-            node_ids,
-            order,
-            tables,
             mut diagnostics,
             mut unifier,
             mut goals,
-            mut next_goal_id,
-            final_type_checks,
             interface_table,
             Some(own third.giver_ids),
           )
@@ -1547,7 +1438,7 @@ fn solve_head(
 fn is_goal_output(unifier: Unifier, goals: List[Goal], index: UInt64) -> Bool
   uses RunForever
 {
-  goals.any(fn(goal) { goal_gives(unifier, index, goal.outputs) })
+  goals.any(fn(goal) { goal_gives(unifier, index, goal) })
 }
 
 type OutputVariableReplacer(unifier: Unifier, goals: view List[Goal])
@@ -1566,9 +1457,8 @@ impl types.TypeFolder for OutputVariableReplacer {
 }
 
 fn unify_as_hint(
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   unifier: mut Unifier,
-  goals: List[Goal],
+  goals: Goals,
   interface_table: interface.InterfaceTable,
   actual: types.Type,
   expected: types.Type,
@@ -1577,14 +1467,13 @@ fn unify_as_hint(
 {
   let zonked_actual = zonk_type(unifier, type_value: actual)
   let zonked_expected = zonk_type(unifier, type_value: expected)
-  var replacer = OutputVariableReplacer(unifier: own unifier, goals: goals)
+  var replacer = OutputVariableReplacer(unifier: own unifier, goals: goals.items)
   let skipped_actual = types.fold_type(mut replacer, zonked_actual)
   let skipped_expected = types.fold_type(mut replacer, zonked_expected)
   unifier = own replacer.unifier
   let saved_equalities = own unifier.deferred_capability_equalities
   unifier.deferred_capability_equalities = []
   let _ = state_unify(
-    mut diagnostics,
     mut unifier,
     interface_table,
     left: skipped_actual,
@@ -1594,50 +1483,35 @@ fn unify_as_hint(
 }
 
 fn read_head(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   value_type: types.Type,
   default_at: Option[core.Origin] = None,
 ) -> types.Type
   uses Panic, RunForever
 {
-  match state_normalize(mut diagnostics, unifier, interface_table, value_type) {
+  match state_normalize(unifier, interface_table, value_type) {
     Variable(root) => {
       solve_head(
-        node_ids,
-        order,
-        tables,
         mut diagnostics,
         mut unifier,
         mut goals,
-        mut next_goal_id,
-        final_type_checks,
         interface_table,
         index: root,
         default_at: default_at,
       )
-      state_normalize(mut diagnostics, unifier, interface_table, value_type)
+      state_normalize(unifier, interface_table, value_type)
     }
     head => head
   }
 }
 
 fn read_actual_head(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
   value: syntax.Node[syntax.Expression],
   value_type: types.Type,
@@ -1645,14 +1519,9 @@ fn read_actual_head(
   uses Panic, RunForever
 {
   read_head(
-    node_ids,
-    order,
-    tables,
     mut diagnostics,
     mut unifier,
     mut goals,
-    mut next_goal_id,
-    final_type_checks,
     interface_table,
     value_type,
     Some(core.Origin.Written(node_id: value.id)),
@@ -1676,14 +1545,9 @@ fn read_checked_head(
   )?
   Ok(
     read_actual_head(
-      state.node_ids,
-      state.order,
-      state.tables,
       mut state.diagnostics,
       mut state.unifier,
       mut state.goals,
-      mut state.next_goal_id,
-      state.final_type_checks,
       interface_table,
       value,
       value_type: checked,
@@ -1734,32 +1598,32 @@ fn is_owned_by_frame(
   }
 }
 
-fn list_output_unknowns(unifier: Unifier, outputs: List[GoalOutput]) -> List[Unknown]
+fn list_output_unknowns(unifier: Unifier, goal: Goal) -> List[Unknown]
   uses RunForever
 {
-  outputs.flat_map(fn(output) { list_unknowns(unifier, type_value: output.output_type) })
+  match goal.kind {
+    Implements(trait_goal) =>
+      trait_goal.outputs.flat_map(fn(output) { list_unknowns(unifier, type_value: output.output_type) })
+    Within(..) => []
+  }
 }
 
 fn force_statement_inputs(
-  node_ids: List[source.NodeId],
-  local_types: List[Option[types.Type]],
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: List[Goal],
+  goals: Goals,
   interface_table: interface.InterfaceTable,
   first_variable: UInt64,
   frame_origin: core.Origin,
 )
   uses Panic, RunForever
 {
-  let owned_outputs = goals
-    .flat_map(fn(goal) { list_output_unknowns(unifier, goal.outputs) })
+  let owned_outputs = goals.items
+    .flat_map(fn(goal) { list_output_unknowns(unifier, goal) })
     .filter(fn(unknown) { is_owned_by_frame(unifier.domains, first_variable, unknown) })
-  let walked = walk_givers(unifier, goals, initial: owned_outputs)
+  let walked = walk_givers(unifier, goals.items, initial: owned_outputs)
   for input in walked.waited {
     let _ = decide_default(
-      node_ids,
-      local_types,
       mut diagnostics,
       mut unifier,
       interface_table,
@@ -1770,46 +1634,36 @@ fn force_statement_inputs(
 }
 
 fn give_goal_inputs_defaults(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
 )
   uses Panic, RunForever
 {
   while diagnostics.is_empty() {
     let count = unifier.type_solutions.length()
-    let inputs = goals.flat_map(fn(goal) { list_goal_inputs(unifier, requirement: goal.requirement, subject: goal.subject) })
-    let walked = walk_givers(unifier, goals, initial: inputs)
+    let inputs = goals.items.flat_map(fn(goal) { list_goal_inputs(unifier, goal) })
+    let walked = walk_givers(unifier, goals.items, initial: inputs)
     for input in walked.waited {
       default_quietly(mut unifier, interface_table, value_type: input)
     }
     if unifier.type_solutions.length() == count {
       break
     }
-    solve_all(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table)
+    solve_all(mut diagnostics, mut unifier, mut goals, interface_table)
   }
 }
 
 fn give_definition_defaults(
-  node_ids: List[source.NodeId],
-  order: names.NodeOrder,
-  tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
-  final_type_checks: List[SavedFinalCheck],
+  goals: mut Goals,
   interface_table: interface.InterfaceTable,
 )
   uses Panic, RunForever
 {
-  give_goal_inputs_defaults(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table)
+  give_goal_inputs_defaults(mut diagnostics, mut unifier, mut goals, interface_table)
   if !diagnostics.is_empty() {
     return
   }
@@ -1851,14 +1705,14 @@ fn list_frame_unknowns(
 fn list_goal_unknowns(unifier: Unifier, goal: Goal) -> List[Unknown]
   uses RunForever
 {
-  var collected = list_goal_inputs(unifier, requirement: goal.requirement, subject: goal.subject)
-  mut collected.append_items(list_output_unknowns(unifier, outputs: goal.outputs))
+  var collected = list_goal_inputs(unifier, goal)
+  mut collected.append_items(list_output_unknowns(unifier, goal))
   collected
 }
 
 fn report_undetermined(
   tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: Unifier,
   annotatable: Set[source.NodeId],
   bindings: List[source.NodeId],
@@ -1891,7 +1745,7 @@ fn report_undetermined(
 
 fn report_unsolved(
   tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: Unifier,
   goals: mut List[Goal],
   annotatable: Set[source.NodeId],
@@ -1922,25 +1776,23 @@ fn report_unsolved(
   var explained: List[Unknown] = []
   let goals_snapshot = goals
   for goal in goals_snapshot {
-    if goal.cause is MethodCall(origin) {
-      if goal.requirement is Implements(trait_reference) {
-        let zonked_subject = zonk_type(unifier, type_value: goal.subject)
-        if !types.contains_unsolved(zonked_subject) {
-          let trait_unknowns = trait_reference.trait_arguments.flat_map(fn(argument) {
-            list_argument_unknowns(unifier, argument: argument)
-          })
-          let touches_unsolved = trait_unknowns.any(fn(unknown) { unsolved_unknowns.contains(unknown) })
-          if touches_unsolved {
-            report(
-              mut diagnostics,
-              inference_diagnostics.InferenceDiagnostic.TraitArgumentsUndetermined(
-                origin: origin.node(),
-                trait_definition: trait_reference.trait_definition,
-              ),
-            )
-            has_trait_report = true
-            mut explained.append_items(trait_unknowns)
-          }
+    if goal.kind is Implements(trait_goal) && trait_goal.cause is MethodCall(origin) {
+      let zonked_subject = zonk_type(unifier, type_value: goal.subject)
+      if !types.contains_unsolved(zonked_subject) {
+        let trait_unknowns = trait_goal.trait_reference.trait_arguments.flat_map(fn(argument) {
+          list_argument_unknowns(unifier, argument: argument)
+        })
+        let touches_unsolved = trait_unknowns.any(fn(unknown) { unsolved_unknowns.contains(unknown) })
+        if touches_unsolved {
+          report(
+            mut diagnostics,
+            inference_diagnostics.InferenceDiagnostic.TraitArgumentsUndetermined(
+              origin: origin.node(),
+              trait_definition: trait_goal.trait_reference.trait_definition,
+            ),
+          )
+          has_trait_report = true
+          mut explained.append_items(trait_unknowns)
         }
       }
     }
@@ -1993,7 +1845,7 @@ fn has_open_unknowns(tables: Tables, unifier: Unifier, first_variable: UInt64, i
 fn hand_open_parts_to_parent(
   order: names.NodeOrder,
   tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: Unifier,
   frames: mut List[Frame],
   interface_table: interface.InterfaceTable,
@@ -2087,16 +1939,13 @@ fn push_statement_frame(
 }
 
 fn pop_and_settle_statement_frame(
-  node_ids: List[source.NodeId],
   order: names.NodeOrder,
   tables: Tables,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  diagnostics: mut List[RecordedDiagnostic],
   unifier: mut Unifier,
   frames: mut List[Frame],
-  goals: mut List[Goal],
-  next_goal_id: mut UInt64,
+  goals: mut Goals,
   capability_constraints: mut List[SubsetConstraint],
-  final_type_checks: List[SavedFinalCheck],
   annotatable: Set[source.NodeId],
   interface_table: interface.InterfaceTable,
   previous_mode: own UnifyMode,
@@ -2107,12 +1956,10 @@ fn pop_and_settle_statement_frame(
   let has_parent = frames.length() >= 2
   let parent_index = if has_parent { Some(frames.length() - 2) } else { None }
   constrain_capability_equalities(mut unifier.deferred_capability_equalities, mut capability_constraints, frame.origin)
-  solve_all(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table)
+  solve_all(mut diagnostics, mut unifier, mut goals, interface_table)
   if diagnostics.is_empty() {
     if has_parent {
       force_statement_inputs(
-        node_ids,
-        tables.local_types,
         mut diagnostics,
         mut unifier,
         goals,
@@ -2121,11 +1968,11 @@ fn pop_and_settle_statement_frame(
         frame.origin,
       )
     } else {
-      give_definition_defaults(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table)
+      give_definition_defaults(mut diagnostics, mut unifier, mut goals, interface_table)
     }
-    solve_all(node_ids, order, tables, mut diagnostics, mut unifier, mut goals, mut next_goal_id, final_type_checks, interface_table)
+    solve_all(mut diagnostics, mut unifier, mut goals, interface_table)
   }
-  report_unsolved(tables, mut diagnostics, unifier, mut goals, annotatable, frame)
+  report_unsolved(tables, mut diagnostics, unifier, mut goals.items, annotatable, frame)
   if diagnostics.is_empty() {
     hand_open_parts_to_parent(
       order,
@@ -2138,7 +1985,7 @@ fn pop_and_settle_statement_frame(
       parent_index,
     )
   }
-  if !has_parent && diagnostics.is_empty() && !goals.is_empty() {
+  if !has_parent && diagnostics.is_empty() && !goals.items.is_empty() {
     Panic.crash("Infer: a goal is pending at the end of the definition")
   }
   unifier.mode = own previous_mode
