@@ -1,0 +1,277 @@
+use codegen.ground
+use codegen.memory_layout
+
+type ErasedBlock(statements: List[LocatedStatement], terminator: Option[LocatedTerminator])
+
+fn find_place_type(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[Local],
+  environments: List[EnvironmentType],
+  place: Place,
+) -> Option[Type]
+  uses Panic, RunForever
+{
+  var current = match place.root {
+    Local(local) => match locals.get(local) {
+      Some(info) => info.type.copy()
+      None => Panic.crash("Lowered: local ${local} of ${locals.length()} locals")
+    }
+    Static(type: static_type, ..) => Type.Value(type: static_type.copy())
+  }
+  if is_erased(mut layout_env, current) {
+    return None
+  }
+  for projection in place.projections {
+    match find_projection_type(mut layout_env, environments, current, projection) {
+      Some(projected) => current = own projected
+      None => return None
+    }
+  }
+  Some(own current)
+}
+
+internal fn make_drop_signature(type_value: ground.Type) -> Signature {
+  Signature(
+    parameters: [Type.Pointer(target: Type.Value(type: type_value.copy()), is_writable: true)],
+    result: None,
+    returns: true,
+  )
+}
+
+fn Builder.find_place_type(self, layout_env: mut memory_layout.LayoutEnvironment, place: Place) -> Option[Type]
+  uses Panic, RunForever
+{
+  find_place_type(mut layout_env, self.locals, self.environments, place)
+}
+
+fn Builder.is_zero_size(self, layout_env: mut memory_layout.LayoutEnvironment, place: Place) -> Bool
+  uses Panic, RunForever
+{
+  self.find_place_type(mut layout_env, place) is None
+}
+
+fn Builder.erase_operand(self, layout_env: mut memory_layout.LayoutEnvironment, operand: Operand) -> Option[Operand]
+  uses Panic, RunForever
+{
+  match operand {
+    Copy(place) | Move(place) if self.is_zero_size(mut layout_env, place) => None
+    Address(place, ..) | MovedAddress(place) if self.is_zero_size(mut layout_env, place) =>
+      Some(Operand.Constant(constant: empty_buffer()))
+    _ => Some(operand.copy())
+  }
+}
+
+fn Builder.require_operand(self, layout_env: mut memory_layout.LayoutEnvironment, operand: Operand) -> Operand
+  uses Panic, RunForever
+{
+  match self.erase_operand(mut layout_env, operand) {
+    Some(kept) => own kept
+    None => Panic.crash("Builder: ${show_item_unnamed(self.item)} reads a value of zero size where it needs one")
+  }
+}
+
+fn Builder.require_optional_operand(self, layout_env: mut memory_layout.LayoutEnvironment, operand: Option[Operand]) -> Option[Operand]
+  uses Panic, RunForever
+{
+  match operand {
+    Some(present) => Some(self.require_operand(mut layout_env, present))
+    None => None
+  }
+}
+
+fn Builder.erase_test(self, layout_env: mut memory_layout.LayoutEnvironment, condition: Test) -> Test
+  uses Panic, RunForever
+{
+  Test(
+    comparison: condition.comparison,
+    left: self.require_operand(mut layout_env, condition.left),
+    right: self.require_operand(mut layout_env, condition.right),
+  )
+}
+
+fn Builder.erase_rvalue(self, layout_env: mut memory_layout.LayoutEnvironment, rvalue: Rvalue) -> Rvalue
+  uses Panic, RunForever
+{
+  match rvalue {
+    Use(operand) => Rvalue.Use(operand: self.require_operand(mut layout_env, operand))
+    Unary(operator, operand) => Rvalue.Unary(operator, operand: self.require_operand(mut layout_env, operand))
+    Binary(operator, left, right) => Rvalue.Binary(
+      operator,
+      left: self.require_operand(mut layout_env, left),
+      right: self.require_operand(mut layout_env, right),
+    )
+    Compare(condition) => Rvalue.Compare(condition: self.erase_test(mut layout_env, condition))
+    Convert(operand, scalar) => Rvalue.Convert(operand: self.require_operand(mut layout_env, operand), scalar: scalar.copy())
+    Build(type: built_type, variant, fields) => {
+      var kept: List[FieldOperand] = List.with_capacity(fields.length())
+      for entry in fields {
+        if self.erase_operand(mut layout_env, entry.operand) is Some(operand) {
+          mut kept.push(FieldOperand(field: entry.field, operand: own operand))
+        }
+      }
+      Rvalue.Build(type: built_type.copy(), variant, fields: own kept)
+    }
+    IsVariant(place, variant) => if self.is_zero_size(mut layout_env, place) {
+      Rvalue.Use(operand: Operand.Constant(constant: Constant.Bool(value: true)))
+    } else {
+      Rvalue.IsVariant(place: place.copy(), variant)
+    }
+    FunctionValue(code, environment) => Rvalue.FunctionValue(
+      code: code.copy(),
+      environment: self.require_optional_operand(mut layout_env, environment),
+    )
+    Data(..) => rvalue.copy()
+  }
+}
+
+fn Builder.erase_destination(self, layout_env: mut memory_layout.LayoutEnvironment, destination: Destination) -> Destination
+  uses Panic, RunForever
+{
+  match destination {
+    Discarded => Destination.Discarded
+    Returned(place) => if self.is_zero_size(mut layout_env, place) {
+      Destination.Discarded
+    } else {
+      destination.copy()
+    }
+    Written(place) => if self.is_zero_size(mut layout_env, place) {
+      Panic.crash("Builder: ${show_item_unnamed(self.item)} writes a call's result through a place of zero size")
+    } else {
+      destination.copy()
+    }
+  }
+}
+
+fn Builder.erase_draft(self, layout_env: mut memory_layout.LayoutEnvironment, draft: Draft) -> Option[Statement]
+  uses Panic, RunForever
+{
+  match draft {
+    Drop(place) => match self.find_place_type(mut layout_env, place) {
+      None => None
+      Some(Value(dropped_type)) => Some(
+        Statement.Call(
+          target: Target.Direct(
+            function_ref: FunctionRef.Item(item: Item.Drop(type: dropped_type.copy())),
+            signature: make_drop_signature(dropped_type),
+          ),
+          arguments: [Operand.Address(place: place.copy(), is_writable: true)],
+          result: Destination.Discarded,
+        ),
+      )
+      Some(_) => Panic.crash("Builder: ${show_item_unnamed(self.item)} drops a place that is not a value")
+    }
+    Statement(statement) => match statement {
+      Assign(place, rvalue) => if self.is_zero_size(mut layout_env, place) {
+        None
+      } else {
+        Some(Statement.Assign(place: place.copy(), rvalue: self.erase_rvalue(mut layout_env, rvalue)))
+      }
+      Call(target, arguments, result) => {
+        let erased_target = match target {
+          Direct(..) | Intrinsic(_) | Foreign(_) => target.copy()
+          Indirect(code, environment, signature) => Target.Indirect(
+            code: self.require_operand(mut layout_env, code),
+            environment: self.require_operand(mut layout_env, environment),
+            signature: signature.copy(),
+          )
+          EvidenceCall(evidence, capability, slot, signature) => Target.EvidenceCall(
+            evidence: self.require_operand(mut layout_env, evidence),
+            capability,
+            slot,
+            signature: signature.copy(),
+          )
+        }
+        var kept: List[Operand] = List.with_capacity(arguments.length())
+        for argument in arguments {
+          if self.erase_operand(mut layout_env, argument) is Some(operand) {
+            mut kept.push(own operand)
+          }
+        }
+        Some(
+          Statement.Call(
+            target: own erased_target,
+            arguments: own kept,
+            result: self.erase_destination(mut layout_env, result),
+          ),
+        )
+      }
+      CheckObligation(violation, message, site, trace) => Some(
+        Statement.CheckObligation(
+          violation: self.erase_test(mut layout_env, violation),
+          message: message.copy(),
+          site,
+          trace: self.require_optional_operand(mut layout_env, trace),
+        ),
+      )
+      Echo(text, length, site) => Some(
+        Statement.Echo(
+          text: self.require_operand(mut layout_env, text),
+          length: self.require_operand(mut layout_env, length),
+          site,
+        ),
+      )
+      FreeBlock(place, ..) => if self.is_zero_size(mut layout_env, place) {
+        Panic.crash("Builder: ${show_item_unnamed(self.item)} frees the block of a place of zero size")
+      } else {
+        Some(statement.copy())
+      }
+    }
+  }
+}
+
+fn Builder.erase_terminator(self, layout_env: mut memory_layout.LayoutEnvironment, terminator: Terminator) -> Terminator
+  uses Panic, RunForever
+{
+  match terminator {
+    Goto(_) | Unreachable => terminator.copy()
+    Branch(condition, yes, no) => Terminator.Branch(condition: self.erase_test(mut layout_env, condition), yes, no)
+    Switch(value, cases, default_target) =>
+      Terminator.Switch(value: self.require_operand(mut layout_env, value), cases: cases.copy(), default_target)
+    SwitchVariant(place, cases, default_target) => if self.is_zero_size(mut layout_env, place) {
+      match cases.first() {
+        Some(only) => Terminator.Goto(target: only.target)
+        None => match default_target {
+          Some(target) => Terminator.Goto(target: target)
+          None => Terminator.Unreachable
+        }
+      }
+    } else {
+      terminator.copy()
+    }
+    Return(value) => Terminator.Return(
+      value: match value {
+        Some(operand) => self.erase_operand(mut layout_env, operand)
+        None => None
+      },
+    )
+    Fail(failure, message, length, site, trace) => Terminator.Fail(
+      failure,
+      message: self.require_operand(mut layout_env, message),
+      length: self.require_operand(mut layout_env, length),
+      site,
+      trace: self.require_optional_operand(mut layout_env, trace),
+    )
+  }
+}
+
+fn Builder.erase_blocks(self, layout_env: mut memory_layout.LayoutEnvironment) -> List[ErasedBlock]
+  uses Panic, RunForever
+{
+  var erased: List[ErasedBlock] = List.with_capacity(self.blocks.length())
+  for block in self.blocks {
+    var statements: List[LocatedStatement] = List.with_capacity(block.statements.length())
+    for located in block.statements {
+      if self.erase_draft(mut layout_env, located.draft) is Some(statement) {
+        mut statements.push(LocatedStatement(site: located.site, statement: own statement))
+      }
+    }
+    let terminator = match block.terminator {
+      Some(located) => Some(
+        LocatedTerminator(site: located.site, terminator: self.erase_terminator(mut layout_env, located.terminator)),
+      )
+      None => None
+    }
+    mut erased.push(ErasedBlock(statements: own statements, terminator: own terminator))
+  }
+  erased
+}
