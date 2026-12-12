@@ -162,6 +162,13 @@ public type ProofWrite(
 )
   derives Equal
 
+public type RunSitesHashWrite(
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+  run_sites_hash: List[UInt8],
+)
+  derives Equal
+
 public type ProfileArtifactWrite(
   package_id: UInt64,
   definition_id: names.DefinitionId,
@@ -282,6 +289,7 @@ type DirtyDeclarations =
   | ContractDependentsOfChanged
   | DependentsOfChanged
   | BodyDependentsOfChanged
+  | RunDependentsOfChanged
 
 fn package_dependent_ctes_sql(seed_packages_sql: String) -> String {
   """
@@ -340,6 +348,16 @@ let reaches_changed_by_reference_sql: String =
     edge_bit: depth_reference_bit,
   )
 
+let reaches_changed_by_run_sql: String =
+  reaches_by_edges_sql(
+    closure: "reaches_by_run",
+    seeds: "temp.changed_declaration",
+    edge_bit: depth_non_aborting_run_bit,
+  )
+
+let non_aborting_closure_dependents_sql: String =
+  dependents_through_sql(targets: "reaches_by_run", depth_bits: depth_non_aborting_closure_bit)
+
 let body_dependents_of_changed_sql: String =
   """
   WITH RECURSIVE
@@ -364,10 +382,18 @@ let contract_dependents_of_changed_sql: String =
   """
   WITH RECURSIVE
     ${changed_package_ctes_sql},
-    ${reaches_by_edges_sql(closure: "reaches_by_run", seeds: "temp.changed_declaration", edge_bit: depth_non_aborting_run_bit)}
+    ${reaches_changed_by_run_sql}
   ${dependents_through_sql(targets: "temp.changed_declaration", depth_bits: depth_interface_bit | depth_contract_bit)}
   UNION
-  ${dependents_through_sql(targets: "reaches_by_run", depth_bits: depth_non_aborting_closure_bit)}
+  ${non_aborting_closure_dependents_sql}
+  """
+
+let run_dependents_of_changed_sql: String =
+  """
+  WITH RECURSIVE
+    ${changed_package_ctes_sql},
+    ${reaches_changed_by_run_sql}
+  ${non_aborting_closure_dependents_sql}
   """
 
 let interface_dependents_of_changed_sql: String =
@@ -389,7 +415,7 @@ let dependents_of_declaration_sql: String =
   UNION
   ${dependents_through_sql(targets: "reaches_by_reference", depth_bits: depth_reference_closure_bit)}
   UNION
-  ${dependents_through_sql(targets: "reaches_by_run", depth_bits: depth_non_aborting_closure_bit)}
+  ${non_aborting_closure_dependents_sql}
   """
 
 let dependents_of_declaration_condition: String = "(package_id, def_id) IN (${dependents_of_declaration_sql})"
@@ -397,6 +423,7 @@ let interface_dependents_of_changed_condition: String = "(package_id, def_id) IN
 let contract_dependents_of_changed_condition: String = "(package_id, def_id) IN (${contract_dependents_of_changed_sql})"
 let dependents_of_changed_condition: String = "(package_id, def_id) IN (${dependents_of_changed_sql})"
 let body_dependents_of_changed_condition: String = "(package_id, def_id) IN (${body_dependents_of_changed_sql})"
+let run_dependents_of_changed_condition: String = "(package_id, def_id) IN (${run_dependents_of_changed_sql})"
 
 let local_dependents_packages_sql: String =
   """
@@ -425,6 +452,7 @@ fn mark_dirty_in_tx(
 {
   let stage_code = stage.code()
   let may_change_interface: Int64 = if stage_code <= Stage.Interface.code() && !keeps_interface { 1 } else { 0 }
+  let may_change_run_sites: Int64 = if stage_code <= Stage.Mir.code() { 1 } else { 0 }
   var selection_arguments: List[sqlite.Value] = []
   match declarations {
     Declaration(package_id, definition_id) | DependentsOf(package_id, definition_id) => {
@@ -445,7 +473,11 @@ fn mark_dirty_in_tx(
     }
     InPackage(package_id) | InPackageAndLocalDependents(package_id) =>
       mut selection_arguments.push(sqlite.Value.Integer(value: package_id.to_signed_bits()))
-    InterfaceDependentsOfChanged | ContractDependentsOfChanged | DependentsOfChanged | BodyDependentsOfChanged => {}
+    InterfaceDependentsOfChanged
+    | ContractDependentsOfChanged
+    | DependentsOfChanged
+    | BodyDependentsOfChanged
+    | RunDependentsOfChanged => {}
   }
   let condition = match declarations {
     Declaration(..) => "package_id = ?1 AND def_id = ?2"
@@ -459,6 +491,7 @@ fn mark_dirty_in_tx(
     ContractDependentsOfChanged => contract_dependents_of_changed_condition
     DependentsOfChanged => dependents_of_changed_condition
     BodyDependentsOfChanged => body_dependents_of_changed_condition
+    RunDependentsOfChanged => run_dependents_of_changed_condition
   }
   if clears_proof {
     let _ = mut transaction.execute(
@@ -467,7 +500,7 @@ fn mark_dirty_in_tx(
     )?
   }
   let _ = mut transaction.execute(
-    "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END, may_change_interface = max(may_change_interface, ${may_change_interface}) WHERE ${condition}",
+    "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END, may_change_interface = max(may_change_interface, ${may_change_interface}), may_change_run_sites = max(may_change_run_sites, ${may_change_run_sites}) WHERE ${condition}",
     arguments: selection_arguments,
   )?
   Ok(Unit)
@@ -526,6 +559,18 @@ fn mark_dependents_of_changed_interfaces_in_tx(
   Ok(Unit)
 }
 
+fn remove_edges_of_changed_in_tx(transaction: mut sqlite.Database, depth_bit: UInt64) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let _ = mut transaction.execute(
+    "UPDATE declaration_dependency SET depth = depth & ~${depth_bit} WHERE (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration) AND (depth & ${depth_bit}) != 0",
+  )?
+  let _ = mut transaction.execute(
+    "DELETE FROM declaration_dependency WHERE (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration) AND depth = 0",
+  )?
+  Ok(Unit)
+}
+
 fn mark_dependents_of_changed_bodies_in_tx(
   transaction: mut sqlite.Database,
   changed: List[PackageDeclaration],
@@ -537,12 +582,20 @@ fn mark_dependents_of_changed_bodies_in_tx(
   let _ = mut transaction.execute(
     "UPDATE profile_artifact SET lowered = NULL WHERE (package_id, def_id) IN (${body_dependents_of_changed_sql})",
   )?
-  let _ = mut transaction.execute(
-    "UPDATE declaration_dependency SET depth = depth & ~${depth_reference_bit} WHERE (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration) AND (depth & ${depth_reference_bit}) != 0",
-  )?
-  let _ = mut transaction.execute(
-    "DELETE FROM declaration_dependency WHERE (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration) AND depth = 0",
-  )?
+  remove_edges_of_changed_in_tx(mut transaction, depth_bit: depth_reference_bit)?
+  let _ = mut transaction.execute("DELETE FROM temp.changed_declaration")?
+  Ok(Unit)
+}
+
+fn mark_dependents_of_changed_run_sites_in_tx(
+  transaction: mut sqlite.Database,
+  changed: List[PackageDeclaration],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  insert_batch_declarations_in_tx(mut transaction, table_name: "temp.changed_declaration", declarations: changed)?
+  mark_dirty_in_tx(mut transaction, DirtyDeclarations.RunDependentsOfChanged, stage: Stage.Prove, clears_proof: true)?
+  remove_edges_of_changed_in_tx(mut transaction, depth_bit: depth_non_aborting_run_bit)?
   let _ = mut transaction.execute("DELETE FROM temp.changed_declaration")?
   Ok(Unit)
 }
@@ -1043,6 +1096,33 @@ public fn Store.list_package_file_stamps(
   })
 }
 
+fn reaches_in_dependencies_sql(closure: String, seeds: String, edge_bit: UInt64) -> String {
+  """
+  ${closure}(def_id) AS (
+    SELECT def_id FROM ${seeds}
+    UNION
+    SELECT edge.dependent_def_id
+    FROM ${closure} reached
+    CROSS JOIN dependency_package dp
+    CROSS JOIN declaration_dependency edge
+      ON edge.target_def_id = reached.def_id
+      AND edge.dependent_package_id = dp.id
+    WHERE (edge.depth & ${edge_bit}) != 0
+  )
+  """
+}
+
+fn package_dependents_through_sql(targets: String, depth_bit: UInt64) -> String {
+  """
+  SELECT edge.dependent_def_id
+  FROM ${targets} target
+  CROSS JOIN declaration_dependency edge
+    ON edge.target_def_id = target.def_id
+    AND edge.dependent_package_id = ?1
+  WHERE (edge.depth & ${depth_bit}) != 0
+  """
+}
+
 let clean_proofs_sql: String =
   """
   WITH RECURSIVE
@@ -1059,31 +1139,20 @@ let clean_proofs_sql: String =
       JOIN dependency_package ON declaration.package_id = dependency_package.id
       WHERE declaration.dirty_from_pass IS NOT NULL AND declaration.dirty_from_pass <= ?3
     ),
-    reaches_by_reference(def_id) AS (
-      SELECT def_id FROM stale_declaration
-      UNION
-      SELECT edge.dependent_def_id
-      FROM reaches_by_reference reached
-      CROSS JOIN dependency_package dp
-      CROSS JOIN declaration_dependency edge
-        ON edge.target_def_id = reached.def_id
-        AND edge.dependent_package_id = dp.id
-      WHERE (edge.depth & ${depth_reference_bit}) != 0
+    stale_run_declaration(def_id) AS (
+      SELECT declaration.def_id
+      FROM declaration
+      JOIN dependency_package ON declaration.package_id = dependency_package.id
+      WHERE declaration.may_change_run_sites = 1
     ),
-    body_dependent_of_stale(def_id) AS (
-      SELECT edge.dependent_def_id
-      FROM stale_declaration target
-      CROSS JOIN declaration_dependency edge
-        ON edge.target_def_id = target.def_id
-        AND edge.dependent_package_id = ?1
-      WHERE (edge.depth & ${depth_body_bit}) != 0
+    ${reaches_in_dependencies_sql(closure: "reaches_by_reference", seeds: "stale_declaration", edge_bit: depth_reference_bit)},
+    ${reaches_in_dependencies_sql(closure: "reaches_by_run", seeds: "stale_run_declaration", edge_bit: depth_non_aborting_run_bit)},
+    dependent_of_stale(def_id) AS (
+      ${package_dependents_through_sql(targets: "stale_declaration", depth_bit: depth_body_bit)}
       UNION
-      SELECT edge.dependent_def_id
-      FROM reaches_by_reference target
-      CROSS JOIN declaration_dependency edge
-        ON edge.target_def_id = target.def_id
-        AND edge.dependent_package_id = ?1
-      WHERE (edge.depth & ${depth_reference_closure_bit}) != 0
+      ${package_dependents_through_sql(targets: "reaches_by_reference", depth_bit: depth_reference_closure_bit)}
+      UNION
+      ${package_dependents_through_sql(targets: "reaches_by_run", depth_bit: depth_non_aborting_closure_bit)}
     )
   SELECT declaration.def_id, declaration_proof.proof
   FROM declaration
@@ -1092,7 +1161,7 @@ let clean_proofs_sql: String =
     AND declaration_proof.def_id = declaration.def_id
   WHERE declaration.package_id = ?1
     AND (declaration.dirty_from_pass IS NULL OR declaration.dirty_from_pass > ?2)
-    AND declaration.def_id NOT IN (SELECT def_id FROM body_dependent_of_stale)
+    AND declaration.def_id NOT IN (SELECT def_id FROM dependent_of_stale)
   ORDER BY declaration.def_id ASC
   """
 
@@ -1732,6 +1801,30 @@ public fn Store.write_interface(
   })
 }
 
+let replace_mir_parts_sql: String =
+  """
+  INSERT INTO declaration_mir (package_id, def_id, mir_hash, mir, tree_body, contract, body_facts)
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+  ON CONFLICT (package_id, def_id) DO UPDATE SET
+    mir_hash = excluded.mir_hash,
+    mir = excluded.mir,
+    tree_body = excluded.tree_body,
+    contract = excluded.contract,
+    body_facts = excluded.body_facts
+  """
+
+let merge_mir_parts_sql: String =
+  """
+  INSERT INTO declaration_mir (package_id, def_id, mir_hash, mir, tree_body, contract, body_facts)
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+  ON CONFLICT (package_id, def_id) DO UPDATE SET
+    mir_hash = excluded.mir_hash,
+    mir = COALESCE(excluded.mir, declaration_mir.mir),
+    tree_body = COALESCE(excluded.tree_body, declaration_mir.tree_body),
+    contract = COALESCE(excluded.contract, declaration_mir.contract),
+    body_facts = COALESCE(excluded.body_facts, declaration_mir.body_facts)
+  """
+
 public fn Store.write_mir(
   mut self,
   writes: List[MirWrite],
@@ -1786,62 +1879,25 @@ public fn Store.write_mir(
         "UPDATE declaration SET dirty_from_pass = ?1 WHERE package_id = ?2 AND def_id = ?3",
         arguments: [own next_dirty, pkg_arg.copy(), def_arg.copy()],
       )?
-      if hash_unchanged {
-        let _ = mut transaction.execute(
-          """
-          UPDATE declaration_mir
-          SET mir = COALESCE(?1, mir),
-              tree_body = COALESCE(?2, tree_body),
-              contract = COALESCE(?3, contract),
-              body_facts = COALESCE(?4, body_facts)
-          WHERE package_id = ?5 AND def_id = ?6
-          """,
-          arguments: [
-            optional_blob_value(entry.mir),
-            optional_blob_value(entry.tree_body),
-            optional_blob_value(entry.contract),
-            optional_blob_value(entry.body_facts),
-            own pkg_arg,
-            own def_arg,
-          ],
-        )?
+      let upsert_sql = if existing_is_dirty_at_mir {
+        replace_mir_parts_sql
       } else {
+        merge_mir_parts_sql
+      }
+      let _ = mut transaction.execute(
+        upsert_sql,
+        arguments: [
+          pkg_arg.copy(),
+          def_arg.copy(),
+          sqlite.Value.Blob(value: entry.mir_hash.copy()),
+          optional_blob_value(entry.mir),
+          optional_blob_value(entry.tree_body),
+          optional_blob_value(entry.contract),
+          optional_blob_value(entry.body_facts),
+        ],
+      )?
+      if !hash_unchanged {
         mut changed.push(PackageDeclaration(package_id: entry.package_id, definition_id: entry.definition_id))
-        let upsert_sql = if existing_is_dirty_at_mir {
-          """
-          INSERT INTO declaration_mir (package_id, def_id, mir_hash, mir, tree_body, contract, body_facts)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-          ON CONFLICT (package_id, def_id) DO UPDATE SET
-            mir_hash = excluded.mir_hash,
-            mir = excluded.mir,
-            tree_body = excluded.tree_body,
-            contract = excluded.contract,
-            body_facts = excluded.body_facts
-          """
-        } else {
-          """
-          INSERT INTO declaration_mir (package_id, def_id, mir_hash, mir, tree_body, contract, body_facts)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-          ON CONFLICT (package_id, def_id) DO UPDATE SET
-            mir_hash = excluded.mir_hash,
-            mir = COALESCE(excluded.mir, declaration_mir.mir),
-            tree_body = COALESCE(excluded.tree_body, declaration_mir.tree_body),
-            contract = COALESCE(excluded.contract, declaration_mir.contract),
-            body_facts = COALESCE(excluded.body_facts, declaration_mir.body_facts)
-          """
-        }
-        let _ = mut transaction.execute(
-          upsert_sql,
-          arguments: [
-            pkg_arg.copy(),
-            def_arg.copy(),
-            sqlite.Value.Blob(value: entry.mir_hash.copy()),
-            optional_blob_value(entry.mir),
-            optional_blob_value(entry.tree_body),
-            optional_blob_value(entry.contract),
-            optional_blob_value(entry.body_facts),
-          ],
-        )?
         let _ = mut transaction.execute(
           "DELETE FROM declaration_proof WHERE package_id = ?1 AND def_id = ?2",
           arguments: [pkg_arg.copy(), def_arg.copy()],
@@ -1854,6 +1910,51 @@ public fn Store.write_mir(
     }
     if !changed.is_empty() {
       mark_dependents_of_changed_bodies_in_tx(mut transaction, changed)?
+    }
+    Ok(own changed)
+  })
+}
+
+public fn Store.write_run_sites_hashes(
+  mut self,
+  writes: List[RunSitesHashWrite],
+) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses RunForever
+{
+  if writes.is_empty() {
+    return Ok([])
+  }
+  mut self.database.write_transaction(fn(transaction) {
+    var changed: List[PackageDeclaration] = []
+    for entry in writes {
+      let pkg_arg = sqlite.Value.Integer(value: entry.package_id.to_signed_bits())
+      let def_arg = definition_id_value(entry.definition_id)
+      let stored_row = query_one_checked(
+        mut transaction,
+        sql: "SELECT run_sites_hash, may_change_run_sites FROM declaration WHERE package_id = ?1 AND def_id = ?2",
+        arguments: [pkg_arg.copy(), def_arg.copy()],
+        read: fn(row) {
+          let stored_hash = row_optional_blob(row, column: 0)?
+          let may_change_run_sites = row_int64(row, column: 1)? != 0
+          Ok((own stored_hash, may_change_run_sites))
+        },
+      )?
+      let Some((stored_hash, may_change_run_sites)) = own stored_row else {
+        continue
+      }
+      let is_changed = !stored_hash.contains(entry.run_sites_hash)
+      if is_changed || may_change_run_sites {
+        let _ = mut transaction.execute(
+          "UPDATE declaration SET run_sites_hash = ?1, may_change_run_sites = 0 WHERE package_id = ?2 AND def_id = ?3",
+          arguments: [sqlite.Value.Blob(value: entry.run_sites_hash.copy()), own pkg_arg, own def_arg],
+        )?
+      }
+      if is_changed {
+        mut changed.push(PackageDeclaration(package_id: entry.package_id, definition_id: entry.definition_id))
+      }
+    }
+    if !changed.is_empty() {
+      mark_dependents_of_changed_run_sites_in_tx(mut transaction, changed)?
     }
     Ok(own changed)
   })
