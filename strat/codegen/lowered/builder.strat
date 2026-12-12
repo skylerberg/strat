@@ -1,0 +1,450 @@
+use codegen.memory_layout
+use standard.math
+
+type DraftBlock(
+  statements: List[LocatedStatement],
+  terminator: Option[LocatedTerminator],
+)
+  derives Default
+
+type Role =
+  | Enclosing
+  | Outlined(index: UInt64, parent: UInt64, parts: List[UInt64], holder: UInt64)
+
+type DraftFunction(role: Role, entry: UInt64, opening: Option[Site])
+
+internal type Builder(
+  item: Item,
+  site: Option[Site],
+  locals: List[Local],
+  blocks: List[DraftBlock],
+  owners: List[Option[UInt64]],
+  functions: List[DraftFunction],
+  current: UInt64,
+  current_function: UInt64,
+  nested: List[Function],
+  environments: List[EnvironmentType],
+  next_nested: UInt64,
+)
+  invariant functions.length() >= 1 && owners.length() == blocks.length()
+
+internal type Condition =
+  | Test(condition: Test)
+  | Holds(operand: Operand)
+  | indirect Negation(inner: Condition)
+  | indirect Conjunction(first: Condition, second: Condition)
+  | indirect Disjunction(first: Condition, second: Condition)
+
+internal type CountedLoop(index: UInt64, integer: memory_layout.IntegerType, test_block: UInt64, after: UInt64)
+
+internal type OutlinedScope(index: UInt64, holder: UInt64, previous_function: UInt64, previous_block: UInt64)
+
+let enclosing_function_index: UInt64 = 0
+
+internal fn Builder.create(item: Item, site: Option[Site] = None) -> Builder {
+  Builder(
+    item: item.copy(),
+    site: site,
+    locals: [],
+    blocks: [],
+    owners: [],
+    functions: [DraftFunction(role: Role.Enclosing, entry: 0, opening: site)],
+    current: 0,
+    current_function: enclosing_function_index,
+    nested: [],
+    environments: [],
+    next_nested: 0,
+  )
+}
+
+internal fn Builder.set_site(mut self, site: Option[Site]) -> Option[Site] {
+  let previous = self.site
+  self.site = site
+  previous
+}
+
+internal fn Builder.allocate_local(
+  mut self,
+  lowered_type: own Type,
+  name: Option[view String] = None,
+  is_zeroed: Bool = false,
+) -> UInt64 {
+  let index = self.locals.length()
+  mut self.locals.push(Local(type: own lowered_type, name: name.copy(), is_zeroed: is_zeroed))
+  index
+}
+
+internal fn Builder.lookup_local_type(self, local: UInt64) -> view Type
+  uses Panic
+  views self
+{
+  match self.locals.get(local) {
+    Some(info) => info.type
+    None => Panic.crash("Builder: local ${local} of ${self.locals.length()} locals")
+  }
+}
+
+internal fn Builder.allocate_block(mut self) -> UInt64 {
+  let index = self.blocks.length()
+  mut self.blocks.push(DraftBlock.default())
+  mut self.owners.push(None)
+  index
+}
+
+internal fn Builder.start(mut self, block: UInt64)
+  uses Panic
+{
+  if block >= self.blocks.length() {
+    Panic.crash("Builder: block ${block} of ${self.blocks.length()} blocks")
+  }
+  self.owners[block] = Some(self.current_function)
+  self.blocks[block] = DraftBlock.default()
+  self.current = block
+}
+
+fn find_constant_truth(condition: Test) -> Option[Bool] {
+  match condition.left, condition.right {
+    Constant(Integer(integer: left_integer, value: left)), Constant(Integer(integer: right_integer, value: right)) if left_integer == right_integer =>
+      match condition.comparison {
+        Greater => Some(left > right)
+        GreaterEqual => Some(left >= right)
+        Less => Some(left < right)
+        LessEqual => Some(left <= right)
+        Equal => Some(left == right)
+        NotEqual => Some(left != right)
+        IeeeEqual | IeeeLess | IeeeLessEqual => None
+      }
+    Constant(Bool(left)), Constant(Bool(right)) => match condition.comparison {
+      Equal => Some(left == right)
+      NotEqual => Some(left != right)
+      _ => None
+    }
+    _, _ => None
+  }
+}
+
+fn make_bool_use(truth: Bool) -> Rvalue {
+  Rvalue.Use(operand: Operand.Constant(constant: Constant.Bool(value: truth)))
+}
+
+fn fold_constants(rvalue: own Rvalue) -> Rvalue {
+  match rvalue {
+    Compare(condition) => match find_constant_truth(condition) {
+      Some(truth) => make_bool_use(truth)
+      None => own rvalue
+    }
+    Unary(operator: Not, operand: Constant(Bool(truth))) => make_bool_use(!truth)
+    _ => own rvalue
+  }
+}
+
+fn fold_statement(statement: own Statement) -> Option[Statement] {
+  match own statement {
+    Assign(place, rvalue) => Some(Statement.Assign(place: own place, rvalue: fold_constants(own rvalue)))
+    CheckObligation(violation, message, site, trace) => {
+      if find_constant_truth(violation) == Some(false) {
+        None
+      } else {
+        Some(Statement.CheckObligation(violation: own violation, message: own message, site: site, trace: own trace))
+      }
+    }
+    other => Some(own other)
+  }
+}
+
+internal fn Builder.emit(mut self, statement: own Statement)
+  uses Panic
+{
+  if fold_statement(own statement) is Some(folded) {
+    if self.current >= self.blocks.length() {
+      Panic.crash("Builder: block ${self.current} of ${self.blocks.length()} blocks")
+    }
+    mut self.blocks[self.current].statements.push(LocatedStatement(site: self.site, statement: own folded))
+  }
+}
+
+internal fn Builder.finish(mut self, terminator: own Terminator)
+  uses Panic
+{
+  if self.current >= self.blocks.length() {
+    Panic.crash("Builder: block ${self.current} of ${self.blocks.length()} blocks")
+  }
+  self.blocks[self.current].terminator = Some(LocatedTerminator(site: self.site, terminator: own terminator))
+}
+
+internal fn Builder.run_in_block(
+  mut self,
+  block: UInt64,
+  body: (fn(mut Builder) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let previous = self.current
+  mut self.start(block)
+  body(mut self)
+  self.current = previous
+}
+
+internal fn Builder.emit_value(mut self, lowered_type: own Type, rvalue: own Rvalue) -> Operand
+  uses Panic
+{
+  let temporary = mut self.allocate_local(own lowered_type)
+  mut self.emit(Statement.Assign(place: make_local_place(temporary), rvalue: own rvalue))
+  Operand.Copy(place: make_local_place(temporary))
+}
+
+fn make_holds_test(operand: own Operand) -> Test {
+  Test(
+    comparison: Comparison.NotEqual,
+    left: own operand,
+    right: Operand.Constant(constant: Constant.Bool(value: false)),
+  )
+}
+
+fn Builder.branch_test(mut self, test_condition: Test, yes: UInt64, no: UInt64)
+  uses Panic
+{
+  match find_constant_truth(test_condition) {
+    Some(true) => mut self.finish(Terminator.Goto(target: yes))
+    Some(false) => mut self.finish(Terminator.Goto(target: no))
+    None => mut self.finish(Terminator.Branch(condition: test_condition.copy(), yes: yes, no: no))
+  }
+}
+
+internal fn Builder.branch(mut self, condition: Condition, yes: UInt64, no: UInt64)
+  uses Panic
+{
+  match condition {
+    Test(test_condition) => mut self.branch_test(test_condition, yes, no)
+    Holds(operand) => mut self.branch_test(make_holds_test(operand.copy()), yes, no)
+    Negation(inner) => mut self.branch(inner, yes: no, no: yes)
+    Conjunction(first, second) => {
+      let second_test = mut self.allocate_block()
+      mut self.branch(first, yes: second_test, no: no)
+      mut self.start(second_test)
+      mut self.branch(second, yes, no)
+    }
+    Disjunction(first, second) => {
+      let second_test = mut self.allocate_block()
+      mut self.branch(first, yes, no: second_test)
+      mut self.start(second_test)
+      mut self.branch(second, yes, no)
+    }
+  }
+}
+
+internal fn Builder.evaluate(mut self, condition: Condition) -> Rvalue
+  uses Panic
+{
+  match condition {
+    Test(test_condition) => Rvalue.Compare(condition: test_condition.copy())
+    Holds(operand) => Rvalue.Use(operand: operand.copy())
+    Negation(inner) => Rvalue.Unary(operator: Unary.Not, operand: mut self.evaluate_operand(inner))
+    Conjunction(first, second) => {
+      let first_operand = mut self.evaluate_operand(first)
+      let second_operand = mut self.evaluate_operand(second)
+      Rvalue.Binary(operator: Binary.BitAnd, left: own first_operand, right: own second_operand)
+    }
+    Disjunction(first, second) => {
+      let first_operand = mut self.evaluate_operand(first)
+      let second_operand = mut self.evaluate_operand(second)
+      Rvalue.Binary(operator: Binary.BitOr, left: own first_operand, right: own second_operand)
+    }
+  }
+}
+
+fn Builder.evaluate_operand(mut self, condition: Condition) -> Operand
+  uses Panic
+{
+  match mut self.evaluate(condition) {
+    Use(operand) => own operand
+    rvalue => mut self.emit_value(Type.Raw(scalar: memory_layout.Scalar.Bool), own rvalue)
+  }
+}
+
+internal fn Builder.evaluate_test(mut self, condition: Condition) -> Test
+  uses Panic
+{
+  match condition {
+    Test(test_condition) => test_condition.copy()
+    Holds(operand) => make_holds_test(operand.copy())
+    Negation(_) | Conjunction(..) | Disjunction(..) => make_holds_test(mut self.evaluate_operand(condition))
+  }
+}
+
+internal fn Builder.emit_when(
+  mut self,
+  condition: Condition,
+  body: (fn(mut Builder) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let inside = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  mut self.branch(condition, yes: inside, no: after)
+  mut self.start(inside)
+  body(mut self)
+  mut self.finish(Terminator.Goto(target: after))
+  mut self.start(after)
+}
+
+internal fn Builder.emit_if(
+  mut self,
+  condition: Condition,
+  yes: (fn(mut Builder) uses generic Granted),
+  no: (fn(mut Builder) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let when_true = mut self.allocate_block()
+  let when_false = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  mut self.branch(condition, yes: when_true, no: when_false)
+  mut self.start(when_true)
+  yes(mut self)
+  mut self.finish(Terminator.Goto(target: after))
+  mut self.start(when_false)
+  no(mut self)
+  mut self.finish(Terminator.Goto(target: after))
+  mut self.start(after)
+}
+
+fn make_integer_operand(integer: memory_layout.IntegerType, number: UInt64) -> Operand {
+  Operand.Constant(constant: Constant.Integer(integer: integer, value: math.BigInteger.from(number)))
+}
+
+internal fn Builder.begin_loop(
+  mut self,
+  count: own Operand,
+  integer: memory_layout.IntegerType = memory_layout.IntegerType.UInt64,
+) -> CountedLoop
+  uses Panic
+{
+  let index = mut self.allocate_local(Type.Raw(scalar: memory_layout.Scalar.Integer(integer: integer)))
+  let test_block = mut self.allocate_block()
+  let inside = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  mut self.emit(
+    Statement.Assign(place: make_local_place(index), rvalue: Rvalue.Use(operand: make_integer_operand(integer, number: 0))),
+  )
+  mut self.finish(Terminator.Goto(target: test_block))
+  mut self.start(test_block)
+  mut self.branch(
+    Condition.Test(
+      condition: Test(
+        comparison: Comparison.Less,
+        left: Operand.Copy(place: make_local_place(index)),
+        right: own count,
+      ),
+    ),
+    yes: inside,
+    no: after,
+  )
+  mut self.start(inside)
+  CountedLoop(index, integer, test_block, after)
+}
+
+internal fn Builder.end_loop(mut self, counted_loop: CountedLoop)
+  uses Panic
+{
+  mut self.emit(
+    Statement.Assign(
+      place: make_local_place(counted_loop.index),
+      rvalue: Rvalue.Binary(
+        operator: Binary.Add,
+        left: Operand.Copy(place: make_local_place(counted_loop.index)),
+        right: make_integer_operand(counted_loop.integer, number: 1),
+      ),
+    ),
+  )
+  mut self.finish(Terminator.Goto(target: counted_loop.test_block))
+  mut self.start(counted_loop.after)
+}
+
+internal fn Builder.emit_loop(
+  mut self,
+  count: own Operand,
+  body: (fn(mut Builder, UInt64) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let counted_loop = mut self.begin_loop(own count)
+  body(mut self, counted_loop.index)
+  mut self.end_loop(counted_loop)
+}
+
+internal fn Builder.allocate_nested_index(mut self) -> UInt64
+  uses Panic
+{
+  let index = self.next_nested
+  self.next_nested = index + 1
+  index
+}
+
+internal fn Builder.begin_outline(mut self, parts: own List[UInt64]) -> OutlinedScope
+  uses Panic
+{
+  let index = mut self.allocate_nested_index()
+  let holder = mut self.allocate_local(Type.Environment(nested_index: index))
+  let entry = mut self.allocate_block()
+  let number = self.functions.length()
+  mut self.functions.push(
+    DraftFunction(
+      role: Role.Outlined(index, parent: self.current_function, parts: own parts, holder: holder),
+      entry: entry,
+      opening: self.site,
+    ),
+  )
+  let scope = OutlinedScope(index, holder, previous_function: self.current_function, previous_block: self.current)
+  self.current_function = number
+  mut self.start(entry)
+  scope
+}
+
+internal fn Builder.end_outline(mut self, scope: OutlinedScope) -> UInt64 {
+  self.current_function = scope.previous_function
+  self.current = scope.previous_block
+  scope.holder
+}
+
+internal fn Builder.build_nested[Cache: Storable](
+  mut self,
+  cache: mut Cache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  index: UInt64,
+  environment: own List[EnvironmentField],
+  body: (fn(mut Builder, mut Cache, mut memory_layout.LayoutEnvironment) -> Prototype uses generic Granted),
+)
+  uses Panic, RunForever, generic Granted
+{
+  var child = Builder.create(self.item, site: self.site)
+  child.nested = own self.nested
+  self.nested = []
+  child.environments = own self.environments
+  self.environments = []
+  child.next_nested = self.next_nested
+  let prototype = body(mut child, mut cache, mut layout_env)
+  let function = mut child.outline(mut layout_env, reference: FunctionRef.Nested(nested_index: index), prototype: prototype)
+  mut child.nested.push(own function)
+  mut child.environments.push(EnvironmentType(nested_index: index, fields: own environment))
+  self.nested = own child.nested
+  self.environments = own child.environments
+  self.next_nested = child.next_nested
+}
+
+internal fn Builder.build(
+  mut self,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  prototype: Prototype,
+) -> Definition
+  uses Panic, RunForever
+{
+  let enclosing = mut self.outline(mut layout_env, reference: FunctionRef.Item(item: self.item.copy()), prototype: prototype)
+  var nested = own self.nested
+  self.nested = []
+  mut nested.sort_by_stable(fn(left, right) { left.reference.compare(right.reference) })
+  var environments = own self.environments
+  self.environments = []
+  mut environments.sort_by_key_stable(fn(environment) { environment.nested_index })
+  Definition.Code(item: self.item.copy(), own enclosing, own nested, own environments)
+}

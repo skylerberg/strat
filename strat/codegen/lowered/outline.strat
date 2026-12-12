@@ -1,0 +1,579 @@
+use codegen.memory_layout
+use type_checker.types
+
+type Passing =
+  | ByValue
+  | ByAddress
+  derives Equal
+
+type Capture(local: UInt64, field: types.FieldIndex, passing: Passing)
+
+fn mark_reached(blocks: List[DraftBlock], functions: List[DraftFunction]) -> List[Bool]
+  uses RunForever
+{
+  var reached = List.filled(false, count: blocks.length())
+  var worklist: List[UInt64] = functions.map(fn(function) { function.entry })
+  while mut worklist.pop() is Some(block) {
+    if block < reached.length() && block < blocks.length() && !reached[block] {
+      reached[block] = true
+      if blocks[block].terminator is Some(located) {
+        for target in list_successors(located.terminator) {
+          if target < reached.length() && !reached[target] {
+            mut worklist.push(target)
+          }
+        }
+      }
+    }
+  }
+  reached
+}
+
+fn list_function_blocks(
+  owners: List[Option[UInt64]],
+  functions: List[DraftFunction],
+  reached: List[Bool],
+) -> List[List[UInt64]]
+  ensures result.length() == functions.length()
+{
+  var function_blocks: List[List[UInt64]] = functions.map(fn(function) { [function.entry] })
+  for block, owner in owners.enumerate()
+    invariant function_blocks.length() == functions.length()
+  {
+    if owner is Some(number)
+      && reached.get(block) == Some(true)
+      && functions.get(number) is Some(function)
+      && block != function.entry
+      && number < function_blocks.length()
+    {
+      mut function_blocks[number].push(block)
+    }
+  }
+  function_blocks
+}
+
+fn read_parent(functions: List[DraftFunction], number: UInt64) -> Option[UInt64] {
+  match functions.get(number) {
+    Some(function) => match function.role {
+      Enclosing => None
+      Outlined(parent, ..) => Some(parent)
+    }
+    None => None
+  }
+}
+
+fn list_parameters(function: DraftFunction, prototype: Prototype) -> List[UInt64] {
+  match function.role {
+    Enclosing => prototype.parameters.copy()
+    Outlined(parts, ..) => parts.copy()
+  }
+}
+
+fn collect_function_locals(blocks: List[DraftBlock], indices: List[UInt64], read: mut List[UInt64], written: mut List[UInt64]) {
+  for block in indices {
+    if blocks.get(block) is Some(draft) {
+      for located in draft.statements {
+        collect_statement(located.statement, mut read, mut written)
+      }
+      if draft.terminator is Some(located) {
+        collect_terminator(located.terminator, mut read, addressed: mut written)
+      }
+    }
+  }
+}
+
+fn compute_depth(functions: List[DraftFunction], number: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  var depth: UInt64 = 0
+  var cursor = number
+  while read_parent(functions, cursor) is Some(parent) {
+    depth += 1
+    cursor = parent
+  }
+  depth
+}
+
+fn require_parent(functions: List[DraftFunction], number: UInt64) -> UInt64
+  uses Panic
+{
+  match read_parent(functions, number) {
+    Some(parent) => parent
+    None => Panic.crash("Builder: function ${number} has no enclosing function")
+  }
+}
+
+fn find_common_enclosing(functions: List[DraftFunction], first: UInt64, second: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  var first_cursor = first
+  var second_cursor = second
+  var first_depth = compute_depth(functions, number: first)
+  var second_depth = compute_depth(functions, number: second)
+  while first_depth > second_depth {
+    first_cursor = require_parent(functions, number: first_cursor)
+    first_depth -= 1
+  }
+  while second_depth > first_depth {
+    second_cursor = require_parent(functions, number: second_cursor)
+    second_depth -= 1
+  }
+  while first_cursor != second_cursor {
+    first_cursor = require_parent(functions, number: first_cursor)
+    second_cursor = require_parent(functions, number: second_cursor)
+  }
+  first_cursor
+}
+
+fn find_homes(functions: List[DraftFunction], mentioned: List[List[UInt64]]) -> Map[UInt64, UInt64]
+  uses Panic, RunForever
+{
+  var homes: Map[UInt64, UInt64] = Map.with_capacity(64)
+  for number, function in functions.enumerate() {
+    let parts = match function.role {
+      Outlined(parts, ..) => parts.copy()
+      Enclosing => []
+    }
+    if mentioned.get(number) is Some(locals) {
+      for local in locals {
+        if !parts.contains(local) {
+          let home = match homes.get(local) {
+            Some(other) => find_common_enclosing(functions, first: number, second: other)
+            None => number
+          }
+          mut homes.insert(local, home)
+        }
+      }
+    }
+  }
+  homes
+}
+
+fn collect_written_with_descendants(functions: List[DraftFunction], written: List[List[UInt64]]) -> List[Set[UInt64]]
+  uses RunForever
+{
+  var with_descendants: List[Set[UInt64]] = written.map(fn(locals) {
+    var set: Set[UInt64] = Set.with_capacity(locals.length())
+    for local in locals {
+      mut set.insert(local)
+    }
+    set
+  })
+  for number in 0..written.length() {
+    var cursor = number
+    while read_parent(functions, cursor) is Some(parent) {
+      if written.get(number) is Some(locals) && parent < with_descendants.length() {
+        for local in locals
+          invariant parent < with_descendants.length()
+        {
+          mut with_descendants[parent].insert(local)
+        }
+      }
+      cursor = parent
+    }
+  }
+  with_descendants
+}
+
+fn is_scalar_type(layout_env: mut memory_layout.LayoutEnvironment, lowered_type: Type) -> Bool
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Pointer(..) | Raw(_) => true
+    Value(type_value) => !mut layout_env.is_aggregate(type_value)
+    Environment(_) | Evidence(_) | Capabilities(_) | Trace => false
+  }
+}
+
+fn read_draft_local(locals: List[Local], local: UInt64) -> view Local
+  uses Panic
+  views locals
+{
+  match locals.get(local) {
+    Some(info) => info
+    None => Panic.crash("Builder: local ${local} of ${locals.length()} locals")
+  }
+}
+
+fn find_captures(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[Local],
+  functions: List[DraftFunction],
+  prototype: Prototype,
+  mentioned: List[List[UInt64]],
+  written: List[Set[UInt64]],
+  homes: Map[UInt64, UInt64],
+) -> List[List[Capture]]
+  uses Panic, RunForever
+{
+  var captured: List[Set[UInt64]] = functions.map(fn(_) { Set.with_capacity(0) })
+  for number, function in functions.enumerate() {
+    let parameters = list_parameters(function, prototype)
+    for local in mentioned.get(number).copy().unwrap_or([]) {
+      let is_local = parameters.contains(local)
+        || homes.get(local) == Some(number)
+        || is_erased(mut layout_env, read_draft_local(locals, local).type)
+      if !is_local {
+        let Some(home) = homes.get(local) else {
+          Panic.crash("Builder: local ${local} has no home")
+        }
+        var cursor = number
+        while cursor != home && cursor < captured.length() {
+          mut captured[cursor].insert(local)
+          match read_parent(functions, cursor) {
+            Some(parent) => cursor = parent
+            None => break
+          }
+        }
+      }
+    }
+  }
+  var captures: List[List[Capture]] = List.with_capacity(functions.length())
+  for number, locals_captured in captured.enumerate() {
+    var sorted: List[UInt64] = []
+    for local in locals_captured {
+      mut sorted.push(local)
+    }
+    mut sorted.sort()
+    var function_captures: List[Capture] = List.with_capacity(sorted.length())
+    for position, local in sorted.enumerate() {
+      let is_written = written.get(number) is Some(written_locals) && written_locals.contains(local)
+      let passing = if is_scalar_type(mut layout_env, read_draft_local(locals, local).type) && !is_written {
+        Passing.ByValue
+      } else {
+        Passing.ByAddress
+      }
+      mut function_captures.push(Capture(local, field: types.FieldIndex(index: position), passing))
+    }
+    mut captures.push(own function_captures)
+  }
+  captures
+}
+
+fn make_capture_local(info: Local, passing: Passing) -> Local {
+  match passing {
+    ByValue => info.copy()
+    ByAddress => Local(
+      type: Type.Pointer(target: info.type.copy(), is_writable: true),
+      name: Some(
+        match info.name {
+          Some(name) => "${name}_address"
+          None => "address".copy()
+        },
+      ),
+      is_zeroed: false,
+    )
+  }
+}
+
+type Renumbering(locals: List[Local], numbers: Map[UInt64, UInt64], by_address: Set[UInt64])
+
+fn renumber_locals(locals: List[Local], needed: List[UInt64], captures: List[Capture]) -> Renumbering
+  uses Panic
+{
+  var numbers: Map[UInt64, UInt64] = Map.with_capacity(needed.length())
+  var by_address: Set[UInt64] = Set.with_capacity(captures.length())
+  var renumbered: List[Local] = List.with_capacity(needed.length())
+  for local in needed {
+    let info = read_draft_local(locals, local)
+    let fresh = match captures.find(fn(capture) { capture.local == local }) {
+      Some(capture) => {
+        if capture.passing is ByAddress {
+          mut by_address.insert(local)
+        }
+        make_capture_local(info, capture.passing)
+      }
+      None => info.copy()
+    }
+    mut numbers.insert(local, renumbered.length())
+    mut renumbered.push(own fresh)
+  }
+  Renumbering(locals: own renumbered, numbers: own numbers, by_address: own by_address)
+}
+
+fn Builder.materialize(
+  self,
+  number: UInt64,
+  reference: FunctionRef,
+  prototype: Prototype,
+  block_indices: List[UInt64],
+  needed: List[UInt64],
+  captures: List[Capture],
+  children: List[UInt64],
+  all_captures: List[List[Capture]],
+) -> Function
+  uses Panic
+{
+  let renumbering = renumber_locals(self.locals, needed, captures)
+  let numbers = renumbering.numbers
+  let by_address = renumbering.by_address
+  let replace = fn(local: UInt64) {
+    let Some(mapped) = numbers.get(local) else {
+      Panic.crash("Builder: local ${local} is used in function ${number}, which neither holds nor captures it")
+    }
+    if by_address.contains(local) {
+      Place(root: Root.Local(local: mapped), projections: [Projection.Deref])
+    } else {
+      make_local_place(mapped)
+    }
+  }
+  var block_numbers: Map[UInt64, UInt64] = Map.with_capacity(block_indices.length())
+  for position, block in block_indices.enumerate() {
+    mut block_numbers.insert(block, position)
+  }
+  let retarget = fn(target: UInt64) {
+    match block_numbers.get(target) {
+      Some(position) => position
+      None => Panic.crash("Builder: function ${number} jumps to block ${target}, which it does not hold")
+    }
+  }
+  let opening = match self.functions.get(number) {
+    Some(function) => function.opening
+    None => Panic.crash("Builder: function ${number} of ${self.functions.length()} functions")
+  }
+  var fills: List[LocatedStatement] = []
+  for child in children {
+    let Some(Outlined(holder, ..)) = self.functions.get(child).map(fn(function) { function.role.copy() }) else {
+      Panic.crash("Builder: function ${child} is not outlined")
+    }
+    for capture in all_captures.get(child).copy().unwrap_or([]) {
+      mut fills.push(
+        LocatedStatement(
+          site: opening,
+          statement: Statement.Assign(
+            place: project(replace(holder), Projection.Field(field: capture.field)),
+            rvalue: Rvalue.Use(operand: Operand.Address(place: replace(capture.local), is_writable: true)),
+          ),
+        ),
+      )
+    }
+  }
+  var blocks: List[Block] = List.with_capacity(block_indices.length())
+  for block in block_indices {
+    let Some(draft) = self.blocks.get(block) else {
+      Panic.crash("Builder: block ${block} of ${self.blocks.length()} blocks")
+    }
+    let Some(terminator) = draft.terminator else {
+      Panic.crash("Builder: block ${block} is never finished")
+    }
+    var statements = if blocks.is_empty() { own fills } else { [] }
+    fills = []
+    for located in draft.statements {
+      mut statements.push(LocatedStatement(site: located.site, statement: substitute_statement(located.statement, replace)))
+    }
+    mut blocks.push(
+      Block(
+        statements: own statements,
+        terminator: LocatedTerminator(
+          site: terminator.site,
+          terminator: substitute_terminator(terminator.terminator, replace, retarget),
+        ),
+      ),
+    )
+  }
+  Function(
+    reference: reference.copy(),
+    opening: opening,
+    locals: renumbering.locals.copy(),
+    prototype: Prototype(
+      parameters: prototype.parameters.map(fn(parameter) {
+        match numbers.get(parameter) {
+          Some(mapped) => mapped
+          None => Panic.crash("Builder: parameter ${parameter} of function ${number} is not one of its locals")
+        }
+      }),
+      result: prototype.result.copy(),
+      returns: prototype.returns,
+    ),
+    blocks: own blocks,
+  )
+}
+
+fn make_thunk(index: UInt64, body: Function, part_count: UInt64, captures: List[Capture]) -> Function
+  uses Panic
+{
+  var locals: List[Local] = [
+    Local(
+      type: Type.Raw(scalar: memory_layout.Scalar.NullablePointer(pointee: memory_layout.Pointee.Opaque)),
+      name: None,
+      is_zeroed: false,
+    ),
+  ]
+  let capture_count = captures.length()
+  for position in 0..part_count {
+    let parameter = match body.prototype.parameters.get(capture_count + position) {
+      Some(local) => local
+      None => Panic.crash("Builder: outlined function ${index} has no part ${position}")
+    }
+    mut locals.push(body.read_local(parameter).copy())
+  }
+  let environment = locals.length()
+  mut locals.push(
+    Local(
+      type: Type.Pointer(target: Type.Environment(nested_index: index), is_writable: false),
+      name: None,
+      is_zeroed: false,
+    ),
+  )
+  var arguments: List[Operand] = List.with_capacity(capture_count + part_count)
+  for capture in captures {
+    let field = Place(
+      root: Root.Local(local: environment),
+      projections: [Projection.Deref, Projection.Field(field: capture.field)],
+    )
+    mut arguments.push(
+      Operand.Copy(
+        place: match capture.passing {
+          ByValue => project(field, Projection.Deref)
+          ByAddress => field
+        },
+      ),
+    )
+  }
+  for position in 0..part_count {
+    mut arguments.push(Operand.Copy(place: make_local_place(1 + position)))
+  }
+  let parameters = List.generate(1 + part_count, fn(position) { position })
+  Function(
+    reference: FunctionRef.Nested(nested_index: index),
+    opening: body.opening,
+    locals: own locals,
+    prototype: Prototype(parameters: own parameters, result: None, returns: true),
+    blocks: [
+      Block(
+        statements: [
+          LocatedStatement(
+            site: body.opening,
+            statement: Statement.Assign(
+              place: make_local_place(environment),
+              rvalue: Rvalue.Use(operand: Operand.Copy(place: make_local_place(0))),
+            ),
+          ),
+          LocatedStatement(
+            site: body.opening,
+            statement: Statement.Call(
+              target: Target.Direct(function_ref: body.reference.copy(), signature: body.signature()),
+              arguments: own arguments,
+              result: Destination.Discarded,
+            ),
+          ),
+        ],
+        terminator: LocatedTerminator(site: body.opening, terminator: Terminator.Return(value: None)),
+      ),
+    ],
+  )
+}
+
+internal fn Builder.outline(
+  mut self,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  reference: FunctionRef,
+  prototype: Prototype,
+) -> Function
+  uses Panic, RunForever
+{
+  let reached = mark_reached(self.blocks, self.functions)
+  let function_blocks = list_function_blocks(self.owners, self.functions, reached)
+  var mentioned: List[List[UInt64]] = List.with_capacity(self.functions.length())
+  var written: List[List[UInt64]] = List.with_capacity(self.functions.length())
+  for number, indices in function_blocks.enumerate() {
+    var read: List[UInt64] = []
+    var function_written: List[UInt64] = []
+    collect_function_locals(self.blocks, indices, mut read, written: mut function_written)
+    if number == enclosing_function_index {
+      mut read.append_items(prototype.parameters)
+    }
+    mut read.append_items(function_written)
+    mut mentioned.push(read.sorted_unique())
+    mut written.push(own function_written)
+  }
+  let homes = find_homes(self.functions, mentioned)
+  let written_with_descendants = collect_written_with_descendants(self.functions, written)
+  let captures = find_captures(
+    mut layout_env,
+    self.locals,
+    self.functions,
+    prototype,
+    mentioned,
+    written: written_with_descendants,
+    homes: homes,
+  )
+  var children: List[List[UInt64]] = self.functions.map(fn(_) { [] })
+  for number in 0..self.functions.length() {
+    if read_parent(self.functions, number) is Some(parent) && parent < children.length() {
+      mut children[parent].push(number)
+    }
+  }
+  var enclosing: Option[Function] = None
+  for number in 0..self.functions.length() {
+    let Some(role) = self.functions.get(number).map(fn(function) { function.role.copy() }) else {
+      Panic.crash("Builder: function ${number} of ${self.functions.length()} functions")
+    }
+    let function_captures = captures.get(number).copy().unwrap_or([])
+    var needed: List[UInt64] = mentioned.get(number).copy().unwrap_or([])
+    match role {
+      Enclosing => mut needed.append_items(prototype.parameters)
+      Outlined(parts, ..) => mut needed.append_items(parts)
+    }
+    for capture in function_captures {
+      mut needed.push(capture.local)
+    }
+    for entry in homes {
+      if entry.value == number {
+        mut needed.push(entry.key)
+      }
+    }
+    let function_children = children.get(number).copy().unwrap_or([])
+    for child in function_children {
+      if self.functions.get(child) is Some(child_function) && child_function.role is Outlined(holder, ..) {
+        mut needed.push(holder)
+      }
+    }
+    mut needed.sort_unique()
+    let block_indices = function_blocks.get(number).copy().unwrap_or([])
+    match own role {
+      Enclosing => {
+        let materialized = self.materialize(
+          number,
+          reference,
+          prototype,
+          block_indices,
+          needed,
+          captures: function_captures,
+          children: function_children,
+          all_captures: captures,
+        )
+        enclosing = Some(coalesce_locals(mut layout_env, own materialized))
+      }
+      Outlined(index, parts, ..) => {
+        var body_parameters: List[UInt64] = function_captures.map(fn(capture) { capture.local })
+        mut body_parameters.append_items(parts)
+        let body_index = mut self.allocate_nested_index()
+        let materialized = self.materialize(
+          number,
+          reference: FunctionRef.Nested(nested_index: body_index),
+          prototype: Prototype(parameters: own body_parameters, result: None, returns: true),
+          block_indices: block_indices,
+          needed: needed,
+          captures: function_captures,
+          children: function_children,
+          all_captures: captures,
+        )
+        let body = coalesce_locals(mut layout_env, own materialized)
+        let fields = function_captures.map(fn(capture) {
+          EnvironmentField(
+            field: capture.field,
+            type: Type.Pointer(target: read_draft_local(self.locals, capture.local).type.copy(), is_writable: true),
+          )
+        })
+        mut self.environments.push(EnvironmentType(nested_index: index, fields: own fields))
+        let thunk = make_thunk(index, body, part_count: parts.length(), captures: function_captures)
+        mut self.nested.push(own body)
+        mut self.nested.push(own thunk)
+      }
+    }
+  }
+  match own enclosing {
+    Some(function) => own function
+    None => Panic.crash("Builder: no enclosing function")
+  }
+}

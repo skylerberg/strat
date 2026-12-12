@@ -1,0 +1,281 @@
+use codegen.memory_layout
+use standard.collections
+use standard.serialization
+use type_checker.names
+
+public type Unfinished =
+  | Todo
+  | Echo
+  derives Equal, Hash, Ordered, serialization.Serialize, serialization.Deserialize
+
+internal type UnfinishedSite(unfinished: Unfinished, site: Site)
+  derives Equal, serialization.Serialize, serialization.Deserialize
+
+internal type CapabilityCall(capability: names.DefinitionId, slot: UInt64)
+  derives Equal, serialization.Serialize, serialization.Deserialize
+
+internal type Links(
+  references: List[Item],
+  called: List[Item],
+  capability_calls: List[CapabilityCall],
+  unfinished: List[UnfinishedSite],
+  sites: List[Site],
+  development_sites: List[Site],
+  capabilities: List[names.DefinitionId],
+  reads_seed: Bool,
+  uses_sqlite: Bool,
+)
+  derives serialization.Serialize, serialization.Deserialize
+
+type LinkCollector(
+  item: Item,
+  references: collections.Interner[Item],
+  called: collections.Interner[Item],
+  capability_calls: List[CapabilityCall],
+  unfinished: List[UnfinishedSite],
+  sites: List[Site],
+  development_sites: List[Site],
+  capabilities: List[names.DefinitionId],
+  reads_seed: Bool,
+  uses_sqlite: Bool,
+)
+
+fn LinkCollector.create(item: Item) -> LinkCollector {
+  LinkCollector(
+    item: item.copy(),
+    references: collections.Interner.with_capacity(16),
+    called: collections.Interner.with_capacity(16),
+    capability_calls: [],
+    unfinished: [],
+    sites: [],
+    development_sites: [],
+    capabilities: [],
+    reads_seed: false,
+    uses_sqlite: false,
+  )
+}
+
+fn LinkCollector.reference(mut self, item: Item) {
+  if item != self.item {
+    let _ = mut self.references.intern(item.copy())
+  }
+}
+
+fn LinkCollector.visit_place(mut self, place: Place) {
+  if place.root is Static(item, ..) {
+    mut self.reference(item)
+  }
+  for projection in place.projections {
+    if projection is Index(operand) {
+      mut self.visit_operand(operand)
+    }
+  }
+}
+
+fn LinkCollector.visit_operand(mut self, operand: Operand) {
+  match operand {
+    Copy(place) | Move(place) | Address(place, ..) | MovedAddress(place) => mut self.visit_place(place)
+    Constant(constant) => match constant {
+      SymbolAddress(item) => mut self.reference(item)
+      Site(site) => mut self.sites.push(site)
+      Capability(capability) => mut self.capabilities.push(capability)
+      Integer(..) | Float32(_) | Float64(_) | Bool(_) | Character(_) | Bytes(_) | Null | SizeOf(_) | AlignmentOf(_) => {}
+    }
+  }
+}
+
+fn LinkCollector.visit_optional_operand(mut self, operand: Option[Operand]) {
+  if operand is Some(present) {
+    mut self.visit_operand(present)
+  }
+}
+
+fn LinkCollector.visit_test(mut self, condition: Test) {
+  mut self.visit_operand(condition.left)
+  mut self.visit_operand(condition.right)
+}
+
+fn LinkCollector.visit_rvalue(mut self, rvalue: Rvalue) {
+  match rvalue {
+    Use(operand) | Unary(operator: _, operand) | Convert(operand, scalar: _) => mut self.visit_operand(operand)
+    Binary(operator: _, left, right) => {
+      mut self.visit_operand(left)
+      mut self.visit_operand(right)
+    }
+    Compare(condition) => mut self.visit_test(condition)
+    Build(fields, ..) => {
+      for entry in fields {
+        mut self.visit_operand(entry.operand)
+      }
+    }
+    IsVariant(place, ..) => mut self.visit_place(place)
+    FunctionValue(code, environment) => {
+      if code is Item(item) {
+        mut self.reference(item)
+      }
+      mut self.visit_optional_operand(environment)
+    }
+    Data(..) => {}
+  }
+}
+
+fn LinkCollector.visit_call(mut self, target: Target, arguments: List[Operand], destination: Destination) {
+  match target {
+    Direct(function_ref, ..) => if function_ref is Item(item) {
+      let _ = mut self.called.intern(item.copy())
+      mut self.reference(item)
+    }
+    Indirect(code, environment, ..) => {
+      mut self.visit_operand(code)
+      mut self.visit_operand(environment)
+    }
+    Intrinsic(intrinsic) => match intrinsic {
+      SeedPart => self.reads_seed = true
+      Sqlite(_) => self.uses_sqlite = true
+      _ => {}
+    }
+    Foreign(_) => {}
+    EvidenceCall(evidence, capability, slot, ..) => {
+      mut self.capability_calls.push(CapabilityCall(capability, slot))
+      mut self.visit_operand(evidence)
+    }
+  }
+  for argument in arguments {
+    mut self.visit_operand(argument)
+  }
+  match destination {
+    Discarded => {}
+    Returned(place) | Written(place) => mut self.visit_place(place)
+  }
+}
+
+fn LinkCollector.visit_statement(
+  mut self,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  function: Function,
+  environments: List[EnvironmentType],
+  statement: Statement,
+)
+  uses Panic, RunForever
+{
+  match statement {
+    Assign(place, rvalue) => {
+      mut self.visit_place(place)
+      mut self.visit_rvalue(rvalue)
+    }
+    Call(target, arguments, result) => mut self.visit_call(target, arguments, destination: result)
+    CheckObligation(violation, site, trace, ..) => {
+      mut self.visit_test(violation)
+      mut self.development_sites.push(site)
+      mut self.visit_optional_operand(trace)
+    }
+    Drop(place) => {
+      mut self.visit_place(place)
+      if find_place_type(mut layout_env, function, environments, place) is Some(Value(dropped_type)) {
+        mut self.reference(Item.Drop(type: dropped_type.copy()))
+      }
+    }
+    Echo(text, length, site) => {
+      mut self.unfinished.push(UnfinishedSite(unfinished: Unfinished.Echo, site))
+      mut self.visit_operand(text)
+      mut self.visit_operand(length)
+      mut self.sites.push(site)
+    }
+    FreeBlock(place, ..) => mut self.visit_place(place)
+  }
+}
+
+fn LinkCollector.visit_terminator(mut self, terminator: Terminator) {
+  match terminator {
+    Goto(_) | Unreachable => {}
+    Branch(condition, ..) => mut self.visit_test(condition)
+    Switch(value, ..) => mut self.visit_operand(value)
+    SwitchVariant(place, ..) => mut self.visit_place(place)
+    Return(value) => mut self.visit_optional_operand(value)
+    Fail(failure, message, length, site, trace) => {
+      if failure is Todo {
+        mut self.unfinished.push(UnfinishedSite(unfinished: Unfinished.Todo, site))
+      }
+      mut self.visit_operand(message)
+      mut self.visit_operand(length)
+      mut self.sites.push(site)
+      mut self.visit_optional_operand(trace)
+    }
+  }
+}
+
+fn LinkCollector.visit_function(
+  mut self,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  function: Function,
+  environments: List[EnvironmentType],
+)
+  uses Panic, RunForever
+{
+  for block in function.blocks {
+    for located in block.statements {
+      mut self.visit_statement(mut layout_env, function, environments, located.statement)
+    }
+    mut self.visit_terminator(block.terminator.terminator)
+  }
+}
+
+fn LinkCollector.finish(own self) -> Links {
+  Links(
+    references: (own self.references).to_list(),
+    called: (own self.called).to_list(),
+    capability_calls: own self.capability_calls,
+    unfinished: own self.unfinished,
+    sites: self.sites.sorted_unique(),
+    development_sites: self.development_sites.sorted_unique(),
+    capabilities: self.capabilities.sorted_unique(),
+    reads_seed: self.reads_seed,
+    uses_sqlite: self.uses_sqlite,
+  )
+}
+
+internal fn collect_links(layout_env: mut memory_layout.LayoutEnvironment, definition: Definition) -> Links
+  uses Panic, RunForever
+{
+  var collector = LinkCollector.create(definition.item())
+  match definition {
+    Code(enclosing, nested, environments, ..) => {
+      for function in nested {
+        mut collector.visit_function(mut layout_env, function, environments)
+      }
+      mut collector.visit_function(mut layout_env, enclosing, environments)
+    }
+    Data(_) => {}
+    Global(computed_by, ..) => mut collector.reference(computed_by)
+    Table(table) => {
+      var links = (own collector).finish()
+      links.references = table.entries.map(fn(entry) { entry.item.copy() })
+      return own links
+    }
+  }
+  (own collector).finish()
+}
+
+internal fn find_place_type(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  function: Function,
+  environments: List[EnvironmentType],
+  place: Place,
+) -> Option[Type]
+  uses Panic, RunForever
+{
+  var current = match place.root {
+    Local(local) => function.read_local(local).type.copy()
+    Static(type: static_type, ..) => Type.Value(type: static_type.copy())
+  }
+  if is_erased(mut layout_env, current) {
+    return None
+  }
+  for projection in place.projections {
+    match find_projection_type(mut layout_env, environments, current, projection) {
+      Some(projected) => current = own projected
+      None => return None
+    }
+  }
+  Some(own current)
+}
