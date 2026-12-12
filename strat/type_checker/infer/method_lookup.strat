@@ -1,0 +1,693 @@
+use support.language
+use support.path
+use support.source
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+type ResolvedMethod =
+  | TypeMethod(definition: names.DefinitionId)
+  | ListMethod(definition: names.DefinitionId)
+  | TraitMethodResolved(
+    trait_reference: types.TraitReference,
+    method_info: types.TraitMethod,
+    used_imports: List[String],
+  )
+
+type AmbiguousMethod(traits: List[types.TraitReference], used_imports: List[String])
+
+type TraitVisibility =
+  | VisibleTrait
+  | HiddenTrait(visibility: language.HiddenVisibility)
+  derives Equal
+
+type TraitProvenance =
+  | AlwaysInScope
+  | Imported(aliases: List[String])
+
+type ScopedTrait(
+  visibility: TraitVisibility,
+  provenance: TraitProvenance,
+)
+
+type DeclaringTrait(
+  scoped: ScopedTrait,
+  method_info: types.TraitMethod,
+  is_direct: Bool,
+)
+
+type DirectTraitInterface(
+  trait_definition: names.DefinitionId,
+  scoped: ScopedTrait,
+  trait_interface: types.TraitInterface,
+)
+
+type SupertraitMethod(
+  trait_definition: names.DefinitionId,
+  method_info: types.TraitMethod,
+)
+
+type TraitMethodCandidate(
+  trait_reference: types.TraitReference,
+  method_info: types.TraitMethod,
+  used_imports: List[String],
+)
+
+type SealedClosure(
+  sealed_trait: types.TraitReference,
+  closure: List[types.TraitReference],
+)
+
+type InstantiatedTraitMethod(
+  instance: SignatureInstance,
+  trait_method: TraitMethod,
+)
+
+fn build_visible_packages(package_graph: names.PackageGraph, package: path.Package) -> List[path.Package] {
+  var packages: List[path.Package] = [package.copy()]
+  for dependency in package_graph.list_dependency_names(package) {
+    if dependency != package {
+      mut packages.push(dependency.copy())
+    }
+  }
+  let standard = path.standard_package()
+  if package != standard && !packages.contains(standard) {
+    mut packages.push(standard.copy())
+  }
+  packages
+}
+
+fn record_used_imports(used_imports: mut List[String], names_used: List[String]) {
+  for alias in names_used {
+    if !used_imports.contains(alias) {
+      mut used_imports.push(alias.copy())
+    }
+  }
+}
+
+fn locate_resolved_method(member_table: names.MemberTable, resolved: ResolvedMethod) -> names.DefinitionId
+  uses Panic
+{
+  match resolved {
+    TypeMethod(definition) | ListMethod(definition) => definition
+    TraitMethodResolved(trait_reference, method_info, ..) =>
+      member_table.read_method(trait_reference.trait_definition, method_info.method_name)
+  }
+}
+
+fn merge_provenance(first: TraitProvenance, second: TraitProvenance) -> TraitProvenance {
+  match first, second {
+    AlwaysInScope, _ => TraitProvenance.AlwaysInScope
+    _, AlwaysInScope => TraitProvenance.AlwaysInScope
+    Imported(left), Imported(right) => {
+      var combined = left.copy()
+      for alias in right {
+        if !combined.contains(alias) {
+          mut combined.push(alias.copy())
+        }
+      }
+      TraitProvenance.Imported(aliases: own combined)
+    }
+  }
+}
+
+fn add_direct_trait(
+  entries: mut Map[names.DefinitionId, ScopedTrait],
+  trait_definition: names.DefinitionId,
+  visibility: TraitVisibility,
+  provenance: TraitProvenance,
+) {
+  match mut entries.get_mut(trait_definition) {
+    Some(existing) => {
+      existing.provenance = merge_provenance(existing.provenance, provenance)
+    }
+    None => mut entries.insert(
+      trait_definition,
+      value: ScopedTrait(visibility, provenance: provenance.copy()),
+    )
+  }
+}
+
+fn lookup_trait_visibility(
+  module_path: path.ModulePath,
+  declaration_table: names.DeclarationTable,
+  trait_definition: names.DefinitionId,
+) -> Option[TraitVisibility] {
+  match declaration_table.find_declaration(trait_definition) {
+    Some(declaration) if declaration.kind is Trait =>
+      match names.find_hidden_visibility(module_path, declaration.module_path, declaration.visibility) {
+        None => Some(TraitVisibility.VisibleTrait)
+        Some(hidden) => Some(TraitVisibility.HiddenTrait(visibility: hidden))
+      }
+    _ => None
+  }
+}
+
+fn collect_direct_traits(
+  lookup: LookupScope,
+  unifier: Unifier,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  self_type: types.Type,
+) -> Map[names.DefinitionId, ScopedTrait]
+  uses Panic, RunForever
+{
+  var entries: Map[names.DefinitionId, ScopedTrait] = Map.with_capacity(0)
+  for prelude_trait in resolve.prelude_traits() {
+    add_direct_trait(
+      mut entries,
+      trait_definition: prelude_trait,
+      visibility: TraitVisibility.VisibleTrait,
+      provenance: TraitProvenance.AlwaysInScope,
+    )
+  }
+  for definition in declaration_table.list_module_definitions(lookup.module_path) {
+    if declaration_table.find_declaration(definition) is Some(declaration)
+      && declaration.kind is Trait
+      && !declaration.is_duplicate
+    {
+      add_direct_trait(
+        mut entries,
+        trait_definition: definition,
+        visibility: TraitVisibility.VisibleTrait,
+        provenance: TraitProvenance.AlwaysInScope,
+      )
+    }
+  }
+  let normalized = state_normalize(unifier, interface_table, self_type)
+  if interface.find_head(types.strip_view(normalized)) is Some(type_definition) {
+    let home = declaration_table.locate_home_module(type_definition)
+    if lookup.visible_packages.contains(home.package) {
+      for entry in interface.list_impls_for_type(interface_table, type_definition, home.package) {
+        let impl_in_home = match declaration_table.find_declaration(entry.impl_definition) {
+          Some(impl_declaration) => impl_declaration.module_path == home
+          None => false
+        }
+        if impl_in_home && !entries.contains_key(entry.trait_definition) {
+          if lookup_trait_visibility(lookup.module_path, declaration_table, entry.trait_definition) is Some(visibility) {
+            add_direct_trait(
+              mut entries,
+              trait_definition: entry.trait_definition,
+              visibility: visibility,
+              provenance: TraitProvenance.AlwaysInScope,
+            )
+          }
+        }
+      }
+    }
+  }
+  for import_entry in lookup.imports {
+    if !lookup.visible_packages.contains(import_entry.module_path.package) {
+      continue
+    }
+    for definition in declaration_table.list_module_definitions(import_entry.module_path) {
+      if declaration_table.find_declaration(definition) is Some(declaration)
+        && declaration.kind is Trait
+        && !declaration.is_duplicate
+      {
+        let visibility = match names.find_hidden_visibility(
+          lookup.module_path,
+          declaration.module_path,
+          declaration.visibility,
+        ) {
+          None => TraitVisibility.VisibleTrait
+          Some(hidden) => TraitVisibility.HiddenTrait(visibility: hidden)
+        }
+        add_direct_trait(
+          mut entries,
+          trait_definition: definition,
+          visibility: visibility,
+          provenance: TraitProvenance.Imported(aliases: [import_entry.alias.copy()]),
+        )
+      }
+    }
+  }
+  entries
+}
+
+fn needs_supertrait_update(
+  declaring: Map[names.DefinitionId, DeclaringTrait],
+  sub_provenance: TraitProvenance,
+  super_definition: names.DefinitionId,
+) -> Bool {
+  match declaring.get(super_definition) {
+    None => true
+    Some(existing) => match existing.scoped.provenance {
+      AlwaysInScope => false
+      Imported(_) => match sub_provenance {
+        AlwaysInScope => true
+        Imported(_) => !existing.is_direct
+      }
+    }
+  }
+}
+
+fn list_implemented_trait_lookups(
+  lookup: LookupScope,
+  unifier: mut Unifier,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  self_type: types.Type,
+  name: String,
+  checks_conditions: Bool = true,
+) -> List[names.Lookup[TraitMethodCandidate]]
+  uses Panic, RunForever
+{
+  let direct_traits = collect_direct_traits(lookup, unifier, declaration_table, interface_table, self_type)
+  var direct_interfaces: List[DirectTraitInterface] = []
+  for trait_definition in direct_traits.keys() {
+    if direct_traits.get(trait_definition) is Some(entry) {
+      if interface.find_trait_interface(interface_table, trait_definition) is Some(trait_interface) {
+        mut direct_interfaces.push(
+          DirectTraitInterface(
+            trait_definition,
+            scoped: entry.copy(),
+            trait_interface: trait_interface.copy(),
+          ),
+        )
+      }
+    }
+  }
+  var declaring: Map[names.DefinitionId, DeclaringTrait] = Map.with_capacity(0)
+  for direct in direct_interfaces {
+    if interface.find_method_of_trait(direct.trait_interface.methods, name) is Some(method_info) {
+      mut declaring.insert(
+        direct.trait_definition,
+        value: DeclaringTrait(
+          scoped: direct.scoped.copy(),
+          method_info: method_info.copy(),
+          is_direct: true,
+        ),
+      )
+    }
+  }
+  for direct in direct_interfaces {
+    if !(direct.scoped.visibility is VisibleTrait) {
+      continue
+    }
+    var matching_supertraits: List[SupertraitMethod] = []
+    for required in direct.trait_interface.supertraits {
+      let super_definition = required.trait_definition
+      if super_definition == direct.trait_definition
+        || !needs_supertrait_update(declaring, direct.scoped.provenance, super_definition)
+      {
+        continue
+      }
+      if interface.find_trait_method(interface_table, super_definition, name) is Some(method_info) {
+        mut matching_supertraits.push(
+          SupertraitMethod(trait_definition: super_definition, method_info: method_info.copy()),
+        )
+      }
+    }
+    if matching_supertraits.is_empty() {
+      continue
+    }
+    let subtrait_reference = make_fresh_trait_reference(mut unifier, interface_table, direct.trait_definition)
+    if state_find_evidence(
+      unifier,
+      interface_table,
+      self_type,
+      subtrait_reference,
+      checks_conditions: true,
+      visible_packages: Some(lookup.visible_packages.copy()),
+    ) is None {
+      continue
+    }
+    for super_entry in matching_supertraits {
+      let super_definition = super_entry.trait_definition
+      match mut declaring.get_mut(super_definition) {
+        Some(existing) => {
+          existing.scoped.provenance = merge_provenance(existing.scoped.provenance, direct.scoped.provenance)
+        }
+        None => if lookup_trait_visibility(lookup.module_path, declaration_table, super_definition) is Some(visibility) {
+          mut declaring.insert(
+            super_definition,
+            value: DeclaringTrait(
+              scoped: ScopedTrait(visibility, provenance: direct.scoped.provenance.copy()),
+              method_info: super_entry.method_info.copy(),
+              is_direct: false,
+            ),
+          )
+        }
+      }
+    }
+  }
+  var declaring_ids: List[names.DefinitionId] = []
+  for trait_definition in declaring.keys() {
+    mut declaring_ids.push(trait_definition)
+  }
+  if declaring_ids.length() >= 2 {
+    mut declaring_ids.sort_by(fn(left, right) {
+      declaration_table.read_path(left).compare(declaration_table.read_path(right))
+    })
+  }
+  var results: List[names.Lookup[TraitMethodCandidate]] = []
+  for trait_definition in declaring_ids {
+    if declaring.get(trait_definition) is Some(entry) {
+      let reference = make_fresh_trait_reference(mut unifier, interface_table, trait_definition)
+      if state_find_evidence(
+        unifier,
+        interface_table,
+        self_type,
+        reference,
+        checks_conditions,
+        visible_packages: Some(lookup.visible_packages.copy()),
+      ) is Some(_) {
+        match entry.scoped.visibility {
+          VisibleTrait => {
+            let used_imports = match entry.scoped.provenance {
+              AlwaysInScope => []
+              Imported(aliases) => aliases.copy()
+            }
+            mut results.push(
+              names.Lookup.Visible(
+                value: TraitMethodCandidate(
+                  trait_reference: own reference,
+                  method_info: entry.method_info.copy(),
+                  used_imports: own used_imports,
+                ),
+              ),
+            )
+          }
+          HiddenTrait(visibility) => mut results.push(
+            names.Lookup.Hidden(
+              value: TraitMethodCandidate(
+                trait_reference: own reference,
+                method_info: entry.method_info.copy(),
+                used_imports: [],
+              ),
+              visibility,
+            ),
+          )
+        }
+      }
+    }
+  }
+  results
+}
+
+fn find_method_of_unmet_impl(
+  lookup: LookupScope,
+  unifier: mut Unifier,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  receiver_type: types.Type,
+  name: String,
+) -> Option[TraitMethodCandidate]
+  uses Panic, RunForever
+{
+  let lookups = list_implemented_trait_lookups(
+    lookup,
+    mut unifier,
+    declaration_table,
+    interface_table,
+    receiver_type,
+    name,
+    checks_conditions: false,
+  )
+  let visible_candidates: List[TraitMethodCandidate] = lookups.filter_map(fn(entry) {
+    if entry is Visible(candidate) { Some(candidate.copy()) } else { None }
+  })
+  if visible_candidates.length() == 1 {
+    Some(visible_candidates[0].copy())
+  } else {
+    None
+  }
+}
+
+fn list_meeting_closures(
+  unifier: Unifier,
+  interface_table: interface.InterfaceTable,
+  receiver_type: types.Type,
+) -> List[SealedClosure]
+  uses Panic, RunForever
+{
+  let Some(domain) = find_type_domain(unifier, receiver_type) else {
+    return []
+  }
+  var closures: List[SealedClosure] = []
+  for sealed in types.sealed_traits() {
+    let sealed_definition = names.make_well_known_id(sealed)
+    if types.find_sealed_implementors(sealed_definition) is Some(implementors)
+      && domain_intersects(domain, implementors)
+    {
+      let sealed_trait = types.make_trait_reference(sealed_definition, arguments: [])
+      let closure = interface.list_bound_closure(interface_table, receiver_type, sealed_trait)
+      mut closures.push(SealedClosure(sealed_trait: own sealed_trait, closure: own closure))
+    }
+  }
+  closures
+}
+
+fn find_sealed_provider(
+  unifier: Unifier,
+  interface_table: interface.InterfaceTable,
+  receiver_type: types.Type,
+  trait_reference: types.TraitReference,
+) -> Option[types.TraitReference]
+  uses Panic, RunForever
+{
+  for entry in list_meeting_closures(unifier, interface_table, receiver_type) {
+    if entry.closure.any(fn(bound) { bound.trait_definition == trait_reference.trait_definition }) {
+      return Some(entry.sealed_trait.copy())
+    }
+  }
+  None
+}
+
+fn has_sealed_method(
+  unifier: Unifier,
+  interface_table: interface.InterfaceTable,
+  receiver_type: types.Type,
+  name: String,
+) -> Bool
+  uses Panic, RunForever
+{
+  let closures = list_meeting_closures(unifier, interface_table, receiver_type)
+  if closures.is_empty() {
+    return false
+  }
+  var matching_traits: Set[names.DefinitionId] = Set.with_capacity(4)
+  for entry in closures {
+    for bound in entry.closure {
+      if !matching_traits.contains(bound.trait_definition)
+        && interface.find_trait_method(interface_table, bound.trait_definition, name) is Some(_)
+      {
+        mut matching_traits.insert(bound.trait_definition)
+      }
+    }
+  }
+  matching_traits.length() == 1
+}
+
+fn merge_bounds_by_trait(
+  unifier: mut Unifier,
+  interface_table: interface.InterfaceTable,
+  bounds: List[types.TraitReference],
+) -> List[types.TraitReference]
+  uses Panic
+{
+  var merged: List[types.TraitReference] = []
+  var handled: Set[names.DefinitionId] = Set.with_capacity(bounds.length())
+  for bound in bounds {
+    if mut handled.insert_new(bound.trait_definition) {
+      let has_same_arguments = bounds.all(fn(other) {
+        other.trait_definition != bound.trait_definition || other.trait_arguments == bound.trait_arguments
+      })
+      if has_same_arguments {
+        mut merged.push(bound.copy())
+      } else {
+        mut merged.push(make_fresh_trait_reference(mut unifier, interface_table, bound.trait_definition))
+      }
+    }
+  }
+  merged
+}
+
+fn list_bound_candidates(
+  unifier: mut Unifier,
+  interface_table: interface.InterfaceTable,
+  bounds: List[types.TraitReference],
+  name: String,
+) -> List[names.Lookup[TraitMethodCandidate]]
+  uses Panic
+{
+  var candidates: List[names.Lookup[TraitMethodCandidate]] = []
+  for bound in merge_bounds_by_trait(mut unifier, interface_table, bounds) {
+    if interface.find_trait_method(interface_table, bound.trait_definition, name) is Some(method_info) {
+      mut candidates.push(
+        names.Lookup.Visible(
+          value: TraitMethodCandidate(
+            trait_reference: own bound,
+            method_info: method_info.copy(),
+            used_imports: [],
+          ),
+        ),
+      )
+    }
+  }
+  candidates
+}
+
+fn list_trait_candidates(
+  lookup: LookupScope,
+  unifier: mut Unifier,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  self_type: types.Type,
+  name: String,
+) -> List[names.Lookup[TraitMethodCandidate]]
+  uses Panic, RunForever
+{
+  match self_type {
+    GenericParameter(_) | Projection(..) => {
+      let bounds = interface.list_known_bounds(interface_table, unifier.mode.bounds, self_type)
+      list_bound_candidates(mut unifier, interface_table, bounds, name)
+    }
+    _ => {
+      let closures = list_meeting_closures(unifier, interface_table, self_type)
+      if !closures.is_empty() {
+        var all_bounds: List[types.TraitReference] = []
+        for entry in closures {
+          mut all_bounds.append_items(entry.closure)
+        }
+        list_bound_candidates(mut unifier, interface_table, all_bounds, name)
+      } else {
+        list_implemented_trait_lookups(lookup, mut unifier, declaration_table, interface_table, self_type, name)
+      }
+    }
+  }
+}
+
+fn resolve_method(
+  lookup: LookupScope,
+  unifier: mut Unifier,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  interface_table: interface.InterfaceTable,
+  self_type: types.Type,
+  name: String,
+  dot: Bool = false,
+) -> Result[names.Lookup[ResolvedMethod], AmbiguousMethod]
+  uses Panic, RunForever
+{
+  let inherent: names.Lookup[ResolvedMethod] = match interface.find_head(self_type) {
+    Some(definition) => match lookup_method(lookup.module_path, declaration_table, member_table, definition, name) {
+      Visible(method) => return Ok(names.Lookup.Visible(value: ResolvedMethod.TypeMethod(definition: method)))
+      Hidden(value: hidden, visibility) =>
+        names.Lookup.Hidden(value: ResolvedMethod.TypeMethod(definition: hidden), visibility)
+      Absent => names.Lookup.Absent
+    }
+    None => names.Lookup.Absent
+  }
+  let trait_lookups = list_trait_candidates(lookup, mut unifier, declaration_table, interface_table, self_type, name)
+  let all_visible: List[TraitMethodCandidate] = trait_lookups.filter_map(fn(entry) {
+    if entry is Visible(candidate) { Some(candidate.copy()) } else { None }
+  })
+  let visible_traits = if !dot {
+    own all_visible
+  } else {
+    let instance_methods: List[TraitMethodCandidate] = all_visible.filter(fn(candidate) {
+      candidate.method_info.method_receiver is Some(_)
+    })
+    if !instance_methods.is_empty() { own instance_methods } else { own all_visible }
+  }
+  if visible_traits.length() >= 2 {
+    var ambiguous: List[types.TraitReference] = []
+    var ambiguous_imports: List[String] = []
+    for candidate in visible_traits {
+      mut ambiguous.push(candidate.trait_reference.copy())
+      mut ambiguous_imports.append_items(candidate.used_imports)
+    }
+    return Err(AmbiguousMethod(traits: own ambiguous, used_imports: own ambiguous_imports))
+  }
+  if visible_traits.length() == 1 {
+    let single = visible_traits[0].copy()
+    return Ok(
+      names.Lookup.Visible(
+        value: ResolvedMethod.TraitMethodResolved(
+          trait_reference: own single.trait_reference,
+          method_info: own single.method_info,
+          used_imports: own single.used_imports,
+        ),
+      ),
+    )
+  }
+  let forwarded: names.Lookup[ResolvedMethod] = match types.find_list_of_array(self_type) {
+    Some(Declared(definition: list_definition, ..)) =>
+      match lookup_method(lookup.module_path, declaration_table, member_table, list_definition, name) {
+        Visible(method) => match read_function_signature(interface_table, method).receiver {
+          Some(receiver) if receiver.mode is Read | Mut =>
+            names.Lookup.Visible(value: ResolvedMethod.ListMethod(definition: method))
+          _ => names.Lookup.Absent
+        }
+        Hidden(value: hidden, visibility) =>
+          names.Lookup.Hidden(value: ResolvedMethod.ListMethod(definition: hidden), visibility)
+        Absent => names.Lookup.Absent
+      }
+    _ => names.Lookup.Absent
+  }
+  if forwarded is Visible(_) {
+    return Ok(own forwarded)
+  }
+  if inherent is Hidden(..) {
+    return Ok(own inherent)
+  }
+  for entry in trait_lookups {
+    if entry is Hidden(value: hidden, visibility) {
+      return Ok(
+        names.Lookup.Hidden(
+          value: ResolvedMethod.TraitMethodResolved(
+            trait_reference: hidden.trait_reference.copy(),
+            method_info: hidden.method_info.copy(),
+            used_imports: [],
+          ),
+          visibility,
+        ),
+      )
+    }
+  }
+  if forwarded is Hidden(..) {
+    return Ok(own forwarded)
+  }
+  Ok(names.Lookup.Absent)
+}
+
+fn instantiate_trait_method(
+  solver: mut SolverState,
+  member_table: names.MemberTable,
+  interface_table: interface.InterfaceTable,
+  written: source.NodeId,
+  self_type: types.Type,
+  trait_reference: types.TraitReference,
+  method_info: types.TraitMethod,
+) -> Result[InstantiatedTraitMethod, Stopped]
+  uses Panic, RunForever
+{
+  let signature = read_method_signature(
+    interface_table,
+    member_table,
+    trait_reference.trait_definition,
+    method_info.method_name,
+  )
+  let trait_generics = list_trait_generics(interface_table, trait_reference.trait_definition)
+  let extra = types.make_trait_substitution(trait_generics, self_type, trait_reference)
+  let instance = instantiate_signature(
+    mut solver.diagnostics,
+    mut solver.unifier,
+    mut solver.goals,
+    mut solver.final_type_checks,
+    interface_table,
+    written,
+    signature,
+    extra,
+  )?
+  let trait_method = TraitMethod(
+    trait_reference: trait_reference.copy(),
+    method: method_info.method_definition,
+    self_type: self_type.copy(),
+    instantiation: instance.instantiation.copy(),
+  )
+  Ok(InstantiatedTraitMethod(instance: own instance, trait_method: own trait_method))
+}
