@@ -114,8 +114,7 @@ main.strat:3:3: error[capabilities.not_available]: This call uses `Console`, whi
 1 error
 ```
 
-Any error (including a failed proof) stops `run`, `test`, and `build`; warnings
-do not.
+Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 ### Variables, constants, and naming
 
@@ -123,8 +122,10 @@ do not.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
   variants, traits, and capabilities use `UpperCamelCase`.
 - **No shadowing:** redeclaring a name already in scope is an error.
-- **Unused variables** produce a warning (use `_` to ignore). **Unused non-`Unit`
-  expression values** are errors (use `let _ = expr` to discard explicitly).
+- **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
+  discard explicitly). `strat-lint` reports unused variables, parameters,
+  imports, definitions, fields, capabilities, dependencies, unmodified
+  `modifies` entries, unreachable code, and unreachable pattern arms.
 
 A top-level `let` declares a compile-time constant with an explicit type.
 Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
@@ -265,14 +266,6 @@ test "caller with Panic" uses Panic {
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
   matter.
-- **Unused parameters** produce a warning: remove the parameter, and its
-  argument from each call. A parameter that a clause or a `proof` block reads
-  is used. A parameter whose only reads pass it unchanged to its own position
-  in a call of the same function is unused. The warning skips `self`, `main`,
-  the methods of traits and `impl`s, and a function named as a value, since
-  something other than the function fixes each of their signatures. It also
-  skips a function that holds a `todo`, whose unfinished part may read the
-  parameter.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
@@ -1426,11 +1419,11 @@ test "generics" {
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
 - **Orphan / coherence rules:** an `impl` must live in the module of the
-  trait, the target type, or the outermost type of one of the trait's type
-  arguments. Each type has at most one `impl` per trait.
-- **Method lookup:** dot calls search the type's own methods and all traits it
-  implements across `standard`, the current package, and manifest dependencies
-  (no trait import required). Disambiguate colliding names with the trait
+  trait or the target type. Each type has at most one `impl` per trait.
+- **Method lookup:** dot calls search the type's own methods, traits
+  implemented in the target type's own module, prelude traits, traits in the
+  current module, and traits in modules imported with `use` (along with their
+  supertraits). Disambiguate colliding names with the trait
   (`Ordered.compare(first, second)`).
 
 ```strat
@@ -1642,6 +1635,12 @@ sum type via `match`.
   a lambda is passed only to a parameter whose type says `modifies captures`,
   which the callee calls sequentially. A lambda parameter may be `mut`
   when the expected function type allows it.
+- A read-only capture borrows only the fields that the lambda's body reads. The
+  other fields of the variable can be moved or mutated while the lambda is in
+  use, as `Readings.trim` does below. Reading an element borrows its whole
+  collection, and matching a value borrows the whole value. A specification in
+  the lambda borrows nothing: it refers to the values that the variables had
+  when the lambda was created.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1658,6 +1657,20 @@ sum type via `match`.
 | `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
+
+```strat
+type Readings(values: List[Int64], limit: Int64)
+
+fn Readings.trim(mut self) {
+  mut self.values.retain(fn(value) { value < self.limit })
+}
+
+test "a lambda reads one field while the call mutates another" {
+  var readings = Readings(values: [5, 1, 9, 2], limit: 5)
+  mut readings.trim()
+  assert readings.values == [1, 2]
+}
+```
 
 ### Capability parameters and callback contracts
 

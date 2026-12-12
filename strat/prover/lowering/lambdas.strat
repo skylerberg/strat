@@ -1,0 +1,580 @@
+use prover.encoding
+use prover.logic
+use prover.tree
+use type_checker.types
+
+type LambdaCapture(
+  variable: logic.BoundVariable,
+  ground_term: logic.Term,
+  canonical_term: logic.Term,
+)
+
+type LambdaParameters(
+  bound_vars: List[logic.BoundVariable],
+  pre_typed_terms: List[encoding.TypedTerm],
+  premises: List[logic.Term],
+)
+
+type LambdaAbstractor(
+  captures: view List[LambdaCapture],
+  capture_substitution: List[logic.SubstitutionEntry],
+  excluded_symbols: List[logic.Symbol],
+  normalized_captures: List[LambdaCapture],
+)
+
+fn is_pure_functional_lambda(function_type: types.FunctionType) -> Bool {
+  !function_type.parameters.any(fn(param) { param.mode is Mut })
+    && !function_type.may_modify_captures
+    && !has_effectful_capability(function_type.uses)
+    && !types.list_uses(function_type.uses).any(fn(item) { item.base is BuiltIn(builtin: RunForever) })
+}
+
+fn term_is_canonical_lambda_body(
+  arena: logic.Arena,
+  term: logic.Term,
+  canonical_vars: Set[logic.Symbol],
+) -> Bool
+  uses Panic, RunForever
+{
+  !logic.exists_with_bound(arena, term, fn(bound: List[logic.BoundVariable], subterm: logic.Term) {
+    match arena.read_term(subterm) {
+      Symbol(symbol) =>
+        arena.read_symbol(symbol) is Variable(..)
+          && !canonical_vars.contains(symbol)
+          && !bound.any(fn(variable) { variable.symbol == symbol })
+      _ => false
+    }
+  })
+}
+
+fn wrap_lambda_axiom(
+  arena: mut logic.Arena,
+  bound_vars: List[logic.BoundVariable],
+  premises: List[logic.Term],
+  body: logic.Term,
+  trigger: logic.Term,
+) -> logic.Term {
+  if bound_vars.is_empty() {
+    return body
+  }
+  let quantified_body = if premises.is_empty() {
+    body
+  } else {
+    logic.implies(mut arena, premise: logic.conjunction(mut arena, premises), conclusion: body)
+  }
+  logic.make_forall(mut arena, variables: bound_vars.copy(), body: quantified_body, trigger: [trigger])
+}
+
+fn build_lambda_axioms(
+  symbols: mut SymbolTable,
+  function_type: types.FunctionType,
+  fn_term: logic.Term,
+  bound_vars: List[logic.BoundVariable],
+  param_premises: List[logic.Term],
+  pre_typed_terms: List[encoding.TypedTerm],
+  post_arg_terms: List[logic.Term],
+  return_type: types.Type,
+  body_formula: Formula,
+  emit_apply: Bool,
+) -> List[logic.Term]
+  uses Panic
+  requires pre_typed_terms.length() == function_type.parameters.length()
+  requires post_arg_terms.length() == pre_typed_terms.length()
+{
+  var results: List[logic.Term] = []
+  let arg_terms = pre_typed_terms.map(fn(typed) { typed.term })
+  let is_bool_return = types.erase_views(return_type) == types.bool_type()
+  let is_unit_return = types.erase_views(return_type) == types.unit_type()
+  let has_mut = function_type.parameters.any(fn(param) { param.mode is Mut })
+  if emit_apply && !has_mut && !is_unit_return {
+    let applied = apply_function_value(mut symbols.arena, function_type, callee: fn_term, arguments: arg_terms)
+    let eq_closed = if is_bool_return {
+      let closed = body_formula.close(mut symbols.arena)
+      logic.equal(mut symbols.arena, left: applied, right: closed.term)
+    } else {
+      let eq_term = logic.equal(mut symbols.arena, left: applied, right: body_formula.term)
+      Formula(
+        term: eq_term, existentials: body_formula.existentials.copy(), facts: body_formula.facts.copy(),
+      ).close(mut symbols.arena).term
+    }
+    mut results.push(wrap_lambda_axiom(mut symbols.arena, bound_vars, premises: param_premises, body: eq_closed, trigger: applied))
+  }
+  var cb_vars = bound_vars.copy()
+  var cb_post_typed: List[encoding.TypedTerm] = List.with_capacity(pre_typed_terms.length())
+  var cb_conclusions: List[logic.Term] = []
+  for index, parameter in function_type.parameters.enumerate() {
+    if parameter.mode is Mut {
+      let post_sym = mut symbols.make_fresh_symbol("lambda.post")
+      let post_sort = encoding.sort_of(mut symbols.arena, pre_typed_terms[index].value_type)
+      let post_var_term = mut symbols.arena.symbol_term(post_sym)
+      mut cb_vars.push(logic.BoundVariable(symbol: post_sym, sort: post_sort))
+      mut cb_post_typed.push(encoding.TypedTerm(value_type: pre_typed_terms[index].value_type.copy(), term: post_var_term))
+      mut cb_conclusions.push(logic.equal(mut symbols.arena, left: post_var_term, right: post_arg_terms[index]))
+    } else {
+      mut cb_post_typed.push(pre_typed_terms[index].copy())
+    }
+  }
+  let res_term = if !is_unit_return {
+    let res_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.Variable(label: "bound.lambda.result", numbers: [0]))
+    let res_sort = encoding.sort_of(mut symbols.arena, return_type)
+    let term = mut symbols.arena.symbol_term(res_symbol)
+    mut cb_vars.push(logic.BoundVariable(symbol: res_symbol, sort: res_sort))
+    let body_result = if is_bool_return {
+      body_formula.close(mut symbols.arena).term
+    } else {
+      body_formula.term
+    }
+    mut cb_conclusions.push(logic.equal(mut symbols.arena, left: term, right: body_result))
+    term
+  } else {
+    mut symbols.arena.symbol_term(logic.unit_symbol())
+  }
+  if !cb_conclusions.is_empty() {
+    if make_callback_ensures_term(
+      mut symbols.arena,
+      function_type,
+      callee_term: fn_term,
+      pre_params: pre_typed_terms,
+      post_params: cb_post_typed,
+      result_term: res_term,
+    ) is Some(cb_applied) {
+      let raw_conclusion = logic.conjunction(mut symbols.arena, cb_conclusions)
+      let closed_conclusion = if is_bool_return && !has_mut {
+        raw_conclusion
+      } else {
+        Formula(
+          term: raw_conclusion,
+          existentials: body_formula.existentials.copy(),
+          facts: body_formula.facts.copy(),
+        ).close(mut symbols.arena).term
+      }
+      let cb_relation = if emit_apply && !has_mut && body_formula.existentials.is_empty() {
+        logic.equal(mut symbols.arena, left: cb_applied, right: closed_conclusion)
+      } else {
+        logic.implies(mut symbols.arena, premise: cb_applied, conclusion: closed_conclusion)
+      }
+      mut results.push(wrap_lambda_axiom(mut symbols.arena, bound_vars: cb_vars, premises: param_premises, body: cb_relation, trigger: cb_applied))
+    }
+  }
+  results
+}
+
+fn collect_lambda_post_terms(
+  function_type: types.FunctionType,
+  parameters: List[tree.LocalBinding],
+  pre_typed_terms: List[encoding.TypedTerm],
+  exit_valuation: Valuation,
+) -> List[logic.Term]
+  requires parameters.length() == function_type.parameters.length()
+  requires pre_typed_terms.length() == parameters.length()
+  ensures result.length() == pre_typed_terms.length()
+{
+  var post_terms: List[logic.Term] = List.with_capacity(pre_typed_terms.length())
+  for index, parameter in parameters.enumerate()
+    invariant post_terms.length() == visited.length()
+  {
+    let post_term = if function_type.parameters[index].mode is Mut {
+      match exit_valuation.read_local(parameter.local) {
+        Some(updated) => updated.term
+        None => pre_typed_terms[index].term
+      }
+    } else {
+      pre_typed_terms[index].term
+    }
+    mut post_terms.push(post_term)
+  }
+  post_terms
+}
+
+fn find_symbol_output_sort(
+  symbols: mut SymbolTable,
+  symbol: logic.Symbol,
+  require_nullary: Bool,
+) -> Option[logic.Sort]
+  uses Panic
+{
+  match symbols.declared.get(symbol) {
+    Some(signature) if !require_nullary || signature.inputs.is_empty() => return Some(signature.output)
+    _ => {}
+  }
+  match encoding.find_symbol_signature(mut symbols.arena, symbol) {
+    Some(signature) if !require_nullary || signature.inputs.is_empty() => return Some(signature.output)
+    _ => {}
+  }
+  match symbols.arena.read_symbol(symbol).copy() {
+    Constructor(value_type, ..) => Some(encoding.sort_of(mut symbols.arena, symbols.arena.read_type(value_type).copy()))
+    _ => None
+  }
+}
+
+fn find_lambda_subterm_sort(
+  symbols: mut SymbolTable,
+  captures: List[LambdaCapture],
+  term: logic.Term,
+) -> Option[logic.Sort]
+  uses Panic, RunForever
+{
+  let node = symbols.arena.read_term(term).copy()
+  match own node {
+    Integer(_) => Some(logic.int_sort())
+    Boolean(_) | Is(..) | Forall(..) | Exists(..) => Some(logic.bool_sort())
+    Symbol(symbol) => {
+      for capture in captures {
+        if capture.variable.symbol == symbol {
+          return Some(capture.variable.sort)
+        }
+      }
+      find_symbol_output_sort(mut symbols, symbol, require_nullary: true)
+    }
+    Apply(symbol, ..) => find_symbol_output_sort(mut symbols, symbol, require_nullary: false)
+    Operation(operator, arguments) => match operator {
+      Add | Subtract | Multiply | Div | Mod | TruncatedDivide | TruncatedRemainder | Negate | Bv2nat => Some(logic.int_sort())
+      And | Or | Not | Implies | Equal | Less | LessEqual | Greater | GreaterEqual
+      | FpEq | FpLt | FpLeq | FpIsNan => Some(logic.bool_sort())
+      Ite if arguments.length() == 3 => find_lambda_subterm_sort(mut symbols, captures, arguments[1])
+      _ => None
+    }
+    Bits(..) => None
+  }
+}
+
+fn LambdaAbstractor.rewrite_list(
+  mut self,
+  symbols: mut SymbolTable,
+  terms: List[logic.Term],
+) -> List[logic.Term]
+  uses Panic, RunForever
+  ensures result.length() == terms.length()
+{
+  var mapped: List[logic.Term] = List.with_capacity(terms.length())
+  for term in terms
+    invariant mapped.length() == visited.length()
+  {
+    mut mapped.push(mut self.rewrite(mut symbols, term))
+  }
+  own mapped
+}
+
+fn LambdaAbstractor.rewrite(
+  mut self,
+  symbols: mut SymbolTable,
+  term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let node = symbols.arena.read_term(term).copy()
+  match node {
+    Integer(_) | Boolean(_) | Bits(..) => return term
+    Symbol(sym) if sym == logic.unit_symbol() => return term
+    _ => {}
+  }
+  if !logic.mentions(symbols.arena, self.excluded_symbols, term) {
+    if find_lambda_subterm_sort(mut symbols, self.captures, term) is Some(subterm_sort) {
+      let ground_term = logic.substitute(mut symbols.arena, self.capture_substitution, term)
+      for existing in self.normalized_captures {
+        if existing.ground_term == ground_term {
+          return existing.canonical_term
+        }
+      }
+      let slot_index = self.normalized_captures.length()
+      let slot_symbol = mut symbols.arena.intern_symbol(
+        logic.SymbolNode.Variable(label: "bound.lambda.cap", numbers: [slot_index]),
+      )
+      let slot_term = mut symbols.arena.symbol_term(slot_symbol)
+      mut self.normalized_captures.push(
+        LambdaCapture(
+          variable: logic.BoundVariable(symbol: slot_symbol, sort: subterm_sort),
+          ground_term,
+          canonical_term: slot_term,
+        ),
+      )
+      return slot_term
+    }
+  }
+  match own node {
+    Apply(symbol, arguments) => {
+      let mapped_args = mut self.rewrite_list(mut symbols, arguments)
+      mut symbols.arena.apply(symbol, arguments: own mapped_args)
+    }
+    Operation(operator, arguments) => {
+      let mapped_args = mut self.rewrite_list(mut symbols, arguments)
+      mut symbols.arena.operation(operator, arguments: own mapped_args)
+    }
+    Is(constructor, argument) => {
+      let mapped_arg = mut self.rewrite(mut symbols, argument)
+      mut symbols.arena.is_constructor(constructor, argument: mapped_arg)
+    }
+    Forall(variables, triggers, body, is_written) => {
+      let saved = self.excluded_symbols.length()
+      for variable in variables {
+        mut self.excluded_symbols.push(variable.symbol)
+      }
+      let mapped_triggers = mut self.rewrite_list(mut symbols, triggers)
+      let mapped_body = mut self.rewrite(mut symbols, body)
+      mut self.excluded_symbols.truncate(saved)
+      mut symbols.arena.forall_term(variables: own variables, triggers: own mapped_triggers, body: mapped_body, is_written: is_written)
+    }
+    Exists(variables, body) => {
+      let saved = self.excluded_symbols.length()
+      for variable in variables {
+        mut self.excluded_symbols.push(variable.symbol)
+      }
+      let mapped_body = mut self.rewrite(mut symbols, body)
+      mut self.excluded_symbols.truncate(saved)
+      mut symbols.arena.exists_term(variables: own variables, body: mapped_body)
+    }
+    Symbol(_) | Integer(_) | Boolean(_) | Bits(..) => term
+  }
+}
+
+fn make_canonical_lambda_term(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  function_type: types.FunctionType,
+  param_vars: List[logic.BoundVariable],
+  pre_typed_terms: List[encoding.TypedTerm],
+  return_type: types.Type,
+  body_formula: Formula,
+  captures: List[LambdaCapture] = [],
+  capture_premises: List[logic.Term] = [],
+  param_premises: List[logic.Term] = [],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+  requires pre_typed_terms.length() == function_type.parameters.length()
+{
+  if !body_formula.existentials.is_empty() {
+    return None
+  }
+  let is_bool_return = types.erase_views(return_type) == types.bool_type()
+  let def_term = if is_bool_return {
+    body_formula.close(mut symbols.arena).term
+  } else {
+    body_formula.term
+  }
+  let (final_def_term, final_body_formula, final_captures) = if body_formula.facts.is_empty() {
+    let capture_substitution = captures.map(fn(capture) {
+      logic.SubstitutionEntry(symbol: capture.variable.symbol, replacement: capture.ground_term)
+    })
+    let excluded_symbols = param_vars.map(fn(variable) { variable.symbol })
+    var abstractor = LambdaAbstractor(
+      captures,
+      capture_substitution: own capture_substitution,
+      excluded_symbols: own excluded_symbols,
+      normalized_captures: [],
+    )
+    let normalized = mut abstractor.rewrite(mut symbols, def_term)
+    (normalized, Formula.pure(normalized), own abstractor.normalized_captures)
+  } else {
+    (def_term, body_formula.copy(), captures.copy())
+  }
+  var canonical_var_set: Set[logic.Symbol] = Set.with_capacity(final_captures.length() + param_vars.length())
+  for capture in final_captures {
+    mut canonical_var_set.insert(capture.variable.symbol)
+  }
+  for variable in param_vars {
+    mut canonical_var_set.insert(variable.symbol)
+  }
+  if !term_is_canonical_lambda_body(symbols.arena, final_def_term, canonical_var_set) {
+    return None
+  }
+  for fact in final_body_formula.facts {
+    if !term_is_canonical_lambda_body(symbols.arena, fact, canonical_var_set) {
+      return None
+    }
+  }
+  let fn_sort = encoding.sort_of(mut symbols.arena, types.Type.Function(function_type: function_type.copy()))
+  var lambda_sorts: List[logic.Sort] = List.with_capacity(final_captures.length() + 1)
+  var all_vars: List[logic.BoundVariable] = List.with_capacity(final_captures.length() + param_vars.length())
+  var canonical_capture_terms: List[logic.Term] = List.with_capacity(final_captures.length())
+  var ground_capture_terms: List[logic.Term] = List.with_capacity(final_captures.length())
+  for capture in final_captures {
+    mut lambda_sorts.push(capture.variable.sort)
+    mut all_vars.push(capture.variable)
+    mut canonical_capture_terms.push(capture.canonical_term)
+    mut ground_capture_terms.push(capture.ground_term)
+  }
+  mut lambda_sorts.push(fn_sort)
+  mut all_vars.append(param_vars.copy())
+  let lambda_symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Lambda(sorts: own lambda_sorts, definition: final_def_term),
+  )
+  let canonical_fn_term = if canonical_capture_terms.is_empty() {
+    mut symbols.arena.symbol_term(lambda_symbol)
+  } else {
+    mut symbols.arena.apply(symbol: lambda_symbol, arguments: own canonical_capture_terms)
+  }
+  var all_premises: List[logic.Term] = []
+  if !final_body_formula.facts.is_empty() {
+    mut all_premises.append(capture_premises.copy())
+    mut all_premises.append(param_premises.copy())
+  }
+  let post_terms = pre_typed_terms.map(fn(typed) { typed.term })
+  let lambda_axioms = build_lambda_axioms(
+    mut symbols,
+    function_type,
+    fn_term: canonical_fn_term,
+    bound_vars: all_vars,
+    param_premises: all_premises,
+    pre_typed_terms: pre_typed_terms,
+    post_arg_terms: post_terms,
+    return_type: return_type,
+    body_formula: final_body_formula,
+    emit_apply: true,
+  )
+  mut axioms.enqueue_lambda(LambdaAxiom(symbol: lambda_symbol, assumptions: own lambda_axioms))
+  Some(
+    if ground_capture_terms.is_empty() {
+      mut symbols.arena.symbol_term(lambda_symbol)
+    } else {
+      mut symbols.arena.apply(symbol: lambda_symbol, arguments: own ground_capture_terms)
+    },
+  )
+}
+
+fn Denoter.bind_lambda_parameters(
+  self,
+  symbols: mut SymbolTable,
+  valuation: mut Valuation,
+  parameters: List[tree.LocalBinding],
+  is_canonical: Bool,
+) -> LambdaParameters
+  uses Panic, RunForever
+  ensures result.pre_typed_terms.length() == parameters.length()
+{
+  var bound_vars: List[logic.BoundVariable] = List.with_capacity(parameters.length())
+  var pre_typed_terms: List[encoding.TypedTerm] = List.with_capacity(parameters.length())
+  var premises: List[logic.Term] = []
+  for param_index, parameter in parameters.enumerate()
+    invariant pre_typed_terms.length() == visited.length()
+  {
+    let param_type = self.substitute(parameter.local_type)
+    let param_sort = encoding.sort_of(mut symbols.arena, param_type)
+    let param_symbol = if is_canonical {
+      mut symbols.arena.intern_symbol(
+        logic.SymbolNode.Variable(label: "bound.lambda.param", numbers: [param_index]),
+      )
+    } else {
+      mut symbols.make_fresh_symbol("lambda_arg")
+    }
+    let param_term = mut symbols.arena.symbol_term(param_symbol)
+    mut bound_vars.push(logic.BoundVariable(symbol: param_symbol, sort: param_sort))
+    mut pre_typed_terms.push(encoding.TypedTerm(value_type: param_type.copy(), term: param_term))
+    mut valuation.bind_local(parameter.local, value_type: param_type, term: param_term)
+    let in_range = encoding.make_in_range(mut symbols.arena, value_type: param_type, term: param_term)
+    if in_range != logic.true_term() {
+      mut premises.push(in_range)
+    }
+  }
+  LambdaParameters(bound_vars: own bound_vars, pre_typed_terms: own pre_typed_terms, premises: own premises)
+}
+
+fn Denoter.denote_lambda_value(
+  self,
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  current: Valuation,
+  fn_type: types.Type,
+  lambda_body: tree.Body,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let erased_fn = types.erase_views(fn_type)
+  let Function(function_type) = erased_fn else {
+    return mut builder.fresh_value(mut symbols, label: "lambda", value_type: fn_type)
+  }
+  if lambda_body.parameters.length() != function_type.parameters.length()
+    || function_type.may_modify_captures
+    || types.list_uses(function_type.uses).any(fn(item) { item.base is BuiltIn(builtin: RunForever) })
+  {
+    return mut builder.fresh_value(mut symbols, label: "lambda", value_type: fn_type)
+  }
+  let return_type = self.substitute(function_type.return_type)
+  let is_pure_fn = is_pure_functional_lambda(function_type)
+  if is_pure_fn && types.erase_views(return_type) != types.unit_type() {
+    var captures: List[LambdaCapture] = []
+    var capture_premises: List[logic.Term] = []
+    var body_valuation = current.copy()
+    for capture_index, capture in lambda_body.captures.enumerate() {
+      if current.read_local(capture.local) is Some(bound) {
+        let cap_type = self.substitute(capture.capture_type)
+        let cap_sort = encoding.sort_of(mut symbols.arena, cap_type)
+        let cap_symbol = mut symbols.arena.intern_symbol(
+          logic.SymbolNode.Variable(label: "bound.lambda.cap", numbers: [capture_index]),
+        )
+        let cap_var_term = mut symbols.arena.symbol_term(cap_symbol)
+        mut captures.push(
+          LambdaCapture(
+            variable: logic.BoundVariable(symbol: cap_symbol, sort: cap_sort),
+            ground_term: bound.term,
+            canonical_term: cap_var_term,
+          ),
+        )
+        mut body_valuation.bind_local(capture.local, value_type: cap_type, term: cap_var_term)
+        let in_range = encoding.make_in_range(mut symbols.arena, value_type: cap_type, term: cap_var_term)
+        if in_range != logic.true_term() {
+          mut capture_premises.push(in_range)
+        }
+      }
+    }
+    let params = self.bind_lambda_parameters(mut symbols, mut body_valuation, lambda_body.parameters, is_canonical: true)
+    if self.denote_block_state(mut symbols, mut axioms, current: body_valuation, block: lambda_body.code)
+      is Some((body_formula, _))
+    {
+      if make_canonical_lambda_term(
+        mut symbols,
+        mut axioms,
+        function_type,
+        param_vars: params.bound_vars,
+        pre_typed_terms: params.pre_typed_terms,
+        return_type: return_type,
+        body_formula: body_formula,
+        captures: captures,
+        capture_premises: capture_premises,
+        param_premises: params.premises,
+      ) is Some(canonical) {
+        return canonical
+      }
+    }
+  }
+  let fn_term = mut builder.fresh_value(mut symbols, label: "lambda", value_type: fn_type)
+  var local_val = current.copy()
+  let local_params = self.bind_lambda_parameters(mut symbols, mut local_val, lambda_body.parameters, is_canonical: false)
+  if self.denote_block_state(mut symbols, mut axioms, current: local_val, block: lambda_body.code)
+    is Some((local_body_formula, exit_valuation))
+  {
+    let post_terms = collect_lambda_post_terms(function_type, lambda_body.parameters, local_params.pre_typed_terms, exit_valuation)
+    let emit_apply = is_pure_fn && local_body_formula.existentials.is_empty()
+    for assumption in build_lambda_axioms(
+      mut symbols,
+      function_type,
+      fn_term,
+      bound_vars: local_params.bound_vars,
+      param_premises: local_params.premises,
+      pre_typed_terms: local_params.pre_typed_terms,
+      post_arg_terms: post_terms,
+      return_type: return_type,
+      body_formula: local_body_formula,
+      emit_apply: emit_apply,
+    ) {
+      mut builder.assume(assumption)
+    }
+  }
+  fn_term
+}
+
+fn denote_lambda_value(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  fn_type: types.Type,
+  lambda_body: tree.Body,
+  lambdas: List[tree.Body],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let denoter = Denoter(model, scope: env.scope, entry: env.entry, ghosts: env.ghosts, lambdas)
+  denoter.denote_lambda_value(mut symbols, mut axioms, mut builder, env.current, fn_type, lambda_body)
+}

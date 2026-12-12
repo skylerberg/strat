@@ -1,0 +1,307 @@
+use syntax
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.resolve
+use type_checker.types
+
+type BranchEntry(
+  value_type: types.Type,
+  origin: core.Origin,
+  expression: Option[syntax.Node[syntax.Expression]],
+)
+
+type CheckedScrutinee(expression: syntax.Node[syntax.Expression], value_type: types.Type)
+
+fn find_block_value(written: syntax.Node[syntax.Block]) -> Option[syntax.Node[syntax.Expression]] {
+  match written.syntax.statements.last() {
+    Some(statement) if statement.syntax is Expression(value) => Some(value.copy())
+    _ => None
+  }
+}
+
+fn join_branches(
+  resolved: resolve.Resolved,
+  tables: mut Tables,
+  solver: mut SolverState,
+  interface_table: interface.InterfaceTable,
+  env: Env,
+  expected: Option[types.Type],
+  branches: List[BranchEntry],
+) -> types.Type
+  uses Panic, RunForever
+{
+  var live: List[BranchEntry] = []
+  for branch in branches {
+    if !(read_head(mut solver, interface_table, branch.value_type) is Never) {
+      mut live.push(branch.copy())
+    }
+  }
+  if live.is_empty() {
+    return types.Type.Never
+  }
+  if expected is Some(expected_type) {
+    for branch in live {
+      convert_type(
+        mut tables.conversions,
+        mut solver,
+        interface_table,
+        env,
+        branch.origin,
+        actual: branch.value_type,
+        expected: expected_type,
+        expression: branch.expression,
+      )
+    }
+    return expected_type.copy()
+  }
+  var joined_view_type: Option[types.Type] = None
+  for branch in live {
+    let head = read_head(mut solver, interface_table, branch.value_type)
+    if types.is_view(head) {
+      joined_view_type = Some(types.make_view(head))
+      break
+    }
+  }
+  if joined_view_type is None && env.binds_view {
+    var all_borrowed = true
+    for branch in live {
+      let head = read_head(mut solver, interface_table, branch.value_type)
+      let is_borrowed_branch = !types.is_view(head)
+        && interface.is_header(interface_table, normalize_type(solver.unifier, interface_table, head))
+        && match branch.expression {
+          Some(written) => is_borrowed(resolved, tables, value: written)
+          None => false
+        }
+      if !is_borrowed_branch {
+        all_borrowed = false
+        break
+      }
+    }
+    if all_borrowed {
+      let first_head = read_head(mut solver, interface_table, live[0].value_type)
+      joined_view_type = Some(make_view_type(solver.unifier, interface_table, first_head))
+    }
+  }
+  match own joined_view_type {
+    Some(view_type) => {
+      for branch in live {
+        convert_type(
+          mut tables.conversions,
+          mut solver,
+          interface_table,
+          env,
+          branch.origin,
+          actual: branch.value_type,
+          expected: view_type,
+          expression: branch.expression,
+        )
+      }
+      own view_type
+    }
+    None => {
+      let first_type = live[0].value_type.copy()
+      for branch in live[1..] {
+        if !unify(mut solver.unifier, interface_table, left: first_type, right: branch.value_type) {
+          report_mismatch(
+            mut solver.diagnostics,
+            solver.unifier,
+            interface_table,
+            branch.origin,
+            expected: first_type,
+            actual: branch.value_type,
+          )
+        }
+      }
+      own first_type
+    }
+  }
+}
+
+fn check_if(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  condition: syntax.Node[syntax.Expression],
+  then_block: syntax.Node[syntax.Block],
+  else_block: Option[syntax.Node[syntax.Block]],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let condition_type = with_scope(
+    mut state,
+    program.interfaces,
+    env.specification,
+    core.Origin.Written(node_id: condition.id),
+    fn(inner_state) { check_expression(mut inner_state, program, env, condition, None) },
+  )?
+  coerce_expression(
+    mut state.tables.conversions,
+    mut state.solver,
+    program.interfaces,
+    env,
+    condition,
+    actual: condition_type,
+    expected: types.bool_type(),
+  )
+  match else_block {
+    None => {
+      let then_type = check_block_value(mut state, program, env, then_block, expected: Some(types.unit_type()))?
+      if !(read_head(mut state.solver, program.interfaces, then_type) is Never)
+        && !unify(mut state.solver.unifier, program.interfaces, left: then_type, right: types.unit_type())
+      {
+        report_mismatch(
+          mut state.solver.diagnostics,
+          state.solver.unifier,
+          program.interfaces,
+          core.Origin.Written(node_id: then_block.id),
+          expected: types.unit_type(),
+          actual: then_type,
+        )
+      }
+      Ok(types.unit_type())
+    }
+    Some(block) => {
+      let then_type = check_block_value(mut state, program, env, then_block, expected)?
+      let else_type = check_block_value(mut state, program, env, block, expected)?
+      Ok(
+        join_branches(
+          state.context.resolved,
+          mut state.tables,
+          mut state.solver,
+          program.interfaces,
+          env,
+          expected,
+          [
+            BranchEntry(
+              value_type: own then_type,
+              origin: core.Origin.Written(node_id: then_block.id),
+              expression: find_block_value(then_block),
+            ),
+            BranchEntry(
+              value_type: own else_type,
+              origin: core.Origin.Written(node_id: block.id),
+              expression: find_block_value(block),
+            ),
+          ],
+        ),
+      )
+    }
+  }
+}
+
+fn check_block(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  body: syntax.Node[syntax.Block],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let block_type = check_block_value(mut state, program, env, body, expected)?
+  Ok(
+    join_branches(
+      state.context.resolved,
+      mut state.tables,
+      mut state.solver,
+      program.interfaces,
+      env,
+      expected,
+      [
+        BranchEntry(
+          value_type: own block_type,
+          origin: core.Origin.Written(node_id: body.id),
+          expression: find_block_value(body),
+        ),
+      ],
+    ),
+  )
+}
+
+fn check_arm_value(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  body: syntax.Node[syntax.Statement],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  match body.syntax {
+    Expression(value) => check_expression(mut state, program, env, value, expected)
+    _ => {
+      check_statement(mut state, program, env, body, is_last: false)?
+      Ok(types.unit_type())
+    }
+  }
+}
+
+fn check_match(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  scrutinees: List[syntax.Node[syntax.Expression]],
+  arms: List[syntax.Node[syntax.Arm]],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  var checked_scrutinees: List[CheckedScrutinee] = List.with_capacity(scrutinees.length())
+  for scrutinee in scrutinees {
+    let scrutinee_type = with_scope(
+      mut state,
+      program.interfaces,
+      env.specification,
+      core.Origin.Written(node_id: scrutinee.id),
+      fn(inner_state) { check_mode_operand(mut inner_state, program, env, operand: scrutinee, strip_mut: true) },
+    )?
+    mut checked_scrutinees.push(CheckedScrutinee(expression: scrutinee.copy(), value_type: own scrutinee_type))
+  }
+  var branches: List[BranchEntry] = List.with_capacity(arms.length())
+  for arm in arms {
+    if arm.syntax.patterns.length() != checked_scrutinees.length() {
+      return Err(
+        fail(
+          mut state.solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.ArmPatternCount(
+            origin: arm.id,
+            supplied: arm.syntax.patterns.length(),
+            expected: checked_scrutinees.length(),
+          ),
+        ),
+      )
+    }
+    for pattern, entry in arm.syntax.patterns.zip(checked_scrutinees) {
+      let mode = classify_scrutinee_mode(state.context.resolved, state.tables, entry.expression)
+      check_pattern(mut state, program, env, pattern, entry.value_type, mode)?
+    }
+    if arm.syntax.guard is Some(guard) {
+      check_against_type(mut state, program, env, value: guard, expected: types.bool_type())?
+    }
+    let arm_type = check_arm_value(mut state, program, env, arm.syntax.body, expected)?
+    let arm_expr = match arm.syntax.body.syntax {
+      Expression(expr) => Some(expr.copy())
+      _ => None
+    }
+    mut branches.push(
+      BranchEntry(
+        value_type: own arm_type,
+        origin: core.Origin.Written(node_id: arm.syntax.body.id),
+        expression: own arm_expr,
+      ),
+    )
+  }
+  Ok(
+    join_branches(
+      state.context.resolved,
+      mut state.tables,
+      mut state.solver,
+      program.interfaces,
+      env,
+      expected,
+      branches,
+    ),
+  )
+}
