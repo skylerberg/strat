@@ -1,6 +1,7 @@
 use mir.mir
 use ownership.diagnostics
 use ownership.place
+use ownership.state
 use support.diagnostic
 use support.language
 use support.path
@@ -10,6 +11,12 @@ use type_checker.infer
 use type_checker.interface
 use type_checker.names
 use type_checker.types
+
+type Tables(
+  interfaces: view interface.InterfaceTable,
+  declarations: view names.DeclarationTable,
+  members: view names.MemberTable,
+)
 
 type DefinitionContext(
   package: path.Package,
@@ -103,13 +110,16 @@ type OwnedScrutinee(scrutinee: diagnostics.Root, is_part: Bool)
   derives Equal
 
 type BodyScope(
-  parameters: Set[core.Local],
-  captures: Set[core.Local],
-  binding_modes: Map[core.Local, language.Mode],
-  origins: Map[core.Local, core.Origin],
-  types: Map[core.Local, types.Type],
-  literal_views: Set[core.Local],
-  owned_scrutinees: Map[core.Local, OwnedScrutinee],
+  body: view mir.GraphBody,
+  parameters: Set[place.LocalId],
+  parameter_positions: Map[place.LocalId, UInt64],
+  captures: Set[place.LocalId],
+  read_captures: Set[place.LocalId],
+  modifying_functions: Set[place.LocalId],
+  literal_views: Set[place.LocalId],
+  owned_scrutinees: Map[place.LocalId, OwnedScrutinee],
+  aliases: Map[place.LocalId, mir.Place],
+  returned_temporaries: Set[place.LocalId],
 )
 
 fn all_projections_are_fields(projections: List[mir.Projection]) -> Bool {
@@ -121,38 +131,112 @@ fn all_projections_are_fields(projections: List[mir.Projection]) -> Bool {
   })
 }
 
-fn note_owned_scrutinee(
-  binding_modes: Map[core.Local, language.Mode],
-  origins: Map[core.Local, core.Origin],
-  owned_scrutinees: mut Map[core.Local, OwnedScrutinee],
-  body: mir.GraphBody,
-  bound: UInt64,
-  viewed: mir.Place,
-)
-  uses Panic
-{
-  if bound >= body.locals.length() {
-    Panic.crash("compiler bug in Ownership: local ${bound} is out of range")
+fn local_binding_mode(body: mir.GraphBody, local: place.LocalId) -> language.Mode {
+  if local.index >= body.locals.length() {
+    return language.Mode.Own
   }
-  let bound_info = body.locals[bound]
-  match bound_info.kind, viewed.root {
-    Source(local: binding, mode: Read, is_binding: true, ..), Local(scrutinee_local) if bound_info.is_bound_from_a_local && !body.captures.contains(scrutinee_local) && scrutinee_local < body.locals.length() => {
-      match body.locals[scrutinee_local].kind {
-        Source(local: scrutinee, ..) if binding_modes.get(scrutinee) is Some(Own) && all_projections_are_fields(viewed.projections) => {
-          let scrutinee_root = place.Root.Local(local: scrutinee.copy()).to_diagnostic(origins)
-          mut owned_scrutinees.insert(
-            binding.copy(),
-            OwnedScrutinee(
-              scrutinee: own scrutinee_root,
-              is_part: !viewed.projections.is_empty(),
-            ),
-          )
+  let info = body.locals[local.index]
+  match info.kind {
+    Source(mode, is_binding: true, ..) =>
+      if types.is_mut(info.local_type) {
+        language.Mode.Mut
+      } else {
+        mode
+      }
+    Source(is_binding: false, ..) | Temporary | Alias => language.Mode.Own
+  }
+}
+
+fn collect_aliases(body: mir.GraphBody) -> Map[place.LocalId, mir.Place] {
+  var raw: Map[place.LocalId, mir.Place] = Map.with_capacity(8)
+  for basic in body.blocks {
+    for statement in basic.statements {
+      match statement.kind {
+        Basic(Assign(target, value: Operand(Borrow(place: borrowed, ..)))) if target.projections.is_empty() => {
+          if target.root is Local(local)
+            && local < body.locals.length()
+            && body.locals[local].kind is Alias
+          {
+            let id = place.LocalId(index: local)
+            if !raw.contains_key(id) {
+              mut raw.insert(id, borrowed.copy())
+            }
+          }
         }
-        Source(..) | Temporary | Alias => {}
+        Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
       }
     }
-    _, _ => {}
   }
+  var flattened: Map[place.LocalId, mir.Place] = Map.with_capacity(raw.length())
+  for id, initial in raw {
+    var current = initial.copy()
+    var remaining = raw.length()
+    while remaining > 0
+      decreases remaining
+    {
+      match current.root {
+        Local(next_local) => match raw.get(place.LocalId(index: next_local)) {
+          Some(parent) => {
+            var projections = parent.projections.copy()
+            mut projections.append(own current.projections)
+            current = mir.Place(root: parent.root.copy(), projections: own projections)
+            remaining = remaining - 1
+          }
+          None => break
+        }
+        Constant(..) | Literal(..) => break
+      }
+    }
+    mut flattened.insert(id, own current)
+  }
+  flattened
+}
+
+fn collect_returned_temporaries(body: mir.GraphBody) -> Set[place.LocalId] {
+  var returned: Set[place.LocalId] = Set.with_capacity(8)
+  for block in body.blocks {
+    let returned_operand: Option[mir.Operand] = match block.terminator {
+      Return(Some(operand)) => Some(operand.copy())
+      Cancel(returned: Some(cancel_return), ..) => Some(cancel_return.value.copy())
+      _ => None
+    }
+    if own returned_operand is Some(Use(place: used, ..)) && used.projections.is_empty() {
+      if used.root is Local(local)
+        && local < body.locals.length()
+        && body.locals[local].kind is Temporary
+      {
+        mut returned.insert(place.LocalId(index: local))
+      }
+    }
+  }
+  var remaining = body.locals.length()
+  var has_changed = true
+  while has_changed && remaining > 0
+    decreases remaining
+  {
+    has_changed = false
+    for block in body.blocks {
+      for statement in block.statements {
+        match statement.kind {
+          Basic(Assign(target, value: Operand(Use(place: used, ..)))) if target.projections.is_empty() && used.projections.is_empty() => {
+            match target.root, used.root {
+              Local(target_local), Local(source_local) if returned.contains(place.LocalId(index: target_local))
+                && source_local < body.locals.length()
+                && body.locals[source_local].kind is Temporary => {
+                if mut returned.insert_new(place.LocalId(index: source_local)) {
+                  has_changed = true
+                }
+              }
+              _, _ => {}
+            }
+          }
+          Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+        }
+      }
+    }
+    remaining = remaining - 1
+  }
+  returned
 }
 
 fn BodyScope.collect(
@@ -160,72 +244,77 @@ fn BodyScope.collect(
   enclosing_scrutinees: Map[core.Local, OwnedScrutinee] = [:],
 ) -> BodyScope
   uses Panic
+  views body
 {
-  var origins: Map[core.Local, core.Origin] = Map.with_capacity(body.locals.length())
-  var binding_modes: Map[core.Local, language.Mode] = Map.with_capacity(body.locals.length())
-  var local_types: Map[core.Local, types.Type] = Map.with_capacity(body.locals.length())
-  var literal_views: Set[core.Local] = Set.with_capacity(4)
-  var owned_scrutinees: Map[core.Local, OwnedScrutinee] = Map.with_capacity(4)
+  var parameters: Set[place.LocalId] = Set.with_capacity(body.parameters.length())
+  var parameter_positions: Map[place.LocalId, UInt64] = Map.with_capacity(body.parameters.length())
+  for position, local in body.parameters.enumerate() {
+    let id = place.LocalId(index: local)
+    mut parameters.insert(id)
+    mut parameter_positions.insert(id, position)
+  }
 
-  for info in body.locals {
-    match info.kind {
-      Source(local: core_local, ..) => mut origins.insert(core_local.copy(), info.origin)
+  var captures: Set[place.LocalId] = Set.with_capacity(body.captures.length())
+  var read_captures: Set[place.LocalId] = Set.with_capacity(body.captures.length())
+  var owned_scrutinees: Map[place.LocalId, OwnedScrutinee] = Map.with_capacity(4)
+  for local in body.captures {
+    let id = place.LocalId(index: local)
+    mut captures.insert(id)
+    match body.locals[local].kind {
+      Source(local: core_local, mode, ..) => {
+        if mode is Read | Own {
+          mut read_captures.insert(id)
+        }
+        if enclosing_scrutinees.get(core_local) is Some(scrutinee) {
+          mut owned_scrutinees.insert(id, scrutinee.copy())
+        }
+      }
       Temporary | Alias => {}
     }
-    match info.kind {
-      Source(local: core_local, mode, is_binding: true, ..) => {
-        let effective_mode = if types.is_mut(info.local_type) {
-          language.Mode.Mut
-        } else {
-          mode
-        }
-        mut binding_modes.insert(core_local.copy(), effective_mode)
-        mut local_types.insert(core_local.copy(), info.local_type.copy())
-      }
-      Source(..) | Temporary | Alias => {}
+  }
+
+  var modifying_functions: Set[place.LocalId] = Set.with_capacity(4)
+  for local, info in body.locals.enumerate() {
+    if info.kind is Source(..) && types.may_modify_captures(info.local_type) {
+      mut modifying_functions.insert(place.LocalId(index: local))
     }
   }
 
-  var parameters: Set[core.Local] = Set.with_capacity(body.parameters.length())
-  for local in body.parameters {
-    if body.locals[local].kind is Source(local: core_local, ..) {
-      mut parameters.insert(core_local.copy())
-    }
-  }
-
-  var captures: Set[core.Local] = Set.with_capacity(body.captures.length())
-  for local in body.captures {
-    if body.locals[local].kind is Source(local: core_local, ..) {
-      mut captures.insert(core_local.copy())
-      if enclosing_scrutinees.get(core_local) is Some(scrutinee) {
-        mut owned_scrutinees.insert(core_local.copy(), scrutinee.copy())
-      }
-    }
-  }
-
+  var literal_views: Set[place.LocalId] = Set.with_capacity(4)
   for basic in body.blocks {
     for statement in basic.statements {
       match statement.kind {
         Basic(Assign(target, value: Operand(Borrow(place: borrowed, mode, ..)))) if target.projections.is_empty() => {
-          match target.root {
-            Local(local) => match borrowed.root {
-              Literal(..) if local < body.locals.length() => match body.locals[local].kind {
-                Source(local: core_local, is_binding: true, ..) =>
-                  mut literal_views.insert(core_local.copy())
-                Source(is_binding: false, ..) | Temporary | Alias => {}
+          if target.root is Local(local) && local < body.locals.length() {
+            let bound_info = body.locals[local]
+            match borrowed.root {
+              Literal(..) => {
+                if bound_info.kind is Source(is_binding: true, ..) {
+                  mut literal_views.insert(place.LocalId(index: local))
+                }
               }
-              _ if mode is Read =>
-                note_owned_scrutinee(
-                  binding_modes,
-                  origins,
-                  mut owned_scrutinees,
-                  body,
-                  bound: local,
-                  viewed: borrowed,
-                )
+              Local(scrutinee_local) if mode is Read
+                && bound_info.kind is Source(mode: Read, is_binding: true, ..)
+                && bound_info.is_bound_from_a_local
+                && !body.captures.contains(scrutinee_local)
+                && scrutinee_local < body.locals.length() => {
+                let scrutinee_id = place.LocalId(index: scrutinee_local)
+                if body.locals[scrutinee_local].kind is Source(..)
+                  && local_binding_mode(body, scrutinee_id) is Own
+                  && all_projections_are_fields(borrowed.projections)
+                {
+                  let scrutinee_root = place.Root.Local(local: scrutinee_id).to_diagnostic(body)
+                  mut owned_scrutinees.insert(
+                    place.LocalId(index: local),
+                    OwnedScrutinee(
+                      scrutinee: own scrutinee_root,
+                      is_part: !borrowed.projections.is_empty(),
+                    ),
+                  )
+                }
+              }
               _ => {}
             }
-            Constant(..) | Literal(..) => {}
           }
         }
         Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
@@ -234,67 +323,106 @@ fn BodyScope.collect(
   }
 
   BodyScope(
+    body: body,
     parameters: own parameters,
+    parameter_positions: own parameter_positions,
     captures: own captures,
-    binding_modes: own binding_modes,
-    origins: own origins,
-    types: own local_types,
+    read_captures: own read_captures,
+    modifying_functions: own modifying_functions,
     literal_views: own literal_views,
     owned_scrutinees: own owned_scrutinees,
+    aliases: collect_aliases(body),
+    returned_temporaries: collect_returned_temporaries(body),
   )
+}
+
+fn BodyScope.scrutinees_by_core_local(self) -> Map[core.Local, OwnedScrutinee] {
+  var exported: Map[core.Local, OwnedScrutinee] = Map.with_capacity(self.owned_scrutinees.length())
+  for id, scrutinee in self.owned_scrutinees {
+    if id.index < self.body.locals.length() {
+      if self.body.locals[id.index].kind is Source(local: core_local, ..) {
+        mut exported.insert(core_local.copy(), scrutinee.copy())
+      }
+    }
+  }
+  exported
+}
+
+fn BodyScope.local_info(self, local: place.LocalId) -> view mir.LocalInfo
+  uses Panic
+  views self
+{
+  if local.index >= self.body.locals.length() {
+    Panic.crash("compiler bug in Ownership: local ${local.index} is out of range")
+  }
+  self.body.locals[local.index]
+}
+
+fn BodyScope.is_source(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length() && self.body.locals[local.index].kind is Source(..)
+}
+
+fn BodyScope.is_temporary(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length() && self.body.locals[local.index].kind is Temporary
+}
+
+fn BodyScope.is_alias(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length() && self.body.locals[local.index].kind is Alias
+}
+
+fn BodyScope.is_self(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length()
+    && self.body.locals[local.index].kind is Source(local: SelfLocal, ..)
 }
 
 fn BodyScope.binding_mode(self, root: place.Root) -> language.Mode {
   match root {
     Constant(_) => language.Mode.Read
-    Environment | Temporary(_) => language.Mode.Own
-    Local(local) => match self.binding_modes.get(local) {
-      Some(mode) => mode
-      None => language.Mode.Own
-    }
+    Environment => language.Mode.Own
+    Local(id) => local_binding_mode(self.body, id)
   }
 }
 
 fn BodyScope.aliases_place(self, root: place.Root) -> Bool {
   match root {
-    Local(local) =>
-      !(local is SelfLocal)
-        && !self.parameters.contains(local)
-        && !self.captures.contains(local)
+    Local(id) =>
+      self.is_source(id)
+        && !self.is_self(id)
+        && !self.parameters.contains(id)
+        && !self.captures.contains(id)
         && !(self.binding_mode(root) is Own)
-    Temporary(_) | Constant(_) | Environment => false
+    Constant(_) | Environment => false
   }
 }
 
 fn BodyScope.outlives_body(self, target: place.Place) -> Bool {
   self.binding_mode(target.root) is Mut
     && match target.root {
-      Local(local) =>
-        local is SelfLocal
-          || self.parameters.contains(local)
-          || self.captures.contains(local)
-      Temporary(_) | Constant(_) | Environment => false
+      Local(id) =>
+        self.is_self(id) || self.parameters.contains(id) || self.captures.contains(id)
+      Constant(_) | Environment => false
     }
 }
 
 fn BodyScope.lifetime_ends_at_return(
   self,
-  held_mut_borrows: Map[place.Root, List[MutBorrow]],
-  view_value: View,
+  held_mut_borrows: Map[place.Root, Set[state.MutBorrow]],
+  view_value: state.View,
 ) -> Bool {
-  let viewed_place = extract_viewed_place(view_value)
-  if held_mut_borrows.contains_key(viewed_place.root) {
+  let viewed = view_value.place()
+  if held_mut_borrows.contains_key(viewed.root) {
     return false
   }
-  match viewed_place.root {
+  match viewed.root {
     Constant(_) => false
-    Temporary(_) | Environment => true
-    Local(local) => {
-      if self.captures.contains(local) {
+    Environment => true
+    Local(id) => {
+      if self.is_temporary(id) {
+        true
+      } else if self.captures.contains(id) {
         false
-      } else if local is SelfLocal || self.parameters.contains(local) {
-        self.binding_mode(viewed_place.root) is Own
-          && is_borrow_of_root(viewed_place.root, view_value)
+      } else if self.is_self(id) || self.parameters.contains(id) {
+        self.binding_mode(viewed.root) is Own && view_value.is_borrow_of_root(viewed.root)
       } else {
         true
       }
@@ -304,24 +432,82 @@ fn BodyScope.lifetime_ends_at_return(
 
 fn BodyScope.views_literal(self, root: place.Root) -> Bool {
   match root {
-    Local(local) => self.literal_views.contains(local)
-    Temporary(_) | Constant(_) | Environment => false
+    Local(id) => self.literal_views.contains(id)
+    Constant(_) | Environment => false
   }
 }
 
 fn BodyScope.find_owned_scrutinee(self, root: place.Root) -> Option[diagnostics.Scrutinee] {
   match root {
-    Local(local) => self.owned_scrutinees.get(local).map(fn(owned) {
+    Local(id) => self.owned_scrutinees.get(id).map(fn(owned) {
       diagnostics.Scrutinee(scrutinee: owned.scrutinee.copy(), is_part: owned.is_part)
     })
-    Temporary(_) | Constant(_) | Environment => None
+    Constant(_) | Environment => None
+  }
+}
+
+fn BodyScope.resolve_alias(self, mir_place: mir.Place) -> mir.Place {
+  match mir_place.root {
+    Local(local) => match self.aliases.get(place.LocalId(index: local)) {
+      Some(aliased) => {
+        var projections = aliased.projections.copy()
+        mut projections.append_items(mir_place.projections)
+        mir.Place(root: aliased.root.copy(), projections: own projections)
+      }
+      None => mir_place.copy()
+    }
+    Constant(..) | Literal(..) => mir_place.copy()
+  }
+}
+
+fn BodyScope.track_place(self, mir_place: mir.Place) -> Option[place.Place] {
+  let resolved = self.resolve_alias(mir_place)
+  let root = match resolved.root {
+    Constant(constant, ..) => place.Root.Constant(constant)
+    Literal(..) => return None
+    Local(local) => {
+      let id = place.LocalId(index: local)
+      if self.is_source(id) || (mir.is_in_sequence(resolved) && self.is_temporary(id)) {
+        place.Root.Local(local: id)
+      } else {
+        return None
+      }
+    }
+  }
+  Some(place.Place.from_mir_projections(root, resolved.projections))
+}
+
+fn BodyScope.is_temporary_place(self, mir_place: mir.Place) -> Bool {
+  match self.resolve_alias(mir_place).root {
+    Local(local) => self.is_temporary(place.LocalId(index: local))
+    Constant(..) | Literal(..) => false
+  }
+}
+
+fn BodyScope.is_modifying_function(self, target: place.Place) -> Bool {
+  target.steps.is_empty()
+    && target.root is Local(id)
+    && self.modifying_functions.contains(id)
+}
+
+fn BodyScope.is_read_capture(self, target: place.Place) -> Bool {
+  target.root is Local(id) && self.read_captures.contains(id)
+}
+
+fn BodyScope.find_holder_name(self, holder: place.Root) -> Option[String] {
+  match holder {
+    Local(id) if id.index < self.body.locals.length() => match self.body.locals[id.index].kind {
+      Source(local: core_local, ..) => mir.find_local_name(core_local).map(fn(name) { name.copy() })
+      Temporary | Alias => None
+    }
+    Local(_) | Constant(_) | Environment => None
   }
 }
 
 fn BodyScope.format_root(self, root: place.Root) -> diagnostics.Root
   uses Panic
 {
-  root.to_diagnostic(self.origins)
+  root.to_diagnostic(self.body)
 }
 
 fn BodyScope.format_place(
@@ -331,7 +517,7 @@ fn BodyScope.format_place(
 ) -> diagnostics.Place
   uses Panic
 {
-  tracked.to_diagnostic(interface_table, self.types, self.origins)
+  tracked.to_diagnostic(interface_table, self.body)
 }
 
 type CheckOutput(

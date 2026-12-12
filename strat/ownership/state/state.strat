@@ -1,0 +1,434 @@
+use mir.mir
+use ownership.diagnostics
+use ownership.place
+use support.language
+
+internal type View =
+  | BorrowOf(place: place.Place)
+  | CopyOfViewIn(place: place.Place)
+  | CaptureOf(place: place.Place)
+  derives Equal, Hash
+
+internal fn View.place(self) -> view place.Place {
+  match self {
+    BorrowOf(viewed) | CopyOfViewIn(viewed) | CaptureOf(viewed) => viewed
+  }
+}
+
+internal fn View.extend_steps(self, extra: List[place.Step]) -> View {
+  if extra.is_empty() {
+    return self.copy()
+  }
+  match self {
+    BorrowOf(viewed) => View.BorrowOf(place: viewed.append_steps(extra))
+    CopyOfViewIn(viewed) => View.CopyOfViewIn(place: viewed.append_steps(extra))
+    CaptureOf(_) => self.copy()
+  }
+}
+
+internal fn View.is_borrow_of_root(self, root: place.Root) -> Bool {
+  match self {
+    BorrowOf(viewed) | CaptureOf(viewed) => viewed.root == root
+    CopyOfViewIn(_) => false
+  }
+}
+
+internal fn View.is_capture_of_root(self, root: place.Root) -> Bool {
+  match self {
+    CaptureOf(viewed) => viewed.root == root
+    BorrowOf(_) | CopyOfViewIn(_) => false
+  }
+}
+
+internal type MutBorrow(borrowed: place.Place, is_exact: Bool)
+  derives Equal, Hash
+
+internal type MutBorrowSource =
+  | Reborrow(borrow: MutBorrow)
+  | InheritOf(root: place.Root)
+  derives Equal, Hash
+
+internal type ActiveLoan(borrowed: place.Place, mode: language.Mode, lender: diagnostics.Lender)
+  derives Equal, Hash
+
+internal type BorrowState(
+  views: Map[place.Root, Set[View]],
+  mut_borrows: Map[place.Root, Set[MutBorrow]],
+  carried_sources: Map[place.LocalId, Set[View]],
+  loans: Map[UInt64, List[ActiveLoan]],
+  unassigned: Set[place.LocalId],
+)
+
+internal fn BorrowState.empty() -> BorrowState {
+  BorrowState(
+    views: [:],
+    mut_borrows: [:],
+    carried_sources: [:],
+    loans: [:],
+    unassigned: [],
+  )
+}
+
+internal fn BorrowState.declare_live(mut self, local: place.LocalId) {
+  let root = place.Root.Local(local: local)
+  mut self.views.remove(root)
+  mut self.mut_borrows.remove(root)
+  mut self.carried_sources.remove(local)
+  mut self.unassigned.insert(local)
+}
+
+internal fn BorrowState.mark_assigned(mut self, local: place.LocalId) {
+  mut self.unassigned.remove(local)
+}
+
+internal fn BorrowState.is_unassigned(self, local: place.LocalId) -> Bool {
+  self.unassigned.contains(local)
+}
+
+internal fn BorrowState.list_views_of(self, root: place.Root) -> List[View] {
+  match self.views.get(root) {
+    Some(known) => {
+      var list: List[View] = []
+      for view_value in known {
+        mut list.push(view_value.copy())
+      }
+      list
+    }
+    None => []
+  }
+}
+
+internal fn BorrowState.find_carried_sources(self, local: place.LocalId) -> Option[List[View]] {
+  self.carried_sources.get(local).map(fn(known) {
+    var list: List[View] = []
+    for view_value in known {
+      mut list.push(view_value.copy())
+    }
+    list
+  })
+}
+
+internal fn BorrowState.set_carried_sources(
+  mut self,
+  local: place.LocalId,
+  sources: own List[View],
+) {
+  var entries: Set[View] = Set.with_capacity(sources.length())
+  for view_value in own sources {
+    mut entries.insert(own view_value)
+  }
+  mut self.carried_sources.insert(local, own entries)
+}
+
+internal fn BorrowState.resolve_views(
+  self,
+  views: List[View],
+  aliases_root: (fn(place.Root) -> Bool uses generic Granted),
+) -> List[View]
+  uses generic Granted
+{
+  var resolved: List[View] = []
+  for view_value in views {
+    let viewed = view_value.place()
+    var from_mut: List[View] = []
+    if view_value is BorrowOf(_) | CaptureOf(_) {
+      if self.mut_borrows.get(viewed.root) is Some(borrows) {
+        for borrow in borrows {
+          let target = if borrow.is_exact {
+            borrow.borrowed.append_steps(viewed.steps)
+          } else {
+            borrow.borrowed.copy()
+          }
+          mut from_mut.push(View.BorrowOf(place: own target))
+        }
+      }
+    }
+    match self.views.get(viewed.root), view_value {
+      Some(known), CopyOfViewIn(_) => {
+        for known_view in known {
+          mut resolved.push(known_view.copy())
+        }
+        mut resolved.append(own from_mut)
+      }
+      Some(known), BorrowOf(_) if aliases_root(viewed.root) => {
+        for known_view in known {
+          mut resolved.push(known_view.extend_steps(viewed.steps))
+        }
+        mut resolved.append(own from_mut)
+      }
+      Some(known), BorrowOf(_) | CaptureOf(_) => {
+        for known_view in known {
+          mut resolved.push(known_view.copy())
+        }
+        mut resolved.push(view_value.copy())
+        mut resolved.append(own from_mut)
+      }
+      None, _ => {
+        mut resolved.push(view_value.copy())
+        mut resolved.append(own from_mut)
+      }
+    }
+  }
+  resolved
+}
+
+internal fn BorrowState.set_views(mut self, holder: place.Root, resolved: own List[View]) {
+  var entries: Set[View] = Set.with_capacity(resolved.length())
+  for view_value in own resolved {
+    mut entries.insert(own view_value)
+  }
+  mut self.views.insert(holder, own entries)
+}
+
+internal fn BorrowState.add_views(mut self, holder: place.Root, resolved: own List[View]) {
+  if resolved.is_empty() {
+    return
+  }
+  let held = mut self.views.get_or_insert(holder, default: [])
+  for view_value in own resolved {
+    mut held.insert(own view_value)
+  }
+}
+
+internal fn BorrowState.resolve_mut_borrows(
+  self,
+  sources: List[MutBorrowSource],
+) -> Set[MutBorrow] {
+  var resolved: Set[MutBorrow] = Set.with_capacity(sources.length())
+  for source in sources {
+    match source {
+      Reborrow(direct) => {
+        mut resolved.insert(direct.copy())
+        if self.mut_borrows.get(direct.borrowed.root) is Some(parent_borrows) {
+          for parent in parent_borrows {
+            let derived = if direct.is_exact && parent.is_exact {
+              MutBorrow(
+                borrowed: parent.borrowed.append_steps(direct.borrowed.steps),
+                is_exact: true,
+              )
+            } else {
+              MutBorrow(borrowed: parent.borrowed.copy(), is_exact: false)
+            }
+            mut resolved.insert(own derived)
+          }
+        }
+      }
+      InheritOf(root) => {
+        if self.mut_borrows.get(root) is Some(parent_borrows) {
+          for parent in parent_borrows {
+            mut resolved.insert(parent.copy())
+          }
+        }
+      }
+    }
+  }
+  resolved
+}
+
+internal fn BorrowState.bind_mut_borrows(
+  mut self,
+  holder: place.Root,
+  sources: List[MutBorrowSource],
+) {
+  let borrows = self.resolve_mut_borrows(sources)
+  mut self.mut_borrows.insert(holder, own borrows)
+}
+
+internal fn BorrowState.ultimate_mut_roots(
+  self,
+  sources: List[MutBorrowSource],
+) -> List[place.Root]
+  uses RunForever
+{
+  var seen: Set[place.Root] = Set.with_capacity(4)
+  var roots: Set[place.Root] = Set.with_capacity(4)
+  var pending = sources.copy()
+  while !pending.is_empty() {
+    match mut pending.pop() {
+      Some(Reborrow(direct)) => {
+        let root = direct.borrowed.root
+        match self.mut_borrows.get(root) {
+          Some(parent_borrows) => {
+            if mut seen.insert_new(root) {
+              for parent in parent_borrows {
+                mut pending.push(MutBorrowSource.Reborrow(borrow: parent.copy()))
+              }
+            }
+          }
+          None => mut roots.insert(root)
+        }
+      }
+      Some(InheritOf(root)) => {
+        if self.mut_borrows.get(root) is Some(parent_borrows) && mut seen.insert_new(root) {
+          for parent in parent_borrows {
+            mut pending.push(MutBorrowSource.Reborrow(borrow: parent.copy()))
+          }
+        }
+      }
+      None => break
+    }
+  }
+  var ordered: List[place.Root] = []
+  for root in own roots {
+    mut ordered.push(root)
+  }
+  ordered
+}
+
+internal fn BorrowState.start_loan(
+  mut self,
+  loan_id: UInt64,
+  loans: own List[ActiveLoan],
+) {
+  if !self.loans.contains_key(loan_id) {
+    mut self.loans.insert(loan_id, own loans)
+  }
+}
+
+internal fn BorrowState.end_loans(mut self, ended: List[UInt64]) {
+  for loan_id in ended {
+    mut self.loans.remove(loan_id)
+  }
+}
+
+internal fn BorrowState.active_loans_lifo(self) -> List[ActiveLoan] {
+  var entries: List[List[ActiveLoan]] = []
+  for _, entry_loans in self.loans {
+    mut entries.push(entry_loans.copy())
+  }
+  var flattened: List[ActiveLoan] = []
+  for entry_loans in entries.reversed() {
+    for loan in entry_loans.reversed() {
+      mut flattened.push(loan.copy())
+    }
+  }
+  flattened
+}
+
+internal fn BorrowState.end_scopes(mut self, ended_roots: Set[place.Root]) {
+  var ended_borrow_holders: Set[place.Root] = Set.with_capacity(4)
+  for holder, _ in self.mut_borrows {
+    if ended_roots.contains(holder) {
+      mut ended_borrow_holders.insert(holder)
+    }
+  }
+  if !ended_borrow_holders.is_empty() {
+    for holder in ended_borrow_holders {
+      mut self.mut_borrows.remove(holder)
+    }
+    mut self.mut_borrows.update_values(
+      change: fn(borrows: mut Set[MutBorrow]) {
+        mut borrows.retain(fn(borrow) { !ended_borrow_holders.contains(borrow.borrowed.root) })
+      },
+    )
+  }
+}
+
+internal fn BorrowState.join(mut self, other: BorrowState) -> Bool {
+  var has_changed = false
+  for holder, other_views in other.views {
+    let held = mut self.views.get_or_insert(holder, default: [])
+    for view_value in other_views {
+      if mut held.insert_new(view_value.copy()) {
+        has_changed = true
+      }
+    }
+  }
+  for holder, other_borrows in other.mut_borrows {
+    let held = mut self.mut_borrows.get_or_insert(holder, default: [])
+    for borrow in other_borrows {
+      if mut held.insert_new(borrow.copy()) {
+        has_changed = true
+      }
+    }
+  }
+  for local, other_sources in other.carried_sources {
+    let held = mut self.carried_sources.get_or_insert(local, default: [])
+    for view_value in other_sources {
+      if mut held.insert_new(view_value.copy()) {
+        has_changed = true
+      }
+    }
+  }
+  for loan_id, other_loans in other.loans {
+    if !self.loans.contains_key(loan_id) {
+      mut self.loans.insert(loan_id, other_loans.copy())
+      has_changed = true
+    }
+  }
+  for local in other.unassigned {
+    if mut self.unassigned.insert_new(local) {
+      has_changed = true
+    }
+  }
+  has_changed
+}
+
+internal fn run_worklist(
+  body: mir.GraphBody,
+  transfer_block: (fn(UInt64, mut BorrowState) modifies captures uses generic Granted),
+) -> List[Option[BorrowState]]
+  uses Panic, RunForever, generic Granted
+{
+  let block_count = body.blocks.length()
+  var entries: List[Option[BorrowState]] = []
+  var in_queue: List[Bool] = []
+  for index in 0..block_count
+    invariant entries.length() == index
+    invariant in_queue.length() == index
+  {
+    mut entries.push(None)
+    mut in_queue.push(false)
+  }
+  let successors = mir.make_block_successors(body)
+  var pending: List[UInt64] = []
+  if block_count > 0 {
+    entries[mir.entry_block] = Some(BorrowState.empty())
+    in_queue[mir.entry_block] = true
+    mut pending.push(mir.entry_block)
+  }
+  while !pending.is_empty()
+    invariant entries.length() == block_count
+    invariant in_queue.length() == block_count
+    invariant forall i in 0..pending.length() => pending[i] < block_count
+    invariant forall i in 0..pending.length() => entries[pending[i]] is Some(_)
+  {
+    let block = match mut pending.pop() {
+      Some(queued) => queued
+      None => unreachable
+    }
+    in_queue[block] = false
+    var after = match entries[block] {
+      Some(entry) => entry.copy()
+      None => unreachable
+    }
+    transfer_block(block, mut after)
+    for successor in successors.list(block, body.blocks[block].terminator)
+      invariant entries.length() == block_count
+      invariant in_queue.length() == block_count
+      invariant forall i in 0..pending.length() => pending[i] < block_count
+      invariant forall i in 0..pending.length() => entries[pending[i]] is Some(_)
+    {
+      if successor >= entries.length() {
+        Panic.crash("compiler bug in Ownership: a jump to block ${successor}, which is out of range")
+      }
+      var enqueue = false
+      match mut entries[successor] {
+        None => {
+          entries[successor] = Some(after.copy())
+          enqueue = true
+        }
+        Some(known) => {
+          if mut known.join(after) {
+            enqueue = true
+          }
+        }
+      }
+      if enqueue && !in_queue[successor] {
+        in_queue[successor] = true
+        mut pending.push(successor)
+      }
+    }
+  }
+  entries
+}
