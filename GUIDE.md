@@ -1642,6 +1642,12 @@ sum type via `match`.
   a lambda is passed only to a parameter whose type says `modifies captures`,
   which the callee calls sequentially. A lambda parameter may be `mut`
   when the expected function type allows it.
+- A read-only capture borrows only the fields that the lambda's body reads. The
+  other fields of the variable can be moved or mutated while the lambda is in
+  use, as `Readings.trim` does below. Reading an element borrows its whole
+  collection, and matching a value borrows the whole value. A specification in
+  the lambda borrows nothing: it refers to the values that the variables had
+  when the lambda was created.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1658,6 +1664,20 @@ sum type via `match`.
 | `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
+
+```strat
+type Readings(values: List[Int64], limit: Int64)
+
+fn Readings.trim(mut self) {
+  mut self.values.retain(fn(value) { value < self.limit })
+}
+
+test "a lambda reads one field while the call mutates another" {
+  var readings = Readings(values: [5, 1, 9, 2], limit: 5)
+  mut readings.trim()
+  assert readings.values == [1, 2]
+}
+```
 
 ### Capability parameters and callback contracts
 
