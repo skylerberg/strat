@@ -1,0 +1,989 @@
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use type_checker.core
+use type_checker.core_walk
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+fn read_form_evidence(
+  bounds: interface.Bounds,
+  interface_table: interface.InterfaceTable,
+  self_type: types.Type,
+  trait_reference: types.TraitReference,
+) -> types.Evidence
+  uses Panic, RunForever
+{
+  match interface.find_evidence(
+    interface_table,
+    bounds,
+    interface.normalize(interface_table, bounds, self_type),
+    interface.normalize_trait(interface_table, bounds, trait_reference),
+  ) {
+    Some(Evidence(evidence)) => evidence
+    _ => Panic.crash(
+      "Infer: `${types.show_unnamed(self_type)}` does not implement `${types.show_trait_unnamed(trait_reference)}` by an impl or a bound",
+    )
+  }
+}
+
+fn make_method_target(
+  bounds: interface.Bounds,
+  interface_table: interface.InterfaceTable,
+  method_item: well_known.Method,
+  self_type: types.Type,
+) -> core.Target[core.Operand]
+  uses Panic, RunForever
+{
+  let located = well_known.locate_method(method_item)
+  let trait_reference = types.make_trait_reference(
+    names.make_well_known_id(located.owner),
+    arguments: [],
+  )
+  core.Target.TraitMethod(
+    trait: trait_reference.copy(),
+    method: names.make_well_known_method_id(method_item),
+    self_type: self_type.copy(),
+    instantiation: types.Instantiation.default(),
+    evidence: read_form_evidence(bounds, interface_table, self_type, trait_reference),
+  )
+}
+
+fn convert_callee(
+  bounds: interface.Bounds,
+  interface_table: interface.InterfaceTable,
+  callee: Callee,
+) -> core.Target[core.Operand]
+  uses Panic, RunForever
+{
+  match callee {
+    Function(callee: function, instantiation) => core.Target.Function(callee: function, instantiation: instantiation.copy())
+    TraitMethod(method_info) => core.Target.TraitMethod(
+      trait: method_info.trait_reference.copy(),
+      method: method_info.method,
+      self_type: method_info.self_type.copy(),
+      instantiation: method_info.instantiation.copy(),
+      evidence: read_form_evidence(
+        bounds,
+        interface_table,
+        method_info.self_type,
+        method_info.trait_reference,
+      ),
+    )
+    CapabilityMethod(capability_definition, method, instantiation) => core.Target.CapabilityMethod(
+      capability: capability_definition,
+      method,
+      instantiation: instantiation.copy(),
+    )
+    Intrinsic(operation, type_arguments) => core.Target.Intrinsic(
+      operation,
+      type_arguments: type_arguments.copy(),
+    )
+    Constructor(..) | Indirect => Panic.crash("Infer: this callee has no core callee")
+  }
+}
+
+fn make_call_expression(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  next_node_id: mut UInt64,
+  origin: core.Origin,
+  result_type: types.Type,
+  callee: Callee,
+  arguments: own List[core.Argument],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let target = convert_callee(bounds, interface_table, callee)
+  let call = make_core_call(interface_table, bounds, callee: own target, arguments: own arguments)
+  make_synthetic_expression(mut next_node_id, origin, result_type, core.ExpressionKind.Call(call: own call))
+}
+
+fn is_number_type(value_type: types.Type) -> Bool {
+  types.is_integer_type(value_type) || types.is_float_type(value_type)
+}
+
+fn is_built_in_scalar(value_type: types.Type) -> Bool {
+  is_number_type(value_type)
+    || types.is_builtin(language.BuiltinType.Bool, value_type)
+    || types.is_builtin(language.BuiltinType.Character, value_type)
+}
+
+fn find_arithmetic_scalar(method_item: well_known.Method) -> Option[intrinsic.Scalar] {
+  match method_item {
+    AddAdd => Some(intrinsic.Scalar.Add)
+    SubtractSubtract => Some(intrinsic.Scalar.Subtract)
+    MultiplyMultiply => Some(intrinsic.Scalar.Multiply)
+    DivideDivide => Some(intrinsic.Scalar.Divide)
+    RemainderRemainder => Some(intrinsic.Scalar.Remainder)
+    NegateNegate => Some(intrinsic.Scalar.Negate)
+    _ => None
+  }
+}
+
+fn find_built_in_operation(
+  trait_reference: types.TraitReference,
+  method: names.DefinitionId,
+  self_type: types.Type,
+) -> Option[intrinsic.Scalar] {
+  if !is_number_type(self_type) {
+    return None
+  }
+  let self_argument = types.Argument.Type(value: self_type.copy())
+  for argument in trait_reference.trait_arguments {
+    if argument != self_argument {
+      return None
+    }
+  }
+  match names.find_well_known_method(method) {
+    Some(method_item) => find_arithmetic_scalar(method_item)
+    None => None
+  }
+}
+
+fn read_constructor_fields(
+  interface_table: interface.InterfaceTable,
+  type_definition: names.DefinitionId,
+  variant: Option[types.VariantIndex],
+  type_arguments: List[types.Argument],
+) -> List[types.Field]
+  uses Panic
+{
+  let constructor_fields = match variant {
+    None => find_fields(interface_table, type_definition, type_arguments)
+    Some(variant_index) => match find_variants(interface_table, type_definition, type_arguments) {
+      Some(variants) => match variants.get(variant_index.index) {
+        Some(written) => written.fields.copy()
+        None => None
+      }
+      None => None
+    }
+  }
+  match own constructor_fields {
+    Some(fields) => fields
+    None => Panic.crash("Infer: ${type_definition} is constructed but has no fields")
+  }
+}
+
+type BuiltInCall =
+  | CopyValue
+  | ScalarOperation(operation: intrinsic.Scalar)
+  | ScalarEqual
+
+fn classify_built_in_call(callee: Callee) -> Option[BuiltInCall] {
+  match callee {
+    TraitMethod(method_info) => if names.is_well_known(
+      well_known.Item.Copyable,
+      method_info.trait_reference.trait_definition,
+    ) {
+      Some(BuiltInCall.CopyValue)
+    } else {
+      match find_built_in_operation(
+        method_info.trait_reference,
+        method_info.method,
+        method_info.self_type,
+      ) {
+        Some(operation) => Some(BuiltInCall.ScalarOperation(operation))
+        None => if is_built_in_scalar(method_info.self_type)
+          && names.is_well_known_method(well_known.Method.EqualEqual, method_info.method)
+        {
+          Some(BuiltInCall.ScalarEqual)
+        } else {
+          None
+        }
+      }
+    }
+    Function(..) | CapabilityMethod(..) | Constructor(..) | Indirect | Intrinsic(..) => None
+  }
+}
+
+fn build_built_in_call(
+  built_in: BuiltInCall,
+  arguments: own List[core.Expression],
+) -> core.ExpressionKind
+  uses Panic
+{
+  match built_in {
+    CopyValue => if arguments.length() == 1 {
+      core.ExpressionKind.Copy(operand: build_operand(language.Mode.Read, arguments[0]))
+    } else {
+      Panic.crash("Infer: `copy` does not have exactly one argument")
+    }
+    ScalarOperation(operation) => core.ExpressionKind.Operator(operation, arguments: own arguments)
+    ScalarEqual => if arguments.length() == 2 {
+      core.ExpressionKind.Compare(
+        comparison: language.Comparison.Equal,
+        left: arguments[0].copy(),
+        right: arguments[1].copy(),
+      )
+    } else {
+      Panic.crash("Infer: `equal` does not have exactly two arguments")
+    }
+  }
+}
+
+fn convert_to_integer(
+  bounds: interface.Bounds,
+  next_node_id: mut UInt64,
+  interface_table: interface.InterfaceTable,
+  node: own core.Expression,
+) -> core.Expression
+  uses Panic
+{
+  let allowed = types.integer_types()
+  let members = match node.expression_type {
+    GenericParameter(..) | Projection(..) => list_rigid_members(interface_table, bounds, node.expression_type)
+    _ => types.list_scalar_members(node.expression_type)
+  }
+  if members.is_empty() || !members.all(fn(member) { allowed.contains(member) }) {
+    own node
+  } else {
+    let origin = match node.origin {
+      Written(node_id) => make_rewrite_origin(node_id)
+      Desugared(..) => node.origin
+    }
+    make_synthetic_expression(
+      mut next_node_id,
+      origin,
+      expression_type: types.Type.Integer,
+      kind: core.ExpressionKind.Convert(conversion: core.Conversion.ToInteger, value: own node),
+    )
+  }
+}
+
+fn convert_to_operation(operation: syntax.Operation) -> intrinsic.Scalar {
+  match operation {
+    Arithmetic(Add) => intrinsic.Scalar.Add
+    Arithmetic(Subtract) => intrinsic.Scalar.Subtract
+    Arithmetic(Multiply) => intrinsic.Scalar.Multiply
+    Arithmetic(Divide) => intrinsic.Scalar.Divide
+    Arithmetic(Remainder) => intrinsic.Scalar.Remainder
+    Bitwise(BitAnd) => intrinsic.Scalar.BitAnd
+    Bitwise(BitOr) => intrinsic.Scalar.BitOr
+    Bitwise(BitXor) => intrinsic.Scalar.BitXor
+    Shift(ShiftLeft) => intrinsic.Scalar.ShiftLeft
+    Shift(ShiftRight) => intrinsic.Scalar.ShiftRight
+  }
+}
+
+fn build_trait_method_value(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  value: syntax.Node[syntax.Expression],
+  method_info: TraitMethod,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match read_expression_type(sources.tables.types, value) {
+    Function(function_type) => {
+      let origin = make_rewrite_origin(value.id)
+      let callee = Callee.TraitMethod(method_info: method_info.copy())
+      var parameter_patterns: List[core.Pattern] = List.with_capacity(function_type.parameters.length())
+      var local_expressions: List[core.Expression] = List.with_capacity(function_type.parameters.length())
+      var call_arguments: List[core.Argument] = []
+      let built_in_opt = classify_built_in_call(callee)
+      for input in function_type.parameters {
+        let local = allocate_synthetic_local(mut counters.next_synthetic_local)
+        mut parameter_patterns.push(
+          make_binding_pattern(
+            bounds,
+            mut counters.next_node_id,
+            interface_table,
+            origin,
+            is_var: false,
+            mode: input.mode,
+            value_type: input.type,
+            local: local,
+          ),
+        )
+        let local_use = make_local_use(mut counters.next_node_id, origin, input.type, local)
+        if built_in_opt is Some(_) {
+          mut local_expressions.push(own local_use)
+        } else {
+          mut call_arguments.push(build_argument(input.mode, local_use))
+        }
+      }
+      let call_kind = match built_in_opt {
+        Some(built_in) => build_built_in_call(built_in, own local_expressions)
+        None => {
+          let target = convert_callee(bounds, interface_table, callee)
+          core.ExpressionKind.Call(
+            call: make_core_call(interface_table, bounds, callee: own target, arguments: own call_arguments),
+          )
+        }
+      }
+      let body_value = make_synthetic_expression(
+        mut counters.next_node_id,
+        origin,
+        function_type.return_type,
+        own call_kind,
+      )
+      core.ExpressionKind.Lambda(
+        parameters: own parameter_patterns,
+        captures: [],
+        body: core.Block(statements: [], value: Some(own body_value)),
+        result_type: function_type.return_type.copy(),
+      )
+    }
+    other => Panic.crash("Infer: a method named as a value of type `${types.show_unnamed(other)}`")
+  }
+}
+
+fn build_function_value(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  value: syntax.Node[syntax.Expression],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match read_entry(sources.tables.resolutions, value.id.number()) {
+    Some(Global(definition, instantiation)) => core.ExpressionKind.FunctionValue(
+      function: definition,
+      instantiation: instantiation.copy(),
+    )
+    Some(TraitMethodValue(method_info)) =>
+      build_trait_method_value(interface_table, sources, mut counters, bounds, value, method_info)
+    _ => Panic.crash("Infer: ${show_node_id(value.id.number())} is not recorded as a function")
+  }
+}
+
+fn build_variant_value(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  value: syntax.Node[syntax.Expression],
+  variant: types.VariantIndex,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match read_expression_type(sources.tables.types, value) {
+    Function(function_type) if function_type.return_type is Declared(..) => {
+      let origin = make_rewrite_origin(value.id)
+      var parameter_patterns: List[core.Pattern] = List.with_capacity(function_type.parameters.length())
+      var field_values: List[core.FieldValue] = List.with_capacity(function_type.parameters.length())
+      for index, input in function_type.parameters.enumerate() {
+        let local = allocate_synthetic_local(mut counters.next_synthetic_local)
+        mut parameter_patterns.push(
+          make_binding_pattern(
+            bounds,
+            mut counters.next_node_id,
+            interface_table,
+            origin,
+            is_var: false,
+            mode: language.Mode.Own,
+            value_type: input.type,
+            local: local,
+          ),
+        )
+        let local_expression = make_local_use(mut counters.next_node_id, origin, input.type, local)
+        mut field_values.push(
+          core.FieldValue(field: types.FieldIndex(index), value: own local_expression),
+        )
+      }
+      let constructed = make_synthetic_expression(
+        mut counters.next_node_id,
+        origin,
+        function_type.return_type,
+        core.ExpressionKind.Construct(variant: Some(variant), fields: own field_values),
+      )
+      core.ExpressionKind.Lambda(
+        parameters: own parameter_patterns,
+        captures: [],
+        body: core.Block(statements: [], value: Some(own constructed)),
+        result_type: function_type.return_type.copy(),
+      )
+    }
+    _ => core.ExpressionKind.Construct(variant: Some(variant), fields: [])
+  }
+}
+
+fn copy_form_default(
+  next_node_id: mut UInt64,
+  origin: core.Origin,
+  default_place: core.Place,
+) -> core.Expression
+  uses Panic
+{
+  make_synthetic_expression(
+    mut next_node_id,
+    origin,
+    core_walk.compute_place_type(default_place),
+    core.ExpressionKind.Copy(operand: core.Operand.Place(place: default_place.copy())),
+  )
+}
+
+fn build_form_default_operand(
+  next_node_id: mut UInt64,
+  origin: core.Origin,
+  mode: language.Mode,
+  default_place: core.Place,
+) -> core.Operand
+  uses Panic
+{
+  match mode {
+    Read => core.Operand.Place(place: default_place.copy())
+    Own => core.Operand.Value(expression: copy_form_default(mut next_node_id, origin, default_place))
+    Mut => core.Operand.Place(
+      place: core.Place.Temporary(expression: copy_form_default(mut next_node_id, origin, default_place)),
+    )
+  }
+}
+
+fn build_viewed_default(
+  bounds: interface.Bounds,
+  next_node_id: mut UInt64,
+  interface_table: interface.InterfaceTable,
+  origin: core.Origin,
+  default_place: core.Place,
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let place_type = core_walk.compute_place_type(default_place)
+  let view_type = interface.normalize(interface_table, bounds, types.make_view(place_type))
+  let read = make_synthetic_expression(
+    mut next_node_id,
+    origin,
+    place_type,
+    core.ExpressionKind.Use(place: default_place.copy()),
+  )
+  if view_type == place_type {
+    own read
+  } else {
+    make_synthetic_expression(
+      mut next_node_id,
+      origin,
+      view_type,
+      core.ExpressionKind.Convert(conversion: core.Conversion.ToView, value: own read),
+    )
+  }
+}
+
+fn build_default_argument(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  next_node_id: mut UInt64,
+  construct: source.NodeId,
+  declaration: CalleeDeclaration,
+  position: UInt64,
+  constant: names.DefinitionId,
+) -> core.Argument
+  uses Panic, RunForever
+{
+  let receivers: UInt64 = if declaration.signature.receiver is Some(_) { 1 } else { 0 }
+  let parameter_index = position - receivers
+  let Some(parameter) = declaration.signature.parameters.get(parameter_index) else {
+    Panic.crash("Infer: omitted default parameter out of bounds")
+  }
+  let origin = make_rewrite_origin(construct)
+  let substituted_type = interface.normalize(
+    interface_table,
+    bounds,
+    types.substitute(declaration.substitution, parameter.type),
+  )
+  let default_place = core.Place.Constant(
+    constant,
+    substitution: declaration.substitution.copy(),
+    value_type: own substituted_type,
+    origin,
+  )
+  let operand = build_form_default_operand(mut next_node_id, origin, parameter.mode, default_place)
+  core.Argument(mode: parameter.mode, value: own operand)
+}
+
+fn build_call_arguments(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  construct: source.NodeId,
+  callee: core.Target[core.Operand],
+  argument_expressions: List[view syntax.Node[syntax.Expression]],
+  call: Call,
+) -> List[core.Argument]
+  uses Panic, RunForever
+{
+  let total = call.arguments.length() + call.omitted_defaults.length()
+  let declaration = if !call.omitted_defaults.is_empty() {
+    find_callee_declaration(interface_table, target: callee)
+  } else {
+    None
+  }
+  var built: List[core.Argument] = List.with_capacity(total)
+  for position in 0..total {
+    match call.arguments.find(fn(argument) { argument.core_argument_index == position }) {
+      Some(argument) => {
+        let built_expr = build_expression(
+          interface_table,
+          sources,
+          mut counters,
+          env,
+          find_argument_expression(argument_expressions, argument),
+        )
+        mut built.push(build_argument(argument.mode, node: built_expr))
+      }
+      None => match declaration, call.omitted_defaults.find(fn(entry) { entry.core_argument_index == position }) {
+        Some(callee_decl), Some(omitted) =>
+          mut built.push(
+            build_default_argument(
+              interface_table,
+              env.bounds,
+              mut counters.next_node_id,
+              construct,
+              callee_decl,
+              position,
+              omitted.constant,
+            ),
+          )
+        _, _ => Panic.crash("Infer: an omitted argument of a callee that declares no default")
+      }
+    }
+  }
+  built
+}
+
+fn build_core_call(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  construct: source.NodeId,
+  function_value: Option[core.Expression],
+  argument_expressions: List[view syntax.Node[syntax.Expression]],
+  call: Call,
+) -> core.Call
+  uses Panic, RunForever
+{
+  let callee = match call.callee, function_value {
+    Indirect, Some(fn_expr) => core.Target.Indirect(value: build_operand(language.Mode.Read, node: fn_expr))
+    _, _ => convert_callee(env.bounds, interface_table, call.callee)
+  }
+  let arguments = build_call_arguments(
+    interface_table,
+    sources,
+    mut counters,
+    env,
+    construct,
+    callee,
+    argument_expressions,
+    call,
+  )
+  let argument_count = arguments.length()
+  var evaluation_order: List[UInt64] = List.with_capacity(argument_count)
+  for argument in call.arguments {
+    if argument.core_argument_index >= argument_count {
+      Panic.crash("form: a call evaluates argument ${argument.core_argument_index} of ${argument_count}")
+    }
+    mut evaluation_order.push(argument.core_argument_index)
+  }
+  for omitted in call.omitted_defaults {
+    if omitted.core_argument_index >= argument_count {
+      Panic.crash("form: a call evaluates argument ${omitted.core_argument_index} of ${argument_count}")
+    }
+    mut evaluation_order.push(omitted.core_argument_index)
+  }
+  make_core_call(
+    interface_table,
+    env.bounds,
+    callee: own callee,
+    arguments: own arguments,
+    evaluation_order: Some(own evaluation_order),
+  )
+}
+
+fn build_sorted_argument_expressions(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  argument_expressions: List[view syntax.Node[syntax.Expression]],
+  call: Call,
+) -> List[core.Expression]
+  uses Panic, RunForever
+{
+  var sorted = call.arguments.copy()
+  mut sorted.sort_by_key(fn(argument) { argument.core_argument_index })
+  var expressions: List[core.Expression] = List.with_capacity(sorted.length())
+  for argument in sorted {
+    mut expressions.push(
+      build_expression(
+        interface_table,
+        sources,
+        mut counters,
+        env,
+        find_argument_expression(argument_expressions, argument),
+      ),
+    )
+  }
+  expressions
+}
+
+fn copy_view_into_field(
+  bounds: interface.Bounds,
+  next_node_id: mut UInt64,
+  interface_table: interface.InterfaceTable,
+  origin: core.Origin,
+  field: types.Field,
+  built: own core.Expression,
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let field_type = interface.normalize(interface_table, bounds, field.type)
+  match types.find_viewed(built.expression_type) {
+    Some(viewed) if !types.is_view(field_type) && interface.normalize(interface_table, bounds, viewed) == field_type =>
+      make_synthetic_expression(
+        mut next_node_id,
+        origin,
+        field.type,
+        core.ExpressionKind.Copy(operand: build_operand(language.Mode.Read, built)),
+      )
+    _ => own built
+  }
+}
+
+fn build_call_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  recorded: Call,
+  function_value: Option[view syntax.Node[syntax.Expression]],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  let argument_expressions = list_argument_expressions(value)
+  match classify_built_in_call(recorded.callee) {
+    Some(built_in) => build_built_in_call(
+      built_in,
+      build_sorted_argument_expressions(interface_table, sources, mut counters, env, argument_expressions, call: recorded),
+    )
+    None => match recorded.callee {
+      Constructor(type_definition, variant, type_arguments) => {
+        let declared = read_constructor_fields(interface_table, type_definition, variant, type_arguments)
+        let origin = make_rewrite_origin(value.id)
+        let builds_view = types.is_view(recorded.callee_result)
+        var fields: List[core.FieldValue] = List.with_capacity(declared.length())
+        for argument in recorded.arguments {
+          let Some(field) = declared.get(argument.core_argument_index) else {
+            Panic.crash("Infer: constructor field index out of bounds")
+          }
+          let built_arg = build_expression(
+            interface_table,
+            sources,
+            mut counters,
+            env,
+            find_argument_expression(argument_expressions, argument),
+          )
+          let field_value = if builds_view {
+            own built_arg
+          } else {
+            copy_view_into_field(
+              env.bounds,
+              mut counters.next_node_id,
+              interface_table,
+              origin,
+              field,
+              built: own built_arg,
+            )
+          }
+          mut fields.push(
+            core.FieldValue(field: types.FieldIndex(index: argument.core_argument_index), value: own field_value),
+          )
+        }
+        if !recorded.omitted_defaults.is_empty() {
+          let type_interface = interface.read_type_interface(interface_table, type_definition)
+          let substitution = types.make_substitution(type_interface.type_generics, type_arguments)
+          for omitted in recorded.omitted_defaults {
+            let Some(field) = declared.get(omitted.core_argument_index) else {
+              Panic.crash("Infer: constructor field index out of bounds")
+            }
+            let default_place = core.Place.Constant(
+              constant: omitted.constant,
+              substitution: substitution.copy(),
+              value_type: field.type.copy(),
+              origin,
+            )
+            let default_value = if builds_view {
+              build_viewed_default(
+                env.bounds,
+                mut counters.next_node_id,
+                interface_table,
+                origin,
+                default_place,
+              )
+            } else {
+              copy_form_default(mut counters.next_node_id, origin, default_place)
+            }
+            mut fields.push(
+              core.FieldValue(field: types.FieldIndex(index: omitted.core_argument_index), value: own default_value),
+            )
+          }
+        }
+        core.ExpressionKind.Construct(variant, fields: own fields)
+      }
+      _ => {
+        let built_fn = match function_value {
+          Some(fn_expr) => Some(build_expression(interface_table, sources, mut counters, env, fn_expr))
+          None => None
+        }
+        core.ExpressionKind.Call(
+          call: build_core_call(
+            interface_table,
+            sources,
+            mut counters,
+            env,
+            construct: value.id,
+            function_value: built_fn,
+            argument_expressions: argument_expressions,
+            call: recorded,
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn build_operator_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  operation: intrinsic.Scalar,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  var arguments: List[core.Expression] = []
+  let is_integer_result = read_expression_type(sources.tables.types, value) is Integer
+  for operand in list_argument_expressions(value) {
+    let built = build_expression(interface_table, sources, mut counters, env, operand)
+    if is_integer_result {
+      mut arguments.push(convert_to_integer(env.bounds, mut counters.next_node_id, interface_table, node: own built))
+    } else {
+      mut arguments.push(own built)
+    }
+  }
+  core.ExpressionKind.Operator(operation, arguments: own arguments)
+}
+
+fn build_built_in_comparison(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  comparison: language.Comparison,
+  left: syntax.Node[syntax.Expression],
+  right: syntax.Node[syntax.Expression],
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  let built_left = build_expression(interface_table, sources, mut counters, env, left)
+  let built_right = build_expression(interface_table, sources, mut counters, env, right)
+  let is_same_type = built_left.expression_type == built_right.expression_type
+  let final_left = if is_same_type {
+    own built_left
+  } else {
+    convert_to_integer(env.bounds, mut counters.next_node_id, interface_table, node: own built_left)
+  }
+  let final_right = if is_same_type {
+    own built_right
+  } else {
+    convert_to_integer(env.bounds, mut counters.next_node_id, interface_table, node: own built_right)
+  }
+  core.ExpressionKind.Compare(comparison, left: own final_left, right: own final_right)
+}
+
+fn build_comparison_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  comparison: language.Comparison,
+  left: syntax.Node[syntax.Expression],
+  right: syntax.Node[syntax.Expression],
+  recorded: Call,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  if recorded.callee is TraitMethod(method_info) && is_built_in_scalar(method_info.self_type) {
+    return build_built_in_comparison(interface_table, sources, mut counters, env, comparison, left, right)
+  }
+  let origin = make_rewrite_origin(value.id)
+  let core_call = build_core_call(
+    interface_table,
+    sources,
+    mut counters,
+    env,
+    construct: value.id,
+    function_value: None,
+    argument_expressions: list_argument_expressions(value),
+    call: recorded,
+  )
+  if comparison is Equal {
+    return core.ExpressionKind.Call(call: own core_call)
+  }
+  let call_expr = make_synthetic_expression(
+    mut counters.next_node_id,
+    origin,
+    recorded.callee_result,
+    core.ExpressionKind.Call(call: own core_call),
+  )
+  if comparison is NotEqual {
+    return core.ExpressionKind.Not(value: own call_expr)
+  }
+  let variant, is_negated = match comparison {
+    Less => (well_known.Variant.OrderingLess, false)
+    LessEqual => (well_known.Variant.OrderingGreater, true)
+    Greater => (well_known.Variant.OrderingGreater, false)
+    GreaterEqual => (well_known.Variant.OrderingLess, true)
+    Equal | NotEqual => (well_known.Variant.OrderingLess, false)
+  }
+  let pattern = make_core_pattern(
+    mut counters.next_node_id,
+    origin,
+    recorded.callee_result,
+    kind: core.PatternKind.Variant(variant: types.well_known_variant_index(variant), fields: []),
+  )
+  let matches_kind = core.ExpressionKind.Matches(
+    value: build_operand(language.Mode.Own, node: call_expr),
+    pattern: own pattern,
+  )
+  if is_negated {
+    let matches_expr = make_synthetic_expression(
+      mut counters.next_node_id,
+      origin,
+      expression_type: types.bool_type(),
+      kind: own matches_kind,
+    )
+    core.ExpressionKind.Not(value: own matches_expr)
+  } else {
+    own matches_kind
+  }
+}
+
+fn build_range_record(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  value: syntax.Node[syntax.Expression],
+  start: Option[syntax.Node[syntax.Expression]],
+  stop: Option[syntax.Node[syntax.Expression]],
+  is_inclusive: Bool,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  match start, stop {
+    Some(start_expr), Some(stop_expr) => {
+      let built_start = build_expression(interface_table, sources, mut counters, env, start_expr)
+      let built_stop = build_expression(interface_table, sources, mut counters, env, stop_expr)
+      let inclusive_expr = make_synthetic_expression(
+        mut counters.next_node_id,
+        make_rewrite_origin(value.id),
+        expression_type: types.bool_type(),
+        kind: core.ExpressionKind.Boolean(value: is_inclusive),
+      )
+      build_record_kind(
+        [
+          RecordFieldValue(field: well_known.Field.RangeStart, value: own built_start),
+          RecordFieldValue(field: well_known.Field.RangeStop, value: own built_stop),
+          RecordFieldValue(field: well_known.Field.RangeInclusive, value: own inclusive_expr),
+        ],
+      )
+    }
+    _, _ => Panic.crash("Infer: a range without both bounds is valid only as an index")
+  }
+}
+
+type CompoundAssignParts(kind: core.ExpressionKind, right_operand: core.Operand)
+
+fn build_compound_assign(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  written: syntax.Node[syntax.Statement],
+  target: syntax.Node[syntax.Expression],
+  value: syntax.Node[syntax.Expression],
+  operation: syntax.Operation,
+) -> core.StatementKind
+  uses Panic, RunForever
+{
+  let place = make_place(build_expression(interface_table, sources, mut counters, env, target))
+  let target_type = core_walk.compute_place_type(place)
+  let origin = make_rewrite_origin(written.id)
+  let current = make_synthetic_expression(
+    mut counters.next_node_id,
+    origin,
+    target_type,
+    kind: core.ExpressionKind.CurrentTarget,
+  )
+  let right = build_expression(interface_table, sources, mut counters, env, value)
+  let bound = allocate_synthetic_local(mut counters.next_synthetic_local)
+  let bound_value = make_local_use(
+    mut counters.next_node_id,
+    make_rewrite_origin(value.id),
+    right.expression_type,
+    bound,
+  )
+  let parts = match find_call(sources.tables.elaborations, written.id.number()) {
+    Some(recorded) => match recorded.callee {
+      TraitMethod(method_info) => match find_built_in_operation(
+        method_info.trait_reference,
+        method_info.method,
+        method_info.self_type,
+      ) {
+        Some(scalar_operation) => CompoundAssignParts(
+          kind: core.ExpressionKind.Operator(operation: scalar_operation, arguments: [own current, own bound_value]),
+          right_operand: build_operand(language.Mode.Own, node: right),
+        )
+        None => {
+          var mode_zero = language.Mode.Read
+          var mode_one = language.Mode.Read
+          for argument in recorded.arguments {
+            if argument.core_argument_index == 0 {
+              mode_zero = argument.mode
+            } else if argument.core_argument_index == 1 {
+              mode_one = argument.mode
+            }
+          }
+          let callee_target = convert_callee(env.bounds, interface_table, recorded.callee)
+          let call = make_core_call(
+            interface_table,
+            env.bounds,
+            callee: own callee_target,
+            arguments: [
+              build_argument(mode_zero, node: current),
+              build_argument(mode_one, node: bound_value),
+            ],
+          )
+          let decided_mode = decide_binding_mode(env.bounds, interface_table, mode_one, right.expression_type)
+          CompoundAssignParts(
+            kind: core.ExpressionKind.Call(call: own call),
+            right_operand: build_operand(decided_mode, node: right),
+          )
+        }
+      }
+      _ => Panic.crash("Infer: a compound assignment's call is not a trait method call")
+    }
+    None => CompoundAssignParts(
+      kind: core.ExpressionKind.Operator(operation: convert_to_operation(operation), arguments: [own current, own bound_value]),
+      right_operand: build_operand(language.Mode.Own, node: right),
+    )
+  }
+  core.StatementKind.CompoundAssign(
+    target: own place,
+    operand: own parts.right_operand,
+    bound: own bound,
+    value: make_synthetic_expression(mut counters.next_node_id, origin, target_type, own parts.kind),
+  )
+}
