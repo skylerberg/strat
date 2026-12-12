@@ -87,8 +87,12 @@ fn main(arguments: List[String]) -> ExitCode
   returns an `ExitCode`.
 - `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
-- The final expression of a block is its return value. Strat has no semicolons;
-  line breaks terminate statements.
+- The final expression of a block is its return value. Strat has no semicolons.
+  A line break ends a statement unless the next line starts with a token that
+  cannot begin one, such as `+`, `&&`, `.`, or `else`. A `-` followed by a space
+  continues the line as a subtraction. A `-` attached to its operand begins a
+  statement as a negation. Inside `(` and `[`, a line break never ends a
+  statement.
 
 | Command | Effect |
 |---|---|
@@ -110,8 +114,7 @@ main.strat:3:3: error[capabilities.not_available]: This call uses `Console`, whi
 1 error
 ```
 
-Any error (including a failed proof) stops `run`, `test`, and `build`; warnings
-do not.
+Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 ### Variables, constants, and naming
 
@@ -119,8 +122,10 @@ do not.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
   variants, traits, and capabilities use `UpperCamelCase`.
 - **No shadowing:** redeclaring a name already in scope is an error.
-- **Unused variables** produce a warning (use `_` to ignore). **Unused non-`Unit`
-  expression values** are errors (use `let _ = expr` to discard explicitly).
+- **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
+  discard explicitly). `strat-lint` reports unused variables, parameters,
+  imports, definitions, fields, capabilities, dependencies, unmodified
+  `modifies` entries, unreachable code, and unreachable pattern arms.
 
 A top-level `let` declares a compile-time constant with an explicit type.
 Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
@@ -261,14 +266,6 @@ test "caller with Panic" uses Panic {
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
   matter.
-- **Unused parameters** produce a warning: remove the parameter, and its
-  argument from each call. A parameter that a clause or a `proof` block reads
-  is used. A parameter whose only reads pass it unchanged to its own position
-  in a call of the same function is unused. The warning skips `self`, `main`,
-  the methods of traits and `impl`s, and a function named as a value, since
-  something other than the function fixes each of their signatures. It also
-  skips a function that holds a `todo`, whose unfinished part may read the
-  parameter.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
@@ -1422,11 +1419,11 @@ test "generics" {
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
 - **Orphan / coherence rules:** an `impl` must live in the module of the
-  trait, the target type, or the outermost type of one of the trait's type
-  arguments. Each type has at most one `impl` per trait.
-- **Method lookup:** dot calls search the type's own methods and all traits it
-  implements across `standard`, the current package, and manifest dependencies
-  (no trait import required). Disambiguate colliding names with the trait
+  trait or the target type. Each type has at most one `impl` per trait.
+- **Method lookup:** dot calls search the type's own methods, traits
+  implemented in the target type's own module, prelude traits, traits in the
+  current module, and traits in modules imported with `use` (along with their
+  supertraits). Disambiguate colliding names with the trait
   (`Ordered.compare(first, second)`).
 
 ```strat
@@ -1525,11 +1522,27 @@ test "deriving and custom operators" {
 
 ### Laws
 
-A trait `law` is a specification proven for every `impl` (derived `impl`s
-satisfy laws automatically; hand-written `impl`s must prove them). **Laws are
-proven solely from the `impl`'s method contracts, never from their bodies**
-(`error[prover.law]`). When contracts alone are insufficient, write a law proof:
-`proof Trait.law_name for Type { ... }`.
+A `law` is a trait member with parameters, optional `requires` clauses, and a
+specification as its body. The prover proves each law for every `impl` of the
+trait. **It proves a law only from the contracts of the `impl`'s methods,
+never from their bodies.** A law that the prover cannot prove is
+`error[prover.law]`: "law `Trait.name` may not hold for `Type`". Code that
+calls a trait method may assume the trait's laws, including through a generic
+bound.
+
+A derived `impl` needs no hand-written law proof. `derives` writes contracts
+that discharge the laws, and for `Encode` it also writes the law proofs. The
+prover checks what `derives` writes.
+
+When the contracts are not enough, write a law proof, `proof law_name { ... }`,
+as a member of the `impl`. A law proof has no parameter list. Its body names
+the law's parameters, with the `impl`'s type substituted for `Self`. The body
+calls theorems or asserts facts about those parameters. In the example, the
+contracts of `Maximum` discharge both laws. From the contracts of `Flags`, the
+solver reaches its step limit on the commutativity of `|`. The proof of
+`commutative` for `Flags` therefore calls `or_is_commutative`, which asserts
+the identity `by bit_vector`
+([Chapter 10](#10-proof-engineering-and-cost-bounds)).
 
 ```strat
 trait Combine: Equal + Storable {
@@ -1538,6 +1551,10 @@ trait Combine: Equal + Storable {
 
   law left_identity(value: Self) {
     Self.empty().combine(value) == value
+  }
+
+  law commutative(first: Self, second: Self) {
+    first.combine(second) == second.combine(first)
   }
 }
 
@@ -1559,6 +1576,33 @@ impl Combine for Maximum {
   }
 }
 
+type Flags(bits: UInt64)
+  derives Equal
+
+impl Combine for Flags {
+  fn empty() -> Flags
+    ensures result.bits == 0
+  {
+    Flags(0)
+  }
+
+  fn combine(self, other: Flags) -> Flags
+    ensures result.bits == (self.bits | other.bits)
+  {
+    Flags(self.bits | other.bits)
+  }
+
+  proof commutative {
+    or_is_commutative(first.bits, second: second.bits)
+  }
+}
+
+theorem or_is_commutative(first: UInt64, second: UInt64)
+  ensures (first | second) == (second | first)
+{
+  assert (first | second) == (second | first) by bit_vector
+}
+
 fn combine_all[Item: Combine](items: List[Item]) -> Item {
   var total = Item.empty()
   for item in items {
@@ -1569,6 +1613,7 @@ fn combine_all[Item: Combine](items: List[Item]) -> Item {
 
 test "trait laws" {
   assert combine_all([Maximum(3), Maximum(7)]) == Maximum(7)
+  assert combine_all([Flags(0b01), Flags(0b10)]) == Flags(0b11)
 }
 ```
 
@@ -1590,6 +1635,12 @@ sum type via `match`.
   a lambda is passed only to a parameter whose type says `modifies captures`,
   which the callee calls sequentially. A lambda parameter may be `mut`
   when the expected function type allows it.
+- A read-only capture borrows only the fields that the lambda's body reads. The
+  other fields of the variable can be moved or mutated while the lambda is in
+  use, as `Readings.trim` does below. Reading an element borrows its whole
+  collection, and matching a value borrows the whole value. A specification in
+  the lambda borrows nothing: it refers to the values that the variables had
+  when the lambda was created.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1606,6 +1657,20 @@ sum type via `match`.
 | `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
+
+```strat
+type Readings(values: List[Int64], limit: Int64)
+
+fn Readings.trim(mut self) {
+  mut self.values.retain(fn(value) { value < self.limit })
+}
+
+test "a lambda reads one field while the call mutates another" {
+  var readings = Readings(values: [5, 1, 9, 2], limit: 5)
+  mut readings.trim()
+  assert readings.values == [1, 2]
+}
+```
 
 ### Capability parameters and callback contracts
 
@@ -2261,6 +2326,11 @@ From tightest to loosest binding:
 - Every command accepts `-C DIRECTORY`, and every command but `new` accepts
   `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
   (invocation/tool error).
+- A command writes a table of its steps to stderr: for each step, the items
+  it computed, the items it reused from the code database or the object
+  cache, and the time it took. On a terminal, the running step is redrawn as
+  it advances; elsewhere, as in CI, each step's row is written once it ends.
+  `--json` writes no table.
 - `STRAT_CC` and `STRAT_Z3` override the C compiler and Z3 paths.
   `STRAT_CFLAGS` adds arguments to every compile and link of C. It splits
   into arguments as a POSIX shell splits words, without expansion: blanks

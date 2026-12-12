@@ -1,0 +1,543 @@
+use mir.mir
+use ownership.diagnostics
+use ownership.move_rules
+use ownership.place
+use ownership.state
+use support.diagnostic
+use support.language
+use support.path
+use support.source
+use type_checker.core
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type Tables(
+  interfaces: view interface.InterfaceTable,
+  declarations: view names.DeclarationTable,
+  members: view names.MemberTable,
+)
+
+type DefinitionContext(
+  package: path.Package,
+  mode_keywords: Map[source.NodeId, source.NodeId],
+  places_without_keyword: Map[source.NodeId, language.Mode],
+)
+
+fn DefinitionContext.create(
+  package: own path.Package,
+  places_without_keyword: List[infer.PlaceWithoutKeyword],
+  mode_keywords: List[infer.ModeKeyword],
+) -> DefinitionContext {
+  var keyword_map: Map[source.NodeId, source.NodeId] = Map.with_capacity(mode_keywords.length())
+  for entry in mode_keywords {
+    mut keyword_map.insert(entry.expression_id, entry.keyword_id)
+  }
+  var missing_map: Map[source.NodeId, language.Mode] = Map.with_capacity(
+    places_without_keyword.length(),
+  )
+  for entry in places_without_keyword {
+    mut missing_map.insert(entry.node_id, entry.mode)
+  }
+  DefinitionContext(
+    package: own package,
+    mode_keywords: own keyword_map,
+    places_without_keyword: own missing_map,
+  )
+}
+
+fn DefinitionContext.cover_with_mode_keyword(
+  self,
+  origin: core.Origin,
+) -> diagnostic.NodeRange[source.NodeId] {
+  let node_id = origin.node()
+  match self.mode_keywords.get(node_id) {
+    Some(written) => diagnostic.make_node_range(written, rest: [node_id])
+    None => diagnostic.make_node_range(node_id)
+  }
+}
+
+fn DefinitionContext.missing_keyword(self, origin: core.Origin) -> Option[language.Mode] {
+  self.places_without_keyword.get(origin.node())
+}
+
+type BodyKind =
+  | FunctionBody(callee: names.DefinitionId, implements_capability: Bool)
+  | ConstantBody
+  | LambdaBody
+  | NonReturningBody
+
+fn BodyKind.checks_return_escapes(self) -> Bool {
+  match self {
+    FunctionBody(..) | ConstantBody | LambdaBody => true
+    NonReturningBody => false
+  }
+}
+
+fn BodyKind.checks_return_reinitialization(self) -> Bool {
+  match self {
+    FunctionBody(..) | ConstantBody => true
+    LambdaBody | NonReturningBody => false
+  }
+}
+
+fn BodyKind.is_constant(self) -> Bool {
+  self is ConstantBody
+}
+
+fn BodyKind.implements_capability(self) -> Bool {
+  match self {
+    FunctionBody(implements_capability, ..) => implements_capability
+    ConstantBody | LambdaBody | NonReturningBody => false
+  }
+}
+
+fn BodyKind.callee(self) -> Option[names.DefinitionId] {
+  match self {
+    FunctionBody(callee, ..) => Some(callee)
+    ConstantBody | LambdaBody | NonReturningBody => None
+  }
+}
+
+fn BodyKind.dangling_return_act(self) -> diagnostics.DanglingAct {
+  match self {
+    ConstantBody => diagnostics.DanglingAct.Is
+    FunctionBody(..) | LambdaBody | NonReturningBody => diagnostics.DanglingAct.Returns
+  }
+}
+
+type OwnedScrutinee(scrutinee: diagnostics.Root, is_part: Bool)
+  derives Equal
+
+type BodyScope(
+  body: view mir.GraphBody,
+  parameter_positions: Map[place.LocalId, UInt64],
+  captures: Set[place.LocalId],
+  modifying_functions: Set[place.LocalId],
+  literal_views: Set[place.LocalId],
+  owned_scrutinees: Map[place.LocalId, OwnedScrutinee],
+  returned_temporaries: Set[place.LocalId],
+)
+
+fn all_projections_are_fields(projections: List[mir.Projection]) -> Bool {
+  projections.all(fn(projection) {
+    match projection {
+      Field(_) | TupleElement(_) | VariantField(..) => true
+      Element(..) | Range(..) | Deref => false
+    }
+  })
+}
+
+fn local_binding_mode(body: mir.GraphBody, local: place.LocalId) -> language.Mode {
+  if local.index >= body.locals.length() {
+    return language.Mode.Own
+  }
+  let info = body.locals[local.index]
+  match info.kind {
+    Source(mode, is_binding: true, ..) =>
+      if types.is_mut(info.local_type) {
+        language.Mode.Mut
+      } else {
+        mode
+      }
+    Source(is_binding: false, ..) | Temporary | Alias(..) => language.Mode.Own
+  }
+}
+
+fn expand_returned_temporaries(
+  returned: mut Set[place.LocalId],
+  temp_sources: Map[place.LocalId, List[place.LocalId]],
+  max_locals: UInt64,
+) {
+  var frontier: List[place.LocalId] = []
+  for id in returned {
+    mut frontier.push(id)
+  }
+  var remaining = max_locals
+  while !frontier.is_empty() && remaining > 0
+    decreases remaining
+  {
+    var next_frontier: List[place.LocalId] = []
+    for target in frontier {
+      if temp_sources.get(target) is Some(sources) {
+        for source in sources {
+          if mut returned.insert_new(source) {
+            mut next_frontier.push(source)
+          }
+        }
+      }
+    }
+    frontier = own next_frontier
+    remaining = remaining - 1
+  }
+}
+
+fn BodyScope.collect(
+  body: mir.GraphBody,
+  enclosing_scrutinees: Map[core.Local, OwnedScrutinee] = [:],
+) -> BodyScope
+  uses Panic
+  views body
+{
+  var parameter_positions: Map[place.LocalId, UInt64] = Map.with_capacity(body.parameters.length())
+  for position, local in body.parameters.enumerate() {
+    mut parameter_positions.insert(place.LocalId(index: local), position)
+  }
+
+  var captures: Set[place.LocalId] = Set.with_capacity(body.captures.length())
+  var owned_scrutinees: Map[place.LocalId, OwnedScrutinee] = Map.with_capacity(4)
+  for local in body.captures {
+    let id = place.LocalId(index: local)
+    mut captures.insert(id)
+    if local < body.locals.length() {
+      if body.locals[local].kind is Source(local: core_local, ..) {
+        if enclosing_scrutinees.get(core_local) is Some(scrutinee) {
+          mut owned_scrutinees.insert(id, scrutinee.copy())
+        }
+      }
+    }
+  }
+
+  var modifying_functions: Set[place.LocalId] = Set.with_capacity(4)
+  for local, info in body.locals.enumerate() {
+    if info.kind is Source(..) && types.may_modify_captures(info.local_type) {
+      mut modifying_functions.insert(place.LocalId(index: local))
+    }
+  }
+
+  var literal_views: Set[place.LocalId] = Set.with_capacity(4)
+  var returned_temporaries: Set[place.LocalId] = Set.with_capacity(8)
+  var temp_sources: Map[place.LocalId, List[place.LocalId]] = Map.with_capacity(8)
+  for basic in body.blocks {
+    let returned_operand: Option[mir.Operand] = match basic.terminator {
+      Return(Some(operand)) => Some(operand.copy())
+      Cancel(returned: Some(cancel_return), ..) => Some(cancel_return.value.copy())
+      _ => None
+    }
+    if own returned_operand is Some(Use(place: used, ..)) && used.projections.is_empty() {
+      if used.root is Local(local)
+        && local < body.locals.length()
+        && body.locals[local].kind is Temporary
+      {
+        mut returned_temporaries.insert(place.LocalId(index: local))
+      }
+    }
+    for statement in basic.statements {
+      match statement.kind {
+        Basic(Assign(target, value: Operand(Use(place: used, ..)))) if target.projections.is_empty() && used.projections.is_empty() => {
+          match target.root, used.root {
+            Local(target_local), Local(source_local) if target_local < body.locals.length()
+              && source_local < body.locals.length()
+              && body.locals[target_local].kind is Temporary
+              && body.locals[source_local].kind is Temporary => {
+              let edges = mut temp_sources.get_or_insert(place.LocalId(index: target_local), default: [])
+              mut edges.push(place.LocalId(index: source_local))
+            }
+            _, _ => {}
+          }
+        }
+        Basic(Assign(target, value: Operand(Borrow(place: borrowed, mode, ..)))) if target.projections.is_empty() => {
+          if target.root is Local(local) && local < body.locals.length() {
+            let bound_info = body.locals[local]
+            match borrowed.root {
+              Literal(..) => {
+                if bound_info.kind is Source(is_binding: true, ..) {
+                  mut literal_views.insert(place.LocalId(index: local))
+                }
+              }
+              Local(scrutinee_local) if mode is Read
+                && bound_info.kind is Source(mode: Read, is_binding: true, ..)
+                && bound_info.is_bound_from_a_local
+                && !body.captures.contains(scrutinee_local)
+                && scrutinee_local < body.locals.length() => {
+                let scrutinee_id = place.LocalId(index: scrutinee_local)
+                if body.locals[scrutinee_local].kind is Source(..)
+                  && local_binding_mode(body, scrutinee_id) is Own
+                  && all_projections_are_fields(borrowed.projections)
+                {
+                  let scrutinee_root = place.Root.Local(local: scrutinee_id).to_diagnostic(body)
+                  mut owned_scrutinees.insert(
+                    place.LocalId(index: local),
+                    OwnedScrutinee(
+                      scrutinee: own scrutinee_root,
+                      is_part: !borrowed.projections.is_empty(),
+                    ),
+                  )
+                }
+              }
+              _ => {}
+            }
+          }
+        }
+        Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+      }
+    }
+  }
+  if !returned_temporaries.is_empty() && !temp_sources.is_empty() {
+    expand_returned_temporaries(mut returned_temporaries, temp_sources, max_locals: body.locals.length())
+  }
+
+  BodyScope(
+    body: body,
+    parameter_positions: own parameter_positions,
+    captures: own captures,
+    modifying_functions: own modifying_functions,
+    literal_views: own literal_views,
+    owned_scrutinees: own owned_scrutinees,
+    returned_temporaries: own returned_temporaries,
+  )
+}
+
+fn BodyScope.scrutinees_by_core_local(self) -> Map[core.Local, OwnedScrutinee] {
+  var exported: Map[core.Local, OwnedScrutinee] = Map.with_capacity(self.owned_scrutinees.length())
+  for id, scrutinee in self.owned_scrutinees {
+    if id.index < self.body.locals.length() {
+      if self.body.locals[id.index].kind is Source(local: core_local, ..) {
+        mut exported.insert(core_local.copy(), scrutinee.copy())
+      }
+    }
+  }
+  exported
+}
+
+fn BodyScope.local_info(self, local: place.LocalId) -> view mir.LocalInfo
+  uses Panic
+  views self
+{
+  if local.index >= self.body.locals.length() {
+    Panic.crash("compiler bug in Ownership: local ${local.index} is out of range")
+  }
+  self.body.locals[local.index]
+}
+
+fn BodyScope.is_source(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length() && self.body.locals[local.index].kind is Source(..)
+}
+
+fn BodyScope.is_temporary(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length() && self.body.locals[local.index].kind is Temporary
+}
+
+fn BodyScope.is_alias(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length() && self.body.locals[local.index].kind is Alias(..)
+}
+
+fn BodyScope.is_parameter(self, local: place.LocalId) -> Bool {
+  self.parameter_positions.contains_key(local)
+}
+
+fn BodyScope.is_self(self, local: place.LocalId) -> Bool {
+  local.index < self.body.locals.length()
+    && self.body.locals[local.index].kind is Source(local: SelfLocal, ..)
+}
+
+fn BodyScope.binding_mode(self, root: place.Root) -> language.Mode {
+  match root {
+    Constant(_) => language.Mode.Read
+    Environment => language.Mode.Own
+    Local(id) => local_binding_mode(self.body, id)
+  }
+}
+
+fn BodyScope.aliases_place(self, root: place.Root) -> Bool {
+  match root {
+    Local(id) =>
+      self.is_source(id)
+        && !self.is_self(id)
+        && !self.is_parameter(id)
+        && !self.captures.contains(id)
+        && !(self.binding_mode(root) is Own)
+    Constant(_) | Environment => false
+  }
+}
+
+fn BodyScope.outlives_body(self, target: place.Place) -> Bool {
+  self.binding_mode(target.root) is Mut
+    && match target.root {
+      Local(id) =>
+        self.is_self(id) || self.is_parameter(id) || self.captures.contains(id)
+      Constant(_) | Environment => false
+    }
+}
+
+fn BodyScope.lifetime_ends_at_return(
+  self,
+  borrow_state: state.BorrowState,
+  view_value: state.View,
+) -> Bool {
+  let viewed = view_value.place()
+  if borrow_state.tracks_mut_holder(viewed.root) {
+    return false
+  }
+  match viewed.root {
+    Constant(_) => false
+    Environment => true
+    Local(id) => {
+      if self.is_temporary(id) {
+        true
+      } else if self.captures.contains(id) {
+        false
+      } else if self.is_self(id) || self.is_parameter(id) {
+        self.binding_mode(viewed.root) is Own && view_value.is_borrow_of_root(viewed.root)
+      } else {
+        true
+      }
+    }
+  }
+}
+
+fn BodyScope.views_literal(self, root: place.Root) -> Bool {
+  match root {
+    Local(id) => self.literal_views.contains(id)
+    Constant(_) | Environment => false
+  }
+}
+
+fn BodyScope.find_owned_scrutinee(self, root: place.Root) -> Option[diagnostics.Scrutinee] {
+  match root {
+    Local(id) => self.owned_scrutinees.get(id).map(fn(owned) {
+      diagnostics.Scrutinee(scrutinee: owned.scrutinee.copy(), is_part: owned.is_part)
+    })
+    Constant(_) | Environment => None
+  }
+}
+
+fn BodyScope.resolve_alias(self, mir_place: mir.Place) -> mir.Place {
+  mir.resolve_alias_place(self.body.locals, mir_place)
+}
+
+fn BodyScope.track_place(self, mir_place: mir.Place) -> Option[place.Place] {
+  let resolved = self.resolve_alias(mir_place)
+  let root = match resolved.root {
+    Constant(constant, ..) => place.Root.Constant(constant)
+    Literal(..) => return None
+    Local(local) => {
+      let id = place.LocalId(index: local)
+      if self.is_source(id) || (mir.is_in_sequence(resolved) && self.is_temporary(id)) {
+        place.Root.Local(local: id)
+      } else {
+        return None
+      }
+    }
+  }
+  Some(place.Place.from_mir_projections(root, resolved.projections))
+}
+
+fn BodyScope.is_temporary_place(self, mir_place: mir.Place) -> Bool {
+  match self.resolve_alias(mir_place).root {
+    Local(local) => self.is_temporary(place.LocalId(index: local))
+    Constant(..) | Literal(..) => false
+  }
+}
+
+fn BodyScope.is_modifying_function(self, target: place.Place) -> Bool {
+  target.steps.is_empty()
+    && target.root is Local(id)
+    && self.modifying_functions.contains(id)
+}
+
+fn BodyScope.is_read_capture(self, target: place.Place) -> Bool {
+  target.root is Local(id)
+    && self.captures.contains(id)
+    && id.index < self.body.locals.length()
+    && self.body.locals[id.index].kind is Source(mode: Read | Own, ..)
+}
+
+fn BodyScope.find_holder_name(self, holder: place.Root) -> Option[String] {
+  match holder {
+    Local(id) if id.index < self.body.locals.length() => match self.body.locals[id.index].kind {
+      Source(local: core_local, ..) => mir.find_local_name(core_local).map(fn(name) { name.copy() })
+      Temporary | Alias(..) => None
+    }
+    Local(_) | Constant(_) | Environment => None
+  }
+}
+
+fn BodyScope.format_root(self, root: place.Root) -> diagnostics.Root
+  uses Panic
+{
+  root.to_diagnostic(self.body)
+}
+
+fn BodyScope.format_place(
+  self,
+  interface_table: interface.InterfaceTable,
+  tracked: place.Place,
+) -> diagnostics.Place
+  uses Panic
+{
+  tracked.to_diagnostic(interface_table, self.body)
+}
+
+fn BodyScope.build_move_query(
+  self,
+  definition: DefinitionContext,
+  tracked: place.Place,
+  origin: core.Origin,
+  move_type: types.Type,
+  is_returned: Bool,
+  is_captured: Bool,
+  is_inside_view: Bool,
+) -> move_rules.MoveQuery {
+  move_rules.MoveQuery(
+    tracked: tracked.copy(),
+    root_mode: self.binding_mode(tracked.root),
+    views_literal: self.views_literal(tracked.root),
+    owned_scrutinee: self.find_owned_scrutinee(tracked.root),
+    missing_keyword: definition.missing_keyword(origin),
+    move_type: move_type.copy(),
+    is_returned: is_returned,
+    is_captured: is_captured,
+    is_inside_view: is_inside_view,
+  )
+}
+
+type CheckOutput(
+  diagnostics: Set[diagnostics.OwnershipDiagnostic],
+  must_be_disjoint: Set[core.DisjointPair],
+)
+
+fn CheckOutput.new() -> CheckOutput {
+  CheckOutput(diagnostics: [], must_be_disjoint: [])
+}
+
+fn CheckOutput.record_loan(mut self, item: own diagnostics.LoanDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Loan(own item))
+}
+
+fn CheckOutput.record_escape(mut self, item: own diagnostics.EscapeDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Escape(own item))
+}
+
+fn CheckOutput.record_race(mut self, item: own diagnostics.RaceDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Race(own item))
+}
+
+fn CheckOutput.record_move(mut self, item: own diagnostics.MoveDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Move(own item))
+}
+
+fn CheckOutput.record_contract(mut self, item: own diagnostics.ContractDiagnostic) {
+  mut self.diagnostics.insert(diagnostics.OwnershipDiagnostic.Contract(own item))
+}
+
+fn CheckOutput.check_overlap(mut self, first: place.Place, second: place.Place) -> Bool {
+  match first.overlap(second) {
+    Overlapping => true
+    MaybeDisjoint(left, right) => {
+      mut self.must_be_disjoint.insert(core.DisjointPair.ordered(own left, own right))
+      false
+    }
+    Disjoint => false
+  }
+}
+
+fn CheckOutput.into_result(own self) -> OwnershipResult {
+  var disjoint: List[core.DisjointPair] = []
+  for requirement in own self.must_be_disjoint {
+    mut disjoint.push(own requirement)
+  }
+  mut disjoint.sort()
+  OwnershipResult(diagnostics: own self.diagnostics, must_be_disjoint: own disjoint)
+}
