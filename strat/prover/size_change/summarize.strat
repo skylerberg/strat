@@ -1,16 +1,16 @@
 use prover.call_edges
 use prover.diagnostics
-use prover.tree
 use support.language
 use type_checker.callee
 use type_checker.core
+use type_checker.core_walk
 use type_checker.interface
 use type_checker.names
 use type_checker.types
 
 type Source =
   | Parameter(position: UInt64)
-  | LambdaParameter(code: UInt64, lambda: UInt64, position: UInt64)
+  | LambdaParameter(lambda: UInt64, position: UInt64)
   derives Equal, Hash, Ordered
 
 type Bound(limit: Source, is_strict: Bool)
@@ -25,7 +25,7 @@ type State(bounds: Map[core.Local, List[Bound]])
 type SiteKey(origin: core.Origin, target: names.DefinitionId)
   derives Equal, Hash, Ordered
 
-type LambdaKey(code: UInt64, lambda: UInt64, position: UInt64)
+type LambdaKey(lambda: UInt64, position: UInt64)
   derives Equal, Hash, Ordered
 
 type RecordedSite(
@@ -39,17 +39,19 @@ type BlockOutcome(state: Option[State], value: List[Bound])
 
 type PositionAlternatives(position: UInt64, alternatives: List[List[Bound]])
 
+type FunctionArgument =
+  | FunctionReference(function: names.DefinitionId, origin: core.Origin)
+  | LambdaExpression(id: UInt64)
+
 type SummaryWalker(
   interface_table: view interface.InterfaceTable,
   declaration_table: view names.DeclarationTable,
   member_table: view names.MemberTable,
-  tree_table: view tree.TreeTable,
+  core_table: view core.CoreTable,
   instance: view types.Substitution,
   recorded: Map[SiteKey, RecordedSite],
   site_keys: List[SiteKey],
   lambda_alternatives: Map[LambdaKey, List[List[Bound]]],
-  code_number: UInt64,
-  count_codes: UInt64,
 )
 
 fn empty_state() -> State {
@@ -60,26 +62,26 @@ fn strengthen(bounds: List[Bound]) -> List[Bound] {
   bounds.map(fn(bound) { Bound(limit: bound.limit, is_strict: true) })
 }
 
-fn has_strict_projection(projections: List[tree.Projection]) -> Bool {
+fn has_strict_projection(projections: List[core.PlaceProjection]) -> Bool {
   projections.any(fn(projection) {
     match projection {
-      Field(..) | TupleElement(..) | VariantField(..) | Deref(_) | Element(..) => true
+      Field(..) | Deref(..) | Element(..) => true
       Range(..) => false
     }
   })
 }
 
-fn relate_root(state: State, root: tree.Root) -> List[Bound] {
+fn relate_root(state: State, root: core.PlaceRoot) -> List[Bound] {
   match root {
-    Local(local, ..) | Entry(local, ..) => match state.bounds.get(local) {
+    Local(local, ..) => match state.bounds.get(local) {
       Some(existing) => existing.copy()
       None => []
     }
-    Constant(..) | Literal(..) | Value(_) => []
+    Constant(..) | Literal(..) | Temporary(_) => []
   }
 }
 
-fn relate_place(state: State, place: tree.Place) -> List[Bound] {
+fn relate_place(state: State, place: core.Place) -> List[Bound] {
   let root_bounds = relate_root(state, place.root)
   if has_strict_projection(place.projections) {
     strengthen(root_bounds)
@@ -98,10 +100,26 @@ fn assign_local(state: own State, local: core.Local, bounds: own List[Bound]) ->
   State(bounds: own updated_bounds)
 }
 
-fn find_root_local(place: tree.Place) -> Option[core.Local] {
+fn find_root_local(place: core.Place) -> Option[core.Local] {
   match place.root {
     Local(local, ..) => Some(local.copy())
-    Entry(..) | Constant(..) | Literal(..) | Value(_) => None
+    Constant(..) | Literal(..) | Temporary(_) => None
+  }
+}
+
+fn find_function_argument_expr(expression: core.Expression) -> Option[FunctionArgument] {
+  match expression.kind {
+    FunctionValue(function, ..) => Some(FunctionArgument.FunctionReference(function, origin: expression.origin))
+    Lambda(..) => Some(FunctionArgument.LambdaExpression(id: expression.id))
+    Convert(conversion: Widen, value) => find_function_argument_expr(value)
+    _ => None
+  }
+}
+
+fn find_function_argument(operand: core.Operand) -> Option[FunctionArgument] {
+  match operand {
+    Value(expression) => find_function_argument_expr(expression)
+    Place(_) => None
   }
 }
 
@@ -141,16 +159,16 @@ fn forget_locals(state: own State, locals: List[core.Local]) -> State {
   State(bounds: own updated_bounds)
 }
 
-fn forget_place(state: own State, place: tree.Place) -> State {
+fn forget_place(state: own State, place: core.Place) -> State {
   match find_root_local(place) {
     Some(local) => assign_local(own state, local, [])
     None => state
   }
 }
 
-fn collect_written_locals_in_statement(statement: tree.Statement) -> List[core.Local] {
+fn collect_written_locals_in_statement(statement: core.Statement) -> List[core.Local] {
   var written: List[core.Local] = []
-  for changed in tree.list_changed_places_in_statement(statement, list_modified: fn(_, _) { None }) {
+  for changed in call_edges.list_changed_places_in_statement(statement, list_modified: fn(_, _) { None }) {
     if find_root_local(changed.place) is Some(local) {
       mut written.push(own local)
     }
@@ -263,7 +281,7 @@ fn join_branch_results(ends: own List[BlockOutcome]) -> BlockOutcome {
 fn find_first_lambda_key(raw: List[RawArc]) -> Option[LambdaKey] {
   raw.filter_map(fn(arc) {
     match arc.from {
-      LambdaParameter(code, lambda, position) => Some(LambdaKey(code, lambda, position))
+      LambdaParameter(lambda, position) => Some(LambdaKey(lambda, position))
       Parameter(_) => None
     }
   }).minimum()
@@ -276,8 +294,7 @@ fn substitute_lambda_key(
 ) -> List[RawArc] {
   var substituted: List[RawArc] = []
   for arc in raw {
-    if arc.from is LambdaParameter(code, lambda, position)
-      && code == key.code
+    if arc.from is LambdaParameter(lambda, position)
       && lambda == key.lambda
       && position == key.position
     {
@@ -398,7 +415,7 @@ fn SummaryWalker.record_dictionary(
   uses Panic, RunForever
 {
   if find_incomparable(
-    self.interface_table, self.declaration_table, self.member_table, self.tree_table,
+    self.interface_table, self.declaration_table, self.member_table, self.core_table,
     allow_projections: false, signature: signature, parameter: dictionary.parameter,
   ) is Some(incomparable) {
     mut self.record_dictionary_methods(
@@ -412,14 +429,14 @@ fn SummaryWalker.record_dictionary(
   mut self.record_dictionary_methods(origin, incomparable: None, methods: dictionary.methods, alternatives: alternatives)
   let strengthened = alternatives.map(fn(alternative) { strengthen(alternative) })
   let assumption_incomparable = find_assumption_out_of_reach(
-    self.interface_table, self.declaration_table, self.member_table, self.tree_table, dictionary,
+    self.interface_table, self.declaration_table, self.member_table, self.core_table, dictionary,
   )
   mut self.record_dictionary_methods(origin, assumption_incomparable, dictionary.assumed_methods, alternatives: strengthened)
 }
 
 fn SummaryWalker.resolve_call_signature(
   self,
-  target: core.Target[tree.Expr],
+  target: core.Target[core.Operand],
   resolution: callee.Resolution,
 ) -> Option[(types.Signature, types.Substitution)]
   uses Panic, RunForever
@@ -483,7 +500,7 @@ fn SummaryWalker.find_projection_alternatives(
     return None
   }
   if find_incomparable(
-    self.interface_table, self.declaration_table, self.member_table, self.tree_table,
+    self.interface_table, self.declaration_table, self.member_table, self.core_table,
     allow_projections: true, signature: signature, parameter: base_parameter,
   ) is Some(_) {
     return None
@@ -518,7 +535,7 @@ fn SummaryWalker.find_projection_alternatives(
   if !contains_generic_parameter(impl_interface.impl_generics, impl_parameter)
     || mentions_in_trait_arguments
     || find_value_maker(
-      self.interface_table, self.declaration_table, self.member_table, self.tree_table,
+      self.interface_table, self.declaration_table, self.member_table, self.core_table,
       impl_interface.impl_generics, impl_parameter,
     ) is Some(_)
   {
@@ -550,7 +567,7 @@ fn SummaryWalker.list_function_argument_alternatives(
       GenericParameter(parameter) =>
         if contains_generic_parameter(signature.generics, parameter)
           && find_incomparable(
-            self.interface_table, self.declaration_table, self.member_table, self.tree_table,
+            self.interface_table, self.declaration_table, self.member_table, self.core_table,
             allow_projections: false, signature: signature, parameter: parameter,
           ) is None
         {
@@ -574,21 +591,21 @@ fn SummaryWalker.record_function_arguments(
   signature: types.Signature,
   call_substitution: types.Substitution,
   arguments: List[List[Bound]],
-  call: tree.Call,
+  call: core.Call,
 )
   uses Panic, RunForever
 {
   let declared = list_declared_types(signature.receiver, signature.parameters)
   for position in 0..call.arguments.length().min(declared.length()) {
-    let Some(function_argument) = call.arguments[position].function_argument else {
+    let Some(function_argument) = find_function_argument(call.arguments[position].value) else {
       continue
     }
     let all_alternatives = self.list_function_argument_alternatives(signature, call_substitution, arguments, declared[position])
     match function_argument {
-      LambdaExpression(body, ..) => {
+      LambdaExpression(id) => {
         for input_index, alternative_opt in all_alternatives.enumerate() {
           if alternative_opt is Some(alternatives) {
-            let key = LambdaKey(code: self.code_number, lambda: body, position: input_index)
+            let key = LambdaKey(lambda: id, position: input_index)
             mut self.lambda_alternatives.get_or_insert(key, default: []).append(alternatives.copy())
           }
         }
@@ -609,9 +626,9 @@ fn SummaryWalker.record_function_arguments(
 fn SummaryWalker.record_call(
   mut self,
   origin: core.Origin,
-  target_callee: tree.Callee,
+  target_callee: core.Callee,
   arguments: List[List[Bound]],
-  call: Option[tree.Call],
+  call: Option[core.Call],
 )
   uses Panic, RunForever
 {
@@ -653,7 +670,7 @@ fn SummaryWalker.bind_pattern_bounds(
   mut self,
   state: own State,
   bounds: List[Bound],
-  pattern: tree.Pattern,
+  pattern: core.Pattern,
 ) -> State
   uses Panic, RunForever
 {
@@ -696,62 +713,84 @@ fn SummaryWalker.bind_pattern_bounds(
 
 fn SummaryWalker.step_expr(
   mut self,
-  lambdas: List[tree.Body],
   current: mut Option[State],
-  expr: tree.Expr,
+  expression: core.Expression,
 )
   uses Panic, RunForever
 {
   if mut current.take() is Some(state) {
-    current = mut self.walk_expr(lambdas, own state, expr).state
+    current = mut self.walk_expr(own state, expression).state
+  }
+}
+
+fn SummaryWalker.step_operand(
+  mut self,
+  current: mut Option[State],
+  operand: core.Operand,
+)
+  uses Panic, RunForever
+{
+  if mut current.take() is Some(state) {
+    current = mut self.walk_operand(own state, operand).state
+  }
+}
+
+fn SummaryWalker.walk_operand(
+  mut self,
+  initial_state: own State,
+  operand: core.Operand,
+) -> BlockOutcome
+  uses Panic, RunForever
+{
+  match operand {
+    Place(place) => mut self.walk_place_expressions(own initial_state, place)
+    Value(expression) => mut self.walk_expr(own initial_state, expression)
   }
 }
 
 fn SummaryWalker.walk_expr_sequence(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  expressions: List[tree.Expr],
+  expressions: List[core.Expression],
 ) -> Option[State]
   uses Panic, RunForever
 {
   var current: Option[State] = Some(own initial_state)
   for expression in expressions {
-    mut self.step_expr(lambdas, mut current, expression)
+    mut self.step_expr(mut current, expression)
   }
   current
 }
 
 fn SummaryWalker.walk_place_expressions(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  place: tree.Place,
+  place: core.Place,
 ) -> BlockOutcome
   uses Panic, RunForever
 {
   var current: Option[State] = Some(own initial_state)
   var root_bounds: List[Bound] = []
   match place.root {
-    Value(expression) => if mut current.take() is Some(root_state) {
-      let outcome = mut self.walk_expr(lambdas, own root_state, expression)
+    Temporary(expression) => if mut current.take() is Some(root_state) {
+      let outcome = mut self.walk_expr(own root_state, expression)
       current = own outcome.state
       root_bounds = own outcome.value
     }
-    Local(..) | Entry(..) | Constant(..) | Literal(..) => if current is Some(state) {
+    Local(..) | Constant(..) | Literal(..) => if current is Some(state) {
       root_bounds = relate_root(state, place.root)
     }
   }
   for projection in place.projections {
     match projection {
-      Element(index, ..) => mut self.step_expr(lambdas, mut current, index)
+      Element(index, ..) => mut self.step_expr(mut current, index)
       Range(start, stop, ..) => {
-        mut self.step_expr(lambdas, mut current, start)
+        mut self.step_expr(mut current, start)
         if stop is Some(stop_expr) {
-          mut self.step_expr(lambdas, mut current, stop_expr)
+          mut self.step_expr(mut current, stop_expr)
         }
       }
-      Field(..) | TupleElement(..) | VariantField(..) | Deref(_) => {}
+      Field(..) | Deref(..) => {}
     }
   }
   let bounds = if has_strict_projection(place.projections) { strengthen(root_bounds) } else { own root_bounds }
@@ -760,21 +799,20 @@ fn SummaryWalker.walk_place_expressions(
 
 fn SummaryWalker.walk_call_expr(
   mut self,
-  lambdas: List[tree.Body],
+  origin: core.Origin,
   initial_state: own State,
-  call: tree.Call,
+  call: core.Call,
 ) -> BlockOutcome
   uses Panic, RunForever
 {
   var current: Option[State] = Some(own initial_state)
-  if call.callee.target is Indirect(target_expr) {
-    mut self.step_expr(lambdas, mut current, target_expr)
+  if call.callee.target is Indirect(target_operand) {
+    mut self.step_operand(mut current, target_operand)
   }
-  let param_args = tree.list_parameter_arguments(call)
-  var arg_bounds: List[List[Bound]] = List.filled([], count: param_args.length())
+  var arg_bounds: List[List[Bound]] = List.filled([], count: call.arguments.length())
   for position in call.evaluation_order {
-    if position < param_args.length() && position < arg_bounds.length() && mut current.take() is Some(state) {
-      let outcome = mut self.walk_expr(lambdas, own state, param_args[position].value)
+    if position < call.arguments.length() && position < arg_bounds.length() && mut current.take() is Some(state) {
+      let outcome = mut self.walk_operand(own state, call.arguments[position].value)
       current = own outcome.state
       arg_bounds[position] = own outcome.value
     }
@@ -782,12 +820,17 @@ fn SummaryWalker.walk_call_expr(
   let Some(state) = own current else {
     return BlockOutcome(state: None, value: [])
   }
-  mut self.record_call(call.origin, call.callee, arg_bounds, Some(call.copy()))
+  mut self.record_call(origin, call.callee, arg_bounds, Some(call.copy()))
   var updated = own state
   for argument in call.arguments {
     if argument.mode is Mut {
-      if argument.value.kind is Read(place) | BorrowMut(place) {
+      if call_edges.find_operand_place(argument.value) is Some(place) {
         updated = forget_place(own updated, place)
+      }
+    }
+    if argument.value is Value(written) {
+      for capture in call_edges.list_modified_captures(written) {
+        updated = assign_local(own updated, capture.local, [])
       }
     }
   }
@@ -796,22 +839,21 @@ fn SummaryWalker.walk_call_expr(
 
 fn SummaryWalker.walk_if_expr(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  condition: tree.Expr,
-  then_branch: tree.Block,
-  else_branch: Option[tree.Block],
+  condition: core.Expression,
+  then_branch: core.Block,
+  else_branch: Option[core.Block],
 ) -> BlockOutcome
   uses Panic, RunForever
 {
-  let outcome = mut self.walk_condition(lambdas, own initial_state, condition)
+  let outcome = mut self.walk_condition(own initial_state, condition)
   var ends: List[BlockOutcome] = []
   if own outcome.when_true is Some(tested) {
-    mut ends.push(mut self.walk_block(lambdas, own tested, then_branch))
+    mut ends.push(mut self.walk_block(own tested, then_branch))
   }
   if own outcome.when_false is Some(tested) {
     match else_branch {
-      Some(else_block) => mut ends.push(mut self.walk_block(lambdas, own tested, else_block))
+      Some(else_block) => mut ends.push(mut self.walk_block(own tested, else_block))
       None => mut ends.push(BlockOutcome(state: Some(own tested), value: []))
     }
   }
@@ -820,10 +862,9 @@ fn SummaryWalker.walk_if_expr(
 
 fn SummaryWalker.walk_match_expr(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  scrutinees: List[tree.Expr],
-  arms: List[tree.Arm],
+  scrutinees: List[core.Operand],
+  arms: List[core.Arm],
 ) -> BlockOutcome
   uses Panic, RunForever
 {
@@ -831,7 +872,7 @@ fn SummaryWalker.walk_match_expr(
   var scrutinee_bounds: List[List[Bound]] = List.with_capacity(scrutinees.length())
   for scrutinee in scrutinees {
     if mut current.take() is Some(state) {
-      let outcome = mut self.walk_expr(lambdas, own state, scrutinee)
+      let outcome = mut self.walk_operand(own state, scrutinee)
       current = own outcome.state
       mut scrutinee_bounds.push(own outcome.value)
     } else {
@@ -848,11 +889,11 @@ fn SummaryWalker.walk_match_expr(
       arm_state = mut self.bind_pattern_bounds(own arm_state, scrutinee_bounds[index], arm.patterns[index])
     }
     let guarded = match arm.guard {
-      Some(guard_expr) => mut self.walk_condition(lambdas, own arm_state, guard_expr).when_true
+      Some(guard_expr) => mut self.walk_condition(own arm_state, guard_expr).when_true
       None => Some(own arm_state)
     }
     match own guarded {
-      Some(guarded_state) => mut ends.push(mut self.walk_block(lambdas, own guarded_state, arm.body))
+      Some(guarded_state) => mut ends.push(mut self.walk_block(own guarded_state, arm.body))
       None => mut ends.push(BlockOutcome(state: None, value: []))
     }
   }
@@ -861,25 +902,24 @@ fn SummaryWalker.walk_match_expr(
 
 fn SummaryWalker.walk_provide_expr(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  provided: List[tree.Provided],
-  body: tree.Block,
+  implementations: List[core.Implementation],
+  body: core.Block,
 ) -> BlockOutcome
   uses Panic, RunForever
 {
   var current: Option[State] = Some(own initial_state)
-  for item in provided {
-    mut self.step_expr(lambdas, mut current, item.value)
+  for item in implementations {
+    mut self.step_operand(mut current, item.value)
   }
   let Some(state) = own current else {
     return BlockOutcome(state: None, value: [])
   }
-  let outcome = mut self.walk_block(lambdas, own state, body)
+  let outcome = mut self.walk_block(own state, body)
   let after = match own outcome.state {
     Some(after_body) => {
       var updated = own after_body
-      for place in tree.list_mut_provided_places(provided) {
+      for place in call_edges.list_mut_provided_places(implementations) {
         updated = forget_place(own updated, place)
       }
       Some(own updated)
@@ -891,10 +931,9 @@ fn SummaryWalker.walk_provide_expr(
 
 fn SummaryWalker.walk_quantified_expr(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  binder: tree.QuantifierBinder,
-  body: tree.Expr,
+  binder: core.Binder,
+  body: core.Expression,
 ) -> BlockOutcome
   uses Panic, RunForever
 {
@@ -903,22 +942,22 @@ fn SummaryWalker.walk_quantified_expr(
     OverType(local, ..) => body_state = assign_local(own body_state, local, [])
     OverRange(pattern, start, stop, ..) => {
       var current: Option[State] = Some(own body_state)
-      mut self.step_expr(lambdas, mut current, start)
-      mut self.step_expr(lambdas, mut current, stop)
+      mut self.step_expr(mut current, start)
+      mut self.step_expr(mut current, stop)
       let base = match own current {
         Some(state) => own state
         None => initial_state.copy()
       }
       body_state = mut self.bind_pattern_bounds(own base, [], pattern)
     }
-    OverElements(pattern, count, position, element) => {
-      let after_count = mut self.walk_expr(lambdas, own body_state, count).state
+    OverElements(pattern, elements) => {
+      let after_count = mut self.walk_expr(own body_state, elements.count).state
       let base_pos = match own after_count {
         Some(state) => own state
         None => initial_state.copy()
       }
-      let with_pos = mut self.bind_pattern_bounds(own base_pos, [], position)
-      let elem_outcome = mut self.walk_place_expressions(lambdas, own with_pos, element)
+      let with_pos = mut self.bind_pattern_bounds(own base_pos, [], elements.position)
+      let elem_outcome = mut self.walk_place_expressions(own with_pos, elements.element)
       let base_elem = match own elem_outcome.state {
         Some(state) => own state
         None => initial_state.copy()
@@ -926,141 +965,123 @@ fn SummaryWalker.walk_quantified_expr(
       body_state = mut self.bind_pattern_bounds(own base_elem, elem_outcome.value, pattern)
     }
   }
-  let _ = mut self.walk_expr(lambdas, own body_state, body)
+  let _ = mut self.walk_expr(own body_state, body)
   BlockOutcome(state: Some(own initial_state), value: [])
 }
 
 fn SummaryWalker.walk_expr(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  expr: tree.Expr,
+  expression: core.Expression,
 ) -> BlockOutcome
   uses Panic, RunForever
 {
-  match expr.kind {
-    Constant(_) | FunctionValue(..) | ValueParameter(_) | CurrentTarget =>
-      BlockOutcome(state: Some(own initial_state), value: [])
-    Read(place) => mut self.walk_place_expressions(lambdas, own initial_state, place)
+  match expression.kind {
+    Integer(_)
+    | Float(_)
+    | Boolean(_)
+    | Literal(_)
+    | FunctionValue(..)
+    | ValueParameter(_)
+    | CurrentTarget
+    | Result
+    | Visited
+    | MethodCost(..) => BlockOutcome(state: Some(own initial_state), value: [])
+    Use(place) => mut self.walk_place_expressions(own initial_state, place)
     BorrowMut(place) => {
-      let outcome = mut self.walk_place_expressions(lambdas, own initial_state, place)
+      let outcome = mut self.walk_place_expressions(own initial_state, place)
       let after = match own outcome.state {
         Some(state) => Some(forget_place(own state, place))
         None => None
       }
       BlockOutcome(state: own after, value: own outcome.value)
     }
-    Copy(value) => mut self.walk_expr(lambdas, own initial_state, value)
-    Lambda(body, captures, ..) => {
-      mut self.walk_lambda(lambdas, initial_state, body, captures)
+    Copy(operand) => mut self.walk_operand(own initial_state, operand)
+    Lambda(parameters, captures, body) => {
+      mut self.walk_lambda(initial_state, expression.id, parameters, captures, body)
       BlockOutcome(state: Some(own initial_state), value: [])
     }
-    Call(call) => mut self.walk_call_expr(lambdas, own initial_state, call)
-    Operator(operator) => match operator {
-      Convert(conversion: ToView, value, ..) => mut self.walk_expr(lambdas, own initial_state, value)
-      Not(value) | Convert(value, ..) =>
-        BlockOutcome(state: mut self.walk_expr(lambdas, own initial_state, value).state, value: [])
-      Operation(arguments, ..) =>
-        BlockOutcome(state: mut self.walk_expr_sequence(lambdas, own initial_state, arguments), value: [])
-      Compare(left, right, ..) => {
-        var current: Option[State] = Some(own initial_state)
-        mut self.step_expr(lambdas, mut current, left)
-        mut self.step_expr(lambdas, mut current, right)
-        BlockOutcome(state: own current, value: [])
-      }
-      Connective(connective, left, right) => {
-        let outcome = mut self.walk_connective(lambdas, own initial_state, connective, left, right)
-        BlockOutcome(state: join_states(own outcome.when_true, right: own outcome.when_false), value: [])
-      }
-      Matches(..) => {
-        let outcome = mut self.walk_condition(lambdas, own initial_state, expr)
-        BlockOutcome(state: join_states(own outcome.when_true, right: own outcome.when_false), value: [])
-      }
+    Call(call) => mut self.walk_call_expr(expression.origin, own initial_state, call)
+    Convert(conversion: ToView, value) => mut self.walk_expr(own initial_state, value)
+    Not(value) | Convert(value, ..) | Echo(value) | Old(value) | Final(value) =>
+      BlockOutcome(state: mut self.walk_expr(own initial_state, value).state, value: [])
+    Operator(arguments, ..) | SpecificationFunction(arguments, ..) =>
+      BlockOutcome(state: mut self.walk_expr_sequence(own initial_state, arguments), value: [])
+    Compare(left, right, ..) | Identical(left, right) => {
+      var current: Option[State] = Some(own initial_state)
+      mut self.step_expr(mut current, left)
+      mut self.step_expr(mut current, right)
+      BlockOutcome(state: own current, value: [])
     }
-    Aggregate(aggregate) => match aggregate {
-      Construct(fields, ..) => {
-        var current: Option[State] = Some(own initial_state)
-        for field in fields {
-          mut self.step_expr(lambdas, mut current, field.value)
-        }
-        BlockOutcome(state: own current, value: [])
-      }
-      Tuple(elements) | Array(elements) =>
-        BlockOutcome(state: mut self.walk_expr_sequence(lambdas, own initial_state, elements), value: [])
-      Map(entries) => {
-        var current: Option[State] = Some(own initial_state)
-        for entry in entries {
-          mut self.step_expr(lambdas, mut current, entry.key)
-          mut self.step_expr(lambdas, mut current, entry.value)
-        }
-        BlockOutcome(state: own current, value: [])
-      }
-      RecordUpdate(base, updates) => {
-        var current: Option[State] = Some(own initial_state)
-        mut self.step_expr(lambdas, mut current, base)
-        for update in updates {
-          mut self.step_expr(lambdas, mut current, update.value)
-        }
-        BlockOutcome(state: own current, value: [])
-      }
+    Connective(connective, left, right) => {
+      let outcome = mut self.walk_connective(own initial_state, connective, left, right)
+      BlockOutcome(state: join_states(own outcome.when_true, right: own outcome.when_false), value: [])
     }
-    Control(control) => match control {
-      If(condition, then_branch, else_branch) => mut self.walk_if_expr(lambdas, own initial_state, condition, then_branch, else_branch)
-      Match(scrutinees, arms) => mut self.walk_match_expr(lambdas, own initial_state, scrutinees, arms)
-      Block(block) => mut self.walk_block(lambdas, own initial_state, block)
-      Provide(provided, body) => mut self.walk_provide_expr(lambdas, own initial_state, provided, body)
-      Return(returned) => {
-        if returned is Some(value) {
-          let _ = mut self.walk_expr(lambdas, own initial_state, value)
-        }
-        BlockOutcome(state: None, value: [])
-      }
-      Break | Continue | Todo | Unreachable => BlockOutcome(state: None, value: [])
+    Matches(..) => {
+      let outcome = mut self.walk_condition(own initial_state, expression)
+      BlockOutcome(state: join_states(own outcome.when_true, right: own outcome.when_false), value: [])
     }
-    Specification(specification) => match specification {
-      Result | Visited | Ghost(_) => BlockOutcome(state: Some(own initial_state), value: [])
-      Final(borrow) =>
-        BlockOutcome(state: mut self.walk_expr(lambdas, own initial_state, borrow).state, value: [])
-      Identical(left, right) => {
-        var current: Option[State] = Some(own initial_state)
-        mut self.step_expr(lambdas, mut current, left)
-        mut self.step_expr(lambdas, mut current, right)
-        BlockOutcome(state: own current, value: [])
+    Construct(fields, ..) => {
+      var current: Option[State] = Some(own initial_state)
+      for field in fields {
+        mut self.step_expr(mut current, field.value)
       }
-      Applied(arguments, ..) | GhostCall(arguments, ..) =>
-        BlockOutcome(state: mut self.walk_expr_sequence(lambdas, own initial_state, arguments), value: [])
-      MethodCost(method_target, ..) => match method_target.target {
-        Indirect(target_expr) =>
-          BlockOutcome(state: mut self.walk_expr(lambdas, own initial_state, target_expr).state, value: [])
-        _ => BlockOutcome(state: Some(own initial_state), value: [])
-      }
-      Quantified(binder, body, ..) => mut self.walk_quantified_expr(lambdas, own initial_state, binder, body)
+      BlockOutcome(state: own current, value: [])
     }
+    Tuple(elements) | CollectionLiteral(elements, ..) =>
+      BlockOutcome(state: mut self.walk_expr_sequence(own initial_state, elements), value: [])
+    MapLiteral(entries) => {
+      var current: Option[State] = Some(own initial_state)
+      for entry in entries {
+        mut self.step_expr(mut current, entry.key)
+        mut self.step_expr(mut current, entry.value)
+      }
+      BlockOutcome(state: own current, value: [])
+    }
+    RecordUpdate(base, updates) => {
+      var current: Option[State] = Some(own initial_state)
+      mut self.step_expr(mut current, base)
+      for update in updates {
+        mut self.step_expr(mut current, update.value)
+      }
+      BlockOutcome(state: own current, value: [])
+    }
+    If(condition, then_branch, else_branch) => mut self.walk_if_expr(own initial_state, condition, then_branch, else_branch)
+    Match(scrutinees, arms) => mut self.walk_match_expr(own initial_state, scrutinees, arms)
+    Block(block) => mut self.walk_block(own initial_state, block)
+    Provide(implementations, body) => mut self.walk_provide_expr(own initial_state, implementations, body)
+    Return(returned) => {
+      if returned is Some(value) {
+        let _ = mut self.walk_expr(own initial_state, value)
+      }
+      BlockOutcome(state: None, value: [])
+    }
+    Break | Continue | Todo | Unreachable => BlockOutcome(state: None, value: [])
+    Quantified(binder, body, ..) => mut self.walk_quantified_expr(own initial_state, binder, body)
   }
 }
 
 fn SummaryWalker.walk_block(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  block: tree.Block,
+  block: core.Block,
 ) -> BlockOutcome
   uses Panic, RunForever
 {
   var current_state: Option[State] = Some(own initial_state)
   for statement in block.statements {
     match mut current_state.take() {
-      Some(state) => current_state = mut self.walk_statement(lambdas, own state, statement)
+      Some(state) => current_state = mut self.walk_statement(own state, statement)
       None => {
-        let _ = mut self.walk_statement(lambdas, empty_state(), statement)
+        let _ = mut self.walk_statement(empty_state(), statement)
       }
     }
   }
   match own current_state, block.value {
-    Some(state), Some(value_expr) => mut self.walk_expr(lambdas, own state, value_expr)
+    Some(state), Some(value_expr) => mut self.walk_expr(own state, value_expr)
     Some(state), None => BlockOutcome(state: Some(own state), value: [])
     None, Some(value_expr) => {
-      let _ = mut self.walk_expr(lambdas, empty_state(), value_expr)
+      let _ = mut self.walk_expr(empty_state(), value_expr)
       BlockOutcome(state: None, value: [])
     }
     None, None => BlockOutcome(state: None, value: [])
@@ -1069,22 +1090,21 @@ fn SummaryWalker.walk_block(
 
 fn SummaryWalker.walk_condition(
   mut self,
-  lambdas: List[tree.Body],
   initial_state: own State,
-  expr: tree.Expr,
+  expression: core.Expression,
 ) -> OutcomePair
   uses Panic, RunForever
 {
-  match expr.kind {
-    Constant(Boolean(true)) => OutcomePair(when_true: Some(own initial_state), when_false: None)
-    Constant(Boolean(false)) => OutcomePair(when_true: None, when_false: Some(own initial_state))
-    Operator(Not(inner)) => {
-      let inner_outcome = mut self.walk_condition(lambdas, own initial_state, inner)
+  match expression.kind {
+    Boolean(true) => OutcomePair(when_true: Some(own initial_state), when_false: None)
+    Boolean(false) => OutcomePair(when_true: None, when_false: Some(own initial_state))
+    Not(inner) => {
+      let inner_outcome = mut self.walk_condition(own initial_state, inner)
       OutcomePair(when_true: own inner_outcome.when_false, when_false: own inner_outcome.when_true)
     }
-    Operator(Connective(connective, left, right)) => mut self.walk_connective(lambdas, own initial_state, connective, left, right)
-    Operator(Matches(value, pattern)) => {
-      let val_outcome = mut self.walk_expr(lambdas, own initial_state, value)
+    Connective(connective, left, right) => mut self.walk_connective(own initial_state, connective, left, right)
+    Matches(value, pattern) => {
+      let val_outcome = mut self.walk_operand(own initial_state, value)
       match own val_outcome.state {
         None => OutcomePair(when_true: None, when_false: None)
         Some(after_val) => {
@@ -1094,7 +1114,7 @@ fn SummaryWalker.walk_condition(
       }
     }
     _ => {
-      let outcome = mut self.walk_expr(lambdas, own initial_state, expr)
+      let outcome = mut self.walk_expr(own initial_state, expression)
       match own outcome.state {
         None => OutcomePair(when_true: None, when_false: None)
         Some(state) => OutcomePair(when_true: Some(state.copy()), when_false: Some(own state))
@@ -1105,21 +1125,20 @@ fn SummaryWalker.walk_condition(
 
 fn SummaryWalker.walk_connective(
   mut self,
-  lambdas: List[tree.Body],
   state: own State,
   connective: language.Connective,
-  left: tree.Expr,
-  right: tree.Expr,
+  left: core.Expression,
+  right: core.Expression,
 ) -> OutcomePair
   uses Panic, RunForever
 {
-  let left_outcome = mut self.walk_condition(lambdas, own state, expr: left)
+  let left_outcome = mut self.walk_condition(own state, expression: left)
   let enter_right = match connective {
     And | Implies => left_outcome.when_true.copy()
     Or => left_outcome.when_false.copy()
   }
   let right_outcome = match own enter_right {
-    Some(after_left) => mut self.walk_condition(lambdas, initial_state: own after_left, expr: right)
+    Some(after_left) => mut self.walk_condition(initial_state: own after_left, expression: right)
     None => OutcomePair(when_true: None, when_false: None)
   }
   match connective {
@@ -1140,57 +1159,37 @@ fn SummaryWalker.walk_connective(
 
 fn SummaryWalker.walk_lambda(
   mut self,
-  lambdas: List[tree.Body],
   state: State,
-  body: UInt64,
-  captures: List[tree.Capture],
+  lambda_id: UInt64,
+  parameters: List[core.Pattern],
+  captures: List[core.Capture],
+  body: core.Block,
 )
   uses Panic, RunForever
 {
-  let Some(lambda) = lambdas.get(body) else {
-    Panic.crash("Prover: lambda ${body} of ${lambdas.length()}")
-  }
   var start = empty_state()
   for capture in captures {
     if !capture.is_modified && state.bounds.get(capture.local) is Some(existing) {
       start = assign_local(own start, capture.local, existing.copy())
     }
   }
-  for position, parameter in lambda.parameters.enumerate() {
-    start = assign_local(
+  for position, parameter in parameters.enumerate() {
+    start = mut self.bind_pattern_bounds(
       own start,
-      parameter.local,
-      [Bound(limit: Source.LambdaParameter(code: self.code_number, lambda: body, position), is_strict: false)],
+      [Bound(limit: Source.LambdaParameter(lambda: lambda_id, position), is_strict: false)],
+      parameter,
     )
   }
-  let _ = mut self.walk_block(lambdas, initial_state: own start, block: lambda.code)
-}
-
-fn SummaryWalker.walk_nested_code(mut self, state: State, code: tree.NestedTree)
-  uses Panic, RunForever
-{
-  let saved_code = self.code_number
-  let nested_number = self.count_codes
-  self.code_number = nested_number
-  self.count_codes = nested_number + 1
-  var start = empty_state()
-  for parameter in code.body.parameters {
-    if state.bounds.get(parameter.local) is Some(bounds) {
-      start = assign_local(own start, parameter.local, bounds.copy())
-    }
-  }
-  let _ = mut self.walk_block(code.lambdas, initial_state: own start, block: code.body.code)
-  self.code_number = saved_code
+  let _ = mut self.walk_block(initial_state: own start, block: body)
 }
 
 fn SummaryWalker.walk_for_statement(
   mut self,
-  lambdas: List[tree.Body],
   state: own State,
-  statement: tree.Statement,
-  pattern: tree.Pattern,
-  iteration: tree.Iteration,
-  body: tree.Block,
+  statement: core.Statement,
+  pattern: core.Pattern,
+  iteration: core.Iteration,
+  body: core.Block,
 ) -> Option[State]
   uses Panic, RunForever
 {
@@ -1201,50 +1200,48 @@ fn SummaryWalker.walk_for_statement(
   let elem_outcome = match iteration {
     IntegerRange(start, stop, ..) => {
       var current: Option[State] = Some(looping.copy())
-      mut self.step_expr(lambdas, mut current, start)
-      mut self.step_expr(lambdas, mut current, stop)
+      mut self.step_expr(mut current, start)
+      mut self.step_expr(mut current, stop)
       BlockOutcome(state: own current, value: [])
     }
-    Elements(count, position, element, ..) => match mut self.walk_expr(lambdas, looping.copy(), count).state {
+    Elements(elements) => match mut self.walk_expr(looping.copy(), elements.count).state {
       Some(after_count) => {
-        let with_pos = mut self.bind_pattern_bounds(own after_count, [], position)
-        mut self.walk_place_expressions(lambdas, own with_pos, element)
+        let with_pos = mut self.bind_pattern_bounds(own after_count, [], elements.position)
+        mut self.walk_place_expressions(own with_pos, elements.element)
       }
       None => BlockOutcome(state: None, value: [])
     }
     Cursor(cursor, ..) =>
-      BlockOutcome(state: mut self.walk_place_expressions(lambdas, looping.copy(), cursor).state, value: [])
+      BlockOutcome(state: mut self.walk_place_expressions(looping.copy(), cursor).state, value: [])
   }
   if own elem_outcome.state is Some(bound_base) {
     let body_start = mut self.bind_pattern_bounds(own bound_base, elem_outcome.value, pattern)
-    let _ = mut self.walk_block(lambdas, own body_start, body)
+    let _ = mut self.walk_block(own body_start, body)
   }
   Some(own looping)
 }
 
 fn SummaryWalker.walk_statement(
   mut self,
-  lambdas: List[tree.Body],
   state: own State,
-  statement: tree.Statement,
+  statement: core.Statement,
 ) -> Option[State]
   uses Panic, RunForever
 {
   match statement.kind {
     Let(pattern, value, else_branch) => {
-      let val_outcome = mut self.walk_expr(lambdas, own state, value)
+      let val_outcome = mut self.walk_operand(own state, value)
       let after_val = val_outcome.state?
       if else_branch is Some(else_block) {
-        let _ = mut self.walk_block(lambdas, after_val.copy(), else_block)
+        let _ = mut self.walk_block(after_val.copy(), else_block)
       }
       Some(mut self.bind_pattern_bounds(own after_val, val_outcome.value, pattern))
     }
-    Evaluate(expression) | Assert(condition: expression) | AssertByBitVector(condition: expression, ..) =>
-      mut self.walk_expr(lambdas, own state, expression).state
+    Evaluate(expression) => mut self.walk_expr(own state, expression).state
     Assign(target, value) => {
-      let val_outcome = mut self.walk_expr(lambdas, own state, value)
+      let val_outcome = mut self.walk_expr(own state, value)
       let after_val = val_outcome.state?
-      let after_target = mut self.walk_place_expressions(lambdas, own after_val, target).state?
+      let after_target = mut self.walk_place_expressions(own after_val, target).state?
       match target.root {
         Local(local, ..) if target.projections.is_empty() =>
           Some(assign_local(own after_target, local, own val_outcome.value))
@@ -1252,35 +1249,45 @@ fn SummaryWalker.walk_statement(
       }
     }
     CompoundAssign(target, operand, bound, value) => {
-      let op_outcome = mut self.walk_expr(lambdas, own state, operand)
+      let op_outcome = mut self.walk_operand(own state, operand)
       let after_op = op_outcome.state?
       let bound_state = assign_local(own after_op, bound, own op_outcome.value)
-      let after_target = mut self.walk_place_expressions(lambdas, own bound_state, target).state?
-      let after_val = mut self.walk_expr(lambdas, own after_target, value).state?
+      let after_target = mut self.walk_place_expressions(own bound_state, target).state?
+      let after_val = mut self.walk_expr(own after_target, value).state?
       Some(forget_place(own after_val, target))
     }
-    For(pattern, iteration, body, ..) => mut self.walk_for_statement(lambdas, own state, statement, pattern, iteration, body)
+    For(pattern, iteration, body, ..) => mut self.walk_for_statement(own state, statement, pattern, iteration, body)
     While(condition, body, ..) => {
       let looping = forget_locals(own state, collect_written_locals_in_statement(statement))
-      let condition_outcome = mut self.walk_condition(lambdas, looping.copy(), expr: condition)
+      let condition_outcome = mut self.walk_condition(looping.copy(), expression: condition)
       if own condition_outcome.when_true is Some(tested) {
-        let _ = mut self.walk_block(lambdas, initial_state: own tested, block: body)
+        let _ = mut self.walk_block(initial_state: own tested, block: body)
       }
       Some(own looping)
     }
-    Fork(branches) => {
+    Concurrent(branches) => {
       var joined: Option[State] = None
       for branch in branches {
-        let branch_outcome = mut self.walk_block(lambdas, state.copy(), branch)
-        joined = join_states(own joined, right: own branch_outcome.state)
+        let branch_state = mut self.walk_statement(state.copy(), branch)
+        joined = join_states(own joined, right: own branch_state)
       }
       joined
     }
-    Proof(code) | EvaluatedAssert(code) => {
-      mut self.walk_nested_code(state, code)
+    Proof(block) => {
+      let _ = mut self.walk_block(state.copy(), block)
       Some(own state)
     }
-    GhostAssert(..) | GhostAssign(..) | GhostChoose(..) => Some(own state)
+    Assert(condition, proof_method, ..) => match proof_method {
+      Some(Evaluation) => {
+        let _ = mut self.walk_expr(empty_state(), condition.value)
+        Some(own state)
+      }
+      None | Some(BitVector) => if condition.is_executable {
+        mut self.walk_expr(own state, condition.value).state
+      } else {
+        Some(own state)
+      }
+    }
   }
 }
 
@@ -1288,13 +1295,13 @@ fn states_decreases(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
-  tree_table: tree.TreeTable,
+  core_table: core.CoreTable,
   definition: names.DefinitionId,
 ) -> Bool
   uses Panic
 {
-  match tree_table.find_source_contract(interface_table, declaration_table, member_table, definition) {
-    Some(contract) => !contract.decreases.is_empty()
+  match call_edges.find_source_contract(core_table, interface_table, declaration_table, member_table, definition) {
+    Some(function_contract) => !function_contract.contract.decreases.is_empty()
     None => false
   }
 }
@@ -1303,9 +1310,9 @@ fn list_sites(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
-  tree_table: tree.TreeTable,
+  core_table: core.CoreTable,
   instance: types.Substitution,
-  code: tree.Tree,
+  body_part: core.BodyPart,
 ) -> List[Site]
   uses Panic, RunForever
 {
@@ -1313,24 +1320,30 @@ fn list_sites(
     interface_table,
     declaration_table,
     member_table,
-    tree_table,
+    core_table,
     instance,
     recorded: Map.with_capacity(16),
     site_keys: [],
     lambda_alternatives: Map.with_capacity(4),
-    code_number: 0,
-    count_codes: 1,
   )
-  var start = empty_state()
-  for position, parameter in code.body.parameters.enumerate() {
-    start = assign_local(
-      own start,
-      parameter.local,
-      [Bound(limit: Source.Parameter(position), is_strict: false)],
-    )
+  match body_part {
+    Function(function_body) => {
+      var start = empty_state()
+      for position, parameter in function_body.parameters.enumerate() {
+        start = assign_local(
+          own start,
+          parameter.local,
+          [Bound(limit: Source.Parameter(position), is_strict: false)],
+        )
+      }
+      let _ = mut walker.walk_block(initial_state: own start, block: function_body.body)
+    }
+    Initializer(value, ..) => {
+      let _ = mut walker.walk_expr(initial_state: empty_state(), expression: value)
+    }
+    NoBody => {}
   }
-  let _ = mut walker.walk_block(code.lambdas, initial_state: own start, block: code.body.code)
-  for site in tree.list_execution_edge_sites(code) {
+  for site in call_edges.list_body_part_edge_sites(body_part, reach: core_walk.Reach.Executed) {
     let origin = call_edges.locate_edge_site(site)
     for edge in call_edges.list_edge_site_edges(interface_table, declaration_table, member_table, instance, site) {
       match edge {
@@ -1377,23 +1390,30 @@ public fn summarize(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
-  tree_table: tree.TreeTable,
+  core_table: core.CoreTable,
   definition: names.DefinitionId,
 ) -> Summary
   uses Panic, RunForever
 {
-  let Some(code) = tree_table.find_source_code(interface_table, declaration_table, member_table, definition) else {
+  let Some(body_part) = call_edges.find_source_body_part(
+    core_table, interface_table, declaration_table, member_table, definition,
+  ) else {
     return Summary(sites: [], ranked_parameters: [])
   }
-  if states_decreases(interface_table, declaration_table, member_table, tree_table, definition) {
+  if body_part is NoBody {
+    return Summary(sites: [], ranked_parameters: [])
+  }
+  if states_decreases(interface_table, declaration_table, member_table, core_table, definition) {
     return Summary(sites: [], ranked_parameters: [])
   }
   let instance = call_edges.find_instance(interface_table, declaration_table, member_table, definition)
-  let sites = list_sites(interface_table, declaration_table, member_table, tree_table, instance, code)
+  let sites = list_sites(interface_table, declaration_table, member_table, core_table, instance, body_part)
   var ranked_parameters: List[UInt64] = []
-  for position, parameter in code.body.parameters.enumerate() {
-    if is_ranked_type(types.substitute(instance, parameter.local_type)) {
-      mut ranked_parameters.push(position)
+  if body_part is Function(function_body) {
+    for position, parameter in function_body.parameters.enumerate() {
+      if is_ranked_type(types.substitute(instance, parameter.type)) {
+        mut ranked_parameters.push(position)
+      }
     }
   }
   Summary(sites: own sites, ranked_parameters: own ranked_parameters)

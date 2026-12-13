@@ -22,8 +22,8 @@ At the call site, `find_callback_for_expr` in `strat/prover/lowering/verify_call
 ### Loop havoc on `match mut` borrows
 
 A `for` loop that mutates a local through `match mut x { r => { r = 1 } }` does not havoc `x`, so the prover unsoundly proves `ensures result == 0` after the loop.
-`lower_operand` in `strat/prover/builder/builder.strat` lowers the scrutinee of `match mut` as `Read(place)` rather than `BorrowMut(place)`.
-`list_changed_places` in `strat/prover/tree/walk.strat` therefore never records `x` as modified by the loop body.
+`build_operand` in `strat/type_checker/infer/operands.strat` builds the scrutinee of `match mut` as `Operand.Place(place)`, which drops the `mut` mode, rather than `BorrowMut(place)`.
+`collect_changed_event` in `strat/prover/call_edges/walk.strat` therefore never records `x` as modified by the loop body.
 
 - `stage0/test/prover_tests.ml:5766`
 
@@ -37,7 +37,7 @@ It also rejects valid `cost allocations == 1` bounds on string literals, templat
 
 ### Writes through temporary `mut`-returning calls
 
-Assigning through a temporary mutable borrow returned by a call (such as `mut cell.part() = 7` or `mut holder.slot() = Positive(value: 9)`) lowers to a `tree.Place` whose root is `Root.Value(Call(..))`.
+Assigning through a temporary mutable borrow returned by a call (such as `mut cell.part() = 7` or `mut holder.slot() = Positive(value: 9)`) lowers to a `core.Place` whose root is `PlaceRoot.Temporary(Call(..))`.
 `write_evaluated_place` in `strat/prover/lowering/places.strat` returns early whenever `place.root` is not `Local`, silently dropping the write.
 Dropping the write skips both `final(result)` prophecy resolution (causing valid callers to fail postconditions) and type-invariant checks on the written value.
 
@@ -223,8 +223,8 @@ Each entry stays here until a stage1 test covers it.
 | Type inference error recovery | `#2096` removed `Type.Error`; type-argument arity errors and unknown variants now report `types.arity` and `types.unknown_variant` without crashing, and commit `3f6716a87` stops before inference on an invalid `IntoCursor.Cursor` | `infer_tests.ml:1785`, `2112`, `2120`, `2327` |
 | Core-form probe harness | Operator calls (`+`, `<` on `Self`) and derived `Equal.not_equal` lower correctly; earlier probes failed because `list_checked_core_at` filtered to `Origin.Written` instead of `origin.node()`, and `frontend.inferences` omits prebuilt `standard` | `infer_tests.ml:857`, `871`; `core_tests.ml:469` |
 | Derived impls and interface adaptation | `derive.strat` skips derived impls on duplicate types, and `interface/impls.strat` adapts impl method signatures and scopes under the trait's bounds; unit tests can verify both directly | `derive_tests.ml:69`; `interface_tests.ml:640`, `657` |
-| Prover tree construction | Both fixtures check cleanly with no abort, and `prover.tree` implements `Formula`, `While`, and `Proof` | `mir_tests.ml:693`, `793` |
-| MIR call-edges probe harness | `call_edges` works for `Int64.max` and derived `Equal` impls once `ProbeStore.prepare_proof` loads prebuilt `standard` prover trees | `mir_tests.ml:1149`, `1320` |
+| Core clauses read by the prover | Both fixtures check cleanly with no abort; the prover reads a contract's clauses as `core.Expression`s over the function's parameters, a loop's invariant as a `core.LoopClause` of `While`, and a `proof` block as a `Proof` statement | `mir_tests.ml:693`, `793` |
+| MIR call-edges probe harness | `call_edges` works for `Int64.max` and derived `Equal` impls once `ProbeStore.prepare_proof` loads the prebuilt `standard` library's `core.BodyPart`s and `core.ContractPart`s | `mir_tests.ml:1149`, `1320` |
 | Mutually recursive inductive laws | Both derived `Ordered` and `Hash` fixtures prove without stack overflow after `#2243` and `#2292` | `prover_tests.ml:289`, `328` |
 | Circular proof and law detection | `#2243` detects circular restated clauses, circular law proofs (derived impl, function value, generic impl, subtrait), and circular mutually parameterized invariants (`Alternating` is circular in stage0); `prover_tests.ml:401` omits the secondary `prover.law` | `prover_tests.ml:276`, `382`, `388`, `401`, `478`, `800` |
 | Non-returning calls in specifications and lambdas | `#2243` withholds postconditions and axioms of aborting or non-returning callees and isolates uncalled lambda bodies | `prover_tests.ml:1980`, `1983`, `2026`, `2039`, `2060` |
