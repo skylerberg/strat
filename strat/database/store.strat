@@ -134,18 +134,12 @@ public type StageBlob(
 )
   derives Equal
 
-public type PositionsWrite(
-  package_id: UInt64,
-  definition_id: names.DefinitionId,
-  positions: List[UInt8],
-)
-  derives Equal
-
 public type ResolvedWrite(
   package_id: UInt64,
   definition_id: names.DefinitionId,
   resolved: List[UInt8],
   has_holes: Bool = false,
+  dependencies: List[DependencyEdge],
 )
   derives Equal
 
@@ -154,6 +148,7 @@ public type InterfaceWrite(
   definition_id: names.DefinitionId,
   interface: List[UInt8],
   interface_hash: List[UInt8],
+  dependencies: List[DependencyEdge],
 )
   derives Equal
 
@@ -167,6 +162,8 @@ public type MirWrite(
   disjoint_pairs: Option[List[UInt8]] = None,
   is_checked: Bool = false,
   instantiations: Option[List[UInt8]] = None,
+  run_sites_hash: Option[List[UInt8]] = None,
+  dependencies: List[DependencyEdge],
 )
   derives Equal
 
@@ -174,13 +171,7 @@ public type ProofWrite(
   package_id: UInt64,
   definition_id: names.DefinitionId,
   proof_bytes: List[UInt8],
-)
-  derives Equal
-
-public type RunSitesHashWrite(
-  package_id: UInt64,
-  definition_id: names.DefinitionId,
-  run_sites_hash: List[UInt8],
+  dependencies: List[DependencyEdge],
 )
   derives Equal
 
@@ -787,7 +778,13 @@ public fn Store.sync_package(
   uses RunForever
 {
   let ordered_dependencies = sorted_dependencies(dependencies)
-  let content_key = compute_content_key(compiler_version, name, source_hash, ordered_dependencies)
+  let content_key = compute_content_key(
+    PackageOrigin.CheckedSource,
+    compiler_version,
+    name,
+    source_hash,
+    ordered_dependencies,
+  )
 
   let fast_hit = mut self.database.read_transaction(fn(transaction) {
     if allows_shared {
@@ -1567,34 +1564,6 @@ public fn Store.list_profile_test_results(
   })
 }
 
-public fn Store.write_positions(
-  mut self,
-  writes: List[PositionsWrite],
-) -> Result[Unit, sqlite.Error]
-  uses RunForever
-{
-  if writes.is_empty() {
-    return Ok(Unit)
-  }
-  mut self.database.write_transaction(fn(transaction) {
-    for entry in writes {
-      let _ = mut transaction.execute(
-        """
-        INSERT INTO declaration_positions (package_id, def_id, positions)
-        SELECT package_id, def_id, ?1 FROM declaration WHERE package_id = ?2 AND def_id = ?3
-        ON CONFLICT (package_id, def_id) DO UPDATE SET positions = excluded.positions
-        """,
-        arguments: [
-          sqlite.Value.Blob(value: entry.positions.copy()),
-          sqlite.Value.Integer(value: entry.package_id.to_signed_bits()),
-          definition_id_value(entry.definition_id),
-        ],
-      )?
-    }
-    Ok(Unit)
-  })
-}
-
 public fn Store.write_resolved(
   mut self,
   writes: List[ResolvedWrite],
@@ -1611,7 +1580,7 @@ public fn Store.write_resolved(
       let pkg_arg = sqlite.Value.Integer(value: entry.package_id.to_signed_bits())
       let def_arg = definition_id_value(entry.definition_id)
       let has_holes_flag: Int64 = if entry.has_holes { 1 } else { 0 }
-      let _ = mut transaction.execute(
+      let stored_count = mut transaction.execute(
         """
         INSERT INTO declaration_resolved (package_id, def_id, has_holes, resolved)
         SELECT package_id, def_id, ?1, ?2 FROM declaration WHERE package_id = ?3 AND def_id = ?4
@@ -1626,6 +1595,9 @@ public fn Store.write_resolved(
           def_arg.copy(),
         ],
       )?
+      if stored_count == 0 {
+        continue
+      }
       let _ = mut transaction.execute(
         "UPDATE declaration SET dirty_from_pass = ?1 WHERE package_id = ?2 AND def_id = ?3 AND dirty_from_pass <= ?4",
         arguments: [
@@ -1634,6 +1606,13 @@ public fn Store.write_resolved(
           own def_arg,
           sqlite.Value.Integer(value: resolve_code),
         ],
+      )?
+      replace_dependencies_in_tx(
+        mut transaction,
+        entry.package_id,
+        entry.definition_id,
+        cleared: DependencyDepth.none(),
+        incoming: entry.dependencies,
       )?
     }
     Ok(Unit)
@@ -1653,6 +1632,7 @@ public fn Store.write_interface(
     let interface_code = Stage.Interface.code()
     let infer_code = Stage.Infer.code()
     var changed: List[PackageDeclaration] = []
+    var stored_dependencies: List[DeclarationDependencies] = List.with_capacity(writes.length())
     for entry in writes {
       let pkg_arg = sqlite.Value.Integer(value: entry.package_id.to_signed_bits())
       let def_arg = definition_id_value(entry.definition_id)
@@ -1705,6 +1685,9 @@ public fn Store.write_interface(
           own def_arg,
         ],
       )?
+      mut stored_dependencies.push(
+        DeclarationDependencies(package_id: entry.package_id, definition_id: entry.definition_id, edges: entry.dependencies.copy()),
+      )
       if hash_changed {
         mut changed.push(PackageDeclaration(package_id: entry.package_id, definition_id: entry.definition_id))
       }
@@ -1716,6 +1699,15 @@ public fn Store.write_interface(
         written: writes.map(fn(entry) {
           PackageDeclaration(package_id: entry.package_id, definition_id: entry.definition_id)
         }),
+      )?
+    }
+    for stored in stored_dependencies {
+      replace_dependencies_in_tx(
+        mut transaction,
+        stored.package_id,
+        stored.definition_id,
+        cleared: DependencyDepth.interface(),
+        incoming: stored.edges,
       )?
     }
     Ok(own changed)
@@ -1773,6 +1765,7 @@ public fn Store.write_mir(
     let mir_code = Stage.Mir.code()
     let prove_code = Stage.Prove.code()
     var changed: List[PackageDeclaration] = []
+    var stored_dependencies: List[DeclarationDependencies] = List.with_capacity(writes.length())
     for entry in writes {
       let pkg_arg = sqlite.Value.Integer(value: entry.package_id.to_signed_bits())
       let def_arg = definition_id_value(entry.definition_id)
@@ -1800,6 +1793,9 @@ public fn Store.write_mir(
       let Some((dirty_from_pass, existing_hash, has_proof)) = own existing_state else {
         continue
       }
+      mut stored_dependencies.push(
+        DeclarationDependencies(package_id: entry.package_id, definition_id: entry.definition_id, edges: entry.dependencies.copy()),
+      )
       let existing_is_dirty_at_mir = match dirty_from_pass {
         Some(stage) => stage.code() <= mir_code
         None => false
@@ -1849,70 +1845,88 @@ public fn Store.write_mir(
     if !changed.is_empty() {
       mark_dependents_of_changed_bodies_in_tx(mut transaction, changed)?
     }
+    for stored in stored_dependencies {
+      replace_dependencies_in_tx(
+        mut transaction,
+        stored.package_id,
+        stored.definition_id,
+        cleared: DependencyDepth.none(),
+        incoming: stored.edges,
+      )?
+    }
+    write_run_sites_hashes_in_tx(mut transaction, writes)?
     Ok(own changed)
   })
 }
 
-public fn Store.write_run_sites_hashes(
-  mut self,
-  writes: List[RunSitesHashWrite],
-) -> Result[List[PackageDeclaration], sqlite.Error]
+fn write_run_sites_hashes_in_tx(
+  transaction: mut sqlite.Database,
+  writes: List[MirWrite],
+) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  if writes.is_empty() {
-    return Ok([])
-  }
-  mut self.database.write_transaction(fn(transaction) {
-    var changed: List[PackageDeclaration] = []
-    for entry in writes {
-      let pkg_arg = sqlite.Value.Integer(value: entry.package_id.to_signed_bits())
-      let def_arg = definition_id_value(entry.definition_id)
-      let stored_row = query_one_checked(
-        mut transaction,
-        sql: "SELECT run_sites_hash, may_change_run_sites FROM declaration WHERE package_id = ?1 AND def_id = ?2",
-        arguments: [pkg_arg.copy(), def_arg.copy()],
-        read: fn(row) {
-          let stored_hash = row_optional_blob(row, column: 0)?
-          let may_change_run_sites = row_int64(row, column: 1)? != 0
-          Ok((own stored_hash, may_change_run_sites))
-        },
+  var changed: List[PackageDeclaration] = []
+  for entry in writes {
+    let Some(run_sites_hash) = entry.run_sites_hash else {
+      continue
+    }
+    let pkg_arg = sqlite.Value.Integer(value: entry.package_id.to_signed_bits())
+    let def_arg = definition_id_value(entry.definition_id)
+    let stored_row = query_one_checked(
+      mut transaction,
+      sql: "SELECT run_sites_hash, may_change_run_sites FROM declaration WHERE package_id = ?1 AND def_id = ?2",
+      arguments: [pkg_arg.copy(), def_arg.copy()],
+      read: fn(row) {
+        let stored_hash = row_optional_blob(row, column: 0)?
+        let may_change_run_sites = row_int64(row, column: 1)? != 0
+        Ok((own stored_hash, may_change_run_sites))
+      },
+    )?
+    let Some((stored_hash, may_change_run_sites)) = own stored_row else {
+      continue
+    }
+    let is_changed = !stored_hash.contains(run_sites_hash)
+    if is_changed || may_change_run_sites {
+      let _ = mut transaction.execute(
+        "UPDATE declaration SET run_sites_hash = ?1, may_change_run_sites = 0 WHERE package_id = ?2 AND def_id = ?3",
+        arguments: [sqlite.Value.Blob(value: run_sites_hash.copy()), own pkg_arg, own def_arg],
       )?
-      let Some((stored_hash, may_change_run_sites)) = own stored_row else {
-        continue
-      }
-      let is_changed = !stored_hash.contains(entry.run_sites_hash)
-      if is_changed || may_change_run_sites {
-        let _ = mut transaction.execute(
-          "UPDATE declaration SET run_sites_hash = ?1, may_change_run_sites = 0 WHERE package_id = ?2 AND def_id = ?3",
-          arguments: [sqlite.Value.Blob(value: entry.run_sites_hash.copy()), own pkg_arg, own def_arg],
-        )?
-      }
-      if is_changed {
-        mut changed.push(PackageDeclaration(package_id: entry.package_id, definition_id: entry.definition_id))
-      }
     }
-    if !changed.is_empty() {
-      mark_dependents_of_changed_run_sites_in_tx(mut transaction, changed)?
+    if is_changed {
+      mut changed.push(PackageDeclaration(package_id: entry.package_id, definition_id: entry.definition_id))
     }
-    Ok(own changed)
-  })
+  }
+  if !changed.is_empty() {
+    mark_dependents_of_changed_run_sites_in_tx(mut transaction, changed)?
+  }
+  Ok(Unit)
 }
 
 public fn Store.write_proof(
   mut self,
   writes: List[ProofWrite],
+  call_graph_dependencies: List[DeclarationDependencies],
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  if writes.is_empty() {
+  if writes.is_empty() && call_graph_dependencies.is_empty() {
     return Ok(Unit)
   }
   mut self.database.write_transaction(fn(transaction) {
     let prove_code = Stage.Prove.code()
+    for update in call_graph_dependencies {
+      replace_dependencies_in_tx(
+        mut transaction,
+        update.package_id,
+        update.definition_id,
+        cleared: DependencyDepth.none(),
+        incoming: update.edges,
+      )?
+    }
     for entry in writes {
       let pkg_arg = sqlite.Value.Integer(value: entry.package_id.to_signed_bits())
       let def_arg = definition_id_value(entry.definition_id)
-      let _ = mut transaction.execute(
+      let stored_count = mut transaction.execute(
         """
         INSERT INTO declaration_proof (package_id, def_id, proof)
         SELECT package_id, def_id, ?1 FROM declaration WHERE package_id = ?2 AND def_id = ?3
@@ -1923,6 +1937,16 @@ public fn Store.write_proof(
           pkg_arg.copy(),
           def_arg.copy(),
         ],
+      )?
+      if stored_count == 0 {
+        continue
+      }
+      replace_dependencies_in_tx(
+        mut transaction,
+        entry.package_id,
+        entry.definition_id,
+        cleared: DependencyDepth.of_proof(),
+        incoming: entry.dependencies,
       )?
       let _ = mut transaction.execute(
         "UPDATE declaration SET dirty_from_pass = NULL WHERE package_id = ?1 AND def_id = ?2 AND dirty_from_pass = ?3",
@@ -2115,7 +2139,23 @@ fn list_dependencies_in_tx(
   )
 }
 
-public fn Store.update_dependencies_batch(
+fn replace_dependencies_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+  cleared: DependencyDepth,
+  incoming: List[DependencyEdge],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if incoming.is_empty() && cleared.bits == 0 {
+    return Ok(Unit)
+  }
+  let existing = list_dependencies_in_tx(mut transaction, package_id, definition_id)?
+  write_changed_dependencies_in_tx(mut transaction, package_id, definition_id, existing, cleared, incoming)
+}
+
+fn Store.update_dependencies_batch(
   mut self,
   updates: List[DeclarationDependencies],
   cleared: DependencyDepth,
@@ -2127,17 +2167,7 @@ public fn Store.update_dependencies_batch(
   }
   mut self.database.write_transaction(fn(transaction) {
     for update in updates {
-      if !update.edges.is_empty() || cleared.bits != 0 {
-        let existing = list_dependencies_in_tx(mut transaction, update.package_id, update.definition_id)?
-        write_changed_dependencies_in_tx(
-          mut transaction,
-          update.package_id,
-          update.definition_id,
-          existing,
-          cleared,
-          incoming: update.edges,
-        )?
-      }
+      replace_dependencies_in_tx(mut transaction, update.package_id, update.definition_id, cleared, incoming: update.edges)?
     }
     Ok(Unit)
   })
@@ -2174,6 +2204,44 @@ public fn Store.list_invalidated_interfaces(
       ],
       read: fn(row) { row_definition_id(row, column: 0) },
     )
+  })
+}
+
+public fn Store.has_unfinished_interfaces(
+  mut self,
+  package_id: UInt64,
+) -> Result[Bool, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    let row = query_one_checked(
+      mut transaction,
+      sql: """
+        SELECT EXISTS (
+          SELECT 1
+          FROM declaration
+          LEFT JOIN declaration_resolved
+            ON declaration_resolved.package_id = declaration.package_id
+            AND declaration_resolved.def_id = declaration.def_id
+          LEFT JOIN declaration_interface
+            ON declaration_interface.package_id = declaration.package_id
+            AND declaration_interface.def_id = declaration.def_id
+          WHERE declaration.package_id = ?1
+            AND (
+              declaration.may_change_interface = 1
+              OR declaration.dirty_from_pass <= ?2
+              OR declaration_resolved.def_id IS NULL
+              OR declaration_interface.def_id IS NULL
+            )
+        )
+        """,
+      arguments: [
+        sqlite.Value.Integer(value: package_id.to_signed_bits()),
+        sqlite.Value.Integer(value: Stage.Interface.code()),
+      ],
+      read: fn(row) { Ok(row_int64(row, column: 0)? != 0) },
+    )?
+    Ok(row.unwrap_or(false))
   })
 }
 
