@@ -5,6 +5,7 @@ use packages.project_diagnostics
 use prover.call_edges
 use prover.ir
 use prover.reachable
+use prover.size_change
 use prover.solver
 use prover.tree
 use standard.serialization
@@ -31,6 +32,7 @@ public type DatabaseProofOutcome =
 type StoredProof(
   holes: List[ir.Hole],
   relied_on: List[names.DefinitionId],
+  proven_comparisons: List[size_change.Comparison],
 )
   derives Equal, serialization.Serialize, serialization.Deserialize
 
@@ -76,6 +78,7 @@ fn load_stored_proofs(
   impl_table: mut names.ImplTable,
   definition_ids: List[names.DefinitionId],
   proof_graph: mut ProofGraph,
+  stored_comparisons: mut Map[names.DefinitionId, List[size_change.Comparison]],
 ) -> Result[Set[names.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
@@ -137,6 +140,7 @@ fn load_stored_proofs(
     let definition_id, decoded = own stored_proof
     if locate_stored_proof(file_table, declaration_table, decoded) is Some(proof_node) {
       mut proof_graph.nodes.insert(definition_id, own proof_node)
+      mut stored_comparisons.insert(definition_id, decoded.proven_comparisons.copy())
       mut loaded_ids.insert(definition_id)
     }
   }
@@ -299,7 +303,7 @@ fn prepare_proof_closure_in_database(
   var expanded_definitions: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
   var walked_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
   var loaded_array_impls = false
-  var lowered_any = false
+  var closure_checked_count: UInt64 = 0
   var lowered_ids: List[names.DefinitionId] = []
 
   while !frontier.is_empty() {
@@ -550,7 +554,6 @@ fn prepare_proof_closure_in_database(
       }
     }
     if !missing_bodies.is_empty() || !missing_contracts.is_empty() {
-      lowered_any = true
       var to_prepare = missing_bodies.copy()
       mut to_prepare.append_items(missing_contracts)
       prepare_definitions_for_inference(
@@ -567,15 +570,16 @@ fn prepare_proof_closure_in_database(
         mut resolutions,
         definition_ids: to_prepare,
       )?
-      for index, definition_id in missing_contracts.enumerate() {
+      let contract_ids = missing_contracts.filter(fn(definition_id) {
+        file_table.find_definition(definition_id) is Some(_)
+      })
+      let body_ids = missing_bodies.filter(fn(definition_id) { file_table.find_definition(definition_id) is Some(_) })
+      let closure_total = closure_checked_count + contract_ids.length() + body_ids.length()
+      for definition_id in contract_ids {
         report_progress(
-          Progress.Step(
-            activity: "checking contracts and building their MIR",
-            completed: index,
-            total: missing_contracts.length(),
-          ),
+          Progress.Step(activity: "checking the proof closure", completed: closure_checked_count, total: closure_total),
         )
-        lower_contract_if_missing_in_pipeline(
+        lower_contract_in_pipeline(
           interface_table,
           package_graph,
           file_table,
@@ -587,23 +591,11 @@ fn prepare_proof_closure_in_database(
           definition_id,
           report_progress,
         )
+        closure_checked_count += 1
       }
-      if !missing_contracts.is_empty() {
+      for definition_id in body_ids {
         report_progress(
-          Progress.Step(
-            activity: "checking contracts and building their MIR",
-            completed: missing_contracts.length(),
-            total: missing_contracts.length(),
-          ),
-        )
-      }
-      for index, definition_id in missing_bodies.enumerate() {
-        report_progress(
-          Progress.Step(
-            activity: "checking proof closure bodies, building MIR, call and proof graphs",
-            completed: index,
-            total: missing_bodies.length(),
-          ),
+          Progress.Step(activity: "checking the proof closure", completed: closure_checked_count, total: closure_total),
         )
         lower_body_in_pipeline(
           interface_table,
@@ -617,14 +609,11 @@ fn prepare_proof_closure_in_database(
           definition_id,
           report_progress,
         )
+        closure_checked_count += 1
       }
-      if !missing_bodies.is_empty() {
+      if closure_total > 0 {
         report_progress(
-          Progress.Step(
-            activity: "checking proof closure bodies, building MIR, call and proof graphs",
-            completed: missing_bodies.length(),
-            total: missing_bodies.length(),
-          ),
+          Progress.Step(activity: "checking the proof closure", completed: closure_checked_count, total: closure_total),
         )
       }
       for definition_id in to_prepare {
@@ -653,7 +642,7 @@ fn prepare_proof_closure_in_database(
     }
     frontier = own next_frontier
   }
-  if lowered_any {
+  if closure_checked_count > 0 {
     report_progress(Progress.StageEnded)
   }
 
@@ -1004,7 +993,6 @@ fn persist_passing_proofs(
   let evaluated_definitions = list_evaluated_definitions(evaluations)
 
   var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
-  var dependency_updates: List[database.DeclarationDependencies] = List.with_capacity(definitions.length())
   var proved_ids: Set[names.DefinitionId] = Set.with_capacity(definitions.length())
 
   for entry in definitions {
@@ -1015,7 +1003,9 @@ fn persist_passing_proofs(
       Panic.crash("Proof database: ${entry.definition_id} has no package in the code database")
     }
     mut proved_ids.insert(entry.definition_id)
-    let encoded_proof = database.encode(StoredProof(holes: entry.holes.copy(), relied_on: entry.relied_on.copy()))
+    let encoded_proof = database.encode(
+      StoredProof(holes: entry.holes.copy(), relied_on: entry.relied_on.copy(), proven_comparisons: entry.proven_comparisons.copy()),
+    )
     var edges = build_proof_dependency_edges(
       interface_table,
       declaration_table,
@@ -1036,20 +1026,18 @@ fn persist_passing_proofs(
         package_id,
         definition_id: entry.definition_id,
         proof_bytes: own encoded_proof.bytes,
+        dependencies: own edges,
       ),
-    )
-    mut dependency_updates.push(
-      database.DeclarationDependencies(package_id, definition_id: entry.definition_id, own edges),
     )
   }
 
-  var call_graph_updates: List[database.DeclarationDependencies] = List.with_capacity(graph.nodes.length())
+  var call_graph_dependencies: List[database.DeclarationDependencies] = List.with_capacity(graph.nodes.length())
   for node_index, node in graph.nodes.enumerate() {
     if !proved_ids.contains(node) {
       if session.find_declaration_package_id(declaration_table, node) is Some(package_id) {
         let edges = list_call_graph_edges(declaration_table, member_table, graph, aborting_definitions, node_index, node_id: node)
         if !edges.is_empty() {
-          mut call_graph_updates.push(
+          mut call_graph_dependencies.push(
             database.DeclarationDependencies(package_id, definition_id: node, own edges),
           )
         }
@@ -1057,10 +1045,7 @@ fn persist_passing_proofs(
     }
   }
 
-  mut store.update_dependencies_batch(dependency_updates, cleared: database.DependencyDepth.of_proof())?
-  mut store.update_dependencies_batch(call_graph_updates, cleared: database.DependencyDepth.none())?
-  mut store.write_proof(proof_writes)?
-  Ok(Unit)
+  mut store.write_proof(proof_writes, call_graph_dependencies)
 }
 
 public fn prove(
@@ -1085,6 +1070,7 @@ public fn prove(
   uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
 {
   var proof_graph = ProofGraph.default()
+  var stored_comparisons: Map[names.DefinitionId, List[size_change.Comparison]] = [:]
   report_progress(Progress.Activity(text: "loading proofs"))
   let loaded_ids = match load_stored_proofs(
     mut store,
@@ -1097,6 +1083,7 @@ public fn prove(
     mut impl_table,
     definition_ids,
     mut proof_graph,
+    mut stored_comparisons,
   ) {
     Ok(loaded) => own loaded
     Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
@@ -1147,15 +1134,6 @@ public fn prove(
   ) is Err(error) {
     return DatabaseProofOutcome.ProofStoreError(own error)
   }
-  if persist_run_sites_hashes(
-    mut store,
-    session,
-    declaration_table,
-    proof_closure.tree_table,
-    definition_ids: prepared.lowered_ids,
-  ) is Err(error) {
-    return DatabaseProofOutcome.ProofStoreError(own error)
-  }
 
   let prover_result = run_prover_pass(
     interface_table,
@@ -1166,6 +1144,7 @@ public fn prove(
     mir_table,
     own proof_closure,
     definition_ids: unproved_ids,
+    stored_comparisons: stored_comparisons,
     proof_graph: mut proof_graph,
     report_progress: fn(progress) {
       report_progress(attach_stage_stored(progress, stage_activity: "proving", stored_count: proof_loaded))
