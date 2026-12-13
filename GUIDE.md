@@ -1048,7 +1048,7 @@ fn stamp(message: String) -> String
   "${Clock.now().unix_seconds()} ${message}"
 }
 
-test "providing fakes" uses RunForever {
+test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new()
   let size = provide mut disk, mut screen {
@@ -1061,9 +1061,6 @@ test "providing fakes" uses RunForever {
   assert (provide clock { stamp("started") }) == "1700000000 started"
 }
 ```
-
-`MemoryFiles` declares `uses RunForever` on its implementations, so tests
-providing it declare `uses RunForever` while remaining deterministic and cached.
 
 ### Handles
 
