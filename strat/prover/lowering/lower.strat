@@ -331,7 +331,6 @@ fn check_and_denote_formula(
   env: SpecEnv,
   body_tables: BodyTables,
   formula: tree.Formula,
-  recursion: Option[RecursionSpec] = None,
 ) -> logic.Term
   uses Panic, RunForever
 {
@@ -345,7 +344,6 @@ fn check_and_denote_formula(
     ghosts: env.ghosts,
     body_tables: body_tables,
     formula: formula,
-    recursion: recursion,
   )
   denote_formula(mut symbols, mut axioms, model, env, formula).emit(mut symbols, mut path)
 }
@@ -358,11 +356,10 @@ fn check_and_assume_formula(
   env: SpecEnv,
   body_tables: BodyTables,
   formula: tree.Formula,
-  recursion: Option[RecursionSpec] = None,
 )
   uses Panic, RunForever
 {
-  let term = check_and_denote_formula(mut symbols, mut axioms, mut path, model, env, body_tables, formula, recursion)
+  let term = check_and_denote_formula(mut symbols, mut axioms, mut path, model, env, body_tables, formula)
   mut path.assume(term)
 }
 
@@ -599,7 +596,7 @@ fn simple_body_spec(
     entry: entry_valuation.copy(),
     ghosts: ghosts.copy(),
     returns: ReturnTarget.NoReturn,
-    recursion: RecursionSpec(home: scope.home, entry_measures: []),
+    recursion: RecursionSpec.without_sizes(home: scope.home),
     tables: BodyTables(lambdas: tree_value.lambdas.copy(), callbacks: [:], disjoint_pairs: disjoint_pairs.copy()),
     is_erased: is_erased,
   )
@@ -925,7 +922,6 @@ fn effective_function_uses(
 fn obligation_for_when_slice(
   obligation: diagnostics.Obligation,
   newly_ruled_out: List[types.Capability],
-  has_new_decreases: Bool,
 ) -> Bool {
   match obligation {
     Postcondition(..)
@@ -934,7 +930,6 @@ fn obligation_for_when_slice(
     | PreconditionMayFail(..)
     | LoopInvariant(..)
     | LoopCostClause(..) => true
-    MeasureMayNotDecrease(..) | UncomparedRecursion(..) if has_new_decreases => true
     _ => newly_ruled_out.any(fn(cap) { obligation_for_capability(obligation, cap) })
   }
 }
@@ -942,6 +937,7 @@ fn obligation_for_when_slice(
 fn retain_checks_matching(
   commands: List[ir.Command],
   keep: (fn(diagnostics.Obligation) -> Bool uses generic Granted),
+  keeps_comparisons: Bool,
 ) -> List[ir.Command]
   uses RunForever, generic Granted
 {
@@ -970,16 +966,19 @@ fn retain_checks_matching(
         mut retained.push(
           ir.Command.Branch(
             condition,
-            then_branch: retain_checks_matching(then_branch, keep),
-            else_branch: retain_checks_matching(else_branch, keep),
+            then_branch: retain_checks_matching(then_branch, keep, keeps_comparisons),
+            else_branch: retain_checks_matching(else_branch, keep, keeps_comparisons),
           ),
         )
       }
       Scope(body) => {
-        mut retained.push(ir.Command.Scope(body: retain_checks_matching(body, keep)))
+        mut retained.push(ir.Command.Scope(body: retain_checks_matching(body, keep, keeps_comparisons)))
       }
       CatchBreak(body) => {
-        mut retained.push(ir.Command.CatchBreak(body: retain_checks_matching(body, keep)))
+        mut retained.push(ir.Command.CatchBreak(body: retain_checks_matching(body, keep, keeps_comparisons)))
+      }
+      Compare(..) => if keeps_comparisons {
+        mut retained.push(command.copy())
       }
       Assume(_) | Define(..) | Specify(..) | RecordHole(_) | Fail(_) | Break | Stop => {
         mut retained.push(command.copy())
@@ -989,54 +988,34 @@ fn retain_checks_matching(
   retained
 }
 
+fn list_entry_parameter_terms(
+  entry_valuation: Valuation,
+  body_parameters: List[tree.LocalBinding],
+) -> List[encoding.TypedTerm] {
+  var parameter_terms: List[encoding.TypedTerm] = List.with_capacity(body_parameters.length())
+  for parameter in body_parameters {
+    match entry_valuation.read_local(parameter.local) {
+      Some(bound) => mut parameter_terms.push(bound.copy())
+      None => return []
+    }
+  }
+  parameter_terms
+}
+
 fn build_slice_recursion_guard(
   arena: mut logic.Arena,
   model: ProgramModel,
   definition_id: names.DefinitionId,
-  body_parameters: List[tree.LocalBinding],
-  entry_valuation: Valuation,
-  entry_measures: List[(core.Origin, logic.Term)],
+  parameter_terms: List[encoding.TypedTerm],
 ) -> Option[RecursionGuard]
-  uses Panic
+  uses Panic, RunForever
 {
   if list_recursion_group(model.recursion, definition_id).is_empty() {
     return None
   }
-  let measure_terms = entry_measures.map(fn(entry) {
-    let (_, term) = entry
-    term
-  })
-  var rankings: List[size_change.FunctionRanking] = []
-  var home_ranking_terms: List[logic.Term] = []
-  if model.recursion.terminations.get(definition_id) is Some(verdict)
-    && verdict.calls_without_decrease.is_empty()
-    && verdict.ranking is Some(group_rankings)
-  {
-    var param_terms: List[encoding.TypedTerm] = List.with_capacity(body_parameters.length())
-    for parameter in body_parameters {
-      if entry_valuation.read_local(parameter.local) is Some(bound) {
-        mut param_terms.push(bound.copy())
-      }
-    }
-    if find_function_ranking(group_rankings, definition: definition_id) is Some(home_ranking)
-      && eval_ranking_components(mut arena, home_ranking.components, param_terms) is Some(evaluated)
-    {
-      rankings = group_rankings.copy()
-      home_ranking_terms = own evaluated
-    }
-  }
-  if measure_terms.is_empty() && home_ranking_terms.is_empty() {
-    return None
-  }
-  Some(
-    RecursionGuard(
-      entry_measures: own measure_terms,
-      ranking: own rankings,
-      home_ranking_terms: own home_ranking_terms,
-    ),
-  )
+  let home_size = find_largest_parameter_size(mut arena, list_size_variables(model, definition: definition_id), parameter_terms)?
+  Some(RecursionGuard(home_size))
 }
-
 fn verify_function_slice(
   symbols: mut SymbolTable,
   model: ProgramModel,
@@ -1101,20 +1080,32 @@ fn verify_function_slice(
   let ghosts = bind_ghost_declarations(mut symbols, mut slice_axioms, model, scope, entry_valuation, tree_value: body_tree, path: mut path)
   let body_tables = BodyTables(lambdas: body_tree.lambdas.copy(), callbacks: build_callback_map(model, definition_id, body_parameters: body_tree.body.parameters, contract_opt: contract_opt), disjoint_pairs: disjoint_pairs.copy())
   let entry_spec_env = SpecEnv(scope: scope.copy(), entry: entry_valuation.copy(), current: read_path_valuation(path), ghosts: ghosts.copy())
-  var entry_measures: List[(core.Origin, logic.Term)] = []
-  var has_new_decreases = false
-  if contract_opt is Some(contract) {
-    for measure in contract.decreases {
-      if formula_when_holds(scope, interface_table, measure.when) {
-        let term = denote_formula(mut symbols, mut slice_axioms, model, env: entry_spec_env, formula: measure).emit(mut symbols, mut path)
-        mut entry_measures.push((measure.origin, term))
-        if is_when_slice && !measure.when.is_empty() && !formula_when_holds(base_scope, interface_table, measure.when) {
-          has_new_decreases = true
-        }
-      }
-    }
+  let run_forever = types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)
+  let compares_sizes = conditional_use is None
+    && (signature.is_proof_only || !allowed.permits(run_forever))
+    && (!is_when_slice || newly_ruled_out.contains(run_forever))
+    && needs_termination_verdict(interface_table, definition_id)
+    && !list_recursion_group(model.recursion, definition_id).is_empty()
+  let entry_parameter_terms = list_entry_parameter_terms(entry_valuation, body_tree.body.parameters)
+  let measures: List[tree.Formula] = match contract_opt {
+    Some(contract) => contract.decreases.copy()
+    None => []
   }
-  let entry_recursion = RecursionSpec(home: definition_id, entry_measures: entry_measures.copy())
+  let entry_sizes = if compares_sizes {
+    evaluate_sizes_on_path(
+      mut symbols,
+      mut slice_axioms,
+      mut path,
+      model,
+      variables: list_size_variables(model, definition: definition_id),
+      parameter_terms: entry_parameter_terms,
+      measures: measures,
+      measure_env: entry_spec_env,
+    )
+  } else {
+    []
+  }
+  let entry_recursion = RecursionSpec(home: definition_id, entry_sizes: own entry_sizes)
   if contract_opt is Some(contract) {
     assume_inherited_trait_preconditions(mut symbols, mut slice_axioms, model, definition_id, scope, ghosts, body_parameters: body_tree.body.parameters, path: mut path)
     for requirement in contract.preconditions {
@@ -1128,14 +1119,14 @@ fn verify_function_slice(
           let term = denote_formula(mut symbols, mut slice_axioms, model, env: entry_spec_env, formula: requirement.clause).emit(mut symbols, mut path)
           mut path.assume(term)
         } else {
-          check_and_assume_formula(mut symbols, mut slice_axioms, mut path, model, env: entry_spec_env, body_tables: body_tables, formula: requirement.clause, recursion: Some(entry_recursion.copy()))
+          check_and_assume_formula(mut symbols, mut slice_axioms, mut path, model, env: entry_spec_env, body_tables: body_tables, formula: requirement.clause)
         }
       }
     }
   }
   if conditional_use is Some(entry) {
     for unless_formula in entry.unless {
-      check_and_assume_formula(mut symbols, mut slice_axioms, mut path, model, env: entry_spec_env, body_tables: body_tables, formula: unless_formula, recursion: Some(entry_recursion.copy()))
+      check_and_assume_formula(mut symbols, mut slice_axioms, mut path, model, env: entry_spec_env, body_tables: body_tables, formula: unless_formula)
     }
   }
   var mut_params: List[core.Local] = []
@@ -1165,7 +1156,7 @@ fn verify_function_slice(
         verify_formula_checks(
           mut symbols, mut slice_axioms, mut path, model, 
           scope: entry_spec_env.scope, entry: entry_spec_env.entry, ghosts: entry_spec_env.ghosts,
-          body_tables: body_tables, formula: measure, recursion: Some(entry_recursion.copy()),
+          body_tables: body_tables, formula: measure,
         )
       }
     }
@@ -1300,6 +1291,7 @@ fn verify_function_slice(
       retain_checks_matching(
         path.commands[commands_before_body..],
         keep: fn(obligation) { obligation_for_capability(obligation, excluded_cap) },
+        keeps_comparisons: false,
       ),
     )
     path.commands = own filtered
@@ -1308,7 +1300,8 @@ fn verify_function_slice(
     mut filtered.append(
       retain_checks_matching(
         path.commands[commands_before_body..],
-        keep: fn(obligation) { obligation_for_when_slice(obligation, newly_ruled_out, has_new_decreases) },
+        keep: fn(obligation) { obligation_for_when_slice(obligation, newly_ruled_out) },
+        keeps_comparisons: compares_sizes,
       ),
     )
     path.commands = own filtered
@@ -1317,14 +1310,7 @@ fn verify_function_slice(
     let _ = mut symbols.swap_declarations(own saved_scope)
     return make_diagnostic_only_task(path.commands)
   }
-  let recursion_guard = build_slice_recursion_guard(
-    mut symbols.arena,
-    model,
-    definition_id,
-    body_parameters: body_tree.body.parameters,
-    entry_valuation: entry_valuation,
-    entry_measures: entry_measures,
-  )
+  let recursion_guard = build_slice_recursion_guard(mut symbols.arena, model, definition_id, parameter_terms: entry_parameter_terms)
   let slice_preamble = drain_axiom_queue(
     mut symbols,
     mut slice_axioms,
