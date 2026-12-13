@@ -285,7 +285,7 @@ shares the database.
 
 | Results of | Keyed by |
 |---|---|
-| The standard library | The compiler version and the library's source |
+| The standard library | The compiler version, the library's source, and whether a check of the source or an import of the release's archive stored it |
 | Any other package | The compiler version, the project's root, and the package's name |
 
 The compiler version is the path, size, and modification time of the
