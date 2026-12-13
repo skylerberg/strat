@@ -262,13 +262,26 @@ let seconds_per_day: Int64 = 86400
 let default_gc_retention_days: Int64 = 30
 let default_gc_retention_seconds: Int64 = default_gc_retention_days * seconds_per_day
 
+fn remove_database_files(path: files.Path)
+  uses FileWrite
+{
+  for suffix in ["", "-wal", "-shm"] {
+    let _ = FileWrite.remove(files.Path.new("${path}${suffix}"))
+  }
+}
+
 public fn Store.open(
   path: files.Path,
   busy_timeout_ms: UInt64 = default_busy_timeout_ms,
 ) -> Result[Store, sqlite.Error]
   uses FileRead, FileWrite, RunForever
 {
-  let database = sqlite.Database.open(path, busy_timeout_ms)?
+  var database = sqlite.Database.open(path, busy_timeout_ms)?
+  if read_schema_state(mut database)? is Outdated {
+    let _ = own database.close()
+    remove_database_files(path)
+    database = sqlite.Database.open(path, busy_timeout_ms)?
+  }
   Store.from_database(own database)
 }
 
@@ -2341,38 +2354,108 @@ fn delete_package_in_tx(
   Ok(Unit)
 }
 
+fn delete_unreferenced_packages_in_tx(
+  transaction: mut sqlite.Database,
+  condition_sql: String,
+  arguments: List[sqlite.Value],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let initial_count = query_package_count_in_tx(mut transaction)?
+  while true {
+    let candidates = query_all_checked(
+      mut transaction,
+      sql: "SELECT id FROM package WHERE (${condition_sql}) AND id NOT IN (SELECT dependency_id FROM package_dependency)",
+      arguments: arguments,
+      read: fn(row) { row_uint64(row, column: 0) },
+    )?
+    if candidates.is_empty() {
+      break
+    }
+    for package_id in candidates {
+      delete_package_in_tx(mut transaction, package_id)?
+    }
+  }
+  let remaining_count = query_package_count_in_tx(mut transaction)?
+  if initial_count < 0 || remaining_count < 0 || remaining_count > initial_count {
+    return Err(corrupt_row_error("package count increased during pruning"))
+  }
+  Ok((initial_count - remaining_count).to_unsigned_bits())
+}
+
+fn Store.delete_unreferenced_packages(
+  mut self,
+  condition_sql: String,
+  arguments: List[sqlite.Value],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let deleted_count = mut self.database.write_transaction(fn(transaction) {
+    delete_unreferenced_packages_in_tx(mut transaction, condition_sql, arguments)
+  })?
+  if deleted_count > 0 {
+    mut self.database.execute_script("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?
+  }
+  Ok(deleted_count)
+}
+
 fn Store.prune_unused_packages(
   mut self,
   cutoff_timestamp: Int64,
 ) -> Result[UInt64, sqlite.Error]
   uses RunForever
 {
-  let deleted_count = mut self.database.write_transaction(fn(transaction) {
-    let initial_count = query_package_count_in_tx(mut transaction)?
-    while true {
-      let candidates = query_all_checked(
-        mut transaction,
-        sql: "SELECT id FROM package WHERE last_used_at < ?1 AND id NOT IN (SELECT dependency_id FROM package_dependency)",
-        arguments: [sqlite.Value.Integer(value: cutoff_timestamp)],
-        read: fn(row) { row_uint64(row, column: 0) },
-      )?
-      if candidates.is_empty() {
-        break
-      }
-      for package_id in candidates {
-        delete_package_in_tx(mut transaction, package_id)?
-      }
+  mut self.delete_unreferenced_packages(
+    condition_sql: "last_used_at < ?1",
+    arguments: [sqlite.Value.Integer(value: cutoff_timestamp)],
+  )
+}
+
+public fn Store.list_compiler_versions(mut self) -> Result[List[String], sqlite.Error]
+  uses RunForever
+{
+  query_all_checked(
+    mut self.database,
+    sql: "SELECT DISTINCT compiler_version FROM package ORDER BY compiler_version",
+    read: fn(row) { row_text(row, column: 0) },
+  )
+}
+
+public fn Store.list_workspace_roots(mut self) -> Result[List[String], sqlite.Error]
+  uses RunForever
+{
+  query_all_checked(
+    mut self.database,
+    sql: "SELECT DISTINCT workspace_root FROM package WHERE workspace_root IS NOT NULL ORDER BY workspace_root",
+    read: fn(row) { row_text(row, column: 0) },
+  )
+}
+
+fn list_placeholders(count: UInt64) -> String {
+  var placeholders = ""
+  for index in 0..count {
+    if index > 0 {
+      mut placeholders.push(", ")
     }
-    let remaining_count = query_package_count_in_tx(mut transaction)?
-    if initial_count < 0 || remaining_count < 0 || remaining_count > initial_count {
-      return Err(corrupt_row_error("package count increased during pruning"))
-    }
-    Ok((initial_count - remaining_count).to_unsigned_bits())
-  })?
-  if deleted_count > 0 {
-    mut self.database.execute_script("PRAGMA incremental_vacuum;")?
+    mut placeholders.push("?")
   }
-  Ok(deleted_count)
+  placeholders
+}
+
+public fn Store.prune_dead_packages(
+  mut self,
+  compiler_versions: List[String],
+  workspace_roots: List[String],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  if compiler_versions.is_empty() && workspace_roots.is_empty() {
+    return Ok(0)
+  }
+  var arguments: List[sqlite.Value] = compiler_versions.map(fn(version) { sqlite.Value.Text(value: version.copy()) })
+  mut arguments.append(workspace_roots.map(fn(root) { sqlite.Value.Text(value: root.copy()) }))
+  let condition_sql = "compiler_version IN (${list_placeholders(compiler_versions.length())}) OR workspace_root IN (${list_placeholders(workspace_roots.length())})"
+  mut self.delete_unreferenced_packages(condition_sql, arguments)
 }
 
 public fn Store.maybe_prune_unused_packages(
