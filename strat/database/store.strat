@@ -46,7 +46,7 @@ public type ProfileArtifactRow(
 )
   derives Equal
 
-public type PackageHashesRow(
+public type PackageSymbolHashes(
   dependency_symbols_hash: List[UInt8],
   symbols_hash: List[UInt8],
 )
@@ -62,27 +62,6 @@ public type FileMetaRow(
 public type DeclaredBundle(
   declarations: List[StageBlob],
   files: List[FileMetaRow],
-)
-  derives Equal
-
-public type DeclaredWrite(
-  definition_id: names.DefinitionId,
-  declared: List[UInt8],
-)
-  derives Equal
-
-public type MemberLinkWrite(
-  definition_id: names.DefinitionId,
-  owner_id: names.DefinitionId,
-)
-  derives Equal
-
-public type ImplLinkWrite(
-  definition_id: names.DefinitionId,
-  trait_id: names.DefinitionId,
-  for_type_id: names.DefinitionId,
-  is_home: Bool,
-  is_system: Bool = false,
 )
   derives Equal
 
@@ -255,13 +234,26 @@ let seconds_per_day: Int64 = 86400
 let default_gc_retention_days: Int64 = 30
 let default_gc_retention_seconds: Int64 = default_gc_retention_days * seconds_per_day
 
+fn remove_database_files(path: files.Path)
+  uses FileWrite
+{
+  for suffix in ["", "-wal", "-shm"] {
+    let _ = FileWrite.remove(files.Path.new("${path}${suffix}"))
+  }
+}
+
 public fn Store.open(
   path: files.Path,
   busy_timeout_ms: UInt64 = default_busy_timeout_ms,
 ) -> Result[Store, sqlite.Error]
   uses FileRead, FileWrite, RunForever
 {
-  let database = sqlite.Database.open(path, busy_timeout_ms)?
+  var database = sqlite.Database.open(path, busy_timeout_ms)?
+  if read_schema_state(mut database)? is Outdated {
+    let _ = own database.close()
+    remove_database_files(path)
+    database = sqlite.Database.open(path, busy_timeout_ms)?
+  }
   Store.from_database(own database)
 }
 
@@ -2327,38 +2319,108 @@ fn delete_package_in_tx(
   Ok(Unit)
 }
 
+fn delete_unreferenced_packages_in_tx(
+  transaction: mut sqlite.Database,
+  condition_sql: String,
+  arguments: List[sqlite.Value],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let initial_count = query_package_count_in_tx(mut transaction)?
+  while true {
+    let candidates = query_all_checked(
+      mut transaction,
+      sql: "SELECT id FROM package WHERE (${condition_sql}) AND id NOT IN (SELECT dependency_id FROM package_dependency)",
+      arguments: arguments,
+      read: fn(row) { row_uint64(row, column: 0) },
+    )?
+    if candidates.is_empty() {
+      break
+    }
+    for package_id in candidates {
+      delete_package_in_tx(mut transaction, package_id)?
+    }
+  }
+  let remaining_count = query_package_count_in_tx(mut transaction)?
+  if initial_count < 0 || remaining_count < 0 || remaining_count > initial_count {
+    return Err(corrupt_row_error("package count increased during pruning"))
+  }
+  Ok((initial_count - remaining_count).to_unsigned_bits())
+}
+
+fn Store.delete_unreferenced_packages(
+  mut self,
+  condition_sql: String,
+  arguments: List[sqlite.Value],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let deleted_count = mut self.database.write_transaction(fn(transaction) {
+    delete_unreferenced_packages_in_tx(mut transaction, condition_sql, arguments)
+  })?
+  if deleted_count > 0 {
+    mut self.database.execute_script("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?
+  }
+  Ok(deleted_count)
+}
+
 fn Store.prune_unused_packages(
   mut self,
   cutoff_timestamp: Int64,
 ) -> Result[UInt64, sqlite.Error]
   uses RunForever
 {
-  let deleted_count = mut self.database.write_transaction(fn(transaction) {
-    let initial_count = query_package_count_in_tx(mut transaction)?
-    while true {
-      let candidates = query_all_checked(
-        mut transaction,
-        sql: "SELECT id FROM package WHERE last_used_at < ?1 AND id NOT IN (SELECT dependency_id FROM package_dependency)",
-        arguments: [sqlite.Value.Integer(value: cutoff_timestamp)],
-        read: fn(row) { row_uint64(row, column: 0) },
-      )?
-      if candidates.is_empty() {
-        break
-      }
-      for package_id in candidates {
-        delete_package_in_tx(mut transaction, package_id)?
-      }
+  mut self.delete_unreferenced_packages(
+    condition_sql: "last_used_at < ?1",
+    arguments: [sqlite.Value.Integer(value: cutoff_timestamp)],
+  )
+}
+
+public fn Store.list_compiler_versions(mut self) -> Result[List[String], sqlite.Error]
+  uses RunForever
+{
+  query_all_checked(
+    mut self.database,
+    sql: "SELECT DISTINCT compiler_version FROM package ORDER BY compiler_version",
+    read: fn(row) { row_text(row, column: 0) },
+  )
+}
+
+public fn Store.list_workspace_roots(mut self) -> Result[List[String], sqlite.Error]
+  uses RunForever
+{
+  query_all_checked(
+    mut self.database,
+    sql: "SELECT DISTINCT workspace_root FROM package WHERE workspace_root IS NOT NULL ORDER BY workspace_root",
+    read: fn(row) { row_text(row, column: 0) },
+  )
+}
+
+fn list_placeholders(count: UInt64) -> String {
+  var placeholders = ""
+  for index in 0..count {
+    if index > 0 {
+      mut placeholders.push(", ")
     }
-    let remaining_count = query_package_count_in_tx(mut transaction)?
-    if initial_count < 0 || remaining_count < 0 || remaining_count > initial_count {
-      return Err(corrupt_row_error("package count increased during pruning"))
-    }
-    Ok((initial_count - remaining_count).to_unsigned_bits())
-  })?
-  if deleted_count > 0 {
-    mut self.database.execute_script("PRAGMA incremental_vacuum;")?
+    mut placeholders.push("?")
   }
-  Ok(deleted_count)
+  placeholders
+}
+
+public fn Store.prune_dead_packages(
+  mut self,
+  compiler_versions: List[String],
+  workspace_roots: List[String],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  if compiler_versions.is_empty() && workspace_roots.is_empty() {
+    return Ok(0)
+  }
+  var arguments: List[sqlite.Value] = compiler_versions.map(fn(version) { sqlite.Value.Text(value: version.copy()) })
+  mut arguments.append(workspace_roots.map(fn(root) { sqlite.Value.Text(value: root.copy()) }))
+  let condition_sql = "compiler_version IN (${list_placeholders(compiler_versions.length())}) OR workspace_root IN (${list_placeholders(workspace_roots.length())})"
+  mut self.delete_unreferenced_packages(condition_sql, arguments)
 }
 
 public fn Store.maybe_prune_unused_packages(
@@ -2473,7 +2535,7 @@ public fn Store.is_package_seeded(
 public fn Store.read_package_hashes(
   mut self,
   package_id: UInt64,
-) -> Result[Option[PackageHashesRow], sqlite.Error]
+) -> Result[Option[PackageSymbolHashes], sqlite.Error]
   uses RunForever
 {
   mut self.database.read_transaction(fn(transaction) {
@@ -2488,7 +2550,7 @@ public fn Store.read_package_hashes(
       read: fn(row) {
         let dependency_symbols_hash = row_blob(row, column: 0)?
         let symbols_hash = row_blob(row, column: 1)?
-        Ok(PackageHashesRow(own dependency_symbols_hash, own symbols_hash))
+        Ok(PackageSymbolHashes(own dependency_symbols_hash, own symbols_hash))
       },
     )
   })
@@ -2527,78 +2589,6 @@ public fn Store.count_package_files(
       Some(count) if count >= 0 => Ok(count.to_unsigned_bits())
       _ => Err(corrupt_row_error("invalid file count"))
     }
-  })
-}
-
-public fn Store.write_package_declarations(
-  mut self,
-  package_id: UInt64,
-  dependency_symbols_hash: List[UInt8],
-  symbols_hash: List[UInt8],
-  declarations: List[DeclaredWrite],
-  member_links: List[MemberLinkWrite],
-  impl_links: List[ImplLinkWrite],
-  content_identity: Option[PackageContentIdentity] = None,
-) -> Result[Unit, sqlite.Error]
-  uses RunForever
-{
-  mut self.database.write_transaction(fn(transaction) {
-    let pkg_arg = sqlite.Value.Integer(value: package_id.to_signed_bits())
-    let _ = mut transaction.execute(
-      "UPDATE declaration SET owner_id = NULL, impl_trait_id = NULL, impl_for_type_id = NULL, impl_is_home = 0, impl_is_system = 0 WHERE package_id = ?1",
-      arguments: [pkg_arg.copy()],
-    )?
-    for entry in declarations {
-      let _ = mut transaction.execute(
-        """
-        INSERT INTO declaration_declared (package_id, def_id, declared)
-        SELECT package_id, def_id, ?1 FROM declaration WHERE package_id = ?2 AND def_id = ?3
-        ON CONFLICT (package_id, def_id) DO UPDATE SET declared = excluded.declared
-        """,
-        arguments: [
-          sqlite.Value.Blob(value: entry.declared.copy()),
-          pkg_arg.copy(),
-          definition_id_value(entry.definition_id),
-        ],
-      )?
-    }
-    for link in member_links {
-      let _ = mut transaction.execute(
-        "UPDATE declaration SET owner_id = ?1 WHERE package_id = ?2 AND def_id = ?3",
-        arguments: [
-          definition_id_value(link.owner_id),
-          pkg_arg.copy(),
-          definition_id_value(link.definition_id),
-        ],
-      )?
-    }
-    for link in impl_links {
-      let is_home_flag: Int64 = if link.is_home { 1 } else { 0 }
-      let is_system_flag: Int64 = if link.is_system { 1 } else { 0 }
-      let _ = mut transaction.execute(
-        "UPDATE declaration SET impl_trait_id = ?1, impl_for_type_id = ?2, impl_is_home = ?3, impl_is_system = ?4 WHERE package_id = ?5 AND def_id = ?6",
-        arguments: [
-          definition_id_value(link.trait_id),
-          definition_id_value(link.for_type_id),
-          sqlite.Value.Integer(value: is_home_flag),
-          sqlite.Value.Integer(value: is_system_flag),
-          pkg_arg.copy(),
-          definition_id_value(link.definition_id),
-        ],
-      )?
-    }
-    let _ = mut transaction.execute(
-      "UPDATE package SET dependency_symbols_hash = ?1, symbols_hash = ?2 WHERE id = ?3",
-      arguments: [
-        sqlite.Value.Blob(value: dependency_symbols_hash.copy()),
-        sqlite.Value.Blob(value: symbols_hash.copy()),
-        own pkg_arg,
-      ],
-    )?
-    if content_identity is Some(identity) {
-      publish_package_content_in_tx(mut transaction, package_id, identity)?
-    }
-    Ok(Unit)
   })
 }
 
