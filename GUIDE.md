@@ -813,7 +813,7 @@ the rest of the cycle. A function's sizes are:
 
 | Size | Example |
 |---|---|
-| A parameter, which a part of it is smaller than | `Expression.evaluate` on a subexpression |
+| A parameter, which is larger than each part of it: a field, an element, a value stored in a `Map`, or a shorter slice | `Expression.evaluate` on a subexpression, `total(items[1..])` |
 | A parameter of a fixed-width integer type | `count_down(n - 1)` |
 | Each measure of `decreases m, n`, a non-negative integer | `decreases nesting_limit - depth` |
 | Each measure of `decreases m when C`, in a function that declares `RunForever unless C` | `decreases source.remaining() when Source: core.FiniteCursor` |
