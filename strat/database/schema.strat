@@ -12,6 +12,7 @@ let int64_bytes: UInt64 = 8
 let identifier_bytes: UInt64 = 16
 let sqlite_corrupt_code: Int32 = 11
 let sqlite_mismatch_code: Int32 = 20
+let incremental_auto_vacuum: Int64 = 2
 
 public type Stage =
   | Resolve
@@ -611,11 +612,6 @@ fn schema_digest() -> List[UInt8] {
   schema_digest_for(format_version: payload_format_version, schema_sql: create_schema_sql)
 }
 
-fn quoted_identifier(name: String) -> String {
-  let escaped = name.replace("\"", replacement: "\"\"")
-  "\"${escaped}\""
-}
-
 fn stored_schema_digest(transaction: mut sqlite.Database) -> Result[Option[List[UInt8]], sqlite.Error]
   uses RunForever
 {
@@ -634,20 +630,6 @@ fn stored_schema_digest(transaction: mut sqlite.Database) -> Result[Option[List[
   )
 }
 
-fn drop_every_table_in_transaction(transaction: mut sqlite.Database) -> Result[Unit, sqlite.Error]
-  uses RunForever
-{
-  let tables = query_all_checked(
-    mut transaction,
-    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    read: fn(row) { row_text(row, column: 0) },
-  )?
-  for table in tables {
-    mut transaction.execute_script("DROP TABLE ${quoted_identifier(table)}")?
-  }
-  Ok(Unit)
-}
-
 fn create_schema_in_transaction(transaction: mut sqlite.Database) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
@@ -662,30 +644,64 @@ fn create_schema_in_transaction(transaction: mut sqlite.Database) -> Result[Unit
   Ok(Unit)
 }
 
+type SchemaState = Empty | Current | Outdated
+
+fn read_auto_vacuum(database: mut sqlite.Database) -> Result[Option[Int64], sqlite.Error]
+  uses RunForever
+{
+  query_one_checked(mut database, sql: "PRAGMA auto_vacuum", read: fn(row) { row_int64(row, column: 0) })
+}
+
+fn read_schema_state(database: mut sqlite.Database) -> Result[SchemaState, sqlite.Error]
+  uses RunForever
+{
+  let has_tables = query_one_checked(
+    mut database,
+    sql: "SELECT name FROM sqlite_master WHERE type = 'table' LIMIT 1",
+    read: fn(row) { row_text(row, column: 0) },
+  )? is Some(_)
+  if !has_tables {
+    return Ok(SchemaState.Empty)
+  }
+  let auto_vacuum = read_auto_vacuum(mut database)?
+  let digest = mut database.read_transaction(fn(transaction) { stored_schema_digest(mut transaction) })?
+  if digest == Some(schema_digest()) && auto_vacuum == Some(incremental_auto_vacuum) {
+    Ok(SchemaState.Current)
+  } else {
+    Ok(SchemaState.Outdated)
+  }
+}
+
 fn initialize_schema(database: mut sqlite.Database) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  let expected_digest = schema_digest()
-  let is_current = mut database.read_transaction(fn(transaction) {
-    match stored_schema_digest(mut transaction)? {
-      Some(digest) => Ok(digest == expected_digest)
-      None => Ok(false)
-    }
-  })?
-  if is_current {
-    return mut database.execute_script("PRAGMA foreign_keys = ON;")
-  }
-  mut database.execute_script("PRAGMA foreign_keys = OFF; PRAGMA auto_vacuum = INCREMENTAL;")?
-  let schema_check = mut database.write_transaction(fn(transaction) {
-    match stored_schema_digest(mut transaction)? {
-      Some(digest) if digest == expected_digest => Ok(Unit)
-      _ => {
-        drop_every_table_in_transaction(mut transaction)?
-        create_schema_in_transaction(mut transaction)
+  match read_schema_state(mut database)? {
+    Current => {}
+    Empty => {
+      mut database.execute_script("PRAGMA auto_vacuum = INCREMENTAL;")?
+      if read_auto_vacuum(mut database)? != Some(incremental_auto_vacuum) {
+        mut database.execute_script("VACUUM;")?
       }
+      mut database.write_transaction(fn(transaction) {
+        if stored_schema_digest(mut transaction)? is None {
+          create_schema_in_transaction(mut transaction)?
+        }
+        Ok(Unit)
+      })?
     }
-  })
-  let enable_foreign_keys = mut database.execute_script("PRAGMA foreign_keys = ON;")
-  schema_check?
-  enable_foreign_keys
+    Outdated => return Err(mismatch_error("the code database was written with another schema"))
+  }
+  mut database.execute_script("PRAGMA foreign_keys = ON;")
+}
+
+public fn name_database_file() -> String {
+  let digest = schema_digest()
+  var name = "code-"
+  for index in 0..8 {
+    if index < digest.length() {
+      mut name.push(digest[index].format(radix: 16, minimum_digits: 2))
+    }
+  }
+  mut name.push(".sqlite")
+  name
 }
