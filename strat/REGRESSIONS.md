@@ -79,13 +79,6 @@ However, stage1 also rejects the valid generic function `measure[Item: Holds]` w
 
 - `stage0/test/prover_tests.ml:396`
 
-### Size-change bounds across boolean locals
-
-Size-change analysis in `strat/prover/size_change/summarize.strat` preserves pattern bindings inside loops, but `walk_expr` immediately joins the true and false states of short-circuit connectives (`let ready = flag && { next = own inner; true }`).
-`State` tracks no per-local condition outcomes, so a recursive call guarded by `if ready` loses the `next < node` relation and fails with `prover.termination`.
-
-- `stage0/test/size_change_tests.ml:512`
-
 ## Pass architecture and missing infrastructure
 
 ### Whole-package frontend error barriers
@@ -210,6 +203,7 @@ For a `mut` parameter whose `ensures` fails in one branch of a final `if`, `veri
 `strat/prover/core/prover.strat` deduplicates failures by `(location, instance, obligation)`.
 Identical failures at distinct source locations on different paths (such as two `items[index]` expressions in the branches of an `if`) therefore emit separate diagnostics.
 The two concurrent early-exit postcondition tests currently emit one `prover.ensures` only because the `ensures`-span bug above collapses both `return` statements onto `postcondition.origin`; fixing return spans will expose the same deduplication gap there.
+The probe "concurrent branches with early exits may both run" states the claim of `5626`; a fix of the return spans must fix this deduplication too, or the probe fails.
 
 - `stage0/test/prover_tests.ml:3631`, `5290`, `5626`
 
@@ -228,7 +222,7 @@ Each entry stays here until a stage1 test covers it.
 | Mutually recursive inductive laws | Both derived `Ordered` and `Hash` fixtures prove without stack overflow after `#2243` and `#2292` | `prover_tests.ml:289`, `328` |
 | Circular proof and law detection | `#2243` detects circular restated clauses, circular law proofs (derived impl, function value, generic impl, subtrait), and circular mutually parameterized invariants (`Alternating` is circular in stage0); `prover_tests.ml:401` omits the secondary `prover.law` | `prover_tests.ml:276`, `382`, `388`, `401`, `478`, `800` |
 | Non-returning calls in specifications and lambdas | `#2243` withholds postconditions and axioms of aborting or non-returning callees and isolates uncalled lambda bodies | `prover_tests.ml:1980`, `1983`, `2026`, `2039`, `2060` |
-| Conditional loop cost and match-guard mutations | `#2243` proves conditional loop costs (with wording `"may not be preserved"`) and propagates earlier match-guard mutations to later arms | `prover_tests.ml:869`, `1493` |
+| Conditional loop cost | `#2243` proves conditional loop costs (with wording `"may not be preserved"`) | `prover_tests.ml:869` |
 | Derived methods without `patterns.unreachable_arm` | Commit `5f7e624d3` removed unreachable arms from derived `Encode` law proofs; all three fixtures prove | `prover_tests.ml:325`, `3561`, `5272` |
 | Escaping view of a `mut` parameter | Stage1 omits the `view List` type suggestion and advises accepting a `view` parameter (shorter wording than stage0, matching its read-only sibling probes) | `ownership_tests.ml:325` |
 | Codegen conditional-`uses` copies and `#line` directives | Conditional-`uses` specialization works (earlier probes matched `strat_runtime_panic` in the C preamble), and `#2027` fixed per-statement `#line` directives and relative `SitePosition.Node` (`source_tests.ml:225` and `247` use `"Truss"` in stage0's test names) | `codegen/source_tests.ml:225`, `247`, `287`, `304`, `368` |

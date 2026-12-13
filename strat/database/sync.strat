@@ -2,6 +2,14 @@ use standard.sqlite
 use support.language
 use type_checker.names
 
+public type ImplLink(
+  trait_id: names.DefinitionId,
+  for_type_id: names.DefinitionId,
+  is_home: Bool,
+  is_system: Bool = false,
+)
+  derives Equal
+
 public type DeclarationInput(
   definition_id: names.DefinitionId,
   module: String,
@@ -11,6 +19,10 @@ public type DeclarationInput(
   is_synthesized: Bool = false,
   text_hash: Option[List[UInt8]] = None,
   interface_text_hash: Option[List[UInt8]] = None,
+  positions: Option[List[UInt8]] = None,
+  declared: List[UInt8],
+  owner: Option[names.DefinitionId] = None,
+  impl_link: Option[ImplLink] = None,
 )
   derives Equal
 
@@ -22,14 +34,6 @@ public type FileInput(
   source: String,
   imports: Option[List[UInt8]],
   declarations: List[DeclarationInput],
-)
-  derives Equal
-
-public type PackageSyncSummary(
-  changed_files: UInt64,
-  removed_files: UInt64,
-  unchanged_files: UInt64,
-  changed_file_ids: List[names.FileId] = [],
 )
   derives Equal
 
@@ -49,6 +53,8 @@ type ExistingDeclarationRow(
   is_synthesized: Bool,
   text_hash: Option[List[UInt8]],
   interface_text_hash: Option[List[UInt8]],
+  owner: Option[names.DefinitionId],
+  impl_link: Option[ImplLink],
 )
 
 type StructuralInvalidations(
@@ -153,6 +159,9 @@ fn remove_file_in_tx(
   Ok(Unit)
 }
 
+let existing_declaration_columns: String =
+  "def_id, module, kind, container_id, visibility, is_synthesized, text_hash, interface_text_hash, owner_id, impl_trait_id, impl_for_type_id, impl_is_home, impl_is_system"
+
 fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationRow, sqlite.Error] {
   let definition_id = row_definition_id(row, column: 0)?
   let module = row_text(row, column: 1)?
@@ -162,6 +171,15 @@ fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationR
   let is_synthesized = row_int64(row, column: 5)? != 0
   let text_hash = row_optional_blob(row, column: 6)?
   let interface_text_hash = row_optional_blob(row, column: 7)?
+  let owner = row_optional_definition_id(row, column: 8)?
+  let impl_trait_id = row_optional_definition_id(row, column: 9)?
+  let impl_for_type_id = row_optional_definition_id(row, column: 10)?
+  let is_home = row_int64(row, column: 11)? != 0
+  let is_system = row_int64(row, column: 12)? != 0
+  let impl_link = match impl_trait_id, impl_for_type_id {
+    Some(trait_id), Some(for_type_id) => Some(ImplLink(trait_id, for_type_id, is_home, is_system))
+    _, _ => None
+  }
   Ok(ExistingDeclarationRow(
     definition_id,
     own module,
@@ -171,7 +189,47 @@ fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationR
     is_synthesized,
     own text_hash,
     own interface_text_hash,
+    owner,
+    impl_link,
   ))
+}
+
+fn ExistingDeclarationRow.has_links_of(self, declaration: DeclarationInput) -> Bool {
+  self.owner == declaration.owner && self.impl_link == declaration.impl_link
+}
+
+fn write_links_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  declaration: DeclarationInput,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let trait_value, for_type_value, is_home, is_system = match declaration.impl_link {
+    Some(link) => (definition_id_value(link.trait_id), definition_id_value(link.for_type_id), link.is_home, link.is_system)
+    None => (sqlite.Value.Null, sqlite.Value.Null, false, false)
+  }
+  let _ = mut transaction.execute(
+    """
+    UPDATE declaration
+    SET owner_id = ?1,
+        impl_trait_id = ?2,
+        impl_for_type_id = ?3,
+        impl_is_home = ?4,
+        impl_is_system = ?5
+    WHERE package_id = ?6 AND def_id = ?7
+    """,
+    arguments: [
+      optional_definition_id_value(declaration.owner),
+      own trait_value,
+      own for_type_value,
+      sqlite.Value.Integer(value: if is_home { 1 } else { 0 }),
+      sqlite.Value.Integer(value: if is_system { 1 } else { 0 }),
+      sqlite.Value.Integer(value: package_id.to_signed_bits()),
+      definition_id_value(declaration.definition_id),
+    ],
+  )?
+  Ok(Unit)
 }
 
 fn sync_file_in_tx(
@@ -179,7 +237,7 @@ fn sync_file_in_tx(
   package_id: UInt64,
   file_input: FileInput,
   invalidations: mut StructuralInvalidations,
-) -> Result[Bool, sqlite.Error]
+) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   let pkg_arg = sqlite.Value.Integer(value: package_id.to_signed_bits())
@@ -197,51 +255,52 @@ fn sync_file_in_tx(
     },
   )?
 
-  if existing_file is Some(stored_file)
+  let is_file_unchanged = existing_file is Some(stored_file)
     && stored_file.source_hash == file_input.source_hash
     && stored_file.module == file_input.module
     && stored_file.path == file_input.path
-  {
-    return Ok(false)
-  }
 
-  let imports_changed = match existing_file {
-    None => {
-      let _ = mut transaction.execute(
-        "INSERT INTO file (package_id, file_id, module, path, source_hash, source, imports) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        arguments: [
-          pkg_arg.copy(),
-          file_arg.copy(),
-          sqlite.Value.Text(value: file_input.module.copy()),
-          sqlite.Value.Text(value: file_input.path.copy()),
-          sqlite.Value.Blob(value: file_input.source_hash.copy()),
-          sqlite.Value.Text(value: file_input.source.copy()),
-          optional_blob_value(file_input.imports),
-        ],
-      )?
-      false
-    }
-    Some(stored_file) => {
-      let did_imports_change = stored_file.imports != file_input.imports
-      let _ = mut transaction.execute(
-        "UPDATE file SET module = ?1, path = ?2, source_hash = ?3, source = ?4, imports = ?5 WHERE package_id = ?6 AND file_id = ?7",
-        arguments: [
-          sqlite.Value.Text(value: file_input.module.copy()),
-          sqlite.Value.Text(value: file_input.path.copy()),
-          sqlite.Value.Blob(value: file_input.source_hash.copy()),
-          sqlite.Value.Text(value: file_input.source.copy()),
-          optional_blob_value(file_input.imports),
-          pkg_arg.copy(),
-          file_arg.copy(),
-        ],
-      )?
-      did_imports_change
+  let imports_changed = if is_file_unchanged {
+    false
+  } else {
+    match existing_file {
+      None => {
+        let _ = mut transaction.execute(
+          "INSERT INTO file (package_id, file_id, module, path, source_hash, source, imports) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+          arguments: [
+            pkg_arg.copy(),
+            file_arg.copy(),
+            sqlite.Value.Text(value: file_input.module.copy()),
+            sqlite.Value.Text(value: file_input.path.copy()),
+            sqlite.Value.Blob(value: file_input.source_hash.copy()),
+            sqlite.Value.Text(value: file_input.source.copy()),
+            optional_blob_value(file_input.imports),
+          ],
+        )?
+        false
+      }
+      Some(stored_file) => {
+        let did_imports_change = stored_file.imports != file_input.imports
+        let _ = mut transaction.execute(
+          "UPDATE file SET module = ?1, path = ?2, source_hash = ?3, source = ?4, imports = ?5 WHERE package_id = ?6 AND file_id = ?7",
+          arguments: [
+            sqlite.Value.Text(value: file_input.module.copy()),
+            sqlite.Value.Text(value: file_input.path.copy()),
+            sqlite.Value.Blob(value: file_input.source_hash.copy()),
+            sqlite.Value.Text(value: file_input.source.copy()),
+            optional_blob_value(file_input.imports),
+            pkg_arg.copy(),
+            file_arg.copy(),
+          ],
+        )?
+        did_imports_change
+      }
     }
   }
 
   let existing_rows = query_all_checked(
     mut transaction,
-    sql: "SELECT def_id, module, kind, container_id, visibility, is_synthesized, text_hash, interface_text_hash FROM declaration WHERE package_id = ?1 AND file_id = ?2",
+    sql: "SELECT ${existing_declaration_columns} FROM declaration WHERE package_id = ?1 AND file_id = ?2",
     arguments: [pkg_arg.copy(), file_arg.copy()],
     read: read_existing_declaration_row,
   )?
@@ -279,7 +338,7 @@ fn sync_file_in_tx(
     let definition_id = declaration.definition_id
     let def_arg = definition_id_value(definition_id)
     let is_synthesized_flag: Int64 = if declaration.is_synthesized { 1 } else { 0 }
-    match existing_by_def.get(definition_id) {
+    let has_stored_links = match existing_by_def.get(definition_id) {
       Some(stored) => {
         if stored.visibility != declaration.visibility {
           record_visibility_change(mut invalidations, module: declaration.module, visibility: stored.visibility)
@@ -322,11 +381,12 @@ fn sync_file_in_tx(
             keeps_interface: keeps_interface,
           )?
         }
+        stored.has_links_of(declaration)
       }
       None => {
         let moved_row = query_one_checked(
           mut transaction,
-          sql: "SELECT def_id, module, kind, container_id, visibility, is_synthesized, text_hash, interface_text_hash FROM declaration WHERE package_id = ?1 AND def_id = ?2",
+          sql: "SELECT ${existing_declaration_columns} FROM declaration WHERE package_id = ?1 AND def_id = ?2",
           arguments: [pkg_arg.copy(), def_arg.copy()],
           read: read_existing_declaration_row,
         )?
@@ -367,6 +427,7 @@ fn sync_file_in_tx(
               DirtyDeclarations.Declaration(package_id, definition_id),
               stage: Stage.Resolve,
             )?
+            stored.has_links_of(declaration)
           }
           None => {
             let _ = mut transaction.execute(
@@ -406,24 +467,91 @@ fn sync_file_in_tx(
               kind: declaration.kind,
               visibility: declaration.visibility,
             )
+            declaration.owner is None && declaration.impl_link is None
           }
         }
       }
     }
+    if !has_stored_links {
+      write_links_in_tx(mut transaction, package_id, declaration)?
+    }
+  }
+
+  for declaration in file_input.declarations {
+    write_positions_in_tx(mut transaction, package_id, declaration.definition_id, declaration.positions)?
+    write_declared_in_tx(mut transaction, package_id, declaration.definition_id, declaration.declared)?
   }
 
   if imports_changed {
     mark_dirty_in_tx(mut transaction, DirtyDeclarations.InFile(package_id, file_id: file_input.file_id), stage: Stage.Resolve)?
   }
 
-  Ok(true)
+  Ok(Unit)
+}
+
+fn write_positions_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+  positions: Option[List[UInt8]],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let pkg_arg = sqlite.Value.Integer(value: package_id.to_signed_bits())
+  let def_arg = definition_id_value(definition_id)
+  match positions {
+    Some(encoded) => {
+      let _ = mut transaction.execute(
+        """
+        INSERT INTO declaration_positions (package_id, def_id, positions)
+        SELECT package_id, def_id, ?1 FROM declaration WHERE package_id = ?2 AND def_id = ?3
+        ON CONFLICT (package_id, def_id) DO UPDATE SET positions = excluded.positions
+        WHERE declaration_positions.positions IS NOT excluded.positions
+        """,
+        arguments: [sqlite.Value.Blob(value: encoded.copy()), own pkg_arg, own def_arg],
+      )?
+    }
+    None => {
+      let _ = mut transaction.execute(
+        "DELETE FROM declaration_positions WHERE package_id = ?1 AND def_id = ?2",
+        arguments: [own pkg_arg, own def_arg],
+      )?
+    }
+  }
+  Ok(Unit)
+}
+
+fn write_declared_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+  declared: List[UInt8],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let _ = mut transaction.execute(
+    """
+    INSERT INTO declaration_declared (package_id, def_id, declared)
+    SELECT package_id, def_id, ?1 FROM declaration WHERE package_id = ?2 AND def_id = ?3
+    ON CONFLICT (package_id, def_id) DO UPDATE SET declared = excluded.declared
+    WHERE declaration_declared.declared IS NOT excluded.declared
+    """,
+    arguments: [
+      sqlite.Value.Blob(value: declared.copy()),
+      sqlite.Value.Integer(value: package_id.to_signed_bits()),
+      definition_id_value(definition_id),
+    ],
+  )?
+  Ok(Unit)
 }
 
 public fn Store.sync_package_files(
   mut self,
   package_id: UInt64,
   files: List[FileInput],
-) -> Result[PackageSyncSummary, sqlite.Error]
+  symbol_hashes: PackageSymbolHashes,
+  content_identity: PackageContentIdentity,
+) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   mut self.database.write_transaction(fn(transaction) {
@@ -438,45 +566,24 @@ public fn Store.sync_package_files(
       mut incoming_file_ids.insert(file.file_id)
     }
     var invalidations = empty_invalidations()
-    var removed_files: UInt64 = 0
-    for index in 0..existing_files.length()
-      invariant removed_files <= index
-    {
-      let existing_file_id = existing_files[index]
+    for existing_file_id in existing_files {
       if !incoming_file_ids.contains(existing_file_id) {
         remove_file_in_tx(mut transaction, package_id, file_id: existing_file_id, invalidations: mut invalidations)?
-        removed_files += 1
       }
     }
-
-    var changed_files: UInt64 = 0
-    var unchanged_files: UInt64 = 0
-    var changed_file_ids: List[names.FileId] = []
-    for index in 0..files.length()
-      invariant changed_files + unchanged_files == index
-    {
-      let file_input = files[index]
-      let changed = sync_file_in_tx(
-        mut transaction,
-        package_id,
-        file_input: file_input,
-        invalidations: mut invalidations,
-      )?
-      if changed {
-        changed_files += 1
-        mut changed_file_ids.push(file_input.file_id)
-      } else {
-        unchanged_files += 1
-      }
+    for file_input in files {
+      sync_file_in_tx(mut transaction, package_id, file_input: file_input, invalidations: mut invalidations)?
     }
 
-    if changed_files > 0 || removed_files > 0 {
-      let _ = mut transaction.execute(
-        "UPDATE package SET dependency_symbols_hash = NULL, symbols_hash = NULL, content_key = NULL WHERE id = ?1",
-        arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-      )?
-    }
     apply_structural_invalidations_in_tx(mut transaction, package_id, invalidations)?
-    Ok(PackageSyncSummary(changed_files, removed_files, unchanged_files, own changed_file_ids))
+    let _ = mut transaction.execute(
+      "UPDATE package SET dependency_symbols_hash = ?1, symbols_hash = ?2 WHERE id = ?3",
+      arguments: [
+        sqlite.Value.Blob(value: symbol_hashes.dependency_symbols_hash.copy()),
+        sqlite.Value.Blob(value: symbol_hashes.symbols_hash.copy()),
+        sqlite.Value.Integer(value: package_id.to_signed_bits()),
+      ],
+    )?
+    publish_package_content_in_tx(mut transaction, package_id, content_identity)
   })
 }

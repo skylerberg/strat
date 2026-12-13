@@ -220,27 +220,33 @@ tests each `strat` block of the Markdown documents at the root of the
 repository as a package of its own. Do not repeat it on the development
 machine, which every session shares.
 
-Before you push, run only these, with the installed release of `strat`:
+Before you push, run only these, from the root of the repository, with the
+installed release of `strat`. `strat` uses the standard library installed
+beside it unless `STRAT_STANDARD` names another, so each command names the
+standard library that CI gives it:
 
 1. For a change under `standard/`, `strat test --standard --skip-proofs`
-   with the directories of the modules that the change edits:
-   `strat test --standard --skip-proofs standard/json` for a change in
-   `standard/json`. It checks the standard library and runs the tests of
-   those modules. The compiler proves the standard library only as a
-   whole, so CI proves it.
-2. For a change under `strat/`, `strat test` of each package
-   that the change edits, other than `probes`:
-   `strat test -C strat/lexer` for a change in the lexer.
-   `strat test` checks and proves the package, then builds and runs its
-   tests.
-3. For a change to a tool, `strat test` of the tool:
-   `strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
-4. For a change to a `strat` block of a document, from the root of the
-   repository, `strat run -C tools/strat-doctest -- *.md` and then
-   `strat test -C _build/doctest`. The first writes each block as the
-   `main.strat` of a package named after its document and the line of its
-   opening fence. A diagnostic at line N of `guide_line_129/main.strat` is
-   at line 129 + N of GUIDE.md.
+   with the directories of the modules that the change edits, and the
+   checkout's standard library:
+   `STRAT_STANDARD=standard strat test --standard --skip-proofs standard/json`
+   for a change in `standard/json`. It checks the standard library and runs
+   the tests of those modules. The compiler proves the standard library only
+   as a whole, so CI proves it.
+2. For a change under `strat/`, `strat test` of each package that the change
+   edits, other than `probes`, with the release's standard library:
+   `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
+   for a change in the lexer. `strat test` checks and proves the package,
+   then builds and runs its tests. The tests of the driver load the standard
+   library from disk, and a test program has no standard library beside it.
+3. For a change to a tool, `strat test` of the tool, with the release's
+   standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
+   strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
+4. For a change to a `strat` block of a document,
+   `strat run -C tools/strat-doctest -- *.md` and then
+   `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
+   each block as the `main.strat` of a package named after its document and
+   the line of its opening fence. A diagnostic at line N of
+   `guide_line_129/main.strat` is at line 129 + N of GUIDE.md.
 
 If the change needs a feature that the release lacks, build the compiler
 as [README.md](README.md) describes and run its tests with that compiler.
@@ -285,7 +291,7 @@ shares the database.
 
 | Results of | Keyed by |
 |---|---|
-| The standard library | The compiler version and the library's source |
+| The standard library | The compiler version, the library's source, and whether a check of the source or an import of the release's archive stored it |
 | Any other package | The compiler version, the project's root, and the package's name |
 
 The compiler version is the path, size, and modification time of the
