@@ -2378,7 +2378,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
 | `environment` | `FixedEnvironment`, platform/architecture/standard directories |
 | `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
-| `graph` | `strongly_connected_components` of the directed graph reachable from a list of roots |
+| `graph` | `reachable`, `shortest_paths`, and `strongly_connected_components` from a list of roots, over a `successors` function (`uses RunForever`, since its graph may be infinite) or a finite `Graph` (terminates) |
 | `html` | `Html` template, escaping, sanitizing |
 | `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
 | `json` | JSON parse/encode/decode, `json.Value` template |
