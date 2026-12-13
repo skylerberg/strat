@@ -125,7 +125,8 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 - **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
   discard explicitly). `strat-lint` reports unused variables, parameters,
   imports, definitions, fields, capabilities, dependencies, unmodified
-  `modifies` entries, unreachable code, and unreachable pattern arms.
+  `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
+  holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
 Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
@@ -881,12 +882,11 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** acts as a typed hole (expression, body, or type definition) that
   passes `strat check` so you can build top-down or debug a proof temporarily.
-  The summary of `strat check` counts the holes, and `strat check --holes`
-  lists each one: a value's type and the bindings in scope, or a proof's goal,
-  its `ensures` to prove and its `requires` to assume. Tests reaching a `todo`
-  (or an unfinished constant) report *incomplete*. `strat build` rejects any
-  program whose `main` reaches a `todo` (including inside a `proof` or
-  `theorem`).
+  The `hole` lint of `strat-lint` reports each one: a value's type and the
+  bindings in scope, or a proof's goal, its `ensures` to prove and its
+  `requires` to assume. Tests reaching a `todo` (or an unfinished constant)
+  report *incomplete*. `strat build` rejects any program whose `main` reaches a
+  `todo` (including inside a `proof` or `theorem`).
 - **`echo expression`** prints debug output for any type with source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
@@ -2329,7 +2329,7 @@ From tightest to loosest binding:
 | Command | Effect |
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
-| `strat check [--holes]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors; count the `todo` holes (`--holes` lists each with its type or goal and the bindings in scope) |
+| `strat check` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
 | `strat run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
 | `strat build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
