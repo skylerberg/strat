@@ -5,12 +5,6 @@ use type_checker.interface_diagnostics
 use type_checker.names
 use type_checker.types
 
-public type EvidenceUse(
-  impl_definition: names.DefinitionId,
-  impl_interface: types.ImplInterface,
-  used_capabilities: types.CapabilitySet,
-)
-
 public type GrantRequirement(
   origin: source.NodeId,
   granted: interface_diagnostics.Granted,
@@ -21,14 +15,20 @@ public type GrantRequirement(
 public type GrantUse(dependency: path.Package, capability_definition: names.DefinitionId)
   derives Equal, Hash
 
-fn find_visible_capability(
+fn resolve_capability(
   symbol_table: names.SymbolTable,
   package_graph: names.PackageGraph,
   declaration_table: names.DeclarationTable,
   package: path.Package,
-  module_path: path.ModulePath,
-  name: String,
+  granted_capability: grant.Capability,
 ) -> Option[names.DefinitionId] {
+  let (module_path, name) = match granted_capability {
+    Prelude(name) => (grant.prelude_capability_module(), name.copy())
+    FullPath(module_path, name) => match package_graph.split_module(module_path) {
+      Some(capability_module) => (own capability_module, name.copy())
+      None => return None
+    }
+  }
   let root_module = path.ModulePath(package: package.copy(), modules: [])
   if !names.is_visible_module(symbol_table, package_graph, from: root_module, module_path: module_path) {
     return None
@@ -38,38 +38,6 @@ fn find_visible_capability(
       && names.is_visible_to_package(package, module_path, entry.visibility) =>
       declaration_table.find_id(path.ItemPath.Top(module_path: module_path.copy(), name: name.copy()))
     _ => None
-  }
-}
-
-fn resolve_capability(
-  symbol_table: names.SymbolTable,
-  package_graph: names.PackageGraph,
-  declaration_table: names.DeclarationTable,
-  package: path.Package,
-  granted_capability: grant.Capability,
-) -> Option[names.DefinitionId] {
-  match granted_capability {
-    Prelude(name) =>
-      find_visible_capability(
-        symbol_table,
-        package_graph,
-        declaration_table,
-        package,
-        module_path: grant.prelude_capability_module(),
-        name: name,
-      )
-    FullPath(module_path, name) => match package_graph.split_module(module_path) {
-      Some(capability_module) =>
-        find_visible_capability(
-          symbol_table,
-          package_graph,
-          declaration_table,
-          package,
-          module_path: capability_module,
-          name: name,
-        )
-      None => None
-    }
   }
 }
 
@@ -119,21 +87,6 @@ public fn list_grant_uses(
   grant_uses
 }
 
-fn list_missing_grants(
-  table: InterfaceTable,
-  package: path.Package,
-  dependency: path.Package,
-  used_capabilities: types.CapabilitySet,
-) -> List[names.DefinitionId] {
-  let granted = match table.find_grant(package, dependency) {
-    Some(found) => found.capabilities.copy()
-    None => []
-  }
-  list_grant_uses(package, dependency, used_capabilities)
-    .map(fn(grant_use) { grant_use.capability_definition })
-    .filter(fn(definition) { !granted.contains(definition) })
-}
-
 internal fn list_missing_grant_diagnostics(
   table: InterfaceTable,
   package: path.Package,
@@ -141,99 +94,106 @@ internal fn list_missing_grant_diagnostics(
 ) -> List[interface_diagnostics.InterfaceDiagnostic] {
   var diagnostics: List[interface_diagnostics.InterfaceDiagnostic] = []
   for requirement in requirements {
-    for capability_definition in list_missing_grants(table, package, requirement.dependency, requirement.used_capabilities) {
-      mut diagnostics.push(
-        interface_diagnostics.InterfaceDiagnostic.NotGranted(
-          origin: requirement.origin,
-          granted: requirement.granted.copy(),
-          package: requirement.dependency.copy(),
-          capability_definition: capability_definition,
-        ),
-      )
+    if !needs_grant(package, requirement.dependency) {
+      continue
+    }
+    let grant_entry = table.find_grant(package, requirement.dependency)
+    for item in types.list_uses(requirement.used_capabilities) {
+      let capability_definition = match item.base {
+        BuiltIn(builtin) => Some(names.make_builtin_capability_id(builtin))
+        Capability(definition) => Some(definition)
+        CapabilityParameter(_)
+        | CapabilityProjection(..)
+        | CapabilityVariable(_) => None
+      }
+      if capability_definition is Some(definition) {
+        let is_granted = match grant_entry {
+          Some(entry) => entry.capabilities.contains(definition)
+          None => false
+        }
+        if !is_granted {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.NotGranted(
+              origin: requirement.origin,
+              granted: requirement.granted.copy(),
+              package: requirement.dependency.copy(),
+              capability_definition: definition,
+            ),
+          )
+        }
+      }
     }
   }
   diagnostics
 }
 
-internal fn list_evidence_uses(
+internal fn collect_evidence_grant_requirements(
   table: InterfaceTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   bounds: Bounds,
+  origin: source.NodeId,
   evidence: Solution,
-) -> List[EvidenceUse]
+  requirements: mut List[GrantRequirement],
+)
   uses Panic, RunForever
 {
   match evidence {
     Evidence(Impl(impl: impl_definition, substitution))
     | Evidence(DerivedForView(viewed_impl: impl_definition, substitution)) =>
-      match find_impl_interface(table, impl_definition) {
-        Some(impl_interface) => {
-          var collected_uses = impl_interface.uses.copy()
-          for method_name in impl_interface.impl_methods {
-            if member_table.find_method(owner: impl_definition, name: method_name) is Some(method) {
-              if find_signature(table, declaration_table, member_table, method) is Some(signature) {
-                collected_uses = types.union_capabilities(own collected_uses, signature.uses)
-              }
+      if find_impl_interface(table, impl_definition) is Some(impl_interface) {
+        var collected_uses = impl_interface.uses.copy()
+        for method_name in impl_interface.impl_methods {
+          if member_table.find_method(owner: impl_definition, name: method_name) is Some(method) {
+            if table.find_merged_signature(method) is Some(signature) {
+              collected_uses = types.union_capabilities(own collected_uses, signature.uses)
             }
           }
-          var result: List[EvidenceUse] = [
-            EvidenceUse(
-              impl_definition: impl_definition,
-              impl_interface: impl_interface.copy(),
-              used_capabilities: own collected_uses,
-            ),
-          ]
-          for required in list_required_bounds_of_parameters(impl_interface.impl_generics, substitution) {
-            if
-              find_evidence(
-                table,
-                bounds,
-                type_value: required.argument,
-                wanted: required.bound,
-              ) is Some(nested)
-            {
-              mut result.append(list_evidence_uses(table, declaration_table, member_table, bounds, nested))
-            }
-          }
-          result
         }
-        None => []
+        mut requirements.push(
+          GrantRequirement(
+            origin: origin,
+            granted: interface_diagnostics.Granted.ImplementedMethod(
+              implements: impl_interface.trait.copy(),
+              for_type: impl_interface.for_type.copy(),
+            ),
+            dependency: declaration_table.locate_package(impl_definition).copy(),
+            used_capabilities: own collected_uses,
+          ),
+        )
+        for required in list_required_bounds_of_parameters(impl_interface.impl_generics, substitution) {
+          if
+            find_evidence(
+              table,
+              bounds,
+              type_value: required.argument,
+              wanted: required.bound,
+            ) is Some(nested)
+          {
+            collect_evidence_grant_requirements(
+              table,
+              declaration_table,
+              member_table,
+              bounds,
+              origin,
+              nested,
+              mut requirements,
+            )
+          }
+        }
       }
-    Evidence(DerivedForTuple(element_evidences, ..)) => {
-      var collected: List[EvidenceUse] = []
+    Evidence(DerivedForTuple(element_evidences, ..)) =>
       for element_evidence in element_evidences {
-        let nested = list_evidence_uses(
+        collect_evidence_grant_requirements(
           table,
           declaration_table,
           member_table,
           bounds,
+          origin,
           Solution.Evidence(element_evidence.copy()),
+          mut requirements,
         )
-        mut collected.append(own nested)
       }
-      collected
-    }
-    _ => []
+    _ => {}
   }
-}
-
-internal fn list_evidence_grant_requirements(
-  declaration_table: names.DeclarationTable,
-  origin: source.NodeId,
-  evidence_uses: List[EvidenceUse],
-) -> List[GrantRequirement]
-  uses Panic
-{
-  evidence_uses.map(fn(entry) {
-    GrantRequirement(
-      origin: origin,
-      granted: interface_diagnostics.Granted.ImplementedMethod(
-        implements: entry.impl_interface.trait.copy(),
-        for_type: entry.impl_interface.for_type.copy(),
-      ),
-      dependency: declaration_table.locate_package(entry.impl_definition).copy(),
-      used_capabilities: entry.used_capabilities.copy(),
-    )
-  })
 }

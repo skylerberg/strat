@@ -114,8 +114,7 @@ main.strat:3:3: error[capabilities.not_available]: This call uses `Console`, whi
 1 error
 ```
 
-Any error (including a failed proof) stops `run`, `test`, and `build`; warnings
-do not.
+Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 ### Variables, constants, and naming
 
@@ -123,8 +122,11 @@ do not.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
   variants, traits, and capabilities use `UpperCamelCase`.
 - **No shadowing:** redeclaring a name already in scope is an error.
-- **Unused variables** produce a warning (use `_` to ignore). **Unused non-`Unit`
-  expression values** are errors (use `let _ = expr` to discard explicitly).
+- **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
+  discard explicitly). `strat-lint` reports unused variables, parameters,
+  imports, definitions, fields, capabilities, dependencies, unmodified
+  `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
+  holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
 Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
@@ -265,14 +267,6 @@ test "caller with Panic" uses Panic {
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
   matter.
-- **Unused parameters** produce a warning: remove the parameter, and its
-  argument from each call. A parameter that a clause or a `proof` block reads
-  is used. A parameter whose only reads pass it unchanged to its own position
-  in a call of the same function is unused. The warning skips `self`, `main`,
-  the methods of traits and `impl`s, and a function named as a value, since
-  something other than the function fixes each of their signatures. It also
-  skips a function that holds a `todo`, whose unfinished part may read the
-  parameter.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
@@ -802,14 +796,30 @@ test "loop invariants" {
 using `RunForever` cannot declare a `time` cost and cannot be called in
 specifications.
 
-| Construct | Termination measure |
+A loop terminates when its measure strictly decreases on each iteration:
+
+| Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
 | `for` loop over a `core.FiniteCursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
-| Structural recursion on a subvalue (`Expression.evaluate`) | Shrinking parameter |
-| Loop or recursive function with `decreases m` | Non-negative integer `m` strictly decreasing each step |
-| Generic loop or function with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+| Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
+| Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+
+Recursion terminates by size-change termination: at each recursive call, the
+prover relates the callee's sizes to the caller's sizes on entry, and every
+cycle of calls must strictly decrease some size without letting it grow on
+the rest of the cycle. A function's sizes are:
+
+| Size | Example |
+|---|---|
+| A parameter, which is larger than each part of it: a field, an element, a value stored in a `Map`, or a shorter slice | `Expression.evaluate` on a subexpression, `total(items[1..])` |
+| A parameter of a fixed-width integer type | `count_down(n - 1)` |
+| Each measure of `decreases m, n`, a non-negative integer | `decreases nesting_limit - depth` |
+| Each measure of `decreases m when C`, in a function that declares `RunForever unless C` | `decreases source.remaining() when Source: core.FiniteCursor` |
+
+The prover orders mutually recursive functions itself, so a call that keeps
+every size the same needs no measure as long as it is not part of a cycle.
 
 ```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64
@@ -872,12 +882,11 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** acts as a typed hole (expression, body, or type definition) that
   passes `strat check` so you can build top-down or debug a proof temporarily.
-  The summary of `strat check` counts the holes, and `strat check --holes`
-  lists each one: a value's type and the bindings in scope, or a proof's goal,
-  its `ensures` to prove and its `requires` to assume. Tests reaching a `todo`
-  (or an unfinished constant) report *incomplete*. `strat build` rejects any
-  program whose `main` reaches a `todo` (including inside a `proof` or
-  `theorem`).
+  The `hole` lint of `strat-lint` reports each one: a value's type and the
+  bindings in scope, or a proof's goal, its `ensures` to prove and its
+  `requires` to assume. Tests reaching a `todo` (or an unfinished constant)
+  report *incomplete*. `strat build` rejects any program whose `main` reaches a
+  `todo` (including inside a `proof` or `theorem`).
 - **`echo expression`** prints debug output for any type with source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
@@ -1055,7 +1064,7 @@ fn stamp(message: String) -> String
   "${Clock.now().unix_seconds()} ${message}"
 }
 
-test "providing fakes" uses RunForever {
+test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new()
   let size = provide mut disk, mut screen {
@@ -1068,9 +1077,6 @@ test "providing fakes" uses RunForever {
   assert (provide clock { stamp("started") }) == "1700000000 started"
 }
 ```
-
-`MemoryFiles` declares `uses RunForever` on its implementations, so tests
-providing it declare `uses RunForever` while remaining deterministic and cached.
 
 ### Handles
 
@@ -2323,7 +2329,7 @@ From tightest to loosest binding:
 | Command | Effect |
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
-| `strat check [--holes]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors; count the `todo` holes (`--holes` lists each with its type or goal and the bindings in scope) |
+| `strat check` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
 | `strat run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
 | `strat build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
@@ -2372,7 +2378,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
 | `environment` | `FixedEnvironment`, platform/architecture/standard directories |
 | `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
-| `graph` | `strongly_connected_components` of the directed graph reachable from a list of roots |
+| `graph` | `reachable`, `shortest_paths`, and `strongly_connected_components` from a list of roots, over a `successors` function (`uses RunForever`, since its graph may be infinite) or a finite `Graph` (terminates) |
 | `html` | `Html` template, escaping, sanitizing |
 | `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
 | `json` | JSON parse/encode/decode, `json.Value` template |
