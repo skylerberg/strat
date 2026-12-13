@@ -795,14 +795,30 @@ test "loop invariants" {
 using `RunForever` cannot declare a `time` cost and cannot be called in
 specifications.
 
-| Construct | Termination measure |
+A loop terminates when its measure strictly decreases on each iteration:
+
+| Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
 | `for` loop over a `core.FiniteCursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
-| Structural recursion on a subvalue (`Expression.evaluate`) | Shrinking parameter |
-| Loop or recursive function with `decreases m` | Non-negative integer `m` strictly decreasing each step |
-| Generic loop or function with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+| Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
+| Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+
+Recursion terminates by size-change termination: at each recursive call, the
+prover relates the callee's sizes to the caller's sizes on entry, and every
+cycle of calls must strictly decrease some size without letting it grow on
+the rest of the cycle. A function's sizes are:
+
+| Size | Example |
+|---|---|
+| A parameter, which a part of it is smaller than | `Expression.evaluate` on a subexpression |
+| A parameter of a fixed-width integer type | `count_down(n - 1)` |
+| Each measure of `decreases m, n`, a non-negative integer | `decreases nesting_limit - depth` |
+| Each measure of `decreases m when C`, in a function that declares `RunForever unless C` | `decreases source.remaining() when Source: core.FiniteCursor` |
+
+The prover orders mutually recursive functions itself, so a call that keeps
+every size the same needs no measure as long as it is not part of a cycle.
 
 ```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64

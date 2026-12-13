@@ -79,13 +79,6 @@ However, stage1 also rejects the valid generic function `measure[Item: Holds]` w
 
 - `stage0/test/prover_tests.ml:396`
 
-### Size-change bounds across boolean locals
-
-Size-change analysis in `strat/prover/size_change/summarize.strat` preserves pattern bindings inside loops, but `walk_expr` immediately joins the true and false states of short-circuit connectives (`let ready = flag && { next = own inner; true }`).
-`State` tracks no per-local condition outcomes, so a recursive call guarded by `if ready` loses the `next < node` relation and fails with `prover.termination`.
-
-- `stage0/test/size_change_tests.ml:512`
-
 ## Pass architecture and missing infrastructure
 
 ### Whole-package frontend error barriers
