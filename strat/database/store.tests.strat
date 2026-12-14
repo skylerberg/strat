@@ -107,6 +107,14 @@ fn Store.read_content_identity(mut self, package_id: UInt64) -> Result[PackageCo
   )
 }
 
+fn Store.list_package_file_stamps(mut self, package_id: UInt64) -> Result[List[FileStamp], sqlite.Error]
+  uses Panic, RunForever
+{
+  var snapshots = mut self.load_package_snapshots([package_id])?
+  let snapshot = mut snapshots.take(package_id).expect("missing package snapshot")
+  Ok(own snapshot.files)
+}
+
 fn sync_files(
   store: mut Store,
   package_id: UInt64,
@@ -571,6 +579,32 @@ fn sync_single_declaration(
   find_declaration_id(mut store, package_id, name: name)
 }
 
+fn definition_id_value(definition_id: names.DefinitionId) -> sqlite.Value {
+  sqlite.Value.Blob(value: encode_id_pair(definition_id.high, definition_id.low))
+}
+
+fn list_dependencies_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+) -> Result[List[DependencyEdge], sqlite.Error]
+  uses RunForever
+{
+  query_all_checked(
+    mut transaction,
+    sql: "SELECT target_def_id, depth FROM declaration_dependency WHERE dependent_package_id = ?1 AND dependent_def_id = ?2 ORDER BY target_def_id ASC",
+    arguments: [
+      sqlite.Value.Integer(value: package_id.to_signed_bits()),
+      definition_id_value(definition_id),
+    ],
+    read: fn(row) {
+      let target_id = row_definition_id(row, column: 0)?
+      let depth_bits = row_uint64(row, column: 1)?
+      Ok(DependencyEdge(target_id, depth: DependencyDepth(bits: depth_bits)))
+    },
+  )
+}
+
 fn Store.update_dependencies_batch(
   mut self,
   updates: List[DeclarationDependencies],
@@ -581,12 +615,7 @@ fn Store.update_dependencies_batch(
   if updates.is_empty() {
     return Ok(Unit)
   }
-  mut self.database.write_transaction(fn(transaction) {
-    for update in updates {
-      replace_dependencies_in_tx(mut transaction, update.package_id, update.definition_id, cleared, incoming: update.edges)?
-    }
-    Ok(Unit)
-  })
+  mut self.write_batch(fn() { persist_dependencies(updates, cleared.bits) })
 }
 
 fn set_dependencies(
@@ -1328,7 +1357,7 @@ test "lowered_hash early cutoff preserves test_result when unchanged and clears 
     lowered_hash: Some(bytes("dev-h1")),
     test_result: Some(bytes("dev-pass")),
   ))
-  assert mut store.list_profile_test_results(app.package_id, profile: Profile.Development).expect("dev test preserved") == [
+  assert mut store.list_profile_test_results([app.package_id], profile: Profile.Development).expect("dev test preserved") == [
     StageBlob(definition_id: test_id, blob: bytes("dev-pass")),
   ]
 
@@ -1341,7 +1370,7 @@ test "lowered_hash early cutoff preserves test_result when unchanged and clears 
     lowered_hash: Some(bytes("dev-h2")),
     test_result: None,
   ))
-  assert mut store.list_profile_test_results(app.package_id, profile: Profile.Development).expect("dev test cleared").is_empty()
+  assert mut store.list_profile_test_results([app.package_id], profile: Profile.Development).expect("dev test cleared").is_empty()
   assert find_profile_artifact(mut store, package_id: app.package_id, definition_id: test_id, profile: Profile.Release) == Some(ProfileArtifactRow(
     definition_id: test_id,
     lowered: bytes("rel-v1"),
@@ -1941,14 +1970,19 @@ test "list_clean_profile_artifacts includes Prove and NULL declarations and excl
   ]
 
   expect_sorted_stage_blobs(
-    actual: mut store.list_profile_test_results(app.package_id, profile: Profile.Development).expect("list test results"),
+    actual: mut store.list_profile_test_results([app.package_id], profile: Profile.Development).expect("list test results"),
     expected: [
       StageBlob(definition_id: proved_id, blob: bytes("tr-proved")),
       StageBlob(definition_id: mir_only_id, blob: bytes("tr-mir")),
     ],
   )
 
-  let hashes = mut store.list_package_interface_hashes(app.package_id).expect("list interface hashes")
+  var hashes: List[(names.DefinitionId, List[UInt8])] = []
+  for stamp in mut store.list_declaration_stamps([app.package_id]).expect("list declaration stamps") {
+    if own stamp.interface_hash is Some(hash) {
+      mut hashes.push((stamp.definition_id, own hash))
+    }
+  }
   expect_sorted_interface_hashes(
     actual: hashes,
     expected: [
@@ -3289,7 +3323,8 @@ test "an instantiation cycle uses the fresh root and the stored edge back to it"
   let app = sync_local(mut store, name: "app")
   let pair = write_checked_pair_without_core(mut store, app.package_id)
   let call = instantiation.Edge(target: pair.generic_id, grows: false)
-  let graph = mut store.load_instantiation_closure(
+  let stored = mut store.load_instantiations([app.package_id]).expect("load instantiations")
+  let graph = stored.closure(
     app.package_id,
     roots: [pair.plain_id],
     fresh: [pair.plain_id: [call]],
@@ -3308,7 +3343,8 @@ test "a fresh body without instantiations masks its stored edge"
   let call = instantiation.Edge(target: pair.generic_id, grows: false)
   var fresh = [pair.plain_id: [call]]
   mut fresh.insert(pair.generic_id, value: [])
-  let graph = mut store.load_instantiation_closure(
+  let stored = mut store.load_instantiations([app.package_id]).expect("load instantiations")
+  let graph = stored.closure(
     app.package_id,
     roots: [pair.plain_id],
     fresh: fresh,
@@ -3682,10 +3718,10 @@ test "list_declaration_closure expands dependencies, members, and active impls s
   assert from_handler_and_capability.contains(cap_impl_id)
   assert from_handler_and_capability.contains(system_cap_impl_id)
 
-  let modules = mut store.list_package_modules(lib.package_id).expect("list modules")
-  assert modules == ["lib.core", "lib.extra"]
+  let modules = mut store.list_package_modules([lib.package_id]).expect("list modules")
+  assert modules[lib.package_id].names == ["lib.core", "lib.extra"]
 
-  let top_core = mut store.list_module_top_level_declared(lib.package_id, modules: ["lib.core"]).expect("top level")
+  let top_core = mut store.list_module_top_level_declared([lib.package_id: ["lib.core"]]).expect("top level")
   expect_sorted_stage_blobs(
     actual: top_core.declarations,
     expected: [
@@ -3697,8 +3733,8 @@ test "list_declaration_closure expands dependencies, members, and active impls s
   assert top_core.files.length() == 1
   assert top_core.files[0].path == "core.strat"
 
-  let by_id = mut store.list_declared_by_definition_ids(
-    lib.package_id,
+  let by_id = mut store.read_declared_bundle(
+    [lib.package_id],
     definition_ids: [test_definition_id("lib.core.Widget")],
   ).expect("by definition id")
   assert by_id.files.length() == 1
@@ -4137,6 +4173,8 @@ fn assert_no_table_scan(query_name: String, details: List[String])
 {
   let allowed_scans = [
     "SCAN seed",
+    "SCAN offsets",
+    "SCAN CONSTANT ROW",
     "SCAN temp.",
     "SCAN ap",
     "SCAN json_each",
@@ -4163,13 +4201,8 @@ test "closure and lookup queries use indexes instead of linear table scans"
     "read_file_sources",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT file.file_id, file.path, file.source
-        FROM temp.seed_file seed
-        CROSS JOIN file ON file.file_id = seed.file_id
-        CROSS JOIN temp.active_package ap ON file.package_id = ap.id
-        ORDER BY file.file_id ASC
-        """,
+      sql: selected_files_sql("file.path, file.source"),
+      arguments: [file_ids_value([test_file_id("main.strat")]), package_ids_value([1])],
     ),
   )
   assert_no_table_scan(
@@ -4204,49 +4237,24 @@ test "closure and lookup queries use indexes instead of linear table scans"
     "list_clean_interfaces_for_ids",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT seed.def_id, i.interface
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN declaration_interface i ON i.package_id = d.package_id AND i.def_id = d.def_id
-        CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id
-        WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
-        ORDER BY seed.def_id ASC
-        """,
-      arguments: [sqlite.Value.Integer(value: Stage.Interface.code())],
+      sql: interfaces_sql,
+      arguments: [definition_ids_value([test_definition_id("seed")]), package_ids_value([1])],
     ),
   )
   assert_no_table_scan(
     "list_clean_mir_for_ids",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT seed.def_id, m.mir, m.core_body, m.contract, NULL
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN declaration_mir m ON m.package_id = d.package_id AND m.def_id = d.def_id
-        WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
-        ORDER BY seed.def_id ASC
-        """,
-      arguments: [sqlite.Value.Integer(value: Stage.Mir.code())],
+      sql: selected_mir_sql(includes_mir: true, includes_core: true),
+      arguments: [definition_ids_value([test_definition_id("seed")]), package_ids_value([1])],
     ),
   )
   assert_no_table_scan(
     "list_module_top_level_declared",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT decl.def_id
-        FROM temp.name_lookup wanted
-        CROSS JOIN declaration decl
-          ON decl.package_id = ?1
-          AND decl.module = wanted.name
-          AND decl.kind IN (1, 2, 3, 4, 5, 6)
-        WHERE decl.container_id IS NULL
-        """,
-      arguments: [sqlite.Value.Integer(value: 1)],
+      sql: module_declarations_sql,
+      arguments: [sqlite.Value.Text(value: "[]"), sqlite.Value.Blob(value: [])],
     ),
   )
   assert_no_table_scan(
@@ -4947,7 +4955,7 @@ test "only lowered items with valid metadata load from the selected target"
     ),
   ]).expect("write items")
   let items = mut store.list_clean_lowered_items(
-    app.package_id,
+    [app.package_id],
     profile: Profile.Release,
     target: bytes("target"),
     accepts: fn(metadata) { metadata == bytes("valid") },
@@ -4956,4 +4964,70 @@ test "only lowered items with valid metadata load from the selected target"
   if items != expected {
     Panic.crash("expected only the valid item, got ${items.length()} items")
   }
+}
+
+test "a resolution batch executes nine statements plus begin and commit"
+  uses Clock, Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let logged = files.with_temporary_directory(fn(directory) {
+    let query_log = directory.join("resolutions.log")
+    var store = Store.open_memory().expect("open store")
+    let app = sync_local(mut store, name: "app")
+    let fixture = sync_edge_fixture(mut store, app.package_id)
+    mut store.log_queries(query_log).expect("log resolution writes")
+    mut store.write_resolved([
+      ResolvedWrite(
+        package_id: app.package_id,
+        definition_id: fixture.dependent_id,
+        resolved: bytes("dependent"),
+        dependencies: [
+          DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.resolution()),
+          DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.resolution()),
+        ],
+      ),
+      ResolvedWrite(package_id: app.package_id, definition_id: fixture.first_target_id, resolved: [], dependencies: []),
+    ]).expect("write resolutions")
+    own store.close().expect("close store")
+    FileRead.read_text(query_log).expect("read query log")
+  }).expect("temporary directory")
+  let count = logged.lines().length()
+  if count != 11 {
+    Panic.crash("expected 11 statements for a resolution transaction, got ${count}")
+  }
+}
+
+test "a failed dependency write rolls back the batch before the next resolution"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let fixture = sync_edge_fixture(mut store, app.package_id)
+  mut store.database.execute_script(
+    """
+    CREATE TEMP TRIGGER reject_edge BEFORE INSERT ON declaration_dependency
+      BEGIN SELECT RAISE(ABORT, 'reject edge'); END;
+    """,
+  ).expect("reject dependency writes")
+  let outcome = mut store.write_resolved([
+    ResolvedWrite(
+      package_id: app.package_id,
+      definition_id: fixture.dependent_id,
+      resolved: bytes("dependent"),
+      dependencies: [DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.resolution())],
+    ),
+  ])
+  if outcome is Ok(_) {
+    Panic.crash("expected a failed dependency write")
+  }
+  mut store.database.execute_script("DROP TRIGGER reject_edge").expect("allow dependency writes")
+  mut store.write_resolved([
+    ResolvedWrite(package_id: app.package_id, definition_id: fixture.second_target_id, resolved: [], dependencies: []),
+  ]).expect("write next resolution")
+  expect_sorted_stage_blobs(
+    actual: mut store.list_clean_resolved_for_ids(
+      [app.package_id], [fixture.dependent_id, fixture.second_target_id],
+    ).expect("read resolutions"),
+    expected: [StageBlob(definition_id: fixture.second_target_id, blob: [])],
+  )
+  own store.close().expect("close store")
 }

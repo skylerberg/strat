@@ -1,0 +1,539 @@
+use standard.sqlite
+use type_checker.names
+
+type Dependencies(declarations: Batch, edges: Batch)
+
+fn Dependencies.new() -> Dependencies {
+  Dependencies(declarations: Batch.new(), edges: Batch.new())
+}
+
+fn Dependencies.add(
+  mut self,
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+  edges: List[DependencyEdge],
+) {
+  let declaration = mut self.declarations.key(package_id, definition_id)
+  mut self.declarations.rows.push(own declaration)
+  for edge in edges {
+    if edge.depth.bits != 0 {
+      var row = mut self.edges.key(package_id, definition_id, edge.depth.bits.to_signed_bits())
+      mut self.edges.blob(mut row, encode_id_pair(edge.target_id.high, edge.target_id.low))
+      mut self.edges.rows.push(own row)
+    }
+  }
+}
+
+fn stage_dependencies(dependencies: own Dependencies) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 2
+{
+  let _ = Sql.execute(
+    """
+    ${batch_sql()}
+    INSERT OR IGNORE INTO temp.written_declaration
+    SELECT package_id, def_id FROM batch JOIN declaration USING (package_id, def_id)
+    """,
+    own dependencies.declarations.arguments(),
+  )?
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["target_id"])}
+    INSERT INTO temp.incoming_dependency
+    SELECT package_id, def_id, target_id, flag FROM batch WHERE true
+    ON CONFLICT DO UPDATE SET depth = depth | excluded.depth
+    """,
+    own dependencies.edges.arguments(),
+  )?
+  Ok(Unit)
+}
+
+fn replace_dependencies(cleared: UInt64) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 5
+{
+  if cleared != 0 {
+    let stale = """
+      (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.written_declaration)
+      AND (depth & ${cleared}) != 0
+      AND NOT EXISTS (
+        SELECT 1 FROM temp.incoming_dependency
+        WHERE package_id = dependent_package_id AND def_id = dependent_def_id AND target_id = target_def_id
+      )
+      """
+    let _ = Sql.execute("DELETE FROM declaration_dependency WHERE ${stale} AND (depth & ~${cleared}) = 0", [])?
+    let _ = Sql.execute("UPDATE declaration_dependency SET depth = depth & ~${cleared} WHERE ${stale}", [])?
+  }
+  let _ = Sql.execute(
+    """
+    INSERT INTO declaration_dependency (dependent_package_id, dependent_def_id, target_def_id, depth)
+    SELECT package_id, def_id, target_id, depth FROM temp.incoming_dependency
+    JOIN temp.written_declaration USING (package_id, def_id) WHERE true
+    ON CONFLICT DO UPDATE SET depth = (depth & ~${cleared}) | excluded.depth
+    WHERE depth != ((depth & ~${cleared}) | excluded.depth)
+    """,
+    [],
+  )?
+  let _ = Sql.execute("DELETE FROM temp.incoming_dependency", [])?
+  let _ = Sql.execute("DELETE FROM temp.written_declaration", [])?
+  Ok(Unit)
+}
+
+fn persist_resolutions(writes: List[ResolvedWrite]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 9
+{
+  var batch = Batch.new()
+  var dependencies = Dependencies.new()
+  for entry in writes {
+    let stage = if entry.reuses_interface { Stage.Infer } else { Stage.Interface }
+    var row = mut batch.key(entry.package_id, entry.definition_id, stage.code())
+    mut batch.blob(mut row, entry.resolved)
+    mut batch.rows.push(own row)
+    mut dependencies.add(entry.package_id, entry.definition_id, entry.dependencies)
+  }
+  let arguments = own batch.arguments()
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["resolved"])}
+    INSERT INTO declaration_resolved (package_id, def_id, resolved)
+    SELECT package_id, def_id, resolved FROM batch JOIN declaration USING (package_id, def_id) WHERE true
+    ON CONFLICT DO UPDATE SET resolved = excluded.resolved
+    """,
+    arguments,
+  )?
+  let _ = Sql.execute(
+    """
+    ${batch_sql()}
+    UPDATE declaration SET dirty_from_pass = batch.flag FROM batch
+    WHERE declaration.package_id = batch.package_id AND declaration.def_id = batch.def_id
+      AND dirty_from_pass <= ${Stage.Resolve.code()}
+    """,
+    arguments,
+  )?
+  stage_dependencies(own dependencies)?
+  replace_dependencies(depth_resolved_bits)
+}
+
+fn persist_dependencies(updates: List[DeclarationDependencies], cleared: UInt64) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 7
+{
+  var dependencies = Dependencies.new()
+  for update in updates {
+    mut dependencies.add(update.package_id, update.definition_id, update.edges)
+  }
+  stage_dependencies(own dependencies)?
+  replace_dependencies(cleared)
+}
+
+fn persist_proofs(
+  writes: List[ProofWrite],
+  call_graph_dependencies: List[DeclarationDependencies],
+) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 16
+{
+  if !call_graph_dependencies.is_empty() {
+    persist_dependencies(call_graph_dependencies, 0)?
+  }
+  if writes.is_empty() {
+    return Ok(Unit)
+  }
+  var batch = Batch.new()
+  var dependencies = Dependencies.new()
+  for entry in writes {
+    var row = mut batch.key(entry.package_id, entry.definition_id)
+    mut batch.blob(mut row, entry.proof_bytes)
+    mut batch.rows.push(own row)
+    mut dependencies.add(entry.package_id, entry.definition_id, entry.dependencies)
+  }
+  stage_dependencies(own dependencies)?
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["proof"])}
+    INSERT INTO declaration_proof (package_id, def_id, proof)
+    SELECT package_id, def_id, proof FROM batch JOIN temp.written_declaration USING (package_id, def_id) WHERE true
+    ON CONFLICT DO UPDATE SET proof = excluded.proof
+    """,
+    own batch.arguments(),
+  )?
+  let _ = Sql.execute(
+    """
+    UPDATE declaration SET dirty_from_pass = NULL
+    WHERE dirty_from_pass = ${Stage.Prove.code()}
+      AND (package_id, def_id) IN (SELECT package_id, def_id FROM temp.written_declaration)
+    """,
+    [],
+  )?
+  replace_dependencies(depth_proof_bits)
+}
+
+fn persist_artifacts(writes: List[ProfileArtifactWrite]) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 3
+{
+  var batch = Batch.new()
+  var items = Batch.new()
+  for entry in writes {
+    var row = mut batch.key(entry.package_id, entry.definition_id, entry.profile.code())
+    mut batch.blob(mut row, entry.lowered_hash)
+    mut batch.blob(mut row, entry.lowered)
+    mut batch.rows.push(own row)
+    for item in entry.items {
+      var item_row = mut items.key(entry.package_id, entry.definition_id, entry.profile.code())
+      mut items.blob(mut item_row, item.item_hash)
+      mut items.blob(mut item_row, item.metadata)
+      mut items.blob(mut item_row, item.payload)
+      mut items.rows.push(own item_row)
+    }
+  }
+  let arguments = own batch.arguments()
+  let changed = Sql.declarations(
+    """
+    ${batch_sql(["lowered_hash"])}
+    SELECT batch.package_id, batch.def_id FROM batch LEFT JOIN profile_artifact stored
+      ON stored.package_id = batch.package_id AND stored.def_id = batch.def_id AND stored.profile = batch.flag
+    WHERE stored.lowered_hash IS NOT batch.lowered_hash
+    ORDER BY ordinal
+    """,
+    arguments,
+  )?
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["lowered_hash", "lowered"])}
+    INSERT INTO profile_artifact (package_id, def_id, profile, lowered_hash, lowered)
+    SELECT package_id, def_id, flag, lowered_hash, lowered FROM batch WHERE true
+    ON CONFLICT (package_id, def_id, profile) DO UPDATE SET
+      lowered = excluded.lowered,
+      lowered_hash = excluded.lowered_hash,
+      test_result = CASE WHEN lowered_hash = excluded.lowered_hash THEN test_result END
+    """,
+    arguments,
+  )?
+  if !items.rows.is_empty() {
+    let _ = Sql.execute(
+      """
+      ${batch_sql(["item_hash", "metadata", "payload"])}
+      INSERT INTO lowered_item (package_id, def_id, profile, item_hash, metadata, payload)
+      SELECT package_id, def_id, flag, item_hash, metadata, payload FROM batch WHERE true
+      ON CONFLICT (package_id, def_id, profile, item_hash)
+      DO UPDATE SET metadata = excluded.metadata, payload = excluded.payload
+      """,
+      own items.arguments(),
+    )?
+  }
+  Ok(own changed)
+}
+
+fn persist_test_results(writes: List[TestResultWrite]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  var batch = Batch.new()
+  for entry in writes {
+    var row = mut batch.key(entry.package_id, entry.definition_id, entry.profile.code())
+    mut batch.blob(mut row, entry.test_result)
+    mut batch.rows.push(own row)
+  }
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["test_result"])}
+    INSERT INTO profile_artifact (package_id, def_id, profile, test_result)
+    SELECT package_id, def_id, flag, test_result FROM batch WHERE true
+    ON CONFLICT (package_id, def_id, profile) DO UPDATE SET test_result = excluded.test_result
+    """,
+    own batch.arguments(),
+  )?
+  Ok(Unit)
+}
+
+let changed_dispatch_condition: String =
+  """
+  (package_id, def_id) IN (
+    WITH RECURSIVE local_dependents(source, id) AS (
+      SELECT DISTINCT package_id, package_id FROM temp.changed_declaration
+      UNION
+      SELECT ld.source, pd.package_id
+      FROM local_dependents ld
+      JOIN package_dependency pd ON pd.dependency_id = ld.id
+      JOIN package p ON p.id = pd.package_id
+      WHERE p.workspace_root IS NOT NULL
+    )
+    SELECT dispatch.dependent_package_id, dispatch.dependent_def_id
+    FROM temp.changed_declaration changed
+    CROSS JOIN temp.incoming_dependency member USING (package_id, def_id)
+    CROSS JOIN declaration_dependency dispatch ON dispatch.target_def_id = member.target_id
+    JOIN local_dependents ld ON ld.source = changed.package_id AND ld.id = dispatch.dependent_package_id
+    WHERE (member.depth & ${depth_member_bit}) != 0 AND (dispatch.depth & ${depth_dispatch_bit}) != 0
+  )
+  """
+
+fn invalidate_interfaces() -> Result[List[PackageDeclaration], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 8
+{
+  mark_dirty(changed_dispatch_condition, Stage.Infer, clears_proof: true)?
+  let update = mark_dirty_sql(Stage.Interface, condition: interface_dependents_of_changed_condition)
+  let invalidated = Sql.declarations("${update} RETURNING package_id, def_id", [])?
+  mark_dirty(contract_dependents_of_changed_condition, Stage.Infer, clears_proof: true)?
+  mark_dirty(dependents_of_changed_condition, Stage.Infer)?
+  let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
+  Ok(own invalidated)
+}
+
+fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 18
+{
+  var batch = Batch.new()
+  var dependencies = Dependencies.new()
+  for entry in writes {
+    var row = mut batch.key(entry.package_id, entry.definition_id)
+    mut batch.blob(mut row, entry.interface_hash)
+    mut batch.blob(mut row, entry.interface)
+    mut batch.rows.push(own row)
+    mut dependencies.add(entry.package_id, entry.definition_id, entry.dependencies)
+  }
+  stage_dependencies(own dependencies)?
+  let arguments = own batch.arguments()
+  let changed = Sql.execute(
+    """
+    ${batch_sql(["interface_hash"])}
+    INSERT OR IGNORE INTO temp.changed_declaration
+    SELECT package_id, def_id FROM batch
+    JOIN temp.written_declaration USING (package_id, def_id)
+    LEFT JOIN declaration_interface stored USING (package_id, def_id)
+    WHERE stored.interface_hash IS NOT batch.interface_hash
+    """,
+    arguments,
+  )?
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["interface_hash", "interface"])}
+    INSERT INTO declaration_interface (package_id, def_id, interface_hash, interface)
+    SELECT package_id, def_id, interface_hash, interface FROM batch
+    JOIN temp.written_declaration USING (package_id, def_id) WHERE true
+    ON CONFLICT DO UPDATE SET interface_hash = excluded.interface_hash, interface = excluded.interface
+    """,
+    arguments,
+  )?
+  let _ = Sql.execute(
+    """
+    UPDATE declaration SET may_change_interface = 0,
+      dirty_from_pass = CASE WHEN dirty_from_pass <= ${Stage.Interface.code()} THEN ${Stage.Infer.code()} ELSE dirty_from_pass END
+    WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.written_declaration)
+    """,
+    [],
+  )?
+  let invalidated = if changed == 0 { [] } else { invalidate_interfaces()? }
+  replace_dependencies(depth_interface_bit | depth_member_bit)?
+  Ok(own invalidated)
+}
+
+fn persist_run_sites(batch: own Batch) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 7
+{
+  if batch.rows.is_empty() {
+    return Ok(Unit)
+  }
+  let arguments = own batch.arguments()
+  let changed = Sql.execute(
+    """
+    ${batch_sql(["run_sites_hash"])}
+    INSERT OR IGNORE INTO temp.changed_declaration
+    SELECT package_id, def_id FROM batch JOIN declaration USING (package_id, def_id)
+    WHERE declaration.run_sites_hash IS NOT batch.run_sites_hash
+    """,
+    arguments,
+  )?
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["run_sites_hash"])}
+    UPDATE declaration SET run_sites_hash = batch.run_sites_hash, may_change_run_sites = 0 FROM batch
+    WHERE declaration.package_id = batch.package_id AND declaration.def_id = batch.def_id
+      AND (declaration.run_sites_hash IS NOT batch.run_sites_hash OR may_change_run_sites != 0)
+    """,
+    arguments,
+  )?
+  if changed != 0 {
+    mark_dirty(run_dependents_of_changed_condition, Stage.Prove, clears_proof: true)?
+    remove_edges_of_changed(depth_non_aborting_run_bit)?
+    let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
+  }
+  Ok(Unit)
+}
+
+fn invalidate_bodies() -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 7
+{
+  let _ = Sql.execute(
+    "UPDATE profile_artifact SET lowered = NULL WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)",
+    [],
+  )?
+  mark_dirty(body_dependents_of_changed_condition, Stage.Prove, clears_proof: true)?
+  let _ = Sql.execute(
+    "UPDATE profile_artifact SET lowered = NULL WHERE (package_id, def_id) IN (${body_dependents_of_changed_sql})",
+    [],
+  )?
+  remove_edges_of_changed(depth_reference_bit)?
+  let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
+  Ok(Unit)
+}
+
+fn clear_ownership_failures(failures: List[PackageDeclaration]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  var batch = Batch.new()
+  for failure in failures {
+    let row = mut batch.key(failure.package_id, failure.definition_id)
+    mut batch.rows.push(own row)
+  }
+  let _ = Sql.execute(
+    """
+    ${batch_sql()}
+    UPDATE declaration_mir SET instantiations = NULL, evaluations = NULL, is_checked = 0
+    WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM batch)
+    """,
+    own batch.arguments(),
+  )?
+  Ok(Unit)
+}
+
+fn Batch.add_mir(
+  mut self,
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+  checked: Int64,
+  mir_hash: List[UInt8],
+  mir: Option[List[UInt8]],
+  core_body: Option[List[UInt8]],
+  contract: Option[List[UInt8]],
+  disjoint_pairs: Option[List[UInt8]],
+  instantiations: Option[List[UInt8]],
+  evaluations: Option[List[UInt8]],
+) {
+  var row = mut self.key(package_id, definition_id, checked)
+  mut self.blob(mut row, mir_hash)
+  mut self.optional_blob(mut row, mir)
+  mut self.optional_blob(mut row, core_body)
+  mut self.optional_blob(mut row, contract)
+  mut self.optional_blob(mut row, disjoint_pairs)
+  mut self.optional_blob(mut row, instantiations)
+  mut self.optional_blob(mut row, evaluations)
+  mut self.rows.push(own row)
+}
+
+let insert_mir_parts_sql: String =
+  """
+  ${batch_sql(["mir_hash", "mir", "core_body", "contract", "disjoint_pairs", "instantiations", "evaluations"])}
+  INSERT INTO declaration_mir (
+    package_id, def_id, mir_hash, mir, core_body, contract, disjoint_pairs, is_checked, instantiations, evaluations
+  )
+  SELECT package_id, def_id, mir_hash, mir, core_body, contract, disjoint_pairs, flag, instantiations, evaluations
+  FROM batch
+  """
+
+let merge_mir_parts_sql: String =
+  """
+  ${insert_mir_parts_sql} JOIN temp.written_declaration USING (package_id, def_id) WHERE true
+  ON CONFLICT (package_id, def_id) DO UPDATE SET
+    mir_hash = excluded.mir_hash,
+    mir = COALESCE(excluded.mir, declaration_mir.mir),
+    core_body = COALESCE(excluded.core_body, declaration_mir.core_body),
+    contract = COALESCE(excluded.contract, declaration_mir.contract),
+    disjoint_pairs = CASE
+      WHEN excluded.is_checked = 1 THEN excluded.disjoint_pairs
+      ELSE declaration_mir.disjoint_pairs
+    END,
+    is_checked = max(excluded.is_checked, declaration_mir.is_checked),
+    evaluations = CASE WHEN excluded.is_checked = 1 THEN excluded.evaluations ELSE declaration_mir.evaluations END,
+    instantiations = CASE
+      WHEN excluded.is_checked = 1 THEN excluded.instantiations
+      ELSE declaration_mir.instantiations
+    END
+  """
+
+fn persist_mir(
+  writes: List[MirWrite],
+  ownership_failures: List[PackageDeclaration],
+) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 28
+{
+  if !ownership_failures.is_empty() {
+    clear_ownership_failures(ownership_failures)?
+  }
+  if writes.is_empty() {
+    return Ok([])
+  }
+  var batch = Batch.new()
+  var run_sites = Batch.new()
+  var dependencies = Dependencies.new()
+  for entry in writes {
+    let checked: Int64 = if entry.is_checked { 1 } else { 0 }
+    mut batch.add_mir(
+      entry.package_id, entry.definition_id, checked, entry.mir_hash, entry.mir, entry.core_body,
+      entry.contract, entry.disjoint_pairs, entry.instantiations, entry.evaluations,
+    )
+    mut dependencies.add(entry.package_id, entry.definition_id, entry.dependencies)
+    if entry.run_sites_hash is Some(hash) {
+      var sites = mut run_sites.key(entry.package_id, entry.definition_id)
+      mut run_sites.blob(mut sites, hash)
+      mut run_sites.rows.push(own sites)
+    }
+  }
+  stage_dependencies(own dependencies)?
+  let arguments = own batch.arguments()
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["mir_hash"])}
+    INSERT OR IGNORE INTO temp.changed_declaration
+    SELECT package_id, def_id FROM batch JOIN temp.written_declaration USING (package_id, def_id)
+    LEFT JOIN declaration_mir stored USING (package_id, def_id)
+    WHERE stored.mir_hash IS NOT batch.mir_hash
+    """,
+    arguments,
+  )?
+  let changed = Sql.declarations(
+    """
+    ${batch_sql()}
+    SELECT package_id, def_id FROM batch JOIN temp.changed_declaration USING (package_id, def_id)
+    ORDER BY ordinal
+    """,
+    arguments,
+  )?
+  let _ = Sql.execute(
+    """
+    DELETE FROM declaration_mir WHERE (package_id, def_id) IN (
+      SELECT package_id, def_id FROM temp.written_declaration
+      JOIN declaration USING (package_id, def_id) WHERE dirty_from_pass <= ${Stage.Mir.code()}
+    )
+    """,
+    [],
+  )?
+  let _ = Sql.execute(merge_mir_parts_sql, arguments)?
+  let _ = Sql.execute(
+    "DELETE FROM declaration_proof WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)",
+    [],
+  )?
+  let _ = Sql.execute(
+    """
+    UPDATE declaration SET dirty_from_pass = CASE WHEN NOT EXISTS (
+      SELECT 1 FROM declaration_proof proof
+      WHERE proof.package_id = declaration.package_id AND proof.def_id = declaration.def_id
+    ) THEN ${Stage.Prove.code()} END
+    WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.written_declaration)
+    """,
+    [],
+  )?
+  if !changed.is_empty() {
+    invalidate_bodies()?
+  }
+  replace_dependencies(depth_mir_bit | depth_dispatch_bit | depth_evaluation_bit)?
+  persist_run_sites(own run_sites)?
+  Ok(own changed)
+}
