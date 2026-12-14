@@ -1512,8 +1512,14 @@ zero byte so every successful decode advances the cursor.
 
 `binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
 The reader and writer must agree on the schema, including field and variant
-order. A type with an invariant must implement `binary.Decodable` explicitly
-and check the invariant before construction.
+order.
+
+A derived `binary.Decodable` checks executable record invariants on the
+decoded fields before construction. For a sum, write the invariant as a
+`match self` with unguarded variant arms that bind the fields. A default
+arm may return `true`. A failed check returns `DecodeError.InvalidValue`.
+Write an explicit decoder for other invariant forms or for bindings that
+would shadow the decoder parameter `source`.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
