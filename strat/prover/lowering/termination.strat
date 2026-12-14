@@ -1,0 +1,199 @@
+use prover.diagnostics
+use prover.size_change
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+
+type CallFailure =
+  | ThroughInheritedMethod(origin: core.Origin, callee: names.DefinitionId)
+  | WithoutDecrease(call: size_change.Call)
+
+fn CallFailure.origin(self) -> core.Origin {
+  match self {
+    ThroughInheritedMethod(origin, ..) => origin
+    WithoutDecrease(call) => call.origin
+  }
+}
+
+fn CallFailure.reached(self) -> names.DefinitionId {
+  match self {
+    ThroughInheritedMethod(callee, ..) => callee
+    WithoutDecrease(call) => match call.passage {
+      DirectCall | FunctionValue(_) => call.callee
+      Dictionary(owner, ..) | Handler(owner) => owner
+    }
+  }
+}
+
+fn CallFailure.describe(self, definition: names.DefinitionId) -> diagnostics.Obligation {
+  let location = locate(definition, self.origin())
+  match self {
+    ThroughInheritedMethod(callee, ..) =>
+      diagnostics.Obligation.RecursionThroughImpl(call: diagnostics.Call(at: location, callee: Some(callee)))
+    WithoutDecrease(call) => diagnostics.Obligation.RecursionWithoutSmallerPart(
+      call: diagnostics.Call(
+        at: location,
+        callee: match call.passage {
+          DirectCall | FunctionValue(_) => Some(call.callee)
+          Dictionary(..) | Handler(..) => None
+        },
+      ),
+      passage: call.passage.copy(),
+      is_self_call: call.callee == call.caller,
+    )
+  }
+}
+
+fn is_inherited_method(model: ProgramModel, definition: names.DefinitionId) -> Bool
+  uses Panic
+{
+  match interface.find_form_origin(model.tables.interface_table, model.tables.declaration_table, model.member_table, definition) {
+    Some(origin_match) => origin_match.origin is Inherited(_)
+    None => false
+  }
+}
+
+fn summarize_definition(
+  model: ProgramModel,
+  definition: names.DefinitionId,
+  comparisons: Map[names.DefinitionId, List[size_change.Comparison]],
+) -> size_change.FunctionSummary
+  uses Panic, RunForever
+{
+  let syntactic = size_change.summarize(
+    model.tables.interface_table,
+    model.tables.declaration_table,
+    model.member_table,
+    model.core_table,
+    definition,
+  )
+  size_change.FunctionSummary(
+    definition,
+    summary: size_change.merge_comparisons(syntactic, comparisons: comparisons.get(definition).unwrap_or([])),
+  )
+}
+
+fn list_calls_into_inherited_methods(
+  model: ProgramModel,
+  summary: size_change.FunctionSummary,
+  is_recursive_target: (fn(names.DefinitionId) -> Bool uses Panic),
+) -> List[CallFailure]
+  uses Panic
+{
+  var failures: List[CallFailure] = []
+  for site in summary.summary.sites {
+    if site.passage is DirectCall && is_recursive_target(site.target) && is_inherited_method(model, definition: site.target) {
+      mut failures.push(CallFailure.ThroughInheritedMethod(origin: site.origin, callee: site.target))
+    }
+  }
+  failures
+}
+
+fn add_failure(failures: mut List[CallFailure], failure: own CallFailure) {
+  if !failures.any(fn(previous) { previous.origin() == failure.origin() && previous.reached() == failure.reached() }) {
+    mut failures.push(own failure)
+  }
+}
+
+fn list_group_failures(
+  model: ProgramModel,
+  members: List[names.DefinitionId],
+  comparisons: Map[names.DefinitionId, List[size_change.Comparison]],
+) -> Map[names.DefinitionId, List[CallFailure]]
+  uses Panic, RunForever
+{
+  let summaries = members.map(fn(member) { summarize_definition(model, definition: member, comparisons: comparisons) })
+  var failures: Map[names.DefinitionId, List[CallFailure]] = Map.with_capacity(members.length())
+  for summary in summaries {
+    mut failures.insert(
+      summary.definition,
+      list_calls_into_inherited_methods(model, summary, is_recursive_target: fn(target) { members.contains(target) }),
+    )
+  }
+  for call in size_change.list_calls_without_decrease(summaries) {
+    add_failure(mut failures.get_or_insert(call.caller, default: []), CallFailure.WithoutDecrease(call.copy()))
+  }
+  failures
+}
+
+fn list_inherited_members_by_source(model: ProgramModel) -> Map[names.DefinitionId, List[names.DefinitionId]]
+  uses Panic
+{
+  var members_by_source: Map[names.DefinitionId, List[names.DefinitionId]] = [:]
+  for member in model.recursion.cyclic_groups.keys() {
+    if interface.find_form_origin(model.tables.interface_table, model.tables.declaration_table, model.member_table, member)
+      is Some(origin_match) && origin_match.origin is Inherited(source)
+    {
+      mut members_by_source.get_or_insert(source, default: []).push(member)
+    }
+  }
+  members_by_source
+}
+
+fn list_calls_into_own_copies(
+  model: ProgramModel,
+  definition: names.DefinitionId,
+  copies: List[names.DefinitionId],
+  comparisons: Map[names.DefinitionId, List[size_change.Comparison]],
+) -> List[CallFailure]
+  uses Panic, RunForever
+{
+  list_calls_into_inherited_methods(
+    model,
+    summarize_definition(model, definition, comparisons),
+    is_recursive_target: fn(target) {
+      list_recursion_group(model.recursion, definition_id: target).any(fn(member) { copies.contains(member) })
+    },
+  )
+}
+
+public fn ProgramModel.recursion_peers(self, definition: names.DefinitionId) -> List[names.DefinitionId] {
+  list_recursion_group(self.recursion, definition_id: definition)
+}
+
+public fn list_termination_failures(
+  model: ProgramModel,
+  definitions: List[names.DefinitionId],
+  comparisons: Map[names.DefinitionId, List[size_change.Comparison]],
+) -> Map[names.DefinitionId, List[diagnostics.ProverDiagnostic]]
+  uses Panic, RunForever
+{
+  let copies_by_source = list_inherited_members_by_source(model)
+  var group_failures: Map[names.DefinitionId, List[CallFailure]] = [:]
+  var failures: Map[names.DefinitionId, List[diagnostics.ProverDiagnostic]] = [:]
+  for definition in definitions {
+    if !needs_termination_verdict(model.tables.interface_table, definition) {
+      continue
+    }
+    let group = model.recursion_peers(definition)
+    if !group.is_empty() && !group_failures.contains(definition) {
+      let decided = list_group_failures(model, members: group, comparisons: comparisons)
+      for member, member_failures in decided {
+        mut group_failures.insert(member, member_failures.copy())
+      }
+    }
+    var definition_failures: List[CallFailure] = group_failures.get(definition).unwrap_or([]).copy()
+    if copies_by_source.get(definition) is Some(copies) {
+      let copy_failures = list_calls_into_own_copies(model, definition, copies, comparisons)
+      for failure in own copy_failures {
+        add_failure(mut definition_failures, own failure)
+      }
+    }
+    if !definition_failures.is_empty() {
+      mut failures.insert(
+        definition,
+        definition_failures.map(fn(failure) {
+          diagnostics.ProverDiagnostic.Unproven(
+            location: locate(definition, failure.origin()),
+            instance: diagnostics.Instance(builtins: [], condition: []),
+            obligation: failure.describe(definition),
+            failure: diagnostics.Failure.Falsifiable(failed_runs: []),
+            withheld: [],
+            cited: None,
+          )
+        }),
+      )
+    }
+  }
+  failures
+}

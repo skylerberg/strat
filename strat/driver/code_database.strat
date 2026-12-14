@@ -1,0 +1,166 @@
+use database
+use packages.manifest
+use standard.environment
+use standard.files
+use standard.sqlite
+use standard.time
+
+let nanoseconds_per_hour: Int64 = 3_600_000_000_000
+let replaced_compiler_grace_nanoseconds: Int64 = nanoseconds_per_hour
+let stale_database_age_nanoseconds: Int64 = 24 * nanoseconds_per_hour
+
+type CompilerBinary(executable: files.Path, length: UInt64, modified_nanoseconds: Int64)
+  derives Equal
+
+fn CompilerBinary.version(self) -> String {
+  "${manifest.strat_version()}:${self.executable}:${self.length}:${self.modified_nanoseconds}"
+}
+
+fn read_compiler_binary(version: String) -> Option[CompilerBinary] {
+  let written = version.strip_prefix("${manifest.strat_version()}:")?
+  let path_and_length = written.split_once_last(":")?
+  let executable_and_length = path_and_length.first.split_once_last(":")?
+  Some(
+    CompilerBinary(
+      executable: files.Path.new(executable_and_length.first),
+      length: UInt64.parse(executable_and_length.second).ok()?,
+      modified_nanoseconds: Int64.parse(path_and_length.second).ok()?,
+    ),
+  )
+}
+
+fn resolve_compiler_version() -> Result[String, String]
+  uses Environment, FileRead
+{
+  if read_nonempty_variable("STRAT_COMPILER_VERSION") is Some(written) {
+    return Ok(own written)
+  }
+  let Some(executable) = Environment.location(environment.Location.Executable) else {
+    return Err("could not determine compiler executable path")
+  }
+  let resolved = resolve_real_path(executable)
+  let metadata = FileRead.metadata(resolved).map_error(fn(error) { "could not inspect compiler executable ${resolved}: ${error}" })?
+  let binary = CompilerBinary(executable: own resolved, length: metadata.length, modified_nanoseconds: metadata.modified.unix_nanoseconds())
+  Ok(binary.version())
+}
+
+fn is_compiler_dead(version: String, now: time.Instant) -> Bool
+  uses FileRead
+{
+  let Some(binary) = read_compiler_binary(version) else {
+    return false
+  }
+  match FileRead.metadata(binary.executable) {
+    Err(NotFound) => true
+    Err(_) => false
+    Ok(metadata) => {
+      let modified = metadata.modified.unix_nanoseconds()
+      if metadata.length == binary.length && modified == binary.modified_nanoseconds {
+        return false
+      }
+      match now.unix_nanoseconds().checked_subtract(modified) {
+        Some(age) => age > replaced_compiler_grace_nanoseconds
+        None => false
+      }
+    }
+  }
+}
+
+fn is_workspace_dead(root: String) -> Bool
+  uses FileRead
+{
+  FileRead.metadata(files.Path.new(root)) is Err(NotFound)
+}
+
+fn prune_dead_packages(store: mut database.Store, now: time.Instant) -> Result[UInt64, sqlite.Error]
+  uses FileRead, RunForever
+{
+  var dead_compilers: List[String] = []
+  for version in mut store.list_compiler_versions()? {
+    if is_compiler_dead(version, now) {
+      mut dead_compilers.push(version.copy())
+    }
+  }
+  var dead_workspaces: List[String] = []
+  for root in mut store.list_workspace_roots()? {
+    if is_workspace_dead(root) {
+      mut dead_workspaces.push(root.copy())
+    }
+  }
+  mut store.prune_dead_packages(compiler_versions: dead_compilers, workspace_roots: dead_workspaces)
+}
+
+fn is_database_file_name(name: String) -> Bool {
+  name.starts_with("code") && (name.ends_with(".sqlite") || name.ends_with(".sqlite-wal") || name.ends_with(".sqlite-shm"))
+}
+
+fn remove_stale_databases(directory: files.Path, current_name: String, cutoff_nanoseconds: Int64)
+  uses FileRead, FileWrite
+{
+  let Ok(entries) = FileRead.list(directory) else {
+    return
+  }
+  for entry in entries {
+    if !is_database_file_name(entry.name) || entry.name.starts_with(current_name) {
+      continue
+    }
+    let path = directory.join(entry.name)
+    if FileRead.metadata(path) is Ok(metadata) && metadata.modified.unix_nanoseconds() < cutoff_nanoseconds {
+      let _ = FileWrite.remove(path)
+    }
+  }
+}
+
+fn resolve_database_path(working_directory: files.Path) -> Option[files.Path]
+  uses Environment
+{
+  if read_nonempty_variable("STRAT_DATABASE") is Some(database_file) {
+    return Some(place_path(working_directory, database_file).normalized())
+  }
+  Environment.location(environment.Location.Data).map(fn(data_root) { data_root.join("strat").join(database.name_database_file()) })
+}
+
+fn open_code_database(working_directory: files.Path, now: time.Instant) -> Result[database.Store, String]
+  uses Environment, FileRead, FileWrite, RunForever
+{
+  let Some(database_path) = resolve_database_path(working_directory) else {
+    return Err("could not determine code database path")
+  }
+  if database_path.parent() is Some(parent_directory) {
+    if files.create_directories(parent_directory) is Err(error) {
+      return Err("could not create code database directory ${parent_directory}: ${error}")
+    }
+    let is_managed = read_nonempty_variable("STRAT_DATABASE") is None
+    if is_managed && now.unix_nanoseconds().checked_subtract(stale_database_age_nanoseconds) is Some(cutoff) {
+      remove_stale_databases(parent_directory, current_name: database.name_database_file(), cutoff_nanoseconds: cutoff)
+    }
+  }
+  database.Store.open(database_path).map_error(fn(error) { "could not open code database ${database_path}: ${error}" })
+}
+
+fn open_database_for_command(working_directory: files.Path) -> Result[(database.Store, String), String]
+  uses Clock, Environment, FileRead, FileWrite, RunForever
+{
+  let compiler_version = resolve_compiler_version()?
+  var store = open_code_database(working_directory, now: Clock.now())?
+  if read_nonempty_variable("STRAT_QUERY_LOG") is Some(log_file) {
+    match mut store.log_queries(place_path(working_directory, log_file).normalized()) {
+      Ok(_) => {}
+      Err(error) => {
+        let _ = own store.close()
+        return Err("${error}")
+      }
+    }
+  }
+  Ok((own store, own compiler_version))
+}
+
+fn close_database_with_gc(store: own database.Store)
+  uses Clock, FileRead, RunForever
+{
+  var owned_store = own store
+  let now = Clock.now()
+  let _ = prune_dead_packages(mut owned_store, now)
+  let _ = mut owned_store.maybe_prune_unused_packages(now: now.unix_seconds())
+  let _ = own owned_store.close()
+}

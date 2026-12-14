@@ -2,6 +2,7 @@ use prover.diagnostics
 use prover.encoding
 use prover.ir
 use prover.logic
+use prover.size_change
 use type_checker.core
 use type_checker.types
 
@@ -37,6 +38,24 @@ fn Path.view_store(self) -> Option[view Store]
 {
   match self.state {
     Live(store) => Some(store)
+    Dead => None
+  }
+}
+
+fn Path.copy_valuation(self) -> Option[Valuation]
+  ensures (result is Some(_)) == (self.state is Live(_))
+{
+  match self.state {
+    Live(store) => Some(store.valuation.copy())
+    Dead => None
+  }
+}
+
+fn Path.copy_ledger(self) -> Option[CostLedger]
+  ensures (result is Some(_)) == (self.state is Live(_))
+{
+  match self.state {
+    Live(store) => Some(store.ledger.copy())
     Dead => None
   }
 }
@@ -150,6 +169,32 @@ fn Path.is_noted_valid(self, value_type: types.Type, term: logic.Term) -> Bool {
   }
 }
 
+fn Path.note_valid_when(mut self, condition: logic.Term, value_type: types.Type, term: logic.Term)
+  ensures (self.state is Live(_)) == (old(self.state) is Live(_))
+{
+  match mut self.state {
+    Live(store) => mut store.note_valid_when(condition, value_type, term)
+    Dead => {}
+  }
+}
+
+fn Path.activate_guarded_valid(mut self, arena: logic.Arena, condition: logic.Term)
+  uses Panic, RunForever
+  ensures (self.state is Live(_)) == (old(self.state) is Live(_))
+{
+  match mut self.state {
+    Live(store) => mut store.activate_guarded_valid(arena, condition)
+    Dead => {}
+  }
+}
+
+fn Path.resolve_defined(self, term: logic.Term) -> logic.Term {
+  match self.state {
+    Live(store) => store.resolve_defined(term)
+    Dead => term
+  }
+}
+
 fn Path.set_slot(mut self, key: LocalKey, value: Option[encoding.TypedTerm])
   ensures (self.state is Live(_)) == (old(self.state) is Live(_))
 {
@@ -225,6 +270,12 @@ fn Path.assume(mut self, term: logic.Term)
   }
 }
 
+fn Path.compare(mut self, comparison: size_change.Comparison, goal: logic.Term) {
+  if self.state is Live(_) {
+    mut self.commands.push(ir.Command.Compare(comparison, goal))
+  }
+}
+
 fn Path.define(mut self, defined: logic.Term, value: logic.Term)
   ensures (self.state is Live(_)) == (old(self.state) is Live(_))
   ensures (old(self.state) is Live(_)) ==>
@@ -232,8 +283,12 @@ fn Path.define(mut self, defined: logic.Term, value: logic.Term)
   ensures (!(old(self.state) is Live(_))) ==>
     self.commands.length() == old(self.commands.length())
 {
-  if self.state is Live(_) {
-    mut self.commands.push(ir.Command.Define(defined, value))
+  match mut self.state {
+    Live(store) => {
+      mut store.note_defined(defined, value)
+      mut self.commands.push(ir.Command.Define(defined, value))
+    }
+    Dead => {}
   }
 }
 
@@ -459,12 +514,13 @@ fn merge_stores_ssa(
   then_store: Store,
   else_store: Store,
 ) -> Store
-  uses Panic
+  uses Panic, RunForever
   ensures commands.length() >= old(commands.length())
 {
   let saved_len = commands.length()
   var merged_bindings: Map[LocalKey, encoding.TypedTerm] = Map.with_capacity(then_store.valuation.bindings.length())
-  var merged_valid = intersect_valid_terms(then_store.valid_terms, else_store.valid_terms)
+  var merged_valid = then_store.valid_terms.intersection(else_store.valid_terms)
+  var merged_valid_fields = intersect_facts(then_store.valid_fields, else_store.valid_fields)
   for key, then_value in then_store.valuation.bindings
     invariant commands.length() >= saved_len
   {
@@ -472,10 +528,22 @@ fn merge_stores_ssa(
       let sort = encoding.sort_of(mut symbols.arena, then_value.value_type)
       let term = bind_phi(mut symbols, mut commands, condition, sort, then_term: then_value.term, else_term: else_value.term)
       let resolved_type = types.erase_views(then_value.value_type)
-      if then_store.is_noted_valid(resolved_type, then_value.term)
-        && else_store.is_noted_valid(resolved_type, else_value.term)
-      {
-        mut merged_valid.insert((resolved_type.copy(), term))
+      let then_valid = then_store.is_known_valid(symbols.arena, value_type: resolved_type, term: then_value.term)
+      let else_valid = else_store.is_known_valid(symbols.arena, value_type: resolved_type, term: else_value.term)
+      if then_valid && else_valid {
+        mut merged_valid.insert((own resolved_type, term))
+      } else if then_value.term != else_value.term {
+        let then_fields = then_store.valid_fields.get(then_store.resolve_defined(then_value.term))
+        let else_fields = else_store.valid_fields.get(else_store.resolve_defined(else_value.term))
+        let shared = match then_fields, else_fields {
+          _, Some(fields) if then_valid => fields.copy()
+          Some(fields), _ if else_valid => fields.copy()
+          Some(left), Some(right) => left.intersection(right)
+          _, _ => Set.with_capacity(0)
+        }
+        if !shared.is_empty() {
+          mut merged_valid_fields.insert(term, value: own shared)
+        }
       }
       mut merged_bindings.insert(key.copy(), value: encoding.TypedTerm(value_type: then_value.value_type.copy(), term))
     }
@@ -505,7 +573,10 @@ fn merge_stores_ssa(
     noted_places: own noted_places,
     ledger: own merged_ledger,
     valid_terms: own merged_valid,
-    known_constructors: intersect_known_constructors(then_store.known_constructors, else_store.known_constructors),
+    valid_fields: own merged_valid_fields,
+    guarded_valid_terms: intersect_facts(then_store.guarded_valid_terms, else_store.guarded_valid_terms),
+    defined_terms: intersect_bindings(then_store.defined_terms, else_store.defined_terms),
+    known_constructors: intersect_bindings(then_store.known_constructors, else_store.known_constructors),
   )
 }
 
@@ -560,7 +631,7 @@ fn Path.join_branches(
   then_path: own Path,
   else_path: own Path,
 )
-  uses Panic
+  uses Panic, RunForever
   ensures (old(self.state) is Live(_)) ==>
     self.commands.length() >= old(self.commands.length()) + 1
   ensures (old(self.state) is Dead) ==> self.state is Dead

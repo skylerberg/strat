@@ -1,0 +1,366 @@
+use prover.call_edges
+use prover.encoding
+use prover.logic
+use prover.size_change
+use standard_library.well_known
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+fn find_termination_condition(
+  interface_table: interface.InterfaceTable,
+  definition: names.DefinitionId,
+) -> List[types.BoundCondition] {
+  let Some(signature) = interface.find_signature(interface_table, definition) else {
+    return []
+  }
+  for item in types.list_uses(signature.uses) {
+    if item.base is BuiltIn(builtin: RunForever) && item.condition is UnlessBounds(condition) {
+      return condition.copy()
+    }
+  }
+  []
+}
+
+fn list_size_variables(model: ProgramModel, definition: names.DefinitionId) -> List[size_change.Variable]
+  uses Panic, RunForever
+{
+  let interface_table = model.tables.interface_table
+  let declaration_table = model.tables.declaration_table
+  let Some(body_part) = call_edges.find_source_body_part(model.core_table, interface_table, declaration_table, model.member_table, definition) else {
+    return []
+  }
+  let instance = call_edges.find_instance(interface_table, declaration_table, model.member_table, definition)
+  var variables = match body_part {
+    Function(function_body) => size_change.list_parameter_variables(instance, function_body.parameters)
+    Initializer(..) => []
+    NoBody => return []
+  }
+  let Some(function_contract) = call_edges.find_source_contract(model.core_table, interface_table, declaration_table, model.member_table, definition) else {
+    return variables
+  }
+  let terminating_scope = TypeScope(
+    home: definition,
+    source: definition,
+    substitution: types.Substitution.default(),
+    bounds: interface.add_condition_bounds(
+      interface_table,
+      bounds: callee_bounds_of(interface_table, definition),
+      condition: find_termination_condition(interface_table, definition),
+    ),
+  )
+  for index, measure in function_contract.contract.decreases.enumerate() {
+    if formula_when_holds(terminating_scope, interface_table, measure.when) {
+      mut variables.push(size_change.Variable.Measure(index))
+    }
+  }
+  variables
+}
+
+fn list_slice_rank_axioms(symbols: mut SymbolTable, model: ProgramModel, symbol: logic.Symbol) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let ForType(kind: Rank, value_type) = symbols.arena.read_symbol(symbol) else {
+    return []
+  }
+  let base_type = symbols.arena.read_type(value_type).copy()
+  let Some(slice_type) = types.find_slice_type(base_type) else {
+    return []
+  }
+  let Some(base_model) = find_sequence_model(model.tables.interface_table, base_type) else {
+    return []
+  }
+  let base_symbol = logic.make_variable_symbol(mut symbols.arena, "sliced.base")
+  let start_symbol = logic.make_variable_symbol(mut symbols.arena, "sliced.start")
+  let stop_symbol = logic.make_variable_symbol(mut symbols.arena, "sliced.stop")
+  let base = mut symbols.arena.symbol_term(base_symbol)
+  let start = mut symbols.arena.symbol_term(start_symbol)
+  let stop = mut symbols.arena.symbol_term(stop_symbol)
+  let base_sequence = base_model.declare_model_term(mut symbols, base)
+  let length = sequence_length_term(mut symbols.arena, element_type: base_model.element_type, seq_term: base_sequence)
+  let slice = read_range_projection(
+    mut symbols,
+    base: encoding.TypedTerm(value_type: base_type.copy(), term: base),
+    base_model: base_model,
+    start: start,
+    stop: Some(stop),
+    result_type: slice_type,
+  )
+  let base_rank = mut symbols.arena.apply(symbol, arguments: [base])
+  let slice_rank = rank_term(mut symbols.arena, slice_type, slice.term)
+  let is_slice = logic.conjunction(
+    mut symbols.arena,
+    [
+      logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: start),
+      logic.less_equal(mut symbols.arena, left: start, right: stop),
+      logic.less_equal(mut symbols.arena, left: stop, right: length),
+    ],
+  )
+  let slice_length = logic.subtract(mut symbols.arena, left: stop, right: start)
+  let is_shorter = logic.less(mut symbols.arena, left: slice_length, right: length)
+  let rank_bounds = logic.and(
+    mut symbols.arena,
+    left: logic.less_equal(mut symbols.arena, left: slice_rank, right: base_rank),
+    right: logic.implies(mut symbols.arena, premise: is_shorter, conclusion: logic.less(mut symbols.arena, left: slice_rank, right: base_rank)),
+  )
+  let base_sort = encoding.sort_of(mut symbols.arena, base_type)
+  [
+    logic.make_forall(
+      mut symbols.arena,
+      variables: [
+        logic.BoundVariable(symbol: base_symbol, sort: base_sort),
+        logic.BoundVariable(symbol: start_symbol, sort: logic.int_sort()),
+        logic.BoundVariable(symbol: stop_symbol, sort: logic.int_sort()),
+      ],
+      body: logic.implies(mut symbols.arena, premise: is_slice, conclusion: rank_bounds),
+      trigger: [base_rank, slice.term],
+    ),
+  ]
+}
+
+fn list_map_value_rank_axioms(symbols: mut SymbolTable, model: ProgramModel, symbol: logic.Symbol) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let ForType(kind: Rank, value_type) = symbols.arena.read_symbol(symbol) else {
+    return []
+  }
+  let map_type = symbols.arena.read_type(value_type).copy()
+  let Declared(definition, ..) = map_type else {
+    return []
+  }
+  if !names.is_built_from_elements(definition) {
+    return []
+  }
+  let Some(model_type) = find_model_type(model.tables.interface_table, map_type) else {
+    return []
+  }
+  let Declared(definition: model_definition, arguments: model_arguments) = model_type else {
+    return []
+  }
+  if !names.is_well_known(well_known.Item.FiniteMap, model_definition) || model_arguments.length() != 2 {
+    return []
+  }
+  let Type(key_type) = model_arguments[0] else {
+    return []
+  }
+  let Type(entry_type) = model_arguments[1] else {
+    return []
+  }
+  let Some((method_id, impl_substitution)) = find_model_method(model, types.Substitution.default(), map_type) else {
+    return []
+  }
+  let callee_substitution = bind_callee_substitution(
+    model.tables.interface_table,
+    callee: method_id,
+    instantiation: types.Instantiation.default(),
+    fixed: impl_substitution,
+  )
+  let type_arguments = mut symbols.arena.intern_arguments(extract_call_type_arguments(model, method_id, callee_substitution))
+  let model_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.Function(callee: method_id, type_arguments: own type_arguments))
+  let map_sort = encoding.sort_of(mut symbols.arena, map_type)
+  let model_sort = encoding.sort_of(mut symbols.arena, model_type)
+  mut symbols.declare_function(model_symbol, inputs: [map_sort], output: model_sort)
+  let map_symbol = logic.make_variable_symbol(mut symbols.arena, "mapped.map")
+  let key_symbol = logic.make_variable_symbol(mut symbols.arena, "mapped.key")
+  let map_term = mut symbols.arena.symbol_term(map_symbol)
+  let key = mut symbols.arena.symbol_term(key_symbol)
+  let map_model = mut symbols.arena.apply(model_symbol, arguments: [map_term])
+  let contains_key = declare_finite_method(
+    mut symbols,
+    method_kind: well_known.Method.FiniteMapContainsKey,
+    type_arguments: model_arguments,
+    receiver_type: model_type,
+    key_type: key_type,
+    output_sort: logic.bool_sort(),
+    receiver: map_model,
+    key: key,
+  )
+  let entry = declare_finite_method(
+    mut symbols,
+    method_kind: well_known.Method.FiniteMapGet,
+    type_arguments: model_arguments,
+    receiver_type: model_type,
+    key_type: key_type,
+    output_sort: encoding.sort_of(mut symbols.arena, entry_type),
+    receiver: map_model,
+    key: key,
+  )
+  let map_rank = mut symbols.arena.apply(symbol, arguments: [map_term])
+  let entry_rank = rank_term(mut symbols.arena, entry_type, entry)
+  [
+    logic.make_forall(
+      mut symbols.arena,
+      variables: [
+        logic.BoundVariable(symbol: map_symbol, sort: map_sort),
+        logic.BoundVariable(symbol: key_symbol, sort: encoding.sort_of(mut symbols.arena, key_type)),
+      ],
+      body: logic.implies(mut symbols.arena, premise: contains_key, conclusion: logic.less(mut symbols.arena, left: entry_rank, right: map_rank)),
+      trigger: [map_rank, entry],
+    ),
+  ]
+}
+
+fn evaluate_parameter_size(
+  arena: mut logic.Arena,
+  variable: size_change.Variable,
+  parameter_terms: List[encoding.TypedTerm],
+) -> Option[logic.Term]
+  uses Panic
+{
+  match variable {
+    ParameterRank(position) => {
+      let parameter = parameter_terms.get(position)?
+      Some(rank_term(mut arena, parameter.value_type, parameter.term))
+    }
+    ParameterValue(position) => {
+      let parameter = parameter_terms.get(position)?
+      let range = types.find_integer_range(types.erase_views(parameter.value_type))?
+      let minimum = mut arena.integer(range.low.copy())
+      Some(logic.subtract(mut arena, left: parameter.term, right: minimum))
+    }
+    Measure(_) => None
+  }
+}
+
+fn find_largest_parameter_size(
+  arena: mut logic.Arena,
+  variables: List[size_change.Variable],
+  parameter_terms: List[encoding.TypedTerm],
+) -> Option[logic.Term]
+  uses Panic
+{
+  var largest: Option[logic.Term] = None
+  for variable in variables {
+    if evaluate_parameter_size(mut arena, variable, parameter_terms) is Some(size) {
+      largest = match largest {
+        Some(previous) => Some(logic.larger(mut arena, left: previous, right: size))
+        None => Some(size)
+      }
+    }
+  }
+  largest
+}
+
+fn evaluate_sizes_on_path(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  variables: List[size_change.Variable],
+  parameter_terms: List[encoding.TypedTerm],
+  measures: List[core.Conditional[core.Expression]],
+  measure_env: SpecEnv,
+) -> List[SizeValue]
+  uses Panic, RunForever
+{
+  var sizes: List[SizeValue] = []
+  for variable in variables {
+    let term = match variable {
+      Measure(index) => match measures.get(index) {
+        Some(measure) if formula_when_holds(measure_env.scope, model.tables.interface_table, measure.when) =>
+          Some(denote_spec_expr(mut symbols, mut axioms, model, env: measure_env, expression: measure.clause).emit(mut symbols, mut path))
+        _ => None
+      }
+      ParameterRank(_) | ParameterValue(_) => evaluate_parameter_size(mut symbols.arena, variable, parameter_terms)
+    }
+    if term is Some(value) {
+      mut sizes.push(SizeValue(variable, term: value))
+    }
+  }
+  sizes
+}
+
+fn compare_sizes(
+  path: mut Path,
+  arena: mut logic.Arena,
+  origin: core.Origin,
+  callee: names.DefinitionId,
+  occurrence: UInt64,
+  caller_sizes: List[SizeValue],
+  callee_sizes: List[SizeValue],
+)
+  uses Panic
+{
+  for caller_size in caller_sizes {
+    for callee_size in callee_sizes {
+      if caller_size.variable.is_same_kind(callee_size.variable) {
+        let is_bounded_below = logic.less_equal(mut arena, left: logic.zero_term(), right: callee_size.term)
+        let is_smaller = logic.less(mut arena, left: callee_size.term, right: caller_size.term)
+        let strict_goal = logic.and(mut arena, left: is_bounded_below, right: is_smaller)
+        let weak_goal = logic.less_equal(mut arena, left: callee_size.term, right: caller_size.term)
+        let strict_arc = size_change.Arc(source: caller_size.variable, target: callee_size.variable, is_strict: true)
+        let weak_arc = size_change.Arc(source: caller_size.variable, target: callee_size.variable, is_strict: false)
+        mut path.compare(comparison: size_change.Comparison(origin, callee, occurrence, arc: strict_arc), goal: strict_goal)
+        mut path.compare(comparison: size_change.Comparison(origin, callee, occurrence, arc: weak_arc), goal: weak_goal)
+      }
+    }
+  }
+}
+
+fn compares_recursive_sizes(model: ProgramModel, recursion: RecursionSpec, callee: names.DefinitionId) -> Bool
+  uses Panic
+{
+  !recursion.entry_sizes.is_empty()
+    && is_in_recursion_group(
+      model.tables.interface_table,
+      model.tables.declaration_table,
+      model.member_table,
+      model.recursion.cyclic_groups,
+      proof_node: recursion.home,
+      target: callee,
+    )
+}
+
+fn compare_recursive_sizes(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  caller_scope: TypeScope,
+  recursion: RecursionSpec,
+  origin: core.Origin,
+  callee: names.DefinitionId,
+  clauses: List[(names.DefinitionId, types.Substitution)],
+  parameter_terms: List[encoding.TypedTerm],
+)
+  uses Panic, RunForever
+{
+  if !compares_recursive_sizes(model, recursion, callee) {
+    return
+  }
+  let Some(written) = clauses.get(0) else {
+    return
+  }
+  let (clause_source, clause_substitution) = written
+  let written_contract: (List[core.Conditional[core.Expression]], List[core.ContractParameter]) = match model.core_table.find_contract_part(clause_source) {
+    Some(part) => match part.function_contract {
+      Some(fc) => (fc.contract.decreases.copy(), fc.parameters.copy())
+      None => ([], [])
+    }
+    None => ([], [])
+  }
+  let (measures, parameters) = own written_contract
+  let measure_env = SpecEnv.at(
+    scope: make_clause_scope(caller_scope, clause_source, clause_substitution),
+    valuation: bind_matching_contract_locals(Valuation.empty(), parameters, parameter_terms),
+    ghosts: empty_ghost_scope(),
+  )
+  let callee_sizes = evaluate_sizes_on_path(
+    mut symbols, mut axioms, mut path, model,
+    variables: list_size_variables(model, definition: callee),
+    parameter_terms: parameter_terms,
+    measures: measures,
+    measure_env: measure_env,
+  )
+  let occurrence = mut symbols.allocate_fresh_number()
+  compare_sizes(
+    mut path,
+    mut symbols.arena,
+    origin: origin,
+    callee: callee,
+    occurrence: occurrence,
+    caller_sizes: recursion.entry_sizes,
+    callee_sizes: callee_sizes,
+  )
+}

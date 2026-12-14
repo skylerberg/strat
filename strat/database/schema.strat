@@ -4,7 +4,7 @@ use standard.sqlite
 use support.language
 use type_checker.names
 
-let payload_format_version: UInt64 = 6
+let payload_format_version: UInt64 = 7
 let meta_schema_digest_key: String = "schema_digest"
 let meta_last_gc_at_key: String = "last_gc_at"
 let meta_seeded_prefix: String = "seeded:"
@@ -12,6 +12,7 @@ let int64_bytes: UInt64 = 8
 let identifier_bytes: UInt64 = 16
 let sqlite_corrupt_code: Int32 = 11
 let sqlite_mismatch_code: Int32 = 20
+let incremental_auto_vacuum: Int64 = 2
 
 public type Stage =
   | Resolve
@@ -105,10 +106,6 @@ public fn DependencyDepth.of_proof() -> DependencyDepth {
 
 fn DependencyDepth.without(self, cleared: DependencyDepth) -> DependencyDepth {
   DependencyDepth(bits: self.bits & (UInt64.maximum ^ cleared.bits))
-}
-
-public fn DependencyDepth.has_interface(self) -> Bool {
-  (self.bits & depth_interface_bit) != 0
 }
 
 public type PackageDependency(
@@ -373,30 +370,31 @@ fn write_length_prefixed_bytes(encoder: mut binary.Encoder, bytes: List[UInt8]) 
   mut encoder.bytes(bytes)
 }
 
-fn sorted_dependencies(dependencies: List[PackageDependency]) -> List[PackageDependency] {
-  var ordered: List[PackageDependency] = dependencies.map(fn(dependency) {
-    PackageDependency(
-      dependency_id: dependency.dependency_id,
-      grants: dependency.grants.copy(),
-    )
-  })
-  mut ordered.sort_by_key(fn(dependency) { dependency.dependency_id })
-  own ordered
+type PackageOrigin =
+  | CheckedSource
+  | ImportedArchive
+
+fn PackageOrigin.code(self) -> UInt64 {
+  match self {
+    CheckedSource => 1
+    ImportedArchive => 2
+  }
 }
 
 fn compute_content_key(
+  origin: PackageOrigin,
   compiler_version: String,
   name: String,
   source_hash: List[UInt8],
   dependencies: List[PackageDependency],
 ) -> List[UInt8] {
   var encoder = binary.Encoder.new()
+  mut encoder.variable_uint64(origin.code())
   write_length_prefixed_text(mut encoder, compiler_version)
   write_length_prefixed_text(mut encoder, name)
   write_length_prefixed_bytes(mut encoder, source_hash)
-  let ordered = sorted_dependencies(dependencies)
-  mut encoder.variable_uint64(ordered.length())
-  for dependency in ordered {
+  mut encoder.variable_uint64(dependencies.length())
+  for dependency in dependencies {
     mut encoder.uint64(dependency.dependency_id, order: binary.ByteOrder.LittleEndian)
     write_length_prefixed_bytes(mut encoder, dependency.grants)
   }
@@ -518,7 +516,6 @@ let create_schema_sql: String =
   CREATE TABLE declaration_resolved (
     package_id INTEGER NOT NULL,
     def_id BLOB NOT NULL,
-    has_holes INTEGER NOT NULL DEFAULT 0,
     resolved BLOB NOT NULL,
     PRIMARY KEY (package_id, def_id),
     FOREIGN KEY (package_id, def_id) REFERENCES declaration(package_id, def_id)
@@ -540,7 +537,7 @@ let create_schema_sql: String =
     is_checked INTEGER NOT NULL DEFAULT 0,
     instantiations BLOB,
     mir BLOB,
-    tree_body BLOB,
+    core_body BLOB,
     contract BLOB,
     disjoint_pairs BLOB,
     PRIMARY KEY (package_id, def_id),
@@ -587,6 +584,21 @@ let stage_tables: List[String] = [
   "declaration_proof",
 ]
 
+type PackageTable(name: String, package_column: String)
+
+let package_tables: List[PackageTable] = [
+  PackageTable(name: "file", package_column: "package_id"),
+  PackageTable(name: "declaration", package_column: "package_id"),
+  PackageTable(name: "declaration_declared", package_column: "package_id"),
+  PackageTable(name: "declaration_positions", package_column: "package_id"),
+  PackageTable(name: "declaration_resolved", package_column: "package_id"),
+  PackageTable(name: "declaration_interface", package_column: "package_id"),
+  PackageTable(name: "declaration_mir", package_column: "package_id"),
+  PackageTable(name: "declaration_proof", package_column: "package_id"),
+  PackageTable(name: "profile_artifact", package_column: "package_id"),
+  PackageTable(name: "declaration_dependency", package_column: "dependent_package_id"),
+]
+
 fn schema_digest_for(format_version: UInt64, schema_sql: String) -> List[UInt8] {
   var encoder = binary.Encoder.new()
   mut encoder.uint64(format_version, order: binary.ByteOrder.LittleEndian)
@@ -597,11 +609,6 @@ fn schema_digest_for(format_version: UInt64, schema_sql: String) -> List[UInt8] 
 
 fn schema_digest() -> List[UInt8] {
   schema_digest_for(format_version: payload_format_version, schema_sql: create_schema_sql)
-}
-
-fn quoted_identifier(name: String) -> String {
-  let escaped = name.replace("\"", replacement: "\"\"")
-  "\"${escaped}\""
 }
 
 fn stored_schema_digest(transaction: mut sqlite.Database) -> Result[Option[List[UInt8]], sqlite.Error]
@@ -622,20 +629,6 @@ fn stored_schema_digest(transaction: mut sqlite.Database) -> Result[Option[List[
   )
 }
 
-fn drop_every_table_in_transaction(transaction: mut sqlite.Database) -> Result[Unit, sqlite.Error]
-  uses RunForever
-{
-  let tables = query_all_checked(
-    mut transaction,
-    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    read: fn(row) { row_text(row, column: 0) },
-  )?
-  for table in tables {
-    mut transaction.execute_script("DROP TABLE ${quoted_identifier(table)}")?
-  }
-  Ok(Unit)
-}
-
 fn create_schema_in_transaction(transaction: mut sqlite.Database) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
@@ -650,30 +643,64 @@ fn create_schema_in_transaction(transaction: mut sqlite.Database) -> Result[Unit
   Ok(Unit)
 }
 
+type SchemaState = Empty | Current | Outdated
+
+fn read_auto_vacuum(database: mut sqlite.Database) -> Result[Option[Int64], sqlite.Error]
+  uses RunForever
+{
+  query_one_checked(mut database, sql: "PRAGMA auto_vacuum", read: fn(row) { row_int64(row, column: 0) })
+}
+
+fn read_schema_state(database: mut sqlite.Database) -> Result[SchemaState, sqlite.Error]
+  uses RunForever
+{
+  let has_tables = query_one_checked(
+    mut database,
+    sql: "SELECT name FROM sqlite_master WHERE type = 'table' LIMIT 1",
+    read: fn(row) { row_text(row, column: 0) },
+  )? is Some(_)
+  if !has_tables {
+    return Ok(SchemaState.Empty)
+  }
+  let auto_vacuum = read_auto_vacuum(mut database)?
+  let digest = mut database.read_transaction(fn(transaction) { stored_schema_digest(mut transaction) })?
+  if digest == Some(schema_digest()) && auto_vacuum == Some(incremental_auto_vacuum) {
+    Ok(SchemaState.Current)
+  } else {
+    Ok(SchemaState.Outdated)
+  }
+}
+
 fn initialize_schema(database: mut sqlite.Database) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  let expected_digest = schema_digest()
-  let is_current = mut database.read_transaction(fn(transaction) {
-    match stored_schema_digest(mut transaction)? {
-      Some(digest) => Ok(digest == expected_digest)
-      None => Ok(false)
-    }
-  })?
-  if is_current {
-    return mut database.execute_script("PRAGMA foreign_keys = ON;")
-  }
-  mut database.execute_script("PRAGMA foreign_keys = OFF; PRAGMA auto_vacuum = INCREMENTAL;")?
-  let schema_check = mut database.write_transaction(fn(transaction) {
-    match stored_schema_digest(mut transaction)? {
-      Some(digest) if digest == expected_digest => Ok(Unit)
-      _ => {
-        drop_every_table_in_transaction(mut transaction)?
-        create_schema_in_transaction(mut transaction)
+  match read_schema_state(mut database)? {
+    Current => {}
+    Empty => {
+      mut database.execute_script("PRAGMA auto_vacuum = INCREMENTAL;")?
+      if read_auto_vacuum(mut database)? != Some(incremental_auto_vacuum) {
+        mut database.execute_script("VACUUM;")?
       }
+      mut database.write_transaction(fn(transaction) {
+        if stored_schema_digest(mut transaction)? is None {
+          create_schema_in_transaction(mut transaction)?
+        }
+        Ok(Unit)
+      })?
     }
-  })
-  let enable_foreign_keys = mut database.execute_script("PRAGMA foreign_keys = ON;")
-  schema_check?
-  enable_foreign_keys
+    Outdated => return Err(mismatch_error("the code database was written with another schema"))
+  }
+  mut database.execute_script("PRAGMA foreign_keys = ON;")
+}
+
+public fn name_database_file() -> String {
+  let digest = schema_digest()
+  var name = "code-"
+  for index in 0..8 {
+    if index < digest.length() {
+      mut name.push(digest[index].format(radix: 16, minimum_digits: 2))
+    }
+  }
+  mut name.push(".sqlite")
+  name
 }
