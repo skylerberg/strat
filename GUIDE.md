@@ -1353,18 +1353,15 @@ test "strings" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
-elements require `Hash` (`derives Equal, Hash`). A lookup, insertion, or
-removal hashes its key once and compares an expected constant number of
-keys, averaged over the seed that the program draws when it starts; at
-worst it compares every key.
+elements require `Hash` (`derives Equal, Hash`).
 
-Each operation states both bounds, and its caller counts the lesser. The
-expected bound is constant for a key type whose encodings have a bounded
-length: integers, floats, `Bool`, `Character`, and the types that derive
-`Hash` over fields of these types. A function that looks up such a key
-therefore states `cost time O(1)`. Each bound reads the map's length, which
-a loop changes, so a loop of these operations states its cost in a loop
-`cost` clause, as `occurrences` does below.
+Lookup, insertion, and removal take expected constant time for integers,
+floats, `Bool`, `Character`, and records that derive `Hash` over these
+types. A lookup can still compare every key in the worst case.
+
+A function that looks up one such key can state `cost time O(1)`. For a
+loop that grows a map or set, state the loop's cost in terms of
+`visited.length()`, as `occurrences` does below.
 
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
