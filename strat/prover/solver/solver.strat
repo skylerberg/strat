@@ -4,8 +4,8 @@ use standard.processes
 use standard.streams
 use standard.tasks
 
-let default_step_limit: UInt64 = 1000000
-let refutation_step_divisor: UInt64 = 10
+let default_step_limit: UInt64 = 2000000
+let reduced_step_divisor: UInt64 = 10
 
 fn version() -> view String {
   "5.3.3"
@@ -15,8 +15,8 @@ fn step_limit_default() -> UInt64 {
   default_step_limit
 }
 
-fn step_limit_refutation() -> UInt64 {
-  step_limit_default() / refutation_step_divisor
+fn reduced_step_limit() -> UInt64 {
+  step_limit_default() / reduced_step_divisor
 }
 
 fn info_request() -> view String {
@@ -46,7 +46,10 @@ public type Answer =
   | Unknown(reason: Unknown)
   derives Equal
 
-public opaque type Request(query: logic.Query, is_refutation: Bool)
+public opaque type Request(query: logic.Query, reduced_budget: Bool)
+
+public type PreparedRequest(input: String, input_hash: InputHash, step_limit: UInt64)
+  derives Equal
 
 public type InputHash(bytes: Array[UInt8, 32])
   derives Equal, Hash
@@ -481,17 +484,17 @@ impl capability SolveProof for Solver
   }
 }
 
-public fn make_request(query: logic.Query) -> Request {
-  Request(query: query.copy(), is_refutation: false)
+public fn make_request(query: logic.Query, reduced_budget: Bool = false) -> Request {
+  Request(query: query.copy(), reduced_budget: reduced_budget)
 }
 
-internal fn make_refutation_request(query: own logic.Query) -> Request {
-  Request(own query, is_refutation: true)
+public fn make_refutation_request(query: own logic.Query) -> Request {
+  Request(own query, reduced_budget: true)
 }
 
-fn count_steps(request: Request) -> UInt64 {
-  if request.is_refutation {
-    step_limit_refutation()
+fn step_limit_for(reduced_budget: Bool) -> UInt64 {
+  if reduced_budget {
+    reduced_step_limit()
   } else {
     step_limit_default()
   }
@@ -503,6 +506,19 @@ fn make_input(step_limit: UInt64, text: String) -> String {
 
 public fn hash_input(input: String) -> InputHash {
   InputHash(bytes: cryptography.blake3(input.bytes()))
+}
+
+public fn prepare_rendered_query(text: String, reduced_budget: Bool = false) -> PreparedRequest {
+  let step_limit = step_limit_for(reduced_budget)
+  let input = make_input(step_limit, text)
+  let input_hash = hash_input(input)
+  PreparedRequest(own input, input_hash, step_limit)
+}
+
+public fn prepare_request(arena: logic.Arena, request: Request) -> PreparedRequest
+  uses Panic, RunForever
+{
+  prepare_rendered_query(text: logic.show_query(arena, request.query), reduced_budget: request.reduced_budget)
 }
 
 fn find_info(answers: List[Sexp], keyword: String) -> Option[String] {
@@ -527,6 +543,19 @@ fn find_info(answers: List[Sexp], keyword: String) -> Option[String] {
     }
   }
   None
+}
+
+public fn read_rlimit(output: String) -> Option[UInt64]
+  uses RunForever
+{
+  let answers = parse_sexps(output)
+  match find_info(answers, keyword: ":rlimit") {
+    Some(steps_used_text) => match UInt64.parse(steps_used_text) {
+      Ok(steps_used) => Some(steps_used)
+      Err(_) => None
+    }
+    None => None
+  }
 }
 
 fn read_unknown(step_limit: UInt64, answers: List[Sexp]) -> Unknown
@@ -603,9 +632,8 @@ fn run_hashed_check(
   Ok(Solved(answer: own answer, runs: [Run(input_hash: input_hash, output: own output)]))
 }
 
-fn solve_requests(
-  arena: logic.Arena,
-  requests: List[Request],
+fn solve_prepared_sequential(
+  requests: List[PreparedRequest],
   answer_query: (fn(String) -> Result[String, String] modifies captures uses generic Granted),
 ) -> Result[List[Solved], String]
   uses Panic, RunForever, generic Granted
@@ -613,15 +641,11 @@ fn solve_requests(
   var by_hash: Map[InputHash, Solved] = [:]
   var outcomes: List[Solved] = List.with_capacity(requests.length())
   for request in requests {
-    let step_limit = count_steps(request)
-    let text = logic.show_query(arena, request.query)
-    let input = make_input(step_limit, text)
-    let input_hash = hash_input(input)
-    match by_hash.get(input_hash) {
+    match by_hash.get(request.input_hash) {
       Some(outcome) => mut outcomes.push(outcome.copy())
       None => {
-        let outcome = run_hashed_check(step_limit, input, input_hash, answer_query)?
-        mut by_hash.insert(input_hash, outcome.copy())
+        let outcome = run_hashed_check(request.step_limit, request.input, request.input_hash, answer_query)?
+        mut by_hash.insert(request.input_hash, outcome.copy())
         mut outcomes.push(own outcome)
       }
     }
@@ -636,14 +660,13 @@ type ParallelWorkItem(
   outcome: Result[Solved, String],
 )
 
-public fn solve_all(
-  arena: logic.Arena,
-  requests: List[Request],
+public fn solve_prepared(
+  requests: List[PreparedRequest],
 ) -> Result[List[Solved], String]
   uses SolveProof, Panic, RunForever, Tasks
 {
   if requests.length() <= 1 || SolveProof.worker_count() <= 1 {
-    return solve_requests(arena, requests, answer_query: fn(input) {
+    return solve_prepared_sequential(requests, answer_query: fn(input) {
       SolveProof.answer(input)
     })
   }
@@ -651,27 +674,23 @@ public fn solve_all(
   var request_slots: List[UInt64] = List.with_capacity(requests.length())
   var work_items: List[ParallelWorkItem] = List.with_capacity(requests.length())
   for request in requests {
-    let text = logic.show_query(arena, request.query)
-    let step_limit = count_steps(request)
-    let input = make_input(step_limit, text)
-    let input_hash = hash_input(input)
-    match seen_hashes.get(input_hash) {
+    match seen_hashes.get(request.input_hash) {
       Some(slot) => mut request_slots.push(slot)
       None => {
         let slot = work_items.length()
-        mut seen_hashes.insert(input_hash, value: slot)
+        mut seen_hashes.insert(request.input_hash, value: slot)
         mut request_slots.push(slot)
         mut work_items.push(ParallelWorkItem(
-          input: own input,
-          input_hash: input_hash,
-          step_limit: step_limit,
+          input: request.input.copy(),
+          input_hash: request.input_hash,
+          step_limit: request.step_limit,
           outcome: Ok(Solved(answer: Answer.Unknown(reason: Unknown.OutOfSteps), runs: [])),
         ))
       }
     }
   }
   if work_items.length() <= 1 {
-    return solve_requests(arena, requests, answer_query: fn(input) {
+    return solve_prepared_sequential(requests, answer_query: fn(input) {
       SolveProof.answer(input)
     })
   }
@@ -699,4 +718,17 @@ public fn solve_all(
     }
   }
   Ok(own outcomes)
+}
+
+public fn solve_all(
+  arena: logic.Arena,
+  requests: List[Request],
+) -> Result[List[Solved], String]
+  uses SolveProof, Panic, RunForever, Tasks
+{
+  var prepared: List[PreparedRequest] = List.with_capacity(requests.length())
+  for request in requests {
+    mut prepared.push(prepare_request(arena, request))
+  }
+  solve_prepared(prepared)
 }
