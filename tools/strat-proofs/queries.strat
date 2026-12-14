@@ -1,6 +1,7 @@
 use pipeline
 use prover.core
 use prover.diagnostics
+use prover.ir
 use prover.logic
 use prover.size_change
 use prover.solver
@@ -86,6 +87,7 @@ type QueryReport(
   solve_result: Option[SolveResult],
   smt_text: Option[String],
   dump_path: Option[String],
+  split_on_failure: Bool = false,
 )
   derives Equal
 
@@ -393,7 +395,7 @@ fn build_prepared_entry(
   query_index: UInt64,
   kind: own QueryKind,
   query: logic.Query,
-  is_refutation: Bool,
+  reduced_budget: Bool,
   seen_in_definition: mut Set[solver.InputHash],
   capture_smt: Bool,
 ) -> PreparedEntry
@@ -401,7 +403,7 @@ fn build_prepared_entry(
 {
   let started = Clock.monotonic()
   let rendered = logic.render_query(arena, query)
-  let prepared = solver.prepare_rendered_query(text: rendered.text, is_refutation: is_refutation)
+  let prepared = solver.prepare_rendered_query(text: rendered.text, reduced_budget: reduced_budget)
   let render_microseconds = elapsed_microseconds(started, Clock.monotonic())
   let is_duplicate_in_definition = !mut seen_in_definition.insert_new(prepared.input_hash)
   let smt_text = if capture_smt {
@@ -411,6 +413,7 @@ fn build_prepared_entry(
   } else {
     None
   }
+  let split_on_failure = reduced_budget && kind is ObligationQuery(..)
   let report = QueryReport(
     index: query_index,
     kind: own kind,
@@ -427,6 +430,7 @@ fn build_prepared_entry(
     solve_result: None,
     smt_text: own smt_text,
     dump_path: None,
+    split_on_failure: split_on_failure,
   )
   PreparedEntry(own report, own prepared)
 }
@@ -490,30 +494,76 @@ fn inspect_single_definition(
   let file_table = analysis.file_table()
   let definition_name = declaration_table.show(definition_id)
   let file, line = locate_definition_line(file_table, declaration_table, definition_id)
+  var report = DefinitionQueryReport(
+    definition: own definition_name,
+    module_name: module_name.copy(),
+    file: own file,
+    line,
+    tasks: 0,
+    obligations: 0,
+    comparisons: 0,
+    holes: 0,
+    immediate_failures: 0,
+    unique_queries: 0,
+    total_smt_bytes: 0,
+    total_rlimit: 0,
+    lower_microseconds: 0,
+    prove_microseconds: 0,
+    render_microseconds: 0,
+    solve_microseconds: 0,
+    queries: [],
+  )
+  var seen: Set[solver.InputHash] = Set.with_capacity(0)
+  let split_laws = inspect_queries(
+    analysis, definition_id, capture_smt, maybe_solver, ir.LawSelection.General, mut report, mut seen,
+  )?
+  if !split_laws.is_empty() {
+    let _ = inspect_queries(
+      analysis, definition_id, capture_smt, maybe_solver, ir.LawSelection.Split(own split_laws), mut report, mut seen,
+    )?
+  }
+  Ok(own report)
+}
+
+fn inspect_queries(
+  analysis: pipeline.ProofAnalysis,
+  definition_id: names.DefinitionId,
+  capture_smt: Bool,
+  maybe_solver: Option[TimedSolver],
+  selection: ir.LawSelection,
+  report: mut DefinitionQueryReport,
+  seen_in_definition: mut Set[solver.InputHash],
+) -> Result[List[String], String]
+  uses Clock, Processes, Handles, Panic, RunForever, Tasks
+{
+  let declaration_table = analysis.declaration_table()
+  let file_table = analysis.file_table()
+  var split_laws: List[String] = []
   let lower_started = Clock.monotonic()
-  let unit = analysis.lower_definition(definition_id)
-  let lower_microseconds = elapsed_microseconds(lower_started, Clock.monotonic())
-  let task_count = unit.tasks.length()
+  let unit = analysis.lower_definition(definition_id, selection)
+  report.lower_microseconds += elapsed_microseconds(lower_started, Clock.monotonic())
+  report.tasks += unit.tasks.length()
   let prove_started = Clock.monotonic()
   let definition_proof = core.prove(own unit)
-  let prove_microseconds = elapsed_microseconds(prove_started, Clock.monotonic())
+  report.prove_microseconds += elapsed_microseconds(prove_started, Clock.monotonic())
   let outcome = definition_proof.outcome
   let arena = definition_proof.arena
-  var seen_in_definition: Set[solver.InputHash] = Set.with_capacity(
-    outcome.obligations.length() + outcome.comparisons.length(),
-  )
+  report.obligations += outcome.obligations.length()
+  report.comparisons += outcome.comparisons.length()
+  report.holes += outcome.holes.length()
+  report.immediate_failures += outcome.immediate_failures.length()
   var obligation_entries: List[PreparedEntry] = List.with_capacity(outcome.obligations.length())
-  var next_query_index: UInt64 = 0
+  var next_query_index = report.queries.length()
   for obligation in outcome.obligations {
     let kind = locate_obligation_kind(file_table, declaration_table, definition_id, obligation, is_refutation: false)
     let entry = build_prepared_entry(
       arena,
       declaration_table,
-      definition_name,
+      report.definition,
       query_index: next_query_index,
       kind: own kind,
       query: obligation.query,
-      is_refutation: false,
+      reduced_budget: obligation.split_on_failure,
       seen_in_definition: mut seen_in_definition,
       capture_smt: capture_smt,
     )
@@ -526,11 +576,11 @@ fn inspect_single_definition(
     let entry = build_prepared_entry(
       arena,
       declaration_table,
-      definition_name,
+      report.definition,
       query_index: next_query_index,
       kind: own kind,
       query: comparison_query.query,
-      is_refutation: false,
+      reduced_budget: false,
       seen_in_definition: mut seen_in_definition,
       capture_smt: capture_smt,
     )
@@ -538,15 +588,15 @@ fn inspect_single_definition(
     next_query_index += 1
   }
   var refutation_entries: List[PreparedEntry] = []
-  var solve_microseconds: UInt64 = 0
   if maybe_solver is Some(timed_solver) {
-    solve_microseconds += solve_prepared_entries(mut obligation_entries, timed_solver)?
+    report.solve_microseconds += solve_prepared_entries(mut obligation_entries, timed_solver)?
     for obligation, entry in outcome.obligations.zip(obligation_entries) {
-      let needs_refutation = match entry.report.solve_result {
-        Some(result) => !(result.answer is Proven)
-        None => false
+      let Some(result) = entry.report.solve_result else {
+        Panic.crash("strat-proofs: missing obligation answer")
       }
-      if needs_refutation && obligation.refutation is Some(refutation_term) {
+      if obligation.law_to_split(result.answer) is Some(law_name) {
+        mut split_laws.push(own law_name)
+      } else if !(result.answer is Proven) && obligation.refutation is Some(refutation_term) {
         let kind = locate_obligation_kind(file_table, declaration_table, definition_id, obligation, is_refutation: true)
         let refutation_query = logic.Query(
           declarations: obligation.query.declarations.copy(),
@@ -556,11 +606,11 @@ fn inspect_single_definition(
         let refutation_entry = build_prepared_entry(
           arena,
           declaration_table,
-          definition_name,
+          report.definition,
           query_index: next_query_index,
           kind: own kind,
           query: refutation_query,
-          is_refutation: true,
+          reduced_budget: true,
           seen_in_definition: mut seen_in_definition,
           capture_smt: capture_smt,
         )
@@ -568,58 +618,24 @@ fn inspect_single_definition(
         next_query_index += 1
       }
     }
-    solve_microseconds += solve_prepared_entries(mut refutation_entries, timed_solver)?
-    solve_microseconds += solve_prepared_entries(mut comparison_entries, timed_solver)?
+    report.solve_microseconds += solve_prepared_entries(mut refutation_entries, timed_solver)?
+    report.solve_microseconds += solve_prepared_entries(mut comparison_entries, timed_solver)?
   }
-  var queries: List[QueryReport] = List.with_capacity(
-    obligation_entries.length() + refutation_entries.length() + comparison_entries.length(),
-  )
+  mut obligation_entries.append(own refutation_entries)
+  mut obligation_entries.append(own comparison_entries)
   for entry in own obligation_entries {
-    mut queries.push(own entry.report)
-  }
-  for entry in own refutation_entries {
-    mut queries.push(own entry.report)
-  }
-  for entry in own comparison_entries {
-    mut queries.push(own entry.report)
-  }
-  var unique_queries: UInt64 = 0
-  var total_smt_bytes: UInt64 = 0
-  var total_rlimit: UInt64 = 0
-  var render_microseconds: UInt64 = 0
-  for query_report in queries {
-    if !query_report.is_duplicate_in_definition {
-      unique_queries += 1
+    let query = own entry.report
+    if !query.is_duplicate_in_definition {
+      report.unique_queries += 1
     }
-    total_smt_bytes += query_report.smt_bytes
-    render_microseconds += query_report.render_microseconds
-    if query_report.solve_result is Some(result) && !result.was_cached_in_definition {
-      if result.rlimit is Some(steps) {
-        total_rlimit += steps
-      }
+    report.total_smt_bytes += query.smt_bytes
+    report.render_microseconds += query.render_microseconds
+    if query.solve_result is Some(result) && !result.was_cached_in_definition && result.rlimit is Some(steps) {
+      report.total_rlimit += steps
     }
+    mut report.queries.push(own query)
   }
-  Ok(
-    DefinitionQueryReport(
-      definition: own definition_name,
-      module_name: module_name.copy(),
-      file: own file,
-      line,
-      tasks: task_count,
-      obligations: outcome.obligations.length(),
-      comparisons: outcome.comparisons.length(),
-      holes: outcome.holes.length(),
-      immediate_failures: outcome.immediate_failures.length(),
-      unique_queries,
-      total_smt_bytes,
-      total_rlimit,
-      lower_microseconds,
-      prove_microseconds,
-      render_microseconds,
-      solve_microseconds,
-      queries: own queries,
-    ),
-  )
+  Ok(own split_laws)
 }
 
 fn compare_u64_descending(left: UInt64, right: UInt64) -> Ordering {
@@ -821,6 +837,9 @@ fn format_queries_text(report: QueriesReport, is_summary: Bool) -> String
       mut output.push(
         "  [${query.index}] ${kind_label}  ${location_label}  decls=${query.declarations} facts=${query.facts} (quant=${query.quantified_facts}) bytes=${query.smt_bytes} hash=${shorten_hash(query.input_hash)}",
       )
+      if query.split_on_failure {
+        mut output.push(" general")
+      }
       if query.is_duplicate_in_definition {
         mut output.push(" dup(def)")
       } else if query.is_duplicate_across_definitions {
@@ -918,6 +937,9 @@ fn format_queries_json(report: QueriesReport) -> String {
       mut output.push("{")
       mut output.push("\"index\":${query.index},")
       append_query_kind_json(query.kind, mut output)
+      if query.split_on_failure {
+        mut output.push(",\"split_on_failure\":true")
+      }
       mut output.push(",\"declarations\":${query.declarations}")
       mut output.push(",\"facts\":${query.facts}")
       mut output.push(",\"quantified_facts\":${query.quantified_facts}")

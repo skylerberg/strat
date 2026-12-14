@@ -806,20 +806,29 @@ A loop terminates when its measure strictly decreases on each iteration:
 | Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
 | Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
 
-Recursion terminates by size-change termination: at each recursive call, the
-prover relates the callee's sizes to the caller's sizes on entry, and every
-cycle of calls must strictly decrease some size without letting it grow on
-the rest of the cycle. A function's sizes are:
+The prover checks recursion by size-change termination. At each recursive
+call it compares the callee's sizes with the caller's sizes on entry.
+Every cycle must strictly decrease some size without letting it grow on
+the rest of the cycle.
 
-| Size | Example |
-|---|---|
-| A parameter, which is larger than each part of it: a field, an element, a value stored in a `Map`, or a shorter slice | `Expression.evaluate` on a subexpression, `total(items[1..])` |
-| A parameter of a fixed-width integer type | `count_down(n - 1)` |
-| Each measure of `decreases m, n`, a non-negative integer | `decreases nesting_limit - depth` |
-| Each measure of `decreases m when C`, in a function that declares `RunForever unless C` | `decreases source.remaining() when Source: core.FiniteCursor` |
+Each function chooses its sizes independently, even in mutual recursion.
+If any `decreases` clauses apply, their measures are the function's only
+sizes. Otherwise the prover infers sizes from the parameters.
 
-The prover orders mutually recursive functions itself, so a call that keeps
-every size the same needs no measure as long as it is not part of a cycle.
+| Function | Sizes | Example |
+|---|---|---|
+| With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
+| With `decreases m when C` and `RunForever unless C` | The measure when `C` holds | `decreases source.remaining() when Source: core.FiniteCursor` |
+| Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
+| Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
+
+For example, `decreases 0` cannot prove a self-call terminates, even if
+the call passes `n - 1`. Omit the clause to use the decrease in `n`, or
+declare `decreases n` if `n` is non-negative.
+
+In mutual recursion, a call may preserve a size if another call in the
+cycle strictly decreases it. A function with `decreases n` can call a
+function that infers its size from an integer parameter, and vice versa.
 
 ```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64
@@ -1038,7 +1047,7 @@ implementation itself declares in `uses`.
 | `Random` | OS randomness | `random.SeededRandom` |
 | `Environment` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `Processes`, `Signals` | Subprocesses, OS signals | `simulation.World` |
-| `Tasks` | `concurrent` tasks ([Chapter 9](#concurrent-code)) | `tasks.SeededTasks` |
+| `Tasks` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
 | `Log` | Structured logging | `log.DiscardLog` |
 | `Panic` | Crashing the process | None (uncatchable) |
 | `RunForever` | Unproven termination | None |
@@ -1486,6 +1495,7 @@ test "traits and conditional impl" {
 | `Encode` | `proof fn encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
 | `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
+| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
 | `From[Source]`, `TryFrom[Source]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
@@ -1495,6 +1505,18 @@ test "traits and conditional impl" {
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
 manually implemented). `derives` requires every field's type to implement the
 trait.
+
+`standard.binary` encodes a record by concatenating its fields in declaration
+order. A sum starts with the zero-based index of its variant. The encoder
+writes indices, list lengths and UTF-8 byte lengths as unsigned varints.
+Numbers use their declared width in little-endian order. A boolean or an
+option starts with a byte of value zero or one. An empty record occupies one
+zero byte so every successful decode advances the cursor.
+
+`binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
+The reader and writer must agree on the schema, including field and variant
+order. A type with an invariant must implement `binary.Decodable` explicitly
+and check the invariant before construction.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
@@ -1852,7 +1874,7 @@ Clauses, invariants, laws, and proofs use Strat's specification language:
 | `exists x in xs => P(x)` | Existential quantifier over a range or collection (also executable in code) |
 | `forall x: Int64 => P(x)` | Universal quantifier over a type (specifications only) |
 | `A ==> B` | Logical implication |
-| `old(expr)` | Entry value of `expr` in `ensures` |
+| `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
 
@@ -1942,6 +1964,12 @@ clauses (any function called from a cost-bounded function must also state a
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
 `time(callback)`.
 
+A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
+parameter names its value at return, and `old(...)` names its value at entry.
+A function that advances a `mut` cursor can bound its cost by how far it
+advanced, as `Reader.skip_digits` does below, and each call is charged with
+its arguments' values after the call.
+
 | Clause | Guarantee |
 |---|---|
 | `cost time O(f)` | At most `c * f + d` steps for constants `c`, `d` |
@@ -1975,6 +2003,22 @@ fn halvings(value: UInt64) -> UInt64
   count
 }
 
+type Reader(text: String, position: UInt64)
+  invariant position <= text.length()
+
+fn Reader.skip_digits(mut self)
+  modifies self.position
+  ensures old(self.position) <= self.position
+  cost time O(self.position - old(self.position))
+{
+  while self.position < self.text.length() && self.text.byte(self.position).is_ascii_digit()
+    invariant old(self.position) <= self.position
+    cost time O(self.position - old(self.position))
+  {
+    self.position += 1
+  }
+}
+
 fn count_cells(rows: List[List[Int64]]) -> UInt64
   cost time O(rows.length() + rows.model().sum(fn(cells) { cells.length() }))
 {
@@ -1992,6 +2036,9 @@ fn count_cells(rows: List[List[Int64]]) -> UInt64
 test "cost bounds" {
   assert halvings(0) == 0 && halvings(12) == 4
   assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
+  var reader = Reader(text: "12ab", position: 0)
+  mut reader.skip_digits()
+  assert reader.position == 2
 }
 ```
 

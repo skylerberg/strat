@@ -162,7 +162,7 @@ CI is the full gate. It builds the compiler with the latest release. With that
 compiler it proves the standard library and the compiler, and runs the tests of
 the standard library, the compiler, the probes, and the tools. It checks,
 proves, and tests each `strat` block of the Markdown documents at the root of
-the repository as a package of its own. Do not repeat it on the development
+the repository and in `site/` as a package of its own. Do not repeat it on the development
 machine, which every session shares.
 
 Before you push, run only these, from the root of the repository, with the
@@ -187,7 +187,7 @@ standard library that CI gives it:
    standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
    strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
 4. For a change to a `strat` block of a document,
-   `strat run -C tools/strat-doctest -- *.md` and then
+   `strat run -C tools/strat-doctest -- *.md site/*.md` and then
    `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
    each block as the `main.strat` of a package named after its document and
    the line of its opening fence. A diagnostic at line N of
@@ -202,7 +202,9 @@ Then push. If CI reports a failure, fix it and push again.
 - A change to documents that edits no `strat` block needs no local check.
 - Each `strat` block must check, prove, and pass its tests as a package by
   itself. Show part of a program, or code that the compiler rejects, in a
-  `text` block.
+  `text` block. A page of the site shows code that the compiler rejects in a
+  ```` ``` {.strat .rejected} ```` block, which pandoc highlights and
+  strat-doctest skips, beside the diagnostic that `strat check` reports.
 - Do not run the tests of `strat/probes` unless the user asks
   for them, even for a change that edits them. At present they take too
   long to run on the development machine.
@@ -272,6 +274,21 @@ branch, and the compiler reads no clock and writes no line.
 
 You do not need to use a fresh database unless you are debugging a database
 related issue. Always making a fresh database is just wasting system resources.
+
+## The object cache
+
+`strat` keeps the objects that it compiles from C in one directory for each
+user, `~/Library/Caches/strat/objects` on macOS and `strat/objects` under
+`$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. `STRAT_OBJECTS` names
+another directory. An object is named after the digest of its C source, the C
+compiler, and the flags, so every checkout, worktree, and release shares it.
+
+A command that builds marks each object that it reuses as used. At most once
+an hour it evicts the least recently used objects beyond the cache's
+capacity, and it never evicts an object used within the last hour. It also
+removes the directory of a link that was interrupted. The `thinlto` directory
+holds the linker's ThinLTO cache, which the linker prunes by the policy that
+`link_flags` passes it.
 
 ## God objects
 

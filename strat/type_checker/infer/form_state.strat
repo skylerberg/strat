@@ -1,28 +1,22 @@
 use standard.math
 use standard_library.intrinsic
-use standard_library.well_known
 use support.language
 use support.source
-use syntax
-use syntax.walk
 use type_checker.core
 use type_checker.core_walk
 use type_checker.interface
 use type_checker.names
-use type_checker.resolve
 use type_checker.types
 
 type HoleIds(
   expressions: Set[UInt64],
   locals: Set[UInt64],
-  scrutinees: Set[UInt64],
 )
 
 fn empty_hole_ids() -> HoleIds {
   HoleIds(
     expressions: Set.with_capacity(0),
     locals: Set.with_capacity(0),
-    scrutinees: Set.with_capacity(0),
   )
 }
 
@@ -39,18 +33,14 @@ fn collect_hole_ids(tables: Tables) -> HoleIds {
       mut locals.insert(index)
     }
   }
-  var scrutinees: Set[UInt64] = Set.with_capacity(0)
-  for index, entry in tables.scrutinee_types.enumerate() {
-    if entry is Some(Hole) {
-      mut scrutinees.insert(index)
-    }
-  }
-  HoleIds(own expressions, own locals, own scrutinees)
+  HoleIds(own expressions, own locals)
 }
 
+type AssertionSource(text: view source.Source, positions: view source.Positions)
+
 type FormSources(
-  assert_messages: view Map[source.NodeId, String],
-  resolved: view resolve.Resolved,
+  assertions: view AssertionSource,
+  finalizer: view Finalizer,
   tables: view Tables,
   holes: view HoleIds,
   written_capabilities: view Map[UInt64, List[types.CapabilityUse]],
@@ -66,6 +56,7 @@ type FormEnv(
   output: Option[types.Type],
   self_type: Option[types.Type],
   bounds: interface.Bounds,
+  in_transparent_postcondition: Bool = false,
 )
 
 fn FormEnv.with_condition(
@@ -167,26 +158,27 @@ fn make_binding_match(
 }
 
 fn compute_expression_origin(
-  written: syntax.Node[syntax.Expression],
+  id: source.NodeId,
+  checked: CheckedKind,
   kind: core.ExpressionKind,
 ) -> core.Origin {
   let matches_written = match kind {
-    Match(..) => written.syntax is Match(..)
-    Call(..) => written.syntax is Call(..)
-    Lambda(..) => written.syntax is Lambda(..)
-    If(..) => written.syntax is If(..)
-    Return(..) => written.syntax is Return(..)
+    Match(..) => checked is Match(..)
+    Call(..) => checked is Apply(syntax: Explicit, ..)
+    Lambda(..) => checked is Lambda(..)
+    If(..) => checked is If(..)
+    Return(..) => checked is Return(..)
     _ => true
   }
   if matches_written {
-    core.Origin.Written(node_id: written.id)
+    core.Origin.Written(node_id: id)
   } else {
-    let desugaring = match written.syntax {
+    let desugaring = match checked {
       Try(..) => core.Desugaring.Try
       Quantified(..) => core.Desugaring.Quantifier
       _ => core.Desugaring.Rewrite
     }
-    core.Origin.Desugared(construct: written.id, desugaring)
+    core.Origin.Desugared(construct: id, desugaring)
   }
 }
 
@@ -214,12 +206,12 @@ fn make_place(node: own core.Expression) -> core.Place {
   }
 }
 
-fn read_expression_type(expression_types: List[Option[types.Type]], value: syntax.Node[syntax.Expression]) -> types.Type
+fn read_expression_type(expression_types: List[Option[types.Type]], value: source.NodeId) -> types.Type
   uses Panic
 {
-  match expression_types.get(value.id.number()) {
+  match expression_types.get(value.number()) {
     Some(Some(value_type)) => value_type.copy()
-    _ => Panic.crash("Infer: ${show_node_id(value.id.number())} has a core node but no recorded type")
+    _ => Panic.crash("Infer: ${show_node_id(value.number())} has a core node but no recorded type")
   }
 }
 
@@ -330,37 +322,65 @@ fn make_range_expression_kind(
   )
 }
 
-type FirstReads(locals: List[core.Local], seen: Set[core.Local])
+type FreeVariables(locals: List[core.Local], seen: Set[core.Local])
 
-impl core_walk.Visitor for FirstReads {
+impl core_walk.Visitor for FreeVariables {
   capability Uses = Panic
 
-  fn visit_place(mut self, place: core.Place)
-    uses Panic
-  {
-    if place.root is Local(local, ..) && mut self.seen.insert_new(local.copy()) {
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    if pattern.kind is Bind(local, ..) {
+      mut self.seen.insert(local.copy())
+    }
+  }
+
+  fn visit_expression(mut self, expression: core.Expression) {
+    if expression.kind is Quantified(binder: OverType(local, ..), ..) {
+      mut self.seen.insert(local.copy())
+    }
+  }
+
+  fn visit_place(mut self, place: core.Place) {
+    if place.root is Local(local, ..) && (local is Declared(..) | SelfLocal) && mut self.seen.insert_new(local.copy()) {
       mut self.locals.push(local.copy())
     }
   }
 }
 
-fn order_by_first_read(body: core.Block, captures: List[core.Capture]) -> List[core.Capture]
+fn lambda_captures(
+  sources: FormSources,
+  env: FormEnv,
+  parameters: List[core.Pattern],
+  body: core.Block,
+  listed: List[core.Local],
+) -> List[core.Capture]
   uses Panic
 {
-  var reads = FirstReads(locals: [], seen: Set.with_capacity(captures.length()))
-  core_walk.walk_block(mut reads, body)
-  var by_local: Map[core.Local, List[core.Capture]] = Map.with_capacity(captures.length())
-  for capture in captures {
-    mut by_local.get_or_insert(capture.local.copy(), default: []).push(capture.copy())
+  var free = FreeVariables(locals: [], seen: Set.with_capacity(0))
+  for parameter in parameters {
+    core_walk.walk_pattern(mut free, parameter)
   }
-  var ordered: List[core.Capture] = []
-  for local in reads.locals {
-    if by_local.get(local) is Some(entries) {
-      mut ordered.append_items(entries)
+  core_walk.walk_block(mut free, body)
+  for local in listed {
+    if mut free.seen.insert_new(local.copy()) {
+      mut free.locals.push(local.copy())
     }
   }
-  mut ordered.append(captures.filter(fn(capture) { !reads.seen.contains(capture.local) }))
-  ordered
+  var captures: List[core.Capture] = []
+  for local in own free.locals {
+    let value_type = match local {
+      SelfLocal => read_form_self_type(env)
+      Declared(origin, ..) => {
+        if sources.holes.locals.contains(origin.number()) {
+          continue
+        }
+        read_local_type(sources.tables.local_types, origin)
+      }
+      _ => Panic.crash("Infer: a lambda captures a synthetic local or a trait parameter")
+    }
+    let is_modified = listed.contains(local) && (local is SelfLocal || !types.may_modify_captures(value_type))
+    mut captures.push(core.Capture(own local, own value_type, is_modified))
+  }
+  captures
 }
 
 type ExecutabilityChecker(
@@ -415,12 +435,7 @@ fn is_condition_executable(
   if !checker.is_executable {
     return false
   }
-  for definition in checker.callees {
-    if interface.read_signature(interface_table, definition).is_proof_only {
-      return false
-    }
-  }
-  true
+  checker.callees.all(fn(definition) { !interface.read_signature(interface_table, definition).is_proof_only })
 }
 
 fn is_fixed_place(place: core.Place) -> Bool {
@@ -428,66 +443,67 @@ fn is_fixed_place(place: core.Place) -> Bool {
     && place.projections.all(fn(projection) { projection is Field(..) })
 }
 
-type ChildOperandCollector(children: List[syntax.Node[syntax.Expression]])
-
-impl walk.Visitor for ChildOperandCollector {
-  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
-    mut self.children.push(expression.copy())
-  }
-}
-
-fn list_checked_operands(
-  expression_types: List[Option[types.Type]],
-  part: syntax.Node[syntax.Expression],
-) -> List[syntax.Node[syntax.Expression]]
-  uses RunForever
+fn evaluated_operands(kind: CheckedKind) -> List[source.NodeId]
+  uses Panic
 {
-  if expression_types.get(part.id.number()) is Some(Some(_)) {
-    [part.copy()]
-  } else {
-    list_operands(expression_types, value: part)
-  }
-}
-
-fn list_operands(
-  expression_types: List[Option[types.Type]],
-  value: syntax.Node[syntax.Expression],
-) -> List[syntax.Node[syntax.Expression]]
-  uses RunForever
-{
-  match value.syntax {
-    Match(scrutinees, ..) => scrutinees.flat_map(fn(scrutinee) {
-      list_checked_operands(expression_types, part: scrutinee)
-    })
-    Quantified(binder: BinderIn(collection, ..), ..) =>
-      list_checked_operands(expression_types, part: collection)
-    Quantified(binder: BinderType(..), ..) | If(..) | Parenthesized(..) | Mode(..) => []
-    Bracket(base, items) => {
-      if items.length() == 1 {
-        if items[0] is Item(expression) && expression.syntax is Range(start, stop, ..) {
-          var collected = list_checked_operands(expression_types, part: base)
-          if start is Some(start_expression) {
-            mut collected.append(list_checked_operands(expression_types, start_expression))
-          }
-          if stop is Some(stop_expression) {
-            mut collected.append(list_checked_operands(expression_types, stop_expression))
-          }
-          return collected
+  match kind {
+    Apply(syntax: Assignment, ..) => []
+    Apply(call, ..) => {
+      var operands: List[source.NodeId] = []
+      if call.callee is Indirect(expression) {
+        mut operands.push(expression)
+      }
+      for index in call.evaluation_order {
+        if read_entry(call.arguments, index) is Supplied(expression, ..) {
+          mut operands.push(expression)
         }
       }
-      collect_child_operands(expression_types, value)
+      operands
     }
-    _ => collect_child_operands(expression_types, value)
+    SpecificationFunction(arguments, ..) => arguments.copy()
+    Old(inner) | Final(inner) => [inner]
+    Identical(left, right) => [left, right]
+    Member(base) => [base]
+    Index(base, key) => [base, key]
+    Slice(base, start, stop, ..) => {
+      var operands = [base]
+      if start is Some(lower) { mut operands.push(lower) }
+      if stop is Some(upper) { mut operands.push(upper) }
+      operands
+    }
+    Try(inner) | Not(inner) | Echo(inner) | Return(value: Some(inner)) => [inner]
+    Operator(arguments, ..) | Tuple(elements: arguments) | ListLiteral(elements: arguments) => arguments.copy()
+    MapLiteral(entries) => entries.flat_map(fn(entry) { [entry.key, entry.value] })
+    Compare(left, right, ..) | Connective(left, right, ..) => [left, right]
+    Matches(tested, ..) => [tested.id]
+    Range(start, stop, ..) => {
+      var operands: List[source.NodeId] = []
+      if start is Some(lower) { mut operands.push(lower) }
+      if stop is Some(upper) { mut operands.push(upper) }
+      operands
+    }
+    Quantified(binder: OverCollection(collection, ..), ..) => [collection]
+    Match(scrutinees, ..) => scrutinees.map(fn(operand) { operand.id })
+    StringTemplate(literal) => literal.rest.map(fn(part) { part.value })
+    RecordUpdate(base, paths) => {
+      var operands = [base]
+      for path in paths { mut operands.push(path.node_id) }
+      operands
+    }
+    Provide(implementations, ..) => implementations.map(fn(operand) { operand.id })
+    _ => []
   }
 }
 
-fn collect_child_operands(
-  expression_types: List[Option[types.Type]],
-  value: syntax.Node[syntax.Expression],
-) -> List[syntax.Node[syntax.Expression]]
-  uses RunForever
+fn recover_holes(nodes: mut List[CheckedNode], holes: Set[UInt64])
+  uses Panic
 {
-  var collector = ChildOperandCollector(children: [])
-  walk.walk_expression_children(mut collector, value)
-  collector.children.flat_map(fn(child) { list_checked_operands(expression_types, part: child) })
+  for node in mut nodes {
+    if node.kind is Some(kind) {
+      let operands = evaluated_operands(kind)
+      if operands.any(fn(operand) { holes.contains(operand.number()) }) {
+        node.kind = Some(CheckedKind.Recovery(operands: own operands))
+      }
+    }
+  }
 }
