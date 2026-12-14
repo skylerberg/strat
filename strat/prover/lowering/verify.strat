@@ -29,26 +29,22 @@ type InheritedCost(
   cost: core.Conditional[core.Cost],
 )
 
-type CallbackPostcondition(
-  scope: TypeScope,
-  expression: core.Expression,
-)
-
 type ReturnTarget =
   | NoReturn
   | FunctionReturn(
     postconditions: List[core.Expression],
     costs: List[core.Conditional[core.Cost]],
     mut_params: List[core.Local],
+    own_params: List[core.Local],
     entry_ledger: CostLedger,
     entry_potential: logic.Term,
     inherited_postconditions: List[InheritedPostcondition],
     inherited_costs: List[InheritedCost],
   )
   | LambdaReturn(
-    mut_params: List[core.Local],
+    arguments: List[LambdaArgument],
     entry_ledger: CostLedger,
-    callback_postconditions: List[CallbackPostcondition],
+    promise: Option[CallbackClauses],
     function_type: Option[types.FunctionType],
     modified_captures: List[(core.Local, types.Type)],
   )
@@ -62,8 +58,15 @@ fn ReturnTarget.return_costs(self) -> List[core.Conditional[core.Cost]] {
 
 fn ReturnTarget.mut_params(self) -> List[core.Local] {
   match self {
-    FunctionReturn(mut_params, ..) | LambdaReturn(mut_params, ..) => mut_params.copy()
-    NoReturn => []
+    FunctionReturn(mut_params, ..) => mut_params.copy()
+    NoReturn | LambdaReturn(..) => []
+  }
+}
+
+fn ReturnTarget.own_params(self) -> List[core.Local] {
+  match self {
+    FunctionReturn(own_params, ..) => own_params.copy()
+    NoReturn | LambdaReturn(..) => []
   }
 }
 
@@ -79,7 +82,7 @@ fn RecursionSpec.without_sizes(home: names.DefinitionId) -> RecursionSpec {
 }
 
 type BodyTables(
-  callbacks: Map[core.Local, CallbackSpec],
+  callbacks: Map[core.Local, BoundCallback],
   effects: BodyEffects = BodyEffects.default(),
   disjoint_pairs: List[core.DisjointPair],
 )
@@ -538,6 +541,21 @@ fn definition_owner(model: ProgramModel, source: names.DefinitionId) -> names.De
   }
 }
 
+fn inherited_valuation(
+  valuation: Valuation,
+  trait_parameters: List[core.ContractParameter],
+  body_parameters: List[core.Local],
+) -> Valuation {
+  let offset = contract_parameter_alignment_offset(trait_parameters, body_parameters.length())
+  var inherited = Valuation.empty()
+  for index, parameter in trait_parameters.enumerate() {
+    if body_parameters.get(index + offset) is Some(local) && valuation.read_local(local) is Some(bound) {
+      mut inherited.bind_local(parameter.local, value_type: bound.value_type, term: bound.term)
+    }
+  }
+  inherited
+}
+
 fn bind_inherited_valuations(
   entry: Valuation,
   post_valuation: Valuation,
@@ -545,31 +563,10 @@ fn bind_inherited_valuations(
   body_parameters: List[core.Local],
   return_value: Option[encoding.TypedTerm],
 ) -> (Valuation, Valuation) {
-  let body_offset = contract_parameter_alignment_offset(trait_parameters, body_parameters.length())
-  let available = if body_parameters.length() >= body_offset {
-    body_parameters.length() - body_offset
-  } else {
-    0
-  }
-  let param_count = if trait_parameters.length() < available {
-    trait_parameters.length()
-  } else {
-    available
-  }
-  var inherited_entry = Valuation.empty()
-  var inherited_curr = Valuation.empty()
-  for index in 0..param_count {
-    let trait_local = trait_parameters[index].local
-    let body_local = body_parameters[index + body_offset]
-    if entry.read_local(body_local) is Some(entry_bound) {
-      mut inherited_entry.bind_local(trait_local, value_type: entry_bound.value_type, term: entry_bound.term)
-    }
-    if post_valuation.read_local(body_local) is Some(curr_bound) {
-      mut inherited_curr.bind_local(trait_local, value_type: curr_bound.value_type, term: curr_bound.term)
-    }
-  }
-  mut inherited_curr.set_result(return_value.copy())
-  (own inherited_entry, own inherited_curr)
+  let inherited_entry = inherited_valuation(entry, trait_parameters, body_parameters)
+  var current = inherited_valuation(post_valuation, trait_parameters, body_parameters)
+  mut current.set_result(return_value.copy())
+  (own inherited_entry, own current)
 }
 
 fn check_return_obligations(
@@ -610,6 +607,7 @@ fn check_return_obligations(
       postconditions,
       costs,
       mut_params,
+      own_params: _,
       entry_ledger,
       entry_potential,
       inherited_postconditions,
@@ -716,38 +714,54 @@ fn check_return_obligations(
     }
     LambdaReturn(
       entry_ledger,
-      callback_postconditions,
+      arguments,
+      promise,
       function_type,
       modified_captures,
       ..,
     ) => {
-      for cb_post in callback_postconditions {
-        let todo_origins = list_expression_todo_origins(cb_post.expression)
-        if !todo_origins.is_empty() {
-          for origin in todo_origins {
-            mut path.record_hole(ir.Hole(definition_id: cb_post.scope.source, origin))
+      var outputs: List[encoding.TypedTerm] = []
+      for argument in arguments {
+        let output = argument.output(mut symbols.arena, post_valuation)
+        if !argument.bindings.is_empty() {
+          let binding = argument.bindings[0]
+          let moment = if binding.steps.is_empty() {
+            return_mut_param_moment(binding.local)
+          } else {
+            diagnostics.InvariantMoment.WhenBorrowEnds
           }
-          continue
+          check_valid(
+            mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed,
+            origin: return_origin, value_type: output.value_type, term: output.term, moment: moment,
+          )
         }
-        let cb_post_env = SpecEnv(
-          scope: cb_post.scope.copy(),
-          entry: body_spec.entry.copy(),
-          current: post_valuation.copy(),
-          ghosts: body_spec.ghosts.copy(),
-        )
-        let goal = denote_spec_expr(mut symbols, mut axioms, model, env: cb_post_env, expression: cb_post.expression).emit(
-          mut symbols, mut path,
-        )
-        let clause = quote(cb_post.scope.source, cb_post.expression.origin)
-        mut path.assert_check(
-          allowed,
-          check: ir.Check(
-            location: locate(body_spec.scope.source, return_origin),
-            obligation: diagnostics.Obligation.LambdaPromise(promise: clause),
-            goal,
-            cited: Some(clause),
-          ),
-        )
+        mut outputs.push(own output)
+      }
+      if promise is Some(contract) {
+        let inputs = arguments.map(fn(argument) { argument.input.copy() })
+        let cb_post_env = contract.at_return(inputs, outputs, return_value)
+        for post in contract.expressions {
+          let todo_origins = list_expression_todo_origins(post)
+          if !todo_origins.is_empty() {
+            for origin in todo_origins {
+              mut path.record_hole(ir.Hole(definition_id: contract.scope.source, origin))
+            }
+            continue
+          }
+          let goal = denote_spec_expr(mut symbols, mut axioms, model, env: cb_post_env, expression: post).emit(
+            mut symbols, mut path,
+          )
+          let clause = quote(contract.scope.source, post.origin)
+          mut path.assert_check(
+            allowed,
+            check: ir.Check(
+              location: locate(body_spec.scope.source, return_origin),
+              obligation: diagnostics.Obligation.LambdaPromise(promise: clause),
+              goal,
+              cited: Some(clause),
+            ),
+          )
+        }
       }
       for capture_entry in modified_captures {
         let (capture_local, capture_type) = capture_entry
@@ -1979,15 +1993,13 @@ fn check_escaping_callback_expr(
     body_spec.tables.callbacks,
     operand: core.Operand.Value(expression: expr.copy()),
     evaluated_term: Some(evaluated.term),
-  ) is Some((cb_local, supplied_cb)) && !supplied_cb.preconditions.is_empty() {
+  ) is Some((cb_local, supplied_cb)) && !supplied_cb.pre.expressions.is_empty() {
     let expected_cb = make_empty_callback_for_type(model, body_spec.scope, expr_type: evaluated.value_type)
     let cb_name = cb_local.name().unwrap_or("callback")
     check_callback_contract_implication(
       mut symbols, mut axioms, mut path, model, allowed: allowed,
       expected_scope: body_spec.scope, expected_callback: expected_cb, expected_return_type: ft.return_type,
       supplied: SuppliedCallbackContract.CallbackParam(
-        scope: body_spec.scope.copy(),
-        entry: body_spec.entry.copy(),
         callback: own supplied_cb,
         name: own cb_name,
       ),
