@@ -584,6 +584,38 @@ fn load_file_sources_for_definitions(
   load_file_sources_for_files(mut store, session, mut file_table, file_ids)
 }
 
+type StoredSyntax(file: syntax.File, positions: syntax.FilePositions)
+  derives binary.Decodable
+
+type StoredSyntaxView(file: view syntax.File, positions: view syntax.FilePositions)
+  derives binary.Encodable
+
+type ParseCache(
+  stored: Map[List[UInt8], List[UInt8]],
+  parsed: Map[List[UInt8], List[UInt8]] = [:],
+)
+
+fn ParseCache.parse(
+  mut self,
+  source_hash: List[UInt8],
+  input: own source.Source,
+) -> (parser.ParsedSource, Bool)
+  uses Panic
+{
+  let encoded: Option[view List[UInt8]] = match self.parsed.get(source_hash) {
+    Some(bytes) => Some(bytes)
+    None => self.stored.get(source_hash)
+  }
+  if encoded is Some(bytes) && binary.decode[StoredSyntax](bytes) is Ok(tree) {
+    return (parser.ParsedSource.Parsed(source: own input, file: own tree.file, positions: own tree.positions), true)
+  }
+  let parsed = parser.parse_source(own input)
+  if parsed is Parsed(file, positions, ..) {
+    mut self.parsed.insert(source_hash.copy(), value: binary.encode(StoredSyntaxView(file, positions)))
+  }
+  (own parsed, false)
+}
+
 fn attach_syntax_for_definitions(
   store: mut database.Store,
   session: mut DatabaseSession,
@@ -638,22 +670,39 @@ fn attach_syntax_for_definitions(
     modules: imported_modules,
   )?
   load_file_sources_for_files(mut store, session, mut file_table, file_ids: module_file_ids)?
-  for module_path in missing_modules {
-    var parsed_files: List[resolve.ParsedFile] = []
-    for file_id in file_table.file_order {
+  var files_by_package: Map[UInt64, List[names.FileId]] = [:]
+  for file_id in file_table.file_order {
+    let module_path = file_table.read_file(file_id).file_path.module_path
+    if seen_modules.contains(module_path) {
+      let Some(package_id) = session.package_ids_by_name.get(module_path.package) else {
+        Panic.crash("Frontend database: missing package for ${path.show_module(module_path)}")
+      }
+      mut files_by_package.get_or_insert(package_id, default: []).push(file_id)
+    }
+  }
+  var parsed_by_module: Map[path.ModulePath, List[resolve.ParsedFile]] = [:]
+  for entry in files_by_package {
+    let hashes = entry.value.map(fn(file_id) { sha256_bytes(file_table.read_file(file_id).file_source.text.bytes()) })
+    let stored = mut store.read_parsed_files(entry.key, hashes)?
+    var cache = ParseCache(own stored)
+    for index, file_id in entry.value.enumerate() {
       let program_file = file_table.read_file(file_id)
-      if program_file.file_path.module_path == module_path {
-        let parsed_source = parser.parse_source(program_file.file_source.copy())
-        let file_source, syntax_file, positions = match own parsed_source {
-          Parsed(source: parsed_text, file, positions) => (own parsed_text, own file, own positions)
-          Rejected(..) => Panic.crash(
-            "Frontend database: stored file ${path.show_file(program_file.file_path)} failed to re-parse",
-          )
-        }
-        mut parsed_files.push(
-          resolve.ParsedFile(file_path: program_file.file_path.copy(), own file_source, own syntax_file, own positions),
+      let parsed_source, _ = mut cache.parse(hashes[index], program_file.file_source.copy())
+      let file_source, syntax_file, positions = match own parsed_source {
+        Parsed(source: parsed_text, file, positions) => (own parsed_text, own file, own positions)
+        Rejected(..) => Panic.crash(
+          "Frontend database: stored file ${path.show_file(program_file.file_path)} failed to re-parse",
         )
       }
+      mut parsed_by_module.get_or_insert(program_file.file_path.module_path.copy(), default: []).push(
+        resolve.ParsedFile(file_path: program_file.file_path.copy(), own file_source, own syntax_file, own positions),
+      )
+    }
+    mut store.write_parsed_files(entry.key, cache.parsed)?
+  }
+  for module_path in missing_modules {
+    let Some(parsed_files) = mut parsed_by_module.take(module_path) else {
+      continue
     }
     resolve.attach_module_syntax(
       symbol_table,
@@ -881,26 +930,40 @@ fn prepare_and_sync_frontend(
     var parsed_by_file: Map[path.FilePath, resolve.ParsedFile] = Map.with_capacity(package.files.length())
     var package_has_syntax_error = false
 
+    var hashes: Map[path.FilePath, List[UInt8]] = Map.with_capacity(project_file_entries.length())
+    for entry in project_file_entries {
+      mut hashes.insert(entry.file_path.copy(), value: entry.source_hash.copy())
+    }
+    let stored = match mut store.read_parsed_files(package_id, project_file_entries.map(fn(entry) { entry.source_hash.copy() })) {
+      Ok(blobs) => own blobs
+      Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
+    }
+    var cache = ParseCache(own stored)
     for package_file in package.files {
-      let expected_parsed = if total_files >= stored_files_count {
-        total_files - stored_files_count
+      let Some(hash) = hashes.get(package_file.file) else {
+        Panic.crash("Frontend database: missing source hash for ${package_file.path}")
+      }
+      let parsed_source, reused = mut cache.parse(hash, source.Source.decode(package_file.path, package_file.bytes))
+      if reused {
+        stored_files_count += 1
       } else {
+        parsed_files_count += 1
+      }
+      if total_files < stored_files_count {
         Panic.crash("Frontend database: stored file count exceeds total files")
       }
       report_progress(
         Progress.Step(
           activity: "parsing",
           completed: parsed_files_count,
-          total: expected_parsed,
+          total: total_files - stored_files_count,
           stored: if stored_files_count > 0 { Some(stored_files_count) } else { None },
         ),
       )
-      parsed_files_count += 1
       if mut seen_package_modules.insert_new(package_file.file.module_path.copy()) {
         mut package_modules.push(package_file.file.module_path.copy())
       }
       mut symbol_table.add_module(package_file.file.module_path.copy())
-      let parsed_source = parser.parse_source(source.Source.decode(package_file.path, package_file.bytes))
       let file_source, syntax_file, positions = match own parsed_source {
         Parsed(source: parsed_text, file, positions) => (own parsed_text, own file, own positions)
         Rejected(source: rejected_text, lexer_diagnostics, parser_diagnostics) => {
@@ -938,6 +1001,9 @@ fn prepare_and_sync_frontend(
       )
     }
 
+    if mut store.write_parsed_files(package_id, cache.parsed) is Err(error) {
+      return PrepareDatabaseOutcome.PrepareStoreError(own error)
+    }
     if package_has_syntax_error || !rejected.is_empty() {
       continue
     }
