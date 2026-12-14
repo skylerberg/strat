@@ -1,4 +1,5 @@
 use codegen.backend
+use codegen.c_compiler
 use codegen.lowered
 use codegen.profile
 use database
@@ -7,6 +8,7 @@ use packages.manifest
 use packages.project
 use standard.environment
 use standard.files
+use standard_library.libc
 use support.path
 use support.testing
 use support.x86_64_level
@@ -17,7 +19,7 @@ fn make_standard_file(modules: List[String], name: String, text: String) -> proj
     module_path: path.ModulePath(package: path.standard_package().copy(), modules: modules.copy()),
     name: name.copy(),
   )
-  project.PackageFile(file: file.copy(), path: path.show_file(file), bytes: text.bytes().copy())
+  project.PackageFile(file: file.copy(), path: "${file}", bytes: text.bytes().copy())
 }
 
 fn make_minimal_runnable_standard_package() -> project.Package {
@@ -534,6 +536,7 @@ type CheckedCodegenState(
   frontend: FrontendOutput,
   session: DatabaseSession,
   mir_table: mir.MirTable,
+  evaluations: Evaluations,
 )
 
 fn check_and_lower_for_codegen(
@@ -544,7 +547,7 @@ fn check_and_lower_for_codegen(
 ) -> CheckedCodegenState
   uses Panic, RunForever
 {
-  let frontend, session, unchecked_definitions = match check_frontend(
+  var frontend, session, unchecked_definitions = match check_frontend(
     packages,
     [path.Package(parts: [target.copy()])],
     mut store,
@@ -559,8 +562,9 @@ fn check_and_lower_for_codegen(
     StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
   }
   testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: target))
-  let lowered = match lower_and_check_ownership(
-    frontend,
+  let lowered = match lower_and_check(
+    mut frontend,
+    libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
     own unchecked_definitions,
     mut store,
     session,
@@ -570,7 +574,7 @@ fn check_and_lower_for_codegen(
     MirStoreError(error) => Panic.crash("unexpected MIR store error: ${error}")
   }
   testing.expect_no_diagnostics(list_package_diagnostics(lowered.diagnostics, package: target))
-  CheckedCodegenState(own frontend, own session, mir_table: own lowered.mir_table)
+  CheckedCodegenState(own frontend, own session, mir_table: own lowered.mir_table, evaluations: own lowered.evaluations)
 }
 
 fn find_tests_in_package(frontend: FrontendOutput, package_name: String) -> List[names.DefinitionId]
@@ -578,7 +582,7 @@ fn find_tests_in_package(frontend: FrontendOutput, package_name: String) -> List
 {
   var test_ids = frontend.checked_ids.filter(fn(definition_id) {
     frontend.declaration_table.read_declaration(definition_id).kind is Test
-      && path.show_package(frontend.declaration_table.locate_package(definition_id)) == package_name
+      && "${frontend.declaration_table.locate_package(definition_id)}" == package_name
   })
   mut test_ids.sort_by_key_stable(fn(definition_id) { frontend.declaration_table.show(definition_id) })
   test_ids
@@ -601,7 +605,7 @@ fn encode_lowered_snapshot(
   snapshot
 }
 
-type BuildDatabaseSnapshot(
+type LoweredSnapshot(
   stats: CodegenDatabaseStats,
   fragments: Map[String, List[UInt8]],
 )
@@ -613,36 +617,34 @@ fn lower_checked_entries(
 )
   uses Panic, RunForever
 {
-  match lower_run_closure(
+  match load_run_closure(
     mut checked.frontend.interface_table,
     mut checked.frontend.symbol_table,
-    checked.frontend.package_graph,
     mut checked.frontend.file_table,
     mut checked.frontend.declaration_table,
     mut checked.frontend.member_table,
     mut checked.frontend.default_table,
     mut checked.frontend.impl_table,
     mut checked.mir_table,
-    mut checked.frontend.resolutions,
+    mut checked.evaluations,
     mut store,
-    mut checked.session,
+    checked.session,
     entries,
-    report_progress: fn(_) {},
   ) {
     Ok(_) => {}
-    Err(error) => Panic.crash("unexpected store error in lower_run_closure: ${error}")
+    Err(error) => Panic.crash("unexpected store error in load_run_closure: ${error}")
   }
 }
 
-fn run_build_with_database(
+fn lower_main_with_database(
   store: mut database.Store,
   workspace: files.Path,
   packages: List[project.Package],
   database_context: DatabaseContext,
   build_profile: profile.Profile,
   entry_name: String,
-) -> BuildDatabaseSnapshot
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+) -> LoweredSnapshot
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   var checked = check_and_lower_for_codegen(mut store, packages, target: "app", database_context: database_context)
   let main_id = find_definition_by_path(checked.frontend, shown: entry_name)
@@ -675,13 +677,7 @@ fn run_build_with_database(
     Ok(state) => own state
     Err(error) => Panic.crash("prepare_backend_in_database failed: ${error}")
   }
-  let output_path = mut code_backend.make_program_path()
-  match mut code_backend.build_program(main_id, output_path, is_kept: false, report_progress: fn(_) {}) {
-    Ok(_) => {
-      let _ = FileWrite.remove(output_path)
-    }
-    Err(failure) => Panic.crash("build_program failed: ${code_backend.describe_failure(failure)}")
-  }
+  let _ = mut code_backend.trace_program(main_id)
   let stats = match persist_backend_lowered(
     mut store,
     checked.session,
@@ -697,7 +693,7 @@ fn run_build_with_database(
     Err(error) => Panic.crash("persist lowered store error: ${error}")
   }
   let fragments = encode_lowered_snapshot(code_backend, checked.frontend.declaration_table)
-  BuildDatabaseSnapshot(stats, own fragments)
+  LoweredSnapshot(stats, own fragments)
 }
 
 type TestDatabaseRun(
@@ -710,22 +706,17 @@ fn run_tests_with_database(
   workspace: files.Path,
   packages: List[project.Package],
   database_context: DatabaseContext,
-  added_flags: List[String] = [],
-  x86_64: x86_64_level.Level = x86_64_level.default,
 ) -> TestDatabaseRun
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
 {
   var checked = check_and_lower_for_codegen(mut store, packages, target: "app", database_context: database_context)
   let tests = find_tests_in_package(checked.frontend, package_name: "app")
   lower_checked_entries(mut store, mut checked, tests)
-  let setup = match prepare_backend_setup(workspace, x86_64) {
+  let setup = match prepare_backend_setup(workspace, x86_64: x86_64_level.default) {
     Ok(prepared) => own prepared
     Err(message) => Panic.crash("backend setup failed: ${message}")
   }
-  var compiler = own setup.compiler
-  if !added_flags.is_empty() {
-    mut compiler.added_flags.append_items(added_flags)
-  }
+  let compiler = own setup.compiler
   let code_backend = backend.Backend.create(
     checked.frontend.interface_table,
     checked.frontend.file_table,
@@ -760,7 +751,7 @@ fn run_tests_with_database(
 }
 
 test "cold to warm lowered artifacts store Development and Release profiles side by side"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let workspace = create_test_workspace(tag: "lowered-profiles")
   var store = open_memory_store()
@@ -788,7 +779,7 @@ test "cold to warm lowered artifacts store Development and Release profiles side
   ]
   let database_context = make_database_context(workspace_root: "/workspace/codegen-profiles")
 
-  let cold_dev = run_build_with_database(
+  let cold_dev = lower_main_with_database(
     mut store,
     workspace,
     packages,
@@ -799,7 +790,7 @@ test "cold to warm lowered artifacts store Development and Release profiles side
   assert cold_dev.stats.lowered_loaded == 0
   assert cold_dev.stats.lowered_computed > 0
 
-  let cold_rel = run_build_with_database(
+  let cold_rel = lower_main_with_database(
     mut store,
     workspace,
     packages,
@@ -810,7 +801,7 @@ test "cold to warm lowered artifacts store Development and Release profiles side
   assert cold_rel.stats.lowered_loaded == 0
   assert cold_rel.stats.lowered_computed > 0
 
-  let warm_dev = run_build_with_database(
+  let warm_dev = lower_main_with_database(
     mut store,
     workspace,
     packages,
@@ -822,7 +813,7 @@ test "cold to warm lowered artifacts store Development and Release profiles side
   assert warm_dev.stats.lowered_computed == 0
   assert warm_dev.fragments == cold_dev.fragments
 
-  let warm_rel = run_build_with_database(
+  let warm_rel = lower_main_with_database(
     mut store,
     workspace,
     packages,
@@ -1020,57 +1011,54 @@ test "blank lines inserted above a failing test keep lowered items cached and up
   let _ = files.remove_all(workspace)
 }
 
-test "compiler fingerprint change invalidates stored test result"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
-{
-  let workspace = create_test_workspace(tag: "compiler-fp")
-  var store = open_memory_store()
-  let app_source = """
-    test "stable check" {
-      assert 6 * 7 == 42
-    }
-
-    """
-  let packages = [
-    make_minimal_runnable_standard_package(),
-    make_source_package("app", text: app_source),
-  ]
-  let database_context = make_database_context(workspace_root: "/workspace/compiler-fp")
-
-  let first = run_tests_with_database(mut store, workspace, packages, database_context)
-  assert first.stats.tests_loaded == 0
-  assert first.stats.tests_computed == 1
-
-  let warm = run_tests_with_database(mut store, workspace, packages, database_context)
-  assert warm.stats.tests_loaded == 1
-  assert warm.stats.tests_computed == 0
-
-  let with_flag = run_tests_with_database(
-    mut store,
-    workspace,
-    packages,
-    database_context,
-    added_flags: ["-DSTRAT_DATABASE_TEST_FLAG=1"],
+fn make_fingerprinted_compiler(x86_64: x86_64_level.Level = x86_64_level.default, added_flags: List[String] = []) -> c_compiler.Compiler {
+  c_compiler.Compiler(
+    command: "clang",
+    identity: "clang version 20.1.0",
+    system: libc.System(os: libc.Os.Linux, architecture: libc.Architecture.X8664),
+    x86_64_level: x86_64,
+    added_flags: added_flags.copy(),
+    debug_prefix_maps: [],
+    objects_directory: files.Path.new("/cache/objects"),
   )
-  assert with_flag.stats.tests_loaded == 0
-  assert with_flag.stats.tests_computed == 1
-  assert with_flag.records.length() == 1
-  assert with_flag.records[0].outcome is Passed
+}
 
-  let with_level = run_tests_with_database(
-    mut store,
-    workspace,
-    packages,
-    database_context,
-    x86_64: x86_64_level.Level.V1,
+test "a compiler's fingerprint changes with its added flags" {
+  let plain = make_compiler_fingerprint(make_fingerprinted_compiler(), build_profile: profile.Profile.Development)
+  let flagged = make_compiler_fingerprint(
+    make_fingerprinted_compiler(added_flags: ["-DSTRAT_DATABASE_TEST_FLAG=1"]),
+    build_profile: profile.Profile.Development,
   )
-  assert with_level.stats.tests_loaded == 0
-  assert with_level.stats.tests_computed == 1
-  assert with_level.records.length() == 1
-  assert with_level.records[0].outcome is Passed
+  assert plain != flagged
+}
 
-  let _ = own store.close()
-  let _ = files.remove_all(workspace)
+test "a compiler's fingerprint changes with its x86-64 level" {
+  let first_level = make_compiler_fingerprint(make_fingerprinted_compiler(x86_64: x86_64_level.Level.V1), build_profile: profile.Profile.Development)
+  let third_level = make_compiler_fingerprint(make_fingerprinted_compiler(x86_64: x86_64_level.Level.V3), build_profile: profile.Profile.Development)
+  assert first_level != third_level
+}
+
+test "a test's closure hash changes with the compiler's fingerprint" uses Panic {
+  let file_table = names.FileTable.default()
+  let declaration_table = names.DeclarationTable.create()
+  let plain = compute_test_closure_hash(
+    file_table,
+    declaration_table,
+    compiler_fingerprint: make_compiler_fingerprint(make_fingerprinted_compiler(), build_profile: profile.Profile.Development),
+    time_limit_ms: 10000,
+    units: [],
+  )
+  let flagged = compute_test_closure_hash(
+    file_table,
+    declaration_table,
+    compiler_fingerprint: make_compiler_fingerprint(
+      make_fingerprinted_compiler(added_flags: ["-DSTRAT_DATABASE_TEST_FLAG=1"]),
+      build_profile: profile.Profile.Development,
+    ),
+    time_limit_ms: 10000,
+    units: [],
+  )
+  assert plain != flagged
 }
 
 test "nested struct layout change invalidates downstream lowered artifact"
@@ -1605,7 +1593,7 @@ test "a warm build loads MIR only for the called method of a type"
 }
 
 test "warm generic dependency loads stored positions without reparsing source"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let workspace = create_test_workspace(tag: "warm-generic-instantiation")
   var store = open_memory_store()
@@ -1658,7 +1646,7 @@ test "warm generic dependency loads stored positions without reparsing source"
     standard_package.copy(),
     make_source_package("app", text: app_v1),
   ]
-  let cold = run_build_with_database(
+  let cold = lower_main_with_database(
     mut store,
     workspace,
     packages_v1,
@@ -1690,7 +1678,7 @@ test "warm generic dependency loads stored positions without reparsing source"
   assert checked_v2.frontend.file_table.find_definition(helper_identity_id) is None
   assert checked_v2.frontend.file_table.find_positions(helper_identity_id) is Some(_)
 
-  let warm = run_build_with_database(
+  let warm = lower_main_with_database(
     mut store,
     workspace,
     packages_v2,
@@ -1705,8 +1693,8 @@ test "warm generic dependency loads stored positions without reparsing source"
   let _ = files.remove_all(workspace)
 }
 
-test "lower_run_closure lowers multi-hop uncached dependency bodies across waves"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+test "code generation follows newly reachable transitive dependencies"
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let workspace = create_test_workspace(tag: "multi-hop-codegen-waves")
   var store = open_memory_store()
@@ -1764,7 +1752,7 @@ test "lower_run_closure lowers multi-hop uncached dependency bodies across waves
     database_context: database_context,
   )
 
-  let build = run_build_with_database(
+  let snapshot = lower_main_with_database(
     mut store,
     workspace,
     [own standard_package, make_source_package("app", text: app_v2)],
@@ -1772,14 +1760,14 @@ test "lower_run_closure lowers multi-hop uncached dependency bodies across waves
     build_profile: profile.Profile.Development,
     entry_name: "app.main",
   )
-  assert build.stats.lowered_computed > 0
+  assert snapshot.stats.lowered_computed > 0
 
   let _ = own store.close()
   let _ = files.remove_all(workspace)
 }
 
 fn count_definitions_lowered_for_call(tag: String, standard_files: List[project.PackageFile], call: String) -> UInt64
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let workspace = create_test_workspace(tag: tag)
   var store = open_memory_store()
@@ -1809,7 +1797,7 @@ fn count_definitions_lowered_for_call(tag: String, standard_files: List[project.
     }
 
     """
-  let build = run_build_with_database(
+  let snapshot = lower_main_with_database(
     mut store,
     workspace,
     [own standard_package, make_source_package("app", text: app_with_call)],
@@ -1819,11 +1807,11 @@ fn count_definitions_lowered_for_call(tag: String, standard_files: List[project.
   )
   let _ = own store.close()
   let _ = files.remove_all(workspace)
-  build.stats.lowered_computed
+  snapshot.stats.lowered_computed
 }
 
-test "a build infers a stored body that calls a prelude trait's method without importing the trait"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+test "lowering a program infers a stored body that calls a prelude trait's method without importing the trait"
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let float_math = """
     public trait FloatingPoint {
@@ -1854,8 +1842,8 @@ test "a build infers a stored body that calls a prelude trait's method without i
   assert lowered_count > 0
 }
 
-test "a build infers a stored body that calls a method of a trait that only its file imports"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+test "lowering a program infers a stored body that calls a method of a trait that only its file imports"
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let scaling = """
     public trait Scale {
@@ -2024,8 +2012,8 @@ test "test provide using Clock marks dependent test non-deterministic"
   let _ = files.remove_all(workspace)
 }
 
-test "warm lower_run_closure computes inherited trait method signatures on lazy interface loads"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+test "warm load_run_closure computes inherited trait method signatures on lazy interface loads"
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let workspace = create_test_workspace(tag: "warm-inherited-trait-method")
   var store = open_memory_store()
@@ -2071,7 +2059,7 @@ test "warm lower_run_closure computes inherited trait method signatures on lazy 
   ]
   let database_context = make_database_context(workspace_root: "/workspace/warm-inherited-method")
 
-  let cold = run_build_with_database(
+  let cold = lower_main_with_database(
     mut store,
     workspace,
     packages,
@@ -2081,7 +2069,7 @@ test "warm lower_run_closure computes inherited trait method signatures on lazy 
   )
   assert cold.stats.lowered_computed > 0
 
-  let warm = run_build_with_database(
+  let warm = lower_main_with_database(
     mut store,
     workspace,
     packages,
@@ -2093,4 +2081,35 @@ test "warm lower_run_closure computes inherited trait method signatures on lazy 
 
   let _ = own store.close()
   let _ = files.remove_all(workspace)
+}
+
+test "a warm build restores the computed constant reachable from main"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let source = """
+    fn status() -> UInt8 { 7 }
+    let code: UInt8 = status()
+    let unused: UInt8 = 9
+
+    fn main(arguments: List[String]) -> ExitCode {
+      ExitCode(code: code)
+    }
+    """
+  let packages = [make_minimal_runnable_standard_package(), make_source_package("app", text: source)]
+  let context = make_database_context(workspace_root: "/workspace/build-constant")
+  let _ = check_and_lower_for_codegen(mut store, packages, target: "app", database_context: context)
+  var warm = check_and_lower_for_codegen(mut store, packages, target: "app", database_context: context)
+  let main_id = find_definition_by_path(warm.frontend, shown: "app.main")
+  lower_checked_entries(mut store, mut warm, [main_id])
+  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
+  let constants = own warm.evaluations.into_constants(system)
+  var values: List[String] = []
+  for constant, value in constants {
+    if value is Integer(value: number, ..) {
+      mut values.push("${warm.frontend.declaration_table.show(constant)} = ${number}")
+    }
+  }
+  testing.expect_strings("constants for codegen", expected: ["app.code = 7"], actual: values)
+  let _ = own store.close()
 }

@@ -1,0 +1,242 @@
+use mir.mir
+use mir.moves
+use type_checker.types
+
+type DropAction =
+  | Whole(place: mir.Place)
+  | Conditional(index: UInt64, actions: List[DropAction])
+  | Sum(place: mir.Place, variants: List[VariantDrop])
+
+type VariantDrop(variant: types.VariantIndex, actions: List[DropAction])
+
+type BlockDrops(statements: List[List[DropAction]], at_return: List[DropAction])
+
+type DropPlan(blocks: List[BlockDrops], flagged: Map[UInt64, UInt64])
+
+fn extend_path(path: moves.PlacePath, projection: moves.PlaceProjection) -> moves.PlacePath {
+  var projections = path.projections.copy()
+  mut projections.push(projection)
+  moves.PlacePath(local: path.local, projections: own projections)
+}
+
+fn list_taken_elements(analysis: moves.Analysis) -> List[mir.Place]
+  uses Panic
+{
+  var elements: List[mir.Place] = []
+  for block in 0..analysis.block_count() {
+    for effect in analysis.effects_in(block).statements {
+      for place_use in effect.operands {
+        if place_use.kind is Take && mir.is_in_sequence(place_use.place) {
+          mut elements.push(place_use.place.copy())
+        }
+      }
+    }
+  }
+  elements
+}
+
+fn find_variant_fields(
+  variants: view List[SumVariant],
+  variant: types.VariantIndex,
+) -> view List[types.FieldIndex]
+  uses Panic
+{
+  for entry in variants {
+    if entry.variant == variant {
+      return entry.fields
+    }
+  }
+  Panic.crash("compiler bug in drop elaboration: a sum with no ${variant}")
+}
+
+fn list_moved_variants(analysis: moves.Analysis, interval: moves.PathRange, depth: UInt64) -> List[types.VariantIndex]
+  uses Panic
+{
+  var variant_indices: List[types.VariantIndex] = []
+  analysis.visit_descendants(interval, fn(inner) modifies variant_indices {
+    if depth < inner.projections.length() {
+      match inner.projections[depth] {
+        VariantField(variant, ..) => mut variant_indices.push(variant)
+        Field(_) | TupleElement(_) | Deref => {}
+      }
+    }
+  })
+  mut variant_indices.sort_unique()
+  variant_indices
+}
+
+fn plan_path(
+  actions: mut List[DropAction],
+  flagged: mut Map[UInt64, UInt64],
+  analysis: moves.Analysis,
+  state: moves.State,
+  path: moves.PlacePath,
+  classify: (fn(moves.PlacePath) -> Droppable uses generic Granted),
+)
+  uses Panic, RunForever, generic Granted
+{
+  let Some(interval) = analysis.tracked_range(path) else {
+    if !(classify(path) is NoDrop) {
+      mut actions.push(DropAction.Whole(place: path.to_place()))
+    }
+    return
+  }
+  let index = interval.start_index()
+  match state.status(index) {
+    Bottom | Empty(_) => {}
+    Holds => plan_held(mut actions, mut flagged, analysis, state, path, interval, classify)
+    Maybe(_) => {
+      var guarded: List[DropAction] = []
+      plan_held(mut guarded, mut flagged, analysis, state, path, interval, classify)
+      if !guarded.is_empty() {
+        mut flagged.insert(index, path.local)
+        mut actions.push(DropAction.Conditional(index: index, actions: own guarded))
+      }
+    }
+  }
+}
+
+fn plan_held(
+  actions: mut List[DropAction],
+  flagged: mut Map[UInt64, UInt64],
+  analysis: moves.Analysis,
+  state: moves.State,
+  path: moves.PlacePath,
+  interval: moves.PathRange,
+  classify: (fn(moves.PlacePath) -> Droppable uses generic Granted),
+)
+  uses Panic, RunForever, generic Granted
+{
+  if state.descendants_hold(interval) {
+    mut actions.push(DropAction.Whole(place: path.to_place()))
+    return
+  }
+  match classify(path) {
+    NoDrop => {}
+    Whole => mut actions.push(DropAction.Whole(place: path.to_place()))
+    Record(fields) => {
+      for field in fields {
+        let inner = extend_path(path, moves.PlaceProjection.Field(field: field))
+        plan_path(mut actions, mut flagged, analysis, state, inner, classify)
+      }
+    }
+    Tuple(arity) => {
+      for index in 0..arity {
+        let inner = extend_path(path, moves.PlaceProjection.TupleElement(index: index))
+        plan_path(mut actions, mut flagged, analysis, state, inner, classify)
+      }
+    }
+    Sum(variants) => {
+      var cases: List[VariantDrop] = []
+      for variant in list_moved_variants(analysis, interval, path.projections.length()) {
+        var fields: List[DropAction] = []
+        for field in find_variant_fields(variants, variant) {
+          let inner = extend_path(path, moves.PlaceProjection.VariantField(variant: variant, field: field))
+          plan_path(mut fields, mut flagged, analysis, state, inner, classify)
+        }
+        mut cases.push(VariantDrop(variant: variant, actions: own fields))
+      }
+      mut actions.push(DropAction.Sum(place: path.to_place(), variants: own cases))
+    }
+  }
+}
+
+fn plan_locals(
+  flagged: mut Map[UInt64, UInt64],
+  analysis: moves.Analysis,
+  state: moves.State,
+  locals: List[UInt64],
+  classify: (fn(moves.PlacePath) -> Droppable uses generic Granted),
+) -> List[DropAction]
+  uses Panic, RunForever, generic Granted
+{
+  var actions: List[DropAction] = []
+  for local in locals {
+    if analysis.ownership_of(local) is Owner {
+      let path = moves.PlacePath(local: local, projections: [])
+      plan_path(mut actions, mut flagged, analysis, state, path, classify)
+    }
+  }
+  actions
+}
+
+fn plan_statement(
+  flagged: mut Map[UInt64, UInt64],
+  analysis: moves.Analysis,
+  state: moves.State,
+  statement: mir.GraphStatement,
+  taken_elements: List[mir.Place],
+  classify: (fn(moves.PlacePath) -> Droppable uses generic Granted),
+  needs_drop: (fn(types.Type) -> Bool uses generic Granted),
+) -> List[DropAction]
+  uses Panic, RunForever, generic Granted
+{
+  if statement.kind is Basic(Dead(locals)) {
+    return plan_locals(mut flagged, analysis, state, locals, classify)
+  }
+  let target: view mir.Place = match statement.kind {
+    Basic(Assign(target, value)) => {
+      if is_alias_assignment(target, value) || (mir.is_in_sequence(target) && taken_elements.contains(target)) {
+        return []
+      }
+      target
+    }
+    Basic(Call(destination: Some(target), ..)) => target
+    _ => return []
+  }
+  if !mir.is_in_sequence(target) && moves.find_place_path(target) is Some(path) {
+    var actions: List[DropAction] = []
+    plan_path(mut actions, mut flagged, analysis, state, path, classify)
+    return actions
+  }
+  if statement.kind is Basic(Assign(value: Operand(operand), ..)) && !needs_drop(mir.extract_operand_type(operand)) {
+    return []
+  }
+  [DropAction.Whole(place: target.copy())]
+}
+
+fn plan_drops(
+  analysis: moves.Analysis,
+  body: mir.GraphBody,
+  classify: (fn(moves.PlacePath) -> Droppable uses generic Granted),
+  needs_drop: (fn(types.Type) -> Bool uses generic Granted),
+  drops_parameters: Bool,
+) -> DropPlan
+  requires analysis.block_count() == body.blocks.length()
+  ensures result.blocks.length() == body.blocks.length()
+  ensures forall b in 0..result.blocks.length() => result.blocks[b].statements.length() == body.blocks[b].statements.length()
+  uses Panic, RunForever, generic Granted
+{
+  let taken_elements = list_taken_elements(analysis)
+  var flagged: Map[UInt64, UInt64] = [:]
+  var blocks: List[BlockDrops] = List.with_capacity(body.blocks.length())
+  for block in 0..body.blocks.length()
+    invariant blocks.length() == block
+    invariant forall b in 0..blocks.length() => blocks[b].statements.length() == body.blocks[b].statements.length()
+  {
+    let basic = body.blocks[block]
+    let effects = analysis.effects_in(block)
+    var state = moves.entry_state(analysis, block).copy()
+    var statements: List[List[DropAction]] = List.with_capacity(basic.statements.length())
+    for index, statement in basic.statements.enumerate()
+      invariant statements.length() == visited.length()
+    {
+      let effect = effects.statement(index)
+      mut state.apply_moves(effect.operands, before_use: fn(_, _) {})
+      mut statements.push(plan_statement(mut flagged, analysis, state, statement, taken_elements, classify, needs_drop))
+      mut state.apply_writes(effect)
+    }
+    var at_return: List[DropAction] = []
+    if drops_parameters && basic.terminator is Return(value) {
+      if value is Some(operand) && body.parameters.any(
+        fn(local) { analysis.ownership_of(local) is Owner && operand_reads_local(operand, local) },
+      ) {
+        Panic.crash("compiler bug in drop elaboration: a returned value reads a parameter that the return drops")
+      }
+      mut state.apply_moves(effects.terminator, before_use: fn(_, _) {})
+      at_return = plan_locals(mut flagged, analysis, state, body.parameters, classify)
+    }
+    mut blocks.push(BlockDrops(statements: own statements, at_return: own at_return))
+  }
+  DropPlan(blocks: own blocks, flagged: own flagged)
+}

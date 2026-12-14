@@ -75,15 +75,11 @@ fn file_input(
     path: path.copy(),
     source_hash: bytes(source_hash),
     source: source_hash.copy(),
+    syntax: bytes(source_hash),
     imports: imports.copy(),
     declarations: declarations.copy(),
   )
 }
-
-let test_symbol_hashes: PackageSymbolHashes = PackageSymbolHashes(
-  dependency_symbols_hash: bytes("dependency-symbols"),
-  symbols_hash: bytes("symbols"),
-)
 
 fn Store.read_content_identity(mut self, package_id: UInt64) -> Result[PackageContentIdentity, sqlite.Error]
   uses RunForever
@@ -119,7 +115,7 @@ fn sync_files(
   uses RunForever
 {
   let content_identity = mut store.read_content_identity(package_id)?
-  mut store.sync_package_files(package_id, files: files, symbol_hashes: test_symbol_hashes, content_identity: content_identity)
+  mut store.sync_package_files(package_id, files: files, content_identity: content_identity)
 }
 
 fn list_stored_dependencies(dependencies: List[PackageDependency]) -> List[SourceDependency] {
@@ -213,10 +209,6 @@ let depth_call_graph_bits: UInt64 = depth_reference_bit | depth_non_aborting_run
 
 fn DependencyDepth.all() -> DependencyDepth {
   DependencyDepth(bits: depth_dependency_bits | depth_call_graph_bits)
-}
-
-fn DependencyDepth.combine(self, other: DependencyDepth) -> DependencyDepth {
-  DependencyDepth(bits: self.bits | other.bits)
 }
 
 fn definition_tag(definition_id: names.DefinitionId) -> String {
@@ -381,7 +373,7 @@ fn Store.list_package_files(
   mut self.database.read_transaction(fn(transaction) {
     query_all_checked(
       mut transaction,
-      sql: "SELECT package_id, file_id, module, path, source_hash, source, imports FROM file WHERE package_id = ?1 ORDER BY path ASC",
+      sql: "SELECT package_id, file_id, module, path, source_hash, source, imports, syntax FROM file WHERE package_id = ?1 ORDER BY path ASC",
       arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
       read: fn(row) {
         let stored_package_id = row_uint64(row, column: 0)?
@@ -398,6 +390,7 @@ fn Store.list_package_files(
           own path,
           own source_hash,
           own source,
+          syntax: row_blob(row, column: 7)?,
           own imports,
         ))
       },
@@ -1765,6 +1758,70 @@ test "prune_dead_packages keeps a dead workspace's dependency that a live packag
   assert mut store.prune_dead_packages(compiler_versions: [], workspace_roots: ["/worktrees/removed"]).expect("prune") == 0
   assert list_package_names(mut store) == ["app", "library"]
   own store.close().expect("close store")
+}
+
+fn insert_meta_blob(store: mut Store, key: String, byte_count: Int64)
+  uses Panic, RunForever
+{
+  let _ = mut store.database.execute(
+    "INSERT INTO meta (key, value) VALUES (?1, zeroblob(?2))",
+    arguments: [sqlite.Value.Text(value: key.copy()), sqlite.Value.Integer(value: byte_count)],
+  ).expect("insert meta ${key}")
+}
+
+fn delete_meta_entry(store: mut Store, key: String)
+  uses Panic, RunForever
+{
+  let _ = mut store.database.execute(
+    "DELETE FROM meta WHERE key = ?1",
+    arguments: [sqlite.Value.Text(value: key.copy())],
+  ).expect("delete meta ${key}")
+}
+
+fn count_free_pages(store: mut Store) -> Int64
+  uses Panic, RunForever
+{
+  query_page_count(mut store.database, pragma: "freelist_count").expect("count free pages")
+}
+
+fn free_pages_before_and_after_reclaim(retained_byte_count: Int64, deleted_byte_count: Int64) -> (Int64, Int64)
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let free_page_counts = files.with_temporary_directory(fn(directory) {
+    var store = Store.open(directory.join("code.sqlite")).expect("open store")
+    insert_meta_blob(mut store, key: "retained", byte_count: retained_byte_count)
+    insert_meta_blob(mut store, key: "deleted", byte_count: deleted_byte_count)
+    delete_meta_entry(mut store, key: "deleted")
+    let free_before = count_free_pages(mut store)
+    mut store.reclaim_free_pages().expect("reclaim free pages")
+    let free_after = count_free_pages(mut store)
+    own store.close().expect("close store")
+    (free_before, free_after)
+  })
+  (own free_page_counts).expect("create a temporary directory")
+}
+
+test "reclaim_free_pages vacuums a store whose free pages exceed a quarter of its file"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let (_, free_after) = free_pages_before_and_after_reclaim(retained_byte_count: 0, deleted_byte_count: 1048576)
+  if free_after != 0 {
+    Panic.crash("expected no free pages after the vacuum, got ${free_after}")
+  }
+}
+
+test "reclaim_free_pages keeps the free pages of a store while they are at most a quarter of its file"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let (free_before, free_after) = free_pages_before_and_after_reclaim(retained_byte_count: 1048576, deleted_byte_count: 65536)
+  if free_before == 0 || free_after != free_before {
+    Panic.crash("expected the ${free_before} free pages to remain, got ${free_after}")
+  }
+}
+
+test "the vacuum threshold is a quarter of the file's pages" {
+  assert !exceeds_vacuum_threshold(page_count: 100, free_page_count: 25)
+  assert exceeds_vacuum_threshold(page_count: 100, free_page_count: 26)
 }
 
 test "the store lists each compiler version and each workspace root once, without shared packages' roots"
@@ -3512,12 +3569,11 @@ test "list_reachable_declarations follows dependencies and container relationshi
   own store.close().expect("close store")
 }
 
-test "a sync of package files stores their declared bundles and the package's symbol hashes"
+test "a sync of package files stores their declared bundles"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let first_hashes = PackageSymbolHashes(dependency_symbols_hash: bytes("deps-v1"), symbols_hash: bytes("syms-v1"))
   let initial_file = file_input(
     module: "app",
     path: "main.strat",
@@ -3527,11 +3583,9 @@ test "a sync of package files stores their declared bundles and the package's sy
   let _ = mut store.sync_package_files(
     app.package_id,
     files: [own initial_file],
-    symbol_hashes: first_hashes.copy(),
     content_identity: mut store.read_content_identity(app.package_id).expect("read identity"),
   ).expect("initial sync")
   let entry_id = find_declaration_id(mut store, app.package_id, name: "entry")
-  assert mut store.read_package_hashes(app.package_id).expect("read hashes") == Some(first_hashes.copy())
   let declared_bundle = mut store.read_declared_bundle(
     active_package_ids: [app.package_id],
     definition_ids: [entry_id],
@@ -3540,7 +3594,6 @@ test "a sync of package files stores their declared bundles and the package's sy
   assert declared_bundle.files[0].path == "main.strat"
   assert declared_bundle.declarations == [StageBlob(definition_id: entry_id, blob: bytes("declared-v1"))]
 
-  let second_hashes = PackageSymbolHashes(dependency_symbols_hash: bytes("deps-v1"), symbols_hash: bytes("syms-v2"))
   let edited_file = file_input(
     module: "app",
     path: "main.strat",
@@ -3550,10 +3603,8 @@ test "a sync of package files stores their declared bundles and the package's sy
   let _ = mut store.sync_package_files(
     app.package_id,
     files: [own edited_file],
-    symbol_hashes: second_hashes.copy(),
     content_identity: mut store.read_content_identity(app.package_id).expect("read identity"),
   ).expect("edited sync")
-  assert mut store.read_package_hashes(app.package_id).expect("read after edit") == Some(second_hashes.copy())
   let edited_bundle = mut store.read_declared_bundle(
     active_package_ids: [app.package_id],
     definition_ids: [entry_id],
@@ -3585,6 +3636,7 @@ test "a sync that fails part way stores none of its file hashes"
     path: "main.strat",
     source_hash: bytes("other"),
     source: "other",
+    syntax: bytes("other"),
     imports: Some([]),
     declarations: [],
   )
@@ -4086,7 +4138,6 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
         ],
       ),
     ],
-    symbol_hashes: PackageSymbolHashes(dependency_symbols_hash: bytes("dep-hash-lib"), symbols_hash: bytes("sym-hash-lib")),
     content_identity: mut source_store.read_content_identity(lib.package_id).expect("read identity"),
   ).expect("sync lib")
   let outer_id = find_declaration_id(mut source_store, lib.package_id, name: "outer")
@@ -4161,13 +4212,6 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
     .expect("decode interface")
   assert decoded == pair
 
-  let target_hashes = mut target_store.read_package_hashes(imported_pkg_id).expect("read target hashes")
-  assert target_hashes == Some(
-    PackageSymbolHashes(
-      dependency_symbols_hash: bytes("dep-hash-lib"),
-      symbols_hash: bytes("sym-hash-lib"),
-    ),
-  )
   let target_bundle = mut target_store.read_declared_bundle(
     active_package_ids: [imported_pkg_id],
     definition_ids: [target_outer_id],
@@ -4571,7 +4615,6 @@ fn sync_workspace(
     mut store.sync_package_files(
       result.package_id,
       files: package.files,
-      symbol_hashes: test_symbol_hashes,
       content_identity: PackageContentIdentity(
         version: "1.0.0",
         source_hash: source.source_hash.copy(),
@@ -4855,7 +4898,6 @@ test "a file sync publishes the content key it is given, and a dependency change
         declarations: [decl_input(module: "app", name: "run", text_hash: "t1")],
       ),
     ],
-    symbol_hashes: test_symbol_hashes,
     content_identity: identity.copy(),
   ).expect("sync files publishes content_key")
   assert query_one_checked(

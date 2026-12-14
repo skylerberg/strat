@@ -1,3 +1,5 @@
+use standard.binary
+use standard.cryptography
 use standard_library.intrinsic
 use standard_library.well_known
 use support.language
@@ -16,30 +18,78 @@ public type ParsedFile(
   positions: syntax.FilePositions,
 )
 
-public type DeclaredModule(
-  diagnostics: List[DeriveDiagnosticEntry],
-  impls: List[names.ImplRegistration],
-)
-
 public type DeriveDiagnosticEntry(
   definition_id: names.DefinitionId,
   diagnostic: front_diagnostics.DeriveDiagnostic,
 )
   derives Equal
 
-type NamespaceScope(file: view path.FilePath, imports: view ImportTable)
+public type Lookup(module_path: path.ModulePath, name: String, entry: Option[names.Entry])
+  derives Equal, binary.Encodable, binary.Decodable
+
+public type Namespace(imports: List[names.ImportEntry], lookups: List[Lookup])
+  derives Default, binary.Encodable, binary.Decodable
+
+fn lookups_match(symbols: names.SymbolTable, lookups: List[Lookup]) -> Bool {
+  lookups.all(fn(lookup) { symbols.find_entry(lookup.module_path, lookup.name).copy() == lookup.entry })
+}
+
+public fn Namespace.is_current(self, symbols: names.SymbolTable, visible_packages: List[path.Package]) -> Bool
+  uses Panic
+{
+  for entry in self.imports {
+    var parts = entry.module_path.package.parts.copy()
+    mut parts.append_items(entry.module_path.modules)
+    if parts.is_empty() || split_full_module(visible_packages, first: parts[0], rest: parts[1..]) != entry.module_path {
+      return false
+    }
+  }
+  lookups_match(symbols, self.lookups)
+}
+
+type NamespaceScope(file: path.FilePath, imports: ImportTable, lookups: List[Lookup])
+
+fn NamespaceScope.find_entry(
+  mut self,
+  symbols: names.SymbolTable,
+  module_path: path.ModulePath,
+  name: String,
+) -> Option[view names.Entry]
+  views symbols
+{
+  let entry = symbols.find_entry(module_path, name)
+  mut self.lookups.push(Lookup(module_path: module_path.copy(), name: name.copy(), entry: entry.copy()))
+  entry
+}
 
 type ResolvedHeader(trait_reference: path.Reference, for_type: path.ItemPath)
 
 type Rejection(position: UInt64, diagnostic: front_diagnostics.DeriveDiagnostic)
 
-type WrittenFile(
-  parsed: ParsedFile,
-  imports: List[names.ImportEntry],
-  import_table: ImportTable,
-  declarations: List[names.FileDeclaration],
-  rejections: List[Rejection],
+public type CachedExpansion(
+  fingerprint: List[UInt8],
+  lookups: List[Lookup],
+  base: UInt64,
+  definitions: List[UInt8],
 )
+  derives binary.Encodable, binary.Decodable
+
+public type FileDeclarations(
+  written: List[names.FileDeclaration],
+  derived: List[names.FileDeclaration],
+  expansions: List[CachedExpansion],
+)
+  derives Default
+
+public type ModuleFile(
+  parsed: Option[ParsedFile],
+  declarations: FileDeclarations,
+  namespace: Namespace,
+  items: List[names.DeclaredItem],
+)
+
+type Generated(definitions: List[syntax.Node[syntax.Definition]], positions: List[syntax.DefinitionPositions])
+  derives binary.Encodable, binary.Decodable
 
 fn convert_visibility(visibility: Option[syntax.Visibility]) -> language.Visibility {
   match visibility {
@@ -97,46 +147,41 @@ public fn list_entries(syntax_file: syntax.File) -> List[names.Entry] {
   syntax_file.definitions.filter_map(fn(definition) { find_entry(definition) })
 }
 
-fn find_type_path(symbols: names.SymbolTable, scope: NamespaceScope, name_path: syntax.NamePath) -> Option[path.ItemPath] {
+fn find_type_path(symbols: names.SymbolTable, scope: mut NamespaceScope, name_path: syntax.NamePath) -> Option[path.ItemPath] {
   match name_path {
     ItemReference(target, ..) => Some(target.copy())
-    Written(modules, last) => find_written_type_path(symbols, scope, modules, last)
+    Written(modules, last) => find_written_type_path(symbols, mut scope, modules, last)
   }
 }
 
 fn find_written_type_path(
   symbols: names.SymbolTable,
-  scope: NamespaceScope,
+  scope: mut NamespaceScope,
   modules: List[syntax.Node[syntax.Name]],
   last: syntax.Node[syntax.Name],
 ) -> Option[path.ItemPath] {
-  let from = scope.file.module_path
+  let from = scope.file.module_path.copy()
   if modules.is_empty() {
-    find_bare_type(symbols, from, last.syntax.text).map(fn(entry_match) { own entry_match.item_path })
+    find_bare_type(from, last.syntax.text, fn(module_path) modifies scope {
+      mut scope.find_entry(symbols, module_path, last.syntax.text)
+    }).map(fn(entry_match) { own entry_match.item_path })
   } else if modules.length() == 1 {
-    match scope.imports.find(modules[0].syntax.text) {
-      Some(imported) if imported.is_visible && !is_restricted_module(from, module_path: imported.module_path) =>
-        match
-          names.lookup_in(
-            symbols,
-            from,
-            module_path: imported.module_path,
-            name: last.syntax.text,
-            is_kind: fn(kind) { names.is_type_kind(kind) },
-          )
-        {
-          Visible(entry_match) => Some(own entry_match.item_path)
-          Hidden(..) | Absent => None
-        }
-      _ => None
+    let imported = scope.imports.find(modules[0].syntax.text).copy()?
+    let entry = mut scope.find_entry(symbols, imported.module_path, last.syntax.text)
+    if !imported.is_visible || is_restricted_module(from, module_path: imported.module_path) {
+      return None
+    }
+    match names.lookup_in(entry, from, imported.module_path, is_kind: fn(kind) { names.is_type_kind(kind) }) {
+      Visible(entry_match) => Some(own entry_match.item_path)
+      Hidden(..) | Absent => None
     }
   } else {
     None
   }
 }
 
-fn resolve_type_path(symbols: names.SymbolTable, scope: NamespaceScope, name_path: syntax.NamePath) -> path.ItemPath {
-  match find_type_path(symbols, scope, name_path) {
+fn resolve_type_path(symbols: names.SymbolTable, scope: mut NamespaceScope, name_path: syntax.NamePath) -> path.ItemPath {
+  match find_type_path(symbols, mut scope, name_path) {
     Some(resolved) => own resolved
     None => {
       var segments: List[String] = []
@@ -153,15 +198,15 @@ fn resolve_type_path(symbols: names.SymbolTable, scope: NamespaceScope, name_pat
 
 fn resolve_count(
   symbols: names.SymbolTable,
-  scope: NamespaceScope,
+  scope: mut NamespaceScope,
   parameters: List[String],
   name: syntax.Node[syntax.Name],
 ) -> path.Argument {
-  let module_path = scope.file.module_path
+  let module_path = scope.file.module_path.copy()
   if parameters.contains(name.syntax.text) {
     path.Argument.Parameter(name.syntax.text.copy())
   } else {
-    match symbols.find_entry(module_path, name.syntax.text) {
+    match mut scope.find_entry(symbols, module_path, name.syntax.text) {
       Some(entry) if entry.kind is Constant =>
         path.Argument.Constant(
           path.ItemPath.Top(module_path: module_path.copy(), name: name.syntax.text.copy()),
@@ -173,14 +218,14 @@ fn resolve_count(
 
 fn resolve_reference(
   symbols: names.SymbolTable,
-  scope: NamespaceScope,
+  scope: mut NamespaceScope,
   parameters: List[String],
   self_path: path.ItemPath,
   written: syntax.Node[syntax.PathType],
 ) -> path.Reference
   uses Panic
 {
-  let resolved_path = resolve_type_path(symbols, scope, written.syntax.path)
+  let resolved_path = resolve_type_path(symbols, mut scope, written.syntax.path)
   var arguments: List[path.Argument] = []
   var associated: List[path.AssociatedArgument] = []
   for type_argument in written.syntax.arguments {
@@ -189,21 +234,21 @@ fn resolve_reference(
         mut arguments.push(
           resolve_argument(
             symbols,
-            scope,
+            mut scope,
             parameters,
             self_path,
             type_expression: argument,
           ),
         )
       Count(written: count) => mut arguments.push(path.Argument.Count(number_literal.integer_value(count.syntax)))
-      CountName(name) => mut arguments.push(resolve_count(symbols, scope, parameters, name))
+      CountName(name) => mut arguments.push(resolve_count(symbols, mut scope, parameters, name))
       Constraint(name, value) =>
         mut associated.push(
           path.AssociatedArgument(
             name: name.syntax.text.copy(),
             argument: resolve_argument(
               symbols,
-              scope,
+              mut scope,
               parameters,
               self_path,
               type_expression: value,
@@ -220,7 +265,7 @@ fn resolve_reference(
 
 fn resolve_argument(
   symbols: names.SymbolTable,
-  scope: NamespaceScope,
+  scope: mut NamespaceScope,
   parameters: List[String],
   self_path: path.ItemPath,
   type_expression: syntax.Node[syntax.TypeExpression],
@@ -240,7 +285,7 @@ fn resolve_argument(
         path.Argument.Named(
           resolve_reference(
             symbols,
-            scope,
+            mut scope,
             parameters,
             self_path,
             written,
@@ -255,14 +300,17 @@ fn resolve_argument(
       ),
     )
     TupleType(elements) => {
-      let resolved_elements: List[path.Argument] = elements.map(fn(element) { resolve_argument(symbols, scope, parameters, self_path, type_expression: element) })
+      var resolved_elements: List[path.Argument] = []
+      for element in elements {
+        mut resolved_elements.push(resolve_argument(symbols, mut scope, parameters, self_path, type_expression: element))
+      }
       path.Argument.Tuple(elements: own resolved_elements)
     }
     ViewType(viewed) =>
       path.Argument.View(
         resolve_argument(
           symbols,
-          scope,
+          mut scope,
           parameters,
           self_path,
           type_expression: viewed,
@@ -272,7 +320,7 @@ fn resolve_argument(
       path.Argument.Mut(
         resolve_argument(
           symbols,
-          scope,
+          mut scope,
           parameters,
           self_path,
           type_expression: borrowed,
@@ -285,16 +333,16 @@ fn resolve_argument(
 
 fn resolve_header(
   symbols: names.SymbolTable,
-  scope: NamespaceScope,
+  scope: mut NamespaceScope,
   implemented_trait: syntax.Node[syntax.PathType],
   implementing_type: syntax.Node[syntax.TypeHead],
 ) -> ResolvedHeader
   uses Panic
 {
-  let for_type = resolve_type_path(symbols, scope, implementing_type.syntax.path)
+  let for_type = resolve_type_path(symbols, mut scope, implementing_type.syntax.path)
   let trait_reference = resolve_reference(
     symbols,
-    scope,
+    mut scope,
     names.list_parameter_names(implementing_type.syntax.generics),
     self_path: for_type,
     written: implemented_trait,
@@ -385,18 +433,18 @@ fn make_declaration(
   kind: language.DefinitionKind,
   is_generic: Bool,
 ) -> names.FileDeclaration {
-  names.FileDeclaration(own item_path, kind, visibility, is_generic, is_duplicate: false, is_derived: false, address)
+  names.FileDeclaration(own item_path, kind, visibility, is_generic, is_derived: false, address)
 }
 
 fn declare_top_level(
   symbols: names.SymbolTable,
-  scope: NamespaceScope,
+  scope: mut NamespaceScope,
   address: names.SyntaxAddress,
   definition: syntax.Node[syntax.Definition],
 ) -> Option[names.FileDeclaration]
   uses Panic
 {
-  let module_path = scope.file.module_path
+  let module_path = scope.file.module_path.copy()
   let visibility = convert_visibility(definition.syntax.visibility())
   match definition.syntax {
     Function(definition: function_definition, ..) if function_definition.signature.name is MemberName(head, name) =>
@@ -405,7 +453,7 @@ fn declare_top_level(
           address,
           visibility,
           item_path: path.ItemPath.Method(
-            owner: resolve_type_path(symbols, scope, head.syntax.path),
+            owner: resolve_type_path(symbols, mut scope, head.syntax.path),
             name: name.syntax.text.copy(),
           ),
           kind: language.DefinitionKind.Method,
@@ -418,7 +466,7 @@ fn declare_top_level(
           address,
           visibility,
           item_path: path.ItemPath.MemberConstant(
-            owner: resolve_type_path(symbols, scope, head.syntax.path),
+            owner: resolve_type_path(symbols, mut scope, head.syntax.path),
             name: name.syntax.text.copy(),
           ),
           kind: language.DefinitionKind.MemberConstant,
@@ -426,7 +474,7 @@ fn declare_top_level(
         ),
       )
     Impl(trait, type, ..) | CapabilityImpl(capability: trait, type, ..) => {
-      let header = resolve_header(symbols, scope, trait, type)
+      let header = resolve_header(symbols, mut scope, trait, type)
       Some(
         make_declaration(
           address,
@@ -460,7 +508,7 @@ fn declare_top_level(
       var capabilities: List[path.ItemPath] = List.with_capacity(provided.length())
       for capability_ref in provided {
         let capability_path = match capability_ref.syntax {
-          CapabilityPath(written) => resolve_type_path(symbols, scope, written.syntax.path)
+          CapabilityPath(written) => resolve_type_path(symbols, mut scope, written.syntax.path)
           SelfCapabilities(name) | GenericCapability(name) => path.ItemPath.Unresolved(
             file: scope.file.copy(),
             names: [name.syntax.text.copy()],
@@ -565,7 +613,7 @@ fn list_member_declarations(
 
 fn list_file_declarations(
   symbols: names.SymbolTable,
-  scope: NamespaceScope,
+  scope: mut NamespaceScope,
   definitions: List[syntax.Node[syntax.Definition]],
   first_definition_index: UInt64,
 ) -> List[names.FileDeclaration]
@@ -575,7 +623,7 @@ fn list_file_declarations(
   for definition_index in first_definition_index..definitions.length() {
     let definition = definitions[definition_index]
     let address = names.SyntaxAddress(definition_index, method_index: None)
-    if declare_top_level(symbols, scope, address, definition) is Some(container) {
+    if declare_top_level(symbols, mut scope, address, definition) is Some(container) {
       let members = list_member_declarations(definition_index, container, definition)
       mut declarations.push(own container)
       mut declarations.append(own members)
@@ -584,12 +632,18 @@ fn list_file_declarations(
   declarations
 }
 
-fn mark_duplicates(declared_paths: mut Set[path.ItemPath], declarations: mut List[names.FileDeclaration]) {
+fn assign_ordinals(
+  counts: mut Map[path.ItemPath, UInt64],
+  declarations: mut List[names.FileDeclaration],
+)
+  uses Panic
+{
   for declaration in mut declarations {
-    declaration.is_duplicate = if declaration.kind is TestProvide {
-      false
-    } else {
-      !mut declared_paths.insert_new(declaration.item_path.copy())
+    let count = mut counts.get_or_insert(declaration.item_path.copy(), default: 0)
+    declaration.ordinal = count
+    match count.checked_add(1) {
+      Some(next) => count = next
+      None => Panic.crash("Too many declarations of the same item")
     }
   }
 }
@@ -624,7 +678,7 @@ fn list_impls(
   var impls: List[names.ImplRegistration] = []
   for declaration in declarations {
     if declaration.item_path is Impl(trait_reference, for_type, ..) {
-      if !declaration.is_duplicate && has_declared_heads(symbols, trait_reference.path, for_type) {
+      if declaration.ordinal == 0 && has_declared_heads(symbols, trait_reference.path, for_type) {
         mut impls.push(
           names.ImplRegistration(
             package: package.copy(),
@@ -639,118 +693,160 @@ fn list_impls(
   impls
 }
 
-fn declare_file(
+public fn declare_written(
   symbols: names.SymbolTable,
   visible_packages: List[path.Package],
-  declared_paths: mut Set[path.ItemPath],
-  parsed: own ParsedFile,
-) -> WrittenFile
+  parsed: ParsedFile,
+  namespace: mut Namespace,
+) -> List[names.FileDeclaration]
   uses Panic
 {
-  let imports = list_imports(visible_packages, parsed)
-  let import_table = ImportTable.create(symbols, visible_packages, imports)
-  let scope = NamespaceScope(file: parsed.file_path, imports: import_table)
-  var declarations = list_file_declarations(symbols, scope, parsed.syntax_file.definitions, first_definition_index: 0)
-  mark_duplicates(mut declared_paths, mut declarations)
-  WrittenFile(own parsed, own imports, own import_table, own declarations, rejections: [])
+  let import_table = ImportTable.create(symbols, visible_packages, namespace.imports)
+  var scope = NamespaceScope(file: parsed.file_path.copy(), imports: import_table.copy(), lookups: [])
+  let written = list_file_declarations(symbols, mut scope, parsed.syntax_file.definitions, first_definition_index: 0)
+  namespace.lookups = own scope.lookups
+  own written
 }
 
-fn derive_file(
-  symbols: names.SymbolTable,
-  package: path.Package,
-  written_impls: List[names.ImplRegistration],
-  declared_paths: mut Set[path.ItemPath],
-  written_file: mut WrittenFile,
-) -> List[names.ImplRegistration]
+fn decode_expansion(bytes: List[UInt8]) -> Generated
   uses Panic
 {
-  var derived_definitions: List[syntax.Node[syntax.Definition]] = []
-  var derived_positions: List[syntax.DefinitionPositions] = []
-  for position, declaration in written_file.declarations.enumerate() {
-    if declaration.kind is Type && declaration.address.method_index is None {
-      let index = declaration.address.definition_index
-      let Some(definition) = written_file.parsed.syntax_file.definitions.get(index) else {
-        Panic.crash("a declaration of definition ${index}, which its file does not hold")
-      }
-      let Some(definition_positions) = written_file.parsed.positions.definitions.get(index) else {
-        Panic.crash("a declaration of definition ${index}, which has no positions")
-      }
-      let scope = NamespaceScope(file: written_file.parsed.file_path, imports: written_file.import_table)
-      let expansion = derive.expand(
-        resolve_type: fn(name_path) { find_type_path(symbols, scope, name_path) },
-        written_impls: written_impls,
-        type_path: declaration.item_path,
-        is_duplicate: declaration.is_duplicate,
-        definition: definition,
-        positions: definition_positions.definition,
-      )
-      for derived_definition, positions in own expansion.definitions {
-        mut derived_definitions.push(own derived_definition)
-        mut derived_positions.push(own positions)
-      }
-      for rejection in own expansion.rejections {
-        mut written_file.rejections.push(Rejection(position, diagnostic: own rejection))
-      }
-    }
+  match binary.decode[Generated](bytes) {
+    Ok(generated) => own generated
+    Err(error) => Panic.crash("Invalid stored derivation: ${error}")
   }
-  let written_count = written_file.parsed.syntax_file.definitions.length()
-  mut written_file.parsed.syntax_file.definitions.append(own derived_definitions)
-  mut written_file.parsed.positions.definitions.append(own derived_positions)
-  let scope = NamespaceScope(file: written_file.parsed.file_path, imports: written_file.import_table)
-  var derived = list_file_declarations(
+}
+
+fn append_expansion(parsed: mut ParsedFile, generated: own Generated) {
+  mut parsed.syntax_file.definitions.append(own generated.definitions)
+  mut parsed.positions.definitions.append(own generated.positions)
+}
+
+fn expand_types(
+  symbols: names.SymbolTable,
+  import_table: ImportTable,
+  written_impls: List[names.ImplRegistration],
+  namespace: mut Namespace,
+  parsed: mut ParsedFile,
+  declarations: mut FileDeclarations,
+) -> List[Rejection]
+  uses Panic
+{
+  var rejections: List[Rejection] = []
+  var expansions: List[CachedExpansion] = []
+  let written_count = parsed.syntax_file.definitions.length()
+  let records = derive.decoder_records(parsed.syntax_file)
+  for position, declaration in declarations.written.enumerate() {
+    if !(declaration.kind is Type) {
+      continue
+    }
+    let index = declaration.address.definition_index
+    let Some(definition) = parsed.syntax_file.definitions.get(index) else {
+      Panic.crash("Missing definition at ${index}")
+    }
+    let TypeDefinition(clauses, ..) = definition.syntax else { continue }
+    if !clauses.any(fn(clause) { clause.syntax is Derives(_) }) {
+      continue
+    }
+    let Some(positions) = parsed.positions.definitions.get(index) else {
+      Panic.crash("Missing definition positions at ${index}")
+    }
+    let impls = written_impls.filter(fn(registration) { registration.for_type == declaration.item_path })
+    var encoder = binary.Encoder.new()
+    for entry in namespace.imports {
+      entry.alias.encode_binary(mut encoder)
+      entry.module_path.encode_binary(mut encoder)
+    }
+    declaration.ordinal.encode_binary(mut encoder)
+    records.encode_binary(mut encoder)
+    definition.encode_binary(mut encoder)
+    positions.definition.list_relative_spans().encode_binary(mut encoder)
+    let base = positions.definition.read_base()
+    impls.encode_binary(mut encoder)
+    let fingerprint = cryptography.sha256(own encoder.finish())[..].copy()
+    if declarations.expansions.find_index(fn(entry) { entry.fingerprint == fingerprint && lookups_match(symbols, entry.lookups) }) is Some(cached_index) {
+      let cached = declarations.expansions[cached_index]
+      mut namespace.lookups.append_items(cached.lookups)
+      var generated = decode_expansion(cached.definitions)
+      if base != cached.base {
+        for spans in mut generated.positions {
+          mut spans.definition.rebase(base + (spans.definition.read_base() - cached.base))
+          for method in mut spans.methods {
+            mut method.rebase(base + (method.read_base() - cached.base))
+          }
+        }
+        mut expansions.push(CachedExpansion(own fingerprint, lookups: cached.lookups.copy(), base, definitions: binary.encode(generated)))
+      } else {
+        mut expansions.push(cached.copy())
+      }
+      append_expansion(mut parsed, own generated)
+      continue
+    }
+    var scope = NamespaceScope(file: parsed.file_path.copy(), imports: import_table.copy(), lookups: [])
+    let expansion = derive.expand(
+      resolve_type: fn(name_path) modifies scope { find_type_path(symbols, mut scope, name_path) },
+      written_impls: impls,
+      type_path: declaration.item_path,
+      is_duplicate: declaration.ordinal != 0,
+      definition: definition,
+      positions: positions.definition,
+      records: records,
+    )
+    var generated = Generated(definitions: [], positions: [])
+    for derived_definition, derived_positions in own expansion.definitions {
+      mut generated.definitions.push(own derived_definition)
+      mut generated.positions.push(own derived_positions)
+    }
+    for rejection in own expansion.rejections {
+      mut rejections.push(Rejection(position, diagnostic: own rejection))
+    }
+    mut namespace.lookups.append_items(scope.lookups)
+    mut expansions.push(CachedExpansion(own fingerprint, lookups: own scope.lookups, base, definitions: binary.encode(generated)))
+    append_expansion(mut parsed, own generated)
+  }
+  declarations.expansions = own expansions
+  var scope = NamespaceScope(file: parsed.file_path.copy(), imports: import_table.copy(), lookups: [])
+  declarations.derived = list_file_declarations(
     symbols,
-    scope,
-    written_file.parsed.syntax_file.definitions,
+    mut scope,
+    parsed.syntax_file.definitions,
     first_definition_index: written_count,
   )
-  mark_duplicates(mut declared_paths, mut derived)
-  for declaration in mut derived {
+  mut namespace.lookups.append(own scope.lookups)
+  for declaration in mut declarations.derived {
     declaration.is_derived = true
   }
-  let derived_impls = list_impls(symbols, package, derived)
-  mut written_file.declarations.append(own derived)
-  derived_impls
-}
-
-fn prepare_module_files(
-  symbol_table: names.SymbolTable,
-  package: path.Package,
-  visible_packages: List[path.Package],
-  files: own List[ParsedFile],
-) -> (List[WrittenFile], List[names.ImplRegistration])
-  uses Panic
-{
-  var declared_paths: Set[path.ItemPath] = Set.with_capacity(16)
-  var written_files: List[WrittenFile] = []
-  var impls: List[names.ImplRegistration] = []
-  for parsed in own files {
-    let written_file = declare_file(symbol_table, visible_packages, mut declared_paths, own parsed)
-    mut impls.append(list_impls(symbol_table, package, written_file.declarations))
-    mut written_files.push(own written_file)
-  }
-  var derived_impls: List[names.ImplRegistration] = []
-  for written_file in mut written_files {
-    mut derived_impls.append(
-      derive_file(symbol_table, package, impls, mut declared_paths, mut written_file),
-    )
-  }
-  mut impls.append(own derived_impls)
-  (own written_files, own impls)
+  own rejections
 }
 
 fn make_declared_file(
   parsed: own ParsedFile,
   imports: own List[names.ImportEntry],
-  declarations: own List[names.FileDeclaration],
+  declarations: FileDeclarations,
 ) -> names.DeclaredFile {
+  var items = declarations.written.copy()
+  mut items.append_items(declarations.derived)
   names.DeclaredFile(
     file_path: own parsed.file_path,
     file_source: own parsed.file_source,
     syntax_file: own parsed.syntax_file,
     positions: own parsed.positions,
     own imports,
-    own declarations,
+    declarations: own items,
   )
+}
+
+public fn ModuleFile.from_parsed(
+  symbol_table: names.SymbolTable,
+  visible_packages: List[path.Package],
+  parsed: own ParsedFile,
+) -> ModuleFile
+  uses Panic
+{
+  var declarations = FileDeclarations.default()
+  var namespace = Namespace(imports: list_imports(visible_packages, parsed), lookups: [])
+  declarations.written = declare_written(symbol_table, visible_packages, parsed, mut namespace)
+  ModuleFile(parsed: Some(own parsed), own declarations, own namespace, items: [])
 }
 
 public fn declare_module(
@@ -760,46 +856,51 @@ public fn declare_module(
   default_table: mut names.DefaultTable,
   package: path.Package,
   visible_packages: List[path.Package],
-  files: own List[ParsedFile],
-) -> DeclaredModule
+  files: mut List[ModuleFile],
+) -> List[DeriveDiagnosticEntry]
   uses Panic
 {
-  let written_files, impls = prepare_module_files(symbol_table, package, visible_packages, own files)
+  var counts: Map[path.ItemPath, UInt64] = Map.with_capacity(16)
+  var impls: List[names.ImplRegistration] = []
+  for file in mut files {
+    assign_ordinals(mut counts, mut file.declarations.written)
+    mut impls.append(list_impls(symbol_table, package, file.declarations.written))
+  }
   var diagnostics: List[DeriveDiagnosticEntry] = []
-  for written_file in own written_files {
-    let rejections = own written_file.rejections
-    let file = mut file_table.add_file(
-      mut declaration_table,
-      mut default_table,
-      make_declared_file(own written_file.parsed, own written_file.imports, own written_file.declarations),
-    )
-    let ids = file_table.read_file(file).definitions
+  for file in mut files {
+    var rejections: List[Rejection] = []
+    if mut file.parsed.take() is Some(tree) {
+      var parsed = own tree
+      let import_table = ImportTable.create(symbol_table, visible_packages, file.namespace.imports)
+      rejections = expand_types(symbol_table, import_table, impls, mut file.namespace, mut parsed, mut file.declarations)
+      assign_ordinals(mut counts, mut file.declarations.derived)
+      file.items = mut file_table.declare_file(
+        mut declaration_table,
+        make_declared_file(own parsed, file.namespace.imports.copy(), file.declarations),
+      )
+    } else {
+      assign_ordinals(mut counts, mut file.declarations.derived)
+    }
+    for item in file.items {
+      let _ = mut file_table.install_declaration(mut declaration_table, mut default_table, entry: item.copy())
+    }
     for rejection in own rejections {
-      match ids.get(rejection.position) {
-        Some(definition_id) =>
-          mut diagnostics.push(DeriveDiagnosticEntry(definition_id, diagnostic: own rejection.diagnostic))
-        None => Panic.crash("a derive rejection at declaration ${rejection.position}, which its file does not hold")
+      let Some(item) = file.items.get(rejection.position) else {
+        Panic.crash("Missing declaration for derive rejection")
       }
+      mut diagnostics.push(DeriveDiagnosticEntry(definition_id: item.declaration.id, diagnostic: own rejection.diagnostic))
     }
   }
-  DeclaredModule(own diagnostics, own impls)
+  own diagnostics
 }
 
-public fn attach_module_syntax(
-  symbol_table: names.SymbolTable,
-  file_table: mut names.FileTable,
-  declaration_table: mut names.DeclarationTable,
-  package: path.Package,
-  visible_packages: List[path.Package],
-  files: own List[ParsedFile],
+public fn restore_expansions(
+  parsed: mut ParsedFile,
+  expansions: List[CachedExpansion],
 )
   uses Panic
 {
-  let written_files, _ = prepare_module_files(symbol_table, package, visible_packages, own files)
-  for written_file in own written_files {
-    mut file_table.attach_declared_file(
-      mut declaration_table,
-      make_declared_file(own written_file.parsed, own written_file.imports, own written_file.declarations),
-    )
+  for expansion in expansions {
+    append_expansion(mut parsed, decode_expansion(expansion.definitions))
   }
 }

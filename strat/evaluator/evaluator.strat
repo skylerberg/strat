@@ -5,6 +5,7 @@ use standard_library.libc
 use standard_library.well_known
 use support.language
 use support.source
+use type_checker.core
 use type_checker.interface
 use type_checker.names
 use type_checker.types
@@ -103,6 +104,11 @@ public fn Evaluator.create(
     slots: List.with_capacity(256),
     capability_stack: [],
   )
+}
+
+public fn Evaluator.preload_constant(mut self, constant: names.DefinitionId, value: own ConstantValue) {
+  let key = ConstantKey(constant, bindings: [])
+  mut self.constant_results.insert(own key, Evaluation.Evaluated(own value))
 }
 
 fn Evaluator.normalize_type(self, substitution: types.Substitution, type_value: types.Type) -> types.Type
@@ -339,7 +345,7 @@ fn Evaluator.eval_immediate(
       }
       Primitive(Float32) => Ok(RuntimeValue.Float32(bits: number.to_float32().to_bits()))
       Primitive(Float64) => Ok(RuntimeValue.Float64(bits: number.to_float64().to_bits()))
-      Primitive(primitive) => match primitive_to_integer_kind(primitive) {
+      Primitive(primitive) => match IntegerKind.from_primitive(primitive) {
         Some(kind) => Ok(RuntimeValue.Integer(kind, value: number.copy()))
         None => Panic.crash("Evaluator: integer immediate of non-numeric type")
       }
@@ -358,9 +364,6 @@ fn Evaluator.resolve_local_location(self, frame: Frame, local: UInt64) -> Locati
   match frame.aliases.get(local) {
     Some(aliased) => aliased.copy()
     None => {
-      if local >= frame.local_slots.length() {
-        Panic.crash("Evaluator: local ${local} out of bounds")
-      }
       Location(slot: frame.local_slots[local], path: [])
     }
   }
@@ -551,13 +554,13 @@ fn Evaluator.eval_scalar_call(
     }
   })
   if operation is Discriminant {
-    let Declared(definition, ..) = types.strip_view(read_type_arg(resolved_types, 0)) else {
+    let Declared(definition, ..) = types.strip_view(resolved_types[0]) else {
       Panic.crash("Evaluator: Discriminant on non-declared sum type")
     }
     let Sum(variants) = interface.read_type_interface(self.interface_table, definition).shape else {
       Panic.crash("Evaluator: Discriminant on non-sum type")
     }
-    let Construct(variant: Some(active), ..) = read_value_arg(arguments, 0) else {
+    let Construct(variant: Some(active), ..) = arguments[0] else {
       Panic.crash("Evaluator: Discriminant on non-variant value")
     }
     if active.index >= variants.length() {
@@ -661,7 +664,7 @@ fn Evaluator.eval_rvalue(
     ValueParameter(parameter) => match types.find_argument(parameter, frame.substitution) {
       Some(Value(Known(number))) => {
         let kind = match types.strip_view(self.normalize_type(frame.substitution, target_type)) {
-          Primitive(primitive) => primitive_to_integer_kind(primitive).unwrap_or(IntegerKind.UInt64)
+          Primitive(primitive) => IntegerKind.from_primitive(primitive).unwrap_or(IntegerKind.UInt64)
           _ => IntegerKind.UInt64
         }
         Ok(RuntimeValue.Integer(kind, value: number.copy()))
@@ -854,10 +857,11 @@ fn Evaluator.eval_intrinsic_call(
       let values = mut self.eval_operand_values(mut frame, param_arguments)?
       match runtime_op {
         Crash => {
-          let elements = extract_sequence_elements(read_value_arg(values, 0))
+          let elements = extract_sequence_elements(values[0])
           let bytes = elements.map(extract_uint8)
           Err(Stop.Panicked(message: String.from_utf8_lossy(bytes)))
         }
+        SharedNew => Err(Stop.NonData(part: "shared mutable state"))
         SeedPart => Err(Stop.DependsOnSeed)
         SystemIsOs(os) => Ok(RuntimeValue.Bool(value: self.system.os == os))
         SystemIsArchitecture(architecture) => Ok(RuntimeValue.Bool(value: self.system.architecture == architecture))
@@ -1305,7 +1309,7 @@ fn Evaluator.eval_body(
       Panic.crash("Evaluator: parameter local ${param_local} out of bounds")
     }
     match arg {
-      ByValue(value) => put_slot(mut self.slots, local_slots[param_local], value.copy())
+      ByValue(value) => self.slots[local_slots[param_local]] = value.copy()
       ByLocation(location) => mut aliases.insert(param_local, location.copy())
     }
   }
@@ -1317,7 +1321,7 @@ fn Evaluator.eval_body(
       Panic.crash("Evaluator: capture local ${capture_local} out of bounds")
     }
     match captured {
-      ByValue(value) => put_slot(mut self.slots, local_slots[capture_local], value.copy())
+      ByValue(value) => self.slots[local_slots[capture_local]] = value.copy()
       ByLocation(location) => mut aliases.insert(capture_local, location.copy())
     }
   }
@@ -1335,6 +1339,17 @@ fn Evaluator.eval_body(
   result
 }
 
+fn locate_stop(stop: own Stop, graph: GraphSource, origin: core.Origin) -> Stop {
+  let definition = match graph {
+    Function(definition) | Initializer(definition) | EvaluatedAssert(definition, ..) => definition
+  }
+  match own stop {
+    Arithmetic(reason, site: None) => Stop.Arithmetic(reason, site: Some(EvaluationSite(definition, node: origin.node())))
+    TodoReached(message, site: None) => Stop.TodoReached(message: own message, site: Some(EvaluationSite(definition, node: origin.node())))
+    other => own other
+  }
+}
+
 fn Evaluator.run_frame_blocks(
   mut self,
   frame: mut Frame,
@@ -1345,17 +1360,20 @@ fn Evaluator.run_frame_blocks(
   var block: UInt64 = 0
   while true {
     mut self.consume_step()?
-    if block >= body.blocks.length() {
-      Panic.crash("Evaluator: block ${block} out of bounds")
-    }
     let basic = body.blocks[block]
     while frame.loops.last() is Some(active) && active.region != basic.region {
       let _ = mut frame.loops.pop()
     }
     for statement in basic.statements {
-      mut self.exec_statement(mut frame, body, statement)?
+      if mut self.exec_statement(mut frame, body, statement) is Err(stop) {
+        return Err(locate_stop(own stop, frame.source, statement.origin))
+      }
     }
-    match mut self.step_terminator(mut frame, body, basic.terminator)? {
+    let step = match mut self.step_terminator(mut frame, body, basic.terminator) {
+      Ok(step) => own step
+      Err(stop) => return Err(locate_stop(own stop, frame.source, basic.terminator_origin))
+    }
+    match own step {
       Next(next_block) => block = next_block
       Returned(value) => return Ok(own value)
     }
@@ -1365,7 +1383,7 @@ fn Evaluator.run_frame_blocks(
 fn classify_stop(stop: own Stop, is_constant: Bool) -> Evaluation {
   match own stop {
     DependsOnSeed if is_constant => Evaluation.ComputedAtStart
-    TodoReached(message) => Evaluation.Unfinished(stop: Stop.TodoReached(message: own message))
+    TodoReached(message, site) => Evaluation.Unfinished(stop: Stop.TodoReached(message: own message, site))
     DependsOnItself(constant) => Evaluation.Unfinished(stop: Stop.DependsOnItself(constant))
     other => Evaluation.Stopped(stop: own other)
   }
@@ -1389,7 +1407,10 @@ fn Evaluator.evaluate_constant_internal(
   let graph = self.find_source_graph(source).copy()
   mut self.visiting.push(key.copy())
   let outcome = match mut self.eval_body(source, substitution, graph.root(), arguments: [], captures: []) {
-    Ok(value) => Evaluation.Evaluated(value: to_constant_value(value))
+    Ok(value) => match to_constant_value(value) {
+      Ok(stored) => Evaluation.Evaluated(value: own stored)
+      Err(stop) => Evaluation.Stopped(stop: own stop)
+    }
     Err(stop) => classify_stop(own stop, is_constant: true)
   }
   let _ = mut self.visiting.pop()
@@ -1425,7 +1446,10 @@ public fn Evaluator.evaluate_assertion(
   let source = GraphSource.EvaluatedAssert(definition, condition)
   let graph = self.find_source_graph(source).copy()
   match mut self.eval_body(source, types.Substitution.default(), graph.root(), arguments: [], captures: []) {
-    Ok(value) => Evaluation.Evaluated(value: to_constant_value(value))
+    Ok(value) => match to_constant_value(value) {
+      Ok(stored) => Evaluation.Evaluated(value: own stored)
+      Err(stop) => Evaluation.Stopped(stop: own stop)
+    }
     Err(stop) => classify_stop(own stop, is_constant: false)
   }
 }

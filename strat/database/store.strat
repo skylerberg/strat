@@ -50,6 +50,7 @@ public type FileRecord(
   path: String,
   source_hash: List[UInt8],
   source: String,
+  syntax: List[UInt8],
   imports: Option[List[UInt8]],
 )
   derives Equal
@@ -61,11 +62,7 @@ public type LoweredItem(
 )
   derives Equal
 
-public type PackageSymbolHashes(
-  dependency_symbols_hash: List[UInt8],
-  symbols_hash: List[UInt8],
-)
-  derives Equal
+
 
 public type FileMetaRow(
   file_id: names.FileId,
@@ -149,6 +146,7 @@ public type MirWrite(
   disjoint_pairs: Option[List[UInt8]] = None,
   is_checked: Bool = false,
   instantiations: Option[List[UInt8]] = None,
+  evaluations: Option[List[UInt8]] = None,
   run_sites_hash: Option[List[UInt8]] = None,
   dependencies: List[DependencyEdge],
 )
@@ -883,9 +881,9 @@ fn insert_package_in_tx(
         """
         INSERT INTO package (
           name, version, compiler_version, source_hash, content_key, workspace_root,
-          dependency_symbols_hash, symbols_hash, last_used_at
+          last_used_at
         )
-        SELECT name, version, compiler_version, source_hash, NULL, ?2, dependency_symbols_hash, symbols_hash, ?3
+        SELECT name, version, compiler_version, source_hash, NULL, ?2, ?3
         FROM package
         WHERE id = ?1
         """,
@@ -968,10 +966,6 @@ fn invalidate_package_and_local_dependents_in_tx(
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  let _ = mut transaction.execute(
-    "UPDATE package SET dependency_symbols_hash = NULL, symbols_hash = NULL WHERE id = ?1",
-    arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-  )?
   let _ = mut transaction.execute(
     "DELETE FROM declaration_dependency WHERE dependent_package_id IN (${local_dependents_packages_sql})",
     arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
@@ -1187,6 +1181,45 @@ public fn Store.read_file_sources(
 ) -> Result[List[FileSourceRow], sqlite.Error]
   uses RunForever
 {
+  mut self.read_files(active_package_ids, file_ids,
+    columns: "file.path, file.source",
+    read: fn(row) {
+      let file_id = row_file_id(row, column: 0)?
+      let path = row_text(row, column: 1)?
+      let source = row_text(row, column: 2)?
+      Ok(FileSourceRow(file_id, own path, own source))
+    },
+  )
+}
+
+public fn Store.read_file_syntax(
+  mut self,
+  active_package_ids: List[UInt64],
+  file_ids: List[names.FileId],
+) -> Result[Map[names.FileId, List[UInt8]], sqlite.Error]
+  uses RunForever
+{
+  let rows = mut self.read_files(active_package_ids, file_ids,
+    columns: "file.syntax",
+    read: fn(row) { Ok((row_file_id(row, column: 0)?, row_blob(row, column: 1)?)) },
+  )?
+  var blobs: Map[names.FileId, List[UInt8]] = Map.with_capacity(rows.length())
+  for row in own rows {
+    let id, blob = own row
+    mut blobs.insert(id, value: own blob)
+  }
+  Ok(own blobs)
+}
+
+fn Store.read_files[Item: Storable](
+  mut self,
+  active_package_ids: List[UInt64],
+  file_ids: List[names.FileId],
+  columns: String,
+  read: fn(sqlite.Row) -> Result[Item, sqlite.Error],
+) -> Result[List[Item], sqlite.Error]
+  uses RunForever
+{
   if active_package_ids.is_empty() || file_ids.is_empty() {
     return Ok([])
   }
@@ -1202,18 +1235,13 @@ public fn Store.read_file_sources(
     let rows = query_all_checked(
       mut transaction,
       sql: """
-        SELECT file.file_id, file.path, file.source
+        SELECT file.file_id, ${columns}
         FROM temp.seed_file seed
         CROSS JOIN file ON file.file_id = seed.file_id
         CROSS JOIN temp.active_package ap ON file.package_id = ap.id
         ORDER BY file.file_id ASC
         """,
-      read: fn(row) {
-        let file_id = row_file_id(row, column: 0)?
-        let path = row_text(row, column: 1)?
-        let source = row_text(row, column: 2)?
-        Ok(FileSourceRow(file_id, own path, own source))
-      },
+      read: read,
     )?
     let _ = mut transaction.execute("DELETE FROM temp.seed_file")?
     let _ = mut transaction.execute("DELETE FROM temp.active_package")?
@@ -1428,6 +1456,25 @@ public fn Store.load_unchecked_definitions(
     let rows = query_all_checked(
       mut transaction,
       sql: """
+        WITH RECURSIVE affected(def_id) AS (
+          SELECT declaration.def_id
+          FROM temp.active_package ap
+          CROSS JOIN declaration ON declaration.package_id = ap.id
+          WHERE declaration.dirty_from_pass <= ?1
+          UNION
+          SELECT edge.dependent_def_id
+          FROM affected
+          CROSS JOIN declaration_dependency edge ON edge.target_def_id = affected.def_id
+          CROSS JOIN temp.active_package ap ON ap.id = edge.dependent_package_id
+          WHERE (edge.depth & ${depth_contract_bit | depth_body_bit | depth_reference_bit | depth_evaluation_bit}) != 0
+        ),
+        recheck(def_id) AS (
+          SELECT edge.dependent_def_id
+          FROM affected
+          CROSS JOIN declaration_dependency edge ON edge.target_def_id = affected.def_id
+          CROSS JOIN temp.active_package ap ON ap.id = edge.dependent_package_id
+          WHERE (edge.depth & ${depth_evaluation_bit}) != 0
+        )
         SELECT declaration.def_id, CASE WHEN declaration_mir.is_checked = 1 THEN declaration_mir.instantiations END
         FROM temp.active_package ap
         CROSS JOIN declaration ON declaration.package_id = ap.id
@@ -1438,6 +1485,7 @@ public fn Store.load_unchecked_definitions(
           OR declaration_mir.def_id IS NULL
           OR declaration_mir.mir IS NULL
           OR declaration_mir.is_checked = 0
+          OR declaration.def_id IN (SELECT def_id FROM recheck)
           OR (?2 = 1 AND (declaration_mir.core_body IS NULL OR declaration_mir.contract IS NULL))
         """,
       arguments: [
@@ -1655,10 +1703,12 @@ public fn Store.list_positions_for_ids(
   })
 }
 
-public fn Store.list_clean_resolved_for_ids(
+fn Store.list_clean_blobs(
   mut self,
   active_package_ids: List[UInt64],
   definition_ids: List[names.DefinitionId],
+  stage: Stage,
+  sql: String,
 ) -> Result[List[StageBlob], sqlite.Error]
   uses RunForever
 {
@@ -1670,16 +1720,8 @@ public fn Store.list_clean_resolved_for_ids(
     insert_batch_package_ids_in_tx(mut transaction, package_ids: active_package_ids)?
     let blobs = query_all_checked(
       mut transaction,
-      sql: """
-        SELECT seed.def_id, r.resolved
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id
-        WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
-        ORDER BY seed.def_id ASC
-        """,
-      arguments: [sqlite.Value.Integer(value: Stage.Resolve.code())],
+      sql,
+      arguments: [sqlite.Value.Integer(value: stage.code())],
       read: fn(row) {
         let definition_id = row_definition_id(row, column: 0)?
         let blob = row_blob(row, column: 1)?
@@ -1692,6 +1734,49 @@ public fn Store.list_clean_resolved_for_ids(
   })
 }
 
+public fn Store.list_clean_resolved_for_ids(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[names.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  mut self.list_clean_blobs(
+    active_package_ids, definition_ids, Stage.Resolve,
+    sql: """
+      SELECT seed.def_id, r.resolved
+      FROM temp.seed_declaration seed
+      CROSS JOIN declaration d ON d.def_id = seed.def_id
+      CROSS JOIN temp.active_package ap ON d.package_id = ap.id
+      CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id
+      WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
+      ORDER BY seed.def_id ASC
+    """,
+  )
+}
+
+public fn Store.list_clean_evaluations_for_ids(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[names.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  mut self.list_clean_blobs(
+    active_package_ids, definition_ids, Stage.Mir,
+    sql: """
+      SELECT seed.def_id, r.evaluations
+      FROM temp.seed_declaration seed
+      CROSS JOIN declaration d ON d.def_id = seed.def_id
+      CROSS JOIN temp.active_package ap ON d.package_id = ap.id
+      CROSS JOIN declaration_mir r ON r.package_id = d.package_id AND r.def_id = d.def_id
+      WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
+        AND r.is_checked = 1 AND r.evaluations IS NOT NULL
+      ORDER BY seed.def_id ASC
+    """,
+  )
+}
+
 public fn Store.list_clean_interfaces_for_ids(
   mut self,
   active_package_ids: List[UInt64],
@@ -1699,35 +1784,19 @@ public fn Store.list_clean_interfaces_for_ids(
 ) -> Result[List[StageBlob], sqlite.Error]
   uses RunForever
 {
-  if active_package_ids.is_empty() || definition_ids.is_empty() {
-    return Ok([])
-  }
-  mut self.database.read_transaction(fn(transaction) {
-    replace_seed_declarations_in_tx(mut transaction, seed_ids: definition_ids)?
-    insert_batch_package_ids_in_tx(mut transaction, package_ids: active_package_ids)?
-    let blobs = query_all_checked(
-      mut transaction,
-      sql: """
-        SELECT seed.def_id, i.interface
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN declaration_interface i ON i.package_id = d.package_id AND i.def_id = d.def_id
-        CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id
-        WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
-        ORDER BY seed.def_id ASC
-        """,
-      arguments: [sqlite.Value.Integer(value: Stage.Interface.code())],
-      read: fn(row) {
-        let definition_id = row_definition_id(row, column: 0)?
-        let blob = row_blob(row, column: 1)?
-        Ok(StageBlob(definition_id, own blob))
-      },
-    )?
-    let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
-    let _ = mut transaction.execute("DELETE FROM temp.active_package")?
-    Ok(own blobs)
-  })
+  mut self.list_clean_blobs(
+    active_package_ids, definition_ids, Stage.Interface,
+    sql: """
+      SELECT seed.def_id, i.interface
+      FROM temp.seed_declaration seed
+      CROSS JOIN declaration d ON d.def_id = seed.def_id
+      CROSS JOIN temp.active_package ap ON d.package_id = ap.id
+      CROSS JOIN declaration_interface i ON i.package_id = d.package_id AND i.def_id = d.def_id
+      CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id
+      WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
+      ORDER BY seed.def_id ASC
+      """,
+  )
 }
 
 public fn Store.list_clean_lowered_items(
@@ -1988,9 +2057,9 @@ public fn Store.write_interface(
 let replace_mir_parts_sql: String =
   """
   INSERT INTO declaration_mir (
-    package_id, def_id, mir_hash, mir, core_body, contract, disjoint_pairs, is_checked, instantiations
+    package_id, def_id, mir_hash, mir, core_body, contract, disjoint_pairs, is_checked, instantiations, evaluations
   )
-  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
   ON CONFLICT (package_id, def_id) DO UPDATE SET
     mir_hash = excluded.mir_hash,
     mir = excluded.mir,
@@ -1998,15 +2067,16 @@ let replace_mir_parts_sql: String =
     contract = excluded.contract,
     disjoint_pairs = excluded.disjoint_pairs,
     is_checked = excluded.is_checked,
+    evaluations = excluded.evaluations,
     instantiations = excluded.instantiations
   """
 
 let merge_mir_parts_sql: String =
   """
   INSERT INTO declaration_mir (
-    package_id, def_id, mir_hash, mir, core_body, contract, disjoint_pairs, is_checked, instantiations
+    package_id, def_id, mir_hash, mir, core_body, contract, disjoint_pairs, is_checked, instantiations, evaluations
   )
-  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
   ON CONFLICT (package_id, def_id) DO UPDATE SET
     mir_hash = excluded.mir_hash,
     mir = COALESCE(excluded.mir, declaration_mir.mir),
@@ -2017,6 +2087,7 @@ let merge_mir_parts_sql: String =
       ELSE declaration_mir.disjoint_pairs
     END,
     is_checked = max(excluded.is_checked, declaration_mir.is_checked),
+    evaluations = CASE WHEN excluded.is_checked = 1 THEN excluded.evaluations ELSE declaration_mir.evaluations END,
     instantiations = CASE
       WHEN excluded.is_checked = 1 THEN excluded.instantiations
       ELSE declaration_mir.instantiations
@@ -2036,7 +2107,7 @@ public fn Store.write_mir(
   mut self.database.write_transaction(fn(transaction) {
     for failure in ownership_failures {
       let _ = mut transaction.execute(
-        "UPDATE declaration_mir SET instantiations = NULL WHERE package_id = ?1 AND def_id = ?2",
+        "UPDATE declaration_mir SET instantiations = NULL, evaluations = NULL, is_checked = 0 WHERE package_id = ?1 AND def_id = ?2",
         arguments: [
           sqlite.Value.Integer(value: failure.package_id.to_signed_bits()),
           definition_id_value(failure.definition_id),
@@ -2109,6 +2180,7 @@ public fn Store.write_mir(
           optional_blob_value(entry.disjoint_pairs),
           sqlite.Value.Integer(value: is_checked_flag),
           optional_blob_value(entry.instantiations),
+          optional_blob_value(entry.evaluations),
         ],
       )?
       if !hash_unchanged {
@@ -2131,7 +2203,7 @@ public fn Store.write_mir(
         mut transaction,
         stored.package_id,
         stored.definition_id,
-        cleared: DependencyDepth.none(),
+        cleared: DependencyDepth.evaluation(),
         incoming: stored.edges,
       )?
     }
@@ -2528,13 +2600,33 @@ fn Store.delete_unreferenced_packages(
 ) -> Result[UInt64, sqlite.Error]
   uses RunForever
 {
-  let deleted_count = mut self.database.write_transaction(fn(transaction) {
+  mut self.database.write_transaction(fn(transaction) {
     delete_unreferenced_packages_in_tx(mut transaction, condition_sql, arguments)
-  })?
-  if deleted_count > 0 {
-    mut self.database.execute_script("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?
+  })
+}
+
+fn query_page_count(database: mut sqlite.Database, pragma: String) -> Result[Int64, sqlite.Error]
+  uses RunForever
+{
+  match query_one_checked(mut database, sql: "PRAGMA ${pragma}", read: fn(row) { row_int64(row, column: 0) })? {
+    Some(count) => Ok(count)
+    None => Err(corrupt_row_error("PRAGMA ${pragma} returned no row"))
   }
-  Ok(deleted_count)
+}
+
+fn exceeds_vacuum_threshold(page_count: Int64, free_page_count: Int64) -> Bool {
+  free_page_count > page_count / 4
+}
+
+public fn Store.reclaim_free_pages(mut self) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let page_count = query_page_count(mut self.database, pragma: "page_count")?
+  let free_page_count = query_page_count(mut self.database, pragma: "freelist_count")?
+  if exceeds_vacuum_threshold(page_count, free_page_count) {
+    mut self.database.execute_script("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?
+  }
+  Ok(Unit)
 }
 
 fn Store.prune_unused_packages(
@@ -2705,30 +2797,6 @@ public fn Store.is_package_seeded(
   })
 }
 
-public fn Store.read_package_hashes(
-  mut self,
-  package_id: UInt64,
-) -> Result[Option[PackageSymbolHashes], sqlite.Error]
-  uses RunForever
-{
-  mut self.database.read_transaction(fn(transaction) {
-    query_one_checked(
-      mut transaction,
-      sql: """
-        SELECT dependency_symbols_hash, symbols_hash
-        FROM package
-        WHERE id = ?1 AND dependency_symbols_hash IS NOT NULL AND symbols_hash IS NOT NULL
-        """,
-      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-      read: fn(row) {
-        let dependency_symbols_hash = row_blob(row, column: 0)?
-        let symbols_hash = row_blob(row, column: 1)?
-        Ok(PackageSymbolHashes(own dependency_symbols_hash, own symbols_hash))
-      },
-    )
-  })
-}
-
 public fn Store.list_package_modules(
   mut self,
   package_id: UInt64,
@@ -2789,13 +2857,10 @@ let expand_declared_containers_sql: String =
 
 fn read_declared_bundle_from_temp_in_tx(
   transaction: mut sqlite.Database,
-  expands_containers: Bool,
 ) -> Result[DeclaredBundle, sqlite.Error]
   uses RunForever
 {
-  if expands_containers {
-    let _ = mut transaction.execute(expand_declared_containers_sql)?
-  }
+  let _ = mut transaction.execute(expand_declared_containers_sql)?
   let declarations = query_all_checked(
     mut transaction,
     sql: """
@@ -2847,7 +2912,7 @@ public fn Store.read_declared_bundle(
   mut self.database.read_transaction(fn(transaction) {
     replace_seed_declarations_in_tx(mut transaction, seed_ids: definition_ids)?
     insert_batch_package_ids_in_tx(mut transaction, package_ids: active_package_ids)?
-    read_declared_bundle_from_temp_in_tx(mut transaction, expands_containers: true)
+    read_declared_bundle_from_temp_in_tx(mut transaction)
   })
 }
 
@@ -2885,7 +2950,7 @@ public fn Store.list_module_top_level_declared(
     )?
     let _ = mut transaction.execute("DELETE FROM temp.name_lookup")?
     insert_batch_package_ids_in_tx(mut transaction, package_ids: [package_id])?
-    read_declared_bundle_from_temp_in_tx(mut transaction, expands_containers: true)
+    read_declared_bundle_from_temp_in_tx(mut transaction)
   })
 }
 
@@ -2902,24 +2967,35 @@ public fn Store.list_declared_by_definition_ids(
   mut self.database.read_transaction(fn(transaction) {
     replace_seed_declarations_in_tx(mut transaction, seed_ids: definition_ids)?
     insert_batch_package_ids_in_tx(mut transaction, package_ids: [package_id])?
-    read_declared_bundle_from_temp_in_tx(mut transaction, expands_containers: true)
+    read_declared_bundle_from_temp_in_tx(mut transaction)
   })
 }
 
-public fn Store.list_package_declared_all(
+public fn Store.read_file_declarations(
   mut self,
   package_id: UInt64,
 ) -> Result[DeclaredBundle, sqlite.Error]
   uses RunForever
 {
   mut self.database.read_transaction(fn(transaction) {
-    let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
-    let _ = mut transaction.execute(
-      "INSERT OR IGNORE INTO temp.seed_declaration (def_id) SELECT def_id FROM declaration WHERE package_id = ?1",
-      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    let package = sqlite.Value.Integer(value: package_id.to_signed_bits())
+    let declarations = query_all_checked(
+      mut transaction,
+      sql: "SELECT def_id, declared FROM declaration_declared WHERE package_id = ?1",
+      arguments: [package.copy()],
+      read: fn(row) {
+        Ok(StageBlob(definition_id: row_definition_id(row, column: 0)?, blob: row_blob(row, column: 1)?))
+      },
     )?
-    insert_batch_package_ids_in_tx(mut transaction, package_ids: [package_id])?
-    read_declared_bundle_from_temp_in_tx(mut transaction, expands_containers: false)
+    let files = query_all_checked(
+      mut transaction,
+      sql: "SELECT file_id, path, imports FROM file WHERE package_id = ?1",
+      arguments: [package.copy()],
+      read: fn(row) {
+        Ok(FileMetaRow(file_id: row_file_id(row, column: 0)?, path: row_text(row, column: 1)?, imports: row_optional_blob(row, column: 2)?))
+      },
+    )?
+    Ok(DeclaredBundle(own declarations, own files))
   })
 }
 
