@@ -5,7 +5,7 @@ site=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$site")
 output="$site/_build"
 pandoc=${PANDOC:-pandoc}
-description="Strat is a statically verified programming language."
+origin="https://strat-lang.com"
 
 render() {
   source=$1
@@ -17,7 +17,6 @@ render() {
     --standalone \
     --template "$site/template.html" \
     --syntax-definition "$site/strat.xml" \
-    --variable description="$description" \
     "$@"
 }
 
@@ -26,14 +25,19 @@ mkdir -p "$output"
 
 render "$site/index.md" index.html \
   --from gfm+fenced_divs+attributes \
-  --metadata pagetitle="Strat"
+  --metadata pagetitle="Strat: reliable software, as fast as models can write it" \
+  --variable url="$origin/" \
+  --variable description="Strat is a statically verified programming language. Its compiler proves each function against its signature and re-checks only what an edit invalidates."
 render "$root/GUIDE.md" guide.html \
   --from gfm \
   --toc \
   --toc-depth=2 \
-  --metadata pagetitle="The Strat Programming Language"
+  --metadata pagetitle="The Strat Programming Language" \
+  --variable url="$origin/guide.html" \
+  --variable description="The guide to writing Strat: ownership, contracts, capabilities, concurrency, proofs, and cost bounds, with examples that CI checks and proves."
 render "$site/not_found.md" 404.html \
   --from gfm \
-  --metadata pagetitle="Page not found"
+  --metadata pagetitle="Page not found" \
+  --variable description="No page is at this address."
 
-cp "$site/style.css" "$site/favicon.svg" "$output/"
+cp "$site/style.css" "$site/site.js" "$site/favicon.svg" "$site/apple-touch-icon.png" "$site/social.png" "$output/"
