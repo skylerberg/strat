@@ -19,14 +19,6 @@ At the call site, `find_callback_for_expr` in `strat/prover/lowering/verify_call
 
 - `stage0/test/prover_tests.ml:1954`
 
-### Loop havoc on `match mut` borrows
-
-A `for` loop that mutates a local through `match mut x { r => { r = 1 } }` does not havoc `x`, so the prover unsoundly proves `ensures result == 0` after the loop.
-`build_operand` in `strat/type_checker/infer/operands.strat` builds the scrutinee of `match mut` as `Operand.Place(place)`, which drops the `mut` mode, rather than `BorrowMut(place)`.
-`collect_changed_event` in `strat/prover/call_edges/walk.strat` therefore never records `x` as modified by the loop body.
-
-- `stage0/test/prover_tests.ml:5766`
-
 ### Allocation cost of owned string and template literals
 
 Lowering owned string literals (`"abc"`) and template literal elements (`Count"hey"`) in `strat/prover/lowering/verify.strat` charges zero allocations instead of one.
