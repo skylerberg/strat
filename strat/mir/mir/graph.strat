@@ -56,6 +56,7 @@ public type Terminator =
   | Unreachable
   | WrittenUnreachable
   | Todo
+  | While(node: UInt64, header: RegionId, body: Option[UInt64], after: Option[UInt64])
   derives binary.Encodable, binary.Decodable, serialization.Serialize, serialization.Deserialize
 
 public type BasicBlock(
@@ -216,20 +217,28 @@ impl binary.Decodable for Graph {
 public opaque type RegionTree(
   members: Map[RegionId, List[UInt64]],
   children: Map[RegionId, List[RegionId]],
+  pull_headers: Map[RegionId, UInt64],
 )
 
 public fn GraphBody.region_tree(self) -> RegionTree {
   var members: Map[RegionId, List[UInt64]] = [:]
   var children: Map[RegionId, List[RegionId]] = [:]
+  var pull_headers: Map[RegionId, UInt64] = [:]
   for index, block in self.blocks.enumerate() {
     mut members.get_or_insert(block.region, default: []).push(index)
     match block.terminator {
-      For(head) => mut children.get_or_insert(block.region, default: []).push(head.body)
+      While(header, ..) => mut children.get_or_insert(block.region, default: []).push(header)
+      For(head) => {
+        mut children.get_or_insert(block.region, default: []).push(head.body)
+        if head.iteration is Pull(..) {
+          mut pull_headers.insert(head.body, index)
+        }
+      }
       Fork(branches, ..) => mut children.get_or_insert(block.region, default: []).append_items(branches)
       _ => {}
     }
   }
-  RegionTree(members: own members, children: own children)
+  RegionTree(members: own members, children: own children, pull_headers: own pull_headers)
 }
 
 public fn RegionTree.list_blocks(self, region: RegionId) -> List[UInt64]
@@ -273,6 +282,7 @@ fn loop_successors(head: LoopHead) -> List[UInt64] {
 fn direct_successors(terminator: Terminator) -> List[UInt64] {
   match terminator {
     Goto(target) => [target]
+    While(header, ..) => [header.entry]
     Branch(yes, no, ..) => [yes, no]
     For(head) => loop_successors(head)
     Fork(branches, resumption, ..) => with_exits(branches.map(fn(branch) { branch.entry }), resumption)
@@ -439,13 +449,19 @@ fn visit_closed_blocks_from(
   mut order.append(own post_order)
 }
 
-fn read_renumbered_target(renumbered: List[Option[UInt64]], block: UInt64) -> UInt64
+fn renumbered_block(renumbered: List[Option[UInt64]], block: UInt64) -> Option[UInt64]
   uses Panic
 {
   if block >= renumbered.length() {
     Panic.crash("compiler bug in MIR: a jump to block ${block}, which is out of range")
   }
-  match renumbered[block] {
+  renumbered[block]
+}
+
+fn read_renumbered_target(renumbered: List[Option[UInt64]], block: UInt64) -> UInt64
+  uses Panic
+{
+  match renumbered_block(renumbered, block) {
     Some(index) => index
     None => Panic.crash("compiler bug in MIR: a jump to block ${block}, which is unreachable")
   }
@@ -475,6 +491,17 @@ fn renumber_terminator(
   uses Panic
 {
   match mut terminator {
+    While(header, body, after, ..) => {
+      header.entry = read_renumbered_target(renumbered, block: header.entry)
+      body = match body {
+        Some(entry) => renumbered_block(renumbered, block: entry)
+        None => None
+      }
+      after = match after {
+        Some(exit) => renumbered_block(renumbered, block: exit)
+        None => None
+      }
+    }
     Goto(target) => { target = read_renumbered_target(renumbered, block: target) }
     IterationEnd(loop_block) => {
       let header = split_headers.get(loop_block).unwrap_or(loop_block)
@@ -571,6 +598,64 @@ public fn read_loop_head(body: GraphBody, loop_block: UInt64) -> view LoopHead
   }
 }
 
+fn note_terminator_changes(
+  changed: mut List[Changed],
+  basic: BasicBlock,
+  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+)
+  uses generic Granted
+{
+  let origin = basic.terminator_origin
+  match basic.terminator {
+    For(head) => if head.iteration is Pull(cursor, next, ..) {
+      note_passed_changed(mut changed, origin, callee: next, position: 0, place: cursor, list_modified: list_modified)
+    }
+    Return(Some(Borrow(place, mode: Mut, ..))) =>
+      mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
+    Cancel(winner, returned, ..) => {
+      mut changed.push(Changed(origin: origin, place: Place(root: Root.Local(local: winner), projections: []), is_elements: false))
+      if returned is Some(cancel_return) {
+        if cancel_return.value is Borrow(place, mode: Mut, ..) {
+          mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
+        }
+        mut changed.push(Changed(origin: origin, place: Place(root: Root.Local(local: cancel_return.local), projections: []), is_elements: false))
+      }
+    }
+    Goto(_)
+    | While(..)
+    | Branch(..)
+    | Fork(..)
+    | BranchEnd(_)
+    | IterationEnd(_)
+    | Return(_)
+    | Unreachable
+    | WrittenUnreachable
+    | Todo => {}
+  }
+}
+
+fn note_block_changes(
+  changed: mut List[Changed],
+  basic: BasicBlock,
+  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+)
+  uses generic Granted
+{
+  for statement in basic.statements {
+    let origin = statement.origin
+    match statement.kind {
+      Basic(basic_statement) => note_basic_changed(mut changed, origin, basic_statement, list_modified)
+      ProvideStart(provided, ..) => {
+        for place in list_mut_provided_places(provided) {
+          mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
+        }
+      }
+      ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+    }
+  }
+  note_terminator_changes(mut changed, basic, list_modified)
+}
+
 public fn list_graph_changed_places(
   body: GraphBody,
   list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
@@ -579,44 +664,31 @@ public fn list_graph_changed_places(
 {
   var changed: List[Changed] = []
   for basic in body.blocks {
-    for statement in basic.statements {
-      let origin = statement.origin
-      match statement.kind {
-        Basic(basic_statement) => note_basic_changed(mut changed, origin, basic_statement, list_modified)
-        ProvideStart(provided, ..) => {
-          for place in list_mut_provided_places(provided) {
-            mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
-          }
-        }
-        ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
-      }
+    note_block_changes(mut changed, basic, list_modified)
+  }
+  changed
+}
+
+public fn RegionTree.list_changed_places(
+  self,
+  body: GraphBody,
+  region: RegionId,
+  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+) -> List[Changed]
+  uses Panic, generic Granted
+{
+  var changed: List[Changed] = []
+  if self.pull_headers.get(region) is Some(header) {
+    if header >= body.blocks.length() {
+      Panic.crash("compiler bug in MIR: cursor loop header ${header} is out of range")
     }
-    let origin = basic.terminator_origin
-    match basic.terminator {
-      For(head) => if head.iteration is Pull(cursor, next, ..) {
-        note_passed_changed(mut changed, origin, callee: next, position: 0, place: cursor, list_modified: list_modified)
-      }
-      Return(Some(Borrow(place, mode: Mut, ..))) =>
-        mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
-      Cancel(winner, returned, ..) => {
-        mut changed.push(Changed(origin: origin, place: Place(root: Root.Local(local: winner), projections: []), is_elements: false))
-        if returned is Some(cancel_return) {
-          if cancel_return.value is Borrow(place, mode: Mut, ..) {
-            mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
-          }
-          mut changed.push(Changed(origin: origin, place: Place(root: Root.Local(local: cancel_return.local), projections: []), is_elements: false))
-        }
-      }
-      Goto(_)
-      | Branch(..)
-      | Fork(..)
-      | BranchEnd(_)
-      | IterationEnd(_)
-      | Return(_)
-      | Unreachable
-      | WrittenUnreachable
-      | Todo => {}
+    note_terminator_changes(mut changed, body.blocks[header], list_modified)
+  }
+  for index in self.list_blocks(region) {
+    if index >= body.blocks.length() {
+      Panic.crash("compiler bug in MIR: region block ${index} is out of range")
     }
+    note_block_changes(mut changed, body.blocks[index], list_modified)
   }
   changed
 }
