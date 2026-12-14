@@ -806,20 +806,29 @@ A loop terminates when its measure strictly decreases on each iteration:
 | Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
 | Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
 
-Recursion terminates by size-change termination: at each recursive call, the
-prover relates the callee's sizes to the caller's sizes on entry, and every
-cycle of calls must strictly decrease some size without letting it grow on
-the rest of the cycle. A function's sizes are:
+The prover checks recursion by size-change termination. At each recursive
+call it compares the callee's sizes with the caller's sizes on entry.
+Every cycle must strictly decrease some size without letting it grow on
+the rest of the cycle.
 
-| Size | Example |
-|---|---|
-| A parameter, which is larger than each part of it: a field, an element, a value stored in a `Map`, or a shorter slice | `Expression.evaluate` on a subexpression, `total(items[1..])` |
-| A parameter of a fixed-width integer type | `count_down(n - 1)` |
-| Each measure of `decreases m, n`, a non-negative integer | `decreases nesting_limit - depth` |
-| Each measure of `decreases m when C`, in a function that declares `RunForever unless C` | `decreases source.remaining() when Source: core.FiniteCursor` |
+Each function chooses its sizes independently, even in mutual recursion.
+If any `decreases` clauses apply, their measures are the function's only
+sizes. Otherwise the prover infers sizes from the parameters.
 
-The prover orders mutually recursive functions itself, so a call that keeps
-every size the same needs no measure as long as it is not part of a cycle.
+| Function | Sizes | Example |
+|---|---|---|
+| With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
+| With `decreases m when C` and `RunForever unless C` | The measure when `C` holds | `decreases source.remaining() when Source: core.FiniteCursor` |
+| Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
+| Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
+
+For example, `decreases 0` cannot prove a self-call terminates, even if
+the call passes `n - 1`. Omit the clause to use the decrease in `n`, or
+declare `decreases n` if `n` is non-negative.
+
+In mutual recursion, a call may preserve a size if another call in the
+cycle strictly decreases it. A function with `decreases n` can call a
+function that infers its size from an integer parameter, and vice versa.
 
 ```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64
