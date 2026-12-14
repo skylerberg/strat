@@ -1358,6 +1358,14 @@ removal hashes its key once and compares an expected constant number of
 keys, averaged over the seed that the program draws when it starts; at
 worst it compares every key.
 
+Each operation states both bounds, and its caller counts the lesser. The
+expected bound is constant for a key type whose encodings have a bounded
+length: integers, floats, `Bool`, `Character`, and the types that derive
+`Hash` over fields of these types. A function that looks up such a key
+therefore states `cost time O(1)`. Each bound reads the map's length, which
+a loop changes, so a loop of these operations states its cost in a loop
+`cost` clause, as `occurrences` does below.
+
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
   `Option`. `get_mut` returns `Option[mut Value]`; `update` mutates in place
@@ -1389,9 +1397,27 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   groups
 }
 
+fn occurrences(items: List[Int64]) -> Map[Int64, UInt64]
+  cost time O(items.length())
+{
+  var counts: Map[Int64, UInt64] = [:]
+  for item in items
+    invariant forall key: Int64 => counts.model().contains_key(key) ==> counts.model().get(key) <= visited.length()
+    cost time O(visited.length())
+  {
+    if counts.get(item) is Some(count) {
+      counts[item] = count + 1
+    } else {
+      counts[item] = 1
+    }
+  }
+  counts
+}
+
 test "maps, sets, and deque" {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
+  assert occurrences([3, -1, 3]).get(3) == Some(2)
   var seen: Set[Int64] = [1, 2]
   mut seen.insert(3)
   mut seen.remove(1)
