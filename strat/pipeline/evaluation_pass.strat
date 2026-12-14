@@ -1,3 +1,4 @@
+use standard.binary
 use standard_library.well_known
 use database
 use prover.call_edges
@@ -124,7 +125,95 @@ fn list_owned_evaluations(
   evaluations
 }
 
-fn load_evaluation_inputs(
+type StoredEvaluation(evaluation: ir.Evaluation, value: evaluator.ConstantValue)
+  derives binary.Encodable, binary.Decodable
+
+type StoredEvaluations(system: libc.System, entries: List[StoredEvaluation])
+  derives binary.Encodable, binary.Decodable
+
+fn Evaluations.encode_by_owner(
+  self,
+  default_table: names.DefaultTable,
+  definitions: List[names.DefinitionId],
+) -> Map[names.DefinitionId, List[UInt8]]
+  uses Panic
+{
+  var by_owner: Map[names.DefinitionId, List[ir.Evaluation]] = [:]
+  for evaluation, outcome in self.outcomes {
+    if outcome is Evaluated(_) {
+      let owner = resolve_owner_definition(default_table, locate_evaluation(evaluation))
+      mut by_owner.get_or_insert(owner, default: []).push(evaluation)
+    }
+  }
+  var encoded: Map[names.DefinitionId, List[UInt8]] = [:]
+  for definition in definitions {
+    if by_owner.get(definition) is Some(keys) {
+      let entries = keys.filter_map(fn(evaluation) {
+        let Evaluated(value) = self.outcomes[evaluation] else { return None }
+        Some(StoredEvaluation(evaluation, value: value.copy()))
+      })
+      mut encoded.insert(definition, binary.encode(StoredEvaluations(system: self.system, own entries)))
+    }
+  }
+  own encoded
+}
+
+fn Evaluations.load(
+  mut self,
+  store: mut database.Store,
+  session: DatabaseSession,
+  owners: List[names.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  for row in mut store.list_clean_evaluations_for_ids(session.active_package_ids, owners)? {
+    if binary.decode[StoredEvaluations](row.blob) is Ok(stored) && stored.system == self.system {
+      for entry in own stored.entries {
+        mut self.outcomes.insert(entry.evaluation, evaluator.Evaluation.Evaluated(own entry.value))
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn Evaluations.load_constants(
+  mut self,
+  store: mut database.Store,
+  session: DatabaseSession,
+  default_table: names.DefaultTable,
+  mir_table: mir.MirTable,
+  definitions: List[names.DefinitionId],
+  excluded: Set[names.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  var owners: List[names.DefinitionId] = []
+  for definition in definitions {
+    if (mir_table.find_body_part(definition) is Some(Initializer(_)) || default_table.find_default_name(definition) is Some(_))
+      && !self.outcomes.contains(ir.Evaluation.ConstantValue(definition))
+    {
+      let owner = resolve_owner_definition(default_table, definition)
+      if !excluded.contains(owner) {
+        mut owners.push(owner)
+      }
+    }
+  }
+  mut self.load(mut store, session, owners)
+}
+
+public fn Evaluations.into_constants(own self, system: libc.System) -> Map[names.DefinitionId, evaluator.ConstantValue] {
+  var constants: Map[names.DefinitionId, evaluator.ConstantValue] = [:]
+  if system == self.system {
+    for evaluation, outcome in own self.outcomes {
+      if evaluation is ConstantValue(constant) && own outcome is Evaluated(value) {
+        mut constants.insert(constant, own value)
+      }
+    }
+  }
+  own constants
+}
+
+fn evaluate_batch(
   interface_table: mut interface.InterfaceTable,
   symbol_table: mut names.SymbolTable,
   file_table: mut names.FileTable,
@@ -137,11 +226,27 @@ fn load_evaluation_inputs(
   session: DatabaseSession,
   declaration_graph: database.DeclarationGraph,
   evaluations: List[ir.Evaluation],
+  results: mut Evaluations,
+  fresh: List[names.DefinitionId],
+  report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
+  uses Panic, RunForever, generic Granted
 {
-  if !evaluations.is_empty() {
-    let evaluation_roots = evaluations.map(locate_evaluation)
+  var excluded: Set[names.DefinitionId] = Set.with_capacity(fresh.length())
+  for definition in fresh {
+    mut excluded.insert(definition)
+  }
+  var owners: List[names.DefinitionId] = []
+  for evaluation in evaluations {
+    let owner = resolve_owner_definition(default_table, locate_evaluation(evaluation))
+    if !results.outcomes.contains(evaluation) && mut excluded.insert_new(owner) {
+      mut owners.push(owner)
+    }
+  }
+  mut results.load(mut store, session, owners)?
+  let pending = evaluations.filter(fn(item) { !results.outcomes.contains(item) })
+  if !pending.is_empty() {
+    let evaluation_roots = pending.map(locate_evaluation)
     let _ = load_evaluation_standard_roots(
       mut store,
       session,
@@ -166,7 +271,7 @@ fn load_evaluation_inputs(
       mut interface_table,
       declaration_graph: Some(declaration_graph),
     )?
-    let _ = load_mir_closure(
+    let dependencies = load_mir_closure(
       mut interface_table,
       mut symbol_table,
       mut file_table,
@@ -181,25 +286,16 @@ fn load_evaluation_inputs(
       seeds: evaluation_roots,
       includes_evaluated_asserts: true,
     )?
+    mut results.load_constants(mut store, session, default_table, mir_table, dependencies, excluded)?
   }
-  Ok(Unit)
-}
-
-fn run_evaluation_pass(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  mir_table: mir.MirTable,
-  evaluations: List[ir.Evaluation],
-  report_progress: (fn(Progress) uses generic Granted),
-  system: libc.System,
-) -> Map[ir.Evaluation, evaluator.Evaluation]
-  uses Panic, RunForever, generic Granted
-{
-  var runs: Map[ir.Evaluation, evaluator.Evaluation] = Map.with_capacity(evaluations.length())
-  if evaluations.is_empty() {
-    return own runs
+  let total = pending.length()
+  let stored = Some(evaluations.length() - total)
+  if total == 0 {
+    if !evaluations.is_empty() {
+      report_progress(Progress.Step(activity: "running evaluations", completed: 0, total: 0, stored))
+      report_progress(Progress.StageEnded)
+    }
+    return Ok(Unit)
   }
   var mir_evaluator = evaluator.Evaluator.create(
     interface_table,
@@ -207,22 +303,26 @@ fn run_evaluation_pass(
     member_table,
     default_table,
     mir_table,
-    system,
+    system: results.system,
   )
-  let total = evaluations.length()
-  for index, evaluation in evaluations.enumerate() {
-    report_progress(Progress.Step(activity: "running evaluations", completed: index, total: total))
+  for evaluation, outcome in results.outcomes {
+    if evaluation is ConstantValue(constant) && outcome is Evaluated(value) {
+      mut mir_evaluator.preload_constant(constant, value.copy())
+    }
+  }
+  for index, evaluation in pending.enumerate() {
+    report_progress(Progress.Step(activity: "running evaluations", completed: index, total: total, stored))
     let run = match evaluation {
       ConstantValue(constant) =>
         mut mir_evaluator.evaluate_constant(constant, types.Substitution.default())
       Assertion(definition, condition) =>
         mut mir_evaluator.evaluate_assertion(definition, condition)
     }
-    mut runs.insert(evaluation, own run)
+    mut results.outcomes.insert(evaluation, own run)
   }
-  report_progress(Progress.Step(activity: "running evaluations", completed: total, total: total))
+  report_progress(Progress.Step(activity: "running evaluations", completed: total, total: total, stored))
   report_progress(Progress.StageEnded)
-  own runs
+  Ok(Unit)
 }
 
 type PatternConstants(definitions: Set[names.DefinitionId])
@@ -323,12 +423,12 @@ fn evaluate_and_check_patterns(
   definition_ids: List[names.DefinitionId],
   store: mut database.Store,
   session: DatabaseSession,
-  system: libc.System,
+  results: mut Evaluations,
   reported: mut List[Reported],
   failed: mut Set[names.DefinitionId],
   dependent_patterns: mut Map[names.DefinitionId, Set[names.DefinitionId]],
   report_progress: (fn(Progress) uses generic Granted),
-) -> Result[Map[ir.Evaluation, evaluator.Evaluation], sqlite.Error]
+) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
   var constants: Set[names.DefinitionId] = Set.with_capacity(0)
@@ -358,7 +458,7 @@ fn evaluate_and_check_patterns(
         mut failed.insert(definition)
       }
     }
-    return Ok([:])
+    return Ok(Unit)
   }
   let scheduled = list_evaluated_definitions(evaluations)
   for constant in constants {
@@ -368,18 +468,15 @@ fn evaluate_and_check_patterns(
   }
   if !evaluations.is_empty() {
     let graph = mut store.load_declaration_graph(session.active_package_ids)?
-    load_evaluation_inputs(
+    evaluate_batch(
       mut frontend.interface_table, mut frontend.symbol_table, mut frontend.file_table,
       mut frontend.declaration_table, mut frontend.member_table, mut frontend.default_table,
       mut frontend.impl_table, mut mir_table, mut store, session, graph, evaluations,
+      mut results, fresh: definition_ids, report_progress: report_progress,
     )?
   }
-  let outcomes = run_evaluation_pass(
-    frontend.interface_table, frontend.declaration_table, frontend.member_table, frontend.default_table,
-    mir_table, evaluations, report_progress, system,
-  )
   for evaluation in evaluations {
-    let outcome = outcomes[evaluation]
+    let outcome = results.outcomes[evaluation]
     let owner = resolve_owner_definition(frontend.default_table, locate_evaluation(evaluation))
     if evaluation is ConstantValue(constant) && constants.contains(constant)
       && frontend.interface_table.find_interface(constant) is Some(ConstantInterface(info))
@@ -424,5 +521,5 @@ fn evaluate_and_check_patterns(
       }
     }
   }
-  Ok(own outcomes)
+  Ok(Unit)
 }
