@@ -1,0 +1,159 @@
+use standard.binary
+use standard_library.well_known
+use support.language
+use support.path
+use syntax
+
+internal type GenericRecord(
+  name: String,
+  parameter: String,
+  fields: List[syntax.Node[syntax.Field]],
+  trait: syntax.NamePath,
+)
+  derives binary.Encodable
+
+internal fn decoder_records(file: syntax.File) -> List[GenericRecord] {
+  var records: List[GenericRecord] = []
+  for definition in file.definitions {
+    if definition.syntax is TypeDefinition(name, generics, body: Fields(fields), clauses, ..)
+      && generics.length() == 1
+      && generics.first() is Some(parameter)
+      && parameter.syntax is TypeParameter(name: parameter_name, bounds)
+      && bounds.is_empty()
+      && !clauses.any(fn(clause) { clause.syntax is TypeInvariant(_) })
+      && fields.any(fn(field) {
+        field.syntax.type.syntax is PathType(annotation)
+          && annotation.syntax.path is Written(modules, last)
+          && modules.is_empty() && last.syntax.text == parameter_name.syntax.text
+      })
+      && fields.all(fn(field) {
+        field.syntax.type.syntax is PathType(annotation) && annotation.syntax.arguments.is_empty()
+          && annotation.syntax.path is Written(modules, last)
+          && (!modules.is_empty() || last.syntax.text == parameter_name.syntax.text)
+      })
+    {
+      for clause in clauses {
+        if clause.syntax is Derives(traits) {
+          for trait in traits {
+            if trait.syntax.path.last().syntax.text == "Decodable" {
+              mut records.push(GenericRecord(
+                name: name.syntax.text.copy(),
+                parameter: parameter_name.syntax.text.copy(),
+                fields: fields.copy(),
+                trait: trait.syntax.path.copy(),
+              ))
+            }
+          }
+        }
+      }
+    }
+  }
+  own records
+}
+
+type LengthCheck(variant: Option[String], field: String, minimum: Option[String])
+
+fn length_check(expression: syntax.Expression, variant: Option[String]) -> Option[LengthCheck] {
+  match expression {
+    Prefix(operator: Not, operand) => check_method(operand, "is_empty", variant, None)
+    Binary(operator: Comparison(GreaterEqual), left, right) if right.syntax is Integer(written) =>
+      check_method(left, "length", variant, Some(written.copy()))
+    _ => None
+  }
+}
+
+fn check_method(
+  call: syntax.Node[syntax.Expression],
+  method: String,
+  variant: Option[String],
+  minimum: own Option[String],
+) -> Option[LengthCheck] {
+  if call.syntax is Call(callee, arguments) && arguments.is_empty()
+    && callee.syntax is Member(base, name) && name.syntax.text == method
+    && base.syntax is ValueName(field)
+  {
+    Some(LengthCheck(variant: variant.copy(), field: field.syntax.text.copy(), own minimum))
+  } else {
+    None
+  }
+}
+
+fn decoder_checks(
+  clauses: List[syntax.Node[syntax.TypeClause]],
+  shape: Shape,
+  resolve_type: (fn(syntax.NamePath) -> Option[path.ItemPath] uses generic Granted modifies captures),
+) -> Option[List[LengthCheck]]
+  uses generic Granted
+{
+  var checks: List[LengthCheck] = []
+  for clause in clauses {
+    let TypeInvariant(value) = clause.syntax else { continue }
+    if value.syntax is Match(scrutinees, arms) && scrutinees.length() == 1
+      && scrutinees.first() is Some(subject) && subject.syntax is SelfValue
+    {
+      for arm in arms {
+        let Expression(predicate) = arm.syntax.body.syntax else { return None }
+        if arm.syntax.guard is Some(_) { return None }
+        if predicate.syntax is True { continue }
+        if arm.syntax.patterns.length() != 1 { return None }
+        let pattern = arm.syntax.patterns.first()?
+        let Variant(name, fields: Some(fields)) = pattern.syntax else { return None }
+        let check = length_check(predicate.syntax, Some(name.syntax.text.copy()))?
+        if !fields.all(fn(field) { field.syntax is Rest || (field.syntax is Field(binding) && binding.syntax is Binding(_)) }) { return None }
+        if !fields.any(fn(field) {
+          field.syntax is Field(binding) && binding.syntax is Binding(local) && local.syntax.text == check.field
+        }) {
+          return None
+        }
+        mut checks.push(own check)
+      }
+    } else {
+      mut checks.push(length_check(value.syntax, None)?)
+    }
+  }
+  for check in checks {
+    let fields = match shape {
+      Record(fields) if check.variant is None => fields
+      Sum(variants) if check.variant is Some(name) => {
+        let variant = variants.find(fn(variant) { variant.variant_name == name })?
+        let Some(entries) = variant.fields else { return None }
+        entries
+      }
+      _ => return None
+    }
+    let field = fields.find(fn(field) { field.name == check.field })?
+    let PathType(annotation) = field.annotation.syntax else { return None }
+    let target = resolve_type(annotation.syntax.path)?
+    if !well_known.is_item(well_known.Item.List, target) { return None }
+  }
+  Some(own checks)
+}
+
+fn reject_short_field(
+  local: String,
+  check: LengthCheck,
+  writer: mut Writer,
+) -> syntax.Node[syntax.Statement] {
+  let field = local_expression(local.copy(), mut writer)
+  let condition = match check.minimum {
+    None => {
+      let test = member_expression(own field, text: "is_empty", writer: mut writer)
+      call_expression(own test, arguments: [], writer: mut writer)
+    }
+    Some(minimum) => {
+      let length = member_expression(own field, text: "length", writer: mut writer)
+      let count = call_expression(own length, arguments: [], writer: mut writer)
+      let limit = make_expression(syntax.Expression.Integer(minimum.copy()), mut writer)
+      binary_expression(syntax.Binary.Comparison(language.Comparison.Less), own count, own limit, mut writer)
+    }
+  }
+  let invalid = item_reference_expression(well_known.make_path(well_known.Item.BinaryDecodeError), Some("InvalidValue"), mut writer)
+  let message = string_literal_expression("too few elements in ${check.field}", mut writer)
+  let error = call_expression(own invalid, [syntax.Argument(value: own message)], mut writer)
+  let err = well_known_variant(well_known.Variant.ResultErr, mut writer)
+  let rejected = call_expression(own err, [syntax.Argument(value: own error)], mut writer)
+  let exit = make_expression(syntax.Expression.Return(Some(own rejected)), mut writer)
+  let then_block = expression_block(own exit, mut writer)
+  let guard = make_expression(syntax.Expression.If(own condition, own then_block, else_block: None), mut writer)
+  make_statement(syntax.Statement.Expression(own guard), mut writer)
+}

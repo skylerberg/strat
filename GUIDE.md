@@ -132,8 +132,16 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
-Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
-handles, or cycles), evaluated during `strat check`, and known to proofs:
+Initializers can use control flow, local bindings and lambdas. They must
+terminate without capabilities. The resulting value cannot contain a
+function, a handle or shared mutable state. A constant cannot depend on
+itself. `strat check` evaluates constants for proofs. A value that depends
+on the runtime hash seed is initialized at program startup.
+
+Array lengths and other type-level counts are needed before function bodies
+are checked. They can use `UInt64` constants computed from integer literals,
+integer operators and other such constants. Function calls and record field
+projections are unavailable in these counts.
 
 ```strat
 let seconds_per_hour: UInt64 = 60 * 60
@@ -1518,8 +1526,11 @@ zero byte so every successful decode advances the cursor.
 
 `binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
 The reader and writer must agree on the schema, including field and variant
-order. A type with an invariant must implement `binary.Decodable` explicitly
-and check the invariant before construction.
+order. A derived binary decoder can check a list field for nonemptiness
+(`!items.is_empty()`) or a minimum length (`items.length() >= 2`) before
+construction. A variant can impose either check in a `match self` invariant.
+Other invariants require an explicit implementation of `binary.Decodable`
+that checks the invariant before construction.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
