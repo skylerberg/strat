@@ -2115,8 +2115,8 @@ test "cost bounds" {
 - **`proof let` / `proof var`**: erased local bindings inside a function body
   whose initializer runs in specification context (may hold proof-only types
   such as `Integer` or `Sequence[T]`, cannot use capabilities, and never moves
-  runtime values). They stay in scope for subsequent `proof` blocks, loop
-  invariants, and `ensures`, and cannot be read by runtime code.
+  runtime values). Subsequent `proof` blocks and loop invariants in the same
+  scope can read them. Runtime code cannot.
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer = 0)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
