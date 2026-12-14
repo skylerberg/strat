@@ -1,0 +1,250 @@
+use codegen.c_compiler
+use codegen.emit_c
+use codegen.lowered
+use standard.graph
+use type_checker.names
+
+let unit_batch_size: UInt64 = 64
+
+type BatchNode(
+  group: String,
+  symbol: String,
+  callees: List[UInt64],
+  references: List[UInt64],
+  exported: Bool,
+)
+
+type Cluster(anchor: UInt64, hash: UInt64, members: List[UInt64])
+
+fn make_cluster(nodes: List[BatchNode], anchor: UInt64) -> Cluster
+  uses Panic
+{
+  let digest = c_compiler.hash_text(nodes[anchor].symbol)
+  let hash = UInt64.from_little_endian_bytes(
+    [digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]],
+  )
+  Cluster(anchor, hash, members: [])
+}
+
+fn caller_cluster(
+  nodes: List[BatchNode],
+  callers: List[List[UInt64]],
+  assigned: List[Option[UInt64]],
+  component: List[UInt64],
+) -> Option[UInt64]
+  uses Panic
+{
+  var owner: Option[UInt64] = None
+  for member in component {
+    if nodes[member].exported {
+      return None
+    }
+    for caller in callers[member] {
+      if component.contains(caller) {
+        continue
+      }
+      let Some(cluster) = assigned[caller] else {
+        return None
+      }
+      if owner is Some(previous) && previous != cluster {
+        return None
+      }
+      owner = Some(cluster)
+    }
+  }
+  owner
+}
+
+fn call_clusters(nodes: List[BatchNode], limit: UInt64) -> List[Cluster]
+  uses Panic, RunForever
+{
+  var callers: List[List[UInt64]] = List.filled([], count: nodes.length())
+  for index, node in nodes.enumerate() {
+    for callee in node.callees {
+      if nodes[callee].group == node.group {
+        mut callers[callee].push(index)
+      }
+    }
+  }
+  let components = graph.strongly_connected_components(
+    List.generate(nodes.length(), make: fn(index) { index }),
+    successors: fn(index) { callers[index].copy() },
+  )
+  var assigned: List[Option[UInt64]] = List.filled(None, count: nodes.length())
+  var clusters: List[Cluster] = []
+  for component in components {
+    if component.length() > limit {
+      for member in component {
+        assigned[member] = Some(clusters.length())
+        let cluster = make_cluster(nodes, member)
+        mut clusters.push(own cluster with (members: [member]))
+      }
+      continue
+    }
+    let owner = caller_cluster(nodes, callers, assigned, component)
+    let index = if owner is Some(parent) && clusters[parent].members.length() + component.length() <= limit {
+      parent
+    } else {
+      let fresh = clusters.length()
+      mut clusters.push(make_cluster(nodes, component[0]))
+      fresh
+    }
+    for member in component {
+      assigned[member] = Some(index)
+    }
+    mut clusters[index].members.append_items(component)
+  }
+  clusters
+}
+
+fn split_clusters(clusters: List[Cluster], limit: UInt64, batches: mut List[List[UInt64]])
+  uses Panic, RunForever
+{
+  var count: UInt64 = 0
+  for cluster in clusters {
+    count += cluster.members.length()
+  }
+  if count <= limit {
+    var batch: List[UInt64] = List.with_capacity(count)
+    for cluster in clusters {
+      mut batch.append_items(cluster.members)
+    }
+    mut batch.sort()
+    mut batches.push(own batch)
+    return
+  }
+  let first = clusters[0].hash
+  let last = clusters[clusters.length() - 1].hash
+  let split = if first == last {
+    clusters.length() / 2
+  } else {
+    let bit = 1 << (63 - (first ^ last).leading_zeros())
+    var index: UInt64 = 1
+    while index < clusters.length() && (clusters[index].hash & bit) == 0 {
+      index += 1
+    }
+    index
+  }
+  split_clusters(clusters[..split], limit, mut batches)
+  split_clusters(clusters[split..], limit, mut batches)
+}
+
+fn partition_unit_batches(nodes: List[BatchNode], limit: UInt64 = unit_batch_size) -> List[List[UInt64]]
+  requires limit > 0
+  uses Panic, RunForever
+{
+  var clusters = call_clusters(nodes, limit)
+  mut clusters.sort_by_stable(fn(left, right) {
+    match nodes[left.anchor].group.compare(nodes[right.anchor].group) {
+      Equal => left.hash.compare(right.hash)
+      ordering => ordering
+    }
+  })
+  var batches: List[List[UInt64]] = []
+  var start: UInt64 = 0
+  while start < clusters.length() {
+    let group = nodes[clusters[start].anchor].group
+    var end = start + 1
+    while end < clusters.length() && nodes[clusters[end].anchor].group == group {
+      end += 1
+    }
+    split_clusters(clusters[start..end], limit, mut batches)
+    start = end
+  }
+  batches
+}
+
+fn internal_symbols(nodes: List[BatchNode], batches: List[List[UInt64]]) -> Set[String]
+  uses Panic
+{
+  var batch_of: List[UInt64] = List.filled(0, count: nodes.length())
+  for index, batch in batches.enumerate() {
+    for member in batch {
+      batch_of[member] = index
+    }
+  }
+  var exported = nodes.map(fn(node) { node.exported })
+  for index, node in nodes.enumerate() {
+    for target in node.references {
+      if batch_of[target] != batch_of[index] {
+        exported[target] = true
+      }
+    }
+  }
+  var symbols: Set[String] = Set.with_capacity(nodes.length())
+  for index, node in nodes.enumerate() {
+    if !exported[index] {
+      mut symbols.insert(node.symbol.copy())
+    }
+  }
+  symbols
+}
+
+type SortedUnit(group: String, symbol: String, unit: CompiledUnit)
+
+type UnitBatchRange(start: UInt64, end: UInt64)
+
+type BatchPlan(
+  fragments: List[emit_c.Fragment],
+  ranges: List[UnitBatchRange],
+  internal_symbols: Set[String],
+)
+
+fn plan_batches(
+  declaration_table: names.DeclarationTable,
+  units: own List[CompiledUnit],
+  roots: List[lowered.Item],
+) -> BatchPlan
+  uses Panic, RunForever
+{
+  var sorted_units: List[SortedUnit] = List.with_capacity(units.length())
+  for unit in own units {
+    let group = unit_batch_group(declaration_table, unit.item)
+    let symbol = emit_c.make_symbol(declaration_table, unit.item)
+    mut sorted_units.push(SortedUnit(group: own group, symbol: own symbol, unit: own unit))
+  }
+  mut sorted_units.sort_by_stable(fn(left, right) {
+    match left.group.compare(right.group) {
+      Equal => left.symbol.compare(right.symbol)
+      ordering => ordering
+    }
+  })
+
+  var indices: Map[lowered.Item, UInt64] = Map.with_capacity(sorted_units.length())
+  for index, entry in sorted_units.enumerate() {
+    mut indices.insert(entry.unit.item.copy(), index)
+  }
+  var exported: Set[UInt64] = Set.with_capacity(roots.length())
+  for root in roots {
+    mut exported.insert(indices[root])
+  }
+  var nodes: List[BatchNode] = List.with_capacity(sorted_units.length())
+  var pending: List[Option[emit_c.Fragment]] = List.with_capacity(sorted_units.length())
+  for entry in own sorted_units {
+    let callees = entry.unit.fragment.links().called.map(fn(item) { indices[item] })
+    let references = entry.unit.fragment.references().map(fn(item) { indices[item] })
+    mut nodes.push(BatchNode(
+      group: own entry.group,
+      symbol: own entry.symbol,
+      callees: own callees,
+      references: own references,
+      exported: entry.unit.item is Initializer(..) || exported.contains(pending.length()),
+    ))
+    mut pending.push(Some(own entry.unit.fragment))
+  }
+  let batches = partition_unit_batches(nodes)
+  let local_symbols = internal_symbols(nodes, batches)
+  var fragments: List[emit_c.Fragment] = List.with_capacity(nodes.length())
+  var ranges: List[UnitBatchRange] = List.with_capacity(batches.length())
+  for batch in batches {
+    let start = fragments.length()
+    for index in batch {
+      let Some(fragment) = mut pending[index].take() else {
+        Panic.crash("Backend: an item belongs to two C batches")
+      }
+      mut fragments.push(own fragment)
+    }
+    mut ranges.push(UnitBatchRange(start, end: fragments.length()))
+  }
+  BatchPlan(fragments: own fragments, ranges: own ranges, internal_symbols: own local_symbols)
+}
