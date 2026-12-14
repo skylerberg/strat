@@ -40,4 +40,5 @@ render "$site/not_found.md" 404.html \
   --metadata pagetitle="Page not found" \
   --variable description="No page is at this address."
 
-cp "$site/style.css" "$site/site.js" "$site/favicon.svg" "$site/apple-touch-icon.png" "$site/social.png" "$output/"
+cp "$site/style.css" "$site/site.js" "$site/favicon.svg" "$site/logo.svg" "$site/wordmark.svg" "$site/apple-touch-icon.png" "$site/social.png" "$output/"
+cp -R "$site/fonts" "$output/fonts"
