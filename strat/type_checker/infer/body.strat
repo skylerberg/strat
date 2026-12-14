@@ -54,40 +54,14 @@ fn classify_equal_method(
   }
 }
 
-type AssertConditionCollector(condition_ids: List[source.NodeId])
+type ProofCollector(ids: List[source.NodeId])
 
-impl walk.Visitor for AssertConditionCollector {
+impl walk.Visitor for ProofCollector {
   fn visit_statement(mut self, statement: syntax.Node[syntax.Statement]) {
-    if statement.syntax is Assert(value, ..) {
-      mut self.condition_ids.push(value.id)
+    if statement.syntax is Proof(_) {
+      mut self.ids.push(statement.id)
     }
   }
-}
-
-fn collect_assert_messages(
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  definition_id: names.DefinitionId,
-  definition: syntax.Node[syntax.Definition],
-) -> Map[source.NodeId, String]
-  uses Panic
-{
-  var collector = AssertConditionCollector(condition_ids: [])
-  walk.walk_definition(mut collector, definition)
-  var messages: Map[source.NodeId, String] = Map.with_capacity(collector.condition_ids.length())
-  if collector.condition_ids.is_empty() {
-    return messages
-  }
-  let file_source = file_table.read_file_of(declaration_table, definition_id).file_source
-  let positions = file_table.read_positions(definition_id)
-  for condition_id in collector.condition_ids {
-    let condition_text = match positions.find(condition_id) {
-      Some(span) => file_source.slice(span).unwrap_or("")
-      None => ""
-    }
-    mut messages.insert(condition_id, value: "assert ${condition_text}")
-  }
-  messages
 }
 
 fn make_no_output_env() -> Env {
@@ -107,12 +81,16 @@ fn make_constant_expression_env() -> Env {
   make_no_output_env() with (compile_time: true)
 }
 
+type BlockTail =
+  | Statement(statement: CheckedStatement)
+  | Value(id: source.NodeId)
+
 fn check_body_statements(
   state: mut InferenceState,
   program: ProgramTables,
   env: Env,
   written: syntax.Node[syntax.Block],
-) -> Result[Unit, Stopped]
+) -> Result[CheckedBlock, Stopped]
   uses Panic, RunForever
 {
   let count = written.syntax.statements.length()
@@ -130,20 +108,14 @@ fn check_body_statements(
         ),
       )
     }
-    return Ok(Unit)
+    return Ok(CheckedBlock(statements: [], value: None))
   }
+  var statements: List[CheckedStatement] = List.with_capacity(count)
   for index in 0..(count - 1) {
-    let first = written.syntax.statements[index]
-    with_scope(
-      mut state,
-      program.interfaces,
-      env.specification,
-      core.Origin.Written(node_id: first.id),
-      fn(inner_state) { check_statement(mut inner_state, program, env, first, is_last: false) },
-    )?
+    mut statements.push(check_scoped_statement(mut state, program, env, written.syntax.statements[index])?)
   }
   let last = written.syntax.statements[count - 1]
-  with_scope(
+  let tail = with_scope(
     mut state,
     program.interfaces,
     env.specification,
@@ -152,12 +124,13 @@ fn check_body_statements(
       match env.output {
         Some(output) => match last.syntax {
           Expression(value) => if resolve_type(inner_state.solver.unifier, type_value: output) == types.unit_type() {
-            check_statement(mut inner_state, program, env, last, is_last: false)
+            Ok(BlockTail.Statement(statement: check_statement(mut inner_state, program, env, last, is_last: false)?))
           } else {
-            check_against_type(mut inner_state, program, env, value, output)
+            check_against_type(mut inner_state, program, env, value, output)?
+            Ok(BlockTail.Value(id: value.id))
           }
           _ => {
-            check_statement(mut inner_state, program, env, last, is_last: true)?
+            let statement = check_statement(mut inner_state, program, env, last, is_last: true)?
             if !statement_diverges_in_state(inner_state.tables.types, inner_state.solver.unifier, last)
               && !unify(mut inner_state.solver.unifier, program.interfaces, left: output, right: types.unit_type())
             {
@@ -169,13 +142,21 @@ fn check_body_statements(
                 ),
               )
             }
-            Ok(Unit)
+            Ok(BlockTail.Statement(statement: own statement))
           }
         }
-        None => check_statement(mut inner_state, program, env, last, is_last: false)
+        None => Ok(BlockTail.Statement(statement: check_statement(mut inner_state, program, env, last, is_last: false)?))
       }
     },
-  )
+  )?
+  let value = match own tail {
+    Statement(statement) => {
+      mut statements.push(own statement)
+      None
+    }
+    Value(id) => Some(id)
+  }
+  Ok(CheckedBlock(statements: own statements, value))
 }
 
 fn check_body_block(
@@ -186,13 +167,15 @@ fn check_body_block(
 ) -> Result[Unit, Stopped]
   uses Panic, RunForever
 {
-  with_scope(
+  let block = with_scope(
     mut state,
     program.interfaces,
     env.specification,
     core.Origin.Written(node_id: written.id),
     fn(inner_state) { check_body_statements(mut inner_state, program, env, written) },
-  )
+  )?
+  record_node(mut state.tables.nodes, written.id, CheckedKind.Block(body: own block))
+  Ok(Unit)
 }
 
 fn declare_parameters(
@@ -252,7 +235,7 @@ fn check_clauses(
       let outcome: Result[Unit, Stopped] = match clause.syntax {
         Requires(value, ..) | Ensures(value, ..) => check_condition_clause(mut state, program, env, value)
         Decreases(measures, ..) => check_measures(mut state, program, env, measures)
-        Cost(cost: cost_clause, ..) => match check_cost_clause(mut state, program, env, cost_clause) {
+        Cost(cost: cost_clause, ..) => match check_cost_clause(mut state, program, env, clause.id, cost_clause) {
           Ok(_) => {
             if cost_clause.resource is Metric(Time) {
               check_time_terminates(
@@ -389,7 +372,7 @@ fn check_parameter_defaults(
           fn(inner_state) {
             let actual = check_expression(mut inner_state, program, env, value, Some(info.type.copy()))?
             coerce_expression(
-              mut inner_state.tables.conversions,
+              mut inner_state.tables.nodes,
               mut inner_state.solver,
               program.interfaces,
               env,
@@ -521,8 +504,12 @@ fn check_definition(
     Function(definition: function_def, ..) => if definition_interface is FunctionInterface(_) {
       let effective = interface.read_signature(program.interfaces, definition_id)
       if !checks_body && function_def.signature.is_transparent {
-        let stripped = strip_proof_blocks(function_def.body)
-        check_function_definition(mut state, program, written: function_def.signature, body_block: Some(stripped), signature: effective)?
+        var proofs = ProofCollector(ids: [])
+        walk.walk_block(mut proofs, function_def.body)
+        for id in proofs.ids {
+          record_node(mut state.tables.nodes, id, CheckedKind.OmittedProof)
+        }
+        check_function_definition(mut state, program, written: function_def.signature, body_block: Some(function_def.body), signature: effective)?
       } else {
         check_function_definition(
           mut state,
@@ -787,17 +774,6 @@ fn finalize_capabilities(
   types.fold_capability_set(mut finalizer, capabilities)
 }
 
-fn finalize_state_tables(
-  tables: Tables,
-  unifier: Unifier,
-  interface_table: interface.InterfaceTable,
-) -> Tables
-  uses Panic, RunForever
-{
-  var finalizer = Finalizer(unifier, interface_table, is_inside_normalized: false)
-  fold_tables(mut finalizer, tables)
-}
-
 fn finish_failed_body(
   node_ids: List[source.NodeId],
   state: InferenceState,
@@ -896,11 +872,7 @@ fn check_definition_body(
       _, _ => None
     }
   }
-  let lookup = LookupScope(
-    module_path: declaration.module_path.copy(),
-    visible_packages: build_visible_packages(package_graph, declaration.module_path.package),
-    imports: file_table.list_imports(declaration_table, definition_id).copy(),
-  )
+  let lookup = LookupScope.of_file(package_graph, file_table.read_file(declaration.file))
   var state = InferenceState(
     context: DefinitionInfo(
       declaration: declaration.copy(),
@@ -924,7 +896,6 @@ fn check_definition_body(
     lexical: LexicalState(
       locals: Map.with_capacity(32),
       scopes: [],
-      locals_read: [],
       lambdas: [],
       annotatable: Set.with_capacity(8),
     ),
@@ -958,13 +929,14 @@ fn check_definition_body(
   if !state.solver.diagnostics.is_empty() {
     return finish_failed_body(node_ids, state)
   }
-  var tables = finalize_state_tables(state.tables, state.solver.unifier, interface_table)
+  var finalizer = Finalizer(unifier: state.solver.unifier, interface_table, is_inside_normalized: false)
+  fold_tables(mut finalizer, mut state.tables)
   check_exported_parts(
     state.context.declaration.visibility,
     node_ids,
     state.context.order,
-    tables.elaborations,
-    tables.resolutions,
+    state.tables.nodes,
+    state.tables.resolutions,
     mut state.solver.diagnostics,
     declaration_table,
     member_table,
@@ -975,13 +947,16 @@ fn check_definition_body(
     return finish_failed_body(node_ids, state)
   }
   let written_capabilities = interface_table.read_elaborated(definition_id).written_capabilities
-  let assert_messages = collect_assert_messages(file_table, declaration_table, definition_id, definition_syntax)
+  let assertions = AssertionSource(
+    text: file_table.read_file_of(declaration_table, definition_id).file_source,
+    positions: file_table.read_positions(definition_id),
+  )
   let equal_method = classify_equal_method(declaration_table, member_table, interface_table, definition_id)
-  let form = build_form(
+  var form = build_form(
     interface_table,
-    assert_messages,
-    state.context.resolved,
-    tables,
+    assertions,
+    finalizer,
+    state.tables,
     state.solver.unifier.mode.bounds,
     written_capabilities,
     definition_id,
@@ -992,7 +967,7 @@ fn check_definition_body(
     checks_body,
   )
   check_bit_vector_names(mut state.solver.diagnostics, form)
-  check_self_comparisons(state.context.resolved, tables, mut state.solver.diagnostics, definition_syntax)
+  check_self_comparisons(state.context.resolved, state.tables, mut state.solver.diagnostics, definition_syntax)
   let capability_solution = check_definition_capabilities(
     definition_id,
     is_theorem,
@@ -1008,30 +983,18 @@ fn check_definition_body(
   if !state.solver.diagnostics.is_empty() {
     return finish_failed_body(node_ids, state)
   }
-  let has_capability_variables = state.solver.unifier.capability_variable_count > 0
-  let final_form = if has_capability_variables {
-    tables = substitute_capabilities_in_tables(capability_solution, tables)
-    build_form(
-      interface_table,
-      assert_messages,
-      state.context.resolved,
-      tables,
-      state.solver.unifier.mode.bounds,
-      written_capabilities,
-      definition_id,
-      definition_syntax,
-      definition_interface,
-      state.context.law_parameters,
-      equal_method,
-      checks_body,
-    )
-  } else {
-    own form
+  var published = publish_tables(own state.tables)
+  if state.solver.unifier.capability_variable_count > 0 {
+    var substituter = CapabilitySubstituter(solution: capability_solution)
+    core.fold_types(mut substituter, mut form)
+    fold_recorded_types(mut substituter, mut published.types)
+    fold_recorded_types(mut substituter, mut published.local_types)
+    fold_resolutions(mut substituter, mut published.resolutions)
   }
   Ok(
     Checked(
-      form: own final_form,
-      tables: publish_tables(own tables),
+      form: own form,
+      tables: own published,
       places_without_keyword: own state.modes.places_without_keyword,
       mode_keywords: own state.modes.mode_keywords,
     ),
