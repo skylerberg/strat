@@ -40,16 +40,16 @@ The released compiler builds the compiler of a checkout. Run this from the
 checkout's root:
 
 ```sh
-STRAT_STANDARD="$HOME/.strat/share/strat/standard" \
-  strat build --skip-proofs -C strat/driver
+strat build --skip-proofs -C strat/driver
 ```
 
-The compiler is written to `strat/driver/driver`. `STRAT_STANDARD`
-gives the released compiler the standard library that it was released with.
-Without it, `strat` finds the checkout's `standard/`, which may use a feature
-that the release lacks. `--skip-proofs` skips the proofs, which
-`strat check -C strat/driver` runs. CI builds the compiler the
-same way, from the latest release.
+`strat` uses the standard library installed beside it, unless
+`STRAT_STANDARD` names another, so the released compiler builds with the
+standard library that it was released with. The compiler is written to
+`strat/driver/driver`, which has no standard library beside it: run it from
+the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
+`--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
+CI builds the compiler the same way, from the latest release.
 
 ## Layout
 
@@ -64,6 +64,7 @@ same way, from the latest release.
 | `tools/strat-format/` | Formats Strat source |
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-proofs/` | Inspects the work of the prover |
+| `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `install.sh` | Installs a release |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |

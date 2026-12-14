@@ -6,18 +6,14 @@ These rules apply to everything written in this repository: identifiers,
 error messages, documents, commit messages, and pull request descriptions.
 
 Do not write comments, in code or in any other tracked file. Nothing
-checks a comment against the code, so a comment goes stale. State a
-reason, an invariant, or a pitfall in a name, in code that cannot be
-misused, or in a test named after the failure it prevents.
+checks a comment against the code, so a comment goes stale. Instead make the
+code readable without the need of comments.
 
-The reader is a compiler engineer, human or agent. Write what you would say
-to one aloud. Clear writing here means precise terms and direct sentences.
-It does not mean everyday vocabulary.
+This is compiler engineer and you should assume familiarity with compiler and
+programming language theory topics.
 
 1. **Use the standard term.** If compilers, type systems, or programming
-   languages have a name for a thing, use the name. Do not describe the
-   thing instead. A reader can look up a term. A description has to be
-   decoded every time it appears.
+   languages have a name for a thing, use the name.
 
    | Do not write | Write |
    |---|---|
@@ -47,32 +43,11 @@ It does not mean everyday vocabulary.
    defines. Do not coin more terms. If a new concept needs a name,
    define the name once, where the concept is introduced.
 
-3. **Name the failure that a rule prevents.** Write "this prevents a use
-   after free", "a data race", "a deadlock", or "a dangling view". Do not
-   only restate the rule in the checker's terms.
-
-4. **State the change with its verb.** A commit title and the first
-   sentence of a pull request start with Fix, Add, Remove, Rename, Reject,
-   Allow, Move, or Split, followed by the thing changed under its real name.
-   - Write "Reject match guards that mutate the scrutinee", not "Lend what
-     a match matches while a guard is evaluated".
-   - Write "Renamed `a` to `b`", not "`a` is `b`".
-
-5. **Put one idea in a sentence, subject first.** If a sentence has two
+3. **Put one idea in a sentence, subject first.** If a sentence has two
    "what …" or "that …" clauses, find the term that replaces one of them.
    Give every pronoun an antecedent in the same sentence or the one before.
 
-6. **Use a table for a mapping.** Renames, before-and-after behavior, and
-   comparisons of options are tables. A heading is a label, such as
-   "Renamed diagnostic codes", not a sentence.
-
-7. **Name an identifier after what it is.** Prefer the standard noun:
-   `scrutinee`, `callee`, `enclosing_loops`, `scope_end`, `may_alias`.
-   A diagnostic code names the error: `ownership.data_race`, not
-   `ownership.parallel_conflict`. A boolean reads as a predicate:
-   `is_zero_size`, `has_break`, `may_fork`, not `zero_size` or `at_once`.
-
-   Do not use a placeholder name. A placeholder says that a value was
+4. Do not use a placeholder name. A placeholder says that a value was
    produced, not what the value is, so it fits every binding and spreads
    from one function to the next. These are placeholders:
 
@@ -86,12 +61,8 @@ It does not mean everyday vocabulary.
    | `within` | `with_scope`, `is_inside`, `in_range`, `parent` |
    | `around`, `turns`, `go`, `aux` | the noun or verb for what it is, such as `scope_depth` or `scan` |
 
-   A word on this list is fine as part of a longer name that says what the
-   value is, such as `found_type` against `expected_type`.
-
    Do not use a letter where the value has a name: write `builder`, not
-   `b`; `cache`, not `t`. A letter in place of a name says nothing about
-   the value, and the next author copies it.
+   `b`; `cache`, not `t`.
 
    A letter is the right name where it is the convention, and a longer
    name would read worse:
@@ -103,22 +74,12 @@ It does not mean everyday vocabulary.
    | A name a published specification gives, so the code reads against it | SHA-2's `a` to `h` |
    | A test's program, where the name stands for nothing | `fn f(x: Int64)` |
 
-   Rename for the reader, not for the rule: a new name must say more than
-   the letter did.
-
-8. **Do not copy the style of existing text.** Much of this repository
-   describes around standard terms in everyday words. Fix that text; do not
-   match it. When you edit a file, fix the vague names and roundabout
-   sentences in the part you touch.
-
-Before you commit, reread what you wrote against rules 1 to 7.
-
 ## The compiler
 
 The compiler is written in Strat, in `strat/`, and compiles
 itself. `install.sh` installs its latest release, and
 [README.md](README.md) says how the release builds the compiler of a
-checkout.
+checkout. After cutting a release you should install it locally.
 
 ## Writing tests
 
@@ -128,29 +89,14 @@ the tools.
 - **A test states one claim.** It gives a small input and asserts exact
   facts about the result, such as the tokens or a diagnostic's code and
   position. Its name names the behavior it covers.
-- **A test is fast and deterministic.** It uses no randomness, no large
-  input, and no cases generated by combining options, so every suite can
-  run on every change. 
-- **A test compares no golden file.** A golden file holds a whole dump of
-  output, so its test fails when any part of the dump changes and never
-  says which fact it meant to check.
+- **A test is fast and deterministic.** No randomness, no large inputs,
+  and no cases generated by combining options.
+- **No golden files.** A golden file holds a whole dump of output, so
+  its test fails when any part of the dump changes. Instead test the property
+  the test asserts directly.
 - **Fuzzers and benchmarks are tools, not tests.** They go in
   `tools/`, and they run by hand. Each problem that a fuzzer finds
-  becomes a focused test.
-- **A test of a Strat module is in the module.** It goes in a file of the
-  module's directory whose name ends in `.tests.strat`, such as
-  `standard/http/hpack/hpack.tests.strat` or
-  `strat/lexer/lexer.tests.strat`. A test file is a file of its
-  module, so its tests can call the module's private definitions, and the
-  module exports no definition only for its tests.
-- **A test file shares its module's namespace.** A helper's name must not
-  repeat a definition of the module: the parser defines `parse_body`, so
-  the parser's tests parse statements with `parse_in_function`. A helper
-  that several test files call is defined once, in the test file named
-  after the module, such as `exchange` in `standard/http/http.tests.strat`.
-- **`strat test` caches a deterministic test.** A test that declares at
-  most `Panic` and `RunForever` keeps its result until the code it reaches
-  changes. A test that declares any other capability runs every time.
+  becomes a focused test. Do not fuzz unless you are asked to directly.
 
 ### Tests of the compiler
 
@@ -212,35 +158,40 @@ the tools.
 
 ## Running tests
 
-CI is the full gate. It builds the compiler of the pull request merged
-with `main` from the latest release. With that compiler it proves the
-standard library and the compiler, and runs the tests of the standard
-library, the compiler, the probes, and the tools. It checks, proves, and
-tests each `strat` block of the Markdown documents at the root of the
-repository as a package of its own. Do not repeat it on the development
+CI is the full gate. It builds the compiler with the latest release. With that
+compiler it proves the standard library and the compiler, and runs the tests of
+the standard library, the compiler, the probes, and the tools. It checks,
+proves, and tests each `strat` block of the Markdown documents at the root of
+the repository as a package of its own. Do not repeat it on the development
 machine, which every session shares.
 
-Before you push, run only these, with the installed release of `strat`:
+Before you push, run only these, from the root of the repository, with the
+installed release of `strat`. `strat` uses the standard library installed
+beside it unless `STRAT_STANDARD` names another, so each command names the
+standard library that CI gives it:
 
 1. For a change under `standard/`, `strat test --standard --skip-proofs`
-   with the directories of the modules that the change edits:
-   `strat test --standard --skip-proofs standard/json` for a change in
-   `standard/json`. It checks the standard library and runs the tests of
-   those modules. The compiler proves the standard library only as a
-   whole, so CI proves it.
-2. For a change under `strat/`, `strat test` of each package
-   that the change edits, other than `probes`:
-   `strat test -C strat/lexer` for a change in the lexer.
-   `strat test` checks and proves the package, then builds and runs its
-   tests.
-3. For a change to a tool, `strat test` of the tool:
-   `strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
-4. For a change to a `strat` block of a document, from the root of the
-   repository, `strat run -C tools/strat-doctest -- *.md` and then
-   `strat test -C _build/doctest`. The first writes each block as the
-   `main.strat` of a package named after its document and the line of its
-   opening fence. A diagnostic at line N of `guide_line_129/main.strat` is
-   at line 129 + N of GUIDE.md.
+   with the directories of the modules that the change edits, and the
+   checkout's standard library:
+   `STRAT_STANDARD=standard strat test --standard --skip-proofs standard/json`
+   for a change in `standard/json`. It checks the standard library and runs
+   the tests of those modules. The compiler proves the standard library only
+   as a whole, so CI proves it.
+2. For a change under `strat/`, `strat test` of each package that the change
+   edits, other than `probes`, with the release's standard library:
+   `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
+   for a change in the lexer. `strat test` checks and proves the package,
+   then builds and runs its tests. The tests of the driver load the standard
+   library from disk, and a test program has no standard library beside it.
+3. For a change to a tool, `strat test` of the tool, with the release's
+   standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
+   strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
+4. For a change to a `strat` block of a document,
+   `strat run -C tools/strat-doctest -- *.md` and then
+   `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
+   each block as the `main.strat` of a package named after its document and
+   the line of its opening fence. A diagnostic at line N of
+   `guide_line_129/main.strat` is at line 129 + N of GUIDE.md.
 
 If the change needs a feature that the release lacks, build the compiler
 as [README.md](README.md) describes and run its tests with that compiler.
@@ -277,22 +228,50 @@ another SDK is reused.
 
 ## The code database
 
-`strat` keeps its results in one SQLite database for each user:
-`~/Library/Application Support/strat/code.sqlite` on macOS, and
-`strat/code.sqlite` under `$XDG_DATA_HOME`, else under `~/.local/share`, on
-Linux. `STRAT_DATABASE` names another file. Every checkout and worktree
-shares the database.
+`strat` keeps its results in one SQLite database for each user, in
+`~/Library/Application Support/strat/` on macOS, and in `strat/` under
+`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. The file is named
+after the schema, `code-<digest>.sqlite`, so a change to the schema starts
+a new database. `STRAT_DATABASE` names another file. Every checkout and
+worktree shares the database.
 
-| Results of | Keyed by |
-|---|---|
-| The standard library | The compiler version and the library's source |
-| Any other package | The compiler version, the project's root, and the package's name |
+The database stores the results of each package in a row of one of two
+kinds:
+
+| Row | Keyed by | Reused by |
+|---|---|---|
+| Shared | The compiler version, the package's source, the rows of its dependencies, and whether a check of the source or an import of the release's archive stored it | Every project whose package has that content |
+| Local | The compiler version, the project's root, and the package's name | Its project, which edits it in place |
+
+A local row becomes shared when a second project checks the same content.
+When a project edits a package that it has no local row for, `strat` forks
+the stored row of the package that shares the most files with the new
+source and was checked against the same versions of its dependencies. The
+check then invalidates only the declarations that depend on the edit. A new
+worktree therefore reuses the main checkout's results for the packages that
+it edits and for their dependents. A package that shares no file with any
+stored row of its name, such as an edited one-file package, starts from
+scratch, and so does every package that depends on it.
 
 The compiler version is the path, size, and modification time of the
-`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. A new
-worktree therefore reuses the standard library's results but checks and
-proves its own packages from scratch, and an upgraded compiler starts every
-package from scratch.
+`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
+compiler starts every package from scratch.
+
+`STRAT_QUERY_LOG` names a file, relative to the working directory, to which
+`strat` appends a line for each statement that it runs against the code
+database after opening it:
+
+```text
+duration=153042ns rows=12 sql="SELECT def_id, text_hash FROM declaration WHERE package_id = ?1 ORDER BY def_id ASC"
+```
+
+The duration runs from the statement's first step to the end of its run,
+and `rows` counts the rows that the run returned. A script of several
+statements is one line. Without the variable, a statement costs one more
+branch, and the compiler reads no clock and writes no line.
+
+You do not need to use a fresh database unless you are debugging a database
+related issue. Always making a fresh database is just wasting system resources.
 
 ## God objects
 
@@ -305,11 +284,8 @@ to them and we must not introduce new god objects.
 
 ## Crash messages
 
-A crash message shows what is already in scope. Never add a parameter, a
-field, or a lookup to a function so that its crash message can show
-more: the message then shapes the signature of every caller. Where no
-declaration table is in scope, name a definition by its ID, and render a
-type with `types.show_unnamed` or an item with `lowered.show_item_unnamed`.
+Never add a parameter, a field, or a lookup to a function so that its crash
+message can show more: the message then shapes the signature of every caller.
 
 ## Circumventing the proof checker and capability system
 
@@ -319,3 +295,4 @@ returning 0 as a sentinel value to avoid a crash is strictly forbidden. Using
 saturating math to avoid an overflow is similarly forbidden. Any technique that
 degrades the semantic meaning for the program to satisfy a constraint is the
 wrong approach.
+
