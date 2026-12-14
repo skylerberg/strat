@@ -35,7 +35,7 @@ fn CostLedger.empty() -> CostLedger {
 }
 
 fn CostLedger.read_cost(self, resource: core.Resource) -> ResourceCost {
-  self.entries.get(resource).copy().unwrap_or(ResourceCost.zero())
+  self.entries.get(resource).unwrap_or(ResourceCost.zero())
 }
 
 fn CostLedger.read(self, resource: core.Resource) -> logic.Term {
@@ -252,7 +252,8 @@ type ScopeDepth(depth: UInt64)
 type OpenBinding =
   | LocalVar
   | MutParam
-  | MutBorrow(place: EvaluatedPlace)
+  | MutBorrow(updates: List[ElementUpdate])
+  | Resolved
 
 type OpenVar(
   local: core.Local,
@@ -395,7 +396,10 @@ type Store(
   noted_places: Map[List[UInt64], NotedPlace],
   ledger: CostLedger,
   valid_terms: Set[(types.Type, logic.Term)],
-  known_constructors: Map[logic.Term, logic.Symbol],
+  valid_fields: Map[logic.Term, Set[(types.FieldIndex, types.Type)]],
+  guarded_valid_terms: Map[logic.Term, Set[(types.Type, logic.Term)]],
+  defined_terms: Map[logic.Term, logic.Term],
+  possible_constructors: Map[logic.Term, List[logic.Symbol]],
 )
 
 fn Store.empty() -> Store {
@@ -404,16 +408,29 @@ fn Store.empty() -> Store {
     noted_places: [:],
     ledger: CostLedger.empty(),
     valid_terms: Set.with_capacity(0),
-    known_constructors: [:],
+    valid_fields: [:],
+    guarded_valid_terms: [:],
+    defined_terms: [:],
+    possible_constructors: [:],
   )
 }
 
-fn Store.note_constructor(mut self, term: logic.Term, constructor: logic.Symbol) {
-  mut self.known_constructors.insert(term, value: constructor)
+fn Store.find_known_constructor(self, term: logic.Term) -> Option[logic.Symbol] {
+  if self.possible_constructors.get(term) is Some(constructors) && constructors.length() == 1 {
+    return Some(constructors[0])
+  }
+  None
 }
 
-fn Store.find_known_constructor(self, term: logic.Term) -> Option[logic.Symbol] {
-  self.known_constructors.get(term)
+fn Store.note_defined(mut self, defined: logic.Term, value: logic.Term) {
+  let target = self.resolve_defined(value)
+  if defined != target {
+    mut self.defined_terms.insert(defined, value: target)
+  }
+}
+
+fn Store.resolve_defined(self, term: logic.Term) -> logic.Term {
+  self.defined_terms.get(term).unwrap_or(term)
 }
 
 fn Store.note_valid(mut self, value_type: types.Type, term: logic.Term) {
@@ -422,6 +439,99 @@ fn Store.note_valid(mut self, value_type: types.Type, term: logic.Term) {
 
 fn Store.is_noted_valid(self, value_type: types.Type, term: logic.Term) -> Bool {
   self.valid_terms.contains((value_type.copy(), term))
+}
+
+fn Store.note_valid_when(mut self, condition: logic.Term, value_type: types.Type, term: logic.Term) {
+  if condition == logic.false_term() {
+    return
+  }
+  let resolved = types.erase_views(value_type)
+  if condition == logic.true_term() {
+    mut self.note_valid(resolved, term)
+    return
+  }
+  mut self.guarded_valid_terms.get_or_insert(condition, default: []).insert((own resolved, term))
+}
+
+fn Store.valid_when(self, arena: logic.Arena, condition: logic.Term) -> Set[(types.Type, logic.Term)]
+  uses Panic, RunForever
+{
+  var valid: Set[(types.Type, logic.Term)] = []
+  if self.guarded_valid_terms.is_empty() || condition == logic.false_term() {
+    return valid
+  }
+  var guards = logic.list_conjuncts(arena, condition)
+  if guards.length() != 1 || guards[0] != condition {
+    mut guards.push(condition)
+  }
+  for guard in guards {
+    if self.guarded_valid_terms.get(guard) is Some(entries) {
+      for entry in entries {
+        mut valid.insert(entry.copy())
+      }
+    }
+  }
+  valid
+}
+
+fn Store.activate_guarded_valid(mut self, arena: logic.Arena, condition: logic.Term)
+  uses Panic, RunForever
+{
+  let valid = self.valid_when(arena, condition)
+  for entry in valid {
+    mut self.valid_terms.insert(entry.copy())
+  }
+}
+
+fn Store.is_known_valid(self, arena: logic.Arena, value_type: types.Type, term: logic.Term) -> Bool
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(value_type)
+  if self.is_noted_valid(resolved, term) {
+    return true
+  }
+  let unfolded = self.resolve_defined(term)
+  if unfolded != term && self.is_noted_valid(resolved, unfolded) {
+    return true
+  }
+  let (symbol, owner) = match arena.read_term(unfolded) {
+    Apply(symbol, arguments) if arguments.length() == 1 => (symbol, arguments[0])
+    _ => return false
+  }
+  let Field(value_type: owner_id, variant, field) = arena.read_symbol(symbol) else { return false }
+  let owner_type = arena.read_type(owner_id)
+  let record = self.resolve_defined(owner)
+  if variant is None {
+    if self.valid_fields.get(record) is Some(fields) && fields.contains((field, resolved.copy())) {
+      return true
+    }
+    if self.is_known_valid(arena, value_type: owner_type, term: owner) {
+      return true
+    }
+  }
+  if encoding.constructor_argument(arena, record, value_type: owner_type, variant: variant, field: field) is Some(argument) {
+    return self.is_known_valid(arena, value_type: resolved, term: argument)
+  }
+  false
+}
+
+fn Store.note_valid_fields(
+  mut self,
+  arena: logic.Arena,
+  record_type: types.Type,
+  record: logic.Term,
+  fields: List[encoding.IndexedFieldType],
+)
+  uses Panic, RunForever
+{
+  let constructor = self.resolve_defined(record)
+  for field in fields {
+    if encoding.constructor_argument(arena, constructor, value_type: record_type, variant: None, field: field.field) is Some(argument)
+      && self.is_known_valid(arena, value_type: field.field_type, term: argument)
+    {
+      mut self.valid_fields.get_or_insert(constructor, default: []).insert((field.field, types.erase_views(field.field_type)))
+    }
+  }
 }
 
 fn Store.bind_local(mut self, local: core.Local, value_type: types.Type, term: logic.Term) {
@@ -458,10 +568,6 @@ fn Store.read_compound_target(self) -> Option[encoding.TypedTerm] {
 
 fn Store.set_ghost(mut self, id: UInt64, value: encoding.TypedTerm) {
   mut self.valuation.set_ghost(id, value)
-}
-
-fn Store.read_ghost(self, id: UInt64) -> Option[encoding.TypedTerm] {
-  self.valuation.read_ghost(id)
 }
 
 fn Store.note_place(mut self, path: List[UInt64], noted: own NotedPlace) {
@@ -507,13 +613,8 @@ fn merge_noted_place(
     return None
   }
   var merged_steps: List[NotedStep] = List.with_capacity(then_place.steps.length())
-  for index in 0..then_place.steps.length() {
-    match merge_noted_step(
-      mut arena,
-      condition,
-      then_step: then_place.steps[index],
-      else_step: else_place.steps[index],
-    ) {
+  for then_step, else_step in then_place.steps.zip(else_place.steps) {
+    match merge_noted_step(mut arena, condition, then_step, else_step) {
       Some(step) => mut merged_steps.push(step)
       None => return None
     }
@@ -543,29 +644,30 @@ fn merge_noted_places(
   merged
 }
 
-fn intersect_valid_terms(
-  then_valid: Set[(types.Type, logic.Term)],
-  else_valid: Set[(types.Type, logic.Term)],
-) -> Set[(types.Type, logic.Term)] {
-  var shared: Set[(types.Type, logic.Term)] = Set.with_capacity(0)
-  for entry in then_valid {
-    let (entry_type, entry_term) = entry
-    let key = (entry_type.copy(), entry_term)
-    if else_valid.contains(key) {
-      mut shared.insert(own key)
+fn intersect_facts[Fact: Hash + Copyable](
+  left: Map[logic.Term, Set[Fact]],
+  right: Map[logic.Term, Set[Fact]],
+) -> Map[logic.Term, Set[Fact]] {
+  var shared: Map[logic.Term, Set[Fact]] = [:]
+  for term, facts in left {
+    if right.get(term) is Some(other) {
+      let common = facts.intersection(other)
+      if !common.is_empty() {
+        mut shared.insert(term, value: own common)
+      }
     }
   }
   shared
 }
 
-fn intersect_known_constructors(
-  then_known: Map[logic.Term, logic.Symbol],
-  else_known: Map[logic.Term, logic.Symbol],
-) -> Map[logic.Term, logic.Symbol] {
-  var shared: Map[logic.Term, logic.Symbol] = [:]
-  for term, ctor in then_known {
-    if else_known.get(term) == Some(ctor) {
-      mut shared.insert(term, value: ctor)
+fn intersect_bindings[Value: Equal + Copyable](
+  left: Map[logic.Term, Value],
+  right: Map[logic.Term, Value],
+) -> Map[logic.Term, Value] {
+  var shared: Map[logic.Term, Value] = [:]
+  for term, value in left {
+    if right.get(term) is Some(other) && other == value {
+      mut shared.insert(term, value: value.copy())
     }
   }
   shared
@@ -598,7 +700,10 @@ fn merge_stores(
       then_ledger: then_store.ledger,
       else_ledger: else_store.ledger,
     ),
-    valid_terms: intersect_valid_terms(then_store.valid_terms, else_store.valid_terms),
-    known_constructors: intersect_known_constructors(then_store.known_constructors, else_store.known_constructors),
+    valid_terms: then_store.valid_terms.intersection(else_store.valid_terms),
+    valid_fields: intersect_facts(then_store.valid_fields, else_store.valid_fields),
+    guarded_valid_terms: intersect_facts(then_store.guarded_valid_terms, else_store.guarded_valid_terms),
+    defined_terms: intersect_bindings(then_store.defined_terms, else_store.defined_terms),
+    possible_constructors: intersect_bindings(then_store.possible_constructors, else_store.possible_constructors),
   )
 }

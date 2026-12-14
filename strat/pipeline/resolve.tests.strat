@@ -1,6 +1,8 @@
 use database
 use packages.manifest
 use packages.project
+use parser
+use standard_library.well_known
 use support.diagnostic
 use support.grant
 use support.path
@@ -62,17 +64,16 @@ fn make_probe_packages(probe: Probe) -> List[project.Package]
   mut probe_packages.sort_unique()
   var packages: List[project.Package] = []
   for package in probe_packages {
-    var dependencies: List[manifest.Dependency] = []
-    for entry in probe.dependencies {
+    let dependencies: List[manifest.Dependency] = probe.dependencies.filter_map(fn(entry) {
       if parse_probe_package(entry.dependent) == package {
-        mut dependencies.push(
-          manifest.Dependency(
+        Some(manifest.Dependency(
             package: parse_probe_package(entry.dependency),
             capabilities: entry.capabilities.copy(),
-          ),
-        )
+          ))
+      } else {
+        None
       }
-    }
+    })
     var package_files: List[project.PackageFile] = []
     for file in probe.files {
       let file_path = parse_probe_file(file.name)
@@ -99,23 +100,23 @@ fn make_probe_packages(probe: Probe) -> List[project.Package]
 }
 
 fn list_probe_targets(packages: List[project.Package]) -> List[path.Package] {
-  var targets: List[path.Package] = []
-  for package in packages {
+  packages.filter_map(fn(package) {
     if package.name != path.standard_package() {
-      mut targets.push(package.name.copy())
+      Some(package.name.copy())
+    } else {
+      None
     }
-  }
-  targets
+  })
 }
 
 fn select_diagnostics(reported: List[Reported], passes: List[Pass]) -> List[diagnostic.Diagnostic[source.Span]] {
-  var selected: List[diagnostic.Diagnostic[source.Span]] = []
-  for item in reported {
+  reported.filter_map(fn(item) {
     if passes.contains(item.pass) {
-      mut selected.push(item.diagnostic.copy())
+      Some(item.diagnostic.copy())
+    } else {
+      None
     }
-  }
-  selected
+  })
 }
 
 fn select_file_diagnostics(
@@ -126,13 +127,13 @@ fn select_file_diagnostics(
   uses Panic
 {
   let file_path = parse_probe_file(file)
-  var selected: List[diagnostic.Diagnostic[source.Span]] = []
-  for item in reported {
+  reported.filter_map(fn(item) {
     if item.file == file_path && passes.contains(item.pass) {
-      mut selected.push(item.diagnostic.copy())
+      Some(item.diagnostic.copy())
+    } else {
+      None
     }
-  }
-  selected
+  })
 }
 
 type ResolvedProbe(
@@ -158,31 +159,102 @@ fn run_probe_frontend_alone(probe: Probe) -> Result[FrontendOutput, FrontendErro
     Checked(output, ..) => Ok(own output)
     Failed(errors) => Err(own errors)
     StoreError(error) => Panic.crash("unexpected store error: ${error}")
-    EncodeError(error) => Panic.crash("unexpected encode error: ${error}")
   }
 }
 
-fn check_probe_frontend_alone(probe: Probe) -> ResolvedProbe
-  uses Panic, RunForever
+type DeclaredProbe(
+  symbol_table: names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+)
+
+fn parse_probe_files(
+  packages: List[project.Package],
+  symbol_table: mut names.SymbolTable,
+) -> Map[path.FilePath, resolve.ParsedFile]
+  uses Panic
+{
+  var parsed_by_file: Map[path.FilePath, resolve.ParsedFile] = Map.with_capacity(16)
+  for package in packages {
+    for package_file in package.files {
+      mut symbol_table.add_module(package_file.file.module_path.copy())
+      let parsed_source = parser.parse_source(source.Source.decode(package_file.path, package_file.bytes))
+      let file_source, syntax_file, positions = match own parsed_source {
+        Parsed(source: parsed_text, file, positions) => (own parsed_text, own file, own positions)
+        Rejected(lexer_diagnostics, parser_diagnostics, ..) => {
+          var syntax_diagnostics = lexer_diagnostics.copy()
+          mut syntax_diagnostics.append_items(parser_diagnostics)
+          Panic.crash("${package_file.path} does not parse: ${testing.show_diagnostics(syntax_diagnostics)}")
+        }
+      }
+      for entry in resolve.list_entries(syntax_file) {
+        if symbol_table.find_entry(package_file.file.module_path, entry.name) is None {
+          mut symbol_table.insert_entry(package_file.file.module_path, entry.name, entry.copy())
+        }
+      }
+      mut parsed_by_file.insert(
+        package_file.file.copy(),
+        resolve.ParsedFile(file_path: package_file.file.copy(), own file_source, own syntax_file, own positions),
+      )
+    }
+  }
+  parsed_by_file
+}
+
+fn declare_probe(probe: Probe) -> DeclaredProbe
+  uses Panic
 {
   let packages = make_probe_packages(probe)
   let package_graph = make_package_graph(packages)
-  let parsed = parse_packages(packages, reports_errors: true, report_progress: fn(_) {})
-  let syntax_diagnostics = select_diagnostics(
-    parsed.syntax_errors.diagnostics,
-    passes: [Pass.Lexing, Pass.Parsing],
-  )
-  if !syntax_diagnostics.is_empty() {
-    Panic.crash("the test input does not parse: ${testing.show_diagnostics(syntax_diagnostics)}")
+  var symbol_table = names.SymbolTable.default()
+  let intrinsic_module = well_known.intrinsic_module()
+  mut symbol_table.add_module(intrinsic_module.copy())
+  for entry in resolve.builtin_entries() {
+    mut symbol_table.insert_entry(intrinsic_module, entry.name, entry.copy())
   }
-  let declared = declare_parsed(own parsed, packages, package_graph, report_progress: fn(_) {})
+  var parsed_by_file = parse_probe_files(packages, mut symbol_table)
+  var file_table = names.FileTable.default()
+  var declaration_table = names.DeclarationTable.create()
+  var member_table = names.MemberTable.default()
+  var default_table = names.DefaultTable.default()
+  var impl_table = names.ImplTable.default()
+  var impls: List[names.ImplRegistration] = []
+  for package in packages {
+    let visible_packages = names.list_visible_packages(package_graph, package.name)
+    for module_sources in project.list_module_files(package) {
+      var parsed_files: List[resolve.ParsedFile] = []
+      for package_file in module_sources.files {
+        match mut parsed_by_file.take(package_file.file) {
+          Some(parsed_file) => mut parsed_files.push(own parsed_file)
+          None => {}
+        }
+      }
+      let declared_module = resolve.declare_module(
+        symbol_table,
+        mut file_table,
+        mut declaration_table,
+        mut default_table,
+        package: package.name,
+        visible_packages: visible_packages,
+        files: own parsed_files,
+      )
+      mut impls.append(own declared_module.impls)
+    }
+  }
+  names.finish_declarations(file_table, mut declaration_table, mut member_table, mut impl_table, impls)
+  DeclaredProbe(own symbol_table, own package_graph, own file_table, own declaration_table)
+}
+
+fn check_probe_frontend_alone(probe: Probe) -> ResolvedProbe
+  uses Panic
+{
+  let declared = declare_probe(probe)
   var resolutions = resolve.ResolutionTable.empty()
-  var used_imports: Map[names.DefinitionId, List[String]] = Map.with_capacity(0)
   let resolved = resolve.resolve_into(
     mut resolutions,
-    mut used_imports,
     declared.symbol_table,
-    package_graph,
+    declared.package_graph,
     declared.file_table,
     declared.declaration_table,
     declared.file_table.list_ids(),
@@ -283,10 +355,7 @@ fn expect_no_resolve_diagnostics(files: List[ProbeFile])
 type NameFinder(spans: List[source.Span], offset: UInt64, found: Option[UInt64])
 
 impl walk.Visitor for NameFinder {
-  capability Uses = RunForever
-
   fn visit_name(mut self, name: syntax.Node[syntax.Name])
-    uses RunForever
   {
     if self.found is None && self.spans.get(name.id.number()) is Some(span) && span.start == self.offset {
       self.found = Some(name.id.number())
@@ -328,7 +397,7 @@ fn describe_reference(
   others: List[ProbeFile] = [],
   dependencies: List[ProbeDependency] = [],
 ) -> String
-  uses Panic, RunForever
+  uses Panic
 {
   var files = [ProbeFile(name: "app.main", text: text.copy())]
   mut files.append(others.copy())
@@ -368,7 +437,7 @@ fn expect_reference(
   others: List[ProbeFile] = [],
   dependencies: List[ProbeDependency] = [],
 )
-  uses Panic, RunForever
+  uses Panic
 {
   let actual = describe_reference(text, written: name, occurrence: occurrence, others: others, dependencies: dependencies)
   if actual != expected {
@@ -377,7 +446,7 @@ fn expect_reference(
 }
 
 fn expect_binding_reference(text: String, use_name: String, use_occurrence: UInt64, binding_name: String, binding_occurrence: UInt64)
-  uses Panic, RunForever
+  uses Panic
 {
   let binding_offset = testing.locate_occurrence(text, written: binding_name, occurrence: binding_occurrence)
   expect_reference(text, name: use_name, expected: "local at ${binding_offset}", occurrence: use_occurrence)
@@ -386,10 +455,7 @@ fn expect_binding_reference(text: String, use_name: String, use_occurrence: UInt
 type BracketFinder(spans: List[source.Span], offset: UInt64, found: Option[UInt64])
 
 impl walk.Visitor for BracketFinder {
-  capability Uses = RunForever
-
   fn visit_expression(mut self, expression: syntax.Node[syntax.Expression])
-    uses RunForever
   {
     if self.found is None && expression.syntax is Bracket(..) && self.spans.get(expression.id.number()) is Some(span) && span.start == self.offset {
       self.found = Some(expression.id.number())
@@ -398,7 +464,7 @@ impl walk.Visitor for BracketFinder {
 }
 
 fn find_bracket(text: String, written: String) -> Option[resolve.Bracket]
-  uses Panic, RunForever
+  uses Panic
 {
   let frontend = check_probe_frontend_alone(make_resolve_probe([ProbeFile(name: "app.main", text: text.copy())]))
   let offset = testing.locate_occurrence(text, written: written, occurrence: 1)
@@ -420,7 +486,7 @@ fn find_bracket(text: String, written: String) -> Option[resolve.Bracket]
   Panic.crash("no bracket at ${written.quoted()}")
 }
 
-test "brackets after a generic function give type arguments" uses Panic, RunForever {
+test "brackets after a generic function give type arguments" uses Panic {
   let brackets_after_a_generic_function = """
     fn parse[Value](text: Int64) -> Option[Value] { todo }
 
@@ -434,7 +500,7 @@ test "brackets after a generic function give type arguments" uses Panic, RunFore
   }
 }
 
-test "brackets after a local index it" uses Panic, RunForever {
+test "brackets after a local index it" uses Panic {
   let brackets_after_a_local = """
     fn f(items: List[Int64]) -> Int64 {
       items[0]
@@ -446,7 +512,7 @@ test "brackets after a local index it" uses Panic, RunForever {
   }
 }
 
-test "brackets after a method are left to type checking" uses Panic, RunForever {
+test "brackets after a method are left to type checking" uses Panic {
   let brackets_after_a_method = """
     fn f(items: List[Int64]) {
       let _ = items.map[Int64]
@@ -554,7 +620,7 @@ test "two imports with one last name are an error at the second" uses Panic, Run
 fn list_app_item_paths(files: List[ProbeFile]) -> List[path.ItemPath]
   uses Panic
 {
-  let declared = declare_program(make_probe_packages(make_resolve_probe(files)), report_progress: fn(_) {})
+  let declared = declare_probe(make_resolve_probe(files))
   declared.declaration_table.list_package_definitions(path.Package(parts: ["app"])).map(fn(definition_id) {
     declared.declaration_table.read_declaration(definition_id).item_path.copy()
   })
@@ -810,7 +876,7 @@ test "impls rejected for different function type arguments are not duplicates" u
   expect_no_codes(list_unparsed_resolve_codes([ProbeFile(name: "app.main", text: impls_rejected_for_different_function_type_arguments.copy())]))
 }
 
-test "a local refers to the let that binds it" uses Panic, RunForever {
+test "a local refers to the let that binds it" uses Panic {
   let let_then_read = """
     fn f() -> Int64 {
       let count = 1
@@ -827,7 +893,7 @@ test "a local refers to the let that binds it" uses Panic, RunForever {
   )
 }
 
-test "a parameter is a local of the body" uses Panic, RunForever {
+test "a parameter is a local of the body" uses Panic {
   let parameter_returned = """
     fn f(count: Int64) -> Int64 {
       count
@@ -843,7 +909,7 @@ test "a parameter is a local of the body" uses Panic, RunForever {
   )
 }
 
-test "a function type's input is the binding its requires refers to" uses Panic, RunForever {
+test "a function type's input is the binding its requires refers to" uses Panic {
   expect_binding_reference(
     "fn f(visit: (fn(index: UInt64) requires index < 3)) {}\n",
     use_name: "index",
@@ -853,7 +919,7 @@ test "a function type's input is the binding its requires refers to" uses Panic,
   )
 }
 
-test "a name bound by is is in scope in the if's block" uses Panic, RunForever {
+test "a name bound by is is in scope in the if's block" uses Panic {
   let is_binding_read_in_the_if_block = """
     fn f(present: Option[Int64]) -> Int64 {
       if present is Some(value) { value } else { 0 }
@@ -869,7 +935,7 @@ test "a name bound by is is in scope in the if's block" uses Panic, RunForever {
   )
 }
 
-test "a name bound by is is in scope in the rest of its && chain" uses Panic, RunForever {
+test "a name bound by is is in scope in the rest of its && chain" uses Panic {
   let is_binding_read_after_and = """
     fn f(present: Option[Int64]) -> Bool {
       present is Some(value) && value > 0
@@ -911,7 +977,7 @@ test "a name bound by is is not in scope after ||" uses Panic, RunForever {
   )
 }
 
-test "a name bound by is is in scope on the right of ==>" uses Panic, RunForever {
+test "a name bound by is is in scope on the right of ==>" uses Panic {
   let text = """
     fn f(a: Option[Int64]) -> Bool {
       a is Some(value) ==> value > 0
@@ -955,7 +1021,7 @@ test "a name bound by is is in scope on the right of ==>" uses Panic, RunForever
   )
 }
 
-test "names bound by is in an && chain on the left of ==> are in scope on the right" uses Panic, RunForever {
+test "names bound by is in an && chain on the left of ==> are in scope on the right" uses Panic {
   let text = """
     fn f(a: Option[Int64], b: Option[Int64]) -> Bool {
       a is Some(left) && b is Some(right) ==> left < right
@@ -984,7 +1050,7 @@ test "names bound by is in an && chain on the left of ==> are in scope on the ri
   )
 }
 
-test "a name bound by is on the left of ==> is in scope in a nested ==>" uses Panic, RunForever {
+test "a name bound by is on the left of ==> is in scope in a nested ==>" uses Panic {
   let text = """
     fn f(a: Option[Option[Int64]]) -> Bool {
       a is Some(inner) ==> (inner is Some(value) ==> value > 0)
@@ -1062,7 +1128,7 @@ test "a name bound by is inside || on the left of ==> is not in scope on the rig
   expect_one_resolve_diagnostic(text, code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName))
 }
 
-test "a name bound by let else is in scope after it" uses Panic, RunForever {
+test "a name bound by let else is in scope after it" uses Panic {
   let let_else_binding_read_after_it = """
     fn f(present: Option[Int64]) -> Int64 {
       let Some(value) = present else {
@@ -1081,7 +1147,7 @@ test "a name bound by let else is in scope after it" uses Panic, RunForever {
   )
 }
 
-test "a name bound in a match arm is in scope in its guard and body" uses Panic, RunForever {
+test "a name bound in a match arm is in scope in its guard and body" uses Panic {
   let arm_binding_read_in_its_guard = """
     fn f(present: Option[Int64]) -> Int64 {
       match present {
@@ -1134,7 +1200,7 @@ test "a let in a concurrent branch is in scope after the block, and in no other 
   )
 }
 
-test "a lambda's parameter is in scope in its body" uses Panic, RunForever {
+test "a lambda's parameter is in scope in its body" uses Panic {
   let lambda_returning_its_parameter = """
     fn f() -> fn(Int64) -> Int64 {
       fn(item) { item }
@@ -1150,7 +1216,7 @@ test "a lambda's parameter is in scope in its body" uses Panic, RunForever {
   )
 }
 
-test "a range loop's index is in scope in its clauses" uses Panic, RunForever {
+test "a range loop's index is in scope in its clauses" uses Panic {
   let range_loop_invariant_naming_its_index = """
     fn f(count: UInt64) {
       for index in 0..count
@@ -1183,6 +1249,94 @@ test "a loop's element is not in scope in its clauses" uses Panic, RunForever {
     for_loop_invariant_naming_its_element,
     code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
   )
+}
+
+test "a loop's element is in scope in its body after its clauses" uses Panic {
+  let for_loop_body_naming_its_element_after_an_invariant = """
+    fn f(values: List[Int64]) {
+      for item in values
+        invariant visited.length() >= 0
+      {
+        let _ = item
+      }
+    }
+
+    """
+  expect_binding_reference(
+    for_loop_body_naming_its_element_after_an_invariant,
+    use_name: "item",
+    use_occurrence: 2,
+    binding_name: "item",
+    binding_occurrence: 1,
+  )
+}
+
+test "a binding of a while loop's condition is not in scope in its clauses" uses Panic, RunForever {
+  let while_invariant_naming_a_binding_of_its_condition = """
+    fn f(value: Option[Int64]) {
+      while value is Some(inner)
+        invariant inner > 0
+      {
+      }
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    while_invariant_naming_a_binding_of_its_condition,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    at: Some("inner"),
+    occurrence: 2,
+  )
+}
+
+test "a binding of a while loop's condition is in scope in its body after its clauses" uses Panic {
+  let while_body_naming_a_binding_of_its_condition = """
+    fn f(value: Option[Int64]) -> Int64 {
+      while value is Some(inner)
+        invariant true
+      {
+        return inner
+      }
+      0
+    }
+
+    """
+  expect_binding_reference(
+    while_body_naming_a_binding_of_its_condition,
+    use_name: "inner",
+    use_occurrence: 2,
+    binding_name: "inner",
+    binding_occurrence: 1,
+  )
+}
+
+fn list_hole_names(text: String) -> List[String]
+  uses Panic
+{
+  let frontend = check_probe_frontend_alone(make_resolve_probe([ProbeFile(name: "app.main", text: text.copy())]))
+  var hole_names: List[String] = []
+  for definition_id in frontend.declaration_table.list_package_definitions(path.Package(parts: ["app"])) {
+    for hole in frontend.resolutions.read(definition_id).holes {
+      for value in hole.values {
+        mut hole_names.push(value.name.copy())
+      }
+    }
+  }
+  hole_names
+}
+
+test "a hole lists the names in scope where it is written" uses Panic {
+  let hole_after_a_block = """
+    fn f(count: Int64) -> Int64 {
+      {
+        let inner = 1
+      }
+      let outer = 2
+      todo
+    }
+
+    """
+  testing.expect_strings("names in the hole", expected: ["count", "outer"], actual: list_hole_names(hole_after_a_block))
 }
 
 test "a local is not in scope after its block" uses Panic, RunForever {
@@ -1230,7 +1384,7 @@ test "a local cannot shadow a parameter" uses Panic, RunForever {
   )
 }
 
-test "a local may shadow a function of its module, and its uses are the local" uses Panic, RunForever {
+test "a local may shadow a function of its module, and its uses are the local" uses Panic {
   let let_named_like_a_function = """
     fn total() -> Int64 { 0 }
 
@@ -1262,7 +1416,7 @@ test "a local may shadow a definition in another file of its module" uses Panic,
   )
 }
 
-test "a let binds the name of a constant of its module, which its uses then name" uses Panic, RunForever {
+test "a let binds the name of a constant of its module, which its uses then name" uses Panic {
   let let_named_like_a_constant = """
     let limit: Int64 = 3
 
@@ -1393,7 +1547,7 @@ test "locals in sibling blocks may share a name" uses Panic, RunForever {
   )
 }
 
-test "a file names a private definition of another file of its module without a module" uses Panic, RunForever {
+test "a file names a private definition of another file of its module without a module" uses Panic {
   let text = """
     fn f() -> Int64 {
       size()
@@ -1405,6 +1559,26 @@ test "a file names a private definition of another file of its module without a 
     name: "size",
     expected: "app.main.size",
     others: [ProbeFile(name: "app.main/grid", text: "fn size() -> Int64 { 9 }\n")],
+  )
+}
+
+test "a trait lists only the first declaration of a repeated method" uses Panic {
+  let text = """
+    trait Measured {
+      fn measure(self) -> UInt64
+      fn measure(self) -> Int64
+    }
+
+    """
+  let declared = declare_probe(make_resolve_probe([ProbeFile(name: "app.main", text: text.copy())]))
+  let measured = path.ItemPath.Top(module_path: parse_probe_module("app.main"), name: "Measured")
+  let trait_id = declared.declaration_table.read_identified(measured)
+  let first = declared.declaration_table.read_identified(path.ItemPath.Method(owner: own measured, name: "measure"))
+  let methods = declared.declaration_table.read_declaration(trait_id).methods
+  testing.expect_strings(
+    "declarations of measure",
+    expected: ["${first}"],
+    actual: methods.map(fn(method) { "${method}" }),
   )
 }
 
@@ -1516,7 +1690,7 @@ test "a file names a module only through its own imports" uses Panic, RunForever
   )
 }
 
-test "a bare name in a pattern binds where a constant has its name" uses Panic, RunForever {
+test "a bare name in a pattern binds where a constant has its name" uses Panic {
   let bare_name_arm_named_like_a_constant = """
     let limit: Int64 = 10
 
@@ -1531,7 +1705,7 @@ test "a bare name in a pattern binds where a constant has its name" uses Panic, 
   expect_reference(bare_name_arm_named_like_a_constant, name: "limit", expected: "binding", occurrence: 2)
 }
 
-test "a constant of its own module in a pattern is written through an import of its module" uses Panic, RunForever {
+test "a constant of its own module in a pattern is written through an import of its module" uses Panic {
   let qualified_constant_arm = """
     use app.main
 
@@ -1563,7 +1737,7 @@ test "the alternatives of a pattern must bind the same names" uses Panic, RunFor
   )
 }
 
-test "an alternative's name refers to the first alternative's binding" uses Panic, RunForever {
+test "an alternative's name refers to the first alternative's binding" uses Panic {
   let or_pattern_binding_value_in_both = """
     fn f(present: Result[Int64, Int64]) -> Int64 {
       match present {
@@ -1611,15 +1785,15 @@ test "an unknown type is an error" uses Panic, RunForever {
   )
 }
 
-test "a prelude type is the standard library's" uses Panic, RunForever {
+test "a prelude type is the standard library's" uses Panic {
   expect_reference("fn f(value: Option[Int64]) {}\n", name: "Option", expected: "standard.option.Option")
 }
 
-test "a built-in type is the intrinsic module's" uses Panic, RunForever {
+test "a built-in type is the intrinsic module's" uses Panic {
   expect_reference("fn f(value: Int64) {}\n", name: "Int64", expected: "standard.intrinsic.Int64")
 }
 
-test "a prelude variant is written bare" uses Panic, RunForever {
+test "a prelude variant is written bare" uses Panic {
   let bare_some = """
     fn f() -> Option[Int64] {
       Some(1)
@@ -1739,7 +1913,7 @@ test "a capability parameter cannot shadow a capability" uses Panic, RunForever 
   )
 }
 
-test "result in ensures is the return value" uses Panic, RunForever {
+test "result in ensures is the return value" uses Panic {
   let ensures_reading_result = """
     fn f() -> Int64
       ensures result > 0
@@ -1764,7 +1938,7 @@ test "result outside a specification is an ordinary name" uses Panic, RunForever
   )
 }
 
-test "old in a specification is the value on entry" uses Panic, RunForever {
+test "old in a specification is the value on entry" uses Panic {
   let ensures_reading_old = """
     fn f(items: mut List[Int64])
       ensures old(items) == items
@@ -1775,7 +1949,7 @@ test "old in a specification is the value on entry" uses Panic, RunForever {
   expect_reference(ensures_reading_old, name: "old", expected: "old")
 }
 
-test "log in a cost bound is the specification function" uses Panic, RunForever {
+test "log in a cost bound is the specification function" uses Panic {
   let cost_logarithmic_in_a_count = """
     fn f(count: UInt64)
       cost time O(log(count))
@@ -1786,7 +1960,7 @@ test "log in a cost bound is the specification function" uses Panic, RunForever 
   expect_reference(cost_logarithmic_in_a_count, name: "log", expected: "specification function")
 }
 
-test "a call of log in a cost bound is the specification function despite a local" uses Panic, RunForever {
+test "a call of log in a cost bound is the specification function despite a local" uses Panic {
   let cost_calling_log_on_a_parameter_named_log = """
     fn f(log: UInt64)
       cost time O(log(log))
@@ -1816,7 +1990,7 @@ test "a call of log in a cost bound is the specification function despite a loca
   )
 }
 
-test "a cost function's name in a cost bound is a local where it is not called" uses Panic, RunForever {
+test "a cost function's name in a cost bound is a local where it is not called" uses Panic {
   let cost_bound_reading_a_parameter_named_time = """
     fn f(time: UInt64)
       cost time O(time)
@@ -1833,7 +2007,7 @@ test "a cost function's name in a cost bound is a local where it is not called" 
   )
 }
 
-test "a local named log takes precedence over log in a specification" uses Panic, RunForever {
+test "a local named log takes precedence over log in a specification" uses Panic {
   let requires_calling_a_parameter_named_log = """
     fn f(log: fn(Int64) -> Int64)
       requires log(1) > 0
@@ -1850,7 +2024,7 @@ test "a local named log takes precedence over log in a specification" uses Panic
   )
 }
 
-test "a function of the module named log takes precedence over log in a specification" uses Panic, RunForever {
+test "a function of the module named log takes precedence over log in a specification" uses Panic {
   let requires_calling_a_function_named_log = """
     fn log(value: Int64) -> Int64 {
       value
@@ -1870,7 +2044,7 @@ test "a function of the module named log takes precedence over log in a specific
   )
 }
 
-test "log in a specification is the specification function where it is not called" uses Panic, RunForever {
+test "log in a specification is the specification function where it is not called" uses Panic {
   let requires_naming_log_without_arguments = """
     fn f(count: UInt64)
       requires log > count
@@ -1881,7 +2055,7 @@ test "log in a specification is the specification function where it is not calle
   expect_reference(requires_naming_log_without_arguments, name: "log", expected: "specification function")
 }
 
-test "visited in a for loop's clauses is the values of the iterations before" uses Panic, RunForever {
+test "visited in a for loop's clauses is the values of the iterations before" uses Panic {
   let loop_clause_reading_visited = """
     fn f(items: List[Int64]) {
       for item in items
@@ -1894,7 +2068,7 @@ test "visited in a for loop's clauses is the values of the iterations before" us
   expect_reference(loop_clause_reading_visited, name: "visited", expected: "visited")
 }
 
-test "a local named visited shadows the word in a for loop's clauses" uses Panic, RunForever {
+test "a local named visited shadows the word in a for loop's clauses" uses Panic {
   let loop_clause_reading_a_local_named_visited = """
     fn f(items: List[Int64]) {
       let visited = 0
@@ -1914,7 +2088,7 @@ test "a local named visited shadows the word in a for loop's clauses" uses Panic
   )
 }
 
-test "a quantifier's binding named result shadows the return value in ensures" uses Panic, RunForever {
+test "a quantifier's binding named result shadows the return value in ensures" uses Panic {
   let ensures_binding_result_in_a_quantifier = """
     fn f(items: List[Int64]) -> Int64
       ensures forall result in items => result > 0
@@ -1984,7 +2158,7 @@ test "a function type's requires in a loop invariant does not name visited" uses
   )
 }
 
-test "a function type's input named log shadows log in its requires in a cost bound" uses Panic, RunForever {
+test "a function type's input named log shadows log in its requires in a cost bound" uses Panic {
   let function_type_requires_calling_its_input_log_in_a_cost_bound = """
     fn f(count: UInt64)
       cost time O(forall check: (fn(log: fn(Int64) -> Int64) requires log(1) > 0) => true)
@@ -2001,7 +2175,7 @@ test "a function type's input named log shadows log in its requires in a cost bo
   )
 }
 
-test "a record's fields are in scope in its invariant" uses Panic, RunForever {
+test "a record's fields are in scope in its invariant" uses Panic {
   let text = """
     type Range(low: Int64, high: Int64)
       invariant low <= high
@@ -2045,7 +2219,7 @@ test "a function type with modifies may reuse an enclosing parameter name" uses 
   )
 }
 
-test "a name after an imported module is that module's" uses Panic, RunForever {
+test "a name after an imported module is that module's" uses Panic {
   let area_call_with_an_import = """
     use app.shapes
 
@@ -2146,20 +2320,6 @@ test "two imports with the same alias are a duplicate import error" uses Panic, 
   )
 }
 
-test "an unused aliased import is reported as unused" uses Panic, RunForever {
-  let text = """
-    use app.shapes as s
-
-    fn f() {}
-
-    """
-  expect_one_resolve_diagnostic(
-    text,
-    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnusedImport),
-    others: [ProbeFile(name: "app.shapes", text: "public fn area() -> Int64 { 0 }\n")],
-  )
-}
-
 test "a type and variant resolve through an aliased import" uses Panic, RunForever {
   let text = """
     use app.shapes as s
@@ -2185,7 +2345,7 @@ test "a type and variant resolve through an aliased import" uses Panic, RunForev
   )
 }
 
-test "a local named like an imported module is the local in its scope" uses Panic, RunForever {
+test "a local named like an imported module is the local in its scope" uses Panic {
   let text = """
     use app.shapes
 
@@ -2258,28 +2418,6 @@ test "a local named like an imported module is the local in its scope" uses Pani
     name: "area",
     expected: "app.shapes.area",
     others: [ProbeFile(name: "app.shapes", text: others_shapes_3.copy())],
-  )
-}
-
-test "a local that shadows an imported module at every use leaves the import unused" uses Panic, RunForever {
-  let text = """
-    use app.shapes
-
-    fn f(shapes: Int64) -> Int64 {
-      shapes.abs()
-    }
-
-    """
-  let others_shapes = """
-    public fn area() -> Int64 { 0 }
-
-    fn hidden() -> Int64 { 0 }
-
-    """
-  expect_one_resolve_diagnostic(
-    text,
-    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnusedImport),
-    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
   )
 }
 
@@ -2416,26 +2554,6 @@ test "a private definition of another file is not visible" uses Panic, RunForeve
   expect_one_resolve_diagnostic(
     call_of_another_files_private_function,
     code: diagnostic.Code.Resolve(diagnostic.ResolveCode.NotVisible),
-    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
-  )
-}
-
-test "an import nothing uses is a warning" uses Panic, RunForever {
-  let unused_import = """
-    use app.shapes
-
-    fn f() {}
-
-    """
-  let others_shapes = """
-    public fn area() -> Int64 { 0 }
-
-    fn hidden() -> Int64 { 0 }
-
-    """
-  expect_one_resolve_diagnostic(
-    unused_import,
-    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnusedImport),
     others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
   )
 }

@@ -1,0 +1,439 @@
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+type FinalCheckKind =
+  | ConstantValue(expression: syntax.Node[syntax.Expression])
+  | ConstantCondition(expression: syntax.Node[syntax.Expression])
+  | FloatLiteral(
+    expression_id: source.NodeId,
+    value_type: types.Type,
+    rounded_float32: Option[Float64],
+    rounded_float64: Option[Float64],
+  )
+  | MutatedPlace(
+    expression: syntax.Node[syntax.Expression],
+    report_with: Option[inference_diagnostics.Mutation],
+  )
+  | CheckRedundantOwn(
+    expression_id: source.NodeId,
+    value_type: types.Type,
+  )
+  | CheckModifiedViewCapture(
+    origin: source.NodeId,
+    name: String,
+    value_type: types.Type,
+  )
+  | CheckModifyingTypeArgument(
+    origin: source.NodeId,
+    parameter: names.GenericParameter,
+    value_type: types.Type,
+  )
+  | CheckModifyingBinding(
+    origin: source.NodeId,
+    name: String,
+    value_type: types.Type,
+  )
+  | CheckMutVar(
+    origin: source.NodeId,
+    value_type: types.Type,
+  )
+  | CheckMutParameterType(
+    origin: source.NodeId,
+    value_type: types.Type,
+  )
+  | CheckMutContainer(
+    origin: source.NodeId,
+    value_type: types.Type,
+  )
+  | CheckDiscardedExpression(
+    expression_id: source.NodeId,
+    value_type: types.Type,
+  )
+  | IntegerRangeLoop(
+    loop_id: source.NodeId,
+    owner: inference_diagnostics.RangeOwner,
+    admits_integer: Bool,
+    range_id: source.NodeId,
+    element: types.Type,
+    is_inclusive: Bool,
+  )
+  | PulledLoopRemaining(
+    statement_id: source.NodeId,
+    cursor: types.Type,
+    cursor_call: Option[Call],
+  )
+  | InterpolatedString(
+    expression_id: source.NodeId,
+    interpolations: List[CheckedInterpolation],
+  )
+  | TaggedString(
+    expression_id: source.NodeId,
+    literal_id: source.NodeId,
+    tag_type: types.Type,
+    interpolations: List[CheckedInterpolation],
+    env: Env,
+  )
+
+type SavedFinalCheck(mode: UnifyMode, kind: FinalCheckKind)
+
+fn check_when_final(mode: UnifyMode, final_type_checks: mut List[SavedFinalCheck], kind: own FinalCheckKind) {
+  mut final_type_checks.push(SavedFinalCheck(mode: mode.copy(), kind: own kind))
+}
+
+fn run_final_type_check(
+  context: DefinitionInfo,
+  tables: mut Tables,
+  solver: mut SolverState,
+  places_without_keyword: mut List[PlaceWithoutKeyword],
+  program: ProgramTables,
+  file_table: names.FileTable,
+  resolutions: resolve.ResolutionTable,
+  saved: SavedFinalCheck,
+)
+  uses Panic, RunForever
+{
+  let previous = push_mode(mut solver.unifier.mode, saved.mode.copy())
+  match saved.kind {
+    ConstantValue(expression) => run_constant_value_check(
+      context.resolved,
+      tables,
+      mut solver.diagnostics,
+      solver.unifier,
+      file_table,
+      program.members,
+      program.defaults,
+      resolutions,
+      program.interfaces,
+      expression,
+    )
+    ConstantCondition(expression) => run_constant_condition_check(
+      context.resolved,
+      tables,
+      mut solver.diagnostics,
+      solver.unifier,
+      file_table,
+      program.members,
+      program.defaults,
+      resolutions,
+      program.interfaces,
+      expression,
+    )
+    FloatLiteral(expression_id, value_type, rounded_float32, rounded_float64) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      let selected = if types.is_builtin(language.BuiltinType.Float32, type_value: finalized) {
+        rounded_float32
+      } else {
+        rounded_float64
+      }
+      if selected is Some(number) {
+        record_node(
+          mut tables.nodes,
+          expression_id,
+          CheckedKind.Core(expression: core.ExpressionKind.Float(value: number)),
+        )
+      }
+    }
+    MutatedPlace(expression, report_with) => check_mutated_place(
+      mut tables,
+      mut solver,
+      program.interfaces,
+      context.owning_type,
+      report_with,
+      place: expression,
+    )
+    CheckRedundantOwn(expression_id, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if interface.decide_property(types.Property.Plain, program.interfaces, solver.unifier.mode.bounds, type_value: finalized)
+        is Holds
+      {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.RedundantOwn(origin: expression_id, type_value: own finalized),
+        )
+      }
+    }
+    CheckModifiedViewCapture(origin, name, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if !(interface.decide_property(types.Property.View, program.interfaces, solver.unifier.mode.bounds, type_value: finalized)
+        is Fails)
+      {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.ModifiedViewCapture(
+            origin,
+            name: name.copy(),
+            type_value: own finalized,
+          ),
+        )
+      }
+    }
+    CheckModifyingTypeArgument(origin, parameter, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if types.holds_modifying_function(finalized) {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
+            origin,
+            copy: inference_diagnostics.ModifyingFunctionCopy.TypeArgumentCopy(
+              parameter: program.declarations.show_generic_parameter(parameter),
+            ),
+          ),
+        )
+      }
+    }
+    CheckModifyingBinding(origin, name, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if types.may_modify_captures(finalized) {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
+            origin,
+            copy: inference_diagnostics.ModifyingFunctionCopy.BoundCopy(name: name.copy()),
+          ),
+        )
+      }
+    }
+    CheckMutVar(origin, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if interface.holds_mut(program.interfaces, solver.unifier.mode.bounds, finalized) {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.MutVar(origin, type_value: own finalized),
+        )
+      }
+    }
+    CheckMutParameterType(origin, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if interface.holds_mut(program.interfaces, solver.unifier.mode.bounds, finalized) {
+        record_interface_diagnostic(
+          mut solver.diagnostics,
+          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+            origin,
+            place: interface_diagnostics.MisplacedMutPlace.MutInParameter,
+          ),
+        )
+      }
+    }
+    CheckMutContainer(origin, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if interface.find_invalid_mut_container(program.interfaces, solver.unifier.mode.bounds, finalized) is Some(container) {
+        record_interface_diagnostic(
+          mut solver.diagnostics,
+          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+            origin,
+            place: interface_diagnostics.MisplacedMutPlace.MutInContainer(type_value: own container),
+          ),
+        )
+      }
+    }
+    CheckDiscardedExpression(expression_id, value_type) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, value_type)
+      if finalized != types.unit_type() && !(finalized is Never | Hole) {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.UnusedValue(origin: expression_id, type_value: own finalized),
+        )
+      }
+    }
+    IntegerRangeLoop(loop_id, owner, admits_integer, range_id, element, is_inclusive) => {
+      let finalized = finalize_type(solver.unifier, program.interfaces, element)
+      var allowed = types.integer_types()
+      mut allowed.push(language.BuiltinType.Character)
+      let is_valid = is_in_domain(solver.unifier, program.interfaces, value_type: finalized, allowed: allowed)
+        || (admits_integer && finalized is Integer)
+      if is_valid {
+        select_operation(
+          mut tables.nodes,
+          loop_id,
+          Selection.Loop(
+            loop_elaboration: LoopElaboration.IntegerRange(element: own finalized, is_inclusive),
+          ),
+        )
+      } else {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.RangeNotInteger(origin: range_id, owner, element: own finalized),
+        )
+      }
+    }
+    PulledLoopRemaining(statement_id, cursor, cursor_call) => {
+      let remaining = find_remaining_call(solver.unifier, program.interfaces, cursor)
+      select_operation(
+        mut tables.nodes,
+        statement_id,
+        Selection.Loop(
+          loop_elaboration: LoopElaboration.Pulled(
+            cursor: cursor.copy(),
+            cursor_call: cursor_call.copy(),
+            remaining: own remaining,
+          ),
+        ),
+      )
+    }
+    InterpolatedString(expression_id, interpolations) => {
+      let display_trait = make_known_trait(well_known.Item.Display)
+      var displays: List[Call] = List.with_capacity(interpolations.length())
+      var all_displayable = true
+      for interp in interpolations {
+        let interp_type = finalize_type(solver.unifier, program.interfaces, interp.value_type)
+        match find_evidence(solver.unifier, program.interfaces, interp_type, display_trait) {
+          Some(_) => mut displays.push(
+            make_method_call(
+              display_trait,
+              method_item: well_known.Method.DisplayDisplay,
+              self_type: interp_type,
+              callee_result: types.unit_type(),
+              arguments: [],
+            ),
+          )
+          None => {
+            all_displayable = false
+            report(
+              mut solver.diagnostics,
+              inference_diagnostics.InferenceDiagnostic.NotDisplayable(
+                origin: interp.expression.id,
+                type_value: own interp_type,
+              ),
+            )
+          }
+        }
+      }
+      if all_displayable {
+        select_operation(
+          mut tables.nodes,
+          expression_id,
+          Selection.Template(template: TemplateElaboration.Interpolated(displays: own displays)),
+        )
+      }
+    }
+    TaggedString(expression_id, literal_id, tag_type, interpolations, env) => {
+      let template_trait = make_known_trait(well_known.Item.FromTemplate)
+      let finalized_tag = finalize_type(solver.unifier, program.interfaces, tag_type)
+      if find_evidence(solver.unifier, program.interfaces, value_type: finalized_tag, trait_reference: template_trait)
+        is None
+      {
+        report(
+          mut solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.NotATag(origin: literal_id, tag_type: own finalized_tag),
+        )
+        solver.unifier.mode = own previous
+        return
+      }
+      let from_template = make_method_call(
+        template_trait,
+        method_item: well_known.Method.FromTemplateFromTemplate,
+        self_type: finalized_tag,
+        callee_result: finalized_tag,
+        arguments: [],
+      )
+      let Ok(interpolation_type) = resolve_associated_type(
+        mut solver,
+        program.interfaces,
+        finalized_tag,
+        template_trait,
+        associated: well_known.Associated.FromTemplateInterpolation,
+        origin: core.Origin.Written(node_id: literal_id),
+      ) else {
+        solver.unifier.mode = own previous
+        return
+      }
+      var conversions: List[Option[Call]] = List.with_capacity(interpolations.length())
+      var all_converted = true
+      for interp in interpolations {
+        let interpolated_type = finalize_type(solver.unifier, program.interfaces, interp.value_type)
+        let view_type = make_view_type(solver.unifier, program.interfaces, value_type: interpolated_type)
+        let from_view = types.make_trait_reference(
+          names.make_well_known_id(well_known.Item.From),
+          [types.Argument.Type(value: view_type.copy())],
+        )
+        let can_use_view = interface.is_header(
+          program.interfaces,
+          normalize_type(solver.unifier, program.interfaces, interpolated_type),
+        )
+          && is_borrowed(context.resolved, tables, interp.expression)
+          && find_evidence(solver.unifier, program.interfaces, interpolation_type, trait_reference: from_view)
+            is Some(_)
+        if can_use_view {
+          let place = strip_parentheses(interp.expression)
+          mut places_without_keyword.retain(fn(entry) { entry.node_id != place.id })
+          convert_type(
+            mut tables.nodes,
+            mut solver,
+            program.interfaces,
+            env,
+            origin: core.Origin.Written(node_id: interp.expression.id),
+            actual: interpolated_type,
+            expected: view_type,
+            expression: Some(interp.expression),
+          )
+          mut conversions.push(
+            Some(
+              make_method_call(
+                trait_reference: from_view,
+                method_item: well_known.Method.FromFrom,
+                self_type: interpolation_type,
+                callee_result: interpolation_type,
+                arguments: [CallArgument.Supplied(expression: interp.expression.id, mode: language.Mode.Own)],
+              ),
+            ),
+          )
+        } else if interpolated_type == interpolation_type {
+          mut conversions.push(None)
+        } else {
+          let from_trait = types.make_trait_reference(
+            names.make_well_known_id(well_known.Item.From),
+            [types.Argument.Type(value: interpolated_type.copy())],
+          )
+          match find_evidence(solver.unifier, program.interfaces, interpolation_type, from_trait) {
+            Some(_) => mut conversions.push(
+              Some(
+                make_method_call(
+                  from_trait,
+                  method_item: well_known.Method.FromFrom,
+                  self_type: interpolation_type,
+                  callee_result: interpolation_type,
+                  arguments: [CallArgument.Supplied(expression: interp.expression.id, mode: language.Mode.Own)],
+                ),
+              ),
+            )
+            None => {
+              all_converted = false
+              report(
+                mut solver.diagnostics,
+                inference_diagnostics.InferenceDiagnostic.InterpolationNotConvertible(
+                  origin: interp.expression.id,
+                  interpolated_type: own interpolated_type,
+                  interpolation_type: interpolation_type.copy(),
+                  tag_type: finalized_tag.copy(),
+                ),
+              )
+            }
+          }
+        }
+      }
+      if all_converted {
+        select_operation(
+          mut tables.nodes,
+          expression_id,
+          Selection.Template(
+            template: TemplateElaboration.Tagged(
+              from_template: own from_template,
+              interpolation_type: own interpolation_type,
+              conversions: own conversions,
+            ),
+          ),
+        )
+      }
+    }
+  }
+  solver.unifier.mode = own previous
+}

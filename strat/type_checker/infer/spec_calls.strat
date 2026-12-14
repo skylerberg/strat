@@ -1,0 +1,434 @@
+use support.language
+use syntax
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.types
+
+fn check_old_call(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  arguments: List[syntax.Argument],
+  expected: Option[types.Type],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  if arguments.length() != 1 {
+    return Err(
+      fail(
+        mut state.solver.diagnostics,
+        inference_diagnostics.InferenceDiagnostic.OldArity(
+          origin: value.id,
+          supplied: arguments.length(),
+        ),
+      ),
+    )
+  }
+  record_node(
+    mut state.tables.nodes,
+    value.id,
+    CheckedKind.Old(value: arguments[0].value.id),
+  )
+  check_expression(mut state, program, env, arguments[0].value, expected)
+}
+
+fn check_final_call(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  arguments: List[syntax.Argument],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  if arguments.length() == 1 {
+    let arg_expr = arguments[0].value
+    let checked_arg = check_expression(mut state, program, env, arg_expr, None)?
+    let borrowed_inner = match arg_expr.syntax {
+      ValueName(name) => match state.context.resolved.find_target(name) {
+        Some(ResultValue) => match env.output {
+          Some(output) => types.find_mut_inner(
+            normalize_type(state.solver.unifier, program.interfaces, value_type: output),
+          ).copy()
+          None => None
+        }
+        Some(Local(id)) => match state.lexical.locals.get(id) {
+          Some(local) if local.is_mut_borrow => Some(
+            normalize_type(state.solver.unifier, program.interfaces, value_type: local.value_type),
+          )
+          _ => None
+        }
+        _ => None
+      }
+      _ => None
+    }
+    let inner = match own borrowed_inner {
+      Some(inner_type) => Some(own inner_type)
+      None => {
+        let arg_head = read_actual_head(mut state.solver, program.interfaces, value: arg_expr, value_type: checked_arg)
+        types.find_mut_inner(arg_head).copy()
+      }
+    }
+    if inner is Some(inner_type) {
+      record_resolution(mut state.tables.resolutions, value.id.number(), Resolution.SpecificationValue)
+      record_node(
+        mut state.tables.nodes,
+        value.id,
+        CheckedKind.Final(value: arg_expr.id),
+      )
+      return Ok(inner_type.copy())
+    }
+  }
+  Err(
+    fail(
+      mut state.solver.diagnostics,
+      inference_diagnostics.InferenceDiagnostic.FinalMisused(origin: value.id),
+    ),
+  )
+}
+
+fn check_identical_call(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  arguments: List[syntax.Argument],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  if arguments.length() != 2 {
+    return Err(
+      fail(
+        mut state.solver.diagnostics,
+        inference_diagnostics.InferenceDiagnostic.IdenticalArity(
+          origin: value.id,
+          supplied: arguments.length(),
+        ),
+      ),
+    )
+  }
+  record_node(
+    mut state.tables.nodes,
+    value.id,
+    CheckedKind.Identical(left: arguments[0].value.id, right: arguments[1].value.id),
+  )
+  let first_type = check_expression(mut state, program, env, arguments[0].value, None)?
+  let second_type = check_expression(mut state, program, env, arguments[1].value, Some(first_type.copy()))?
+  if !unify(
+    mut state.solver.unifier,
+    program.interfaces,
+    left: first_type,
+    right: second_type,
+    stripping: ViewStripping.ViewsAtEveryDepth,
+  ) {
+    report_mismatch(
+      mut state.solver.diagnostics,
+      state.solver.unifier,
+      program.interfaces,
+      core.Origin.Written(node_id: arguments[1].value.id),
+      expected: first_type,
+      actual: second_type,
+    )
+  }
+  Ok(types.bool_type())
+}
+
+fn check_specification_function(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  function: core.SpecificationFunction,
+  arguments: List[syntax.Argument],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  record_node(
+    mut state.tables.nodes,
+    value.id,
+    CheckedKind.SpecificationFunction(function, arguments: arguments.map(fn(argument) { argument.value.id })),
+  )
+  for argument in arguments {
+    match function {
+      Log => require_integer_expression(
+        mut state,
+        program,
+        env,
+        argument.value,
+        subject: inference_diagnostics.IntegerSubject.LogArgument,
+      )?
+      Power => require_integer_expression(
+        mut state,
+        program,
+        env,
+        argument.value,
+        subject: inference_diagnostics.IntegerSubject.PowerArgument,
+      )?
+      CallbackCost(_) | Calls => {
+        let _ = check_expression(mut state, program, env, argument.value, None)?
+      }
+      CallbackEnsures => Panic.crash("Infer: `.ensures` checked as an integer function")
+    }
+  }
+  Ok(types.Type.Integer)
+}
+
+fn check_callback_ensures(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+  arguments: List[syntax.Argument],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let checked_base = check_expression(mut state, program, env, base, None)?
+  let base_type = read_actual_head(mut state.solver, program.interfaces, value: base, value_type: checked_base)
+  if base.syntax is ValueName(last) | TypeName(last) | ItemReference(name: last, ..) | TypeItemReference(name: last, ..)
+    && base_type is Function(function_type)
+  {
+    let is_parameter = match find_local(state.context.resolved, state.lexical.locals, name: last) {
+      Some(local_info) => local_info.binding is Parameter
+      None => false
+    }
+    if !is_parameter {
+      return Err(
+        fail(
+          mut state.solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.EnsuresOfNonParameter(
+            origin: value.id,
+            name: last.syntax.text.copy(),
+          ),
+        ),
+      )
+    }
+    if !env.specification {
+      return Err(
+        report_proof_only(
+          mut state.solver.diagnostics,
+          mut state.lexical.scopes,
+          inference_diagnostics.InferenceDiagnostic.CallbackEnsuresInCode(
+            origin: value.id,
+            name: last.syntax.text.copy(),
+          ),
+        ),
+      )
+    }
+    for argument in arguments {
+      if argument.label is Some(label) {
+        return Err(
+          fail(
+            mut state.solver.diagnostics,
+            inference_diagnostics.InferenceDiagnostic.CallbackEnsuresLabel(
+              origin: label.id,
+              name: last.syntax.text.copy(),
+            ),
+          ),
+        )
+      }
+    }
+    var expected_types: List[types.Type] = []
+    var input_modes: List[language.Mode] = []
+    for parameter in function_type.parameters {
+      mut input_modes.push(parameter.mode)
+      mut expected_types.push(parameter.type.copy())
+      if parameter.mode is Mut {
+        mut expected_types.push(parameter.type.copy())
+      }
+    }
+    let has_result = function_type.return_type != types.unit_type()
+    if has_result {
+      mut expected_types.push(function_type.return_type.copy())
+    }
+    if expected_types.length() != arguments.length() {
+      return Err(
+        fail(
+          mut state.solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.CallbackEnsuresArity(
+            origin: value.id,
+            name: last.syntax.text.copy(),
+            inputs: own input_modes,
+            has_result,
+            supplied: arguments.length(),
+          ),
+        ),
+      )
+    }
+    for argument, expected_type in arguments.zip(expected_types) {
+      check_against_type(mut state, program, env, argument.value, expected_type)?
+    }
+    var operands = arguments.map(fn(argument) { argument.value.id })
+    mut operands.insert_at(0, base.id)
+    record_node(
+      mut state.tables.nodes,
+      value.id,
+      CheckedKind.SpecificationFunction(function: core.SpecificationFunction.CallbackEnsures, arguments: own operands),
+    )
+    return Ok(types.bool_type())
+  }
+  Err(
+    fail(
+      mut state.solver.diagnostics,
+      inference_diagnostics.InferenceDiagnostic.EnsuresWithoutFunction(
+        origin: value.id,
+        base: describe_type(state.solver.unifier, program.interfaces, base_type),
+      ),
+    ),
+  )
+}
+
+fn check_method_cost(
+  nodes: mut List[CheckedNode],
+  diagnostics: mut List[RecordedDiagnostic],
+  unifier: Unifier,
+  interface_table: interface.InterfaceTable,
+  value: syntax.Node[syntax.Expression],
+  metric: language.Metric,
+  value_type: types.Type,
+  member: syntax.Node[syntax.Name],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let methods = interface.list_bound_methods(
+    interface_table,
+    unifier.mode.bounds,
+    value_type,
+    name: member.syntax.text,
+  )
+  if methods.length() == 1 {
+    let method_info = methods[0].copy()
+    record_node(
+      mut nodes,
+      value.id,
+      CheckedKind.MethodCost(
+        metric,
+        trait_reference: own method_info.trait_reference,
+        method: method_info.method,
+        self_type: own method_info.self_type,
+      ),
+    )
+    Ok(types.Type.Integer)
+  } else if methods.is_empty() {
+    Err(
+      fail(
+        mut diagnostics,
+        inference_diagnostics.InferenceDiagnostic.NoBoundMethod(
+          origin: member.id,
+          type_value: normalize_known(unifier, interface_table, value_type),
+          name: member.syntax.text.copy(),
+        ),
+      ),
+    )
+  } else {
+    Err(
+      fail(
+        mut diagnostics,
+        inference_diagnostics.InferenceDiagnostic.AmbiguousCostMethod(
+          origin: member.id,
+          type_value: normalize_known(unifier, interface_table, value_type),
+          name: member.syntax.text.copy(),
+          metric,
+        ),
+      ),
+    )
+  }
+}
+
+fn check_callee_cost(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  metric: language.Metric,
+  arguments: List[syntax.Argument],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  if arguments.length() == 1 {
+    let operand = arguments[0].value
+    match operand.syntax {
+      Member(base, name: member) | TypeMember(base, name: member) => {
+        let bounded = state.context.body.written_types.get(base.id.number())
+        return match own bounded {
+          Some(value_type) => check_method_cost(
+            mut state.tables.nodes,
+            mut state.solver.diagnostics,
+            state.solver.unifier,
+            program.interfaces,
+            value,
+            metric,
+            value_type,
+            member,
+          )
+          None => Err(
+            fail(
+              mut state.solver.diagnostics,
+              inference_diagnostics.InferenceDiagnostic.CostOperandNotCallee(
+                origin: value.id,
+                metric,
+                operand: inference_diagnostics.NotCallee.OperandIsNeither,
+              ),
+            ),
+          )
+        }
+      }
+      ValueName(last) | TypeName(last) | ItemReference(name: last, ..) | TypeItemReference(name: last, ..) => {
+        if state.context.resolved.find_target(last) is Some(Local(_)) {
+          let local_type = match find_local_type(state.context.resolved, state.solver.unifier, state.lexical.locals, name: last) {
+            Some(bound_type) => Some(
+              read_actual_head(mut state.solver, program.interfaces, value: operand, value_type: bound_type),
+            )
+            None => None
+          }
+          return match local_type {
+            None | Some(Function(_)) | Some(Variable(_)) | Some(Hole) => check_specification_function(
+              mut state,
+              program,
+              env,
+              value,
+              core.SpecificationFunction.CallbackCost(metric),
+              arguments,
+            )
+            Some(other) => Err(
+              fail(
+                mut state.solver.diagnostics,
+                inference_diagnostics.InferenceDiagnostic.CostOperandNotCallee(
+                  origin: value.id,
+                  metric,
+                  operand: inference_diagnostics.NotCallee.LocalOfType(
+                    name: last.syntax.text.copy(),
+                    type_value: normalize_known(state.solver.unifier, program.interfaces, other),
+                  ),
+                ),
+              ),
+            )
+          }
+        }
+        return Err(
+          fail(
+            mut state.solver.diagnostics,
+            inference_diagnostics.InferenceDiagnostic.CostOperandNotCallee(
+              origin: value.id,
+              metric,
+              operand: inference_diagnostics.NotCallee.NameIsNeither(name: last.syntax.text.copy()),
+            ),
+          ),
+        )
+      }
+      _ => {}
+    }
+  }
+  Err(
+    fail(
+      mut state.solver.diagnostics,
+      inference_diagnostics.InferenceDiagnostic.CostOperandNotCallee(
+        origin: value.id,
+        metric,
+        operand: inference_diagnostics.NotCallee.OperandIsNeither,
+      ),
+    ),
+  )
+}

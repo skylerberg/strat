@@ -1,23 +1,16 @@
 use codegen.backend
 use codegen.c_compiler
 use codegen.emit_c
-use codegen.ground
 use codegen.lowered
 use codegen.lowering
 use codegen.profile
 use database
-use mir.callee
 use mir.mir
-use prover.lowering as prover_lowering
-use prover.tree
 use standard.binary
-use standard.serialization
 use standard.sqlite
-use standard_library.intrinsic
 use standard_library.libc
 use support.language
 use support.x86_64_level
-use type_checker.infer
 use type_checker.interface
 use type_checker.names
 use type_checker.resolve
@@ -31,21 +24,16 @@ public type CodegenDatabaseStats(
 )
   derives Equal
 
-public type DatabaseCodegenError =
-  | CodegenStoreError(error: sqlite.Error)
-  | CodegenEncodeError(error: database.EncodeError)
-
 public type DatabaseTestsOutcome =
   | RanTestsInDatabase(records: List[backend.TestRecord], stats: CodegenDatabaseStats)
   | TestBackendFailed(message: String)
   | TestStoreError(error: sqlite.Error)
-  | TestEncodeError(error: database.EncodeError)
 
 type LoweredTargetFingerprint(
   system: libc.System,
   x86_64: x86_64_level.Level,
 )
-  derives Equal, serialization.Serialize, serialization.Deserialize
+  derives Equal, binary.Encodable, binary.Decodable
 
 type CompilerFingerprint(
   identity: String,
@@ -54,63 +42,43 @@ type CompilerFingerprint(
   added_flags: List[String],
   build_profile: profile.Profile,
 )
-  derives Equal, serialization.Serialize, serialization.Deserialize
+  derives Equal, binary.Encodable, binary.Decodable
 
 type DefinitionSourceStamp(
-  declaration_id: UInt64,
+  definition_id: names.DefinitionId,
   text_hash: List[UInt8],
 )
-  derives Equal, serialization.Serialize, serialization.Deserialize
+  derives Equal, binary.Encodable, binary.Decodable
 
-type StoredLoweredKind =
-  | StoredCompiled(fragment: emit_c.Fragment)
-  | StoredEvaluate(evaluator: lowered.Item, value_type: ground.Type)
-  derives serialization.Serialize, serialization.Deserialize
-
-type StoredLoweredEntry(
-  item: lowered.Item,
-  kind: StoredLoweredKind,
-)
-  derives serialization.Serialize, serialization.Deserialize
-
-type StoredLoweredEntryBlob(
-  item_hash: List[UInt8],
-  blob: List[UInt8],
+type LoweredMetadata(
+  payload_hash: List[UInt8],
   site_source_stamps: List[DefinitionSourceStamp],
-  dependency_definitions: List[UInt64],
+  dependency_definitions: List[names.DefinitionId],
   dependencies_interface_hash: List[UInt8],
 )
-  derives serialization.Serialize, serialization.Deserialize
+  derives binary.Encodable, binary.Decodable
 
-type StoredLowered(
-  target_fingerprint: LoweredTargetFingerprint,
-  entries: List[StoredLoweredEntryBlob],
-)
-  derives serialization.Serialize, serialization.Deserialize
+type ItemDigest(item_hash: List[UInt8], metadata_hash: List[UInt8])
 
 type StoredTestResult(
   closure_hash: List[UInt8],
   record: backend.TestRecord,
 )
-  derives serialization.Serialize, serialization.Deserialize
+  derives binary.Encodable, binary.Decodable
 
 public opaque type LoadedLoweredState(
   database_profile: database.Profile,
-  target_fingerprint: LoweredTargetFingerprint,
-  interface_hashes: Map[UInt64, List[UInt8]],
-  source_text_hashes: Map[UInt64, List[UInt8]],
+  target_fingerprint: List[UInt8],
+  interface_hashes: Map[names.DefinitionId, List[UInt8]],
+  source_text_hashes: Map[names.DefinitionId, List[UInt8]],
   loaded_items: Set[lowered.Item],
-  existing_entries_by_owner: Map[UInt64, List[StoredLoweredEntryBlob]],
+  digests_by_owner: Map[names.DefinitionId, List[ItemDigest]],
 )
-
-public fn LoadedLoweredState.loaded_count(self) -> UInt64 {
-  self.loaded_items.length()
-}
 
 type PendingTestRun(
   original_index: UInt64,
   test_id: names.DefinitionId,
-  database_id: Option[UInt64],
+  package_id: Option[UInt64],
   closure_hash: Option[List[UInt8]],
 )
 
@@ -147,11 +115,11 @@ fn make_compiler_fingerprint(
 }
 
 fn validate_site_source_stamps(
-  source_text_hashes: Map[UInt64, List[UInt8]],
+  source_text_hashes: Map[names.DefinitionId, List[UInt8]],
   stored_stamps: List[DefinitionSourceStamp],
 ) -> Bool {
   for stored in stored_stamps {
-    let Some(current_hash) = source_text_hashes.get(stored.declaration_id) else {
+    let Some(current_hash) = source_text_hashes.get(stored.definition_id) else {
       return false
     }
     if current_hash != stored.text_hash {
@@ -162,75 +130,32 @@ fn validate_site_source_stamps(
 }
 
 fn compute_dependencies_interface_hash(
-  dependency_definitions: List[UInt64],
-  interface_hashes: Map[UInt64, List[UInt8]],
+  dependency_definitions: List[names.DefinitionId],
+  interface_hashes: Map[names.DefinitionId, List[UInt8]],
 ) -> Option[List[UInt8]] {
   var encoder = binary.Encoder.new()
   mut encoder.variable_uint64(dependency_definitions.length())
-  for database_id in dependency_definitions {
-    let Some(interface_hash) = interface_hashes.get(database_id) else {
+  for definition_id in dependency_definitions {
+    let Some(interface_hash) = interface_hashes.get(definition_id) else {
       return None
     }
-    mut encoder.uint64(database_id, order: binary.ByteOrder.LittleEndian)
+    mut encoder.uint64(definition_id.high, order: binary.ByteOrder.LittleEndian)
+    mut encoder.uint64(definition_id.low, order: binary.ByteOrder.LittleEndian)
     write_length_prefixed_bytes(mut encoder, interface_hash)
   }
   Some(sha256_bytes(own encoder.finish()))
 }
 
-fn collect_stored_kind_site_definitions(kind: StoredLoweredKind) -> List[names.DefinitionId] {
-  match kind {
-    StoredCompiled(fragment) => {
-      var definitions: List[names.DefinitionId] = []
-      for site in fragment.all_sites() {
-        mut definitions.push(site.definition)
-        mut definitions.push(site.source_definition)
-      }
-      definitions.sorted_unique()
-    }
-    StoredEvaluate(..) => []
+fn collect_fragment_site_definitions(fragment: emit_c.Fragment) -> List[names.DefinitionId] {
+  var definitions: List[names.DefinitionId] = []
+  for site in fragment.all_sites() {
+    mut definitions.push(site.definition)
+    mut definitions.push(site.source_definition)
   }
-}
-
-fn collect_position_target_ids(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  definition_ids: List[names.DefinitionId],
-) -> List[names.DefinitionId]
-  uses Panic
-{
-  var targets: List[names.DefinitionId] = []
-  var seen: Set[names.DefinitionId] = Set.with_capacity(definition_ids.length())
-  for reachable_id in definition_ids {
-    if mut seen.insert_new(reachable_id) {
-      mut targets.push(reachable_id)
-    }
-    let source_owner = match default_table.find_default_name(reachable_id) {
-      Some(default_name) => default_name.owner
-      None => reachable_id
-    }
-    if interface.find_form_source(interface_table, declaration_table, member_table, source_owner) is Some(form_id) {
-      if mut seen.insert_new(form_id) {
-        mut targets.push(form_id)
-      }
-    }
-  }
-  own targets
-}
-
-fn restore_lowered_item(kind: own StoredLoweredKind) -> lowering.LoweredItem {
-  match own kind {
-    StoredCompiled(fragment) => lowering.LoweredItem.Compiled(fragment: own fragment)
-    StoredEvaluate(evaluator, value_type) => lowering.LoweredItem.Evaluate(
-      evaluator: own evaluator,
-      value_type: own value_type,
-    )
-  }
+  definitions.sorted_unique()
 }
 
 fn collect_type_definitions(type_value: types.Type, targets: mut Set[names.DefinitionId])
-  uses RunForever
 {
   match type_value {
     Declared(definition, arguments) => {
@@ -271,7 +196,6 @@ fn collect_type_definitions(type_value: types.Type, targets: mut Set[names.Defin
 }
 
 fn collect_signature_type_definitions(signature: types.Signature, targets: mut Set[names.DefinitionId])
-  uses RunForever
 {
   if signature.receiver is Some(receiver) {
     collect_type_definitions(receiver.type, mut targets)
@@ -283,7 +207,6 @@ fn collect_signature_type_definitions(signature: types.Signature, targets: mut S
 }
 
 fn collect_graph_body_type_definitions(body: mir.GraphBody, targets: mut Set[names.DefinitionId])
-  uses RunForever
 {
   for local in body.locals {
     collect_type_definitions(local.local_type, mut targets)
@@ -296,7 +219,6 @@ fn collect_owner_direct_type_definitions(
   owner_id: names.DefinitionId,
   targets: mut Set[names.DefinitionId],
 )
-  uses RunForever
 {
   if interface_table.find_interface(owner_id) is Some(owner_interface) {
     match owner_interface {
@@ -322,9 +244,8 @@ fn collect_owner_direct_type_definitions(
   if mir_table.find_body_part(owner_id) is Some(body_part) {
     match body_part {
       Body(code) | Initializer(code) => if code.graph is Some(graph) {
-        collect_graph_body_type_definitions(graph.body, mut targets)
-        for lambda in graph.lambdas {
-          collect_graph_body_type_definitions(lambda, mut targets)
+        for body in graph.bodies {
+          collect_graph_body_type_definitions(body, mut targets)
         }
       }
       NoCode => {}
@@ -411,30 +332,30 @@ fn preload_and_lower_run_closure_into(
   store: mut database.Store,
   session: mut DatabaseSession,
   entries: List[names.DefinitionId],
+  includes_tests: Bool,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[List[names.DefinitionId], sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
-  let mir_before = snapshot_mir_presence(file_table.list_ids(), mir_table, tree_table: None)
-  var unused_tree_table = tree.TreeTable.default()
-  var unused_disjoint_pairs: Map[names.DefinitionId, List[prover_lowering.DisjointPair]] = Map.with_capacity(0)
-
+  let declaration_graph = mut store.load_declaration_graph(session.active_package_ids)?
   let _ = load_codegen_standard_roots(
     mut store,
-    mut session,
+    session,
+    declaration_graph,
     mut symbol_table,
     mut file_table,
     mut declaration_table,
     mut member_table,
     mut default_table,
     mut impl_table,
+    includes_tests,
   )?
-
   var initial_run_seeds = entries.copy()
-  mut initial_run_seeds.append(lowering.list_runtime_callee_ids())
+  mut initial_run_seeds.append(list_test_provider_seeds(declaration_table, entries))
+  mut initial_run_seeds.append(lowering.list_runtime_callee_ids(includes_tests))
   ensure_interfaces_loaded_for_closure(
     mut store,
-    mut session,
+    session,
     mut symbol_table,
     mut file_table,
     mut declaration_table,
@@ -443,6 +364,7 @@ fn preload_and_lower_run_closure_into(
     mut impl_table,
     initial_run_seeds,
     mut interface_table,
+    declaration_graph: Some(declaration_graph),
   )?
   let run_roots = lowering.list_run_roots(
     interface_table,
@@ -450,262 +372,40 @@ fn preload_and_lower_run_closure_into(
     member_table,
     impl_table,
     entries,
+    includes_tests: includes_tests,
   )
-  var frontier = collect_in_memory_graph_seeds(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    mir_table,
-    run_roots,
-  )
-  mut frontier.append(
-    intrinsic.operations().filter_map(fn(operation) { declaration_table.find_intrinsic_contract(operation) }),
-  )
-
-  var seen_closure: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
-  var closure_ids: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
-  var walked_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
-  var recheck_after_defaults: List[names.DefinitionId] = []
-  var lowered_any = false
-
-  while !frontier.is_empty() || !recheck_after_defaults.is_empty() {
-    var wave_ids: List[names.DefinitionId] = []
-    if !frontier.is_empty() {
-      let db_reached = expand_reachable_declarations(
-        mut store,
-        mut session,
-        mut symbol_table,
-        mut file_table,
-        mut declaration_table,
-        mut member_table,
-        mut default_table,
-        mut impl_table,
-        seed_local_ids: frontier,
-      )?
-      for id in frontier {
-        if mut seen_closure.insert_new(id) {
-          mut wave_ids.push(id)
-          mut closure_ids.push(id)
-        }
-      }
-      for id in db_reached {
-        if mut seen_closure.insert_new(id) {
-          mut wave_ids.push(id)
-          mut closure_ids.push(id)
-        }
-      }
-      frontier = []
-    }
-    if !wave_ids.is_empty() {
-      ensure_interfaces_loaded_for_local_ids(
-        mut store,
-        session,
-        declaration_table,
-        impl_table,
-        definition_ids: wave_ids,
-        interface_table: mut interface_table,
-      )?
-      var extra_cursor: UInt64 = 0
-      while extra_cursor < wave_ids.length() {
-        var extra_ids: List[names.DefinitionId] = []
-        while extra_cursor < wave_ids.length() {
-          let id = wave_ids[extra_cursor]
-          extra_cursor += 1
-          let source_owner = match default_table.find_default_name(id) {
-            Some(default_name) => default_name.owner
-            None => id
-          }
-          if source_owner != id && mut seen_closure.insert_new(source_owner) {
-            mut extra_ids.push(source_owner)
-          }
-          if interface.find_form_source(interface_table, declaration_table, member_table, source_owner) is Some(form_id) {
-            if mut seen_closure.insert_new(form_id) {
-              mut extra_ids.push(form_id)
-            }
-          }
-        }
-        if !extra_ids.is_empty() {
-          ensure_interfaces_loaded_for_closure(
-            mut store,
-            mut session,
-            mut symbol_table,
-            mut file_table,
-            mut declaration_table,
-            mut member_table,
-            mut default_table,
-            mut impl_table,
-            extra_ids,
-            mut interface_table,
-          )?
-          for extra_id in extra_ids {
-            mut wave_ids.push(extra_id)
-            mut closure_ids.push(extra_id)
-          }
-        }
-      }
-      load_mir_for_definitions(
-        mut store,
-        session,
-        definition_ids: wave_ids,
-        includes_mir: true,
-        includes_trees: false,
-        mir_table: mut mir_table,
-        tree_table: mut unused_tree_table,
-        disjoint_pairs: mut unused_disjoint_pairs,
-      )?
-
-      var missing_body_set: Set[names.DefinitionId] = Set.with_capacity(16)
-      var missing_bodies: List[names.DefinitionId] = []
-      for id in wave_ids {
-        let source_owner = match default_table.find_default_name(id) {
-          Some(default_name) => default_name.owner
-          None => id
-        }
-        if interface.find_form_source(interface_table, declaration_table, member_table, source_owner) is Some(form_id) {
-          if (mir_table.find_body_part(form_id) is None || mir_table.find_defaults(form_id) is None)
-            && mut missing_body_set.insert_new(form_id)
-          {
-            mut missing_bodies.push(form_id)
-          }
-        }
-      }
-      if !missing_bodies.is_empty() {
-        lowered_any = true
-        prepare_definitions_for_inference(
-          mut store,
-          mut session,
-          mut symbol_table,
-          package_graph,
-          mut file_table,
-          mut declaration_table,
-          mut member_table,
-          mut default_table,
-          mut impl_table,
-          mut interface_table,
-          mut resolutions,
-          definition_ids: missing_bodies,
-        )?
-        for index, definition_id in missing_bodies.enumerate() {
-          report_progress(
-            Progress.Step(
-              activity: "checking run closure bodies and building their MIR",
-              completed: index,
-              total: missing_bodies.length(),
-            ),
-          )
-          match infer.check_body(
-            symbol_table,
-            package_graph,
-            file_table,
-            declaration_table,
-            member_table,
-            default_table,
-            resolutions,
-            interface_table,
-            definition_id,
-          ) {
-            Ok(outcome) => insert_graph_parts(
-              interface_table,
-              mut mir_table,
-              definition_id,
-              outcome.checked.form,
-            )
-            Err(diagnostics) => {
-              report_progress(Progress.StageAbandoned)
-              crash_on_inference_failure(file_table, declaration_table, definition_id, diagnostics)
-            }
-          }
-        }
-        report_progress(
-          Progress.Step(
-            activity: "checking run closure bodies and building their MIR",
-            completed: missing_bodies.length(),
-            total: missing_bodies.length(),
-          ),
-        )
-      }
-    }
-
-    var nodes_to_walk: List[names.DefinitionId] = own recheck_after_defaults
-    recheck_after_defaults = []
-    for id in wave_ids {
-      if mut walked_nodes.insert_new(id) {
-        mut nodes_to_walk.push(id)
-      }
-    }
-    var next_frontier: List[names.DefinitionId] = []
-    for node in nodes_to_walk {
-      let references = callee.list_graph_references(
-        interface_table,
-        declaration_table,
-        member_table,
-        default_table,
-        mir_table,
-        node,
-      )
-      var had_missing_default = false
-      for reference in references {
-        if !seen_closure.contains(reference) {
-          mut next_frontier.push(reference)
-        }
-        if default_table.find_default_name(reference) is Some(default_name) {
-          let needs_default = match interface.find_form_source(
-            interface_table,
-            declaration_table,
-            member_table,
-            default_name.owner,
-          ) {
-            Some(form_id) => mir_table.find_defaults(form_id) is None
-            None => !seen_closure.contains(default_name.owner)
-          }
-          if needs_default {
-            had_missing_default = true
-            if !seen_closure.contains(reference) {
-              mut next_frontier.push(reference)
-            }
-            if !seen_closure.contains(default_name.owner) {
-              mut next_frontier.push(default_name.owner)
-            }
-          }
-        }
-      }
-      if had_missing_default {
-        mut recheck_after_defaults.push(node)
-      }
-    }
-    frontier = own next_frontier
-  }
-  if lowered_any {
-    report_progress(Progress.StageEnded)
-  }
-
-  let position_targets = collect_position_target_ids(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    definition_ids: closure_ids,
-  )
+  let mir_closure = preload_and_lower_mir_closure_into(
+    mut interface_table,
+    mut symbol_table,
+    package_graph,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    mut mir_table,
+    mut resolutions,
+    mut store,
+    mut session,
+    declaration_graph,
+    seeds: run_roots,
+    includes_evaluated_asserts: false,
+    report_progress: report_progress,
+  )?
   load_positions_for_definitions(
     mut store,
     session,
     mut file_table,
-    definition_ids: position_targets,
+    definition_ids: mir_closure.position_targets,
   )?
   load_file_sources_for_definitions(
     mut store,
     session,
     declaration_table,
     mut file_table,
-    definition_ids: position_targets,
+    definition_ids: mir_closure.position_targets,
   )?
-  Ok(list_newly_lowered_ids(
-    file_table.list_ids(),
-    before: mir_before,
-    mir_table: mir_table,
-    tree_table: None,
-  ))
+  Ok(own mir_closure.lowered_ids)
 }
 
 public fn lower_run_closure(
@@ -723,10 +423,11 @@ public fn lower_run_closure(
   session: mut DatabaseSession,
   entries: List[names.DefinitionId],
   report_progress: (fn(Progress) uses generic Granted),
-) -> Result[Unit, DatabaseCodegenError]
+  includes_tests: Bool = true,
+) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
-  let newly_lowered_ids = match preload_and_lower_run_closure_into(
+  let lowered_ids = preload_and_lower_run_closure_into(
     mut interface_table,
     mut symbol_table,
     package_graph,
@@ -740,27 +441,18 @@ public fn lower_run_closure(
     mut store,
     mut session,
     entries,
+    includes_tests,
     report_progress,
-  ) {
-    Ok(ids) => own ids
-    Err(error) => return Err(DatabaseCodegenError.CodegenStoreError(own error))
-  }
-  let empty_disjoint_pairs: Map[names.DefinitionId, List[prover_lowering.DisjointPair]] = Map.with_capacity(0)
-  let empty_body_facts: Map[names.DefinitionId, StoredBodyFacts] = Map.with_capacity(0)
-  match persist_mir_entries(
+  )?
+  persist_mir_entries(
     mut store,
     session,
+    declaration_table,
     mir_table,
-    tree_table: None,
-    disjoint_pairs: empty_disjoint_pairs,
-    definition_ids: newly_lowered_ids,
-    checked_body_facts: empty_body_facts,
+    core_table: None,
+    definition_ids: lowered_ids,
     report_progress: report_progress,
-  ) {
-    Ok(_) => Ok(Unit)
-    Err(Store(error)) => Err(DatabaseCodegenError.CodegenStoreError(own error))
-    Err(Encode(error)) => Err(DatabaseCodegenError.CodegenEncodeError(own error))
-  }
+  )
 }
 
 public fn prepare_backend(
@@ -775,62 +467,47 @@ public fn prepare_backend(
 {
   report_progress(Progress.Activity(text: "loading lowered code"))
   let database_profile = to_database_profile(build_profile)
-  let target_fingerprint = make_target_fingerprint(compiler)
+  let target_fingerprint = binary.encode(make_target_fingerprint(compiler))
 
-  var interface_hashes: Map[UInt64, List[UInt8]] = Map.with_capacity(256)
-  var source_text_hashes: Map[UInt64, List[UInt8]] = Map.with_capacity(256)
+  var interface_hashes: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(256)
+  var source_text_hashes: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(256)
   for package_id in session.active_package_ids {
     for pair in mut store.list_package_interface_hashes(package_id)? {
-      let (declaration_id, interface_hash) = own pair
-      mut interface_hashes.insert(declaration_id, value: own interface_hash)
+      let (definition_id, interface_hash) = own pair
+      mut interface_hashes.insert(definition_id, value: own interface_hash)
     }
     for stamp_record in mut store.list_package_declaration_stamps(package_id)? {
       if own stamp_record.text_hash is Some(text_hash) {
-        mut source_text_hashes.insert(stamp_record.id, value: own text_hash)
+        mut source_text_hashes.insert(stamp_record.definition_id, value: own text_hash)
       }
     }
   }
 
   var loaded_items: Set[lowered.Item] = Set.with_capacity(256)
-  var existing_entries_by_owner: Map[UInt64, List[StoredLoweredEntryBlob]] = Map.with_capacity(64)
+  var digests_by_owner: Map[names.DefinitionId, List[ItemDigest]] = Map.with_capacity(64)
 
   for package_id in session.active_package_ids {
-    let artifact_rows = mut store.list_clean_profile_artifacts(package_id, profile: database_profile)?
-    for row in own artifact_rows {
-      if database.decode[StoredLowered](
-        row.lowered,
-        session.db_to_local_def,
-        session.db_to_local_file,
-      ) is Ok(stored_lowered) {
-        if stored_lowered.target_fingerprint != target_fingerprint {
-          continue
-        }
-        var retained_entries: List[StoredLoweredEntryBlob] = List.with_capacity(stored_lowered.entries.length())
-        for entry in own stored_lowered.entries {
-          let stamps_valid = validate_site_source_stamps(source_text_hashes, stored_stamps: entry.site_source_stamps)
-          let interfaces_valid = if stamps_valid {
-            match compute_dependencies_interface_hash(entry.dependency_definitions, interface_hashes) {
-              Some(current_hash) => current_hash == entry.dependencies_interface_hash
-              None => false
-            }
-          } else {
-            false
-          }
-          if interfaces_valid {
-            if database.decode[StoredLoweredEntry](
-              entry.blob,
-              session.db_to_local_def,
-              session.db_to_local_file,
-            ) is Ok(decoded) {
-              mut loaded_items.insert(decoded.item.copy())
-              mut code_backend.insert_lowered(own decoded.item, restore_lowered_item(own decoded.kind))
-              mut retained_entries.push(own entry)
-            }
-          }
-        }
-        if !retained_entries.is_empty() {
-          mut existing_entries_by_owner.insert(row.declaration_id, value: own retained_entries)
-        }
+    let items = mut store.list_clean_lowered_items(
+      package_id,
+      profile: database_profile,
+      target: target_fingerprint,
+      accepts: fn(bytes) {
+        let Ok(metadata) = binary.decode[LoweredMetadata](bytes) else { return false }
+        validate_site_source_stamps(source_text_hashes, stored_stamps: metadata.site_source_stamps)
+          && compute_dependencies_interface_hash(metadata.dependency_definitions, interface_hashes) == Some(own metadata.dependencies_interface_hash)
+      },
+    )?
+    for pair in own items {
+      let (definition_id, item) = own pair
+      if binary.decode[emit_c.Fragment](item.payload) is Ok(fragment) {
+        mut loaded_items.insert(fragment.item().copy())
+        mut code_backend.insert_preloaded(
+          fragment.item().copy(),
+          backend.LoweredItem.Compiled(fragment: own fragment),
+        )
+        mut digests_by_owner.get_or_insert(definition_id, default: []).push(
+          ItemDigest(item_hash: own item.item_hash, metadata_hash: sha256_bytes(item.metadata)),
+        )
       }
     }
   }
@@ -839,11 +516,11 @@ public fn prepare_backend(
   Ok(
     LoadedLoweredState(
       database_profile,
-      target_fingerprint,
+      own target_fingerprint,
       own interface_hashes,
       own source_text_hashes,
       own loaded_items,
-      own existing_entries_by_owner,
+      own digests_by_owner,
     ),
   )
 }
@@ -858,14 +535,14 @@ public fn persist_backend_lowered(
   code_backend: backend.Backend,
   loaded_state: LoadedLoweredState,
   report_progress: (fn(Progress) uses generic Granted),
-) -> Result[CodegenDatabaseStats, DatabaseCodegenError]
+) -> Result[CodegenDatabaseStats, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
   report_progress(Progress.Activity(text: "storing lowered code"))
   let lowered_loaded = loaded_state.loaded_items.length()
   var lowered_computed: UInt64 = 0
   var direct_type_fields: Map[names.DefinitionId, List[names.DefinitionId]] = Map.with_capacity(64)
-  var new_entries_by_owner: Map[UInt64, List[StoredLoweredEntryBlob]] = Map.with_capacity(64)
+  var new_entries_by_owner: Map[database.PackageDeclaration, List[database.LoweredItem]] = Map.with_capacity(64)
   var bodyless_owner_ids: List[names.DefinitionId] = []
   var bodyless_owners_seen: Set[names.DefinitionId] = Set.with_capacity(16)
 
@@ -873,58 +550,31 @@ public fn persist_backend_lowered(
     if loaded_state.loaded_items.contains(entry.key) {
       continue
     }
-    let stored_kind = match entry.value {
-      Compiled(fragment) => StoredLoweredKind.StoredCompiled(fragment: fragment.copy())
-      Evaluate(evaluator, value_type) => StoredLoweredKind.StoredEvaluate(
-        evaluator: evaluator.copy(),
-        value_type: value_type.copy(),
-      )
-      Folded(..) => continue
+    if entry.key is Constant(..) {
+      continue
     }
+    let Compiled(fragment) = entry.value else { continue }
     let Some(owner_id) = lowered.find_definition(default_table, entry.key) else {
       continue
     }
-    let Some(owner_db_id) = lookup_real_db_id(session, owner_id) else {
+    let Some(owner_package_id) = session.find_declaration_package_id(declaration_table, owner_id) else {
       continue
     }
     lowered_computed += 1
 
-    let encoded_item = match database.encode(
-      entry.key,
-      session.local_to_db_def,
-      session.local_to_db_file,
-    ) {
-      Ok(blob) => own blob
-      Err(error) => return Err(DatabaseCodegenError.CodegenEncodeError(own error))
-    }
-    let stored_entry = StoredLoweredEntry(
-      item: entry.key.copy(),
-      kind: own stored_kind,
-    )
-    let encoded_entry = match database.encode(
-      stored_entry,
-      session.local_to_db_def,
-      session.local_to_db_file,
-    ) {
-      Ok(blob) => own blob
-      Err(error) => return Err(DatabaseCodegenError.CodegenEncodeError(own error))
-    }
-
-    let site_definitions = collect_stored_kind_site_definitions(stored_entry.kind)
+    let encoded_item = binary.encode(entry.key)
+    let encoded_entry = database.encode(fragment)
+    let site_definitions = collect_fragment_site_definitions(fragment)
     var site_source_stamps: List[DefinitionSourceStamp] = List.with_capacity(site_definitions.length())
     var all_stamps_available = true
     for site_def in site_definitions {
-      let Some(site_db_id) = lookup_real_db_id(session, site_def) else {
-        all_stamps_available = false
-        break
-      }
-      let Some(text_hash) = loaded_state.source_text_hashes.get(site_db_id) else {
+      let Some(text_hash) = loaded_state.source_text_hashes.get(site_def) else {
         all_stamps_available = false
         break
       }
       mut site_source_stamps.push(
         DefinitionSourceStamp(
-          declaration_id: site_db_id,
+          definition_id: site_def,
           text_hash: text_hash.copy(),
         ),
       )
@@ -932,29 +582,25 @@ public fn persist_backend_lowered(
     if !all_stamps_available {
       continue
     }
-    mut site_source_stamps.sort_by_key_stable(fn(stamp) { stamp.declaration_id })
+    mut site_source_stamps.sort_by_key_stable(fn(stamp) { stamp.definition_id })
 
     var seed_definitions: Set[names.DefinitionId] = Set.with_capacity(
       encoded_entry.referenced_definitions.length() + 4,
     )
     mut seed_definitions.insert(owner_id)
-    for target_db_id in encoded_entry.referenced_definitions {
-      if session.db_to_local_def.get(target_db_id) is Some(local_target) {
-        mut seed_definitions.insert(local_target)
-      }
+    for target_def in encoded_entry.referenced_definitions {
+      mut seed_definitions.insert(target_def)
     }
     collect_owner_direct_type_definitions(interface_table, mir_table, owner_id, mut seed_definitions)
-    let expanded_locals = expand_transitive_type_definitions(
+    let expanded_defs = expand_transitive_type_definitions(
       interface_table,
       seeds: seed_definitions,
       direct_type_fields: mut direct_type_fields,
     )
-    var dependency_definitions: List[UInt64] = List.with_capacity(expanded_locals.length())
-    for local_dep in expanded_locals {
-      if lookup_real_db_id(session, local_dep) is Some(dep_db_id) {
-        if loaded_state.interface_hashes.contains(dep_db_id) {
-          mut dependency_definitions.push(dep_db_id)
-        }
+    var dependency_definitions: List[names.DefinitionId] = List.with_capacity(expanded_defs.length())
+    for dep_def in expanded_defs {
+      if loaded_state.interface_hashes.contains(dep_def) {
+        mut dependency_definitions.push(dep_def)
       }
     }
     mut dependency_definitions.sort_unique()
@@ -975,80 +621,64 @@ public fn persist_backend_lowered(
       }
     }
 
-    let entry_blob = StoredLoweredEntryBlob(
-      item_hash: sha256_bytes(encoded_item.bytes),
-      blob: own encoded_entry.bytes,
+    let metadata = LoweredMetadata(
+      payload_hash: sha256_bytes(encoded_entry.bytes),
       own site_source_stamps,
       own dependency_definitions,
       own dependencies_interface_hash,
     )
-    mut new_entries_by_owner.get_or_insert(owner_db_id, default: []).push(own entry_blob)
+    mut new_entries_by_owner.get_or_insert(
+      database.PackageDeclaration(package_id: owner_package_id, definition_id: owner_id),
+      default: [],
+    ).push(database.LoweredItem(
+        item_hash: sha256_bytes(encoded_item),
+        metadata: binary.encode(metadata),
+        payload: own encoded_entry.bytes,
+      ))
   }
 
   if !bodyless_owner_ids.is_empty() {
-    let empty_disjoint_pairs: Map[names.DefinitionId, List[prover_lowering.DisjointPair]] = Map.with_capacity(0)
-    let empty_body_facts: Map[names.DefinitionId, StoredBodyFacts] = Map.with_capacity(0)
-    match persist_mir_entries(
+    persist_mir_entries(
       mut store,
       session,
+      declaration_table,
       mir_table,
-      tree_table: None,
-      disjoint_pairs: empty_disjoint_pairs,
+      core_table: None,
       definition_ids: bodyless_owner_ids,
-      checked_body_facts: empty_body_facts,
       report_progress: fn(_) {},
-    ) {
-      Ok(_) => {}
-      Err(Store(error)) => return Err(DatabaseCodegenError.CodegenStoreError(own error))
-      Err(Encode(error)) => return Err(DatabaseCodegenError.CodegenEncodeError(own error))
-    }
+    )?
   }
 
   var artifact_writes: List[database.ProfileArtifactWrite] = List.with_capacity(new_entries_by_owner.length())
-  for owner_entry in new_entries_by_owner {
-    let owner_db_id = owner_entry.key
-    var merged_by_hash: Map[view List[UInt8], view StoredLoweredEntryBlob] = Map.with_capacity(owner_entry.value.length() + 4)
-    if loaded_state.existing_entries_by_owner.get(owner_db_id) is Some(existing_list) {
-      for existing_blob in existing_list {
-        mut merged_by_hash.insert(existing_blob.item_hash, value: existing_blob)
-      }
+  for owner_entry in own new_entries_by_owner {
+    let owner = owner_entry.key
+    var digests = match loaded_state.digests_by_owner.get(owner.definition_id) {
+      Some(existing) => existing.copy()
+      None => []
     }
-    for fresh_blob in owner_entry.value {
-      mut merged_by_hash.insert(fresh_blob.item_hash, value: fresh_blob)
+    for item in owner_entry.value {
+      mut digests.push(ItemDigest(item_hash: item.item_hash.copy(), metadata_hash: sha256_bytes(item.metadata)))
     }
-    var merged_entries: List[StoredLoweredEntryBlob] = List.with_capacity(merged_by_hash.length())
-    for pair in merged_by_hash {
-      mut merged_entries.push(pair.value.copy())
+    mut digests.sort_by_stable(fn(left, right) { left.item_hash.compare(right.item_hash) })
+    var fingerprint = binary.Encoder.new()
+    write_length_prefixed_bytes(mut fingerprint, loaded_state.target_fingerprint)
+    for digest in digests {
+      write_length_prefixed_bytes(mut fingerprint, digest.item_hash)
+      write_length_prefixed_bytes(mut fingerprint, digest.metadata_hash)
     }
-    mut merged_entries.sort_by_stable(fn(left, right) {
-      left.item_hash.compare(right.item_hash)
-    })
-    let stored_lowered = StoredLowered(
-      target_fingerprint: loaded_state.target_fingerprint,
-      entries: own merged_entries,
-    )
-    let encoded_lowered = match database.encode(
-      stored_lowered,
-      session.local_to_db_def,
-      session.local_to_db_file,
-    ) {
-      Ok(blob) => own blob
-      Err(error) => return Err(DatabaseCodegenError.CodegenEncodeError(own error))
-    }
-    let lowered_hash = sha256_bytes(encoded_lowered.bytes)
     mut artifact_writes.push(
       database.ProfileArtifactWrite(
-        declaration_id: owner_db_id,
+        package_id: owner.package_id,
+        definition_id: owner.definition_id,
         profile: loaded_state.database_profile,
-        lowered: own encoded_lowered.bytes,
-        own lowered_hash,
+        lowered: loaded_state.target_fingerprint.copy(),
+        lowered_hash: sha256_bytes(own fingerprint.finish()),
+        items: own owner_entry.value,
       ),
     )
   }
 
-  if mut store.write_profile_artifact(artifact_writes) is Err(error) {
-    return Err(DatabaseCodegenError.CodegenStoreError(own error))
-  }
+  let _ = mut store.write_profile_artifact(artifact_writes)?
 
   report_progress(Progress.StageEnded)
   Ok(
@@ -1116,49 +746,40 @@ fn is_storable_test_outcome(outcome: backend.TestOutcome) -> Bool {
 }
 
 fn compute_test_closure_hash(
-  session: DatabaseSession,
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   compiler_fingerprint: CompilerFingerprint,
   time_limit_ms: UInt64,
   units: List[backend.CompiledUnit],
-) -> Result[List[UInt8], database.EncodeError]
+) -> List[UInt8]
   uses Panic
 {
-  let encoded_compiler = database.encode(
-    compiler_fingerprint,
-    session.local_to_db_def,
-    session.local_to_db_file,
-  )?
+  let encoded_compiler = binary.encode(compiler_fingerprint)
   var sorted_units = units.map(fn(unit) {
     SortedClosureUnit(symbol: emit_c.make_symbol(declaration_table, unit.item), fragment: unit.fragment)
   })
   mut sorted_units.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
 
   var encoder = binary.Encoder.new()
-  write_length_prefixed_bytes(mut encoder, encoded_compiler.bytes)
+  write_length_prefixed_bytes(mut encoder, encoded_compiler)
   mut encoder.uint64(time_limit_ms, order: binary.ByteOrder.LittleEndian)
   mut encoder.variable_uint64(sorted_units.length())
   for entry in sorted_units {
-    write_length_prefixed_text(mut encoder, entry.symbol)
-    let encoded_fragment = database.encode(
-      entry.fragment,
-      session.local_to_db_def,
-      session.local_to_db_file,
-    )?
-    write_length_prefixed_bytes(mut encoder, sha256_bytes(encoded_fragment.bytes))
+    entry.symbol.encode_binary(mut encoder)
+    let encoded_fragment = binary.encode(entry.fragment)
+    write_length_prefixed_bytes(mut encoder, sha256_bytes(encoded_fragment))
     let sites = entry.fragment.all_sites()
     mut encoder.variable_uint64(sites.length())
     for site in sites {
       if declaration_table.is_declared(site.source_definition) {
-        let position = lowering.resolve_position(declaration_table, file_table, site)
-        write_length_prefixed_text(mut encoder, position.file)
+        let position = lowered.resolve_position(declaration_table, file_table, site)
+        position.file.encode_binary(mut encoder)
         mut encoder.uint64(position.line, order: binary.ByteOrder.LittleEndian)
         mut encoder.uint64(position.column, order: binary.ByteOrder.LittleEndian)
       }
     }
   }
-  Ok(sha256_bytes(own encoder.finish()))
+  sha256_bytes(own encoder.finish())
 }
 
 public fn run_tests(
@@ -1191,17 +812,16 @@ public fn run_tests(
     Ok(state) => own state
     Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
   }
-  let lowered_loaded = loaded_state.loaded_count()
 
   report_progress(Progress.Activity(text: "loading test results"))
-  var stored_test_results: Map[UInt64, List[UInt8]] = Map.with_capacity(tests.length())
+  var stored_test_results: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(tests.length())
   for package_id in session.active_package_ids {
     let rows = match mut store.list_profile_test_results(package_id, profile: database_profile) {
       Ok(blobs) => own blobs
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
     }
     for row in own rows {
-      mut stored_test_results.insert(row.declaration_id, value: own row.blob)
+      mut stored_test_results.insert(row.definition_id, value: own row.blob)
     }
   }
   report_progress(Progress.StageEnded)
@@ -1216,22 +836,11 @@ public fn run_tests(
     invariant ordered_records.length() == tests.length()
     invariant forall r in 0..pending_runs.length() => pending_runs[r].original_index < ordered_records.length()
   {
-    let database_id = lookup_real_db_id(session, test_id)
-    if is_deterministic_test(interface_table, declaration_table, test_id) && database_id is Some(test_db_id) {
+    let test_package_id = session.find_declaration_package_id(declaration_table, test_id)
+    if is_deterministic_test(interface_table, declaration_table, test_id) && test_package_id is Some(package_id) {
       let closure_units = match mut local_backend.collect_test_closure(
         test_id,
-        report_progress: fn(progress) {
-          match progress {
-            Lowered(total) => report_progress(
-              Progress.Items(
-                activity: "lowering",
-                items: total - lowered_loaded,
-                stored: Some(lowered_loaded),
-              ),
-            )
-            _ => report_progress(Progress.Building(progress: progress.copy()))
-          }
-        },
+        report_progress: fn(progress) { report_progress(Progress.Building(progress: progress)) },
       ) {
         Ok(units) => own units
         Err(failure) => return DatabaseTestsOutcome.TestBackendFailed(message: local_backend.describe_failure(failure))
@@ -1239,23 +848,15 @@ public fn run_tests(
       if own closure_units is Some(units) {
         let uses_seed = units.any(fn(unit) { unit.fragment.reads_seed() })
         if !uses_seed {
-          let closure_hash = match compute_test_closure_hash(
-            session,
+          let closure_hash = compute_test_closure_hash(
             file_table,
             declaration_table,
             compiler_fingerprint,
             time_limit_ms,
             units,
-          ) {
-            Ok(hash) => own hash
-            Err(error) => return DatabaseTestsOutcome.TestEncodeError(own error)
-          }
-          if stored_test_results.get(test_db_id) is Some(result_blob) {
-            if database.decode[StoredTestResult](
-              result_blob,
-              session.db_to_local_def,
-              session.db_to_local_file,
-            ) is Ok(stored_result) {
+          )
+          if stored_test_results.get(test_id) is Some(result_blob) {
+            if binary.decode[StoredTestResult](result_blob) is Ok(stored_result) {
               if stored_result.closure_hash == closure_hash {
                 ordered_records[index] = Some(own stored_result.record)
                 tests_loaded += 1
@@ -1267,7 +868,7 @@ public fn run_tests(
             PendingTestRun(
               original_index: index,
               test_id,
-              database_id: Some(test_db_id),
+              package_id: Some(package_id),
               closure_hash: Some(own closure_hash),
             ),
           )
@@ -1279,7 +880,7 @@ public fn run_tests(
       PendingTestRun(
         original_index: index,
         test_id,
-        database_id,
+        package_id: test_package_id,
         closure_hash: None,
       ),
     )
@@ -1295,17 +896,10 @@ public fn run_tests(
       pending_test_ids,
       report_progress: fn(progress) {
         match progress {
-          Lowered(total) => report_progress(
-            Progress.Items(
-              activity: "lowering",
-              items: total - lowered_loaded,
-              stored: Some(lowered_loaded),
-            ),
-          )
           Running(ended, total) => report_progress(
             Progress.Step(activity: "running tests", completed: ended, total, stored: Some(tests_loaded)),
           )
-          _ => report_progress(Progress.Building(progress: progress.copy()))
+          _ => report_progress(Progress.Building(progress: progress))
         }
       },
     ) {
@@ -1321,36 +915,24 @@ public fn run_tests(
       let run = pending_runs[run_index]
       let record = fresh_records[run_index]
       ordered_records[run.original_index] = Some(record.copy())
-      if run.database_id is Some(test_db_id)
+      if run.package_id is Some(package_id)
         && run.closure_hash is Some(closure_hash)
         && is_storable_test_outcome(record.outcome)
       {
         let stored = StoredTestResult(closure_hash: closure_hash.copy(), record: record.copy())
-        let encoded = match database.encode(
-          stored,
-          session.local_to_db_def,
-          session.local_to_db_file,
-        ) {
-          Ok(blob) => own blob
-          Err(error) => return DatabaseTestsOutcome.TestEncodeError(own error)
-        }
+        let encoded = binary.encode(stored)
         mut test_result_writes.push(
           database.TestResultWrite(
-            declaration_id: test_db_id,
+            package_id,
+            definition_id: run.test_id,
             profile: database_profile,
-            test_result: own encoded.bytes,
+            test_result: own encoded,
           ),
         )
       }
     }
   } else {
-    report_progress(
-      Progress.Items(
-        activity: "lowering",
-        items: local_backend.lowered_entries().length() - lowered_loaded,
-        stored: Some(lowered_loaded),
-      ),
-    )
+    report_progress(Progress.Building(progress: local_backend.lowering_progress()))
     report_progress(Progress.Step(activity: "running tests", completed: 0, total: 0, stored: Some(tests_loaded)))
     report_progress(Progress.StageEnded)
   }
@@ -1367,8 +949,7 @@ public fn run_tests(
     report_progress: report_progress,
   ) {
     Ok(stats) => stats
-    Err(CodegenStoreError(error)) => return DatabaseTestsOutcome.TestStoreError(own error)
-    Err(CodegenEncodeError(error)) => return DatabaseTestsOutcome.TestEncodeError(own error)
+    Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
   }
 
   if !test_result_writes.is_empty() {
