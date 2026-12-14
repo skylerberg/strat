@@ -1,72 +1,256 @@
 :::::: hero
-::::: hero-title
-# Reliable software, as fast as models can write it
+::::: hero-lead
+<p class="eyebrow">The Strat programming language</p>
 
-<p class="tagline">The Strat programming language</p>
-:::::
+# Verify the signature. Trust the code.
 
-::::: hero-copy
-Strat is a statically verified programming language. Its compiler proves
-every function against its signature, and after an edit it re-checks only what
-the edit invalidates.
+Strat is a statically verified, native programming language with no garbage
+collector and no lifetime annotations. Its compiler proves types, ownership,
+effects, invariants, and resource bounds against each signature in isolation, so
+humans and models can change code fast without auditing every body.
 
 [Get started](#get-started){.button} [Read the guide](/guide.html){.button .secondary}
 
+<p class="hero-meta">Native via C <span>·</span> Z3 proofs <span>·</span> Self-hosted <span>·</span> Linux &amp; macOS</p>
 :::::
 
 ::::: hero-demo
-:::: {.file file="main.strat"}
-``` {.strat .rejected}
-fn midpoint(low: Int32, high: Int32) -> Int32 {
-  (low + high) / 2
+:::: {.file .file-verified file="account.strat" status="Proven"}
+```strat
+use standard.json
+use standard.serialization
+
+type Account(owner: String, balance: Int64)
+  invariant balance >= 0
+  derives Equal, serialization.Deserialize
+
+type ChargeError =
+  | InsufficientFunds
+  derives Equal
+
+fn charge(account: mut Account, amount: Int64) -> Result[Unit, ChargeError]
+  requires amount >= 0
+  ensures match result {
+    Ok(_) => account.balance == old(account.balance) - amount
+    Err(_) => account.balance == old(account.balance)
+  }
+  cost time O(1)
+  cost allocations == 0
+{
+  if amount > account.balance {
+    return Err(ChargeError.InsufficientFunds)
+  }
+  account.balance -= amount
+  Ok(Unit)
+}
+
+test "charge and json.decode preserve the invariant" {
+  var account = Account(owner: "Ada", balance: 100)
+  assert charge(mut account, amount: 40) == Ok(Unit) && account.balance == 60
+  let invalid: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
+  assert invalid.is_err()
 }
 ```
 ::::
 
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[prover.overflow]</span>: possible arithmetic overflow in `low + high` for `Int32`; check with `if` or use a checked operation</span>
-<span class="gutter"> --&gt;</span> main.strat:2:4
-<span class="gutter">  |</span>
-<span class="gutter">2 |</span>   (low + high) / 2
-<span class="gutter">  |</span>    <span class="caret">^^^^^^^^^^</span></code></pre>
-
-This overflow broke the JDK's binary search, [as Joshua Bloch wrote in
-2006](https://research.google/blog/extra-extra-read-all-about-it-nearly-all-binary-searches-and-mergesorts-are-broken/).
-Strat rejects it before the program runs.
+<div class="proof-bar" aria-label="Properties proved by strat check">
+<span class="proof-heading">Proved by strat check</span>
+<ul>
+<li>No underflow</li>
+<li>Balance ≥ 0 in code &amp; JSON</li>
+<li>O(1) time</li>
+<li>0 heap allocations</li>
+<li>Pure &amp; terminating</li>
+</ul>
+</div>
 :::::
 ::::::
 
-::: {#why .thesis}
-## Fast models move the bottleneck
+::::::: {#capabilities .feature}
+:::::: feature-text
+<p class="kicker">Capabilities</p>
 
-When a model writes code in seconds, development time goes to the work after
-the writing: finding bugs, reviewing changes, running tests, building, and
-securing dependencies. Strat is designed to take each of these off the
-critical path. [Read the goals](https://github.com/skylerberg/strat/blob/main/GOALS.md).
+## Every side effect is explicit, swappable, and fenced
 
-<ol class="bottlenecks">
-<li><a href="#bugs"><span>01</span> Bugs</a></li>
-<li><a href="#review"><span>02</span> Review</a></li>
-<li><a href="#tests"><span>03</span> Tests</a></li>
-<li><a href="#builds"><span>04</span> Builds</a></li>
-<li><a href="#security"><span>05</span> Security</a></li>
-</ol>
+Functions declare every effect in `uses`—files, networking, clocks, randomness,
+concurrency, panicking, and non-termination. A function without `uses` is pure
+and terminating.
+
+Tests swap real OS capabilities for in-memory fakes with `provide`, running
+concurrent I/O deterministically without disk, network, or wall clocks.
+`strat test` caches every test that receives no real capability and re-runs it
+only when reachable code changes. Dependencies follow the same rule: each
+`strat.toml` grants exact capabilities, and no tool widens a grant
+automatically.
+::::::
+
+:::::: feature-demo
+::::: {.tabset .code-tabs label="Capability examples"}
+:::: {.tab-panel #cap-io}
+### Deterministic I/O
+
+::: {.file .file-verified file="archive.strat" status="Proven"}
+```strat
+use standard.console
+use standard.files
+use standard.time
+
+fn archive(name: String) -> Result[UInt64, SystemError]
+  uses FileRead, FileWrite, Console, Clock
+{
+  let text = FileRead.read_text(files.Path.new(name))?
+  FileWrite.write_text(files.Path.new("${name}.bak"), contents: text)?
+  Console.print_line("${Clock.now().unix_seconds()} archived ${name}")
+  Ok(text.length())
+}
+
+test "archive runs in memory and caches until its code changes" {
+  var disk = files.MemoryFiles.new()
+    .with_text(files.Path.new("notes.txt"), contents: "hello")
+  var screen = console.CapturedConsole.new()
+  let clock = time.FixedClock(
+    time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000),
+  )
+  let size = provide mut disk, mut screen, clock {
+    archive("notes.txt")
+  }
+  assert size == Ok(5)
+  assert disk.text(files.Path.new("notes.txt.bak")) == Some("hello")
+  assert screen.captured_output() == "1700000000 archived notes.txt\n"
+}
+```
+:::
+::::
+
+:::: {.tab-panel #cap-concurrency}
+### Concurrent tasks
+
+::: {.file .file-verified file="compare.strat" status="Proven"}
+```strat
+use standard.files
+use standard.tasks
+
+fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
+  uses Tasks, FileRead
+{
+  concurrent {
+    let one = FileRead.read_text(files.Path.new(first))?
+    let two = FileRead.read_text(files.Path.new(second))?
+  }
+  Ok(one == two)
+}
+
+test "concurrent reads schedule deterministically from a seed" uses Panic, RunForever {
+  var disk = files.MemoryFiles.new()
+    .with_text(files.Path.new("a.txt"), contents: "strat")
+    .with_text(files.Path.new("b.txt"), contents: "strat")
+  let equal = provide mut disk, tasks.SeededTasks.new(1) {
+    same_contents("a.txt", second: "b.txt")
+  }
+  assert equal == Ok(true)
+}
+```
+:::
+::::
+
+:::: {.tab-panel #cap-fence}
+### Fenced dependency
+
+::: {.file file="app/strat.toml"}
+```toml
+[package]
+name = "app"
+strat = "0.1"
+
+[dependencies]
+pretty = []
+```
 :::
 
-:::::: {#bugs .feature .stacked}
+::: {.file .file-rejected file="app/main.strat" status="Rejected"}
+``` {.strat .rejected}
+use pretty
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Console, NetworkClient
+{
+  Console.print_line(pretty.indent("hello"))
+  ExitCode.success
+}
+```
+:::
+
+<pre class="terminal"><code><span class="prompt">strat check</span>
+<span class="message"><span class="error">error[capabilities.not_granted]</span>: package `pretty` is not granted capability `NetworkClient` required by `pretty.indent`; add "NetworkClient" to `pretty` in `strat.toml`</span>
+<span class="gutter"> --&gt;</span> app/main.strat:6:22
+<span class="gutter">  |</span>
+<span class="gutter">6 |</span>   Console.print_line(pretty.indent("hello"))
+<span class="gutter">  |</span>                      <span class="caret">^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
+::::
+:::::
+::::::
+:::::::
+
+:::::: {#incremental .feature .flip}
 ::::: feature-text
-<p class="kicker"><span>01</span> Bugs</p>
+<p class="kicker">Incremental verification</p>
 
-## Rejected before the program runs
+## Edit one function. Re-prove one function.
 
-`strat check` proves that no integer overflows, no index is out of bounds, no
-value is used after it moves, no two concurrent branches race, every call
-meets its callee's precondition, and every function terminates. Each program
-below is one that it rejects.
+Callers depend only on signatures, never bodies. Editing a body leaves every
+other definition's checks and proofs intact, so two developers or agents editing
+different bodies cannot break each other's proofs.
+
+Strat keeps parses, interfaces, MIR, proofs, and deterministic test results in
+one SQLite code database shared across checkouts, beside a shared C object
+cache. In `strat-lint` and its dependencies (17,007 definitions), renaming a
+variable in one function re-proves that single definition in 8ms and finishes in
+716ms.
 :::::
 
-::::: gallery
-:::: case
+::::: feature-demo
+<pre class="terminal table"><code><span class="prompt">git diff --stat</span>
+ tools/strat-lint/lints/large_type.strat | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+<span class="prompt">strat check -C tools/strat-lint</span>
+┌────────────────────────────────────────┬─────────────┬──────────┬──────────┐
+│ step                                   │    computed │   stored │     time │
+├────────────────────────────────────────┼─────────────┼──────────┼──────────┤
+│ parsing                                │          <span class="computed">66</span> │      <span class="stored">522</span> │    104ms │
+│ syncing code database                  │             │          │    102ms │
+│ loading interfaces                     │             │          │     19ms │
+│ resolving names                        │           <span class="computed">1</span> │    <span class="stored">17698</span> │     28µs │
+│ storing resolutions                    │             │          │    328µs │
+│ elaborating interfaces                 │           0 │    <span class="stored">17699</span> │      0µs │
+│ listing unchecked definitions          │             │          │    182ms │
+<span class="row-highlight">│ checking bodies                        │           <span class="computed">1</span> │    <span class="stored">17006</span> │    500µs │</span>
+<span class="row-highlight">│ building MIR                           │           <span class="computed">1</span> │    <span class="stored">17006</span> │     67µs │</span>
+<span class="row-highlight">│ checking ownership                     │           <span class="computed">1</span> │    <span class="stored">17006</span> │    126µs │</span>
+│ storing MIR                            │             │          │     33ms │
+│ loading proofs                         │             │          │    163ms │
+│ grouping recursion and deciding termin │             │          │     13ms │
+<span class="row-highlight">│ proving                                │           <span class="computed">1</span> │    <span class="stored">17006</span> │      8ms │</span>
+│ storing proofs                         │             │          │    444µs │
+└────────────────────────────────────────┴─────────────┴──────────┴──────────┘
+<span class="pass">finished in 716ms</span></code></pre>
+:::::
+::::::
+
+:::::: {#diagnostics .feature .stacked}
+::::: feature-text
+<p class="kicker">Compile-time diagnostics</p>
+
+## Entire classes of bugs become compiler errors
+
+`strat check` rules out overflow, out-of-bounds indexing, broken invariants,
+use-after-move, data races, unmet preconditions, undeclared effects, and
+non-termination before a binary ever runs. Prototyping or scripting? Add
+`uses Panic` to defer bounds and overflow proofs—the signature still makes every
+possible crash explicit.
+:::::
+
+::::: {.tabset .gallery label="Programs that strat check rejects"}
+:::: {.tab-panel .case #bug-bounds}
 ### Out of bounds
 
 ``` {.strat .rejected}
@@ -85,30 +269,27 @@ fn last(values: List[Int64]) -> Int64
 <span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
 ::::
 
-:::: case
-### Unmet precondition
+:::: {.tab-panel .case #bug-invariant}
+### Broken invariant
 
 ``` {.strat .rejected}
-fn average(total: UInt64, count: UInt64) -> UInt64
-  requires count > 0
-{
-  total / count
-}
+type Percent(value: UInt8)
+  invariant value <= 100
 
-fn mean_score(total: UInt64, players: UInt64) -> UInt64 {
-  average(total, count: players)
+fn discount(rate: UInt8) -> Percent {
+  Percent(rate)
 }
 ```
 
 <pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[prover.requires]</span>: precondition `count > 0` may not hold for this call to `average`</span>
-<span class="gutter"> --&gt;</span> main.strat:8:3
+<span class="message"><span class="error">error[prover.invariant]</span>: invariant of `Percent` may not hold for constructed value</span>
+<span class="gutter"> --&gt;</span> main.strat:5:3
 <span class="gutter">  |</span>
-<span class="gutter">8 |</span>   average(total, count: players)
-<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
+<span class="gutter">5 |</span>   Percent(rate)
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^</span></code></pre>
 ::::
 
-:::: case
+:::: {.tab-panel .case #bug-move}
 ### Use after move
 
 ``` {.strat .rejected}
@@ -131,7 +312,7 @@ fn record(log: mut List[String], entry: own String) -> UInt64 {
 <span class="gutter">  |</span>                    <span class="secondary">-----</span></code></pre>
 ::::
 
-:::: case
+:::: {.tab-panel .case #bug-race}
 ### Data race
 
 ``` {.strat .rejected}
@@ -153,7 +334,7 @@ fn tally(counts: mut List[Int64])
 <span class="gutter">  |</span>         <span class="caret">^^^^^^</span></code></pre>
 ::::
 
-:::: case
+:::: {.tab-panel .case #bug-effect}
 ### Undeclared effect
 
 ``` {.strat .rejected}
@@ -173,248 +354,44 @@ fn greeting(name: String) -> String {
 :::::
 ::::::
 
-:::::: {#review .feature}
-::::: feature-text
-<p class="kicker"><span>02</span> Review</p>
-
-## Review the signature, not the body
-
-A signature states a function's types, effects, contract, and cost, and
-`strat check` proves the body against it. Callers rely on the signature alone,
-so an edit to a body never breaks a caller, and two agents that edit different
-bodies cannot break each other's proofs.
-
-- `requires` is proven at every call site.
-- `ensures` is proven from the body and its loop invariant.
-- `cost time O(values.length())` bounds the running time by the length of the
-  list.
-- `cost allocations == 0` proves that the body never allocates on the heap.
-:::::
-
-::::: feature-demo
-:::: {.file file="main.strat"}
-```strat
-fn largest(values: List[Int64]) -> Int64
-  requires !values.is_empty()
-  ensures forall index in 0..values.length() => values[index] <= result
-  cost time O(values.length())
-  cost allocations == 0
-{
-  var best = values[0]
-  for index in 0..values.length()
-    invariant forall earlier in 0..index => values[earlier] <= best
-  {
-    if values[index] > best {
-      best = values[index]
-    }
-  }
-  best
-}
-
-test "largest finds the maximum" {
-  assert largest([3, 9, 4]) == 9
-}
-```
-::::
-:::::
-::::::
-
-:::::: {#tests .feature .flip}
-::::: feature-text
-<p class="kicker"><span>03</span> Tests</p>
-
-## Deterministic tests, cached until their code changes
-
-A signature declares every effect of its function with `uses`. Here `archive`
-may read files, write files, and print, and nothing else. A test provides
-in-memory implementations with `provide`, so it runs without a disk, a
-network, or a clock, and it gives the same result every time.
-
-`strat test` caches a test that receives no real capability, and it runs the
-test again only when the code that the test reaches changes.
-`simulation.World` extends the same idea to whole programs: it simulates
-files, networking, processes, and clocks from a seed.
-:::::
-
-::::: feature-demo
-:::: {.file file="main.strat"}
-```strat
-use standard.console
-use standard.files
-
-fn archive(name: String) -> Result[UInt64, SystemError]
-  uses FileRead, FileWrite, Console
-{
-  let text = FileRead.read_text(files.Path.new(name))?
-  FileWrite.write_text(files.Path.new("${name}.bak"), contents: text)?
-  Console.print_line("archived ${name}")
-  Ok(text.length())
-}
-
-test "archive copies the file and reports it" {
-  var disk = files.MemoryFiles.new()
-    .with_text(files.Path.new("notes.txt"), contents: "hello")
-  var screen = console.CapturedConsole.new()
-  let size = provide mut disk, mut screen {
-    archive("notes.txt")
-  }
-  assert size == Ok(5)
-  assert disk.text(files.Path.new("notes.txt.bak")) == Some("hello")
-  assert screen.captured_output() == "archived notes.txt\n"
-}
-```
-::::
-:::::
-::::::
-
-:::::: {#builds .feature}
-::::: feature-text
-<p class="kicker"><span>04</span> Builds</p>
-
-## Checking a change costs O(change)
-
-Strat stores parses, interfaces, checked bodies, and proofs in a code
-database that every checkout of a project shares. Callers depend only on
-signatures, so an edit to a body leaves the checks and proofs of every other
-definition valid.
-
-`strat-lint`, a linter written in Strat, and the packages that it depends on
-hold 17,007 definitions. After a variable is renamed in one function,
-`strat check` re-checks and re-proves that function alone and finishes in
-under a second.
-:::::
-
-::::: feature-demo
-<pre class="terminal table"><code><span class="prompt">git diff --stat</span>
- tools/strat-lint/lints/large_type.strat | 6 +++---
- 1 file changed, 3 insertions(+), 3 deletions(-)
-<span class="prompt">strat check -C tools/strat-lint</span>
-┌────────────────────────────────────────┬─────────────┬──────────┬──────────┐
-│ step                                   │    computed │   stored │     time │
-├────────────────────────────────────────┼─────────────┼──────────┼──────────┤
-│ parsing                                │          <span class="computed">66</span> │      <span class="stored">522</span> │    104ms │
-│ syncing code database                  │             │          │    102ms │
-│ loading interfaces                     │             │          │     19ms │
-│ resolving names                        │           <span class="computed">1</span> │    <span class="stored">17698</span> │     28µs │
-│ storing resolutions                    │             │          │    328µs │
-│ elaborating interfaces                 │           0 │    <span class="stored">17699</span> │      0µs │
-│ listing unchecked definitions          │             │          │    182ms │
-│ checking bodies                        │           <span class="computed">1</span> │    <span class="stored">17006</span> │    500µs │
-│ building MIR                           │           <span class="computed">1</span> │    <span class="stored">17006</span> │     67µs │
-│ checking ownership                     │           <span class="computed">1</span> │    <span class="stored">17006</span> │    126µs │
-│ storing MIR                            │             │          │     33ms │
-│ loading proofs                         │             │          │    163ms │
-│ grouping recursion and deciding termin │             │          │     13ms │
-│ proving                                │           <span class="computed">1</span> │    <span class="stored">17006</span> │      8ms │
-│ storing proofs                         │             │          │    444µs │
-└────────────────────────────────────────┴─────────────┴──────────┴──────────┘
-finished in 716ms</code></pre>
-:::::
-::::::
-
-:::::: {#security .feature .flip}
-::::: feature-text
-<p class="kicker"><span>05</span> Security</p>
-
-## Every effect declared, every dependency fenced
-
-A function can perform only the effects that its `uses` clause lists, so code
-cannot reach the file system or the network unannounced. A package manifest
-grants each dependency the exact capabilities that it may use, and no tool
-widens a grant automatically.
-
-Here the program uses the network itself, but its manifest grants the
-formatting package `pretty` nothing. A call that would let `pretty` reach the
-network does not compile.
-:::::
-
-::::: feature-demo
-:::: {.file file="app/strat.toml"}
-```toml
-[package]
-name = "app"
-strat = "0.1"
-
-[dependencies]
-pretty = []
-```
-::::
-
-:::: {.file file="app/main.strat"}
-``` {.strat .rejected}
-use pretty
-
-fn main(arguments: List[String]) -> ExitCode
-  uses Console, NetworkClient
-{
-  Console.print_line(pretty.indent("hello"))
-  ExitCode.success
-}
-```
-::::
-
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[capabilities.not_granted]</span>: package `pretty` is not granted capability `NetworkClient` required by `pretty.indent`; add "NetworkClient" to `pretty` in `strat.toml`</span>
-<span class="gutter"> --&gt;</span> app/main.strat:6:22
-<span class="gutter">  |</span>
-<span class="gutter">6 |</span>   Console.print_line(pretty.indent("hello"))
-<span class="gutter">  |</span>                      <span class="caret">^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
-:::::
-::::::
-
 ::::: {#written-in-strat .proof}
-## Strat is written in Strat
+<p class="kicker">Self-hosted</p>
 
-The compiler compiles itself, and the standard library ships what most
-programs need, so fewer third-party packages enter the supply chain. CI proves
-both on every change.
+## Built to ship real software
+
+Strat compiles through C to native binaries with deterministic deallocation,
+`view` borrows, and call-site `mut` and `own`—no garbage collector and no
+lifetime annotations. The compiler is written in Strat, compiles itself, and
+proves both itself and its standard library in CI on every change.
 
 <dl class="stats">
 <div><dt>180,000+</dt><dd>lines in the compiler</dd></div>
 <div><dt>85,000+</dt><dd>lines in the standard library</dd></div>
-<div><dt>5,700+</dt><dd>tests</dd></div>
+<div><dt>5,900+</dt><dd>automated tests</dd></div>
 </dl>
 
-<ul class="modules" aria-label="Modules of the standard library">
-<li>http</li>
-<li>tls</li>
-<li>x509</li>
-<li>cryptography</li>
-<li>password</li>
-<li>jwt</li>
-<li>json</li>
-<li>toml</li>
-<li>csv</li>
-<li>regex</li>
-<li>html</li>
-<li>url</li>
-<li>network</li>
-<li>processes</li>
-<li>tasks</li>
-<li>time</li>
-<li>unicode</li>
-<li>compression</li>
-<li>collections</li>
-<li>math</li>
-<li>graph</li>
-<li>log</li>
-<li>metrics</li>
-<li>trace</li>
-<li>simulation</li>
-</ul>
+<dl class="stdlib-list" aria-label="Standard library highlights">
+<div><dt>Web &amp; Network</dt><dd><code>http</code> <code>tls</code> <code>network</code> <code>url</code> <code>html</code> <code>mail</code></dd></div>
+<div><dt>Data &amp; Text</dt><dd><code>json</code> <code>toml</code> <code>csv</code> <code>binary</code> <code>regex</code> <code>unicode</code> <code>compression</code></dd></div>
+<div><dt>Security</dt><dd><code>cryptography</code> <code>x509</code> <code>jwk</code> <code>jwt</code> <code>password</code> <code>otp</code></dd></div>
+<div><dt>Concurrency &amp; Systems</dt><dd><code>tasks</code> <code>simulation</code> <code>files</code> <code>processes</code> <code>time</code> <code>random</code></dd></div>
+<div><dt>Toolchain</dt><dd><code>strat check</code> <code>strat test</code> <code>strat build</code> <code>strat-show</code> <code>strat-lint</code> <code>strat-format</code> <code>strat-diff</code></dd></div>
+</dl>
 :::::
 
-::::: {#get-started .start}
-## Get started
+:::::: {#get-started .start}
+::::: start-lead
+<p class="kicker">Get started</p>
+
+## Run your first verified program
 
 ``` {.sh .command}
 curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh
 ```
 
-`install.sh` downloads the latest release, checks the archive against the
-release's `SHA256SUMS`, and installs the compiler as `~/.strat/bin/strat`.
-Releases are built for Linux on x86-64 and macOS on ARM64. The compiler builds
-programs with `clang` or `cc` and proves them with Z3 5.3.3.
+`install.sh` downloads the latest release, verifies the archive against
+`SHA256SUMS`, and installs `~/.strat/bin/strat` for Linux on x86-64 and macOS on
+ARM64. Programs compile with `clang` or `cc` and prove with Z3 5.3.3.
 
 ``` {.sh .commands}
 strat new hello
@@ -422,8 +399,30 @@ cd hello
 strat run
 ```
 
-Strat is young. The language and its standard library still change between
+Strat is pre-1.0. The language and standard library still change between
 releases, which ship often.
 
-[Read the guide](/guide.html){.button} [Browse the releases](https://github.com/skylerberg/strat/releases){.button .secondary}
+[Read the guide](/guide.html){.button} [Read the goals](https://github.com/skylerberg/strat/blob/main/GOALS.md){.button .secondary}
 :::::
+
+::::: start-preview
+:::: {.file file="hello/strat.toml"}
+```toml
+[package]
+name = "hello"
+strat = "0.1"
+```
+::::
+
+:::: {.file .file-verified file="hello/main.strat" status="Generated"}
+```strat
+fn main(arguments: List[String]) -> ExitCode
+  uses Console
+{
+  Console.print_line("Hello, world!")
+  ExitCode.success
+}
+```
+::::
+:::::
+::::::
