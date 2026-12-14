@@ -1518,11 +1518,18 @@ zero byte so every successful decode advances the cursor.
 
 `binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
 The reader and writer must agree on the schema, including field and variant
-order. A derived binary decoder can check a list field for nonemptiness
-(`!items.is_empty()`) or a minimum length (`items.length() >= 2`) before
-construction. A variant can impose either check in a `match self` invariant.
-Other invariants require an explicit implementation of `binary.Decodable`
-that checks the invariant before construction.
+order.
+
+A derived `binary.Decodable` or `serialization.Deserialize` checks the type's
+invariants on the decoded fields before it constructs the value. A violated
+invariant is an error: `binary.DecodeError.InvalidValue`, or a
+`serialization.Error` at the value's path. The check runs each invariant as
+code, so an invariant that calls a `proof fn`, quantifies over a type, or may
+overflow at runtime fails to check in the derived decoder. A record's
+invariant may name a field bare or as `self.field`, and a sum's invariant may
+`match self` over variant patterns. The derive rejects any other use of
+`self`. A decoder that checks more than the invariants state is an explicit
+`impl`.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
@@ -1535,6 +1542,10 @@ use standard.serialization
 
 type Account(owner: String, balance: Int64)
   derives Equal, serialization.Serialize, serialization.Deserialize
+
+type Interval(low: Int64, high: Int64)
+  derives Equal, serialization.Serialize, serialization.Deserialize
+  invariant low <= high
 
 type Cents(amount: Int64)
   derives Equal, Hash, Ordered
@@ -1560,6 +1571,8 @@ test "deriving and custom operators" {
   let account = Account(owner: "Ada", balance: 10)
   let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
   assert decoded == Ok(own account)
+  let reversed: Result[Interval, json.Error] = json.decode("{\"low\": 2, \"high\": 1}")
+  assert reversed is Err(_)
   assert Cents(250) + Cents(100) == Cents(350) && Cents(1) < Cents(2)
 }
 ```

@@ -105,17 +105,18 @@ fn make_ensures_identical(
 fn make_method(
   resolve_type: (fn(syntax.NamePath) -> Option[path.ItemPath] uses generic Granted modifies captures),
   type_parameters: List[String],
+  original: source.Positions,
   entry_span: source.Span,
   type_path: path.ItemPath,
   generics: List[syntax.Node[syntax.GenericParameter]],
   shape: Shape,
   derived_method: DerivedMethod,
-  checks: List[LengthCheck],
+  has_invariant: Bool,
   records: List[GenericRecord],
 ) -> (syntax.Node[syntax.ImplMember], source.Positions)
-  uses generic Granted
+  uses Panic, generic Granted
 {
-  var writer = make_writer(entry_span)
+  var writer = make_writer(original, entry_span)
   let is_empty_body = shape is NoBody
   let member = match derived_method {
     EqualEqual => {
@@ -361,18 +362,9 @@ fn make_method(
       let body = if is_empty_body {
         None
       } else if binary {
-        Some(build_decode_body(resolve_type, type_parameters, type_path, generics, shape, checks, records, mut writer))
+        Some(build_decode_body(resolve_type, type_parameters, type_path, generics, shape, has_invariant, records, mut writer))
       } else {
-        Some(
-          build_deserialize_body(
-            resolve_type,
-            type_parameters,
-            type_path,
-            generics,
-            shape,
-            mut writer,
-          ),
-        )
+        Some(build_deserialize_body(resolve_type, type_parameters, type_path, generics, shape, has_invariant, mut writer))
       }
       syntax.ImplMember.Method(own signature, own body)
     }
@@ -387,18 +379,19 @@ fn make_method(
 fn make_impl(
   resolve_type: (fn(syntax.NamePath) -> Option[path.ItemPath] uses generic Granted modifies captures),
   type_parameters: List[String],
+  original: source.Positions,
   entry_span: source.Span,
   trait_path: path.ItemPath,
   type_path: path.ItemPath,
   generics: List[syntax.Node[syntax.GenericParameter]],
   shape: Shape,
   kind: DeriveKind,
-  checks: List[LengthCheck],
+  has_invariant: Bool,
   records: List[GenericRecord],
 ) -> (syntax.Node[syntax.Definition], syntax.DefinitionPositions)
-  uses generic Granted
+  uses Panic, generic Granted
 {
-  var writer = make_writer(entry_span)
+  var writer = make_writer(original, entry_span)
   var impl_generics: List[syntax.Node[syntax.GenericParameter]] = []
   for parameter in generics {
     mut impl_generics.push(
@@ -414,12 +407,13 @@ fn make_impl(
     let member, positions = make_method(
       resolve_type,
       type_parameters,
+      original,
       entry_span,
       type_path,
       generics,
       shape,
       derived_method,
-      checks,
+      has_invariant,
       records,
     )
     mut members.push(own member)
@@ -427,7 +421,7 @@ fn make_impl(
   }
   if kind is Encode {
     for encode_law in [EncodeLaw.Injective, EncodeLaw.PrefixFree] {
-      if make_encode_law_proof(entry_span, shape, encode_law) is Some((law_proof, positions)) {
+      if make_encode_law_proof(original, entry_span, shape, encode_law) is Some((law_proof, positions)) {
         mut members.push(own law_proof)
         mut method_positions.push(own positions)
       }
@@ -450,11 +444,12 @@ fn make_impl(
 type EncodeLaw = Injective | PrefixFree
 
 fn make_encode_law_proof(
+  original: source.Positions,
   entry_span: source.Span,
   shape: Shape,
   proved_law: EncodeLaw,
 ) -> Option[(syntax.Node[syntax.ImplMember], source.Positions)] {
-  var writer = make_writer(entry_span)
+  var writer = make_writer(original, entry_span)
   let statements = build_encoding_law_proof(proved_law, shape, mut writer)
   if statements.is_empty() {
     return None
@@ -537,12 +532,29 @@ internal fn expand(
           && !is_written_impl(written_impls, trait_path, type_path)
       })
       let is_sum = body is Variants(_)
-      let has_invariants = clauses.any(fn(clause) { clause.syntax is TypeInvariant(_) })
       let shape = extract_shape(body)
-      let checks = decoder_checks(clauses, shape, resolve_type)
+      let invariants: List[syntax.Node[syntax.Expression]] = clauses.filter_map(fn(clause) {
+        match clause.syntax {
+          TypeInvariant(value) => Some(value.copy())
+          Derives(_) | Potential(_) => None
+        }
+      })
+      let decoder_entry = entries.find(fn(entry) {
+        entry.target is Some(trait_path) && find_derive_kind(trait_path) is Some(Decodable | Deserialize)
+      })
+      let decoder_span = match decoder_entry {
+        Some(entry) => Some(positions.locate(entry.written.id))
+        None => None
+      }
+      let constructors = match decoder_span {
+        Some(span) => make_checked_constructors(positions, span, type_path, generics, shape, invariants)
+        None => Constructors(definitions: [], untranslatable: [])
+      }
       var seen: List[path.ItemPath] = []
       var definitions: List[(syntax.Node[syntax.Definition], syntax.DefinitionPositions)] = []
       var rejections: List[front_diagnostics.DeriveDiagnostic] = []
+      var is_decoded = false
+      var is_deserialized = false
       for entry in entries {
         let origin = entry.written.id
         let shown = names.cover_path(entry.written.syntax.path)
@@ -569,9 +581,9 @@ internal fn expand(
                 Some(kind) => {
                   if kind is Default && is_sum {
                     mut rejections.push(front_diagnostics.DeriveDiagnostic.DefaultOfSum(origin))
-                  } else if (kind is Deserialize && has_invariants) || (kind is Decodable && checks is None) {
+                  } else if kind is Deserialize | Decodable && constructors.untranslatable.first() is Some(self_use) {
                     mut rejections.push(
-                      front_diagnostics.DeriveDiagnostic.DeserializeWithInvariant(origin, written: own shown),
+                      front_diagnostics.DeriveDiagnostic.UntranslatableInvariant(origin: self_use, written: own shown),
                     )
                   } else if is_written_impl(written_impls, trait_path, type_path) {
                     mut rejections.push(
@@ -590,13 +602,14 @@ internal fn expand(
                         make_impl(
                           resolve_type,
                           type_parameters,
+                          positions,
                           positions.locate(origin),
                           encode_path,
                           type_path,
                           generics,
                           shape,
                           DeriveKind.Encode,
-                          checks: [],
+                          has_invariant: false,
                           records: [],
                         ),
                       )
@@ -605,16 +618,19 @@ internal fn expand(
                       make_impl(
                         resolve_type,
                         type_parameters,
+                        positions,
                         positions.locate(origin),
                         trait_path,
                         type_path,
                         generics,
                         shape,
                         kind,
-                        checks: checks.copy().unwrap_or([]),
+                        has_invariant: !invariants.is_empty(),
                         records: records,
                       ),
                     )
+                    is_decoded = is_decoded || kind is Decodable | Deserialize
+                    is_deserialized = is_deserialized || kind is Deserialize
                   }
                 }
               }
@@ -622,6 +638,12 @@ internal fn expand(
             mut seen.push(trait_path.copy())
           }
         }
+      }
+      if is_decoded {
+        mut definitions.append(own constructors.definitions)
+      }
+      if is_deserialized && decoder_span is Some(span) {
+        mut definitions.append(make_default_functions(positions, span, type_path, generics, shape))
       }
       Expansion(own definitions, rejections: own rejections)
     }
