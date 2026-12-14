@@ -228,22 +228,34 @@ another SDK is reused.
 
 ## The code database
 
-`strat` keeps its results in one SQLite database for each user:
-`~/Library/Application Support/strat/code.sqlite` on macOS, and
-`strat/code.sqlite` under `$XDG_DATA_HOME`, else under `~/.local/share`, on
-Linux. `STRAT_DATABASE` names another file. Every checkout and worktree
-shares the database.
+`strat` keeps its results in one SQLite database for each user, in
+`~/Library/Application Support/strat/` on macOS, and in `strat/` under
+`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. The file is named
+after the schema, `code-<digest>.sqlite`, so a change to the schema starts
+a new database. `STRAT_DATABASE` names another file. Every checkout and
+worktree shares the database.
 
-| Results of | Keyed by |
-|---|---|
-| The standard library | The compiler version, the library's source, and whether a check of the source or an import of the release's archive stored it |
-| Any other package | The compiler version, the project's root, and the package's name |
+The database stores the results of each package in a row of one of two
+kinds:
+
+| Row | Keyed by | Reused by |
+|---|---|---|
+| Shared | The compiler version, the package's source, the rows of its dependencies, and whether a check of the source or an import of the release's archive stored it | Every project whose package has that content |
+| Local | The compiler version, the project's root, and the package's name | Its project, which edits it in place |
+
+A local row becomes shared when a second project checks the same content.
+When a project edits a package that it has no local row for, `strat` forks
+the stored row of the package that shares the most files with the new
+source and was checked against the same versions of its dependencies. The
+check then invalidates only the declarations that depend on the edit. A new
+worktree therefore reuses the main checkout's results for the packages that
+it edits and for their dependents. A package that shares no file with any
+stored row of its name, such as an edited one-file package, starts from
+scratch, and so does every package that depends on it.
 
 The compiler version is the path, size, and modification time of the
-`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. A new
-worktree therefore reuses the standard library's results but checks and
-proves its own packages from scratch, and an upgraded compiler starts every
-package from scratch.
+`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
+compiler starts every package from scratch.
 
 `STRAT_QUERY_LOG` names a file, relative to the working directory, to which
 `strat` appends a line for each statement that it runs against the code
