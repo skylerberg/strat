@@ -6,18 +6,14 @@ These rules apply to everything written in this repository: identifiers,
 error messages, documents, commit messages, and pull request descriptions.
 
 Do not write comments, in code or in any other tracked file. Nothing
-checks a comment against the code, so a comment goes stale. State a
-reason, an invariant, or a pitfall in a name, in code that cannot be
-misused, or in a test named after the failure it prevents.
+checks a comment against the code, so a comment goes stale. Instead make the
+code readable without the need of comments.
 
-The reader is a compiler engineer, human or agent. Write what you would say
-to one aloud. Clear writing here means precise terms and direct sentences.
-It does not mean everyday vocabulary.
+This is compiler engineer and you should assume familiarity with compiler and
+programming language theory topics.
 
 1. **Use the standard term.** If compilers, type systems, or programming
-   languages have a name for a thing, use the name. Do not describe the
-   thing instead. A reader can look up a term. A description has to be
-   decoded every time it appears.
+   languages have a name for a thing, use the name.
 
    | Do not write | Write |
    |---|---|
@@ -47,32 +43,11 @@ It does not mean everyday vocabulary.
    defines. Do not coin more terms. If a new concept needs a name,
    define the name once, where the concept is introduced.
 
-3. **Name the failure that a rule prevents.** Write "this prevents a use
-   after free", "a data race", "a deadlock", or "a dangling view". Do not
-   only restate the rule in the checker's terms.
-
-4. **State the change with its verb.** A commit title and the first
-   sentence of a pull request start with Fix, Add, Remove, Rename, Reject,
-   Allow, Move, or Split, followed by the thing changed under its real name.
-   - Write "Reject match guards that mutate the scrutinee", not "Lend what
-     a match matches while a guard is evaluated".
-   - Write "Renamed `a` to `b`", not "`a` is `b`".
-
-5. **Put one idea in a sentence, subject first.** If a sentence has two
+3. **Put one idea in a sentence, subject first.** If a sentence has two
    "what …" or "that …" clauses, find the term that replaces one of them.
    Give every pronoun an antecedent in the same sentence or the one before.
 
-6. **Use a table for a mapping.** Renames, before-and-after behavior, and
-   comparisons of options are tables. A heading is a label, such as
-   "Renamed diagnostic codes", not a sentence.
-
-7. **Name an identifier after what it is.** Prefer the standard noun:
-   `scrutinee`, `callee`, `enclosing_loops`, `scope_end`, `may_alias`.
-   A diagnostic code names the error: `ownership.data_race`, not
-   `ownership.parallel_conflict`. A boolean reads as a predicate:
-   `is_zero_size`, `has_break`, `may_fork`, not `zero_size` or `at_once`.
-
-   Do not use a placeholder name. A placeholder says that a value was
+4. Do not use a placeholder name. A placeholder says that a value was
    produced, not what the value is, so it fits every binding and spreads
    from one function to the next. These are placeholders:
 
@@ -86,12 +61,8 @@ It does not mean everyday vocabulary.
    | `within` | `with_scope`, `is_inside`, `in_range`, `parent` |
    | `around`, `turns`, `go`, `aux` | the noun or verb for what it is, such as `scope_depth` or `scan` |
 
-   A word on this list is fine as part of a longer name that says what the
-   value is, such as `found_type` against `expected_type`.
-
    Do not use a letter where the value has a name: write `builder`, not
-   `b`; `cache`, not `t`. A letter in place of a name says nothing about
-   the value, and the next author copies it.
+   `b`; `cache`, not `t`.
 
    A letter is the right name where it is the convention, and a longer
    name would read worse:
@@ -103,22 +74,12 @@ It does not mean everyday vocabulary.
    | A name a published specification gives, so the code reads against it | SHA-2's `a` to `h` |
    | A test's program, where the name stands for nothing | `fn f(x: Int64)` |
 
-   Rename for the reader, not for the rule: a new name must say more than
-   the letter did.
-
-8. **Do not copy the style of existing text.** Much of this repository
-   describes around standard terms in everyday words. Fix that text; do not
-   match it. When you edit a file, fix the vague names and roundabout
-   sentences in the part you touch.
-
-Before you commit, reread what you wrote against rules 1 to 7.
-
 ## The compiler
 
 The compiler is written in Strat, in `strat/`, and compiles
 itself. `install.sh` installs its latest release, and
 [README.md](README.md) says how the release builds the compiler of a
-checkout.
+checkout. After cutting a release you should install it locally.
 
 ## Writing tests
 
@@ -128,29 +89,14 @@ the tools.
 - **A test states one claim.** It gives a small input and asserts exact
   facts about the result, such as the tokens or a diagnostic's code and
   position. Its name names the behavior it covers.
-- **A test is fast and deterministic.** It uses no randomness, no large
-  input, and no cases generated by combining options, so every suite can
-  run on every change. 
-- **A test compares no golden file.** A golden file holds a whole dump of
-  output, so its test fails when any part of the dump changes and never
-  says which fact it meant to check.
+- **A test is fast and deterministic.** No randomness, no large inputs,
+  and no cases generated by combining options.
+- **No golden files.** A golden file holds a whole dump of output, so
+  its test fails when any part of the dump changes. Instead test the property
+  the test asserts directly.
 - **Fuzzers and benchmarks are tools, not tests.** They go in
   `tools/`, and they run by hand. Each problem that a fuzzer finds
-  becomes a focused test.
-- **A test of a Strat module is in the module.** It goes in a file of the
-  module's directory whose name ends in `.tests.strat`, such as
-  `standard/http/hpack/hpack.tests.strat` or
-  `strat/lexer/lexer.tests.strat`. A test file is a file of its
-  module, so its tests can call the module's private definitions, and the
-  module exports no definition only for its tests.
-- **A test file shares its module's namespace.** A helper's name must not
-  repeat a definition of the module: the parser defines `parse_body`, so
-  the parser's tests parse statements with `parse_in_function`. A helper
-  that several test files call is defined once, in the test file named
-  after the module, such as `exchange` in `standard/http/http.tests.strat`.
-- **`strat test` caches a deterministic test.** A test that declares at
-  most `Panic` and `RunForever` keeps its result until the code it reaches
-  changes. A test that declares any other capability runs every time.
+  becomes a focused test. Do not fuzz unless you are asked to directly.
 
 ### Tests of the compiler
 
@@ -212,12 +158,11 @@ the tools.
 
 ## Running tests
 
-CI is the full gate. It builds the compiler of the pull request merged
-with `main` from the latest release. With that compiler it proves the
-standard library and the compiler, and runs the tests of the standard
-library, the compiler, the probes, and the tools. It checks, proves, and
-tests each `strat` block of the Markdown documents at the root of the
-repository as a package of its own. Do not repeat it on the development
+CI is the full gate. It builds the compiler with the latest release. With that
+compiler it proves the standard library and the compiler, and runs the tests of
+the standard library, the compiler, the probes, and the tools. It checks,
+proves, and tests each `strat` block of the Markdown documents at the root of
+the repository as a package of its own. Do not repeat it on the development
 machine, which every session shares.
 
 Before you push, run only these, from the root of the repository, with the
@@ -311,11 +256,8 @@ to them and we must not introduce new god objects.
 
 ## Crash messages
 
-A crash message shows what is already in scope. Never add a parameter, a
-field, or a lookup to a function so that its crash message can show
-more: the message then shapes the signature of every caller. Where no
-declaration table is in scope, name a definition by its ID, and render a
-type with `types.show_unnamed` or an item with `lowered.show_item_unnamed`.
+Never add a parameter, a field, or a lookup to a function so that its crash
+message can show more: the message then shapes the signature of every caller.
 
 ## Circumventing the proof checker and capability system
 

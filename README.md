@@ -64,6 +64,7 @@ CI builds the compiler the same way, from the latest release.
 | `tools/strat-format/` | Formats Strat source |
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-proofs/` | Inspects the work of the prover |
+| `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `install.sh` | Installs a release |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |

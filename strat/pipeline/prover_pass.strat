@@ -2,6 +2,7 @@ use database
 use evaluator
 use mir.mir
 use packages.project_diagnostics
+use prover.call_edges
 use prover.core
 use prover.diagnostics
 use prover.ir
@@ -9,7 +10,6 @@ use prover.lowering
 use prover.reachable
 use prover.size_change
 use prover.solver
-use prover.tree
 use standard.sqlite
 use standard.tasks
 use standard_library.intrinsic
@@ -22,7 +22,7 @@ use type_checker.resolve
 let channel_depth_per_worker: UInt64 = 2
 
 type ProofClosure(
-  tree_table: tree.TreeTable,
+  core_table: type_core.CoreTable,
   graph: reachable.DependencyGraph,
   disjoint_pairs: Map[names.DefinitionId, List[type_core.DisjointPair]],
   evaluations: List[ir.Evaluation],
@@ -37,78 +37,57 @@ fn list_proof_roots(
   roots
 }
 
-fn lower_contract_in_pipeline(
+fn check_definition_into_core_table(
   interface_table: interface.InterfaceTable,
   package_graph: names.PackageGraph,
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   default_table: names.DefaultTable,
-  tree_table: mut tree.TreeTable,
+  core_table: mut type_core.CoreTable,
   resolutions: resolve.ResolutionTable,
   definition_id: names.DefinitionId,
+  includes_body: Bool,
   report_progress: (fn(Progress) uses generic Granted),
 )
   uses Panic, RunForever, generic Granted
 {
-  match infer.check_contract(
-    package_graph,
-    file_table,
-    declaration_table,
-    member_table,
-    default_table,
-    resolutions,
-    interface_table,
-    definition_id,
-  ) {
-    Ok(checked) => {
-      let is_constant = names.is_constant(declaration_table.read_declaration(definition_id).kind)
-      reachable.insert_parts(
-        interface_table,
-        mut tree_table,
-        definition_id,
-        checked.form,
-        is_body_built: is_constant,
-      )
-    }
-    Err(diagnostics) => {
-      report_progress(Progress.StageAbandoned)
-      crash_on_inference_failure(file_table, declaration_table, definition_id, diagnostics)
-    }
+  let already_present = if includes_body {
+    core_table.find_body_part(definition_id) is Some(_)
+  } else {
+    core_table.find_contract_part(definition_id) is Some(_)
   }
-}
-
-fn lower_body_in_pipeline(
-  interface_table: interface.InterfaceTable,
-  package_graph: names.PackageGraph,
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  tree_table: mut tree.TreeTable,
-  resolutions: resolve.ResolutionTable,
-  definition_id: names.DefinitionId,
-  report_progress: (fn(Progress) uses generic Granted),
-)
-  uses Panic, RunForever, generic Granted
-{
-  match infer.check_body(
-    package_graph,
-    file_table,
-    declaration_table,
-    member_table,
-    default_table,
-    resolutions,
-    interface_table,
-    definition_id,
-  ) {
-    Ok(checked) => reachable.insert_parts(
+  if file_table.find_definition(definition_id) is None || already_present {
+    return
+  }
+  let checked_result = if includes_body {
+    infer.check_body(
+      package_graph,
+      file_table,
+      declaration_table,
+      member_table,
+      default_table,
+      resolutions,
       interface_table,
-      mut tree_table,
       definition_id,
-      checked.form,
-      is_body_built: true,
     )
+  } else {
+    infer.check_contract(
+      package_graph,
+      file_table,
+      declaration_table,
+      member_table,
+      default_table,
+      resolutions,
+      interface_table,
+      definition_id,
+    )
+  }
+  match own checked_result {
+    Ok(checked) => {
+      let stores_body = includes_body || names.is_constant(declaration_table.read_declaration(definition_id).kind)
+      mut core_table.insert_definition(definition_id, checked.form, includes_body: stores_body)
+    }
     Err(diagnostics) => {
       report_progress(Progress.StageAbandoned)
       crash_on_inference_failure(file_table, declaration_table, definition_id, diagnostics)
@@ -122,10 +101,11 @@ fn prepare_proof_analysis(
   member_table: view names.MemberTable,
   default_table: view names.DefaultTable,
   mir_table: mir.MirTable,
-  tree_table: view tree.TreeTable,
+  core_table: view type_core.CoreTable,
   graph: reachable.DependencyGraph,
   evaluations: List[ir.Evaluation],
   report_progress: (fn(Progress) uses generic Granted),
+  ghost_programs: own Map[names.DefinitionId, lowering.GhostProgram],
   evaluation_step_limit: UInt64 = evaluator.default_step_limit,
 ) -> Result[lowering.ProgramModel, String]
   uses Environment, Panic, RunForever, generic Granted
@@ -145,9 +125,10 @@ fn prepare_proof_analysis(
     interface_table,
     declaration_table,
     member_table,
-    tree_table,
+    core_table,
     graph,
     runs: own runs,
+    ghost_programs: own ghost_programs,
   )
   Ok(own model)
 }
@@ -206,9 +187,9 @@ fn record_proof_report(
   proof_graph: mut ProofGraph,
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
-  tree_table: tree.TreeTable,
   graph: reachable.DependencyGraph,
   definition_id: names.DefinitionId,
+  has_cost_clauses: Bool,
   proof_report: core.ProofReport,
 ) -> ProvedDefinition
   uses Panic
@@ -239,7 +220,7 @@ fn record_proof_report(
     passed,
     holes: proof_report.holes.copy(),
     relied_on: own relied_nodes,
-    has_cost_clauses: tree.has_cost_clauses(tree_table, definition_id),
+    has_cost_clauses,
     proven_comparisons: proof_report.proven_comparisons.copy(),
   )
 }
@@ -252,6 +233,7 @@ fn run_prover_pass(
   default_table: names.DefaultTable,
   mir_table: mir.MirTable,
   proof_closure: own ProofClosure,
+  ghost_programs: own Map[names.DefinitionId, lowering.GhostProgram],
   definition_ids: List[names.DefinitionId],
   stored_comparisons: Map[names.DefinitionId, List[size_change.Comparison]],
   proof_graph: mut ProofGraph,
@@ -261,7 +243,7 @@ fn run_prover_pass(
   uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
 {
   var reported: List[Reported] = []
-  let tree_table = own proof_closure.tree_table
+  let core_table = own proof_closure.core_table
   let graph = own proof_closure.graph
   let disjoint_pairs = own proof_closure.disjoint_pairs
   let evaluations = own proof_closure.evaluations
@@ -271,10 +253,11 @@ fn run_prover_pass(
     member_table,
     default_table,
     mir_table,
-    tree_table,
+    core_table,
     graph,
     evaluations,
     report_progress,
+    ghost_programs: own ghost_programs,
     evaluation_step_limit: evaluation_step_limit,
   )?
   let total = definition_ids.length()
@@ -384,10 +367,10 @@ fn run_prover_pass(
         mut proof_graph,
         file_table,
         declaration_table,
-        tree_table,
         graph,
         definition_id,
-        completed_report,
+        has_cost_clauses: call_edges.has_cost_clauses(core_table, definition_id),
+        proof_report: completed_report,
       ),
     )
   }
@@ -419,7 +402,7 @@ public fn prepare_proof(
   impl_table: own names.ImplTable,
   resolutions: own resolve.ResolutionTable,
   mir_table: own mir.MirTable,
-  tree_table: own tree.TreeTable,
+  core_table: own type_core.CoreTable,
   disjoint_pairs: own Map[names.DefinitionId, List[type_core.DisjointPair]],
   store: mut database.Store,
   session: own DatabaseSession,
@@ -449,7 +432,7 @@ public fn prepare_proof(
     mut proof_impl_table,
     mut proof_resolutions,
     mut proof_mir_table,
-    own tree_table,
+    own core_table,
     own disjoint_pairs,
     mut store,
     mut proof_session,
@@ -473,6 +456,7 @@ public fn prepare_proof(
 public fn prove_prepared(
   prepared: own PreparedProof,
   report_progress: (fn(Progress) uses generic Granted),
+  ghost_programs: own Map[names.DefinitionId, lowering.GhostProgram] = [:],
   evaluation_step_limit: UInt64 = evaluator.default_step_limit,
 ) -> Result[List[Reported], String]
   uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
@@ -486,6 +470,7 @@ public fn prove_prepared(
     prepared.default_table,
     prepared.mir_table,
     own prepared.closure,
+    own ghost_programs,
     definition_ids: prepared.definition_ids,
     stored_comparisons: [:],
     proof_graph: mut proof_graph,
@@ -502,7 +487,7 @@ public fn list_prepared_proof_states(
   uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
 {
   let proof_closure = own prepared.closure
-  let proof_trees = own proof_closure.tree_table
+  let proof_core = own proof_closure.core_table
   let graph = own proof_closure.graph
   let closure_disjoint_pairs = own proof_closure.disjoint_pairs
   let evaluations = own proof_closure.evaluations
@@ -512,10 +497,11 @@ public fn list_prepared_proof_states(
     prepared.member_table,
     prepared.default_table,
     prepared.mir_table,
-    proof_trees,
+    proof_core,
     graph,
     evaluations,
     report_progress,
+    ghost_programs: [:],
   )?
   var proofs: List[DefinitionProof] = List.with_capacity(prepared.definition_ids.length())
   for definition_id in prepared.definition_ids {
@@ -555,7 +541,7 @@ fn visit_proofs(
 ) -> Result[Unit, String]
   uses Environment, Panic, RunForever, Tasks, generic Granted
 {
-  let tree_table = own proof_closure.tree_table
+  let core_table = own proof_closure.core_table
   let graph = own proof_closure.graph
   let disjoint_pairs = own proof_closure.disjoint_pairs
   let evaluations = own proof_closure.evaluations
@@ -565,10 +551,11 @@ fn visit_proofs(
     member_table,
     default_table,
     mir_table,
-    tree_table,
+    core_table,
     graph,
     evaluations,
     report_progress,
+    ghost_programs: [:],
   )?
   let total = definition_ids.length()
   let workers = count_workers()
