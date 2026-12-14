@@ -309,3 +309,8 @@ saturating math to avoid an overflow is similarly forbidden. Any technique that
 degrades the semantic meaning for the program to satisfy a constraint is the
 wrong approach.
 
+## Compiler layering
+
+We are building a pipeline compiler, NOT a demand-driven compiler. A later layer
+in the compiler should never make queries back to earlier layers. Layers are
+meant to be strictly separated.
