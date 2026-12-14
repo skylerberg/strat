@@ -68,51 +68,42 @@ type ExpectedCallback(
 type ModifiedCapture(
   local: core.Local,
   value_type: types.Type,
-  before: logic.Term,
   output: logic.BoundVariable,
 )
 
 type CaptureEffect(captures: List[ModifiedCapture], invocation: Formula)
 
+type CaptureWriters(before: logic.Term, positions: List[UInt64])
+
 fn assume_capture_effects(
-  arena: mut logic.Arena, path: mut Path, call: core.Call, effects: Map[UInt64, CaptureEffect],
+  arena: mut logic.Arena, path: mut Path, writers: Map[core.Local, CaptureWriters], effects: Map[UInt64, CaptureEffect],
 )
   uses Panic, RunForever
 {
-  if effects.is_empty() {
-    return
-  }
-  var writers: Map[core.Local, List[UInt64]] = Map.with_capacity(effects.length())
-  for position, argument in call.arguments.enumerate() {
-    for place in argument.value.list_modified_captures() {
-      if place.root is Local(local, ..) {
-        mut writers.get_or_insert(local.copy(), default: []).push(position)
-      }
-    }
-  }
   var groups: Map[List[UInt64], List[core.Local]] = Map.with_capacity(writers.length())
-  for local, positions in writers {
-    mut groups.get_or_insert(positions.copy(), default: []).push(local.copy())
+  for local, writer in writers {
+    mut groups.get_or_insert(writer.positions.copy(), default: []).push(local.copy())
   }
   for positions, locals in groups {
     let Some(store) = path.view_store() else { return }
-    var alternatives: List[logic.Term] = []
+    var unchanged = logic.true_term()
+    for local in locals {
+      let Some(after) = store.read_local(local) else { return }
+      let Some(writer) = writers.get(local) else { return }
+      let preserved = logic.equal(mut arena, left: after.term, right: writer.before)
+      unchanged = logic.and(mut arena, left: unchanged, right: preserved)
+    }
+    var alternatives = [unchanged]
     for position in positions {
       let Some(effect) = effects.get(position) else { return }
       var last = effect.invocation.copy()
-      var unchanged = logic.true_term()
       for capture in effect.captures {
         if !locals.contains(capture.local) {
           continue
         }
         let Some(after) = store.read_local(capture.local) else { return }
-        let preserved = logic.equal(mut arena, left: after.term, right: capture.before)
-        unchanged = logic.and(mut arena, left: unchanged, right: preserved)
         let output = mut arena.symbol_term(capture.output.symbol)
         mut last.facts.push(logic.equal(mut arena, left: after.term, right: output))
-      }
-      if alternatives.is_empty() {
-        mut alternatives.push(unchanged)
       }
       mut alternatives.push(last.close(mut arena).term)
     }
@@ -572,10 +563,6 @@ fn verify_lambda_body(
   for capture in lambda_captures {
     if capture.is_modified {
       let capture_type = substitute_type(body_spec.scope, model.interface_table, capture.value_type)
-      let Some(store) = path.view_store() else { return None }
-      let Some(before) = store.read_local(capture.local) else {
-        Panic.crash("Prover: missing modified capture at lambda creation")
-      }
       let sort = encoding.sort_of(mut symbols.arena, capture_type)
       let symbol = mut symbols.make_fresh_symbol("lambda.capture.post")
       mut symbols.declare_constant(symbol, sort)
@@ -586,7 +573,7 @@ fn verify_lambda_body(
       )
       mut branch_path.bind_local(capture.local, value_type: capture_type, term: fresh_capture)
       mut modified_captures.push(ModifiedCapture(
-        local: capture.local.copy(), value_type: own capture_type, before: before.term, output: logic.BoundVariable(symbol, sort),
+        local: capture.local.copy(), value_type: own capture_type, output: logic.BoundVariable(symbol, sort),
       ))
     }
   }
@@ -1289,9 +1276,11 @@ fn commit_call_mut_outputs(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, scope: TypeScope, allowed: AllowedCapabilities,
   call: core.Call, evaluated: EvaluatedArguments, post_params: List[encoding.TypedTerm],
+  effects: Map[UInt64, CaptureEffect] = [:],
 )
   uses Panic, RunForever
 {
+  var writers: Map[core.Local, CaptureWriters] = [:]
   for index, arg in call.arguments.enumerate() {
     if arg.mode is Mut && index < evaluated.places.length() {
       if evaluated.places[index] is Some(eval_place) {
@@ -1306,8 +1295,20 @@ fn commit_call_mut_outputs(
       }
     }
     for capture in arg.value.list_modified_captures() {
+      if capture.root is Local(local, ..) {
+        if mut writers.get_mut(local) is Some(writer) {
+          mut writer.positions.push(index)
+          continue
+        }
+        if path.view_store() is Some(store) && store.read_local(local) is Some(before) {
+          mut writers.insert(local.copy(), value: CaptureWriters(before: before.term, positions: [index]))
+        }
+      }
       havoc_static_place(mut symbols, mut axioms, mut path, model, scope, allowed, place: changed_place(scope, model.interface_table, capture))
     }
+  }
+  if !effects.is_empty() {
+    assume_capture_effects(mut symbols.arena, mut path, writers, effects)
   }
 }
 
@@ -1514,8 +1515,7 @@ fn verify_direct_call(
       result_typed: result_typed,
     )
   }
-  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, post_params: post_param_typed)
-  assume_capture_effects(mut symbols.arena, mut path, call, effects)
+  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, post_params: post_param_typed, effects: effects)
   var amortized_mut_indices: List[UInt64] = []
   var amortized_own_indices: List[UInt64] = []
   if body_spec.returns.return_costs().any(fn(cost) { cost.clause.is_amortized }) {
@@ -1678,8 +1678,7 @@ fn verify_indirect_call(
     )
     assume_closed_clauses(mut path, denote_spec_clauses(mut symbols, mut axioms, model, post_env, cb.post.expressions))
   }
-  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, post_params: post_param_typed)
-  assume_capture_effects(mut symbols.arena, mut path, call, effects)
+  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, post_params: post_param_typed, effects: effects)
   if fn_type_opt is Some(function_type) {
     let passes_recursive_lambda = call_passes_recursive_lambda(model, body_spec, call)
     let captured_fn_locals = collect_captured_function_locals(call)
