@@ -1492,6 +1492,7 @@ test "traits and conditional impl" {
 | `Encode` | `proof fn encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
 | `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
+| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
 | `From[Source]`, `TryFrom[Source]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
@@ -1501,6 +1502,18 @@ test "traits and conditional impl" {
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
 manually implemented). `derives` requires every field's type to implement the
 trait.
+
+`standard.binary` encodes a record by concatenating its fields in declaration
+order. A sum starts with the zero-based index of its variant. The encoder
+writes indices, list lengths and UTF-8 byte lengths as unsigned varints.
+Numbers use their declared width in little-endian order. A boolean or an
+option starts with a byte of value zero or one. An empty record occupies one
+zero byte so every successful decode advances the cursor.
+
+`binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
+The reader and writer must agree on the schema, including field and variant
+order. A type with an invariant must implement `binary.Decodable` explicitly
+and check the invariant before construction.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
