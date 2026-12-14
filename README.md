@@ -63,6 +63,10 @@ path. The pages link by absolute path, so preview them from a server:
 python3 -m http.server -d site/_build
 ```
 
+`site/logo.svg` and `site/wordmark.svg` are the logo, traced from its design.
+`site/fonts/jost.woff2` is the Jost typeface, cut to the Latin characters, and
+`site/fonts/OFL.txt` is its license, the SIL Open Font License.
+
 The Site workflow builds the site for each pull request that changes `site/`,
 GUIDE.md, or the workflow. A push of such a change to `main` uploads the site
 to the S3 bucket that the repository variable `S3_BUCKET` names and
