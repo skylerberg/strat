@@ -7,7 +7,6 @@ let varint_last_byte_index: UInt64 = 9
 let varint_last_byte_max: UInt8 = 1
 let varint_continuation_bit: UInt8 = 0x80
 let varint_payload_bits: UInt64 = 7
-let float64_bytes: UInt64 = 8
 
 let tag_null: UInt8 = 0
 let tag_false: UInt8 = 1
@@ -21,6 +20,7 @@ let tag_record: UInt8 = 8
 let tag_map: UInt8 = 9
 let tag_unit_variant: UInt8 = 10
 let tag_variant: UInt8 = 11
+let tag_definition: UInt8 = 12
 
 let definition_id_variant: String = "$DefinitionId"
 
@@ -48,59 +48,26 @@ type ObservedDefinitionId =
 
 public opaque type DatabaseSerializer(
   variant_indices: Map[String, UInt64],
-  variant_names: List[String],
-  seen_definitions: Set[names.DefinitionId],
+  seen_definitions: Option[Set[names.DefinitionId]],
   referenced_definitions: List[names.DefinitionId],
   body: binary.Encoder,
   observed_definition_id: ObservedDefinitionId,
 )
 
-fn DatabaseSerializer.new() -> DatabaseSerializer {
+fn DatabaseSerializer.new(collect_references: Bool) -> DatabaseSerializer {
   DatabaseSerializer(
     variant_indices: Map.with_capacity(16),
-    variant_names: [],
-    seen_definitions: Set.with_capacity(8),
+    seen_definitions: if collect_references { Some(Set.with_capacity(8)) } else { None },
     referenced_definitions: [],
     body: binary.Encoder.new(),
     observed_definition_id: ObservedDefinitionId.Inactive,
   )
 }
 
-fn DatabaseSerializer.intern_variant(mut self, name: String) -> UInt64 {
-  match self.variant_indices.get(name) {
-    Some(index) => index
-    None => {
-      let index = self.variant_names.length()
-      mut self.variant_names.push(name.copy())
-      mut self.variant_indices.insert(name.copy(), value: index)
-      index
-    }
-  }
-}
-
-fn DatabaseSerializer.record_definition_reference(mut self, definition: names.DefinitionId) {
-  if mut self.seen_definitions.insert_new(definition) {
-    mut self.referenced_definitions.push(definition)
-  }
-}
-
 fn write_length_prefixed_text(encoder: mut binary.Encoder, text: String) {
   let utf8 = text.bytes()
   mut encoder.variable_uint64(utf8.length())
   mut encoder.bytes(utf8)
-}
-
-fn DatabaseSerializer.finish(own self) -> EncodedBlob {
-  var output = binary.Encoder.new()
-  mut output.variable_uint64(self.variant_names.length())
-  for name in self.variant_names {
-    write_length_prefixed_text(mut output, name)
-  }
-  mut output.bytes(self.body.written())
-  EncodedBlob(
-    bytes: own output.finish(),
-    referenced_definitions: own self.referenced_definitions,
-  )
 }
 
 impl serialization.Serializer for DatabaseSerializer {
@@ -118,14 +85,22 @@ impl serialization.Serializer for DatabaseSerializer {
   }
 
   fn unsigned(mut self, value: UInt64) {
-    mut self.body.uint8(tag_unsigned)
-    mut self.body.variable_uint64(value)
     match self.observed_definition_id {
-      Inactive => {}
-      ExpectingHigh => self.observed_definition_id = ObservedDefinitionId.ExpectingLow(high: value)
+      Inactive => {
+        mut self.body.uint8(tag_unsigned)
+        mut self.body.variable_uint64(value)
+      }
+      ExpectingHigh => {
+        mut self.body.uint64(value, order: binary.ByteOrder.LittleEndian)
+        self.observed_definition_id = ObservedDefinitionId.ExpectingLow(high: value)
+      }
       ExpectingLow(high) => {
+        mut self.body.uint64(value, order: binary.ByteOrder.LittleEndian)
         self.observed_definition_id = ObservedDefinitionId.Inactive
-        mut self.record_definition_reference(names.DefinitionId(high, low: value))
+        let definition = names.DefinitionId(high, low: value)
+        if mut self.seen_definitions is Some(seen) && mut seen.insert_new(definition) {
+          mut self.referenced_definitions.push(definition)
+        }
       }
     }
   }
@@ -170,15 +145,21 @@ impl serialization.Serializer for DatabaseSerializer {
 
   fn begin_variant(mut self, name: String, length: UInt64) {
     if name == definition_id_variant && length == 2 {
+      mut self.body.uint8(tag_definition)
       self.observed_definition_id = ObservedDefinitionId.ExpectingHigh
+      return
     }
-    let variant_index = mut self.intern_variant(name)
-    if length == 0 {
-      mut self.body.uint8(tag_unit_variant)
-      mut self.body.variable_uint64(variant_index)
-    } else {
-      mut self.body.uint8(tag_variant)
-      mut self.body.variable_uint64(variant_index)
+    mut self.body.uint8(if length == 0 { tag_unit_variant } else { tag_variant })
+    match self.variant_indices.get(name) {
+      Some(index) => mut self.body.variable_uint64(index)
+      None => {
+        let index = self.variant_indices.length()
+        mut self.variant_indices.insert(name.copy(), value: index)
+        mut self.body.variable_uint64(index)
+        write_length_prefixed_text(mut self.body, name)
+      }
+    }
+    if length != 0 {
       mut self.body.variable_uint64(length)
     }
   }
@@ -189,16 +170,22 @@ impl serialization.Serializer for DatabaseSerializer {
 }
 
 public fn encode[Value: serialization.Serialize](value: Value) -> EncodedBlob {
-  var serializer = DatabaseSerializer.new()
+  var serializer = DatabaseSerializer.new(collect_references: true)
   value.serialize(mut serializer)
-  own serializer.finish()
+  EncodedBlob(bytes: own serializer.body.finish(), referenced_definitions: own serializer.referenced_definitions)
+}
+
+public fn encode_bytes[Value: serialization.Serialize](value: Value) -> List[UInt8] {
+  var serializer = DatabaseSerializer.new(collect_references: false)
+  value.serialize(mut serializer)
+  own serializer.body.finish()
 }
 
 type ContainerFrame =
   | ListFrame(remaining: UInt64)
   | RecordFrame(remaining: UInt64)
   | MapFrame(remaining: UInt64)
-  | VariantFrame(remaining: UInt64)
+  | VariantFrame(remaining: UInt64, is_definition: Bool)
 
 public opaque type DatabaseDeserializer(
   bytes: view List[UInt8],
@@ -209,46 +196,6 @@ public opaque type DatabaseDeserializer(
   failure: Option[String],
 )
   invariant cursor <= bytes.length()
-
-fn DatabaseDeserializer.read_header_varint(mut self) -> Result[UInt64, DecodeError]
-  modifies self.cursor
-{
-  match mut self.read_varint() {
-    Ok(value) => Ok(value)
-    Err(error) => Err(DecodeError(message: own error.message))
-  }
-}
-
-fn DatabaseDeserializer.read_header_text(mut self) -> Result[String, DecodeError]
-  modifies self.cursor
-{
-  match mut self.read_utf8_text() {
-    Ok(text) => Ok(own text)
-    Err(error) => Err(DecodeError(message: own error.message))
-  }
-}
-
-fn DatabaseDeserializer.new(bytes: List[UInt8]) -> Result[DatabaseDeserializer, DecodeError]
-  views bytes
-{
-  var deserializer = DatabaseDeserializer(
-    bytes,
-    cursor: 0,
-    next_tag: None,
-    variant_names: [],
-    frames: [],
-    failure: None,
-  )
-  let variant_count = mut deserializer.read_header_varint()?
-  if variant_count > deserializer.bytes.length() - deserializer.cursor {
-    return Err(DecodeError(message: "variant table count exceeds blob size"))
-  }
-  mut deserializer.variant_names.reserve(variant_count)
-  for _ in 0..variant_count {
-    mut deserializer.variant_names.push(mut deserializer.read_header_text()?)
-  }
-  Ok(own deserializer)
-}
 
 fn DatabaseDeserializer.finish(own self) -> Result[Unit, DecodeError] {
   if own self.failure is Some(message) {
@@ -402,6 +349,42 @@ fn DatabaseDeserializer.read_text_value(mut self) -> Result[String, serializatio
   mut self.read_utf8_text()
 }
 
+fn DatabaseDeserializer.read_word(mut self) -> Result[UInt64, serialization.Error]
+  modifies self.cursor
+  ensures self.remaining() <= old(self.remaining())
+{
+  let available = self.bytes.length() - self.cursor
+  if available < int64_bytes {
+    return Err(self.error("unexpected end of input"))
+  }
+  let start = self.cursor
+  self.cursor += int64_bytes
+  let bits = UInt64.from_little_endian_bytes(
+    [
+      self.bytes[start],
+      self.bytes[start + 1],
+      self.bytes[start + 2],
+      self.bytes[start + 3],
+      self.bytes[start + 4],
+      self.bytes[start + 5],
+      self.bytes[start + 6],
+      self.bytes[start + 7],
+    ],
+  )
+  Ok(bits)
+}
+
+fn DatabaseDeserializer.read_variant_index(mut self) -> Result[UInt64, serialization.Error]
+  modifies self.cursor, self.variant_names
+  ensures self.remaining() <= old(self.remaining())
+{
+  let index = mut self.read_varint()?
+  if index == self.variant_names.length() {
+    mut self.variant_names.push(mut self.read_utf8_text()?)
+  }
+  Ok(index)
+}
+
 impl serialization.Deserializer for DatabaseDeserializer {
   transparent proof fn remaining(self) -> Integer
     ensures result >= 0
@@ -443,8 +426,8 @@ impl serialization.Deserializer for DatabaseDeserializer {
       if tag == tag_null || tag == tag_false || tag == tag_true {
       } else if tag == tag_integer || tag == tag_unsigned {
         let _ = mut self.read_varint()
-      } else if tag == tag_float {
-        let _ = mut self.skip_bytes(float64_bytes)
+      } else if tag == tag_float || tag == tag_definition {
+        let _ = mut self.skip_bytes(if tag == tag_float { int64_bytes } else { identifier_bytes })
       } else if tag == tag_text {
         if mut self.read_varint() is Ok(length) {
           let _ = mut self.skip_bytes(length)
@@ -460,11 +443,9 @@ impl serialization.Deserializer for DatabaseDeserializer {
           let Some(total) = mut self.add_nested_values(with_keys, count) else { return }
           remaining_values = total
         }
-      } else if tag == tag_unit_variant {
-        let _ = mut self.read_varint()
-      } else if tag == tag_variant {
-        let _ = mut self.read_varint()
-        if mut self.read_varint() is Ok(count) {
+      } else if tag == tag_unit_variant || tag == tag_variant {
+        let Ok(_) = mut self.read_variant_index() else { return }
+        if tag == tag_variant && mut self.read_varint() is Ok(count) {
           let Some(total) = mut self.add_nested_values(remaining_values, count) else { return }
           remaining_values = total
         }
@@ -500,6 +481,9 @@ impl serialization.Deserializer for DatabaseDeserializer {
   }
 
   fn unsigned(mut self) -> Result[UInt64, serialization.Error] {
+    if self.frames.last() is Some(VariantFrame(is_definition: true, ..)) {
+      return mut self.read_word()
+    }
     let tag = mut self.read_tag()?
     if tag != tag_unsigned {
       return Err(self.error("expected an unsigned integer"))
@@ -512,24 +496,7 @@ impl serialization.Deserializer for DatabaseDeserializer {
     if tag != tag_float {
       return Err(self.error("expected a floating-point number"))
     }
-    let available = self.bytes.length() - self.cursor
-    if available < float64_bytes {
-      return Err(self.error("unexpected end of input"))
-    }
-    let start = self.cursor
-    self.cursor += float64_bytes
-    let bits = UInt64.from_little_endian_bytes(
-      [
-        self.bytes[start],
-        self.bytes[start + 1],
-        self.bytes[start + 2],
-        self.bytes[start + 3],
-        self.bytes[start + 4],
-        self.bytes[start + 5],
-        self.bytes[start + 6],
-        self.bytes[start + 7],
-      ],
-    )
+    let bits = mut self.read_word()?
     Ok(Float64.from_bits(bits))
   }
 
@@ -617,13 +584,13 @@ impl serialization.Deserializer for DatabaseDeserializer {
           }
         }
       }
-      Some(VariantFrame(remaining)) => {
+      Some(VariantFrame(remaining, is_definition)) => {
         if remaining == 0 {
-          mut self.frames.push(ContainerFrame.VariantFrame(remaining: 0))
+          mut self.frames.push(ContainerFrame.VariantFrame(remaining: 0, is_definition))
           mut self.record_failure("too many fields read from variant")
           false
         } else {
-          mut self.frames.push(ContainerFrame.VariantFrame(remaining: remaining - 1))
+          mut self.frames.push(ContainerFrame.VariantFrame(remaining: remaining - 1, is_definition))
           if !self.has_more_bytes() {
             mut self.record_failure("unexpected end of input in variant")
             false
@@ -704,33 +671,25 @@ impl serialization.Deserializer for DatabaseDeserializer {
 
   fn variant(mut self) -> Result[String, serialization.Error] {
     let tag = mut self.read_tag()?
-    if tag == tag_unit_variant {
-      let variant_index = mut self.read_varint()?
-      match self.variant_names.get(variant_index) {
-        Some(name) => {
-          mut self.frames.push(ContainerFrame.VariantFrame(remaining: 0))
-          Ok(name.copy())
-        }
-        None => Err(self.error("variant index out of bounds"))
-      }
-    } else if tag == tag_variant {
-      let variant_index = mut self.read_varint()?
-      let count = mut self.read_varint()?
-      match self.variant_names.get(variant_index) {
-        Some(name) => {
-          mut self.frames.push(ContainerFrame.VariantFrame(remaining: count))
-          Ok(name.copy())
-        }
-        None => Err(self.error("variant index out of bounds"))
-      }
-    } else {
-      Err(self.error("expected a variant"))
+    if tag == tag_definition {
+      mut self.frames.push(ContainerFrame.VariantFrame(remaining: 2, is_definition: true))
+      return Ok(definition_id_variant.copy())
     }
+    if tag != tag_unit_variant && tag != tag_variant {
+      return Err(self.error("expected a variant"))
+    }
+    let index = mut self.read_variant_index()?
+    let count = if tag == tag_unit_variant { 0 } else { mut self.read_varint()? }
+    let Some(name) = self.variant_names.get(index) else {
+      return Err(self.error("variant index out of bounds"))
+    }
+    mut self.frames.push(ContainerFrame.VariantFrame(remaining: count, is_definition: false))
+    Ok(name.copy())
   }
 
   fn end_variant(mut self) {
     match mut self.frames.pop() {
-      Some(VariantFrame(0)) => {}
+      Some(VariantFrame(remaining: 0, ..)) => {}
       Some(_) => mut self.record_failure("mismatched end_variant")
       None => mut self.record_failure("end_variant without an open variant")
     }
@@ -742,7 +701,14 @@ impl serialization.Deserializer for DatabaseDeserializer {
 }
 
 public fn decode[Value: serialization.Deserialize](bytes: List[UInt8]) -> Result[Value, DecodeError] {
-  var deserializer = DatabaseDeserializer.new(bytes)?
+  var deserializer = DatabaseDeserializer(
+    bytes,
+    cursor: 0,
+    next_tag: None,
+    variant_names: [],
+    frames: [],
+    failure: None,
+  )
   let value = match Value.deserialize(mut deserializer) {
     Ok(decoded) => own decoded
     Err(error) => return Err(DecodeError(message: "${error}"))

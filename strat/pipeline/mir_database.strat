@@ -2,6 +2,7 @@ use database
 use mir.callee
 use mir.mir
 use prover.call_edges
+use standard.cryptography
 use standard.serialization
 use standard.sqlite
 use type_checker.core
@@ -33,50 +34,23 @@ type StoredGraphMirView(
 )
   derives serialization.Serialize
 
-type MirFingerprintView(
-  body_part: Option[view mir.BodyPart],
-  default_graphs: Option[view List[mir.FieldDefault[mir.Code]]],
-  core_body_part: Option[view core.BodyPart],
-  contract_part: Option[view core.ContractPart],
-  disjoint_pairs: view List[core.DisjointPair],
-)
-  derives serialization.Serialize
-
-type StoredCheckedMir(
-  checked_ids: Set[names.DefinitionId],
-  instantiations: Map[names.DefinitionId, List[package_checks.InstantiationEdge]],
-)
-
-public opaque type PreloadedMir(
-  stored_checked_ids: Set[names.DefinitionId],
-  fresh_instantiations: Map[names.DefinitionId, List[package_checks.InstantiationEdge]],
-  keeps_core: Bool,
-)
-
-fn load_stored_checked_mir(
-  store: mut database.Store,
-  session: DatabaseSession,
-  keeps_core: Bool,
-) -> Result[StoredCheckedMir, sqlite.Error]
-  uses RunForever
-{
-  var checked_ids: Set[names.DefinitionId] = Set.with_capacity(64)
-  var instantiations: Map[names.DefinitionId, List[package_checks.InstantiationEdge]] = Map.with_capacity(16)
-  for package_id in session.checked_package_ids {
-    let entries = mut store.list_clean_checked_mir(package_id, requires_core: keeps_core)?
-    for entry in entries {
-      mut checked_ids.insert(entry.definition_id)
-      if entry.instantiations is Some(blob) {
-        if database.decode[List[package_checks.InstantiationEdge]](blob) is Ok(edges) {
-          if !edges.is_empty() {
-            mut instantiations.insert(entry.definition_id, value: own edges)
-          }
-        }
-      }
+fn hash_component(hasher: mut cryptography.Sha256, component: Option[List[UInt8]]) {
+  match component {
+    None => mut hasher.update([0])
+    Some(bytes) => {
+      mut hasher.update([1])
+      mut hasher.update(bytes.length().to_little_endian_bytes())
+      mut hasher.update(bytes)
     }
   }
-  Ok(StoredCheckedMir(own checked_ids, own instantiations))
 }
+
+public opaque type UncheckedDefinitions(
+  ids: List[names.DefinitionId],
+  stored_count: UInt64,
+  instantiations: Map[names.DefinitionId, List[package_checks.InstantiationEdge]],
+  keeps_core: Bool,
+)
 
 fn resolve_owner_definition(
   default_table: names.DefaultTable,
@@ -324,14 +298,14 @@ fn persist_mir_entries(
       None => None
     }
     let disjoint_pairs_bytes = if is_checked && !pairs.is_empty() {
-      Some(database.encode(pairs).bytes)
+      Some(database.encode_bytes(pairs))
     } else {
       None
     }
     let instantiations_bytes = if is_checked {
       match checked_instantiations {
         Some(map) => match map.get(definition_id) {
-          Some(edges) if !edges.is_empty() => Some(database.encode(edges).bytes)
+          Some(edges) if !edges.is_empty() => Some(database.encode_bytes(edges))
           _ => None
         }
         None => None
@@ -339,14 +313,13 @@ fn persist_mir_entries(
     } else {
       None
     }
-    let fingerprint = MirFingerprintView(
-      body_part: body_part,
-      default_graphs: default_graphs,
-      core_body_part: core_body_part,
-      contract_part: contract_part,
-      disjoint_pairs: pairs,
-    )
-    let mir_hash = sha256_bytes(database.encode(fingerprint).bytes)
+    var hasher = cryptography.Sha256.new()
+    hash_component(mut hasher, component: mir_bytes)
+    hash_component(mut hasher, component: core_body_bytes)
+    hash_component(mut hasher, component: contract_bytes)
+    hash_component(mut hasher, component: disjoint_pairs_bytes)
+    let digest = own hasher.finish()
+    let mir_hash = digest[..].copy()
     var builtin_collector = BuiltinTypeCollector.new()
     if body_part is Some(Body(code) | Initializer(code)) {
       collect_mir_code_builtins(mut builtin_collector, code)
@@ -392,35 +365,31 @@ fn persist_mir_entries(
 }
 
 fn hash_run_sites(part: core.BodyPart) -> List[UInt8] {
-  var encoded_sites = call_edges.list_run_sites(part).map(fn(site) { database.encode(site).bytes })
+  var encoded_sites = call_edges.list_run_sites(part).map(fn(site) { database.encode_bytes(site) })
   mut encoded_sites.sort_unique()
-  sha256_bytes(database.encode(encoded_sites).bytes)
+  var hasher = cryptography.Sha256.new()
+  for site in encoded_sites {
+    mut hasher.update(site.length().to_little_endian_bytes())
+    mut hasher.update(site)
+  }
+  let digest = own hasher.finish()
+  digest[..].copy()
 }
 
 public fn lower_and_check_ownership(
   frontend: FrontendOutput,
-  preloaded_mir: own PreloadedMir,
+  unchecked_definitions: own UncheckedDefinitions,
   store: mut database.Store,
   session: DatabaseSession,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> DatabaseMirOutcome
   uses Panic, RunForever, generic Granted
 {
-  let stored_checked_ids = own preloaded_mir.stored_checked_ids
-  var fresh_instantiations = own preloaded_mir.fresh_instantiations
-  let keeps_core = preloaded_mir.keeps_core
-
-  var unchecked_ids: List[names.DefinitionId] = []
-  for definition_id in frontend.checked_ids
-    invariant unchecked_ids.length() <= visited.length()
-  {
-    if !stored_checked_ids.contains(definition_id) {
-      mut unchecked_ids.push(definition_id)
-    }
-  }
-
+  let unchecked_ids = own unchecked_definitions.ids
+  var fresh_instantiations = own unchecked_definitions.instantiations
+  let keeps_core = unchecked_definitions.keeps_core
   let mir_computed = unchecked_ids.length()
-  let mir_loaded = frontend.checked_ids.length() - mir_computed
+  let mir_loaded = unchecked_definitions.stored_count
   var mir_table = mir.MirTable.default()
   var core_table = core.CoreTable.default()
   var disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]] = Map.with_capacity(mir_computed)
