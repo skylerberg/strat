@@ -1044,7 +1044,7 @@ implementation itself declares in `uses`.
 | `Random` | OS randomness | `random.SeededRandom` |
 | `Environment` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `Processes`, `Signals` | Subprocesses, OS signals | `simulation.World` |
-| `Tasks` | `concurrent` tasks ([Chapter 9](#concurrent-code)) | `tasks.SeededTasks` |
+| `Tasks` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
 | `Log` | Structured logging | `log.DiscardLog` |
 | `Panic` | Crashing the process | None (uncatchable) |
 | `RunForever` | Unproven termination | None |
