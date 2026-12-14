@@ -44,13 +44,13 @@ fn check_block_value(
   env: Env,
   body: syntax.Node[syntax.Block],
   expected: Option[types.Type] = None,
-) -> Result[(CheckedBlock, types.Type), Stopped]
+) -> Result[(core.Block[Deferred], types.Type), Stopped]
   uses Panic, RunForever
 {
   let count = body.syntax.statements.length()
-  var statements: List[CheckedStatement] = List.with_capacity(count)
+  var statements: List[core.Statement[Deferred]] = List.with_capacity(count)
   if count == 0 {
-    return Ok((CheckedBlock(statements: own statements, value: None), types.unit_type()))
+    return Ok((core.Block(statements: own statements, value: None), types.unit_type()))
   }
   let inner_env = env.copy() with (binds_view: false)
   for index in 0..(count - 1) {
@@ -60,7 +60,7 @@ fn check_block_value(
   let last = body.syntax.statements[count - 1]
   if last.syntax is Expression(value) {
     let output = check_expression(mut state, program, env, value, expected)?
-    return Ok((CheckedBlock(statements: own statements, value: Some(value.id)), own output))
+    return Ok((core.Block(statements: own statements, value: Some(reference_expression(state.tables.types, value.id))), own output))
   }
   mut statements.push(check_statement(mut state, program, env, last, is_last: true)?)
   let output = if statement_diverges_in_state(state.tables.types, state.solver.unifier, last) {
@@ -68,7 +68,7 @@ fn check_block_value(
   } else {
     types.unit_type()
   }
-  Ok((CheckedBlock(statements: own statements, value: None), own output))
+  Ok((core.Block(statements: own statements, value: None), own output))
 }
 
 fn check_scoped_statement(
@@ -76,7 +76,7 @@ fn check_scoped_statement(
   program: ProgramTables,
   env: Env,
   written: syntax.Node[syntax.Statement],
-) -> Result[CheckedStatement, Stopped]
+) -> Result[core.Statement[Deferred], Stopped]
   uses Panic, RunForever
 {
   with_scope(
@@ -101,9 +101,10 @@ fn check_statement(
   env: Env,
   written: syntax.Node[syntax.Statement],
   is_last: Bool,
-) -> Result[CheckedStatement, Stopped]
+) -> Result[core.Statement[Deferred], Stopped]
   uses Panic, RunForever
 {
+  let origin = core.Origin.Written(node_id: written.id)
   let kind = match written.syntax {
     Expression(value) => {
       let value_type = check_expression(mut state, program, env, value, None)?
@@ -114,7 +115,7 @@ fn check_statement(
           FinalCheckKind.CheckDiscardedExpression(expression_id: value.id, value_type: own value_type),
         )
       }
-      CheckedStatementKind.Evaluate(expression: value.id)
+      core.StatementKind.Evaluate(expression: reference_expression(state.tables.types, value.id))
     }
     Let(is_var, pattern: written_pattern, annotation, value, else_block) => {
       let value_type = match annotation {
@@ -180,17 +181,15 @@ fn check_statement(
         binding: if is_var { Binding.Var } else { Binding.Let },
         accepts_tuple_pattern: annotation is None,
       )?
-      CheckedStatementKind.Let(
+      core.StatementKind.Let(
         pattern: own pattern,
-        mode,
-        value: value.id,
+        value: reference_operand(state.tables.types, value.id, mode),
         else_branch: own else_branch,
       )
     }
     Assignment(target: written_target, operator, value) => {
       if operator is Assign && assigns_through_index(mut state, program, env, written, written_target, value)? {
-        let assignment = CheckedStatementKind.AssignIndex
-        return Ok(CheckedStatement(id: written.id, kind: own assignment))
+        return Ok(core.Statement(id: written.id.number(), origin, kind: core.StatementKind.Extension(value: Deferred.Statement)))
       }
       let checked_target = check_expression(mut state, program, env, written_target, None)?
       let target_type = read_mutated_type(
@@ -239,7 +238,7 @@ fn check_statement(
                 written.id,
                 info.method_item,
                 info.output,
-                site: CallSyntax.Assignment,
+                site: CallSyntax.CompoundAssignment(target: written_target.id, operator, value: value.id),
                 left: written_target.id,
                 left_type: target_type,
                 right: Some(RightOperand(expression_id: value.id, value_type: right_type.copy())),
@@ -287,7 +286,10 @@ fn check_statement(
           }
         }
       }
-      CheckedStatementKind.Assign(target: written_target.id, operator: operator, value: value.id)
+      if find_call(state.tables.nodes, written.id.number()) is None {
+        record_node(mut state.tables.nodes, written.id, Deferred.Assign(target: written_target.id, operator, value: value.id))
+      }
+      core.StatementKind.Extension(value: Deferred.Statement)
     }
     For(mode: loop_mode, pattern: written_pattern, annotation, iterable, clauses, body) => {
       reject_in_formula(
@@ -301,13 +303,13 @@ fn check_statement(
           (syntax_mode_to_language(mode), operand.copy())
         _ => (language.Mode.Read, iterable.copy())
       }
-      let (pattern, element_type) = with_scope(
+      let (pattern, element_type, iteration) = with_scope(
         mut state,
         program.interfaces,
         env.specification,
         core.Origin.Written(node_id: iterable.id),
         fn(inner_state) {
-          let element, variable_mode = check_loop_iterable(mut inner_state, program, env, written, iter_mode, inner)?
+          let element, variable_mode, iteration = check_loop_iterable(mut inner_state, program, env, written, iter_mode, inner)?
           match annotation {
             Some(written_annotation) => {
               let annotated = inner_state.context.body.written_types[written_annotation.id.number()].copy()
@@ -364,20 +366,19 @@ fn check_statement(
             binding: Binding.Let,
             accepts_tuple_pattern: annotation is None,
           )?
-          Ok((own pattern, own element))
+          Ok((own pattern, own element, own iteration))
         },
       )?
       let resolved_element = resolve_type(state.solver.unifier, type_value: element_type)
       let clause_env = env.copy() with (loop_element: Some(own resolved_element))
-      for clause in clauses {
-        check_loop_clause(mut state, program, clause_env, clause)?
-      }
+      let loop_clauses = check_loop_clauses(mut state, program, clause_env, clauses)?
       let checked_body = check_statement_block(mut state, program, env, body)?
-      CheckedStatementKind.For(
+      record_node(mut state.tables.nodes, written.id, Deferred.Iteration(iterable: inner.id, iteration: own iteration))
+      core.StatementKind.For(
         mode: loop_mode,
         pattern: own pattern,
-        iterable: inner.id,
-        clauses: clauses.copy(),
+        iteration: core.Iteration.Extension(value: Deferred.Statement),
+        clauses: own loop_clauses,
         body: own checked_body,
       )
     }
@@ -397,13 +398,11 @@ fn check_statement(
           check_against_type(mut inner_state, program, env, value: while_condition, expected: types.bool_type())
         },
       )?
-      for clause in clauses {
-        check_loop_clause(mut state, program, env, clause)?
-      }
+      let loop_clauses = check_loop_clauses(mut state, program, env, clauses)?
       let checked_body = check_statement_block(mut state, program, env, body)?
-      CheckedStatementKind.While(
-        condition: while_condition.id,
-        clauses: clauses.copy(),
+      core.StatementKind.While(
+        condition: reference_expression(state.tables.types, while_condition.id),
+        clauses: own loop_clauses,
         body: own checked_body,
       )
     }
@@ -415,11 +414,11 @@ fn check_statement(
         construct: inference_diagnostics.FormulaConstruct.ConcurrentBlock,
       )
       let branches = check_statement_block(mut state, program, env, body)?
-      CheckedStatementKind.Concurrent(branches: own branches.statements)
+      core.StatementKind.Concurrent(statements: own branches.statements)
     }
     Proof(body) => {
       let block = check_statement_block(mut state, program, make_specification_env(env), body)?
-      CheckedStatementKind.Proof(body: own block)
+      core.StatementKind.Proof(block: own block)
     }
     Assert(value, by: Some(Evaluation)) => {
       let eval_env = env.copy() with (
@@ -431,14 +430,16 @@ fn check_statement(
       )
       check_against_type(mut state, program, eval_env, value, expected: types.bool_type())?
       check_constant_condition(state.solver.unifier.mode, mut state.solver.final_type_checks, value)
-      CheckedStatementKind.Assert(value: value.id, proof_method: Some(language.ProofMethod.Evaluation))
+      record_node(mut state.tables.nodes, written.id, Deferred.Assert(value: value.id, proof_method: Some(language.ProofMethod.Evaluation)))
+      core.StatementKind.Extension(value: Deferred.Statement)
     }
     Assert(value, by: proof_method) => {
       check_against_type(mut state, program, env, value, expected: types.bool_type())?
-      CheckedStatementKind.Assert(value: value.id, proof_method: proof_method)
+      record_node(mut state.tables.nodes, written.id, Deferred.Assert(value: value.id, proof_method: proof_method))
+      core.StatementKind.Extension(value: Deferred.Statement)
     }
   }
-  Ok(CheckedStatement(id: written.id, kind: own kind))
+  Ok(core.Statement(id: written.id.number(), origin, kind: own kind))
 }
 
 fn assigns_through_index(
@@ -523,8 +524,8 @@ fn assigns_through_index(
   record_node(
     mut state.tables.nodes,
     written.id,
-    CheckedKind.Apply(
-      syntax: CallSyntax.Assignment,
+    Deferred.Apply(
+      syntax: CallSyntax.IndexAssignment,
       call: make_method_call(
         assign_trait,
         method_item: well_known.Method.IndexAssignAssign,
@@ -553,14 +554,44 @@ fn check_statement_block(
   program: ProgramTables,
   env: Env,
   body: syntax.Node[syntax.Block],
-) -> Result[CheckedBlock, Stopped]
+) -> Result[core.Block[Deferred], Stopped]
   uses Panic, RunForever
 {
-  var statements: List[CheckedStatement] = List.with_capacity(body.syntax.statements.length())
+  var statements: List[core.Statement[Deferred]] = List.with_capacity(body.syntax.statements.length())
   for written in body.syntax.statements {
     mut statements.push(check_scoped_statement(mut state, program, env, written)?)
   }
-  Ok(CheckedBlock(statements: own statements, value: None))
+  Ok(core.Block(statements: own statements, value: None))
+}
+
+fn check_loop_clauses(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  clauses: List[syntax.Node[syntax.LoopClause]],
+) -> Result[List[core.LoopClause[Deferred]], Stopped]
+  uses Panic, RunForever
+{
+  var checked: List[core.LoopClause[Deferred]] = []
+  for clause in clauses {
+    let Some(previous) = enter_condition_mode(
+      state.context.body.written_conditions,
+      mut state.tables.conditions,
+      mut state.solver.diagnostics,
+      mut state.solver.unifier.mode,
+      program.interfaces,
+      clause.id,
+      clause.syntax.condition(),
+    ) else { continue }
+    let outcome = check_loop_clause(mut state, program, env, clause)
+    state.solver.unifier.mode = own previous
+    let Some(kind) = outcome? else { continue }
+    let Some(condition) = state.tables.conditions[clause.id.number()] else {
+      Panic.crash("Infer: missing loop clause condition")
+    }
+    mut checked.push(core.LoopClause(when: condition.copy(), kind: own kind))
+  }
+  Ok(own checked)
 }
 
 fn check_loop_clause(
@@ -568,25 +599,25 @@ fn check_loop_clause(
   program: ProgramTables,
   env: Env,
   clause: syntax.Node[syntax.LoopClause],
-) -> Result[Unit, Stopped]
+) -> Result[Option[core.LoopClauseKind[Deferred]], Stopped]
   uses Panic, RunForever
 {
-  if enter_condition_mode(
-    state.context.body.written_conditions,
-    mut state.tables.conditions,
-    mut state.solver.diagnostics,
-    mut state.solver.unifier.mode,
-    program.interfaces,
-    clause.id,
-    clause.syntax.condition(),
-  ) is Some(previous) {
-    let outcome = match clause.syntax {
-      Invariant(value, ..) => check_condition_clause(mut state, program, env, value)
-      LoopDecreases(measures, ..) => check_measures(mut state, program, env, measures)
-      LoopCost(cost: cost_clause, ..) => check_cost_clause(mut state, program, env, clause.id, cost_clause)
+  match clause.syntax {
+    Invariant(value, ..) => {
+      check_condition_clause(mut state, program, env, value)?
+      Ok(Some(core.LoopClauseKind.Invariant(expression: reference_expression(state.tables.types, value.id))))
     }
-    state.solver.unifier.mode = own previous
-    outcome?
+    LoopDecreases(measures, ..) => {
+      check_measures(mut state, program, env, measures)?
+      let expressions = measures.map(fn(measure) { reference_expression(state.tables.types, measure.id) })
+      Ok(Some(core.LoopClauseKind.Decreases(expressions: own expressions)))
+    }
+    LoopCost(cost, ..) => {
+      let checked = check_cost_clause(mut state, program, env, clause.id, cost)?
+      match own checked {
+        Some(bound) => Ok(Some(core.LoopClauseKind.Cost(cost: own bound)))
+        None => Ok(None)
+      }
+    }
   }
-  Ok(Unit)
 }
