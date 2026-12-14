@@ -202,7 +202,9 @@ Then push. If CI reports a failure, fix it and push again.
 - A change to documents that edits no `strat` block needs no local check.
 - Each `strat` block must check, prove, and pass its tests as a package by
   itself. Show part of a program, or code that the compiler rejects, in a
-  `text` block.
+  `text` block. A page of the site shows code that the compiler rejects in a
+  ```` ``` {.strat .rejected} ```` block, which pandoc highlights and
+  strat-doctest skips, beside the diagnostic that `strat check` reports.
 - Do not run the tests of `strat/probes` unless the user asks
   for them, even for a change that edits them. At present they take too
   long to run on the development machine.
