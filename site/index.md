@@ -1,9 +1,11 @@
 :::::: hero
-::::: hero-copy
-<p class="kicker">The Strat programming language</p>
-
+::::: hero-title
 # Reliable software, as fast as models can write it
 
+<p class="tagline">The Strat programming language</p>
+:::::
+
+::::: hero-copy
 Strat is a statically verified programming language. Its compiler proves
 every function against its signature, and after an edit it re-checks only what
 the edit invalidates.
@@ -53,7 +55,7 @@ critical path. [Read the goals](https://github.com/skylerberg/strat/blob/main/GO
 
 :::::: {#bugs .feature .stacked}
 ::::: feature-text
-<p class="kicker">01 · Bugs</p>
+<p class="kicker"><span>01</span> Bugs</p>
 
 ## Rejected before the program runs
 
@@ -173,7 +175,7 @@ fn greeting(name: String) -> String {
 
 :::::: {#review .feature}
 ::::: feature-text
-<p class="kicker">02 · Review</p>
+<p class="kicker"><span>02</span> Review</p>
 
 ## Review the signature, not the body
 
@@ -219,7 +221,7 @@ test "largest finds the maximum" {
 
 :::::: {#tests .feature .flip}
 ::::: feature-text
-<p class="kicker">03 · Tests</p>
+<p class="kicker"><span>03</span> Tests</p>
 
 ## Deterministic tests, cached until their code changes
 
@@ -267,7 +269,7 @@ test "archive copies the file and reports it" {
 
 :::::: {#builds .feature}
 ::::: feature-text
-<p class="kicker">04 · Builds</p>
+<p class="kicker"><span>04</span> Builds</p>
 
 ## Checking a change costs O(change)
 
@@ -312,7 +314,7 @@ finished in 716ms</code></pre>
 
 :::::: {#security .feature .flip}
 ::::: feature-text
-<p class="kicker">05 · Security</p>
+<p class="kicker"><span>05</span> Security</p>
 
 ## Every effect declared, every dependency fenced
 
