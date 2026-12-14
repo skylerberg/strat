@@ -121,7 +121,10 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 - `let` binds an immutable variable; `var` binds a mutable variable.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
   variants, traits, and capabilities use `UpperCamelCase`.
-- **No shadowing:** redeclaring a name already in scope is an error.
+- A local binding shadows an earlier binding of the same name until the
+  end of its scope. In `let x = f(x)`, the argument refers to the previous
+  `x`. Each parameter list, pattern, or set of concurrent branches must
+  bind distinct names.
 - **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
   discard explicitly). `strat-lint` reports unused variables, parameters,
   imports, definitions, fields, capabilities, dependencies, unmodified
