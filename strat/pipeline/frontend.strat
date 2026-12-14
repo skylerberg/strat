@@ -48,11 +48,6 @@ fn collect_visible_packages(package_graph: names.PackageGraph, checked_packages:
 
 public type FrontendErrors(diagnostics: List[Reported], sources: List[SourceFile])
 
-type FinishedFrontend(
-  output: FrontendOutput,
-  fresh_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
-)
-
 public fn check_frontend(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
@@ -97,15 +92,36 @@ public fn check_frontend(
   let stage_stats = stages.stats
   report_progress(Progress.Activity(text: "listing unchecked definitions"))
   let previous_instantiations = match mut store.load_unchecked_definitions(
-    prepared.session.checked_package_ids,
+    prepared.session.synced_package_ids,
     requires_core: keeps_core,
   ) {
     Ok(listed) => own listed
     Err(error) => return DatabaseFrontendOutcome.StoreError(own error)
   }
-  let infer_ids = prepared.checked_ids.filter(fn(definition_id) { previous_instantiations.contains(definition_id) })
-  let bodies_loaded = prepared.checked_ids.length() - infer_ids.length()
-  if !infer_ids.is_empty() {
+  var pending = prepared.checked_ids.filter(fn(definition_id) { previous_instantiations.contains(definition_id) })
+  let bodies_loaded = prepared.checked_ids.length() - pending.length()
+  let bodies_computed = pending.length()
+  let dependency_graph = if previous_instantiations.length() > bodies_computed {
+    let graph = match mut store.load_declaration_graph(prepared.session.active_package_ids) {
+      Ok(graph) => own graph
+      Err(error) => return DatabaseFrontendOutcome.StoreError(own error)
+    }
+    var roots = prepared.checked_ids.copy()
+    mut roots.append(list_codegen_standard_paths().map(fn(item) { names.make_definition_id(item) }))
+    mut roots.append_items(synthesized_definitions)
+    if keeps_core {
+      mut roots.append(list_prover_standard_paths().map(fn(item) { names.make_definition_id(item) }))
+    }
+    let reachable = graph.closure(roots, includes_body_edges: true)
+    pending = reachable.filter(fn(id) { previous_instantiations.contains(id) })
+    Some(own graph)
+  } else {
+    None
+  }
+  var inferences = infer.InferenceTable.with_capacity(pending.length())
+  var infer_ids: List[names.DefinitionId] = []
+  var fresh_instantiations: Map[names.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(pending.length())
+  while !pending.is_empty() {
     if prepare_definitions_for_inference(
       mut store,
       mut prepared.session,
@@ -118,59 +134,102 @@ public fn check_frontend(
       mut prepared.impl_table,
       mut stages.interface_table,
       mut stages.resolutions,
-      definition_ids: infer_ids,
+      definition_ids: pending,
+      declaration_graph: match dependency_graph {
+        Some(graph) => Some(graph)
+        None => None
+      },
     ) is Err(error) {
       return DatabaseFrontendOutcome.StoreError(own error)
     }
-  }
-  var session = own prepared.session
-  let bodies_computed = infer_ids.length()
-  match finish_frontend(
-    own prepared.symbol_table,
-    own prepared.package_graph,
-    own prepared.file_table,
-    own prepared.declaration_table,
-    own prepared.member_table,
-    own prepared.default_table,
-    own prepared.impl_table,
-    own prepared.checked_ids,
-    own reported,
-    own stages.resolutions,
-    own stages.interface_table,
-    infer_ids,
-    bodies_loaded,
-    report_progress: report_progress,
-  ) {
-    Ok(finished) => {
-      var output = own finished.output
-      if report_instantiation_cycles(
-        mut store,
-        mut session,
-        mut output,
-        previous_instantiations,
-        fresh_instantiations: finished.fresh_instantiations,
-        report_progress: report_progress,
-      ) is Err(error) {
-        return DatabaseFrontendOutcome.StoreError(own error)
-      }
-      let stats = DatabaseStats(
-        resolved_loaded: stage_stats.resolved_loaded,
-        resolved_computed: stage_stats.resolved_computed,
-        interface_loaded: stage_stats.interface_loaded,
-        interface_computed: stage_stats.interface_computed,
-        bodies_loaded,
-        bodies_computed,
+    let completed = infer_ids.length()
+    if mut inferences.infer_all(
+      prepared.package_graph,
+      prepared.file_table,
+      prepared.declaration_table,
+      prepared.member_table,
+      prepared.default_table,
+      stages.resolutions,
+      stages.interface_table,
+      pending,
+      report_progress: fn(activity, index, count) {
+        report_progress(Progress.Step(
+          activity: activity.copy(),
+          completed: completed + index,
+          total: completed + count,
+          stored: Some(bodies_loaded),
+        ))
+      },
+    ) is Err(diagnostics) {
+      return DatabaseFrontendOutcome.Failed(
+        fail_inference(mut reported, prepared.file_table, prepared.declaration_table, diagnostics, report_progress),
       )
-      let unchecked_definitions = UncheckedDefinitions(
-        ids: own infer_ids,
-        stored_count: bodies_loaded,
-        instantiations: own finished.fresh_instantiations,
-        keeps_core,
-      )
-      DatabaseFrontendOutcome.Checked(own output, stats, own session, own unchecked_definitions)
     }
-    Err(errors) => DatabaseFrontendOutcome.Failed(own errors)
+    var references: List[names.DefinitionId] = []
+    for id in pending {
+      let checked = inferences.read_checked(id)
+      let edges = instantiation.extract_edges(prepared.declaration_table, id, checked.form)
+      mut fresh_instantiations.insert(id, value: own edges)
+      if dependency_graph is Some(_) {
+        mut references.append(database.encode(checked.form).referenced_definitions)
+      }
+    }
+    mut infer_ids.append(own pending)
+    pending = match dependency_graph {
+      Some(graph) => graph.closure(references, includes_body_edges: true).filter(fn(id) {
+        previous_instantiations.contains(id) && inferences.find_checked(id) is None
+      })
+      None => []
+    }
   }
+  report_progress(Progress.Step(
+    activity: "checking bodies",
+    completed: infer_ids.length(),
+    total: infer_ids.length(),
+    stored: Some(bodies_loaded),
+  ))
+  report_progress(Progress.StageEnded)
+  var session = own prepared.session
+  var output = FrontendOutput(
+    symbol_table: own prepared.symbol_table,
+    package_graph: own prepared.package_graph,
+    file_table: own prepared.file_table,
+    declaration_table: own prepared.declaration_table,
+    member_table: own prepared.member_table,
+    default_table: own prepared.default_table,
+    impl_table: own prepared.impl_table,
+    resolutions: own stages.resolutions,
+    interface_table: own stages.interface_table,
+    own inferences,
+    checked_ids: own prepared.checked_ids,
+    diagnostics: own reported,
+  )
+  if report_instantiation_cycles(
+    mut store,
+    mut session,
+    mut output,
+    previous_instantiations,
+    fresh_instantiations: fresh_instantiations,
+    report_progress: report_progress,
+  ) is Err(error) {
+    return DatabaseFrontendOutcome.StoreError(own error)
+  }
+  let stats = DatabaseStats(
+    resolved_loaded: stage_stats.resolved_loaded,
+    resolved_computed: stage_stats.resolved_computed,
+    interface_loaded: stage_stats.interface_loaded,
+    interface_computed: stage_stats.interface_computed,
+    bodies_loaded,
+    bodies_computed,
+  )
+  let unchecked_definitions = UncheckedDefinitions(
+    ids: own infer_ids,
+    stored_count: bodies_loaded,
+    target_count: bodies_computed,
+    instantiations: own fresh_instantiations,
+    keeps_core,
+  )
+  DatabaseFrontendOutcome.Checked(own output, stats, own session, own unchecked_definitions)
 }
 
 fn report_inference_diagnostics(
@@ -292,45 +351,6 @@ fn elaborate_interfaces_into(
   }
 }
 
-fn infer_definitions(
-  package_graph: names.PackageGraph,
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  default_table: names.DefaultTable,
-  resolutions: resolve.ResolutionTable,
-  interface_table: interface.InterfaceTable,
-  definition_ids: List[names.DefinitionId],
-  stored_count: UInt64,
-  report_progress: (fn(Progress) uses generic Granted),
-) -> Result[infer.InferenceTable, List[infer.InferenceDiagnostics]]
-  uses Panic, RunForever, generic Granted
-{
-  if definition_ids.is_empty() {
-    return Ok(infer.InferenceTable.empty())
-  }
-  infer.infer_all(
-    package_graph,
-    file_table,
-    declaration_table,
-    member_table,
-    default_table,
-    resolutions,
-    interface_table,
-    definition_ids,
-    report_progress: fn(activity, completed, total) {
-      report_progress(
-        Progress.Step(
-          activity: activity.copy(),
-          completed: completed,
-          total: total,
-          stored: Some(stored_count),
-        ),
-      )
-    },
-  )
-}
-
 fn fail_inference(
   reported: mut List[Reported],
   file_table: names.FileTable,
@@ -344,97 +364,4 @@ fn fail_inference(
   report_progress(Progress.StageEnded)
   let sources = list_reported_sources(file_table, reported)
   FrontendErrors(diagnostics: reported.copy(), own sources)
-}
-
-fn finish_counted_stage(
-  activity: String,
-  computed: UInt64,
-  stored: UInt64,
-  report_progress: (fn(Progress) uses generic Granted),
-)
-  uses generic Granted
-{
-  report_progress(
-    Progress.Step(
-      activity: activity.copy(),
-      completed: computed,
-      total: computed,
-      stored: Some(stored),
-    ),
-  )
-  report_progress(Progress.StageEnded)
-}
-
-fn finish_frontend(
-  symbol_table: own names.SymbolTable,
-  package_graph: own names.PackageGraph,
-  file_table: own names.FileTable,
-  declaration_table: own names.DeclarationTable,
-  member_table: own names.MemberTable,
-  default_table: own names.DefaultTable,
-  impl_table: own names.ImplTable,
-  checked_ids: own List[names.DefinitionId],
-  reported_initial: own List[Reported],
-  resolutions: own resolve.ResolutionTable,
-  interface_table: own interface.InterfaceTable,
-  infer_ids: List[names.DefinitionId],
-  bodies_loaded: UInt64,
-  report_progress: (fn(Progress) uses generic Granted),
-) -> Result[FinishedFrontend, FrontendErrors]
-  uses Panic, RunForever, generic Granted
-{
-  var reported = own reported_initial
-
-  let inferences = match infer_definitions(
-    package_graph,
-    file_table,
-    declaration_table,
-    member_table,
-    default_table,
-    resolutions,
-    interface_table,
-    infer_ids,
-    stored_count: bodies_loaded,
-    report_progress: report_progress,
-  ) {
-    Ok(table) => own table
-    Err(inference_diagnostics) =>
-      return Err(
-        fail_inference(mut reported, file_table, declaration_table, inference_diagnostics, report_progress),
-      )
-  }
-
-  var fresh_instantiations: Map[names.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(infer_ids.length())
-  for definition_id in infer_ids {
-    let checked = inferences.read_checked(definition_id)
-    let instantiations = instantiation.extract_edges(declaration_table, definition_id, checked.form)
-    mut fresh_instantiations.insert(definition_id, value: own instantiations)
-  }
-
-  finish_counted_stage(
-    activity: "checking bodies",
-    computed: infer_ids.length(),
-    stored: bodies_loaded,
-    report_progress: report_progress,
-  )
-
-  Ok(
-    FinishedFrontend(
-      output: FrontendOutput(
-        own symbol_table,
-        own package_graph,
-        own file_table,
-        own declaration_table,
-        own member_table,
-        own default_table,
-        own impl_table,
-        own resolutions,
-        own interface_table,
-        own inferences,
-        own checked_ids,
-        diagnostics: own reported,
-      ),
-      own fresh_instantiations,
-    ),
-  )
 }

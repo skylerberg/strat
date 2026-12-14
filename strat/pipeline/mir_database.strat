@@ -6,11 +6,9 @@ use standard.binary
 use standard.cryptography
 use standard.sqlite
 use type_checker.core
-use type_checker.infer
 use type_checker.interface
 use type_checker.names
 use type_checker.instantiation
-use type_checker.resolve
 
 public type MirDatabaseStats(
   mir_loaded: UInt64 = 0,
@@ -48,6 +46,7 @@ fn hash_component(hasher: mut cryptography.Sha256, component: Option[List[UInt8]
 public opaque type UncheckedDefinitions(
   ids: List[names.DefinitionId],
   stored_count: UInt64,
+  target_count: UInt64,
   instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
   keeps_core: Bool,
 )
@@ -221,10 +220,9 @@ fn persist_mir_entries(
   mir_table: mir.MirTable,
   core_table: Option[view core.CoreTable],
   definition_ids: List[names.DefinitionId],
-  disjoint_pairs: Option[view Map[names.DefinitionId, List[core.DisjointPair]]] = None,
-  is_checked: Bool = false,
-  ownership_diagnostic_ids: Set[names.DefinitionId] = Set.with_capacity(0),
-  checked_instantiations: Option[view Map[names.DefinitionId, List[instantiation.Edge]]] = None,
+  disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
+  ownership_diagnostic_ids: Set[names.DefinitionId],
+  checked_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever, generic Granted
@@ -244,16 +242,9 @@ fn persist_mir_entries(
       mut ownership_failures.push(database.PackageDeclaration(package_id, definition_id))
       continue
     }
-    var pairs: List[core.DisjointPair] = if is_checked {
-      match disjoint_pairs {
-        Some(map) => match map.get(definition_id) {
-          Some(entries) => entries.copy()
-          None => []
-        }
-        None => []
-      }
-    } else {
-      []
+    var pairs: List[core.DisjointPair] = match disjoint_pairs.get(definition_id) {
+      Some(entries) => entries.copy()
+      None => []
     }
     mut pairs.sort_unique()
     let body_part = mir_table.find_body_part(definition_id)
@@ -268,11 +259,11 @@ fn persist_mir_entries(
     }
 
     var referenced: Set[names.DefinitionId] = Set.with_capacity(8)
-    let mir_bytes = if body_part is Some(_) || default_graphs is Some(_) || core_table is None {
-      Some(encode_referencing(StoredGraphMirView(body_part: body_part, default_graphs: default_graphs), declaration_table, mut referenced))
-    } else {
-      None
-    }
+    let mir_bytes = Some(encode_referencing(
+      StoredGraphMirView(body_part: body_part, default_graphs: default_graphs),
+      declaration_table,
+      mut referenced,
+    ))
     let core_body_bytes = match core_body_part {
       Some(part) => Some(encode_referencing(part, declaration_table, mut referenced))
       None => None
@@ -281,21 +272,14 @@ fn persist_mir_entries(
       Some(part) => Some(encode_referencing(part, declaration_table, mut referenced))
       None => None
     }
-    let disjoint_pairs_bytes = if is_checked && !pairs.is_empty() {
+    let disjoint_pairs_bytes = if !pairs.is_empty() {
       Some(binary.encode(pairs))
     } else {
       None
     }
-    let instantiations_bytes = if is_checked {
-      match checked_instantiations {
-        Some(map) => match map.get(definition_id) {
-          Some(edges) if !edges.is_empty() => Some(binary.encode(edges))
-          _ => None
-        }
-        None => None
-      }
-    } else {
-      None
+    let instantiations_bytes = match checked_instantiations.get(definition_id) {
+      Some(edges) if !edges.is_empty() => Some(binary.encode(edges))
+      _ => None
     }
     var hasher = cryptography.Sha256.new()
     hash_component(mut hasher, component: mir_bytes)
@@ -335,7 +319,7 @@ fn persist_mir_entries(
         core_body: own core_body_bytes,
         contract: own contract_bytes,
         disjoint_pairs: own disjoint_pairs_bytes,
-        is_checked: is_checked,
+        is_checked: true,
         instantiations: own instantiations_bytes,
         own run_sites_hash,
         dependencies: own edges,
@@ -372,7 +356,7 @@ public fn lower_and_check_ownership(
   let unchecked_ids = own unchecked_definitions.ids
   let fresh_instantiations = own unchecked_definitions.instantiations
   let keeps_core = unchecked_definitions.keeps_core
-  let mir_computed = unchecked_ids.length()
+  let mir_computed = unchecked_definitions.target_count
   let mir_loaded = unchecked_definitions.stored_count
   var mir_table = mir.MirTable.default()
   var core_table = core.CoreTable.default()
@@ -402,7 +386,7 @@ public fn lower_and_check_ownership(
   report_progress(Progress.StageEnded)
   if keeps_core {
     for definition_id in unchecked_ids {
-      mut core_table.insert_definition(definition_id, frontend.inferences.read_checked(definition_id).form, includes_body: true)
+      mut core_table.insert_definition(definition_id, frontend.inferences.read_checked(definition_id).form)
     }
   }
 
@@ -433,9 +417,8 @@ public fn lower_and_check_ownership(
     core_table: if keeps_core { Some(core_table) } else { None },
     definition_ids: unchecked_ids,
     ownership_diagnostic_ids: ownership_diagnostic_ids,
-    disjoint_pairs: Some(disjoint_pairs),
-    is_checked: true,
-    checked_instantiations: Some(fresh_instantiations),
+    disjoint_pairs: disjoint_pairs,
+    checked_instantiations: fresh_instantiations,
     report_progress: report_progress,
   ) is Err(error) {
     return DatabaseMirOutcome.MirStoreError(own error)
@@ -447,37 +430,28 @@ public fn lower_and_check_ownership(
   )
 }
 
-type MirClosureResult(
-  position_targets: List[names.DefinitionId],
-  lowered_ids: List[names.DefinitionId],
-)
-
-fn preload_and_lower_mir_closure_into(
+fn load_mir_closure(
   interface_table: mut interface.InterfaceTable,
   symbol_table: mut names.SymbolTable,
-  package_graph: names.PackageGraph,
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
   default_table: mut names.DefaultTable,
   impl_table: mut names.ImplTable,
   mir_table: mut mir.MirTable,
-  resolutions: mut resolve.ResolutionTable,
   store: mut database.Store,
-  session: mut DatabaseSession,
+  session: DatabaseSession,
   declaration_graph: database.DeclarationGraph,
   seeds: List[names.DefinitionId],
   includes_evaluated_asserts: Bool,
-  report_progress: (fn(Progress) uses generic Granted),
-) -> Result[MirClosureResult, sqlite.Error]
-  uses Panic, RunForever, generic Granted
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
 {
   var frontier = seeds.copy()
   var seen_closure: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
   var position_targets: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
   var expanded_definitions: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
   var recheck_after_defaults: List[names.DefinitionId] = []
-  var lowered_ids: List[names.DefinitionId] = []
 
   while !frontier.is_empty() || !recheck_after_defaults.is_empty() {
     var wave_ids: List[names.DefinitionId] = []
@@ -514,64 +488,10 @@ fn preload_and_lower_mir_closure_into(
       }
       mut sources.sort_unique()
       load_mir_for_definitions(mut store, session, definition_ids: sources, mir_table: mut mir_table)?
-      let missing_bodies = sources.filter(fn(id) {
-        mir_table.find_body_part(id) is None || mir_table.find_defaults(id) is None
-      })
-      if !missing_bodies.is_empty() {
-        prepare_definitions_for_inference(
-          mut store,
-          mut session,
-          mut symbol_table,
-          package_graph,
-          mut file_table,
-          mut declaration_table,
-          mut member_table,
-          mut default_table,
-          mut impl_table,
-          mut interface_table,
-          mut resolutions,
-          definition_ids: missing_bodies,
-          declaration_graph: Some(declaration_graph),
-        )?
-        let closure_total = lowered_ids.length() + missing_bodies.length()
-        for index, definition_id in missing_bodies.enumerate() {
-          report_progress(
-            Progress.Step(
-              activity: "checking run closure bodies and building their MIR",
-              completed: lowered_ids.length() + index,
-              total: closure_total,
-            ),
-          )
-          match infer.check_body(
-            package_graph,
-            file_table,
-            declaration_table,
-            member_table,
-            default_table,
-            resolutions,
-            interface_table,
-            definition_id,
-          ) {
-            Ok(checked) => insert_graph_parts(
-              interface_table,
-              mut mir_table,
-              definition_id,
-              checked.form,
-            )
-            Err(diagnostics) => {
-              report_progress(Progress.StageAbandoned)
-              crash_on_inference_failure(file_table, declaration_table, definition_id, diagnostics)
-            }
-          }
+      for source in sources {
+        if mir_table.find_body_part(source) is None || mir_table.find_defaults(source) is None {
+          Panic.crash("Missing MIR for ${declaration_table.show(source)}")
         }
-        report_progress(
-          Progress.Step(
-            activity: "checking run closure bodies and building their MIR",
-            completed: closure_total,
-            total: closure_total,
-          ),
-        )
-        mut lowered_ids.append(own missing_bodies)
       }
     }
 
@@ -607,10 +527,6 @@ fn preload_and_lower_mir_closure_into(
     }
     frontier = own next_frontier
   }
-  if !lowered_ids.is_empty() {
-    report_progress(Progress.StageEnded)
-  }
-
   mut position_targets.sort_unique()
-  Ok(MirClosureResult(own position_targets, own lowered_ids))
+  Ok(own position_targets)
 }
