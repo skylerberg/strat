@@ -1987,8 +1987,8 @@ test "proof functions" {
 A `cost` clause proves resource bounds from the body and callees' `cost`
 clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
-(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
-`time(callback)`.
+(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
+`potential(value)`, and `time(callback)`.
 
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
