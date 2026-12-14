@@ -7,7 +7,7 @@ When `strat check` accepts a program, no integer overflows, no index is out of
 bounds, no value is used after free, no two concurrent branches race on the
 same value, and every function satisfies its contract and terminates.
 
-[Read the guide](/guide/){.button} [Install](#install){.button .secondary}
+[Read the guide](/guide.html){.button} [Install](#install){.button .secondary}
 :::
 
 ::: example
@@ -109,5 +109,5 @@ release's `SHA256SUMS`, and installs the compiler as `~/.strat/bin/strat`.
 Releases are built for Linux on x86-64 and macOS on ARM64.
 
 The compiler builds programs with a C compiler, `clang` or `cc`, and proves
-them with Z3 5.3.3. [The guide](/guide/) starts from `strat new`.
+them with Z3 5.3.3. [The guide](/guide.html) starts from `strat new`.
 :::

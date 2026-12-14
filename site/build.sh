@@ -22,12 +22,12 @@ render() {
 }
 
 rm -rf "$output"
-mkdir -p "$output/guide"
+mkdir -p "$output"
 
 render "$site/index.md" index.html \
   --from gfm+fenced_divs+attributes \
   --metadata pagetitle="Strat"
-render "$root/GUIDE.md" guide/index.html \
+render "$root/GUIDE.md" guide.html \
   --from gfm \
   --toc \
   --toc-depth=2 \
