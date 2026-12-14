@@ -14,10 +14,23 @@ use type_checker.types
 
 type AccessedPlace(evaluated: EvaluatedPlace, value: encoding.TypedTerm)
 
-type MutPatternBinding(
-  local: core.Local,
-  projections: List[EvaluatedProjection],
-)
+type PatternBinding(local: core.Local, steps: List[encoding.FieldStep], guard: logic.Term)
+
+type BoundPattern(input: encoding.TypedTerm, bindings: List[PatternBinding])
+
+fn BoundPattern.output(self, arena: mut logic.Arena, valuation: Valuation) -> encoding.TypedTerm
+  uses Panic
+{
+  var term = self.input.term
+  for binding in self.bindings {
+    let Some(value) = valuation.read_local(binding.local) else {
+      Panic.crash("Prover: missing mutable pattern binding")
+    }
+    let updated = encoding.replace_field_path(mut arena, term, binding.steps, value.term)
+    term = logic.ite(mut arena, condition: binding.guard, then_branch: updated, else_branch: term)
+  }
+  encoding.TypedTerm(value_type: self.input.value_type.copy(), term)
+}
 
 type SelectionSpan =
   | IndexSpan(index: logic.Term)
@@ -666,6 +679,7 @@ fn access_place(
   let Some(initial) = read_root(mut symbols, mut axioms, mut path, model, scope, entry, place.root, eval_expr, in_old) else {
     return None
   }
+  let temporary = if place.root is Temporary(_) && types.is_mut(initial.value_type) { Some(initial.copy()) } else { None }
   var current_term = own initial
   var evaluated_projections: List[EvaluatedProjection] = List.with_capacity(place.projections.length())
   var segment_nodes: List[UInt64] = []
@@ -747,7 +761,7 @@ fn access_place(
     current_term = own projected
     mut evaluated_projections.push(own evaluated_projection)
   }
-  Some(AccessedPlace(evaluated: EvaluatedPlace(root: place.root.copy(), projections: own evaluated_projections), value: own current_term))
+  Some(AccessedPlace(evaluated: EvaluatedPlace(root: place.root.copy(), projections: own evaluated_projections, own temporary), value: own current_term))
 }
 
 fn read_place(
@@ -1378,8 +1392,21 @@ fn write_evaluated_place(
   uses Panic, RunForever
 {
   var updates: List[ElementUpdate] = []
-  update_place(mut symbols, mut axioms, mut path, model, scope, mut updates, place, new_value)
-  check_element_updates(mut symbols, mut axioms, mut path, model, scope, allowed, updates)
+  if place.root is Temporary(expression) && place.temporary is Some(borrow) {
+    let updated = update_chain(
+      mut symbols, mut axioms, mut path, model, scope, mut updates,
+      base: borrow, projections: place.projections, position: 0, new_value: new_value,
+    )
+    check_element_updates(mut symbols, mut axioms, mut path, model, scope, allowed, updates)
+    var visited: Set[types.Type] = Set.with_capacity(4)
+    resolve_mut_value(
+      mut symbols, mut axioms, mut path, model, scope, allowed, origin: expression.origin,
+      guard: logic.true_term(), value_type: borrow.value_type, term: updated, visited: mut visited,
+    )
+  } else {
+    update_place(mut symbols, mut axioms, mut path, model, scope, mut updates, place, new_value)
+    check_element_updates(mut symbols, mut axioms, mut path, model, scope, allowed, updates)
+  }
 }
 
 fn write_place(
@@ -1748,273 +1775,6 @@ fn BodySpec.writes_for(self, task: mir.Task, statement: core.Statement) -> Regio
   RegionWrites(places: deduplicate_changed_places(places), ghosts: own ghosts)
 }
 
-fn collect_mut_pattern_bindings(
-  interface_table: interface.InterfaceTable,
-  scope: TypeScope,
-  pattern: core.Pattern,
-  prefix: mut List[EvaluatedProjection],
-  bindings: mut List[MutPatternBinding],
-)
-  uses Panic, RunForever
-  ensures prefix.length() == old(prefix.length())
-{
-  let saved_length = prefix.length()
-  match pattern.kind {
-    Bind(local, mode, ..) => {
-      if mode is Mut {
-        mut bindings.push(
-          MutPatternBinding(
-            local: local.copy(),
-            projections: prefix.copy(),
-          ),
-        )
-      }
-    }
-    Variant(variant, fields) => {
-      for field_pattern in fields
-        invariant prefix.length() == saved_length
-      {
-        let field_type = substitute_type(scope, interface_table, field_pattern.pattern.pattern_type)
-        mut prefix.push(EvaluatedProjection.VariantField(variant, field: field_pattern.field, value_type: own field_type))
-        collect_mut_pattern_bindings(interface_table, scope, pattern: field_pattern.pattern, prefix: mut prefix, bindings: mut bindings)
-        let _ = mut prefix.pop()
-      }
-    }
-    Record(fields) => {
-      for field_pattern in fields
-        invariant prefix.length() == saved_length
-      {
-        let field_type = substitute_type(scope, interface_table, field_pattern.pattern.pattern_type)
-        mut prefix.push(EvaluatedProjection.Field(field: field_pattern.field, value_type: own field_type))
-        collect_mut_pattern_bindings(interface_table, scope, pattern: field_pattern.pattern, prefix: mut prefix, bindings: mut bindings)
-        let _ = mut prefix.pop()
-      }
-    }
-    Tuple(elements) => {
-      for index in 0..elements.length()
-        invariant prefix.length() == saved_length
-      {
-        let element_pattern = elements[index]
-        let elem_type = substitute_type(scope, interface_table, element_pattern.pattern_type)
-        mut prefix.push(EvaluatedProjection.TupleElement(index, value_type: own elem_type))
-        collect_mut_pattern_bindings(interface_table, scope, pattern: element_pattern, prefix: mut prefix, bindings: mut bindings)
-        let _ = mut prefix.pop()
-      }
-    }
-    Wildcard | Literal(_) | Range(..) | EqualTo(..) | Alternatives(_) => {}
-  }
-}
-
-fn pattern_has_mut_binding(pattern: core.Pattern) -> Bool
-  uses RunForever
-{
-  match pattern.kind {
-    Bind(mode, ..) => mode is Mut
-    Variant(fields, ..) | Record(fields) => fields.any(fn(field_pat) { pattern_has_mut_binding(field_pat.pattern) })
-    Tuple(elements) | Alternatives(patterns: elements) => elements.any(fn(elem) { pattern_has_mut_binding(elem) })
-    Wildcard | Literal(_) | Range(..) | EqualTo(..) => false
-  }
-}
-
-fn write_back_alternatives_mut_bindings(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  scope: TypeScope,
-  allowed: AllowedCapabilities,
-  entry: Valuation,
-  ghosts: GhostScope,
-  target: EvaluatedPlace,
-  prefix: mut List[EvaluatedProjection],
-  sub_scrutinee: encoding.TypedTerm,
-  alternatives: List[core.Pattern],
-  alt_index: UInt64,
-)
-  uses Panic, RunForever
-  ensures prefix.length() == old(prefix.length())
-{
-  if !path.is_live() || alt_index >= alternatives.length() {
-    return
-  }
-  if alt_index + 1 == alternatives.length() {
-    write_back_pattern_mut_bindings(
-      mut symbols, mut axioms, mut path, model, scope, allowed, entry, ghosts,
-      target, mut prefix, sub_scrutinee, pattern: alternatives[alt_index],
-    )
-    return
-  }
-  let Some(current_val) = path.copy_valuation() else { return }
-  var builder = FormulaBuilder.create()
-  let env = SpecEnv(scope: scope.copy(), entry: entry.copy(), current: own current_val, ghosts: ghosts.copy())
-  let (alt_cond, _) = match_pattern(
-    mut symbols, mut axioms, mut builder, model, env, scrutinee: sub_scrutinee, pattern: alternatives[alt_index],
-  )
-  let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
-  if alt_cond == logic.true_term() {
-    write_back_pattern_mut_bindings(
-      mut symbols, mut axioms, mut path, model, scope, allowed, entry, ghosts,
-      target, mut prefix, sub_scrutinee, pattern: alternatives[alt_index],
-    )
-    return
-  }
-  if alt_cond == logic.false_term() {
-    write_back_alternatives_mut_bindings(
-      mut symbols, mut axioms, mut path, model, scope, allowed, entry, ghosts,
-      target, mut prefix, sub_scrutinee, alternatives, alt_index: alt_index + 1,
-    )
-    return
-  }
-  let Some(forked_taken) = path.fork_branch() else { return }
-  var taken_path = own forked_taken
-  let Some(forked_else) = path.fork_branch() else { return }
-  var else_path = own forked_else
-  mut taken_path.assume(alt_cond)
-  write_back_pattern_mut_bindings(
-    mut symbols, mut axioms, mut taken_path, model, scope, allowed, entry, ghosts,
-    target, mut prefix, sub_scrutinee, pattern: alternatives[alt_index],
-  )
-  mut else_path.assume(negate_condition(mut symbols.arena, alt_cond))
-  write_back_alternatives_mut_bindings(
-    mut symbols, mut axioms, mut else_path, model, scope, allowed, entry, ghosts,
-    target, mut prefix, sub_scrutinee, alternatives, alt_index: alt_index + 1,
-  )
-  mut path.join_branches(mut symbols, condition: alt_cond, then_path: own taken_path, else_path: own else_path)
-}
-
-fn write_back_pattern_mut_bindings(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  scope: TypeScope,
-  allowed: AllowedCapabilities,
-  entry: Valuation,
-  ghosts: GhostScope,
-  target: EvaluatedPlace,
-  prefix: mut List[EvaluatedProjection],
-  sub_scrutinee: encoding.TypedTerm,
-  pattern: core.Pattern,
-)
-  uses Panic, RunForever
-  ensures prefix.length() == old(prefix.length())
-{
-  if !path.is_live() || !pattern_has_mut_binding(pattern) {
-    return
-  }
-  let saved_length = prefix.length()
-  match pattern.kind {
-    Bind(local, mode, ..) => {
-      if mode is Mut {
-        let bound_opt = match path.view_store() {
-          Some(store) => store.read_local(local)
-          None => None
-        }
-        if own bound_opt is Some(bound) {
-          var full_projections = target.projections.copy()
-          mut full_projections.append_items(prefix)
-          write_evaluated_place(
-            mut symbols, mut axioms, mut path, model, scope, allowed,
-            place: EvaluatedPlace(root: target.root.copy(), projections: own full_projections),
-            new_value: bound.term,
-          )
-        }
-      }
-    }
-    Variant(variant, fields) => {
-      for field_pattern in fields
-        invariant prefix.length() == saved_length
-      {
-        if !pattern_has_mut_binding(field_pattern.pattern) {
-          continue
-        }
-        let field_type = substitute_type(scope, model.interface_table, field_pattern.pattern.pattern_type)
-        let proj = EvaluatedProjection.VariantField(variant, field: field_pattern.field, value_type: field_type.copy())
-        let field_scrutinee = read_projection(mut symbols, base: sub_scrutinee, projection: proj)
-        mut prefix.push(own proj)
-        write_back_pattern_mut_bindings(
-          mut symbols, mut axioms, mut path, model, scope, allowed, entry, ghosts,
-          target, mut prefix, sub_scrutinee: field_scrutinee, pattern: field_pattern.pattern,
-        )
-        let _ = mut prefix.pop()
-      }
-    }
-    Record(fields) => {
-      for field_pattern in fields
-        invariant prefix.length() == saved_length
-      {
-        if !pattern_has_mut_binding(field_pattern.pattern) {
-          continue
-        }
-        let field_type = substitute_type(scope, model.interface_table, field_pattern.pattern.pattern_type)
-        let proj = EvaluatedProjection.Field(field: field_pattern.field, value_type: field_type.copy())
-        let field_scrutinee = read_projection(mut symbols, base: sub_scrutinee, projection: proj)
-        mut prefix.push(own proj)
-        write_back_pattern_mut_bindings(
-          mut symbols, mut axioms, mut path, model, scope, allowed, entry, ghosts,
-          target, mut prefix, sub_scrutinee: field_scrutinee, pattern: field_pattern.pattern,
-        )
-        let _ = mut prefix.pop()
-      }
-    }
-    Tuple(elements) => {
-      for index in 0..elements.length()
-        invariant prefix.length() == saved_length
-      {
-        let element_pattern = elements[index]
-        if !pattern_has_mut_binding(element_pattern) {
-          continue
-        }
-        let elem_type = substitute_type(scope, model.interface_table, element_pattern.pattern_type)
-        let proj = EvaluatedProjection.TupleElement(index, value_type: elem_type.copy())
-        let elem_scrutinee = read_projection(mut symbols, base: sub_scrutinee, projection: proj)
-        mut prefix.push(own proj)
-        write_back_pattern_mut_bindings(
-          mut symbols, mut axioms, mut path, model, scope, allowed, entry, ghosts,
-          target, mut prefix, sub_scrutinee: elem_scrutinee, pattern: element_pattern,
-        )
-        let _ = mut prefix.pop()
-      }
-    }
-    Alternatives(patterns) => write_back_alternatives_mut_bindings(
-      mut symbols, mut axioms, mut path, model, scope, allowed, entry, ghosts,
-      target, mut prefix, sub_scrutinee, alternatives: patterns, alt_index: 0,
-    )
-    Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
-  }
-}
-
-fn write_back_mut_bindings(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  scope: TypeScope,
-  allowed: AllowedCapabilities,
-  target: EvaluatedPlace,
-  bindings: List[MutPatternBinding],
-)
-  uses Panic, RunForever
-{
-  if !path.is_live() || bindings.is_empty() {
-    return
-  }
-  for binding in bindings {
-    let bound_opt = match path.view_store() {
-      Some(store) => store.read_local(binding.local)
-      None => return
-    }
-    let Some(bound) = own bound_opt else { continue }
-    var full_projections = target.projections.copy()
-    mut full_projections.append_items(binding.projections)
-    write_evaluated_place(
-      mut symbols, mut axioms, mut path, model, scope, allowed,
-      place: EvaluatedPlace(root: target.root.copy(), projections: own full_projections),
-      new_value: bound.term,
-    )
-  }
-}
-
 fn resolve_mut_value(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -2147,7 +1907,13 @@ fn exit_scope(
   while lexical.bindings.length() > to_depth.depth
     decreases lexical.bindings.length()
   {
-    let Some(open_var) = mut lexical.bindings.pop() else { break }
-    close_binding(mut symbols, mut axioms, mut path, model, scope, allowed, open_var)
+    let Some(binding) = mut lexical.bindings.pop() else { break }
+    match binding {
+      Variable(variable) => close_binding(mut symbols, mut axioms, mut path, model, scope, allowed, variable)
+      PatternBorrow(target, pattern) => if path.view_store() is Some(store) {
+        let output = pattern.output(mut symbols.arena, store.valuation)
+        write_evaluated_place(mut symbols, mut axioms, mut path, model, scope, allowed, place: target, new_value: output.term)
+      }
+    }
   }
 }
