@@ -51,6 +51,27 @@ the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
 CI builds the compiler the same way, from the latest release.
 
+## The site
+
+`site/build.sh` builds the site of [strat-lang.com](https://strat-lang.com)
+into `site/_build` with pandoc 3.14, which `PANDOC` names when it is not on
+`PATH`. The script renders `site/index.md` as the home page, GUIDE.md as
+`guide.html`, and `site/not_found.md` as `404.html`, the response to a missing
+path. The pages link by absolute path, so preview them from a server:
+
+```sh
+python3 -m http.server -d site/_build
+```
+
+The Site workflow builds the site for each pull request that changes `site/`,
+GUIDE.md, or the workflow. A push of such a change to `main` uploads the site
+to the S3 bucket that the repository variable `S3_BUCKET` names and
+invalidates the CloudFront distribution that `CLOUDFRONT_DISTRIBUTION_ID`
+names.
+
+CI runs for a change to `site/*.md`, because it checks the pages' Strat
+blocks. It skips a change that edits only the other files of `site/`.
+
 ## Layout
 
 | Path | Contents |
@@ -66,5 +87,6 @@ CI builds the compiler the same way, from the latest release.
 | `tools/strat-proofs/` | Inspects the work of the prover |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
+| `site/` | The pages of strat-lang.com and the script that builds them |
 | `install.sh` | Installs a release |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |
