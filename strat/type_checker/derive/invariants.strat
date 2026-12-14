@@ -1,0 +1,181 @@
+use standard_library.well_known
+use support.source
+use syntax
+use syntax.walk
+
+type FieldBinding(name: String, field: String)
+
+type InvariantCheck(variant: Option[String], bindings: List[FieldBinding], predicate: syntax.Node[syntax.Expression])
+
+type SelfReads(fields: List[String], field_bases: List[source.NodeId], reads_whole_self: Bool)
+
+impl walk.Visitor for SelfReads {
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
+    match expression.syntax {
+      Member(base, name) if base.syntax is SelfValue && self.fields.contains(name.syntax.text) =>
+        mut self.field_bases.push(base.id)
+      SelfValue if !self.field_bases.contains(expression.id) => self.reads_whole_self = true
+      _ => {}
+    }
+  }
+}
+
+fn reads_self_only_through_fields(expression: syntax.Node[syntax.Expression], fields: List[String]) -> Bool {
+  var reads = SelfReads(fields: fields.copy(), field_bases: [], reads_whole_self: false)
+  walk.walk_expression(mut reads, expression)
+  !reads.reads_whole_self
+}
+
+fn list_field_names(fields: List[FieldInfo]) -> List[String] {
+  fields.map(fn(field) { field.name.copy() })
+}
+
+fn list_invariant_checks(clauses: List[syntax.Node[syntax.TypeClause]], shape: Shape) -> Option[List[InvariantCheck]] {
+  var checks: List[InvariantCheck] = []
+  for clause in clauses {
+    let TypeInvariant(value) = clause.syntax else { continue }
+    match shape {
+      NoBody => {}
+      Record(fields) => {
+        let names = list_field_names(fields)
+        if !reads_self_only_through_fields(value, fields: names) {
+          return None
+        }
+        let bindings = names.map(fn(name) { FieldBinding(name: name.copy(), field: name.copy()) })
+        mut checks.push(InvariantCheck(variant: None, bindings: own bindings, predicate: value.copy()))
+      }
+      Sum(variants) => mut checks.append(list_variant_checks(value, variants)?)
+    }
+  }
+  Some(own checks)
+}
+
+fn list_variant_checks(invariant: syntax.Node[syntax.Expression], variants: List[VariantInfo]) -> Option[List[InvariantCheck]] {
+  let Match(scrutinees, arms) = invariant.syntax else { return None }
+  if scrutinees.length() != 1 || !(scrutinees[0].syntax is SelfValue) {
+    return None
+  }
+  if arms.any(fn(arm) { arm.syntax.guard is Some(_) || arm.syntax.patterns.length() != 1 }) {
+    return None
+  }
+  var checks: List[InvariantCheck] = []
+  for variant in variants {
+    let arm = arms.find(fn(arm) { covers_variant(arm.syntax.patterns[0], variant.variant_name) })?
+    let Expression(predicate) = arm.syntax.body.syntax else { return None }
+    if predicate.syntax is True {
+      continue
+    }
+    if !reads_self_only_through_fields(predicate, fields: []) {
+      return None
+    }
+    let bindings = list_pattern_bindings(arm.syntax.patterns[0], variant)?
+    mut checks.push(
+      InvariantCheck(variant: Some(variant.variant_name.copy()), bindings: own bindings, predicate: predicate.copy()),
+    )
+  }
+  Some(own checks)
+}
+
+fn covers_variant(pattern: syntax.Node[syntax.Pattern], variant_name: String) -> Bool {
+  match pattern.syntax {
+    Wildcard | Binding(_) => true
+    Variant(name, ..) => name.syntax.text == variant_name
+    Alternatives(alternatives) => alternatives.any(fn(alternative) { covers_variant(alternative, variant_name) })
+    QualifiedConstant(_) | Literal(_) | PatternRange(..) | Record(_) | Tuple(_) => false
+  }
+}
+
+fn list_pattern_bindings(pattern: syntax.Node[syntax.Pattern], variant: VariantInfo) -> Option[List[FieldBinding]] {
+  match pattern.syntax {
+    Wildcard => Some([])
+    Variant(fields: None, ..) => Some([])
+    Variant(fields: Some(written), ..) => {
+      let declared = match variant.fields {
+        Some(fields) => list_field_names(fields)
+        None => []
+      }
+      var bindings: List[FieldBinding] = []
+      for field in written {
+        match field.syntax {
+          NamedField(name, pattern: inner) if declared.contains(name.syntax.text) => match inner.syntax {
+            Binding(local) => mut bindings.push(FieldBinding(name: local.syntax.text.copy(), field: name.syntax.text.copy()))
+            Wildcard => {}
+            _ => return None
+          }
+          NamedField(..) => return None
+          Field(inner) => match inner.syntax {
+            Binding(local) if declared.contains(local.syntax.text) =>
+              mut bindings.push(FieldBinding(name: local.syntax.text.copy(), field: local.syntax.text.copy()))
+            Binding(local) if declared.length() == 1 && written.length() == 1 =>
+              mut bindings.push(FieldBinding(name: local.syntax.text.copy(), field: declared[0].copy()))
+            Wildcard => {}
+            _ => return None
+          }
+          Rest => {}
+        }
+      }
+      Some(own bindings)
+    }
+    Alternatives(alternatives) => {
+      for alternative in alternatives {
+        if covers_variant(alternative, variant.variant_name) {
+          return list_pattern_bindings(alternative, variant)
+        }
+      }
+      None
+    }
+    Binding(_) | QualifiedConstant(_) | Literal(_) | PatternRange(..) | Record(_) | Tuple(_) => None
+  }
+}
+
+fn field_local_name(field: String) -> String {
+  "__derived_field_${field}"
+}
+
+fn build_rejection(binary: Bool, type_name: String, writer: mut Writer) -> syntax.Node[syntax.Expression] {
+  let message = string_literal_expression("a decoded `${type_name}` breaks its invariant", mut writer)
+  let error = if binary {
+    let invalid = item_reference_expression(well_known.make_path(well_known.Item.BinaryDecodeError), Some("InvalidValue"), mut writer)
+    let message_label = make_name("message", mut writer)
+    call_expression(own invalid, [syntax.Argument(label: Some(own message_label), value: own message)], mut writer)
+  } else {
+    let source = local_expression("source", mut writer)
+    let callee = member_expression(own source, text: "error", writer: mut writer)
+    call_expression(own callee, [syntax.Argument(value: own message)], mut writer)
+  }
+  let err = well_known_variant(well_known.Variant.ResultErr, mut writer)
+  let rejected = call_expression(own err, [syntax.Argument(value: own error)], mut writer)
+  make_expression(syntax.Expression.Return(Some(own rejected)), mut writer)
+}
+
+fn build_invariant_checks(
+  checks: List[InvariantCheck],
+  variant: Option[String],
+  binary: Bool,
+  type_name: String,
+  writer: mut Writer,
+) -> List[syntax.Node[syntax.Statement]] {
+  var statements: List[syntax.Node[syntax.Statement]] = []
+  for check in checks {
+    if check.variant != variant {
+      continue
+    }
+    var holds_statements: List[syntax.Node[syntax.Statement]] = []
+    for binding in check.bindings {
+      let field_value = local_expression(field_local_name(binding.field), mut writer)
+      mut holds_statements.push(let_statement(binding.name.copy(), own field_value, annotation: None, writer: mut writer))
+    }
+    let predicate = clone_expression(check.predicate, mut writer)
+    mut holds_statements.push(make_statement(syntax.Statement.Expression(own predicate), mut writer))
+    let holds_block = make_block(own holds_statements, mut writer)
+    let holds_name = indexed_name("__derived_holds_", holds_block.id.number())
+    let holds_value = make_expression(syntax.Expression.Block(own holds_block), mut writer)
+    mut statements.push(let_statement(holds_name.copy(), own holds_value, annotation: None, writer: mut writer))
+    let holds = local_expression(own holds_name, mut writer)
+    let fails = make_expression(syntax.Expression.Prefix(operator: syntax.PrefixOperator.Not, operand: own holds), mut writer)
+    let rejection = expression_block(build_rejection(binary, type_name, mut writer), mut writer)
+    let guard = make_expression(syntax.Expression.If(condition: own fails, then_block: own rejection, else_block: None), mut writer)
+    mut statements.push(make_statement(syntax.Statement.Expression(own guard), mut writer))
+  }
+  statements
+}
