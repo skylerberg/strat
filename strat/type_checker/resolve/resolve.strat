@@ -1,3 +1,4 @@
+use standard.binary
 use standard.serialization
 use support.path
 use syntax
@@ -8,9 +9,9 @@ public type Resolved(
   names: List[Option[Target]],
   brackets: List[Option[Bracket]],
 )
-  derives Equal, serialization.Serialize, serialization.Deserialize
+  derives Equal, binary.Encodable, binary.Decodable, serialization.Serialize, serialization.Deserialize
 
-public fn Resolved.find_target(self, name: syntax.Node[syntax.Name]) -> Option[view Target]
+internal fn Resolved.find_target(self, name: syntax.Node[syntax.Name]) -> Option[view Target]
   views self
 {
   match self.names.get(name.id.number()) {
@@ -19,7 +20,7 @@ public fn Resolved.find_target(self, name: syntax.Node[syntax.Name]) -> Option[v
   }
 }
 
-public fn Resolved.find_bracket(self, expression: syntax.Node[syntax.Expression]) -> Option[Bracket] {
+internal fn Resolved.find_bracket(self, expression: syntax.Node[syntax.Expression]) -> Option[Bracket] {
   match self.brackets.get(expression.id.number()) {
     Some(Some(bracket)) => Some(bracket)
     _ => None
@@ -29,8 +30,8 @@ public fn Resolved.find_bracket(self, expression: syntax.Node[syntax.Expression]
 public type ResolvedDefinition(
   resolved: Resolved,
   holes: List[Hole],
-  written: WrittenNodes,
 )
+  derives binary.Encodable, binary.Decodable, serialization.Serialize, serialization.Deserialize
 
 public opaque type ResolutionTable(definitions: Map[names.DefinitionId, ResolvedDefinition])
   derives Copyable
@@ -84,7 +85,7 @@ public type Head(
   type_arguments: Option[List[syntax.BracketItem]],
 )
 
-public fn find_head(resolved: Resolved, expression: syntax.Node[syntax.Expression]) -> Option[Head] {
+internal fn find_head(resolved: Resolved, expression: syntax.Node[syntax.Expression]) -> Option[Head] {
   match expression.syntax {
     ValueName(name) | TypeName(name) | ItemReference(name, ..) | TypeItemReference(name, ..) | Member(name, ..) | TypeMember(name, ..) =>
       resolved.find_target(name).map(fn(target) {
@@ -119,78 +120,112 @@ fn find_declared_name(
   }
 }
 
-type DefinitionOutcome =
-  | Clean(definition: ResolvedDefinition, used_imports: List[String])
-  | Failed(diagnostics: List[front_diagnostics.ResolveDiagnostic])
+type VariantOwner(definition: names.DefinitionId, name: String, variants: Set[String])
 
-fn resolve_definition(
-  symbol_table: names.SymbolTable,
-  package_graph: names.PackageGraph,
+fn index_variant_owners(
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
-  definition_id: names.DefinitionId,
-) -> DefinitionOutcome
-  uses Panic, RunForever
+  module_path: path.ModulePath,
+) -> Map[String, List[String]]
+  uses Panic
 {
-  let declaration = declaration_table.read_declaration(definition_id)
-  let definition = file_table.read_definition(definition_id)
-  let module_path = declaration.module_path
-  var state = create_walk_state(package_graph, file_table, declaration_table, definition_id)
+  var owners: List[VariantOwner] = []
+  for id in declaration_table.list_module_definitions(module_path) {
+    if declaration_table.read_declaration(id).kind is Type {
+      if file_table.read_definition(id).syntax is TypeDefinition(name, body: Variants(variants), ..) {
+        var variant_names: Set[String] = Set.with_capacity(variants.length())
+        for variant in variants {
+          mut variant_names.insert(variant.syntax.name.syntax.text.copy())
+        }
+        mut owners.push(VariantOwner(definition: id, name: name.syntax.text.copy(), variants: own variant_names))
+      }
+    }
+  }
+  mut owners.sort_by_stable(fn(left, right) { left.definition.compare(right.definition) })
+  var owners_by_variant: Map[String, List[String]] = Map.with_capacity(owners.length())
+  for owner in owners {
+    for variant in owner.variants {
+      mut owners_by_variant.get_or_insert(variant.copy(), default: []).push(owner.name.copy())
+    }
+  }
+  owners_by_variant
+}
+
+fn diagnose_bare_variants(resolution: mut Resolution, owners_by_variant: Map[String, List[String]]) {
+  for diagnostic_index in resolution.unknown_type_name_indices {
+    let bare_variant = match resolution.diagnostics.get(diagnostic_index) {
+      Some(Unknown(name, written, ..)) => match owners_by_variant.get(written) {
+        Some(owners) if !owners.is_empty() =>
+          Some(
+            front_diagnostics.ResolveDiagnostic.BareVariant(
+              name,
+              written: written.copy(),
+              owner: owners[0].copy(),
+              other_owners: owners[1..].copy(),
+            ),
+          )
+        _ => None
+      }
+      _ => None
+    }
+    if own bare_variant is Some(diagnostic) && diagnostic_index < resolution.diagnostics.length() {
+      resolution.diagnostics[diagnostic_index] = own diagnostic
+    }
+  }
+}
+
+fn resolve_definition(
+  file_scope: FileScope,
+  file_table: names.FileTable,
+  declaration: names.Declaration,
+) -> Resolution
+  uses Panic
+{
+  let declaration_table = file_scope.declarations
+  let definition = file_table.read_definition(declaration.id)
+  var resolution = Resolution.create(node_count: declaration_table.read_order(declaration.id).count())
   walk_definition(
-    symbol_table,
-    file_table,
-    declaration_table,
-    mut state,
-    declaration_table.find_original(definition_id),
+    file_scope,
+    mut resolution,
+    declaration_table.find_original(declaration.id),
     declaration.container,
     definition,
   )
   if
     declaration.item_path is Top(name, ..)
       && is_prelude_name(name)
-      && !find_prelude_type(name).contains(module_path)
+      && !find_prelude_type(name).contains(declaration.module_path)
       && find_declared_name(definition) is Some(declared)
   {
-    report_diagnostic(
-      mut state,
+    mut resolution.report(
       front_diagnostics.ResolveDiagnostic.PreludeDefinition(name: declared.id, written: name.copy()),
     )
   }
   if declaration.is_duplicate && path.is_resolved(declaration.item_path) {
     let first = match declaration_table.find_id(declaration.item_path) {
-      Some(first_id) if declaration_table.read_declaration(first_id).file != declaration.file =>
-        Some(file_table.read_file_of(declaration_table, first_id).file_path.copy())
-      _ => None
+      Some(first_id) => {
+        let first_file = declaration_table.read_declaration(first_id).file
+        if first_file != declaration.file {
+          Some(file_table.read_file(first_file).file_path.copy())
+        } else {
+          None
+        }
+      }
+      None => None
     }
-    let declared_id = find_declared_name(definition).map(fn(declared) { declared.id })
-    report_diagnostic(
-      mut state,
+    mut resolution.report(
       front_diagnostics.ResolveDiagnostic.Redefined(
-        name: declared_id,
+        name: find_declared_name(definition).map(fn(declared) { declared.id }),
         item_path: declaration.item_path.copy(),
         first: own first,
       ),
     )
   }
-  if state.diagnostics.is_empty() && !state.has_unresolved {
-    var used_imports = own state.used_imports
-    mut used_imports.sort()
-    DefinitionOutcome.Clean(
-      definition: ResolvedDefinition(
-        resolved: Resolved(names: own state.names, brackets: own state.brackets),
-        holes: own state.holes,
-        written: own state.written,
-      ),
-      own used_imports,
-    )
-  } else {
-    DefinitionOutcome.Failed(diagnostics: own state.diagnostics)
-  }
+  resolution
 }
 
 public fn resolve_into(
   resolutions: mut ResolutionTable,
-  used_imports: mut Map[names.DefinitionId, List[String]],
   symbol_table: names.SymbolTable,
   package_graph: names.PackageGraph,
   file_table: names.FileTable,
@@ -198,40 +233,69 @@ public fn resolve_into(
   definition_ids: List[names.DefinitionId],
   report_progress: (fn(String, UInt64, UInt64) uses generic Granted),
 ) -> Result[Unit, List[ResolveFailure]]
-  uses Panic, RunForever, generic Granted
+  uses Panic, generic Granted
 {
+  var visible_packages_by_package: Map[path.Package, List[path.Package]] = Map.with_capacity(4)
+  var imports_by_file: Map[names.FileId, ImportTable] = Map.with_capacity(4)
+  var variant_owners_by_module: Map[path.ModulePath, Map[String, List[String]]] = Map.with_capacity(0)
   var failures: List[ResolveFailure] = []
-  var has_failed = false
   for index, definition_id in definition_ids.enumerate() {
     report_progress("resolving names", index, definition_ids.length())
-    match resolve_definition(
-      symbol_table,
-      package_graph,
-      file_table,
-      declaration_table,
-      definition_id,
-    ) {
-      Clean(definition, used_imports: definition_imports) => {
-        mut used_imports.insert(definition_id, own definition_imports)
-        if !has_failed {
-          mut resolutions.insert(definition_id, own definition)
-        }
+    let declaration = declaration_table.read_declaration(definition_id)
+    let package = declaration.module_path.package
+    if !visible_packages_by_package.contains(package) {
+      mut visible_packages_by_package.insert(package.copy(), names.list_visible_packages(package_graph, package))
+    }
+    let Some(visible_packages) = visible_packages_by_package.get(package) else {
+      Panic.crash("Resolve: missing cached visible packages for ${definition_id}")
+    }
+    if !imports_by_file.contains(declaration.file) {
+      mut imports_by_file.insert(
+        declaration.file,
+        ImportTable.create(symbol_table, visible_packages, imports: file_table.read_file(declaration.file).imports),
+      )
+    }
+    let Some(imports) = imports_by_file.get(declaration.file) else {
+      Panic.crash("Resolve: missing cached imports for ${definition_id}")
+    }
+    let file_scope = FileScope(
+      symbols: symbol_table,
+      declarations: declaration_table,
+      module_path: declaration.module_path,
+      imports,
+      visible_packages,
+    )
+    var resolution = resolve_definition(file_scope, file_table, declaration)
+    if !resolution.unknown_type_name_indices.is_empty() {
+      if !variant_owners_by_module.contains(declaration.module_path) {
+        mut variant_owners_by_module.insert(
+          declaration.module_path.copy(),
+          index_variant_owners(file_table, declaration_table, declaration.module_path),
+        )
       }
-      Failed(diagnostics) => {
-        has_failed = true
-        if !diagnostics.is_empty() {
-          mut failures.push(ResolveFailure(definition_id, own diagnostics))
-        }
+      if variant_owners_by_module.get(declaration.module_path) is Some(owners_by_variant) {
+        diagnose_bare_variants(mut resolution, owners_by_variant)
       }
+    }
+    if resolution.diagnostics.is_empty() {
+      mut resolutions.insert(
+        definition_id,
+        ResolvedDefinition(
+          resolved: Resolved(names: own resolution.names, brackets: own resolution.brackets),
+          holes: own resolution.holes,
+        ),
+      )
+    } else {
+      mut failures.push(ResolveFailure(definition_id, diagnostics: own resolution.diagnostics))
     }
   }
   if !definition_ids.is_empty() {
     report_progress("resolving names", definition_ids.length(), definition_ids.length())
   }
-  if has_failed {
-    Err(own failures)
-  } else {
+  if failures.is_empty() {
     Ok(Unit)
+  } else {
+    Err(own failures)
   }
 }
 
@@ -239,7 +303,6 @@ public fn list_import_diagnostics(
   symbol_table: names.SymbolTable,
   module_path: path.ModulePath,
   dependencies: List[path.Package],
-  used: Option[Set[String]],
   imports: List[names.ImportEntry],
 ) -> List[front_diagnostics.ImportDiagnostic] {
   var diagnostics: List[front_diagnostics.ImportDiagnostic] = []
@@ -277,13 +340,6 @@ public fn list_import_diagnostics(
           item: span,
           last: last.copy(),
           module_path: module_path.copy(),
-        ),
-      )
-    } else if used is Some(used_names) && !used_names.contains(last) {
-      mut diagnostics.push(
-        front_diagnostics.ImportDiagnostic.UnusedImport(
-          item: span,
-          module_path: import_entry.module_path.copy(),
         ),
       )
     }
