@@ -178,8 +178,7 @@ standard library that CI gives it:
    edits, other than `probes`, with the release's standard library:
    `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
    for a change in the lexer. `strat test` checks and proves the package,
-   then builds and runs its tests. The tests of the driver load the standard
-   library from disk, and a test program has no standard library beside it.
+   then builds and runs its tests.
 3. For a change to a tool, `strat test` of the tool, with the release's
    standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
    strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
