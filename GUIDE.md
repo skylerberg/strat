@@ -1238,6 +1238,10 @@ strat = "0.1"
 
 [dependencies]
 geometry = ["Console"]
+
+[test-dependencies]
+geometry = ["FileRead"]
+fixtures = []
 ```
 
 - A package with a root `main` is an executable; otherwise it is a library.
@@ -1251,6 +1255,14 @@ geometry = ["Console"]
   dependency function that uses an ungranted capability fails with
   `error[capabilities.not_granted]`. No tool widens grants automatically. Unused
   dependencies warn.
+- **Test dependencies:** a `test` or `test provide` declaration in any file
+  and every declaration in a `.tests.strat` file can use both tables.
+  Production code cannot reference a test dependency or a declaration in a
+  test file. When a package appears in both tables, tests receive the union
+  of the grants. In this example, only tests can use `fixtures` or call
+  `geometry` functions that use `FileRead`. Both tables participate in
+  package cycle checks. `strat-lint` reports regular dependencies used only
+  by tests.
 - **Projects:** a parent `strat.toml` with `[project]` builds all child packages
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
