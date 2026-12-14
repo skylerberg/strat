@@ -1,3 +1,6 @@
+use standard_library.libc
+use prover.ir
+use evaluator
 use database
 use mir.callee
 use mir.mir
@@ -221,7 +224,8 @@ fn persist_mir_entries(
   core_table: Option[view core.CoreTable],
   definition_ids: List[names.DefinitionId],
   disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
-  ownership_diagnostic_ids: Set[names.DefinitionId],
+  failed: Set[names.DefinitionId],
+  dependent_patterns: Map[names.DefinitionId, Set[names.DefinitionId]],
   checked_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, sqlite.Error]
@@ -238,7 +242,7 @@ fn persist_mir_entries(
     let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
       Panic.crash("MIR database: ${definition_id} has no package in the code database")
     }
-    if ownership_diagnostic_ids.contains(definition_id) {
+    if failed.contains(definition_id) {
       mut ownership_failures.push(database.PackageDeclaration(package_id, definition_id))
       continue
     }
@@ -300,10 +304,23 @@ fn persist_mir_entries(
     collect_core_builtins(mut builtin_collector, body_part: core_body_part, contract_part: contract_part)
     builtin_collector.add_to_targets(mut referenced)
 
+    let evaluates = body_part is Some(Initializer(_))
+      || (body_part is Some(Body(code)) && !code.evaluated_asserts.is_empty())
+      || (default_graphs is Some(defaults) && !defaults.is_empty())
     var edges: List[database.DependencyEdge] = List.with_capacity(referenced.length())
+    if dependent_patterns.get(definition_id) is Some(constants) {
+      for constant in constants {
+        mut edges.push(database.DependencyEdge(target_id: constant, depth: database.DependencyDepth.evaluation()))
+      }
+    }
     for target_id in referenced {
       if target_id != definition_id {
-        mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.contract()))
+        let depth = if evaluates {
+          database.DependencyDepth.contract().combine(database.DependencyDepth.evaluation())
+        } else {
+          database.DependencyDepth.contract()
+        }
+        mut edges.push(database.DependencyEdge(target_id, depth))
       }
     }
     let run_sites_hash = match core_body_part {
@@ -344,8 +361,9 @@ fn hash_run_sites(part: core.BodyPart) -> List[UInt8] {
   digest[..].copy()
 }
 
-public fn lower_and_check_ownership(
-  frontend: FrontendOutput,
+public fn lower_and_check(
+  frontend: mut FrontendOutput,
+  system: libc.System,
   unchecked_definitions: own UncheckedDefinitions,
   store: mut database.Store,
   session: DatabaseSession,
@@ -368,7 +386,7 @@ public fn lower_and_check_ownership(
     report_progress(Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: Some(mir_loaded)))
     report_progress(Progress.StageEnded)
     return DatabaseMirOutcome.LoweredInDatabase(
-      lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: []),
+      lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: [], evaluations: Evaluations(system, outcomes: [:])),
       own core_table,
       stats: MirDatabaseStats(mir_loaded, mir_computed: 0),
     )
@@ -384,14 +402,18 @@ public fn lower_and_check_ownership(
     },
   )
   report_progress(Progress.StageEnded)
-  if keeps_core {
-    for definition_id in unchecked_ids {
-      mut core_table.insert_definition(definition_id, frontend.inferences.read_checked(definition_id).form)
+  for definition_id in unchecked_ids {
+    let form = frontend.inferences.read_checked(definition_id).form
+    if keeps_core || mir_table.find_body_part(definition_id) is Some(Initializer(_))
+      || (mir_table.find_body_part(definition_id) is Some(Body(code)) && !code.evaluated_asserts.is_empty())
+      || (mir_table.find_defaults(definition_id) is Some(defaults) && !defaults.is_empty())
+    {
+      mut core_table.insert_definition(definition_id, form)
     }
   }
 
   var reported: List[Reported] = []
-  let ownership_diagnostic_ids = run_ownership_pass_into(
+  var failed = run_ownership_pass_into(
     frontend.interface_table,
     frontend.file_table,
     frontend.declaration_table,
@@ -409,6 +431,17 @@ public fn lower_and_check_ownership(
   )
   report_progress(Progress.StageEnded)
 
+  var dependent_patterns: Map[names.DefinitionId, Set[names.DefinitionId]] = [:]
+  var evaluations: Map[ir.Evaluation, evaluator.Evaluation] = [:]
+  if frontend.diagnostics.is_empty() {
+    evaluations = match evaluate_and_check_patterns(
+      mut frontend, mut mir_table, core_table, unchecked_ids, mut store, session, system,
+      mut reported, mut failed, mut dependent_patterns, report_progress,
+    ) {
+      Ok(outcomes) => own outcomes
+      Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
+    }
+  }
   if frontend.diagnostics.is_empty() && persist_mir_entries(
     mut store,
     session,
@@ -416,7 +449,8 @@ public fn lower_and_check_ownership(
     mir_table,
     core_table: if keeps_core { Some(core_table) } else { None },
     definition_ids: unchecked_ids,
-    ownership_diagnostic_ids: ownership_diagnostic_ids,
+    failed: failed,
+    dependent_patterns: dependent_patterns,
     disjoint_pairs: disjoint_pairs,
     checked_instantiations: fresh_instantiations,
     report_progress: report_progress,
@@ -424,7 +458,7 @@ public fn lower_and_check_ownership(
     return DatabaseMirOutcome.MirStoreError(own error)
   }
   DatabaseMirOutcome.LoweredInDatabase(
-    lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported),
+    lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported, evaluations: Evaluations(system, outcomes: own evaluations)),
     own core_table,
     stats: MirDatabaseStats(mir_loaded, mir_computed),
   )
