@@ -3,16 +3,18 @@ use database
 use packages.project
 use packages.standard_sources
 use pipeline
+use prover.solver
 use standard.arguments
 use standard.files
+use standard.tasks
 use support.diagnostic
 use support.path
 use support.status_line
-use support.x86_64_level
 use type_checker.names
 
 type CliCommand =
   | ObligationsCommand(by_module: Bool, written_paths: List[String])
+  | QueriesCommand(options: QueriesOptions)
   derives Equal
 
 type CliOptions(
@@ -55,6 +57,48 @@ fn build_cli_parser() -> arguments.Parser {
       name: "paths",
       help: "Select only definitions in these files or directories.",
     )
+  let queries_cmd = add_shared_options(
+    arguments.Parser.new(
+      name: "queries",
+      about: "Inspect the obligations and SMT-LIB2 queries built for each definition, and optionally solve and time them.",
+    ),
+  )
+    .option(
+      name: "definition",
+      help: "Select only definitions whose full path contains this text.",
+    )
+    .flag(
+      name: "solve",
+      help: "Run Z3 on each generated query and report answers, rlimits, and timings.",
+    )
+    .flag(
+      name: "summary",
+      help: "Print one summary block per definition instead of listing every query.",
+    )
+    .flag(
+      name: "show-smt",
+      help: "Include the annotated SMT-LIB2 input for each query.",
+    )
+    .option(
+      name: "dump-dir",
+      help: "Write each shown query as a runnable .smt2 file in this directory.",
+    )
+    .option(
+      name: "top",
+      help: "Show only the first N definitions after sorting.",
+    )
+    .option(
+      name: "sort",
+      help: "Sort definitions by `time`, `rlimit`, `bytes`, `queries`, or `name`.",
+    )
+    .option(
+      name: "workers",
+      help: "Number of parallel worker tasks.",
+    )
+    .rest(
+      name: "paths",
+      help: "Select only definitions in these files or directories.",
+    )
   add_shared_options(
     arguments.Parser.new(
       name: "strat-proofs",
@@ -62,12 +106,27 @@ fn build_cli_parser() -> arguments.Parser {
     ),
   )
     .command(own obligations_cmd)
+    .command(own queries_cmd)
 }
 
 fn read_optional_string(parsed: arguments.Parsed, name: String) -> Option[String] {
   match parsed.value(name) {
     Some(value) => Some(value.copy())
     None => None
+  }
+}
+
+fn parse_optional_positive_u64(
+  parsed: arguments.Parsed,
+  name: String,
+) -> Result[Option[UInt64], String] {
+  match read_optional_string(parsed, name) {
+    None => Ok(None)
+    Some(text) => match UInt64.parse(text) {
+      Ok(value) if value > 0 => Ok(Some(value))
+      Ok(_) => Err("`--${name}` requires a positive integer")
+      Err(_) => Err("invalid `--${name}` value `${text}`; expected a positive integer")
+    }
   }
 }
 
@@ -117,6 +176,44 @@ fn parse_cli(cli_arguments: List[String]) -> Result[CliOptions, ExitCode]
     CliCommand.ObligationsCommand(
       by_module: sub_parsed.flag("by-module"),
       written_paths: sub_parsed.values("paths").copy(),
+    )
+  } else if command_name == "queries" {
+    let top_count = match parse_optional_positive_u64(sub_parsed, name: "top") {
+      Ok(value) => value
+      Err(message) => {
+        Console.print_error("error: ${message}\n")
+        return Err(ExitCode(2))
+      }
+    }
+    let worker_count = match parse_optional_positive_u64(sub_parsed, name: "workers") {
+      Ok(value) => value
+      Err(message) => {
+        Console.print_error("error: ${message}\n")
+        return Err(ExitCode(2))
+      }
+    }
+    let sort_by = match read_optional_string(sub_parsed, name: "sort") {
+      Some(text) => match parse_sort_by(text) {
+        Ok(parsed_sort) => Some(parsed_sort)
+        Err(message) => {
+          Console.print_error("error: ${message}\n")
+          return Err(ExitCode(2))
+        }
+      }
+      None => None
+    }
+    CliCommand.QueriesCommand(
+      options: QueriesOptions(
+        definition_filter: read_optional_string(sub_parsed, name: "definition"),
+        is_solved: sub_parsed.flag("solve"),
+        is_summary: sub_parsed.flag("summary"),
+        show_smt: sub_parsed.flag("show-smt"),
+        dump_directory: read_optional_string(sub_parsed, name: "dump-dir"),
+        top_count,
+        sort_by,
+        worker_count,
+        written_paths: sub_parsed.values("paths").copy(),
+      ),
     )
   } else {
     Console.print_error("error: unknown command `${command_name}`\n")
@@ -192,7 +289,6 @@ fn compute_relative_directory(project_root: files.Path, requested: files.Path) -
 type LoadedTarget(
   project_root: files.Path,
   standard_root: files.Path,
-  x86_64: x86_64_level.Level,
   all_packages: List[project.Package],
   target_packages: List[path.Package],
   problems: List[project.Problem],
@@ -203,12 +299,11 @@ fn load_target(options: CliOptions, working_directory: files.Path) -> Result[Loa
   uses Environment, FileRead, RunForever
 {
   if options.is_standard {
-    let standard_package = standard_sources.load_standard_package(working_directory)?
+    let standard_package = standard_sources.load_standard_package()?
     let standard_root = resolve_real_path(files.Path.new(standard_package.directory))
     return Ok(LoadedTarget(
       project_root: standard_root.copy(),
       standard_root: own standard_root,
-      x86_64: x86_64_level.default,
       all_packages: [own standard_package],
       target_packages: [path.standard_package().copy()],
       problems: [],
@@ -225,7 +320,7 @@ fn load_target(options: CliOptions, working_directory: files.Path) -> Result[Loa
     Some(root) => root.copy()
     None => working_directory.copy()
   }
-  let standard_package = standard_sources.load_standard_package(project_root)?
+  let standard_package = standard_sources.load_standard_package()?
   let standard_root = resolve_real_path(files.Path.new(standard_package.directory))
   let requested_directory = compute_relative_directory(project_root, requested: working_directory)
   var target_packages: List[path.Package] = []
@@ -240,7 +335,6 @@ fn load_target(options: CliOptions, working_directory: files.Path) -> Result[Loa
   Ok(LoadedTarget(
     project_root: own project_root,
     standard_root: own standard_root,
-    x86_64: loaded_project.layout.x86_64_level,
     all_packages: own all_packages,
     target_packages: own target_packages,
     problems: loaded_project.problems.copy(),
@@ -298,17 +392,24 @@ fn select_definitions(
   declaration_table: names.DeclarationTable,
   checked_ids: List[names.DefinitionId],
   selected_paths: List[files.Path],
+  definition_filter: Option[String],
 ) -> List[names.DefinitionId]
   uses Panic
 {
-  if selected_paths.is_empty() {
-    return checked_ids.copy()
-  }
   var filtered: List[names.DefinitionId] = []
   for definition_id in checked_ids {
-    let program_file = file_table.read_file_of(declaration_table, definition_id)
-    let file_path = locate_source_path(target, program_file)
-    if selected_paths.any(fn(selected) { file_path.starts_with(selected) }) {
+    let matches_path = if selected_paths.is_empty() {
+      true
+    } else {
+      let program_file = file_table.read_file_of(declaration_table, definition_id)
+      let file_path = locate_source_path(target, program_file)
+      selected_paths.any(fn(selected) { file_path.starts_with(selected) })
+    }
+    let matches_definition = match definition_filter {
+      None => true
+      Some(pattern) => declaration_table.show(definition_id).contains(pattern)
+    }
+    if matches_path && matches_definition {
       mut filtered.push(definition_id)
     }
   }
@@ -319,10 +420,9 @@ fn show_backend_progress(progress: backend.Progress)
   uses status_line.StatusLine
 {
   match progress {
-    Lowering | Lowered(_) => status_line.StatusLine.show_activity("lowering")
+    Lowering | Lowered(..) => status_line.StatusLine.show_activity("lowering")
     Compiling(compiled, total, ..) => status_line.StatusLine.show_progress("compiling C files", compiled, total)
     Linking(_) => status_line.StatusLine.show_activity("linking objects")
-    Evaluating(evaluated, total) => status_line.StatusLine.show_progress("running evaluations", evaluated, total)
     Running(ended, total) => status_line.StatusLine.show_progress("running tests", ended, total)
   }
 }
@@ -332,7 +432,6 @@ fn show_pipeline_progress(progress: pipeline.Progress)
 {
   match progress {
     Step(activity, completed, total, ..) => status_line.StatusLine.show_progress(activity, completed, total)
-    Items(activity, ..) => status_line.StatusLine.show_activity(activity)
     Activity(text) => status_line.StatusLine.show_activity(text)
     Building(progress: building) => show_backend_progress(building)
     StageAbandoned => status_line.StatusLine.clear()
@@ -356,29 +455,39 @@ fn print_output(text: String)
   status_line.StatusLine.finish()
 }
 
-fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[String]) -> ExitCode
-  uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, status_line.StatusLine
+type PreparedTarget(
+  working_directory: files.Path,
+  prepared: pipeline.PreparedProof,
+  module_names: Map[names.DefinitionId, String],
+)
+
+fn prepare_target_proof(
+  options: CliOptions,
+  written_paths: List[String],
+  definition_filter: Option[String],
+) -> Result[PreparedTarget, ExitCode]
+  uses Console, Environment, FileRead, Panic, RunForever, Tasks, status_line.StatusLine
 {
   status_line.StatusLine.show_activity("loading")
   let working_directory = match resolve_working_directory(options.directory) {
     Ok(directory) => own directory
-    Err(message) => return report_error(message)
+    Err(message) => return Err(report_error(message))
   }
   let selected_paths = match resolve_selected_paths(working_directory, written_paths) {
     Ok(paths) => own paths
-    Err(message) => return report_error(message)
+    Err(message) => return Err(report_error(message))
   }
   let target = match load_target(options, working_directory) {
     Ok(loaded) => own loaded
-    Err(message) => return report_error(message)
+    Err(message) => return Err(report_error(message))
   }
   print_problems(target.problems)
   if target.has_problem_errors {
-    return ExitCode.failure
+    return Err(ExitCode.failure)
   }
   var store = match database.Store.open_memory() {
     Ok(opened) => own opened
-    Err(error) => return report_error("could not open in-memory code database: ${error}")
+    Err(error) => return Err(report_error("could not open in-memory code database: ${error}"))
   }
   let database_context = pipeline.DatabaseContext(workspace_root: "/strat-proofs", compiler_version: "strat-proofs")
   let checked = pipeline.check_frontend(
@@ -388,51 +497,42 @@ fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[Str
     database_context,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
   )
-  let frontend, session, preloaded_mir = match own checked {
-    Checked(output, session, preloaded_mir, ..) => (own output, own session, own preloaded_mir)
+  let frontend, session, unchecked_definitions = match own checked {
+    Checked(output, session, unchecked_definitions, ..) => (own output, own session, own unchecked_definitions)
     Failed(frontend_errors) => {
       let _ = own store.close()
       print_reported_diagnostics(frontend_errors.sources, frontend_errors.diagnostics)
-      return ExitCode.failure
+      return Err(ExitCode.failure)
     }
     StoreError(error) => {
       let _ = own store.close()
-      return report_error("code database error: ${error}")
-    }
-    EncodeError(error) => {
-      let _ = own store.close()
-      return report_error("code database error: ${error}")
+      return Err(report_error("code database error: ${error}"))
     }
   }
-  print_problems(frontend.problems)
-  if pipeline.has_errors(frontend.diagnostics) {
+  if !frontend.diagnostics.is_empty() {
     let _ = own store.close()
     let sources = pipeline.list_reported_sources(frontend.file_table, frontend.diagnostics)
     print_reported_diagnostics(sources, frontend.diagnostics)
-    return ExitCode.failure
+    return Err(ExitCode.failure)
   }
-  let lowered, tree_table = match pipeline.lower_and_check_ownership(
+  let lowered, core_table = match pipeline.lower_and_check_ownership(
     frontend,
-    own preloaded_mir,
+    own unchecked_definitions,
     mut store,
     session,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
   ) {
-    LoweredInDatabase(lowered, tree_table, ..) => (own lowered, own tree_table)
+    LoweredInDatabase(lowered, core_table, ..) => (own lowered, own core_table)
     MirStoreError(error) => {
       let _ = own store.close()
-      return report_error("code database error: ${error}")
-    }
-    MirEncodeError(error) => {
-      let _ = own store.close()
-      return report_error("code database error: ${error}")
+      return Err(report_error("code database error: ${error}"))
     }
   }
-  if pipeline.has_errors(lowered.diagnostics) {
+  if !lowered.diagnostics.is_empty() {
     let _ = own store.close()
     let sources = pipeline.list_reported_sources(frontend.file_table, lowered.diagnostics)
     print_reported_diagnostics(sources, lowered.diagnostics)
-    return ExitCode.failure
+    return Err(ExitCode.failure)
   }
   let _ = own frontend.inferences
   let definition_ids = select_definitions(
@@ -441,6 +541,7 @@ fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[Str
     frontend.declaration_table,
     frontend.checked_ids,
     selected_paths,
+    definition_filter,
   )
   var module_names: Map[names.DefinitionId, String] = Map.with_capacity(definition_ids.length())
   for definition_id in definition_ids {
@@ -458,7 +559,7 @@ fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[Str
     own frontend.impl_table,
     own frontend.resolutions,
     own lowered.mir_table,
-    own tree_table,
+    own core_table,
     own lowered.disjoint_pairs,
     mut store,
     own session,
@@ -468,12 +569,20 @@ fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[Str
   let _ = own store.close()
   let prepared = match own prepared_result {
     Ok(prepared) => own prepared
-    Err(error) => return report_error("code database error: ${error}")
+    Err(error) => return Err(report_error("code database error: ${error}"))
+  }
+  Ok(PreparedTarget(own working_directory, own prepared, own module_names))
+}
+
+fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[String]) -> ExitCode
+  uses Console, Environment, FileRead, Panic, RunForever, Tasks, status_line.StatusLine
+{
+  let prepared_target = match prepare_target_proof(options, written_paths, definition_filter: None) {
+    Ok(target) => own target
+    Err(code) => return code
   }
   let proofs = match pipeline.list_prepared_proofs(
-    own prepared,
-    target.project_root,
-    target.x86_64,
+    own prepared_target.prepared,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
   ) {
     Ok(listed) => own listed
@@ -482,7 +591,7 @@ fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[Str
   var tally = ModuleObligationTally.new()
   for item in proofs {
     if by_module {
-      let Some(module_name) = module_names.get(item.definition_id) else {
+      let Some(module_name) = prepared_target.module_names.get(item.definition_id) else {
         Panic.crash("a proof of ${item.definition_id}, which was not selected")
       }
       mut tally.record_proof(module_name, item.definition_proof)
@@ -504,6 +613,201 @@ fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[Str
     } else {
       print_output(format_text(summary))
     }
+  }
+  ExitCode.success
+}
+
+type DefinitionQueryOutcome(
+  index: UInt64,
+  report: Result[DefinitionQueryReport, String],
+)
+
+fn collect_definition_query_reports(
+  analysis: pipeline.ProofAnalysis,
+  module_names: Map[names.DefinitionId, String],
+  capture_smt: Bool,
+  is_solved: Bool,
+  requested_workers: Option[UInt64],
+) -> Result[List[DefinitionQueryReport], String]
+  uses Clock, Environment, Handles, Panic, Processes, RunForever, Tasks, status_line.StatusLine
+{
+  let definition_ids = analysis.definition_ids()
+  let total = definition_ids.length()
+  let activity = if is_solved { "solving queries" } else { "building queries" }
+  let available_workers = match requested_workers {
+    Some(requested) => requested.max(1)
+    None => Environment.platform().processor_count.max(1)
+  }
+  let pool_workers = if total <= 1 || available_workers <= 1 { available_workers } else { 1 }
+  let maybe_timed = if is_solved {
+    Some(TimedSolver.create(inner: solver.create(worker_count: Some(available_workers)), pool_workers: pool_workers))
+  } else {
+    None
+  }
+  let outcome_result: Result[List[DefinitionQueryReport], String] = if total <= 1 || available_workers <= 1 {
+    var collected: List[DefinitionQueryReport] = List.with_capacity(total)
+    var failure: Option[String] = None
+    for index in 0..total {
+      status_line.StatusLine.show_progress(activity, index, total)
+      let definition_id = definition_ids[index]
+      let module_name = module_names.get(definition_id).copy().unwrap_or("")
+      match inspect_single_definition(
+        analysis,
+        definition_id,
+        module_name,
+        capture_smt,
+        maybe_solver: maybe_timed,
+      ) {
+        Ok(report) => mut collected.push(own report)
+        Err(message) => {
+          failure = Some(own message)
+          break
+        }
+      }
+    }
+    match own failure {
+      Some(message) => Err(own message)
+      None => {
+        if total > 0 {
+          status_line.StatusLine.show_progress(activity, total, total)
+        }
+        Ok(own collected)
+      }
+    }
+  } else {
+    let worker_count = available_workers.min(total)
+    let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
+    let outcomes = tasks.Channel[DefinitionQueryOutcome].new(capacity: worker_count * 2)
+    var slots: List[Option[Result[DefinitionQueryReport, String]]] = List.with_capacity(total)
+    for index in 0..total
+      invariant slots.length() == index
+    {
+      mut slots.push(None)
+    }
+    var worker_slots: List[UInt64] = List.with_capacity(worker_count)
+    for worker in 0..worker_count {
+      mut worker_slots.push(worker)
+    }
+    status_line.StatusLine.show_progress(activity, 0, total)
+    concurrent {
+      {
+        concurrent for _ in worker_slots {
+          while true {
+            let index = next_index.update(fn(cursor: mut UInt64) {
+              let claimed = cursor
+              if cursor < total {
+                cursor = cursor + 1
+              }
+              claimed
+            })
+            if index >= total {
+              break
+            }
+            let definition_id = definition_ids[index]
+            let module_name = module_names.get(definition_id).copy().unwrap_or("")
+            let report = inspect_single_definition(
+              analysis,
+              definition_id,
+              module_name,
+              capture_smt,
+              maybe_solver: maybe_timed,
+            )
+            if outcomes.send(DefinitionQueryOutcome(index, report: own report)) is Err(_) {
+              Panic.crash("strat-proofs: query outcome channel closed while inspecting definition ${index}")
+            }
+          }
+        }
+        outcomes.close()
+      }
+      {
+        var completed: UInt64 = 0
+        while outcomes.receive() is Some(outcome)
+          invariant slots.length() == total
+        {
+          if outcome.index >= slots.length() {
+            Panic.crash("strat-proofs: query outcome ${outcome.index} out of bounds (${slots.length()})")
+          }
+          slots[outcome.index] = Some(own outcome.report)
+          completed += 1
+          status_line.StatusLine.show_progress(activity, completed, total)
+        }
+      }
+    }
+    var collected: List[DefinitionQueryReport] = List.with_capacity(total)
+    var failure: Option[String] = None
+    for index in 0..total {
+      let Some(slot_result) = slots[index] else {
+        Panic.crash("strat-proofs: definition ${index} of ${total} has no query report")
+      }
+      match slot_result {
+        Ok(report) => mut collected.push(report.copy())
+        Err(message) => {
+          failure = Some(message.copy())
+          break
+        }
+      }
+    }
+    match own failure {
+      Some(message) => Err(own message)
+      None => Ok(own collected)
+    }
+  }
+  if maybe_timed is Some(timed_solver) {
+    solver.stop(timed_solver.inner)
+  }
+  outcome_result
+}
+
+fn run_queries(options: CliOptions, queries_options: QueriesOptions) -> ExitCode
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, status_line.StatusLine
+{
+  let prepared_target = match prepare_target_proof(
+    options,
+    written_paths: queries_options.written_paths,
+    definition_filter: queries_options.definition_filter,
+  ) {
+    Ok(target) => own target
+    Err(code) => return code
+  }
+  let analysis_started = Clock.monotonic()
+  let analysis = match pipeline.analyze_prepared_proof(
+    prepared_target.prepared,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  ) {
+    Ok(analyzed) => own analyzed
+    Err(message) => return report_error(message)
+  }
+  let analysis_microseconds = elapsed_microseconds(analysis_started, Clock.monotonic())
+  let capture_smt = queries_options.show_smt || queries_options.dump_directory.is_some()
+  let definition_reports = match collect_definition_query_reports(
+    analysis,
+    prepared_target.module_names,
+    capture_smt,
+    is_solved: queries_options.is_solved,
+    requested_workers: queries_options.worker_count,
+  ) {
+    Ok(collected) => own collected
+    Err(message) => return report_error(message)
+  }
+  let default_sort = if queries_options.is_solved { SortBy.Time } else { SortBy.Queries }
+  let sort_by = queries_options.sort_by.unwrap_or(default_sort)
+  var report = finalize_queries_report(
+    analysis_microseconds,
+    is_solved: queries_options.is_solved,
+    sort_by: sort_by,
+    top_count: queries_options.top_count,
+    definitions: own definition_reports,
+  )
+  if queries_options.dump_directory is Some(dump_text) {
+    let dump_path = place_path(prepared_target.working_directory, written: dump_text)
+    if dump_report_queries(mut report, dump_directory: dump_path, keep_smt_in_output: queries_options.show_smt) is Err(message) {
+      return report_error(message)
+    }
+  }
+  if options.is_json {
+    print_output("${format_queries_json(report)}\n")
+  } else {
+    print_output(format_queries_text(report, is_summary: queries_options.is_summary))
   }
   ExitCode.success
 }
@@ -545,6 +849,7 @@ fn main(arguments: List[String]) -> ExitCode
   provide mut terminal_status_line {
     match options.command {
       ObligationsCommand(by_module, written_paths) => run_obligations(options, by_module, written_paths)
+      QueriesCommand(queries_options) => run_queries(options, queries_options)
     }
   }
 }

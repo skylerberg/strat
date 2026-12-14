@@ -87,8 +87,12 @@ fn main(arguments: List[String]) -> ExitCode
   returns an `ExitCode`.
 - `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
-- The final expression of a block is its return value. Strat has no semicolons;
-  line breaks terminate statements.
+- The final expression of a block is its return value. Strat has no semicolons.
+  A line break ends a statement unless the next line starts with a token that
+  cannot begin one, such as `+`, `&&`, `.`, or `else`. A `-` followed by a space
+  continues the line as a subtraction. A `-` attached to its operand begins a
+  statement as a negation. Inside `(` and `[`, a line break never ends a
+  statement.
 
 | Command | Effect |
 |---|---|
@@ -96,7 +100,7 @@ fn main(arguments: List[String]) -> ExitCode
 | `strat test` | Check and run tests |
 | `strat run` | Build for development and run |
 | `strat build` | Build a release binary named after the package |
-| `strat show PATH` | Print the signature of any package, module, type, or definition |
+| `strat-show PATH` | Print the signature of any package, module, type, or definition |
 
 [Appendix C](#appendix-c-the-strat-command) lists all commands and flags.
 
@@ -110,8 +114,7 @@ main.strat:3:3: error[capabilities.not_available]: This call uses `Console`, whi
 1 error
 ```
 
-Any error (including a failed proof) stops `run`, `test`, and `build`; warnings
-do not.
+Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 ### Variables, constants, and naming
 
@@ -119,8 +122,11 @@ do not.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
   variants, traits, and capabilities use `UpperCamelCase`.
 - **No shadowing:** redeclaring a name already in scope is an error.
-- **Unused variables** produce a warning (use `_` to ignore). **Unused non-`Unit`
-  expression values** are errors (use `let _ = expr` to discard explicitly).
+- **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
+  discard explicitly). `strat-lint` reports unused variables, parameters,
+  imports, definitions, fields, capabilities, dependencies, unmodified
+  `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
+  holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
 Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
@@ -261,14 +267,6 @@ test "caller with Panic" uses Panic {
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
   matter.
-- **Unused parameters** produce a warning: remove the parameter, and its
-  argument from each call. A parameter that a clause or a `proof` block reads
-  is used. A parameter whose only reads pass it unchanged to its own position
-  in a call of the same function is unused. The warning skips `self`, `main`,
-  the methods of traits and `impl`s, and a function named as a value, since
-  something other than the function fixes each of their signatures. It also
-  skips a function that holds a `todo`, whose unfinished part may read the
-  parameter.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
@@ -798,14 +796,39 @@ test "loop invariants" {
 using `RunForever` cannot declare a `time` cost and cannot be called in
 specifications.
 
-| Construct | Termination measure |
+A loop terminates when its measure strictly decreases on each iteration:
+
+| Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
 | `for` loop over a `core.FiniteCursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
-| Structural recursion on a subvalue (`Expression.evaluate`) | Shrinking parameter |
-| Loop or recursive function with `decreases m` | Non-negative integer `m` strictly decreasing each step |
-| Generic loop or function with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+| Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
+| Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+
+The prover checks recursion by size-change termination. At each recursive
+call it compares the callee's sizes with the caller's sizes on entry.
+Every cycle must strictly decrease some size without letting it grow on
+the rest of the cycle.
+
+Each function chooses its sizes independently, even in mutual recursion.
+If any `decreases` clauses apply, their measures are the function's only
+sizes. Otherwise the prover infers sizes from the parameters.
+
+| Function | Sizes | Example |
+|---|---|---|
+| With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
+| With `decreases m when C` and `RunForever unless C` | The measure when `C` holds | `decreases source.remaining() when Source: core.FiniteCursor` |
+| Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
+| Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
+
+For example, `decreases 0` cannot prove a self-call terminates, even if
+the call passes `n - 1`. Omit the clause to use the decrease in `n`, or
+declare `decreases n` if `n` is non-negative.
+
+In mutual recursion, a call may preserve a size if another call in the
+cycle strictly decreases it. A function with `decreases n` can call a
+function that infers its size from an integer parameter, and vice versa.
 
 ```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64
@@ -868,12 +891,11 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** acts as a typed hole (expression, body, or type definition) that
   passes `strat check` so you can build top-down or debug a proof temporarily.
-  The summary of `strat check` counts the holes, and `strat check --holes`
-  lists each one: a value's type and the bindings in scope, or a proof's goal,
-  its `ensures` to prove and its `requires` to assume. Tests reaching a `todo`
-  (or an unfinished constant) report *incomplete*. `strat build` rejects any
-  program whose `main` reaches a `todo` (including inside a `proof` or
-  `theorem`).
+  The `hole` lint of `strat-lint` reports each one: a value's type and the
+  bindings in scope, or a proof's goal, its `ensures` to prove and its
+  `requires` to assume. Tests reaching a `todo` (or an unfinished constant)
+  report *incomplete*. `strat build` rejects any program whose `main` reaches a
+  `todo` (including inside a `proof` or `theorem`).
 - **`echo expression`** prints debug output for any type with source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
@@ -1022,7 +1044,7 @@ implementation itself declares in `uses`.
 | `Random` | OS randomness | `random.SeededRandom` |
 | `Environment` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `Processes`, `Signals` | Subprocesses, OS signals | `simulation.World` |
-| `Tasks` | `concurrent` tasks ([Chapter 9](#concurrent-code)) | `tasks.SeededTasks` |
+| `Tasks` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
 | `Log` | Structured logging | `log.DiscardLog` |
 | `Panic` | Crashing the process | None (uncatchable) |
 | `RunForever` | Unproven termination | None |
@@ -1051,7 +1073,7 @@ fn stamp(message: String) -> String
   "${Clock.now().unix_seconds()} ${message}"
 }
 
-test "providing fakes" uses RunForever {
+test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new()
   let size = provide mut disk, mut screen {
@@ -1064,9 +1086,6 @@ test "providing fakes" uses RunForever {
   assert (provide clock { stamp("started") }) == "1700000000 started"
 }
 ```
-
-`MemoryFiles` declares `uses RunForever` on its implementations, so tests
-providing it declare `uses RunForever` while remaining deterministic and cached.
 
 ### Handles
 
@@ -1422,11 +1441,11 @@ test "generics" {
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
 - **Orphan / coherence rules:** an `impl` must live in the module of the
-  trait, the target type, or the outermost type of one of the trait's type
-  arguments. Each type has at most one `impl` per trait.
-- **Method lookup:** dot calls search the type's own methods and all traits it
-  implements across `standard`, the current package, and manifest dependencies
-  (no trait import required). Disambiguate colliding names with the trait
+  trait or the target type. Each type has at most one `impl` per trait.
+- **Method lookup:** dot calls search the type's own methods, traits
+  implemented in the target type's own module, prelude traits, traits in the
+  current module, and traits in modules imported with `use` (along with their
+  supertraits). Disambiguate colliding names with the trait
   (`Ordered.compare(first, second)`).
 
 ```strat
@@ -1473,6 +1492,7 @@ test "traits and conditional impl" {
 | `Encode` | `proof fn encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
 | `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
+| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
 | `From[Source]`, `TryFrom[Source]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
@@ -1482,6 +1502,18 @@ test "traits and conditional impl" {
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
 manually implemented). `derives` requires every field's type to implement the
 trait.
+
+`standard.binary` encodes a record by concatenating its fields in declaration
+order. A sum starts with the zero-based index of its variant. The encoder
+writes indices, list lengths and UTF-8 byte lengths as unsigned varints.
+Numbers use their declared width in little-endian order. A boolean or an
+option starts with a byte of value zero or one. An empty record occupies one
+zero byte so every successful decode advances the cursor.
+
+`binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
+The reader and writer must agree on the schema, including field and variant
+order. A type with an invariant must implement `binary.Decodable` explicitly
+and check the invariant before construction.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
@@ -1525,11 +1557,27 @@ test "deriving and custom operators" {
 
 ### Laws
 
-A trait `law` is a specification proven for every `impl` (derived `impl`s
-satisfy laws automatically; hand-written `impl`s must prove them). **Laws are
-proven solely from the `impl`'s method contracts, never from their bodies**
-(`error[prover.law]`). When contracts alone are insufficient, write a law proof:
-`proof Trait.law_name for Type { ... }`.
+A `law` is a trait member with parameters, optional `requires` clauses, and a
+specification as its body. The prover proves each law for every `impl` of the
+trait. **It proves a law only from the contracts of the `impl`'s methods,
+never from their bodies.** A law that the prover cannot prove is
+`error[prover.law]`: "law `Trait.name` may not hold for `Type`". Code that
+calls a trait method may assume the trait's laws, including through a generic
+bound.
+
+A derived `impl` needs no hand-written law proof. `derives` writes contracts
+that discharge the laws, and for `Encode` it also writes the law proofs. The
+prover checks what `derives` writes.
+
+When the contracts are not enough, write a law proof, `proof law_name { ... }`,
+as a member of the `impl`. A law proof has no parameter list. Its body names
+the law's parameters, with the `impl`'s type substituted for `Self`. The body
+calls theorems or asserts facts about those parameters. In the example, the
+contracts of `Maximum` discharge both laws. From the contracts of `Flags`, the
+solver reaches its step limit on the commutativity of `|`. The proof of
+`commutative` for `Flags` therefore calls `or_is_commutative`, which asserts
+the identity `by bit_vector`
+([Chapter 10](#10-proof-engineering-and-cost-bounds)).
 
 ```strat
 trait Combine: Equal + Storable {
@@ -1538,6 +1586,10 @@ trait Combine: Equal + Storable {
 
   law left_identity(value: Self) {
     Self.empty().combine(value) == value
+  }
+
+  law commutative(first: Self, second: Self) {
+    first.combine(second) == second.combine(first)
   }
 }
 
@@ -1559,6 +1611,33 @@ impl Combine for Maximum {
   }
 }
 
+type Flags(bits: UInt64)
+  derives Equal
+
+impl Combine for Flags {
+  fn empty() -> Flags
+    ensures result.bits == 0
+  {
+    Flags(0)
+  }
+
+  fn combine(self, other: Flags) -> Flags
+    ensures result.bits == (self.bits | other.bits)
+  {
+    Flags(self.bits | other.bits)
+  }
+
+  proof commutative {
+    or_is_commutative(first.bits, second: second.bits)
+  }
+}
+
+theorem or_is_commutative(first: UInt64, second: UInt64)
+  ensures (first | second) == (second | first)
+{
+  assert (first | second) == (second | first) by bit_vector
+}
+
 fn combine_all[Item: Combine](items: List[Item]) -> Item {
   var total = Item.empty()
   for item in items {
@@ -1569,6 +1648,7 @@ fn combine_all[Item: Combine](items: List[Item]) -> Item {
 
 test "trait laws" {
   assert combine_all([Maximum(3), Maximum(7)]) == Maximum(7)
+  assert combine_all([Flags(0b01), Flags(0b10)]) == Flags(0b11)
 }
 ```
 
@@ -1590,6 +1670,12 @@ sum type via `match`.
   a lambda is passed only to a parameter whose type says `modifies captures`,
   which the callee calls sequentially. A lambda parameter may be `mut`
   when the expected function type allows it.
+- A read-only capture borrows only the fields that the lambda's body reads. The
+  other fields of the variable can be moved or mutated while the lambda is in
+  use, as `Readings.trim` does below. Reading an element borrows its whole
+  collection, and matching a value borrows the whole value. A specification in
+  the lambda borrows nothing: it refers to the values that the variables had
+  when the lambda was created.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1606,6 +1692,20 @@ sum type via `match`.
 | `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
+
+```strat
+type Readings(values: List[Int64], limit: Int64)
+
+fn Readings.trim(mut self) {
+  mut self.values.retain(fn(value) { value < self.limit })
+}
+
+test "a lambda reads one field while the call mutates another" {
+  var readings = Readings(values: [5, 1, 9, 2], limit: 5)
+  mut readings.trim()
+  assert readings.values == [1, 2]
+}
+```
 
 ### Capability parameters and callback contracts
 
@@ -1771,7 +1871,7 @@ Clauses, invariants, laws, and proofs use Strat's specification language:
 | `exists x in xs => P(x)` | Existential quantifier over a range or collection (also executable in code) |
 | `forall x: Int64 => P(x)` | Universal quantifier over a type (specifications only) |
 | `A ==> B` | Logical implication |
-| `old(expr)` | Entry value of `expr` in `ensures` |
+| `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
 
@@ -1861,6 +1961,12 @@ clauses (any function called from a cost-bounded function must also state a
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
 `time(callback)`.
 
+A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
+parameter names its value at return, and `old(...)` names its value at entry.
+A function that advances a `mut` cursor can bound its cost by how far it
+advanced, as `Reader.skip_digits` does below, and each call is charged with
+its arguments' values after the call.
+
 | Clause | Guarantee |
 |---|---|
 | `cost time O(f)` | At most `c * f + d` steps for constants `c`, `d` |
@@ -1894,6 +2000,22 @@ fn halvings(value: UInt64) -> UInt64
   count
 }
 
+type Reader(text: String, position: UInt64)
+  invariant position <= text.length()
+
+fn Reader.skip_digits(mut self)
+  modifies self.position
+  ensures old(self.position) <= self.position
+  cost time O(self.position - old(self.position))
+{
+  while self.position < self.text.length() && self.text.byte(self.position).is_ascii_digit()
+    invariant old(self.position) <= self.position
+    cost time O(self.position - old(self.position))
+  {
+    self.position += 1
+  }
+}
+
 fn count_cells(rows: List[List[Int64]]) -> UInt64
   cost time O(rows.length() + rows.model().sum(fn(cells) { cells.length() }))
 {
@@ -1911,6 +2033,9 @@ fn count_cells(rows: List[List[Int64]]) -> UInt64
 test "cost bounds" {
   assert halvings(0) == 0 && halvings(12) == 4
   assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
+  var reader = Reader(text: "12ab", position: 0)
+  mut reader.skip_digits()
+  assert reader.position == 2
 }
 ```
 
@@ -2175,7 +2300,7 @@ Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
 `time.Layout`, `Character`, and `UInt8`. Define custom tags by implementing
 `text.FromTemplate` (`is_valid_template`, `type Interpolation`,
-`from_template`; see `strat show text.FromTemplate`).
+`from_template`; see `strat-show text.FromTemplate`).
 
 ```strat
 use standard.html
@@ -2251,16 +2376,20 @@ From tightest to loosest binding:
 | Command | Effect |
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
-| `strat check [--holes]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors; count the `todo` holes (`--holes` lists each with its type or goal and the bindings in scope) |
+| `strat check` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
 | `strat run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
 | `strat build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
-| `strat show PATH...` | Print signatures (`--body` includes implementations) |
 
 - Every command accepts `-C DIRECTORY`, and every command but `new` accepts
   `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
   (invocation/tool error).
+- A command writes a table of its steps to stderr: for each step, the items
+  it computed, the items it reused from the code database or the object
+  cache, and the time it took. On a terminal, the running step is redrawn as
+  it advances; elsewhere, as in CI, each step's row is written once it ends.
+  `--json` writes no table.
 - `STRAT_CC` and `STRAT_Z3` override the C compiler and Z3 paths.
   `STRAT_CFLAGS` adds arguments to every compile and link of C. It splits
   into arguments as a POSIX shell splits words, without expansion: blanks
@@ -2269,9 +2398,13 @@ From tightest to loosest binding:
   outside quotes keeps the next character. Release
   builds include debug line tables and frame pointers; x86-64 CPU level is set
   under `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
-- Useful `strat show` queries: `strat show List`, `strat show String.split`,
-  `strat show Console`, `strat show standard.json`,
-  `strat show FixedWidthInteger`, `strat show Int64.checked_add`. Show one
+- `strat-show PATH...` prints signatures (`--body` includes implementations,
+  `--json` writes one JSON document, `-C DIRECTORY` shows what the packages
+  of that directory see). It is a program of its own: run
+  `strat install tools/strat-show` in a checkout of the repository to install
+  it beside `strat`. Useful queries: `strat-show List`,
+  `strat-show String.split`, `strat-show Console`, `strat-show standard.json`,
+  `strat-show FixedWidthInteger`, `strat-show Int64.checked_add`. Show one
   standard module at a time rather than all of `standard`.
 
 ## Appendix D: The Standard Library
@@ -2295,7 +2428,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
 | `environment` | `FixedEnvironment`, platform/architecture/standard directories |
 | `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
-| `graph` | `strongly_connected_components` of the directed graph reachable from a list of roots |
+| `graph` | `reachable`, `shortest_paths`, and `strongly_connected_components` from a list of roots, over a `successors` function (`uses RunForever`, since its graph may be infinite) or a finite `Graph` (terminates) |
 | `html` | `Html` template, escaping, sanitizing |
 | `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
 | `json` | JSON parse/encode/decode, `json.Value` template |

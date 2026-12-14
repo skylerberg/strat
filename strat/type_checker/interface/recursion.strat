@@ -1,0 +1,200 @@
+use support.source
+use syntax
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.types
+
+type ContainedType(
+  field_index: UInt64,
+  target: names.DefinitionId,
+  occurrence: Occurrence,
+)
+
+fn list_contained_types(
+  table: InterfaceTable,
+  containment: mut Map[names.DefinitionId, List[ContainedType]],
+  definition: names.DefinitionId,
+) -> List[ContainedType]
+  uses Panic, RunForever
+{
+  if containment.get(definition) is Some(cached) {
+    return cached.copy()
+  }
+  let type_interface = read_type_interface(table, definition)
+  let bounds = Bounds.close(table, type_interface.type_generics)
+  var contained: List[ContainedType] = []
+  for field_index, field in list_field_entries(type_interface.shape).enumerate() {
+    let outer = if field.is_indirect { Occurrence.Indirect } else { Occurrence.InPlace }
+    let contents = collect_contents(table, bounds, field.field_type)
+    for entry in contents.contained {
+      if entry.type is Declared(definition: target, ..) {
+        mut contained.push(ContainedType(field_index, target, occurrence: compose_occurrences(outer, entry.occurrence)))
+      }
+    }
+  }
+  mut containment.insert(definition, contained.copy())
+  contained
+}
+
+fn trace_self_occurrences(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  containment: mut Map[names.DefinitionId, List[ContainedType]],
+  start: names.DefinitionId,
+  visited: mut Set[(names.DefinitionId, Occurrence)],
+  current: ContainedType,
+  occurrences: mut Map[Occurrence, UInt64],
+)
+  uses Panic, RunForever
+{
+  if current.target == start {
+    let _ = mut occurrences.get_or_insert(current.occurrence, default: current.field_index)
+    return
+  }
+  if declaration_table.locate_package(current.target) != declaration_table.locate_package(start)
+    || !mut visited.insert_new((current.target, current.occurrence))
+  {
+    return
+  }
+  let steps = list_contained_types(table, mut containment, current.target)
+  for step in steps {
+    trace_self_occurrences(
+      table,
+      declaration_table,
+      mut containment,
+      start,
+      mut visited,
+      ContainedType(
+        field_index: current.field_index,
+        target: step.target,
+        occurrence: compose_occurrences(current.occurrence, step.occurrence),
+      ),
+      mut occurrences,
+    )
+  }
+}
+
+fn self_occurrences(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  containment: mut Map[names.DefinitionId, List[ContainedType]],
+  start: names.DefinitionId,
+) -> Map[Occurrence, UInt64]
+  uses Panic, RunForever
+{
+  var visited: Set[(names.DefinitionId, Occurrence)] = Set.with_capacity(0)
+  var occurrences: Map[Occurrence, UInt64] = [:]
+  let initial = list_contained_types(table, mut containment, start)
+  for entry in initial {
+    trace_self_occurrences(table, declaration_table, mut containment, start, mut visited, entry, mut occurrences)
+  }
+  occurrences
+}
+
+fn locate_recursive_field(body: syntax.TypeBody, field_index: UInt64) -> (Option[source.NodeId], source.NodeId)
+  uses Panic
+{
+  match body {
+    Fields(fields) => if fields.get(field_index) is Some(field) {
+      return (None, field.id)
+    }
+    Variants(variants) => {
+      var index = field_index
+      for variant in variants {
+        if variant.syntax.fields is Some(fields) {
+          if index < fields.length() {
+            return (Some(variant.syntax.name.id), fields[index].id)
+          }
+          index -= fields.length()
+        }
+      }
+    }
+    TypeTodo => {}
+  }
+  Panic.crash("recursive field ${field_index} is missing from the type definition")
+}
+
+fn check_recursion(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  containment: mut Map[names.DefinitionId, List[ContainedType]],
+  definition_id: names.DefinitionId,
+  name: syntax.Node[syntax.Name],
+  body: syntax.TypeBody,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  let occurrences = self_occurrences(table, declaration_table, mut containment, definition_id)
+  if occurrences.get(Occurrence.InPlace) is Some(index) {
+    let variant, _ = locate_recursive_field(body, index)
+    mut diagnostics.push(match variant {
+      Some(origin) => interface_diagnostics.InterfaceDiagnostic.VariantInPlace(variant: origin)
+      None => interface_diagnostics.InterfaceDiagnostic.RecordInPlace
+    })
+  }
+  if occurrences.get(Occurrence.FunctionParameter) is Some(index) {
+    let _, field = locate_recursive_field(body, index)
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.FunctionParameterField(field, type_name: name.syntax.text.copy()),
+    )
+  }
+}
+
+fn check_associated_recursion(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  containment: mut Map[names.DefinitionId, List[ContainedType]],
+  definition_id: names.DefinitionId,
+  members: List[syntax.Node[syntax.ImplMember]],
+  implementation: types.ImplInterface,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  if implementation.trait.associated.is_empty() {
+    return
+  }
+  let bounds = Bounds.close(table, implementation.impl_generics)
+  for member in members {
+    let AssociatedDefinition(name, ..) = member.syntax else {
+      continue
+    }
+    let Some(value) = find_associated_type(implementation.trait.associated, name.syntax.text) else {
+      continue
+    }
+    let contents = collect_contents(table, bounds, value)
+    var relevant: List[TypeOccurrence] = []
+    for recursion in contents.recursions {
+      if !recursion.defining.contains(definition_id) || recursion.occurrence is Indirect {
+        continue
+      }
+      if recursion.recursive is Declared(definition, ..)
+        && self_occurrences(table, declaration_table, mut containment, definition).contains(recursion.occurrence)
+      {
+        continue
+      }
+      mut relevant.push(TypeOccurrence(type: recursion.recursive.copy(), occurrence: recursion.occurrence))
+    }
+    mut relevant.sort_unique()
+    for entry in own relevant {
+      match entry.occurrence {
+        InPlace => mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.AssociatedTypeInPlace(
+            member: member.id,
+            name: name.syntax.text.copy(),
+            recursive: own entry.type,
+          ),
+        )
+        FunctionParameter => mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.AssociatedFunctionParameter(
+            member: member.id,
+            name: name.syntax.text.copy(),
+            recursive: own entry.type,
+          ),
+        )
+        Indirect => {}
+      }
+    }
+  }
+}
