@@ -1,10 +1,11 @@
+use mir.callee
+use mir.mir
 use prover.call_edges
 use prover.diagnostics
 use prover.encoding
 use prover.ir
 use prover.logic
 use standard_library.well_known
-use type_checker.callee
 use type_checker.core
 use type_checker.core_walk
 use type_checker.interface
@@ -1469,22 +1470,6 @@ fn changed_place(scope: TypeScope, interface_table: interface.InterfaceTable, pl
   ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: false)
 }
 
-fn changed_part(model: ProgramModel, scope: TypeScope, base: ChangedPlace, value_type: types.Type, part: types.Modified) -> ChangedPlace
-  uses Panic, RunForever
-{
-  var projections = base.projections.copy()
-  var current_type = substitute_type(scope, model.tables.interface_table, value_type)
-  for field in part.field_path {
-    let Some(field_type) = encoding.find_field_type(
-      scope.home, model.tables.declaration_table, model.tables.interface_table,
-      value_type: types.erase_views(current_type), variant: None, field: field,
-    ) else { return base.copy() }
-    mut projections.push(EvaluatedProjection.Field(field, value_type: field_type.copy()))
-    current_type = own field_type
-  }
-  ChangedPlace(root: base.root.copy(), projections: own projections, is_elements: part.is_elements)
-}
-
 fn projection_matches(left: EvaluatedProjection, right: EvaluatedProjection) -> Bool {
   match left {
     Field(field: left_field, ..) => match right {
@@ -1492,7 +1477,10 @@ fn projection_matches(left: EvaluatedProjection, right: EvaluatedProjection) -> 
       _ => false
     }
     Deref(..) => right is Deref(..)
-    TupleElement(..) | VariantField(..) | Element(..) | Range(..) => false
+    TupleElement(index, ..) => right is TupleElement(index: other, ..) && index == other
+    VariantField(variant, field, ..) => right is VariantField(variant: other, field: other_field, ..)
+      && variant == other && field == other_field
+    Element(..) | Range(..) => false
   }
 }
 
@@ -1530,31 +1518,96 @@ fn deduplicate_changed_places(places: List[ChangedPlace]) -> List[ChangedPlace] 
   result
 }
 
-fn resolve_changed_places(model: ProgramModel, scope: TypeScope, mutations: own List[call_edges.Mutation]) -> List[ChangedPlace]
+fn source_write(
+  model: ProgramModel, scope: TypeScope, locals: List[mir.LocalInfo], change: mir.Changed,
+) -> Option[ChangedPlace]
   uses Panic, RunForever
 {
-  var places: List[ChangedPlace] = []
-  for mutation in own mutations {
-    let base = changed_place(scope, model.tables.interface_table, mutation.place)
-    if base.projections.length() == mutation.place.projections.length() && mutation.argument is Some((called, position)) {
-      let parts = callee.list_target_modified_parts(
-        model.tables.interface_table,
-        model.tables.declaration_table,
-        model.member_table,
-        instance: scope.substitution,
-        target: called.target,
-        position: position,
-        extract_indirect_type: fn(operand) { substitute_type(scope, model.tables.interface_table, operand.value_type()) },
-      )
-      if parts is Some(modified) {
-        for part in modified {
-          mut places.push(changed_part(model, scope, base, value_type: mutation.place.value_type(), part: part))
+  let Local(index) = change.place.root else { return None }
+  let Some(info) = locals.get(index) else { Panic.crash("Prover: MIR write to an unknown local") }
+  let Source(local, ..) = info.kind else { return None }
+  let root = core.PlaceRoot.Local(local: local.copy(), value_type: info.local_type.copy(), origin: info.origin)
+  var projections: List[EvaluatedProjection] = []
+  var current = substitute_type(scope, model.tables.interface_table, info.local_type)
+  for projection in change.place.projections {
+    let step = match projection {
+      Element(..) | Range(..) => return Some(ChangedPlace(
+        root: own root, projections: own projections, is_elements: projection is Element(..),
+      ))
+      Deref => EvaluatedProjection.Deref(value_type: types.strip_mut(current).copy())
+      TupleElement(index: position) => {
+        let tuple = types.strip_mut(types.strip_view(current))
+        let AnonymousTuple(elements) = tuple else {
+          Panic.crash("Prover: tuple projection on a non-tuple")
         }
-        continue
+        let Some(element) = elements.get(position) else { Panic.crash("Prover: tuple index out of range") }
+        EvaluatedProjection.TupleElement(index: position, value_type: element.copy())
+      }
+      Field(field) | VariantField(field, ..) => {
+        let variant = match projection {
+          VariantField(variant, ..) => Some(variant)
+          _ => None
+        }
+        let Some(field_type) = encoding.find_field_type(
+          scope.home, model.tables.declaration_table, model.tables.interface_table,
+          value_type: types.erase_views(current), variant: variant, field: field,
+        ) else {
+          return Some(ChangedPlace(root: own root, projections: own projections, is_elements: false))
+        }
+        match variant {
+          Some(selected) => EvaluatedProjection.VariantField(variant: selected, field, value_type: own field_type)
+          None => EvaluatedProjection.Field(field, value_type: own field_type)
+        }
       }
     }
-    mut places.push(own base)
+    current = extract_evaluated_projection_type(step).copy()
+    mut projections.push(own step)
   }
+  Some(ChangedPlace(root: own root, projections: own projections, is_elements: change.is_elements))
+}
+
+fn collect_region_writes(
+  model: ProgramModel, scope: TypeScope, executable: Option[view mir.Graph],
+) -> Map[mir.Task, List[ChangedPlace]]
+  uses Panic, RunForever
+{
+  var writes: Map[mir.Task, List[ChangedPlace]] = [:]
+  let Some(graph) = executable else { return writes }
+  for body in graph.bodies {
+    var regions: List[(mir.Task, mir.RegionId)] = []
+    for block in body.blocks {
+      match block.terminator {
+        While(node, header, ..) => mut regions.push((mir.Task.Iteration(loop_node: node), header))
+        For(head) => mut regions.push((mir.Task.Iteration(loop_node: head.loop.node), head.body))
+        Fork(fork, branches, ..) => for index, branch in branches.enumerate() {
+          mut regions.push((mir.Task.Branch(branch: mir.BranchId(fork, index)), branch))
+        }
+        _ => {}
+      }
+    }
+    if regions.is_empty() { continue }
+    let tree = body.region_tree()
+    for task, region in regions {
+      let changes = tree.list_changed_places(body, region, list_modified: fn(called, position) {
+        callee.list_callee_modified_parts(
+          model.tables.interface_table, model.tables.declaration_table, model.member_table,
+          scope.substitution, called, position,
+        )
+      })
+      let places = changes.filter_map(fn(change) { source_write(model, scope, body.locals, change) })
+      mut writes.insert(task, deduplicate_changed_places(places))
+    }
+  }
+  writes
+}
+
+fn BodyTables.changed_places(self, task: mir.Task, statement: core.Statement) -> List[ChangedPlace] {
+  if self.region_writes.get(task) is Some(writes) {
+    return writes.copy()
+  }
+  let places = call_edges.list_written_roots(statement).map(fn(root) {
+    ChangedPlace(root: root.copy(), projections: [], is_elements: false)
+  })
   deduplicate_changed_places(places)
 }
 
