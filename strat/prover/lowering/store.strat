@@ -395,6 +395,9 @@ type Store(
   noted_places: Map[List[UInt64], NotedPlace],
   ledger: CostLedger,
   valid_terms: Set[(types.Type, logic.Term)],
+  valid_fields: Set[(logic.Term, types.FieldIndex)],
+  guarded_valid_terms: Map[logic.Term, List[(types.Type, logic.Term)]],
+  defined_terms: Map[logic.Term, logic.Term],
   known_constructors: Map[logic.Term, logic.Symbol],
 )
 
@@ -404,6 +407,9 @@ fn Store.empty() -> Store {
     noted_places: [:],
     ledger: CostLedger.empty(),
     valid_terms: Set.with_capacity(0),
+    valid_fields: Set.with_capacity(0),
+    guarded_valid_terms: [:],
+    defined_terms: [:],
     known_constructors: [:],
   )
 }
@@ -416,12 +422,259 @@ fn Store.find_known_constructor(self, term: logic.Term) -> Option[logic.Symbol] 
   self.known_constructors.get(term)
 }
 
+fn Store.note_defined(mut self, defined: logic.Term, value: logic.Term) {
+  if defined != value {
+    mut self.defined_terms.insert(defined, value)
+  }
+}
+
+fn Store.resolve_defined(self, term: logic.Term) -> logic.Term {
+  var current = term
+  var steps: UInt64 = 0
+  while steps < 64
+    decreases 64 - steps
+  {
+    match self.defined_terms.get(current) {
+      Some(target) if target != current => {
+        current = target
+        steps += 1
+      }
+      _ => break
+    }
+  }
+  current
+}
+
 fn Store.note_valid(mut self, value_type: types.Type, term: logic.Term) {
   mut self.valid_terms.insert((value_type.copy(), term))
 }
 
 fn Store.is_noted_valid(self, value_type: types.Type, term: logic.Term) -> Bool {
   self.valid_terms.contains((value_type.copy(), term))
+}
+
+fn Store.note_valid_when(mut self, condition: logic.Term, value_type: types.Type, term: logic.Term) {
+  if condition == logic.false_term() {
+    return
+  }
+  let resolved = types.erase_views(value_type)
+  if condition == logic.true_term() {
+    mut self.note_valid(resolved, term)
+    return
+  }
+  let entries = mut self.guarded_valid_terms.get_or_insert(condition, default: [])
+  let entry = (own resolved, term)
+  if !entries.contains(entry) {
+    mut entries.push(own entry)
+  }
+}
+
+fn Store.activate_guarded_valid(mut self, arena: logic.Arena, condition: logic.Term)
+  uses Panic, RunForever
+{
+  if self.guarded_valid_terms.is_empty() || condition == logic.true_term() || condition == logic.false_term() {
+    return
+  }
+  if self.guarded_valid_terms.get(condition) is Some(direct_entries) {
+    for entry in direct_entries.copy() {
+      let (entry_type, entry_term) = entry
+      mut self.note_valid(entry_type, entry_term)
+    }
+  }
+  let conjuncts = logic.list_conjuncts(arena, condition)
+  if conjuncts.length() > 1 {
+    for conjunct in conjuncts {
+      if self.guarded_valid_terms.get(conjunct) is Some(entries) {
+        for entry in entries.copy() {
+          let (entry_type, entry_term) = entry
+          mut self.note_valid(entry_type, entry_term)
+        }
+      }
+    }
+  }
+}
+
+fn Store.is_known_valid(self, arena: logic.Arena, value_type: types.Type, term: logic.Term) -> Bool
+  uses Panic
+{
+  var current_type = types.erase_views(value_type)
+  var current_term = term
+  var steps: UInt64 = 0
+  while steps < 64
+    decreases 64 - steps
+  {
+    if self.is_noted_valid(current_type, current_term) {
+      return true
+    }
+    let unfolded = self.resolve_defined(current_term)
+    if unfolded != current_term && self.is_noted_valid(current_type, unfolded) {
+      return true
+    }
+    let next_target: Option[(types.Type, logic.Term)] = match arena.read_term(unfolded) {
+      Apply(symbol, arguments) if arguments.length() == 1 => match arena.read_symbol(symbol) {
+        Field(value_type: owner_type_id, variant, field) => {
+          let owner_term = arguments[0]
+          let unfolded_owner = self.resolve_defined(owner_term)
+          if variant is None {
+            if self.valid_fields.contains((owner_term, field))
+              || (unfolded_owner != owner_term && self.valid_fields.contains((unfolded_owner, field)))
+            {
+              return true
+            }
+            let owner_type = types.erase_views(arena.read_type(owner_type_id))
+            if self.is_noted_valid(owner_type, owner_term)
+              || (unfolded_owner != owner_term && self.is_noted_valid(owner_type, unfolded_owner))
+            {
+              return true
+            }
+          }
+          let projected_argument: Option[logic.Term] = match arena.read_term(unfolded_owner) {
+            Apply(symbol: ctor_symbol, arguments: ctor_args) if field.index < ctor_args.length() =>
+              match arena.read_symbol(ctor_symbol) {
+                Constructor(value_type: ctor_type_id, variant: ctor_variant) if ctor_type_id == owner_type_id && ctor_variant == variant =>
+                  Some(ctor_args[field.index])
+                _ => None
+              }
+            _ => None
+          }
+          match projected_argument {
+            Some(argument_term) => Some((current_type.copy(), argument_term))
+            None => if variant is None {
+              Some((types.erase_views(arena.read_type(owner_type_id)), owner_term))
+            } else {
+              None
+            }
+          }
+        }
+        _ => None
+      }
+      _ => None
+    }
+    match own next_target {
+      Some((next_type, next_term)) => {
+        current_type = own next_type
+        current_term = next_term
+        steps += 1
+      }
+      None => return false
+    }
+  }
+  false
+}
+
+fn Store.is_known_valid_for_any_type(self, arena: logic.Arena, term: logic.Term) -> Bool
+  uses Panic
+{
+  var current = term
+  var steps: UInt64 = 0
+  while steps < 64
+    decreases 64 - steps
+  {
+    for entry in self.valid_terms {
+      let (_, valid_term) = entry
+      if valid_term == current {
+        return true
+      }
+    }
+    let unfolded = self.resolve_defined(current)
+    if unfolded != current {
+      for entry in self.valid_terms {
+        let (_, valid_term) = entry
+        if valid_term == unfolded {
+          return true
+        }
+      }
+    }
+    match arena.read_term(unfolded) {
+      Apply(symbol, arguments) if arguments.length() == 1 => match arena.read_symbol(symbol) {
+        Field(value_type: owner_type_id, variant: None, field) => {
+          let owner_term = arguments[0]
+          let unfolded_owner = self.resolve_defined(owner_term)
+          if self.valid_fields.contains((owner_term, field))
+            || (unfolded_owner != owner_term && self.valid_fields.contains((unfolded_owner, field)))
+          {
+            return true
+          }
+          let owner_type = types.erase_views(arena.read_type(owner_type_id))
+          if self.is_known_valid(arena, value_type: owner_type, term: owner_term) {
+            return true
+          }
+          match arena.read_term(unfolded_owner) {
+            Apply(symbol: ctor_symbol, arguments: ctor_args) if field.index < ctor_args.length() =>
+              match arena.read_symbol(ctor_symbol) {
+                Constructor(value_type: ctor_type_id, variant: None) if ctor_type_id == owner_type_id => {
+                  current = ctor_args[field.index]
+                  steps += 1
+                }
+                _ => return false
+              }
+            _ => return false
+          }
+        }
+        _ => return false
+      }
+      _ => return false
+    }
+  }
+  false
+}
+
+fn Store.is_record_field_valid(
+  self,
+  arena: logic.Arena,
+  record_type: types.Type,
+  term: logic.Term,
+  field: types.FieldIndex,
+) -> Bool
+  uses Panic
+{
+  let resolved = types.erase_views(record_type)
+  if self.is_known_valid(arena, value_type: resolved, term: term) {
+    return true
+  }
+  let unfolded = self.resolve_defined(term)
+  if self.valid_fields.contains((term, field)) || self.valid_fields.contains((unfolded, field)) {
+    return true
+  }
+  match arena.read_term(unfolded) {
+    Apply(symbol: ctor_symbol, arguments: ctor_args) if field.index < ctor_args.length() =>
+      match arena.read_symbol(ctor_symbol) {
+        Constructor(value_type: ctor_type_id, variant: None) if types.erase_views(arena.read_type(ctor_type_id)) == resolved =>
+          self.is_known_valid_for_any_type(arena, term: ctor_args[field.index])
+        _ => false
+      }
+    _ => false
+  }
+}
+
+fn Store.collect_candidate_valid_fields(
+  self,
+  arena: logic.Arena,
+  record_type: types.Type,
+  term: logic.Term,
+  fields: mut Set[types.FieldIndex],
+)
+  uses Panic
+{
+  let resolved = types.erase_views(record_type)
+  let unfolded = self.resolve_defined(term)
+  for entry in self.valid_fields {
+    let (owner_term, field_index) = entry
+    if owner_term == term || owner_term == unfolded {
+      mut fields.insert(field_index)
+    }
+  }
+  match arena.read_term(unfolded) {
+    Apply(symbol: ctor_symbol, arguments: ctor_args) => match arena.read_symbol(ctor_symbol) {
+      Constructor(value_type: ctor_type_id, variant: None) if types.erase_views(arena.read_type(ctor_type_id)) == resolved => {
+        for index in 0..ctor_args.length() {
+          mut fields.insert(types.FieldIndex(index))
+        }
+      }
+      _ => {}
+    }
+    _ => {}
+  }
 }
 
 fn Store.bind_local(mut self, local: core.Local, value_type: types.Type, term: logic.Term) {
@@ -554,6 +807,53 @@ fn intersect_valid_terms(
   shared
 }
 
+fn intersect_valid_fields(
+  then_fields: Set[(logic.Term, types.FieldIndex)],
+  else_fields: Set[(logic.Term, types.FieldIndex)],
+) -> Set[(logic.Term, types.FieldIndex)] {
+  var shared: Set[(logic.Term, types.FieldIndex)] = Set.with_capacity(0)
+  for entry in then_fields {
+    if else_fields.contains(entry) {
+      mut shared.insert(entry)
+    }
+  }
+  shared
+}
+
+fn intersect_defined_terms(
+  then_defined: Map[logic.Term, logic.Term],
+  else_defined: Map[logic.Term, logic.Term],
+) -> Map[logic.Term, logic.Term] {
+  var shared: Map[logic.Term, logic.Term] = [:]
+  for term, target in then_defined {
+    if else_defined.get(term) == Some(target) {
+      mut shared.insert(term, value: target)
+    }
+  }
+  shared
+}
+
+fn intersect_guarded_valid_terms(
+  then_guarded: Map[logic.Term, List[(types.Type, logic.Term)]],
+  else_guarded: Map[logic.Term, List[(types.Type, logic.Term)]],
+) -> Map[logic.Term, List[(types.Type, logic.Term)]] {
+  var shared: Map[logic.Term, List[(types.Type, logic.Term)]] = [:]
+  for condition, then_entries in then_guarded {
+    if else_guarded.get(condition) is Some(else_entries) {
+      var common: List[(types.Type, logic.Term)] = []
+      for entry in then_entries {
+        if else_entries.contains(entry) {
+          mut common.push(entry.copy())
+        }
+      }
+      if !common.is_empty() {
+        mut shared.insert(condition, value: own common)
+      }
+    }
+  }
+  shared
+}
+
 fn intersect_known_constructors(
   then_known: Map[logic.Term, logic.Symbol],
   else_known: Map[logic.Term, logic.Symbol],
@@ -595,6 +895,9 @@ fn merge_stores(
       else_ledger: else_store.ledger,
     ),
     valid_terms: intersect_valid_terms(then_store.valid_terms, else_store.valid_terms),
+    valid_fields: intersect_valid_fields(then_store.valid_fields, else_store.valid_fields),
+    guarded_valid_terms: intersect_guarded_valid_terms(then_store.guarded_valid_terms, else_store.guarded_valid_terms),
+    defined_terms: intersect_defined_terms(then_store.defined_terms, else_store.defined_terms),
     known_constructors: intersect_known_constructors(then_store.known_constructors, else_store.known_constructors),
   )
 }
