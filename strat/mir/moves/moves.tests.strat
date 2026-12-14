@@ -1,6 +1,8 @@
 use mir.mir
 use standard.math
+use support.language
 use support.source
+use support.testing
 use type_checker.core
 use type_checker.types
 
@@ -33,8 +35,8 @@ fn use_of(place: mir.Place) -> mir.Operand {
   mir.Operand.Use(place: place.copy(), operand_type: types.Type.Integer, origin: written_origin())
 }
 
-fn take_of(place: mir.Place) -> mir.Operand {
-  mir.Operand.Take(place: place.copy(), operand_type: types.Type.Integer, origin: written_origin())
+fn take_of(place: mir.Place, origin: core.Origin = written_origin()) -> mir.Operand {
+  mir.Operand.Take(place: place.copy(), operand_type: types.Type.Integer, origin: origin)
 }
 
 fn constant_one() -> mir.Operand {
@@ -61,15 +63,16 @@ fn end_locals(locals: List[UInt64]) -> mir.GraphStatement {
   )
 }
 
-fn make_block(statements: List[mir.GraphStatement], terminator: mir.Terminator) -> mir.BasicBlock {
-  mir.BasicBlock(statements: statements.copy(), terminator: terminator.copy(), terminator_origin: written_origin())
+fn make_block(statements: List[mir.GraphStatement], terminator: mir.Terminator, region: UInt64 = 0) -> mir.BasicBlock {
+  mir.BasicBlock(region: mir.RegionId(entry: region), statements: statements.copy(), terminator: terminator.copy(), terminator_origin: written_origin())
 }
 
 fn make_body(local_count: UInt64, parameters: List[UInt64] = [], blocks: List[mir.BasicBlock]) -> mir.GraphBody
-  requires forall i in 0..parameters.length() => parameters[i] < local_count
+  uses Panic
 {
   let locals = List.generate(local_count, make: fn(_) { temporary_local() })
-  mir.GraphBody(parameters: parameters.copy(), captures: [], locals: own locals, blocks: blocks.copy())
+  mir.GraphBody.from_fields(parameters.copy(), [], own locals, blocks.copy(), [], None)
+    .unwrap_or_else(fn(message) { Panic.crash(message) })
 }
 
 fn make_place_path(local: UInt64, fields: List[UInt64] = []) -> PlacePath {
@@ -91,6 +94,7 @@ fn analyse_all_moving(body: mir.GraphBody, tracked_locals: List[UInt64]) -> Anal
 {
   analyse_with(
     body,
+    body.dataflow_successors(),
     tracks: fn(place_path) { tracked_locals.contains(place_path.local) },
     find_passed: fn(_) { None },
     is_moving: fn(_) { true },
@@ -102,12 +106,12 @@ fn show_statuses_where_ended(body: mir.GraphBody, analysis: Analysis, place_path
 {
   var statuses: List[String] = []
   for block, body_block in body.blocks.enumerate() {
-    var state = copy_entry_state(analysis, block)
-    for statement in body_block.statements {
+    var state = entry_state(analysis, block).copy()
+    for statement, place_uses in body_block.statements.zip(analysis.uses_in(block).statements) {
       if statement.kind is Basic(basic: Dead(locals)) && locals.contains(place_path.local) {
         mut statuses.push(show_status(find_status(analysis, state, place_path)))
       }
-      apply(analysis, mut state, statement)
+      apply(analysis, mut state, statement, place_uses)
     }
   }
   if statuses.is_empty() {
@@ -123,6 +127,158 @@ fn expect_status(expected: String, actual: String)
   if actual != expected {
     Panic.crash("expected ${expected}, got ${actual}")
   }
+}
+
+test "a join propagates an earlier move even when both branches leave the path empty" uses Panic, RunForever {
+  var positions = source.Positions.create(base: 0)
+  let earlier = core.Origin.Written(node_id: mut positions.allocate(source.make_zero_width(0)))
+  let later = core.Origin.Written(node_id: mut positions.allocate(source.make_zero_width(1)))
+  let body = make_body(
+    local_count: 3,
+    parameters: [0, 1],
+    blocks: [
+      make_block([], mir.Terminator.Branch(condition: use_of(place_of(0)), yes: 1, no: 2)),
+      make_block([assign_to(place_of(2), take_of(place_of(1), origin: earlier))], mir.Terminator.Goto(target: 3)),
+      make_block([assign_to(place_of(2), take_of(place_of(1), origin: later))], mir.Terminator.Goto(target: 3)),
+      make_block([], mir.Terminator.Goto(target: 4)),
+      make_block([], mir.Terminator.Return(value: None)),
+    ],
+  )
+  let analysis = analyse_all_moving(body, tracked_locals: [1, 2])
+  let Some(origin) = find_first_move(analysis, entry_state(analysis, 4), make_place_path(1)) else {
+    Panic.crash("expected a move at node ${earlier.node().number()}, got none")
+  }
+  if origin != earlier {
+    Panic.crash("expected a move at node ${earlier.node().number()}, got ${origin.node().number()}")
+  }
+}
+
+fn live_after(body: mir.GraphBody) -> Liveness
+  uses Panic, RunForever
+{
+  let successors = body.dataflow_successors()
+  let analysis = analyse_with(
+    body,
+    successors,
+    tracks: fn(_) { true },
+    find_passed: fn(_) { None },
+    is_moving: fn(_) { false },
+  )
+  compute_live_after(analysis, body, successors)
+}
+
+test "a read in the next iteration keeps a local live in a loop without an exit" uses Panic, RunForever {
+  let body = make_body(
+    local_count: 2,
+    parameters: [0],
+    blocks: [
+      make_block([], mir.Terminator.Goto(target: 1)),
+      make_block([assign_to(place_of(1), use_of(place_of(0)))], mir.Terminator.Goto(target: 2)),
+      make_block([], mir.Terminator.Goto(target: 1)),
+    ],
+  )
+  let live = live_after(body).is_live_after(1, step: 0, local: 0)
+  if !live {
+    Panic.crash("expected local 0 to be live after the assignment, got dead")
+  }
+}
+
+test "a definition kills liveness at the predecessor" uses Panic, RunForever {
+  let body = make_body(
+    local_count: 1,
+    blocks: [
+      make_block([], mir.Terminator.Goto(target: 1)),
+      make_block([initialize(0)], mir.Terminator.Goto(target: 2)),
+      make_block([], mir.Terminator.Return(value: Some(use_of(place_of(0))))),
+    ],
+  )
+  if live_after(body).is_live_after(0, step: 0, local: 0) {
+    Panic.crash("expected local 0 to be dead before initialization, got live")
+  }
+}
+
+test "the return operand is live after the last statement and dead after the return" uses Panic, RunForever {
+  let body = make_body(
+    local_count: 1,
+    blocks: [make_block([initialize(0)], mir.Terminator.Return(value: Some(use_of(place_of(0)))))],
+  )
+  let liveness = live_after(body)
+  let assigned = liveness.is_live_after(0, step: 0, local: 0)
+  let returned = liveness.is_live_after(0, step: 1, local: 0)
+  if !assigned || returned {
+    Panic.crash("expected liveness [true, false], got [${assigned}, ${returned}]")
+  }
+}
+
+test "a plain value is read without a move in both an assignment and a return" uses Panic, RunForever {
+  let body = make_body(
+    local_count: 2,
+    parameters: [0],
+    blocks: [make_block(
+      [assign_to(place_of(1), use_of(place_of(0)))],
+      mir.Terminator.Return(value: Some(use_of(place_of(1)))),
+    )],
+  )
+  let analysis = analyse_with(
+    body,
+    body.dataflow_successors(),
+    tracks: fn(_) { true },
+    find_passed: fn(_) { None },
+    is_moving: fn(_) { false },
+  )
+  let block = analysis.uses_in(0)
+  testing.expect_strings("assignment uses", expected: ["read 0"], actual: block.statement(0).map(show_local_use))
+  testing.expect_strings("return uses", expected: ["read 1"], actual: block.terminator.map(show_local_use))
+}
+
+fn show_local_use(place_use: Use) -> String {
+  let Local(local) = place_use.place.root else {
+    return "nonlocal"
+  }
+  if place_use.move_type is Some(_) { "move ${local}" } else { "read ${local}" }
+}
+
+fn indexed_place(local: UInt64, index: own mir.Operand) -> mir.Place {
+  mir.Place(
+    root: mir.Root.Local(local: local),
+    projections: [mir.Projection.Element(
+      node: local,
+      index: own index,
+      sequence: types.Type.Integer,
+      origin: written_origin(),
+    )],
+  )
+}
+
+test "moving an element reads each nested index once in projection order" uses Panic, RunForever {
+  let index = use_of(indexed_place(1, use_of(place_of(2))))
+  let returned = take_of(indexed_place(0, own index))
+  let body = make_body(3, parameters: [0, 1, 2], blocks: [make_block([], mir.Terminator.Return(value: Some(own returned)))])
+  let analysis = analyse_all_moving(body, tracked_locals: [0, 1, 2])
+  testing.expect_strings(
+    "indexed move",
+    expected: ["move 0", "read 1", "read 2"],
+    actual: analysis.uses_in(0).terminator.map(show_local_use),
+  )
+}
+
+test "a comparison reads its operands in order even when their types move" uses Panic, RunForever {
+  let comparison = mir.Rvalue.Compare(
+    comparison: language.Comparison.Equal,
+    left: use_of(place_of(1)),
+    right: use_of(place_of(0)),
+  )
+  let statement = mir.GraphStatement(
+    kind: mir.GraphStatementKind.Basic(basic: mir.Basic.Assign(target: place_of(2), value: own comparison)),
+    origin: written_origin(),
+  )
+  let body = make_body(3, parameters: [0, 1], blocks: [make_block([own statement], mir.Terminator.Return(value: None))])
+  let analysis = analyse_all_moving(body, tracked_locals: [0, 1, 2])
+  testing.expect_strings(
+    "comparison uses",
+    expected: ["read 1", "read 0"],
+    actual: analysis.uses_in(0).statement(0).map(show_local_use),
+  )
 }
 
 test "a value moved out on every path holds nothing where its local ends" uses Panic, RunForever {
@@ -214,8 +370,8 @@ test "a let of a branch may hold nothing where an exit of another branch ends it
         mir.Terminator.Fork(
           fork: 0,
           branches: [
-            mir.GraphBranch(entry: 1, blocks: [1, 2, 6]),
-            mir.GraphBranch(entry: 3, blocks: [3]),
+            mir.RegionId(entry: 1),
+            mir.RegionId(entry: 3),
           ],
           join: Some(4),
           resumption: Some(
@@ -226,19 +382,22 @@ test "a let of a branch may hold nothing where an exit of another branch ends it
       make_block(
         [],
         mir.Terminator.Branch(condition: use_of(place_of(0)), yes: 2, no: 6),
+        region: 1,
       ),
       make_block(
         [],
         mir.Terminator.Cancel(
-          task: mir.Task.Branch(fork: 0, index: 0),
+          task: mir.Task.Branch(branch: mir.BranchId(fork: 0, index: 0)),
           winner: 2,
           number: 0,
           returned: None,
         ),
+        region: 1,
       ),
       make_block(
         [initialize(1)],
-        mir.Terminator.Join(fork: 0),
+        mir.Terminator.BranchEnd(branch: mir.BranchId(fork: 0, index: 1)),
+        region: 3,
       ),
       make_block(
         [end_locals([1])],
@@ -250,7 +409,8 @@ test "a let of a branch may hold nothing where an exit of another branch ends it
       ),
       make_block(
         [],
-        mir.Terminator.Join(fork: 0),
+        mir.Terminator.BranchEnd(branch: mir.BranchId(fork: 0, index: 0)),
+        region: 1,
       ),
     ],
   )
@@ -268,8 +428,8 @@ test "a value that a branch moves may still hold one where an exit of another br
         mir.Terminator.Fork(
           fork: 0,
           branches: [
-            mir.GraphBranch(entry: 1, blocks: [1, 2, 6]),
-            mir.GraphBranch(entry: 3, blocks: [3]),
+            mir.RegionId(entry: 1),
+            mir.RegionId(entry: 3),
           ],
           join: Some(4),
           resumption: Some(
@@ -280,19 +440,22 @@ test "a value that a branch moves may still hold one where an exit of another br
       make_block(
         [],
         mir.Terminator.Branch(condition: use_of(place_of(0)), yes: 2, no: 6),
+        region: 1,
       ),
       make_block(
         [],
         mir.Terminator.Cancel(
-          task: mir.Task.Branch(fork: 0, index: 0),
+          task: mir.Task.Branch(branch: mir.BranchId(fork: 0, index: 0)),
           winner: 2,
           number: 0,
           returned: None,
         ),
+        region: 1,
       ),
       make_block(
         [assign_to(place_of(3), take_of(place_of(1))), end_locals([3])],
-        mir.Terminator.Join(fork: 0),
+        mir.Terminator.BranchEnd(branch: mir.BranchId(fork: 0, index: 1)),
+        region: 3,
       ),
       make_block(
         [end_locals([1])],
@@ -304,7 +467,8 @@ test "a value that a branch moves may still hold one where an exit of another br
       ),
       make_block(
         [],
-        mir.Terminator.Join(fork: 0),
+        mir.Terminator.BranchEnd(branch: mir.BranchId(fork: 0, index: 0)),
+        region: 1,
       ),
     ],
   )

@@ -42,21 +42,20 @@ type TaskEntry(task: mir.Task, scope_depth: UInt64, provides: UInt64)
 
 type SavedCondition(statement_scope_id: UInt64, bound_before_length: UInt64, scope_id: UInt64)
 
-type OpenBlock(index: UInt64, emitted: List[mir.GraphStatement])
+type OpenRegion(id: mir.RegionId, current: Option[mir.OpenBlock])
 
 type GraphEmitter(
   infos: List[mir.LocalInfo],
   blocks: List[Option[mir.BasicBlock]],
   reached_blocks: List[Bool],
-  current: Option[OpenBlock],
+  region: OpenRegion,
   sources: Map[core.Local, UInt64],
   scopes_arena: List[Scope],
   active_scopes: List[UInt64],
   loops: List[EnclosingLoop],
   provides: UInt64,
   compound_target: Option[mir.Place],
-  lambdas: List[mir.GraphBody],
-  lambdas_offset: UInt64,
+  bodies: List[mir.GraphBody],
   loan_count: UInt64,
   deferred: Option[List[UInt64]],
   extended: Map[UInt64, UInt64],
@@ -76,13 +75,6 @@ fn make_local_place(local: UInt64) -> mir.Place {
   mir.Place(root: mir.Root.Local(local: local), projections: [])
 }
 
-fn group_key(task: mir.Task) -> UInt64 {
-  match task {
-    Branch(fork, ..) => fork
-    Iteration(loop_node) => loop_node
-  }
-}
-
 fn subtract_provides(current: UInt64, outer: UInt64) -> UInt64
   uses Panic
 {
@@ -92,53 +84,33 @@ fn subtract_provides(current: UInt64, outer: UInt64) -> UInt64
   current - outer
 }
 
-fn operand_mentions_scope_local(scope: Scope, operand: mir.Operand) -> Bool {
-  match operand {
-    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => place_mentions_scope_local(scope, place)
-    Immediate(..) => false
-  }
-}
-
 fn place_mentions_scope_local(scope: Scope, place: mir.Place) -> Bool {
-  match place.root {
-    Local(local) if scope.bound.contains(local) || scope.temporaries.contains(local) => return true
-    Local(_) | Constant(..) | Literal(..) => {}
-  }
-  for projection in place.projections {
-    match projection {
-      Element(index, ..) => {
-        if operand_mentions_scope_local(scope, index) {
-          return true
-        }
-      }
-      Range(start, stop, ..) => {
-        if operand_mentions_scope_local(scope, start) {
-          return true
-        }
-        if stop is Some(stop_operand) && operand_mentions_scope_local(scope, stop_operand) {
-          return true
-        }
-      }
-      Field(_) | TupleElement(_) | VariantField(..) | Deref => {}
+  var mentions_local = false
+  mir.visit_place(place, fn(accessed) modifies mentions_local {
+    if accessed.root is Local(local) && (scope.bound.contains(local) || scope.temporaries.contains(local)) {
+      mentions_local = true
     }
-  }
-  false
+  })
+  mentions_local
 }
 
-fn GraphEmitter.create(lambdas_offset: UInt64 = 0) -> GraphEmitter {
+fn OpenRegion.start(entry: UInt64) -> OpenRegion {
+  OpenRegion(id: mir.RegionId(entry: entry), current: Some(mir.OpenBlock(index: entry)))
+}
+
+fn GraphEmitter.create(bodies: own List[mir.GraphBody] = []) -> GraphEmitter {
   GraphEmitter(
     infos: [],
     blocks: [None],
     reached_blocks: [true],
-    current: Some(OpenBlock(index: 0, emitted: [])),
+    region: OpenRegion.start(mir.entry_block),
     sources: Map.with_capacity(16),
     scopes_arena: [],
     active_scopes: [],
     loops: [],
     provides: 0,
     compound_target: None,
-    lambdas: [],
-    lambdas_offset: lambdas_offset,
+    bodies: own bodies,
     loan_count: 0,
     deferred: None,
     extended: Map.with_capacity(8),
@@ -150,14 +122,13 @@ fn GraphEmitter.create(lambdas_offset: UInt64 = 0) -> GraphEmitter {
 }
 
 fn GraphEmitter.reaches(self) -> Bool {
-  self.current is Some(_)
+  self.region.current is Some(_)
 }
 
 fn GraphEmitter.allocate_block(mut self) -> UInt64
   ensures result < self.blocks.length()
 {
-  let index = self.blocks.length()
-  mut self.blocks.push(None)
+  let index = mir.allocate_block(mut self.blocks)
   mut self.reached_blocks.push(false)
   index
 }
@@ -175,24 +146,15 @@ fn GraphEmitter.is_block_reached(self, block: UInt64) -> Bool {
   block < self.reached_blocks.length() && self.reached_blocks[block]
 }
 
-fn GraphEmitter.list_blocks_since(self, first: UInt64) -> List[UInt64] {
-  var collected: List[UInt64] = []
-  for block_index in first..self.blocks.length() {
-    mut collected.push(block_index)
-  }
-  collected
+fn GraphEmitter.enter_region(mut self) -> OpenRegion {
+  let entry = mut self.allocate_block()
+  let parent = own self.region
+  self.region = OpenRegion.start(entry)
+  parent
 }
 
 fn GraphEmitter.start_block(mut self, index: UInt64) {
-  self.current = Some(OpenBlock(index: index, emitted: []))
-}
-
-fn GraphEmitter.take_current(mut self) -> Option[OpenBlock] {
-  mut self.current.take()
-}
-
-fn GraphEmitter.restore_current(mut self, open_block: own Option[OpenBlock]) {
-  self.current = own open_block
+  self.region.current = Some(mir.OpenBlock(index: index))
 }
 
 fn GraphEmitter.note_terminator_targets(mut self, terminator: mir.Terminator)
@@ -200,12 +162,13 @@ fn GraphEmitter.note_terminator_targets(mut self, terminator: mir.Terminator)
 {
   match terminator {
     Goto(target) => mut self.mark_block_reached(target)
+    While(header, ..) => mut self.mark_block_reached(header.entry)
     Branch(yes, no, ..) => {
       mut self.mark_block_reached(yes)
       mut self.mark_block_reached(no)
     }
     For(head) => {
-      mut self.mark_block_reached(head.body)
+      mut self.mark_block_reached(head.body.entry)
       mut self.mark_block_reached(head.after)
       if head.resumption is Some(resumed) {
         for exit in resumed.exits {
@@ -226,29 +189,20 @@ fn GraphEmitter.note_terminator_targets(mut self, terminator: mir.Terminator)
         }
       }
     }
-    Join(_) | IterationEnd(_) | Return(_) | Cancel(..) | Unreachable | WrittenUnreachable | Todo => {}
+    BranchEnd(_) | IterationEnd(_) | Return(_) | Cancel(..) | Unreachable | WrittenUnreachable | Todo => {}
   }
 }
 
 fn GraphEmitter.close_open_block(
   mut self,
-  open_block: own OpenBlock,
+  open_block: own mir.OpenBlock,
   terminator: own mir.Terminator,
   origin: core.Origin,
 )
   uses Panic
 {
   mut self.note_terminator_targets(terminator)
-  if open_block.index >= self.blocks.length() {
-    Panic.crash("compiler bug in MIR: block index out of range")
-  }
-  self.blocks[open_block.index] = Some(
-    mir.BasicBlock(
-      statements: own open_block.emitted,
-      terminator: own terminator,
-      terminator_origin: origin,
-    ),
-  )
+  own open_block.close(mut self.blocks, self.region.id, own terminator, origin)
 }
 
 fn GraphEmitter.close_current(
@@ -258,20 +212,9 @@ fn GraphEmitter.close_current(
 )
   uses Panic
 {
-  if mut self.current.take() is Some(open_block) {
+  if mut self.region.current.take() is Some(open_block) {
     mut self.close_open_block(own open_block, own terminator, origin)
   }
-}
-
-fn GraphEmitter.close_empty_block(
-  mut self,
-  index: UInt64,
-  terminator: own mir.Terminator,
-  origin: core.Origin,
-)
-  uses Panic
-{
-  mut self.close_open_block(OpenBlock(index: index, emitted: []), own terminator, origin)
 }
 
 fn GraphEmitter.branch_on(
@@ -293,28 +236,6 @@ fn GraphEmitter.branch_on(
       origin,
     )
   }
-}
-
-fn GraphEmitter.make_lambda_builder(self) -> GraphEmitter
-  uses Panic
-{
-  let offset = match self.lambdas_offset.checked_add(self.lambdas.length()) {
-    Some(value) => value
-    None => Panic.crash("compiler bug in MIR: lambda offset overflow")
-  }
-  GraphEmitter.create(lambdas_offset: offset)
-}
-
-fn GraphEmitter.absorb_lambda_builder(mut self, lambda_graph: own mir.Graph) -> UInt64
-  uses Panic
-{
-  mut self.lambdas.append(own lambda_graph.lambdas)
-  let index = match self.lambdas_offset.checked_add(self.lambdas.length()) {
-    Some(value) => value
-    None => Panic.crash("compiler bug in MIR: lambda index overflow")
-  }
-  mut self.lambdas.push(own lambda_graph.body)
-  index
 }
 
 fn GraphEmitter.allocate_local(
@@ -386,9 +307,17 @@ fn GraphEmitter.allocate_temporary(
   local
 }
 
+fn GraphEmitter.record_point(mut self, point: mir.ProgramPoint) {
+  if self.region.id.entry != mir.entry_block {
+    if mut self.region.current is Some(block) {
+      mut block.region_points.push(point)
+    }
+  }
+}
+
 fn GraphEmitter.emit_statement(mut self, kind: own mir.GraphStatementKind, origin: core.Origin) {
-  match mut self.current {
-    Some(open_block) => mut open_block.emitted.push(mir.GraphStatement(kind: own kind, origin: origin))
+  match mut self.region.current {
+    Some(open_block) => mut open_block.emit(own kind, origin)
     None => {}
   }
 }
@@ -1064,7 +993,7 @@ fn GraphEmitter.exit_task(mut self) {
 }
 
 fn GraphEmitter.obtain_group_winner(mut self, task: mir.Task, origin: core.Origin) -> UInt64 {
-  let key = group_key(task)
+  let key = task.group()
   match self.groups.get(key) {
     Some(existing) => existing.winner
     None => {
@@ -1164,7 +1093,7 @@ fn GraphEmitter.leave_remaining_tasks(
   }
   mut self.leave_scopes(task_entry.scope_depth, origin)
   let winner = mut self.obtain_group_winner(task, origin)
-  let key = group_key(task)
+  let key = task.group()
   var returned_slot: Option[UInt64] = None
   var returned_type: Option[types.Type] = None
   var cancel_return: Option[mir.CancelReturn] = None
@@ -1264,7 +1193,7 @@ fn GraphEmitter.finish_group(
         ),
         origin: origin,
       )
-      let saved_current = mut self.take_current()
+      let saved_current = mut self.region.current.take()
       var built_exits: List[mir.GraphEarlyExit] = []
       for pending_exit in own group.exits {
         let entry = mut self.allocate_block()
@@ -1294,7 +1223,7 @@ fn GraphEmitter.finish_group(
           mir.GraphEarlyExit(resume: entry, returned: pending_exit.returned_slot),
         )
       }
-      mut self.restore_current(own saved_current)
+      self.region.current = own saved_current
       Some(mir.Resumption(winner: winner, exits: own built_exits))
     }
     _ => None
@@ -1539,29 +1468,16 @@ fn GraphEmitter.finish(
   if self.reaches() {
     Panic.crash("compiler bug in MIR: a body whose end control reaches")
   }
-  for index in 0..parameters.length()
-    invariant forall i in 0..index => parameters[i] < self.infos.length()
-  {
-    if parameters[index] >= self.infos.length() {
-      Panic.crash("compiler bug in MIR: parameter local ${parameters[index]} is out of range")
-    }
-  }
-  for index in 0..captures.length()
-    invariant forall i in 0..index => captures[i] < self.infos.length()
-  {
-    if captures[index] >= self.infos.length() {
-      Panic.crash("compiler bug in MIR: capture local ${captures[index]} is out of range")
-    }
-  }
-  mir.Graph(
-    body: mir.GraphBody(
+  var bodies = own self.bodies
+  mut bodies.push(
+    mir.GraphBody.from_fields(
       parameters: own parameters,
       captures: own captures,
       locals: own self.infos,
       blocks: mir.canonicalize(own self.blocks),
       modifies: own modified_parts,
       views: own viewed_parts,
-    ),
-    lambdas: own self.lambdas,
+    ).unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") }),
   )
+  mir.Graph(bodies: own bodies)
 }

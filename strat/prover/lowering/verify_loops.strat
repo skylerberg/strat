@@ -1,4 +1,4 @@
-use prover.call_edges
+use mir.mir
 use prover.diagnostics
 use prover.encoding
 use prover.ir
@@ -15,6 +15,7 @@ use type_checker.types
 
 type LoopInfo(
   id: UInt64,
+  writes: RegionWrites,
   clauses: List[core.LoopClause],
   schedule: language.LoopMode,
   origin: core.Origin,
@@ -329,97 +330,7 @@ fn check_loop_iteration_end(
   check_cost_clauses(mut symbols, mut axioms, mut path, model, allowed, env: loop_spec_env(body_spec, valuation), costs: active_loop.costs, kind: CostCheckKind.LoopCost(loop_origin: active_loop.origin, moment: diagnostics.Moment.AfterIteration), entry_ledger: active_loop.entry_ledger, potential_before: active_loop.entry_potential, potential_after: potential_after)
 }
 
-fn find_callee_modified_parts(model: ProgramModel, scope: TypeScope, callee: core.Callee, position: UInt64) -> Option[List[types.Modified]]
-  uses Panic, RunForever
-{
-  if callee.target is Indirect(callee_operand) {
-    if substitute_type(scope, model.tables.interface_table, callee_operand.value_type()) is Function(function_type) {
-      return types.list_modified_parts(function_type.modifies, position)
-    }
-    return None
-  }
-  let resolved = resolve_call(model.tables, model.member_table, scope, callee)?
-  let signature = interface.find_signature(model.tables.interface_table, resolved.callee)?
-  types.list_modified_parts(signature.modifies, position)
-}
-
-fn extend_place_with_fields(model: ProgramModel, scope: TypeScope, place: core.Place, extra_fields: List[types.FieldIndex]) -> core.Place
-  uses Panic, RunForever
-{
-  if extra_fields.is_empty() { return place.copy() }
-  var extended = place.copy()
-  var current_type = substitute_type(scope, model.tables.interface_table, place.value_type())
-  for field in extra_fields {
-    let Some(field_type) = encoding.find_field_type(scope.home, model.tables.declaration_table, model.tables.interface_table, value_type: types.erase_views(current_type), variant: None, field: field) else { return place.copy() }
-    extended = core.project_place(own extended, core.PlaceProjection.Field(field, value_type: field_type.copy(), origin: place.origin))
-    current_type = own field_type
-  }
-  extended
-}
-
-fn projection_matches(left: core.PlaceProjection, right: core.PlaceProjection) -> Bool {
-  match left {
-    Field(field: left_field, ..) => match right {
-      Field(field: right_field, ..) => left_field == right_field
-      _ => false
-    }
-    Deref(..) => right is Deref(..)
-    Element(..) | Range(..) => false
-  }
-}
-
-fn place_covers(broader: core.Place, narrower: core.Place) -> Bool {
-  let Local(local: broader_local, ..) = broader.root else {
-    return false
-  }
-  let Local(local: narrower_local, ..) = narrower.root else {
-    return false
-  }
-  if broader_local != narrower_local || broader.projections.length() > narrower.projections.length() {
-    return false
-  }
-  for index in 0..broader.projections.length() {
-    if !projection_matches(broader.projections[index], narrower.projections[index]) {
-      return false
-    }
-  }
-  true
-}
-
-fn deduplicate_changed_places(places: List[core.Place]) -> List[core.Place] {
-  var result: List[core.Place] = []
-  for place in places {
-    if result.any(fn(existing) { place_covers(broader: existing, narrower: place) }) {
-      continue
-    }
-    var retained: List[core.Place] = result.filter(fn(existing) { !place_covers(broader: place, narrower: existing) })
-    mut retained.push(place.copy())
-    result = own retained
-  }
-  result
-}
-
-fn collect_changed_places(model: ProgramModel, scope: TypeScope, loop_kind: LoopKind, body: core.Block) -> List[core.Place]
-  uses Panic, RunForever
-{
-  let list_modified = fn(callee: core.Callee, position: UInt64) { find_callee_modified_parts(model, scope, callee, position) }
-  var raw_changed = call_edges.list_changed_places_in_block(body, list_modified)
-  if loop_kind is WhileLoop(condition, ..) {
-    mut raw_changed.append(call_edges.list_changed_places_in_expression(condition, list_modified))
-  }
-  var places: List[core.Place] = raw_changed.map(fn(entry) { extend_place_with_fields(model, scope, entry.place, entry.extra_fields) })
-  match loop_kind {
-    CursorLoop(cursor, next, ..) => match find_callee_modified_parts(model, scope, callee: next, position: 0) {
-      Some(parts) => for part in parts { mut places.push(extend_place_with_fields(model, scope, cursor, part.field_path)) }
-      None => mut places.push(cursor.copy())
-    }
-    ElementsLoop(collection, mode: Mut, ..) => mut places.push(collection.copy())
-    WhileLoop(..) | RangeLoop(..) | ElementsLoop(..) => {}
-  }
-  deduplicate_changed_places(places)
-}
-
-fn collect_changed_locals(places: List[core.Place]) -> List[core.Local] {
+fn collect_changed_locals(places: List[ChangedPlace]) -> List[core.Local] {
   var locals: List[core.Local] = []
   for place in places {
     if place.root is Local(local, ..) && !locals.contains(local) { mut locals.push(local.copy()) }
@@ -429,7 +340,7 @@ fn collect_changed_locals(places: List[core.Place]) -> List[core.Local] {
 
 fn havoc_loop_places_and_ghosts(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, 
-  body_spec: BodySpec, allowed: AllowedCapabilities, changed_places: List[core.Place], changed_ghosts: List[UInt64],
+  body_spec: BodySpec, allowed: AllowedCapabilities, changed_places: List[ChangedPlace], changed_ghosts: List[UInt64],
   preserved_locals: List[PreservedLocal],
 )
   uses Panic, RunForever
@@ -438,7 +349,7 @@ fn havoc_loop_places_and_ghosts(
     let is_preserved_root = place.root is Local(local, ..)
       && place.projections.is_empty()
       && preserved_locals.any(fn(entry) { entry.local == local })
-    havoc_place(
+    havoc_static_place(
       mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, place,
       assume_root_valid: !is_preserved_root,
     )
@@ -467,7 +378,7 @@ fn havoc_loop_places_and_ghosts(
 
 fn havoc_loop_state(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, 
-  body_spec: BodySpec, allowed: AllowedCapabilities, changed_places: List[core.Place], changed_ghosts: List[UInt64],
+  body_spec: BodySpec, allowed: AllowedCapabilities, changed_places: List[ChangedPlace], changed_ghosts: List[UInt64],
   preserved_locals: List[PreservedLocal], reset_ledger: CostLedger,
 )
   uses Panic, RunForever
@@ -1118,7 +1029,7 @@ fn finalize_normal_exit_path(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, loop_kind: LoopKind, header: HeaderState, split: SplitLoopClauses,
-  changed_places: List[core.Place], changed_ghosts: List[UInt64], preserved_locals: List[PreservedLocal],
+  changed_places: List[ChangedPlace], changed_ghosts: List[UInt64], preserved_locals: List[PreservedLocal],
   entry_ledger: CostLedger, saved_depth: ScopeDepth,
   body: core.Block, spent_resources: mut List[core.Resource],
   loop_count: Option[logic.Term], iter_bounds: UniformIterBounds,
@@ -1240,10 +1151,12 @@ fn verify_inductive_loop(
       )
     }
   }
+  let changed_places = loop_info.writes.places.filter(fn(place) {
+    place.root is Local(local, ..) && entry_valuation.read_local(local) is Some(_)
+  })
   mut path.set_valuation(own entry_valuation)
 
-  let changed_places = collect_changed_places(model, body_spec.scope, loop_kind, body)
-  let changed_ghosts = body_spec.ghost_program.collect_changed_ghosts_in_loop(loop_info.id, body)
+  let changed_ghosts = loop_info.writes.ghosts
   let changed_locals = collect_changed_locals(changed_places)
   var preserved_locals: List[PreservedLocal] = []
   let pre_loop_snapshot = match path.view_store() {
@@ -1430,9 +1343,7 @@ fn verify_inductive_loop(
       charge_concurrent_return_spend(mut symbols, path: mut body_path, body_spec: body_spec, body: body)
     }
     let _ = verify_block(mut symbols, mut axioms, mut body_path, mut lexical, model, allowed, body_spec, active_loop: Some(active_loop.copy()), block: body)
-    if body_spec.ghost_program.at_loop_end.get(loop_info.id) is Some(loop_end_actions) {
-      verify_ghost_actions(mut symbols, mut axioms, mut body_path, model, body_spec, actions: loop_end_actions)
-    }
+    verify_point(mut symbols, mut axioms, mut body_path, model, body_spec, mir.ProgramPoint.LoopEnd(node: loop_info.id))
     let continue_ledger = mut body_path.continues.take()
     let end_ledger_opt = match body_path.view_store() {
       Some(body_store) => combine_continue_ledgers(
@@ -1641,14 +1552,24 @@ fn denote_pure_while_condition(
   }
 }
 
+fn BodySpec.loop_info(self, statement: core.Statement, clauses: List[core.LoopClause], schedule: language.LoopMode) -> LoopInfo {
+  LoopInfo(
+    id: statement.id,
+    writes: self.writes_for(mir.Task.Iteration(loop_node: statement.id), statement),
+    clauses: clauses.copy(),
+    schedule,
+    origin: statement.origin,
+  )
+}
+
 fn verify_while_loop(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, loop_id: UInt64, origin: core.Origin, clauses: List[core.LoopClause], condition: core.Expression, body: core.Block,
+  body_spec: BodySpec, statement: core.Statement, clauses: List[core.LoopClause], condition: core.Expression, body: core.Block,
 )
   uses Panic, RunForever
 {
-  let loop_info = LoopInfo(id: loop_id, clauses: clauses.copy(), schedule: language.LoopMode.Sequential, origin)
+  let loop_info = body_spec.loop_info(statement, clauses, language.LoopMode.Sequential)
   let has_implicit_measure = core_walk.has_implicit_measure(condition)
   verify_inductive_loop(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, loop_info, loop_kind: LoopKind.WhileLoop(condition: condition.copy(), has_implicit_measure: has_implicit_measure), body: body)
 }
@@ -1656,11 +1577,11 @@ fn verify_while_loop(
 fn verify_for_loop(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, loop_id: UInt64, origin: core.Origin, clauses: List[core.LoopClause], schedule: language.LoopMode, pattern: core.Pattern, iteration: core.Iteration, body: core.Block,
+  body_spec: BodySpec, statement: core.Statement, clauses: List[core.LoopClause], schedule: language.LoopMode, pattern: core.Pattern, iteration: core.Iteration, body: core.Block,
 )
   uses Panic, RunForever
 {
-  let loop_info = LoopInfo(id: loop_id, clauses: clauses.copy(), schedule, origin)
+  let loop_info = body_spec.loop_info(statement, clauses, schedule)
   let loop_kind = match iteration {
     IntegerRange(start, stop, is_inclusive) => LoopKind.RangeLoop(start: start.copy(), stop: stop.copy(), is_inclusive: is_inclusive, pattern: pattern.copy())
     Elements(elements) => LoopKind.ElementsLoop(count: elements.count.copy(), position: elements.position.copy(), element: elements.element.copy(), collection: elements.collection.copy(), mode: elements.mode, pattern: pattern.copy())

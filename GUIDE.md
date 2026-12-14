@@ -1871,7 +1871,7 @@ Clauses, invariants, laws, and proofs use Strat's specification language:
 | `exists x in xs => P(x)` | Existential quantifier over a range or collection (also executable in code) |
 | `forall x: Int64 => P(x)` | Universal quantifier over a type (specifications only) |
 | `A ==> B` | Logical implication |
-| `old(expr)` | Entry value of `expr` in `ensures` |
+| `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
 
@@ -1961,6 +1961,12 @@ clauses (any function called from a cost-bounded function must also state a
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
 `time(callback)`.
 
+A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
+parameter names its value at return, and `old(...)` names its value at entry.
+A function that advances a `mut` cursor can bound its cost by how far it
+advanced, as `Reader.skip_digits` does below, and each call is charged with
+its arguments' values after the call.
+
 | Clause | Guarantee |
 |---|---|
 | `cost time O(f)` | At most `c * f + d` steps for constants `c`, `d` |
@@ -1994,6 +2000,22 @@ fn halvings(value: UInt64) -> UInt64
   count
 }
 
+type Reader(text: String, position: UInt64)
+  invariant position <= text.length()
+
+fn Reader.skip_digits(mut self)
+  modifies self.position
+  ensures old(self.position) <= self.position
+  cost time O(self.position - old(self.position))
+{
+  while self.position < self.text.length() && self.text.byte(self.position).is_ascii_digit()
+    invariant old(self.position) <= self.position
+    cost time O(self.position - old(self.position))
+  {
+    self.position += 1
+  }
+}
+
 fn count_cells(rows: List[List[Int64]]) -> UInt64
   cost time O(rows.length() + rows.model().sum(fn(cells) { cells.length() }))
 {
@@ -2011,6 +2033,9 @@ fn count_cells(rows: List[List[Int64]]) -> UInt64
 test "cost bounds" {
   assert halvings(0) == 0 && halvings(12) == 4
   assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
+  var reader = Reader(text: "12ab", position: 0)
+  mut reader.skip_digits()
+  assert reader.position == 2
 }
 ```
 

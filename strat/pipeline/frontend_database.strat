@@ -17,7 +17,7 @@ use type_checker.front_diagnostics
 use type_checker.interface
 use type_checker.interface_diagnostics
 use type_checker.names
-use type_checker.package_checks
+use type_checker.instantiation
 use type_checker.resolve
 use type_checker.types
 
@@ -855,7 +855,7 @@ fn prepare_and_sync_frontend(
       && dependency_symbols_hash_option is Some(dep_hash)
       && row.dependency_symbols_hash == dep_hash
     {
-      let is_loadable = is_checked || match mut store.list_unfinished_interfaces([package_id]) {
+      let is_loadable = is_checked || match mut store.list_unfinished_declarations([package_id]) {
         Ok(unfinished_ids) => unfinished_ids.is_empty()
         Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
       }
@@ -1028,10 +1028,7 @@ fn prepare_and_sync_frontend(
             file_table,
             declaration_table,
             definition_id,
-            interface_diagnostics.describe_package(
-              declaration_table,
-              interface_diagnostics.PackageDiagnostic.DuplicateTest(name: name.copy()),
-            ),
+            interface_diagnostics.describe_duplicate_test(name),
             pass: Pass.Resolution,
           )
         }
@@ -1164,26 +1161,28 @@ fn prepare_and_sync_frontend(
   )
 }
 
-fn report_package_checks(
+fn report_instantiation_cycles(
   store: mut database.Store,
   session: mut DatabaseSession,
   output: mut FrontendOutput,
-  unchecked_ids: List[names.DefinitionId],
-  fresh_instantiations: Map[names.DefinitionId, List[package_checks.InstantiationEdge]],
+  previous_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
+  fresh_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
-  if unchecked_ids.is_empty() {
+  var by_package: Map[path.Package, List[names.DefinitionId]] = [:]
+  for entry in fresh_instantiations {
+    if !entry.value.is_empty() && !previous_instantiations.get(entry.key).contains(entry.value) {
+      let package = output.declaration_table.locate_package(entry.key)
+      mut by_package.get_or_insert(package.copy(), default: []).push(entry.key)
+    }
+  }
+  if by_package.is_empty() {
     return Ok(Unit)
   }
-  var by_package: Map[path.Package, List[names.DefinitionId]] = [:]
-  for definition_id in unchecked_ids {
-    let package = output.declaration_table.locate_package(definition_id)
-    mut by_package.get_or_insert(package.copy(), default: []).push(definition_id)
-  }
-  var findings: List[package_checks.PackageFinding] = []
-  report_progress(Progress.Step(activity: "checking packages", completed: 0, total: by_package.length()))
+  var growing: List[names.DefinitionId] = []
+  report_progress(Progress.Step(activity: "checking instantiation cycles", completed: 0, total: by_package.length()))
   for entry in by_package {
     let package = entry.key
     let roots = entry.value
@@ -1191,20 +1190,10 @@ fn report_package_checks(
       Panic.crash("Missing database package for ${path.show_package(package)}")
     }
     let instantiations = mut store.load_instantiation_closure(package_id, roots, fresh: fresh_instantiations)?
-    mut findings.append(
-      package_checks.check_package(
-        output.interface_table,
-        output.declaration_table,
-        output.member_table,
-        output.impl_table,
-        instantiations,
-        package,
-        unchecked_ids: roots,
-      ),
-    )
+    mut growing.append(instantiation.find_growing_cycles(instantiations, roots))
   }
   report_progress(
-    Progress.Step(activity: "checking packages", completed: by_package.length(), total: by_package.length()),
+    Progress.Step(activity: "checking instantiation cycles", completed: by_package.length(), total: by_package.length()),
   )
   attach_syntax_for_definitions(
     mut store,
@@ -1216,19 +1205,16 @@ fn report_package_checks(
     mut output.member_table,
     mut output.default_table,
     mut output.impl_table,
-    definition_ids: findings.map(fn(finding) { finding.definition_id }),
+    definition_ids: growing,
   )?
-  for finding in findings {
+  for definition_id in growing {
     report_description(
       mut output.diagnostics,
       output.file_table,
       output.declaration_table,
-      finding.definition_id,
-      interface_diagnostics.describe_package(
-        output.declaration_table,
-        package_checks.place_finding(output.file_table, finding),
-      ),
-      pass: Pass.PackageChecks,
+      definition_id,
+      interface_diagnostics.describe_instantiation_cycle(),
+      pass: Pass.InstantiationCycles,
     )
   }
   Ok(Unit)
@@ -1554,6 +1540,20 @@ fn collect_closure_seed_ids(
   own expanded
 }
 
+fn load_stored_interface(
+  interface_table: mut interface.InterfaceTable,
+  definition_id: names.DefinitionId,
+  blob: List[UInt8],
+) -> Bool
+  uses RunForever
+{
+  let Ok(decoded) = binary.decode[StoredInterface](blob) else {
+    return false
+  }
+  insert_stored_interface(mut interface_table, definition_id, own decoded)
+  true
+}
+
 fn load_missing_interfaces(
   store: mut database.Store,
   session: DatabaseSession,
@@ -1582,12 +1582,10 @@ fn load_missing_interfaces(
   for entry in interface_blobs
     invariant loaded_count <= visited.length()
   {
-    match binary.decode[StoredInterface](entry.blob) {
-      Ok(decoded) => {
-        insert_stored_interface(mut interface_table, entry.definition_id, own decoded)
-        loaded_count += 1
-      }
-      Err(_) => mut undecodable_ids.push(entry.definition_id)
+    if load_stored_interface(mut interface_table, entry.definition_id, entry.blob) {
+      loaded_count += 1
+    } else {
+      mut undecodable_ids.push(entry.definition_id)
     }
   }
   Ok(LoadInterfacesOutcome(loaded_count, own undecodable_ids))
@@ -1630,6 +1628,7 @@ fn ensure_interfaces_loaded_for_closure(
   impl_table: mut names.ImplTable,
   seed_ids: List[names.DefinitionId],
   interface_table: mut interface.InterfaceTable,
+  declaration_graph: Option[view database.DeclarationGraph] = None,
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
@@ -1645,6 +1644,7 @@ fn ensure_interfaces_loaded_for_closure(
     mut impl_table,
     seed_ids: closure_seeds,
     includes_body_edges: false,
+    declaration_graph: declaration_graph,
   )?
   ensure_interfaces_loaded_for_definitions(
     mut store,
@@ -1670,6 +1670,7 @@ fn prepare_definitions_for_inference(
   interface_table: mut interface.InterfaceTable,
   resolutions: mut resolve.ResolutionTable,
   definition_ids: List[names.DefinitionId],
+  declaration_graph: Option[view database.DeclarationGraph] = None,
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
@@ -1710,6 +1711,7 @@ fn prepare_definitions_for_inference(
         mut impl_table,
         seed_ids: resolution_ids,
         includes_body_edges: true,
+        declaration_graph: declaration_graph,
       )?
     }
     load_resolutions(
@@ -1744,6 +1746,7 @@ fn prepare_definitions_for_inference(
     mut impl_table,
     seed_ids: list_inference_seeds(file_table, declaration_table, resolutions, definition_ids),
     interface_table: mut interface_table,
+    declaration_graph: declaration_graph,
   )
 }
 
@@ -1968,6 +1971,7 @@ fn persist_resolutions(
   session: DatabaseSession,
   declaration_table: names.DeclarationTable,
   resolutions: resolve.ResolutionTable,
+  dirty_interfaces: Set[names.DefinitionId],
   definition_ids: List[names.DefinitionId],
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
@@ -1986,6 +1990,7 @@ fn persist_resolutions(
         package_id,
         definition_id,
         resolved: own encoded_resolution.bytes,
+        reuses_interface: !dirty_interfaces.contains(definition_id),
         dependencies: dependency_edges(dependency_targets, depth: database.DependencyDepth.resolution()),
       ),
     )
@@ -2066,6 +2071,7 @@ fn resolve_and_persist_definitions(
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   resolutions: mut resolve.ResolutionTable,
+  dirty_interfaces: Set[names.DefinitionId],
   definition_ids: List[names.DefinitionId],
   resolved_count: UInt64,
   reported: mut List[Reported],
@@ -2093,7 +2099,7 @@ fn resolve_and_persist_definitions(
   let resolved_ids = unresolved_ids.filter(fn(definition_id) { resolutions.contains(definition_id) })
   if !resolved_ids.is_empty() {
     report_progress(Progress.Activity(text: "storing resolutions"))
-    persist_resolutions(mut store, session, declaration_table, resolutions, definition_ids: resolved_ids)?
+    persist_resolutions(mut store, session, declaration_table, resolutions, dirty_interfaces, definition_ids: resolved_ids)?
   }
   Ok(ResolveOutcome(computed_count: unresolved_ids.length(), is_resolved))
 }
@@ -2120,26 +2126,32 @@ fn run_resolve_and_interfaces_in_database(
   uses Panic, RunForever, generic Granted
 {
   report_progress(Progress.Activity(text: "loading interfaces"))
-  let unfinished_ids = match mut store.list_unfinished_interfaces(session.synced_package_ids) {
+  let unfinished = match mut store.list_unfinished_declarations(session.synced_package_ids) {
     Ok(listed) => own listed
     Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
   }
-  var dirty_set: Set[names.DefinitionId] = Set.with_capacity(unfinished_ids.length())
-  for definition_id in unfinished_ids {
+  var interface_table = interface.InterfaceTable.empty()
+  var unfinished_ids: Set[names.DefinitionId] = Set.with_capacity(unfinished.length())
+  var dirty_interfaces: Set[names.DefinitionId] = Set.with_capacity(unfinished.length())
+  for entry in unfinished {
+    let definition_id = entry.definition_id
     let Some(declaration) = declaration_table.find_declaration(definition_id) else {
-      Panic.crash("Frontend database: the interface of ${definition_id} is not finished in the code database, and the check did not declare it")
+      Panic.crash("Frontend database: ${definition_id} is unfinished in the code database, and the check did not declare it")
     }
     if session.stored_package_ids.get(declaration.module_path.package) is Some(package_id)
       && !session.checked_package_ids.contains(package_id)
     {
-      Panic.crash("Frontend database: the interface of ${definition_id} is not finished in the code database, and its package was loaded from the database without parsing")
+      Panic.crash("Frontend database: ${definition_id} is unfinished in the code database, and its package was loaded from the database without parsing")
     }
-    mut dirty_set.insert(definition_id)
+    mut unfinished_ids.insert(definition_id)
+    if entry.reusable_interface is Some(blob) && load_stored_interface(mut interface_table, definition_id, blob) {
+      continue
+    }
+    mut dirty_interfaces.insert(definition_id)
   }
   let initial_ids = file_table.list_ids()
-  var dirty_ids = initial_ids.filter(fn(definition_id) { dirty_set.contains(definition_id) })
+  let pending_ids = initial_ids.filter(fn(definition_id) { unfinished_ids.contains(definition_id) })
   var resolutions = resolve.ResolutionTable.empty()
-  var interface_table = interface.InterfaceTable.empty()
   if attach_syntax_for_definitions(
     mut store,
     mut session,
@@ -2150,13 +2162,13 @@ fn run_resolve_and_interfaces_in_database(
     mut member_table,
     mut default_table,
     mut impl_table,
-    definition_ids: dirty_ids,
+    definition_ids: pending_ids,
   ) is Err(error) {
     return DatabaseStagesOutcome.StageStoreError(own error)
   }
   var resolved_count: UInt64 = 0
 
-  if !dirty_ids.is_empty() {
+  if !pending_ids.is_empty() {
     match resolve_and_persist_definitions(
       mut store,
       session,
@@ -2165,7 +2177,8 @@ fn run_resolve_and_interfaces_in_database(
       file_table,
       declaration_table,
       mut resolutions,
-      definition_ids: dirty_ids,
+      dirty_interfaces,
+      definition_ids: pending_ids,
       resolved_count: resolved_count,
       reported: mut reported,
       report_progress: report_progress,
@@ -2180,6 +2193,7 @@ fn run_resolve_and_interfaces_in_database(
     }
   }
 
+  var dirty_ids = pending_ids.filter(fn(definition_id) { dirty_interfaces.contains(definition_id) })
   let interface_ids = if dirty_ids.is_empty() {
     []
   } else {
@@ -2218,7 +2232,7 @@ fn run_resolve_and_interfaces_in_database(
   let loaded_interfaces = match load_missing_interfaces(
     mut store,
     session,
-    dirty_set,
+    dirty_interfaces,
     definition_ids: interface_ids,
     interface_table: mut interface_table,
   ) {
@@ -2229,7 +2243,7 @@ fn run_resolve_and_interfaces_in_database(
   if !loaded_interfaces.undecodable_ids.is_empty() {
     var extra_dirty_ids: List[names.DefinitionId] = []
     for definition_id in loaded_interfaces.undecodable_ids {
-      if mut dirty_set.insert_new(definition_id) {
+      if mut dirty_interfaces.insert_new(definition_id) {
         mut dirty_ids.push(definition_id)
         mut extra_dirty_ids.push(definition_id)
       }
@@ -2257,6 +2271,7 @@ fn run_resolve_and_interfaces_in_database(
         file_table,
         declaration_table,
         mut resolutions,
+        dirty_interfaces,
         definition_ids: extra_dirty_ids,
         resolved_count: resolved_count,
         reported: mut reported,
@@ -2273,7 +2288,7 @@ fn run_resolve_and_interfaces_in_database(
     }
   }
 
-  let dirty_checked_ids = checked_ids.filter(fn(definition_id) { dirty_set.contains(definition_id) })
+  let dirty_checked_ids = checked_ids.filter(fn(definition_id) { dirty_interfaces.contains(definition_id) })
 
   if load_constant_dependency_resolutions(
     mut store,
@@ -2285,7 +2300,7 @@ fn run_resolve_and_interfaces_in_database(
     mut member_table,
     mut default_table,
     mut impl_table,
-    dirty_set,
+    dirty_interfaces,
     mut interface_table,
     dirty_ids,
     mut resolutions,
@@ -2294,10 +2309,12 @@ fn run_resolve_and_interfaces_in_database(
   }
 
   let interface_stored_count = file_table.list_ids().length() - dirty_ids.length()
-  if dirty_ids.is_empty() {
+  if pending_ids.is_empty() {
     report_progress(
       Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: Some(initial_ids.length())),
     )
+  }
+  if dirty_ids.is_empty() {
     report_progress(
       Progress.Step(activity: "elaborating interfaces", completed: 0, total: 0, stored: Some(interface_stored_count)),
     )
