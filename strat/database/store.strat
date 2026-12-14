@@ -1,4 +1,6 @@
+use standard.binary
 use standard.files
+use standard.json
 use standard.sqlite
 use type_checker.names
 use type_checker.package_checks
@@ -198,12 +200,6 @@ let create_batch_tables_sql: String =
     PRIMARY KEY (package_id, def_id)
   ) WITHOUT ROWID;
   CREATE TEMP TABLE seed_declaration (
-    def_id BLOB PRIMARY KEY
-  ) WITHOUT ROWID;
-  CREATE TEMP TABLE frontier_declaration (
-    def_id BLOB PRIMARY KEY
-  ) WITHOUT ROWID;
-  CREATE TEMP TABLE newly_reached_declaration (
     def_id BLOB PRIMARY KEY
   ) WITHOUT ROWID;
   CREATE TEMP TABLE seed_file (
@@ -512,6 +508,10 @@ fn mark_dirty_in_tx(
   Ok(Unit)
 }
 
+fn package_ids_value(package_ids: List[UInt64]) -> sqlite.Value {
+  sqlite.Value.Text(value: json.encode(package_ids.map(fn(id) { id.to_signed_bits() })))
+}
+
 fn insert_batch_package_ids_in_tx(
   transaction: mut sqlite.Database,
   package_ids: List[UInt64],
@@ -519,12 +519,10 @@ fn insert_batch_package_ids_in_tx(
   uses RunForever
 {
   let _ = mut transaction.execute("DELETE FROM temp.active_package")?
-  for id in package_ids {
-    let _ = mut transaction.execute(
-      "INSERT OR IGNORE INTO temp.active_package (id) VALUES (?1)",
-      arguments: [sqlite.Value.Integer(value: id.to_signed_bits())],
-    )?
-  }
+  let _ = mut transaction.execute(
+    "INSERT OR IGNORE INTO temp.active_package (id) SELECT value FROM json_each(?1)",
+    arguments: [package_ids_value(package_ids)],
+  )?
   Ok(Unit)
 }
 
@@ -1521,12 +1519,22 @@ fn replace_seed_declarations_in_tx(
   uses RunForever
 {
   let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
+  var encoder = binary.Encoder.new()
   for definition_id in seed_ids {
-    let _ = mut transaction.execute(
-      "INSERT OR IGNORE INTO temp.seed_declaration (def_id) VALUES (?1)",
-      arguments: [definition_id_value(definition_id)],
-    )?
+    write_id_pair(mut encoder, definition_id.high, definition_id.low)
   }
+  let _ = mut transaction.execute(
+    """
+    WITH RECURSIVE offsets(start) AS (
+      SELECT 1 WHERE length(?1) > 0
+      UNION ALL
+      SELECT start + ${identifier_bytes} FROM offsets WHERE start + ${identifier_bytes} <= length(?1)
+    )
+    INSERT OR IGNORE INTO temp.seed_declaration (def_id)
+    SELECT substr(?1, start, ${identifier_bytes}) FROM offsets
+    """,
+    arguments: [sqlite.Value.Blob(value: own encoder.finish())],
+  )?
   Ok(Unit)
 }
 
@@ -2901,96 +2909,85 @@ public fn Store.list_package_declared_all(
   })
 }
 
-fn is_unreached_sql(def_id_column: String) -> String {
-  "NOT EXISTS (SELECT 1 FROM temp.seed_declaration known WHERE known.def_id = ${def_id_column})"
-}
-
-fn link_targets_of_reached_sql(link_column: String) -> String {
+fn declaration_links_sql(column: String, prerequisite: String = "NULL") -> String {
   """
-  SELECT linked.${link_column}
-  FROM reached
-  CROSS JOIN declaration linked ON linked.def_id = reached.def_id
-  CROSS JOIN temp.active_package ap ON ap.id = linked.package_id
-  WHERE linked.${link_column} IS NOT NULL AND ${is_unreached_sql("linked.${link_column}")}
+  SELECT d.def_id, d.${column}, NULL
+  FROM active_package_ids ap CROSS JOIN declaration d ON d.package_id = ap.id
+  WHERE d.${column} IS NOT NULL
+  UNION ALL
+  SELECT d.${column}, d.def_id, ${prerequisite}
+  FROM active_package_ids ap CROSS JOIN declaration d ON d.package_id = ap.id
+  WHERE d.${column} IS NOT NULL
   """
 }
 
-fn declarations_linking_reached_sql(link_column: String, required_flag: Option[String] = None) -> String {
-  let flag_condition = match required_flag {
-    Some(flag) => "linking.${flag} = 1 AND "
-    None => ""
+let declaration_edges_sql: String =
+  """
+  WITH active_package_ids(id) AS (SELECT DISTINCT value FROM json_each(?2))
+  SELECT edge.dependent_def_id, edge.target_def_id, NULL
+  FROM active_package_ids ap
+  CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = ap.id
+  WHERE (edge.depth & ?1) != 0
+  UNION ALL
+  ${declaration_links_sql("container_id")}
+  UNION ALL
+  ${declaration_links_sql("owner_id")}
+  UNION ALL
+  ${declaration_links_sql("impl_for_type_id", prerequisite: "CASE WHEN d.impl_is_home = 0 THEN d.impl_trait_id END")}
+  UNION ALL
+  ${declaration_links_sql("impl_trait_id", prerequisite: "CASE WHEN d.impl_is_system = 0 THEN d.impl_for_type_id END")}
+  UNION ALL
+  SELECT impl.def_id, sibling.def_id, NULL
+  FROM active_package_ids ap
+  CROSS JOIN declaration impl ON impl.package_id = ap.id
+  CROSS JOIN declaration sibling
+    ON sibling.impl_for_type_id = impl.impl_for_type_id
+    AND sibling.package_id = impl.package_id
+    AND sibling.module = impl.module
+  WHERE impl.kind = 9 AND sibling.def_id != impl.def_id
+  """
+
+type DeclarationTarget(
+  id: names.DefinitionId,
+  prerequisite: Option[names.DefinitionId],
+)
+
+fn declaration_closure(
+  seed_ids: List[names.DefinitionId],
+  edges: own List[(names.DefinitionId, DeclarationTarget)],
+) -> List[names.DefinitionId]
+  uses RunForever
+{
+  var successors: Map[names.DefinitionId, List[DeclarationTarget]] = [:]
+  for edge in own edges {
+    let source, target = own edge
+    mut successors.get_or_insert(source, default: []).push(target)
   }
-  """
-  SELECT linking.def_id
-  FROM reached
-  CROSS JOIN declaration linking ON linking.${link_column} = reached.def_id
-  CROSS JOIN temp.active_package ap ON ap.id = linking.package_id
-  WHERE ${flag_condition}${is_unreached_sql("linking.def_id")}
-  """
+  var reached: Set[names.DefinitionId] = Set.with_capacity(seed_ids.length())
+  var ids: List[names.DefinitionId] = List.with_capacity(seed_ids.length())
+  for seed in seed_ids {
+    if mut reached.insert_new(seed) {
+      mut ids.push(seed)
+    }
+  }
+  var cursor: UInt64 = 0
+  while cursor < ids.length() {
+    let id = ids[cursor]
+    cursor += 1
+    if successors.get(id) is Some(targets) {
+      for target in targets {
+        if target.prerequisite is Some(required) && !reached.contains(required) {
+          continue
+        }
+        if mut reached.insert_new(target.id) {
+          mut ids.push(target.id)
+        }
+      }
+    }
+  }
+  mut ids.sort()
+  own ids
 }
-
-let expand_declaration_closure_sql: String =
-  """
-  WITH RECURSIVE reached(def_id) AS (
-    SELECT frontier.def_id FROM temp.frontier_declaration frontier
-    UNION
-    SELECT edge.target_def_id
-    FROM reached
-    CROSS JOIN declaration dependent ON dependent.def_id = reached.def_id
-    CROSS JOIN temp.active_package ap ON ap.id = dependent.package_id
-    CROSS JOIN declaration_dependency edge
-      ON edge.dependent_package_id = dependent.package_id
-      AND edge.dependent_def_id = dependent.def_id
-    WHERE (edge.depth & ?1) != 0 AND ${is_unreached_sql("edge.target_def_id")}
-    UNION
-    ${link_targets_of_reached_sql("container_id")}
-    UNION
-    ${link_targets_of_reached_sql("owner_id")}
-    UNION
-    ${link_targets_of_reached_sql("impl_trait_id")}
-    UNION
-    ${link_targets_of_reached_sql("impl_for_type_id")}
-    UNION
-    ${declarations_linking_reached_sql("container_id")}
-    UNION
-    ${declarations_linking_reached_sql("owner_id")}
-    UNION
-    ${declarations_linking_reached_sql("impl_for_type_id", required_flag: Some("impl_is_home"))}
-    UNION
-    ${declarations_linking_reached_sql("impl_trait_id", required_flag: Some("impl_is_system"))}
-    UNION
-    SELECT sibling.def_id
-    FROM reached
-    CROSS JOIN declaration reached_impl ON reached_impl.def_id = reached.def_id
-    CROSS JOIN temp.active_package ap ON ap.id = reached_impl.package_id
-    CROSS JOIN declaration sibling
-      ON sibling.impl_for_type_id = reached_impl.impl_for_type_id
-      AND sibling.package_id = reached_impl.package_id
-    WHERE reached_impl.kind = 9
-      AND sibling.module = reached_impl.module
-      AND ${is_unreached_sql("sibling.def_id")}
-  )
-  INSERT INTO temp.newly_reached_declaration (def_id)
-  SELECT def_id FROM reached
-  """
-
-let activate_impls_of_reached_types_and_traits_sql: String =
-  """
-  INSERT OR IGNORE INTO temp.frontier_declaration (def_id)
-  SELECT impl.def_id
-  FROM temp.newly_reached_declaration newly_reached
-  CROSS JOIN declaration impl ON impl.impl_for_type_id = newly_reached.def_id
-  CROSS JOIN temp.active_package ap ON ap.id = impl.package_id
-  WHERE EXISTS (SELECT 1 FROM temp.seed_declaration reached_trait WHERE reached_trait.def_id = impl.impl_trait_id)
-    AND ${is_unreached_sql("impl.def_id")}
-  UNION
-  SELECT impl.def_id
-  FROM temp.newly_reached_declaration newly_reached
-  CROSS JOIN declaration impl ON impl.impl_trait_id = newly_reached.def_id
-  CROSS JOIN temp.active_package ap ON ap.id = impl.package_id
-  WHERE EXISTS (SELECT 1 FROM temp.seed_declaration reached_type WHERE reached_type.def_id = impl.impl_for_type_id)
-    AND ${is_unreached_sql("impl.def_id")}
-  """
 
 public fn Store.list_declaration_closure(
   mut self,
@@ -3003,37 +3000,19 @@ public fn Store.list_declaration_closure(
   if seed_ids.is_empty() || active_package_ids.is_empty() {
     return Ok([])
   }
-  let followed_depth_bits = if includes_body_edges { UInt64.maximum } else { depth_interface_bits }
-  mut self.database.read_transaction(fn(transaction) {
-    replace_seed_declarations_in_tx(mut transaction, seed_ids)?
-    insert_batch_package_ids_in_tx(mut transaction, package_ids: active_package_ids)?
-    let _ = mut transaction.execute(
-      "INSERT INTO temp.frontier_declaration (def_id) SELECT def_id FROM temp.seed_declaration",
-    )?
-    while true {
-      let _ = mut transaction.execute(
-        expand_declaration_closure_sql,
-        arguments: [sqlite.Value.Integer(value: followed_depth_bits.to_signed_bits())],
-      )?
-      let _ = mut transaction.execute("DELETE FROM temp.frontier_declaration")?
-      let _ = mut transaction.execute(
-        "INSERT OR IGNORE INTO temp.seed_declaration (def_id) SELECT def_id FROM temp.newly_reached_declaration",
-      )?
-      let activated_count = mut transaction.execute(activate_impls_of_reached_types_and_traits_sql)?
-      let _ = mut transaction.execute("DELETE FROM temp.newly_reached_declaration")?
-      if activated_count == 0 {
-        break
-      }
-    }
-    let reached = query_all_checked(
-      mut transaction,
-      sql: "SELECT def_id FROM temp.seed_declaration ORDER BY def_id ASC",
-      read: fn(row) { row_definition_id(row, column: 0) },
-    )?
-    let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
-    let _ = mut transaction.execute("DELETE FROM temp.active_package")?
-    Ok(own reached)
-  })
+  let followed_depth_bits = if includes_body_edges { UInt64.maximum } else { depth_interface_bit }
+  let edges = query_all_checked(
+    mut self.database,
+    sql: declaration_edges_sql,
+    arguments: [sqlite.Value.Integer(value: followed_depth_bits.to_signed_bits()), package_ids_value(active_package_ids)],
+    read: fn(row) {
+      let source = row_definition_id(row, column: 0)?
+      let id = row_definition_id(row, column: 1)?
+      let prerequisite = row_optional_definition_id(row, column: 2)?
+      Ok((source, DeclarationTarget(id, prerequisite)))
+    },
+  )?
+  Ok(declaration_closure(seed_ids, own edges))
 }
 
 public fn Store.mark_package_seeded(
