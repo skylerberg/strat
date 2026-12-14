@@ -5,6 +5,7 @@ use prover.diagnostics
 use prover.encoding
 use prover.ir
 use prover.logic
+use standard.math
 use standard_library.well_known
 use type_checker.core
 use type_checker.core_walk
@@ -1512,19 +1513,6 @@ fn write_region_value(
   )
 }
 
-fn changed_place(scope: TypeScope, interface_table: interface.InterfaceTable, place: core.Place) -> ChangedPlace
-  uses Panic, RunForever
-{
-  var projections: List[EvaluatedProjection] = []
-  for projection in place.projections {
-    let Some(step) = evaluate_static_projection(scope, interface_table, projection) else {
-      return ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: projection is Element(..))
-    }
-    mut projections.push(own step)
-  }
-  ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: false)
-}
-
 fn projection_matches(left: EvaluatedProjection, right: EvaluatedProjection) -> Bool {
   match left {
     Field(field: left_field, ..) => match right {
@@ -1573,32 +1561,80 @@ fn deduplicate_changed_places(places: List[ChangedPlace]) -> List[ChangedPlace] 
   result
 }
 
+type WriteIndex =
+  | Constant(value: math.BigInteger)
+  | Local(local: core.Local)
+
+type WriteStep =
+  | Static(projection: EvaluatedProjection)
+  | Element(node: UInt64, index: WriteIndex, sequence: SequenceModel, origin: core.Origin)
+
+type WriteFootprint(root: core.PlaceRoot, projections: List[WriteStep], is_elements: Bool)
+
+fn WriteFootprint.evaluate(self, arena: mut logic.Arena, entry: Valuation, written: Set[core.Local]) -> ChangedPlace {
+  var projections: List[EvaluatedProjection] = []
+  for step in self.projections {
+    match step {
+      Static(projection) => mut projections.push(projection.copy())
+      Element(node, index, sequence, origin) => {
+        let position = match index {
+          Constant(value) => Some(mut arena.integer(value.copy()))
+          Local(local) if !written.contains(local) => entry.read_local(local).map(fn(value) { value.term })
+          Local(_) => None
+        }
+        let Some(term) = position else {
+          return ChangedPlace(root: self.root.copy(), projections: own projections, is_elements: true)
+        }
+        mut projections.push(EvaluatedProjection.Element(
+          node, index: term, base_model: sequence.copy(), value_type: sequence.element_type.copy(), origin: origin,
+        ))
+      }
+    }
+  }
+  ChangedPlace(root: self.root.copy(), projections: own projections, is_elements: self.is_elements)
+}
+
+fn RegionWrites.evaluate(self, arena: mut logic.Arena, entry: Valuation) -> List[ChangedPlace] {
+  var written: Set[core.Local] = []
+  for footprint in self.places {
+    if footprint.root is Local(local, ..) { mut written.insert(local.copy()) }
+  }
+  var changes: List[ChangedPlace] = []
+  for footprint in self.places {
+    if footprint.root is Local(local, ..) && entry.read_local(local) is Some(_) {
+      mut changes.push(footprint.evaluate(mut arena, entry, written))
+    }
+  }
+  deduplicate_changed_places(changes)
+}
+
 fn source_write(
-  arena: mut logic.Arena, model: ProgramModel, scope: TypeScope, locals: List[mir.LocalInfo], change: mir.Changed,
-) -> Option[ChangedPlace]
+  model: ProgramModel, scope: TypeScope, locals: List[mir.LocalInfo], change: mir.Changed,
+  indices: Map[UInt64, core.Local],
+) -> Option[WriteFootprint]
   uses Panic, RunForever
 {
   let Local(index) = change.place.root else { return None }
   let info = locals[index]
   let Source(local, ..) = info.kind else { return None }
   let root = core.PlaceRoot.Local(local: local.copy(), value_type: info.local_type.copy(), origin: info.origin)
-  var projections: List[EvaluatedProjection] = []
+  var projections: List[WriteStep] = []
   var current = substitute_type(scope, model.interface_table, info.local_type)
   for projection in change.place.projections {
     let step = match projection {
       Element(node, index, origin, ..) => {
-        if index is Immediate(value: Integer(position), ..)
-          && find_sequence_model(model.interface_table, current) is Some(sequence)
-        {
-          EvaluatedProjection.Element(
-            node, index: mut arena.integer(position.copy()), value_type: sequence.element_type.copy(),
-            base_model: own sequence, origin: origin,
-          )
-        } else {
-          return Some(ChangedPlace(root: own root, projections: own projections, is_elements: true))
+        let position = match index {
+          Immediate(value: Integer(value), ..) => Some(WriteIndex.Constant(value.copy()))
+          _ => indices.get(node).map(fn(local) { WriteIndex.Local(local.copy()) })
         }
+        if position is Some(selected) && find_sequence_model(model.interface_table, current) is Some(sequence) {
+          current = sequence.element_type.copy()
+          mut projections.push(WriteStep.Element(node, index: selected.copy(), sequence: own sequence, origin: origin))
+          continue
+        }
+        return Some(WriteFootprint(root: own root, projections: own projections, is_elements: true))
       }
-      Range(..) => return Some(ChangedPlace(root: own root, projections: own projections, is_elements: false))
+      Range(..) => return Some(WriteFootprint(root: own root, projections: own projections, is_elements: false))
       Deref => EvaluatedProjection.Deref(value_type: types.strip_mut(current).copy())
       TupleElement(index: position) => {
         let tuple = types.strip_mut(types.strip_view(current))
@@ -1617,7 +1653,7 @@ fn source_write(
           scope.home, model.declaration_table, model.interface_table,
           value_type: types.erase_views(current), variant: variant, field: field,
         ) else {
-          return Some(ChangedPlace(root: own root, projections: own projections, is_elements: false))
+          return Some(WriteFootprint(root: own root, projections: own projections, is_elements: false))
         }
         match variant {
           Some(selected) => EvaluatedProjection.VariantField(variant: selected, field, value_type: own field_type)
@@ -1626,12 +1662,12 @@ fn source_write(
       }
     }
     current = extract_evaluated_projection_type(step).copy()
-    mut projections.push(own step)
+    mut projections.push(WriteStep.Static(own step))
   }
-  Some(ChangedPlace(root: own root, projections: own projections, is_elements: change.is_elements))
+  Some(WriteFootprint(root: own root, projections: own projections, is_elements: change.is_elements))
 }
 
-type RegionWrites(places: List[ChangedPlace], ghosts: List[UInt64])
+type RegionWrites(places: List[WriteFootprint], ghosts: List[UInt64])
 
 type BodyEffects(
   writes: Map[mir.Task, RegionWrites],
@@ -1640,14 +1676,15 @@ type BodyEffects(
   derives Default
 
 fn collect_body_effects(
-  arena: mut logic.Arena, model: ProgramModel, scope: TypeScope, executable: Option[view mir.Code], program: GhostProgram,
+  model: ProgramModel, scope: TypeScope, executable: Option[view mir.Code], program: GhostProgram,
   source_body: Option[view core.Block] = None,
 ) -> BodyEffects
   uses Panic, RunForever
 {
-  var writes: Map[mir.Task, RegionWrites] = [:]
   let Some(code) = executable else { return BodyEffects.default() }
   let Some(graph) = code.graph else { return BodyEffects.default() }
+  var collector = RegionWriteCollector(interface_table: model.interface_table, scope, regions: [], proof_writes: [:], indices: [:])
+  var writes: Map[mir.Task, RegionWrites] = [:]
   var resolutions: Map[mir.ProgramPoint, List[core.Local]] = [:]
   for resolution in code.resolutions {
     mut resolutions.insert(resolution.point, resolution.locals.copy())
@@ -1665,6 +1702,9 @@ fn collect_body_effects(
       }
     }
     if regions.is_empty() { continue }
+    if writes.is_empty() && source_body is Some(block) {
+      core_walk.walk_block_shallow(mut collector, block)
+    }
     let tree = body.region_tree()
     for task, region in regions {
       let changes = tree.list_changed_places(body, region, list_modified: fn(called, position) {
@@ -1673,72 +1713,52 @@ fn collect_body_effects(
           scope.substitution, called, position,
         )
       })
-      var places: List[ChangedPlace] = []
+      var places = mut collector.proof_writes.take(task).unwrap_or([])
       for change in changes {
-        if source_write(mut arena, model, scope, body.locals, change) is Some(place) {
+        if source_write(model, scope, body.locals, change, collector.indices) is Some(place) {
           mut places.push(own place)
         }
       }
       let ghosts = if task is Iteration(_) { program.written_ghosts(body, tree, region) } else { [] }
-      mut writes.insert(task, RegionWrites(places: deduplicate_changed_places(places), ghosts: own ghosts))
+      mut writes.insert(task, RegionWrites(places: own places, ghosts: own ghosts))
     }
-  }
-  if !writes.is_empty() && source_body is Some(block) {
-    var collector = RegionWriteCollector(interface_table: model.interface_table, scope, regions: [], writes: own writes)
-    core_walk.walk_block_shallow(mut collector, block)
-    writes = own collector.writes
   }
   BodyEffects(writes: own writes, resolutions: own resolutions)
 }
 
-fn core_place_write(
-  interface_table: interface.InterfaceTable,
-  scope: TypeScope,
-  place: core.Place,
-) -> Option[ChangedPlace]
+fn changed_place(scope: TypeScope, interface_table: interface.InterfaceTable, place: core.Place) -> ChangedPlace
   uses Panic, RunForever
 {
-  let Local(local, value_type, origin) = place.root else { return None }
-  let root = core.PlaceRoot.Local(local: local.copy(), value_type: value_type.copy(), origin: origin)
   var projections: List[EvaluatedProjection] = []
-  var current = substitute_type(scope, interface_table, value_type)
+  var current = substitute_type(scope, interface_table, place.root.value_type())
   for projection in place.projections {
-    let step = match projection {
-      Element(..) | Range(..) => return Some(ChangedPlace(
-        root: own root, projections: own projections, is_elements: projection is Element(..),
-      ))
-      Deref(value_type: inner_type, ..) =>
-        EvaluatedProjection.Deref(value_type: substitute_type(scope, interface_table, inner_type))
-      Field(field, value_type: field_type, ..) => {
-        let resolved_field_type = substitute_type(scope, interface_table, field_type)
-        match types.strip_mut(types.strip_view(current)) {
-          AnonymousTuple(_) => EvaluatedProjection.TupleElement(index: field.index, value_type: own resolved_field_type)
-          _ => EvaluatedProjection.Field(field, value_type: own resolved_field_type)
-        }
-      }
+    let Some(step) = evaluate_static_projection(scope, interface_table, projection) else {
+      return ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: projection is Element(..))
     }
-    current = extract_evaluated_projection_type(step).copy()
-    mut projections.push(own step)
+    let selected = match own step {
+      Field(field, value_type) if types.strip_mut(types.strip_view(current)) is AnonymousTuple(_) =>
+        EvaluatedProjection.TupleElement(index: field.index, value_type: own value_type)
+      other => own other
+    }
+    current = extract_evaluated_projection_type(selected).copy()
+    mut projections.push(own selected)
   }
-  Some(ChangedPlace(root: own root, projections: own projections, is_elements: false))
+  ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: false)
 }
 
 type RegionWriteCollector(
   interface_table: view interface.InterfaceTable,
   scope: view TypeScope,
   regions: List[mir.Task],
-  writes: Map[mir.Task, RegionWrites],
+  indices: Map[UInt64, core.Local],
+  proof_writes: Map[mir.Task, List[WriteFootprint]],
 )
 
-fn RegionWriteCollector.record_changes(mut self, changes: List[ChangedPlace]) {
+fn RegionWriteCollector.record_changes(mut self, changes: List[WriteFootprint]) {
   if changes.is_empty() { return }
   for task in self.regions {
-    if self.writes.get(task) is Some(region) {
-      var places = region.places.copy()
-      mut places.append_items(changes)
-      let combined = RegionWrites(places: deduplicate_changed_places(places), ghosts: region.ghosts.copy())
-      mut self.writes.insert(task.copy(), own combined)
-    }
+    let writes = mut self.proof_writes.get_or_insert(task.copy(), default: [])
+    mut writes.append_items(changes)
   }
 }
 
@@ -1747,6 +1767,16 @@ impl core_walk.Visitor for RegionWriteCollector {
 
   fn reach(self) -> core_walk.Reach {
     core_walk.Reach.Executed
+  }
+
+  fn visit_place(mut self, place: core.Place) {
+    for step in place.projections {
+      if step is Element(id, index, ..) && index.kind is Use(source)
+        && source.root is Local(local, ..) && source.projections.is_empty()
+      {
+        mut self.indices.insert(id, local.copy())
+      }
+    }
   }
 
   fn visit_statement(mut self, statement: core.Statement)
@@ -1765,7 +1795,13 @@ impl core_walk.Visitor for RegionWriteCollector {
       }
       Proof(block) if !self.regions.is_empty() => {
         let changes = call_edges.list_block_writes(block).filter_map(fn(place) {
-          core_place_write(self.interface_table, self.scope, place)
+          if !(place.root is Local(..)) { return None }
+          let change = changed_place(self.scope, self.interface_table, place)
+          Some(WriteFootprint(
+            root: own change.root,
+            projections: change.projections.map(fn(step) { WriteStep.Static(step.copy()) }),
+            is_elements: change.is_elements,
+          ))
         })
         mut self.record_changes(changes)
       }
@@ -1779,7 +1815,7 @@ impl core_walk.Visitor for RegionWriteCollector {
     if !self.regions.is_empty() && expression.kind is Lambda(captures, ..) {
       let changes = captures.filter_map(fn(capture) {
         if capture.is_proof && capture.is_modified {
-          Some(ChangedPlace(
+          Some(WriteFootprint(
             root: core.PlaceRoot.Local(
               local: capture.local.copy(),
               value_type: capture.value_type.copy(),
@@ -1803,13 +1839,13 @@ fn BodySpec.writes_for(self, task: mir.Task, statement: core.Statement) -> Regio
     return writes.copy()
   }
   let places = call_edges.list_written_roots(statement, reach: core_walk.Reach.Everything).map(fn(root) {
-    ChangedPlace(root: root.copy(), projections: [], is_elements: false)
+    WriteFootprint(root: root.copy(), projections: [], is_elements: false)
   })
   var ghosts: List[UInt64] = []
   for _, actions in self.ghost_program.actions {
     record_action_ghosts(actions, mut ghosts)
   }
-  RegionWrites(places: deduplicate_changed_places(places), ghosts: own ghosts)
+  RegionWrites(places: own places, ghosts: own ghosts)
 }
 
 fn resolve_mut_value(
