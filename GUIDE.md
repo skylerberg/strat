@@ -100,7 +100,7 @@ fn main(arguments: List[String]) -> ExitCode
 | `strat test` | Check and run tests |
 | `strat run` | Build for development and run |
 | `strat build` | Build a release binary named after the package |
-| `strat show PATH` | Print the signature of any package, module, type, or definition |
+| `strat-show PATH` | Print the signature of any package, module, type, or definition |
 
 [Appendix C](#appendix-c-the-strat-command) lists all commands and flags.
 
@@ -2253,7 +2253,7 @@ Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
 `time.Layout`, `Character`, and `UInt8`. Define custom tags by implementing
 `text.FromTemplate` (`is_valid_template`, `type Interpolation`,
-`from_template`; see `strat show text.FromTemplate`).
+`from_template`; see `strat-show text.FromTemplate`).
 
 ```strat
 use standard.html
@@ -2334,7 +2334,6 @@ From tightest to loosest binding:
 | `strat run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
 | `strat build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
-| `strat show PATH...` | Print signatures (`--body` includes implementations) |
 
 - Every command accepts `-C DIRECTORY`, and every command but `new` accepts
   `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
@@ -2352,9 +2351,13 @@ From tightest to loosest binding:
   outside quotes keeps the next character. Release
   builds include debug line tables and frame pointers; x86-64 CPU level is set
   under `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
-- Useful `strat show` queries: `strat show List`, `strat show String.split`,
-  `strat show Console`, `strat show standard.json`,
-  `strat show FixedWidthInteger`, `strat show Int64.checked_add`. Show one
+- `strat-show PATH...` prints signatures (`--body` includes implementations,
+  `--json` writes one JSON document, `-C DIRECTORY` shows what the packages
+  of that directory see). It is a program of its own: run
+  `strat install tools/strat-show` in a checkout of the repository to install
+  it beside `strat`. Useful queries: `strat-show List`,
+  `strat-show String.split`, `strat-show Console`, `strat-show standard.json`,
+  `strat-show FixedWidthInteger`, `strat-show Int64.checked_add`. Show one
   standard module at a time rather than all of `standard`.
 
 ## Appendix D: The Standard Library
