@@ -1403,23 +1403,34 @@ fn read_mir_record(row: sqlite.Row) -> Result[MirRecord, sqlite.Error] {
   Ok(MirRecord(definition_id, own mir, own core_body, own contract, own disjoint_pairs))
 }
 
-public fn Store.list_unchecked_definitions(
+fn read_instantiations(row: sqlite.Row) -> Result[(names.DefinitionId, List[instantiation.Edge]), sqlite.Error] {
+  let definition_id = row_definition_id(row, column: 0)?
+  let Some(blob) = row_optional_blob(row, column: 1)? else {
+    return Ok((definition_id, []))
+  }
+  match binary.decode[List[instantiation.Edge]](blob) {
+    Ok(edges) => Ok((definition_id, own edges))
+    Err(error) => Err(corrupt_row_error("could not decode instantiations of ${definition_id}: ${error}"))
+  }
+}
+
+public fn Store.load_unchecked_definitions(
   mut self,
   package_ids: List[UInt64],
   requires_core: Bool,
-) -> Result[List[names.DefinitionId], sqlite.Error]
+) -> Result[Map[names.DefinitionId, List[instantiation.Edge]], sqlite.Error]
   uses RunForever
 {
   if package_ids.is_empty() {
-    return Ok([])
+    return Ok([:])
   }
   let requires_core_flag: Int64 = if requires_core { 1 } else { 0 }
   mut self.database.read_transaction(fn(transaction) {
     insert_batch_package_ids_in_tx(mut transaction, package_ids)?
-    let unchecked_ids = query_all_checked(
+    let rows = query_all_checked(
       mut transaction,
       sql: """
-        SELECT declaration.def_id
+        SELECT declaration.def_id, CASE WHEN declaration_mir.is_checked = 1 THEN declaration_mir.instantiations END
         FROM temp.active_package ap
         CROSS JOIN declaration ON declaration.package_id = ap.id
         LEFT JOIN declaration_mir
@@ -1430,17 +1441,49 @@ public fn Store.list_unchecked_definitions(
           OR declaration_mir.mir IS NULL
           OR declaration_mir.is_checked = 0
           OR (?2 = 1 AND (declaration_mir.core_body IS NULL OR declaration_mir.contract IS NULL))
-        ORDER BY declaration.def_id ASC
         """,
       arguments: [
         sqlite.Value.Integer(value: Stage.Mir.code()),
         sqlite.Value.Integer(value: requires_core_flag),
       ],
-      read: fn(row) { row_definition_id(row, column: 0) },
+      read: read_instantiations,
     )?
     let _ = mut transaction.execute("DELETE FROM temp.active_package")?
-    Ok(own unchecked_ids)
+    var previous: Map[names.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(rows.length())
+    for row in own rows {
+      let definition_id, edges = own row
+      mut previous.insert(definition_id, own edges)
+    }
+    Ok(own previous)
   })
+}
+
+fn expand_fresh_instantiations(
+  roots: own List[names.DefinitionId],
+  fresh: Map[names.DefinitionId, List[instantiation.Edge]],
+  reached: mut Set[names.DefinitionId],
+  graph: mut Map[names.DefinitionId, List[instantiation.Edge]],
+  stored: mut List[names.DefinitionId],
+)
+  uses RunForever
+{
+  var pending = own roots
+  while mut pending.pop() is Some(target) {
+    if !mut reached.insert_new(target) {
+      continue
+    }
+    match fresh.get(target) {
+      Some(edges) => {
+        if !edges.is_empty() {
+          mut graph.insert(target, edges.copy())
+          for edge in edges {
+            mut pending.push(edge.target)
+          }
+        }
+      }
+      None => mut stored.push(target)
+    }
+  }
 }
 
 public fn Store.load_instantiation_closure(
@@ -1453,19 +1496,8 @@ public fn Store.load_instantiation_closure(
 {
   var reached: Set[names.DefinitionId] = Set.with_capacity(roots.length())
   var graph: Map[names.DefinitionId, List[instantiation.Edge]] = [:]
-  for root in roots {
-    if fresh.get(root) is Some(edges) {
-      mut graph.insert(root, edges.copy())
-    }
-  }
   var seeds: List[names.DefinitionId] = []
-  for edges in graph.values() {
-    for edge in edges {
-      if !fresh.contains(edge.target) && mut reached.insert_new(edge.target) {
-        mut seeds.push(edge.target)
-      }
-    }
-  }
+  expand_fresh_instantiations(roots.copy(), fresh, mut reached, mut graph, mut seeds)
   if seeds.is_empty() {
     return Ok(own graph)
   }
@@ -1488,24 +1520,17 @@ public fn Store.load_instantiation_closure(
             AND instantiations IS NOT NULL
           """,
         arguments: arguments,
-        read: fn(row) {
-          let definition_id = row_definition_id(row, column: 0)?
-          let blob = row_blob(row, column: 1)?
-          match binary.decode[List[instantiation.Edge]](blob) {
-            Ok(edges) => Ok((definition_id, own edges))
-            Err(error) => Err(corrupt_row_error("could not decode instantiations of ${definition_id}: ${error}"))
-          }
-        },
+        read: read_instantiations,
       )?
+      var targets_to_visit: List[names.DefinitionId] = []
       for entry in own rows {
         let definition_id, edges = own entry
         for edge in edges {
-          if !fresh.contains(edge.target) && mut visited_ids.insert_new(edge.target) {
-            mut pending.push(edge.target)
-          }
+          mut targets_to_visit.push(edge.target)
         }
         mut instantiations.insert(definition_id, own edges)
       }
+      expand_fresh_instantiations(own targets_to_visit, fresh, mut visited_ids, mut instantiations, mut pending)
     }
     Ok(own instantiations)
   })
@@ -2003,13 +2028,23 @@ let merge_mir_parts_sql: String =
 public fn Store.write_mir(
   mut self,
   writes: List[MirWrite],
+  ownership_failures: List[PackageDeclaration] = [],
 ) -> Result[List[PackageDeclaration], sqlite.Error]
   uses RunForever
 {
-  if writes.is_empty() {
+  if writes.is_empty() && ownership_failures.is_empty() {
     return Ok([])
   }
   mut self.database.write_transaction(fn(transaction) {
+    for failure in ownership_failures {
+      let _ = mut transaction.execute(
+        "UPDATE declaration_mir SET instantiations = NULL WHERE package_id = ?1 AND def_id = ?2",
+        arguments: [
+          sqlite.Value.Integer(value: failure.package_id.to_signed_bits()),
+          definition_id_value(failure.definition_id),
+        ],
+      )?
+    }
     let mir_code = Stage.Mir.code()
     let prove_code = Stage.Prove.code()
     var changed: List[PackageDeclaration] = []
