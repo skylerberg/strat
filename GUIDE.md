@@ -1238,6 +1238,10 @@ strat = "0.1"
 
 [dependencies]
 geometry = ["Console"]
+
+[test-dependencies]
+geometry = ["FileRead"]
+fixtures = []
 ```
 
 - A package with a root `main` is an executable; otherwise it is a library.
@@ -1251,6 +1255,19 @@ geometry = ["Console"]
   dependency function that uses an ungranted capability fails with
   `error[capabilities.not_granted]`. No tool widens grants automatically. Unused
   dependencies warn.
+- **Test dependencies:** a `test` or `test provide` declaration in any file
+  and every declaration in a `.tests.strat` file can use both tables.
+  Production code cannot reference a test dependency or a declaration in a
+  test file. When a package appears in both tables, tests receive the union
+  of the grants. In this example, only tests can use `fixtures` or call
+  `geometry` functions that use `FileRead`. `strat-lint` reports regular
+  dependencies used only by tests.
+- **Dependency cycles:** packages can depend on each other. Each package
+  still needs a direct dependency and its own grants for each package it
+  uses. A package cannot list itself as a dependency. The `dependency-cycle`
+  lint reports cycles formed entirely by `[dependencies]` entries. For
+  example, if `parser` depends on `syntax`, the tests of `syntax` can depend
+  on `parser` through `[test-dependencies]` without a warning.
 - **Projects:** a parent `strat.toml` with `[project]` builds all child packages
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
@@ -1353,10 +1370,15 @@ test "strings" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
-elements require `Hash` (`derives Equal, Hash`). A lookup, insertion, or
-removal hashes its key once and compares an expected constant number of
-keys, averaged over the seed that the program draws when it starts; at
-worst it compares every key.
+elements require `Hash` (`derives Equal, Hash`).
+
+Lookup, insertion, and removal take expected constant time for integers,
+floats, `Bool`, `Character`, and records that derive `Hash` over these
+types. A lookup can still compare every key in the worst case.
+
+A function that looks up one such key can state `cost time O(1)`. For a
+loop that grows a map or set, state the loop's cost in terms of
+`visited.length()`, as `occurrences` does below.
 
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
@@ -1389,9 +1411,27 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   groups
 }
 
+fn occurrences(items: List[Int64]) -> Map[Int64, UInt64]
+  cost time O(items.length())
+{
+  var counts: Map[Int64, UInt64] = [:]
+  for item in items
+    invariant forall key: Int64 => counts.model().contains_key(key) ==> counts.model().get(key) <= visited.length()
+    cost time O(visited.length())
+  {
+    if counts.get(item) is Some(count) {
+      counts[item] = count + 1
+    } else {
+      counts[item] = 1
+    }
+  }
+  counts
+}
+
 test "maps, sets, and deque" {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
+  assert occurrences([3, -1, 3]).get(3) == Some(2)
   var seen: Set[Int64] = [1, 2]
   mut seen.insert(3)
   mut seen.remove(1)
@@ -1975,8 +2015,8 @@ test "proof functions" {
 A `cost` clause proves resource bounds from the body and callees' `cost`
 clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
-(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
-`time(callback)`.
+(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
+`potential(value)`, and `time(callback)`.
 
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
@@ -1990,7 +2030,7 @@ its arguments' values after the call.
 | `cost allocations == 0` | Zero heap allocations |
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
-| `cost amortized time O(1)` | Amortized bound, only on a method of a type that declares `cost potential` (as on `List.push`) |
+| `cost amortized time O(1)` | Amortized bound, on a method of a type declaring `cost potential` (as on `List.push`) or a function with a `mut` or `own` parameter whose type declares `cost potential` |
 
 Without a loop `cost` clause, the prover multiplies the loop's iteration bound
 by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
