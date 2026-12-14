@@ -245,6 +245,19 @@ worktree therefore reuses the standard library's results but checks and
 proves its own packages from scratch, and an upgraded compiler starts every
 package from scratch.
 
+`STRAT_QUERY_LOG` names a file, relative to the working directory, to which
+`strat` appends a line for each statement that it runs against the code
+database after opening it:
+
+```text
+duration=153042ns rows=12 sql="SELECT def_id, text_hash FROM declaration WHERE package_id = ?1 ORDER BY def_id ASC"
+```
+
+The duration runs from the statement's first step to the end of its run,
+and `rows` counts the rows that the run returned. A script of several
+statements is one line. Without the variable, a statement costs one more
+branch, and the compiler reads no clock and writes no line.
+
 ## God objects
 
 God objects like `Context`, `State`, or `Environment` destroy encapsulation by
