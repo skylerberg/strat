@@ -28,9 +28,6 @@ internal type Contents =
   | Data
   derives Equal
 
-internal type Source(name: String, contents: Contents, text: String)
-  derives Equal
-
 internal type CompileJob(
   name: String,
   contents: Contents,
@@ -51,7 +48,10 @@ let command_variable: String = "STRAT_CC"
 let flags_variable: String = "STRAT_CFLAGS"
 let retained_source_variable: String = "STRAT_KEEP_C"
 let thinlto_cache_directory_name: String = "thinlto"
-let thinlto_cache_policy: String = "prune_interval=20m:prune_after=168h:cache_size_bytes=512m"
+let thinlto_prune_interval_seconds: UInt64 = 1200
+let thinlto_prune_after_seconds: UInt64 = 604800
+let thinlto_cache_size_bytes: UInt64 = 536_870_912
+let thinlto_cache_percent_of_free_space: UInt64 = 2
 
 fn environment_variable(name: String) -> Option[String]
   uses Environment
@@ -296,6 +296,34 @@ fn uses_thinlto_cache(compiler: Compiler, build_profile: profile.Profile) -> Boo
   }
 }
 
+fn pass_to_linker(arguments: List[String]) -> List[String] {
+  var flags: List[String] = []
+  for argument in arguments {
+    mut flags.push("-Xlinker")
+    mut flags.push(argument.copy())
+  }
+  flags
+}
+
+fn thinlto_cache_flags(os: libc.Os, cache_path: String) -> List[String] {
+  match os {
+    Macos => pass_to_linker([
+      "-cache_path_lto",
+      cache_path.copy(),
+      "-prune_interval_lto",
+      "${thinlto_prune_interval_seconds}",
+      "-prune_after_lto",
+      "${thinlto_prune_after_seconds}",
+      "-max_relative_cache_size_lto",
+      "${thinlto_cache_percent_of_free_space}",
+    ])
+    Linux => pass_to_linker([
+      "--thinlto-cache-dir=${cache_path}",
+      "--thinlto-cache-policy=prune_interval=${thinlto_prune_interval_seconds}s:prune_after=${thinlto_prune_after_seconds}s:cache_size_bytes=${thinlto_cache_size_bytes}",
+    ])
+  }
+}
+
 fn link_flags(compiler: Compiler, build_profile: profile.Profile) -> List[String] {
   var flags = optimization_flags(compiler.identity, build_profile: build_profile, contents: Contents.Code)
   if compiler.uses_lld {
@@ -304,20 +332,7 @@ fn link_flags(compiler: Compiler, build_profile: profile.Profile) -> List[String
   if uses_thinlto_cache(compiler, build_profile) {
     let cache_path = path_string(thinlto_cache_directory(compiler))
     if !cache_path.is_empty() {
-      match compiler.system.os {
-        Macos => {
-          mut flags.push("-Xlinker")
-          mut flags.push("-cache_path_lto")
-          mut flags.push("-Xlinker")
-          mut flags.push(own cache_path)
-        }
-        Linux => {
-          mut flags.push("-Xlinker")
-          mut flags.push("--thinlto-cache-dir=${cache_path}")
-          mut flags.push("-Xlinker")
-          mut flags.push("--thinlto-cache-policy=${thinlto_cache_policy}")
-        }
-      }
+      mut flags.append(thinlto_cache_flags(compiler.system.os, cache_path))
     }
   }
   mut flags.append_items(compiler.added_flags)
@@ -450,17 +465,6 @@ fn object_key_for_fingerprint(
   hex_digest(cryptography.blake3(own encoder.finish()))
 }
 
-internal fn object_key(
-  compiler: Compiler,
-  build_profile: profile.Profile,
-  contents: Contents,
-  text: String,
-  header_digest: Option[Array[UInt8, 32]] = None,
-) -> String {
-  let fingerprint = flags_fingerprint(compiler, build_profile, contents: contents)
-  object_key_for_fingerprint(fingerprint, text, header_digest)
-}
-
 fn object_path_for_key(compiler: Compiler, key: String) -> files.Path {
   compiler.objects_directory.join("${key}.o")
 }
@@ -586,30 +590,6 @@ fn compile_c_input(
       }
     }
     Err(error) => Err("cannot run ${compiler.command}: ${error}")
-  }
-}
-
-internal fn compile_source(
-  compiler: Compiler,
-  build_profile: profile.Profile,
-  source: Source,
-  object_path: files.Path,
-  header: Option[CompiledHeader] = None,
-) -> Result[Unit, String]
-  uses Environment, FileWrite, Handles, Processes, RunForever, Tasks
-{
-  let source_path = object_path.with_extension("c")
-  match compile_c_input(compiler, build_profile, source.contents, source.text, object_path, header) {
-    Ok(_) => {
-      if should_retain_source() {
-        let _ = FileWrite.write_text(source_path, contents: source.text)
-      }
-      Ok(Unit)
-    }
-    Err(message) => {
-      let _ = FileWrite.write_text(source_path, contents: source.text)
-      Err("${source.name} does not compile (kept as ${path_string(source_path)}):\n${message}")
-    }
   }
 }
 
@@ -778,7 +758,7 @@ internal fn compile_objects(
   var missing_jobs: List[MissingObjectJob] = []
   var stored_count: UInt64 = 0
   var needs_header = false
-  var queued_keys: Map[String, files.Path] = Map.with_capacity(total_jobs)
+  var object_paths_by_key: Map[String, files.Path] = Map.with_capacity(total_jobs)
   for index, job in jobs.enumerate()
     invariant ordered_paths.length() == jobs.length()
   {
@@ -787,21 +767,22 @@ internal fn compile_objects(
       Data => data_fingerprint
     }
     let key = object_key_for_fingerprint(fingerprint, job.text, job.header_digest)
+    if object_paths_by_key.get(key) is Some(object_path) {
+      ordered_paths[index] = Some(object_path.copy())
+      continue
+    }
     let path = object_path_for_key(compiler, key)
+    mut object_paths_by_key.insert(key.copy(), value: path.copy())
     if files.is_present(path) {
       if compiler.touch_time is Some(time) {
         let _ = FileWrite.set_modified(path, time: time)
       }
       ordered_paths[index] = Some(own path)
       stored_count += 1
-    } else if queued_keys.get(key) is Some(queued_path) {
-      ordered_paths[index] = Some(queued_path.copy())
-      stored_count += 1
     } else {
       if job.uses_header {
         needs_header = true
       }
-      mut queued_keys.insert(key.copy(), value: path.copy())
       mut missing_jobs.push(
         MissingObjectJob(index: index, key: own key, object_path: own path, job: job.copy()),
       )
@@ -956,7 +937,7 @@ internal fn link_with_dsym_bundle(
   let process_identifier = Environment.platform().process_identifier
   let output_digest = hex_digest(hash_text(path_string(output)))
   let lto_objects = compiler.objects_directory.join("lto.${process_identifier}.${output_digest}")
-  var flags: List[String] = ["-Xlinker", "-object_path_lto", "-Xlinker", path_string(lto_objects)]
+  var flags = pass_to_linker(["-object_path_lto", path_string(lto_objects)])
   mut flags.append(link_flags(compiler, build_profile: build_profile))
   let link_result = link_with_flags(
     compiler.command,
