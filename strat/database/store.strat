@@ -190,12 +190,6 @@ public type DeclarationDependencies(
 )
   derives Equal
 
-public type DependentEdge(
-  dependent: PackageDeclaration,
-  depth: DependencyDepth,
-)
-  derives Equal
-
 let create_batch_tables_sql: String =
   """
   CREATE TEMP TABLE changed_declaration (
@@ -301,7 +295,6 @@ type DirtyDeclarations =
   | InModule(package_id: UInt64, module: view String)
   | InPackage(package_id: UInt64)
   | InPackageAndLocalDependents(package_id: UInt64)
-  | InterfaceDependentsOfChanged
   | ContractDependentsOfChanged
   | DependentsOfChanged
   | BodyDependentsOfChanged
@@ -457,6 +450,13 @@ let local_dependents_packages_sql: String =
 
 let local_dependents_condition: String = "package_id IN (${local_dependents_packages_sql})"
 
+fn mark_dirty_sql(stage: Stage, keeps_interface: Bool, condition: String) -> String {
+  let stage_code = stage.code()
+  let may_change_interface: Int64 = if stage_code <= Stage.Interface.code() && !keeps_interface { 1 } else { 0 }
+  let may_change_run_sites: Int64 = if stage_code <= Stage.Mir.code() { 1 } else { 0 }
+  "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END, may_change_interface = max(may_change_interface, ${may_change_interface}), may_change_run_sites = max(may_change_run_sites, ${may_change_run_sites}) WHERE ${condition}"
+}
+
 fn mark_dirty_in_tx(
   transaction: mut sqlite.Database,
   declarations: DirtyDeclarations,
@@ -466,9 +466,6 @@ fn mark_dirty_in_tx(
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  let stage_code = stage.code()
-  let may_change_interface: Int64 = if stage_code <= Stage.Interface.code() && !keeps_interface { 1 } else { 0 }
-  let may_change_run_sites: Int64 = if stage_code <= Stage.Mir.code() { 1 } else { 0 }
   var selection_arguments: List[sqlite.Value] = []
   match declarations {
     Declaration(package_id, definition_id) | DependentsOf(package_id, definition_id) => {
@@ -489,8 +486,7 @@ fn mark_dirty_in_tx(
     }
     InPackage(package_id) | InPackageAndLocalDependents(package_id) =>
       mut selection_arguments.push(sqlite.Value.Integer(value: package_id.to_signed_bits()))
-    InterfaceDependentsOfChanged
-    | ContractDependentsOfChanged
+    ContractDependentsOfChanged
     | DependentsOfChanged
     | BodyDependentsOfChanged
     | RunDependentsOfChanged => {}
@@ -503,7 +499,6 @@ fn mark_dirty_in_tx(
     InModule(..) => "package_id = ?1 AND module = ?2"
     InPackage(_) => "package_id = ?1"
     InPackageAndLocalDependents(_) => local_dependents_condition
-    InterfaceDependentsOfChanged => interface_dependents_of_changed_condition
     ContractDependentsOfChanged => contract_dependents_of_changed_condition
     DependentsOfChanged => dependents_of_changed_condition
     BodyDependentsOfChanged => body_dependents_of_changed_condition
@@ -516,7 +511,7 @@ fn mark_dirty_in_tx(
     )?
   }
   let _ = mut transaction.execute(
-    "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END, may_change_interface = max(may_change_interface, ${may_change_interface}), may_change_run_sites = max(may_change_run_sites, ${may_change_run_sites}) WHERE ${condition}",
+    mark_dirty_sql(stage, keeps_interface, condition),
     arguments: selection_arguments,
   )?
   Ok(Unit)
@@ -562,17 +557,22 @@ fn mark_dependents_of_changed_interfaces_in_tx(
   transaction: mut sqlite.Database,
   changed: List[PackageDeclaration],
   written: List[PackageDeclaration],
-) -> Result[Unit, sqlite.Error]
+) -> Result[List[names.DefinitionId], sqlite.Error]
   uses RunForever
 {
   insert_batch_declarations_in_tx(mut transaction, table_name: "temp.changed_declaration", declarations: changed)?
   insert_batch_declarations_in_tx(mut transaction, table_name: "temp.written_declaration", declarations: written)?
-  mark_dirty_in_tx(mut transaction, DirtyDeclarations.InterfaceDependentsOfChanged, stage: Stage.Interface, clears_proof: true)?
+  let update = mark_dirty_sql(Stage.Interface, keeps_interface: false, condition: interface_dependents_of_changed_condition)
+  let invalidated = query_all_checked(
+    mut transaction,
+    sql: "${update} RETURNING def_id",
+    read: fn(row) { row_definition_id(row, column: 0) },
+  )?
   mark_dirty_in_tx(mut transaction, DirtyDeclarations.ContractDependentsOfChanged, stage: Stage.Infer, clears_proof: true)?
   mark_dirty_in_tx(mut transaction, DirtyDeclarations.DependentsOfChanged, stage: Stage.Infer)?
   let _ = mut transaction.execute("DELETE FROM temp.changed_declaration")?
   let _ = mut transaction.execute("DELETE FROM temp.written_declaration")?
-  Ok(Unit)
+  Ok(own invalidated)
 }
 
 fn remove_edges_of_changed_in_tx(transaction: mut sqlite.Database, depth_bit: UInt64) -> Result[Unit, sqlite.Error]
@@ -1759,7 +1759,7 @@ public fn Store.write_resolved(
 public fn Store.write_interface(
   mut self,
   writes: List[InterfaceWrite],
-) -> Result[List[PackageDeclaration], sqlite.Error]
+) -> Result[List[names.DefinitionId], sqlite.Error]
   uses RunForever
 {
   if writes.is_empty() {
@@ -1829,7 +1829,9 @@ public fn Store.write_interface(
         mut changed.push(PackageDeclaration(package_id: entry.package_id, definition_id: entry.definition_id))
       }
     }
-    if !changed.is_empty() {
+    let invalidated = if changed.is_empty() {
+      []
+    } else {
       mark_dependents_of_changed_interfaces_in_tx(
         mut transaction,
         changed,
@@ -1847,7 +1849,7 @@ public fn Store.write_interface(
         incoming: stored.edges,
       )?
     }
-    Ok(own changed)
+    Ok(own invalidated)
   })
 }
 
@@ -2379,48 +2381,6 @@ public fn Store.has_unfinished_interfaces(
       read: fn(row) { Ok(row_int64(row, column: 0)? != 0) },
     )?
     Ok(row.unwrap_or(false))
-  })
-}
-
-public fn Store.list_dependents(
-  mut self,
-  target: PackageDeclaration,
-) -> Result[List[DependentEdge], sqlite.Error]
-  uses RunForever
-{
-  mut self.database.read_transaction(fn(transaction) {
-    query_all_checked(
-      mut transaction,
-      sql: """
-        WITH RECURSIVE reachable_package(id) AS (
-          SELECT ?1
-          UNION
-          SELECT pd.package_id
-          FROM package_dependency pd
-          JOIN reachable_package rp ON pd.dependency_id = rp.id
-        )
-        SELECT edge.dependent_package_id, edge.dependent_def_id, edge.depth
-        FROM declaration_dependency edge
-        JOIN reachable_package rp ON edge.dependent_package_id = rp.id
-        WHERE edge.target_def_id = ?2
-        ORDER BY edge.dependent_package_id ASC, edge.dependent_def_id ASC
-        """,
-      arguments: [
-        sqlite.Value.Integer(value: target.package_id.to_signed_bits()),
-        definition_id_value(target.definition_id),
-      ],
-      read: fn(row) {
-        let dependent_package_id = row_uint64(row, column: 0)?
-        let dependent_def_id = row_definition_id(row, column: 1)?
-        let depth_bits = row_uint64(row, column: 2)?
-        Ok(
-          DependentEdge(
-            dependent: PackageDeclaration(package_id: dependent_package_id, definition_id: dependent_def_id),
-            depth: DependencyDepth(bits: depth_bits),
-          ),
-        )
-      },
-    )
   })
 }
 
