@@ -22,8 +22,8 @@ At the call site, `find_callback_for_expr` in `strat/prover/lowering/verify_call
 ### Loop havoc on `match mut` borrows
 
 A `for` loop that mutates a local through `match mut x { r => { r = 1 } }` does not havoc `x`, so the prover unsoundly proves `ensures result == 0` after the loop.
-`lower_operand` in `strat/prover/builder/builder.strat` lowers the scrutinee of `match mut` as `Read(place)` rather than `BorrowMut(place)`.
-`list_changed_places` in `strat/prover/tree/walk.strat` therefore never records `x` as modified by the loop body.
+`build_operand` in `strat/type_checker/infer/operands.strat` builds the scrutinee of `match mut` as `Operand.Place(place)`, which drops the `mut` mode, rather than `BorrowMut(place)`.
+`collect_changed_event` in `strat/prover/call_edges/walk.strat` therefore never records `x` as modified by the loop body.
 
 - `stage0/test/prover_tests.ml:5766`
 
@@ -37,7 +37,7 @@ It also rejects valid `cost allocations == 1` bounds on string literals, templat
 
 ### Writes through temporary `mut`-returning calls
 
-Assigning through a temporary mutable borrow returned by a call (such as `mut cell.part() = 7` or `mut holder.slot() = Positive(value: 9)`) lowers to a `tree.Place` whose root is `Root.Value(Call(..))`.
+Assigning through a temporary mutable borrow returned by a call (such as `mut cell.part() = 7` or `mut holder.slot() = Positive(value: 9)`) lowers to a `core.Place` whose root is `PlaceRoot.Temporary(Call(..))`.
 `write_evaluated_place` in `strat/prover/lowering/places.strat` returns early whenever `place.root` is not `Local`, silently dropping the write.
 Dropping the write skips both `final(result)` prophecy resolution (causing valid callers to fail postconditions) and type-invariant checks on the written value.
 
@@ -79,13 +79,6 @@ However, stage1 also rejects the valid generic function `measure[Item: Holds]` w
 
 - `stage0/test/prover_tests.ml:396`
 
-### Size-change bounds across boolean locals
-
-Size-change analysis in `strat/prover/size_change/summarize.strat` preserves pattern bindings inside loops, but `walk_expr` immediately joins the true and false states of short-circuit connectives (`let ready = flag && { next = own inner; true }`).
-`State` tracks no per-local condition outcomes, so a recursive call guarded by `if ready` loses the `next < node` relation and fails with `prover.termination`.
-
-- `stage0/test/size_change_tests.ml:512`
-
 ## Pass architecture and missing infrastructure
 
 ### Whole-package frontend error barriers
@@ -96,7 +89,6 @@ This barrier accounts for four stage0 divergences:
 | Area | Stage0 behavior | Stage1 behavior | Stage0 tests |
 |---|---|---|---|
 | Patterns | Checks `let Full(..) = wrapper` for `patterns.refutable` when an unrelated field type fails to resolve; suppresses cascading `types.unknown_variant` on the broken type | Stops at `resolve.unknown_name` before pattern checking (`patterns_tests.ml:114` avoids `types.unknown_variant` only because inference never runs) | `patterns_tests.ml:114`, `118` |
-| Sealed number traits | Reports `package.sealed_trait_impl` on user `impl SignedInteger` / `impl FloatingPoint` | `interface.check_impl` fails first on missing supertraits and methods (`types.missing_required_impl`, `types.missing_member`, `types.unsatisfied_bound`), aborting before `package_checks.check_sealed` runs | `package_checks_tests.ml:11` |
 | `Shared` capability rules | Reports `types.unsatisfied_bound` (`Storable`) and `capabilities.not_available` / `capabilities.lambda_uses` (`Tasks`) in one file | Stops after `Pass.Interfaces` reports `types.unsatisfied_bound` before `Pass.Inference` runs (the `Shared`, `Tasks`, and `Storable` rules themselves are implemented and unit-tested) | `codegen/shared_tests.ml:47` |
 | Proving and template checks | Proves callers unaffected by an error in another function's body, signature, or trait method, and skips only a broken template check while proving callers | Stops at the first frontend error before proving unaffected definitions or template callers | `prover_tests.ml:1082`, `1112`, `1144`; `codegen/evaluate_tests.ml:58` |
 
@@ -210,6 +202,7 @@ For a `mut` parameter whose `ensures` fails in one branch of a final `if`, `veri
 `strat/prover/core/prover.strat` deduplicates failures by `(location, instance, obligation)`.
 Identical failures at distinct source locations on different paths (such as two `items[index]` expressions in the branches of an `if`) therefore emit separate diagnostics.
 The two concurrent early-exit postcondition tests currently emit one `prover.ensures` only because the `ensures`-span bug above collapses both `return` statements onto `postcondition.origin`; fixing return spans will expose the same deduplication gap there.
+The probe "concurrent branches with early exits may both run" states the claim of `5626`; a fix of the return spans must fix this deduplication too, or the probe fails.
 
 - `stage0/test/prover_tests.ml:3631`, `5290`, `5626`
 
@@ -223,12 +216,12 @@ Each entry stays here until a stage1 test covers it.
 | Type inference error recovery | `#2096` removed `Type.Error`; type-argument arity errors and unknown variants now report `types.arity` and `types.unknown_variant` without crashing, and commit `3f6716a87` stops before inference on an invalid `IntoCursor.Cursor` | `infer_tests.ml:1785`, `2112`, `2120`, `2327` |
 | Core-form probe harness | Operator calls (`+`, `<` on `Self`) and derived `Equal.not_equal` lower correctly; earlier probes failed because `list_checked_core_at` filtered to `Origin.Written` instead of `origin.node()`, and `frontend.inferences` omits prebuilt `standard` | `infer_tests.ml:857`, `871`; `core_tests.ml:469` |
 | Derived impls and interface adaptation | `derive.strat` skips derived impls on duplicate types, and `interface/impls.strat` adapts impl method signatures and scopes under the trait's bounds; unit tests can verify both directly | `derive_tests.ml:69`; `interface_tests.ml:640`, `657` |
-| Prover tree construction | Both fixtures check cleanly with no abort, and `prover.tree` implements `Formula`, `While`, and `Proof` | `mir_tests.ml:693`, `793` |
-| MIR call-edges probe harness | `call_edges` works for `Int64.max` and derived `Equal` impls once `ProbeStore.prepare_proof` loads prebuilt `standard` prover trees | `mir_tests.ml:1149`, `1320` |
+| Core clauses read by the prover | Both fixtures check cleanly with no abort; the prover reads a contract's clauses as `core.Expression`s over the function's parameters, a loop's invariant as a `core.LoopClause` of `While`, and a `proof` block as a `Proof` statement | `mir_tests.ml:693`, `793` |
+| MIR call-edges probe harness | `call_edges` works for `Int64.max` and derived `Equal` impls once `ProbeStore.prepare_proof` loads the prebuilt `standard` library's `core.BodyPart`s and `core.ContractPart`s | `mir_tests.ml:1149`, `1320` |
 | Mutually recursive inductive laws | Both derived `Ordered` and `Hash` fixtures prove without stack overflow after `#2243` and `#2292` | `prover_tests.ml:289`, `328` |
 | Circular proof and law detection | `#2243` detects circular restated clauses, circular law proofs (derived impl, function value, generic impl, subtrait), and circular mutually parameterized invariants (`Alternating` is circular in stage0); `prover_tests.ml:401` omits the secondary `prover.law` | `prover_tests.ml:276`, `382`, `388`, `401`, `478`, `800` |
 | Non-returning calls in specifications and lambdas | `#2243` withholds postconditions and axioms of aborting or non-returning callees and isolates uncalled lambda bodies | `prover_tests.ml:1980`, `1983`, `2026`, `2039`, `2060` |
-| Conditional loop cost and match-guard mutations | `#2243` proves conditional loop costs (with wording `"may not be preserved"`) and propagates earlier match-guard mutations to later arms | `prover_tests.ml:869`, `1493` |
+| Conditional loop cost | `#2243` proves conditional loop costs (with wording `"may not be preserved"`) | `prover_tests.ml:869` |
 | Derived methods without `patterns.unreachable_arm` | Commit `5f7e624d3` removed unreachable arms from derived `Encode` law proofs; all three fixtures prove | `prover_tests.ml:325`, `3561`, `5272` |
 | Escaping view of a `mut` parameter | Stage1 omits the `view List` type suggestion and advises accepting a `view` parameter (shorter wording than stage0, matching its read-only sibling probes) | `ownership_tests.ml:325` |
 | Codegen conditional-`uses` copies and `#line` directives | Conditional-`uses` specialization works (earlier probes matched `strat_runtime_panic` in the C preamble), and `#2027` fixed per-statement `#line` directives and relative `SitePosition.Node` (`source_tests.ml:225` and `247` use `"Truss"` in stage0's test names) | `codegen/source_tests.ml:225`, `247`, `287`, `304`, `368` |
