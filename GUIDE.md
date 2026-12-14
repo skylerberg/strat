@@ -1370,10 +1370,15 @@ test "strings" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
-elements require `Hash` (`derives Equal, Hash`). A lookup, insertion, or
-removal hashes its key once and compares an expected constant number of
-keys, averaged over the seed that the program draws when it starts; at
-worst it compares every key.
+elements require `Hash` (`derives Equal, Hash`).
+
+Lookup, insertion, and removal take expected constant time for integers,
+floats, `Bool`, `Character`, and records that derive `Hash` over these
+types. A lookup can still compare every key in the worst case.
+
+A function that looks up one such key can state `cost time O(1)`. For a
+loop that grows a map or set, state the loop's cost in terms of
+`visited.length()`, as `occurrences` does below.
 
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
@@ -1406,9 +1411,27 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   groups
 }
 
+fn occurrences(items: List[Int64]) -> Map[Int64, UInt64]
+  cost time O(items.length())
+{
+  var counts: Map[Int64, UInt64] = [:]
+  for item in items
+    invariant forall key: Int64 => counts.model().contains_key(key) ==> counts.model().get(key) <= visited.length()
+    cost time O(visited.length())
+  {
+    if counts.get(item) is Some(count) {
+      counts[item] = count + 1
+    } else {
+      counts[item] = 1
+    }
+  }
+  counts
+}
+
 test "maps, sets, and deque" {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
+  assert occurrences([3, -1, 3]).get(3) == Some(2)
   var seen: Set[Int64] = [1, 2]
   mut seen.insert(3)
   mut seen.remove(1)
