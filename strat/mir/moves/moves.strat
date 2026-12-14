@@ -1,0 +1,520 @@
+use mir.mir
+use standard.collections
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+public type Status = Holds | Empty | Maybe
+  derives Equal, Hash, Ordered
+
+type PathState(maybe_holds: Bool, maybe_empty: Bool, first_move: Option[core.Origin] = None)
+
+public opaque type State(paths: List[PathState])
+  derives Copyable
+
+public type LocalOwnership = Owner | BorrowedMut | Untracked
+
+public opaque type Analysis(
+  tree: MovePaths,
+  ownership: List[LocalOwnership],
+  effects: List[BlockEffects],
+  entries: List[State],
+)
+  invariant effects.length() == entries.length()
+  invariant forall b in 0..entries.length() => entries[b].paths.length() == tree.paths.length()
+
+fn decide_type_moves(
+  type_moves: mut Map[types.Type, Bool],
+  operand_type: types.Type,
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+) -> Bool
+  uses generic Granted
+{
+  match type_moves.get(operand_type) {
+    Some(moves) => moves
+    None => {
+      let moves = is_moving(operand_type)
+      mut type_moves.insert(operand_type.copy(), moves)
+      moves
+    }
+  }
+}
+
+fn record_operand_use(
+  uses_out: mut List[Use],
+  operand: mir.Operand,
+  by_value: Bool = false,
+  passed: Option[language.Mode] = None,
+) {
+  match operand {
+    Use(place, operand_type, origin) | Take(place, operand_type, origin) | Borrow(place, operand_type, origin, ..) => {
+      let kind = match operand {
+        Take(..) => UseKind.Take
+        Borrow(mode, ..) => UseKind.Borrow(mode: mode)
+        _ => UseKind.Value
+      }
+      let can_move = by_value && (!(kind is Borrow(_)) || passed is Some(_))
+      mut uses_out.push(Use(
+        place: place.copy(),
+        origin: origin,
+        kind: kind,
+        move_type: if can_move { Some(operand_type.copy()) } else { None },
+        passed: passed,
+      ))
+    }
+    Immediate(..) => {}
+  }
+}
+
+fn collect_index_uses(uses_out: mut List[Use], place: mir.Place) {
+  place.visit_indices(fn(index, _) modifies uses_out { record_operand_use(mut uses_out, index) })
+}
+
+fn collect_operand_uses(
+  uses_out: mut List[Use],
+  operand: mir.Operand,
+  by_value: Bool = false,
+  passed: Option[language.Mode] = None,
+) {
+  record_operand_use(mut uses_out, operand, by_value, passed)
+  match operand {
+    Use(place, ..) | Take(place, ..) | Borrow(place, ..) => collect_index_uses(mut uses_out, place)
+    Immediate(..) => {}
+  }
+}
+
+fn make_read(origin: core.Origin, place: mir.Place) -> Use {
+  Use(place: place.copy(), origin: origin)
+}
+
+fn collect_rvalue_uses(
+  uses_out: mut List[Use],
+  origin: core.Origin,
+  rvalue: mir.Rvalue,
+) {
+  match rvalue {
+    IsVariant(place, ..) => mut uses_out.push(make_read(origin, place))
+    Lambda(captures, ..) => {
+      for capture in captures {
+        for place in capture.borrowed_places {
+          mut uses_out.push(make_read(origin, place))
+        }
+      }
+    }
+    _ => rvalue.visit_operands(fn(operand, role) modifies uses_out {
+      collect_operand_uses(mut uses_out, operand, by_value: !(role is Read))
+    })
+  }
+}
+
+fn collect_call_uses(uses_out: mut List[Use], call: mir.Call) {
+  match call.callee.target {
+    Indirect(operand) => collect_operand_uses(mut uses_out, operand)
+    Function(..) | TraitMethod(..) | CapabilityMethod(..) | Intrinsic(..) => {}
+  }
+  for argument in call.arguments {
+    collect_operand_uses(
+      mut uses_out,
+      argument.value,
+      by_value: argument.mode is Own,
+      passed: Some(argument.mode),
+    )
+  }
+}
+
+fn collect_statement_uses(statement: mir.GraphStatement) -> List[Use] {
+  var uses_out: List[Use] = []
+  let origin = statement.origin
+  match statement.kind {
+    Basic(Assign(target, value)) => {
+      collect_rvalue_uses(mut uses_out, origin, value)
+      collect_index_uses(mut uses_out, place: target)
+    }
+    Basic(Call(destination, call)) => {
+      collect_call_uses(mut uses_out, call)
+      match destination {
+        Some(target) => collect_index_uses(mut uses_out, place: target)
+        None => {}
+      }
+    }
+    Basic(Assert(condition: operand, ..) | Echo(value: operand)) => collect_operand_uses(mut uses_out, operand)
+    ProvideStart(provided, ..) => {
+      for provider in provided {
+        collect_operand_uses(mut uses_out, provider.value)
+      }
+    }
+    Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_)) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+  }
+  uses_out
+}
+
+fn collect_resumption_uses(
+  uses_out: mut List[Use],
+  origin: core.Origin,
+  resumption: Option[mir.Resumption],
+) {
+  match resumption {
+    Some(resumed) => mut uses_out.push(
+      make_read(origin, mir.Place(root: mir.Root.Local(local: resumed.winner), projections: [])),
+    )
+    None => {}
+  }
+}
+
+fn collect_terminator_uses(basic: mir.BasicBlock) -> List[Use] {
+  var uses_out: List[Use] = []
+  let origin = basic.terminator_origin
+  match basic.terminator {
+    Branch(condition, ..) => collect_operand_uses(mut uses_out, condition)
+    For(head) => {
+      match head.iteration {
+        Range(start, stop, ..) => {
+          collect_operand_uses(mut uses_out, start)
+          collect_operand_uses(mut uses_out, stop)
+        }
+        Pull(cursor, ..) => mut uses_out.push(make_read(origin, place: cursor))
+      }
+      collect_resumption_uses(mut uses_out, origin, head.resumption)
+    }
+    Fork(resumption, ..) => collect_resumption_uses(mut uses_out, origin, resumption)
+    Return(Some(operand)) => collect_operand_uses(mut uses_out, operand, by_value: true)
+    Cancel(returned: Some(cancel_return), ..) => collect_operand_uses(mut uses_out, cancel_return.value, by_value: true)
+    Goto(_) | While(..)
+    | BranchEnd(..)
+    | IterationEnd(_)
+    | Return(None)
+    | Cancel(returned: None, ..)
+    | Unreachable
+    | WrittenUnreachable
+    | Todo => {}
+  }
+  uses_out
+}
+
+public fn find_init(statement: mir.GraphStatement) -> Option[view mir.Place] {
+  match statement.kind {
+    Basic(Assign(target, ..)) | Basic(Call(destination: Some(target), ..)) =>
+      if mir.is_in_sequence(target) { None } else { Some(target) }
+    Basic(Call(destination: None, ..) | Live(_) | Dead(_) | Assert(..) | Echo(_) | LoanStart(..) | LoanEnd(_))
+    | ProvideStart(..)
+    | ProvideEnd
+    | Drop(_)
+    | DropVariantStorage(..) => None
+  }
+}
+
+public fn Analysis.ownership_of(self, local: UInt64) -> LocalOwnership
+  uses Panic
+{
+  self.ownership[local]
+}
+
+public fn Analysis.effects_in(self, block: UInt64) -> view BlockEffects
+  uses Panic unless block < self.block_count()
+{
+  self.effects[block]
+}
+
+internal fn State.status(self, position: UInt64) -> Status
+  uses Panic
+{
+  let tracked = self.paths[position]
+  match tracked.maybe_holds, tracked.maybe_empty {
+    true, false => Status.Holds
+    false, _ => Status.Empty
+    true, true => Status.Maybe
+  }
+}
+
+public fn Analysis.block_count(self) -> UInt64
+  ensures result == self.entries.length()
+  cost allocations == 0
+{
+  self.entries.length()
+}
+
+public fn entry_state(analysis: Analysis, block: UInt64) -> view State
+  uses Panic unless block < analysis.block_count()
+{
+  analysis.entries[block]
+}
+
+fn add_returned_on_exits(
+  given: mut Map[UInt64, List[UInt64]],
+  resumption: Option[mir.Resumption],
+) {
+  match resumption {
+    Some(resumed) => {
+      for exit in resumed.exits {
+        match exit.returned {
+          Some(local) => mut given.get_or_insert(exit.resume, default: []).push(local)
+          None => {}
+        }
+      }
+    }
+    None => {}
+  }
+}
+
+fn map_given_on_entry(body: mir.GraphBody) -> Map[UInt64, List[UInt64]] {
+  var given: Map[UInt64, List[UInt64]] = [:]
+  for block in body.blocks {
+    match block.terminator {
+      For(head) => {
+        match head.iteration {
+          Pull(..) => mut given.get_or_insert(head.body.entry, default: []).push(head.part)
+          Range(..) => {}
+        }
+        add_returned_on_exits(mut given, head.resumption)
+      }
+      Fork(resumption, ..) => add_returned_on_exits(mut given, resumption)
+      _ => {}
+    }
+  }
+  given
+}
+
+fn propagate_moves(
+  blocks: List[BlockEffects],
+  successors: mir.BlockSuccessors,
+  path_count: UInt64,
+  held_at_entry: List[PathRange],
+) -> List[State]
+  requires successors.block_count() == blocks.length()
+  ensures result.length() == blocks.length()
+  ensures forall b in 0..result.length() => result[b].paths.length() == path_count
+  uses Panic, RunForever
+{
+  let count = successors.block_count()
+  let bottom = State(paths: List.filled(PathState(maybe_holds: false, maybe_empty: false), count: path_count))
+  var entries = List.filled(bottom, count: count)
+  var initial = State(paths: List.filled(PathState(maybe_holds: false, maybe_empty: true), count: path_count))
+  mut initial.enter(held_at_entry)
+  entries[mir.entry_block] = own initial
+  var reached = collections.BitSet.new(count)
+  reached[mir.entry_block] = true
+  var pending = successors.forward_worklist()
+  while mut pending.pop() is Some(block)
+    invariant pending.block_count() == count
+    invariant reached.length() == count
+    invariant entries.length() == count
+    invariant forall b in 0..count => entries[b].paths.length() == path_count
+  {
+    var state = entries[block].copy()
+    let effects = blocks[block]
+    for statement in effects.statements
+      invariant state.paths.length() == path_count
+    {
+      mut state.apply_moves(statement.operands, before_use: fn(_, _) {})
+      mut state.apply_writes(statement)
+    }
+    mut state.apply_moves(effects.terminator, before_use: fn(_, _) {})
+    for successor in successors.of(block)
+      invariant pending.block_count() == count
+      invariant reached.length() == count
+      invariant entries.length() == count
+      invariant forall b in 0..count => entries[b].paths.length() == path_count
+    {
+      let on_entry = blocks[successor].on_entry
+      let changed = if !on_entry.is_empty() {
+        var entered = state.copy()
+        mut entered.enter(on_entry)
+        mut entries[successor].join(entered)
+      } else {
+        mut entries[successor].join(state)
+      }
+      if changed || !reached[successor] {
+        reached[successor] = true
+        mut pending.enqueue(successor)
+      }
+    }
+  }
+  entries
+}
+
+fn State.join(mut self, incoming: State) -> Bool
+  requires self.paths.length() == incoming.paths.length()
+  ensures self.paths.length() == old(self.paths.length())
+{
+  var changed = false
+  for index in 0..incoming.paths.length()
+    invariant self.paths.length() == incoming.paths.length()
+  {
+    let source = incoming.paths[index]
+    let target = mut self.paths[index]
+    if source.maybe_holds && !target.maybe_holds {
+      target.maybe_holds = true
+      changed = true
+    }
+    if source.maybe_empty && !target.maybe_empty {
+      target.maybe_empty = true
+      changed = true
+    }
+    if source.first_move is Some(origin) && !(target.first_move is Some(earlier) && earlier <= origin) {
+      target.first_move = Some(origin)
+      changed = true
+    }
+  }
+  changed
+}
+
+fn consider_path(
+  candidates: mut Set[PlacePath],
+  ownership: List[LocalOwnership],
+  path: own PlacePath,
+)
+  uses Panic
+{
+  if ownership[path.local] is Untracked { return }
+  var prefix = own path
+  while mut candidates.insert_new(prefix.copy())
+    decreases prefix.projections.length()
+  {
+    if prefix.projections.is_empty() { break }
+    let _ = mut prefix.projections.pop()
+  }
+}
+
+fn resolve_moves(
+  place_uses: mut List[Use],
+  type_moves: mut Map[types.Type, Bool],
+  candidates: mut Set[PlacePath],
+  ownership: List[LocalOwnership],
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  for place_use in mut place_uses {
+    if place_use.move_type is Some(operand_type) {
+      if !decide_type_moves(mut type_moves, operand_type, is_moving) {
+        place_use.move_type = None
+      } else if !mir.is_in_sequence(place_use.place) {
+        let candidate = find_place_path(place_use.place)
+        if own candidate is Some(path) {
+          consider_path(mut candidates, ownership, own path)
+        }
+      }
+    }
+  }
+}
+
+public fn analyse(
+  body: mir.GraphBody,
+  successors: mir.BlockSuccessors,
+  interfaces: interface.InterfaceTable,
+  bounds: interface.Bounds,
+) -> Analysis
+  requires successors.block_count() == body.blocks.length()
+  ensures result.block_count() == body.blocks.length()
+  uses Panic, RunForever
+{
+  analyse_with(
+    body,
+    successors,
+    tracks: fn(_) { true },
+    find_passed: fn(_) { None },
+    is_moving: fn(operand_type) { !interface.is_plain(interfaces, bounds, operand_type) },
+  )
+}
+
+internal fn analyse_with(
+  body: mir.GraphBody,
+  successors: mir.BlockSuccessors,
+  tracks: (fn(PlacePath) -> Bool uses generic Granted),
+  find_passed: (fn(UInt64) -> Option[language.Mode] uses generic Granted),
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+) -> Analysis
+  requires successors.block_count() == body.blocks.length()
+  ensures result.block_count() == body.blocks.length()
+  uses Panic, RunForever, generic Granted
+{
+  let loop_part_locals = body.blocks.filter_map(fn(block) {
+    match block.terminator {
+      For(head) => Some(head.part)
+      _ => None
+    }
+  })
+  var ownership: List[LocalOwnership] = []
+  for local in 0..body.locals.length()
+    invariant ownership.length() == local
+  {
+    let passed_mode = find_passed(local)
+    let is_captured = body.captures.contains(local)
+    let local_info = body.locals[local]
+    let local_kind = local_info.kind
+    let is_mut_borrow = types.is_mut(local_info.local_type)
+    let is_owner = !is_captured && !is_mut_borrow && match passed_mode, local_kind {
+      Some(mode), _ => mode is Own
+      None, Temporary | Source(mode: Own, ..) => true
+      None, Source(mode: Read | Mut, ..) | Alias(..) => false
+    }
+    let is_borrowed = !is_owner
+      && !loop_part_locals.contains(local)
+      && if is_mut_borrow {
+        local_kind is Source(..)
+      } else {
+        match passed_mode, local_kind {
+          Some(mode), _ => mode is Mut
+          None, Source(mode: Mut, ..) => true
+          None, Source(mode: Read | Own, ..) | Temporary | Alias(..) => false
+        }
+      }
+    mut ownership.push(
+      if is_owner { LocalOwnership.Owner } else if is_borrowed { LocalOwnership.BorrowedMut } else { LocalOwnership.Untracked },
+    )
+  }
+  var type_moves: Map[types.Type, Bool] = [:]
+  var candidates: Set[PlacePath] = []
+  let entry_locals = mir.list_entry_locals(body)
+  for local in entry_locals {
+    consider_path(mut candidates, ownership, PlacePath(local: local, projections: []))
+  }
+  let given_on_entry = map_given_on_entry(body)
+  for given_locals in given_on_entry.values() {
+    for local in given_locals {
+      consider_path(mut candidates, ownership, PlacePath(local: local, projections: []))
+    }
+  }
+  var effects: List[BlockEffects] = List.with_capacity(body.blocks.length())
+  for basic in body.blocks
+    invariant effects.length() == visited.length()
+  {
+    var statements: List[StatementEffects] = List.with_capacity(basic.statements.length())
+    for statement in basic.statements {
+      var place_uses = collect_statement_uses(statement)
+      resolve_moves(mut place_uses, mut type_moves, mut candidates, ownership, is_moving)
+      mut statements.push(StatementEffects(operands: own place_uses))
+      if find_init(statement) is Some(target) {
+        let candidate = find_place_path(target)
+        if own candidate is Some(path) {
+          consider_path(mut candidates, ownership, own path)
+        }
+      }
+      if statement.kind is Basic(Dead(locals)) {
+        for local in locals {
+          consider_path(mut candidates, ownership, PlacePath(local: local, projections: []))
+        }
+      }
+    }
+    var terminator = collect_terminator_uses(basic)
+    resolve_moves(mut terminator, mut type_moves, mut candidates, ownership, is_moving)
+    mut effects.push(BlockEffects(statements: own statements, terminator: own terminator))
+  }
+  let tree = build_paths(own candidates, tracks)
+  for block, basic in body.blocks.enumerate()
+    invariant effects.length() == body.blocks.length()
+  {
+    tree.resolve_block(mut effects[block], basic)
+    if given_on_entry.get(block) is Some(locals) {
+      effects[block].on_entry = tree.local_ranges(locals)
+    }
+  }
+  let entries = propagate_moves(effects, successors, tree.paths.length(), tree.local_ranges(entry_locals))
+  Analysis(
+    tree: own tree,
+    effects: own effects,
+    ownership: own ownership,
+    entries: own entries,
+  )
+}

@@ -1,0 +1,1692 @@
+use support.path
+use support.source
+use syntax
+use type_checker.front_diagnostics
+use type_checker.names
+
+type PathSegment(name: syntax.Node[syntax.Name], is_type: Bool)
+
+fn resolve_in_module(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  module_path: path.ModulePath,
+  name: syntax.Node[syntax.Name],
+  expects_type: Bool,
+)
+  uses Panic
+{
+  let lookup = names.lookup_in(
+    file_scope.symbols,
+    from: file_scope.module_path,
+    module_path: module_path,
+    name: name.syntax.text,
+    is_kind: fn(kind) { names.is_type_kind(kind) == expects_type },
+  )
+  match own lookup {
+    Visible(entry_match) =>
+      mut resolution.set_target(
+        name,
+        Target.Definition(
+          kind: entry_match.kind,
+          definition: file_scope.declarations.read_identified(entry_match.item_path),
+        ),
+      )
+    Hidden(value: hidden, visibility) =>
+      mut resolution.report(
+        front_diagnostics.ResolveDiagnostic.NotVisible(name: name.id, item_path: own hidden.item_path, visibility),
+      )
+    Absent =>
+      mut resolution.report_unknown(
+        name,
+        expected: front_diagnostics.ExpectedResolution.InModule(module_path: module_path.copy()),
+      )
+  }
+}
+
+fn resolve_written_path(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  first: syntax.Node[syntax.Name],
+  rest: List[syntax.Node[syntax.Name]],
+  last: syntax.Node[syntax.Name],
+  expects_type: Bool,
+)
+  uses Panic
+{
+  if rest.is_empty() && file_scope.imports.find(first.syntax.text) is Some(imported) && imported.is_visible {
+    mut resolution.set_target(first, Target.Module(module_path: imported.module_path.copy()))
+    resolve_in_module(file_scope, mut resolution, imported.module_path, name: last, expects_type: expects_type)
+    return
+  }
+  var covered: List[syntax.Node[syntax.Name]] = [first.copy()]
+  for segment in rest
+    invariant !covered.is_empty()
+  {
+    mut covered.push(segment.copy())
+  }
+  let suggested = file_scope.find_suggested_import(
+    first: first.syntax.text,
+    rest: rest.map(fn(segment) { segment.syntax.text.copy() }),
+  )
+  mut resolution.report_missing_module(first, covered, suggested_import: own suggested)
+}
+
+fn resolve_type_name(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: Scope,
+  name_path: syntax.NamePath,
+)
+  uses Panic
+{
+  match name_path {
+    ItemReference(name, target) => set_item_reference_target(file_scope, mut resolution, name, target)
+    Written(modules, last) => if modules.is_empty() {
+      match file_scope.find_bare_type(scope.types, last.syntax.text) {
+        Some(target) => mut resolution.set_target(last, own target)
+        None => mut resolution.report_unknown(last, expected: front_diagnostics.ExpectedResolution.TypeHere)
+      }
+    } else {
+      resolve_written_path(
+        file_scope,
+        mut resolution,
+        first: modules[0],
+        rest: modules[1..],
+        last: last,
+        expects_type: true,
+      )
+    }
+  }
+}
+
+fn set_item_reference_target(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  name: syntax.Node[syntax.Name],
+  target: path.ItemPath,
+)
+  uses Panic
+{
+  let kind = match names.find_kind(file_scope.symbols, item_path: target) {
+    Some(named_kind) => named_kind
+    None => Panic.crash("an item reference to a path that is not in the symbol table")
+  }
+  mut resolution.set_target(
+    name,
+    Target.Definition(kind, definition: file_scope.declarations.read_identified(target)),
+  )
+}
+
+fn resolve_type_or_variant(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: Scope,
+  name: syntax.Node[syntax.Name],
+)
+  uses Panic
+{
+  let text = name.syntax.text
+  match file_scope.find_bare_type(scope.types, text) {
+    Some(target) => mut resolution.set_target(name, own target)
+    None => if find_prelude_variant_type(text) is Some(type_definition) {
+      mut resolution.set_target(name, Target.Variant(type_definition, variant: text.copy()))
+    } else {
+      mut resolution.report_unknown_type_name(name)
+    }
+  }
+}
+
+fn resolve_type_expression(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  type_expression: syntax.Node[syntax.TypeExpression],
+)
+  uses Panic
+{
+  match type_expression.syntax {
+    PathType(path_type) => resolve_path_type(file_scope, mut resolution, mut scope, path_type)
+    SelfType(_) => {}
+    Associated(parameter, name) =>
+      resolve_associated_base(
+        mut resolution,
+        scope,
+        base: parameter,
+        member: name,
+        associated: front_diagnostics.AssociatedKind.AssociatedType,
+      )
+    FunctionType(function_type) => {
+      for parameter in function_type.parameters {
+        resolve_type_expression(file_scope, mut resolution, mut scope, parameter.type)
+      }
+      if function_type.return_type is Some(return_type) {
+        resolve_type_expression(file_scope, mut resolution, mut scope, return_type)
+      }
+      let mark = scope.mark()
+      var inputs: List[syntax.Node[syntax.Name]] = []
+      for parameter in function_type.parameters {
+        if parameter.name is Some(name) {
+          mut inputs.push(name.copy())
+        }
+      }
+      declare_locals(mut resolution, mut scope, inputs, kind: front_diagnostics.BindingKind.Parameter)
+      resolve_clauses(file_scope, mut resolution, mut scope, function_type.clauses)
+      mut scope.restore(mark)
+    }
+    TupleType(elements) => {
+      for element in elements {
+        resolve_type_expression(file_scope, mut resolution, mut scope, element)
+      }
+    }
+    ViewType(viewed) | MutType(viewed) => resolve_type_expression(file_scope, mut resolution, mut scope, viewed)
+  }
+}
+
+fn resolve_associated_base(
+  resolution: mut Resolution,
+  scope: Scope,
+  base: syntax.Node[syntax.Name],
+  member: syntax.Node[syntax.Name],
+  associated: front_diagnostics.AssociatedKind,
+)
+  uses Panic
+{
+  match scope.types.get(base.syntax.text) {
+    Some(parameter) => mut resolution.set_target(base, parameter.copy())
+    None =>
+      mut resolution.report(
+        front_diagnostics.ResolveDiagnostic.NotAGenericParameter(
+          base: base.id,
+          written: base.syntax.text.copy(),
+          member: member.syntax.text.copy(),
+          associated,
+        ),
+      )
+  }
+}
+
+fn resolve_capability_reference(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  reference: syntax.Node[syntax.CapabilityReference],
+)
+  uses Panic
+{
+  match reference.syntax {
+    CapabilityPath(path_type) =>
+      if
+        path_type.syntax.path is Written(modules, last)
+          && modules.is_empty()
+          && path_type.syntax.arguments.is_empty()
+          && scope.capability_parameters.contains(last.syntax.text)
+          && !scope.types.contains(last.syntax.text)
+      {
+        mut resolution.report(
+          front_diagnostics.ResolveDiagnostic.CapabilityParameterWithoutGeneric(
+            name: last.id,
+            written: last.syntax.text.copy(),
+          ),
+        )
+      } else {
+        resolve_path_type(file_scope, mut resolution, mut scope, path_type)
+      }
+    SelfCapabilities(_) => {}
+    AssociatedCapabilities(parameter, name) =>
+      resolve_associated_base(
+        mut resolution,
+        scope,
+        base: parameter,
+        member: name,
+        associated: front_diagnostics.AssociatedKind.AssociatedCapabilitySet,
+      )
+    GenericCapability(name) => match scope.capability_parameters.get(name.syntax.text) {
+      Some(Declared(parameter)) => mut resolution.set_target(name, Target.CapabilityParameter(parameter))
+      Some(Shadowing) => {}
+      None =>
+        mut resolution.report(
+          front_diagnostics.ResolveDiagnostic.UnknownGenericCapability(
+            reference: reference.id,
+            written: name.syntax.text.copy(),
+          ),
+        )
+    }
+  }
+}
+
+fn resolve_capability_references(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  references: List[syntax.Node[syntax.CapabilityReference]],
+)
+  uses Panic
+{
+  for reference in references {
+    resolve_capability_reference(file_scope, mut resolution, mut scope, reference)
+  }
+}
+
+fn resolve_path_type(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  path_type: syntax.Node[syntax.PathType],
+)
+  uses Panic
+{
+  resolve_type_name(file_scope, mut resolution, scope, name_path: path_type.syntax.path)
+  for argument in path_type.syntax.arguments {
+    match argument {
+      TypeArgument(type_expression) | Constraint(value: type_expression, ..) =>
+        resolve_type_expression(file_scope, mut resolution, mut scope, type_expression)
+      Count(..) => {}
+      CountName(name) => resolve_count_name(file_scope, mut resolution, scope, name)
+    }
+  }
+}
+
+fn resolve_count_name(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: Scope,
+  name: syntax.Node[syntax.Name],
+)
+  uses Panic
+{
+  let target = match scope.find(name.syntax.text) {
+    Some(Bound(binding: ValueGeneric(parameter), ..)) => Some(Target.ValueParameter(parameter))
+    Some(Bound(..)) => None
+    Some(LoopElement) | None => file_scope.find_module_constant(name.syntax.text)
+  }
+  match own target {
+    Some(constant) => mut resolution.set_target(name, own constant)
+    None =>
+      mut resolution.report(
+        front_diagnostics.ResolveDiagnostic.NotAConstant(name: name.id, written: name.syntax.text.copy()),
+      )
+  }
+}
+
+fn resolve_clause_condition(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  condition: List[syntax.Node[syntax.BoundCondition]],
+)
+  uses Panic
+{
+  for bound in condition {
+    resolve_type_expression(file_scope, mut resolution, mut scope, bound.syntax.subject)
+    for path_type in bound.syntax.bounds {
+      resolve_path_type(file_scope, mut resolution, mut scope, path_type)
+    }
+  }
+}
+
+fn resolve_specification(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  specification: SpecificationScope,
+  value: syntax.Node[syntax.Expression],
+)
+  uses Panic
+{
+  let mark = mut scope.enter_specification(specification)
+  resolve_expression(file_scope, mut resolution, mut scope, value)
+  mut scope.restore(mark)
+}
+
+fn resolve_capability_use(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  capability_use: syntax.CapabilityUse,
+)
+  uses Panic
+{
+  resolve_capability_reference(file_scope, mut resolution, mut scope, capability_use.capability)
+  resolve_clause_condition(file_scope, mut resolution, mut scope, capability_use.unless_bounds)
+  for value in capability_use.unless_values {
+    resolve_specification(file_scope, mut resolution, mut scope, specification: inside_specification(), value: value)
+  }
+}
+
+fn resolve_clause(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  clause: syntax.Node[syntax.Clause],
+  returns_mut: Bool,
+)
+  uses Panic
+{
+  if clause.syntax is Requires(condition, ..) | Ensures(condition, ..) | Decreases(condition, ..) | Cost(condition, ..) {
+    resolve_clause_condition(file_scope, mut resolution, mut scope, condition)
+  }
+  match clause.syntax {
+    Uses(capability_uses) => {
+      for capability_use in capability_uses {
+        resolve_capability_use(file_scope, mut resolution, mut scope, capability_use)
+      }
+    }
+    Requires(value, ..) =>
+      resolve_specification(file_scope, mut resolution, mut scope, specification: inside_specification(), value: value)
+    Ensures(value, ..) =>
+      resolve_specification(
+        file_scope,
+        mut resolution,
+        mut scope,
+        specification: inside_specification(names_result: true, names_final: returns_mut),
+        value: value,
+      )
+    Decreases(measures, ..) => {
+      for measure in measures {
+        resolve_specification(file_scope, mut resolution, mut scope, specification: inside_specification(), value: measure)
+      }
+    }
+    Modifies(parts) => {
+      for part in parts {
+        resolve_expression(file_scope, mut resolution, mut scope, part)
+      }
+    }
+    Views(targets) => {
+      for target in targets {
+        resolve_expression(file_scope, mut resolution, mut scope, target.syntax.path)
+      }
+    }
+    Cost(cost: cost_clause, ..) =>
+      resolve_cost(file_scope, mut resolution, mut scope, names_result: true, names_visited: false, cost_clause: cost_clause)
+  }
+}
+
+fn resolve_clauses(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  clauses: List[syntax.Node[syntax.Clause]],
+  returns_mut: Bool = false,
+)
+  uses Panic
+{
+  for clause in clauses {
+    resolve_clause(file_scope, mut resolution, mut scope, clause, returns_mut)
+  }
+}
+
+fn resolve_loop_clauses(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  clauses: List[syntax.Node[syntax.LoopClause]],
+  names_visited: Bool,
+)
+  uses Panic
+{
+  for clause in clauses {
+    let Invariant(condition, ..) | LoopDecreases(condition, ..) | LoopCost(condition, ..) = clause.syntax
+    resolve_clause_condition(file_scope, mut resolution, mut scope, condition)
+    match clause.syntax {
+      Invariant(value, ..) =>
+        resolve_specification(
+          file_scope,
+          mut resolution,
+          mut scope,
+          specification: inside_specification(names_visited: names_visited),
+          value: value,
+        )
+      LoopDecreases(measures, ..) => {
+        for measure in measures {
+          resolve_specification(
+            file_scope,
+            mut resolution,
+            mut scope,
+            specification: inside_specification(names_visited: names_visited),
+            value: measure,
+          )
+        }
+      }
+      LoopCost(cost: cost_clause, ..) =>
+        resolve_cost(file_scope, mut resolution, mut scope, names_result: false, names_visited: names_visited, cost_clause: cost_clause)
+    }
+  }
+}
+
+fn resolve_cost(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  names_result: Bool,
+  names_visited: Bool,
+  cost_clause: syntax.CostClause,
+)
+  uses Panic
+{
+  match cost_clause.resource {
+    Calls(CallParameter(name)) => {
+      let mark = mut scope.enter_specification(outside_specification(names_visited: names_visited))
+      resolve_value_name(file_scope, mut resolution, scope, name)
+      mut scope.restore(mark)
+    }
+    Calls(CallCapability(path_type)) | Calls(CallMethod(path_type, ..)) =>
+      resolve_path_type(file_scope, mut resolution, mut scope, path_type)
+    Metric(_) => {}
+  }
+  match cost_clause.bound {
+    BigO(value) | AtMost(value) | Exactly(value) =>
+      resolve_specification(
+        file_scope,
+        mut resolution,
+        mut scope,
+        specification: inside_specification(is_cost_bound: true, names_result: names_result, names_visited: names_visited),
+        value: value,
+      )
+  }
+}
+
+fn convert_binding(binding: ValueBinding) -> Target {
+  match binding {
+    ValueLocal(node_id) => Target.Local(node_id)
+    ValueGeneric(parameter) => Target.ValueParameter(parameter)
+    ValueField(field_name) => Target.Field(field_name.copy())
+    ValueLawParameter(index) => Target.LawParameter(index)
+  }
+}
+
+fn find_word_or_definition(
+  file_scope: FileScope,
+  specification: SpecificationScope,
+  text: String,
+) -> Option[Target]
+  uses Panic
+{
+  if find_specification_word(specification, text) is Some(word) {
+    return Some(own word)
+  }
+  if file_scope.find_module_value(text) is Some(definition) {
+    return Some(own definition)
+  }
+  match find_specification_function(specification, text) {
+    Some(function) => Some(Target.SpecificationFunction(function))
+    None => None
+  }
+}
+
+fn resolve_value_name(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: Scope,
+  name: syntax.Node[syntax.Name],
+)
+  uses Panic
+{
+  let text = name.syntax.text
+  match scope.find(text) {
+    Some(Bound(binding, ..)) => mut resolution.set_target(name, convert_binding(binding))
+    Some(LoopElement) if !(scope.specification.names_visited && text == "visited") =>
+      mut resolution.report(front_diagnostics.ResolveDiagnostic.LoopElement(name: name.id, written: text.copy()))
+    _ => match find_word_or_definition(file_scope, scope.specification, text) {
+      Some(target) => mut resolution.set_target(name, own target)
+      None =>
+        if text is "null" | "nil" {
+          mut resolution.report(front_diagnostics.ResolveDiagnostic.Null(name: name.id, written: text.copy()))
+        } else {
+          mut resolution.report_unknown(name, expected: front_diagnostics.ExpectedResolution.ValueHere)
+        }
+    }
+  }
+}
+
+fn is_module_head(file_scope: FileScope, scope: Scope, text: String) -> Bool {
+  if scope.find(text) is Some(_) || find_specification_word(scope.specification, text) is Some(_) {
+    return false
+  }
+  if file_scope.imports.find(text) is Some(_) {
+    return true
+  }
+  match file_scope.symbols.find_entry(file_scope.module_path, name: text) {
+    Some(item) => !names.is_value_kind(item.kind)
+    None => true
+  }
+}
+
+fn collect_member_segments(
+  value: syntax.Node[syntax.Expression],
+  reversed_members: mut List[PathSegment],
+) {
+  match value.syntax {
+    Member(base, name) => {
+      mut reversed_members.push(PathSegment(name: name.copy(), is_type: false))
+      collect_member_segments(base, mut reversed_members)
+    }
+    TypeMember(base, name) => {
+      mut reversed_members.push(PathSegment(name: name.copy(), is_type: true))
+      collect_member_segments(base, mut reversed_members)
+    }
+    _ => {}
+  }
+}
+
+fn resolve_member_chain(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+)
+  uses Panic
+{
+  match base.syntax {
+    Member(base: inner_base, ..) | TypeMember(base: inner_base, ..) =>
+      resolve_member_chain(file_scope, mut resolution, mut scope, value, base: inner_base)
+    ValueName(first) if is_module_head(file_scope, scope, first.syntax.text) => {
+      var members: List[PathSegment] = []
+      collect_member_segments(value, mut members)
+      if !members.is_empty() {
+        mut members.reverse()
+        resolve_expression_path(file_scope, mut resolution, first, members)
+      }
+    }
+    _ => resolve_expression(file_scope, mut resolution, mut scope, base)
+  }
+}
+
+fn resolve_expression_path(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  first: syntax.Node[syntax.Name],
+  members: List[PathSegment],
+)
+  requires !members.is_empty()
+  uses Panic
+{
+  if file_scope.imports.find(first.syntax.text) is Some(imported) {
+    if imported.is_visible {
+      let item = members[0]
+      mut resolution.set_target(first, Target.Module(module_path: imported.module_path.copy()))
+      resolve_in_module(file_scope, mut resolution, imported.module_path, name: item.name, expects_type: item.is_type)
+    } else {
+      mut resolution.report_missing_module(first, covered: [first.copy()], suggested_import: None)
+    }
+    return
+  }
+  var lower_count: UInt64 = 0
+  for member in members {
+    if !member.is_type {
+      lower_count += 1
+    } else {
+      break
+    }
+  }
+  let max_prefix = lower_count.min(members.length() - 1).min(file_scope.symbols.longest_module_parts)
+  for shorter in 0..=max_prefix {
+    let prefix_length = max_prefix - shorter
+    var rest_names: List[String] = List.with_capacity(prefix_length)
+    for index in 0..prefix_length {
+      mut rest_names.push(members[index].name.syntax.text.copy())
+    }
+    if file_scope.find_suggested_import(first: first.syntax.text, rest: rest_names) is Some(suggested) {
+      var covered: List[syntax.Node[syntax.Name]] = [first.copy()]
+      for index in 0..prefix_length
+        invariant !covered.is_empty()
+      {
+        mut covered.push(members[index].name.copy())
+      }
+      mut resolution.report_missing_module(first, covered, suggested_import: Some(own suggested))
+      return
+    }
+  }
+  mut resolution.report(
+    front_diagnostics.ResolveDiagnostic.UnknownValueOrModule(
+      name: first.id,
+      written: first.syntax.text.copy(),
+    ),
+  )
+}
+
+fn resolve_bracket(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+  items: List[syntax.BracketItem],
+)
+  uses Panic
+{
+  resolve_expression(file_scope, mut resolution, mut scope, base)
+  let bracket, non_generic_function = match resolution.find_expression_target(base) {
+    None if base.syntax is Member(..) | TypeMember(..) => (Bracket.MethodBracket, None)
+    Some(Definition(kind: Type | Trait | Capability, ..)) | Some(TypeParameter(_)) =>
+      (Bracket.TypeArguments, None)
+    Some(Definition(kind: Function | Theorem, definition)) => {
+      let is_generic = match file_scope.declarations.find_declaration(definition) {
+        Some(declaration) => declaration.is_generic
+        None => names.find_intrinsic_operation(definition) is Some(_)
+      }
+      let rejected = if is_generic { None } else { Some(definition) }
+      (Bracket.TypeArguments, rejected)
+    }
+    _ => (Bracket.Index, None)
+  }
+  if non_generic_function is Some(function) {
+    mut resolution.report(front_diagnostics.ResolveDiagnostic.NotGeneric(value: value.id, function))
+  }
+  mut resolution.set_bracket(value, bracket)
+  for item in items {
+    match item {
+      Item(expression) => resolve_expression(file_scope, mut resolution, mut scope, expression)
+      ItemConstraint(value: type_expression, ..) | ItemType(type_expression) =>
+        resolve_type_expression(file_scope, mut resolution, mut scope, type_expression)
+    }
+  }
+}
+
+fn resolve_expression(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  value: syntax.Node[syntax.Expression],
+)
+  uses Panic
+{
+  match value.syntax {
+    Todo => mut resolution.holes.push(Hole(node_id: value.id, values: scope.list_hole_values()))
+    Integer(_) | Float(_) | True | False | Unreachable | Break | Continue | SelfValue
+    | SelfTypeValue => {}
+    String(literal) => resolve_string_literal(file_scope, mut resolution, mut scope, literal)
+    ValueName(name) => resolve_value_name(file_scope, mut resolution, scope, name)
+    TypeName(name) => resolve_type_or_variant(file_scope, mut resolution, scope, name)
+    ItemReference(name, target) => set_item_reference_target(file_scope, mut resolution, name, target)
+    TypeItemReference(name, target, variant) => match variant {
+      None => set_item_reference_target(file_scope, mut resolution, name, target)
+      Some(variant_name) =>
+        mut resolution.set_target(
+          name,
+          Target.Variant(
+            type_definition: file_scope.declarations.read_identified(target),
+            variant: variant_name.copy(),
+          ),
+        )
+    }
+    Member(base, ..) | TypeMember(base, ..) =>
+      resolve_member_chain(file_scope, mut resolution, mut scope, value, base)
+    Bracket(base, items) => resolve_bracket(file_scope, mut resolution, mut scope, value, base, items)
+    Call(callee, arguments) => {
+      if
+        scope.specification.is_cost_bound
+          && callee.syntax is ValueName(last)
+          && find_cost_bound_function(last.syntax.text) is Some(function)
+      {
+        mut resolution.set_target(last, Target.SpecificationFunction(function))
+      } else {
+        resolve_expression(file_scope, mut resolution, mut scope, callee)
+      }
+      for argument in arguments {
+        resolve_expression(file_scope, mut resolution, mut scope, argument.value)
+      }
+    }
+    Try(inner)
+    | Prefix(operand: inner, ..)
+    | Echo(inner)
+    | Parenthesized(inner)
+    | Mode(inner, ..) => resolve_expression(file_scope, mut resolution, mut scope, inner)
+    With(base, updates) => {
+      resolve_expression(file_scope, mut resolution, mut scope, base)
+      for update in updates {
+        resolve_expression(file_scope, mut resolution, mut scope, update.syntax.value)
+      }
+    }
+    Binary(operator: Connective(And), left, right, ..) => {
+      let mark = scope.mark()
+      resolve_condition(file_scope, mut resolution, mut scope, left)
+      resolve_condition(file_scope, mut resolution, mut scope, right)
+      mut scope.restore(mark)
+    }
+    Is(value: tested, pattern, ..) => {
+      let mark = scope.mark()
+      resolve_is(file_scope, mut resolution, mut scope, tested, pattern)
+      mut scope.restore(mark)
+    }
+    Binary(operator: Connective(Implies), left, right, ..) => {
+      let mark = scope.mark()
+      resolve_condition(file_scope, mut resolution, mut scope, left)
+      resolve_expression(file_scope, mut resolution, mut scope, right)
+      mut scope.restore(mark)
+    }
+    Binary(left, right, ..) => {
+      resolve_expression(file_scope, mut resolution, mut scope, left)
+      resolve_expression(file_scope, mut resolution, mut scope, right)
+    }
+    Range(start, stop, ..) => {
+      if start is Some(start_value) {
+        resolve_expression(file_scope, mut resolution, mut scope, start_value)
+      }
+      if stop is Some(stop_value) {
+        resolve_expression(file_scope, mut resolution, mut scope, stop_value)
+      }
+    }
+    Quantified(binder, body, ..) => {
+      let mark = scope.mark()
+      match binder {
+        BinderIn(pattern, collection) => {
+          resolve_expression(file_scope, mut resolution, mut scope, collection)
+          bind_pattern(file_scope, mut resolution, mut scope, pattern)
+        }
+        BinderType(name, domain) => {
+          resolve_type_expression(file_scope, mut resolution, mut scope, domain)
+          declare_local(mut resolution, mut scope, name)
+        }
+      }
+      resolve_expression(file_scope, mut resolution, mut scope, body)
+      mut scope.restore(mark)
+    }
+    Return(inner) =>
+      if inner is Some(return_value) {
+        resolve_expression(file_scope, mut resolution, mut scope, return_value)
+      }
+    Tuple(items) | List(items) => {
+      for item in items {
+        resolve_expression(file_scope, mut resolution, mut scope, item)
+      }
+    }
+    Map(entries) => {
+      for entry in entries {
+        resolve_expression(file_scope, mut resolution, mut scope, entry.key)
+        resolve_expression(file_scope, mut resolution, mut scope, entry.value)
+      }
+    }
+    Lambda(parameters, modified_captures, body) => {
+      for modified in modified_captures {
+        if modified.syntax is CaptureName(name) {
+          resolve_value_name(file_scope, mut resolution, scope, name)
+        }
+      }
+      for parameter in parameters {
+        if parameter.annotation is Some(annotation) {
+          resolve_type_expression(file_scope, mut resolution, mut scope, annotation.syntax.type)
+        }
+      }
+      let mark = scope.mark()
+      var bound: List[syntax.Node[syntax.Name]] = []
+      for parameter in parameters {
+        resolve_pattern(file_scope, mut resolution, mut scope, mut bound, parameter.pattern)
+      }
+      declare_locals(mut resolution, mut scope, bound)
+      resolve_block(file_scope, mut resolution, mut scope, body)
+      mut scope.restore(mark)
+    }
+    If(condition, then_block, else_block) => {
+      let mark = scope.mark()
+      resolve_condition(file_scope, mut resolution, mut scope, condition)
+      resolve_block(file_scope, mut resolution, mut scope, then_block)
+      mut scope.restore(mark)
+      if else_block is Some(block) {
+        resolve_block(file_scope, mut resolution, mut scope, block)
+      }
+    }
+    Match(scrutinees, arms) => {
+      for scrutinee in scrutinees {
+        resolve_expression(file_scope, mut resolution, mut scope, scrutinee)
+      }
+      for arm in arms {
+        resolve_arm(file_scope, mut resolution, mut scope, arm)
+      }
+    }
+    Provide(implementations, body) => {
+      for implementation in implementations {
+        resolve_expression(file_scope, mut resolution, mut scope, implementation)
+      }
+      resolve_block(file_scope, mut resolution, mut scope, body)
+    }
+    Block(block) => resolve_block(file_scope, mut resolution, mut scope, block)
+  }
+}
+
+fn resolve_condition(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  value: syntax.Node[syntax.Expression],
+)
+  uses Panic
+{
+  match value.syntax {
+    Binary(operator: Connective(And), left, right, ..) => {
+      resolve_condition(file_scope, mut resolution, mut scope, left)
+      resolve_condition(file_scope, mut resolution, mut scope, right)
+    }
+    Is(value: tested, pattern, ..) => resolve_is(file_scope, mut resolution, mut scope, tested, pattern)
+    Parenthesized(inner) => resolve_condition(file_scope, mut resolution, mut scope, inner)
+    _ => resolve_expression(file_scope, mut resolution, mut scope, value)
+  }
+}
+
+fn resolve_is(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  tested: syntax.Node[syntax.Expression],
+  pattern: syntax.Node[syntax.Pattern],
+)
+  uses Panic
+{
+  resolve_expression(file_scope, mut resolution, mut scope, tested)
+  bind_pattern(file_scope, mut resolution, mut scope, pattern)
+}
+
+fn resolve_string_literal(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  literal: syntax.Node[syntax.StringLiteral],
+)
+  uses Panic
+{
+  if literal.syntax.tag is Some(tag) {
+    resolve_type_name(file_scope, mut resolution, scope, name_path: tag)
+  }
+  for interpolated in literal.syntax.rest {
+    resolve_expression(file_scope, mut resolution, mut scope, interpolated.value)
+  }
+}
+
+fn resolve_arm(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  arm: syntax.Node[syntax.Arm],
+)
+  uses Panic
+{
+  let mark = scope.mark()
+  var bound: List[syntax.Node[syntax.Name]] = []
+  for pattern in arm.syntax.patterns {
+    resolve_pattern(file_scope, mut resolution, mut scope, mut bound, pattern)
+  }
+  declare_locals(mut resolution, mut scope, bound)
+  if arm.syntax.guard is Some(guard) {
+    resolve_condition(file_scope, mut resolution, mut scope, guard)
+  }
+  resolve_statement(file_scope, mut resolution, mut scope, arm.syntax.body)
+  mut scope.restore(mark)
+}
+
+fn declare_signature_value(
+  resolution: mut Resolution,
+  scope: mut Scope,
+  name: syntax.Node[syntax.Name],
+  binding: own ValueBinding,
+  kind: front_diagnostics.BindingKind,
+)
+  uses Panic
+{
+  if scope.find(name.syntax.text) is Some(Bound(kind: existing, ..)) {
+    mut resolution.report_shadowing(name, existing)
+  }
+  mut resolution.set_target(name, Target.Binding)
+  mut scope.bind_value(name.syntax.text, own binding, kind)
+}
+
+fn declare_local(
+  resolution: mut Resolution,
+  scope: mut Scope,
+  name: syntax.Node[syntax.Name],
+  kind: front_diagnostics.BindingKind = front_diagnostics.BindingKind.Local,
+)
+  uses Panic
+{
+  mut resolution.set_target(name, Target.Binding)
+  mut scope.bind_value(name.syntax.text, binding: ValueBinding.ValueLocal(name.id), kind: kind)
+}
+
+fn declare_locals(
+  resolution: mut Resolution,
+  scope: mut Scope,
+  bound: List[syntax.Node[syntax.Name]],
+  kind: front_diagnostics.BindingKind = front_diagnostics.BindingKind.Local,
+)
+  uses Panic
+{
+  var seen: Set[String] = Set.with_capacity(bound.length())
+  for name in bound {
+    if bound.length() > 1 && !mut seen.insert_new(name.syntax.text.copy()) {
+      mut resolution.report_shadowing(name, existing: kind)
+    }
+    declare_local(mut resolution, mut scope, name, kind)
+  }
+}
+
+fn bind_pattern(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  pattern: syntax.Node[syntax.Pattern],
+)
+  uses Panic
+{
+  var bound: List[syntax.Node[syntax.Name]] = []
+  resolve_pattern(file_scope, mut resolution, mut scope, mut bound, pattern)
+  declare_locals(mut resolution, mut scope, bound)
+}
+
+fn resolve_pattern(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  bound: mut List[syntax.Node[syntax.Name]],
+  pattern: syntax.Node[syntax.Pattern],
+)
+  uses Panic
+{
+  match pattern.syntax {
+    Wildcard => {}
+    Binding(name) => mut bound.push(name.copy())
+    QualifiedConstant(constant) => resolve_qualified_constant(file_scope, mut resolution, scope, constant)
+    Literal(literal) => resolve_literal_pattern(file_scope, mut resolution, mut scope, literal)
+    PatternRange(start, stop, ..) => {
+      resolve_range_end(file_scope, mut resolution, mut scope, start)
+      resolve_range_end(file_scope, mut resolution, mut scope, stop)
+    }
+    Variant(fields: Some(field_list), ..) | Record(fields: field_list) => {
+      for field in field_list {
+        if field.syntax is NamedField(pattern: inner, ..) | Field(inner) {
+          resolve_pattern(file_scope, mut resolution, mut scope, mut bound, inner)
+        }
+      }
+    }
+    Variant(fields: None, ..) => {}
+    Tuple(patterns) => {
+      for inner in patterns {
+        resolve_pattern(file_scope, mut resolution, mut scope, mut bound, inner)
+      }
+    }
+    Alternatives(alternatives) => resolve_alternatives(file_scope, mut resolution, mut scope, mut bound, alternatives)
+  }
+}
+
+fn count_names(bound_names: List[syntax.Node[syntax.Name]]) -> Map[String, UInt64]
+  uses Panic
+{
+  var counts: Map[String, UInt64] = Map.with_capacity(bound_names.length())
+  for name in bound_names {
+    let count = match counts.get(name.syntax.text) {
+      Some(existing) => existing
+      None => 0
+    }
+    mut counts.insert(name.syntax.text.copy(), count + 1)
+  }
+  counts
+}
+
+fn binds_same_names(first_counts: Map[String, UInt64], bound_names: List[syntax.Node[syntax.Name]]) -> Bool
+  uses Panic
+{
+  let counts = count_names(bound_names)
+  if counts.length() != first_counts.length() {
+    return false
+  }
+  for name, count in counts {
+    match first_counts.get(name) {
+      Some(first_count) if first_count == count => {}
+      _ => return false
+    }
+  }
+  true
+}
+
+fn sort_name_texts(bound_names: List[syntax.Node[syntax.Name]]) -> List[String] {
+  bound_names.map(fn(name) { name.syntax.text.copy() }).sorted()
+}
+
+fn resolve_alternatives(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  bound: mut List[syntax.Node[syntax.Name]],
+  alternatives: List[syntax.Node[syntax.Pattern]],
+)
+  uses Panic
+{
+  if alternatives.is_empty() {
+    return
+  }
+  var first_names: List[syntax.Node[syntax.Name]] = []
+  resolve_pattern(file_scope, mut resolution, mut scope, mut first_names, alternatives[0])
+  let first_counts = count_names(first_names)
+  var first_bindings: Map[String, source.NodeId] = Map.with_capacity(first_names.length())
+  for name in first_names {
+    if !first_bindings.contains(name.syntax.text) {
+      mut first_bindings.insert(name.syntax.text.copy(), name.id)
+    }
+  }
+  for alternative in alternatives[1..] {
+    var alternative_names: List[syntax.Node[syntax.Name]] = []
+    resolve_pattern(file_scope, mut resolution, mut scope, mut alternative_names, alternative)
+    if !binds_same_names(first_counts, alternative_names) {
+      mut resolution.report(
+        front_diagnostics.ResolveDiagnostic.AlternativeBindings(
+          alternative: alternative.id,
+          first: sort_name_texts(first_names),
+          current: sort_name_texts(alternative_names),
+        ),
+      )
+    } else {
+      for name in alternative_names {
+        if first_bindings.get(name.syntax.text) is Some(first_binding) {
+          mut resolution.set_target(name, Target.Local(first_binding))
+        }
+      }
+    }
+  }
+  mut bound.append(own first_names)
+}
+
+fn resolve_literal_pattern(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  literal: syntax.Literal,
+)
+  uses Panic
+{
+  match literal {
+    LiteralString(string_literal) => resolve_string_literal(file_scope, mut resolution, mut scope, string_literal)
+    LiteralInteger(..) | LiteralTrue | LiteralFalse => {}
+  }
+}
+
+fn resolve_qualified_constant(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: Scope,
+  constant: syntax.Constant,
+)
+  uses Panic
+{
+  match constant {
+    ModuleConstant(modules, name: last) =>
+      resolve_written_path(
+        file_scope,
+        mut resolution,
+        first: modules[0],
+        rest: modules[1..],
+        last: last,
+        expects_type: false,
+      )
+    TypeConstant(owner, ..) => resolve_type_name(file_scope, mut resolution, scope, name_path: owner)
+  }
+}
+
+fn resolve_range_end(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  range_end: syntax.Node[syntax.RangeEnd],
+)
+  uses Panic
+{
+  match range_end.syntax {
+    EndLiteral(literal) => resolve_literal_pattern(file_scope, mut resolution, mut scope, literal)
+    EndConstant(constant) => resolve_qualified_constant(file_scope, mut resolution, scope, constant)
+  }
+}
+
+fn resolve_block(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  block: syntax.Node[syntax.Block],
+)
+  uses Panic
+{
+  let mark = scope.mark()
+  for statement in block.syntax.statements {
+    resolve_statement(file_scope, mut resolution, mut scope, statement)
+  }
+  mut scope.restore(mark)
+}
+
+fn resolve_statement(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  statement: syntax.Node[syntax.Statement],
+)
+  uses Panic
+{
+  match statement.syntax {
+    Let(pattern, annotation, value, else_block, ..) => {
+      if annotation is Some(type_expression) {
+        resolve_type_expression(file_scope, mut resolution, mut scope, type_expression)
+      }
+      resolve_expression(file_scope, mut resolution, mut scope, value)
+      if else_block is Some(block) {
+        resolve_block(file_scope, mut resolution, mut scope, block)
+      }
+      bind_pattern(file_scope, mut resolution, mut scope, pattern)
+    }
+    Expression(value) => resolve_expression(file_scope, mut resolution, mut scope, value)
+    Assignment(target, value, ..) => {
+      resolve_expression(file_scope, mut resolution, mut scope, target)
+      resolve_expression(file_scope, mut resolution, mut scope, value)
+    }
+    For(pattern, annotation, iterable, clauses, body, ..) => {
+      if annotation is Some(type_expression) {
+        resolve_type_expression(file_scope, mut resolution, mut scope, type_expression)
+      }
+      resolve_expression(file_scope, mut resolution, mut scope, iterable)
+      let mark = scope.mark()
+      var bound: List[syntax.Node[syntax.Name]] = []
+      resolve_pattern(file_scope, mut resolution, mut scope, mut bound, pattern)
+      declare_locals(mut resolution, mut scope, bound)
+      if iterable.syntax is Range(start: Some(_), stop: Some(_), ..) {
+        resolve_loop_clauses(file_scope, mut resolution, mut scope, clauses, names_visited: true)
+      } else {
+        let pattern_bindings = mut scope.suspend(mark)
+        for name in bound {
+          mut scope.bind_loop_element(name.syntax.text)
+        }
+        resolve_loop_clauses(file_scope, mut resolution, mut scope, clauses, names_visited: true)
+        mut scope.restore(mark)
+        mut scope.resume(own pattern_bindings)
+      }
+      resolve_block(file_scope, mut resolution, mut scope, body)
+      mut scope.restore(mark)
+    }
+    While(condition, clauses, body) => {
+      let mark = scope.mark()
+      resolve_condition(file_scope, mut resolution, mut scope, condition)
+      let condition_bindings = mut scope.suspend(mark)
+      resolve_loop_clauses(file_scope, mut resolution, mut scope, clauses, names_visited: false)
+      mut scope.resume(own condition_bindings)
+      resolve_block(file_scope, mut resolution, mut scope, body)
+      mut scope.restore(mark)
+    }
+    Concurrent(body) => resolve_concurrent(file_scope, mut resolution, mut scope, body)
+    Proof(body) => {
+      let mark = mut scope.enter_specification(inside_specification())
+      resolve_block(file_scope, mut resolution, mut scope, body)
+      mut scope.restore(mark)
+    }
+    Assert(value, ..) => resolve_expression(file_scope, mut resolution, mut scope, value)
+  }
+}
+
+fn resolve_concurrent(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  body: syntax.Node[syntax.Block],
+)
+  uses Panic
+{
+  var added: List[ScopeEntry] = []
+  var added_names: Set[String] = Set.with_capacity(0)
+  for branch in body.syntax.statements {
+    let mark = scope.mark()
+    resolve_statement(file_scope, mut resolution, mut scope, branch)
+    let bindings = mut scope.suspend(mark)
+    for binding in own bindings {
+      if mut added_names.insert_new(binding.name.copy()) {
+        mut added.push(own binding)
+      } else {
+        mut resolution.report(
+          front_diagnostics.ResolveDiagnostic.ShadowedInBranch(branch: branch.id, written: own binding.name),
+        )
+      }
+    }
+  }
+  mut scope.resume(own added)
+}
+
+fn find_shadowed_type(
+  file_scope: FileScope,
+  types: Map[String, Target],
+  text: String,
+) -> Option[front_diagnostics.BindingKind] {
+  if types.contains(text) {
+    return Some(front_diagnostics.BindingKind.GenericParameterHere)
+  }
+  match file_scope.symbols.find_entry(file_scope.module_path, name: text) {
+    Some(item) if names.is_type_kind(item.kind) =>
+      Some(front_diagnostics.BindingKind.ModuleDefinition(names.convert_named(item.kind)))
+    _ => if is_prelude_name(text) { Some(front_diagnostics.BindingKind.PreludeName) } else { None }
+  }
+}
+
+fn declare_type(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  name: syntax.Node[syntax.Name],
+  target: own Target,
+)
+  uses Panic
+{
+  if find_shadowed_type(file_scope, scope.types, name.syntax.text) is Some(existing) {
+    mut resolution.report_shadowing(name, existing)
+  }
+  mut resolution.set_target(name, Target.Binding)
+  mut scope.types.insert(name.syntax.text.copy(), own target)
+}
+
+fn declare_capability_parameters(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  owner: names.DefinitionId,
+  parameters: List[syntax.Node[syntax.Parameter]],
+  output: Option[syntax.Node[syntax.TypeExpression]],
+  clauses: List[syntax.Node[syntax.Clause]],
+) {
+  let constrained = names.collect_constrained_capabilities(parameters, output)
+  var used: List[syntax.Node[syntax.Name]] = []
+  names.collect_used_generic_capabilities(clauses, output: mut used)
+  var constrained_names: Set[String] = Set.with_capacity(constrained.length())
+  for name in constrained {
+    mut constrained_names.insert(name.syntax.text.copy())
+  }
+  for name in used {
+    if !constrained_names.contains(name.syntax.text) {
+      mut resolution.report(
+        front_diagnostics.ResolveDiagnostic.UnconstrainedCapabilityParameter(
+          name: name.id,
+          written: name.syntax.text.copy(),
+        ),
+      )
+    }
+  }
+  var declared: Map[String, CapabilityParameterEntry] = Map.with_capacity(0)
+  for parameter_index, name in names.deduplicate_capability_names(constrained, used).enumerate() {
+    let entry = match find_shadowed_type(file_scope, scope.types, name.syntax.text) {
+      Some(existing) => {
+        mut resolution.report_shadowing(name, existing)
+        CapabilityParameterEntry.Shadowing
+      }
+      None =>
+        CapabilityParameterEntry.Declared(
+          names.GenericParameter(owner, slot: names.GenericParameterSlot.Capability(index: parameter_index)),
+        )
+    }
+    mut declared.insert(name.syntax.text.copy(), entry)
+  }
+  scope.capability_parameters = own declared
+}
+
+fn resolve_generics(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  owner: names.DefinitionId,
+  generics: List[syntax.Node[syntax.GenericParameter]],
+  start_index: UInt64 = 0,
+)
+  uses Panic
+{
+  for offset, generic in generics.enumerate() {
+    let parameter = names.GenericParameter(owner, slot: names.GenericParameterSlot.Generic(index: start_index + offset))
+    match generic.syntax {
+      TypeParameter(name, ..) =>
+        declare_type(file_scope, mut resolution, mut scope, name, target: Target.TypeParameter(parameter))
+      ValueParameter(name, ..) =>
+        declare_signature_value(
+          mut resolution,
+          mut scope,
+          name,
+          binding: ValueBinding.ValueGeneric(parameter),
+          kind: front_diagnostics.BindingKind.GenericParameter,
+        )
+    }
+  }
+  for generic in generics {
+    match generic.syntax {
+      TypeParameter(bounds, ..) => {
+        for bound in bounds {
+          resolve_path_type(file_scope, mut resolution, mut scope, bound)
+        }
+      }
+      ValueParameter(type, ..) => resolve_type_expression(file_scope, mut resolution, mut scope, type)
+    }
+  }
+}
+
+fn resolve_parameters(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  parameters: List[syntax.Node[syntax.Parameter]],
+)
+  uses Panic
+{
+  for parameter in parameters {
+    if parameter.syntax is NamedParameter(name, type, default, ..) {
+      resolve_type_expression(file_scope, mut resolution, mut scope, type)
+      if default is Some(default_value) {
+        resolve_expression(file_scope, mut resolution, mut scope, default_value)
+      }
+      declare_signature_value(
+        mut resolution,
+        mut scope,
+        name,
+        binding: ValueBinding.ValueLocal(name.id),
+        kind: front_diagnostics.BindingKind.Parameter,
+      )
+    }
+  }
+}
+
+fn type_contains_mut(written: syntax.Node[syntax.TypeExpression]) -> Bool {
+  match written.syntax {
+    MutType(_) => true
+    ViewType(inner) => type_contains_mut(inner)
+    PathType(path_type) => path_type.syntax.arguments.any(fn(argument) {
+      match argument {
+        TypeArgument(type) | Constraint(value: type, ..) => type_contains_mut(type)
+        Count(_) | CountName(_) => false
+      }
+    })
+    TupleType(elements) => elements.any(fn(element) { type_contains_mut(element) })
+    FunctionType(_) | SelfType(_) | Associated(..) => false
+  }
+}
+
+fn resolve_head(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  owner: names.DefinitionId,
+  name: syntax.DefinitionName,
+)
+  uses Panic
+{
+  if name is MemberName(head, ..) {
+    resolve_type_name(file_scope, mut resolution, scope, name_path: head.syntax.path)
+    resolve_generics(file_scope, mut resolution, mut scope, owner, head.syntax.generics)
+  }
+}
+
+fn resolve_signature(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  owner: names.DefinitionId,
+  signature: syntax.Signature,
+)
+  uses Panic
+{
+  resolve_generics(
+    file_scope,
+    mut resolution,
+    mut scope,
+    owner,
+    signature.generics,
+    start_index: names.count_owner_generics(signature.name),
+  )
+  declare_capability_parameters(
+    file_scope,
+    mut resolution,
+    mut scope,
+    owner,
+    parameters: signature.parameters,
+    output: signature.output,
+    clauses: signature.clauses,
+  )
+  resolve_parameters(file_scope, mut resolution, mut scope, signature.parameters)
+  var returns_mut = false
+  if signature.output is Some(annotation) {
+    resolve_type_expression(file_scope, mut resolution, mut scope, annotation)
+    returns_mut = type_contains_mut(annotation)
+  }
+  resolve_clauses(file_scope, mut resolution, mut scope, signature.clauses, returns_mut)
+}
+
+fn resolve_fields(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  fields: List[syntax.Node[syntax.Field]],
+)
+  uses Panic
+{
+  for field in fields {
+    resolve_type_expression(file_scope, mut resolution, mut scope, field.syntax.type)
+    if field.syntax.default is Some(default_value) {
+      resolve_expression(file_scope, mut resolution, mut scope, default_value)
+    }
+  }
+}
+
+fn resolve_impl_header(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  scope: mut Scope,
+  owner: names.DefinitionId,
+  implementing_type: syntax.Node[syntax.TypeHead],
+  implemented: syntax.Node[syntax.PathType],
+)
+  uses Panic
+{
+  resolve_type_name(file_scope, mut resolution, scope, name_path: implementing_type.syntax.path)
+  resolve_generics(file_scope, mut resolution, mut scope, owner, implementing_type.syntax.generics)
+  resolve_path_type(file_scope, mut resolution, mut scope, implemented)
+}
+
+fn inherit_container_generics(
+  scope: mut Scope,
+  owner: names.DefinitionId,
+  generics: List[names.GenericParameterInfo],
+) {
+  for index, generic in generics.enumerate() {
+    let parameter = names.GenericParameter(owner, slot: names.GenericParameterSlot.Generic(index))
+    match generic.kind {
+      TypeKind => mut scope.types.insert(generic.name.copy(), Target.TypeParameter(parameter))
+      ValueKind =>
+        mut scope.bind_value(
+          generic.name,
+          binding: ValueBinding.ValueGeneric(parameter),
+          kind: front_diagnostics.BindingKind.GenericParameter,
+        )
+    }
+  }
+}
+
+fn bind_law_parameters(
+  file_scope: FileScope,
+  scope: mut Scope,
+  container: Option[names.DefinitionId],
+  law: syntax.Node[syntax.Name],
+)
+  uses Panic
+{
+  let Some(container_id) = container else {
+    return
+  }
+  let Impl(trait_reference, ..) = file_scope.declarations.read_path(container_id) else {
+    return
+  }
+  let Some(trait_definition) = file_scope.declarations.find_id(trait_reference.path) else {
+    return
+  }
+  let Some(law_parameters) = file_scope.declarations.find_law_parameters(trait_definition, law.syntax.text) else {
+    return
+  }
+  for index, law_parameter in law_parameters.enumerate() {
+    mut scope.bind_value(
+      law_parameter,
+      binding: ValueBinding.ValueLawParameter(index),
+      kind: front_diagnostics.BindingKind.LawParameter,
+    )
+  }
+}
+
+fn walk_definition(
+  file_scope: FileScope,
+  resolution: mut Resolution,
+  definition_id: names.DefinitionId,
+  container: Option[names.DefinitionId],
+  definition: syntax.Node[syntax.Definition],
+)
+  uses Panic
+{
+  var scope = Scope.empty()
+  if container is Some(container_id) {
+    if file_scope.declarations.generic_parameters.get(container_id) is Some(generics) {
+      inherit_container_generics(mut scope, owner: file_scope.declarations.find_original(container_id), generics: generics)
+    }
+  }
+  match definition.syntax {
+    Function(definition: function_definition, ..) => {
+      resolve_head(
+        file_scope,
+        mut resolution,
+        mut scope,
+        owner: definition_id,
+        name: function_definition.signature.name,
+      )
+      resolve_signature(
+        file_scope,
+        mut resolution,
+        mut scope,
+        owner: definition_id,
+        signature: function_definition.signature,
+      )
+      resolve_block(file_scope, mut resolution, mut scope, function_definition.body)
+    }
+    MethodDeclaration(signature) =>
+      resolve_signature(file_scope, mut resolution, mut scope, owner: definition_id, signature: signature)
+    TypeDefinition(generics, body, clauses, ..) => {
+      resolve_generics(file_scope, mut resolution, mut scope, owner: definition_id, generics: generics)
+      match body {
+        Fields(fields) => resolve_fields(file_scope, mut resolution, mut scope, fields)
+        Variants(variants) => {
+          for variant in variants {
+            if variant.syntax.fields is Some(fields) {
+              resolve_fields(file_scope, mut resolution, mut scope, fields)
+            }
+          }
+        }
+        TypeTodo => {}
+      }
+      for clause in clauses {
+        if clause.syntax is Derives(traits) {
+          for path_type in traits {
+            resolve_path_type(file_scope, mut resolution, mut scope, path_type)
+          }
+        }
+      }
+      let _ = mut scope.enter_specification(inside_specification())
+      if body is Fields(fields) {
+        for field in fields {
+          let field_name = field.syntax.name.syntax.text
+          mut scope.bind_value(
+            field_name,
+            binding: ValueBinding.ValueField(field_name.copy()),
+            kind: front_diagnostics.BindingKind.Field,
+          )
+        }
+      }
+      for clause in clauses {
+        if clause.syntax is TypeInvariant(value) | Potential(value) {
+          resolve_expression(file_scope, mut resolution, mut scope, value)
+        }
+      }
+    }
+    Trait(generics, supertraits, members, ..) => {
+      resolve_generics(file_scope, mut resolution, mut scope, owner: definition_id, generics: generics)
+      for supertrait in supertraits {
+        resolve_path_type(file_scope, mut resolution, mut scope, supertrait)
+      }
+      for member in members {
+        match member.syntax {
+          AssociatedType(bounds, ..) => {
+            for bound in bounds {
+              resolve_path_type(file_scope, mut resolution, mut scope, bound)
+            }
+          }
+          Law(law_definition) => {
+            let mark = mut scope.enter_specification(inside_specification())
+            resolve_parameters(file_scope, mut resolution, mut scope, law_definition.parameters)
+            for premise in law_definition.requires {
+              resolve_expression(file_scope, mut resolution, mut scope, premise)
+            }
+            resolve_block(file_scope, mut resolution, mut scope, law_definition.body)
+            mut scope.restore(mark)
+          }
+          AssociatedCapability(_) | Method(..) => {}
+        }
+      }
+    }
+    Impl(trait, type, members, ..) => {
+      resolve_impl_header(
+        file_scope,
+        mut resolution,
+        mut scope,
+        owner: definition_id,
+        implementing_type: type,
+        implemented: trait,
+      )
+      for member in members {
+        match member.syntax {
+          AssociatedDefinition(definition: type_expression, ..) =>
+            resolve_type_expression(file_scope, mut resolution, mut scope, type_expression)
+          CapabilityDefinition(capabilities: capability_uses, ..) => {
+            for capability_use in capability_uses {
+              resolve_capability_use(file_scope, mut resolution, mut scope, capability_use)
+            }
+          }
+          Method(..) | LawProof(..) => {}
+        }
+      }
+    }
+    CapabilityImpl(capability, type, uses, ..) => {
+      resolve_impl_header(
+        file_scope,
+        mut resolution,
+        mut scope,
+        owner: definition_id,
+        implementing_type: type,
+        implemented: capability,
+      )
+      resolve_capability_references(file_scope, mut resolution, mut scope, uses)
+    }
+    Capability(..) => {}
+    Constant(name, type, value, ..) => {
+      resolve_head(file_scope, mut resolution, mut scope, owner: definition_id, name: name)
+      resolve_type_expression(file_scope, mut resolution, mut scope, type)
+      resolve_expression(file_scope, mut resolution, mut scope, value)
+    }
+    Test(uses, body, ..) => {
+      resolve_capability_references(file_scope, mut resolution, mut scope, uses)
+      resolve_block(file_scope, mut resolution, mut scope, body)
+    }
+    TestProvide(provided, runner, uses, body) => {
+      resolve_capability_references(file_scope, mut resolution, mut scope, provided)
+      resolve_capability_references(file_scope, mut resolution, mut scope, uses)
+      declare_local(mut resolution, mut scope, runner, kind: front_diagnostics.BindingKind.Parameter)
+      resolve_block(file_scope, mut resolution, mut scope, body)
+    }
+    Theorem(generics, parameters, clauses, body, ..) => {
+      let _ = mut scope.enter_specification(inside_specification())
+      resolve_generics(file_scope, mut resolution, mut scope, owner: definition_id, generics: generics)
+      declare_capability_parameters(
+        file_scope,
+        mut resolution,
+        mut scope,
+        owner: definition_id,
+        parameters: parameters,
+        output: None,
+        clauses: clauses,
+      )
+      resolve_parameters(file_scope, mut resolution, mut scope, parameters)
+      resolve_clauses(file_scope, mut resolution, mut scope, clauses)
+      resolve_block(file_scope, mut resolution, mut scope, body)
+    }
+    LawProof(law, body) => {
+      let _ = mut scope.enter_specification(inside_specification())
+      bind_law_parameters(file_scope, mut scope, container, law)
+      resolve_block(file_scope, mut resolution, mut scope, body)
+    }
+  }
+}

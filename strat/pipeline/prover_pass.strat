@@ -1,0 +1,587 @@
+use database
+use evaluator
+use mir.mir
+use packages.project_diagnostics
+use prover.call_edges
+use prover.core
+use prover.diagnostics
+use prover.ir
+use prover.lowering
+use prover.reachable
+use prover.size_change
+use prover.solver
+use standard.sqlite
+use standard.tasks
+use standard_library.intrinsic
+use type_checker.core as type_core
+use type_checker.interface
+use type_checker.names
+
+let channel_depth_per_worker: UInt64 = 2
+
+type ProofClosure(
+  core_table: type_core.CoreTable,
+  graph: reachable.DependencyGraph,
+  disjoint_pairs: Map[names.DefinitionId, List[type_core.DisjointPair]],
+  evaluations: List[ir.Evaluation],
+)
+
+fn list_proof_roots(
+  declaration_table: names.DeclarationTable,
+  checked_ids: List[names.DefinitionId],
+) -> List[names.DefinitionId] {
+  var roots = checked_ids.copy()
+  mut roots.append(intrinsic.operations().filter_map(fn(operation) { declaration_table.find_intrinsic_contract(operation) }))
+  roots
+}
+
+public opaque type ProofAnalysis(
+  file_table: view names.FileTable,
+  declaration_table: view names.DeclarationTable,
+  default_table: view names.DefaultTable,
+  closure: view ProofClosure,
+  mir_table: view mir.MirTable,
+  model: lowering.ProgramModel,
+  termination: lowering.TerminationAnalysis,
+  definition_ids: view List[names.DefinitionId],
+)
+
+fn prepare_proof_analysis(
+  interface_table: view interface.InterfaceTable,
+  file_table: view names.FileTable,
+  declaration_table: view names.DeclarationTable,
+  member_table: view names.MemberTable,
+  default_table: view names.DefaultTable,
+  mir_table: view mir.MirTable,
+  closure: view ProofClosure,
+  definition_ids: view List[names.DefinitionId],
+  report_progress: (fn(Progress) uses generic Granted),
+  ghost_programs: own Map[names.DefinitionId, lowering.GhostProgram],
+  evaluation_step_limit: UInt64 = evaluator.default_step_limit,
+) -> Result[ProofAnalysis, String]
+  uses Environment, Panic, RunForever, generic Granted
+  views interface_table, file_table, declaration_table, member_table, default_table, mir_table, closure, definition_ids
+{
+  let runs = run_evaluation_pass(
+    interface_table,
+    declaration_table,
+    member_table,
+    default_table,
+    mir_table,
+    closure.evaluations,
+    report_progress,
+    evaluation_step_limit: evaluation_step_limit,
+  )?
+  report_progress(Progress.Activity(text: "grouping recursion and deciding termination"))
+  let model = lowering.build_program_model(
+    interface_table,
+    declaration_table,
+    member_table,
+    closure.core_table,
+    closure.graph,
+    runs: own runs,
+    ghost_programs: own ghost_programs,
+  )
+  let termination = lowering.analyze_termination(model, definitions: definition_ids)
+  Ok(ProofAnalysis(file_table, declaration_table, default_table, closure, mir_table, own model, own termination, definition_ids))
+}
+
+public type ProofNode(holes: List[project_diagnostics.Located], relied_on: List[names.DefinitionId])
+
+public type ProofGraph(nodes: Map[names.DefinitionId, ProofNode])
+  derives Default
+
+public type Proved(reported: List[Reported], proof_graph: ProofGraph)
+
+fn locate_hole(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  hole: ir.Hole,
+) -> project_diagnostics.Located
+  uses Panic
+{
+  let program_file = file_table.read_file_of(declaration_table, hole.definition_id)
+  let position = program_file.file_source.compute_line_column(file_table.locate(hole.definition_id, hole.origin.node()).start)
+  project_diagnostics.Located(path: program_file.file_source.path.copy(), line: position.line, column: position.column)
+}
+
+fn list_relied_on(graph: reachable.DependencyGraph, definition_id: names.DefinitionId) -> List[names.DefinitionId] {
+  var relied_nodes: List[names.DefinitionId] = []
+  if graph.node_indices.get(definition_id) is Some(index) && graph.relied_on.get(index) is Some(targets) {
+    for target in targets {
+      if graph.nodes.get(target) is Some(relied_node) {
+        mut relied_nodes.push(relied_node)
+      }
+    }
+  }
+  relied_nodes
+}
+
+type DefinitionOutcome(index: UInt64, report: Result[core.ProofReport, String])
+
+type ProvedDefinition(
+  definition_id: names.DefinitionId,
+  passed: Bool,
+  holes: List[ir.Hole],
+  relied_on: List[names.DefinitionId],
+  has_cost_clauses: Bool,
+  proven_comparisons: List[size_change.Comparison],
+)
+
+type ProverPassOutput(
+  reported: List[Reported],
+  definitions: List[ProvedDefinition],
+  graph: reachable.DependencyGraph,
+  evaluations: List[ir.Evaluation],
+)
+
+fn record_proof_report(
+  reported: mut List[Reported],
+  proof_graph: mut ProofGraph,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  graph: reachable.DependencyGraph,
+  definition_id: names.DefinitionId,
+  has_cost_clauses: Bool,
+  proof_report: own core.ProofReport,
+) -> ProvedDefinition
+  uses Panic
+{
+  let passed = proof_report.failures.is_empty()
+  for failure in proof_report.failures {
+    let description = diagnostics.describe(declaration_table, definition_id, failure)
+    report_description(
+      mut reported,
+      file_table,
+      declaration_table,
+      definition_id,
+      description,
+      pass: Pass.Proving,
+    )
+  }
+  let holes = proof_report.holes.map(fn(hole) { locate_hole(file_table, declaration_table, hole) })
+  let relied_nodes = list_relied_on(graph, definition_id)
+  mut proof_graph.nodes.insert(
+    definition_id,
+    ProofNode(
+      own holes,
+      relied_on: relied_nodes.copy(),
+    ),
+  )
+  ProvedDefinition(
+    definition_id,
+    passed,
+    holes: own proof_report.holes,
+    relied_on: own relied_nodes,
+    has_cost_clauses,
+    proven_comparisons: own proof_report.proven_comparisons,
+  )
+}
+
+fn run_prover_pass(
+  interface_table: interface.InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  mir_table: mir.MirTable,
+  proof_closure: own ProofClosure,
+  ghost_programs: own Map[names.DefinitionId, lowering.GhostProgram],
+  definition_ids: List[names.DefinitionId],
+  stored_comparisons: own Map[names.DefinitionId, List[size_change.Comparison]],
+  proof_graph: mut ProofGraph,
+  report_progress: (fn(Progress) uses generic Granted),
+  evaluation_step_limit: UInt64 = evaluator.default_step_limit,
+) -> Result[ProverPassOutput, String]
+  uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
+{
+  var reported: List[Reported] = []
+  let analysis = prepare_proof_analysis(
+    interface_table,
+    file_table,
+    declaration_table,
+    member_table,
+    default_table,
+    mir_table,
+    proof_closure,
+    definition_ids,
+    report_progress,
+    ghost_programs: own ghost_programs,
+    evaluation_step_limit: evaluation_step_limit,
+  )?
+  let total = definition_ids.length()
+  var proof_reports: List[core.ProofReport] = List.with_capacity(total)
+  if total <= 1 || solver.SolveProof.worker_count() <= 1 {
+    for index in 0..total {
+      report_progress(Progress.Step(activity: "proving", completed: index, total: total))
+      let definition_id = definition_ids[index]
+      let proof_report = core.prove_definition(fn(selection) { analysis.lower_definition(definition_id, selection) })?
+      mut proof_reports.push(own proof_report)
+    }
+    if total > 0 {
+      report_progress(Progress.Step(activity: "proving", completed: total, total: total))
+    }
+  } else {
+    let worker_count = solver.SolveProof.worker_count().min(total)
+    let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
+    let outcomes = tasks.Channel[DefinitionOutcome].new(capacity: worker_count * channel_depth_per_worker)
+    var reports: List[Option[Result[core.ProofReport, String]]] = List.with_capacity(total)
+    for index in 0..total
+      invariant reports.length() == index
+    {
+      mut reports.push(None)
+    }
+    var worker_slots: List[UInt64] = List.with_capacity(worker_count)
+    for worker in 0..worker_count {
+      mut worker_slots.push(worker)
+    }
+    report_progress(Progress.Step(activity: "proving", completed: 0, total: total))
+    concurrent {
+      {
+        concurrent for _ in worker_slots {
+          while true {
+            let index = next_index.update(fn(cursor: mut UInt64) {
+              let claimed = cursor
+              if cursor < total {
+                cursor = cursor + 1
+              }
+              claimed
+            })
+            if index >= total {
+              break
+            }
+            let definition_id = definition_ids[index]
+            let proof_report = core.prove_definition(fn(selection) { analysis.lower_definition(definition_id, selection) })
+            if outcomes.send(DefinitionOutcome(index: index, report: own proof_report)) is Err(_) {
+              Panic.crash("Prover pass: the channel of proof reports closed while definition ${index} was proving")
+            }
+          }
+        }
+        outcomes.close()
+      }
+      {
+        var completed: UInt64 = 0
+        while outcomes.receive() is Some(outcome)
+          invariant reports.length() == total
+        {
+          reports[outcome.index] = Some(own outcome.report)
+          completed += 1
+          report_progress(Progress.Step(activity: "proving", completed: completed, total: total))
+        }
+      }
+    }
+    for slot in own reports {
+      match own slot {
+        Some(Ok(report)) => mut proof_reports.push(own report)
+        Some(Err(message)) => return Err(own message)
+        None => Panic.crash("Prover pass: definition ${proof_reports.length()} of ${total} has no proof report")
+      }
+    }
+  }
+  var comparisons = own stored_comparisons
+  for definition_id, proof_report in definition_ids.zip(proof_reports) {
+    if !proof_report.proven_comparisons.is_empty() {
+      mut comparisons.insert(definition_id, proof_report.proven_comparisons.copy())
+    }
+  }
+  var termination_failures = lowering.list_termination_failures(
+    analysis.model,
+    analysis: own analysis.termination,
+    definitions: definition_ids,
+    comparisons: comparisons,
+  )
+  var definitions: List[ProvedDefinition] = List.with_capacity(total)
+  for report in own proof_reports {
+    let definition_id = definition_ids[definitions.length()]
+    var completed = own report
+    if mut termination_failures.take(definition_id) is Some(failures) {
+      mut completed.failures.append(own failures)
+    }
+    mut definitions.push(
+      record_proof_report(
+        mut reported,
+        mut proof_graph,
+        file_table,
+        declaration_table,
+        proof_closure.graph,
+        definition_id,
+        has_cost_clauses: call_edges.has_cost_clauses(proof_closure.core_table, definition_id),
+        proof_report: own completed,
+      ),
+    )
+  }
+  report_progress(Progress.StageEnded)
+  Ok(ProverPassOutput(own reported, own definitions, graph: own proof_closure.graph, evaluations: own proof_closure.evaluations))
+}
+
+public type DefinitionProof(definition_id: names.DefinitionId, states: List[core.ProofState])
+
+public opaque type PreparedProof(
+  interface_table: interface.InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  mir_table: mir.MirTable,
+  closure: ProofClosure,
+  definition_ids: List[names.DefinitionId],
+)
+
+public fn prepare_proof(
+  interface_table: own interface.InterfaceTable,
+  symbol_table: own names.SymbolTable,
+  file_table: own names.FileTable,
+  declaration_table: own names.DeclarationTable,
+  member_table: own names.MemberTable,
+  default_table: own names.DefaultTable,
+  impl_table: own names.ImplTable,
+  mir_table: own mir.MirTable,
+  core_table: own type_core.CoreTable,
+  disjoint_pairs: own Map[names.DefinitionId, List[type_core.DisjointPair]],
+  store: mut database.Store,
+  session: DatabaseSession,
+  definition_ids: List[names.DefinitionId],
+) -> Result[PreparedProof, sqlite.Error]
+  uses Panic, RunForever
+{
+  var proof_interface_table = own interface_table
+  var proof_symbol_table = own symbol_table
+  var proof_file_table = own file_table
+  var proof_declaration_table = own declaration_table
+  var proof_member_table = own member_table
+  var proof_default_table = own default_table
+  var proof_impl_table = own impl_table
+  var proof_mir_table = own mir_table
+  let closure = prepare_proof_closure_in_database(
+    mut proof_interface_table,
+    mut proof_symbol_table,
+    mut proof_file_table,
+    mut proof_declaration_table,
+    mut proof_member_table,
+    mut proof_default_table,
+    mut proof_impl_table,
+    mut proof_mir_table,
+    own core_table,
+    own disjoint_pairs,
+    mut store,
+    session,
+    root_ids: definition_ids,
+  )?
+  Ok(
+    PreparedProof(
+      interface_table: own proof_interface_table,
+      file_table: own proof_file_table,
+      declaration_table: own proof_declaration_table,
+      member_table: own proof_member_table,
+      default_table: own proof_default_table,
+      mir_table: own proof_mir_table,
+      own closure,
+      definition_ids: definition_ids.copy(),
+    ),
+  )
+}
+
+public fn prove_prepared(
+  prepared: own PreparedProof,
+  report_progress: (fn(Progress) uses generic Granted),
+  ghost_programs: own Map[names.DefinitionId, lowering.GhostProgram] = [:],
+  evaluation_step_limit: UInt64 = evaluator.default_step_limit,
+) -> Result[Proved, String]
+  uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
+{
+  var proof_graph = ProofGraph.default()
+  let output = run_prover_pass(
+    prepared.interface_table,
+    prepared.file_table,
+    prepared.declaration_table,
+    prepared.member_table,
+    prepared.default_table,
+    prepared.mir_table,
+    own prepared.closure,
+    own ghost_programs,
+    definition_ids: prepared.definition_ids,
+    stored_comparisons: [:],
+    proof_graph: mut proof_graph,
+    report_progress: report_progress,
+    evaluation_step_limit: evaluation_step_limit,
+  )?
+  Ok(Proved(reported: own output.reported, own proof_graph))
+}
+
+public fn analyze_prepared_proof(
+  prepared: view PreparedProof,
+  report_progress: (fn(Progress) uses generic Granted),
+  ghost_programs: own Map[names.DefinitionId, lowering.GhostProgram] = [:],
+  evaluation_step_limit: UInt64 = evaluator.default_step_limit,
+) -> Result[ProofAnalysis, String]
+  uses Environment, Panic, RunForever, generic Granted
+  views prepared
+{
+  prepare_proof_analysis(
+    prepared.interface_table,
+    prepared.file_table,
+    prepared.declaration_table,
+    prepared.member_table,
+    prepared.default_table,
+    prepared.mir_table,
+    prepared.closure,
+    prepared.definition_ids,
+    report_progress,
+    ghost_programs: own ghost_programs,
+    evaluation_step_limit: evaluation_step_limit,
+  )
+}
+
+public fn ProofAnalysis.definition_ids(self) -> view List[names.DefinitionId] {
+  self.definition_ids
+}
+
+public fn ProofAnalysis.declaration_table(self) -> view names.DeclarationTable {
+  self.declaration_table
+}
+
+public fn ProofAnalysis.file_table(self) -> view names.FileTable {
+  self.file_table
+}
+
+public fn ProofAnalysis.lower_definition(
+  self,
+  definition_id: names.DefinitionId,
+  selection: ir.LawSelection = ir.LawSelection.AllCases,
+) -> ir.ProofUnit
+  uses Panic, RunForever
+{
+  lowering.lower_unit(
+    self.model,
+    self.termination,
+    self.default_table,
+    self.closure.graph,
+    self.mir_table,
+    self.closure.disjoint_pairs.get(definition_id).copy().unwrap_or([]),
+    definition_id,
+    selection,
+  )
+}
+
+public fn list_prepared_proof_states(
+  prepared: own PreparedProof,
+  report_progress: (fn(Progress) uses generic Granted),
+) -> Result[List[DefinitionProof], String]
+  uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
+{
+  let analysis = analyze_prepared_proof(prepared, report_progress)?
+  var proofs: List[DefinitionProof] = List.with_capacity(analysis.definition_ids.length())
+  for definition_id in analysis.definition_ids {
+    let states = core.list_definition_proof_states(fn(selection) { analysis.lower_definition(definition_id, selection) })?
+    mut proofs.push(DefinitionProof(definition_id: definition_id, states: own states))
+  }
+  report_progress(Progress.StageEnded)
+  Ok(own proofs)
+}
+
+public type DefinitionProofItem(definition_id: names.DefinitionId, definition_proof: core.Proof)
+
+fn count_workers() -> UInt64
+  uses Environment
+{
+  Environment.platform().processor_count.max(1)
+}
+
+fn visit_proofs(
+  analysis: ProofAnalysis,
+  report_progress: (fn(Progress) uses generic Granted),
+  visit: (fn(names.DefinitionId, own core.Proof) modifies captures uses generic Granted),
+)
+  uses Environment, Panic, RunForever, Tasks, generic Granted
+{
+  let definition_ids = analysis.definition_ids
+  let total = definition_ids.length()
+  let workers = count_workers()
+  if total <= 1 || workers <= 1 {
+    for index in 0..total {
+      report_progress(Progress.Step(activity: "generating obligations", completed: index, total: total))
+      let definition_id = definition_ids[index]
+      visit(definition_id, core.prove(analysis.lower_definition(definition_id)))
+    }
+    if total > 0 {
+      report_progress(Progress.Step(activity: "generating obligations", completed: total, total: total))
+    }
+  } else {
+    let worker_count = workers.min(total)
+    let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
+    let outcomes = tasks.Channel[DefinitionProofItem].new(capacity: worker_count * channel_depth_per_worker)
+    var worker_slots: List[UInt64] = List.with_capacity(worker_count)
+    for worker in 0..worker_count {
+      mut worker_slots.push(worker)
+    }
+    report_progress(Progress.Step(activity: "generating obligations", completed: 0, total: total))
+    concurrent {
+      {
+        concurrent for _ in worker_slots {
+          while true {
+            let index = next_index.update(fn(cursor: mut UInt64) {
+              let claimed = cursor
+              if cursor < total {
+                cursor = cursor + 1
+              }
+              claimed
+            })
+            if index >= total {
+              break
+            }
+            let definition_id = definition_ids[index]
+            let definition_proof = core.prove(analysis.lower_definition(definition_id))
+            if outcomes.send(DefinitionProofItem(definition_id: definition_id, definition_proof: own definition_proof)) is Err(_) {
+              Panic.crash("Prover pass: the channel of proofs closed while ${definition_id} was proving")
+            }
+          }
+        }
+        outcomes.close()
+      }
+      {
+        var completed: UInt64 = 0
+        while outcomes.receive() is Some(item) {
+          visit(item.definition_id, own item.definition_proof)
+          completed += 1
+          report_progress(Progress.Step(activity: "generating obligations", completed: completed, total: total))
+        }
+      }
+    }
+  }
+  report_progress(Progress.StageEnded)
+}
+
+public fn list_prepared_proofs(
+  prepared: own PreparedProof,
+  report_progress: (fn(Progress) uses generic Granted),
+) -> Result[List[DefinitionProofItem], String]
+  uses Environment, Panic, RunForever, Tasks, generic Granted
+{
+  let analysis = analyze_prepared_proof(prepared, report_progress)?
+  let definition_ids = analysis.definition_ids
+  let total = definition_ids.length()
+  var indices: Map[names.DefinitionId, UInt64] = Map.with_capacity(total)
+  var ordered: List[Option[DefinitionProofItem]] = List.with_capacity(total)
+  for index in 0..total
+    invariant ordered.length() == index
+  {
+    mut indices.insert(definition_ids[index], index)
+    mut ordered.push(None)
+  }
+  visit_proofs(
+    analysis,
+    report_progress,
+    visit: fn(definition_id, definition_proof) modifies ordered {
+      let index = indices[definition_id]
+      ordered[index] = Some(DefinitionProofItem(definition_id: definition_id, definition_proof: own definition_proof))
+    },
+  )
+  var proofs: List[DefinitionProofItem] = List.with_capacity(total)
+  for slot in own ordered {
+    match own slot {
+      Some(item) => mut proofs.push(own item)
+      None => Panic.crash("Prover pass: a definition of the closure was never proven")
+    }
+  }
+  Ok(own proofs)
+}

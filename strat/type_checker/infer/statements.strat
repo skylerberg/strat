@@ -1,0 +1,598 @@
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use syntax.walk
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.types
+
+fn expression_diverges_in_state(
+  expression_types: List[Option[types.Type]],
+  unifier: Unifier,
+  value: syntax.Node[syntax.Expression],
+) -> Bool
+  uses RunForever
+{
+  match expression_types.get(value.id.number()) {
+    Some(Some(value_type)) => resolve_type(unifier, value_type) is Never
+    _ => false
+  }
+}
+
+fn statement_diverges_in_state(
+  expression_types: List[Option[types.Type]],
+  unifier: Unifier,
+  written: syntax.Node[syntax.Statement],
+) -> Bool
+  uses RunForever
+{
+  match written.syntax {
+    Expression(value) | Let(value, ..) | Assignment(value, ..) =>
+      expression_diverges_in_state(expression_types, unifier, value)
+    While(condition, body, ..) => condition.syntax is True && !walk.contains_break(body)
+    Concurrent(body) =>
+      body.syntax.statements.any(fn(statement) { statement_diverges_in_state(expression_types, unifier, statement) })
+    _ => false
+  }
+}
+
+fn check_block_value(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  body: syntax.Node[syntax.Block],
+  expected: Option[types.Type] = None,
+) -> Result[(CheckedBlock, types.Type), Stopped]
+  uses Panic, RunForever
+{
+  let count = body.syntax.statements.length()
+  var statements: List[CheckedStatement] = List.with_capacity(count)
+  if count == 0 {
+    return Ok((CheckedBlock(statements: own statements, value: None), types.unit_type()))
+  }
+  let inner_env = env.copy() with (binds_view: false)
+  for index in 0..(count - 1) {
+    let statement = check_scoped_statement(mut state, program, inner_env, body.syntax.statements[index])?
+    mut statements.push(own statement)
+  }
+  let last = body.syntax.statements[count - 1]
+  if last.syntax is Expression(value) {
+    let output = check_expression(mut state, program, env, value, expected)?
+    return Ok((CheckedBlock(statements: own statements, value: Some(value.id)), own output))
+  }
+  mut statements.push(check_statement(mut state, program, env, last, is_last: true)?)
+  let output = if statement_diverges_in_state(state.tables.types, state.solver.unifier, last) {
+    types.Type.Never
+  } else {
+    types.unit_type()
+  }
+  Ok((CheckedBlock(statements: own statements, value: None), own output))
+}
+
+fn check_scoped_statement(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  written: syntax.Node[syntax.Statement],
+) -> Result[CheckedStatement, Stopped]
+  uses Panic, RunForever
+{
+  with_scope(
+    mut state,
+    program.interfaces,
+    env.specification,
+    core.Origin.Written(node_id: written.id),
+    fn(inner_state) { check_statement(mut inner_state, program, env, written, is_last: false) },
+  )
+}
+
+fn optional_expression_id(value: Option[syntax.Node[syntax.Expression]]) -> Option[source.NodeId] {
+  match value {
+    Some(expression) => Some(expression.id)
+    None => None
+  }
+}
+
+fn check_statement(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  written: syntax.Node[syntax.Statement],
+  is_last: Bool,
+) -> Result[CheckedStatement, Stopped]
+  uses Panic, RunForever
+{
+  let kind = match written.syntax {
+    Expression(value) => {
+      let value_type = check_expression(mut state, program, env, value, None)?
+      if !is_last {
+        check_when_final(
+          state.solver.unifier.mode,
+          mut state.solver.final_type_checks,
+          FinalCheckKind.CheckDiscardedExpression(expression_id: value.id, value_type: own value_type),
+        )
+      }
+      CheckedStatementKind.Evaluate(expression: value.id)
+    }
+    Let(is_var, pattern: written_pattern, annotation, value, else_block) => {
+      let value_type = match annotation {
+        Some(written_annotation) => {
+          let annotated = read_written_type(
+            state.context.body.written_types,
+            node_id: written_annotation.id.number(),
+          )
+          check_against_type(mut state, program, env, value, annotated)?
+          own annotated
+        }
+        None => {
+          let bind_env = env.copy() with (binds_view: !is_var)
+          let inferred = check_expression(mut state, program, bind_env, value, None)?
+          match written_pattern.syntax {
+            Variant(..) | Record(_) | Tuple(_) | Literal(LiteralString(_)) =>
+              read_actual_head(mut state.solver, program.interfaces, value, value_type: inferred)
+            _ => own inferred
+          }
+        }
+      }
+      if is_var {
+        reject_in_formula(
+          mut state.solver.diagnostics,
+          env,
+          core.Origin.Written(node_id: written.id),
+          construct: inference_diagnostics.FormulaConstruct.VarBinding,
+        )
+        note_owned_value(
+          state.context.resolved,
+          state.tables.resolutions,
+          state.tables.types,
+          mut state.modes.places_without_keyword,
+          env,
+          value,
+        )
+        check_when_final(
+          state.solver.unifier.mode,
+          mut state.solver.final_type_checks,
+          FinalCheckKind.CheckMutVar(origin: written.id, value_type: value_type.copy()),
+        )
+      }
+      let else_branch = if else_block is Some(block) {
+        let (branch, else_type) = check_block_value(mut state, program, env, block)?
+        if !(read_head(mut state.solver, program.interfaces, else_type) is Never) {
+          report(
+            mut state.solver.diagnostics,
+            inference_diagnostics.InferenceDiagnostic.LetElseFallsThrough(origin: block.id),
+          )
+        }
+        Some(own branch)
+      } else {
+        None
+      }
+      let mode = classify_binding_mode(state.context.resolved, state.tables, is_var, written_pattern, value)
+      if annotation is None && written_pattern.syntax is Binding(name) {
+        mut state.lexical.annotatable.insert(name.id)
+      }
+      let pattern = check_pattern(
+        mut state,
+        program,
+        env,
+        written_pattern,
+        value_type,
+        mode,
+        binding: if is_var { Binding.Var } else { Binding.Let },
+        accepts_tuple_pattern: annotation is None,
+      )?
+      CheckedStatementKind.Let(
+        pattern: own pattern,
+        mode,
+        value: value.id,
+        else_branch: own else_branch,
+      )
+    }
+    Assignment(target: written_target, operator, value) => {
+      if operator is Assign && assigns_through_index(mut state, program, env, written, written_target, value)? {
+        let assignment = CheckedStatementKind.AssignIndex
+        return Ok(CheckedStatement(id: written.id, kind: own assignment))
+      }
+      let checked_target = check_expression(mut state, program, env, written_target, None)?
+      let target_type = read_mutated_type(
+        state.tables,
+        mut state.solver,
+        program.interfaces,
+        value: written_target,
+        value_type: checked_target,
+      )?
+      mutate_place(
+        state.context,
+        state.tables,
+        state.lexical,
+        mut state.solver,
+        env,
+        mutation: inference_diagnostics.Mutation.Assignment,
+        value: written_target,
+      )
+      match operator {
+        Assign => {
+          check_against_type(mut state, program, env, value, target_type)?
+          note_owned_value(
+            state.context.resolved,
+            state.tables.resolutions,
+            state.tables.types,
+            mut state.modes.places_without_keyword,
+            env,
+            value,
+          )
+        }
+        Compound(operation) => {
+          let right_type = if operation is Shift(_) {
+            check_expression(mut state, program, env, value, None)?
+          } else {
+            let operand_type = check_expression(mut state, program, env, value, Some(target_type.copy()))?
+            check_literal_operands(mut state.solver.unifier, program.interfaces, left: target_type, right: operand_type)
+            own operand_type
+          }
+          match operation {
+            Arithmetic(arithmetic) => {
+              let info = select_arithmetic_method(arithmetic)
+              let result_type = check_operator_call(
+                mut state.tables,
+                mut state.solver,
+                program.interfaces,
+                written.id,
+                info.method_item,
+                info.output,
+                site: CallSyntax.Assignment,
+                left: written_target.id,
+                left_type: target_type,
+                right: Some(RightOperand(expression_id: value.id, value_type: right_type.copy())),
+              )?
+              if !unify(mut state.solver.unifier, program.interfaces, left: result_type, right: target_type) {
+                report_mismatch(
+                  mut state.solver.diagnostics,
+                  state.solver.unifier,
+                  program.interfaces,
+                  core.Origin.Written(node_id: value.id),
+                  expected: target_type,
+                  actual: result_type,
+                )
+              }
+            }
+            Shift(_) => {
+              let _ = infer_shift_result(
+                mut state.solver,
+                program.interfaces,
+                left_origin: core.Origin.Written(node_id: written_target.id),
+                left_type: target_type,
+                right_origin: core.Origin.Written(node_id: value.id),
+                right_type: right_type,
+              )?
+            }
+            Bitwise(_) => {
+              if !unify(mut state.solver.unifier, program.interfaces, left: target_type, right: right_type) {
+                report_mismatch(
+                  mut state.solver.diagnostics,
+                  state.solver.unifier,
+                  program.interfaces,
+                  core.Origin.Written(node_id: value.id),
+                  expected: target_type,
+                  actual: right_type,
+                )
+                return Err(Stopped.Stopped)
+              }
+              let _ = infer_bitwise_result(
+                mut state.solver,
+                program.interfaces,
+                core.Origin.Written(node_id: written_target.id),
+                target_type,
+              )?
+            }
+          }
+        }
+      }
+      CheckedStatementKind.Assign(target: written_target.id, operator: operator, value: value.id)
+    }
+    For(mode: loop_mode, pattern: written_pattern, annotation, iterable, clauses, body) => {
+      reject_in_formula(
+        mut state.solver.diagnostics,
+        env,
+        core.Origin.Written(node_id: written.id),
+        construct: inference_diagnostics.FormulaConstruct.ForStatement,
+      )
+      let (iter_mode, inner) = match iterable.syntax {
+        Mode(mode, inner: operand) if find_keyword_operation(operand) is None =>
+          (syntax_mode_to_language(mode), operand.copy())
+        _ => (language.Mode.Read, iterable.copy())
+      }
+      let (pattern, element_type) = with_scope(
+        mut state,
+        program.interfaces,
+        env.specification,
+        core.Origin.Written(node_id: iterable.id),
+        fn(inner_state) {
+          let element, variable_mode = check_loop_iterable(mut inner_state, program, env, written, iter_mode, inner)?
+          match annotation {
+            Some(written_annotation) => {
+              let annotated = read_written_type(
+                inner_state.context.body.written_types,
+                node_id: written_annotation.id.number(),
+              )
+              if !unify(
+                mut inner_state.solver.unifier,
+                program.interfaces,
+                left: element,
+                right: annotated,
+              ) {
+                let shown_el = describe_type(inner_state.solver.unifier, program.interfaces, value_type: element)
+                let shown_ann = describe_type(inner_state.solver.unifier, program.interfaces, value_type: annotated)
+                report_mismatch_diagnostic(
+                  mut inner_state.solver.diagnostics,
+                  inner_state.solver.unifier,
+                  program.interfaces,
+                  core.Origin.Written(node_id: written_annotation.id),
+                  [TypePair(side: element.copy(), wanted: annotated.copy())],
+                  inference_diagnostics.Mismatch.LoopElement(element: own shown_el, annotated: own shown_ann),
+                )
+              }
+            }
+            None => if written_pattern.syntax is Binding(name) {
+              mut inner_state.lexical.annotatable.insert(name.id)
+            }
+          }
+          if inner.id != iterable.id {
+            if inner_state.tables.types.get(inner.id.number()) is Some(Some(inner_type)) {
+              record_expression_type(
+                mut inner_state.tables.types,
+                mut inner_state.lexical.scopes,
+                iterable,
+                inner_type.copy(),
+              )
+            }
+            check_keyword_operand(
+              inner_state.context,
+              inner_state.tables,
+              inner_state.lexical,
+              mut inner_state.solver,
+              mut inner_state.modes,
+              env,
+              keyword: iterable,
+              mutates: iter_mode is Mut,
+              operand: inner,
+            )
+          }
+          let pattern = check_pattern(
+            mut inner_state,
+            program,
+            env,
+            written_pattern,
+            expected: element,
+            mode: variable_mode,
+            binding: Binding.Let,
+            accepts_tuple_pattern: annotation is None,
+          )?
+          Ok((own pattern, own element))
+        },
+      )?
+      let resolved_element = resolve_type(state.solver.unifier, type_value: element_type)
+      let clause_env = env.copy() with (loop_element: Some(own resolved_element))
+      for clause in clauses {
+        check_loop_clause(mut state, program, clause_env, clause)?
+      }
+      let checked_body = check_statement_block(mut state, program, env, body)?
+      CheckedStatementKind.For(
+        mode: loop_mode,
+        pattern: own pattern,
+        iterable: inner.id,
+        clauses: clauses.copy(),
+        body: own checked_body,
+      )
+    }
+    While(condition: while_condition, clauses, body) => {
+      reject_in_formula(
+        mut state.solver.diagnostics,
+        env,
+        core.Origin.Written(node_id: written.id),
+        construct: inference_diagnostics.FormulaConstruct.WhileStatement,
+      )
+      with_scope(
+        mut state,
+        program.interfaces,
+        env.specification,
+        core.Origin.Written(node_id: while_condition.id),
+        fn(inner_state) {
+          check_against_type(mut inner_state, program, env, value: while_condition, expected: types.bool_type())
+        },
+      )?
+      for clause in clauses {
+        check_loop_clause(mut state, program, env, clause)?
+      }
+      let checked_body = check_statement_block(mut state, program, env, body)?
+      CheckedStatementKind.While(
+        condition: while_condition.id,
+        clauses: clauses.copy(),
+        body: own checked_body,
+      )
+    }
+    Concurrent(body) => {
+      reject_in_formula(
+        mut state.solver.diagnostics,
+        env,
+        core.Origin.Written(node_id: written.id),
+        construct: inference_diagnostics.FormulaConstruct.ConcurrentBlock,
+      )
+      let branches = check_statement_block(mut state, program, env, body)?
+      CheckedStatementKind.Concurrent(branches: own branches.statements)
+    }
+    Proof(body) => {
+      let block = check_statement_block(mut state, program, make_specification_env(env), body)?
+      CheckedStatementKind.Proof(body: own block)
+    }
+    Assert(value, by: Some(Evaluation)) => {
+      let eval_env = env.copy() with (
+        output: None,
+        specification: false,
+        loop_element: None,
+        compile_time: true,
+        in_quantifier: false,
+      )
+      check_against_type(mut state, program, eval_env, value, expected: types.bool_type())?
+      check_constant_condition(state.solver.unifier.mode, mut state.solver.final_type_checks, value)
+      CheckedStatementKind.Assert(value: value.id, proof_method: Some(language.ProofMethod.Evaluation))
+    }
+    Assert(value, by: proof_method) => {
+      check_against_type(mut state, program, env, value, expected: types.bool_type())?
+      CheckedStatementKind.Assert(value: value.id, proof_method: proof_method)
+    }
+  }
+  Ok(CheckedStatement(id: written.id, kind: own kind))
+}
+
+fn assigns_through_index(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  written: syntax.Node[syntax.Statement],
+  target: syntax.Node[syntax.Expression],
+  value: syntax.Node[syntax.Expression],
+) -> Result[Bool, Stopped]
+  uses Panic, RunForever
+{
+  if state.context.resolved.find_bracket(target) is Some(TypeArguments) {
+    return Ok(false)
+  }
+  let Bracket(base, items) = target.syntax else {
+    return Ok(false)
+  }
+  if items.length() != 1 {
+    return Ok(false)
+  }
+  let Item(key) = items[0] else {
+    return Ok(false)
+  }
+  if key.syntax is Range(..) {
+    return Ok(false)
+  }
+  let base_type = read_checked_head(mut state, program, env, value: base)?
+  let located = well_known.locate_method(well_known.Method.IndexAssignAssign)
+  let assign_trait = make_known_trait(located.owner)
+  let has_evidence = find_evidence(state.solver.unifier, program.interfaces, base_type, assign_trait)
+    is Some(Evidence(_))
+  let has_method = interface.find_trait_method(program.interfaces, assign_trait.trait_definition, located.name)
+    is Some(_)
+  if !(has_evidence && has_method) {
+    return Ok(false)
+  }
+  let index_trait = make_known_trait(well_known.Item.Index)
+  mutate_place(
+    state.context,
+    state.tables,
+    state.lexical,
+    mut state.solver,
+    env,
+    mutation: inference_diagnostics.Mutation.Assignment,
+    value: base,
+  )
+  let key_type = resolve_associated_type(
+    mut state.solver,
+    program.interfaces,
+    base_type,
+    index_trait,
+    associated: well_known.Associated.IndexKey,
+    origin: core.Origin.Written(node_id: key.id),
+  )?
+  let output_type = resolve_associated_type(
+    mut state.solver,
+    program.interfaces,
+    base_type,
+    index_trait,
+    associated: well_known.Associated.IndexOutput,
+    origin: core.Origin.Written(node_id: value.id),
+  )?
+  check_argument(
+    mut state,
+    program,
+    env,
+    value: key,
+    name: "key",
+    mode: language.Mode.Own,
+    expected: key_type,
+  )?
+  check_argument(
+    mut state,
+    program,
+    env,
+    value,
+    name: "value",
+    mode: language.Mode.Own,
+    expected: output_type,
+  )?
+  record_node(
+    mut state.tables.nodes,
+    written.id,
+    CheckedKind.Apply(
+      syntax: CallSyntax.Assignment,
+      call: make_method_call(
+        assign_trait,
+        method_item: well_known.Method.IndexAssignAssign,
+        self_type: base_type,
+        callee_result: types.unit_type(),
+        arguments: [
+          CallArgument.Supplied(expression: base.id, mode: language.Mode.Mut),
+          CallArgument.Supplied(expression: key.id, mode: language.Mode.Own),
+          CallArgument.Supplied(expression: value.id, mode: language.Mode.Own),
+        ],
+      ),
+    ),
+  )
+  require_trait(
+    mut state.solver,
+    program.interfaces,
+    Cause.MethodCall(origin: core.Origin.Written(node_id: written.id)),
+    base_type,
+    assign_trait,
+  )?
+  Ok(true)
+}
+
+fn check_statement_block(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  body: syntax.Node[syntax.Block],
+) -> Result[CheckedBlock, Stopped]
+  uses Panic, RunForever
+{
+  var statements: List[CheckedStatement] = List.with_capacity(body.syntax.statements.length())
+  for written in body.syntax.statements {
+    mut statements.push(check_scoped_statement(mut state, program, env, written)?)
+  }
+  Ok(CheckedBlock(statements: own statements, value: None))
+}
+
+fn check_loop_clause(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  clause: syntax.Node[syntax.LoopClause],
+) -> Result[Unit, Stopped]
+  uses Panic, RunForever
+{
+  if enter_condition_mode(
+    state.context.body.written_conditions,
+    mut state.tables.conditions,
+    mut state.solver.diagnostics,
+    mut state.solver.unifier.mode,
+    program.interfaces,
+    clause.id,
+    clause.syntax.condition(),
+  ) is Some(previous) {
+    let outcome = match clause.syntax {
+      Invariant(value, ..) => check_condition_clause(mut state, program, env, value)
+      LoopDecreases(measures, ..) => check_measures(mut state, program, env, measures)
+      LoopCost(cost: cost_clause, ..) => check_cost_clause(mut state, program, env, clause.id, cost_clause)
+    }
+    state.solver.unifier.mode = own previous
+    outcome?
+  }
+  Ok(Unit)
+}

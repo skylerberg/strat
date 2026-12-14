@@ -1,38 +1,38 @@
-# Truss
+# Strat
 
-Truss is a statically verified programming language. This repository holds
-its compiler, which is written in Truss, its standard library, and tools
-written in Truss.
+Strat is a statically verified programming language. This repository holds
+its compiler, which is written in Strat, its standard library, and tools
+written in Strat.
 
 ## Installing the compiler
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/skylerberg/truss/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh
 ```
 
 `install.sh` downloads the latest release from GitHub, checks the archive
 against the release's `SHA256SUMS`, and installs the compiler as
-`~/.truss/bin/truss` and its standard library under
-`~/.truss/share/truss/standard`. Releases are built for Linux on x86-64 and
-macOS on ARM64. Put `~/.truss/bin` on `PATH`.
+`~/.strat/bin/strat` and its standard library under
+`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64 and
+macOS on ARM64. Put `~/.strat/bin` on `PATH`.
 
 | Option | Variable | Default |
 |---|---|---|
-| `--version TAG` | `TRUSS_VERSION` | The latest release |
-| `--prefix DIRECTORY` | `TRUSS_HOME` | `~/.truss` |
+| `--version TAG` | `STRAT_VERSION` | The latest release |
+| `--prefix DIRECTORY` | `STRAT_HOME` | `~/.strat` |
 
 Pass an option to the piped script after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/skylerberg/truss/main/install.sh | sh -s -- --version v0.0.5
+curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh -s -- --version v0.0.11
 ```
 
-Run the script again to upgrade. `truss install` installs a program into the
-same `bin` directory, which `TRUSS_HOME` also moves.
+Run the script again to upgrade. `strat install` installs a program into the
+same `bin` directory, which `STRAT_HOME` also moves.
 
 The compiler builds programs with a C compiler, `clang` or `cc` on `PATH` or
-the one that `TRUSS_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
-or the one that `TRUSS_Z3` names.
+the one that `STRAT_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
+or the one that `STRAT_Z3` names.
 
 ## Building the compiler
 
@@ -40,30 +40,53 @@ The released compiler builds the compiler of a checkout. Run this from the
 checkout's root:
 
 ```sh
-TRUSS_STANDARD="$HOME/.truss/share/truss/standard" \
-  truss build --skip-proofs -C stage1/toolchain/driver
+strat build --skip-proofs -C strat/driver
 ```
 
-The compiler is written to `stage1/toolchain/driver/driver`. `TRUSS_STANDARD`
-gives the released compiler the standard library that it was released with.
-Without it, `truss` finds the checkout's `standard/`, which may use a feature
-that the release lacks. `--skip-proofs` skips the proofs, which
-`truss check -C stage1/toolchain/driver` runs. CI builds the compiler the
-same way, from the latest release.
+`strat` uses the standard library installed beside it, unless
+`STRAT_STANDARD` names another, so the released compiler builds with the
+standard library that it was released with. The compiler is written to
+`strat/driver/driver`, which has no standard library beside it: run it from
+the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
+`--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
+CI builds the compiler the same way, from the latest release.
+
+## The site
+
+`site/build.sh` builds the site of [strat-lang.com](https://strat-lang.com)
+into `site/_build` with pandoc 3.14, which `PANDOC` names when it is not on
+`PATH`. The script renders `site/index.md` as the home page, GUIDE.md as
+`guide.html`, and `site/not_found.md` as `404.html`, the response to a missing
+path. The pages link by absolute path, so preview them from a server:
+
+```sh
+python3 -m http.server -d site/_build
+```
+
+The Site workflow builds the site for each pull request that changes `site/`,
+GUIDE.md, or the workflow. A push of such a change to `main` uploads the site
+to the S3 bucket that the repository variable `S3_BUCKET` names and
+invalidates the CloudFront distribution that `CLOUDFRONT_DISTRIBUTION_ID`
+names.
+
+CI runs for a change to `site/*.md`, because it checks the pages' Strat
+blocks. It skips a change that edits only the other files of `site/`.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `stage1/toolchain/` | The compiler, one package per directory |
+| `strat/` | The compiler, one package per directory |
 | `standard/` | The standard library |
-| `truss-diff/` | Lists the public types and signatures that differ between two revisions |
-| `truss-doc/` | Generates documentation for a project |
-| `truss-format/` | Formats Truss source |
-| `truss-lint/` | Reports lint findings and fixes them |
-| `truss-proofs/` | Inspects the work of the prover |
+| `smoketest/` | A program that CI tests and runs with each compiler that it builds |
+| `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
+| `tools/strat-doc/` | Generates documentation for a project |
+| `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
+| `tools/strat-format/` | Formats Strat source |
+| `tools/strat-lint/` | Reports lint findings and fixes them |
+| `tools/strat-proofs/` | Inspects the work of the prover |
+| `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
+| `site/` | The pages of strat-lang.com and the script that builds them |
 | `install.sh` | Installs a release |
-| [GUIDE.md](GUIDE.md) | A guide to writing Truss |
-| [SPECIFICATION.md](SPECIFICATION.md) | The language's specification |
-| [DESIGN.md](DESIGN.md) | The reasons for the language's design |
+| [GUIDE.md](GUIDE.md) | A guide to writing Strat |

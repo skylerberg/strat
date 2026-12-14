@@ -1,0 +1,598 @@
+use codegen.builtin_records
+use codegen.convention
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use standard_library.libc
+use support.language
+use type_checker.types
+
+fn needs_drop_member(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  member: memory_layout.Member,
+) -> Bool
+  uses Panic, RunForever
+{
+  member is Typed(type_value) && !mut layout_env.is_trivial(type_value)
+}
+
+fn project_variant_field(
+  place: lowered.Place,
+  variant: memory_layout.VariantShape,
+  field: types.FieldIndex,
+) -> lowered.Place {
+  lowered.project(
+    place,
+    lowered.Projection.VariantField(
+      variant: variant.variant,
+      field: field,
+    ),
+  )
+}
+
+fn drop_record_members(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  value: lowered.Place,
+  fields: List[memory_layout.FieldShape],
+)
+  uses Panic, RunForever
+{
+  for field in fields {
+    if needs_drop_member(mut layout_env, field.member) {
+      mut builder.emit_drop(lowered.project(value, lowered.Projection.Field(field: field.field)))
+    }
+  }
+}
+
+fn drop_variant_members(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  value: lowered.Place,
+  variant: memory_layout.VariantShape,
+)
+  uses Panic, RunForever
+{
+  for field in variant.fields {
+    if needs_drop_member(mut layout_env, field.member) {
+      mut builder.emit_drop(project_variant_field(value, variant, field.field))
+    }
+  }
+}
+
+internal fn build_drop(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> lowered.Definition
+  uses Panic, RunForever
+{
+  var builder = lowered.Builder.create(lowered.Item.Drop(type: type_value.copy()))
+  let pointer = mut builder.allocate_local(
+    lowered.Type.Pointer(target: lowered.Type.Value(type: type_value.copy()), is_writable: true),
+  )
+  let value = lowered.make_deref_place(pointer)
+  let entry = mut builder.allocate_block()
+  mut builder.start(entry)
+  match classify_representation(layout_env, type_value) {
+    Handle => {
+      mut builder.emit(
+        lowered.Statement.Call(
+          target: lowered.Target.Foreign(
+            declaration: libc.make_declaration(layout_env.system(), function: libc.Function.Close),
+          ),
+          arguments: [lowered.Operand.Copy(place: builtin_records.project_handle_descriptor(value))],
+          result: lowered.Destination.Discarded,
+        ),
+      )
+    }
+    Shared(inner) => {
+      let shared_pointer = lowered.Operand.Copy(place: builtin_records.project_shared_value(value))
+      let is_last = mut builder.allocate_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Bool))
+      mut builder.call_intrinsic(
+        lowered.Intrinsic.SharedRelease,
+        [shared_pointer.copy()],
+        output: Some(lowered.make_local_place(is_last)),
+      )
+      let inner_needs_drop = !mut layout_env.is_trivial(inner)
+      mut builder.emit_when(
+        lowered.Condition.Holds(operand: lowered.make_local_copy(is_last)),
+        fn(inner_builder) {
+          if inner_needs_drop {
+            let typed = mut inner_builder.allocate_local(
+              lowered.Type.Pointer(
+                target: lowered.Type.Value(type: inner.copy()),
+                is_writable: true,
+              ),
+            )
+            mut inner_builder.assign(
+              lowered.make_local_place(typed),
+              lowered.Rvalue.Use(operand: shared_pointer.copy()),
+            )
+            mut inner_builder.emit_drop(lowered.make_deref_place(typed))
+          }
+          mut inner_builder.call_intrinsic(lowered.Intrinsic.SharedFree, [shared_pointer.copy()])
+        },
+      )
+    }
+    Storage(element) => {
+      if !mut layout_env.is_trivial(element) {
+        mut builder.emit_loop(
+          lowered.Operand.Copy(place: storage.project_length(value)),
+          body: fn(inner_builder, index) {
+            mut inner_builder.emit_drop(
+              storage.index_element(value, lowered.make_local_copy(index)),
+            )
+          },
+        )
+      }
+      mut builder.emit_when(
+        lowered.Condition.Test(condition: storage.make_owned_block_test(value)),
+        fn(inner_builder) {
+          mut inner_builder.call_intrinsic(
+            lowered.Intrinsic.Free,
+            [lowered.Operand.Copy(place: storage.project_buffer(value))],
+          )
+        },
+      )
+    }
+    Shape(Record(fields)) => {
+      drop_record_members(mut layout_env, mut builder, value, fields)
+    }
+    Shape(Array(element, count)) => {
+      if !mut layout_env.is_trivial(element) {
+        mut builder.emit_loop(
+          lowered.make_uint64_constant(count),
+          body: fn(inner_builder, index) {
+            mut inner_builder.emit_drop(
+              lowered.project(
+                value,
+                lowered.Projection.Index(operand: lowered.make_local_copy(index)),
+              ),
+            )
+          },
+        )
+      }
+    }
+    Shape(Sum(variants)) => {
+      let after = mut builder.allocate_block()
+      var cases: List[lowered.VariantCase] = []
+      for variant_shape in variants {
+        var any_field_drops = false
+        for field in variant_shape.fields {
+          if needs_drop_member(mut layout_env, field.member) {
+            any_field_drops = true
+            break
+          }
+        }
+        if variant_shape.is_indirect || any_field_drops {
+          let block = mut builder.allocate_block()
+          mut builder.start(block)
+          drop_variant_members(mut layout_env, mut builder, value, variant_shape)
+          if variant_shape.is_indirect {
+            mut builder.emit(
+              lowered.Statement.FreeBlock(
+                place: value.copy(),
+                variant: variant_shape.variant,
+              ),
+            )
+          }
+          mut builder.jump(after)
+          mut cases.push(lowered.VariantCase(variant: variant_shape.variant, target: block))
+        }
+      }
+      mut builder.start(entry)
+      mut builder.finish(
+        lowered.Terminator.SwitchVariant(
+          place: value.copy(),
+          cases: own cases,
+          default_target: Some(after),
+        ),
+      )
+      mut builder.start(after)
+    }
+    View(_) | Mut(_) | Shape(Scalar(_)) => {}
+  }
+  mut builder.finish(lowered.Terminator.Return(value: None))
+  mut builder.build(
+    mut layout_env,
+    lowered.Prototype(parameters: [pointer], result: None, returns: true),
+  )
+}
+
+fn build_untyped_drop(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> lowered.Definition
+  uses Panic, RunForever
+{
+  var builder = lowered.Builder.create(lowered.Item.UntypedDrop(type: type_value.copy()))
+  let untyped = mut builder.allocate_local(
+    lowered.Type.Raw(scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque)),
+  )
+  mut builder.start(mut builder.allocate_block())
+  if !mut layout_env.is_trivial(type_value) {
+    let typed = mut builder.allocate_local(
+      lowered.Type.Pointer(target: lowered.Type.Value(type: type_value.copy()), is_writable: true),
+    )
+    mut builder.assign(lowered.make_local_place(typed), lowered.make_copy(lowered.make_local_place(untyped)))
+    mut builder.emit_drop(lowered.make_deref_place(typed))
+  }
+  mut builder.finish(lowered.Terminator.Return(value: None))
+  mut builder.build(
+    mut layout_env,
+    lowered.Prototype(parameters: [untyped], result: None, returns: true),
+  )
+}
+
+internal fn copy_signature(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> lowered.Signature
+  uses Panic, RunForever
+{
+  var parameters: List[lowered.Type] = []
+  match convention.classify_parameter(mut layout_env, mode: language.Mode.Read, type_value: type_value) {
+    Some(parameter) => mut parameters.push(own parameter)
+    None => {}
+  }
+  let call_result = convention.classify_result(mut layout_env, type_value)
+  convention.make_signature(own parameters, call_result)
+}
+
+fn copy_into(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  destination: lowered.Place,
+  source: lowered.Place,
+  type_value: ground.Type,
+)
+  uses Panic, RunForever
+{
+  if mut layout_env.is_trivial(type_value) {
+    mut builder.assign(destination.copy(), lowered.make_copy(source.copy()))
+  } else {
+    let classified = convention.classify_parameter(
+      mut layout_env,
+      mode: language.Mode.Read,
+      type_value: type_value,
+    )
+    var arguments: List[lowered.Operand] = []
+    match classified {
+      Some(Pointer(..)) =>
+        mut arguments.push(lowered.Operand.Address(place: source.copy(), is_writable: false))
+      Some(_) => mut arguments.push(lowered.Operand.Copy(place: source.copy()))
+      None => {}
+    }
+    let call_result = convention.classify_result(mut layout_env, type_value)
+    let signature = copy_signature(mut layout_env, type_value)
+    mut builder.emit(
+      lowered.Statement.Call(
+        target: lowered.Target.Direct(
+          function_ref: lowered.FunctionRef.Item(
+            item: lowered.Item.Copy(type: type_value.copy()),
+          ),
+          signature: own signature,
+        ),
+        arguments: own arguments,
+        result: convention.make_destination(call_result, destination.copy()),
+      ),
+    )
+  }
+}
+
+fn copy_field(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  source: lowered.Place,
+  field: memory_layout.FieldShape,
+) -> lowered.FieldOperand
+  uses Panic, RunForever
+{
+  match field.member {
+    Raw(_) => lowered.FieldOperand(
+      field: field.field,
+      operand: lowered.Operand.Copy(place: source.copy()),
+    )
+    Typed(field_type) => {
+      if mut layout_env.is_trivial(field_type) {
+        lowered.FieldOperand(
+          field: field.field,
+          operand: lowered.Operand.Copy(place: source.copy()),
+        )
+      } else {
+        let temporary = mut builder.allocate_local(lowered.Type.Value(type: field_type.copy()))
+        copy_into(
+          mut layout_env,
+          mut builder,
+          destination: lowered.make_local_place(temporary),
+          source: source,
+          type_value: field_type,
+        )
+        lowered.FieldOperand(
+          field: field.field,
+          operand: lowered.make_local_copy(temporary),
+        )
+      }
+    }
+  }
+}
+
+fn copy_record_members(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  type_value: ground.Type,
+  destination: lowered.Place,
+  source: lowered.Place,
+  fields: List[memory_layout.FieldShape],
+)
+  uses Panic, RunForever
+{
+  var field_operands: List[lowered.FieldOperand] = List.with_capacity(fields.length())
+  for field in fields {
+    mut field_operands.push(
+      copy_field(
+        mut layout_env,
+        mut builder,
+        lowered.project(source, lowered.Projection.Field(field: field.field)),
+        field,
+      ),
+    )
+  }
+  mut builder.assign(
+    destination.copy(),
+    lowered.Rvalue.Build(type: type_value.copy(), variant: None, fields: own field_operands),
+  )
+}
+
+fn copy_variant_members(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  type_value: ground.Type,
+  destination: lowered.Place,
+  source: lowered.Place,
+  variant: memory_layout.VariantShape,
+)
+  uses Panic, RunForever
+{
+  var field_operands: List[lowered.FieldOperand] = List.with_capacity(variant.fields.length())
+  for field in variant.fields {
+    mut field_operands.push(
+      copy_field(
+        mut layout_env,
+        mut builder,
+        project_variant_field(source, variant, field.field),
+        field,
+      ),
+    )
+  }
+  mut builder.assign(
+    destination.copy(),
+    lowered.Rvalue.Build(type: type_value.copy(), variant: Some(variant.variant), fields: own field_operands),
+  )
+}
+
+fn emit_copy_elements_loop(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  element: ground.Type,
+  count: own lowered.Operand,
+  destination_base: lowered.Place,
+  source_base: lowered.Place,
+  is_source_storage: Bool,
+)
+  uses Panic, RunForever
+{
+  let element_loop = mut builder.begin_loop(own count)
+  let index = element_loop.index
+  let index_operand = lowered.make_local_copy(index)
+  let destination = lowered.project(
+    destination_base,
+    lowered.Projection.Index(operand: index_operand.copy()),
+  )
+  let source = if is_source_storage {
+    storage.index_element(source_base, own index_operand)
+  } else {
+    lowered.project(source_base, lowered.Projection.Index(operand: own index_operand))
+  }
+  copy_into(mut layout_env, mut builder, destination, source, type_value: element)
+  mut builder.end_loop(element_loop)
+}
+
+internal fn build_copy(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> lowered.Definition
+  uses Panic, RunForever
+{
+  var builder = lowered.Builder.create(lowered.Item.Copy(type: type_value.copy()))
+  let result_classification = convention.classify_result(mut layout_env, type_value)
+  var result_pointer: Option[UInt64] = None
+  let result_place = match result_classification {
+    ThroughPointer(pointer_type) => {
+      let pointer = mut builder.allocate_local(pointer_type.copy())
+      result_pointer = Some(pointer)
+      lowered.make_deref_place(pointer)
+    }
+    Returned(_) => {
+      let local = mut builder.allocate_local(lowered.Type.Value(type: type_value.copy()))
+      lowered.make_local_place(local)
+    }
+    Nothing => Panic.crash(
+      "Drop_and_copy: a copy of ${ground.show_unnamed(type_value)}, which has zero size and so is trivial",
+    )
+  }
+  let self_classification = convention.classify_parameter(
+    mut layout_env,
+    mode: language.Mode.Read,
+    type_value: type_value,
+  )
+  let self_parameter = match own self_classification {
+    Some(parameter) => own parameter
+    None => Panic.crash(
+      "Drop_and_copy: a copy of ${ground.show_unnamed(type_value)}, which has zero size and so is trivial",
+    )
+  }
+  let self_local = mut builder.allocate_local(self_parameter.copy())
+  let self_place = match self_parameter {
+    Pointer(..) => lowered.make_deref_place(self_local)
+    _ => lowered.make_local_place(self_local)
+  }
+  let entry = mut builder.allocate_block()
+  mut builder.start(entry)
+  match classify_representation(layout_env, type_value) {
+    Handle => {
+      mut builder.finish(lowered.Terminator.Unreachable)
+      mut builder.start(mut builder.allocate_block())
+    }
+    View(_) | Mut(_) | Shape(Scalar(_)) => Panic.crash(
+      "Drop_and_copy: a copy of ${ground.show_unnamed(type_value)}, which is trivial",
+    )
+    Shared(_) => {
+      mut builder.call_intrinsic(
+        lowered.Intrinsic.SharedRetain,
+        [lowered.Operand.Copy(place: builtin_records.project_shared_value(self_place))],
+      )
+      mut builder.assign(result_place.copy(), lowered.make_copy(self_place.copy()))
+    }
+    Storage(element) => {
+      let element_layout = mut layout_env.of_type(element)
+      let element_is_trivial = mut layout_env.is_trivial(element)
+      let when_owned = mut builder.allocate_block()
+      let when_empty = mut builder.allocate_block()
+      let after = mut builder.allocate_block()
+      mut builder.branch(
+        lowered.Condition.Test(condition: storage.make_owned_block_test(self_place)),
+        yes: when_owned,
+        no: when_empty,
+      )
+      mut builder.start(when_owned)
+      let capacity_bytes = mut builder.emit_value(
+        lowered.Type.Raw(scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64)),
+        lowered.Rvalue.Binary(
+          operator: lowered.Binary.Multiply,
+          left: lowered.Operand.Copy(place: storage.project_capacity(self_place)),
+          right: lowered.make_uint64_constant(element_layout.size),
+        ),
+      )
+      let buffer = mut builder.allocate_local(
+        lowered.Type.Raw(
+          scalar: memory_layout.Scalar.Pointer(
+            pointee: memory_layout.Pointee.Data(target: element.copy()),
+          ),
+        ),
+      )
+      mut builder.call_intrinsic(
+        lowered.Intrinsic.Allocate,
+        [own capacity_bytes, lowered.make_uint64_constant(element_layout.alignment)],
+        output: Some(lowered.make_local_place(buffer)),
+      )
+      if element_is_trivial {
+        let length_bytes = mut builder.emit_value(
+          lowered.Type.Raw(scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64)),
+          lowered.Rvalue.Binary(
+            operator: lowered.Binary.Multiply,
+            left: lowered.Operand.Copy(place: storage.project_length(self_place)),
+            right: lowered.make_uint64_constant(element_layout.size),
+          ),
+        )
+        mut builder.call_intrinsic(
+          lowered.Intrinsic.CopyBytes,
+          [
+            lowered.make_local_copy(buffer),
+            lowered.Operand.Copy(place: storage.project_buffer(self_place)),
+            own length_bytes,
+          ],
+        )
+      } else {
+        emit_copy_elements_loop(
+          mut layout_env,
+          mut builder,
+          element,
+          lowered.Operand.Copy(place: storage.project_length(self_place)),
+          destination_base: lowered.make_local_place(buffer),
+          source_base: self_place,
+          is_source_storage: true,
+        )
+      }
+      mut builder.assign(
+        result_place.copy(),
+        storage.build_storage(
+          type_value,
+          buffer: lowered.make_local_copy(buffer),
+          length: lowered.Operand.Copy(place: storage.project_length(self_place)),
+          capacity: lowered.Operand.Copy(place: storage.project_capacity(self_place)),
+        ),
+      )
+      mut builder.jump(after)
+      mut builder.start(when_empty)
+      mut builder.assign(result_place.copy(), storage.build_empty(type_value))
+      mut builder.jump(after)
+      mut builder.start(after)
+    }
+    Shape(Record(fields)) => {
+      copy_record_members(
+        mut layout_env,
+        mut builder,
+        type_value,
+        destination: result_place,
+        source: self_place,
+        fields: fields,
+      )
+    }
+    Shape(Array(element, count)) => {
+      emit_copy_elements_loop(
+        mut layout_env,
+        mut builder,
+        element,
+        lowered.make_uint64_constant(count),
+        destination_base: result_place,
+        source_base: self_place,
+        is_source_storage: false,
+      )
+    }
+    Shape(Sum(variants)) => {
+      let after = mut builder.allocate_block()
+      var cases: List[lowered.VariantCase] = List.with_capacity(variants.length())
+      for variant_shape in variants {
+        let block = mut builder.allocate_block()
+        mut builder.start(block)
+        copy_variant_members(
+          mut layout_env,
+          mut builder,
+          type_value,
+          destination: result_place,
+          source: self_place,
+          variant: variant_shape,
+        )
+        mut builder.jump(after)
+        mut cases.push(lowered.VariantCase(variant: variant_shape.variant, target: block))
+      }
+      mut builder.start(entry)
+      mut builder.finish(
+        lowered.Terminator.SwitchVariant(
+          place: self_place.copy(),
+          cases: own cases,
+          default_target: None,
+        ),
+      )
+      mut builder.start(after)
+    }
+  }
+  let returned_value = match result_pointer {
+    Some(_) => None
+    None => Some(lowered.Operand.Copy(place: result_place.copy()))
+  }
+  mut builder.finish(lowered.Terminator.Return(value: own returned_value))
+  var parameters: List[UInt64] = []
+  match result_pointer {
+    Some(pointer) => mut parameters.push(pointer)
+    None => {}
+  }
+  mut parameters.push(self_local)
+  let signature = copy_signature(mut layout_env, type_value)
+  mut builder.build(
+    mut layout_env,
+    lowered.Prototype(parameters: own parameters, result: own signature.result, returns: true),
+  )
+}

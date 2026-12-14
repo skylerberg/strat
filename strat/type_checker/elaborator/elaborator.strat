@@ -1,0 +1,575 @@
+use standard_library.well_known
+use support.language
+use syntax
+use type_checker.interface
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+fn make_elaborated_definition(
+  table: interface.InterfaceTable,
+  scope: own TypeScope,
+  output: own ElaborationOutput,
+  elaborated: own interface.Interface,
+  derives_entries: own List[interface.DerivesEntry] = [],
+  closes_scope: Bool = true,
+) -> interface.ElaboratedDefinition
+  uses Panic, RunForever
+{
+  let built_scope = make_scope(own scope)
+  let final_scope = if closes_scope { close_scope(table, own built_scope) } else { own built_scope }
+  interface.ElaboratedDefinition(
+    interface: own elaborated,
+    applications: own output.applications,
+    scope: own final_scope,
+    written_capabilities: own output.written_capabilities,
+    derives: own derives_entries,
+  )
+}
+
+fn verify_well_known_shape(definition_id: names.DefinitionId, shape: types.Shape)
+  uses Panic
+{
+  for variant in well_known.list_variants() {
+    if names.is_well_known(well_known.locate_variant(variant), definition_id) {
+      let expected_name = well_known.show_variant(variant)
+      let index = variant.index()
+      let is_match = match shape {
+        Sum(variants) => match variants.get(index) {
+          Some(declared) => declared.variant_name == expected_name
+          None => false
+        }
+        _ => false
+      }
+      if !is_match {
+        Panic.crash("Elaborator: ${definition_id} does not declare variant `${expected_name}` at index ${index}")
+      }
+    }
+  }
+  for field in well_known.list_fields() {
+    let expected_name = well_known.show_field(field)
+    let index = field.index()
+    match well_known.locate_field(field) {
+      Record(item) if names.is_well_known(item, definition_id) => {
+        let is_match = match shape {
+          Record(fields) => match fields.get(index) {
+            Some(declared) => declared.field_name == expected_name
+            None => false
+          }
+          _ => false
+        }
+        if !is_match {
+          Panic.crash("Elaborator: ${definition_id} does not declare field `${expected_name}` at index ${index}")
+        }
+      }
+      InVariant(variant) if names.is_well_known(well_known.locate_variant(variant), definition_id) => {
+        let variant_index = variant.index()
+        let is_match = match shape {
+          Sum(variants) => match variants.get(variant_index) {
+            Some(declared_variant) => match declared_variant.fields {
+              Some(fields) => match fields.get(index) {
+                Some(declared_field) => declared_field.field_name == expected_name
+                None => false
+              }
+              None => false
+            }
+            None => false
+          }
+          _ => false
+        }
+        if !is_match {
+          Panic.crash(
+            "Elaborator: ${definition_id} does not declare field `${expected_name}` at index ${index} of variant ${variant_index}",
+          )
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+fn list_derives_written(
+  resolved: resolve.Resolved,
+  clauses: List[syntax.Node[syntax.TypeClause]],
+) -> List[interface.DerivesEntry] {
+  var entries: List[interface.DerivesEntry] = []
+  for clause in clauses {
+    if clause.syntax is Derives(traits) {
+      for written in traits {
+        if resolved.find_target(written.syntax.path.last()) is Some(Definition(definition, ..)) {
+          mut entries.push(
+            interface.DerivesEntry(
+              origin: written.id,
+              written: names.cover_path(written.syntax.path),
+              trait_definition: definition,
+            ),
+          )
+        }
+      }
+    }
+  }
+  entries
+}
+
+fn make_simple_signature(
+  parameters: own List[types.ParameterInfo],
+  uses: own types.CapabilitySet,
+) -> types.Signature {
+  types.Signature(
+    generics: [],
+    capability_parameters: [],
+    receiver: None,
+    parameters: own parameters,
+    output: types.unit_type(),
+    uses: own uses,
+    costs: [],
+    modifies: [],
+    is_proof_only: false,
+    capture_free_parameters: [],
+  )
+}
+
+fn elaborate_member(
+  table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  resolved: resolve.Resolved,
+  header: interface.Header,
+  definition_id: names.DefinitionId,
+  definition: syntax.Node[syntax.Definition],
+) -> Result[interface.ElaboratedDefinition, List[interface_diagnostics.InterfaceDiagnostic]]
+  uses Panic, RunForever
+{
+  var scope = type_scope_from_scope(header.container_scope)
+  var output = empty_output()
+  let result = match definition.syntax {
+    Function(..) | MethodDeclaration(..) => {
+      let written_signature: view syntax.Signature = match definition.syntax {
+        Function(definition: fn_def, ..) => fn_def.signature
+        MethodDeclaration(signature) => signature
+        _ => Panic.crash("Elaborator: unexpected member definition ${definition_id}")
+      }
+      scope.self_capabilities = []
+      elaborate_signature(
+        table,
+        declaration_table,
+        resolved,
+        mut scope,
+        mut output,
+        definition_id,
+        head: [],
+        self_type: header.container_scope.self_type,
+        written: written_signature,
+        is_in_capability: header.container is CapabilityParts,
+      ).map(fn(signature) {
+        interface.Interface.FunctionInterface(own signature)
+      })
+    }
+    LawProof(law, ..) => match header.container {
+      ImplParts(impl_generics, trait: implements, for_type, ..) => Ok(
+        interface.Interface.LawProofInterface(
+          generics: impl_generics.copy(),
+          trait: implements.copy(),
+          law: law.syntax.text.copy(),
+          for_type: for_type.copy(),
+        ),
+      )
+      TraitParts(..) | CapabilityParts => Panic.crash("Elaborator: law proof ${definition_id} is not inside an impl")
+    }
+    _ => Panic.crash("Elaborator: unexpected member definition ${definition_id}")
+  }
+  if !output.diagnostics.is_empty() {
+    return Err(own output.diagnostics)
+  }
+  match own result {
+    Ok(elaborated) =>
+      Ok(make_elaborated_definition(table, own scope, own output, own elaborated))
+    Err(_) => Panic.crash("elaborating ${definition_id} stopped without a diagnostic")
+  }
+}
+
+fn elaborate_top_definition(
+  table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  resolved: resolve.Resolved,
+  definition_id: names.DefinitionId,
+  definition: syntax.Node[syntax.Definition],
+  closes_scope: Bool = true,
+) -> Result[(interface.ElaboratedDefinition, Bool), List[interface_diagnostics.InterfaceDiagnostic]]
+  uses Panic, RunForever
+{
+  var scope = empty_type_scope()
+  var output = empty_output()
+  let result = elaborate_top_interface(table, declaration_table, resolved, mut scope, mut output, definition_id, definition)
+  if !output.diagnostics.is_empty() {
+    return Err(own output.diagnostics)
+  }
+  let has_missing_type = output.has_missing_type
+  match own result {
+    Ok((elaborated, derives_entries)) => Ok(
+      (
+        make_elaborated_definition(
+          table,
+          own scope,
+          own output,
+          own elaborated,
+          own derives_entries,
+          closes_scope,
+        ),
+        has_missing_type,
+      ),
+    )
+    Err(_) => Panic.crash("elaborating ${definition_id} stopped without a diagnostic")
+  }
+}
+
+fn elaborate_top_interface(
+  table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  resolved: resolve.Resolved,
+  scope: mut TypeScope,
+  output: mut ElaborationOutput,
+  definition_id: names.DefinitionId,
+  definition: syntax.Node[syntax.Definition],
+) -> Result[(interface.Interface, List[interface.DerivesEntry]), Stopped]
+  uses Panic, RunForever
+{
+  match definition.syntax {
+    MethodDeclaration(_) | LawProof(..) =>
+      Panic.crash("Elaborator: member definition ${definition_id} has no container")
+    Function(definition: function_definition, ..) => {
+      let signature = function_definition.signature
+      var head_generics: List[types.Generic] = []
+      var self_type: Option[types.Type] = None
+      if signature.name is MemberName(head, ..) {
+        let elaborated_head = elaborate_type_head(table, declaration_table, resolved, mut scope, mut output, definition_id, head)?
+        head_generics = own elaborated_head.generics
+        self_type = Some(own elaborated_head.for_type)
+      }
+      scope.self_type = self_type.copy()
+      let elaborated_signature = elaborate_signature(
+        table,
+        declaration_table,
+        resolved,
+        mut scope,
+        mut output,
+        definition_id,
+        head_generics,
+        self_type,
+        signature,
+      )?
+      Ok((interface.Interface.FunctionInterface(own elaborated_signature), []))
+    }
+    TypeDefinition(is_tuple, generics, body, clauses, ..) => {
+      let type_generics = elaborate_generics(table, declaration_table, resolved, mut scope, mut output, definition_id, generics)?
+      scope.self_type = Some(
+        types.Type.Declared(definition: definition_id, arguments: types.list_generic_arguments(type_generics)),
+      )
+      let shape = match body {
+        Fields(written_fields) =>
+          types.Shape.Record(fields: elaborate_fields(table, declaration_table, resolved, scope, mut output, written_fields)?)
+        Variants(variants) => {
+          var elaborated_variants: List[types.Variant] = List.with_capacity(variants.length())
+          for variant in variants {
+            let fields = match variant.syntax.fields {
+              Some(written_fields) => Some(elaborate_fields(table, declaration_table, resolved, scope, mut output, written_fields)?)
+              None => None
+            }
+            mut elaborated_variants.push(
+              types.Variant(
+                variant_name: variant.syntax.name.syntax.text.copy(),
+                fields: own fields,
+                is_indirect: variant.syntax.is_indirect,
+              ),
+            )
+          }
+          types.Shape.Sum(variants: own elaborated_variants)
+        }
+        TypeTodo => types.Shape.TodoType
+      }
+      verify_well_known_shape(definition_id, shape)
+      let derives_entries = list_derives_written(resolved, clauses)
+      let derives_traits = derives_entries.map(fn(entry) { entry.trait_definition })
+      let declares_potential = clauses.any(fn(clause) { clause.syntax is Potential(_) })
+      let is_opaque = declaration_table.read_declaration(definition_id).visibility is PublicOpaque
+      Ok(
+        (
+          interface.Interface.TypeInterface(
+            types.TypeInterface(
+              type_generics: own type_generics,
+              shape: own shape,
+              is_opaque,
+              is_tuple,
+              derives: own derives_traits,
+              declares_potential,
+            ),
+          ),
+          own derives_entries,
+        ),
+      )
+    }
+    Constant(name, type, ..) => {
+      if name is MemberName(head, ..) {
+        let elaborated_head = elaborate_type_head(table, declaration_table, resolved, mut scope, mut output, definition_id, head)?
+        scope.self_type = Some(own elaborated_head.for_type)
+      }
+      let raw_constant_type = elaborate_type(table, declaration_table, resolved, scope, mut output, type)?
+      let constant_type = reject_proof_only_type(
+        mut output.diagnostics,
+        origin: type.id,
+        place: interface_diagnostics.ProofOnlyTypePlace.ConstantPlace,
+        value_type: own raw_constant_type,
+      )?
+      Ok((interface.Interface.ConstantInterface(types.ConstantInterface(type: own constant_type)), []))
+    }
+    Test(uses, ..) => {
+      let used_capabilities = elaborate_capabilities(table, resolved, scope, mut output, uses)?
+      Ok((interface.Interface.TestInterface(make_simple_signature([], own used_capabilities)), []))
+    }
+    TestProvide(provided, runner, uses, ..) => {
+      let provided_capabilities = elaborate_capabilities(table, resolved, scope, mut output, provided)?
+      var provided_ids: List[names.DefinitionId] = []
+      for used in types.list_uses(provided_capabilities) {
+        if used.base is Capability(capability_id) && !provided_ids.contains(capability_id) {
+          mut provided_ids.push(capability_id)
+        }
+      }
+      let used_capabilities = elaborate_capabilities(table, resolved, scope, mut output, uses)?
+      let runner_type = types.Type.Function(
+        types.FunctionType(
+          parameters: [],
+          return_type: types.unit_type(),
+          uses: own provided_capabilities,
+          costs: [],
+          modifies: [],
+          views: None,
+          may_modify_captures: false,
+        ),
+      )
+      Ok(
+        (
+          interface.Interface.TestProvideInterface(
+            provided: own provided_ids,
+            signature: make_simple_signature(
+              [
+                types.ParameterInfo(
+                  name: runner.syntax.text.copy(),
+                  mode: language.Mode.Read,
+                  type: own runner_type,
+                  has_default: false,
+                ),
+              ],
+              own used_capabilities,
+            ),
+          ),
+          [],
+        ),
+      )
+    }
+    Theorem(generics, parameters, clauses, ..) => {
+      let theorem_signature = elaborate_signature_parts(
+        table,
+        declaration_table,
+        resolved,
+        mut scope,
+        mut output,
+        definition_id,
+        head: [],
+        self_type: None,
+        self_head_origin: None,
+        is_proof_fn: true,
+        written_generics: generics,
+        written_parameters: parameters,
+        written_output: None,
+        written_clauses: clauses,
+      )?
+      Ok((interface.Interface.TheoremInterface(own theorem_signature), []))
+    }
+    Trait(..) | Capability(..) | Impl(..) | CapabilityImpl(..) =>
+      Panic.crash("Elaborator: container definition ${definition_id} handled earlier")
+  }
+}
+
+public fn build_interfaces_into(
+  table: mut interface.InterfaceTable,
+  symbol_table: names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  resolutions: resolve.ResolutionTable,
+  definition_ids: List[names.DefinitionId],
+  checked_ids: List[names.DefinitionId],
+  package_grants: List[interface.PackageGrantEntry],
+  report_progress: (fn(String, UInt64, UInt64) uses generic Granted),
+) -> Result[Unit, List[interface.InterfaceFailure]]
+  uses Panic, RunForever, generic Granted
+{
+  interface.start_interfaces(
+    mut table,
+    symbol_table,
+    package_graph,
+    file_table,
+    declaration_table,
+    member_table,
+    default_table,
+    resolutions,
+    definition_ids,
+    package_grants,
+    report_progress,
+  )
+  var header_ids: List[names.DefinitionId] = []
+  var constant_ids: List[names.DefinitionId] = []
+  var type_ids: List[names.DefinitionId] = []
+  var other_ids: List[names.DefinitionId] = []
+  let total_definitions = definition_ids.length()
+  var elaborated_count: UInt64 = 0
+  if total_definitions > 0 {
+    report_progress("elaborating interfaces", elaborated_count, total_definitions)
+  }
+  for definition_id in definition_ids
+    invariant constant_ids.length() + type_ids.length() + other_ids.length() <= visited.length()
+  {
+    match file_table.read_definition(definition_id).syntax {
+      Capability(..) => {
+        let header = interface.Header(
+          container: interface.Container.CapabilityParts,
+          container_scope: interface.Scope.default(),
+          container_applications: [],
+        )
+        let elaborated = make_container_interface(table, file_table, declaration_table, definition_id, header)
+        mut table.insert_header(definition_id, own header)
+        mut table.insert_elaborated(definition_id, own elaborated)
+        elaborated_count += 1
+      }
+      Trait(..) | Impl(..) | CapabilityImpl(..) => {
+        mut header_ids.push(definition_id)
+        mut other_ids.push(definition_id)
+      }
+      Constant(..) => mut constant_ids.push(definition_id)
+      TypeDefinition(..) => mut type_ids.push(definition_id)
+      _ => mut other_ids.push(definition_id)
+    }
+  }
+  var definition_failures: List[interface.InterfaceFailure] = []
+  var deferred_early_ids: List[names.DefinitionId] = []
+  var early_ids: List[names.DefinitionId] = List.with_capacity(constant_ids.length() + type_ids.length())
+  mut early_ids.append(own constant_ids)
+  mut early_ids.append(own type_ids)
+  for definition_id in early_ids {
+    report_progress("elaborating interfaces", elaborated_count, total_definitions)
+    match elaborate_top_definition(
+      table,
+      declaration_table,
+      resolutions.read_resolved(definition_id),
+      definition_id,
+      file_table.read_definition(definition_id),
+      closes_scope: false,
+    ) {
+      Ok((elaborated, has_missing_type)) => {
+        mut table.insert_elaborated(definition_id, own elaborated)
+        if has_missing_type {
+          mut deferred_early_ids.push(definition_id)
+        }
+      }
+      Err(diagnostics) => mut definition_failures.push(interface.InterfaceFailure(definition_id, own diagnostics))
+    }
+    elaborated_count += 1
+  }
+  for definition_id in deferred_early_ids {
+    if elaborate_top_definition(
+      table,
+      declaration_table,
+      resolutions.read_resolved(definition_id),
+      definition_id,
+      file_table.read_definition(definition_id),
+      closes_scope: false,
+    ) is Ok((elaborated, _)) {
+      mut table.insert_elaborated(definition_id, own elaborated)
+    }
+  }
+  var header_failures: List[interface.InterfaceFailure] = []
+  for definition_id in header_ids {
+    match elaborate_header(
+      table,
+      declaration_table,
+      resolutions.read_resolved(definition_id),
+      definition_id,
+      file_table.read_definition(definition_id),
+    ) {
+      Ok(header) => mut table.insert_header(definition_id, own header)
+      Err(diagnostics) => mut header_failures.push(interface.InterfaceFailure(definition_id, own diagnostics))
+    }
+  }
+  if !header_failures.is_empty() {
+    return Err(own header_failures)
+  }
+  for definition_id in early_ids {
+    let closed_scope = match table.elaborated_by_definition.get(definition_id) {
+      Some(elaborated) if !elaborated.scope.bounds.is_empty() => Some(close_scope(table, elaborated.scope.copy()))
+      _ => None
+    }
+    if own closed_scope is Some(closed) {
+      mut table.set_scope(definition_id, own closed)
+    }
+  }
+  for definition_id in other_ids {
+    report_progress("elaborating interfaces", elaborated_count, total_definitions)
+    let definition = file_table.read_definition(definition_id)
+    let result = if definition.syntax is Trait(..) | Impl(..) | CapabilityImpl(..) {
+      Ok(make_container_interface(table, file_table, declaration_table, definition_id, table.read_header(definition_id)))
+    } else {
+      match declaration_table.read_declaration(definition_id).container {
+        Some(owner) => elaborate_member(
+          table,
+          declaration_table,
+          resolutions.read_resolved(definition_id),
+          table.read_header(owner),
+          definition_id,
+          definition,
+        )
+        None => elaborate_top_definition(
+          table,
+          declaration_table,
+          resolutions.read_resolved(definition_id),
+          definition_id,
+          definition,
+        ).map(fn((elaborated, _)) { own elaborated })
+      }
+    }
+    match own result {
+      Ok(elaborated) => mut table.insert_elaborated(definition_id, own elaborated)
+      Err(diagnostics) => mut definition_failures.push(interface.InterfaceFailure(definition_id, own diagnostics))
+    }
+    elaborated_count += 1
+  }
+  if total_definitions > 0 {
+    report_progress("elaborating interfaces", elaborated_count, total_definitions)
+  }
+  if !definition_failures.is_empty() {
+    return Err(own definition_failures)
+  }
+  interface.index_impls(mut table, impl_table)
+  let termination_failures = interface.check_termination(table, file_table, definition_ids, checked_ids)
+  if !termination_failures.is_empty() {
+    return Err(own termination_failures)
+  }
+  interface.compute_type_facts(mut table, report_progress)
+  interface.compute_impl_signatures(mut table, declaration_table, member_table, definition_ids)
+  let check_failures = interface.finish_interfaces(
+    table,
+    file_table,
+    declaration_table,
+    member_table,
+    impl_table,
+    resolutions,
+    checked_ids,
+    report_progress,
+  )
+  if !check_failures.is_empty() {
+    return Err(own check_failures)
+  }
+  Ok(Unit)
+}

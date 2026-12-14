@@ -6,19 +6,14 @@ These rules apply to everything written in this repository: identifiers,
 error messages, documents, commit messages, and pull request descriptions.
 
 Do not write comments, in code or in any other tracked file. Nothing
-checks a comment against the code, so a comment goes stale. State a
-reason, an invariant, or a pitfall in a name, in code that cannot be
-misused, or in a test named after the failure it prevents. A rule of the
-language belongs in [SPECIFICATION.md](SPECIFICATION.md).
+checks a comment against the code, so a comment goes stale. Instead make the
+code readable without the need of comments.
 
-The reader is a compiler engineer, human or agent. Write what you would say
-to one aloud. Clear writing here means precise terms and direct sentences.
-It does not mean everyday vocabulary.
+This is compiler engineer and you should assume familiarity with compiler and
+programming language theory topics.
 
 1. **Use the standard term.** If compilers, type systems, or programming
-   languages have a name for a thing, use the name. Do not describe the
-   thing instead. A reader can look up a term. A description has to be
-   decoded every time it appears.
+   languages have a name for a thing, use the name.
 
    | Do not write | Write |
    |---|---|
@@ -43,37 +38,16 @@ It does not mean everyday vocabulary.
    "What the X does" in place of a noun is the commonest form of this
    failure. When a sentence needs one, find the term it stands for.
 
-2. **Keep Truss's own terms.** `view`, `own`, `mut`, `uses`,
-   `provide`, capability, and cursor mean what SPECIFICATION.md
+2. **Keep Strat's own terms.** `view`, `own`, `mut`, `uses`,
+   `provide`, capability, and cursor mean what GUIDE.md
    defines. Do not coin more terms. If a new concept needs a name,
    define the name once, where the concept is introduced.
 
-3. **Name the failure that a rule prevents.** Write "this prevents a use
-   after free", "a data race", "a deadlock", or "a dangling view". Do not
-   only restate the rule in the checker's terms.
-
-4. **State the change with its verb.** A commit title and the first
-   sentence of a pull request start with Fix, Add, Remove, Rename, Reject,
-   Allow, Move, or Split, followed by the thing changed under its real name.
-   - Write "Reject match guards that mutate the scrutinee", not "Lend what
-     a match matches while a guard is evaluated".
-   - Write "Renamed `a` to `b`", not "`a` is `b`".
-
-5. **Put one idea in a sentence, subject first.** If a sentence has two
+3. **Put one idea in a sentence, subject first.** If a sentence has two
    "what …" or "that …" clauses, find the term that replaces one of them.
    Give every pronoun an antecedent in the same sentence or the one before.
 
-6. **Use a table for a mapping.** Renames, before-and-after behavior, and
-   comparisons of options are tables. A heading is a label, such as
-   "Renamed diagnostic codes", not a sentence.
-
-7. **Name an identifier after what it is.** Prefer the standard noun:
-   `scrutinee`, `callee`, `enclosing_loops`, `scope_end`, `may_alias`.
-   A diagnostic code names the error: `ownership.data_race`, not
-   `ownership.parallel_conflict`. A boolean reads as a predicate:
-   `is_zero_size`, `has_break`, `may_fork`, not `zero_size` or `at_once`.
-
-   Do not use a placeholder name. A placeholder says that a value was
+4. Do not use a placeholder name. A placeholder says that a value was
    produced, not what the value is, so it fits every binding and spreads
    from one function to the next. These are placeholders:
 
@@ -87,12 +61,8 @@ It does not mean everyday vocabulary.
    | `within` | `with_scope`, `is_inside`, `in_range`, `parent` |
    | `around`, `turns`, `go`, `aux` | the noun or verb for what it is, such as `scope_depth` or `scan` |
 
-   A word on this list is fine as part of a longer name that says what the
-   value is, such as `found_type` against `expected_type`.
-
    Do not use a letter where the value has a name: write `builder`, not
-   `b`; `cache`, not `t`. A letter in place of a name says nothing about
-   the value, and the next author copies it.
+   `b`; `cache`, not `t`.
 
    A letter is the right name where it is the convention, and a longer
    name would read worse:
@@ -104,22 +74,12 @@ It does not mean everyday vocabulary.
    | A name a published specification gives, so the code reads against it | SHA-2's `a` to `h` |
    | A test's program, where the name stands for nothing | `fn f(x: Int64)` |
 
-   Rename for the reader, not for the rule: a new name must say more than
-   the letter did.
-
-8. **Do not copy the style of existing text.** Much of this repository
-   describes around standard terms in everyday words. Fix that text; do not
-   match it. When you edit a file, fix the vague names and roundabout
-   sentences in the part you touch.
-
-Before you commit, reread what you wrote against rules 1 to 7.
-
 ## The compiler
 
-The compiler is written in Truss, in `stage1/toolchain/`, and compiles
+The compiler is written in Strat, in `strat/`, and compiles
 itself. `install.sh` installs its latest release, and
 [README.md](README.md) says how the release builds the compiler of a
-checkout.
+checkout. After cutting a release you should install it locally.
 
 ## Writing tests
 
@@ -129,29 +89,14 @@ the tools.
 - **A test states one claim.** It gives a small input and asserts exact
   facts about the result, such as the tokens or a diagnostic's code and
   position. Its name names the behavior it covers.
-- **A test is fast and deterministic.** It uses no randomness, no large
-  input, and no cases generated by combining options, so every suite can
-  run on every change. 
-- **A test compares no golden file.** A golden file holds a whole dump of
-  output, so its test fails when any part of the dump changes and never
-  says which fact it meant to check.
-- **Fuzzers and benchmarks are tools, not tests.** They are in
-  `stage1/tools/`, and they run by hand. Each problem that a fuzzer finds
-  becomes a focused test.
-- **A test of a Truss module is in the module.** It goes in a file of the
-  module's directory whose name ends in `.tests.truss`, such as
-  `standard/http/hpack/hpack.tests.truss` or
-  `stage1/toolchain/lexer/lexer.tests.truss`. A test file is a file of its
-  module, so its tests can call the module's private definitions, and the
-  module exports no definition only for its tests.
-- **A test file shares its module's namespace.** A helper's name must not
-  repeat a definition of the module: the parser defines `parse_body`, so
-  the parser's tests parse statements with `parse_in_function`. A helper
-  that several test files call is defined once, in the test file named
-  after the module, such as `exchange` in `standard/http/http.tests.truss`.
-- **`truss test` caches a deterministic test.** A test that declares at
-  most `Panic` and `RunForever` keeps its result until the code it reaches
-  changes. A test that declares any other capability runs every time.
+- **A test is fast and deterministic.** No randomness, no large inputs,
+  and no cases generated by combining options.
+- **No golden files.** A golden file holds a whole dump of output, so
+  its test fails when any part of the dump changes. Instead test the property
+  the test asserts directly.
+- **Fuzzers and benchmarks are tools, not tests.** They go in
+  `tools/`, and they run by hand. Each problem that a fuzzer finds
+  becomes a focused test. Do not fuzz unless you are asked to directly.
 
 ### Tests of the compiler
 
@@ -166,21 +111,23 @@ the tools.
   `expect_diagnostic`, which checks a diagnostic's code, its message, and
   the occurrence of the source text where it starts. A test that calls
   them declares `uses Panic`.
-- **A test does not widen its package's grants.** A grant in `truss.toml`
+- **A test does not widen its package's grants.** A grant in `strat.toml`
   covers the package's code as well as its tests, so a grant added for a
   test lets the package's code use the capability unchecked.
 - **A test of a whole program is in the `probes` package.** It builds the
   probe's packages in memory, runs the pipeline on them, and selects the
   diagnostics of the passes under test: `inference_passes` in
-  `inference.tests.truss` selects resolution, imports, interfaces, and
+  `inference.tests.strat` selects resolution, imports, interfaces, and
   inference. These tests load the standard library from disk, which needs
   `FileRead` and `Environment` granted to `packages`, and `probes` keeps
   that grant out of every other package.
-- **A probe loads only the standard library that it needs.** Where a few
-  small files of the `standard` package serve the claim, the probe gives
-  the package those files alone. Loading the whole library from disk costs
-  far more, most of it in declaring, resolving, and elaborating the
-  library.
+- **A probe adds no file to the `standard` package.** A probe is a
+  program in a package of its own that depends on the prebuilt standard
+  library. A rule that only code in `standard` can reach, such as the
+  obligation of a call of an intrinsic, is a unit test of the pass that
+  enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`. A file
+  added to `standard` makes the whole library the checked package, so the
+  probe declares the library and loads its MIR and prover trees again.
 - **A probe runs the pipeline once for each source.** Every run parses
   and declares the standard library again (reusing its resolutions,
   interfaces, and MIR from the shared probe database). A test that
@@ -192,16 +139,12 @@ the tools.
   probe clears its worker's local workspace in the shared database before
   checking, so a probe cannot compare two runs. A test of a result that is
   computed again after an edit is in the database tests of `pipeline`,
-  such as `codegen_database.tests.truss`.
-- **A probe of unused definitions selects `package_passes`.** The compiler
-  reports unused definitions and unused parameters under
-  `Pass.PackageUsage`, which `fragment_passes` leaves out and
-  `package_passes` includes.
+  such as `codegen_database.tests.strat`.
 - **A check of a package checks its dependencies' test files.**
-  `truss check -C stage1/toolchain/driver` checks the tests of every
+  `strat check -C strat/driver` checks the tests of every
   package that the driver reaches, but not those of `probes`, which no
   package depends on.
-- **A fix of a known regression adds its test.** `stage1/REGRESSIONS.md`
+- **A fix of a known regression adds its test.** `strat/REGRESSIONS.md`
   lists the claims of the retired OCaml compiler's tests that the compiler
   does not meet. A fix adds a test of the claim and removes its entry.
 - **A test of a span checks the compiler's representation.** The compiler
@@ -212,27 +155,40 @@ the tools.
 
 ## Running tests
 
-CI is the full gate. It builds the compiler of the pull request merged
-with `main` from the latest release. With that compiler it proves the
-standard library and the compiler, and runs the tests of the standard
-library, the compiler, the probes, and the tools. Do not repeat it on the
-development machine, which every session shares.
+CI is the full gate. It builds the compiler with the latest release. With that
+compiler it proves the standard library and the compiler, and runs the tests of
+the standard library, the compiler, the probes, and the tools. It checks,
+proves, and tests each `strat` block of the Markdown documents at the root of
+the repository and in `site/` as a package of its own. Do not repeat it on the development
+machine, which every session shares.
 
-Before you push, run only these, with the installed release of `truss`:
+Before you push, run only these, from the root of the repository, with the
+installed release of `strat`. `strat` uses the standard library installed
+beside it unless `STRAT_STANDARD` names another, so each command names the
+standard library that CI gives it:
 
-1. For a change under `standard/`, `truss test --standard --skip-proofs`
-   with the directories of the modules that the change edits:
-   `truss test --standard --skip-proofs standard/json` for a change in
-   `standard/json`. It checks the standard library and runs the tests of
-   those modules. The compiler proves the standard library only as a
-   whole, so CI proves it.
-2. For a change under `stage1/toolchain`, `truss test` of each package
-   that the change edits, other than `probes`:
-   `truss test -C stage1/toolchain/lexer` for a change in the lexer.
-   `truss test` checks and proves the package, then builds and runs its
-   tests.
-3. For a change to a tool, `truss test` of the tool:
-   `truss test -C truss-lint` for a change in `truss-lint`.
+1. For a change under `standard/`, `strat test --standard --skip-proofs`
+   with the directories of the modules that the change edits, and the
+   checkout's standard library:
+   `STRAT_STANDARD=standard strat test --standard --skip-proofs standard/json`
+   for a change in `standard/json`. It checks the standard library and runs
+   the tests of those modules. The compiler proves the standard library only
+   as a whole, so CI proves it.
+2. For a change under `strat/`, `strat test` of each package that the change
+   edits, other than `probes`, with the release's standard library:
+   `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
+   for a change in the lexer. `strat test` checks and proves the package,
+   then builds and runs its tests. The tests of the driver load the standard
+   library from disk, and a test program has no standard library beside it.
+3. For a change to a tool, `strat test` of the tool, with the release's
+   standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
+   strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
+4. For a change to a `strat` block of a document,
+   `strat run -C tools/strat-doctest -- *.md site/*.md` and then
+   `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
+   each block as the `main.strat` of a package named after its document and
+   the line of its opening fence. A diagnostic at line N of
+   `guide_line_129/main.strat` is at line 129 + N of GUIDE.md.
 
 If the change needs a feature that the release lacks, build the compiler
 as [README.md](README.md) describes and run its tests with that compiler.
@@ -240,8 +196,13 @@ as [README.md](README.md) describes and run its tests with that compiler.
 Then push. If CI reports a failure, fix it and push again.
 
 - Do not run the proofs of the whole standard library.
-- A change to documents alone needs no local check.
-- Do not run the tests of `stage1/toolchain/probes` unless the user asks
+- A change to documents that edits no `strat` block needs no local check.
+- Each `strat` block must check, prove, and pass its tests as a package by
+  itself. Show part of a program, or code that the compiler rejects, in a
+  `text` block. A page of the site shows code that the compiler rejects in a
+  ```` ``` {.strat .rejected} ```` block, which pandoc highlights and
+  strat-doctest skips, beside the diagnostic that `strat check` reports.
+- Do not run the tests of `strat/probes` unless the user asks
   for them, even for a change that edits them. At present they take too
   long to run on the development machine.
 - CI runs on Linux only. Run a changed sequence of system calls in a loop
@@ -251,12 +212,12 @@ Then push. If CI reports a failure, fix it and push again.
 
 On macOS, `/usr/bin/clang` is a shim that runs `xcrun` to find Xcode's
 compiler every time it starts, and a build starts one compiler for each unit
-that it compiles. Point `TRUSS_CC` at Xcode's compiler, and pass the SDK that
+that it compiles. Point `STRAT_CC` at Xcode's compiler, and pass the SDK that
 `xcrun` would have chosen:
 
 ```sh
-export TRUSS_CC="$(xcrun --find clang)"
-export TRUSS_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
+export STRAT_CC="$(xcrun --find clang)"
+export STRAT_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
 ```
 
 Both variables are part of the fingerprint that names a compiled object, so
@@ -266,22 +227,65 @@ another SDK is reused.
 
 ## The code database
 
-`truss` keeps its results in one SQLite database for each user:
-`~/Library/Application Support/truss/code.sqlite` on macOS, and
-`truss/code.sqlite` under `$XDG_DATA_HOME`, else under `~/.local/share`, on
-Linux. `TRUSS_DATABASE` names another file. Every checkout and worktree
-shares the database.
+`strat` keeps its results in one SQLite database for each user, in
+`~/Library/Application Support/strat/` on macOS, and in `strat/` under
+`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. The file is named
+after the schema, `code-<digest>.sqlite`, so a change to the schema starts
+a new database. `STRAT_DATABASE` names another file. Every checkout and
+worktree shares the database.
 
-| Results of | Keyed by |
-|---|---|
-| The standard library | The compiler version and the library's source |
-| Any other package | The compiler version, the project's root, and the package's name |
+The database stores the results of each package in a row of one of two
+kinds:
+
+| Row | Keyed by | Reused by |
+|---|---|---|
+| Shared | The compiler version, the package's source, the rows of its dependencies, and whether a check of the source or an import of the release's archive stored it | Every project whose package has that content |
+| Local | The compiler version, the project's root, and the package's name | Its project, which edits it in place |
+
+A local row becomes shared when a second project checks the same content.
+When a project edits a package that it has no local row for, `strat` forks
+the stored row of the package that shares the most files with the new
+source and was checked against the same versions of its dependencies. The
+check then invalidates only the declarations that depend on the edit. A new
+worktree therefore reuses the main checkout's results for the packages that
+it edits and for their dependents. A package that shares no file with any
+stored row of its name, such as an edited one-file package, starts from
+scratch, and so does every package that depends on it.
 
 The compiler version is the path, size, and modification time of the
-`truss` executable, or `TRUSS_COMPILER_VERSION` when it is set. A new
-worktree therefore reuses the standard library's results but checks and
-proves its own packages from scratch, and an upgraded compiler starts every
-package from scratch.
+`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
+compiler starts every package from scratch.
+
+`STRAT_QUERY_LOG` names a file, relative to the working directory, to which
+`strat` appends a line for each statement that it runs against the code
+database after opening it:
+
+```text
+duration=153042ns rows=12 sql="SELECT def_id, text_hash FROM declaration WHERE package_id = ?1 ORDER BY def_id ASC"
+```
+
+The duration runs from the statement's first step to the end of its run,
+and `rows` counts the rows that the run returned. A script of several
+statements is one line. Without the variable, a statement costs one more
+branch, and the compiler reads no clock and writes no line.
+
+You do not need to use a fresh database unless you are debugging a database
+related issue. Always making a fresh database is just wasting system resources.
+
+## The object cache
+
+`strat` keeps the objects that it compiles from C in one directory for each
+user, `~/Library/Caches/strat/objects` on macOS and `strat/objects` under
+`$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. `STRAT_OBJECTS` names
+another directory. An object is named after the digest of its C source, the C
+compiler, and the flags, so every checkout, worktree, and release shares it.
+
+A command that builds marks each object that it reuses as used. At most once
+an hour it evicts the least recently used objects beyond the cache's
+capacity, and it never evicts an object used within the last hour. It also
+removes the directory of a link that was interrupted. The `thinlto` directory
+holds the linker's ThinLTO cache, which the linker prunes by the policy that
+`link_flags` passes it.
 
 ## God objects
 
@@ -294,11 +298,8 @@ to them and we must not introduce new god objects.
 
 ## Crash messages
 
-A crash message shows what is already in scope. Never add a parameter, a
-field, or a lookup to a function so that its crash message can show
-more: the message then shapes the signature of every caller. Where no
-declaration table is in scope, name a definition by its ID, and render a
-type with `types.show_unnamed` or an item with `lowered.show_item_unnamed`.
+Never add a parameter, a field, or a lookup to a function so that its crash
+message can show more: the message then shapes the signature of every caller.
 
 ## Circumventing the proof checker and capability system
 
@@ -308,3 +309,4 @@ returning 0 as a sentinel value to avoid a crash is strictly forbidden. Using
 saturating math to avoid an overflow is similarly forbidden. Any technique that
 degrades the semantic meaning for the program to satisfy a constraint is the
 wrong approach.
+

@@ -1,0 +1,667 @@
+internal fn render_sqlite_runtime() -> String {
+  """
+  #define _GNU_SOURCE
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <inttypes.h>
+  #include <limits.h>
+  #include <pthread.h>
+  #include <stdint.h>
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <time.h>
+  #include <unistd.h>
+  #include <sqlite3.h>
+
+  extern void *strat_runtime_allocate(uint64_t size, uint64_t alignment);
+  extern void strat_runtime_blocking_begin(void);
+  extern void strat_runtime_blocking_end(void);
+
+  struct strat_sqlite_query_log {
+    int descriptor;
+    sqlite3_stmt *running_statement;
+    uint64_t run_started;
+    uint64_t run_rows;
+  };
+
+  struct strat_sqlite_slot {
+    void *pointer;
+    uint32_t generation;
+    uint32_t next_free;
+    int32_t busy_timeout_ms;
+    struct strat_sqlite_query_log *query_log;
+  };
+
+  struct strat_sqlite_table {
+    struct strat_sqlite_slot *slots;
+    uint32_t capacity;
+    uint32_t count;
+    uint32_t free_head;
+  };
+
+  static pthread_mutex_t strat_sqlite_lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct strat_sqlite_table strat_sqlite_databases;
+  static struct strat_sqlite_table strat_sqlite_statements;
+
+  static uint64_t strat_sqlite_table_insert(
+      struct strat_sqlite_table *table, void *pointer, struct strat_sqlite_query_log *query_log) {
+    pthread_mutex_lock(&strat_sqlite_lock);
+    uint32_t index;
+    if (table->free_head != 0) {
+      index = table->free_head - 1;
+      table->free_head = table->slots[index].next_free;
+    } else {
+      if (table->count == table->capacity) {
+        uint32_t next_capacity = table->capacity == 0 ? 16 : table->capacity * 2;
+        if (next_capacity <= table->capacity) {
+          pthread_mutex_unlock(&strat_sqlite_lock);
+          return 0;
+        }
+        struct strat_sqlite_slot *grown =
+            realloc(table->slots, (size_t)next_capacity * sizeof *grown);
+        if (grown == NULL) {
+          pthread_mutex_unlock(&strat_sqlite_lock);
+          return 0;
+        }
+        table->slots = grown;
+        table->capacity = next_capacity;
+      }
+      index = table->count++;
+      table->slots[index].generation = 1;
+    }
+    table->slots[index].pointer = pointer;
+    table->slots[index].next_free = 0;
+    table->slots[index].busy_timeout_ms = 0;
+    table->slots[index].query_log = query_log;
+    uint64_t handle = ((uint64_t)table->slots[index].generation << 32) | (uint64_t)(index + 1);
+    pthread_mutex_unlock(&strat_sqlite_lock);
+    return handle;
+  }
+
+  static struct strat_sqlite_slot *strat_sqlite_table_find(struct strat_sqlite_table *table, uint64_t handle) {
+    uint32_t slot_id = (uint32_t)handle;
+    uint32_t generation = (uint32_t)(handle >> 32);
+    if (slot_id == 0 || generation == 0) return NULL;
+    uint32_t index = slot_id - 1;
+    if (index >= table->count || table->slots[index].generation != generation) return NULL;
+    return &table->slots[index];
+  }
+
+  static struct strat_sqlite_slot strat_sqlite_table_lookup(struct strat_sqlite_table *table, uint64_t handle) {
+    struct strat_sqlite_slot copy = {0};
+    pthread_mutex_lock(&strat_sqlite_lock);
+    struct strat_sqlite_slot *slot = strat_sqlite_table_find(table, handle);
+    if (slot != NULL) copy = *slot;
+    pthread_mutex_unlock(&strat_sqlite_lock);
+    return copy;
+  }
+
+  static void *strat_sqlite_table_remove(
+      struct strat_sqlite_table *table, uint64_t handle, struct strat_sqlite_query_log **out_query_log) {
+    pthread_mutex_lock(&strat_sqlite_lock);
+    struct strat_sqlite_slot *slot = strat_sqlite_table_find(table, handle);
+    void *pointer = NULL;
+    *out_query_log = NULL;
+    if (slot != NULL && slot->pointer != NULL) {
+      pointer = slot->pointer;
+      *out_query_log = slot->query_log;
+      slot->pointer = NULL;
+      slot->query_log = NULL;
+      slot->generation += 1;
+      if (slot->generation == 0) slot->generation = 1;
+      slot->next_free = table->free_head;
+      table->free_head = (uint32_t)(slot - table->slots) + 1;
+    }
+    pthread_mutex_unlock(&strat_sqlite_lock);
+    return pointer;
+  }
+
+  static sqlite3 *strat_sqlite_lookup_database(uint64_t handle) {
+    return (sqlite3 *)strat_sqlite_table_lookup(&strat_sqlite_databases, handle).pointer;
+  }
+
+  static sqlite3 *strat_sqlite_set_database_timeout(uint64_t handle, int32_t timeout_ms) {
+    pthread_mutex_lock(&strat_sqlite_lock);
+    struct strat_sqlite_slot *slot = strat_sqlite_table_find(&strat_sqlite_databases, handle);
+    sqlite3 *database = slot == NULL ? NULL : (sqlite3 *)slot->pointer;
+    if (database != NULL) slot->busy_timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
+    pthread_mutex_unlock(&strat_sqlite_lock);
+    return database;
+  }
+
+  static sqlite3_stmt *strat_sqlite_lookup_statement(uint64_t handle) {
+    return (sqlite3_stmt *)strat_sqlite_table_lookup(&strat_sqlite_statements, handle).pointer;
+  }
+
+  static int strat_sqlite_attach_query_log(
+      uint64_t database_handle, struct strat_sqlite_query_log *query_log,
+      struct strat_sqlite_query_log **out_replaced) {
+    pthread_mutex_lock(&strat_sqlite_lock);
+    struct strat_sqlite_slot *slot = strat_sqlite_table_find(&strat_sqlite_databases, database_handle);
+    if (slot == NULL || slot->pointer == NULL) {
+      pthread_mutex_unlock(&strat_sqlite_lock);
+      return 0;
+    }
+    *out_replaced = slot->query_log;
+    slot->query_log = query_log;
+    for (uint32_t index = 0; index < strat_sqlite_statements.count; index++) {
+      struct strat_sqlite_slot *statement_slot = &strat_sqlite_statements.slots[index];
+      if (statement_slot->pointer != NULL &&
+          sqlite3_db_handle((sqlite3_stmt *)statement_slot->pointer) == slot->pointer) {
+        statement_slot->query_log = query_log;
+      }
+    }
+    pthread_mutex_unlock(&strat_sqlite_lock);
+    return 1;
+  }
+
+  static void strat_sqlite_free_query_log(struct strat_sqlite_query_log *query_log) {
+    pthread_mutex_lock(&strat_sqlite_lock);
+    for (uint32_t index = 0; index < strat_sqlite_statements.count; index++) {
+      if (strat_sqlite_statements.slots[index].query_log == query_log) {
+        strat_sqlite_statements.slots[index].query_log = NULL;
+      }
+    }
+    pthread_mutex_unlock(&strat_sqlite_lock);
+    close(query_log->descriptor);
+    free(query_log);
+  }
+
+  static uint64_t strat_sqlite_monotonic_nanoseconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+  }
+
+  static int strat_sqlite_is_space(char byte) {
+    return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\v' || byte == '\f' || byte == '\r';
+  }
+
+  static void strat_sqlite_write_fully(int descriptor, const char *bytes, size_t length) {
+    while (length > 0) {
+      ssize_t written = write(descriptor, bytes, length);
+      if (written < 0 && errno == EINTR) continue;
+      if (written <= 0) return;
+      bytes += written;
+      length -= (size_t)written;
+    }
+  }
+
+  static void strat_sqlite_log_query(
+      const struct strat_sqlite_query_log *query_log, uint64_t nanoseconds, uint64_t rows,
+      const char *sql, size_t length) {
+    size_t capacity = 2 * length + 72;
+    char *line = malloc(capacity);
+    if (line == NULL) return;
+    int prefix_length = snprintf(
+        line, capacity, "duration=%" PRIu64 "ns rows=%" PRIu64 " sql=\"", nanoseconds, rows);
+    if (prefix_length < 0) {
+      free(line);
+      return;
+    }
+    size_t used = (size_t)prefix_length;
+    int is_space_pending = 0;
+    for (size_t index = 0; index < length; index++) {
+      char byte = sql[index];
+      if (strat_sqlite_is_space(byte)) {
+        is_space_pending = used > (size_t)prefix_length;
+        continue;
+      }
+      if (is_space_pending) {
+        line[used++] = ' ';
+        is_space_pending = 0;
+      }
+      if (byte == '"' || byte == '\\') line[used++] = '\\';
+      line[used++] = byte;
+    }
+    line[used++] = '"';
+    line[used++] = '\n';
+    strat_sqlite_write_fully(query_log->descriptor, line, used);
+    free(line);
+  }
+
+  static void strat_sqlite_end_run(struct strat_sqlite_query_log *query_log) {
+    if (query_log->running_statement == NULL) return;
+    uint64_t elapsed = strat_sqlite_monotonic_nanoseconds() - query_log->run_started;
+    const char *sql = sqlite3_sql(query_log->running_statement);
+    strat_sqlite_log_query(query_log, elapsed, query_log->run_rows, sql, sql == NULL ? 0 : strlen(sql));
+    query_log->running_statement = NULL;
+  }
+
+  static void strat_sqlite_begin_run(struct strat_sqlite_query_log *query_log, sqlite3_stmt *statement) {
+    strat_sqlite_end_run(query_log);
+    query_log->running_statement = statement;
+    query_log->run_rows = 0;
+    query_log->run_started = strat_sqlite_monotonic_nanoseconds();
+  }
+
+  static int strat_sqlite_ascii_equal_ci(const char *left, const char *right) {
+    while (*left != '\0' && *right != '\0') {
+      unsigned char a = (unsigned char)*left++;
+      unsigned char b = (unsigned char)*right++;
+      if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+      if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+      if (a != b) return 0;
+    }
+    return *left == '\0' && *right == '\0';
+  }
+
+  static int strat_sqlite_memory_authorizer(
+      void *context, int action, const char *first, const char *second,
+      const char *database_name, const char *trigger_name) {
+    (void)context;
+    (void)second;
+    (void)database_name;
+    (void)trigger_name;
+    if (action == SQLITE_ATTACH) return SQLITE_DENY;
+    if (action == SQLITE_PRAGMA && first != NULL &&
+        strat_sqlite_ascii_equal_ci(first, "temp_store")) {
+      return SQLITE_DENY;
+    }
+    return SQLITE_OK;
+  }
+
+  static int strat_sqlite_read_only_authorizer(
+      void *context, int action, const char *first, const char *second,
+      const char *database_name, const char *trigger_name) {
+    (void)context;
+    (void)first;
+    (void)second;
+    (void)database_name;
+    (void)trigger_name;
+    if (action == SQLITE_ATTACH) return SQLITE_DENY;
+    return SQLITE_OK;
+  }
+
+  static char *strat_sqlite_copy_c_string(const uint8_t *bytes, uint64_t length) {
+    if (length > (uint64_t)INT_MAX) return NULL;
+    if (length > 0 && memchr(bytes, 0, (size_t)length) != NULL) return NULL;
+    char *copy = malloc((size_t)length + 1);
+    if (copy == NULL) return NULL;
+    if (length > 0) memcpy(copy, bytes, (size_t)length);
+    copy[length] = '\0';
+    return copy;
+  }
+
+  static uint8_t *strat_sqlite_copy_bytes(const void *source, uint64_t length, uint64_t *out_length) {
+    if (source == NULL || length == 0) {
+      *out_length = 0;
+      return NULL;
+    }
+    uint8_t *buffer = strat_runtime_allocate(length, 1);
+    memcpy(buffer, source, (size_t)length);
+    *out_length = length;
+    return buffer;
+  }
+
+  static int32_t strat_sqlite_open_file(
+      const uint8_t *path, uint64_t length, int flags, int read_only, uint64_t *out_handle) {
+    *out_handle = 0;
+    if (length == 0) return SQLITE_CANTOPEN;
+    char *c_path = strat_sqlite_copy_c_string(path, length);
+    if (c_path == NULL) return SQLITE_MISUSE;
+    sqlite3 *database = NULL;
+    strat_runtime_blocking_begin();
+    int rc = sqlite3_open_v2(c_path, &database, flags, NULL);
+    strat_runtime_blocking_end();
+    free(c_path);
+    if (rc != SQLITE_OK) {
+      if (database != NULL) sqlite3_close_v2(database);
+      return (int32_t)rc;
+    }
+    if (read_only) {
+      rc = sqlite3_set_authorizer(database, strat_sqlite_read_only_authorizer, NULL);
+      if (rc != SQLITE_OK) {
+        sqlite3_close_v2(database);
+        return (int32_t)rc;
+      }
+    }
+    uint64_t handle = strat_sqlite_table_insert(&strat_sqlite_databases, database, NULL);
+    if (handle == 0) {
+      sqlite3_close_v2(database);
+      return SQLITE_NOMEM;
+    }
+    *out_handle = handle;
+    return SQLITE_OK;
+  }
+
+  int32_t strat_runtime_sqlite_open(const uint8_t *path, uint64_t length, uint64_t *out_handle) {
+    return strat_sqlite_open_file(
+        path, length, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, 0,
+        out_handle);
+  }
+
+  int32_t strat_runtime_sqlite_open_read_only(
+      const uint8_t *path, uint64_t length, uint64_t *out_handle) {
+    return strat_sqlite_open_file(
+        path, length, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, 1, out_handle);
+  }
+
+  int32_t strat_runtime_sqlite_open_memory(uint64_t *out_handle) {
+    *out_handle = 0;
+    sqlite3 *database = NULL;
+    int rc = sqlite3_open_v2(
+        ":memory:", &database,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_FULLMUTEX,
+        NULL);
+    if (rc != SQLITE_OK) {
+      if (database != NULL) sqlite3_close_v2(database);
+      return (int32_t)rc;
+    }
+    rc = sqlite3_exec(database, "PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
+      sqlite3_close_v2(database);
+      return (int32_t)rc;
+    }
+    rc = sqlite3_set_authorizer(database, strat_sqlite_memory_authorizer, NULL);
+    if (rc != SQLITE_OK) {
+      sqlite3_close_v2(database);
+      return (int32_t)rc;
+    }
+    uint64_t handle = strat_sqlite_table_insert(&strat_sqlite_databases, database, NULL);
+    if (handle == 0) {
+      sqlite3_close_v2(database);
+      return SQLITE_NOMEM;
+    }
+    *out_handle = handle;
+    return SQLITE_OK;
+  }
+
+  int32_t strat_runtime_sqlite_close(uint64_t database_handle) {
+    struct strat_sqlite_query_log *query_log;
+    sqlite3 *database =
+        (sqlite3 *)strat_sqlite_table_remove(&strat_sqlite_databases, database_handle, &query_log);
+    if (database == NULL) return SQLITE_MISUSE;
+    strat_runtime_blocking_begin();
+    int rc = sqlite3_close_v2(database);
+    strat_runtime_blocking_end();
+    if (query_log != NULL) strat_sqlite_free_query_log(query_log);
+    return (int32_t)rc;
+  }
+
+  int32_t strat_runtime_sqlite_log_queries(uint64_t database_handle, const uint8_t *path, uint64_t length) {
+    char *c_path = strat_sqlite_copy_c_string(path, length);
+    if (c_path == NULL) return SQLITE_MISUSE;
+    int descriptor;
+    do {
+      descriptor = open(c_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    } while (descriptor < 0 && errno == EINTR);
+    free(c_path);
+    if (descriptor < 0) return SQLITE_CANTOPEN;
+    struct strat_sqlite_query_log *query_log = calloc(1, sizeof *query_log);
+    if (query_log == NULL) {
+      close(descriptor);
+      return SQLITE_NOMEM;
+    }
+    query_log->descriptor = descriptor;
+    struct strat_sqlite_query_log *replaced;
+    if (!strat_sqlite_attach_query_log(database_handle, query_log, &replaced)) {
+      strat_sqlite_free_query_log(query_log);
+      return SQLITE_MISUSE;
+    }
+    if (replaced != NULL) strat_sqlite_free_query_log(replaced);
+    return SQLITE_OK;
+  }
+
+  int32_t strat_runtime_sqlite_busy_timeout(uint64_t database_handle, int32_t milliseconds) {
+    sqlite3 *database = strat_sqlite_set_database_timeout(database_handle, milliseconds);
+    if (database == NULL) return SQLITE_MISUSE;
+    return (int32_t)sqlite3_busy_timeout(database, (int)milliseconds);
+  }
+
+  static int strat_sqlite_count_row(void *rows, int column_count, char **values, char **names) {
+    (void)column_count;
+    (void)values;
+    (void)names;
+    *(uint64_t *)rows += 1;
+    return 0;
+  }
+
+  static int strat_sqlite_exec_with_retry(
+      sqlite3 *database, const char *sql, int32_t busy_timeout_ms, uint64_t *rows) {
+    int (*count_row)(void *, int, char **, char **) = rows == NULL ? NULL : strat_sqlite_count_row;
+    int rc = sqlite3_exec(database, sql, count_row, rows, NULL);
+    int32_t waited_ms = 0;
+    int32_t delay_ms = 5;
+    while ((rc & 0xff) == SQLITE_BUSY && busy_timeout_ms > 0 && waited_ms < busy_timeout_ms &&
+           sqlite3_get_autocommit(database) != 0) {
+      int32_t remaining_ms = busy_timeout_ms - waited_ms;
+      int32_t step_ms = delay_ms < remaining_ms ? delay_ms : remaining_ms;
+      sqlite3_sleep((int)step_ms);
+      waited_ms += step_ms;
+      if (delay_ms < 50) {
+        delay_ms *= 2;
+        if (delay_ms > 50) delay_ms = 50;
+      }
+      if (rows != NULL) *rows = 0;
+      rc = sqlite3_exec(database, sql, count_row, rows, NULL);
+    }
+    return rc;
+  }
+
+  int32_t strat_runtime_sqlite_exec(uint64_t database_handle, const uint8_t *sql, uint64_t length) {
+    struct strat_sqlite_slot slot = strat_sqlite_table_lookup(&strat_sqlite_databases, database_handle);
+    sqlite3 *database = (sqlite3 *)slot.pointer;
+    if (database == NULL) return SQLITE_MISUSE;
+    if (length == 0) return SQLITE_OK;
+    char *c_sql = strat_sqlite_copy_c_string(sql, length);
+    if (c_sql == NULL) return SQLITE_MISUSE;
+    strat_runtime_blocking_begin();
+    int rc;
+    if (slot.query_log == NULL) {
+      rc = strat_sqlite_exec_with_retry(database, c_sql, slot.busy_timeout_ms, NULL);
+    } else {
+      uint64_t started = strat_sqlite_monotonic_nanoseconds();
+      uint64_t rows = 0;
+      rc = strat_sqlite_exec_with_retry(database, c_sql, slot.busy_timeout_ms, &rows);
+      uint64_t elapsed = strat_sqlite_monotonic_nanoseconds() - started;
+      strat_sqlite_log_query(slot.query_log, elapsed, rows, c_sql, (size_t)length);
+    }
+    strat_runtime_blocking_end();
+    free(c_sql);
+    return (int32_t)rc;
+  }
+
+  int32_t strat_runtime_sqlite_prepare(
+      uint64_t database_handle, const uint8_t *sql, uint64_t length, uint64_t *out_statement) {
+    *out_statement = 0;
+    struct strat_sqlite_slot database_slot = strat_sqlite_table_lookup(&strat_sqlite_databases, database_handle);
+    sqlite3 *database = (sqlite3 *)database_slot.pointer;
+    if (database == NULL) return SQLITE_MISUSE;
+    if (length == 0) return SQLITE_MISUSE;
+    if (length > (uint64_t)INT_MAX) return SQLITE_TOOBIG;
+    if (memchr(sql, 0, (size_t)length) != NULL) return SQLITE_MISUSE;
+    sqlite3_stmt *statement = NULL;
+    const char *tail = NULL;
+    strat_runtime_blocking_begin();
+    int rc = sqlite3_prepare_v2(database, (const char *)sql, (int)length, &statement, &tail);
+    strat_runtime_blocking_end();
+    if (rc != SQLITE_OK) return (int32_t)rc;
+    const char *end = (const char *)sql + (size_t)length;
+    while (tail != NULL && tail < end &&
+           (*tail == ' ' || *tail == '\t' || *tail == '\n' || *tail == '\r')) {
+      tail++;
+    }
+    if (statement == NULL || (tail != NULL && tail < end)) {
+      if (statement != NULL) sqlite3_finalize(statement);
+      return SQLITE_MISUSE;
+    }
+    uint64_t handle = strat_sqlite_table_insert(&strat_sqlite_statements, statement, database_slot.query_log);
+    if (handle == 0) {
+      sqlite3_finalize(statement);
+      return SQLITE_NOMEM;
+    }
+    *out_statement = handle;
+    return SQLITE_OK;
+  }
+
+  int32_t strat_runtime_sqlite_finalize(uint64_t statement_handle) {
+    struct strat_sqlite_query_log *query_log;
+    sqlite3_stmt *statement =
+        (sqlite3_stmt *)strat_sqlite_table_remove(&strat_sqlite_statements, statement_handle, &query_log);
+    if (statement == NULL) return SQLITE_MISUSE;
+    if (query_log != NULL && query_log->running_statement == statement) strat_sqlite_end_run(query_log);
+    return (int32_t)sqlite3_finalize(statement);
+  }
+
+  int32_t strat_runtime_sqlite_reset(uint64_t statement_handle) {
+    struct strat_sqlite_slot slot = strat_sqlite_table_lookup(&strat_sqlite_statements, statement_handle);
+    sqlite3_stmt *statement = (sqlite3_stmt *)slot.pointer;
+    if (statement == NULL) return SQLITE_MISUSE;
+    int rc = sqlite3_reset(statement);
+    sqlite3_clear_bindings(statement);
+    if (slot.query_log != NULL && slot.query_log->running_statement == statement) {
+      strat_runtime_blocking_begin();
+      strat_sqlite_end_run(slot.query_log);
+      strat_runtime_blocking_end();
+    }
+    return (int32_t)rc;
+  }
+
+  static int strat_sqlite_step_logged(struct strat_sqlite_query_log *query_log, sqlite3_stmt *statement) {
+    strat_runtime_blocking_begin();
+    if (query_log->running_statement != statement) strat_sqlite_begin_run(query_log, statement);
+    int rc = sqlite3_step(statement);
+    if (rc == SQLITE_ROW) {
+      query_log->run_rows += 1;
+    } else {
+      strat_sqlite_end_run(query_log);
+    }
+    strat_runtime_blocking_end();
+    return rc;
+  }
+
+  int32_t strat_runtime_sqlite_step(uint64_t statement_handle) {
+    struct strat_sqlite_slot slot = strat_sqlite_table_lookup(&strat_sqlite_statements, statement_handle);
+    sqlite3_stmt *statement = (sqlite3_stmt *)slot.pointer;
+    if (statement == NULL) return SQLITE_MISUSE;
+    if (slot.query_log != NULL) return (int32_t)strat_sqlite_step_logged(slot.query_log, statement);
+    strat_runtime_blocking_begin();
+    int rc = sqlite3_step(statement);
+    strat_runtime_blocking_end();
+    return (int32_t)rc;
+  }
+
+  int32_t strat_runtime_sqlite_bind_null(uint64_t statement_handle, int32_t index) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return SQLITE_MISUSE;
+    return (int32_t)sqlite3_bind_null(statement, (int)index);
+  }
+
+  int32_t strat_runtime_sqlite_bind_int64(uint64_t statement_handle, int32_t index, int64_t value) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return SQLITE_MISUSE;
+    return (int32_t)sqlite3_bind_int64(statement, (int)index, (sqlite3_int64)value);
+  }
+
+  int32_t strat_runtime_sqlite_bind_float64(uint64_t statement_handle, int32_t index, double value) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return SQLITE_MISUSE;
+    return (int32_t)sqlite3_bind_double(statement, (int)index, value);
+  }
+
+  int32_t strat_runtime_sqlite_bind_text(
+      uint64_t statement_handle, int32_t index, const uint8_t *bytes, uint64_t length) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return SQLITE_MISUSE;
+    const char *pointer = length == 0 ? "" : (const char *)bytes;
+    return (int32_t)sqlite3_bind_text64(
+        statement, (int)index, pointer, (sqlite3_uint64)length, SQLITE_TRANSIENT, SQLITE_UTF8);
+  }
+
+  int32_t strat_runtime_sqlite_bind_blob(
+      uint64_t statement_handle, int32_t index, const uint8_t *bytes, uint64_t length) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return SQLITE_MISUSE;
+    const void *pointer = length == 0 ? "" : (const void *)bytes;
+    return (int32_t)sqlite3_bind_blob64(
+        statement, (int)index, pointer, (sqlite3_uint64)length, SQLITE_TRANSIENT);
+  }
+
+  int32_t strat_runtime_sqlite_column_count(uint64_t statement_handle) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return 0;
+    return (int32_t)sqlite3_column_count(statement);
+  }
+
+  int32_t strat_runtime_sqlite_column_type(uint64_t statement_handle, int32_t index) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return SQLITE_NULL;
+    return (int32_t)sqlite3_column_type(statement, (int)index);
+  }
+
+  int64_t strat_runtime_sqlite_column_int64(uint64_t statement_handle, int32_t index) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return 0;
+    return (int64_t)sqlite3_column_int64(statement, (int)index);
+  }
+
+  double strat_runtime_sqlite_column_float64(uint64_t statement_handle, int32_t index) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) return 0.0;
+    return sqlite3_column_double(statement, (int)index);
+  }
+
+  uint8_t *strat_runtime_sqlite_column_text(
+      uint64_t statement_handle, int32_t index, uint64_t *out_length) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) {
+      *out_length = 0;
+      return NULL;
+    }
+    const unsigned char *text = sqlite3_column_text(statement, (int)index);
+    int length = sqlite3_column_bytes(statement, (int)index);
+    if (text == NULL || length <= 0) {
+      *out_length = 0;
+      return NULL;
+    }
+    return strat_sqlite_copy_bytes(text, (uint64_t)length, out_length);
+  }
+
+  uint8_t *strat_runtime_sqlite_column_blob(
+      uint64_t statement_handle, int32_t index, uint64_t *out_length) {
+    sqlite3_stmt *statement = strat_sqlite_lookup_statement(statement_handle);
+    if (statement == NULL) {
+      *out_length = 0;
+      return NULL;
+    }
+    const void *blob = sqlite3_column_blob(statement, (int)index);
+    int length = sqlite3_column_bytes(statement, (int)index);
+    if (blob == NULL || length <= 0) {
+      *out_length = 0;
+      return NULL;
+    }
+    return strat_sqlite_copy_bytes(blob, (uint64_t)length, out_length);
+  }
+
+  int64_t strat_runtime_sqlite_changes(uint64_t database_handle) {
+    sqlite3 *database = strat_sqlite_lookup_database(database_handle);
+    if (database == NULL) return 0;
+  #if SQLITE_VERSION_NUMBER >= 3037000
+    return (int64_t)sqlite3_changes64(database);
+  #else
+    return (int64_t)sqlite3_changes(database);
+  #endif
+  }
+
+  int64_t strat_runtime_sqlite_last_insert_rowid(uint64_t database_handle) {
+    sqlite3 *database = strat_sqlite_lookup_database(database_handle);
+    if (database == NULL) return 0;
+    return (int64_t)sqlite3_last_insert_rowid(database);
+  }
+
+  uint8_t *strat_runtime_sqlite_errmsg(
+      uint64_t database_handle, int32_t code, uint64_t *out_length) {
+    sqlite3 *database = strat_sqlite_lookup_database(database_handle);
+    const char *message = (database != NULL && sqlite3_errcode(database) != SQLITE_OK)
+                              ? sqlite3_errmsg(database)
+                              : sqlite3_errstr((int)code);
+    if (message == NULL) {
+      *out_length = 0;
+      return NULL;
+    }
+    return strat_sqlite_copy_bytes(message, (uint64_t)strlen(message), out_length);
+  }
+  """
+}

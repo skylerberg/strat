@@ -1,0 +1,350 @@
+use standard.files
+use standard.sqlite
+
+let unindexed_foreign_keys_sql: String =
+  """
+  SELECT DISTINCT child.name || '.' || reference."from"
+  FROM sqlite_master AS child
+  JOIN pragma_foreign_key_list(child.name) AS reference
+  WHERE child.type = 'table'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pragma_index_list(child.name) AS candidate
+      WHERE candidate.partial = 0
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pragma_foreign_key_list(child.name) AS fk_col
+          WHERE fk_col.id = reference.id
+            AND NOT EXISTS (
+              SELECT 1
+              FROM pragma_index_info(candidate.name) AS idx_col
+              WHERE idx_col.seqno = fk_col.seq
+                AND idx_col.name = fk_col."from"
+            )
+        )
+    )
+  ORDER BY 1
+  """
+
+let declaration_keyed_tables_sql: String =
+  """
+  SELECT keyed_table.name
+  FROM sqlite_master AS keyed_table
+  WHERE keyed_table.type = 'table'
+    AND keyed_table.name != 'declaration'
+    AND (SELECT COUNT(*) FROM pragma_table_info(keyed_table.name) WHERE pk > 0) = 2
+    AND EXISTS (
+      SELECT 1 FROM pragma_table_info(keyed_table.name) AS col
+      WHERE col.name = 'package_id' AND col.pk = 1
+    )
+    AND EXISTS (
+      SELECT 1 FROM pragma_table_info(keyed_table.name) AS col
+      WHERE col.name = 'def_id' AND col.pk = 2
+    )
+  ORDER BY 1
+  """
+
+fn initialized_database() -> sqlite.Database
+  uses Panic, RunForever
+{
+  var database = sqlite.Database.open_memory().expect("open memory")
+  if initialize_schema(mut database) is Err(error) {
+    Panic.crash("initialize schema: ${error.message}")
+  }
+  own database
+}
+
+fn record_another_schema(database: mut sqlite.Database)
+  uses Panic, RunForever
+{
+  let _ = mut database.execute(
+    "UPDATE meta SET value = X'00' WHERE key = ?1",
+    arguments: [sqlite.Value.Text(value: meta_schema_digest_key.copy())],
+  ).expect("record another schema digest")
+}
+
+fn read_reopened_store[Output: Storable](
+  prepare: (fn(mut Store) uses Panic, RunForever),
+  read: (fn(mut Store) -> Output uses Panic, RunForever),
+) -> Output
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let output = files.with_temporary_directory(fn(directory) {
+    let path = directory.join("code.sqlite")
+    var first = Store.open(path).expect("open store")
+    prepare(mut first)
+    own first.close().expect("close store")
+    var second = Store.open(path).expect("reopen store")
+    let output = read(mut second)
+    own second.close().expect("close reopened store")
+    own output
+  })
+  (own output).expect("create a temporary directory")
+}
+
+fn insert_package_with_nested_declarations(database: mut sqlite.Database)
+  uses Panic, RunForever
+{
+  mut database.execute_script(
+    """
+    INSERT INTO package (id, name, compiler_version, last_used_at) VALUES (1, 'app', '0.1', 10);
+    INSERT INTO declaration (package_id, def_id, module, kind, visibility)
+      VALUES (1, X'01000000000000000100000000000000', 'app', 2, 3);
+    INSERT INTO declaration (package_id, def_id, module, kind, container_id, visibility)
+      VALUES (1, X'01000000000000000200000000000000', 'app', 7, X'01000000000000000100000000000000', 3);
+    """,
+  ).expect("insert a package with nested declarations")
+}
+
+fn expect_schema_tables(database: mut sqlite.Database)
+  uses Panic, RunForever
+{
+  let tables = query_all_checked(
+    mut database,
+    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+    read: fn(row) { row_text(row, column: 0) },
+  ).expect("list tables")
+  expect_table_names(
+    "tables",
+    expected: [
+      "declaration",
+      "declaration_declared",
+      "declaration_dependency",
+      "declaration_interface",
+      "declaration_mir",
+      "declaration_positions",
+      "declaration_proof",
+      "declaration_resolved",
+      "file",
+      "lowered_item",
+      "meta",
+      "package",
+      "package_dependency",
+      "profile_artifact",
+    ],
+    actual: tables,
+  )
+}
+
+fn column_position(database: mut sqlite.Database, table: String, column: String) -> Int64
+  uses Panic, RunForever
+{
+  let position = query_one_checked(
+    mut database,
+    sql: "SELECT cid FROM pragma_table_info(?1) WHERE name = ?2",
+    arguments: [sqlite.Value.Text(value: table.copy()), sqlite.Value.Text(value: column.copy())],
+    read: fn(row) { row_int64(row, column: 0) },
+  ).expect("read the position of ${table}.${column}")
+  match position {
+    Some(cid) => cid
+    None => Panic.crash("${table} has no column ${column}")
+  }
+}
+
+fn count_declarations(database: mut sqlite.Database) -> Option[Int64]
+  uses Panic, RunForever
+{
+  query_one_checked(
+    mut database,
+    sql: "SELECT COUNT(*) FROM declaration",
+    read: fn(row) { row_int64(row, column: 0) },
+  ).expect("count declarations")
+}
+
+fn pragma_value(database: mut sqlite.Database, pragma: String) -> Option[Int64]
+  uses Panic, RunForever
+{
+  query_one_checked(
+    mut database,
+    sql: "PRAGMA ${pragma}",
+    read: fn(row) { row_int64(row, column: 0) },
+  ).expect("read pragma ${pragma}")
+}
+
+test "a new store holds the schema's tables"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  expect_schema_tables(mut database)
+}
+
+test "a new store vacuums incrementally"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  assert pragma_value(mut database, pragma: "auto_vacuum") == Some(2)
+}
+
+test "initialization keeps the rows of a store with the current schema"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  insert_package_with_nested_declarations(mut database)
+  initialize_schema(mut database).expect("initialize current schema")
+  assert count_declarations(mut database) == Some(2)
+}
+
+test "initialization rejects a store written with another schema"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  record_another_schema(mut database)
+  assert initialize_schema(mut database) is Err(_)
+}
+
+test "a store on disk vacuums incrementally, although WAL mode is set before its tables exist"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let auto_vacuum = read_reopened_store(
+    prepare: fn(_) {},
+    read: fn(store) { pragma_value(mut store.database, pragma: "auto_vacuum") },
+  )
+  assert auto_vacuum == Some(2)
+}
+
+test "a store written with another schema is replaced by a new one"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let declarations = read_reopened_store(
+    prepare: fn(store) {
+      insert_package_with_nested_declarations(mut store.database)
+      record_another_schema(mut store.database)
+    },
+    read: fn(store) { count_declarations(mut store.database) },
+  )
+  assert declarations == Some(0)
+}
+
+test "a store that does not vacuum incrementally is replaced by a new one"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let auto_vacuum_and_declarations = read_reopened_store(
+    prepare: fn(store) {
+      insert_package_with_nested_declarations(mut store.database)
+      mut store.database.execute_script("PRAGMA auto_vacuum = NONE; VACUUM;").expect("turn off incremental vacuum")
+    },
+    read: fn(store) { (pragma_value(mut store.database, pragma: "auto_vacuum"), count_declarations(mut store.database)) },
+  )
+  assert auto_vacuum_and_declarations == (Some(2), Some(0))
+}
+
+test "the code database file is named after its schema" {
+  let name = name_database_file()
+  assert name.starts_with("code-") && name.ends_with(".sqlite") && name.length() == 28
+}
+
+test "every foreign key column leads an index, so deleting a parent row scans no child table"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  let unindexed = query_all_checked(
+    mut database,
+    sql: unindexed_foreign_keys_sql,
+    read: fn(row) { row_text(row, column: 0) },
+  ).expect("list foreign key columns without an index")
+  if unindexed.length() != 0 {
+    Panic.crash("foreign key columns without an index: ${unindexed.join(", ")}")
+  }
+}
+
+test "changing the payload format version changes the schema digest"
+  uses Panic
+{
+  let next_version = if payload_format_version == UInt64.maximum {
+    0
+  } else {
+    payload_format_version + 1
+  }
+  assert schema_digest() != schema_digest_for(format_version: next_version, schema_sql: create_schema_sql)
+}
+
+test "declaration_dependency stores its rows in its primary key, so a write maintains no rowid table"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  assert query_one_checked(
+    mut database,
+    sql: "SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = 'declaration_dependency'",
+    read: fn(row) { row_int64(row, column: 0) },
+  ).expect("read the table list") == Some(1)
+}
+
+test "every table keyed by (package_id, def_id) is a stage table, so deleting a declaration deletes its row"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  let keyed_tables = query_all_checked(
+    mut database,
+    sql: declaration_keyed_tables_sql,
+    read: fn(row) { row_text(row, column: 0) },
+  ).expect("list the tables keyed by a declaration's ID")
+  var sorted_stage_tables = stage_tables.copy()
+  mut sorted_stage_tables.sort()
+  expect_table_names("tables keyed by a declaration's ID", expected: sorted_stage_tables, actual: keyed_tables)
+}
+
+test "every table that holds a package's rows is a package table, so a fork copies and a deletion removes all of them"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  let package_keyed_tables = query_all_checked(
+    mut database,
+    sql: """
+      SELECT DISTINCT keyed_table.name
+      FROM sqlite_master AS keyed_table
+      JOIN pragma_table_info(keyed_table.name) AS col
+      WHERE keyed_table.type = 'table'
+        AND keyed_table.name != 'package_dependency'
+        AND col.name IN ('package_id', 'dependent_package_id')
+      ORDER BY 1
+      """,
+    read: fn(row) { row_text(row, column: 0) },
+  ).expect("list the tables that hold a package's rows")
+  var package_table_names = package_tables.map(fn(table) { table.name.copy() })
+  mut package_table_names.sort()
+  expect_table_names("tables that hold a package's rows", expected: package_table_names, actual: package_keyed_tables)
+}
+
+test "package_tables lists each table after the tables it references, so a fork inserts no row before the row it references"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  for index in 0..package_tables.length() {
+    let table = package_tables[index]
+    let referenced_tables = query_all_checked(
+      mut database,
+      sql: """
+        SELECT DISTINCT "table"
+        FROM pragma_foreign_key_list(?1)
+        WHERE "table" != 'package'
+        """,
+      arguments: [sqlite.Value.Text(value: table.name.copy())],
+      read: fn(row) { row_text(row, column: 0) },
+    ).expect("list the tables that ${table.name} references")
+    for referenced_table in referenced_tables {
+      let is_listed_before = match package_tables.find_index(fn(candidate) { candidate.name == referenced_table }) {
+        Some(referenced_index) => referenced_index < index
+        None => false
+      }
+      if !is_listed_before {
+        Panic.crash("${table.name} references ${referenced_table}, which package_tables does not list before it")
+      }
+    }
+  }
+}
+
+test "a stage table stores its hash and flags before its large blobs, so reading metadata walks no overflow chain"
+  uses Panic, RunForever
+{
+  var database = initialized_database()
+  let interface_hash_position = column_position(mut database, table: "declaration_interface", column: "interface_hash")
+  let interface_position = column_position(mut database, table: "declaration_interface", column: "interface")
+  let mir_hash_position = column_position(mut database, table: "declaration_mir", column: "mir_hash")
+  let is_checked_position = column_position(mut database, table: "declaration_mir", column: "is_checked")
+  let instantiations_position = column_position(mut database, table: "declaration_mir", column: "instantiations")
+  let mir_position = column_position(mut database, table: "declaration_mir", column: "mir")
+  assert interface_hash_position < interface_position
+  assert mir_hash_position < is_checked_position
+  assert is_checked_position < instantiations_position
+  assert instantiations_position < mir_position
+}

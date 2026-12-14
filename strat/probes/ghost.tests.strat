@@ -1,0 +1,800 @@
+use mir.mir
+use prover.diagnostics
+use prover.lowering
+use prover.solver
+use standard.math
+use standard_library.intrinsic
+use support.diagnostic
+use support.language
+use support.path
+use support.source
+use support.testing
+use type_checker.core
+use type_checker.core_walk
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type GhostTerm =
+  | GhostRead(ghost: UInt64)
+  | SourceRead(name: String)
+  | ParameterRead(position: UInt64)
+  | IntegerConstant(value: Int64)
+  | ResultRead
+  | indirect Arithmetic(operation: intrinsic.Scalar, left: GhostTerm, right: GhostTerm)
+  | indirect Comparison(comparison: language.Comparison, left: GhostTerm, right: GhostTerm)
+  | indirect Negation(negated: GhostTerm)
+  | indirect Connective(connective: language.Connective, left: GhostTerm, right: GhostTerm)
+  | GhostCallOf(function: UInt64, arguments: List[GhostTerm])
+
+type SourceLocal(local: core.Local, value_type: types.Type)
+
+type SourceLocalFinder(name: String, matched: Option[SourceLocal])
+
+impl core_walk.Visitor for SourceLocalFinder {
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    if self.matched is None && pattern.kind is Bind(local, ..) && local.name() == Some(self.name.copy()) {
+      self.matched = Some(SourceLocal(local: local.copy(), value_type: pattern.pattern_type.copy()))
+    }
+  }
+}
+
+fn find_source_local(body: core.FunctionBody, name: String) -> SourceLocal
+  uses Panic
+{
+  for parameter in body.parameters {
+    if parameter.local.name() == Some(name.copy()) {
+      return SourceLocal(local: parameter.local.copy(), value_type: parameter.type.copy())
+    }
+  }
+  var finder = SourceLocalFinder(name: name.copy(), matched: None)
+  core_walk.walk_block(mut finder, body.body)
+  match own finder.matched {
+    Some(source_local) => own source_local
+    None => Panic.crash("the body has no local named ${name}")
+  }
+}
+
+fn compile_ghost_term(body: core.FunctionBody, term: GhostTerm) -> lowering.GhostExpr
+  uses Panic
+{
+  match term {
+    GhostRead(ghost) => lowering.GhostExpr.Ghost(ghost, value_type: types.Type.Integer)
+    SourceRead(name) => {
+      let source_local = find_source_local(body, name)
+      lowering.GhostExpr.Local(local: own source_local.local, value_type: own source_local.value_type)
+    }
+    ParameterRead(position) =>
+      lowering.GhostExpr.Local(local: core.Local.Synthetic(id: position), value_type: types.Type.Integer)
+    IntegerConstant(value) => lowering.GhostExpr.Integer(value: math.BigInteger.from(value))
+    ResultRead => lowering.GhostExpr.Result(value_type: types.Type.Integer)
+    Arithmetic(operation, left, right) => lowering.GhostExpr.Operator(
+      operation,
+      arguments: [compile_ghost_term(body, left), compile_ghost_term(body, right)],
+      value_type: types.Type.Integer,
+    )
+    Comparison(comparison, left, right) => lowering.GhostExpr.Compare(
+      comparison,
+      left: compile_ghost_term(body, left),
+      right: compile_ghost_term(body, right),
+    )
+    Negation(negated) => lowering.GhostExpr.Not(value: compile_ghost_term(body, negated))
+    Connective(connective, left, right) => lowering.GhostExpr.Connective(
+      connective,
+      left: compile_ghost_term(body, left),
+      right: compile_ghost_term(body, right),
+    )
+    GhostCallOf(function, arguments) => lowering.GhostExpr.GhostCall(
+      function,
+      arguments: arguments.map(fn(argument) { compile_ghost_term(body, argument) }),
+      value_type: types.Type.Integer,
+    )
+  }
+}
+
+fn make_ghost_formula(body: core.FunctionBody, origin: core.Origin, term: GhostTerm, arity: UInt64 = 0) -> lowering.GhostFormula
+  uses Panic
+{
+  var parameters: List[core.Local] = []
+  for position in 0..arity {
+    mut parameters.push(core.Local.Synthetic(id: position))
+  }
+  lowering.GhostFormula(value: compile_ghost_term(body, term), origin, parameters: own parameters)
+}
+
+fn make_generated_reason(origin: core.Origin) -> lowering.GhostReason {
+  lowering.GhostReason.Generated(origin, check: diagnostics.GeneratedCheck.Assertion)
+}
+
+fn assert_ghost(body: core.FunctionBody, origin: core.Origin, term: GhostTerm) -> lowering.GhostAction
+  uses Panic
+{
+  lowering.GhostAction.Assert(condition: make_ghost_formula(body, origin, term), reason: make_generated_reason(origin))
+}
+
+fn assign_ghost(body: core.FunctionBody, origin: core.Origin, ghost: UInt64, term: GhostTerm) -> lowering.GhostAction
+  uses Panic
+{
+  lowering.GhostAction.Assign(ghost, value: make_ghost_formula(body, origin, term))
+}
+
+fn declare_ghost(body: core.FunctionBody, initial: Int64 = 0) -> lowering.GhostDeclaration
+  uses Panic
+{
+  lowering.GhostDeclaration(
+    type: types.Type.Integer,
+    initial: make_ghost_formula(body, find_first_statement_origin(body), GhostTerm.IntegerConstant(value: initial)),
+  )
+}
+
+fn find_first_statement_origin(body: core.FunctionBody) -> core.Origin {
+  match body.body.statements.get(0) {
+    Some(first) => first.origin
+    None => body.end_origin()
+  }
+}
+
+fn find_returned_origin(body: core.FunctionBody) -> core.Origin {
+  match body.body.value {
+    Some(value) => value.origin
+    None => body.end_origin()
+  }
+}
+
+fn find_top_statement(body: core.FunctionBody, is_wanted: fn(core.Statement) -> Bool) -> core.Statement
+  uses Panic
+{
+  for statement in body.body.statements {
+    if is_wanted(statement) {
+      return statement.copy()
+    }
+  }
+  Panic.crash("the body has no such statement")
+}
+
+fn is_conditional_statement(statement: core.Statement) -> Bool {
+  statement.kind is Evaluate(expression) && expression.kind is If(..)
+}
+
+fn is_while_statement(statement: core.Statement) -> Bool {
+  statement.kind is While(..)
+}
+
+fn is_concurrent_statement(statement: core.Statement) -> Bool {
+  statement.kind is Concurrent(..)
+}
+
+fn prove_instrumented(
+  text: String,
+  name: String,
+  instrument: (fn(core.FunctionBody) -> lowering.GhostProgram uses Panic),
+  is_test: Bool = false,
+) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof
+{
+  let checked = check_probe(make_probe(text))
+  if !checked.frontend.diagnostics.is_empty() {
+    Panic.crash(testing.show_diagnostics(select_diagnostics(checked.frontend.diagnostics, proof_passes)))
+  }
+  let lowered_probe = lower_checked_probe(own checked)
+  if !lowered_probe.lowered.diagnostics.is_empty() {
+    Panic.crash(testing.show_diagnostics(select_diagnostics(lowered_probe.lowered.diagnostics, proof_passes)))
+  }
+  let frontend = lowered_probe.frontend
+  let definition = read_probe_definition(
+    frontend.declaration_table,
+    frontend.member_table,
+    frontend.default_table,
+    if is_test {
+      path.ItemPath.Test(module_path: parse_probe_module("app.main"), name: name.copy())
+    } else {
+      make_top_path("app.main", name: name)
+    },
+  )
+  let Some(source) = interface.find_form_source(frontend.interface_table, frontend.declaration_table, frontend.member_table, definition) else {
+    Panic.crash("the definition has no source")
+  }
+  let Some(function_body) = lowered_probe.core_table.find_body(source) else {
+    Panic.crash("the definition has no core body")
+  }
+  let ghost_programs: Map[names.DefinitionId, lowering.GhostProgram] = [definition: instrument(function_body)]
+  let checked_ids = frontend.checked_ids.copy()
+  let proved = prove_lowered_probe(own lowered_probe, definition_ids: checked_ids, ghost_programs: own ghost_programs)
+  select_file_diagnostics(proved.reported, "app.main", passes: proof_passes)
+}
+
+fn expect_instrumented_proven(text: String, name: String, instrument: (fn(core.FunctionBody) -> lowering.GhostProgram uses Panic))
+  uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof
+{
+  testing.expect_no_diagnostics(prove_instrumented(text, name: name, instrument: instrument))
+}
+
+fn expect_instrumented_failure(
+  text: String,
+  name: String,
+  instrument: (fn(core.FunctionBody) -> lowering.GhostProgram uses Panic),
+  says: String = "generated assertion may not hold",
+  at: Option[String] = None,
+  occurrence: UInt64 = 1,
+  is_test: Bool = false,
+)
+  uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof
+{
+  testing.expect_diagnostic(
+    prove_instrumented(text, name: name, instrument: instrument, is_test: is_test),
+    text,
+    code: diagnostic.Code.Prover(diagnostic.ProverCode.Assertion),
+    at: at,
+    occurrence: occurrence,
+    says: Some(says.copy()),
+  )
+}
+
+let function_choosing_by_a_flag: String = """
+  fn choose(flag: Bool) -> Int64 {
+    var chosen: Int64 = 0
+    if flag {
+      chosen = 1
+    }
+    chosen
+  }
+
+  """
+
+let function_counting_to_a_limit: String = """
+  fn count(limit: UInt64) -> UInt64 {
+    var index: UInt64 = 0
+    while index < limit
+      decreases limit - index
+    {
+      index = index + 1
+    }
+    index
+  }
+
+  """
+
+let function_returning_its_parameter: String = """
+  fn identity(value: Int64) -> Int64 {
+    value
+  }
+
+  """
+
+fn integer_equals(left: own GhostTerm, right: own GhostTerm) -> GhostTerm {
+  GhostTerm.Comparison(comparison: language.Comparison.Equal, left: own left, right: own right)
+}
+
+fn is_at_least_zero(term: own GhostTerm) -> GhostTerm {
+  GhostTerm.Comparison(comparison: language.Comparison.GreaterEqual, left: own term, right: GhostTerm.IntegerConstant(value: 0))
+}
+
+fn is_within_zero_and_ten(ghost: UInt64) -> GhostTerm {
+  GhostTerm.Connective(
+    connective: language.Connective.And,
+    left: GhostTerm.Comparison(
+      comparison: language.Comparison.LessEqual,
+      left: GhostTerm.IntegerConstant(value: 0),
+      right: GhostTerm.GhostRead(ghost: ghost),
+    ),
+    right: GhostTerm.Comparison(
+      comparison: language.Comparison.LessEqual,
+      left: GhostTerm.GhostRead(ghost: ghost),
+      right: GhostTerm.IntegerConstant(value: 10),
+    ),
+  )
+}
+
+fn add_one(term: own GhostTerm) -> GhostTerm {
+  GhostTerm.Arithmetic(operation: intrinsic.Scalar.Add, left: own term, right: GhostTerm.IntegerConstant(value: 1))
+}
+
+fn assign_before_and_in_one_branch(body: core.FunctionBody) -> lowering.GhostProgram
+  uses Panic
+{
+  let chosen: UInt64 = 0
+  let origin = find_returned_origin(body)
+  let conditional = find_top_statement(body, is_wanted: is_conditional_statement)
+  let Evaluate(expression: if_expression) = conditional.kind else {
+    Panic.crash("the statement is no conditional")
+  }
+  let holds = fn(value: Int64) { integer_equals(GhostTerm.GhostRead(ghost: chosen), right: GhostTerm.IntegerConstant(value: value)) }
+  let flag = GhostTerm.SourceRead(name: "flag")
+  let branch_values = GhostTerm.Connective(
+    connective: language.Connective.And,
+    left: GhostTerm.Connective(connective: language.Connective.Implies, left: flag.copy(), right: holds(20)),
+    right: GhostTerm.Connective(
+      connective: language.Connective.Implies,
+      left: GhostTerm.Negation(negated: flag.copy()),
+      right: holds(10),
+    ),
+  )
+  lowering.GhostProgram(
+    ghosts: [declare_ghost(body)],
+    actions: [
+      mir.ProgramPoint.BeforeStatement(node: conditional.id): [assign_ghost(body, origin, chosen, GhostTerm.IntegerConstant(value: 10))],
+      mir.ProgramPoint.AfterStatement(node: conditional.id): [assert_ghost(body, origin, branch_values)],
+      mir.ProgramPoint.ThenEnd(node: if_expression.id): [assign_ghost(body, origin, chosen, GhostTerm.IntegerConstant(value: 20))],
+    ],
+  )
+}
+
+fn count_iterations(body: core.FunctionBody, relate_counter: fn(UInt64) -> GhostTerm) -> lowering.GhostProgram
+  uses Panic
+{
+  let counter: UInt64 = 0
+  let loop_statement = find_top_statement(body, is_wanted: is_while_statement)
+  let origin = loop_statement.origin
+  lowering.GhostProgram(
+    ghosts: [declare_ghost(body)],
+    actions: [
+      mir.ProgramPoint.BeforeStatement(node: loop_statement.id): [assign_ghost(body, origin, counter, GhostTerm.IntegerConstant(value: 0))],
+      mir.ProgramPoint.LoopEnd(node: loop_statement.id): [assign_ghost(body, origin, counter, add_one(GhostTerm.GhostRead(ghost: counter)))],
+    ],
+    loop_invariants: [
+      loop_statement.id: [
+        lowering.GhostInvariant(clause: make_ghost_formula(body, origin, relate_counter(counter)), reason: make_generated_reason(origin)),
+      ],
+    ],
+  )
+}
+
+fn count_against(body: core.FunctionBody, offset: Int64) -> lowering.GhostProgram
+  uses Panic
+{
+  count_iterations(
+    body,
+    relate_counter: fn(counter) {
+      integer_equals(
+        GhostTerm.GhostRead(ghost: counter),
+        right: GhostTerm.Arithmetic(
+          operation: intrinsic.Scalar.Add,
+          left: GhostTerm.SourceRead(name: "index"),
+          right: GhostTerm.IntegerConstant(value: offset),
+        ),
+      )
+    },
+  )
+}
+
+fn choose_between_zero_and_ten(body: core.FunctionBody, witness: Int64, asserted: fn(UInt64) -> List[GhostTerm]) -> lowering.GhostProgram
+  uses Panic
+{
+  let chosen: UInt64 = 0
+  let origin = find_returned_origin(body)
+  var actions = [
+    lowering.GhostAction.Choose(
+      ghost: chosen,
+      condition: make_ghost_formula(body, origin, is_within_zero_and_ten(chosen)),
+      witness: make_ghost_formula(body, origin, GhostTerm.IntegerConstant(value: witness)),
+      reason: make_generated_reason(origin),
+    ),
+  ]
+  for term in asserted(chosen) {
+    mut actions.push(assert_ghost(body, origin, term))
+  }
+  lowering.GhostProgram(ghosts: [declare_ghost(body)], at_body_start: own actions)
+}
+
+fn call_ghost_function(
+  body: core.FunctionBody,
+  define: (fn(core.FunctionBody, core.Origin) -> lowering.GhostDefinition uses Panic),
+  asserted: fn(UInt64) -> List[GhostTerm],
+) -> lowering.GhostProgram
+  uses Panic
+{
+  let function: UInt64 = 0
+  let origin = find_returned_origin(body)
+  lowering.GhostProgram(
+    ghost_functions: [
+      lowering.GhostFunction(parameters: [types.Type.Integer], result_type: types.Type.Integer, definition: define(body, origin)),
+    ],
+    at_body_start: asserted(function).map(fn(term) { assert_ghost(body, origin, term) }),
+  )
+}
+
+fn define_square(body: core.FunctionBody, origin: core.Origin) -> lowering.GhostDefinition
+  uses Panic
+{
+  lowering.GhostDefinition.Defined(
+    body: make_ghost_formula(
+      body,
+      origin,
+      GhostTerm.Arithmetic(
+        operation: intrinsic.Scalar.Multiply,
+        left: GhostTerm.ParameterRead(position: 0),
+        right: GhostTerm.ParameterRead(position: 0),
+      ),
+      arity: 1,
+    ),
+  )
+}
+
+fn define_never_negative(body: core.FunctionBody, origin: core.Origin, witness: Int64) -> lowering.GhostDefinition
+  uses Panic
+{
+  lowering.GhostDefinition.Abstract(
+    postconditions: [make_ghost_formula(body, origin, is_at_least_zero(GhostTerm.ResultRead), arity: 1)],
+    witness: make_ghost_formula(body, origin, GhostTerm.IntegerConstant(value: witness), arity: 1),
+    reason: make_generated_reason(origin),
+  )
+}
+
+fn apply_to_value(function: UInt64) -> GhostTerm {
+  GhostTerm.GhostCallOf(function: function, arguments: [GhostTerm.SourceRead(name: "value")])
+}
+
+fn assert_at_start(body: core.FunctionBody, term: GhostTerm) -> lowering.GhostProgram
+  uses Panic
+{
+  lowering.GhostProgram(at_body_start: [assert_ghost(body, find_returned_origin(body), term)])
+}
+
+test "a ghost assigned before an if and again in one branch holds the branch's value where the branch's condition holds" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(function_choosing_by_a_flag, name: "choose", instrument: assign_before_and_in_one_branch)
+}
+
+test "a ghost counter keeps the generated invariant that it equals the loop's index" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(function_counting_to_a_limit, name: "count", instrument: fn(body) { count_against(body, offset: 0) })
+}
+
+test "a generated invariant off by one fails on entry with the generated check's description" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_failure(
+    function_counting_to_a_limit,
+    name: "count",
+    instrument: fn(body) { count_against(body, offset: 1) },
+    says: "generated loop invariant may not hold on entry",
+  )
+}
+
+test "a ghost choice makes its condition hold of the ghost" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      choose_between_zero_and_ten(
+        body,
+        witness: 5,
+        asserted: fn(chosen) {
+          [
+            GhostTerm.Comparison(
+              comparison: language.Comparison.LessEqual,
+              left: GhostTerm.IntegerConstant(value: 0),
+              right: GhostTerm.GhostRead(ghost: chosen),
+            ),
+            GhostTerm.Comparison(
+              comparison: language.Comparison.LessEqual,
+              left: GhostTerm.GhostRead(ghost: chosen),
+              right: GhostTerm.IntegerConstant(value: 10),
+            ),
+          ]
+        },
+      )
+    },
+  )
+}
+
+test "a ghost choice does not make the ghost equal its witness" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_failure(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      choose_between_zero_and_ten(
+        body,
+        witness: 5,
+        asserted: fn(chosen) { [integer_equals(GhostTerm.GhostRead(ghost: chosen), right: GhostTerm.IntegerConstant(value: 5))] },
+      )
+    },
+  )
+}
+
+test "a ghost choice whose witness fails its condition fails once, at the choice" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_failure(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) { choose_between_zero_and_ten(body, witness: 11, asserted: fn(_) { [] }) },
+    at: Some("value"),
+    occurrence: 2,
+  )
+}
+
+test "a defined ghost function is its definition" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      call_ghost_function(
+        body,
+        define: define_square,
+        asserted: fn(square) {
+          [
+            integer_equals(
+              GhostTerm.GhostCallOf(function: square, arguments: [GhostTerm.IntegerConstant(value: 3)]),
+              right: GhostTerm.IntegerConstant(value: 9),
+            ),
+          ]
+        },
+      )
+    },
+  )
+}
+
+test "an abstract ghost function gives equal results for equal arguments" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      call_ghost_function(
+        body,
+        define: fn(function_body, origin) { define_never_negative(function_body, origin, witness: 0) },
+        asserted: fn(function) {
+          [
+            integer_equals(
+              GhostTerm.Arithmetic(
+                operation: intrinsic.Scalar.Subtract,
+                left: apply_to_value(function),
+                right: apply_to_value(function),
+              ),
+              right: GhostTerm.IntegerConstant(value: 0),
+            ),
+          ]
+        },
+      )
+    },
+  )
+}
+
+test "an abstract ghost function's result meets its postconditions" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      call_ghost_function(
+        body,
+        define: fn(function_body, origin) { define_never_negative(function_body, origin, witness: 0) },
+        asserted: fn(function) { [is_at_least_zero(apply_to_value(function))] },
+      )
+    },
+  )
+}
+
+test "an abstract ghost function's result meets nothing more than its postconditions" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_failure(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      call_ghost_function(
+        body,
+        define: fn(function_body, origin) { define_never_negative(function_body, origin, witness: 0) },
+        asserted: fn(function) { [integer_equals(apply_to_value(function), right: GhostTerm.IntegerConstant(value: 0))] },
+      )
+    },
+  )
+}
+
+test "an abstract ghost function whose witness fails its postconditions fails once, for the witness" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_failure(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      call_ghost_function(
+        body,
+        define: fn(function_body, origin) { define_never_negative(function_body, origin, witness: -1) },
+        asserted: fn(_) { [] },
+      )
+    },
+    at: Some("value"),
+    occurrence: 2,
+  )
+}
+
+test "a generated assertion that fails has its check's code and description, at its origin" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_failure(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      assert_at_start(
+        body,
+        GhostTerm.Comparison(
+          comparison: language.Comparison.Greater,
+          left: GhostTerm.SourceRead(name: "value"),
+          right: GhostTerm.IntegerConstant(value: 0),
+        ),
+      )
+    },
+    at: Some("value"),
+    occurrence: 2,
+  )
+}
+
+let test_adding_two_numbers: String = """
+  test "adds two numbers" {
+    let total: Int64 = 1 + 2
+  }
+
+  """
+
+let function_draining_a_list: String = """
+  fn drain(items: List[Int64]) -> UInt64
+    requires items.length() > 2
+  {
+    var index: UInt64 = 0
+    while index < items.length()
+      invariant index <= items.length()
+      decreases items.length() - index
+    {
+      index = index + 1
+    }
+    index
+  }
+
+  """
+
+fn find_loop_measure(statement: core.Statement) -> core.Expression
+  uses Panic
+{
+  let While(clauses, ..) = statement.kind else {
+    Panic.crash("the statement is no while loop")
+  }
+  for loop_clause in clauses {
+    if loop_clause.kind is Decreases(expressions) && !expressions.is_empty() {
+      return expressions[0].copy()
+    }
+  }
+  Panic.crash("the loop has no measure")
+}
+
+fn assert_measure_of_drain(body: core.FunctionBody) -> lowering.GhostProgram
+  uses Panic
+{
+  let measure = find_loop_measure(find_top_statement(body, is_wanted: is_while_statement))
+  let items = find_source_local(body, name: "items")
+  let index = find_source_local(body, name: "index")
+  let origin = find_returned_origin(body)
+  let measure_of = lowering.GhostFunction(
+    parameters: [items.value_type.copy(), index.value_type.copy()],
+    result_type: measure.expression_type.copy(),
+    definition: lowering.GhostDefinition.Defined(
+      body: lowering.GhostFormula(
+        value: lowering.GhostExpr.Core(expression: measure.copy()),
+        origin: measure.origin,
+        parameters: [items.local.copy(), index.local.copy()],
+      ),
+    ),
+  )
+  let asserted = GhostTerm.Comparison(
+    comparison: language.Comparison.Greater,
+    left: GhostTerm.GhostCallOf(function: 0, arguments: [GhostTerm.SourceRead(name: "items"), GhostTerm.IntegerConstant(value: 0)]),
+    right: GhostTerm.IntegerConstant(value: 2),
+  )
+  lowering.GhostProgram(ghost_functions: [own measure_of], at_body_start: [assert_ghost(body, origin, asserted)])
+}
+
+test "a generated assertion in a test is obliged, since running the test does not check it" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_failure(
+    test_adding_two_numbers,
+    name: "adds two numbers",
+    is_test: true,
+    instrument: fn(body) {
+      lowering.GhostProgram(
+        at_body_start: [
+          assert_ghost(
+            body,
+            find_first_statement_origin(body),
+            integer_equals(GhostTerm.IntegerConstant(value: 1), right: GhostTerm.IntegerConstant(value: 2)),
+          ),
+        ],
+      )
+    },
+  )
+}
+
+test "a defined ghost function whose body calls a method is its definition" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(function_draining_a_list, name: "drain", instrument: assert_measure_of_drain)
+}
+
+let function_halving_in_concurrent_branches: String = """
+  fn halves(whole: Int64) -> Int64
+    uses Tasks
+    requires whole < 1000 && whole > -1000
+  {
+    concurrent {
+      let left = whole
+      let right = whole
+    }
+    left + right
+  }
+
+  """
+
+test "a ghost read before any assignment is its declared initial value" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(
+    function_returning_its_parameter,
+    name: "identity",
+    instrument: fn(body) {
+      let holds = integer_equals(GhostTerm.GhostRead(ghost: 0), right: GhostTerm.IntegerConstant(value: 7))
+      lowering.GhostProgram(
+        ghosts: [declare_ghost(body, initial: 7)],
+        at_body_start: [assert_ghost(body, find_returned_origin(body), holds)],
+      )
+    },
+  )
+}
+
+test "two branches of a fork that each add one to a ghost add two" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  expect_instrumented_proven(
+    function_halving_in_concurrent_branches,
+    name: "halves",
+    instrument: fn(body) {
+      let origin = find_returned_origin(body)
+      let fork = find_top_statement(body, is_wanted: is_concurrent_statement)
+      let Concurrent(statements: branches) = fork.kind else {
+        Panic.crash("the statement is no fork")
+      }
+      let increment = assign_ghost(body, origin, ghost: 0, term: add_one(GhostTerm.GhostRead(ghost: 0)))
+      var actions: Map[mir.ProgramPoint, List[lowering.GhostAction]] = [:]
+      for branch in branches {
+        mut actions.insert(mir.ProgramPoint.AfterStatement(node: branch.id), value: [increment.copy()])
+      }
+      let holds = integer_equals(GhostTerm.GhostRead(ghost: 0), right: GhostTerm.IntegerConstant(value: 2))
+      mut actions.insert(mir.ProgramPoint.AfterStatement(node: fork.id), value: [assert_ghost(body, origin, holds)])
+      lowering.GhostProgram(ghosts: [declare_ghost(body)], actions: own actions)
+    },
+  )
+}
+
+test "an unreachable loop end preserves the initial value of a ghost" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  let text = """
+    fn unchanged() {
+      while false
+        decreases 0
+      {}
+    }
+
+    """
+  expect_instrumented_proven(
+    text,
+    name: "unchanged",
+    instrument: fn(body) {
+      let statement = find_top_statement(body, is_wanted: is_while_statement)
+      let unchanged = integer_equals(GhostTerm.GhostRead(ghost: 0), GhostTerm.IntegerConstant(value: 0))
+      lowering.GhostProgram(
+        ghosts: [declare_ghost(body)],
+        actions: [
+          mir.ProgramPoint.LoopEnd(node: statement.id): [assign_ghost(body, statement.origin, ghost: 0, term: GhostTerm.IntegerConstant(value: 1))],
+          mir.ProgramPoint.AfterStatement(node: statement.id): [assert_ghost(body, statement.origin, unchanged)],
+        ],
+      )
+    },
+  )
+}
+
+test "a ghost written in a while condition can change before the final condition check" uses Environment, Panic, ProbeStore, RunForever, Tasks, solver.SolveProof {
+  let text = """
+    fn run(flag: Bool)
+      uses RunForever
+    {
+      var running = flag
+      while (if running { true } else { false }) {
+        running = false
+      }
+    }
+
+    """
+  expect_instrumented_failure(
+    text,
+    name: "run",
+    instrument: fn(body) {
+      let statement = find_top_statement(body, is_wanted: is_while_statement)
+      let While(condition, ..) = statement.kind else { Panic.crash("expected a while loop") }
+      let unchanged = integer_equals(GhostTerm.GhostRead(ghost: 0), GhostTerm.IntegerConstant(value: 0))
+      lowering.GhostProgram(
+        ghosts: [declare_ghost(body)],
+        actions: [
+          mir.ProgramPoint.ThenEnd(node: condition.id): [assign_ghost(body, statement.origin, ghost: 0, term: GhostTerm.IntegerConstant(value: 1))],
+          mir.ProgramPoint.AfterStatement(node: statement.id): [assert_ghost(body, statement.origin, unchanged)],
+        ],
+      )
+    },
+  )
+}

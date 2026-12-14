@@ -1,0 +1,278 @@
+use mir.mir
+use type_checker.core
+use type_checker.types
+
+public type PlaceProjection =
+  | Field(field: types.FieldIndex)
+  | TupleElement(index: UInt64)
+  | VariantField(variant: types.VariantIndex, field: types.FieldIndex)
+  | Deref
+  derives Equal, Hash, Ordered
+
+public type PlacePath(local: UInt64, projections: List[PlaceProjection])
+  derives Equal, Hash, Ordered
+
+internal fn PlacePath.to_place(self) -> mir.Place {
+  let projections = self.projections.map(fn(projection) {
+    match projection {
+      Field(field) => mir.Projection.Field(field: field)
+      TupleElement(index) => mir.Projection.TupleElement(index: index)
+      VariantField(variant, field) => mir.Projection.VariantField(variant: variant, field: field)
+      Deref => mir.Projection.Deref
+    }
+  })
+  mir.Place(root: mir.Root.Local(local: self.local), projections: own projections)
+}
+
+fn take_selected_projections(projections: List[mir.Projection]) -> List[PlaceProjection] {
+  var selected: List[PlaceProjection] = []
+  for projection in projections {
+    match projection {
+      Field(field) => mut selected.push(PlaceProjection.Field(field: field))
+      TupleElement(index) => mut selected.push(PlaceProjection.TupleElement(index: index))
+      VariantField(variant, field) => mut selected.push(
+        PlaceProjection.VariantField(variant: variant, field: field),
+      )
+      Deref => mut selected.push(PlaceProjection.Deref)
+      Element(..) | Range(..) => break
+    }
+  }
+  selected
+}
+
+public fn find_place_path(place: mir.Place) -> Option[PlacePath] {
+  match place.root {
+    Constant(..) | Literal(..) => None
+    Local(local) => Some(
+      PlacePath(local: local, projections: take_selected_projections(place.projections)),
+    )
+  }
+}
+
+fn is_inside(outer: PlacePath, inner: PlacePath) -> Bool {
+  outer.local == inner.local && inner.projections.starts_with(outer.projections)
+}
+
+public opaque type PathRange(start: UInt64, stop: UInt64)
+  invariant start <= stop
+  derives Copyable
+
+internal fn PathRange.start_index(self) -> UInt64
+  ensures result == self.start
+{
+  self.start
+}
+
+internal fn PathRange.end_index(self) -> UInt64
+  ensures result == self.stop
+  ensures self.start_index() <= result
+{
+  self.stop
+}
+
+type MovePath(path: PlacePath, parent: Option[UInt64])
+
+type MovePaths(paths: List[MovePath], subtrees: Map[PlacePath, PathRange])
+  invariant forall i in 0..paths.length() => !(paths[i].parent is Some(parent) && parent >= i)
+
+type OpenPath(path: PlacePath, start: UInt64, nearest: Option[UInt64])
+
+fn build_paths(
+  candidates: own Set[PlacePath],
+  tracks: (fn(PlacePath) -> Bool uses generic Granted),
+) -> MovePaths
+  uses generic Granted
+{
+  var ordered = List.collect(own candidates.cursor())
+  mut ordered.sort()
+  var paths: List[MovePath] = []
+  var subtrees: Map[PlacePath, PathRange] = [:]
+  var ancestors: List[OpenPath] = []
+  for path in own ordered
+    invariant forall i in 0..paths.length() => !(paths[i].parent is Some(parent) && parent >= i)
+    invariant forall i in 0..ancestors.length() => ancestors[i].start <= paths.length()
+    invariant forall i in 0..ancestors.length() => !(ancestors[i].nearest is Some(index) && index >= paths.length())
+  {
+    while !ancestors.is_empty()
+      invariant forall i in 0..paths.length() => !(paths[i].parent is Some(parent) && parent >= i)
+      invariant forall i in 0..ancestors.length() => ancestors[i].start <= paths.length()
+      invariant forall i in 0..ancestors.length() => !(ancestors[i].nearest is Some(index) && index >= paths.length())
+      decreases ancestors.length()
+    {
+      if is_inside(ancestors[ancestors.length() - 1].path, path) {
+        break
+      }
+      let Some(ancestor) = mut ancestors.pop() else { unreachable }
+      mut subtrees.insert(own ancestor.path, PathRange(start: ancestor.start, stop: paths.length()))
+    }
+    let start = paths.length()
+    var nearest = match ancestors.last() {
+      Some(ancestor) => ancestor.nearest
+      None => None
+    }
+    if tracks(path) {
+      mut paths.push(MovePath(path: path.copy(), parent: nearest))
+      nearest = Some(start)
+    }
+    mut ancestors.push(OpenPath(path: own path, start: start, nearest: nearest))
+  }
+  for ancestor in own ancestors {
+    mut subtrees.insert(own ancestor.path, PathRange(start: ancestor.start, stop: paths.length()))
+  }
+  MovePaths(paths: own paths, subtrees: own subtrees)
+}
+
+fn MovePaths.subtree(self, path: PlacePath) -> Option[PathRange]
+  ensures !(result is Some(interval) && (interval.start >= interval.stop || interval.stop > self.paths.length()))
+  uses Panic
+{
+  let Some(interval) = self.subtrees.get(path) else { return None }
+  if interval.stop > self.paths.length() {
+    Panic.crash("compiler bug in MIR moves: subtree exceeds the tracked paths")
+  }
+  if interval.start == interval.stop { None } else { Some(interval.copy()) }
+}
+
+fn MovePaths.local_ranges(self, locals: List[UInt64]) -> List[PathRange]
+  uses Panic
+{
+  locals.filter_map(fn(local) { self.subtree(PlacePath(local: local, projections: [])) })
+}
+
+fn MovePaths.tracked(self, path: PlacePath) -> Option[PathRange]
+  ensures !(result is Some(interval) && (interval.start >= interval.stop || interval.stop > self.paths.length()))
+  uses Panic
+{
+  if self.subtree(path) is Some(interval) && self.paths[interval.start].path == path {
+    Some(interval.copy())
+  } else {
+    None
+  }
+}
+
+fn MovePaths.read_range(self, path: own PlacePath) -> Option[PathRange]
+  uses Panic
+{
+  if self.subtree(path) is Some(interval) { return Some(interval.copy()) }
+  var ancestor = own path
+  while !ancestor.projections.is_empty()
+    decreases ancestor.projections.length()
+  {
+    let _ = mut ancestor.projections.pop()
+    if self.tracked(ancestor) is Some(interval) {
+      return Some(PathRange(start: interval.start, stop: interval.start + 1))
+    }
+  }
+  None
+}
+
+public type EmptyPath(path: view PlacePath, first_move: Option[core.Origin])
+
+fn Analysis.shallowest_empty_ancestor(self, state: State, index: UInt64) -> Option[UInt64]
+  requires index < self.tree.paths.length()
+  requires state.paths.length() == self.tree.paths.length()
+  ensures !(result is Some(i) && i >= index)
+{
+  var current = index
+  var empty: Option[UInt64] = None
+  while self.tree.paths[current].parent is Some(parent)
+    invariant current <= index
+    invariant !(empty is Some(i) && i >= index)
+    decreases current
+  {
+    if state.paths[parent].maybe_empty { empty = Some(parent) }
+    current = parent
+  }
+  empty
+}
+
+fn Analysis.find_empty(self, state: State, interval: PathRange) -> Option[EmptyPath]
+  views self
+  uses Panic
+{
+  let paths = self.tree.paths
+  if interval.start >= interval.stop || interval.stop > paths.length() || state.paths.length() != paths.length() {
+    Panic.crash("compiler bug in MIR moves: subtree exceeds the move state")
+  }
+  var shallowest = self.shallowest_empty_ancestor(state, interval.start)
+  if shallowest is None {
+    for i in interval.start..interval.stop
+      invariant !(shallowest is Some(index) && index >= paths.length())
+    {
+      if state.paths[i].maybe_empty
+        && !(shallowest is Some(index) && paths[index].path.projections.length() <= paths[i].path.projections.length())
+      {
+        shallowest = Some(i)
+      }
+    }
+  }
+  match shallowest {
+    Some(index) => Some(EmptyPath(path: paths[index].path, first_move: state.paths[index].first_move))
+    None => None
+  }
+}
+
+public fn Analysis.find_possibly_empty(self, state: State, path: PlacePath) -> Option[EmptyPath]
+  views self
+  uses Panic
+{
+  match self.tree.subtree(path) {
+    Some(interval) => self.find_empty(state, interval)
+    None => None
+  }
+}
+
+public fn Analysis.assignment_conflict(self, state: State, effect: StatementEffects) -> Option[EmptyPath]
+  views self
+  uses Panic
+{
+  let Some(interval) = effect.initialized else { return None }
+  if interval.start >= self.tree.paths.length() || state.paths.length() != self.tree.paths.length() {
+    Panic.crash("compiler bug in MIR moves: invalid initialization interval")
+  }
+  if self.shallowest_empty_ancestor(state, interval.start) is Some(index) {
+    return self.find_possibly_empty(state, PlacePath(local: self.tree.paths[index].path.local, projections: []))
+  }
+  None
+}
+
+internal fn Analysis.path_count(self) -> UInt64
+  ensures result == self.tree.paths.length()
+{
+  self.tree.paths.length()
+}
+
+internal fn Analysis.tracked_range(self, path: PlacePath) -> Option[PathRange]
+  uses Panic
+{
+  self.tree.tracked(path)
+}
+
+internal fn Analysis.visit_descendants(
+  self,
+  interval: PathRange,
+  visit: (fn(PlacePath) modifies captures uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  if interval.stop > self.tree.paths.length() {
+    Panic.crash("compiler bug in MIR moves: subtree exceeds the tracked paths")
+  }
+  for i in interval.start + 1..interval.stop {
+    visit(self.tree.paths[i].path)
+  }
+}
+
+internal fn State.descendants_hold(self, interval: PathRange) -> Bool
+  uses Panic
+{
+  if interval.stop > self.paths.length() {
+    Panic.crash("compiler bug in MIR moves: subtree exceeds the move state")
+  }
+  for i in interval.start + 1..interval.stop {
+    if !self.paths[i].maybe_holds || self.paths[i].maybe_empty {
+      return false
+    }
+  }
+  true
+}

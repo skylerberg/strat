@@ -1,8 +1,8 @@
-# The Truss Programming Language
+# The Strat Programming Language
 
 ## Introduction
 
-Truss is a statically verified programming language. When `truss check` accepts
+Strat is a statically verified programming language. When `strat check` accepts
 a program, no integer overflows, no index is out of bounds, no value is used
 after free, no two concurrent branches race on the same value, and every function
 satisfies its contract and terminates. Every effect (I/O, randomness, panicking,
@@ -23,11 +23,11 @@ Four rules define the language:
   by zero, out-of-bounds indexing, and invalid shifts must be ruled out by
   contracts/control flow or handled explicitly. Crashing requires `uses Panic`.
 
-Truss has no comments; intent lives in compiler-checked names, contracts,
+Strat has no comments; intent lives in compiler-checked names, contracts,
 invariants, laws, and tests.
 
-Every `truss` code block below compiles as a standalone file (or as part of a
-multi-file package shown in that chapter). Plain text blocks show commands,
+CI checks and proves every `strat` code block below, and runs its tests, as
+the main file of a package of its own. Plain text blocks show commands,
 output, or rejected code with diagnostics.
 
 ### Contents
@@ -46,35 +46,35 @@ output, or rejected code with diagnostics.
 
 Appendices: [A. Keywords](#appendix-a-keywords),
 [B. Operators](#appendix-b-operators),
-[C. The truss Command](#appendix-c-the-truss-command),
+[C. The strat Command](#appendix-c-the-strat-command),
 [D. The Standard Library](#appendix-d-the-standard-library).
 
 ## 1. Toolchain and Basics
 
 ### Setup and commands
 
-The `truss` binary checks, tests, builds, and runs Truss code on Linux and macOS
+The `strat` binary checks, tests, builds, and runs Strat code on Linux and macOS
 (x86-64 and ARM64). It requires a C compiler (`clang` or `cc`, override with
-`TRUSS_CC`) and Z3 5.3.3 (`z3`, override with `TRUSS_Z3`) on `PATH`.
-`install.sh` installs the latest release into `~/.truss`:
+`STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`) on `PATH`.
+`install.sh` installs the latest release into `~/.strat`:
 
 ```text
-$ curl -fsSL https://raw.githubusercontent.com/skylerberg/truss/main/install.sh | sh
+$ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh
 ```
 
 ```text
-$ truss new hello && cd hello
+$ strat new hello && cd hello
 ```
 
-`truss new` creates a manifest `truss.toml` and `main.truss`:
+`strat new` creates a manifest `strat.toml` and `main.strat`:
 
 ```toml
 [package]
 name = "hello"
-truss = "0.1"
+strat = "0.1"
 ```
 
-```truss
+```strat
 fn main(arguments: List[String]) -> ExitCode
   uses Console
 {
@@ -85,48 +85,57 @@ fn main(arguments: List[String]) -> ExitCode
 
 - `fn main` receives command-line arguments (starting with the program name) and
   returns an `ExitCode`.
-- `uses Console` declares the I/O capability; without it, `truss check` rejects
+- `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
-- The final expression of a block is its return value. Truss has no semicolons;
-  line breaks terminate statements.
+- The final expression of a block is its return value. Strat has no semicolons.
+  A line break ends a statement unless the next line starts with a token that
+  cannot begin one, such as `+`, `&&`, `.`, or `else`. A `-` followed by a space
+  continues the line as a subtraction. A `-` attached to its operand begins a
+  statement as a negation. Inside `(` and `[`, a line break never ends a
+  statement.
 
 | Command | Effect |
 |---|---|
-| `truss check` | Check syntax, types, ownership, capabilities, and proofs |
-| `truss test` | Check and run tests |
-| `truss run` | Build for development and run |
-| `truss build` | Build a release binary named after the package |
-| `truss show PATH` | Print the signature of any package, module, type, or definition |
+| `strat check` | Check syntax, types, ownership, capabilities, and proofs |
+| `strat test` | Check and run tests |
+| `strat run` | Build for development and run |
+| `strat build` | Build a release binary named after the package |
+| `strat-show PATH` | Print the signature of any package, module, type, or definition |
 
-[Appendix C](#appendix-c-the-truss-command) lists all commands and flags.
+[Appendix C](#appendix-c-the-strat-command) lists all commands and flags.
 
 ### Diagnostics
 
 ```text
-main.truss:3:3: error[capabilities.not_available]: This call uses `Console`, which is not available here. Declare it with `uses Console`, or `provide` an implementation.
+main.strat:3:3: error[capabilities.not_available]: This call uses `Console`, which is not available here. Declare it with `uses Console`, or `provide` an implementation.
   |   Console.print_line("Hello, world!")
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 1 error
 ```
 
-Any error (including a failed proof) stops `run`, `test`, and `build`; warnings
-do not.
+Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 ### Variables, constants, and naming
 
 - `let` binds an immutable variable; `var` binds a mutable variable.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
   variants, traits, and capabilities use `UpperCamelCase`.
-- **No shadowing:** redeclaring a name already in scope is an error.
-- **Unused variables** produce a warning (use `_` to ignore). **Unused non-`Unit`
-  expression values** are errors (use `let _ = expr` to discard explicitly).
+- A local binding shadows an earlier binding of the same name until the
+  end of its scope. In `let x = f(x)`, the argument refers to the previous
+  `x`. Each parameter list, pattern, or set of concurrent branches must
+  bind distinct names.
+- **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
+  discard explicitly). `strat-lint` reports unused variables, parameters,
+  imports, definitions, fields, capabilities, dependencies, unmodified
+  `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
+  holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
 Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
-handles, or cycles), evaluated during `truss check`, and known to proofs:
+handles, or cycles), evaluated during `strat check`, and known to proofs:
 
-```truss
+```strat
 let seconds_per_hour: UInt64 = 60 * 60
 
 fn to_seconds(hours: UInt64) -> UInt64
@@ -147,7 +156,7 @@ test "variables and constants" {
 }
 ```
 
-Truss has no mutable globals: `var` is local to functions.
+Strat has no mutable globals: `var` is local to functions.
 
 ### Primitive types and conversions
 
@@ -171,7 +180,7 @@ the target type: `from_integer` (proven in range, or panicking under
 `uses Panic`), `try_from_integer` (returns `Result`), `to_float64` /
 `to_float32`, and `Int64.try_from_float64`:
 
-```truss
+```strat
 test "primitives and conversions" {
   let mask: UInt8 = 0b1010_0101
   let color: UInt32 = 0xFF8800
@@ -191,7 +200,7 @@ The compiler proves that no integer operation overflows, divides by zero, or
 shifts past the type's bit width. An unbounded `left + right` on `UInt8` fails:
 
 ```text
-main.truss:2:3: error[prover.overflow]: `left + right` may overflow `UInt8`. It can also be checked first with an `if`, or done with the checked operation.
+main.strat:2:3: error[prover.overflow]: `left + right` may overflow `UInt8`. It can also be checked first with an `if`, or done with the checked operation.
   |   left + right
   |   ^^^^^^^^^^^^
 
@@ -200,7 +209,7 @@ main.truss:2:3: error[prover.overflow]: `left + right` may overflow `UInt8`. It 
 
 Choose the contract or operation that fits the caller's needs:
 
-```truss
+```strat
 fn add_in_range(left: UInt8, right: UInt8) -> UInt8
   requires left + right <= UInt8.maximum
 {
@@ -261,21 +270,13 @@ test "caller with Panic" uses Panic {
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
   matter.
-- **Unused parameters** produce a warning: remove the parameter, and its
-  argument from each call. A parameter that a clause or a `proof` block reads
-  is used. A parameter whose only reads pass it unchanged to its own position
-  in a call of the same function is unused. The warning skips `self`, `main`,
-  the methods of traits and `impl`s, and a function named as a value, since
-  something other than the function fixes each of their signatures. It also
-  skips a function that holds a `todo`, whose unfinished part may read the
-  parameter.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
   `break` and `continue`; `while true` with no `break` has type `Never`.
 - `match` must be exhaustive (`_` is the wildcard).
 
-```truss
+```strat
 fn greeting(name: String, punctuation: String = "!") -> String {
   "Hello, ${name}${punctuation}"
 }
@@ -310,7 +311,7 @@ test "functions and control flow" {
 
 ### Comments
 
-Truss rejects comments (`//`, `/*`, `#`). Express intent in checked constructs:
+Strat rejects comments (`//`, `/*`, `#`). Express intent in checked constructs:
 names (such as `treat_missing_account_as_empty`), `requires`/`ensures`, type
 `invariant`s, trait `law`s, `cost` clauses, descriptive `test` names, or
 Markdown docs beside the code.
@@ -339,7 +340,7 @@ collection element, or return value. A *place* (variable, field, or element)
 there needs `own` or `.copy()`; a *temporary* (literal or call result) needs
 neither.
 
-```truss
+```strat
 fn collect_names(first: own String, second: own String) -> List[String] {
   var names: List[String] = []
   mut names.push(own first)
@@ -359,10 +360,10 @@ test "copy and move" {
 Using a variable after moving it fails:
 
 ```text
-main.truss:3:22: error[ownership.use_after_move]: `name` is used after it was moved.
+main.strat:3:22: error[ownership.use_after_move]: `name` is used after it was moved.
   |   mut names.push(own name)
   |                      ^^^^
-  note: main.truss:2:22: `name` is moved here.
+  note: main.strat:2:22: `name` is moved here.
 
 1 error
 ```
@@ -385,7 +386,7 @@ change ([Chapter 4](#preconditions-postconditions-and-modifies)). A mode
 keyword applies to the longest leading place: `mut config.servers.sort()` passes
 `config.servers` as `mut`.
 
-```truss
+```strat
 fn has_negative(numbers: List[Int64]) -> Bool {
   for number in numbers {
     if number < 0 {
@@ -414,7 +415,7 @@ test "parameter modes" {
 Read-only parameters, `let` bindings of places, `for` bindings, and slices are
 *views* of their owner. A view returned from a function or stored in a field or
 `var` writes `view T` for any type `T` (`view List[Int64]`, `view String`,
-`view Cell`). Converting a place to a view is Truss's only implicit conversion.
+`view Cell`). Converting a place to a view is Strat's only implicit conversion.
 A record or list containing a `view` field is itself a view. A view of a
 `Plain` type without an `Array` is a copy, so `view Int64` is `Int64`, and a
 view of an `Option` holds a view, so `view Option[String]` is
@@ -427,7 +428,7 @@ Two rules prevent use-after-free and dangling views:
 2. **A view cannot outlive its owner.** A function can return a view only of
    values viewed by its parameters (`error[ownership.view_escapes]`).
 
-```truss
+```strat
 fn tail(items: List[Int64]) -> view List[Int64]
   requires items.length() > 0
 {
@@ -471,7 +472,7 @@ Patterns bind views of the scrutinee's fields by default. Write `match own`,
 `if own x is ...`, or `let own ... else` to move fields out of an owned
 scrutinee:
 
-```truss
+```strat
 type Entry =
   | Empty
   | Named(name: String, count: UInt64)
@@ -522,7 +523,7 @@ assumed on every received value, and carries zero run-time cost. Combined with
 `public opaque` ([Chapter 6](#visibility)), invariants make invalid states
 unrepresentable:
 
-```truss
+```strat
 type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
@@ -569,10 +570,10 @@ test "records, tuple types, and invariants" {
 Methods are named `Type.method` in the type's module. A method taking `self`,
 `mut self`, or `own self` is called with dot syntax (`frame.area()`) or
 qualified (`Rectangle.area(frame)`); a method without `self` is an associated
-function/constructor (`Rectangle.square(10)`). Truss has no overloading: every
+function/constructor (`Rectangle.square(10)`). Strat has no overloading: every
 method on a type or trait has a unique name.
 
-```truss
+```strat
 type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
@@ -605,12 +606,12 @@ Sum types list variants separated by `|`. Variants are qualified in expressions
 by name (`Move(x: column, ..)` renames `x`). Mark recursive variants `indirect`
 to heap-allocate their fields.
 
-Truss has no null. The prelude defines `Option[Value]` (`Some(value)` / `None`)
+Strat has no null. The prelude defines `Option[Value]` (`Some(value)` / `None`)
 and `Result[Value, Error]` (`Ok(value)` / `Err(error)`), whose variants are
 written unqualified. Postfix `?` unwraps `Some`/`Ok` or returns `None`/`Err`
 early from the enclosing function:
 
-```truss
+```strat
 type Expression =
   | Number(value: Int64)
   | indirect Sum(left: Expression, right: Expression)
@@ -657,7 +658,7 @@ test "sum types and Option" {
   block must diverge (`return`, `break`, `continue`, or crash).
 - Plain `let`, `var`, `for`, and lambda parameters require irrefutable patterns.
 
-```truss
+```strat
 fn classify(left: Int64, right: Int64) -> String {
   match left, right {
     0, 0 => "both zero"
@@ -685,14 +686,14 @@ fn double_first(numbers: List[Int64]) -> Option[Int64] {
 test "patterns, is, and let else" {
   assert classify(0, right: 4) == "one zero"
   assert classify(3, right: 3) == "equal"
-  assert first_long_word(["truss", "go"]) == Some(5)
+  assert first_long_word(["strat", "go"]) == Some(5)
   assert double_first([21]) == Some(42) && double_first([]) == None
 }
 ```
 
 ## 4. Contracts, Termination, and Testing
 
-`truss check` proves contracts with Z3 in isolation: **a caller knows a callee
+`strat check` proves contracts with Z3 in isolation: **a caller knows a callee
 only by its signature, never its body.** Editing a function body never breaks
 callers as long as its signature holds.
 
@@ -710,7 +711,7 @@ callers as long as its signature holds.
 
 State what callers need in `ensures` rather than mirroring the body.
 
-```truss
+```strat
 fn double(value: Int64) -> Int64
   requires Int64.minimum <= value * 2 && value * 2 <= Int64.maximum
   ensures result == value * 2
@@ -759,7 +760,7 @@ after exit). In a range loop's clauses, the loop variable is the next index
 (`0` on entry, `limit` on exit). In any `for` loop's clauses, `visited` is the
 `Sequence` of elements or indexes already processed.
 
-```truss
+```strat
 fn sum_below(limit: UInt64) -> UInt64
   requires limit * limit <= UInt64.maximum
   ensures result <= limit * limit
@@ -798,16 +799,41 @@ test "loop invariants" {
 using `RunForever` cannot declare a `time` cost and cannot be called in
 specifications.
 
-| Construct | Termination measure |
+A loop terminates when its measure strictly decreases on each iteration:
+
+| Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
 | `for` loop over a `core.FiniteCursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
-| Structural recursion on a subvalue (`Expression.evaluate`) | Shrinking parameter |
-| Loop or recursive function with `decreases m` | Non-negative integer `m` strictly decreasing each step |
-| Generic loop or function with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+| Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
+| Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
 
-```truss
+The prover checks recursion by size-change termination. At each recursive
+call it compares the callee's sizes with the caller's sizes on entry.
+Every cycle must strictly decrease some size without letting it grow on
+the rest of the cycle.
+
+Each function chooses its sizes independently, even in mutual recursion.
+If any `decreases` clauses apply, their measures are the function's only
+sizes. Otherwise the prover infers sizes from the parameters.
+
+| Function | Sizes | Example |
+|---|---|---|
+| With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
+| With `decreases m when C` and `RunForever unless C` | The measure when `C` holds | `decreases source.remaining() when Source: core.FiniteCursor` |
+| Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
+| Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
+
+For example, `decreases 0` cannot prove a self-call terminates, even if
+the call passes `n - 1`. Omit the clause to use the decrease in `n`, or
+declare `decreases n` if `n` is non-negative.
+
+In mutual recursion, a call may preserve a size if another call in the
+cycle strictly decreases it. A function with `decreases n` can call a
+function that infers its size from an integer parameter, and vice versa.
+
+```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64
   decreases second
 {
@@ -849,12 +875,12 @@ Without `invariant power >= 1`, `while power <= limit` fails with
 
 ### Testing, `todo`, and `echo`
 
-- `test "name" { ... }` defines a test in any file of a module. `truss check`
+- `test "name" { ... }` defines a test in any file of a module. `strat check`
   type-checks and proves tests like ordinary functions; tests calling panicking
   or diverging code declare `uses Panic` / `uses RunForever`.
 - **Test files:** put a module's tests in files of its directory whose names
-  end in `.tests.truss`: `json/json.tests.truss` beside `json/json.truss`, and
-  a file per topic where one file grows long, such as `http/csrf.tests.truss`.
+  end in `.tests.strat`: `json/json.tests.strat` beside `json/json.strat`, and
+  a file per topic where one file grows long, such as `http/csrf.tests.strat`.
   A test file is a file of its module, so its tests can call private
   definitions, and the modules that only tests import stay out of the source
   files' `use` lines.
@@ -864,22 +890,21 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   `RunForever` receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
-- **Commands:** `truss test [PATH...]`, `--match TEXT`, `--release`.
+- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** acts as a typed hole (expression, body, or type definition) that
-  passes `truss check` so you can build top-down or debug a proof temporarily.
-  The summary of `truss check` counts the holes, and `truss check --holes`
-  lists each one: a value's type and the bindings in scope, or a proof's goal,
-  its `ensures` to prove and its `requires` to assume. Tests reaching a `todo`
-  (or an unfinished constant) report *incomplete*. `truss build` rejects any
-  program whose `main` reaches a `todo` (including inside a `proof` or
-  `theorem`).
+  passes `strat check` so you can build top-down or debug a proof temporarily.
+  The `hole` lint of `strat-lint` reports each one: a value's type and the
+  bindings in scope, or a proof's goal, its `ensures` to prove and its
+  `requires` to assume. Tests reaching a `todo` (or an unfinished constant)
+  report *incomplete*. `strat build` rejects any program whose `main` reaches a
+  `todo` (including inside a `proof` or `theorem`).
 - **`echo expression`** prints debug output for any type with source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `truss build` rejects reachable `echo` expressions.
+  `strat build` rejects reachable `echo` expressions.
 
-```truss
+```strat
 fn price_with_tax(cents: UInt64) -> UInt64
   requires cents + cents / 10 <= UInt64.maximum
 {
@@ -896,10 +921,10 @@ test "tax calculation" {
 
 ### Recoverable errors with `Result`
 
-Truss has no exceptions. Recoverable failures return `Result[Value, Error]`,
+Strat has no exceptions. Recoverable failures return `Result[Value, Error]`,
 typically with a custom sum type for `Error`:
 
-```truss
+```strat
 type SettingError =
   | MissingEquals(line: String)
   | BadNumber(name: String, text: String)
@@ -968,8 +993,13 @@ and exit with status 101 plus a stack trace.
   `Duration.seconds`) use the same pattern.
 - `Panic.crash(message)` diverges, so subsequent code may rely on the guarded
   condition being false.
+- In code that declares `uses Panic`, an overflow, a division by zero, a shift
+  out of range, an index or a slice out of bounds, and a missing key
+  (`ports[name]`) panic where they fail instead of needing a proof. The element
+  that a `for` loop visits, and every index in a `requires`, `ensures`,
+  invariant, or `proof` block, is still proven.
 
-```truss
+```strat
 fn largest(items: List[Int64]) -> Int64
   uses Panic
 {
@@ -1020,7 +1050,7 @@ implementation itself declares in `uses`.
 | `Random` | OS randomness | `random.SeededRandom` |
 | `Environment` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `Processes`, `Signals` | Subprocesses, OS signals | `simulation.World` |
-| `Tasks` | `concurrent` tasks ([Chapter 9](#concurrent-code)) | `tasks.SeededTasks` |
+| `Tasks` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
 | `Log` | Structured logging | `log.DiscardLog` |
 | `Panic` | Crashing the process | None (uncatchable) |
 | `RunForever` | Unproven termination | None |
@@ -1029,7 +1059,7 @@ implementation itself declares in `uses`.
 and clocks from a seed. Standard input in tests is empty unless a
 `CapturedConsole` supplies input.
 
-```truss
+```strat
 use standard.console
 use standard.files
 use standard.time
@@ -1049,7 +1079,7 @@ fn stamp(message: String) -> String
   "${Clock.now().unix_seconds()} ${message}"
 }
 
-test "providing fakes" uses RunForever {
+test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new()
   let size = provide mut disk, mut screen {
@@ -1063,9 +1093,6 @@ test "providing fakes" uses RunForever {
 }
 ```
 
-`MemoryFiles` declares `uses RunForever` on its implementations, so tests
-providing it declare `uses RunForever` while remaining deterministic and cached.
-
 ### Handles
 
 A *handle* represents an OS resource (such as `FileReader` from
@@ -1073,7 +1100,7 @@ A *handle* represents an OS resource (such as `FileReader` from
 `Copyable` and are closed automatically on every exit path (closing never
 fails):
 
-```truss
+```strat
 use standard.files
 
 fn count_lines(name: String) -> Result[UInt64, SystemError]
@@ -1106,7 +1133,7 @@ provider (narrowing, like `files.FilesWithin`). Capability methods return once
 and cannot retain views. Only standard capabilities have runtime defaults;
 custom capabilities are provided in `main` or tests.
 
-```truss
+```strat
 capability Inventory {
   fn count(item: String) -> UInt64
   fn take(item: String) -> Bool
@@ -1160,9 +1187,9 @@ test "custom and narrowing capability" {
 
 ### Modules, paths, and visibility
 
-- **Module:** every directory containing `.truss` files. All files in a
+- **Module:** every directory containing `.strat` files. All files in a
   directory share one namespace (file names have no semantic meaning). The
-  directory with `truss.toml` is the package's root module (`geometry`);
+  directory with `strat.toml` is the package's root module (`geometry`);
   subdirectories extend the path (`geometry.measure`). A package's name may
   have several parts, and a path starts with all of them: the module
   `measure` of `acme.geometry` is `acme.geometry.measure`.
@@ -1192,14 +1219,14 @@ Public signatures cannot mention private or internal types.
 
 ### Packages, capability grants, and projects
 
-A package manifest (`truss.toml`) declares the package name (one or more
+A package manifest (`strat.toml`) declares the package name (one or more
 `lower_snake_case` parts joined by `.`, such as `app` or `acme.geometry`),
 language version, and dependency capability grants:
 
 ```toml
 [package]
 name = "app"
-truss = "0.1"
+strat = "0.1"
 
 [dependencies]
 geometry = ["Console"]
@@ -1216,7 +1243,7 @@ geometry = ["Console"]
   dependency function that uses an ungranted capability fails with
   `error[capabilities.not_granted]`. No tool widens grants automatically. Unused
   dependencies warn.
-- **Projects:** a parent `truss.toml` with `[project]` builds all child packages
+- **Projects:** a parent `strat.toml` with `[project]` builds all child packages
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
   package is its own single-package project.
@@ -1231,8 +1258,8 @@ geometry = ["Console"]
 
 `List[Element]` is a growable heap sequence. Empty literals require a type
 annotation (`var names: List[String] = []`). Indexing (`numbers[1]`) and slices
-(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) must be in bounds; `get`
-returns `Option`.
+(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds, or
+panic out of bounds in code that declares `uses Panic`; `get` returns `Option`.
 
 | Loop form | Behavior |
 |---|---|
@@ -1248,7 +1275,7 @@ returns `Option`.
 only that its argument is an element of the collection (unless caller
 `requires` bounds every element).
 
-```truss
+```strat
 fn longest(names: own List[String]) -> Option[String] {
   var best: Option[String] = None
   for name in own names {
@@ -1298,7 +1325,7 @@ test "lists" {
   common leading indentation when multiline.
 - **Parsing:** numeric types provide `parse` returning `Result`.
 
-```truss
+```strat
 test "strings" {
   var text = "apples: "
   mut text.push("${3}")
@@ -1332,7 +1359,7 @@ worst it compares every key.
 - `standard.collections` also provides `Deque`, `Heap`, `SortedMap`,
   `SortedSet`, `BitSet`, and `LruCache`.
 
-```truss
+```strat
 use standard.collections
 
 fn count_words(text: String) -> Map[String, UInt64] {
@@ -1379,7 +1406,7 @@ instantiation. Lowercase parameters (`[count: UInt64]`) are compile-time
 `UInt64` value parameters usable in both bodies and contracts. Generic types
 attach conditional method bounds directly on methods (`Pair[Value: Ordered].larger`):
 
-```truss
+```strat
 fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
   var best: Option[Element] = None
   for item in items {
@@ -1420,14 +1447,14 @@ test "generics" {
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
 - **Orphan / coherence rules:** an `impl` must live in the module of the
-  trait, the target type, or the outermost type of one of the trait's type
-  arguments. Each type has at most one `impl` per trait.
-- **Method lookup:** dot calls search the type's own methods and all traits it
-  implements across `standard`, the current package, and manifest dependencies
-  (no trait import required). Disambiguate colliding names with the trait
+  trait or the target type. Each type has at most one `impl` per trait.
+- **Method lookup:** dot calls search the type's own methods, traits
+  implemented in the target type's own module, prelude traits, traits in the
+  current module, and traits in modules imported with `use` (along with their
+  supertraits). Disambiguate colliding names with the trait
   (`Ordered.compare(first, second)`).
 
-```truss
+```strat
 trait Summary {
   fn headline(self) -> String
 
@@ -1457,7 +1484,7 @@ fn announce[Item: Summary](item: Item) -> String {
 }
 
 test "traits and conditional impl" {
-  assert announce(Article(title: "Truss", author: "Ada")) == "New! Read more: Truss, by Ada"
+  assert announce(Article(title: "Strat", author: "Ada")) == "New! Read more: Strat, by Ada"
   assert "${Pair(first: 1, second: 2)}" == "(1, 2)"
 }
 ```
@@ -1471,6 +1498,7 @@ test "traits and conditional impl" {
 | `Encode` | `proof fn encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
 | `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
+| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
 | `From[Source]`, `TryFrom[Source]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
@@ -1481,11 +1509,23 @@ test "traits and conditional impl" {
 manually implemented). `derives` requires every field's type to implement the
 trait.
 
+`standard.binary` encodes a record by concatenating its fields in declaration
+order. A sum starts with the zero-based index of its variant. The encoder
+writes indices, list lengths and UTF-8 byte lengths as unsigned varints.
+Numbers use their declared width in little-endian order. A boolean or an
+option starts with a byte of value zero or one. An empty record occupies one
+zero byte so every successful decode advances the cursor.
+
+`binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
+The reader and writer must agree on the schema, including field and variant
+order. A type with an invariant must implement `binary.Decodable` explicitly
+and check the invariant before construction.
+
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
 `core.Cursor[Element = Int64]`.
 
-```truss
+```strat
 use standard.core
 use standard.json
 use standard.serialization
@@ -1523,19 +1563,39 @@ test "deriving and custom operators" {
 
 ### Laws
 
-A trait `law` is a specification proven for every `impl` (derived `impl`s
-satisfy laws automatically; hand-written `impl`s must prove them). **Laws are
-proven solely from the `impl`'s method contracts, never from their bodies**
-(`error[prover.law]`). When contracts alone are insufficient, write a law proof:
-`proof Trait.law_name for Type { ... }`.
+A `law` is a trait member with parameters, optional `requires` clauses, and a
+specification as its body. The prover proves each law for every `impl` of the
+trait. **It proves a law only from the contracts of the `impl`'s methods,
+never from their bodies.** A law that the prover cannot prove is
+`error[prover.law]`: "law `Trait.name` may not hold for `Type`". Code that
+calls a trait method may assume the trait's laws, including through a generic
+bound.
 
-```truss
+A derived `impl` needs no hand-written law proof. `derives` writes contracts
+that discharge the laws, and for `Encode` it also writes the law proofs. The
+prover checks what `derives` writes.
+
+When the contracts are not enough, write a law proof, `proof law_name { ... }`,
+as a member of the `impl`. A law proof has no parameter list. Its body names
+the law's parameters, with the `impl`'s type substituted for `Self`. The body
+calls theorems or asserts facts about those parameters. In the example, the
+contracts of `Maximum` discharge both laws. From the contracts of `Flags`, the
+solver reaches its step limit on the commutativity of `|`. The proof of
+`commutative` for `Flags` therefore calls `or_is_commutative`, which asserts
+the identity `by bit_vector`
+([Chapter 10](#10-proof-engineering-and-cost-bounds)).
+
+```strat
 trait Combine: Equal + Storable {
   fn empty() -> Self
   fn combine(self, other: Self) -> Self
 
   law left_identity(value: Self) {
     Self.empty().combine(value) == value
+  }
+
+  law commutative(first: Self, second: Self) {
+    first.combine(second) == second.combine(first)
   }
 }
 
@@ -1557,6 +1617,33 @@ impl Combine for Maximum {
   }
 }
 
+type Flags(bits: UInt64)
+  derives Equal
+
+impl Combine for Flags {
+  fn empty() -> Flags
+    ensures result.bits == 0
+  {
+    Flags(0)
+  }
+
+  fn combine(self, other: Flags) -> Flags
+    ensures result.bits == (self.bits | other.bits)
+  {
+    Flags(self.bits | other.bits)
+  }
+
+  proof commutative {
+    or_is_commutative(first.bits, second: second.bits)
+  }
+}
+
+theorem or_is_commutative(first: UInt64, second: UInt64)
+  ensures (first | second) == (second | first)
+{
+  assert (first | second) == (second | first) by bit_vector
+}
+
 fn combine_all[Item: Combine](items: List[Item]) -> Item {
   var total = Item.empty()
   for item in items {
@@ -1567,10 +1654,11 @@ fn combine_all[Item: Combine](items: List[Item]) -> Item {
 
 test "trait laws" {
   assert combine_all([Maximum(3), Maximum(7)]) == Maximum(7)
+  assert combine_all([Flags(0b01), Flags(0b10)]) == Flags(0b11)
 }
 ```
 
-Truss has no trait objects (`dyn Trait` / interfaces). For heterogeneous
+Strat has no trait objects (`dyn Trait` / interfaces). For heterogeneous
 collections, wrap concrete types in a sum type and implement the trait on the
 sum type via `match`.
 
@@ -1588,6 +1676,12 @@ sum type via `match`.
   a lambda is passed only to a parameter whose type says `modifies captures`,
   which the callee calls sequentially. A lambda parameter may be `mut`
   when the expected function type allows it.
+- A read-only capture borrows only the fields that the lambda's body reads. The
+  other fields of the variable can be moved or mutated while the lambda is in
+  use, as `Readings.trim` does below. Reading an element borrows its whole
+  collection, and matching a value borrows the whole value. A specification in
+  the lambda borrows nothing: it refers to the values that the variables had
+  when the lambda was created.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1604,6 +1698,20 @@ sum type via `match`.
 | `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
+
+```strat
+type Readings(values: List[Int64], limit: Int64)
+
+fn Readings.trim(mut self) {
+  mut self.values.retain(fn(value) { value < self.limit })
+}
+
+test "a lambda reads one field while the call mutates another" {
+  var readings = Readings(values: [5, 1, 9, 2], limit: 5)
+  mut readings.trim()
+  assert readings.values == [1, 2]
+}
+```
 
 ### Capability parameters and callback contracts
 
@@ -1622,7 +1730,7 @@ sum type via `match`.
   callable only; parameters declared `own` can be stored and accept only
   non-capturing functions.
 
-```truss
+```strat
 use standard.console
 
 fn visit_all[Item](items: List[Item], visit: (fn(Item) uses generic Granted))
@@ -1710,7 +1818,7 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   serializes calls with a lock and forbids effectful callbacks, preventing
   deadlock. Read-only capabilities need no lock.
 
-```truss
+```strat
 use standard.files
 use standard.tasks
 
@@ -1761,7 +1869,7 @@ test "concurrent reads and channels" uses Panic, RunForever {
 
 ### Specifications
 
-Clauses, invariants, laws, and proofs use Truss's specification language:
+Clauses, invariants, laws, and proofs use Strat's specification language:
 
 | Form | Meaning |
 |---|---|
@@ -1769,7 +1877,7 @@ Clauses, invariants, laws, and proofs use Truss's specification language:
 | `exists x in xs => P(x)` | Existential quantifier over a range or collection (also executable in code) |
 | `forall x: Int64 => P(x)` | Universal quantifier over a type (specifications only) |
 | `A ==> B` | Logical implication |
-| `old(expr)` | Entry value of `expr` in `ensures` |
+| `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
 
@@ -1802,7 +1910,7 @@ method and its `impl` method must agree on `proof fn`: `core.Model.model` and
 `Encode.encoding` are `proof fn` methods, so their implementations are declared
 with `proof fn`.
 
-```truss
+```strat
 use standard.core
 
 type BoundedCounter(value: UInt64, limit: UInt64)
@@ -1859,6 +1967,12 @@ clauses (any function called from a cost-bounded function must also state a
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
 `time(callback)`.
 
+A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
+parameter names its value at return, and `old(...)` names its value at entry.
+A function that advances a `mut` cursor can bound its cost by how far it
+advanced, as `Reader.skip_digits` does below, and each call is charged with
+its arguments' values after the call.
+
 | Clause | Guarantee |
 |---|---|
 | `cost time O(f)` | At most `c * f + d` steps for constants `c`, `d` |
@@ -1875,7 +1989,7 @@ too loose (such as halving loops) or varies per iteration (nested loops over
 amortized bound as an ordinary `O(...)` bound. A function that calls
 `List.push` once per item states plain `cost time O(items.length())`.
 
-```truss
+```strat
 fn halvings(value: UInt64) -> UInt64
   cost time O(log(value))
 {
@@ -1890,6 +2004,22 @@ fn halvings(value: UInt64) -> UInt64
     count += 1
   }
   count
+}
+
+type Reader(text: String, position: UInt64)
+  invariant position <= text.length()
+
+fn Reader.skip_digits(mut self)
+  modifies self.position
+  ensures old(self.position) <= self.position
+  cost time O(self.position - old(self.position))
+{
+  while self.position < self.text.length() && self.text.byte(self.position).is_ascii_digit()
+    invariant old(self.position) <= self.position
+    cost time O(self.position - old(self.position))
+  {
+    self.position += 1
+  }
 }
 
 fn count_cells(rows: List[List[Int64]]) -> UInt64
@@ -1909,6 +2039,9 @@ fn count_cells(rows: List[List[Int64]]) -> UInt64
 test "cost bounds" {
   assert halvings(0) == 0 && halvings(12) == 4
   assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
+  var reader = Reader(text: "12ab", position: 0)
+  mut reader.skip_digits()
+  assert reader.position == 2
 }
 ```
 
@@ -1923,11 +2056,11 @@ test "cost bounds" {
 - **`assert cond by bit_vector`**: proves bitwise integer/boolean identities
   with Z3's bit-vector theory (include any needed surrounding hypotheses).
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
-  expression during `truss check` and makes the verified fact available to the
+  expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
   functions).
 
-```truss
+```strat
 theorem power_of_two_exceeds(exponent: UInt64)
   ensures power(2, exponent) > exponent
   decreases exponent
@@ -2037,7 +2170,7 @@ Option[Self.Element] uses Self.Uses`). Implementing `core.FiniteCursor`
 - `core.IntoCursor` (`items.cursor()`) yields an owning finite cursor used by
   `for item in own items`.
 
-```truss
+```strat
 use standard.core
 
 type Countdown(left: UInt64)
@@ -2086,7 +2219,7 @@ test "cursors" {
 bounds. A `Bool` is `Plain`, so `at` and `element` return `Bool`, which is
 `view Bool`.
 
-```truss
+```strat
 use standard.core
 
 type Board(cells: List[Bool])
@@ -2146,7 +2279,7 @@ place, `final(result)` (or `final(v)` for a destructured binding `v: mut T`)
 denotes its value when the borrow ends, and `self` denotes the post-borrow-end
 state.
 
-```truss
+```strat
 type Item(name: String, count: UInt64)
 type Shelf(items: List[Item])
 
@@ -2173,9 +2306,9 @@ Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
 `time.Layout`, `Character`, and `UInt8`. Define custom tags by implementing
 `text.FromTemplate` (`is_valid_template`, `type Interpolation`,
-`from_template`; see `truss show text.FromTemplate`).
+`from_template`; see `strat-show text.FromTemplate`).
 
-```truss
+```strat
 use standard.html
 use standard.regex
 
@@ -2185,7 +2318,7 @@ fn greeting_page(name: own String) -> html.Html {
 
 test "tagged templates" {
   let word = regex.Regex"[a-z]+"
-  assert word.is_full_match("truss") && !word.is_full_match("Truss")
+  assert word.is_full_match("strat") && !word.is_full_match("Strat")
   assert greeting_page("<script>").text() == "<p>Hello, &lt;script&gt;</p>"
 }
 ```
@@ -2244,32 +2377,40 @@ From tightest to loosest binding:
 - Rejected sequences from other languages: `//`, `/*`, `#`, `;`, `'`, `` ` ``,
   `@`, `++`, `--`, `===`, `!==`.
 
-## Appendix C: The truss Command
+## Appendix C: The strat Command
 
 | Command | Effect |
 |---|---|
-| `truss new NAME` | Create package `NAME` in a new directory |
-| `truss check [--holes]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors; count the `todo` holes (`--holes` lists each with its type or goal and the bindings in scope) |
-| `truss test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
-| `truss run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
-| `truss build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
-| `truss install [DIRECTORY]` | Release build installed into `~/.truss/bin` (`--root DIRECTORY`, `--name NAME`) |
-| `truss show PATH...` | Print signatures (`--body` includes implementations) |
+| `strat new NAME` | Create package `NAME` in a new directory |
+| `strat check` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
+| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
+| `strat run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
+| `strat build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
+| `strat install [DIRECTORY]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - Every command accepts `-C DIRECTORY`, and every command but `new` accepts
   `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
   (invocation/tool error).
-- `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths.
-  `TRUSS_CFLAGS` adds arguments to every compile and link of C. It splits
+- A command writes a table of its steps to stderr: for each step, the items
+  it computed, the items it reused from the code database or the object
+  cache, and the time it took. On a terminal, the running step is redrawn as
+  it advances; elsewhere, as in CI, each step's row is written once it ends.
+  `--json` writes no table.
+- `STRAT_CC` and `STRAT_Z3` override the C compiler and Z3 paths.
+  `STRAT_CFLAGS` adds arguments to every compile and link of C. It splits
   into arguments as a POSIX shell splits words, without expansion: blanks
   separate arguments, single quotes keep every character, double quotes keep
   every character but read `\"` and `\\` as `"` and `\`, and a backslash
   outside quotes keeps the next character. Release
   builds include debug line tables and frame pointers; x86-64 CPU level is set
   under `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
-- Useful `truss show` queries: `truss show List`, `truss show String.split`,
-  `truss show Console`, `truss show standard.json`,
-  `truss show FixedWidthInteger`, `truss show Int64.checked_add`. Show one
+- `strat-show PATH...` prints signatures (`--body` includes implementations,
+  `--json` writes one JSON document, `-C DIRECTORY` shows what the packages
+  of that directory see). It is a program of its own: run
+  `strat install tools/strat-show` in a checkout of the repository to install
+  it beside `strat`. Useful queries: `strat-show List`,
+  `strat-show String.split`, `strat-show Console`, `strat-show standard.json`,
+  `strat-show FixedWidthInteger`, `strat-show Int64.checked_add`. Show one
   standard module at a time rather than all of `standard`.
 
 ## Appendix D: The Standard Library
@@ -2293,7 +2434,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
 | `environment` | `FixedEnvironment`, platform/architecture/standard directories |
 | `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
-| `graph` | `strongly_connected_components` of the directed graph reachable from a list of roots |
+| `graph` | `reachable`, `shortest_paths`, and `strongly_connected_components` from a list of roots, over a `successors` function (`uses RunForever`, since its graph may be infinite) or a finite `Graph` (terminates) |
 | `html` | `Html` template, escaping, sanitizing |
 | `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
 | `json` | JSON parse/encode/decode, `json.Value` template |

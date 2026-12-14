@@ -1,0 +1,1567 @@
+use standard_library.well_known
+use support.language
+use support.path
+use support.source
+use syntax
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+internal fn shared_generics() -> List[types.Generic] {
+  [
+    types.Generic(
+      generic: names.GenericParameter(
+        owner: names.make_builtin_type_id(language.BuiltinType.Shared),
+        slot: names.GenericParameterSlot.Generic(index: 0),
+      ),
+      kind: types.GenericKind.TypeGeneric(
+        bounds: [
+          types.TraitReference(
+            trait_definition: names.make_well_known_id(well_known.Item.Storable),
+            trait_arguments: [],
+            associated: [],
+          ),
+        ],
+      ),
+    ),
+  ]
+}
+
+fn find_application_bounds(
+  table: InterfaceTable,
+  application: types.Application,
+) -> Option[(names.DefinitionId, List[types.Generic], List[types.Argument])] {
+  match application {
+    TypeApplication(Declared(definition, arguments)) =>
+      match find_type_interface(table, definition) {
+        Some(type_interface) => Some((definition, type_interface.type_generics.copy(), arguments.copy()))
+        None => None
+      }
+    TypeApplication(Shared(element)) => Some(
+      (
+        names.make_builtin_type_id(language.BuiltinType.Shared),
+        shared_generics(),
+        [types.Argument.Type(value: element.copy())],
+      ),
+    )
+    TraitApplication(trait_reference) =>
+      match find_trait_interface(table, trait_reference.trait_definition) {
+        Some(trait_interface) => Some(
+          (
+            trait_reference.trait_definition,
+            trait_interface.trait_generics.copy(),
+            trait_reference.trait_arguments.copy(),
+          ),
+        )
+        None => None
+      }
+    _ => None
+  }
+}
+
+fn check_bounds(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  bounds: Bounds,
+  origin: source.NodeId,
+  definition: names.DefinitionId,
+  generics: List[types.Generic],
+  arguments: List[types.Argument],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+  grant_requirements: mut List[GrantRequirement],
+)
+  uses Panic, RunForever
+{
+  let substitution = types.make_substitution(generics, arguments)
+  for required in list_required_bounds_of_parameters(generics, substitution) {
+    match find_evidence(table, bounds, type_value: required.argument, wanted: required.bound) {
+      None => mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.BoundUnmet(
+          origin,
+          definition,
+          arguments: arguments.copy(),
+          argument: required.argument.copy(),
+          bound: required.bound.copy(),
+        ),
+      )
+      Some(evidence) => collect_evidence_grant_requirements(
+        table,
+        declaration_table,
+        member_table,
+        bounds,
+        origin,
+        evidence,
+        mut grant_requirements,
+      )
+    }
+  }
+}
+
+public fn list_signature_grant_requirements(
+  table: InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  definition_id: names.DefinitionId,
+) -> List[GrantRequirement]
+  uses Panic, RunForever
+{
+  let Some(elaborated) = table.find_elaborated(definition_id) else {
+    return []
+  }
+  let bounds = Bounds.of_known(elaborated.scope.bounds)
+  var ignored_diagnostics: List[interface_diagnostics.InterfaceDiagnostic] = []
+  var requirements: List[GrantRequirement] = []
+  for entry in elaborated.applications {
+    if find_application_bounds(table, entry.application) is Some((definition, generics, arguments)) {
+      check_bounds(
+        table,
+        declaration_table,
+        member_table,
+        bounds,
+        origin: entry.node_id,
+        definition: definition,
+        generics: generics,
+        arguments: arguments,
+        diagnostics: mut ignored_diagnostics,
+        grant_requirements: mut requirements,
+      )
+    }
+  }
+  if elaborated.interface is ImplInterface(impl_interface) {
+    let header_id = match file_table.read_definition(definition_id).syntax {
+      Impl(trait, ..) => Some(trait.id)
+      CapabilityImpl(capability, ..) => Some(capability.id)
+      _ => None
+    }
+    if header_id is Some(origin) {
+      collect_impl_grant_requirements(
+        table,
+        declaration_table,
+        member_table,
+        bounds,
+        origin,
+        impl_interface,
+        mut requirements,
+      )
+    }
+  }
+  requirements
+}
+
+fn list_ambiguous_declarations(
+  table: InterfaceTable,
+  base: types.Type,
+  bounds: List[types.TraitReference],
+  name: String,
+  kind: types.AssociatedKind,
+) -> List[types.TraitReference]
+  uses Panic
+{
+  var declaring: List[types.TraitReference] = []
+  for bound in bounds {
+    for reference in list_bound_closure(table, self_type: base, bound: bound) {
+      let matches = match find_trait_interface(table, reference.trait_definition), kind {
+        Some(trait_interface), AssociatedType =>
+          trait_interface.associated_types.any(fn(associated) { associated.associated_name == name })
+        Some(trait_interface), AssociatedCapabilitySet =>
+          trait_interface.associated_capabilities.contains(name)
+        None, _ => false
+      }
+      if matches {
+        mut declaring.push(reference.copy())
+      }
+    }
+  }
+  let instances = declaring.map(fn(reference) {
+    types.TraitReference(
+      trait_definition: reference.trait_definition,
+      trait_arguments: reference.trait_arguments.copy(),
+      associated: [],
+    )
+  }).distinct()
+  if instances.length() <= 1 {
+    return []
+  }
+  var first_fixed: Option[view types.Type] = None
+  var all_fixed_same = true
+  for instance in instances {
+    var instance_fixed: Option[view types.Type] = None
+    for reference in declaring {
+      if reference.trait_definition == instance.trait_definition
+        && reference.trait_arguments == instance.trait_arguments
+      {
+        if find_associated_type(reference.associated, name) is Some(fixed) {
+          instance_fixed = Some(fixed)
+          break
+        }
+      }
+    }
+    match instance_fixed {
+      None => {
+        all_fixed_same = false
+        break
+      }
+      Some(fixed) => match first_fixed {
+        None => first_fixed = Some(fixed)
+        Some(first) if first != fixed => {
+          all_fixed_same = false
+          break
+        }
+        Some(_) => {}
+      }
+    }
+  }
+  if all_fixed_same { [] } else { instances }
+}
+
+fn check_applications(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  package: path.Package,
+  bounds: Bounds,
+  applications: List[ApplicationEntry],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+  grant_requirements: mut List[GrantRequirement],
+)
+  uses Panic, RunForever
+{
+  for entry in applications {
+    let origin = entry.node_id
+    if find_application_bounds(table, entry.application) is Some((definition, generics, arguments)) {
+      check_bounds(
+        table,
+        declaration_table,
+        member_table,
+        bounds,
+        origin,
+        definition,
+        generics,
+        arguments,
+        mut diagnostics,
+        mut grant_requirements,
+      )
+    }
+    match entry.application {
+      TypeApplication(applied) =>
+        if find_invalid_mut_container(table, bounds, applied) is Some(container) {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+              origin,
+              place: interface_diagnostics.MisplacedMutPlace.MutInContainer(type_value: own container),
+            ),
+          )
+        }
+      TraitApplication(_) => {}
+      AssociatedApplication(base, bounds: assoc_bounds, name, kind) => {
+        let traits = list_ambiguous_declarations(table, base, assoc_bounds, name, kind)
+        if traits.length() >= 2 {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.AmbiguousAssociated(
+              origin,
+              base: base.copy(),
+              name: name.copy(),
+              associated: kind,
+              traits: own traits,
+            ),
+          )
+        }
+      }
+      ModifiedPartApplication(parameter, root_type, fields: named_fields, is_elements, is_views) => {
+        let field_names: List[String] = named_fields.map(fn(field) { field.name.copy() })
+        match find_field_path_type(table, declaration_table, package, root_type, field_names) {
+          Ok(type_value) => {
+            if
+              is_elements
+                && !(types.find_sequence_element(type_value) is Some(_)
+                  || type_value is Storage(_))
+            {
+              mut diagnostics.push(
+                interface_diagnostics.InterfaceDiagnostic.PartWithoutElements(
+                  origin,
+                  parameter: parameter.copy(),
+                  fields: own field_names,
+                  type_value: own type_value,
+                ),
+              )
+            }
+          }
+          Err(NoFields(type_value, prefix)) =>
+            mut diagnostics.push(
+              interface_diagnostics.InterfaceDiagnostic.FieldlessPart(
+                origin,
+                parameter: parameter.copy(),
+                prefix: own prefix,
+                fields: own field_names,
+                type_value: own type_value,
+                has_variants: false,
+                is_views,
+              ),
+            )
+          Err(VariantFields(type_value, prefix)) =>
+            mut diagnostics.push(
+              interface_diagnostics.InterfaceDiagnostic.FieldlessPart(
+                origin,
+                parameter: parameter.copy(),
+                prefix: own prefix,
+                fields: own field_names,
+                type_value: own type_value,
+                has_variants: true,
+                is_views,
+              ),
+            )
+          Err(HiddenFields(type_value)) =>
+            mut diagnostics.push(
+              interface_diagnostics.InterfaceDiagnostic.OpaquePart(origin, type_value: own type_value),
+            )
+          Err(UnknownField(type_value, field)) => {
+            let field_origin = match named_fields.find(fn(named) { named.name == field }) {
+              Some(named) => named.origin
+              None => origin
+            }
+            mut diagnostics.push(
+              interface_diagnostics.InterfaceDiagnostic.UnknownPartField(
+                origin: field_origin,
+                type_value: own type_value,
+                field: own field,
+              ),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+type MentionedDefinitionCollector(definitions: List[names.DefinitionId])
+
+impl types.TypeVisitor for MentionedDefinitionCollector {
+  fn visit_type(mut self, type_value: types.Type) -> types.Descent {
+    if type_value is Declared(definition, ..) {
+      mut self.definitions.push(definition)
+    }
+    types.Descent.VisitParts
+  }
+}
+
+fn collect_mentioned_definitions(type_value: types.Type, collected: mut List[names.DefinitionId]) {
+  var collector = MentionedDefinitionCollector(definitions: [])
+  types.walk_type(mut collector, type_value)
+  mut collected.append(own collector.definitions)
+}
+
+fn collect_trait_definitions(trait_reference: types.TraitReference, collected: mut List[names.DefinitionId]) {
+  mut collected.push(trait_reference.trait_definition)
+  for argument in trait_reference.trait_arguments {
+    if argument is Type(child) {
+      collect_mentioned_definitions(type_value: child, collected: mut collected)
+    }
+  }
+}
+
+fn check_private_in_public(
+  declaration_table: names.DeclarationTable,
+  mentioned: own List[names.DefinitionId],
+  origin: source.NodeId,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+) {
+  var sorted_mentioned = own mentioned
+  mut sorted_mentioned.sort_unique()
+  for definition in sorted_mentioned {
+    if declaration_table.find_declaration(definition) is Some(item_declaration)
+      && item_declaration.item_path is Top(..)
+      && !names.is_public(item_declaration.visibility)
+    {
+      mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.PrivateInPublic(origin, definition),
+      )
+    }
+  }
+}
+
+fn check_method_location(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  declaration: names.Declaration,
+  head: syntax.Node[syntax.TypeHead],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+) {
+  let owner_path: view path.ItemPath = match declaration.item_path {
+    Method(owner, ..) | MemberConstant(owner, ..) if owner is Top(..) => owner
+    _ => return
+  }
+  if member_table.find_owner(declaration.id) is Some(owner_definition) {
+    let is_type = match declaration_table.find_declaration(owner_definition) {
+      Some(owner_declaration) => owner_declaration.kind is Type
+      None => well_known.find_builtin_type(owner_path) is Some(_)
+    }
+    if is_type {
+      let home = well_known.locate_home_module(owner_path)
+      if home != declaration.module_path {
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.MethodOutsideModule(
+            origin: head.id,
+            owner: owner_definition,
+            home: own home,
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn list_signature_definitions(signature: types.Signature) -> List[names.DefinitionId] {
+  var collected: List[names.DefinitionId] = []
+  collect_mentioned_definitions(signature.output, mut collected)
+  for parameter in signature.parameters {
+    collect_mentioned_definitions(parameter.type, mut collected)
+  }
+  for generic in signature.generics {
+    if generic.kind is TypeGeneric(bounds) {
+      for bound in bounds {
+        collect_trait_definitions(bound, mut collected)
+      }
+    }
+  }
+  collected
+}
+
+fn check_real_implementations(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  impl_table: names.ImplTable,
+  module_path: path.ModulePath,
+  resolved: resolve.Resolved,
+  recipient: interface_diagnostics.Recipient,
+  capabilities: List[syntax.Node[syntax.CapabilityReference]],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic
+{
+  for cap_ref in capabilities {
+    if cap_ref.syntax is CapabilityPath(written) {
+      if resolved.find_target(written.syntax.path.last()) is Some(Definition(kind: Capability, definition)) {
+        match names.find_builtin_capability(definition) {
+          Some(Panic) | Some(RunForever) => {}
+          Some(System) =>
+            mut diagnostics.push(
+              interface_diagnostics.InterfaceDiagnostic.SystemNotProvided(
+                origin: cap_ref.id,
+                recipient,
+              ),
+            )
+          None => {
+            let has_provider = find_real_implementation(declaration_table, impl_table, definition) is Some(_)
+              || (recipient is Test && has_module_test_provider(table, declaration_table, module_path, definition))
+            if !has_provider {
+              mut diagnostics.push(
+                interface_diagnostics.InterfaceDiagnostic.NoRealImplementation(
+                  origin: cap_ref.id,
+                  written: names.cover_path(written.syntax.path),
+                  recipient,
+                ),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn check_test_provided_capabilities(
+  declaration_table: names.DeclarationTable,
+  impl_table: names.ImplTable,
+  resolved: resolve.Resolved,
+  provided: List[syntax.Node[syntax.CapabilityReference]],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic
+{
+  var seen: Set[names.DefinitionId] = Set.with_capacity(provided.length())
+  for cap_ref in provided {
+    if cap_ref.syntax is CapabilityPath(written) {
+      if resolved.find_target(written.syntax.path.last()) is Some(Definition(kind: Capability, definition)) {
+        let is_real_or_builtin = names.find_builtin_capability(definition) is Some(_)
+          || find_real_implementation(declaration_table, impl_table, definition) is Some(_)
+        if is_real_or_builtin {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.TestProvidesRealCapability(
+              origin: cap_ref.id,
+              written: names.cover_path(written.syntax.path),
+            ),
+          )
+        } else if !mut seen.insert_new(definition) {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.DuplicateProvidedCapability(
+              origin: cap_ref.id,
+              capability: definition,
+            ),
+          )
+        }
+      }
+    }
+  }
+}
+
+fn check_main(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  impl_table: names.ImplTable,
+  module_path: path.ModulePath,
+  resolved: resolve.Resolved,
+  clauses: List[syntax.Node[syntax.Clause]],
+  signature: types.Signature,
+  origin: source.NodeId,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic
+{
+  let list_of_strings = if signature.parameters.length() == 1 {
+    let param = signature.parameters[0]
+    param.name == "arguments"
+      && param.mode is Read
+      && !param.has_default
+      && match param.type {
+        Declared(definition: list_path, arguments) if arguments.length() == 1 =>
+          names.is_well_known(well_known.Item.List, list_path)
+            && match arguments[0] {
+              Type(Declared(definition: string_path, arguments: str_args)) if str_args.is_empty() =>
+                names.is_well_known(well_known.Item.String, string_path)
+              _ => false
+            }
+        _ => false
+      }
+  } else {
+    false
+  }
+  let exit_code = match signature.output {
+    Declared(definition, arguments) if arguments.is_empty() =>
+      names.is_well_known(well_known.Item.ExitCode, definition)
+    _ => false
+  }
+  if !(list_of_strings && exit_code && signature.generics.is_empty() && signature.receiver is None) {
+    mut diagnostics.push(interface_diagnostics.InterfaceDiagnostic.MainSignature(origin))
+  }
+  var main_uses: List[syntax.Node[syntax.CapabilityReference]] = []
+  for clause in clauses {
+    if clause.syntax is Uses(clause_uses) {
+      for use_entry in clause_uses {
+        mut main_uses.push(use_entry.capability.copy())
+      }
+    }
+  }
+  check_real_implementations(
+    table,
+    declaration_table,
+    impl_table,
+    module_path,
+    resolved,
+    recipient: interface_diagnostics.Recipient.Main,
+    capabilities: main_uses,
+    diagnostics: mut diagnostics,
+  )
+}
+
+fn check_duplicates(
+  member_kind: interface_diagnostics.MemberKind,
+  member_names: List[syntax.Node[syntax.Name]],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+) {
+  var seen: Set[String] = Set.with_capacity(member_names.length())
+  for name in member_names {
+    if !mut seen.insert_new(name.syntax.text.copy()) {
+      mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.DuplicateMember(
+          origin: name.id,
+          member_kind,
+          name: name.syntax.text.copy(),
+        ),
+      )
+    }
+  }
+}
+
+fn list_field_names(fields: List[syntax.Node[syntax.Field]]) -> List[syntax.Node[syntax.Name]] {
+  fields.map(fn(field) { field.syntax.name.copy() })
+}
+
+type LabeledField(name: String, field_type: types.Type)
+
+fn list_labeled_fields(shape: types.Shape) -> List[LabeledField] {
+  var fields: List[LabeledField] = []
+  match shape {
+    Record(record_fields) => {
+      for field in record_fields {
+        mut fields.push(LabeledField(name: field.field_name.copy(), field_type: field.type.copy()))
+      }
+    }
+    Sum(variants) => {
+      for variant in variants {
+        if variant.fields is Some(variant_fields) {
+          for field in variant_fields {
+            mut fields.push(
+              LabeledField(
+                name: "${variant.variant_name}.${field.field_name}",
+                field_type: field.type.copy(),
+              ),
+            )
+          }
+        }
+      }
+    }
+    TodoType => {}
+  }
+  fields
+}
+
+fn mentions_parameter(type_value: types.Type) -> Bool {
+  types.type_exists(fn(candidate) { candidate is GenericParameter(_) }, type_value)
+}
+
+fn is_laid_out_like_view(
+  table: InterfaceTable,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  if types.is_view(type_value) || is_header(table, type_value) || is_plain_without_array(table, bounds, type_value) {
+    return true
+  }
+  match type_value {
+    Declared(definition, arguments) if find_view_by_value_kind(table, definition) is Some(Wrapper) => {
+      let held = list_held_arguments(table, definition, arguments)
+      for argument, is_held in arguments.zip(held) {
+        if is_held && argument is Type(argument_type) && !is_laid_out_like_view(table, bounds, argument_type) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn find_view_by_value_rejection(
+  table: InterfaceTable,
+  type_interface: types.TypeInterface,
+) -> Option[interface_diagnostics.ViewByValueRejection]
+  uses Panic, RunForever
+{
+  let bounds = Bounds.close(table, type_interface.type_generics)
+  let fields = list_labeled_fields(type_interface.shape)
+  match fields.find(fn(field) { field.field_type is GenericParameter(_) }) {
+    Some(held) => {
+      if type_interface.is_opaque && held.field_type is GenericParameter(parameter) {
+        return Some(
+          interface_diagnostics.ViewByValueRejection.OpaqueWrapper(
+            field: held.name.copy(),
+            parameter: parameter,
+          ),
+        )
+      }
+      if type_interface.shape is Sum(variants) {
+        for variant in variants {
+          if variant.is_indirect {
+            return Some(
+              interface_diagnostics.ViewByValueRejection.IndirectWrapperVariant(
+                variant: variant.variant_name.copy(),
+              ),
+            )
+          }
+        }
+      }
+      for field in fields {
+        if !(field.field_type is GenericParameter(_))
+          && (mentions_parameter(field.field_type)
+            || !is_plain_without_array(table, bounds, field.field_type))
+        {
+          return Some(
+            interface_diagnostics.ViewByValueRejection.NotPlainWrapperField(
+              field: field.name.copy(),
+              field_type: field.field_type.copy(),
+            ),
+          )
+        }
+      }
+      None
+    }
+    None => {
+      for field in fields {
+        if !is_laid_out_like_view(table, bounds, field.field_type) {
+          let is_wrapper = match field.field_type {
+            Declared(definition, ..) => find_view_by_value_kind(table, definition) is Some(Wrapper)
+            _ => false
+          }
+          let rejection = if is_wrapper {
+            interface_diagnostics.ViewByValueRejection.HoldsPointerView(
+              field: field.name.copy(),
+              field_type: field.field_type.copy(),
+            )
+          } else {
+            interface_diagnostics.ViewByValueRejection.PointerView(
+              field: field.name.copy(),
+              field_type: field.field_type.copy(),
+            )
+          }
+          return Some(own rejection)
+        }
+      }
+      None
+    }
+  }
+}
+
+fn check_derives(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  declaration: names.Declaration,
+  derives: List[DerivesEntry],
+  type_interface: types.TypeInterface,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  if derives.is_empty() {
+    return
+  }
+  var seen_traits: Set[names.DefinitionId] = Set.with_capacity(derives.length())
+  for entry in derives {
+    let trait_definition = entry.trait_definition
+    if !mut seen_traits.insert_new(trait_definition) {
+      continue
+    }
+    let shown = entry.written
+    let derived_bounds = Bounds.close(
+      table,
+      derived_generics(
+        type_interface.type_generics,
+        types.TraitReference(
+          trait_definition: trait_definition,
+          trait_arguments: [],
+          associated: [],
+        ),
+      ),
+    )
+    if
+      names.is_well_known(well_known.Item.Copyable, trait_definition)
+        || names.is_well_known(well_known.Item.Plain, trait_definition)
+    {
+      if !type_interface.is_opaque {
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.DerivesInferred(
+            origin: entry.origin,
+            written: shown.copy(),
+          ),
+        )
+      } else {
+        let self_type = types.Type.Declared(
+          definition: declaration.id,
+          arguments: types.list_generic_arguments(type_interface.type_generics),
+        )
+        let is_plain_trait = names.is_well_known(well_known.Item.Plain, trait_definition)
+        let holds = if is_plain_trait {
+          is_plain(table, derived_bounds, self_type)
+        } else {
+          is_copyable(table, derived_bounds, self_type)
+        }
+        if is_plain_trait && type_interface.declares_potential {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.PotentialNotPlain(origin: entry.origin),
+          )
+        } else if !holds {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.FieldNotDerivable(
+              origin: entry.origin,
+              written: shown.copy(),
+            ),
+          )
+        }
+      }
+    } else if names.is_well_known(well_known.Item.ViewByValue, trait_definition) {
+      if find_view_by_value_rejection(table, type_interface) is Some(rejection) {
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.RejectedViewByValue(
+            origin: entry.origin,
+            type_definition: declaration.id,
+            rejection: own rejection,
+          ),
+        )
+      }
+    } else {
+      let derived_impl_path = path.ItemPath.Impl(
+        module_path: declaration.module_path.copy(),
+        trait_reference: path.Reference(
+          path: declaration_table.read_path(trait_definition),
+          arguments: [],
+          associated: [],
+        ),
+        for_type: declaration.item_path.copy(),
+      )
+      if declaration_table.find_id(derived_impl_path) is Some(_) {
+        let needed = match type_interface.shape {
+          Record(fields) if names.is_well_known(well_known.Item.Default, trait_definition) =>
+            fields.filter_map(fn(field) {
+              if !field.field_has_default { Some(field.type.copy()) } else { None }
+            })
+          _ => types.list_field_types(type_interface.shape)
+        }
+        let wanted = types.TraitReference(
+          trait_definition: trait_definition,
+          trait_arguments: [],
+          associated: [],
+        )
+        for field_type in needed {
+          if find_evidence(table, derived_bounds, field_type, wanted) is None {
+            mut diagnostics.push(
+              interface_diagnostics.InterfaceDiagnostic.FieldLacksImpl(
+                origin: entry.origin,
+                type_value: field_type.copy(),
+                written: shown.copy(),
+              ),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+type DeclaringTraitNamer(table: view InterfaceTable)
+
+impl types.TypeFolder for DeclaringTraitNamer {
+  capability Uses = Panic
+
+  fn rebuild_type(mut self, type_value: own types.Type) -> types.Type
+    uses Panic
+  {
+    if type_value is Projection(base, trait: trait_reference, name) {
+      if find_trait_declaring_type(self.table, base, trait_reference, name) is Some(declaring) {
+        return types.Type.Projection(base: base.copy(), trait: own declaring, name: name.copy())
+      }
+    }
+    type_value
+  }
+
+  fn folds_capability_types(self) -> Bool {
+    true
+  }
+
+  fn fold_capabilities(mut self, capabilities: own types.CapabilitySet) -> types.CapabilitySet
+    uses Panic
+  {
+    let table = self.table
+    var rewritten: List[types.CapabilityUse] = List.with_capacity(types.list_uses(capabilities).length())
+    for item in types.list_uses(capabilities) {
+      let updated_base = match item.base {
+        CapabilityProjection(base, trait: trait_reference, name) =>
+          match find_trait_declaring_capability_set(table, base, trait_reference, name) {
+            Some(declaring) => types.Capability.CapabilityProjection(
+              base: base.copy(),
+              trait: own declaring,
+              name: name.copy(),
+            )
+            None => item.base.copy()
+          }
+        _ => item.base.copy()
+      }
+      mut rewritten.push(
+        types.CapabilityUse(base: own updated_base, condition: item.condition.copy()),
+      )
+    }
+    types.make_capability_set_from_uses(rewritten)
+  }
+}
+
+fn name_signature_declaring_traits(
+  table: InterfaceTable,
+  signature: types.Signature,
+) -> types.Signature
+  uses Panic
+{
+  var namer = DeclaringTraitNamer(table: table)
+  types.fold_signature(mut namer, signature)
+}
+
+fn check_restated(
+  table: InterfaceTable,
+  signature: syntax.Signature,
+  has_body: Bool,
+  written: types.Signature,
+  trait_definition: names.DefinitionId,
+  requires_traits: List[types.TraitReference],
+  restated_methods: List[types.RestatedMethod],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  let name = names.extract_signature_name(signature).copy()
+  let Some(restated) = restated_methods.find(fn(method) { method.restated_name == name.syntax.text }).copy() else {
+    return
+  }
+  let declared_by = restated.declared_by
+  let original = read_method_signature(table, restated.declared_method)
+  var has_added_clause = false
+  for clause in signature.clauses {
+    let method_name = name.syntax.text.copy()
+    match clause.syntax {
+      Requires(value: _, ..) => mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.RestatedRequires(origin: clause.id, name: own method_name, declared_by),
+      )
+      Decreases(measures: _, ..) => mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.RestatedDecreases(origin: clause.id, name: own method_name, declared_by),
+      )
+      Modifies(_) => mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.RestatedModifies(origin: clause.id, name: own method_name, declared_by),
+      )
+      Views(_) => mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.RestatedViews(origin: clause.id, name: own method_name, declared_by),
+      )
+      Ensures(value: _, ..) | Cost(cost: _, ..) => has_added_clause = true
+      Uses(_) => {}
+    }
+  }
+  if has_default(original.parameters) {
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.RestatedDefault(
+        origin: name.id,
+        name: name.syntax.text.copy(),
+        declared_by,
+      ),
+    )
+    return
+  }
+  if has_body {
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.RestatedBody(
+        origin: name.id,
+        name: name.syntax.text.copy(),
+        declared_by,
+      ),
+    )
+    return
+  }
+  if !has_added_clause {
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.RedeclaredMethod(
+        origin: name.id,
+        declared_by,
+        name: name.syntax.text.copy(),
+      ),
+    )
+    return
+  }
+  let self_type = types.Type.GenericParameter(types.make_self_parameter(trait_definition))
+  var declared_reference: Option[types.TraitReference] = None
+  for required in requires_traits {
+    let closure = list_bound_closure(table, self_type, required)
+    if closure.find(fn(bound) { bound.trait_definition == declared_by }) is Some(bound) {
+      declared_reference = Some(bound.copy())
+      break
+    }
+  }
+  let Some(reference) = own declared_reference else {
+    Panic.crash("${trait_definition} restates a method of ${declared_by}, which it does not require")
+  }
+  let substitution = types.make_trait_substitution(
+    read_trait_interface(table, declared_by).trait_generics,
+    self_type,
+    reference,
+  )
+  let expected = name_signature_declaring_traits(table, types.substitute_signature(substitution, original))
+  let named_written = name_signature_declaring_traits(table, written)
+  let expected_bounds = Bounds.close(table, expected.generics)
+  let agrees = signatures_agree(expected, named_written)
+    && is_capability_subset_in_bounds(table, expected_bounds, smaller: expected.uses, larger: named_written.uses)
+    && is_capability_subset_in_bounds(table, expected_bounds, smaller: named_written.uses, larger: expected.uses)
+  if !agrees {
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.RestatedSignature(
+        origin: name.id,
+        name: name.syntax.text.copy(),
+        declared_by,
+        signature: own expected,
+      ),
+    )
+  }
+}
+
+fn check_defaults_without_body(
+  signature: syntax.Signature,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+) {
+  let name = names.extract_signature_name(signature).copy()
+  for parameter in signature.parameters {
+    if parameter.syntax is NamedParameter(default: Some(default_expr), ..) {
+      mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.DefaultWithoutBody(
+          origin: default_expr.id,
+          name: name.syntax.text.copy(),
+        ),
+      )
+    }
+  }
+}
+
+fn check_amortized_clauses(
+  table: InterfaceTable,
+  owner: Option[names.DefinitionId],
+  clauses: List[syntax.Node[syntax.Clause]],
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+) {
+  let owner_declares_potential = match owner {
+    Some(definition) => match find_type_interface(table, definition) {
+      Some(type_interface) => type_interface.declares_potential
+      None => false
+    }
+    None => false
+  }
+  if !owner_declares_potential {
+    for clause in clauses {
+      if clause.syntax is Cost(cost, ..) && cost.is_amortized {
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.AmortizedWithoutPotential(origin: clause.id),
+        )
+      }
+    }
+  }
+}
+
+type FunctionMutParameterChecker(
+  table: view InterfaceTable,
+  bounds: view Bounds,
+  origin: source.NodeId,
+  diagnostics: List[interface_diagnostics.InterfaceDiagnostic],
+)
+
+impl types.TypeVisitor for FunctionMutParameterChecker {
+  capability Uses = Panic, RunForever
+
+  fn visit_type(mut self, type_value: types.Type) -> types.Descent
+    uses Panic, RunForever
+  {
+    if type_value is Function(function_type) {
+      for parameter in function_type.parameters {
+        if holds_mut(self.table, self.bounds, parameter.type) {
+          mut self.diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+              origin: self.origin,
+              place: interface_diagnostics.MisplacedMutPlace.MutInParameter,
+            ),
+          )
+        }
+      }
+    }
+    types.Descent.VisitParts
+  }
+}
+
+fn check_function_type_mut_parameters(
+  table: InterfaceTable,
+  bounds: Bounds,
+  origin: source.NodeId,
+  value_type: types.Type,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  var checker = FunctionMutParameterChecker(table, bounds, origin, diagnostics: [])
+  types.walk_type(mut checker, value_type)
+  mut diagnostics.append(own checker.diagnostics)
+}
+
+fn check_signature_mut_placement(
+  table: InterfaceTable,
+  bounds: Bounds,
+  syntax_parameters: List[syntax.Node[syntax.Parameter]],
+  output_origin: Option[source.NodeId],
+  elaborated: types.Signature,
+  is_in_capability: Bool,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  let parameter_origins = syntax_parameters.filter_map(fn(parameter) {
+    if parameter.syntax is NamedParameter(type, ..) { Some(type.id) } else { None }
+  })
+  for parameter, origin in elaborated.parameters.zip(parameter_origins) {
+    if holds_mut(table, bounds, parameter.type) {
+      let place = if elaborated.is_proof_only {
+        interface_diagnostics.MisplacedMutPlace.MutInProofFunction
+      } else {
+        interface_diagnostics.MisplacedMutPlace.MutInParameter
+      }
+      mut diagnostics.push(
+        interface_diagnostics.InterfaceDiagnostic.MisplacedMut(origin, place: own place),
+      )
+    }
+    check_function_type_mut_parameters(table, bounds, origin, parameter.type, mut diagnostics)
+  }
+  if output_origin is Some(origin) {
+    if holds_mut(table, bounds, elaborated.output) {
+      if is_in_capability {
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+            origin,
+            place: interface_diagnostics.MisplacedMutPlace.MutInCapabilityMethod,
+          ),
+        )
+      } else if elaborated.is_proof_only && !types.contains_mut(elaborated.output) {
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+            origin,
+            place: interface_diagnostics.MisplacedMutPlace.MutInProofFunction,
+          ),
+        )
+      }
+    }
+    check_function_type_mut_parameters(table, bounds, origin, elaborated.output, mut diagnostics)
+  }
+}
+
+fn check_type_definition(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  declaration: names.Declaration,
+  bounds: Bounds,
+  derives: List[DerivesEntry],
+  name: syntax.Node[syntax.Name],
+  body: syntax.TypeBody,
+  clauses: List[syntax.Node[syntax.TypeClause]],
+  type_interface: types.TypeInterface,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  match body {
+    Fields(fields) =>
+      check_duplicates(
+        member_kind: interface_diagnostics.MemberKind.FieldMember,
+        member_names: list_field_names(fields),
+        diagnostics: mut diagnostics,
+      )
+    Variants(variants) => {
+      check_duplicates(
+        member_kind: interface_diagnostics.MemberKind.VariantMember,
+        member_names: variants.map(fn(variant) { variant.syntax.name.copy() }),
+        diagnostics: mut diagnostics,
+      )
+      for variant in variants {
+        if variant.syntax.fields is Some(fields) {
+          check_duplicates(
+            member_kind: interface_diagnostics.MemberKind.FieldMember,
+            member_names: list_field_names(fields),
+            diagnostics: mut diagnostics,
+          )
+        }
+      }
+      if type_interface.shape is Sum(elaborated_variants) {
+        for syntax_variant, elaborated_variant in variants.zip(elaborated_variants) {
+          if syntax_variant.syntax.is_indirect {
+            if syntax_variant.syntax.fields is Some(syntax_fields) && elaborated_variant.fields is Some(elaborated_fields) {
+              for syntax_field, elaborated_field in syntax_fields.zip(elaborated_fields) {
+                if holds_mut(table, bounds, elaborated_field.type) {
+                  mut diagnostics.push(
+                    interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+                      origin: syntax_field.syntax.type.id,
+                      place: interface_diagnostics.MisplacedMutPlace.MutInIndirectVariant(
+                        variant: syntax_variant.syntax.name.syntax.text.copy(),
+                      ),
+                    ),
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    TypeTodo => {}
+  }
+  check_derives(table, declaration_table, declaration, derives, type_interface, mut diagnostics)
+  if type_interface.declares_potential && declaration.visibility is Public {
+    for clause in clauses {
+      if clause.syntax is Potential(_) {
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.PotentialRequiresOpaque(origin: clause.id),
+        )
+      }
+    }
+  }
+  if declaration.visibility is Public {
+    var field_definitions: List[names.DefinitionId] = []
+    for field_type in types.list_field_types(type_interface.shape) {
+      collect_mentioned_definitions(field_type, mut field_definitions)
+    }
+    check_private_in_public(
+      declaration_table,
+      own field_definitions,
+      origin: name.id,
+      diagnostics: mut diagnostics,
+    )
+  }
+}
+
+fn check_container_member(
+  table: InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  declaration: names.Declaration,
+  container: names.DefinitionId,
+  bounds: Bounds,
+  syntax_definition: syntax.Node[syntax.Definition],
+  item_interface: Interface,
+  diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
+)
+  uses Panic, RunForever
+{
+  let has_body = syntax_definition.syntax is Function(definition: _, ..)
+  match syntax_definition.syntax, item_interface {
+    Function(definition: (signature, ..), ..) | MethodDeclaration(signature), FunctionInterface(written) => {
+      let container_kind = declaration_table.read_declaration(container).kind
+      let container_interface = table.read_interface(container)
+      let output_origin = match signature.output {
+        Some(output_syntax) => Some(output_syntax.id)
+        None => None
+      }
+      check_signature_mut_placement(
+        table,
+        bounds,
+        syntax_parameters: signature.parameters,
+        output_origin: output_origin,
+        elaborated: written,
+        is_in_capability: container_kind is Capability,
+        diagnostics: mut diagnostics,
+      )
+      let name = names.extract_signature_name(signature).copy()
+      let owner = match container_kind, container_interface {
+        Impl, ImplInterface(impl_interface) =>
+          match file_table.read_definition(container).syntax, impl_interface.for_type {
+            Impl(..), Declared(definition, ..) => Some(definition)
+            _, _ => None
+          }
+        _, _ => None
+      }
+      check_amortized_clauses(table, owner, signature.clauses, mut diagnostics)
+      match container_kind, container_interface {
+        Trait, TraitInterface(trait_interface) => {
+          let is_restated = trait_interface.restated.any(fn(restated) {
+            restated.restated_name == name.syntax.text
+          })
+          if !(has_body || is_restated) {
+            check_defaults_without_body(signature, mut diagnostics)
+          }
+          check_restated(
+            table,
+            signature,
+            has_body,
+            written,
+            container,
+            trait_interface.requires,
+            trait_interface.restated,
+            mut diagnostics,
+          )
+          if names.is_public(declaration.visibility) {
+            check_private_in_public(
+              declaration_table,
+              list_signature_definitions(written),
+              origin: name.id,
+              diagnostics: mut diagnostics,
+            )
+          }
+        }
+        Impl, ImplInterface(impl_interface) =>
+          check_impl_method(table, bounds, name, written, impl_interface, mut diagnostics)
+        _, _ => {}
+      }
+    }
+    LawProof(law, ..), LawProofInterface(trait: trait_reference, ..) =>
+      if table.find_trait_header(trait_reference.trait_definition) is Some(header) {
+        if !header.laws.contains(law.syntax.text) {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.UnknownLaw(
+              origin: law.id,
+              trait_reference: trait_reference.copy(),
+              law_name: law.syntax.text.copy(),
+            ),
+          )
+        }
+      }
+    _, _ => {}
+  }
+}
+
+internal fn check_body_applications(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  package: path.Package,
+  bounds: Bounds,
+  applications: List[ApplicationEntry],
+) -> List[interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  var diagnostics: List[interface_diagnostics.InterfaceDiagnostic] = []
+  var grant_requirements: List[GrantRequirement] = []
+  check_applications(
+    table,
+    declaration_table,
+    member_table,
+    package,
+    bounds,
+    applications,
+    mut diagnostics,
+    mut grant_requirements,
+  )
+  mut diagnostics.append(list_missing_grant_diagnostics(table, package, grant_requirements))
+  diagnostics
+}
+
+fn list_interface_diagnostics(
+  table: InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  impl_table: names.ImplTable,
+  resolutions: resolve.ResolutionTable,
+  definition_id: names.DefinitionId,
+  containment: mut Map[names.DefinitionId, List[ContainedType]],
+) -> List[interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  let declaration = declaration_table.read_declaration(definition_id)
+  let elaborated = table.read_elaborated(definition_id)
+  let syntax_definition = file_table.read_definition(definition_id)
+  let checking_bounds = Bounds.of_known(elaborated.scope.bounds)
+  let package = declaration.module_path.package
+  var diagnostics: List[interface_diagnostics.InterfaceDiagnostic] = []
+  var grant_requirements: List[GrantRequirement] = []
+
+  check_applications(
+    table,
+    declaration_table,
+    member_table,
+    package,
+    checking_bounds,
+    elaborated.applications,
+    mut diagnostics,
+    mut grant_requirements,
+  )
+
+  if declaration.container is Some(container) {
+    check_container_member(
+      table,
+      file_table,
+      declaration_table,
+      declaration,
+      container,
+      checking_bounds,
+      syntax_definition,
+      elaborated.interface,
+      mut diagnostics,
+    )
+  } else {
+    match syntax_definition.syntax, elaborated.interface {
+      Function(definition: function_definition, ..), FunctionInterface(signature_interface) => {
+        let signature = function_definition.signature
+        let output_origin = match signature.output {
+          Some(output_syntax) => Some(output_syntax.id)
+          None => None
+        }
+        check_signature_mut_placement(
+          table,
+          checking_bounds,
+          syntax_parameters: signature.parameters,
+          output_origin: output_origin,
+          elaborated: signature_interface,
+          is_in_capability: false,
+          diagnostics: mut diagnostics,
+        )
+        check_amortized_clauses(table, member_table.find_owner(definition_id), signature.clauses, mut diagnostics)
+        let name_id = match signature.name {
+          MemberName(head, name) => {
+            check_method_location(declaration_table, member_table, declaration, head, mut diagnostics)
+            name.id
+          }
+          PlainName(name) => {
+            if path.is_entry_point(declaration.item_path) {
+              check_main(
+                table,
+                declaration_table,
+                impl_table,
+                declaration.module_path,
+                resolutions.read_resolved(definition_id),
+                signature.clauses,
+                signature: signature_interface,
+                origin: name.id,
+                diagnostics: mut diagnostics,
+              )
+            }
+            name.id
+          }
+        }
+        if names.is_public(declaration.visibility) {
+          check_private_in_public(
+            declaration_table,
+            list_signature_definitions(signature_interface),
+            origin: name_id,
+            diagnostics: mut diagnostics,
+          )
+        }
+      }
+      TypeDefinition(name, body, clauses, ..), TypeInterface(type_interface) => {
+        check_type_definition(
+          table,
+          declaration_table,
+          declaration,
+          checking_bounds,
+          elaborated.derives,
+          name,
+          body,
+          clauses,
+          type_interface,
+          mut diagnostics,
+        )
+        if diagnostics.is_empty() {
+          check_recursion(table, declaration_table, mut containment, definition_id, name, body, mut diagnostics)
+        }
+      }
+      Trait(name, members, ..), TraitInterface(trait_interface) => {
+        var assoc_names: List[syntax.Node[syntax.Name]] = []
+        var cap_names: List[syntax.Node[syntax.Name]] = []
+        var law_names: List[syntax.Node[syntax.Name]] = []
+        for member in members {
+          match member.syntax {
+            AssociatedType(name: member_name, ..) => mut assoc_names.push(member_name.copy())
+            AssociatedCapability(member_name) => mut cap_names.push(member_name.copy())
+            Law(law_def) => mut law_names.push(law_def.name.copy())
+            Method(..) => {}
+          }
+        }
+        check_duplicates(interface_diagnostics.MemberKind.AssociatedTypeMember, assoc_names, mut diagnostics)
+        check_duplicates(interface_diagnostics.MemberKind.CapabilitySetMember, cap_names, mut diagnostics)
+        check_duplicates(interface_diagnostics.MemberKind.LawMember, law_names, mut diagnostics)
+        if names.is_public(declaration.visibility) {
+          var required_definitions: List[names.DefinitionId] = []
+          for required in trait_interface.requires {
+            collect_trait_definitions(required, mut required_definitions)
+          }
+          check_private_in_public(
+            declaration_table,
+            own required_definitions,
+            origin: name.id,
+            diagnostics: mut diagnostics,
+          )
+        }
+      }
+      Constant(name, type: written_type, ..), ConstantInterface(constant) => {
+        if holds_mut(table, checking_bounds, constant.type) {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+              origin: written_type.id,
+              place: interface_diagnostics.MisplacedMutPlace.MutInConstant,
+            ),
+          )
+        }
+        check_function_type_mut_parameters(table, checking_bounds, origin: written_type.id, value_type: constant.type, diagnostics: mut diagnostics)
+        match name {
+          PlainName(plain_name) => if names.is_public(declaration.visibility) {
+            var mentioned: List[names.DefinitionId] = []
+            collect_mentioned_definitions(constant.type, mut mentioned)
+            check_private_in_public(
+              declaration_table,
+              own mentioned,
+              origin: plain_name.id,
+              diagnostics: mut diagnostics,
+            )
+          }
+          MemberName(head, ..) =>
+            check_method_location(declaration_table, member_table, declaration, head, mut diagnostics)
+        }
+      }
+      Constant(name: MemberName(head, ..), ..), _ =>
+        check_method_location(declaration_table, member_table, declaration, head, mut diagnostics)
+      Theorem(parameters: theorem_parameters, ..), TheoremInterface(theorem_signature) =>
+        check_signature_mut_placement(
+          table,
+          checking_bounds,
+          syntax_parameters: theorem_parameters,
+          output_origin: None,
+          elaborated: theorem_signature,
+          is_in_capability: false,
+          diagnostics: mut diagnostics,
+        )
+      Impl(trait, members, ..), ImplInterface(impl_interface) => {
+        check_impl(
+          table,
+          declaration_table,
+          member_table,
+          checking_bounds,
+          declaration.module_path,
+          members,
+          impl_interface,
+          trait,
+          mut diagnostics,
+          mut grant_requirements,
+        )
+        if diagnostics.is_empty() {
+          check_associated_recursion(
+            table,
+            declaration_table,
+            mut containment,
+            definition_id,
+            members,
+            impl_interface,
+            mut diagnostics,
+          )
+        }
+      }
+      CapabilityImpl(capability, ..), ImplInterface(impl_interface) =>
+        check_impl(
+          table,
+          declaration_table,
+          member_table,
+          checking_bounds,
+          declaration.module_path,
+          [],
+          impl_interface,
+          capability,
+          mut diagnostics,
+          mut grant_requirements,
+        )
+      Test(uses, ..), TestInterface(_) =>
+        check_real_implementations(
+          table,
+          declaration_table,
+          impl_table,
+          declaration.module_path,
+          resolutions.read_resolved(definition_id),
+          recipient: interface_diagnostics.Recipient.Test,
+          capabilities: uses,
+          diagnostics: mut diagnostics,
+        )
+      TestProvide(provided, uses, ..), TestProvideInterface(..) => {
+        let resolved = resolutions.read_resolved(definition_id)
+        check_test_provided_capabilities(declaration_table, impl_table, resolved, provided, mut diagnostics)
+        check_real_implementations(
+          table,
+          declaration_table,
+          impl_table,
+          declaration.module_path,
+          resolved,
+          recipient: interface_diagnostics.Recipient.Test,
+          capabilities: uses,
+          diagnostics: mut diagnostics,
+        )
+      }
+      _, _ => {}
+    }
+  }
+
+  mut diagnostics.append(list_missing_grant_diagnostics(table, package, grant_requirements))
+  diagnostics
+}

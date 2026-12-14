@@ -1,0 +1,219 @@
+use codegen.lowered
+use codegen.memory_layout
+use codegen.profile
+use standard.binary
+use type_checker.names
+
+type FunctionText(
+  symbol: String,
+  header: String,
+  opening: Option[lowered.Site],
+  body: List[Segment],
+)
+  derives binary.Encodable, binary.Decodable
+
+type FunctionPieces(
+  symbol: Reference,
+  header: CText,
+  opening: Option[lowered.Site],
+  body: CText,
+)
+
+type RenderedPrototype(symbol: String, declaration: String)
+  derives binary.Encodable, binary.Decodable
+
+type EnvironmentEntry(key: TypeKey, defined: DefinedType[String])
+  derives binary.Encodable, binary.Decodable
+
+public opaque type Fragment(
+  item: lowered.Item,
+  inline_weight: Option[UInt64],
+  functions: List[FunctionText],
+  definition: String,
+  types: List[TypeKey],
+  environments: List[EnvironmentEntry],
+  prototypes: List[RenderedPrototype],
+  statics: List[String],
+  helpers: List[Helper],
+  links: lowered.Links,
+)
+  derives Copyable, binary.Encodable, binary.Decodable
+
+public fn Fragment.item(self) -> view lowered.Item {
+  self.item
+}
+
+public fn Fragment.references(self) -> view List[lowered.Item] {
+  self.links.references
+}
+
+public fn Fragment.reads_seed(self) -> Bool {
+  self.links.reads_seed
+}
+
+internal fn Fragment.links(self) -> view lowered.Links {
+  self.links
+}
+
+internal fn Fragment.uses_sqlite(self) -> Bool {
+  self.links.uses_sqlite
+}
+
+internal fn Fragment.sites(self) -> List[lowered.Site] {
+  var all = self.links.sites.copy()
+  mut all.append_items(self.links.development_sites)
+  mut all.sort_unique()
+  all
+}
+
+public fn Fragment.all_sites(self) -> List[lowered.Site] {
+  var all = self.sites()
+  mut all.append(self.links.unfinished.map(fn(unfinished) { unfinished.site }))
+  for function_text in self.functions {
+    if function_text.opening is Some(site) {
+      mut all.push(site)
+    }
+    for segment in function_text.body {
+      if segment.site is Some(site) {
+        mut all.push(site)
+      }
+    }
+  }
+  mut all.sort_unique()
+  all
+}
+
+internal fn Fragment.sites_for_profile(self, build_profile: profile.Profile) -> List[lowered.Site] {
+  match build_profile {
+    Development => self.sites()
+    Release => self.links.sites.copy()
+  }
+}
+
+fn render_reference_cached(
+  declaration_table: names.DeclarationTable,
+  type_names: Map[TypeKey, String],
+  reference: Reference,
+  item: lowered.Item,
+) -> String
+  uses Panic
+{
+  if reference is TypeName(key) && type_names.get(key) is Some(cached) {
+    return cached.copy()
+  }
+  render_reference(declaration_table, reference, item: Some(item.copy()))
+}
+
+fn make_fragment(
+  declaration_table: names.DeclarationTable,
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  inline_weight: Option[UInt64],
+  links: own lowered.Links,
+  functions: own List[FunctionPieces],
+  definition: CText,
+) -> Fragment
+  uses Panic, RunForever
+{
+  let item = emission.item.copy()
+  let type_keys = emission.types.order.copy()
+  var type_names: Map[TypeKey, String] = Map.with_capacity(type_keys.length())
+  for key in type_keys {
+    mut type_names.insert(key.copy(), value: render_reference(declaration_table, Reference.TypeName(key: key.copy())))
+  }
+  let resolve = fn(reference: Reference) {
+    render_reference_cached(declaration_table, type_names, reference, item)
+  }
+  var rendered_functions: List[FunctionText] = List.with_capacity(functions.length())
+  for pieces in own functions {
+    mut rendered_functions.push(
+      FunctionText(
+        symbol: resolve(pieces.symbol),
+        header: render_text(pieces.header, resolve),
+        opening: pieces.opening,
+        body: render_segments(pieces.body, pieces.opening, resolve),
+      ),
+    )
+  }
+  var environments: List[EnvironmentEntry] = []
+  var non_environment_types: List[TypeKey] = []
+  for key in own type_keys {
+    if key is Environment(..) {
+      let defined = map_defined(define_key(mut emission.types, mut layout_env, key), fn(text) { render_text(text, resolve) })
+      mut environments.push(EnvironmentEntry(key: own key, defined: own defined))
+    } else {
+      mut non_environment_types.push(own key)
+    }
+  }
+  Fragment(
+    item: emission.item.copy(),
+    inline_weight: inline_weight,
+    functions: own rendered_functions,
+    definition: render_text(definition, resolve),
+    types: own non_environment_types,
+    environments: own environments,
+    prototypes: emission.prototypes.map(fn(entry) {
+      RenderedPrototype(symbol: render_text(entry.symbol, resolve), declaration: render_text(entry.declaration, resolve))
+    }),
+    statics: emission.statics.map(fn(static_declaration) { render_text(static_declaration, resolve) }),
+    helpers: emission.helpers_used.map(fn(helper) { helper }),
+    links: own links,
+  )
+}
+
+public fn render_definition(
+  declaration_table: names.DeclarationTable,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  definition: lowered.Definition,
+) -> Fragment
+  uses Panic, RunForever
+{
+  let links = lowered.collect_links(definition)
+  var emission = create_emission(definition.item())
+  match definition {
+    Code(enclosing, nested, environments, ..) => {
+      for environment in environments {
+        add_environment(mut emission.types, environment.nested_index, environment.fields.copy())
+      }
+      var functions: List[FunctionPieces] = List.with_capacity(nested.length() + 1)
+      for function in nested {
+        mut functions.push(render_function(mut emission, mut layout_env, environments, function))
+      }
+      mut functions.push(render_function(mut emission, mut layout_env, environments, enclosing))
+      make_fragment(
+        declaration_table,
+        mut emission,
+        mut layout_env,
+        inline_weight: if nested.is_empty() { Some(measure_weight(enclosing)) } else { None },
+        links: own links,
+        functions: own functions,
+        definition: empty_text(),
+      )
+    }
+    Data(data) => {
+      let text = render_data(mut emission, mut layout_env, data)
+      make_fragment(declaration_table, mut emission, mut layout_env, inline_weight: None, links: own links, functions: [], definition: text)
+    }
+    Global(item, type: global_type, ..) => {
+      let text = CText.Concat([
+        render_value_type(mut emission.types, mut layout_env, global_type),
+        CText.Text(" "),
+        render_item(item),
+        CText.Text(";\n"),
+      ])
+      make_fragment(declaration_table, mut emission, mut layout_env, inline_weight: None, links: own links, functions: [], definition: text)
+    }
+    Table(table) => {
+      let text = render_table(mut emission, mut layout_env, table)
+      make_fragment(
+        declaration_table,
+        mut emission,
+        mut layout_env,
+        inline_weight: None,
+        links: own links,
+        functions: [],
+        definition: text,
+      )
+    }
+  }
+}

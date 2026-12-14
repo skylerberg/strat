@@ -1,0 +1,532 @@
+use database
+use mir.callee
+use mir.mir
+use prover.call_edges
+use standard.binary
+use standard.cryptography
+use standard.sqlite
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.instantiation
+
+public type MirDatabaseStats(
+  mir_loaded: UInt64 = 0,
+  mir_computed: UInt64 = 0,
+)
+  derives Equal
+
+public type DatabaseMirOutcome =
+  | LoweredInDatabase(lowered: Lowered, core_table: core.CoreTable, stats: MirDatabaseStats)
+  | MirStoreError(error: sqlite.Error)
+
+type StoredGraphMir(
+  body_part: Option[mir.BodyPart],
+  default_graphs: Option[List[mir.FieldDefault[mir.Code]]],
+)
+  derives binary.Decodable
+
+type StoredGraphMirView(
+  body_part: Option[view mir.BodyPart],
+  default_graphs: Option[view List[mir.FieldDefault[mir.Code]]],
+)
+  derives binary.Encodable
+
+fn hash_component(hasher: mut cryptography.Sha256, component: Option[List[UInt8]]) {
+  match component {
+    None => mut hasher.update([0])
+    Some(bytes) => {
+      mut hasher.update([1])
+      mut hasher.update(bytes.length().to_little_endian_bytes())
+      mut hasher.update(bytes)
+    }
+  }
+}
+
+public opaque type UncheckedDefinitions(
+  ids: List[names.DefinitionId],
+  stored_count: UInt64,
+  target_count: UInt64,
+  instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
+  keeps_core: Bool,
+)
+
+fn resolve_owner_definition(
+  default_table: names.DefaultTable,
+  definition_id: names.DefinitionId,
+) -> names.DefinitionId {
+  match default_table.find_default_name(definition_id) {
+    Some(default_name) => default_name.owner
+    None => definition_id
+  }
+}
+
+fn load_reachable_interfaces(
+  store: mut database.Store,
+  session: DatabaseSession,
+  declaration_graph: database.DeclarationGraph,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  interface_table: mut interface.InterfaceTable,
+  expanded_definitions: mut Set[names.DefinitionId],
+  seeds: List[names.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let seed_ids = seeds.filter(fn(id) { !expanded_definitions.contains(id) })
+  if seed_ids.is_empty() {
+    return Ok(Unit)
+  }
+  let closure_seeds = collect_closure_seed_ids(member_table, default_table, seed_ids)
+  var definitions = load_declaration_closure_into_session(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    seed_ids: closure_seeds,
+    includes_body_edges: true,
+    declaration_graph: Some(declaration_graph),
+  )?
+  for seed in seed_ids {
+    mut definitions.push(resolve_owner_definition(default_table, seed))
+  }
+  for id in definitions {
+    mut expanded_definitions.insert(id)
+  }
+  ensure_interfaces_loaded_for_definitions(
+    mut store,
+    session,
+    declaration_table,
+    member_table,
+    impl_table,
+    definition_ids: definitions,
+    interface_table: mut interface_table,
+  )
+}
+
+fn load_mir_for_definitions(
+  store: mut database.Store,
+  session: DatabaseSession,
+  definition_ids: List[names.DefinitionId],
+  mir_table: mut mir.MirTable,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let query_ids = definition_ids.filter(fn(definition_id) {
+    mir_table.find_body_part(definition_id) is None || mir_table.find_defaults(definition_id) is None
+  })
+  for record in mut store.list_clean_mir_for_ids(session.active_package_ids, query_ids, includes_mir: true, includes_core: false)? {
+    if record.mir is Some(mir_blob) && binary.decode[StoredGraphMir](mir_blob) is Ok(decoded) {
+      if own decoded.body_part is Some(body_part) {
+        mut mir_table.insert_body_part(record.definition_id, own body_part)
+      }
+      if own decoded.default_graphs is Some(defaults) {
+        mut mir_table.insert_defaults(record.definition_id, own defaults)
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn load_core_for_definitions(
+  store: mut database.Store,
+  session: DatabaseSession,
+  definition_ids: List[names.DefinitionId],
+  core_table: mut core.CoreTable,
+  disjoint_pairs: mut Map[names.DefinitionId, List[core.DisjointPair]],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let query_ids = definition_ids.filter(fn(definition_id) {
+    core_table.find_body_part(definition_id) is None || core_table.find_contract_part(definition_id) is None
+  })
+  for record in mut store.list_clean_mir_for_ids(session.active_package_ids, query_ids, includes_mir: false, includes_core: true)? {
+    let definition_id = record.definition_id
+    if record.core_body is Some(body_blob) && binary.decode[core.BodyPart](body_blob) is Ok(body_part) {
+      mut core_table.insert_body_part(definition_id, own body_part)
+    }
+    if record.contract is Some(contract_blob) && binary.decode[core.ContractPart](contract_blob) is Ok(contract_part) {
+      mut core_table.insert_contract_part(definition_id, own contract_part)
+    }
+    if record.disjoint_pairs is Some(pairs_blob) && binary.decode[List[core.DisjointPair]](pairs_blob) is Ok(pairs) {
+      if !pairs.is_empty() {
+        mut disjoint_pairs.insert(definition_id, value: own pairs)
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn collect_mir_graph_builtins(collector: mut BuiltinTypeCollector, graph: mir.Graph) {
+  for body in graph.bodies {
+    for local in body.locals {
+      mut collector.collect_type(local.local_type)
+    }
+  }
+}
+
+fn collect_mir_code_builtins(collector: mut BuiltinTypeCollector, code: mir.Code) {
+  if code.graph is Some(graph) {
+    collect_mir_graph_builtins(mut collector, graph)
+  }
+  for evaluated in code.evaluated_asserts {
+    collect_mir_graph_builtins(mut collector, evaluated.graph)
+  }
+}
+
+fn collect_core_builtins(
+  collector: mut BuiltinTypeCollector,
+  body_part: Option[view core.BodyPart],
+  contract_part: Option[view core.ContractPart],
+) {
+  if body_part is Some(part) {
+    for type_use in call_edges.list_body_part_type_uses(part) {
+      mut collector.collect_type(type_use.type_value)
+    }
+  }
+  if contract_part is Some(part) {
+    for type_use in call_edges.list_contract_part_type_uses(part) {
+      mut collector.collect_type(type_use.type_value)
+    }
+  }
+}
+
+fn encode_referencing[Value: binary.Encodable](
+  value: Value,
+  declaration_table: names.DeclarationTable,
+  referenced: mut Set[names.DefinitionId],
+) -> List[UInt8] {
+  let encoded = database.encode(value)
+  for target_def in encoded.referenced_definitions {
+    if declaration_table.is_declared(target_def) || names.find_builtin_type(target_def) is Some(_) {
+      mut referenced.insert(target_def)
+    }
+  }
+  own encoded.bytes
+}
+
+fn persist_mir_entries(
+  store: mut database.Store,
+  session: DatabaseSession,
+  declaration_table: names.DeclarationTable,
+  mir_table: mir.MirTable,
+  core_table: Option[view core.CoreTable],
+  definition_ids: List[names.DefinitionId],
+  disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
+  ownership_diagnostic_ids: Set[names.DefinitionId],
+  checked_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
+  report_progress: (fn(Progress) uses generic Granted),
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever, generic Granted
+{
+  if definition_ids.is_empty() {
+    return Ok(Unit)
+  }
+  report_progress(Progress.Activity(text: "storing MIR"))
+  var ownership_failures: List[database.PackageDeclaration] = []
+  var mir_writes: List[database.MirWrite] = List.with_capacity(definition_ids.length())
+
+  for definition_id in definition_ids {
+    let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
+      Panic.crash("MIR database: ${definition_id} has no package in the code database")
+    }
+    if ownership_diagnostic_ids.contains(definition_id) {
+      mut ownership_failures.push(database.PackageDeclaration(package_id, definition_id))
+      continue
+    }
+    var pairs: List[core.DisjointPair] = match disjoint_pairs.get(definition_id) {
+      Some(entries) => entries.copy()
+      None => []
+    }
+    mut pairs.sort_unique()
+    let body_part = mir_table.find_body_part(definition_id)
+    let default_graphs = mir_table.find_defaults(definition_id)
+    let core_body_part = match core_table {
+      Some(table) => table.find_body_part(definition_id)
+      None => None
+    }
+    let contract_part = match core_table {
+      Some(table) => table.find_contract_part(definition_id)
+      None => None
+    }
+
+    var referenced: Set[names.DefinitionId] = Set.with_capacity(8)
+    let mir_bytes = Some(encode_referencing(
+      StoredGraphMirView(body_part: body_part, default_graphs: default_graphs),
+      declaration_table,
+      mut referenced,
+    ))
+    let core_body_bytes = match core_body_part {
+      Some(part) => Some(encode_referencing(part, declaration_table, mut referenced))
+      None => None
+    }
+    let contract_bytes = match contract_part {
+      Some(part) => Some(encode_referencing(part, declaration_table, mut referenced))
+      None => None
+    }
+    let disjoint_pairs_bytes = if !pairs.is_empty() {
+      Some(binary.encode(pairs))
+    } else {
+      None
+    }
+    let instantiations_bytes = match checked_instantiations.get(definition_id) {
+      Some(edges) if !edges.is_empty() => Some(binary.encode(edges))
+      _ => None
+    }
+    var hasher = cryptography.Sha256.new()
+    hash_component(mut hasher, component: mir_bytes)
+    hash_component(mut hasher, component: core_body_bytes)
+    hash_component(mut hasher, component: contract_bytes)
+    hash_component(mut hasher, component: disjoint_pairs_bytes)
+    let digest = own hasher.finish()
+    let mir_hash = digest[..].copy()
+    var builtin_collector = BuiltinTypeCollector.new()
+    if body_part is Some(Body(code) | Initializer(code)) {
+      collect_mir_code_builtins(mut builtin_collector, code)
+    }
+    if default_graphs is Some(defaults) {
+      for field_default in defaults {
+        collect_mir_code_builtins(mut builtin_collector, field_default.value)
+      }
+    }
+    collect_core_builtins(mut builtin_collector, body_part: core_body_part, contract_part: contract_part)
+    builtin_collector.add_to_targets(mut referenced)
+
+    var edges: List[database.DependencyEdge] = List.with_capacity(referenced.length())
+    for target_id in referenced {
+      if target_id != definition_id {
+        mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.contract()))
+      }
+    }
+    let run_sites_hash = match core_body_part {
+      Some(part) => Some(hash_run_sites(part))
+      None => None
+    }
+    mut mir_writes.push(
+      database.MirWrite(
+        package_id,
+        definition_id,
+        own mir_hash,
+        mir: own mir_bytes,
+        core_body: own core_body_bytes,
+        contract: own contract_bytes,
+        disjoint_pairs: own disjoint_pairs_bytes,
+        is_checked: true,
+        instantiations: own instantiations_bytes,
+        own run_sites_hash,
+        dependencies: own edges,
+      ),
+    )
+  }
+
+  let _ = mut store.write_mir(mir_writes, ownership_failures)?
+  report_progress(Progress.StageEnded)
+  Ok(Unit)
+}
+
+fn hash_run_sites(part: core.BodyPart) -> List[UInt8] {
+  var encoded_sites = call_edges.list_run_sites(part).map(fn(site) { binary.encode(site) })
+  mut encoded_sites.sort_unique()
+  var hasher = cryptography.Sha256.new()
+  for site in encoded_sites {
+    mut hasher.update(site.length().to_little_endian_bytes())
+    mut hasher.update(site)
+  }
+  let digest = own hasher.finish()
+  digest[..].copy()
+}
+
+public fn lower_and_check_ownership(
+  frontend: FrontendOutput,
+  unchecked_definitions: own UncheckedDefinitions,
+  store: mut database.Store,
+  session: DatabaseSession,
+  report_progress: (fn(Progress) uses generic Granted),
+) -> DatabaseMirOutcome
+  uses Panic, RunForever, generic Granted
+{
+  let unchecked_ids = own unchecked_definitions.ids
+  let fresh_instantiations = own unchecked_definitions.instantiations
+  let keeps_core = unchecked_definitions.keeps_core
+  let mir_computed = unchecked_definitions.target_count
+  let mir_loaded = unchecked_definitions.stored_count
+  var mir_table = mir.MirTable.default()
+  var core_table = core.CoreTable.default()
+  var disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]] = Map.with_capacity(mir_computed)
+
+  if unchecked_ids.is_empty() {
+    report_progress(Progress.Step(activity: "building MIR", completed: 0, total: 0, stored: Some(mir_loaded)))
+    report_progress(Progress.StageEnded)
+    report_progress(Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: Some(mir_loaded)))
+    report_progress(Progress.StageEnded)
+    return DatabaseMirOutcome.LoweredInDatabase(
+      lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: []),
+      own core_table,
+      stats: MirDatabaseStats(mir_loaded, mir_computed: 0),
+    )
+  }
+
+  lower_graph_checked(
+    frontend.interface_table,
+    mut mir_table,
+    frontend.inferences,
+    unchecked_ids,
+    report_progress: fn(progress) {
+      report_progress(attach_stage_stored(progress, stage_activity: "building MIR", stored_count: mir_loaded))
+    },
+  )
+  report_progress(Progress.StageEnded)
+  if keeps_core {
+    for definition_id in unchecked_ids {
+      mut core_table.insert_definition(definition_id, frontend.inferences.read_checked(definition_id).form)
+    }
+  }
+
+  var reported: List[Reported] = []
+  let ownership_diagnostic_ids = run_ownership_pass_into(
+    frontend.interface_table,
+    frontend.file_table,
+    frontend.declaration_table,
+    frontend.member_table,
+    frontend.inferences,
+    mut mir_table,
+    unchecked_ids,
+    mut disjoint_pairs,
+    mut reported,
+    report_progress: fn(progress) {
+      report_progress(
+        attach_stage_stored(progress, stage_activity: "checking ownership", stored_count: mir_loaded),
+      )
+    },
+  )
+  report_progress(Progress.StageEnded)
+
+  if frontend.diagnostics.is_empty() && persist_mir_entries(
+    mut store,
+    session,
+    frontend.declaration_table,
+    mir_table,
+    core_table: if keeps_core { Some(core_table) } else { None },
+    definition_ids: unchecked_ids,
+    ownership_diagnostic_ids: ownership_diagnostic_ids,
+    disjoint_pairs: disjoint_pairs,
+    checked_instantiations: fresh_instantiations,
+    report_progress: report_progress,
+  ) is Err(error) {
+    return DatabaseMirOutcome.MirStoreError(own error)
+  }
+  DatabaseMirOutcome.LoweredInDatabase(
+    lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported),
+    own core_table,
+    stats: MirDatabaseStats(mir_loaded, mir_computed),
+  )
+}
+
+fn load_mir_closure(
+  interface_table: mut interface.InterfaceTable,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  mir_table: mut mir.MirTable,
+  store: mut database.Store,
+  session: DatabaseSession,
+  declaration_graph: database.DeclarationGraph,
+  seeds: List[names.DefinitionId],
+  includes_evaluated_asserts: Bool,
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var frontier = seeds.copy()
+  var seen_closure: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var position_targets: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
+  var expanded_definitions: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var recheck_after_defaults: List[names.DefinitionId] = []
+
+  while !frontier.is_empty() || !recheck_after_defaults.is_empty() {
+    var wave_ids: List[names.DefinitionId] = []
+    for id in frontier {
+      if mut seen_closure.insert_new(id) {
+        mut wave_ids.push(id)
+        mut position_targets.push(id)
+      }
+    }
+    if !wave_ids.is_empty() {
+      load_reachable_interfaces(
+        mut store,
+        session,
+        declaration_graph,
+        mut symbol_table,
+        mut file_table,
+        mut declaration_table,
+        mut member_table,
+        mut default_table,
+        mut impl_table,
+        mut interface_table,
+        mut expanded_definitions,
+        seeds: wave_ids,
+      )?
+      var sources: List[names.DefinitionId] = []
+      for id in wave_ids {
+        let owner = resolve_owner_definition(default_table, id)
+        if interface.find_form_source(interface_table, declaration_table, member_table, owner) is Some(source) {
+          mut sources.push(source)
+          if source != id {
+            mut position_targets.push(source)
+          }
+        }
+      }
+      mut sources.sort_unique()
+      load_mir_for_definitions(mut store, session, definition_ids: sources, mir_table: mut mir_table)?
+      for source in sources {
+        if mir_table.find_body_part(source) is None || mir_table.find_defaults(source) is None {
+          Panic.crash("Missing MIR for ${declaration_table.show(source)}")
+        }
+      }
+    }
+
+    var nodes_to_walk: List[names.DefinitionId] = own recheck_after_defaults
+    recheck_after_defaults = []
+    mut nodes_to_walk.append(own wave_ids)
+    var next_frontier: List[names.DefinitionId] = []
+    for node in nodes_to_walk {
+      let references = callee.list_graph_references(
+        interface_table,
+        declaration_table,
+        member_table,
+        default_table,
+        mir_table,
+        node,
+        includes_evaluated_asserts: includes_evaluated_asserts,
+      )
+      var had_missing_default = false
+      for reference in references {
+        if seen_closure.contains(reference) {
+          continue
+        }
+        mut next_frontier.push(reference)
+        if default_table.find_default_name(reference) is Some(default_name) {
+          if mir_table.find_defaults(default_name.owner) is None {
+            had_missing_default = true
+          }
+        }
+      }
+      if had_missing_default {
+        mut recheck_after_defaults.push(node)
+      }
+    }
+    frontier = own next_frontier
+  }
+  mut position_targets.sort_unique()
+  Ok(own position_targets)
+}

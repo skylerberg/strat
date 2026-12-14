@@ -1,0 +1,792 @@
+use prover.diagnostics
+use prover.ir
+use prover.logic
+use prover.solver
+use support.source
+use type_checker.core
+use type_checker.names
+
+fn show_facts(arena: logic.Arena, facts: List[logic.Term]) -> String
+  uses Panic, RunForever
+{
+  let declaration_table = names.DeclarationTable.create()
+  let shown = facts.map(fn(fact) { logic.show_term(arena, declaration_table, term: fact) })
+  "[${shown.join(", ")}]"
+}
+
+fn make_assertion_check(goal: logic.Term, is_refutable: Bool = true) -> ir.Check {
+  let location = diagnostics.Location.WholeDefinition
+  ir.Check(
+    location,
+    obligation: diagnostics.Obligation.DesugaredAssertionMayFail(
+      call: diagnostics.Call(at: location, callee: None),
+    ),
+    goal,
+    is_refutable,
+  )
+}
+
+fn make_single_task_unit(
+  arena: own logic.Arena,
+  declarations: own List[logic.Declaration],
+  commands: own List[ir.Command],
+) -> ir.ProofUnit {
+  var unit = ir.ProofUnit.empty(own arena)
+  unit.declarations = own declarations
+  unit.tasks = [
+    ir.Task(
+      instance: diagnostics.Instance(builtins: [], condition: []),
+      declarations: [],
+      commands: own commands,
+    ),
+  ]
+  unit
+}
+
+fn run_with_solver(unit: own ir.ProofUnit) -> List[ProofState]
+  uses Environment, Processes, Handles, Panic, RunForever, Tasks
+{
+  let solver_instance = match solver.find() {
+    Ok(instance) => own instance
+    Err(message) => Panic.crash(message)
+  }
+  let result = provide solver_instance {
+    var split_laws: List[String] = []
+    solve_proof_states(prove(own unit), mut split_laws)
+  }
+  solver.stop(solver_instance)
+  match own result {
+    Ok(states) => own states
+    Err(message) => Panic.crash(message)
+  }
+}
+
+test "an obligation's query omits a theorem stated after the obligation" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let count = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "count", numbers: []))
+  let count_term = mut arena.symbol_term(count)
+  let zero = logic.int(mut arena, 0)
+  let ten = logic.int(mut arena, 10)
+  let earlier = logic.less_equal(mut arena, zero, right: count_term)
+  let goal = logic.less(mut arena, count_term, right: ten)
+  let later = logic.less_equal(mut arena, count_term, right: ten)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [logic.Declaration.Constant(symbol: count, sort: logic.int_sort())],
+    commands: [
+      ir.Command.Assume(term: earlier),
+      ir.Command.Assert(check: make_assertion_check(goal)),
+      ir.Command.Assume(term: later),
+    ],
+  )
+  expect_single_obligation_facts(prove(own unit), expected: [earlier])
+}
+
+test "a named path condition preserves enclosing conditions and facts" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  var facts = fact_list_create(
+    arena,
+    hidden_types: Set.with_capacity(0),
+    vocabulary: logic.make_vocabulary(arena, declarations: [], derived: [:]),
+    symbol_axioms: [:],
+  )
+  let outer_symbol = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "outer", numbers: []))
+  let branch_symbol = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "branch", numbers: []))
+  let path_symbol = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "path", numbers: [1]))
+  let fact_symbol = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "held", numbers: []))
+  let outer = mut arena.symbol_term(outer_symbol)
+  let branch = mut arena.symbol_term(branch_symbol)
+  let path = mut arena.symbol_term(path_symbol)
+  let held = mut arena.symbol_term(fact_symbol)
+  let guarded = logic.implies(mut arena, outer, conclusion: held)
+  fact_list_add(mut arena, mut facts, guard: logic.true_term(), stated: guarded)
+  fact_list_note_path_parent(mut facts, child: path, parent: outer)
+  let under_path = logic.and(mut arena, path, right: branch)
+  if !condition_encloses(arena, facts, condition: outer, inner: under_path) {
+    Panic.crash("expected `outer` to enclose `path && branch`")
+  }
+  if !fact_list_holds(arena, facts, under: under_path, goal: held) {
+    Panic.crash("expected fact guarded by `outer` to hold under `path && branch`")
+  }
+  if !fact_list_holds(arena, facts, under: under_path, goal: outer) {
+    Panic.crash("expected enclosing condition `outer` itself to hold under `path && branch`")
+  }
+}
+
+test "a stopping branch propagates the negated branch condition to subsequent commands" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let flag = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "flag", numbers: []))
+  let flag_term = mut arena.symbol_term(flag)
+  let not_flag = logic.not(mut arena, flag_term)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [logic.Declaration.Constant(symbol: flag, sort: logic.bool_sort())],
+    commands: [
+      ir.Command.Branch(
+        condition: flag_term,
+        then_branch: [ir.Command.Stop],
+        else_branch: [],
+      ),
+      ir.Command.Assert(check: make_assertion_check(not_flag)),
+    ],
+  )
+  let proof_item = prove(own unit)
+  if !proof_item.outcome.obligations.is_empty() {
+    Panic.crash("expected `not flag` to be discharged directly from the path condition, got ${proof_item.outcome.obligations.length()} obligations")
+  }
+}
+
+test "an isolated assert ignores ambient facts" uses Environment, Processes, Handles, Panic, RunForever, Tasks {
+  var arena = logic.Arena.create()
+  let value = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "value", numbers: []))
+  let value_term = mut arena.symbol_term(value)
+  let zero = logic.int(mut arena, 0)
+  let positive = logic.greater(mut arena, value_term, right: zero)
+  let decl = logic.Declaration.Constant(symbol: value, sort: logic.int_sort())
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [decl.copy()],
+    commands: [
+      ir.Command.Assume(term: positive),
+      ir.Command.IsolatedAssert(
+        check: make_assertion_check(positive),
+        declarations: [own decl],
+        facts: [],
+      ),
+    ],
+  )
+  let states = run_with_solver(own unit)
+  if states.length() != 1 || states[0].is_proven {
+    Panic.crash("expected isolated assert without ambient facts to fail")
+  }
+}
+
+test "branching arithmetic and definitions verify end to end with Z3" uses Environment, Processes, Handles, Panic, RunForever, Tasks {
+  var arena = logic.Arena.create()
+  let input = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "input", numbers: []))
+  let output = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "output", numbers: []))
+  let input_term = mut arena.symbol_term(input)
+  let output_term = mut arena.symbol_term(output)
+  let zero = logic.int(mut arena, 0)
+  let is_negative = logic.less(mut arena, input_term, right: zero)
+  let negated = logic.negate(mut arena, input_term)
+  let non_negative = logic.greater_equal(mut arena, output_term, right: zero)
+  let then_assign = logic.equal(mut arena, output_term, right: negated)
+  let else_assign = logic.equal(mut arena, output_term, right: input_term)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: input, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: output, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Branch(
+        condition: is_negative,
+        then_branch: [ir.Command.Assume(term: then_assign)],
+        else_branch: [ir.Command.Assume(term: else_assign)],
+      ),
+      ir.Command.Assert(check: make_assertion_check(non_negative)),
+    ],
+  )
+  let states = run_with_solver(own unit)
+  if states.length() != 1 || !states[0].is_proven {
+    Panic.crash("expected absolute-value assertion to be proven")
+  }
+}
+
+test "a contradictory assertion is reported as refuted by Z3" uses Environment, Processes, Handles, Panic, RunForever, Tasks {
+  var arena = logic.Arena.create()
+  let value = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "value", numbers: []))
+  let value_term = mut arena.symbol_term(value)
+  let zero = logic.int(mut arena, 0)
+  let positive = logic.greater(mut arena, value_term, right: zero)
+  let negative = logic.less(mut arena, value_term, right: zero)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [logic.Declaration.Constant(symbol: value, sort: logic.int_sort())],
+    commands: [
+      ir.Command.Assume(term: positive),
+      ir.Command.Assert(check: make_assertion_check(negative)),
+    ],
+  )
+  let states = run_with_solver(own unit)
+  if states.length() != 1 {
+    Panic.crash("expected 1 proof state, got ${states.length()}")
+  }
+  match states[0].failure {
+    Some(Unproven(failure: Refuted, ..)) => {}
+    _ => Panic.crash("expected contradictory assertion to be refuted")
+  }
+}
+
+test "CatchBreak resumes with facts assumed before Break while stopping fallthrough" uses Environment, Processes, Handles, Panic, RunForever, Tasks {
+  var arena = logic.Arena.create()
+  let value = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "value", numbers: []))
+  let flag = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "flag", numbers: []))
+  let value_term = mut arena.symbol_term(value)
+  let flag_term = mut arena.symbol_term(flag)
+  let zero = logic.int(mut arena, 0)
+  let positive = logic.greater(mut arena, value_term, right: zero)
+  let one = logic.int(mut arena, 1)
+  let incremented_positive = logic.greater(mut arena, logic.add(mut arena, value_term, right: one), right: one)
+  let not_flag = logic.not(mut arena, flag_term)
+  let post_break_goal = logic.and(mut arena, incremented_positive, right: flag_term)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: value, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: flag, sort: logic.bool_sort()),
+    ],
+    commands: [
+      ir.Command.Assume(term: positive),
+      ir.Command.CatchBreak(
+        body: [
+          ir.Command.Branch(
+            condition: flag_term,
+            then_branch: [ir.Command.Break],
+            else_branch: [],
+          ),
+          ir.Command.Assert(check: make_assertion_check(not_flag)),
+          ir.Command.Stop,
+        ],
+      ),
+      ir.Command.Assert(check: make_assertion_check(post_break_goal)),
+    ],
+  )
+  let states = run_with_solver(own unit)
+  if states.length() != 1 || !states[0].is_proven {
+    Panic.crash("expected CatchBreak post-break assertion to be proven")
+  }
+}
+
+test "Scope checks inner assertions with outer facts while discarding inner assumptions" uses Environment, Processes, Handles, Panic, RunForever, Tasks {
+  var arena = logic.Arena.create()
+  let value = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "value", numbers: []))
+  let local_var = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "local_var", numbers: []))
+  let value_term = mut arena.symbol_term(value)
+  let local_term = mut arena.symbol_term(local_var)
+  let zero = logic.int(mut arena, 0)
+  let one = logic.int(mut arena, 1)
+  let value_positive = logic.greater(mut arena, value_term, right: zero)
+  let local_positive = logic.greater(mut arena, local_term, right: zero)
+  let sum_above_one = logic.greater(mut arena, logic.add(mut arena, value_term, right: local_term), right: one)
+  let local_above_zero_after = logic.greater(mut arena, logic.add(mut arena, local_term, right: one), right: one)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: value, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: local_var, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Assume(term: value_positive),
+      ir.Command.Scope(
+        body: [
+          ir.Command.Assume(term: local_positive),
+          ir.Command.Assert(check: make_assertion_check(sum_above_one)),
+        ],
+      ),
+      ir.Command.Assert(check: make_assertion_check(local_above_zero_after)),
+    ],
+  )
+  let states = run_with_solver(own unit)
+  if states.length() != 2 || !states[0].is_proven || states[1].is_proven {
+    Panic.crash("expected inner Scope assertion to be proven and outer assertion using scoped fact to fail")
+  }
+}
+
+test "Branch containing Break followed by Stop still propagates Break to enclosing CatchBreak" uses Environment, Processes, Handles, Panic, RunForever, Tasks {
+  var arena = logic.Arena.create()
+  let cond = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "cond", numbers: []))
+  let inner = mut arena.intern_symbol(logic.SymbolNode.Variable(label: "inner", numbers: []))
+  let cond_term = mut arena.symbol_term(cond)
+  let inner_term = mut arena.symbol_term(inner)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: cond, sort: logic.bool_sort()),
+      logic.Declaration.Constant(symbol: inner, sort: logic.bool_sort()),
+    ],
+    commands: [
+      ir.Command.CatchBreak(
+        body: [
+          ir.Command.Branch(
+            condition: cond_term,
+            then_branch: [
+              ir.Command.Branch(
+                condition: inner_term,
+                then_branch: [ir.Command.Break],
+                else_branch: [],
+              ),
+              ir.Command.Stop,
+            ],
+            else_branch: [],
+          ),
+          ir.Command.Stop,
+        ],
+      ),
+      ir.Command.Assert(check: make_assertion_check(logic.false_term())),
+    ],
+  )
+  let states = run_with_solver(own unit)
+  if states.length() != 1 || states[0].is_proven {
+    Panic.crash("expected reachable post-CatchBreak false assertion to fail")
+  }
+}
+
+test "deeply nested branches name path conditions so rendered queries stay linear" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  var declarations: List[logic.Declaration] = []
+  let depth: UInt64 = 160
+  var conds: List[logic.Term] = List.with_capacity(depth)
+  var values: List[logic.Term] = List.with_capacity(depth)
+  for index in 0..depth
+    invariant conds.length() == visited.length()
+    invariant values.length() == visited.length()
+  {
+    let cond_sym = logic.make_variable_symbol(mut arena, label: "arm", numbers: [index])
+    let val_sym = logic.make_variable_symbol(mut arena, label: "v", numbers: [index])
+    mut declarations.push(logic.Declaration.Constant(symbol: cond_sym, sort: logic.bool_sort()))
+    mut declarations.push(logic.Declaration.Constant(symbol: val_sym, sort: logic.int_sort()))
+    mut conds.push(mut arena.symbol_term(cond_sym))
+    mut values.push(mut arena.symbol_term(val_sym))
+  }
+  var commands: List[ir.Command] = [
+    ir.Command.Assert(check: make_assertion_check(logic.equal(mut arena, left: values[depth - 1], right: logic.one_term()))),
+  ]
+  var index = depth
+  while index > 0
+    invariant index <= depth
+    decreases index
+  {
+    index -= 1
+    let eq_zero = logic.equal(mut arena, left: values[index], right: logic.zero_term())
+    let arm_then: List[ir.Command] = [ir.Command.Assume(eq_zero)]
+    commands = [
+      ir.Command.Branch(
+        condition: conds[index],
+        then_branch: own arm_then,
+        else_branch: own commands,
+      ),
+    ]
+  }
+  let unit = make_single_task_unit(own arena, own declarations, own commands)
+  let proof_item = prove(own unit)
+  if proof_item.outcome.obligations.length() != 1 {
+    Panic.crash("expected 1 obligation, got ${proof_item.outcome.obligations.length()}")
+  }
+  let rendered = logic.show_query(proof_item.arena, proof_item.outcome.obligations[0].query)
+  if rendered.length() > 100000 {
+    Panic.crash("expected compact linear query under 100KB, got ${rendered.length()} bytes")
+  }
+}
+
+test "RecordHole and Fail commands inside branches and scopes are collected and deduplicated" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  var positions = source.Positions.create(base: 0)
+  let origin = core.Origin.Written(node_id: mut positions.allocate(source.make_zero_width(0)))
+  let definition = names.DefinitionId(high: 1, low: 1)
+  let hole = ir.Hole(definition_id: definition, origin)
+  let failure = diagnostics.ProverDiagnostic.Unreadable(
+    location: diagnostics.Location.WholeDefinition,
+    construct: diagnostics.Construct.CallsTarget,
+    enclosing_definition: Some(definition),
+  )
+  let commands: List[ir.Command] = [
+    ir.Command.Branch(
+      condition: logic.false_term(),
+      then_branch: [
+        ir.Command.RecordHole(hole),
+        ir.Command.Fail(diagnostic: failure.copy()),
+      ],
+      else_branch: [
+        ir.Command.Scope(
+          body: [
+            ir.Command.RecordHole(hole),
+            ir.Command.Fail(diagnostic: failure.copy()),
+          ],
+        ),
+      ],
+    ),
+  ]
+  let unit = make_single_task_unit(own arena, declarations: [], commands: own commands)
+  let proof_item = prove(own unit)
+  if proof_item.outcome.holes.length() != 1 || proof_item.outcome.holes[0] != hole {
+    Panic.crash("expected 1 deduplicated hole, got ${proof_item.outcome.holes.length()}")
+  }
+  if proof_item.outcome.immediate_failures.length() != 1 || proof_item.outcome.immediate_failures[0] != failure {
+    Panic.crash("expected 1 deduplicated immediate failure, got ${proof_item.outcome.immediate_failures.length()}")
+  }
+}
+
+fn expect_single_obligation_facts(proof_item: Proof, expected: List[logic.Term])
+  uses Panic, RunForever
+{
+  if proof_item.outcome.obligations.length() != 1 {
+    Panic.crash("expected 1 obligation, got ${proof_item.outcome.obligations.length()}")
+  }
+  let facts = proof_item.outcome.obligations[0].query.facts
+  if facts != expected {
+    Panic.crash(
+      "expected ${show_facts(proof_item.arena, expected)}, got ${show_facts(proof_item.arena, facts)}",
+    )
+  }
+}
+
+test "an obligation's query omits a fact that shares only its path condition" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let flag = logic.make_variable_symbol(mut arena, label: "flag")
+  let checked = logic.make_variable_symbol(mut arena, label: "checked")
+  let unrelated = logic.make_variable_symbol(mut arena, label: "unrelated")
+  let flag_term = mut arena.symbol_term(flag)
+  let checked_term = mut arena.symbol_term(checked)
+  let unrelated_term = mut arena.symbol_term(unrelated)
+  let zero = logic.int(mut arena, 0)
+  let checked_positive = logic.greater(mut arena, checked_term, right: zero)
+  let unrelated_positive = logic.greater(mut arena, unrelated_term, right: zero)
+  let goal = logic.greater_equal(mut arena, checked_term, right: zero)
+  let guarded_checked = logic.implies(mut arena, flag_term, conclusion: checked_positive)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: flag, sort: logic.bool_sort()),
+      logic.Declaration.Constant(symbol: checked, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: unrelated, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Branch(
+        condition: flag_term,
+        then_branch: [
+          ir.Command.Assume(term: unrelated_positive),
+          ir.Command.Assume(term: checked_positive),
+          ir.Command.Assert(check: make_assertion_check(goal)),
+        ],
+        else_branch: [],
+      ),
+    ],
+  )
+  expect_single_obligation_facts(prove(own unit), expected: [guarded_checked])
+}
+
+test "an else arm's query omits the definitions of its then arm" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let flag = logic.make_variable_symbol(mut arena, label: "flag")
+  let value = logic.make_variable_symbol(mut arena, label: "value")
+  let successor = logic.make_variable_symbol(mut arena, label: "successor")
+  let flag_term = mut arena.symbol_term(flag)
+  let value_term = mut arena.symbol_term(value)
+  let successor_term = mut arena.symbol_term(successor)
+  let zero = logic.int(mut arena, 0)
+  let incremented = logic.add(mut arena, value_term, right: logic.one_term())
+  let non_negative = logic.greater_equal(mut arena, value_term, right: zero)
+  let goal = logic.greater(mut arena, incremented, right: zero)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: flag, sort: logic.bool_sort()),
+      logic.Declaration.Constant(symbol: value, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: successor, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Assume(term: non_negative),
+      ir.Command.Branch(
+        condition: flag_term,
+        then_branch: [ir.Command.Define(defined: successor_term, value: incremented)],
+        else_branch: [ir.Command.Assert(check: make_assertion_check(goal))],
+      ),
+    ],
+  )
+  expect_single_obligation_facts(prove(own unit), expected: [non_negative])
+}
+
+test "an else arm states again a definition that its hidden then arm stated" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let flag = logic.make_variable_symbol(mut arena, label: "flag")
+  let value = logic.make_variable_symbol(mut arena, label: "value")
+  let flag_term = mut arena.symbol_term(flag)
+  let value_term = mut arena.symbol_term(value)
+  let incremented = logic.add(mut arena, value_term, right: logic.one_term())
+  let named_symbol = mut arena.intern_symbol(logic.SymbolNode.NamedTerm(term: incremented))
+  let named = mut arena.symbol_term(named_symbol)
+  let definition = logic.equal(mut arena, left: named, right: incremented)
+  let goal = logic.greater(mut arena, named, right: value_term)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: flag, sort: logic.bool_sort()),
+      logic.Declaration.Constant(symbol: value, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: named_symbol, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Branch(
+        condition: flag_term,
+        then_branch: [ir.Command.Define(defined: named, value: incremented)],
+        else_branch: [
+          ir.Command.Define(defined: named, value: incremented),
+          ir.Command.Assert(check: make_assertion_check(goal)),
+        ],
+      ),
+    ],
+  )
+  expect_single_obligation_facts(prove(own unit), expected: [definition])
+}
+
+test "an obligation's query declares only the symbols of its cone" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let checked = logic.make_variable_symbol(mut arena, label: "checked")
+  let unrelated = logic.make_variable_symbol(mut arena, label: "unrelated")
+  let checked_term = mut arena.symbol_term(checked)
+  let unrelated_term = mut arena.symbol_term(unrelated)
+  let zero = logic.int(mut arena, 0)
+  let unrelated_positive = logic.greater(mut arena, unrelated_term, right: zero)
+  let checked_positive = logic.greater(mut arena, checked_term, right: zero)
+  let goal = logic.greater_equal(mut arena, checked_term, right: zero)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: checked, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: unrelated, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Assume(term: unrelated_positive),
+      ir.Command.Assume(term: checked_positive),
+      ir.Command.Assert(check: make_assertion_check(goal)),
+    ],
+  )
+  let proof_item = prove(own unit)
+  if proof_item.outcome.obligations.length() != 1 {
+    Panic.crash("expected 1 obligation, got ${proof_item.outcome.obligations.length()}")
+  }
+  let declared = proof_item.outcome.obligations[0].query.declarations.filter_map(fn(declaration) {
+    match declaration {
+      Constant(symbol, ..) | Function(symbol, ..) | Definition(symbol, ..) => Some(symbol)
+      Datatype(..) => None
+    }
+  })
+  if declared != [checked] {
+    Panic.crash("expected the query to declare only `checked`, got ${declared.length()} symbols")
+  }
+}
+
+test "a guarded definition reaches a goal through its premise" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let value = logic.make_variable_symbol(mut arena, label: "value")
+  let phi = logic.make_variable_symbol(mut arena, label: "phi")
+  let value_term = mut arena.symbol_term(value)
+  let phi_term = mut arena.symbol_term(phi)
+  let zero = logic.int(mut arena, 0)
+  let one = logic.int(mut arena, 1)
+  let is_selected = logic.equal(mut arena, value_term, right: logic.int(mut arena, 99))
+  let selected = logic.implies(mut arena, is_selected, conclusion: logic.equal(mut arena, phi_term, right: zero))
+  let other = logic.implies(mut arena, logic.not(mut arena, is_selected), conclusion: logic.equal(mut arena, phi_term, right: one))
+  let phi_zero = logic.equal(mut arena, phi_term, right: zero)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: value, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: phi, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Assume(term: selected),
+      ir.Command.Assume(term: other),
+      ir.Command.Assume(term: phi_zero),
+      ir.Command.Assert(check: make_assertion_check(is_selected)),
+    ],
+  )
+  expect_single_obligation_facts(prove(own unit), expected: [selected, other, phi_zero])
+}
+
+test "a fact of a finished branch reaches a goal through its guard" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let flag = logic.make_variable_symbol(mut arena, label: "flag")
+  let checked = logic.make_variable_symbol(mut arena, label: "checked")
+  let flag_term = mut arena.symbol_term(flag)
+  let checked_term = mut arena.symbol_term(checked)
+  let zero = logic.int(mut arena, 0)
+  let checked_positive = logic.greater(mut arena, checked_term, right: zero)
+  let checked_negative = logic.less(mut arena, checked_term, right: zero)
+  let guarded_checked = logic.implies(mut arena, flag_term, conclusion: checked_positive)
+  let goal = logic.not(mut arena, flag_term)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: flag, sort: logic.bool_sort()),
+      logic.Declaration.Constant(symbol: checked, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Branch(
+        condition: flag_term,
+        then_branch: [ir.Command.Assume(term: checked_positive)],
+        else_branch: [],
+      ),
+      ir.Command.Assume(term: checked_negative),
+      ir.Command.Assert(check: make_assertion_check(goal)),
+    ],
+  )
+  expect_single_obligation_facts(prove(own unit), expected: [guarded_checked, checked_negative])
+}
+
+test "a named application witnesses an existential only when the argument satisfies its bound" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let element = logic.make_variable_symbol(mut arena, label: "element")
+  let position = logic.make_variable_symbol(mut arena, label: "position")
+  let index = logic.make_variable_symbol(mut arena, label: "index")
+  let position_term = mut arena.symbol_term(position)
+  let index_term = mut arena.symbol_term(index)
+  let application = mut arena.apply(symbol: element, arguments: [position_term])
+  let name = mut arena.intern_symbol(logic.SymbolNode.NamedTerm(term: application))
+  let named = mut arena.symbol_term(name)
+  let selected = mut arena.apply(symbol: element, arguments: [index_term])
+  let bound = logic.less_equal(mut arena, left: logic.zero_term(), right: index_term)
+  let equality = logic.equal(mut arena, left: named, right: selected)
+  let goal = mut arena.exists_term(
+    variables: [logic.BoundVariable(symbol: index, sort: logic.int_sort())],
+    body: logic.and(mut arena, left: bound, right: equality),
+  )
+  var facts = fact_list_create(
+    arena,
+    hidden_types: Set.with_capacity(0),
+    vocabulary: logic.make_vocabulary(arena, declarations: [], derived: [:]),
+    symbol_axioms: [:],
+  )
+  fact_list_define_equality(mut arena, mut facts, defined: named, value: application)
+  if has_known_witness(mut arena, facts, under: logic.true_term(), goal: goal) {
+    Panic.crash("accepted a position without its lower bound")
+  }
+  let nonnegative = logic.less_equal(mut arena, left: logic.zero_term(), right: position_term)
+  if !has_known_witness(mut arena, facts, under: nonnegative, goal: goal) {
+    Panic.crash("rejected the nonnegative position")
+  }
+}
+
+test "a known conclusion proves an implication after substituting a definition" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let value = logic.make_variable_symbol(mut arena, "value")
+  let named = logic.make_variable_symbol(mut arena, "named")
+  let value_term = mut arena.symbol_term(value)
+  let named_term = mut arena.symbol_term(named)
+  let successor = logic.add(mut arena, value_term, logic.one_term())
+  let positive = logic.greater(mut arena, successor, logic.zero_term())
+  let premise = logic.greater(mut arena, value_term, logic.zero_term())
+  let conclusion = logic.greater(mut arena, named_term, logic.zero_term())
+  let goal = logic.implies(mut arena, premise, conclusion)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: value, sort: logic.int_sort()),
+      logic.Declaration.Constant(symbol: named, sort: logic.int_sort()),
+    ],
+    commands: [
+      ir.Command.Assume(term: positive),
+      ir.Command.Define(defined: named_term, value: successor),
+      ir.Command.Assert(check: make_assertion_check(goal)),
+    ],
+  )
+  let obligations = prove(own unit).outcome.obligations
+  if !obligations.is_empty() {
+    Panic.crash("expected no solver obligations, got ${obligations.length()}")
+  }
+}
+
+test "a hidden definition cannot discharge an assertion in the other branch" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let flag = logic.make_variable_symbol(mut arena, "flag")
+  let named = logic.make_variable_symbol(mut arena, "named")
+  let condition = mut arena.symbol_term(flag)
+  let goal = mut arena.symbol_term(named)
+  let unit = make_single_task_unit(
+    own arena,
+    declarations: [
+      logic.Declaration.Constant(symbol: flag, sort: logic.bool_sort()),
+      logic.Declaration.Constant(symbol: named, sort: logic.bool_sort()),
+    ],
+    commands: [
+      ir.Command.Branch(
+        condition,
+        then_branch: [ir.Command.Define(defined: goal, value: logic.true_term())],
+        else_branch: [ir.Command.Assert(check: make_assertion_check(goal))],
+      ),
+    ],
+  )
+  expect_single_obligation_facts(prove(own unit), expected: [])
+}
+
+test "congruence uses an argument equality only under its guard" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let facts = fact_list_create(
+    arena,
+    hidden_types: Set.with_capacity(0),
+    vocabulary: logic.make_vocabulary(arena, declarations: [], derived: [:]),
+    symbol_axioms: [:],
+  )
+  let function = logic.make_variable_symbol(mut arena, "function")
+  let first = mut arena.symbol_term(logic.make_variable_symbol(mut arena, "first"))
+  let second = mut arena.symbol_term(logic.make_variable_symbol(mut arena, "second"))
+  let left = mut arena.apply(function, arguments: [first, logic.zero_term()])
+  let right = mut arena.apply(function, arguments: [second, logic.zero_term()])
+  let guard = logic.equal(mut arena, second, first)
+  let equality = logic.equal(mut arena, left, right)
+  let alternative = logic.greater(mut arena, first, second)
+  let goal = logic.or(mut arena, equality, alternative)
+  if !fact_list_holds(arena, facts, under: guard, goal: goal) {
+    Panic.crash("expected the guard to prove the first disjunct")
+  }
+  if fact_list_holds(arena, facts, under: logic.true_term(), goal: goal) {
+    Panic.crash("proved the disjunction without the argument equality")
+  }
+}
+
+test "congruence excludes hidden argument equalities" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  var facts = fact_list_create(
+    arena,
+    hidden_types: Set.with_capacity(0),
+    vocabulary: logic.make_vocabulary(arena, declarations: [], derived: [:]),
+    symbol_axioms: [:],
+  )
+  let function = logic.make_variable_symbol(mut arena, "function")
+  let first = mut arena.symbol_term(logic.make_variable_symbol(mut arena, "first"))
+  let second = mut arena.symbol_term(logic.make_variable_symbol(mut arena, "second"))
+  let left = mut arena.apply(function, arguments: [first])
+  let right = mut arena.apply(function, arguments: [second])
+  let goal = logic.equal(mut arena, left, right)
+  fact_list_define_equality(mut arena, mut facts, defined: first, value: second)
+  let _ = fact_list_hide_since(mut facts, start: 0)
+  if fact_list_holds(arena, facts, under: logic.true_term(), goal: goal) {
+    Panic.crash("proved equality using a hidden definition")
+  }
+}
+
+test "a guarded universal proves a goal only with its guard and instantiated premise" uses Panic, RunForever {
+  var arena = logic.Arena.create()
+  let parameter = logic.make_variable_symbol(mut arena, "index")
+  let index = mut arena.symbol_term(parameter)
+  let argument = mut arena.symbol_term(logic.make_variable_symbol(mut arena, "argument"))
+  let predicate = logic.make_variable_symbol(mut arena, "valid")
+  let guard = mut arena.symbol_term(logic.make_variable_symbol(mut arena, "guard"))
+  let premise = logic.less(mut arena, logic.zero_term(), index)
+  let conclusion = mut arena.apply(predicate, arguments: [index])
+  let universal = logic.make_forall(
+    mut arena,
+    variables: [logic.BoundVariable(symbol: parameter, sort: logic.int_sort())],
+    body: logic.implies(mut arena, premise, conclusion),
+  )
+  var facts = fact_list_create(
+    arena,
+    hidden_types: Set.with_capacity(0),
+    vocabulary: logic.make_vocabulary(arena, declarations: [], derived: [:]),
+    symbol_axioms: [:],
+  )
+  fact_list_add(mut arena, mut facts, guard, stated: universal)
+  let goal = mut arena.apply(predicate, arguments: [argument])
+  let positive = logic.less(mut arena, logic.zero_term(), argument)
+  if holds_by_instantiation(mut arena, facts, under: positive, goal: goal) {
+    Panic.crash("used the universal outside its guard")
+  }
+  if holds_by_instantiation(mut arena, facts, under: guard, goal: goal) {
+    Panic.crash("used the universal without its premise")
+  }
+  let condition = logic.and(mut arena, guard, positive)
+  if !holds_by_instantiation(mut arena, facts, under: condition, goal: goal) {
+    Panic.crash("expected a proof with both the guard and the premise")
+  }
+}

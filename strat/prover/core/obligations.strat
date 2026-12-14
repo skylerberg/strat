@@ -1,0 +1,434 @@
+use prover.diagnostics
+use prover.ir
+use prover.logic
+use prover.size_change
+use standard.math
+use type_checker.names
+use type_checker.types
+
+type PendingObligation =
+  | Deferred(
+      visibility: logic.Visibility,
+      condition: logic.Term,
+      instance: diagnostics.Instance,
+      check: ir.Check,
+    )
+  | DeferredComparison(
+      visibility: logic.Visibility,
+      condition: logic.Term,
+      comparison: size_change.Comparison,
+      goal: logic.Term,
+    )
+  | Ready(obligation: Obligation)
+  | ReadyComparison(comparison_query: ComparisonQuery)
+
+type Finalized(obligations: List[Obligation], comparisons: List[ComparisonQuery])
+
+type ObligationContext(
+  signatures: Map[logic.Symbol, logic.Signature],
+  datatypes: Map[logic.TypeId, List[logic.Constructor]],
+  symbol_axioms: Map[logic.Symbol, List[logic.Term]],
+  hidden_types: Set[logic.TypeId],
+  withheld: Map[logic.Symbol, names.DefinitionId],
+  evaluations: Map[logic.Symbol, ir.NotedEvaluation],
+)
+
+fn make_obligation_context(
+  signatures: own Map[logic.Symbol, logic.Signature],
+  datatypes: own Map[logic.TypeId, List[logic.Constructor]],
+  symbol_axioms: own Map[logic.Symbol, List[logic.Term]],
+  hidden_types: List[logic.TypeId],
+  withheld: own Map[logic.Symbol, names.DefinitionId],
+  evaluations: own Map[logic.Symbol, ir.NotedEvaluation],
+) -> ObligationContext {
+  var hidden: Set[logic.TypeId] = Set.with_capacity(hidden_types.length())
+  for type_id in hidden_types {
+    mut hidden.insert(type_id)
+  }
+  ObligationContext(
+    signatures: own signatures,
+    datatypes: own datatypes,
+    symbol_axioms: own symbol_axioms,
+    hidden_types: own hidden,
+    withheld: own withheld,
+    evaluations: own evaluations,
+  )
+}
+
+let uint64_bits: UInt64 = 64
+
+fn extract_bits(bits: UInt64, start: UInt64, width: UInt64) -> math.BigInteger {
+  let shifted: UInt64 = if start >= uint64_bits {
+    0
+  } else {
+    bits >> start
+  }
+  let mask = if width >= uint64_bits {
+    UInt64.maximum_value()
+  } else {
+    (1 << width) - 1
+  }
+  math.BigInteger.from(shifted & mask)
+}
+
+fn make_float_literal(arena: mut logic.Arena, format: logic.FloatFormat, value: Float64) -> logic.Term
+  uses Panic
+{
+  let bits: UInt64 = match format {
+    Float32 => UInt64.from(value.to_float32().to_bits())
+    Float64 => value.to_bits()
+  }
+  let exponent_width = format.exponent_bits()
+  let fraction = format.significand_bits() - 1
+  let sign_start = exponent_width + fraction
+  let sign_bits = mut arena.bits(width: 1, value: extract_bits(bits, sign_start, width: 1))
+  let exponent_bits = mut arena.bits(
+    width: exponent_width,
+    value: extract_bits(bits, start: fraction, width: exponent_width),
+  )
+  let fraction_bits = mut arena.bits(
+    width: fraction,
+    value: extract_bits(bits, start: 0, width: fraction),
+  )
+  mut arena.operation(
+    operator: logic.Operator.Fp,
+    arguments: [sign_bits, exponent_bits, fraction_bits],
+  )
+}
+
+fn state_evaluated_value(
+  arena: mut logic.Arena,
+  declarations: List[logic.Declaration],
+  term: logic.Term,
+  sort: logic.Sort,
+  value: ir.EvaluatedValue,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let sort_node = arena.read_sort(sort)
+  match sort_node {
+    Bool => match value {
+      BooleanValue(holds) => [logic.equal(mut arena, term, right: logic.boolean(holds))]
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    Int => match value {
+      IntegerValue(number) => [logic.equal(mut arena, term, right: mut arena.integer(number.copy()))]
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    Float(format) => match value {
+      FloatValue(number) => {
+        let float_term = make_float_literal(mut arena, format, value: number)
+        [logic.equal(mut arena, term, right: float_term)]
+      }
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    TypeSort(value_type) => match value {
+      ElementsValue(_) => []
+      ConstructedValue(variant, fields) => {
+        var declared_constructors: Option[List[logic.Constructor]] = None
+        for declaration in declarations {
+          if declaration is Datatype(sort: declared, constructors) && declared == sort {
+            declared_constructors = Some(constructors.copy())
+          }
+        }
+        match own declared_constructors {
+          None => []
+          Some(constructors) => {
+            if constructors.length() == 1
+              && constructors[0].symbol == logic.unit_symbol()
+              && constructors[0].fields.is_empty()
+            {
+              return []
+            }
+            let matched_constructor: Option[logic.Constructor] = match variant {
+              None => if constructors.length() == 1 {
+                Some(constructors[0].copy())
+              } else {
+                None
+              }
+              Some(variant_index) => if variant_index.index < constructors.length() {
+                Some(constructors[variant_index.index].copy())
+              } else {
+                None
+              }
+            }
+            match own matched_constructor {
+              Some(constructor_decl) => {
+                var facts: List[logic.Term] = [
+                  mut arena.is_constructor(constructor: constructor_decl.symbol, argument: term),
+                ]
+                for index, selector_decl in constructor_decl.fields.enumerate() {
+                  match arena.read_symbol(selector_decl.symbol).copy() {
+                    Field(field, ..) => {
+                      var matched_field: Option[ir.EvaluatedValue] = None
+                      for field_entry in fields {
+                        if field_entry.field.index == index {
+                          matched_field = Some(field_entry.value.copy())
+                        }
+                      }
+                      match own matched_field {
+                        Some(field_value) => {
+                          let nested = state_evaluated_value(
+                            mut arena,
+                            declarations,
+                            mut arena.apply(symbol: selector_decl.symbol, arguments: [term]),
+                            selector_decl.sort,
+                            field_value,
+                          )
+                          mut facts.append(own nested)
+                        }
+                        None => Panic.crash("Prover: an evaluation gave no value for the field ${field}")
+                      }
+                    }
+                    _ => Panic.crash("Prover: a datatype's selector is not a field")
+                  }
+                }
+                facts
+              }
+              None =>
+                Panic.crash("Prover: an evaluation gave a variant that `${types.show_unnamed(arena.read_type(value_type))}` does not have")
+            }
+          }
+        }
+      }
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    FunctionSort(..) => Panic.crash("Prover: an evaluation gave a value of another sort")
+  }
+}
+
+fn find_datatype_constructors(
+  arena: logic.Arena,
+  datatypes: Map[logic.TypeId, List[logic.Constructor]],
+  value_type: logic.TypeId,
+) -> Option[List[logic.Constructor]]
+  uses Panic
+{
+  match datatypes.get(value_type) {
+    Some(constructors) => Some(constructors.copy())
+    None =>
+      if arena.read_type(value_type) == types.unit_type() {
+        Some([logic.Constructor(symbol: logic.unit_symbol(), fields: [])])
+      } else {
+        None
+      }
+  }
+}
+
+fn declare_query(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  declarations: own List[logic.Declaration],
+  facts: own List[logic.Term],
+  goal: logic.Term,
+) -> logic.Query
+  uses Panic, RunForever
+{
+  logic.declare_derived(
+    mut arena,
+    find_signature: fn(inner: mut logic.Arena, symbol: logic.Symbol) {
+      let _ = inner
+      context.signatures.get(symbol).copy()
+    },
+    list_constructors: fn(inner: mut logic.Arena, value_type: logic.TypeId) {
+      find_datatype_constructors(inner, context.datatypes, value_type)
+    },
+    is_hidden: fn(value_type: logic.TypeId) {
+      context.hidden_types.contains(value_type)
+    },
+    query: logic.Query(own declarations, own facts, goal),
+  )
+}
+
+fn list_cone_declarations(
+  declarations: Map[logic.Symbol, logic.Declaration],
+  facts: FactList,
+  symbols: List[logic.Symbol],
+) -> List[logic.Declaration] {
+  var cone_declarations: List[logic.Declaration] = List.with_capacity(symbols.length())
+  for symbol in symbols {
+    match declarations.get(symbol) {
+      Some(declaration) => mut cone_declarations.push(declaration.copy())
+      None => if facts.index.is_path_symbol(symbol) {
+        mut cone_declarations.push(logic.Declaration.Constant(symbol, sort: logic.bool_sort()))
+      }
+    }
+  }
+  cone_declarations
+}
+
+fn build_obligation(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  declarations: own List[logic.Declaration],
+  facts: own List[logic.Term],
+  condition: logic.Term,
+  instance: diagnostics.Instance,
+  check: ir.Check,
+) -> Obligation
+  uses Panic, RunForever
+{
+  let guarded_goal = logic.implies(mut arena, condition, conclusion: check.goal)
+  let declared = declare_query(mut arena, context, own declarations, own facts, goal: guarded_goal)
+  var withheld_callees: List[names.DefinitionId] = []
+  if !context.withheld.is_empty() {
+    for declaration in declared.declarations {
+      if declaration is Function(symbol, ..) {
+        if context.withheld.get(symbol) is Some(callee) {
+          mut withheld_callees.push(callee)
+        }
+      }
+    }
+  }
+  mut withheld_callees.sort_unique()
+  var run_facts: List[logic.Term] = []
+  var failed_runs: List[diagnostics.FailedRun] = []
+  if !context.evaluations.is_empty() {
+    var mentioned: Set[logic.Symbol] = Set.with_capacity(64)
+    for symbol in logic.list_free_constants(arena, declared.goal) {
+      mut mentioned.insert(symbol)
+    }
+    for fact in declared.facts {
+      for symbol in logic.list_free_constants(arena, fact) {
+        mut mentioned.insert(symbol)
+      }
+    }
+    for declaration in declared.declarations {
+      if declaration is Definition(body, ..) {
+        for symbol in logic.list_free_constants(arena, body) {
+          mut mentioned.insert(symbol)
+        }
+      }
+    }
+    for declaration in declared.declarations {
+      if declaration is Constant(symbol, sort)
+        && mentioned.contains(symbol)
+        && context.evaluations.get(symbol) is Some(noted)
+      {
+        match noted.run {
+          Evaluated(value) => {
+            let stated = state_evaluated_value(
+              mut arena,
+              declared.declarations,
+              mut arena.symbol_term(symbol),
+              sort,
+              value,
+            )
+            mut run_facts.append(own stated)
+          }
+          Unfinished(reason) | Failed(reason) => mut failed_runs.push(
+            match noted.evaluation {
+              ConstantValue(constant) =>
+                diagnostics.FailedRun.ConstantRun(constant, reason: reason.copy())
+              Assertion(..) => diagnostics.FailedRun.AssertionRun(reason: reason.copy())
+            },
+          )
+        }
+      }
+    }
+  }
+  let has_run_result = !run_facts.is_empty()
+  var query_facts = own declared.facts
+  mut query_facts.append(own run_facts)
+  let refutation = logic.implies(mut arena, condition, conclusion: logic.not(mut arena, check.goal))
+  var query = logic.Query(declarations: own declared.declarations, facts: own query_facts, goal: declared.goal)
+  logic.instantiate_singleton_sorts(mut arena, mut query)
+  Obligation(
+    obligation: check.obligation.copy(),
+    instance: instance.copy(),
+    location: check.location,
+    cited: check.cited,
+    query: own query,
+    withheld: own withheld_callees,
+    refutation: if check.is_refutable && !check.split_on_failure { Some(refutation) } else { None },
+    has_run_result,
+    split_on_failure: check.split_on_failure,
+    failed_runs: own failed_runs,
+  )
+}
+
+fn find_effective_condition(arena: mut logic.Arena, facts: FactList, condition: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  var effective_condition = condition
+  for ancestor in list_condition_ancestors(arena, facts, condition) {
+    effective_condition = logic.conjoin_condition(mut arena, effective_condition, ancestor)
+  }
+  effective_condition
+}
+
+fn finalize_obligations(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  facts: FactList,
+  declarations: Map[logic.Symbol, logic.Declaration],
+  pending: own List[PendingObligation],
+) -> Finalized
+  uses Panic, RunForever
+{
+  var obligations: List[Obligation] = []
+  var comparisons: List[ComparisonQuery] = []
+  for entry in own pending {
+    match own entry {
+      Ready(obligation) => mut obligations.push(own obligation)
+      ReadyComparison(comparison_query) => mut comparisons.push(own comparison_query)
+      Deferred(visibility, condition, instance, check) => {
+        let effective_condition = find_effective_condition(mut arena, facts, condition)
+        let guarded_goal = logic.implies(mut arena, effective_condition, conclusion: check.goal)
+        let cone = fact_list_cone(arena, facts, visibility, condition, goal: guarded_goal)
+        mut obligations.push(
+          build_obligation(
+            mut arena,
+            context,
+            declarations: list_cone_declarations(declarations, facts, cone.symbols),
+            facts: own cone.facts,
+            condition: effective_condition,
+            instance: instance,
+            check: check,
+          ),
+        )
+      }
+      DeferredComparison(visibility, condition, comparison, goal) => {
+        let effective_condition = find_effective_condition(mut arena, facts, condition)
+        let guarded_goal = logic.implies(mut arena, effective_condition, conclusion: goal)
+        let cone = fact_list_cone(arena, facts, visibility, condition, goal: guarded_goal)
+        let query = declare_query(
+          mut arena,
+          context,
+          declarations: list_cone_declarations(declarations, facts, cone.symbols),
+          facts: own cone.facts,
+          goal: guarded_goal,
+        )
+        mut comparisons.push(ComparisonQuery(comparison, own query))
+      }
+    }
+  }
+  Finalized(own obligations, own comparisons)
+}
+
+fn build_isolated_obligation(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  declarations: List[logic.Declaration],
+  facts: List[logic.Term],
+  instance: diagnostics.Instance,
+  check: ir.Check,
+) -> Obligation
+  uses Panic, RunForever
+{
+  let isolated_declarations = make_task_declarations(declarations, task_declarations: [])
+  var isolated_facts = create_task_facts(arena, context, isolated_declarations)
+  for fact in facts {
+    mut isolated_facts.index.add(arena, fact, stated: fact, guard: logic.true_term())
+  }
+  let cone = fact_list_cone(arena, isolated_facts, fact_list_visibility(isolated_facts), condition: logic.true_term(), goal: check.goal)
+  build_obligation(
+    mut arena,
+    context,
+    declarations: list_cone_declarations(isolated_declarations, isolated_facts, cone.symbols),
+    facts: own cone.facts,
+    condition: logic.true_term(),
+    instance: instance,
+    check: check,
+  )
+}

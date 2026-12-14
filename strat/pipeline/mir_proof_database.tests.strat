@@ -1,0 +1,3781 @@
+use database
+use mir.mir
+use packages.manifest
+use packages.project
+use prover.core as prover_core
+use prover.solver
+use standard.binary
+use support.diagnostic
+use support.path
+use support.testing
+use type_checker.core
+use type_checker.names
+
+type MirCheckResult(
+  frontend: FrontendOutput,
+  frontend_stats: DatabaseStats,
+  session: DatabaseSession,
+  lowered: Lowered,
+  core_table: core.CoreTable,
+  mir_stats: MirDatabaseStats,
+)
+
+type FullDatabaseCheckResult(
+  frontend: FrontendOutput,
+  mir_table: mir.MirTable,
+  proof_graph: ProofGraph,
+  mir_stats: MirDatabaseStats,
+  proof_stats: ProofDatabaseStats,
+  reported: List[Reported],
+  package_ids: Map[path.Package, UInt64],
+)
+
+fn run_mir_database_check(
+  store: mut database.Store,
+  all_packages: List[project.Package],
+  target: String,
+  database_context: DatabaseContext,
+) -> MirCheckResult
+  uses Panic, RunForever
+{
+  var frontend, frontend_stats, session, unchecked_definitions = match check_frontend(
+    all_packages,
+    [path.Package(parts: [target.copy()])],
+    mut store,
+    database_context,
+    report_progress: fn(_) {},
+  ) {
+    Checked(output, stats, session, unchecked_definitions) => (own output, stats, own session, own unchecked_definitions)
+    Failed(errors) => {
+      let details: List[String] = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
+      Panic.crash("unexpected frontend failure: ${details.join("; ")}")
+    }
+    StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
+  }
+  let lowered, core_table, mir_stats = match lower_and_check_ownership(
+    frontend,
+    own unchecked_definitions,
+    mut store,
+    session,
+    report_progress: fn(_) {},
+  ) {
+    LoweredInDatabase(lowered, core_table, stats) => (own lowered, own core_table, stats)
+    MirStoreError(error) => Panic.crash("unexpected MIR store error: ${error}")
+  }
+  MirCheckResult(own frontend, frontend_stats, own session, own lowered, own core_table, mir_stats)
+}
+
+fn run_full_database_check(
+  store: mut database.Store,
+  all_packages: List[project.Package],
+  target: String,
+  database_context: DatabaseContext,
+) -> FullDatabaseCheckResult
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var frontend, _, session, unchecked_definitions = match check_frontend(
+    all_packages,
+    [path.Package(parts: [target.copy()])],
+    mut store,
+    database_context,
+    report_progress: fn(_) {},
+  ) {
+    Checked(output, stats, session, unchecked_definitions) => (own output, stats, own session, own unchecked_definitions)
+    Failed(errors) => {
+      let details: List[String] = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
+      Panic.crash("unexpected frontend failure: ${details.join("; ")}")
+    }
+    StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
+  }
+  let lowered, core_table, mir_stats = match lower_and_check_ownership(
+    frontend,
+    own unchecked_definitions,
+    mut store,
+    session,
+    report_progress: fn(_) {},
+  ) {
+    LoweredInDatabase(lowered, core_table, stats) => (own lowered, own core_table, stats)
+    MirStoreError(error) => Panic.crash("unexpected MIR store error: ${error}")
+  }
+  var reported = frontend.diagnostics.copy()
+  mut reported.append_items(lowered.diagnostics)
+  var mir_table = own lowered.mir_table
+  let solver_instance = solver.create()
+  let proof_outcome = provide solver_instance {
+    prove(
+      mut frontend.interface_table,
+      mut frontend.symbol_table,
+      mut frontend.file_table,
+      mut frontend.declaration_table,
+      mut frontend.member_table,
+      mut frontend.default_table,
+      mut frontend.impl_table,
+      mut mir_table,
+      own core_table,
+      own lowered.disjoint_pairs,
+      mut store,
+      session,
+      definition_ids: frontend.checked_ids,
+      report_progress: fn(_) {},
+    )
+  }
+  solver.stop(solver_instance)
+  let proved, proof_stats = match own proof_outcome {
+    ProvedInDatabase(proved, stats) => (own proved, stats)
+    ProofFailed(message) => Panic.crash("unexpected proof runner error: ${message}")
+    ProofStoreError(error) => Panic.crash("unexpected proof store error: ${error}")
+  }
+  mut reported.append(own proved.reported)
+  FullDatabaseCheckResult(
+    own frontend,
+    own mir_table,
+    proof_graph: own proved.proof_graph,
+    mir_stats,
+    proof_stats,
+    own reported,
+    package_ids: session.package_ids().copy(),
+  )
+}
+
+type MirFingerprintView(
+  body_part: Option[view mir.BodyPart],
+  default_graphs: Option[view List[mir.FieldDefault[mir.Code]]],
+  core_body_part: Option[view core.BodyPart],
+  contract_part: Option[view core.ContractPart],
+  disjoint_pairs: view List[core.DisjointPair],
+)
+  derives binary.Encodable
+
+fn encode_mir_snapshot(
+  mir_table: mir.MirTable,
+  core_table: core.CoreTable,
+  disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
+  declaration_table: names.DeclarationTable,
+  definition_ids: List[names.DefinitionId],
+) -> Map[String, List[UInt8]] {
+  var encoded_by_name: Map[String, List[UInt8]] = Map.with_capacity(definition_ids.length())
+  for definition_id in definition_ids {
+    var pairs = match disjoint_pairs.get(definition_id) {
+      Some(entries) => entries.copy()
+      None => []
+    }
+    mut pairs.sort_unique()
+    let stored = MirFingerprintView(
+      body_part: mir_table.find_body_part(definition_id),
+      default_graphs: mir_table.find_defaults(definition_id),
+      core_body_part: core_table.find_body_part(definition_id),
+      contract_part: core_table.find_contract_part(definition_id),
+      disjoint_pairs: pairs,
+    )
+    let encoded = database.encode(stored)
+    mut encoded_by_name.insert(declaration_table.show(definition_id), value: own encoded.bytes)
+  }
+  encoded_by_name
+}
+
+fn find_definition_by_path(frontend: FrontendOutput, shown: String) -> names.DefinitionId
+  uses Panic
+{
+  for definition_id in frontend.checked_ids {
+    if frontend.declaration_table.show(definition_id) == shown {
+      return definition_id
+    }
+  }
+  Panic.crash("definition `${shown}` not found")
+}
+
+test "warm MIR and ownership skips eager loading while on-demand loads produce identical MIR, core parts, and disjoint pairs"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let app_source = """
+    public fn exchange(left: mut Int64, right: mut Int64) {
+      let temporary = left
+      left = right
+      right = temporary
+    }
+
+    public fn swap_elements(items: mut Array[Int64, 4], first: UInt64, second: UInt64)
+      requires first < 4 && second < 4 && first != second
+    {
+      exchange(mut items[first], mut items[second])
+    }
+
+    """
+  let packages = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: app_source),
+  ]
+  let database_context = make_database_context(workspace_root: "/workspace/mir-warm")
+
+  let first = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
+  let checked_count = first.frontend.checked_ids.length()
+  assert checked_count == 2
+  assert first.mir_stats == MirDatabaseStats(mir_loaded: 0, mir_computed: checked_count)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.lowered.diagnostics, package: "app"))
+  let swap_id_first = find_definition_by_path(first.frontend, shown: "app.swap_elements")
+  let first_pairs: List[core.DisjointPair] = match first.lowered.disjoint_pairs.get(swap_id_first) {
+    Some(entries) => entries.copy()
+    None => []
+  }
+  assert !first_pairs.is_empty()
+
+  var second = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: checked_count, mir_computed: 0)
+  testing.expect_no_diagnostics(list_package_diagnostics(second.lowered.diagnostics, package: "app"))
+  let swap_id_second = find_definition_by_path(second.frontend, shown: "app.swap_elements")
+  assert !second.frontend.resolutions.contains(swap_id_second)
+  assert second.lowered.mir_table.find_body_part(swap_id_second) is None
+  assert second.core_table.find_body_part(swap_id_second) is None
+  assert second.lowered.disjoint_pairs.get(swap_id_second) is None
+
+  load_mir_for_definitions(
+    mut store,
+    second.session,
+    definition_ids: second.frontend.checked_ids,
+    mir_table: mut second.lowered.mir_table,
+  ).expect("load mir on demand")
+  load_core_for_definitions(
+    mut store,
+    second.session,
+    definition_ids: second.frontend.checked_ids,
+    core_table: mut second.core_table,
+    disjoint_pairs: mut second.lowered.disjoint_pairs,
+  ).expect("load core on demand")
+  let second_pairs: List[core.DisjointPair] = match second.lowered.disjoint_pairs.get(swap_id_second) {
+    Some(entries) => entries.copy()
+    None => []
+  }
+  assert second_pairs == first_pairs
+
+  let first_snapshot = encode_mir_snapshot(
+    first.lowered.mir_table,
+    first.core_table,
+    first.lowered.disjoint_pairs,
+    first.frontend.declaration_table,
+    first.frontend.checked_ids,
+  )
+  let second_snapshot = encode_mir_snapshot(
+    second.lowered.mir_table,
+    second.core_table,
+    second.lowered.disjoint_pairs,
+    second.frontend.declaration_table,
+    second.frontend.checked_ids,
+  )
+  assert first_snapshot == second_snapshot
+  let _ = own store.close()
+}
+
+test "warm proof loads disjoint pairs on demand when lower_and_check_ownership skips clean MIR"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let app_source = """
+    public fn exchange(left: mut Int64, right: mut Int64) {
+      let temporary = left
+      left = right
+      right = temporary
+    }
+
+    public fn aliasing_swap(items: mut Array[Int64, 4], first: UInt64, second: UInt64)
+      requires first < 4 && second < 4
+    {
+      exchange(mut items[first], mut items[second])
+    }
+
+    """
+  let packages = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: app_source),
+  ]
+  let database_context = make_database_context(workspace_root: "/workspace/warm-disjoint-proof")
+
+  let first = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
+  assert first.mir_stats == MirDatabaseStats(mir_loaded: 0, mir_computed: 2)
+
+  let proved = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
+  assert proved.mir_stats == MirDatabaseStats(mir_loaded: 2, mir_computed: 0)
+  let diagnostics = list_package_diagnostics(proved.reported, package: "app")
+  assert !diagnostics.is_empty()
+  let _ = own store.close()
+}
+
+test "body formatting edit with unchanged mir_hash preserves stored proof without re-proving"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    """
+  let source_v2 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if    flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/mir-hash-cutoff")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  let checked_count = first.frontend.checked_ids.length()
+  assert checked_count == 2
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.mir_stats == MirDatabaseStats(mir_loaded: 0, mir_computed: checked_count)
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(second.reported, package: "app"))
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: checked_count - 1, mir_computed: 1)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: checked_count, proof_computed: 0)
+  let _ = own store.close()
+}
+
+test "body edit changing mir_hash re-proves only the edited function while callers stay loaded"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let source_v2 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        3
+      } else {
+        4
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/mir-body-edit")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  let checked_count = first.frontend.checked_ids.length()
+  assert checked_count == 3
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(second.reported, package: "app"))
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: checked_count - 1, mir_computed: 1)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: checked_count - 1, proof_computed: 1)
+  let _ = own store.close()
+}
+
+test "contract edit invalidates caller proof and reports postcondition failure"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let source_v2 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result >= 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/contract-edit")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  let checked_count = first.frontend.checked_ids.length()
+  assert checked_count == 3
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: 1, proof_computed: 2)
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+  let _ = own store.close()
+}
+
+test "failing proof is never stored and still fails on subsequent check"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let app_source = """
+    public fn broken(value: Int64) -> Int64
+      ensures result > value
+    {
+      value
+    }
+
+    public fn valid(value: Int64) -> Int64
+      ensures result == value
+    {
+      value
+    }
+
+    """
+  let packages = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: app_source),
+  ]
+  let database_context = make_database_context(workspace_root: "/workspace/failing-proof")
+
+  let first = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 2)
+  testing.expect_codes(
+    list_package_diagnostics(first.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+
+  let second = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: 2, mir_computed: 0)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: 1, proof_computed: 1)
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+  let _ = own store.close()
+}
+
+test "passing proof with todo hole reloads from database with updated line numbers after blank lines"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn unfinished(value: Int64) -> Int64
+      ensures result > value
+    {
+      todo
+    }
+
+    """
+  let source_v2 = "\n\n\n${source_v1}"
+  let database_context = make_database_context(workspace_root: "/workspace/proof-hole-lines")
+
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+  let unfinished_v1 = find_definition_by_path(first.frontend, shown: "app.unfinished")
+  let node_v1 = first.proof_graph.nodes[unfinished_v1]
+  let Some(hole_v1) = node_v1.holes.first() else {
+    Panic.crash("expected one proof hole on first run")
+  }
+  assert node_v1.holes.length() == 1
+  let initial_line = hole_v1.line
+  let initial_column = hole_v1.column
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(second.reported, package: "app"))
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: 1, mir_computed: 0)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: 1, proof_computed: 0)
+  let unfinished_v2 = find_definition_by_path(second.frontend, shown: "app.unfinished")
+  let node_v2 = second.proof_graph.nodes[unfinished_v2]
+  let Some(hole_v2) = node_v2.holes.first() else {
+    Panic.crash("expected one proof hole on second run")
+  }
+  assert node_v2.holes.length() == 1
+  assert hole_v2.line == initial_line + 3
+  assert hole_v2.column == initial_column
+  let _ = own store.close()
+}
+
+test "mutual recursion body edit invalidates recursion peer proof through body dependency"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public type Countdown =
+      | Done
+      | indirect Step(next: Countdown)
+
+    public fn is_even(value: own Countdown) -> Bool {
+      match own value {
+        Done => true
+        Step(next) => is_odd(own next)
+      }
+    }
+
+    public fn is_odd(value: own Countdown) -> Bool {
+      match own value {
+        Done => false
+        Step(next) => is_even(own next)
+      }
+    }
+
+    """
+  let source_v2 = """
+    public type Countdown =
+      | Done
+      | indirect Step(next: Countdown)
+
+    public fn is_even(value: own Countdown) -> Bool {
+      match own value {
+        Done => true
+        Step(next) => is_odd(own next)
+      }
+    }
+
+    public fn is_odd(value: own Countdown) -> Bool {
+      match own value {
+        Done => false
+        Step(next) => is_even(Countdown.Step(next: Countdown.Step(next: own next)))
+      }
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/mutual-recursion")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 3)
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: 2, mir_computed: 1)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: 1, proof_computed: 2)
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [
+      diagnostic.Code.Prover(diagnostic.ProverCode.Termination),
+      diagnostic.Code.Prover(diagnostic.ProverCode.Termination),
+    ],
+  )
+  let _ = own store.close()
+}
+
+test "non-target package body edit invalidates target proof through stale body dependency"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let standard_v1 = """
+    public fn make_true() -> Bool
+      ensures result
+    {
+      true
+    }
+
+    public fn make_false() -> Bool
+      ensures !result
+    {
+      false
+    }
+
+    public let shared_flag: Bool = make_true()
+
+    """
+  let standard_v2 = """
+    public fn make_true() -> Bool
+      ensures result
+    {
+      true
+    }
+
+    public fn make_false() -> Bool
+      ensures !result
+    {
+      false
+    }
+
+    public let shared_flag: Bool = make_false()
+
+    """
+  let app_source = """
+    use standard
+
+    public fn require_flag() -> Bool
+      ensures result
+    {
+      standard.shared_flag
+    }
+
+    """
+  let database_context = make_database_context(
+    workspace_root: "/workspace/cross-package-body",
+  )
+
+  let packages_v1 = [
+    make_source_package("standard", text: standard_v1),
+    make_source_package("app", text: app_source),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+
+  let packages_v2 = [
+    make_source_package("standard", text: standard_v2),
+    make_source_package("app", text: app_source),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: 1, mir_computed: 0)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+
+  let third = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(third.reported, package: "app"))
+  assert third.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+
+  let fourth = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(fourth.reported, package: "app"))
+  assert fourth.proof_stats == ProofDatabaseStats(proof_loaded: 1, proof_computed: 0)
+  let _ = own store.close()
+}
+
+test "a body edit two calls below an evaluated constant invalidates the stored proof that reads the constant"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn make_flag() -> Bool {
+      true
+    }
+
+    public fn forward_flag() -> Bool {
+      make_flag()
+    }
+
+    public let shared_flag: Bool = forward_flag()
+
+    public fn require_flag() -> Bool
+      ensures result
+    {
+      shared_flag
+    }
+
+    """
+  let source_v2 = """
+    public fn make_flag() -> Bool {
+      false
+    }
+
+    public fn forward_flag() -> Bool {
+      make_flag()
+    }
+
+    public let shared_flag: Bool = forward_flag()
+
+    public fn require_flag() -> Bool
+      ensures result
+    {
+      shared_flag
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/transitive-evaluated-body")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+  let _ = own store.close()
+}
+
+test "callee becoming aborting invalidates caller proof without signature change"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn pure_helper(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures pure_helper(flag) > 0
+    {
+      1
+    }
+
+    """
+  let source_v2 = """
+    public fn pure_helper(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      let make: fn() -> Int64 = fn() {
+        if flag {
+          1
+        } else {
+          2
+        }
+      }
+      make()
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures pure_helper(flag) > 0
+    {
+      1
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/may-abort-transition")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 2)
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: 1, mir_computed: 1)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 2)
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+  let _ = own store.close()
+}
+
+test "an inherited trait method becoming aborting invalidates the caller proof"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public trait Tagged {
+      fn tag(self, flag: Bool) -> Int64
+        ensures result > 0
+      {
+        if flag {
+          1
+        } else {
+          2
+        }
+      }
+    }
+
+    public type Counter(value: Int64)
+
+    impl Tagged for Counter {}
+
+    public fn caller(counter: Counter, flag: Bool) -> Int64
+      ensures counter.tag(flag) > 0
+    {
+      1
+    }
+
+    """
+  let source_v2 = """
+    public trait Tagged {
+      fn tag(self, flag: Bool) -> Int64
+        ensures result > 0
+      {
+        let make: fn() -> Int64 = fn() {
+          if flag {
+            1
+          } else {
+            2
+          }
+        }
+        make()
+      }
+    }
+
+    public type Counter(value: Int64)
+
+    impl Tagged for Counter {}
+
+    public fn caller(counter: Counter, flag: Bool) -> Int64
+      ensures counter.tag(flag) > 0
+    {
+      1
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/inherited-may-abort-transition")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+  let _ = own store.close()
+}
+
+test "a statement inserted before the calls of a callee keeps the stored proof of its caller"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn helper(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      helper(flag)
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures positive(flag) > 0
+    {
+      1
+    }
+
+    """
+  let source_v2 = """
+    public fn helper(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      let chosen = flag
+      helper(chosen)
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures positive(flag) > 0
+    {
+      1
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/run-sites-cutoff")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: 3)
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(second.reported, package: "app"))
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: 2, mir_computed: 1)
+  assert second.proof_stats == ProofDatabaseStats(proof_loaded: 2, proof_computed: 1)
+  let _ = own store.close()
+}
+
+fn make_standard_core_package(text: String) -> project.Package {
+  let package = path.Package(parts: ["standard"])
+  let file = path.FilePath(
+    module_path: path.ModulePath(package: package.copy(), modules: ["core"]),
+    name: "core",
+  )
+  project.Package(
+    name: package.copy(),
+    directory: "standard",
+    manifest: manifest.Package(
+      name: package.copy(),
+      strat: Some(manifest.strat_version().copy()),
+      dependencies: [],
+    ),
+    dependencies: [],
+    files: [project.PackageFile(file: file.copy(), path: path.show_file(file), bytes: text.bytes().copy())],
+  )
+}
+
+test "transitive callee body edit invalidates cost-bounded caller proof"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let standard_core_source = """
+    public trait Default {
+      fn default() -> Self
+    }
+
+    """
+  let source_v1 = """
+    use standard.core
+
+    public fn allocate_one() -> Int64
+      cost allocations == 1
+    {
+      todo
+    }
+
+    public type Leaf(value: Int64)
+
+    impl core.Default for Leaf {
+      fn default() -> Leaf {
+        Leaf(value: 0)
+      }
+    }
+
+    public type Wrapper(leaf: Leaf)
+
+    impl core.Default for Wrapper {
+      fn default() -> Wrapper {
+        Wrapper(leaf: Leaf.default())
+      }
+    }
+
+    public fn make_default[Value: core.Default]() -> Value
+      cost allocations <= allocations(Value.default)
+    {
+      Value.default()
+    }
+
+    public fn bounded() -> Wrapper
+      cost allocations == 0
+    {
+      make_default[Wrapper]()
+    }
+
+    """
+  let source_v2 = """
+    use standard.core
+
+    public fn allocate_one() -> Int64
+      cost allocations == 1
+    {
+      todo
+    }
+
+    public type Leaf(value: Int64)
+
+    impl core.Default for Leaf {
+      fn default() -> Leaf {
+        Leaf(value: allocate_one())
+      }
+    }
+
+    public type Wrapper(leaf: Leaf)
+
+    impl core.Default for Wrapper {
+      fn default() -> Wrapper {
+        Wrapper(leaf: Leaf.default())
+      }
+    }
+
+    public fn make_default[Value: core.Default]() -> Value
+      cost allocations <= allocations(Value.default)
+    {
+      Value.default()
+    }
+
+    public fn bounded() -> Wrapper
+      cost allocations == 0
+    {
+      make_default[Wrapper]()
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/transitive-cost-body")
+  let packages_v1 = [
+    make_standard_core_package(standard_core_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
+  let checked_count = first.frontend.checked_ids.length()
+  assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
+
+  let packages_v2 = [
+    make_standard_core_package(standard_core_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  assert second.mir_stats == MirDatabaseStats(mir_loaded: checked_count - 2, mir_computed: 2)
+  assert second.proof_stats.proof_computed >= 2
+  testing.expect_codes(
+    list_package_diagnostics(second.reported, package: "app"),
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Cost)],
+  )
+  let _ = own store.close()
+}
+
+fn run_mir_and_proof_with_progress(
+  store: mut database.Store,
+  all_packages: List[project.Package],
+  target: String,
+  database_context: DatabaseContext,
+) -> ProgressLog
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var frontend, session, unchecked_definitions = match check_frontend(
+    all_packages,
+    [path.Package(parts: [target.copy()])],
+    mut store,
+    database_context,
+    report_progress: fn(_) {},
+  ) {
+    Checked(output, session, unchecked_definitions, ..) => (own output, own session, own unchecked_definitions)
+    _ => Panic.crash("unexpected frontend failure in progress test")
+  }
+  var log = ProgressLog(steps: [], lowerings: [], activities: [])
+  provide mut log {
+    let lowered, core_table = match lower_and_check_ownership(
+      frontend,
+      own unchecked_definitions,
+      mut store,
+      session,
+      report_progress: fn(progress) { RecordedProgress.record(progress) },
+    ) {
+      LoweredInDatabase(lowered, core_table, ..) => (own lowered, own core_table)
+      _ => Panic.crash("unexpected MIR failure in progress test")
+    }
+    var mir_table = own lowered.mir_table
+    let solver_instance = solver.create()
+    let proof_outcome = provide solver_instance {
+      prove(
+        mut frontend.interface_table,
+        mut frontend.symbol_table,
+        mut frontend.file_table,
+        mut frontend.declaration_table,
+        mut frontend.member_table,
+        mut frontend.default_table,
+        mut frontend.impl_table,
+        mut mir_table,
+        own core_table,
+        own lowered.disjoint_pairs,
+        mut store,
+        session,
+        definition_ids: frontend.checked_ids,
+        report_progress: fn(progress) { RecordedProgress.record(progress) },
+      )
+    }
+    solver.stop(solver_instance)
+    match own proof_outcome {
+      ProvedInDatabase(..) => {}
+      _ => Panic.crash("unexpected proof failure in progress test")
+    }
+  }
+  log
+}
+
+test "MIR, ownership, and proving report computed and stored counts on cold, warm, and partial runs"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    """
+  let source_v2 = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        3
+      } else {
+        4
+      }
+    }
+
+    public fn caller(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      positive(flag)
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/mir-proof-progress")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+
+  let cold_log = run_mir_and_proof_with_progress(
+    mut store,
+    packages_v1,
+    target: "app",
+    database_context: database_context,
+  )
+  assert find_last_step(cold_log, activity: "building MIR")
+    == Some(RecordedStep(activity: "building MIR", completed: 2, total: 2, stored: Some(0)))
+  assert find_last_step(cold_log, activity: "checking ownership")
+    == Some(RecordedStep(activity: "checking ownership", completed: 2, total: 2, stored: Some(0)))
+  assert find_last_step(cold_log, activity: "proving")
+    == Some(RecordedStep(activity: "proving", completed: 2, total: 2, stored: Some(0)))
+
+  let warm_log = run_mir_and_proof_with_progress(
+    mut store,
+    packages_v1,
+    target: "app",
+    database_context: database_context,
+  )
+  assert find_last_step(warm_log, activity: "building MIR")
+    == Some(RecordedStep(activity: "building MIR", completed: 0, total: 0, stored: Some(2)))
+  assert find_last_step(warm_log, activity: "checking ownership")
+    == Some(RecordedStep(activity: "checking ownership", completed: 0, total: 0, stored: Some(2)))
+  assert find_last_step(warm_log, activity: "proving")
+    == Some(RecordedStep(activity: "proving", completed: 0, total: 0, stored: Some(2)))
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let partial_log = run_mir_and_proof_with_progress(
+    mut store,
+    packages_v2,
+    target: "app",
+    database_context: database_context,
+  )
+  assert find_last_step(partial_log, activity: "building MIR")
+    == Some(RecordedStep(activity: "building MIR", completed: 1, total: 1, stored: Some(1)))
+  assert find_last_step(partial_log, activity: "checking ownership")
+    == Some(RecordedStep(activity: "checking ownership", completed: 1, total: 1, stored: Some(1)))
+  assert find_last_step(partial_log, activity: "proving")
+    == Some(RecordedStep(activity: "proving", completed: 1, total: 1, stored: Some(1)))
+  let _ = own store.close()
+}
+
+test "every counted stage of a cold MIR, ownership, and proof run ends with all its items completed"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source = """
+    public fn positive(flag: Bool) -> Int64
+      ensures result > 0
+    {
+      if flag {
+        1
+      } else {
+        2
+      }
+    }
+
+    """
+  let log = run_mir_and_proof_with_progress(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: source)],
+    target: "app",
+    database_context: make_database_context(workspace_root: "/workspace/finished-proof-stages"),
+  )
+  testing.expect_strings("the unfinished stages", expected: [], actual: list_unfinished_stages(log))
+  let _ = own store.close()
+}
+
+test "MIR and proof database passes report each read and write of the code database as a stage"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let source = """
+    public fn answer() -> Int64 {
+      42
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/mir-proof-database-stages")
+  let packages = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source),
+  ]
+
+  let cold_log = run_mir_and_proof_with_progress(mut store, packages, target: "app", database_context: database_context)
+  testing.expect_strings(
+    "cold run stages",
+    expected: [
+      "storing MIR",
+      "loading proofs",
+      "grouping recursion and deciding termination",
+      "storing proofs",
+    ],
+    actual: cold_log.activities,
+  )
+
+  let warm_log = run_mir_and_proof_with_progress(mut store, packages, target: "app", database_context: database_context)
+  testing.expect_strings("warm run stages", expected: ["loading proofs"], actual: warm_log.activities)
+  let _ = own store.close()
+}
+
+type MirProgressCheckResult(
+  frontend: FrontendOutput,
+  frontend_stats: DatabaseStats,
+  lowered: Lowered,
+  mir_stats: MirDatabaseStats,
+  log: ProgressLog,
+)
+
+fn run_frontend_and_mir_with_progress(
+  store: mut database.Store,
+  all_packages: List[project.Package],
+  target: String,
+  database_context: DatabaseContext,
+) -> MirProgressCheckResult
+  uses Panic, RunForever
+{
+  var log = ProgressLog(steps: [], lowerings: [], activities: [])
+  let (frontend, frontend_stats, lowered, mir_stats) = provide mut log {
+    var frontend, frontend_stats, session, unchecked_definitions = match check_frontend(
+      all_packages,
+      [path.Package(parts: [target.copy()])],
+      mut store,
+      database_context,
+      report_progress: fn(progress) { RecordedProgress.record(progress) },
+    ) {
+      Checked(output, stats, session, unchecked_definitions) => (own output, stats, own session, own unchecked_definitions)
+      Failed(errors) => {
+        let details: List[String] = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
+        Panic.crash("unexpected frontend failure: ${details.join("; ")}")
+      }
+      StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
+    }
+    let lowered, mir_stats = match lower_and_check_ownership(
+      frontend,
+      own unchecked_definitions,
+      mut store,
+      session,
+      report_progress: fn(progress) { RecordedProgress.record(progress) },
+    ) {
+      LoweredInDatabase(lowered, stats, ..) => (own lowered, stats)
+      MirStoreError(error) => Panic.crash("unexpected MIR store error: ${error}")
+    }
+    (own frontend, frontend_stats, own lowered, mir_stats)
+  }
+  MirProgressCheckResult(own frontend, frontend_stats, own lowered, mir_stats, own log)
+}
+
+test "body edit only infers and usage checks the edited definition while clean peers load from database"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn helper(value: Int64) -> Int64 {
+      value
+    }
+
+    public fn caller(value: Int64) -> Int64 {
+      helper(value)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let source_v2 = """
+    public fn helper(value: Int64) -> Int64 {
+      let copied: Int64 = value
+      copied
+    }
+
+    public fn caller(value: Int64) -> Int64 {
+      helper(value)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/incremental-bodies")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+
+  let cold = run_frontend_and_mir_with_progress(mut store, packages_v1, target: "app", database_context: database_context)
+  assert cold.frontend_stats.bodies_loaded == 0
+  assert cold.frontend_stats.bodies_computed == 3
+  assert cold.mir_stats == MirDatabaseStats(mir_loaded: 0, mir_computed: 3)
+  assert find_last_step(cold.log, activity: "checking bodies")
+    == Some(RecordedStep(activity: "checking bodies", completed: 3, total: 3, stored: Some(0)))
+  testing.expect_no_diagnostics(list_package_diagnostics(cold.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(cold.lowered.diagnostics, package: "app"))
+
+  let warm = run_frontend_and_mir_with_progress(mut store, packages_v1, target: "app", database_context: database_context)
+  assert warm.frontend_stats.bodies_loaded == 3
+  assert warm.frontend_stats.bodies_computed == 0
+  assert warm.mir_stats == MirDatabaseStats(mir_loaded: 3, mir_computed: 0)
+  assert find_last_step(warm.log, activity: "checking bodies")
+    == Some(RecordedStep(activity: "checking bodies", completed: 0, total: 0, stored: Some(3)))
+  testing.expect_no_diagnostics(list_package_diagnostics(warm.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(warm.lowered.diagnostics, package: "app"))
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let partial = run_frontend_and_mir_with_progress(mut store, packages_v2, target: "app", database_context: database_context)
+  assert partial.frontend_stats.bodies_loaded == 2
+  assert partial.frontend_stats.bodies_computed == 1
+  assert partial.mir_stats == MirDatabaseStats(mir_loaded: 2, mir_computed: 1)
+  assert find_last_step(partial.log, activity: "checking bodies")
+    == Some(RecordedStep(activity: "checking bodies", completed: 1, total: 1, stored: Some(2)))
+  testing.expect_no_diagnostics(list_package_diagnostics(partial.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(partial.lowered.diagnostics, package: "app"))
+  let _ = own store.close()
+}
+
+test "editing a generic body without changing its instantiations skips cycle detection"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let database_context = make_database_context(workspace_root: "/workspace/unchanged-instantiations")
+  let first = """
+    public fn f[T](x: T, flag: Bool) -> Int64 {
+      if flag { f[T](x, false) } else { 0 }
+    }
+
+    """
+  let edited = """
+    public fn f[T](x: T, flag: Bool) -> Int64 {
+      if flag { f[T](x, false) } else { 1 }
+    }
+
+    """
+  let cold = run_frontend_and_mir_with_progress(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: first)],
+    target: "app",
+    database_context: database_context,
+  )
+  expect_last_step(cold.log, activity: "checking instantiation cycles", expected: "1/1, no stored count")
+  let partial = run_frontend_and_mir_with_progress(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: edited)],
+    target: "app",
+    database_context: database_context,
+  )
+  assert partial.frontend_stats.bodies_computed == 1
+  expect_last_step(partial.log, activity: "checking instantiation cycles", expected: "no step")
+  let _ = own store.close()
+}
+
+test "a changed edge closes a cycle through an edited peer with unchanged instantiations"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let database_context = make_database_context(workspace_root: "/workspace/edited-cycle-peer")
+  let first = """
+    public type Wrap[T](value: T)
+    public fn f[T](x: own T) -> Int64 { g(Wrap(value: own x)) }
+    public fn g[T](x: own T) -> Int64 { 0 }
+
+    """
+  let edited = """
+    public type Wrap[T](value: T)
+    public fn f[T](x: own T) -> Int64 { g[Wrap[T]](Wrap(value: own x)) }
+    public fn g[T](x: own T) -> Int64 { f(own x) }
+
+    """
+  let initial = run_mir_database_check(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: first)],
+    target: "app",
+    database_context: database_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(initial.frontend.diagnostics, package: "app"))
+  let second = run_mir_database_check(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: edited)],
+    target: "app",
+    database_context: database_context,
+  )
+  assert second.frontend_stats.bodies_computed == 2
+  testing.expect_diagnostic(
+    list_package_diagnostics(second.frontend.diagnostics, package: "app"),
+    text: edited,
+    code: diagnostic.Code.Package(diagnostic.PackageCode.InstantiationCycle),
+    at: Some("public fn f"),
+  )
+  let _ = own store.close()
+}
+
+test "restoring a call after an ownership error checks it against the peer stored during the error"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let database_context = make_database_context(workspace_root: "/workspace/partial-instantiations")
+  let first = """
+    public type Wrap[T](value: T)
+    public fn f[T](x: own T) -> Int64 { g(own x) }
+    public fn g[T](x: own T) -> Int64 { 0 }
+
+    """
+  let broken = """
+    public type Wrap[T](value: T)
+    public fn f[T](x: own T) -> Int64 {
+      let _ = own x
+      let _ = own x
+      0
+    }
+    public fn g[T](x: own T) -> Int64 { f(Wrap(value: own x)) }
+
+    """
+  let restored = """
+    public type Wrap[T](value: T)
+    public fn f[T](x: own T) -> Int64 { g(own x) }
+    public fn g[T](x: own T) -> Int64 { f(Wrap(value: own x)) }
+
+    """
+  let initial = run_mir_database_check(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: first)],
+    target: "app",
+    database_context: database_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(initial.frontend.diagnostics, package: "app"))
+  let partial = run_mir_database_check(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: broken)],
+    target: "app",
+    database_context: database_context,
+  )
+  testing.expect_codes(
+    list_package_diagnostics(partial.lowered.diagnostics, package: "app"),
+    expected: [diagnostic.Code.Ownership(diagnostic.OwnershipCode.UseAfterMove)],
+  )
+  let final_check = run_mir_database_check(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: restored)],
+    target: "app",
+    database_context: database_context,
+  )
+  assert final_check.frontend_stats.bodies_computed == 1
+  testing.expect_diagnostic(
+    list_package_diagnostics(final_check.frontend.diagnostics, package: "app"),
+    text: restored,
+    code: diagnostic.Code.Package(diagnostic.PackageCode.InstantiationCycle),
+    at: Some("public fn g"),
+  )
+  let _ = own store.close()
+}
+
+test "incremental check detects growing generic instantiation cycle through stored peer"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public type Wrap[Item](value: Item)
+
+    public fn ping[Item](value: own Item, flag: Bool) -> Int64 {
+      if flag {
+        pong[Item](own value, false)
+      } else {
+        0
+      }
+    }
+
+    public fn pong[Item](value: own Item, flag: Bool) -> Int64 {
+      if flag {
+        ping[Item](own value, false)
+      } else {
+        1
+      }
+    }
+
+    """
+  let source_v2 = """
+    public type Wrap[Item](value: Item)
+
+    public fn ping[Item](value: own Item, flag: Bool) -> Int64 {
+      if flag {
+        pong[Item](own value, false)
+      } else {
+        0
+      }
+    }
+
+    public fn pong[Item](value: own Item, flag: Bool) -> Int64 {
+      if flag {
+        ping[Wrap[Item]](Wrap(value: own value), false)
+      } else {
+        1
+      }
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/incremental-growing-cycle")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let first = run_mir_database_check(mut store, packages_v1, target: "app", database_context: database_context)
+  assert first.frontend_stats.bodies_computed == 3
+  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.diagnostics, package: "app"))
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let second = run_mir_database_check(mut store, packages_v2, target: "app", database_context: database_context)
+  assert second.frontend_stats.bodies_loaded == 2
+  assert second.frontend_stats.bodies_computed == 1
+  testing.expect_codes(
+    list_package_diagnostics(second.frontend.diagnostics, package: "app"),
+    expected: [diagnostic.Code.Package(diagnostic.PackageCode.InstantiationCycle)],
+  )
+  let _ = own store.close()
+}
+
+test "an edit that closes an instantiation cycle reports the growing call of the unedited peer"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public type Wrap[Item](value: Item)
+
+    public fn ping[Item](value: own Item, flag: Bool) -> Int64 {
+      if flag {
+        pong[Wrap[Item]](Wrap(value: own value), false)
+      } else {
+        0
+      }
+    }
+
+    public fn pong[Item](value: own Item, flag: Bool) -> Int64 {
+      1
+    }
+
+    """
+  let source_v2 = """
+    public type Wrap[Item](value: Item)
+
+    public fn ping[Item](value: own Item, flag: Bool) -> Int64 {
+      if flag {
+        pong[Wrap[Item]](Wrap(value: own value), false)
+      } else {
+        0
+      }
+    }
+
+    public fn pong[Item](value: own Item, flag: Bool) -> Int64 {
+      if flag {
+        ping[Item](own value, false)
+      } else {
+        1
+      }
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/cycle-grows-at-unedited-peer")
+  let first = run_mir_database_check(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: source_v1)],
+    target: "app",
+    database_context: database_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.diagnostics, package: "app"))
+
+  let second = run_mir_database_check(
+    mut store,
+    [make_source_package("standard", text: clean_source), make_source_package("app", text: source_v2)],
+    target: "app",
+    database_context: database_context,
+  )
+  assert second.frontend_stats.bodies_computed == 1
+  testing.expect_diagnostic(
+    list_package_diagnostics(second.frontend.diagnostics, package: "app"),
+    text: source_v2,
+    code: diagnostic.Code.Package(diagnostic.PackageCode.InstantiationCycle),
+    at: Some("public fn ping"),
+  )
+  let _ = own store.close()
+}
+
+test "a check after a complete check of an unchanged package loads no interface and checks no body"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let app_source = """
+    public trait Describe {
+      fn describe(self) -> Int64
+    }
+
+    public type Counter(value: Int64)
+
+    impl Describe for Counter {
+      fn describe(self) -> Int64 { self.value }
+    }
+
+    public fn read(counter: Counter) -> Int64 {
+      counter.describe()
+    }
+
+    test "reads" {
+    }
+
+    """
+  let packages = [make_source_package("standard", text: clean_source), make_source_package("app", text: app_source)]
+  let database_context = make_database_context(workspace_root: "/workspace/unchanged-after-complete-check")
+  let first = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.diagnostics, package: "app"))
+
+  let second = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
+  assert second.frontend_stats.bodies_computed == 0
+  let loaded_ids = second.frontend.checked_ids.filter(fn(definition_id) {
+    second.frontend.interface_table.find_interface(definition_id) is Some(_)
+  })
+  testing.expect_strings(
+    "the definitions whose interfaces the check loaded",
+    expected: [],
+    actual: loaded_ids.map(fn(definition_id) { second.frontend.declaration_table.show(definition_id) }),
+  )
+  let _ = own store.close()
+}
+
+test "lower_and_check_ownership skips non-target dependency MIR while prove loads only reachable closure"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let standard_source = """
+    public fn used_helper() -> Int64
+      ensures result == 7
+    {
+      7
+    }
+
+    public fn unused_helper() -> Int64 {
+      99
+    }
+
+    """
+  let app_source = """
+    use standard
+
+    public fn caller() -> Int64
+      ensures result == 7
+    {
+      standard.used_helper()
+    }
+
+    """
+  let standard_package = make_source_package("standard", text: standard_source)
+  let seed_context = make_database_context(workspace_root: "/workspace/seed-standard-mir")
+  let _ = run_mir_database_check(mut store, [standard_package.copy()], target: "standard", database_context: seed_context)
+
+  let app_context = make_database_context(workspace_root: "/workspace/app-scoped-mir")
+  let mir_result = run_mir_database_check(
+    mut store,
+    [standard_package.copy(), make_source_package("app", text: app_source)],
+    target: "app",
+    database_context: app_context,
+  )
+  var used_id_option: Option[names.DefinitionId] = None
+  var unused_id_option: Option[names.DefinitionId] = None
+  for definition_id in mir_result.frontend.file_table.list_ids() {
+    let shown = mir_result.frontend.declaration_table.show(definition_id)
+    if shown == "standard.used_helper" {
+      used_id_option = Some(definition_id)
+    } else if shown == "standard.unused_helper" {
+      unused_id_option = Some(definition_id)
+    }
+  }
+  let Some(used_id) = used_id_option else { Panic.crash("standard.used_helper not found") }
+  let Some(unused_id) = unused_id_option else { Panic.crash("standard.unused_helper not found") }
+  assert mir_result.lowered.mir_table.find_body_part(used_id) is None
+  assert mir_result.lowered.mir_table.find_body_part(unused_id) is None
+  assert mir_result.core_table.find_body_part(used_id) is None
+  assert mir_result.core_table.find_body_part(unused_id) is None
+
+  let full = run_full_database_check(
+    mut store,
+    [own standard_package, make_source_package("app", text: app_source)],
+    target: "app",
+    database_context: app_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(full.reported, package: "app"))
+  assert full.mir_table.find_body_part(unused_id) is None
+  let _ = own store.close()
+}
+
+test "proving follows newly reachable transitive dependencies"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let standard_source = """
+    public fn outer() -> Int64
+      ensures result == 7
+    {
+      inner()
+    }
+
+    fn inner() -> Int64
+      ensures result == 7
+    {
+      leaf()
+    }
+
+    fn leaf() -> Int64
+      ensures result == 7
+    {
+      7
+    }
+
+    public fn unused_helper() -> Int64 {
+      99
+    }
+
+    """
+  let app_v1 = """
+    public fn idle() -> Int64 { 1 }
+
+    """
+  let app_v2 = """
+    use standard
+
+    public fn caller() -> Int64
+      ensures result == 7
+    {
+      standard.outer()
+    }
+
+    """
+  let standard_package = make_source_package("standard", text: standard_source)
+  let app_context = make_database_context(workspace_root: "/workspace/multi-hop-proof-waves")
+
+  let _ = check_in_database(
+    mut store,
+    [standard_package.copy(), make_source_package("app", text: app_v1)],
+    target: "app",
+    database_context: app_context,
+  )
+
+  let full = run_full_database_check(
+    mut store,
+    [standard_package.copy(), make_source_package("app", text: app_v2)],
+    target: "app",
+    database_context: app_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(full.reported, package: "app"))
+  var unused_id_option: Option[names.DefinitionId] = None
+  for definition_id in full.frontend.file_table.list_ids() {
+    if full.frontend.declaration_table.show(definition_id) == "standard.unused_helper" {
+      unused_id_option = Some(definition_id)
+    }
+  }
+  let Some(unused_id) = unused_id_option else { Panic.crash("standard.unused_helper not found") }
+  assert full.mir_table.find_body_part(unused_id) is None
+
+  let warm = run_full_database_check(
+    mut store,
+    [own standard_package, make_source_package("app", text: app_v2)],
+    target: "app",
+    database_context: app_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(warm.reported, package: "app"))
+  assert warm.proof_stats.proof_loaded == 1
+  assert warm.proof_stats.proof_computed == 0
+  let _ = own store.close()
+}
+
+test "prebuilt package exported and imported with shifted ids proves and quotes preconditions without source files"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let standard_source = """
+    public trait Positive {
+      fn positive(self) -> Int64
+        ensures result > 0
+    }
+
+    public fn require_positive(value: Int64) -> Int64
+      requires value > 0
+      ensures result == value
+    {
+      identity(value)
+    }
+
+    fn identity(value: Int64) -> Int64
+      ensures result == value
+    {
+      value
+    }
+
+    """
+  var producer_store = open_memory_store()
+  let standard_package = make_source_package("standard", text: standard_source)
+  let producer_context = make_database_context(workspace_root: "/workspace/prebuilt-producer")
+  let producer_checked = run_full_database_check(
+    mut producer_store,
+    [standard_package.copy()],
+    target: "standard",
+    database_context: producer_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(producer_checked.reported, package: "standard"))
+  let producer_standard_id = producer_checked.package_ids[path.standard_package()]
+
+  var consumer_store = open_memory_store()
+  let filler_source = """
+    public fn pad_one() -> Int64 { 1 }
+    public fn pad_two() -> Int64 { 2 }
+    public fn pad_three() -> Int64 { 3 }
+
+    """
+  let _ = check_in_database(
+    mut consumer_store,
+    [make_source_package("standard", text: filler_source)],
+    target: "standard",
+    database_context: DatabaseContext(
+      workspace_root: "/workspace/filler",
+      compiler_version: "other-compiler",
+    ),
+  )
+
+  let imported = match mut consumer_store.copy_package_from(
+    mut producer_store,
+    package_id: producer_standard_id,
+    compiler_version: "consumer-compiler-v1",
+    now: 0,
+  ) {
+    Ok(packages) => own packages
+    Err(error) => Panic.crash("could not copy standard archive: ${error}")
+  }
+  let _ = own producer_store.close()
+  assert imported.length() == 1
+  assert imported[0].name == "standard"
+  assert imported[0].was_created
+  let imported_standard_id = imported[0].package_id
+  assert imported_standard_id != producer_standard_id
+
+  var prebuilt_map: Map[path.Package, UInt64] = Map.with_capacity(1)
+  mut prebuilt_map.insert(path.standard_package().copy(), value: imported_standard_id)
+  let sourceless_standard = project.Package(
+    name: path.standard_package().copy(),
+    directory: "",
+    manifest: manifest.Package(
+      name: path.standard_package().copy(),
+      strat: Some(manifest.strat_version().copy()),
+      dependencies: [],
+    ),
+    dependencies: [],
+    files: [],
+  )
+  let consumer_context = DatabaseContext(
+    workspace_root: "/workspace/prebuilt-consumer",
+    compiler_version: "consumer-compiler-v1",
+    prebuilt_packages: own prebuilt_map,
+  )
+
+  let valid_app = """
+    use standard
+
+    public fn call_ok() -> Int64
+      ensures result == 5
+    {
+      standard.require_positive(5)
+    }
+
+    """
+  let valid_checked = run_full_database_check(
+    mut consumer_store,
+    [sourceless_standard.copy(), make_source_package("app", text: valid_app)],
+    target: "app",
+    database_context: consumer_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(valid_checked.reported, package: "app"))
+
+  let invalid_app = """
+    use standard
+
+    public type Zero()
+
+    impl standard.Positive for Zero {
+      fn positive(self) -> Int64 {
+        0
+      }
+    }
+
+    public fn call_bad(input: Int64) -> Int64 {
+      standard.require_positive(input)
+    }
+
+    """
+  let invalid_checked = run_full_database_check(
+    mut consumer_store,
+    [own sourceless_standard, make_source_package("app", text: invalid_app)],
+    target: "app",
+    database_context: consumer_context,
+  )
+  let app_diagnostics = list_package_diagnostics(invalid_checked.reported, package: "app")
+  assert app_diagnostics.length() == 2
+  assert app_diagnostics.any(fn(item) { item.message.contains("value > 0") })
+  assert app_diagnostics.any(fn(item) { item.message.contains("result > 0") })
+
+  let _ = own consumer_store.close()
+}
+
+test "closure-scoped declaration loading skips unused modules of a prebuilt standard archive"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let used_module_source = """
+    public type Meter(value: Int64)
+
+    public fn Meter.read(self) -> Int64
+      ensures result == self.value
+    {
+      self.value
+    }
+
+    public fn make_meter(value: Int64) -> Meter
+      requires value > 0
+      ensures result.value == value
+    {
+      Meter(value)
+    }
+
+    """
+  let unused_module_source = """
+    public type UnusedBox(count: Int64)
+
+    public fn UnusedBox.get(self) -> Int64 {
+      self.count
+    }
+
+    public fn unused_helper(value: Int64) -> Int64 {
+      value
+    }
+
+    """
+  let standard_package = make_multi_file_package(
+    "standard",
+    files: [
+      ModuleFileSource(modules: ["used_mod"], name: "used_mod.strat", text: used_module_source.copy()),
+      ModuleFileSource(modules: ["unused_mod"], name: "unused_mod.strat", text: unused_module_source.copy()),
+    ],
+  )
+
+  var producer_store = open_memory_store()
+  let producer_context = make_database_context(workspace_root: "/workspace/closure-producer")
+  let producer_checked = run_full_database_check(
+    mut producer_store,
+    [standard_package.copy()],
+    target: "standard",
+    database_context: producer_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(producer_checked.reported, package: "standard"))
+  let producer_standard_id = producer_checked.package_ids[path.standard_package()]
+
+  var consumer_store = open_memory_store()
+  let imported = match mut consumer_store.copy_package_from(
+    mut producer_store,
+    package_id: producer_standard_id,
+    compiler_version: "closure-consumer-v1",
+    now: 0,
+  ) {
+    Ok(packages) => own packages
+    Err(error) => Panic.crash("could not copy standard archive: ${error}")
+  }
+  let _ = own producer_store.close()
+  assert imported.length() == 1
+  let imported_standard_id = imported[0].package_id
+
+  var prebuilt_map: Map[path.Package, UInt64] = Map.with_capacity(1)
+  mut prebuilt_map.insert(path.standard_package().copy(), value: imported_standard_id)
+  let sourceless_standard = project.Package(
+    name: path.standard_package().copy(),
+    directory: "",
+    manifest: manifest.Package(
+      name: path.standard_package().copy(),
+      strat: Some(manifest.strat_version().copy()),
+      dependencies: [],
+    ),
+    dependencies: [],
+    files: [],
+  )
+  let consumer_context = DatabaseContext(
+    workspace_root: "/workspace/closure-consumer",
+    compiler_version: "closure-consumer-v1",
+    prebuilt_packages: own prebuilt_map,
+  )
+
+  let app_source = """
+    use standard.used_mod
+
+    public fn read_five() -> Int64
+      ensures result == 5
+    {
+      let meter = used_mod.make_meter(5)
+      meter.read()
+    }
+
+    """
+  let first_frontend = check_in_database(
+    mut consumer_store,
+    [sourceless_standard.copy(), make_source_package("app", text: app_source)],
+    target: "app",
+    database_context: consumer_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(first_frontend.output.diagnostics, package: "app"))
+  let unused_module = path.make_standard_module(["unused_mod"])
+  let used_module = path.make_standard_module(["used_mod"])
+  assert first_frontend.output.declaration_table.list_module_definitions(unused_module).is_empty()
+  assert !first_frontend.output.declaration_table.list_module_definitions(used_module).is_empty()
+
+  let first_proved = run_full_database_check(
+    mut consumer_store,
+    [sourceless_standard.copy(), make_source_package("app", text: app_source)],
+    target: "app",
+    database_context: consumer_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(first_proved.reported, package: "app"))
+
+  let second_proved = run_full_database_check(
+    mut consumer_store,
+    [own sourceless_standard, make_source_package("app", text: app_source)],
+    target: "app",
+    database_context: consumer_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(second_proved.reported, package: "app"))
+  assert second_proved.proof_stats.proof_computed == 0
+  assert second_proved.proof_stats.proof_loaded >= 1
+
+  let _ = own consumer_store.close()
+}
+
+test "prepare_proof skips graph MIR and unrelated dependency core bodies and positions"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let standard_source = """
+    public capability Logger {
+      fn emit(value: Int64)
+        requires value >= 0
+    }
+
+    public type Counter(value: Int64)
+
+    public fn Counter.read(self) -> Int64
+      ensures result == self.value
+    {
+      self.value
+    }
+
+    public fn Counter.unused_method(self) -> Int64
+      ensures result == self.value
+    {
+      self.value
+    }
+
+    """
+  let standard_package = make_source_package("standard", text: standard_source)
+  let seed_context = make_database_context(workspace_root: "/workspace/seed-scoped-proof")
+  let seeded = run_mir_database_check(
+    mut store,
+    [standard_package.copy()],
+    target: "standard",
+    database_context: seed_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(seeded.frontend.diagnostics, package: "standard"))
+
+  let app_source = """
+    use standard
+
+    public fn read_counter(counter: standard.Counter) -> Int64
+      uses standard.Logger
+      requires counter.value >= 0
+      ensures result == counter.value
+    {
+      let value = counter.read()
+      standard.Logger.emit(value)
+      value
+    }
+
+    """
+  let app_context = make_database_context(workspace_root: "/workspace/app-scoped-proof")
+  let lowered_target = run_mir_database_check(
+    mut store,
+    [own standard_package, make_source_package("app", text: app_source)],
+    target: "app",
+    database_context: app_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(lowered_target.frontend.diagnostics, package: "app"))
+  let prepared = match prepare_proof(
+    own lowered_target.frontend.interface_table,
+    own lowered_target.frontend.symbol_table,
+    own lowered_target.frontend.file_table,
+    own lowered_target.frontend.declaration_table,
+    own lowered_target.frontend.member_table,
+    own lowered_target.frontend.default_table,
+    own lowered_target.frontend.impl_table,
+    own lowered_target.lowered.mir_table,
+    own lowered_target.core_table,
+    own lowered_target.lowered.disjoint_pairs,
+    mut store,
+    lowered_target.session,
+    definition_ids: lowered_target.frontend.checked_ids,
+  ) {
+    Ok(result) => own result
+    Err(error) => Panic.crash("prepare_proof failed: ${error}")
+  }
+
+  var read_id_option: Option[names.DefinitionId] = None
+  var emit_id_option: Option[names.DefinitionId] = None
+  var unused_id_option: Option[names.DefinitionId] = None
+  for definition_id in prepared.file_table.list_ids() {
+    let shown = prepared.declaration_table.show(definition_id)
+    if shown == "standard.Counter.read" {
+      read_id_option = Some(definition_id)
+    } else if shown == "standard.Logger.emit" {
+      emit_id_option = Some(definition_id)
+    } else if shown == "standard.Counter.unused_method" {
+      unused_id_option = Some(definition_id)
+    }
+  }
+  let Some(read_id) = read_id_option else { Panic.crash("standard.Counter.read not found") }
+  let Some(emit_id) = emit_id_option else { Panic.crash("standard.Logger.emit not found") }
+  let Some(unused_id) = unused_id_option else { Panic.crash("standard.Counter.unused_method not found") }
+  assert prepared.closure.core_table.find_contract_part(read_id) is Some(_)
+  assert prepared.closure.core_table.find_contract_part(emit_id) is Some(_)
+  assert prepared.mir_table.find_body_part(read_id) is None
+  assert prepared.closure.core_table.find_body_part(unused_id) is None
+  assert prepared.closure.core_table.find_contract_part(unused_id) is None
+  assert prepared.file_table.find_positions(unused_id) is None
+
+  let _ = own store.close()
+}
+
+test "prepare_proof skips unrelated impls of reached types"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let standard_source = """
+    public trait Tag {
+      fn tag(self) -> Int64
+    }
+
+    public type Counter(value: Int64)
+
+    public fn Counter.read(self) -> Int64
+      ensures result == self.value
+    {
+      self.value
+    }
+
+    impl Tag for Counter {
+      fn tag(self) -> Int64
+        ensures result == self.value
+      {
+        self.value
+      }
+    }
+
+    """
+  let standard_package = make_source_package("standard", text: standard_source)
+  let seed_context = make_database_context(workspace_root: "/workspace/seed-unused-impl-proof")
+  let seeded = run_mir_database_check(
+    mut store,
+    [standard_package.copy()],
+    target: "standard",
+    database_context: seed_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(seeded.frontend.diagnostics, package: "standard"))
+
+  let app_source = """
+    use standard
+
+    public fn read_counter(counter: standard.Counter) -> Int64
+      ensures result == counter.value
+    {
+      counter.read()
+    }
+
+    """
+  let app_context = make_database_context(workspace_root: "/workspace/app-unused-impl-proof")
+  let lowered_target = run_mir_database_check(
+    mut store,
+    [own standard_package, make_source_package("app", text: app_source)],
+    target: "app",
+    database_context: app_context,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(lowered_target.frontend.diagnostics, package: "app"))
+  let prepared = match prepare_proof(
+    own lowered_target.frontend.interface_table,
+    own lowered_target.frontend.symbol_table,
+    own lowered_target.frontend.file_table,
+    own lowered_target.frontend.declaration_table,
+    own lowered_target.frontend.member_table,
+    own lowered_target.frontend.default_table,
+    own lowered_target.frontend.impl_table,
+    own lowered_target.lowered.mir_table,
+    own lowered_target.core_table,
+    own lowered_target.lowered.disjoint_pairs,
+    mut store,
+    lowered_target.session,
+    definition_ids: lowered_target.frontend.checked_ids,
+  ) {
+    Ok(result) => own result
+    Err(error) => Panic.crash("prepare_proof failed: ${error}")
+  }
+
+  var read_id_option: Option[names.DefinitionId] = None
+  var tag_trait_option: Option[names.DefinitionId] = None
+  var tag_impl_option: Option[names.DefinitionId] = None
+  for definition_id in prepared.file_table.list_ids() {
+    let declaration = prepared.declaration_table.read_declaration(definition_id)
+    let shown = prepared.declaration_table.show(definition_id)
+    if shown == "standard.Counter.read" {
+      read_id_option = Some(definition_id)
+    } else if shown == "standard.Tag" {
+      tag_trait_option = Some(definition_id)
+    } else if declaration.kind is Impl {
+      tag_impl_option = Some(definition_id)
+    }
+  }
+  let Some(read_id) = read_id_option else { Panic.crash("standard.Counter.read not found") }
+  assert prepared.closure.core_table.find_contract_part(read_id) is Some(_)
+  if tag_trait_option is Some(tag_trait_id) {
+    assert prepared.closure.core_table.find_contract_part(tag_trait_id) is None
+  }
+  if tag_impl_option is Some(tag_impl_id) {
+    assert prepared.closure.core_table.find_contract_part(tag_impl_id) is None
+  }
+
+  let _ = own store.close()
+}
+
+fn expect_app_prover_codes(
+  workspace_name: String,
+  app_source: String,
+  expected: List[diagnostic.Code],
+  standard_core_source: Option[String] = None,
+)
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let standard_package = match standard_core_source {
+    Some(text) => make_standard_core_package(text)
+    None => make_minimal_runnable_standard_package()
+  }
+  let packages = [
+    own standard_package,
+    make_source_package("app", text: app_source),
+  ]
+  let checked = run_full_database_check(
+    mut store,
+    packages,
+    target: "app",
+    database_context: make_database_context(workspace_root: "/workspace/${workspace_name}"),
+  )
+  testing.expect_codes(
+    list_package_diagnostics(checked.reported, package: "app"),
+    expected: expected,
+  )
+  let _ = own store.close()
+}
+
+test "when-gated postcondition is not assumed when trait bound is absent"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let standard_core_source = """
+    public trait Marker {}
+
+    """
+  let app_source = """
+    use standard.core
+
+    public fn tagged[Value](value: Value) -> Int64
+      ensures result == 1 when Value: core.Marker
+    {
+      let _ = value
+      1
+    }
+
+    public fn caller[Value](value: Value) -> Int64
+      ensures result == 1
+    {
+      tagged(value)
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-when-postcondition",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+    standard_core_source: Some(standard_core_source),
+  )
+}
+
+test "allocating loop is rejected under zero-allocation cost promise"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn allocate_one() -> Int64
+      cost allocations == 1
+    {
+      todo
+    }
+
+    public fn bad_loop(count: Int64) -> Int64
+      requires count >= 0
+      cost allocations == 0
+    {
+      var index: Int64 = 0
+      while index < count
+        invariant 0 <= index && index <= count
+        decreases count - index
+      {
+        let _ = allocate_one()
+        index = index + 1
+      }
+      index
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-allocating-loop",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Cost)],
+  )
+}
+
+test "mutable borrow mutation invalidates previous value of borrowed local"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn mutate(slot: mut Int64)
+      ensures slot == 1
+    {
+      slot = 1
+    }
+
+    public fn bad_borrow() {
+      var x: Int64 = 0
+      let r = mut x
+      mutate(mut r)
+      proof {
+        assert x == 0
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-borrow-mut",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Assertion)],
+  )
+}
+
+test "lambda passed to parameter without callback contract is still proved"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn run(callback: fn(Int64) -> Int64) -> Int64 {
+      callback(0)
+    }
+
+    public fn bad_lambda_arg() -> Int64 {
+      run(fn(x) {
+        proof {
+          assert x > 0
+        }
+        x
+      })
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-unchecked-lambda-arg",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Assertion)],
+  )
+}
+
+test "lambda return verifies callback postcondition"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn need_positive(callback: (fn(x: Int64) -> Int64 ensures result > 0)) -> Int64 {
+      callback(0)
+    }
+
+    public fn bad_lambda_postcondition() -> Int64 {
+      need_positive(fn(_) { 0 })
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-lambda-postcondition",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+}
+
+test "named function with precondition cannot escape as unconstrained function value"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn positive_only(x: Int64) -> Int64
+      requires x > 0
+    {
+      x
+    }
+
+    public fn bad_function_value() -> Int64 {
+      let f: fn(Int64) -> Int64 = positive_only
+      f(0)
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-escaping-fn-value",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Requires)],
+  )
+}
+
+test "may-abort callee does not make subsequent assertions unreachable"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn may_divide(flag: Bool) -> Int64
+      uses Panic
+    {
+      if flag {
+        Panic.crash("boom")
+      } else {
+        1
+      }
+    }
+
+    public fn bad_after_may_abort()
+      uses Panic
+    {
+      let _ = may_divide(false)
+      proof {
+        assert 1 == 2
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-may-abort-not-dead",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Assertion)],
+  )
+}
+
+test "conditional uses rejects panic when unless condition holds"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn bad_conditional_panic(x: Int64) -> Int64
+      uses Panic unless x > 0
+    {
+      if x >= 0 {
+        Panic.crash("boom")
+      }
+      x
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-conditional-uses",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.CapabilityCondition)],
+  )
+}
+
+test "diamond type DAG validity is decided per type, not per path"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    type Level0(left: Level1, right: Level1)
+    type Level1(left: Level2, right: Level2)
+    type Level2(left: Level3, right: Level3)
+    type Level3(left: Level4, right: Level4)
+    type Level4(left: Level5, right: Level5)
+    type Level5(left: Level6, right: Level6)
+    type Level6(left: Level7, right: Level7)
+    type Level7(left: Level8, right: Level8)
+    type Level8(left: Level9, right: Level9)
+    type Level9(left: Level10, right: Level10)
+    type Level10(left: Level11, right: Level11)
+    type Level11(left: Level12, right: Level12)
+    type Level12(left: Level13, right: Level13)
+    type Level13(left: Level14, right: Level14)
+    type Level14(left: Level15, right: Level15)
+    type Level15(left: Level16, right: Level16)
+    type Level16(left: Level17, right: Level17)
+    type Level17(left: Level18, right: Level18)
+    type Level18(left: Level19, right: Level19)
+    type Level19(left: Level20, right: Level20)
+    type Level20(left: Level21, right: Level21)
+    type Level21(left: Level22, right: Level22)
+    type Level22(left: Level23, right: Level23)
+    type Level23(left: Level24, right: Level24)
+    type Level24(left: Level25, right: Level25)
+    type Level25(left: Level26, right: Level26)
+    type Level26(left: Level27, right: Level27)
+    type Level27(left: Level28, right: Level28)
+    type Level28(left: Level29, right: Level29)
+    type Level29(left: Level30, right: Level30)
+    type Level30(left: Level31, right: Level31)
+    type Level31(left: Level32, right: Level32)
+    type Level32(left: Level33, right: Level33)
+    type Level33(left: Level34, right: Level34)
+    type Level34(left: Level35, right: Level35)
+    type Level35(left: Level36, right: Level36)
+    type Level36(left: Level37, right: Level37)
+    type Level37(left: Level38, right: Level38)
+    type Level38(left: Level39, right: Level39)
+    type Level39(left: Level40, right: Level40)
+    type Level40(value: UInt8)
+
+    fn keep(level: Level0) -> Level0 {
+      level
+    }
+
+    public fn use_keep(value: UInt8) -> UInt8 {
+      let leaf = Level40(value)
+      let l39 = Level39(left: leaf, right: leaf)
+      let _ = keep
+      l39.left.value
+    }
+
+    """
+  expect_app_prover_codes("diamond-type-dag-validity", app_source, expected: [])
+}
+
+test "trait method called at two result types or two trait instances is distinct functions"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let two_result_types = """
+    public trait Convert[Target] {
+      fn convert(self) -> Target
+    }
+
+    public fn both[T: Convert[Int64] + Convert[Bool]](value: T) -> Bool
+      ensures result
+    {
+      let number: Int64 = Convert[Int64].convert(value)
+      let flag: Bool = Convert[Bool].convert(value)
+      number == 0 || flag
+    }
+
+    """
+  expect_app_prover_codes(
+    "trait-method-two-result-types",
+    two_result_types,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+
+  let two_instances = """
+    public trait Convert[Target] {
+      fn convert(self) -> Target
+    }
+
+    public fn claim[T: Convert[Int64] + Convert[UInt8]](value: T) -> UInt8
+      requires Convert[Int64].convert(value) == 5
+      ensures result == 5
+    {
+      Convert[UInt8].convert(value)
+    }
+
+    """
+  expect_app_prover_codes(
+    "trait-method-two-instances",
+    two_instances,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+}
+
+test "unreachable is still proven in a function declaring Panic"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn bad_unreachable(flag: Bool) -> Int64
+      uses Panic
+    {
+      if flag {
+        Panic.crash("ok")
+      } else {
+        unreachable
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "unreachable-under-panic",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Unreachable)],
+  )
+}
+
+test "requires on a hidden field fails cleanly at a caller in another package"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let numbers_source = """
+    public type Counter(count: Int64)
+      invariant count >= 0
+
+    public fn Counter.start() -> Counter {
+      Counter(count: 0)
+    }
+
+    public fn Counter.take(mut self)
+      requires self.count > 0
+    {
+      self.count = 0
+    }
+
+    """
+  let app_source = """
+    use numbers
+
+    public fn take_one() {
+      var counter = numbers.Counter.start()
+      mut counter.take()
+    }
+
+    """
+  let database_context = make_database_context(workspace_root: "/workspace/hidden-field-requires")
+  let packages = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("numbers", text: numbers_source),
+    make_source_package("app", text: app_source, dependencies: ["numbers"]),
+  ]
+  let outcome = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
+  let app_diags = list_package_diagnostics(outcome.reported, package: "app").filter(fn(item) { item.code is Prover(_) })
+  testing.expect_codes(app_diags, expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Requires)])
+  let _ = own store.close()
+}
+
+test "broken trait law does not assume itself and sibling laws do not leak"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let broken_law_source = """
+    trait Positive {
+      fn value(self) -> Int64
+
+      law always_positive(item: Self) {
+        item.value() > 0
+      }
+    }
+
+    type Box(n: Int64)
+
+    impl Positive for Box {
+      fn value(self) -> Int64 {
+        self.n
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "broken-trait-law",
+    broken_law_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Law)],
+  )
+
+  let sibling_law_source = """
+    trait Bounds {
+      fn value(self) -> Int64
+
+      law first(item: Self) {
+        item.value() > 10
+      }
+
+      law second(item: Self) {
+        item.value() > 0
+      }
+    }
+
+    type Box(n: Int64)
+
+    impl Bounds for Box {
+      fn value(self) -> Int64 {
+        self.n
+      }
+
+      proof first {
+        todo
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "sibling-law-no-leak",
+    sibling_law_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Law)],
+  )
+}
+
+test "requires todo records a hole without failing the call precondition"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    fn helper(value: Int64) -> Int64
+      requires todo
+    {
+      value
+    }
+
+    public fn caller() -> Int64 {
+      helper(1)
+    }
+
+    """
+  expect_app_prover_codes("todo-requires-hole", app_source, expected: [])
+}
+
+test "non-recursive OrderOf callee with large constant factor meets caller O(n) bound"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    fn work(count: UInt64)
+      cost time O(1000000 * count)
+    {
+      let _ = count
+    }
+
+    public fn caller(count: UInt64)
+      cost time O(count)
+    {
+      work(count)
+      work(count)
+    }
+
+    """
+  expect_app_prover_codes("cost-order-of-constant-factor", app_source, expected: [])
+}
+
+test "while loop exit condition cost is counted and too-small loop O(1) cost is rejected"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let exit_too_small = """
+    capability Meter {
+      fn poll() -> Bool
+    }
+
+    public fn too_small()
+      uses Meter, RunForever
+      cost calls(Meter.poll) <= 2
+    {
+      var index: Int64 = 0
+      while Meter.poll() && index < 2
+        invariant 0 <= index && index <= 2
+        cost calls(Meter.poll) <= index
+      {
+        index = index + 1
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "cost-while-exit-too-small",
+    exit_too_small,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Cost)],
+  )
+
+  let exit_enough = """
+    capability Meter {
+      fn poll() -> Bool
+    }
+
+    public fn enough()
+      uses Meter, RunForever
+      cost calls(Meter.poll) <= 3
+    {
+      var index: Int64 = 0
+      while Meter.poll() && index < 2
+        invariant 0 <= index && index <= 2
+        cost calls(Meter.poll) <= index
+      {
+        index = index + 1
+      }
+    }
+
+    """
+  expect_app_prover_codes("cost-while-exit-enough", exit_enough, expected: [])
+
+  let loop_exact_preserved = """
+    capability Meter {
+      fn tick()
+    }
+
+    public fn exact_count(limit: Int64)
+      uses Meter
+      requires limit >= 0
+      cost calls(Meter.tick) == limit
+    {
+      var index: Int64 = 0
+      while index < limit
+        invariant 0 <= index && index <= limit
+        cost calls(Meter.tick) == index
+        decreases limit - index
+      {
+        Meter.tick()
+        index = index + 1
+      }
+    }
+
+    """
+  expect_app_prover_codes("cost-while-exact-preserved", loop_exact_preserved, expected: [])
+}
+
+test "unannotated range loop calling a callback bounds allocations by count times callback allocations"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    type Tree =
+      | Leaf
+      | indirect Node(left: Tree, right: Tree)
+
+    public fn repeat(count: UInt64, visit: (fn(UInt64) uses generic Granted))
+      uses generic Granted
+      cost allocations <= count * allocations(visit)
+    {
+      for index in 0..count {
+        visit(index)
+      }
+    }
+
+    public fn allocate_once()
+      cost allocations <= 1
+    {
+      repeat(1, fn(_) {
+        let _ = Tree.Node(left: Tree.Leaf, right: Tree.Leaf)
+      })
+    }
+
+    """
+  expect_app_prover_codes("cost-for-loop-callback-allocations", app_source, expected: [])
+}
+
+test "concurrent block checks uses Tasks unless condition"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let tasks_source = """
+    public capability Tasks {
+      fn open() -> UInt64
+      fn spawn(task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool
+      fn join(task_group: UInt64)
+      fn cancel(task_group: UInt64) -> Bool
+      fn cancelled() -> Bool
+    }
+
+    """
+  let bad_concurrent = """
+    public fn run_where_ruled_out(flag: Int64)
+      uses Tasks unless flag > 0
+    {
+      concurrent {
+        let _ = 1
+        let _ = 2
+      }
+    }
+
+    """
+  let standard_pkg = path.Package(parts: ["standard"])
+  let root_file = path.FilePath(module_path: path.ModulePath(package: standard_pkg.copy(), modules: []), name: "standard")
+  let cap_file = path.FilePath(module_path: path.ModulePath(package: standard_pkg.copy(), modules: ["capabilities"]), name: "capabilities")
+  let standard_package = project.Package(
+    name: standard_pkg.copy(),
+    directory: "standard",
+    manifest: manifest.Package(
+      name: own standard_pkg,
+      strat: Some(manifest.strat_version().copy()),
+      dependencies: [],
+    ),
+    dependencies: [],
+    files: [
+      project.PackageFile(file: root_file.copy(), path: path.show_file(root_file), bytes: clean_source.bytes().copy()),
+      project.PackageFile(file: cap_file.copy(), path: path.show_file(cap_file), bytes: tasks_source.bytes().copy()),
+    ],
+  )
+  let database_context = make_database_context(workspace_root: "/workspace/concurrent-tasks-unless-fail")
+  let packages = [
+    own standard_package,
+    make_source_package("app", text: bad_concurrent),
+  ]
+  let outcome = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
+  let app_diags = list_package_diagnostics(outcome.reported, package: "app").filter(fn(item) { item.code is Prover(_) })
+  testing.expect_codes(app_diags, expected: [diagnostic.Code.Prover(diagnostic.ProverCode.CapabilityCondition)])
+  let _ = own store.close()
+}
+
+test "quantifier with diverging Never branch preserves guards without Z3 sort error"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let diverging_quant = """
+    fn stop() -> Never
+      uses RunForever
+    {
+      while true {
+      }
+    }
+
+    public fn probe(count: Int64) -> Bool
+      uses RunForever
+      requires count >= 2
+      ensures result
+    {
+      forall index in 0..count => if index == 0 {
+        false
+      } else if index == 1 {
+        stop()
+      } else {
+        true
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "quantifier-diverging-never-guard",
+    diverging_quant,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+}
+
+test "impl omitting trait callback contract inherits it"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let inherited_cb = """
+    public trait Chooses {
+      fn choose(self, count: Int64, pick: (fn(limit: Int64) -> Int64 requires limit > 0 ensures result < limit)) -> Int64
+        requires count > 0
+        ensures result < count
+    }
+
+    public type Picker()
+
+    impl Chooses for Picker {
+      fn choose(self, count: Int64, pick: fn(Int64) -> Int64) -> Int64 {
+        pick(count)
+      }
+    }
+
+    """
+  expect_app_prover_codes("impl-inherits-callback-contract", inherited_cb, expected: [])
+}
+
+test "chained calls and let bindings stay linear in rendered query size"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let chained_source = """
+    fn mix(a: Int64, b: Int64) -> Int64
+      requires a >= 0 && b >= 0
+      ensures result >= 0
+    {
+      let _ = b
+      a
+    }
+
+    public fn chain(x0: Int64) -> Int64
+      requires x0 >= 0
+      ensures result >= 0
+    {
+      let x1 = mix(x0, x0)
+      let x2 = mix(x1, x1)
+      let x3 = mix(x2, x2)
+      let x4 = mix(x3, x3)
+      let x5 = mix(x4, x4)
+      let x6 = mix(x5, x5)
+      let x7 = mix(x6, x6)
+      let x8 = mix(x7, x7)
+      let x9 = mix(x8, x8)
+      let x10 = mix(x9, x9)
+      let x11 = mix(x10, x10)
+      let x12 = mix(x11, x11)
+      let x13 = mix(x12, x12)
+      let x14 = mix(x13, x13)
+      let x15 = mix(x14, x14)
+      let x16 = mix(x15, x15)
+      let x17 = mix(x16, x16)
+      let x18 = mix(x17, x17)
+      let x19 = mix(x18, x18)
+      let x20 = mix(x19, x19)
+      let x21 = mix(x20, x20)
+      let x22 = mix(x21, x21)
+      let x23 = mix(x22, x22)
+      let x24 = mix(x23, x23)
+      let x25 = mix(x24, x24)
+      let x26 = mix(x25, x25)
+      let x27 = mix(x26, x26)
+      let x28 = mix(x27, x27)
+      let x29 = mix(x28, x28)
+      mix(x29, x29)
+    }
+
+    """
+  expect_app_prover_codes("chained-calls-linear-query", chained_source, expected: [])
+}
+
+test "impl method inherits trait cost bound"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let bad_impl_cost = """
+    public type Tree =
+      | Leaf
+      | indirect Node(left: Tree, right: Tree)
+
+    public trait Quiet {
+      fn run(self)
+        cost allocations == 0
+    }
+
+    public type Worker()
+
+    impl Quiet for Worker {
+      fn run(self) {
+        let _ = Tree.Node(left: Tree.Leaf, right: Tree.Leaf)
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "impl-inherits-trait-cost",
+    bad_impl_cost,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Cost)],
+  )
+}
+
+test "allocating lambda is rejected under zero allocated bytes bound"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let bad_alloc_bytes = """
+    type Tree =
+      | Leaf
+      | indirect Node(left: Tree, right: Tree)
+
+    fn apply(value: Int64, change: (fn(Int64) -> Int64 uses generic Granted)) -> Int64
+      uses generic Granted
+      cost allocations <= allocations(change)
+      cost allocated_bytes <= allocated_bytes(change)
+    {
+      change(value)
+    }
+
+    public fn f(value: Int64) -> Int64
+      cost allocated_bytes <= 0
+    {
+      apply(value, change: fn(inner) {
+        let _ = Tree.Node(left: Tree.Leaf, right: Tree.Leaf)
+        inner
+      })
+    }
+
+    """
+  expect_app_prover_codes(
+    "lambda-allocates-zero-bytes-rejected",
+    bad_alloc_bytes,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Cost)],
+  )
+}
+
+test "unfinished impl of a trait with a law proves with hole and no leaks"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    public trait Combine {
+      fn empty() -> Self
+      fn combine(self, other: Self) -> Self
+      fn unused(self) -> Self
+      fn value_of(self) -> Int64
+
+      law left_identity(value: Self) {
+        Self.empty().combine(value).value_of() == value.value_of()
+      }
+    }
+
+    type Maximum(value: Int64)
+
+    impl Combine for Maximum {
+      fn empty() -> Maximum {
+        Maximum(value: 0)
+      }
+
+      fn combine(self, other: Maximum) -> Maximum {
+        if self.value >= other.value { self } else { other }
+      }
+
+      fn unused(self) -> Maximum {
+        todo
+      }
+
+      fn value_of(self) -> Int64 {
+        self.value
+      }
+    }
+
+    public fn identity_holds[Item: Combine](value: Item) -> Bool
+      ensures result
+    {
+      Item.empty().combine(value).value_of() == value.value_of()
+    }
+
+    """
+  expect_app_prover_codes(
+    "unfinished-impl-law-leak-repro",
+    source,
+    expected: [],
+  )
+}
+
+test "provide whose implementation uses nothing hides capability calls from caller"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    public capability Fetch {
+      fn get() -> Int64
+    }
+
+    type LocalFetch()
+
+    impl capability Fetch for LocalFetch {
+      fn get(self) -> Int64 {
+        42
+      }
+    }
+
+    public fn caller() -> Int64
+      uses Fetch
+      cost calls(Fetch.get) == 1
+    {
+      let outer = Fetch.get()
+      let inner = provide LocalFetch() {
+        Fetch.get()
+      }
+      if outer == inner { outer } else { outer }
+    }
+
+    """
+  expect_app_prover_codes("provide-hides-capability-calls", source, expected: [])
+}
+
+test "loop cost clause around two recursive calls does not prove linear time"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    public fn explode(n: UInt64) -> UInt64
+      decreases n
+      cost time O(n)
+    {
+      if n == 0 {
+        return 1
+      }
+      var total: UInt64 = 0
+      var first: UInt64 = 0
+      while first < 1
+        invariant first <= 1
+        decreases 1 - first
+        cost time O(first * n)
+      {
+        total = explode(n - 1)
+        first += 1
+      }
+      var second: UInt64 = 0
+      while second < 1
+        invariant second <= 1
+        decreases 1 - second
+        cost time O(second * n)
+      {
+        total = explode(n - 1)
+        second += 1
+      }
+      total
+    }
+
+    """
+  expect_app_prover_codes(
+    "loop-around-two-recursive-calls-rejected",
+    source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Cost)],
+  )
+}
+
+test "quantifier over empty range does not leak inner facts to outer path"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    fn hang() -> Bool
+      uses RunForever
+      ensures false
+    {
+      while true {}
+    }
+
+    public fn f(x: Int64) -> Int64
+      uses RunForever
+      ensures result <= 0
+    {
+      if x > 0 {
+        let _ = exists _ in 0..0 => hang()
+      }
+      x
+    }
+
+    """
+  expect_app_prover_codes(
+    "empty-range-quantifier-no-leak",
+    source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+}
+
+test "lambda modifying capture reads unknown value and must preserve invariant"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    type Positive(value: Int64)
+      invariant value > 0
+
+    fn invoke(action: (fn() modifies captures uses generic Granted))
+      uses generic Granted
+    {
+      action()
+    }
+
+    public fn bad_capture() {
+      var counter = Positive(value: 5)
+      invoke(fn() modifies counter {
+        counter = Positive(value: 0)
+      })
+    }
+
+    """
+  expect_app_prover_codes(
+    "lambda-modified-capture-invariant",
+    source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Invariant)],
+  )
+}
+
+test "match mut binding of alternatives writes back to matched variant"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    public type Side =
+      | Left(value: Int64)
+      | Right(value: Int64)
+
+    public fn set_five(side: Side) -> Side
+      requires side is Left(_)
+      ensures result is Left(v) && v == 5
+    {
+      var current = side
+      match mut current {
+        Left(value) | Right(value) => {
+          value = 5
+        }
+      }
+      current
+    }
+
+    """
+  expect_app_prover_codes("match-mut-alternatives", source, expected: [])
+}
+
+test "trait postcondition on lent mut return is checked in impl"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    trait Slotted {
+      fn count(self) -> Int64
+
+      fn slot(mut self) -> mut Int64
+        ensures result == old(self.count()) + 1
+        ensures self.count() == final(result)
+    }
+
+    type Counter(count: Int64)
+
+    impl Slotted for Counter {
+      fn count(self) -> Int64
+        ensures result == self.count
+      {
+        self.count
+      }
+
+      fn slot(mut self) -> mut Int64 {
+        mut self.count
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "trait-clause-on-lent-mut-return",
+    source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+}
+
+test "two-argument functional lambda with wildcard keeps CallbackEnsures"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let source = """
+    public fn run_two(keep: fn(Int64, Int64) -> Bool) -> Int64
+      ensures keep.ensures(1, result, true)
+    {
+      if keep(1, 5) { 5 } else { 5 }
+    }
+
+    public fn caller() -> Int64
+      ensures result > 0
+    {
+      run_two(fn(_, value) { value > 0 })
+    }
+
+    """
+  expect_app_prover_codes(
+    "two-arg-wildcard-lambda-ensures",
+    source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+}
+
+test "a decreasing integer parameter cannot replace a constant measure"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let program = """
+    public fn countdown(n: UInt64) -> UInt64
+      decreases 0
+    {
+      if n == 0 { 0 } else { countdown(n - 1) }
+    }
+
+    """
+  expect_app_prover_codes("parameter-decrease", program, expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Termination)])
+}
+
+test "a weak measure and an unchanged parameter cannot prove termination"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let program = """
+    public fn repeat(n: UInt64) -> UInt64
+      decreases n
+    {
+      repeat(n)
+    }
+
+    """
+  expect_app_prover_codes("unchanged-parameter", program, expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Termination)])
+}
+
+test "a function without decreases proves termination by parameter decrease"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let program = """
+    public fn countdown(n: UInt64) -> UInt64 {
+      if n == 0 { 0 } else { countdown(n - 1) }
+    }
+
+    """
+  expect_app_prover_codes("implicit-parameter-decrease", program, expected: [])
+}
+
+test "a mixed cycle compares the declared measure with the other function's integer parameter"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let program = """
+    public fn even_down(n: UInt64) -> UInt64
+      decreases n
+    {
+      if n == 0 { 0 } else { odd_down(n - 1) }
+    }
+
+    public fn odd_down(n: UInt64) -> UInt64 {
+      if n == 0 { 1 } else { even_down(n - 1) }
+    }
+
+    """
+  expect_app_prover_codes("mixed-group-parameter-decrease", program, expected: [])
+}
+
+fn prepare_app_proof(app_source: String) -> PreparedProof
+  uses Panic, RunForever
+{
+  prepare_target_proof(
+    [make_minimal_runnable_standard_package(), make_source_package("app", text: app_source)],
+    target: "app",
+  )
+}
+
+fn list_app_comparisons(analysis: ProofAnalysis, full_name: String) -> List[prover_core.ComparisonQuery]
+  uses Panic, RunForever
+{
+  for definition_id in analysis.definition_ids() {
+    if analysis.declaration_table().show(definition_id) == full_name {
+      let definition_proof = prover_core.prove(analysis.lower_definition(definition_id))
+      return own definition_proof.outcome.comparisons
+    }
+  }
+  Panic.crash("missing definition ${full_name}")
+}
+
+test "mutual recursion on a subterm needs no solver comparisons in either function"
+  uses Environment, Panic, RunForever
+{
+  let program = """
+    public type Chain =
+      | End
+      | indirect Link(next: Chain)
+
+    public fn even(chain: own Chain) -> Bool {
+      match own chain {
+        End => true
+        Link(next) => odd(own next)
+      }
+    }
+
+    public fn odd(chain: own Chain) -> Bool {
+      !even(own chain)
+    }
+
+    """
+  let prepared = prepare_app_proof(program)
+  let analysis = analyze_prepared_proof(prepared, report_progress: fn(_) {}).expect("analyze app proof")
+  for name in ["app.even", "app.odd"] {
+    let comparisons = list_app_comparisons(analysis, full_name: name)
+    if !comparisons.is_empty() {
+      Panic.crash("expected no comparisons for ${name}, got ${comparisons.length()}")
+    }
+  }
+}
+
+test "an integer descent without a declared measure still emits parameter comparisons"
+  uses Environment, Panic, RunForever
+{
+  let program = """
+    public fn countdown(n: UInt64) -> UInt64 {
+      if n == 0 { 0 } else { countdown(n - 1) }
+    }
+
+    """
+  let prepared = prepare_app_proof(program)
+  let analysis = analyze_prepared_proof(prepared, report_progress: fn(_) {}).expect("analyze app proof")
+  let comparisons = list_app_comparisons(analysis, full_name: "app.countdown")
+  if !comparisons.any(fn(entry) {
+    let arc = entry.comparison.arc
+    arc.source is ParameterValue(0) && arc.target is ParameterValue(0) && arc.is_strict
+  }) {
+    Panic.crash("expected a strict decrease of parameter 0 among ${comparisons.length()} comparisons")
+  }
+}
+
+test "a function with explicit decreases emits only measure comparisons"
+  uses Environment, Panic, RunForever
+{
+  let program = """
+    public fn countdown(n: UInt64, other: UInt64) -> UInt64
+      decreases n
+    {
+      if n == 0 { other } else { countdown(n - 1, other) }
+    }
+
+    """
+  let prepared = prepare_app_proof(program)
+  let analysis = analyze_prepared_proof(prepared, report_progress: fn(_) {}).expect("analyze app proof")
+  let comparisons = list_app_comparisons(analysis, full_name: "app.countdown")
+  if comparisons.is_empty() {
+    Panic.crash("expected measure comparison queries for countdown")
+  }
+  for entry in comparisons {
+    if !(entry.comparison.arc.source is Measure(_)) || !(entry.comparison.arc.target is Measure(_)) {
+      Panic.crash("expected only Measure comparisons when decreases is declared")
+    }
+  }
+}
+
+test "a recursive call on a subterm cannot replace a constant measure"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let program = """
+    public type Countdown =
+      | Done
+      | indirect Step(next: Countdown)
+
+    public fn finished(value: own Countdown) -> Bool
+      decreases 0
+    {
+      match own value {
+        Done => true
+        Step(next) => finished(own next)
+      }
+    }
+
+    """
+  expect_app_prover_codes("constant-structural-measure", program, expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Termination)])
+}
+
+test "an unmeasured peer cannot restore a measured function's parameter sizes"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let program = """
+    public fn even_down(n: UInt64) -> UInt64
+      decreases 0
+    {
+      if n == 0 { 0 } else { odd_down(n - 1) }
+    }
+
+    public fn odd_down(n: UInt64) -> UInt64 {
+      if n == 0 { 1 } else { even_down(n - 1) }
+    }
+
+    """
+  let termination = diagnostic.Code.Prover(diagnostic.ProverCode.Termination)
+  expect_app_prover_codes("mixed-constant-measure", program, expected: [termination, termination])
+}
+
+test "a proof loaded after ownership excludes unreachable loop writes"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn unchanged(value: mut Int64)
+      ensures value == old(value)
+    {
+      while false
+        decreases 0
+      {
+        value = 1
+      }
+    }
+
+    """
+  expect_warm_proof("warm-loop-writes", app_source)
+}
+
+test "a proof loaded after ownership resolves a reborrow before reading its source"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn update(value: mut Int64) {
+      let outer = mut value
+      let inner = mut outer
+      inner = 5
+      proof {
+        assert value == 5
+      }
+    }
+
+    """
+  expect_warm_proof("warm-reborrow", app_source)
+}
+
+fn expect_warm_proof(workspace: String, app_source: String)
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let packages = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: app_source),
+  ]
+  let database_context = make_database_context(workspace_root: "/workspace/${workspace}")
+  let _ = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
+  let proved = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
+  testing.expect_no_diagnostics(list_package_diagnostics(proved.reported, package: "app"))
+  let _ = own store.close()
+}
+
+test "only unproven laws split into constructor cases"
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let program = """
+    trait Ranked {
+      fn rank(self) -> Int64
+
+      law comparable(first: Self, second: Self) {
+        first.rank() <= second.rank() || second.rank() < first.rank()
+      }
+
+      law increasing(first: Self, second: Self) {
+        first.rank() < second.rank()
+      }
+    }
+
+    type Entry = Empty | Item(value: Int64)
+
+    impl Ranked for Entry {
+      fn rank(self) -> Int64 {
+        0
+      }
+    }
+    """
+  let prepared = prepare_app_proof(program)
+  let analysis = analyze_prepared_proof(prepared, report_progress: fn(_) {}).expect("analyze app proof")
+  let solver_instance = solver.create()
+  var cases: List[String] = []
+  for definition_id in analysis.definition_ids() {
+    let states = provide solver_instance {
+      prover_core.list_definition_proof_states(fn(selection) { analysis.lower_definition(definition_id, selection) })
+    }.expect("solve trait laws")
+    for state in states {
+      if state.site is Proves(obligation: LawMayFail(law_name, case, ..), ..) {
+        let variant = match case {
+          None => "general"
+          Some(label) => label.variant.copy()
+        }
+        mut cases.push("${law_name} ${variant} ${state.is_proven}")
+      }
+    }
+  }
+  solver.stop(solver_instance)
+  testing.expect_strings(
+    "law cases",
+    expected: ["comparable general true", "increasing Empty false", "increasing Item false"],
+    actual: cases,
+  )
+}

@@ -1,0 +1,291 @@
+use codegen.convention
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use mir.mir
+use support.language
+use type_checker.names
+use type_checker.types
+
+type EvidenceEntry(capability_definition: names.DefinitionId, operand: lowered.Operand)
+
+type Evidence(
+  entries: List[EvidenceEntry],
+  enclosing: List[List[EvidenceEntry]],
+  self_place: Option[lowered.Place],
+)
+
+fn create_evidence(entries: own List[EvidenceEntry]) -> Evidence {
+  Evidence(entries: own entries, enclosing: [], self_place: None)
+}
+
+fn Evidence.start_provide(mut self, provided: own List[EvidenceEntry]) {
+  mut self.enclosing.push(self.entries.copy())
+  var entries = own provided
+  mut entries.append(self.entries.copy())
+  self.entries = own entries
+}
+
+fn Evidence.end_provide(mut self)
+  uses Panic
+{
+  match mut self.enclosing.pop() {
+    Some(enclosing) => self.entries = own enclosing
+    None => Panic.crash("Lower: the end of a provide that did not start")
+  }
+}
+
+type LocalBinding =
+  | At(place: lowered.Place)
+  | Through(pointer: lowered.Place)
+
+fn LocalBinding.place(self) -> lowered.Place {
+  match self {
+    At(place) => place.copy()
+    Through(pointer) => lowered.project(pointer, projection: lowered.Projection.Deref)
+  }
+}
+
+type ResultSlot =
+  | Through(local: UInt64)
+  | ReturnedIn(local: UInt64)
+  | Into(place: lowered.Place)
+  | NoResult
+
+type MirFrame(
+  code: CodeInfo,
+  body: mir.GraphBody,
+  places: Map[UInt64, LocalBinding],
+  result: ResultSlot,
+  returned: List[UInt64],
+)
+
+type BodyLowering(
+  frame: MirFrame,
+  regions: List[Region],
+  loops: List[LoopTarget],
+  tasks: List[TaskState],
+  evidence: Evidence,
+  cleanups: Cleanups,
+)
+
+fn enter_body(frame: own MirFrame, evidence: own Evidence, cleanups: own Cleanups) -> BodyLowering {
+  BodyLowering(frame: own frame, regions: [], loops: [], tasks: [], evidence: own evidence, cleanups: own cleanups)
+}
+
+type AllocatedParameter(arrives: Option[UInt64], place: lowered.Place)
+
+fn make_item_builder(
+  item: lowered.Item,
+  definition: names.DefinitionId,
+  source_definition: Option[names.DefinitionId],
+) -> lowered.Builder {
+  let site = source_definition.map(fn(definition_id) {
+    lowered.Site(
+      definition: definition,
+      source_definition: definition_id,
+      position: lowered.SitePosition.Definition,
+    )
+  })
+  lowered.Builder.create(item, site)
+}
+
+fn allocate_local_place(
+  builder: mut lowered.Builder,
+  lowered_type: own lowered.Type,
+  name: Option[String] = None,
+) -> lowered.Place {
+  lowered.make_local_place(mut builder.allocate_local(own lowered_type, name))
+}
+
+fn ground_in_code(
+  context: LoweringContext,
+  code: CodeInfo,
+  type_value: types.Type,
+) -> ground.Type
+  uses Panic, RunForever
+{
+  ground_type_in(context, code.substitution, type_value)
+}
+
+fn allocate_parameter(
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  in_scope: Bool = true,
+  name: Option[view String] = None,
+  mode: language.Mode,
+  type_value: ground.Type,
+) -> AllocatedParameter
+  uses Panic, RunForever
+{
+  let classified = convention.classify_parameter(mut layout_env, mode, type_value)
+  match classified {
+    None => AllocatedParameter(
+      arrives: None,
+      place: mut cleanups.allocate_temporary(mut builder, type_value),
+    )
+    Some(passed_type) => {
+      let arrives = mut builder.allocate_local(passed_type.copy(), name)
+      let place = if passed_type is Pointer(..) {
+        lowered.make_deref_place(arrives)
+      } else {
+        lowered.make_local_place(arrives)
+      }
+      if in_scope && mode is Own {
+        mut cleanups.own_in_scope(place)
+      }
+      AllocatedParameter(arrives: Some(arrives), place: own place)
+    }
+  }
+}
+
+fn list_evidence_parameters(
+  evidence: mut List[EvidenceEntry],
+  builder: mut lowered.Builder,
+  capabilities: List[names.DefinitionId],
+) -> List[UInt64] {
+  var locals: List[UInt64] = List.with_capacity(capabilities.length())
+  var entries: List[EvidenceEntry] = List.with_capacity(capabilities.length())
+  for capability_definition in capabilities {
+    let local = mut builder.allocate_local(convention.evidence())
+    mut locals.push(local)
+    mut entries.push(
+      EvidenceEntry(
+        capability_definition,
+        operand: lowered.make_local_copy(local),
+      ),
+    )
+  }
+  evidence = own entries
+  locals
+}
+
+fn look_up_capabilities(
+  builder: mut lowered.Builder,
+  table: lowered.Operand,
+  capabilities: List[names.DefinitionId],
+) -> List[EvidenceEntry]
+  uses Panic
+{
+  var entries: List[EvidenceEntry] = List.with_capacity(capabilities.length())
+  for capability_definition in capabilities {
+    let evidence_local = mut builder.allocate_local(convention.evidence())
+    mut builder.call_intrinsic(
+      lowered.Intrinsic.CapabilityFind,
+      [table.copy(), lowered.Operand.Constant(constant: lowered.Constant.Capability(capability_definition))],
+      output: Some(lowered.make_local_place(evidence_local)),
+    )
+    mut entries.push(
+      EvidenceEntry(
+        capability_definition,
+        operand: lowered.make_local_copy(evidence_local),
+      ),
+    )
+  }
+  entries
+}
+
+fn find_evidence_entry(
+  entries: List[EvidenceEntry],
+  capability_definition: names.DefinitionId,
+) -> Option[lowered.Operand] {
+  for entry in entries {
+    if entry.capability_definition == capability_definition {
+      return Some(entry.operand.copy())
+    }
+  }
+  None
+}
+
+fn find_panic_trace(evidence: List[EvidenceEntry]) -> Option[lowered.Operand] {
+  find_evidence_entry(evidence, panic_capability())
+}
+
+fn make_result_slot(builder: mut lowered.Builder, call_result: convention.CallResult) -> ResultSlot {
+  match call_result {
+    ThroughPointer(pointer_type) =>
+      ResultSlot.Through(local: mut builder.allocate_local(pointer_type.copy()))
+    Returned(type_value) =>
+      ResultSlot.ReturnedIn(local: mut builder.allocate_local(type_value.copy()))
+    Nothing => ResultSlot.NoResult
+  }
+}
+
+fn find_result_place(result_slot: ResultSlot) -> Option[lowered.Place] {
+  match result_slot {
+    Through(pointer) => Some(lowered.make_deref_place(pointer))
+    ReturnedIn(local) => Some(lowered.make_local_place(local))
+    Into(place) => Some(place.copy())
+    NoResult => None
+  }
+}
+
+fn make_return_terminator(result_slot: ResultSlot) -> lowered.Terminator {
+  match result_slot {
+    ReturnedIn(local) => lowered.Terminator.Return(
+      value: Some(lowered.make_local_copy(local)),
+    )
+    Through(_) | Into(_) | NoResult => lowered.Terminator.Return(value: None)
+  }
+}
+
+fn finish_function(
+  cleanups: Cleanups,
+  result_slot: ResultSlot,
+  builder: mut lowered.Builder,
+  returns: Bool = true,
+  first: own List[UInt64],
+  rest: own List[UInt64],
+) -> lowered.Prototype
+  uses Panic
+{
+  cleanups.finish(mut builder)
+  if returns {
+    mut builder.finish(make_return_terminator(result_slot))
+  } else {
+    mut builder.finish(lowered.Terminator.Unreachable)
+  }
+  var parameters = own first
+  if result_slot is Through(pointer) {
+    mut parameters.push(pointer)
+  }
+  for local in own rest {
+    mut parameters.push(local)
+  }
+  let result_type = match result_slot {
+    ReturnedIn(local) => Some(builder.lookup_local_type(local).copy())
+    Through(_) | Into(_) | NoResult => None
+  }
+  lowered.Prototype(parameters: own parameters, result: own result_type, returns: returns)
+}
+
+fn finish_item(
+  cleanups: Cleanups,
+  result_slot: ResultSlot,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  returns: Bool = true,
+  rest: own List[UInt64],
+) -> lowered.Definition
+  uses Panic, RunForever
+{
+  let prototype = finish_function(cleanups, result_slot, mut builder, returns, first: [], rest: own rest)
+  mut builder.build(mut layout_env, prototype)
+}
+
+fn emit_unreachable_block(builder: mut lowered.Builder)
+  uses Panic
+{
+  mut builder.finish(lowered.Terminator.Unreachable)
+  mut builder.start(mut builder.allocate_block())
+}
+
+fn require_equal_lengths(first: UInt64, second: UInt64)
+  ensures first == second
+  uses Panic
+{
+  if first != second {
+    Panic.crash("Lower: parallel lists of ${first} and ${second} entries")
+  }
+}
