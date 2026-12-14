@@ -65,6 +65,61 @@ type ExpectedCallback(
   callee_parameters: List[core.ContractParameter],
 )
 
+type ModifiedCapture(
+  local: core.Local,
+  value_type: types.Type,
+  before: logic.Term,
+  output: logic.BoundVariable,
+)
+
+type CaptureEffect(captures: List[ModifiedCapture], invocation: Formula)
+
+fn assume_capture_effects(
+  arena: mut logic.Arena, path: mut Path, call: core.Call, effects: Map[UInt64, CaptureEffect],
+)
+  uses Panic, RunForever
+{
+  if effects.is_empty() {
+    return
+  }
+  var writers: Map[core.Local, List[UInt64]] = Map.with_capacity(effects.length())
+  for position, argument in call.arguments.enumerate() {
+    for place in argument.value.list_modified_captures() {
+      if place.root is Local(local, ..) {
+        mut writers.get_or_insert(local.copy(), default: []).push(position)
+      }
+    }
+  }
+  var groups: Map[List[UInt64], List[core.Local]] = Map.with_capacity(writers.length())
+  for local, positions in writers {
+    mut groups.get_or_insert(positions.copy(), default: []).push(local.copy())
+  }
+  for positions, locals in groups {
+    let Some(store) = path.view_store() else { return }
+    var alternatives: List[logic.Term] = []
+    for position in positions {
+      let Some(effect) = effects.get(position) else { return }
+      var last = effect.invocation.copy()
+      var unchanged = logic.true_term()
+      for capture in effect.captures {
+        if !locals.contains(capture.local) {
+          continue
+        }
+        let Some(after) = store.read_local(capture.local) else { return }
+        let preserved = logic.equal(mut arena, left: after.term, right: capture.before)
+        unchanged = logic.and(mut arena, left: unchanged, right: preserved)
+        let output = mut arena.symbol_term(capture.output.symbol)
+        mut last.facts.push(logic.equal(mut arena, left: after.term, right: output))
+      }
+      if alternatives.is_empty() {
+        mut alternatives.push(unchanged)
+      }
+      mut alternatives.push(last.close(mut arena).term)
+    }
+    mut path.assume(logic.disjunction(mut arena, alternatives))
+  }
+}
+
 type LambdaTransition(
   variables: List[logic.BoundVariable],
   outputs: List[encoding.TypedTerm],
@@ -177,7 +232,8 @@ fn collect_transition_facts(
 
 fn LambdaTransition.assume_summary(
   self, symbols: mut SymbolTable, path: mut Path, body_commands: List[ir.Command], symbols_before_lambda: UInt64,
-)
+  captures: List[ModifiedCapture],
+) -> Option[CaptureEffect]
   uses Panic, RunForever
 {
   var raw_facts: List[logic.Term] = []
@@ -186,6 +242,9 @@ fn LambdaTransition.assume_summary(
   var mapped_symbols: Set[logic.Symbol] = Set.with_capacity(self.variables.length())
   for variable in self.variables {
     mut mapped_symbols.insert(variable.symbol)
+  }
+  for capture in captures {
+    mut mapped_symbols.insert(capture.output.symbol)
   }
   var reachable_symbols = mapped_symbols.copy()
   var fact_constants: List[List[logic.Symbol]] = List.with_capacity(raw_facts.length())
@@ -217,35 +276,31 @@ fn LambdaTransition.assume_summary(
     }
   }
   var connected_facts: List[logic.Term] = []
+  var existential_vars = captures.map(fn(capture) { capture.output.copy() })
   for index, fact in raw_facts.enumerate() {
     if index < selected.length() && selected[index] {
       mut connected_facts.push(fact)
-    }
-  }
-  if connected_facts.is_empty() {
-    return
-  }
-  var existential_vars: List[logic.BoundVariable] = []
-  var existential_seen: Set[logic.Symbol] = Set.with_capacity(4)
-  for fact in connected_facts {
-    for constant in logic.list_free_constants(symbols.arena, fact) {
-      if constant.index >= symbols_before_lambda
-        && !mapped_symbols.contains(constant)
-        && mut existential_seen.insert_new(constant)
-      {
-        let existential_sort_opt = match symbols.declared.get(constant) {
-          Some(signature) if signature.inputs.is_empty() => Some(signature.output)
-          _ => None
-        }
-        if existential_sort_opt is Some(existential_sort) {
-          mut existential_vars.push(logic.BoundVariable(symbol: constant, sort: existential_sort))
+      for symbol in fact_constants[index] {
+        if symbol.index >= symbols_before_lambda && mut mapped_symbols.insert_new(symbol)
+          && symbols.declared.get(symbol) is Some(signature) && signature.inputs.is_empty()
+        {
+          mut existential_vars.push(logic.BoundVariable(symbol, sort: signature.output))
         }
       }
     }
   }
-  let conclusion = Formula(term: logic.true_term(), existentials: own existential_vars, facts: own connected_facts).close(mut symbols.arena)
+  if connected_facts.is_empty() {
+    return None
+  }
+  var invocation = Formula(term: logic.true_term(), existentials: own existential_vars, facts: own connected_facts)
+  let conclusion = invocation.close(mut symbols.arena)
   let summary = logic.implies(mut symbols.arena, premise: self.relation, conclusion: conclusion.term)
   mut path.assume(logic.make_forall(mut symbols.arena, variables: self.variables.copy(), body: summary, trigger: [self.relation]))
+  if captures.is_empty() {
+    return None
+  }
+  mut invocation.existentials.append_items(self.variables)
+  Some(CaptureEffect(captures: captures.copy(), own invocation))
 }
 
 fn split_conjunction_atoms(arena: logic.Arena, term: logic.Term, atoms: mut List[logic.Term])
@@ -500,30 +555,39 @@ fn verify_lambda_body(
   expected_base_valuation: Valuation = Valuation.empty(),
   lambda_term: Option[logic.Term] = None,
   lambda_value_type: Option[types.Type] = None,
-)
+) -> Option[CaptureEffect]
   uses Panic, RunForever
 {
   if !path.is_live() {
-    return
+    return None
   }
   let symbols_before_lambda = symbols.arena.symbol_count()
-  let Some(forked_branch) = path.fork_branch() else { return }
+  let Some(forked_branch) = path.fork_branch() else { return None }
   var branch_path = own forked_branch
   let lambda_allowed = match lambda_type {
     Some(ft) => AllowedCapabilities.from_uses(ft.uses)
     None => AllowedCapabilities.none()
   }
-  var modified_captures: List[(core.Local, types.Type)] = []
+  var modified_captures: List[ModifiedCapture] = []
   for capture in lambda_captures {
     if capture.is_modified {
       let capture_type = substitute_type(body_spec.scope, model.interface_table, capture.value_type)
+      let Some(store) = path.view_store() else { return None }
+      let Some(before) = store.read_local(capture.local) else {
+        Panic.crash("Prover: missing modified capture at lambda creation")
+      }
+      let sort = encoding.sort_of(mut symbols.arena, capture_type)
+      let symbol = mut symbols.make_fresh_symbol("lambda.capture.post")
+      mut symbols.declare_constant(symbol, sort)
       let capture_label = "lambda.capture.${capture.local.name().unwrap_or("var")}"
       let fresh_capture = arrive_valid(
         mut symbols, mut axioms, mut branch_path, model,
         scope: body_spec.scope, label: capture_label, value_type: capture_type,
       )
       mut branch_path.bind_local(capture.local, value_type: capture_type, term: fresh_capture)
-      mut modified_captures.push((capture.local.copy(), own capture_type))
+      mut modified_captures.push(ModifiedCapture(
+        local: capture.local.copy(), value_type: own capture_type, before: before.term, output: logic.BoundVariable(symbol, sort),
+      ))
     }
   }
   var param_typed: List[encoding.TypedTerm] = List.with_capacity(lambda_parameters.length())
@@ -555,7 +619,7 @@ fn verify_lambda_body(
       promise = Some(own bound.post)
     }
   }
-  let Some(viewed_store) = branch_path.view_store() else { return }
+  let Some(viewed_store) = branch_path.view_store() else { return None }
   let lambda_entry = viewed_store.valuation.copy()
   let entry_ledger = viewed_store.ledger.copy()
   branch_path.tracks_costs = branch_path.tracks_costs
@@ -570,7 +634,7 @@ fn verify_lambda_body(
     substitution: types.combine_substitutions(body_spec.scope.substitution, right: callback_scope.substitution),
     bounds: body_spec.scope.bounds.copy(),
   )
-  let transition = if modified_captures.is_empty() && lambda_type is Some(ft) && lambda_term is Some(callee) {
+  let transition = if lambda_type is Some(ft) && lambda_term is Some(callee) {
     lambda_transition(mut symbols, ft, callee, inputs: param_typed)
   } else {
     None
@@ -659,14 +723,15 @@ fn verify_lambda_body(
       }
       assume_callback_cost_upper(mut symbols, mut path, metric, fn_type, fn_term, upper_bound: upper)
     }
-    if inner_spec.returns is LambdaReturn(transition: Some(summary), ..)
+    if inner_spec.returns is LambdaReturn(transition: Some(summary), modified_captures: captures, ..)
       && commands_before_body <= branch_path.commands.length()
     {
-      summary.assume_summary(
-        mut symbols, mut path, branch_path.commands[commands_before_body..].copy(), symbols_before_lambda,
+      return summary.assume_summary(
+        mut symbols, mut path, branch_path.commands[commands_before_body..].copy(), symbols_before_lambda, captures,
       )
     }
   }
+  None
 }
 
 fn evaluate_single_argument(
@@ -1041,9 +1106,10 @@ fn check_call_function_arguments(
   path: mut Path, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, clauses: List[(names.DefinitionId, types.Substitution)],
   call_origin: core.Origin, call: core.Call, param_typed: List[encoding.TypedTerm], call_location: diagnostics.Location,
-)
+) -> Map[UInt64, CaptureEffect]
   uses Panic, RunForever
 {
+  var effects: Map[UInt64, CaptureEffect] = Map.with_capacity(0)
   for position, argument in call.arguments.enumerate() {
     let (expected_callback_opt, callback_scope, callee_val) = match find_expected_callback_entry(model.core_table, body_spec.scope, clauses, position, arg_count: param_typed.length()) {
       Some(expected) => (
@@ -1085,13 +1151,15 @@ fn check_call_function_arguments(
           _ => None
         }
         let arg_term_opt = if position < param_typed.length() { Some(param_typed[position].term) } else { None }
-        verify_lambda_body(
+        if verify_lambda_body(
           mut symbols, mut axioms, mut path, model,
           body_spec, lambda_origin: lambda_expr.origin, lambda_parameters: parameters, lambda_captures: captures, lambda_body: body,
           expected_callback: expected_callback_opt, callback_scope: callback_scope,
           lambda_type: lambda_ft, expected_base_valuation: callee_val,
           lambda_term: arg_term_opt, lambda_value_type: Some(own resolved_lambda_type),
-        )
+        ) is Some(effect) {
+          mut effects.insert(position, value: own effect)
+        }
       }
       Some(fn_expr) if fn_expr.kind is FunctionValue(function: fn_id, ..) => {
         let expected_cb = match expected_callback_opt {
@@ -1157,6 +1225,7 @@ fn check_call_function_arguments(
       }
     }
   }
+  effects
 }
 
 fn havoc_mut_field_parts(
@@ -1359,7 +1428,7 @@ fn verify_direct_call(
     caller_scope: body_spec.scope, recursion: body_spec.recursion,
     origin: call_origin, callee: resolved.callee, clauses: resolved.clauses, parameter_terms: evaluated.param_typed,
   )
-  check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: resolved.clauses, call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
+  let effects = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: resolved.clauses, call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
   let modifies_opt = interface.find_signature(model.interface_table, resolved.callee).map(fn(sig) { sig.modifies.copy() })
   let post_param_typed = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, call: call, evaluated: evaluated, modifies_opt: modifies_opt)
   let is_pure = !call_writes(call, evaluated.param_types) && !has_effectful_capability(resolved.uses)
@@ -1446,6 +1515,7 @@ fn verify_direct_call(
     )
   }
   commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, post_params: post_param_typed)
+  assume_capture_effects(mut symbols.arena, mut path, call, effects)
   var amortized_mut_indices: List[UInt64] = []
   var amortized_own_indices: List[UInt64] = []
   if body_spec.returns.return_costs().any(fn(cost) { cost.clause.is_amortized }) {
@@ -1547,7 +1617,7 @@ fn verify_indirect_call(
     call.callee.uses,
   )
   check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: [], param_typed: evaluated.param_typed, uses_set: substituted_uses, call_location: call_location, call_diag: call_diag)
-  check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
+  let effects = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
   let fn_type_opt = match types.erase_views(callee_typed.value_type) {
     Function(function_type) => Some(own function_type)
     _ => None
@@ -1609,6 +1679,7 @@ fn verify_indirect_call(
     assume_closed_clauses(mut path, denote_spec_clauses(mut symbols, mut axioms, model, post_env, cb.post.expressions))
   }
   commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, post_params: post_param_typed)
+  assume_capture_effects(mut symbols.arena, mut path, call, effects)
   if fn_type_opt is Some(function_type) {
     let passes_recursive_lambda = call_passes_recursive_lambda(model, body_spec, call)
     let captured_fn_locals = collect_captured_function_locals(call)
@@ -2134,7 +2205,7 @@ fn verify_call(
         call.callee.uses,
       )
       check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: [], param_typed: evaluated.param_typed, uses_set: substituted_uses, call_location: call_location, call_diag: call_diag)
-      check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
+      let _ = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
       match operation {
         Scalar(scalar_op) => {
           let explicit_types: List[types.Type] = type_arguments.filter_map(fn(type_argument) {
