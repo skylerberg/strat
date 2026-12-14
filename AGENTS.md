@@ -258,6 +258,9 @@ and `rows` counts the rows that the run returned. A script of several
 statements is one line. Without the variable, a statement costs one more
 branch, and the compiler reads no clock and writes no line.
 
+You do not need to use a fresh database unless you are debugging a database
+related issue. Always making a fresh database is just wasting system resources.
+
 ## God objects
 
 God objects like `Context`, `State`, or `Environment` destroy encapsulation by
@@ -280,3 +283,4 @@ returning 0 as a sentinel value to avoid a crash is strictly forbidden. Using
 saturating math to avoid an overflow is similarly forbidden. Any technique that
 degrades the semantic meaning for the program to satisfy a constraint is the
 wrong approach.
+
