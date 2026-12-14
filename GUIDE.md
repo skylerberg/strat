@@ -1566,11 +1566,15 @@ zero byte so every successful decode advances the cursor.
 
 `binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
 The reader and writer must agree on the schema, including field and variant
-order. A derived binary decoder can check a list field for nonemptiness
-(`!items.is_empty()`) or a minimum length (`items.length() >= 2`) before
-construction. A variant can impose either check in a `match self` invariant.
-Other invariants require an explicit implementation of `binary.Decodable`
-that checks the invariant before construction.
+order.
+
+A derived `binary.Decodable` or `serialization.Deserialize` checks each
+`invariant` of its type on the decoded fields before it constructs the value,
+and fails with an error when an invariant does not hold. The invariant reads a
+field by its name or as `self.field`. A sum type's invariant is a `match self`
+whose arms name a variant and bind its fields. An invariant that reads `self`
+itself, or that only a specification can evaluate, requires an explicit
+implementation that checks it.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
@@ -1582,6 +1586,7 @@ use standard.json
 use standard.serialization
 
 type Account(owner: String, balance: Int64)
+  invariant balance >= 0
   derives Equal, serialization.Serialize, serialization.Deserialize
 
 type Cents(amount: Int64)
@@ -1608,6 +1613,8 @@ test "deriving and custom operators" {
   let account = Account(owner: "Ada", balance: 10)
   let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
   assert decoded == Ok(own account)
+  let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
+  assert overdrawn.is_err()
   assert Cents(250) + Cents(100) == Cents(350) && Cents(1) < Cents(2)
 }
 ```
@@ -2015,8 +2022,8 @@ test "proof functions" {
 A `cost` clause proves resource bounds from the body and callees' `cost`
 clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
-(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
-`time(callback)`.
+(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
+`potential(value)`, and `time(callback)`.
 
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
