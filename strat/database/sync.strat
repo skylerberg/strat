@@ -38,9 +38,17 @@ public type FileInput(
 )
   derives Equal
 
+public type FileChanges(files: List[FileInput], retained_files: List[names.FileId] = [])
+
+public type PackageUpdate(
+  package_id: UInt64,
+  content_identity: PackageContentIdentity,
+  changes: Option[FileChanges] = None,
+)
+
 type ExistingDeclarationRow(
+  key: PackageDeclaration,
   file_id: names.FileId,
-  definition_id: names.DefinitionId,
   kind: language.DefinitionKind,
   container_id: Option[names.DefinitionId],
   visibility: language.Visibility,
@@ -69,9 +77,10 @@ fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationR
     _, _ => None
   }
   let file_id = row_file_id(row, column: 12)?
+  let package_id = row_uint64(row, column: 13)?
   Ok(ExistingDeclarationRow(
+    key: PackageDeclaration(package_id, definition_id),
     file_id,
-    definition_id,
     kind,
     container_id,
     visibility,
@@ -122,45 +131,41 @@ fn Batch.add_declaration(
   mut self.rows.push(own row)
 }
 
-fn stage_changes(package_id: UInt64, ids: List[names.DefinitionId]) -> Result[Unit, sqlite.Error]
+fn stage_changes(keys: List[PackageDeclaration]) -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
 {
+  var batch = Batch.new()
+  for key in keys {
+    let row = mut batch.key(key.package_id, key.definition_id)
+    mut batch.rows.push(own row)
+  }
   let _ = Sql.execute(
-    """
-    ${identifier_offsets}
-    INSERT OR IGNORE INTO temp.changed_declaration
-    SELECT ?2, substr(?1, start, ${identifier_bytes}) FROM offsets
-    """,
-    [definition_ids_value(ids), sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    "${batch_sql()} INSERT OR IGNORE INTO temp.changed_declaration SELECT package_id, def_id FROM batch",
+    own batch.arguments(),
   )?
   Ok(Unit)
 }
 
-fn remove_declarations(package_id: UInt64, removed: List[names.DefinitionId]) -> Result[Unit, sqlite.Error]
+fn remove_declarations(removed: List[PackageDeclaration]) -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 7
 {
-  stage_changes(package_id, removed)?
+  stage_changes(removed)?
   let contained = "(package_id, container_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)"
   mark_dirty(contained, Stage.Resolve, clears_proof: true)?
   let _ = Sql.execute("UPDATE declaration SET container_id = NULL WHERE ${contained}", [])?
   let _ = Sql.execute(
     """
+    WITH RECURSIVE ${changed_package_ctes_sql}
     DELETE FROM declaration_dependency
-    WHERE target_def_id IN (SELECT def_id FROM temp.changed_declaration)
-      AND dependent_package_id IN (
-        WITH RECURSIVE reachable_package(id) AS (
-          SELECT ?1
-          UNION
-          SELECT pd.package_id
-          FROM package_dependency pd
-          JOIN reachable_package rp ON pd.dependency_id = rp.id
-        )
-        SELECT id FROM reachable_package
-      )
+    WHERE (target_def_id, dependent_package_id) IN (
+      SELECT changed.def_id, pd.package_id
+      FROM temp.changed_declaration changed
+      JOIN package_dependent pd ON pd.source_package_id = changed.package_id
+    )
     """,
-    [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    [],
   )?
   let _ = Sql.execute(
     "DELETE FROM declaration WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)",
@@ -173,25 +178,25 @@ fn remove_declarations(package_id: UInt64, removed: List[names.DefinitionId]) ->
 fn lookup_dependents_condition(bits: UInt64) -> String {
   """
   (package_id, def_id) IN (
+    ${changed_local_dependents_sql}
     SELECT edge.dependent_package_id, edge.dependent_def_id
     FROM temp.changed_declaration changed
     CROSS JOIN declaration_dependency edge ON edge.target_def_id = changed.def_id
-    WHERE edge.dependent_package_id IN (${local_dependents_packages_sql})
-      AND (edge.depth & ${bits}) != 0
+    JOIN local_dependents ld ON ld.source = changed.package_id AND ld.id = edge.dependent_package_id
+    WHERE (edge.depth & ${bits}) != 0
   )
   """
 }
 
 fn invalidate_lookups(
-  package_id: UInt64,
-  lookups: List[names.DefinitionId],
-  members: List[names.DefinitionId],
+  lookups: List[PackageDeclaration],
+  members: List[PackageDeclaration],
 ) -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 10
 {
   if !lookups.is_empty() {
-    stage_changes(package_id, lookups)?
+    stage_changes(lookups)?
     mark_dirty(
       """
       (package_id, def_id) IN (
@@ -207,10 +212,9 @@ fn invalidate_lookups(
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
   if !members.is_empty() {
-    stage_changes(package_id, members)?
-    let arguments = [sqlite.Value.Integer(value: package_id.to_signed_bits())]
-    mark_dirty(lookup_dependents_condition(depth_member_bit), Stage.Interface, selection_arguments: arguments)?
-    mark_dirty(lookup_dependents_condition(depth_dispatch_bit), Stage.Infer, clears_proof: true, selection_arguments: arguments)?
+    stage_changes(members)?
+    mark_dirty(lookup_dependents_condition(depth_member_bit), Stage.Interface)?
+    mark_dirty(lookup_dependents_condition(depth_dispatch_bit), Stage.Infer, clears_proof: true)?
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
   Ok(Unit)
@@ -245,24 +249,36 @@ let insert_files_sql: String =
   FROM batch WHERE true
   """
 
-fn persist_files(package_id: UInt64, files: List[FileInput]) -> Result[Unit, sqlite.Error]
+let unretained_file: String =
+  """
+  package_id IN (SELECT value FROM json_each(?1))
+  AND file_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM temp.retained_file retained
+    WHERE retained.package_id = stored.package_id AND retained.file_id = stored.file_id
+  )
+  """
+
+fn retain_files(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  let _ = Sql.execute(
+    "${batch_sql()} INSERT OR IGNORE INTO temp.retained_file SELECT package_id, def_id FROM batch",
+    arguments,
+  )?
+  Ok(Unit)
+}
+
+fn persist_files(packages: List[sqlite.Value], batch: own Batch) -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 5
 {
-  var batch = Batch.new()
-  for file in files {
-    mut batch.add_file(package_id, file.file_id, file.module, file.path, file.source_hash, file.source, file.imports, file.syntax)
-  }
   let arguments = own batch.arguments()
-  let _ = Sql.execute(
-    "${batch_sql()} INSERT OR IGNORE INTO temp.seed_file SELECT def_id FROM batch",
-    arguments,
-  )?
-  let obsolete = "package_id = ?1 AND file_id NOT IN (SELECT file_id FROM temp.seed_file)"
-  let package = [sqlite.Value.Integer(value: package_id.to_signed_bits())]
-  let _ = Sql.execute("UPDATE declaration SET file_id = NULL WHERE ${obsolete}", package)?
-  let _ = Sql.execute("DELETE FROM file WHERE ${obsolete}", package)?
-  let _ = Sql.execute("DELETE FROM temp.seed_file", [])?
+  retain_files(arguments)?
+  let _ = Sql.execute("UPDATE declaration AS stored SET file_id = NULL WHERE ${unretained_file}", packages)?
+  let _ = Sql.execute("DELETE FROM file AS stored WHERE ${unretained_file}", packages)?
+  let _ = Sql.execute("DELETE FROM temp.retained_file", [])?
   let _ = Sql.execute(
     """
     ${insert_files_sql}
@@ -337,99 +353,159 @@ fn persist_declarations(changes: own Batch, syntax: own Batch) -> Result[Unit, s
   Ok(Unit)
 }
 
-fn sync_files_in_transaction(
-  package_id: UInt64,
-  files: List[FileInput],
-  retained_files: List[names.FileId],
-  content_identity: PackageContentIdentity,
-) -> Result[Unit, sqlite.Error]
+fn publish_packages(updates: List[PackageUpdate]) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 33
+  cost calls(Sql) <= 1
 {
-  let _ = Sql.execute(
-    "${identifier_offsets} INSERT OR IGNORE INTO temp.seed_file SELECT substr(?1, start, ${identifier_bytes}) FROM offsets",
-    [file_ids_value(retained_files)],
-  )?
-  let rows = Sql.existing(
-    """
-    SELECT def_id, kind, container_id, visibility, is_synthesized, text_hash, interface_text_hash,
-           owner_id, impl_trait_id, impl_for_type_id, impl_is_home, impl_is_system, file_id
-    FROM declaration WHERE package_id = ?1 AND file_id IS NOT NULL AND file_id NOT IN (SELECT file_id FROM temp.seed_file)
-    """,
-    [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-  )?
-  var existing: Map[names.DefinitionId, ExistingDeclarationRow] = Map.with_capacity(rows.length())
-  for row in own rows {
-    let definition_id = row.definition_id
-    mut existing.insert(definition_id, own row)
+  var batch = Batch.new()
+  for update in updates {
+    var row = [update.package_id.to_signed_bits()]
+    let identity = update.content_identity
+    mut batch.blob(mut row, identity.version.bytes())
+    mut batch.blob(mut row, identity.source_hash)
+    mut batch.blob(mut row, identity.content_key)
+    mut batch.rows.push(own row)
   }
-  var changes = Batch.new()
+  let identities = batch_columns(
+    ["json_extract(value, '$[0]') AS package_id"],
+    first_blob: 1,
+    blobs: ["version", "source_hash", "content_key"],
+  )
+  let _ = Sql.execute(
+    """
+    ${identities}
+    UPDATE package SET
+      version = CAST(batch.version AS TEXT),
+      source_hash = batch.source_hash,
+      content_key = CASE WHEN NOT EXISTS (
+        SELECT 1 FROM package other WHERE other.content_key = batch.content_key AND other.id != batch.package_id
+      ) THEN batch.content_key END
+    FROM batch WHERE package.id = batch.package_id
+    """,
+    own batch.arguments(),
+  )?
+  Ok(Unit)
+}
+
+type FileDelta(
+  files: Batch,
+  declarations: Batch,
+  syntax: Batch,
+  invalidated: List[PackageDeclaration],
+  removed: List[PackageDeclaration],
+  lookups: List[PackageDeclaration],
+  members: List[PackageDeclaration],
+)
+
+fn diff_files(updates: List[PackageUpdate], rows: own List[ExistingDeclarationRow]) -> FileDelta {
+  var existing: Map[PackageDeclaration, ExistingDeclarationRow] = Map.with_capacity(rows.length())
+  for row in own rows {
+    let key = row.key
+    mut existing.insert(key, own row)
+  }
+  var files = Batch.new()
+  var declarations = Batch.new()
   var syntax = Batch.new()
-  var invalidated: List[names.DefinitionId] = []
-  var members: List[names.DefinitionId] = []
-  var lookups: List[names.DefinitionId] = []
-  for file in files {
-    for declaration in file.declarations {
-      let id = declaration.definition_id
-      var row = mut syntax.key(package_id, id)
-      mut syntax.optional_blob(mut row, declaration.positions)
-      mut syntax.blob(mut row, declaration.declared)
-      mut syntax.rows.push(own row)
-      if mut existing.take(id) is Some(stored) {
-        let moved = stored.file_id != file.file_id
-        let visibility_changed = stored.visibility != declaration.visibility
-        if moved || visibility_changed || stored.kind != declaration.kind {
-          mut invalidated.push(id)
-        }
-        let links_changed = !stored.has_links_of(declaration)
-        if declaration.owner is Some(_) && (visibility_changed || links_changed) {
-          mut members.push(id)
-        }
-        let keeps_interface = !moved && !visibility_changed && !links_changed
-          && stored.container_id == declaration.container && stored.kind == declaration.kind
-          && stored.is_synthesized == declaration.is_synthesized
-          && stored.interface_text_hash == declaration.interface_text_hash
-        if !keeps_interface || stored.text_hash != declaration.text_hash {
-          mut changes.add_declaration(package_id, file.file_id, declaration, keeps_interface)
-        }
-      } else {
-        mut changes.add_declaration(package_id, file.file_id, declaration, keeps_interface: false)
-        if declaration.kind is Function | Type | Trait | Capability | Constant | Theorem {
-          mut lookups.push(id)
-        }
-        if declaration.owner is Some(_) {
-          mut members.push(id)
+  var invalidated: List[PackageDeclaration] = []
+  var members: List[PackageDeclaration] = []
+  var lookups: List[PackageDeclaration] = []
+  for update in updates {
+    let Some(input) = update.changes else { continue }
+    let package_id = update.package_id
+    for file in input.files {
+      mut files.add_file(package_id, file.file_id, file.module, file.path, file.source_hash, file.source, file.imports, file.syntax)
+      for declaration in file.declarations {
+        let id = declaration.definition_id
+        let key = PackageDeclaration(package_id, definition_id: id)
+        var row = mut syntax.key(package_id, id)
+        mut syntax.optional_blob(mut row, declaration.positions)
+        mut syntax.blob(mut row, declaration.declared)
+        mut syntax.rows.push(own row)
+        if mut existing.take(key) is Some(stored) {
+          let moved = stored.file_id != file.file_id
+          let visibility_changed = stored.visibility != declaration.visibility
+          if moved || visibility_changed || stored.kind != declaration.kind {
+            mut invalidated.push(key)
+          }
+          let links_changed = !stored.has_links_of(declaration)
+          if declaration.owner is Some(_) && (visibility_changed || links_changed) {
+            mut members.push(key)
+          }
+          let keeps_interface = !moved && !visibility_changed && !links_changed
+            && stored.container_id == declaration.container && stored.kind == declaration.kind
+            && stored.is_synthesized == declaration.is_synthesized
+            && stored.interface_text_hash == declaration.interface_text_hash
+          if !keeps_interface || stored.text_hash != declaration.text_hash {
+            mut declarations.add_declaration(package_id, file.file_id, declaration, keeps_interface)
+          }
+        } else {
+          mut declarations.add_declaration(package_id, file.file_id, declaration, keeps_interface: false)
+          if declaration.kind is Function | Type | Trait | Capability | Constant | Theorem {
+            mut lookups.push(key)
+          }
+          if declaration.owner is Some(_) {
+            mut members.push(key)
+          }
         }
       }
     }
   }
-  var removed: List[names.DefinitionId] = []
-  for id in existing.keys() {
-    mut removed.push(id)
-    mut invalidated.push(id)
+  var removed: List[PackageDeclaration] = []
+  for key in existing.keys() {
+    mut removed.push(key)
+    mut invalidated.push(key)
   }
-  if !invalidated.is_empty() {
-    stage_changes(package_id, invalidated)?
+  FileDelta(own files, own declarations, own syntax, own invalidated, own removed, own lookups, own members)
+}
+
+fn sync_files_in_transaction(updates: List[PackageUpdate]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 33
+{
+  var package_ids: List[UInt64] = []
+  var retained = Batch.new()
+  for update in updates {
+    if update.changes is Some(changes) {
+      mut package_ids.push(update.package_id)
+      for file_id in changes.retained_files {
+        let row = mut retained.identifier(update.package_id, file_id.high, file_id.low)
+        mut retained.rows.push(own row)
+      }
+    }
+  }
+  if package_ids.is_empty() {
+    return publish_packages(updates)
+  }
+  let packages = [package_ids_value(package_ids)]
+  retain_files(own retained.arguments())?
+  let rows = Sql.existing(
+    """
+    SELECT def_id, kind, container_id, visibility, is_synthesized, text_hash, interface_text_hash,
+           owner_id, impl_trait_id, impl_for_type_id, impl_is_home, impl_is_system, file_id, package_id
+    FROM declaration AS stored WHERE ${unretained_file}
+    """,
+    packages,
+  )?
+  let delta = diff_files(updates, own rows)
+  if !delta.invalidated.is_empty() {
+    stage_changes(delta.invalidated)?
     mark_dirty(dependents_of_declaration_condition, Stage.Resolve, clears_proof: true)?
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
-  if !removed.is_empty() {
-    remove_declarations(package_id, removed)?
+  if !delta.removed.is_empty() {
+    remove_declarations(delta.removed)?
   }
-  invalidate_lookups(package_id, lookups, members)?
-  persist_files(package_id, files)?
-  persist_declarations(own changes, own syntax)?
-  publish_package_content(package_id, content_identity)
+  invalidate_lookups(delta.lookups, delta.members)?
+  persist_files(packages, own delta.files)?
+  persist_declarations(own delta.declarations, own delta.syntax)?
+  publish_packages(updates)
 }
 
-public fn Store.sync_package_files(
-  mut self,
-  package_id: UInt64,
-  files: List[FileInput],
-  retained_files: List[names.FileId] = [],
-  content_identity: PackageContentIdentity,
-) -> Result[Unit, sqlite.Error]
+public fn Store.sync_package_files(mut self, updates: List[PackageUpdate]) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  mut self.write_batch(fn() { sync_files_in_transaction(package_id, files, retained_files, content_identity) })
+  if updates.is_empty() {
+    return Ok(Unit)
+  }
+  mut self.write_batch(fn() { sync_files_in_transaction(updates) })
 }
