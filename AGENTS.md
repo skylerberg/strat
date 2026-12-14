@@ -273,6 +273,21 @@ branch, and the compiler reads no clock and writes no line.
 You do not need to use a fresh database unless you are debugging a database
 related issue. Always making a fresh database is just wasting system resources.
 
+## The object cache
+
+`strat` keeps the objects that it compiles from C in one directory for each
+user, `~/Library/Caches/strat/objects` on macOS and `strat/objects` under
+`$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. `STRAT_OBJECTS` names
+another directory. An object is named after the digest of its C source, the C
+compiler, and the flags, so every checkout, worktree, and release shares it.
+
+A command that builds marks each object that it reuses as used. At most once
+an hour it evicts the least recently used objects beyond the cache's
+capacity, and it never evicts an object used within the last hour. It also
+removes the directory of a link that was interrupted. The `thinlto` directory
+holds the linker's ThinLTO cache, which the linker prunes by the policy that
+`link_flags` passes it.
+
 ## God objects
 
 God objects like `Context`, `State`, or `Environment` destroy encapsulation by
