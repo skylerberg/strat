@@ -5,16 +5,51 @@ use prover.ir
 use prover.logic
 use prover.reachable
 use prover.size_change
-use prover.tree
 use standard.graph
 use standard.math
 use standard_library.well_known
 use type_checker.core
+use type_checker.core_walk
 use type_checker.interface
 use type_checker.names
 use type_checker.types
 
-type CallbackSide(env: SpecEnv, callback: Option[tree.Callback])
+type CallbackSpec(
+  parameters: List[core.BodyParameter],
+  preconditions: List[core.Expression],
+  postconditions: List[core.Expression],
+)
+
+fn resolve_callback_spec(parameter: core.ContractParameter) -> Option[CallbackSpec]
+  uses Panic
+{
+  let Some(contract) = parameter.callback_contract else {
+    return None
+  }
+  match parameter.type {
+    Function(function_type) => {
+      let inputs = function_type.parameters
+      if inputs.length() != contract.parameters.length() {
+        Panic.crash("Prover: callback contract names ${contract.parameters.length()} of ${inputs.length()} inputs")
+      }
+      var callback_parameters: List[core.BodyParameter] = List.with_capacity(contract.parameters.length())
+      for index, local in contract.parameters.enumerate() {
+        let input = inputs[index]
+        mut callback_parameters.push(core.BodyParameter(local: local.copy(), mode: input.mode, type: input.type.copy()))
+      }
+      Some(
+        CallbackSpec(
+          parameters: own callback_parameters,
+          preconditions: contract.preconditions.copy(),
+          postconditions: contract.postconditions.copy(),
+        ),
+      )
+    }
+    _ => Panic.crash("Prover: callback contract on a parameter of type `${types.show_unnamed(parameter.type)}`")
+  }
+}
+
+type CallbackSide(env: SpecEnv, callback: Option[CallbackSpec])
 
 type CallbackDirection =
   | ImplToTrait
@@ -25,16 +60,35 @@ type BoundParamSpec(label: String, local: Option[core.Local], value_type: types.
 type LawInductionCase(law_case: Option[diagnostics.LawCase], is_case: logic.Term)
 
 fn read_param_label(local: core.Local, fallback: String) -> String {
-  match tree.find_local_name(local) {
+  match local.name() {
     Some(name) => name
     None => fallback.copy()
   }
 }
 
-fn specs_from_parameters(
+fn specs_from_body_parameters(
   scope: TypeScope,
   interface_table: interface.InterfaceTable,
-  parameters: List[tree.Parameter],
+  parameters: List[core.BodyParameter],
+) -> List[BoundParamSpec]
+  uses Panic, RunForever
+{
+  var specs: List[BoundParamSpec] = List.with_capacity(parameters.length())
+  for index, parameter in parameters.enumerate() {
+    let label = match parameter.local {
+      SelfLocal => "self".copy()
+      _ => "param.${read_param_label(parameter.local, fallback: "${index}")}"
+    }
+    let value_type = substitute_type(scope, interface_table, parameter.type)
+    mut specs.push(BoundParamSpec(label: own label, local: Some(parameter.local.copy()), value_type: own value_type))
+  }
+  specs
+}
+
+fn specs_from_contract_parameters(
+  scope: TypeScope,
+  interface_table: interface.InterfaceTable,
+  parameters: List[core.ContractParameter],
 ) -> List[BoundParamSpec]
   uses Panic, RunForever
 {
@@ -53,7 +107,7 @@ fn specs_from_parameters(
 fn specs_from_law_parameters(
   scope: TypeScope,
   interface_table: interface.InterfaceTable,
-  parameters: List[tree.LawParameter],
+  parameters: List[core.Parameter],
 ) -> List[BoundParamSpec]
   uses Panic, RunForever
 {
@@ -136,8 +190,25 @@ fn bind_quantified_params(
   (own variables, own premises, own valuation, own typed_terms)
 }
 
-fn parameter_alignment_offset(
-  parameters: List[tree.Parameter],
+fn local_alignment_offset(
+  locals: List[core.Local],
+  argument_count: UInt64,
+) -> UInt64
+  ensures result == 0 || result == 1
+  ensures result == 1 ==> locals.length() + 1 == argument_count
+{
+  if argument_count > 0
+    && locals.length() == argument_count - 1
+    && (locals.is_empty() || !(locals[0] is SelfLocal))
+  {
+    1
+  } else {
+    0
+  }
+}
+
+fn contract_parameter_alignment_offset(
+  parameters: List[core.ContractParameter],
   argument_count: UInt64,
 ) -> UInt64
   ensures result == 0 || result == 1
@@ -153,25 +224,40 @@ fn parameter_alignment_offset(
   }
 }
 
-fn bind_matching_locals(
+fn bind_matching_local_list(
   base: Valuation,
-  parameters: List[tree.Parameter],
+  locals: List[core.Local],
   typed_terms: List[encoding.TypedTerm],
 ) -> Valuation {
   var valuation = base.copy()
-  let offset = parameter_alignment_offset(parameters, typed_terms.length())
+  let offset = local_alignment_offset(locals, typed_terms.length())
   let available = if typed_terms.length() >= offset { typed_terms.length() - offset } else { 0 }
-  let limit = if parameters.length() < available {
-    parameters.length()
+  let limit = if locals.length() < available {
+    locals.length()
   } else {
     available
   }
   for index in 0..limit {
-    let parameter = parameters[index]
     let typed = typed_terms[index + offset]
-    mut valuation.bind_local(parameter.local, typed.value_type, typed.term)
+    mut valuation.bind_local(locals[index], typed.value_type, typed.term)
   }
   valuation
+}
+
+fn bind_matching_contract_locals(
+  base: Valuation,
+  parameters: List[core.ContractParameter],
+  typed_terms: List[encoding.TypedTerm],
+) -> Valuation {
+  bind_matching_local_list(base, parameters.map(fn(parameter) { parameter.local.copy() }), typed_terms)
+}
+
+fn bind_matching_body_locals(
+  base: Valuation,
+  parameters: List[core.BodyParameter],
+  typed_terms: List[encoding.TypedTerm],
+) -> Valuation {
+  bind_matching_local_list(base, parameters.map(fn(parameter) { parameter.local.copy() }), typed_terms)
 }
 
 fn run_isolated_branch(
@@ -218,13 +304,13 @@ fn list_matching_capability_unless(
   impl_scope: TypeScope,
   trait_scope: TypeScope,
   capability: types.Capability,
-  trait_conditional_uses: List[tree.ConditionalUse],
-) -> List[tree.Formula] {
+  trait_conditional_uses: List[core.ConditionalUse],
+) -> List[core.Expression] {
   let impl_capabilities = types.substitute_capabilities(
     impl_scope.substitution,
     types.make_capability_set([capability.copy()]),
   )
-  var matched: List[tree.Formula] = []
+  var matched: List[core.Expression] = []
   for conditional in trait_conditional_uses {
     let trait_capabilities = types.substitute_capabilities(
       trait_scope.substitution,
@@ -240,17 +326,21 @@ fn list_matching_capability_unless(
 fn list_trait_preconditions(
   interface_table: interface.InterfaceTable,
   impl_method_id: names.DefinitionId,
-  trait_contract: tree.Contract,
-) -> List[tree.Formula] {
-  var formulas = trait_contract.preconditions.map(fn(requirement) { requirement.clause.copy() })
+  trait_contract: core.Contract,
+) -> List[core.Conditional[core.Expression]] {
+  var preconditions = trait_contract.preconditions.map(fn(requirement) {
+    core.Conditional(when: requirement.when.copy(), clause: requirement.clause.value.copy())
+  })
   if call_edges.is_proof_only(interface_table, impl_method_id) {
     for conditional in trait_contract.conditional_uses {
       if conditional.capability is BuiltIn(builtin: Panic) {
-        mut formulas.append_items(conditional.unless)
+        for condition in conditional.unless {
+          mut preconditions.push(core.Conditional(when: [], clause: condition.copy()))
+        }
       }
     }
   }
-  formulas
+  preconditions
 }
 
 fn assert_formula_obligations(
@@ -317,9 +407,9 @@ fn denote_callback_side_requires(
 {
   match side.callback {
     Some(callback) => {
-      let valuation = bind_matching_locals(side.env.current, callback.parameters, entry_terms)
+      let valuation = bind_matching_body_locals(side.env.current, callback.parameters, entry_terms)
       let env = side.env.with_current(valuation)
-      denote_active_formulas(mut symbols, mut axioms, model, env, callback.preconditions)
+      denote_spec_expressions(mut symbols, mut axioms, model, env, callback.preconditions)
     }
     None => []
   }
@@ -338,8 +428,8 @@ fn denote_callback_side_ensures(
 {
   match side.callback {
     Some(callback) => {
-      let entry_valuation = bind_matching_locals(side.env.entry, callback.parameters, entry_terms)
-      var current_valuation = bind_matching_locals(side.env.current, callback.parameters, exit_terms)
+      let entry_valuation = bind_matching_body_locals(side.env.entry, callback.parameters, entry_terms)
+      var current_valuation = bind_matching_body_locals(side.env.current, callback.parameters, exit_terms)
       mut current_valuation.set_result(Some(result_typed.copy()))
       let env = SpecEnv(
         scope: side.env.scope.copy(),
@@ -347,7 +437,7 @@ fn denote_callback_side_ensures(
         current: own current_valuation,
         ghosts: side.env.ghosts.copy(),
       )
-      denote_active_formulas(mut symbols, mut axioms, model, env, callback.postconditions)
+      denote_spec_expressions(mut symbols, mut axioms, model, env, callback.postconditions)
     }
     None => []
   }
@@ -463,9 +553,9 @@ fn check_impl_callback_contract(
   parameter: String,
   function_type: types.FunctionType,
   impl_env: SpecEnv,
-  impl_callback: Option[tree.Callback],
+  impl_callback: Option[CallbackSpec],
   trait_env: SpecEnv,
-  trait_callback: Option[tree.Callback],
+  trait_callback: Option[CallbackSpec],
 )
   uses Panic, RunForever
 {
@@ -525,22 +615,25 @@ fn build_impl_subtyping_task(
 ) -> Option[ir.Task]
   uses Panic, RunForever
 {
-  let Some(impl_part) = model.tree_table.find_contract_part(impl_method_id) else {
+  let Some(impl_part) = model.core_table.find_contract_part(impl_method_id) else {
     return None
   }
-  let Some(impl_contract) = impl_part.contract else {
+  let Some(impl_fn_contract) = impl_part.function_contract else {
     return None
   }
-  let Some(trait_part) = model.tree_table.find_contract_part(trait_method_id) else {
+  let Some(trait_part) = model.core_table.find_contract_part(trait_method_id) else {
     return None
   }
-  let Some(trait_contract) = trait_part.contract else {
+  let Some(trait_fn_contract) = trait_part.function_contract else {
     return None
   }
+  let impl_contract = impl_fn_contract.contract
+  let trait_contract = trait_fn_contract.contract
+  let has_any_callbacks = impl_fn_contract.parameters.any(fn(param) { param.callback_contract is Some(_) })
+    || trait_fn_contract.parameters.any(fn(param) { param.callback_contract is Some(_) })
   if impl_contract.preconditions.is_empty()
     && impl_contract.conditional_uses.is_empty()
-    && impl_contract.callbacks.is_empty()
-    && trait_contract.callbacks.is_empty()
+    && !has_any_callbacks
   {
     return None
   }
@@ -560,7 +653,7 @@ fn build_impl_subtyping_task(
     bounds: impl_scope.bounds.copy(),
   )
   var path = Path.create(Store.empty(), tracks_costs: false)
-  let param_specs = specs_from_parameters(impl_scope, model.tables.interface_table, impl_contract.parameters)
+  let param_specs = specs_from_contract_parameters(impl_scope, model.tables.interface_table, impl_fn_contract.parameters)
   let (impl_valuation, param_terms) = bind_path_params(
     mut symbols,
     mut axioms,
@@ -570,11 +663,11 @@ fn build_impl_subtyping_task(
     base: Valuation.empty(),
     specs: param_specs,
   )
-  let trait_valuation = bind_matching_locals(Valuation.empty(), trait_contract.parameters, param_terms)
+  let trait_valuation = bind_matching_contract_locals(Valuation.empty(), trait_fn_contract.parameters, param_terms)
   let impl_env = SpecEnv.at(scope: impl_scope, valuation: impl_valuation, ghosts: empty_ghost_scope())
   let trait_env = SpecEnv.at(scope: trait_scope, valuation: trait_valuation, ghosts: empty_ghost_scope())
   let allowed = AllowedCapabilities.none()
-  let trait_requires = denote_active_formulas(
+  let trait_requires = denote_active_expressions(
     mut symbols,
     mut axioms,
     model,
@@ -590,8 +683,8 @@ fn build_impl_subtyping_task(
       trait_contract.conditional_uses,
     )
     if !trait_unless.is_empty() {
-      let active_trait_unless = denote_active_clauses(mut symbols, mut axioms, model, trait_env, trait_unless)
-      let active_impl_unless = denote_active_formulas(mut symbols, mut axioms, model, impl_env, conditional.unless)
+      let active_trait_unless = denote_spec_clauses(mut symbols, mut axioms, model, trait_env, trait_unless)
+      let active_impl_unless = denote_spec_expressions(mut symbols, mut axioms, model, impl_env, conditional.unless)
       if !active_impl_unless.is_empty() {
         run_isolated_branch(
           mut symbols,
@@ -620,13 +713,13 @@ fn build_impl_subtyping_task(
     }
   }
   if !impl_contract.preconditions.is_empty() {
-    let restated_origin = impl_contract.preconditions[0].clause.origin
-    let impl_requires = denote_active_formulas(
+    let restated_origin = impl_contract.preconditions[0].clause.value.origin
+    let impl_requires = denote_active_expressions(
       mut symbols,
       mut axioms,
       model,
       impl_env,
-      impl_contract.preconditions.map(fn(req) { req.clause.copy() }),
+      impl_contract.preconditions.map(fn(req) { core.Conditional(when: req.when.copy(), clause: req.clause.value.copy()) }),
     )
     if !impl_requires.is_empty() {
       run_isolated_branch(
@@ -671,62 +764,41 @@ fn build_impl_subtyping_task(
       )
     }
   }
-  var callback_positions: List[UInt64] = []
-  for impl_cb in impl_contract.callbacks {
-    if !callback_positions.contains(impl_cb.position) {
-      mut callback_positions.push(impl_cb.position)
+  for position, parameter in impl_fn_contract.parameters.enumerate() {
+    let impl_callback = resolve_callback_spec(parameter)
+    let trait_callback = if position < trait_fn_contract.parameters.length() {
+      resolve_callback_spec(trait_fn_contract.parameters[position])
+    } else {
+      None
     }
-  }
-  for trait_cb in trait_contract.callbacks {
-    if !callback_positions.contains(trait_cb.position) {
-      mut callback_positions.push(trait_cb.position)
+    if impl_callback is None {
+      continue
     }
-  }
-  mut callback_positions.sort()
-  for position in callback_positions {
-    if position < impl_contract.parameters.length() {
-      let parameter = impl_contract.parameters[position]
-      if substitute_type(impl_scope, model.tables.interface_table, parameter.type) is Function(function_type) {
-        var impl_callback: Option[tree.Callback] = None
-        for impl_cb in impl_contract.callbacks {
-          if impl_cb.position == position {
-            impl_callback = Some(impl_cb.callback.copy())
-          }
-        }
-        var trait_callback: Option[tree.Callback] = None
-        for trait_cb in trait_contract.callbacks {
-          if trait_cb.position == position {
-            trait_callback = Some(trait_cb.callback.copy())
-          }
-        }
-        if impl_callback is None {
-          continue
-        }
-        let effective_impl_callback = match own impl_callback, trait_callback {
-          Some(impl_cb), Some(trait_cb) => Some(
-            tree.Callback(
-              parameters: impl_cb.parameters.copy(),
-              preconditions: if impl_cb.preconditions.is_empty() { trait_cb.preconditions.copy() } else { impl_cb.preconditions.copy() },
-              postconditions: if impl_cb.postconditions.is_empty() { trait_cb.postconditions.copy() } else { impl_cb.postconditions.copy() },
-            ),
-          )
-          Some(impl_cb), None => Some(own impl_cb)
-          None, _ => None
-        }
-        check_impl_callback_contract(
-          mut symbols,
-          mut axioms,
-          mut path,
-          model,
-          allowed,
-          parameter: read_param_label(parameter.local, fallback: "${position}"),
-          function_type: function_type,
-          impl_env: impl_env,
-          impl_callback: effective_impl_callback,
-          trait_env: trait_env,
-          trait_callback: trait_callback,
+    if substitute_type(impl_scope, model.tables.interface_table, parameter.type) is Function(function_type) {
+      let effective_impl_callback = match own impl_callback, trait_callback {
+        Some(impl_cb), Some(trait_cb) => Some(
+          CallbackSpec(
+            parameters: impl_cb.parameters.copy(),
+            preconditions: if impl_cb.preconditions.is_empty() { trait_cb.preconditions.copy() } else { impl_cb.preconditions.copy() },
+            postconditions: if impl_cb.postconditions.is_empty() { trait_cb.postconditions.copy() } else { impl_cb.postconditions.copy() },
+          ),
         )
+        Some(impl_cb), None => Some(own impl_cb)
+        None, _ => None
       }
+      check_impl_callback_contract(
+        mut symbols,
+        mut axioms,
+        mut path,
+        model,
+        allowed,
+        parameter: read_param_label(parameter.local, fallback: "${position}"),
+        function_type: function_type,
+        impl_env: impl_env,
+        impl_callback: effective_impl_callback,
+        trait_env: trait_env,
+        trait_callback: trait_callback,
+      )
     }
   }
   if path.commands.length() == command_count_before {
@@ -752,7 +824,7 @@ type SuppliedCallbackContract =
   | CallbackParam(
     scope: TypeScope,
     entry: Valuation,
-    callback: tree.Callback,
+    callback: CallbackSpec,
     name: String,
   )
   | UnpromisedExpr(
@@ -779,7 +851,8 @@ fn check_supplied_callback_requires(
       let fn_desc = diagnostics.FunctionValue.NamedFunction(function)
       for entry in named_clauses {
         let (clause_source, clause_sub) = entry
-        if model.tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(contract) {
+        if model.core_table.find_contract_part(clause_source) is Some(part) && part.function_contract is Some(function_contract) {
+          let contract = function_contract.contract
           if !contract.preconditions.is_empty() {
             let supplied_scope = TypeScope(
               home: caller_scope.home,
@@ -787,10 +860,10 @@ fn check_supplied_callback_requires(
               substitution: clause_sub.copy(),
               bounds: caller_scope.bounds.copy(),
             )
-            let supplied_val = bind_matching_locals(Valuation.empty(), contract.parameters, param_terms)
+            let supplied_val = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, param_terms)
             let supplied_env = SpecEnv.at(scope: supplied_scope, valuation: supplied_val, ghosts: empty_ghost_scope())
-            let pre_formulas = contract.preconditions.map(fn(req) { req.clause.copy() })
-            let active_pres = denote_active_formulas(mut symbols, mut axioms, model, supplied_env, pre_formulas)
+            let pre_clauses = contract.preconditions.map(fn(req) { core.Conditional(when: req.when.copy(), clause: req.clause.value.copy()) })
+            let active_pres = denote_active_expressions(mut symbols, mut axioms, model, supplied_env, pre_clauses)
             assert_formula_obligations(
               mut symbols, mut path, allowed, clauses: active_pres,
               make_check: fn(origin, goal) {
@@ -816,9 +889,9 @@ fn check_supplied_callback_requires(
     }
     CallbackParam(scope: supplied_scope, entry: supplied_entry, callback: supplied_cb, name) => {
       let fn_desc = diagnostics.FunctionValue.CallbackParameter(name: name.copy())
-      let supplied_val = bind_matching_locals(supplied_entry, supplied_cb.parameters, param_terms)
+      let supplied_val = bind_matching_body_locals(supplied_entry, supplied_cb.parameters, param_terms)
       let supplied_env = SpecEnv.at(scope: supplied_scope, valuation: supplied_val, ghosts: empty_ghost_scope())
-      let active_pres = denote_active_formulas(mut symbols, mut axioms, model, supplied_env, supplied_cb.preconditions)
+      let active_pres = denote_spec_expressions(mut symbols, mut axioms, model, supplied_env, supplied_cb.preconditions)
       assert_formula_obligations(
         mut symbols, mut path, allowed, clauses: active_pres,
         make_check: fn(origin, goal) {
@@ -845,7 +918,7 @@ fn assume_supplied_callback_ensures(
   model: ProgramModel,
   supplied: SuppliedCallbackContract,
   named_clauses: List[(names.DefinitionId, types.Substitution)],
-  expected_callback: tree.Callback,
+  expected_callback: CallbackSpec,
   param_terms: List[encoding.TypedTerm],
   post_param_terms: List[encoding.TypedTerm],
   resolved_ret_type: types.Type,
@@ -899,8 +972,8 @@ fn assume_supplied_callback_ensures(
       diagnostics.Unpromised.EnsuresMayNotPromise(promiser: function)
     }
     CallbackParam(scope: supplied_scope, entry: supplied_entry, callback: supplied_cb, name) => {
-      let entry_val = bind_matching_locals(supplied_entry, supplied_cb.parameters, param_terms)
-      var current_val = bind_matching_locals(supplied_entry, supplied_cb.parameters, post_param_terms)
+      let entry_val = bind_matching_body_locals(supplied_entry, supplied_cb.parameters, param_terms)
+      var current_val = bind_matching_body_locals(supplied_entry, supplied_cb.parameters, post_param_terms)
       mut current_val.set_result(Some(result_typed.copy()))
       let post_env = SpecEnv(
         scope: supplied_scope.copy(),
@@ -910,7 +983,7 @@ fn assume_supplied_callback_ensures(
       )
       assume_closed_clauses(
         mut path,
-        denote_active_clauses(mut symbols, mut axioms, model, post_env, supplied_cb.postconditions),
+        denote_spec_clauses(mut symbols, mut axioms, model, post_env, supplied_cb.postconditions),
       )
       diagnostics.Unpromised.TypeMayNotPromise(name: name.copy())
     }
@@ -939,7 +1012,7 @@ fn check_callback_contract_implication(
   model: ProgramModel,
   allowed: AllowedCapabilities,
   expected_scope: TypeScope,
-  expected_callback: tree.Callback,
+  expected_callback: CallbackSpec,
   expected_return_type: types.Type,
   supplied: SuppliedCallbackContract,
   use_kind: diagnostics.FunctionUse,
@@ -949,9 +1022,7 @@ fn check_callback_contract_implication(
 )
   uses Panic, RunForever
 {
-  let has_expected_posts = expected_callback.postconditions.any(fn(clause) {
-    formula_when_holds(expected_scope, model.tables.interface_table, clause.when)
-  })
+  let has_expected_posts = !expected_callback.postconditions.is_empty()
   let named_clauses = match supplied {
     NamedFunction(function, substitution, caller_scope, ..) => collect_clauses(
       model.tables.declaration_table,
@@ -965,17 +1036,17 @@ fn check_callback_contract_implication(
   let has_supplied_pres = match supplied {
     NamedFunction(caller_scope, ..) => named_clauses.any(fn(entry) {
       let (clause_source, clause_sub) = entry
-      match model.tree_table.find_contract_part(clause_source) {
-        Some(part) => match part.contract {
-          Some(contract) => {
+      match model.core_table.find_contract_part(clause_source) {
+        Some(part) => match part.function_contract {
+          Some(function_contract) => {
             let sub_scope = TypeScope(
               home: caller_scope.home,
               source: clause_source,
               substitution: clause_sub.copy(),
               bounds: caller_scope.bounds.copy(),
             )
-            contract.preconditions.any(fn(req) {
-              formula_when_holds(sub_scope, model.tables.interface_table, req.clause.when)
+            function_contract.contract.preconditions.any(fn(req) {
+              formula_when_holds(sub_scope, model.tables.interface_table, req.when)
             })
           }
           None => false
@@ -983,9 +1054,7 @@ fn check_callback_contract_implication(
         None => false
       }
     })
-    CallbackParam(scope, callback, ..) => callback.preconditions.any(fn(clause) {
-      formula_when_holds(scope, model.tables.interface_table, clause.when)
-    })
+    CallbackParam(callback, ..) => !callback.preconditions.is_empty()
     UnpromisedExpr(..) => false
   }
   let compares_sizes = match supplied {
@@ -1009,7 +1078,7 @@ fn check_callback_contract_implication(
     mut path,
     label: "callback.contract",
     populate: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, branch_path: mut Path) {
-      let expected_specs = specs_from_parameters(expected_scope, model.tables.interface_table, expected_callback.parameters)
+      let expected_specs = specs_from_body_parameters(expected_scope, model.tables.interface_table, expected_callback.parameters)
       let (expected_valuation, param_terms) = bind_path_params(
         mut inner_symbols,
         mut inner_axioms,
@@ -1020,7 +1089,7 @@ fn check_callback_contract_implication(
         specs: expected_specs,
       )
       let expected_env = SpecEnv.at(scope: expected_scope, valuation: expected_valuation, ghosts: empty_ghost_scope())
-      let expected_clauses = denote_active_clauses(
+      let expected_clauses = denote_spec_clauses(
         mut inner_symbols,
         mut inner_axioms,
         model,
@@ -1057,7 +1126,7 @@ fn check_callback_contract_implication(
           supplied, named_clauses, expected_callback,
           param_terms, post_param_terms, resolved_ret_type, result_typed,
         )
-        var post_expected_val = bind_matching_locals(merged_expected_base, expected_callback.parameters, post_param_terms)
+        var post_expected_val = bind_matching_body_locals(merged_expected_base, expected_callback.parameters, post_param_terms)
         mut post_expected_val.set_result(Some(own result_typed))
         let post_expected_env = SpecEnv(
           scope: expected_scope.copy(),
@@ -1065,7 +1134,7 @@ fn check_callback_contract_implication(
           current: own post_expected_val,
           ghosts: empty_ghost_scope(),
         )
-        let expected_posts = denote_active_formulas(
+        let expected_posts = denote_spec_expressions(
           mut inner_symbols, mut inner_axioms, model, post_expected_env, expected_callback.postconditions,
         )
         assert_formula_obligations(
@@ -1087,13 +1156,13 @@ fn check_callback_contract_implication(
 }
 
 fn find_effective_precondition_clause(
-  tree_table: tree.TreeTable,
+  core_table: core.CoreTable,
   clauses: List[(names.DefinitionId, types.Substitution)],
 ) -> Option[(names.DefinitionId, types.Substitution)] {
   for entry in clauses {
     let (clause_source, _) = entry
-    if tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(contract) {
-      if !contract.preconditions.is_empty() {
+    if core_table.find_contract_part(clause_source) is Some(part) && part.function_contract is Some(function_contract) {
+      if !function_contract.contract.preconditions.is_empty() {
         return Some(entry.copy())
       }
     }
@@ -1489,7 +1558,7 @@ fn is_derived_pure_trait_method(model: ProgramModel, definition_id: names.Defini
   }
 }
 
-fn expr_mentions_equal_method(model: ProgramModel, expr: tree.Expr) -> Bool {
+fn expr_mentions_equal_method(model: ProgramModel, expr: core.Expression) -> Bool {
   match expr.kind {
     Call(call) => match call.callee.target {
       TraitMethod(method, ..) => names.is_well_known_method(well_known.Method.EqualEqual, method)
@@ -1507,19 +1576,31 @@ fn expr_mentions_equal_method(model: ProgramModel, expr: tree.Expr) -> Bool {
   }
 }
 
-fn formula_mentions_equal(model: ProgramModel, formula: tree.Formula) -> Bool {
-  var mentions_equal = false
-  tree.iter_formula_exprs(formula, fn(expr) modifies mentions_equal {
-    if expr_mentions_equal_method(model, expr) {
-      mentions_equal = true
+type EqualMentionFinder(model: view ProgramModel, mentions_equal: Bool)
+
+impl core_walk.Visitor for EqualMentionFinder {
+  fn visit_expression(mut self, expression: core.Expression) {
+    if expr_mentions_equal_method(self.model, expression) {
+      self.mentions_equal = true
     }
-  })
-  mentions_equal
+  }
 }
 
-fn law_mentions_equal(model: ProgramModel, law: tree.Law) -> Bool {
-  formula_mentions_equal(model, law.states)
-    || law.preconditions.any(fn(pre) { formula_mentions_equal(model, pre) })
+fn expression_mentions_equal(model: ProgramModel, expression: core.Expression) -> Bool {
+  var finder = EqualMentionFinder(model, mentions_equal: false)
+  core_walk.walk_expression(mut finder, expression)
+  finder.mentions_equal
+}
+
+fn block_mentions_equal(model: ProgramModel, block: core.Block) -> Bool {
+  var finder = EqualMentionFinder(model, mentions_equal: false)
+  core_walk.walk_block(mut finder, block)
+  finder.mentions_equal
+}
+
+fn law_mentions_equal(model: ProgramModel, law: core.Law) -> Bool {
+  block_mentions_equal(model, law.body)
+    || law.preconditions.any(fn(pre) { expression_mentions_equal(model, pre) })
 }
 
 fn is_abstracted_trait_call(
@@ -1581,7 +1662,7 @@ fn is_abstracted_trait_call(
   if !matches_trait || encoding.find_float_format(self_type) is Some(_) {
     return false
   }
-  let has_laws = match model.tree_table.find_contract_part(trait_def) {
+  let has_laws = match model.core_table.find_contract_part(trait_def) {
     Some(part) => !part.laws.is_empty()
     None => false
   }
@@ -1859,14 +1940,16 @@ fn emit_callee_axiom(
     }
     mut required_terms.push(decrease_term)
   }
-  if find_effective_precondition_clause(model.tree_table, axiom.clauses) is Some(pre_entry) {
+  if find_effective_precondition_clause(model.core_table, axiom.clauses) is Some(pre_entry) {
     let (pre_source, pre_sub) = pre_entry
-    if model.tree_table.find_contract_part(pre_source) is Some(part) && part.contract is Some(contract) {
+    if model.core_table.find_contract_part(pre_source) is Some(part) && part.function_contract is Some(function_contract) {
       let pre_scope = TypeScope(home: axiom.home, source: pre_source, substitution: pre_sub.copy(), bounds: axiom.bounds.copy())
-      let pre_valuation = bind_matching_locals(Valuation.empty(), contract.parameters, param_terms)
+      let pre_valuation = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, param_terms)
       let pre_env = SpecEnv.at(scope: pre_scope, valuation: pre_valuation, ghosts: empty_ghost_scope())
-      let pre_formulas = contract.preconditions.map(fn(req) { req.clause.copy() })
-      for clause in denote_active_formulas(mut symbols, mut axioms, model, pre_env, pre_formulas) {
+      let pre_clauses = function_contract.contract.preconditions.map(fn(req) {
+        core.Conditional(when: req.when.copy(), clause: req.clause.value.copy())
+      })
+      for clause in denote_active_expressions(mut symbols, mut axioms, model, pre_env, pre_clauses) {
         let (_, formula) = clause
         let closed = formula.close_as_goal(mut symbols.arena)
         if closed.term != logic.true_term() {
@@ -1877,12 +1960,12 @@ fn emit_callee_axiom(
   }
   if !axiom.clauses.is_empty() {
     let (primary_source, primary_sub) = axiom.clauses[0]
-    if model.tree_table.find_contract_part(primary_source) is Some(part) && part.contract is Some(contract) {
+    if model.core_table.find_contract_part(primary_source) is Some(part) && part.function_contract is Some(function_contract) {
       let use_scope = TypeScope(home: axiom.home, source: primary_source, substitution: primary_sub.copy(), bounds: axiom.bounds.copy())
-      let use_valuation = bind_matching_locals(Valuation.empty(), contract.parameters, param_terms)
+      let use_valuation = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, param_terms)
       let use_env = SpecEnv.at(scope: use_scope, valuation: use_valuation, ghosts: empty_ghost_scope())
-      for conditional in contract.conditional_uses {
-        for clause in denote_active_formulas(mut symbols, mut axioms, model, use_env, conditional.unless) {
+      for conditional in function_contract.contract.conditional_uses {
+        for clause in denote_spec_expressions(mut symbols, mut axioms, model, use_env, conditional.unless) {
           let (_, formula) = clause
           let closed = formula.close_as_goal(mut symbols.arena)
           if closed.term != logic.true_term() {
@@ -1900,17 +1983,18 @@ fn emit_callee_axiom(
   if !is_abstracted {
     for entry in axiom.clauses {
       let (clause_source, clause_sub) = entry
-      if model.tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(contract) {
+      if model.core_table.find_contract_part(clause_source) is Some(part) && part.function_contract is Some(function_contract) {
+        let contract = function_contract.contract
         let aborting = is_definition_aborting(model.recursion, definition_id: clause_source)
         let current_module = model.tables.declaration_table.read_declaration(axiom.home).module_path
         let active_postconditions = match contract.transparent_body {
           Some(transparent_origin) if aborting => contract.postconditions.filter(fn(post) {
-            post.origin != transparent_origin && !names_hidden_definition(model, current_module, post)
+            post.clause.origin != transparent_origin && !names_hidden_definition(model, current_module, post.clause)
           })
-          _ => contract.postconditions.filter(fn(post) { !names_hidden_definition(model, current_module, post) })
+          _ => contract.postconditions.filter(fn(post) { !names_hidden_definition(model, current_module, post.clause) })
         }
         let post_scope = TypeScope(home: axiom.home, source: clause_source, substitution: clause_sub.copy(), bounds: axiom.bounds.copy())
-        let entry_valuation = bind_matching_locals(Valuation.empty(), contract.parameters, param_terms)
+        let entry_valuation = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, param_terms)
         var current_valuation = entry_valuation.copy()
         mut current_valuation.set_result(Some(result_typed.copy()))
         let post_env = SpecEnv(
@@ -1919,7 +2003,7 @@ fn emit_callee_axiom(
           current: own current_valuation,
           ghosts: empty_ghost_scope(),
         )
-        for clause in denote_active_formulas(mut symbols, mut axioms, model, post_env, active_postconditions) {
+        for clause in denote_active_expressions(mut symbols, mut axioms, model, post_env, active_postconditions) {
           let (_, formula) = clause
           let retained_facts = formula.facts.filter(fn(fact) {
             match symbols.arena.read_term(fact) {
@@ -2014,7 +2098,8 @@ fn emit_constant_axiom(
   let value_sort = encoding.sort_of(mut symbols.arena, axiom.value_type)
   mut symbols.declare_constant(axiom.symbol, sort: value_sort)
   let const_term = mut symbols.arena.symbol_term(axiom.symbol)
-  let initializer_opt = model.tree_table.find_initializer(
+  let initializer_opt = call_edges.find_initializer(
+    model.core_table,
     model.tables.interface_table,
     model.tables.declaration_table,
     model.member_table,
@@ -2036,8 +2121,9 @@ fn emit_constant_axiom(
     && !is_definition_aborting(model.recursion, definition_id: axiom.constant)
   {
     let init_env = SpecEnv.at(scope: init_scope, valuation: Valuation.empty(), ghosts: empty_ghost_scope())
-    if denote_block(mut symbols, mut axioms, model, init_env, block: initializer.form.body.code) is Some(formula) {
-      let init_term = formula.emit_commands(mut symbols, commands: mut commands)
+    var init_builder = FormulaBuilder.create()
+    if denote_expr(mut symbols, mut axioms, mut init_builder, model, init_env, expression: initializer.form) is Some(typed) {
+      let init_term = init_builder.finish(typed.term).emit_commands(mut symbols, commands: mut commands)
       mut commands.push(ir.Command.Define(defined: const_term, value: init_term))
     }
   }
@@ -2065,37 +2151,39 @@ fn build_trait_law_scope(
   )
 }
 
-fn list_todo_origins(tree_table: tree.TreeTable, definition_id: names.DefinitionId) -> List[core.Origin] {
-  var origins: List[core.Origin] = []
-  if tree_table.find_body(definition_id) is Some(code) {
-    tree.iter_code_exprs(
-      code,
-      fn(expr) modifies origins {
-        if expr.kind is Control(Todo) {
-          mut origins.push(expr.origin)
-        }
-      },
-    )
+type TodoCollector(origins: List[core.Origin])
+
+impl core_walk.Visitor for TodoCollector {
+  fn visit_expression(mut self, expression: core.Expression) {
+    if expression.kind is Todo {
+      mut self.origins.push(expression.origin)
+    }
   }
-  origins
 }
 
-fn list_formula_todo_origins(formula: tree.Formula) -> List[core.Origin] {
-  var origins: List[core.Origin] = []
-  tree.iter_formula_exprs(
-    formula,
-    fn(expr) modifies origins {
-      if expr.kind is Control(Todo) {
-        mut origins.push(expr.origin)
-      }
-    },
-  )
-  origins
+fn list_todo_origins(core_table: core.CoreTable, definition_id: names.DefinitionId) -> List[core.Origin] {
+  var collector = TodoCollector(origins: [])
+  if core_table.find_body(definition_id) is Some(function_body) {
+    core_walk.walk_block(mut collector, function_body.body)
+  }
+  collector.origins
+}
+
+fn list_expression_todo_origins(expression: core.Expression) -> List[core.Origin] {
+  var collector = TodoCollector(origins: [])
+  core_walk.walk_expression(mut collector, expression)
+  collector.origins
+}
+
+fn list_block_todo_origins(block: core.Block) -> List[core.Origin] {
+  var collector = TodoCollector(origins: [])
+  core_walk.walk_block(mut collector, block)
+  collector.origins
 }
 
 fn list_impl_holes(
   declaration_table: names.DeclarationTable,
-  tree_table: tree.TreeTable,
+  core_table: core.CoreTable,
   impl_definition: names.DefinitionId,
 ) -> List[ir.Hole]
   uses Panic
@@ -2103,7 +2191,7 @@ fn list_impl_holes(
   var holes: List[ir.Hole] = []
   for contained in declaration_table.read_declaration(impl_definition).methods {
     if declaration_table.read_declaration(contained).kind is Method {
-      for origin in list_todo_origins(tree_table, definition_id: contained) {
+      for origin in list_todo_origins(core_table, definition_id: contained) {
         mut holes.push(ir.Hole(definition_id: contained, origin))
       }
     }
@@ -2113,16 +2201,16 @@ fn list_impl_holes(
 
 fn list_law_holes(
   declaration_table: names.DeclarationTable,
-  tree_table: tree.TreeTable,
+  core_table: core.CoreTable,
   impl_definition: names.DefinitionId,
   law_name: String,
 ) -> List[ir.Hole]
   uses Panic
 {
-  var holes = list_impl_holes(declaration_table, tree_table, impl_definition)
+  var holes = list_impl_holes(declaration_table, core_table, impl_definition)
   for entry in call_edges.list_law_proofs(declaration_table, impl_definition) {
     if entry.law_name == law_name {
-      for origin in list_todo_origins(tree_table, definition_id: entry.definition_id) {
+      for origin in list_todo_origins(core_table, definition_id: entry.definition_id) {
         mut holes.push(ir.Hole(definition_id: entry.definition_id, origin))
       }
     }
@@ -2217,7 +2305,7 @@ fn emit_trait_laws_axiom(
     return
   }
   let trait_definition = axiom.trait_reference.trait_definition
-  let Some(trait_part) = model.tree_table.find_contract_part(trait_definition) else {
+  let Some(trait_part) = model.core_table.find_contract_part(trait_definition) else {
     return
   }
   if trait_part.laws.is_empty() {
@@ -2231,11 +2319,8 @@ fn emit_trait_laws_axiom(
     bounds: axiom.bounds,
   )
   for law in trait_part.laws {
-    if !formula_when_holds(law_scope, model.tables.interface_table, law.states.when) {
-      continue
-    }
     if axiom.impl_definition is Some(impl_id) {
-      for hole in list_law_holes(model.tables.declaration_table, model.tree_table, impl_definition: impl_id, law_name: law.name) {
+      for hole in list_law_holes(model.tables.declaration_table, model.core_table, impl_definition: impl_id, law_name: law.name) {
         mut commands.push(ir.Command.RecordHole(hole))
       }
     }
@@ -2265,18 +2350,17 @@ fn emit_trait_laws_axiom(
       mut all_premises.push(smaller)
     }
     let law_env = SpecEnv.at(scope: law_scope, valuation: valuation, ghosts: empty_ghost_scope())
-    for clause in denote_active_formulas(mut symbols, mut axioms, model, law_env, law.preconditions) {
+    for clause in denote_spec_expressions(mut symbols, mut axioms, model, law_env, law.preconditions) {
       let (_, formula) = clause
       let closed = formula.close_as_goal(mut symbols.arena)
       if closed.term != logic.true_term() {
         mut all_premises.push(closed.term)
       }
     }
-    let states_clauses = denote_active_clauses(mut symbols, mut axioms, model, law_env, [law.states.copy()])
-    if states_clauses.is_empty() {
+    let Some(states_formula) = denote_block(mut symbols, mut axioms, model, law_env, block: law.body) else {
       continue
     }
-    let (_, states_closed) = states_clauses[0]
+    let states_closed = states_formula.close(mut symbols.arena)
     let premise = logic.conjunction(mut symbols.arena, all_premises)
     let implication = logic.implies(mut symbols.arena, premise, conclusion: states_closed.term)
     if implication != logic.true_term() {
@@ -2512,14 +2596,16 @@ fn emit_function_value_axiom(
     mut symbols, mut axioms, model, scope: base_scope, specs: param_specs,
   )
   var required_terms = pre_premises.copy()
-  if find_effective_precondition_clause(model.tree_table, clauses) is Some(pre_entry) {
+  if find_effective_precondition_clause(model.core_table, clauses) is Some(pre_entry) {
     let (pre_source, pre_sub) = pre_entry
-    if model.tree_table.find_contract_part(pre_source) is Some(part) && part.contract is Some(contract) {
+    if model.core_table.find_contract_part(pre_source) is Some(part) && part.function_contract is Some(function_contract) {
       let pre_scope = TypeScope(home: axiom.home, source: pre_source, substitution: pre_sub.copy(), bounds: axiom.bounds.copy())
-      let pre_val = bind_matching_locals(Valuation.empty(), contract.parameters, pre_terms)
+      let pre_val = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, pre_terms)
       let pre_env = SpecEnv.at(scope: pre_scope, valuation: pre_val, ghosts: empty_ghost_scope())
-      let pre_formulas = contract.preconditions.map(fn(req) { req.clause.copy() })
-      for clause in denote_active_formulas(mut symbols, mut axioms, model, pre_env, pre_formulas) {
+      let pre_clauses = function_contract.contract.preconditions.map(fn(req) {
+        core.Conditional(when: req.when.copy(), clause: req.clause.value.copy())
+      })
+      for clause in denote_active_expressions(mut symbols, mut axioms, model, pre_env, pre_clauses) {
         let (_, formula) = clause
         let closed = formula.close_as_goal(mut symbols.arena)
         if closed.term != logic.true_term() {
@@ -2530,12 +2616,12 @@ fn emit_function_value_axiom(
   }
   if !clauses.is_empty() {
     let (primary_source, primary_sub) = clauses[0]
-    if model.tree_table.find_contract_part(primary_source) is Some(part) && part.contract is Some(contract) {
+    if model.core_table.find_contract_part(primary_source) is Some(part) && part.function_contract is Some(function_contract) {
       let use_scope = TypeScope(home: axiom.home, source: primary_source, substitution: primary_sub.copy(), bounds: axiom.bounds.copy())
-      let use_val = bind_matching_locals(Valuation.empty(), contract.parameters, pre_terms)
+      let use_val = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, pre_terms)
       let use_env = SpecEnv.at(scope: use_scope, valuation: use_val, ghosts: empty_ghost_scope())
-      for conditional in contract.conditional_uses {
-        for clause in denote_active_formulas(mut symbols, mut axioms, model, use_env, conditional.unless) {
+      for conditional in function_contract.contract.conditional_uses {
+        for clause in denote_spec_expressions(mut symbols, mut axioms, model, use_env, conditional.unless) {
           let (_, formula) = clause
           let closed = formula.close_as_goal(mut symbols.arena)
           if closed.term != logic.true_term() {
@@ -2637,20 +2723,21 @@ fn emit_function_value_axiom(
   let current_module = model.tables.declaration_table.read_declaration(axiom.home).module_path
   for entry in clauses {
     let (clause_source, clause_sub) = entry
-    if model.tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(contract) {
+    if model.core_table.find_contract_part(clause_source) is Some(part) && part.function_contract is Some(function_contract) {
+      let contract = function_contract.contract
       let aborting = is_definition_aborting(model.recursion, definition_id: clause_source)
       let active_posts = match contract.transparent_body {
         Some(transparent_origin) if aborting => contract.postconditions.filter(fn(post) {
-          post.origin != transparent_origin && !names_hidden_definition(model, current_module, post)
+          post.clause.origin != transparent_origin && !names_hidden_definition(model, current_module, post.clause)
         })
-        _ => contract.postconditions.filter(fn(post) { !names_hidden_definition(model, current_module, post) })
+        _ => contract.postconditions.filter(fn(post) { !names_hidden_definition(model, current_module, post.clause) })
       }
       if active_posts.is_empty() {
         continue
       }
       let post_scope = TypeScope(home: axiom.home, source: clause_source, substitution: clause_sub.copy(), bounds: axiom.bounds.copy())
-      let entry_val = bind_matching_locals(Valuation.empty(), contract.parameters, pre_terms)
-      var current_val = bind_matching_locals(Valuation.empty(), contract.parameters, post_terms)
+      let entry_val = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, pre_terms)
+      var current_val = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, post_terms)
       mut current_val.set_result(Some(result_typed.copy()))
       let post_env = SpecEnv(
         scope: own post_scope,
@@ -2658,7 +2745,7 @@ fn emit_function_value_axiom(
         current: own current_val,
         ghosts: empty_ghost_scope(),
       )
-      for clause in denote_active_formulas(mut symbols, mut axioms, model, post_env, active_posts) {
+      for clause in denote_active_expressions(mut symbols, mut axioms, model, post_env, active_posts) {
         let (_, formula) = clause
         let closed = formula.close(mut symbols.arena)
         if closed.term != logic.true_term() {
@@ -2742,7 +2829,7 @@ fn list_law_induction_cases(
   declaration_table: names.DeclarationTable,
   interface_table: interface.InterfaceTable,
   current: names.DefinitionId,
-  first_param: tree.LawParameter,
+  first_param: core.Parameter,
   first_typed: encoding.TypedTerm,
   param_count: UInt64,
 ) -> List[LawInductionCase]
@@ -2751,7 +2838,7 @@ fn list_law_induction_cases(
   if param_count < 2 {
     return []
   }
-  let Some(name) = tree.find_local_name(first_param.local) else {
+  let Some(name) = first_param.local.name() else {
     return []
   }
   let Some(constructors) = encoding.find_constructors(current, declaration_table, interface_table, first_typed.value_type) else {
@@ -2820,15 +2907,15 @@ fn assert_law_goal(
   law_valuation: Valuation,
   trait_reference: types.TraitReference,
   for_type: types.Type,
-  law: tree.Law,
+  law: core.Law,
   law_case: Option[diagnostics.LawCase],
 )
   uses Panic, RunForever
 {
-  if !path.is_live() || !formula_when_holds(law_scope, model.tables.interface_table, law.states.when) {
+  if !path.is_live() {
     return
   }
-  let todo_origins = list_formula_todo_origins(law.states)
+  let todo_origins = list_block_todo_origins(law.body)
   if !todo_origins.is_empty() {
     for origin in todo_origins {
       mut path.record_hole(ir.Hole(definition_id: trait_reference.trait_definition, origin))
@@ -2836,11 +2923,9 @@ fn assert_law_goal(
     return
   }
   let law_env = SpecEnv.at(scope: law_scope, valuation: law_valuation, ghosts: empty_ghost_scope())
-  let states_formulas = denote_active_formulas(mut symbols, mut axioms, model, law_env, [law.states.copy()])
-  if states_formulas.is_empty() {
+  let Some(states_formula) = denote_block(mut symbols, mut axioms, model, law_env, block: law.body) else {
     return
   }
-  let (_, states_formula) = states_formulas[0]
   let states_goal = states_formula.emit(mut symbols, mut path)
   let check = ir.Check(
     location: diagnostics.Location.WholeDefinition,
@@ -2867,7 +2952,7 @@ fn build_law_case_task(
   bounds: interface.Bounds,
   trait_reference: types.TraitReference,
   for_type: types.Type,
-  law: tree.Law,
+  law: core.Law,
   proof_definition: Option[names.DefinitionId],
   case_index: Option[UInt64],
   same_variant: Option[Bool] = None,
@@ -2943,10 +3028,11 @@ fn build_law_case_task(
     law_mentions_equal: proven_mentions_equal,
   )
   let law_env = SpecEnv.at(scope: law_scope, valuation: law_valuation, ghosts: empty_ghost_scope())
-  let pre_clauses = denote_active_clauses(mut symbols, mut local_axioms, model, law_env, law.preconditions)
+  let pre_clauses = denote_spec_clauses(mut symbols, mut local_axioms, model, law_env, law.preconditions)
   assume_closed_clauses(mut path, pre_clauses)
-  let body_tree_opt = match proof_definition {
-    Some(proof_id) => model.tree_table.find_source_body(
+  let body_opt = match proof_definition {
+    Some(proof_id) => call_edges.find_source_body(
+      model.core_table,
       model.tables.interface_table,
       model.tables.declaration_table,
       model.member_table,
@@ -2954,13 +3040,13 @@ fn build_law_case_task(
     )
     None => None
   }
-  match proof_definition, own body_tree_opt {
-    Some(proof_id), Some(law_tree) => {
-      for index in 0..law_tree.body.parameters.length() {
+  match proof_definition, own body_opt {
+    Some(proof_id), Some(law_body) => {
+      for index in 0..law_body.parameters.length() {
         if index >= param_terms.length() {
           break
         }
-        let parameter = law_tree.body.parameters[index]
+        let parameter = law_body.parameters[index]
         let typed = param_terms[index]
         mut path.bind_local(parameter.local.copy(), value_type: typed.value_type.copy(), term: typed.term)
       }
@@ -2971,13 +3057,14 @@ fn build_law_case_task(
         bounds: bounds.copy(),
       )
       let entry_valuation = read_path_valuation(path)
+      let ghost_program = model.ghost_programs.get(proof_id).unwrap_or(GhostProgram.default())
       let ghosts = bind_ghost_declarations(
         mut symbols,
         mut local_axioms,
         model,
         scope: proof_scope,
         entry_valuation: entry_valuation,
-        tree_value: law_tree,
+        ghost_program: ghost_program,
         path: mut path,
       )
       enqueue_bound_trait_laws(mut local_axioms, model, scope: proof_scope)
@@ -2985,9 +3072,9 @@ fn build_law_case_task(
       let body_spec = simple_body_spec(
         scope: proof_scope,
         disjoint_pairs: disjoint_pairs,
-        tree_value: law_tree,
         entry_valuation: entry_valuation,
         ghosts: ghosts,
+        ghost_program: ghost_program,
         is_erased: true,
       )
       let _ = verify_block(
@@ -2999,7 +3086,7 @@ fn build_law_case_task(
         allowed: AllowedCapabilities.none(),
         body_spec: body_spec,
         active_loop: None,
-        block: law_tree.body.code,
+        block: law_body.body,
       )
       exit_scope(
         mut symbols,
@@ -3063,15 +3150,12 @@ fn build_law_tasks(
   bounds: interface.Bounds,
   trait_reference: types.TraitReference,
   for_type: types.Type,
-  law: tree.Law,
+  law: core.Law,
   proof_definition: Option[names.DefinitionId],
 ) -> List[ir.Task]
   uses Panic, RunForever
 {
-  if !formula_when_holds(law_scope, model.tables.interface_table, law.states.when) {
-    return []
-  }
-  let (case_count, has_fieldless_group) = if law.parameters.length() >= 2 && tree.find_local_name(law.parameters[0].local) is Some(_) {
+  let (case_count, has_fieldless_group) = if law.parameters.length() >= 2 && law.parameters[0].local.name() is Some(_) {
     let first_type = substitute_type(law_scope, model.tables.interface_table, law.parameters[0].type)
     match encoding.find_constructors(law_scope.home, model.tables.declaration_table, model.tables.interface_table, first_type) {
       Some(constructors) if constructors.length() >= 2 => {
@@ -3157,13 +3241,13 @@ fn build_impl_tasks(
   uses Panic, RunForever
 {
   let impl_interface = interface.read_impl_interface(model.tables.interface_table, impl_definition)
-  let Some(trait_part) = model.tree_table.find_contract_part(impl_interface.trait.trait_definition) else {
+  let Some(trait_part) = model.core_table.find_contract_part(impl_interface.trait.trait_definition) else {
     return []
   }
   if trait_part.laws.is_empty() {
     return []
   }
-  let impl_holes = list_impl_holes(model.tables.declaration_table, model.tree_table, impl_definition)
+  let impl_holes = list_impl_holes(model.tables.declaration_table, model.core_table, impl_definition)
   if !impl_holes.is_empty() {
     var tasks: List[ir.Task] = []
     push_non_empty_task(
@@ -3196,7 +3280,7 @@ fn build_impl_tasks(
     for entry in law_proofs {
       if entry.law_name == law.name {
         proof_definition = Some(entry.definition_id)
-        for origin in list_todo_origins(model.tree_table, definition_id: entry.definition_id) {
+        for origin in list_todo_origins(model.core_table, definition_id: entry.definition_id) {
           mut proof_hole_commands.push(ir.Command.RecordHole(ir.Hole(definition_id: entry.definition_id, origin)))
         }
         break
