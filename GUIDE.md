@@ -1260,9 +1260,14 @@ fixtures = []
   Production code cannot reference a test dependency or a declaration in a
   test file. When a package appears in both tables, tests receive the union
   of the grants. In this example, only tests can use `fixtures` or call
-  `geometry` functions that use `FileRead`. Both tables participate in
-  package cycle checks. `strat-lint` reports regular dependencies used only
-  by tests.
+  `geometry` functions that use `FileRead`. `strat-lint` reports regular
+  dependencies used only by tests.
+- **Dependency cycles:** packages can depend on each other. Each package
+  still needs a direct dependency and its own grants for each package it
+  uses. A package cannot list itself as a dependency. The `dependency-cycle`
+  lint reports cycles formed entirely by `[dependencies]` entries. For
+  example, if `parser` depends on `syntax`, the tests of `syntax` can depend
+  on `parser` through `[test-dependencies]` without a warning.
 - **Projects:** a parent `strat.toml` with `[project]` builds all child packages
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
