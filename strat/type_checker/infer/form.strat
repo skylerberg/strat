@@ -1,0 +1,934 @@
+use support.language
+use support.source
+use syntax
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+fn strip_mode_keyword(value: view syntax.Node[syntax.Expression]) -> view syntax.Node[syntax.Expression]
+  views value
+{
+  match value.syntax {
+    Mode(inner, ..) | Parenthesized(inner) => strip_mode_keyword(inner)
+    _ => value
+  }
+}
+
+fn find_hole_expression(
+  hole_expressions: Set[UInt64],
+  value: view syntax.Node[syntax.Expression],
+) -> Option[view syntax.Node[syntax.Expression]]
+  views value
+{
+  if hole_expressions.is_empty() {
+    return None
+  }
+  let stripped = strip_mode_keyword(value)
+  if hole_expressions.contains(stripped.id.number()) {
+    Some(stripped)
+  } else {
+    None
+  }
+}
+
+fn build_statement(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  written: syntax.Node[syntax.Statement],
+) -> core.Statement
+  uses Panic, RunForever
+{
+  let hole_value = match written.syntax {
+    For(iterable, ..) => find_hole_expression(sources.holes.expressions, iterable)
+    Assignment(target, ..) => find_hole_expression(sources.holes.expressions, target)
+    _ => None
+  }
+  match hole_value {
+    Some(value) => {
+      let built_value = build_expression(interface_table, sources, mut counters, env, value)
+      make_core_statement(
+        mut counters.next_node_id,
+        make_rewrite_origin(written.id),
+        core.StatementKind.Evaluate(expression: own built_value),
+      )
+    }
+    None => {
+      let kind = build_statement_kind(interface_table, sources, mut counters, env, written)
+      make_core_statement(mut counters.next_node_id, core.Origin.Written(node_id: written.id), own kind)
+    }
+  }
+}
+
+fn build_statement_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  written: syntax.Node[syntax.Statement],
+) -> core.StatementKind
+  uses Panic, RunForever
+{
+  match written.syntax {
+    Expression(value) => core.StatementKind.Evaluate(
+      expression: build_expression(interface_table, sources, mut counters, env, value),
+    )
+    Let(is_var, pattern: written_pattern, value, else_block, ..) => {
+      let mode = classify_binding_mode(sources.resolved, sources.tables, is_var, written_pattern, value)
+      let built_value = build_operand(mode, build_expression(interface_table, sources, mut counters, env, value))
+      let pattern = build_scrutinee_pattern(interface_table, sources, mut counters, env.bounds, written_pattern)
+      let else_branch = match else_block {
+        Some(block) => Some(build_block(interface_table, sources, mut counters, env, block))
+        None => None
+      }
+      core.StatementKind.Let(pattern: own pattern, value: own built_value, else_branch: own else_branch)
+    }
+    Assignment(target: written_target, operator: Assign, value) =>
+      match find_call(sources.tables.elaborations, written.id.number()) {
+        Some(recorded) => {
+          let id = allocate_node_id(mut counters.next_node_id)
+          var argument_expressions = list_argument_expressions(written_target)
+          mut argument_expressions.push(value)
+          let call = build_core_call(
+            interface_table,
+            sources,
+            mut counters,
+            env,
+            construct: written.id,
+            function_value: None,
+            argument_expressions: argument_expressions,
+            call: recorded,
+          )
+          core.StatementKind.Evaluate(
+            expression: core.Expression(
+              id,
+              origin: make_rewrite_origin(written.id),
+              expression_type: types.unit_type(),
+              kind: core.ExpressionKind.Call(call: own call),
+            ),
+          )
+        }
+        None => {
+          let target = make_place(build_expression(interface_table, sources, mut counters, env, written_target))
+          let built_value = build_expression(interface_table, sources, mut counters, env, value)
+          core.StatementKind.Assign(target: own target, value: own built_value)
+        }
+      }
+    Assignment(target: written_target, operator: Compound(operation), value) =>
+      build_compound_assign(interface_table, sources, mut counters, env, written, written_target, value, operation)
+    For(mode, pattern: written_pattern, iterable, clauses, body, ..) => {
+      let inner: view syntax.Node[syntax.Expression] = match iterable.syntax {
+        Mode(inner: unwrapped, ..) if find_keyword_operation(unwrapped) is None => unwrapped
+        _ => iterable
+      }
+      let pattern = build_pattern(interface_table, sources, mut counters, env.bounds, written_pattern)
+      let built_clauses = build_loop_clauses(interface_table, sources, mut counters, env, clauses)
+      let built_body = build_block(interface_table, sources, mut counters, env, body)
+      build_for_loop(
+        interface_table,
+        sources,
+        mut counters,
+        env,
+        written,
+        iterable: inner,
+        pattern: own pattern,
+        clauses: own built_clauses,
+        body: own built_body,
+        mode: mode,
+      )
+    }
+    While(condition: while_condition, clauses, body) => {
+      let built_condition = build_expression(interface_table, sources, mut counters, env, while_condition)
+      let built_clauses = build_loop_clauses(interface_table, sources, mut counters, env, clauses)
+      let built_body = build_block(interface_table, sources, mut counters, env, body)
+      core.StatementKind.While(condition: own built_condition, clauses: own built_clauses, body: own built_body)
+    }
+    Concurrent(body) => {
+      var branches: List[core.Statement] = List.with_capacity(body.syntax.statements.length())
+      for statement in body.syntax.statements {
+        mut branches.push(build_statement(interface_table, sources, mut counters, env, statement))
+      }
+      core.StatementKind.Concurrent(statements: own branches)
+    }
+    Proof(body) => core.StatementKind.Proof(block: build_block(interface_table, sources, mut counters, env, body))
+    Assert(value, by: proof_method) => {
+      let built_value = build_expression(interface_table, sources, mut counters, env, value)
+      let executable = is_condition_executable(interface_table, built_value)
+      let message = sources.assert_messages.get(value.id).unwrap_or("assert ")
+      core.StatementKind.Assert(
+        condition: core.Condition(value: own built_value, is_executable: executable),
+        proof_method,
+        message: message.copy(),
+      )
+    }
+  }
+}
+
+fn build_single_statement_block(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  statement: syntax.Node[syntax.Statement],
+) -> core.Block
+  uses Panic, RunForever
+{
+  let is_discarded = read_entry(sources.tables.elaborations, statement.id.number()) is Some(Discarded)
+  if !is_discarded && statement.syntax is Expression(value) {
+    core.Block(statements: [], value: Some(build_expression(interface_table, sources, mut counters, env, value)))
+  } else {
+    core.Block(
+      statements: [build_statement(interface_table, sources, mut counters, env, statement)],
+      value: None,
+    )
+  }
+}
+
+fn build_block(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  written: syntax.Node[syntax.Block],
+) -> core.Block
+  uses Panic, RunForever
+{
+  let count = written.syntax.statements.length()
+  if count == 0 {
+    return core.Block(statements: [], value: None)
+  }
+  var statements: List[core.Statement] = List.with_capacity(count)
+  for index in 0..(count - 1) {
+    mut statements.push(
+      build_statement(interface_table, sources, mut counters, env, written.syntax.statements[index]),
+    )
+  }
+  let last = written.syntax.statements[count - 1]
+  let is_discarded = read_entry(sources.tables.elaborations, last.id.number()) is Some(Discarded)
+  if !is_discarded && last.syntax is Expression(value) {
+    core.Block(
+      statements: own statements,
+      value: Some(build_expression(interface_table, sources, mut counters, env, value)),
+    )
+  } else {
+    mut statements.push(build_statement(interface_table, sources, mut counters, env, last))
+    core.Block(statements: own statements, value: None)
+  }
+}
+
+fn build_contract(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  clauses: List[syntax.Node[syntax.Clause]],
+) -> core.Contract
+  uses Panic, RunForever
+{
+  var preconditions: List[core.Conditional[core.Condition]] = []
+  var postconditions: List[core.Conditional[core.Expression]] = []
+  var decreases_clauses: List[core.Conditional[core.Expression]] = []
+  var costs: List[core.Conditional[core.Cost]] = []
+  var conditional_uses: List[core.ConditionalUse] = []
+  for clause in clauses {
+    match clause.syntax {
+      Requires(..) | Ensures(..) | Decreases(..) | Cost(..) => {
+        if resolve_clause_condition(sources.tables.conditions, clause.id.number(), clause.syntax.condition()) is Some(holds_when) {
+          let clause_env = env.with_condition(interface_table, holds_when)
+          match clause.syntax {
+            Requires(value, ..) => {
+              let built_value = build_expression(interface_table, sources, mut counters, clause_env, value)
+              let executable = is_condition_executable(interface_table, built_value)
+              mut preconditions.push(
+                core.Conditional(
+                  when: own holds_when,
+                  clause: core.Condition(value: own built_value, is_executable: executable),
+                ),
+              )
+            }
+            Ensures(value, ..) => {
+              let built_value = build_expression(interface_table, sources, mut counters, clause_env, value)
+              mut postconditions.push(core.Conditional(when: own holds_when, clause: own built_value))
+            }
+            Decreases(measures, ..) => {
+              for measure in measures {
+                let built_measure = build_expression(interface_table, sources, mut counters, clause_env, measure)
+                mut decreases_clauses.push(core.Conditional(when: holds_when.copy(), clause: own built_measure))
+              }
+            }
+            Cost(cost: cost_clause, ..) => {
+              let built_cost = build_cost(
+                interface_table,
+                sources,
+                mut counters,
+                clause_env,
+                core.Origin.Written(node_id: clause.id),
+                cost_clause,
+              )
+              mut costs.push(core.Conditional(when: own holds_when, clause: own built_cost))
+            }
+            Uses(_) | Modifies(_) | Views(_) => {}
+          }
+        }
+      }
+      Uses(uses_list) => {
+        for capability_use in uses_list {
+          if !capability_use.unless_values.is_empty() {
+            var unless_conditions: List[core.Expression] = List.with_capacity(capability_use.unless_values.length())
+            for written_unless in capability_use.unless_values {
+              mut unless_conditions.push(build_expression(interface_table, sources, mut counters, env, written_unless))
+            }
+            let Some(elaborated_caps) = sources.written_capabilities.get(capability_use.capability.id.number()) else {
+              Panic.crash("Infer: capability ${capability_use.capability.id.number()} has no elaborated uses")
+            }
+            let normalized = interface.normalize_capabilities(
+              interface_table,
+              env.bounds,
+              types.make_capability_set_from_uses(elaborated_caps),
+            )
+            for item in types.list_uses(normalized) {
+              mut conditional_uses.push(
+                core.ConditionalUse(capability: item.base.copy(), unless: unless_conditions.copy()),
+              )
+            }
+          }
+        }
+      }
+      Modifies(_) | Views(_) => {}
+    }
+  }
+  core.Contract(
+    conditional_uses: own conditional_uses,
+    preconditions: own preconditions,
+    postconditions: own postconditions,
+    decreases: own decreases_clauses,
+    costs: own costs,
+    transparent_body: None,
+  )
+}
+
+fn find_last_parameter_info(
+  parameters: List[types.ParameterInfo],
+  name: String,
+) -> Option[view types.ParameterInfo]
+  views parameters
+{
+  var index = parameters.length()
+  while index > 0
+    invariant index <= parameters.length()
+  {
+    index -= 1
+    if parameters[index].name == name {
+      return Some(parameters[index])
+    }
+  }
+  None
+}
+
+fn build_callback_contract(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  parameter_type: syntax.Node[syntax.TypeExpression],
+) -> Option[core.CallbackContract]
+  uses Panic, RunForever
+{
+  let FunctionType(fn_type) = parameter_type.syntax else {
+    return None
+  }
+  let has_contract = fn_type.clauses.any(fn(clause) {
+    clause.syntax is Requires(value: _, ..) | Ensures(value: _, ..)
+  })
+  if !has_contract || !fn_type.parameters.all(fn(fn_parameter) { fn_parameter.name is Some(_) }) {
+    return None
+  }
+  let parameter_locals: List[core.Local] = fn_type.parameters.filter_map(fn(fn_parameter) {
+    if fn_parameter.name is Some(parameter_name) {
+      Some(core.Local.Declared(origin: parameter_name.id, name: parameter_name.syntax.text.copy()))
+    } else {
+      None
+    }
+  })
+  var preconditions: List[core.Expression] = []
+  var postconditions: List[core.Expression] = []
+  for clause in fn_type.clauses {
+    match clause.syntax {
+      Requires(value, ..) =>
+        mut preconditions.push(build_expression(interface_table, sources, mut counters, env, value))
+      Ensures(value, ..) =>
+        mut postconditions.push(build_expression(interface_table, sources, mut counters, env, value))
+      _ => {}
+    }
+  }
+  Some(
+    core.CallbackContract(
+      parameters: own parameter_locals,
+      preconditions: own preconditions,
+      postconditions: own postconditions,
+    ),
+  )
+}
+
+fn build_parameters(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  written: List[syntax.Node[syntax.Parameter]],
+  receiver: Option[types.FunctionParameter],
+  parameters: List[types.ParameterInfo],
+) -> List[core.Parameter]
+  uses Panic, RunForever
+{
+  var built: List[core.Parameter] = List.with_capacity(written.length())
+  for parameter in written {
+    match parameter.syntax {
+      SelfParameter(_) => match receiver {
+        Some(input) => mut built.push(
+          core.Parameter(
+            local: core.Local.SelfLocal,
+            mode: input.mode,
+            type: input.type.copy(),
+            default_value: None,
+            callback_contract: None,
+          ),
+        )
+        None => Panic.crash("Infer: a parameter that the signature does not hold")
+      }
+      NamedParameter(name, default, type: parameter_type, ..) => {
+        let Some(info) = find_last_parameter_info(parameters, name.syntax.text) else {
+          Panic.crash("Infer: a parameter that the signature does not hold")
+        }
+        let built_default = match default {
+          Some(default_expr) => Some(build_expression(interface_table, sources, mut counters, env, default_expr))
+          None => None
+        }
+        let callback_contract = build_callback_contract(interface_table, sources, mut counters, env, parameter_type)
+        mut built.push(
+          core.Parameter(
+            local: core.Local.Declared(origin: name.id, name: name.syntax.text.copy()),
+            mode: info.mode,
+            type: info.type.copy(),
+            default_value: own built_default,
+            callback_contract: own callback_contract,
+          ),
+        )
+      }
+    }
+  }
+  built
+}
+
+fn find_single_unconditional_ensures(clauses: List[syntax.Node[syntax.Clause]]) -> Option[source.NodeId] {
+  var ensures_id: Option[source.NodeId] = None
+  for clause in clauses {
+    if clause.syntax is Ensures(value, condition) {
+      if !condition.is_empty() || ensures_id is Some(_) {
+        return None
+      }
+      ensures_id = Some(value.id)
+    }
+  }
+  ensures_id
+}
+
+fn build_structural_equal_postconditions(
+  next_node_id: mut UInt64,
+  origin: core.Origin,
+  parameters: List[core.Parameter],
+) -> List[core.Conditional[core.Expression]]
+  uses Panic
+{
+  if parameters.length() != 2 || !(parameters[0].local is SelfLocal) {
+    return []
+  }
+  let bool_type = types.bool_type()
+  let self_use = make_local_use(mut next_node_id, origin, parameters[0].type, core.Local.SelfLocal)
+  let other_use = make_local_use(mut next_node_id, origin, parameters[1].type, parameters[1].local)
+  let result_value = make_synthetic_expression(mut next_node_id, origin, bool_type, core.ExpressionKind.Result)
+  let identical_values = make_synthetic_expression(
+    mut next_node_id,
+    origin,
+    bool_type,
+    core.ExpressionKind.Identical(left: own self_use, right: own other_use),
+  )
+  let clause = make_synthetic_expression(
+    mut next_node_id,
+    origin,
+    bool_type,
+    core.ExpressionKind.Identical(left: own result_value, right: own identical_values),
+  )
+  [core.Conditional(when: [], clause: own clause)]
+}
+
+fn build_transparent_postcondition(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  env: FormEnv,
+  signature: types.Signature,
+  body: syntax.Node[syntax.Block],
+) -> (core.Conditional[core.Expression], core.Origin)
+  uses Panic, RunForever
+{
+  let stripped = strip_proof_blocks(body)
+  let built_block = build_block(interface_table, sources, mut counters, env, stripped)
+  let output_type = signature.output
+  let origin = make_rewrite_origin(body.id)
+  let body_expression = match own built_block {
+    (statements, value: Some(tail_value)) if statements.is_empty() => own tail_value
+    other => make_synthetic_expression(
+      mut counters.next_node_id,
+      origin,
+      output_type,
+      core.ExpressionKind.Block(block: own other),
+    )
+  }
+  let result_expression = make_synthetic_expression(
+    mut counters.next_node_id,
+    origin,
+    output_type,
+    core.ExpressionKind.Result,
+  )
+  let clause = make_synthetic_expression(
+    mut counters.next_node_id,
+    origin,
+    types.bool_type(),
+    core.ExpressionKind.Identical(left: own result_expression, right: own body_expression),
+  )
+  (core.Conditional(when: [], clause: own clause), origin)
+}
+
+fn build_function_definition(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  equal_method: EqualMethodKind,
+  holds_body: Bool,
+  written: syntax.Signature,
+  body_block: Option[view syntax.Node[syntax.Block]],
+  signature: types.Signature,
+) -> core.DefinitionKind
+  uses Panic, RunForever
+{
+  let self_type = match signature.receiver {
+    Some(receiver) => Some(receiver.type.copy())
+    None => None
+  }
+  let env = FormEnv(output: Some(signature.output.copy()), self_type: own self_type, bounds: bounds.copy())
+  let parameters = build_parameters(
+    interface_table,
+    sources,
+    mut counters,
+    env,
+    written.parameters,
+    signature.receiver,
+    signature.parameters,
+  )
+  let single_ensures = match equal_method {
+    Other => None
+    StructuralEqual | DerivedNonStructuralEqual => find_single_unconditional_ensures(written.clauses)
+  }
+  let written_contract = match equal_method, single_ensures {
+    StructuralEqual, Some(ensures_id) => {
+      let other_clauses: List[syntax.Node[syntax.Clause]] = written.clauses.filter(fn(clause) {
+        !(clause.syntax is Ensures(..))
+      })
+      let base_contract = build_contract(interface_table, sources, mut counters, env, other_clauses)
+      let postconditions = build_structural_equal_postconditions(
+        mut counters.next_node_id,
+        core.Origin.Written(ensures_id),
+        parameters,
+      )
+      own base_contract with (postconditions: own postconditions)
+    }
+    DerivedNonStructuralEqual, Some(ensures_id) => {
+      let built = build_contract(interface_table, sources, mut counters, env, written.clauses)
+      own built with (transparent_body: Some(core.Origin.Written(ensures_id)))
+    }
+    _, _ => build_contract(interface_table, sources, mut counters, env, written.clauses)
+  }
+  let contract = if written.is_transparent && body_block is Some(block) {
+    let ensured, transparent_origin = build_transparent_postcondition(
+      interface_table,
+      sources,
+      mut counters,
+      env,
+      signature,
+      block,
+    )
+    var postconditions: List[core.Conditional[core.Expression]] = [own ensured]
+    mut postconditions.append_items(written_contract.postconditions)
+    own written_contract with (postconditions: own postconditions, transparent_body: Some(transparent_origin))
+  } else {
+    own written_contract
+  }
+  let body = if holds_body {
+    match body_block {
+      Some(block) => Some(build_block(interface_table, sources, mut counters, env, block))
+      None => None
+    }
+  } else {
+    None
+  }
+  core.DefinitionKind.Function(parameters: own parameters, contract: own contract, body: own body)
+}
+
+fn append_field_defaults(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  default_env: FormEnv,
+  variant: Option[String],
+  fields: List[syntax.Node[syntax.Field]],
+  defaults: mut List[core.FieldDefault],
+)
+  uses Panic, RunForever
+{
+  for field in fields {
+    if field.syntax.default is Some(value) {
+      mut defaults.push(
+        core.FieldDefault(
+          variant: variant.copy(),
+          field: field.syntax.name.syntax.text.copy(),
+          value: build_expression(interface_table, sources, mut counters, default_env, value),
+        ),
+      )
+    }
+  }
+}
+
+fn build_type_definition(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  self_type: types.Type,
+  type_body: syntax.TypeBody,
+  clauses: List[syntax.Node[syntax.TypeClause]],
+) -> core.DefinitionKind
+  uses Panic, RunForever
+{
+  let env = FormEnv(output: None, self_type: Some(self_type.copy()), bounds: bounds.copy())
+  let default_env = FormEnv(output: None, self_type: None, bounds: bounds.copy())
+  var defaults: List[core.FieldDefault] = []
+  match type_body {
+    Fields(fields) =>
+      append_field_defaults(interface_table, sources, mut counters, default_env, None, fields, mut defaults)
+    Variants(variants) => {
+      for variant in variants {
+        if variant.syntax.fields is Some(fields) {
+          append_field_defaults(
+            interface_table,
+            sources,
+            mut counters,
+            default_env,
+            Some(variant.syntax.name.syntax.text.copy()),
+            fields,
+            mut defaults,
+          )
+        }
+      }
+    }
+    TypeTodo => {}
+  }
+  var invariants: List[core.Condition] = []
+  var potential: Option[core.Expression] = None
+  for clause in clauses {
+    match clause.syntax {
+      TypeInvariant(value) => {
+        let built_value = build_expression(interface_table, sources, mut counters, env, value)
+        let executable = is_condition_executable(interface_table, built_value)
+        mut invariants.push(core.Condition(value: own built_value, is_executable: executable))
+      }
+      Potential(value) => if potential is None {
+        potential = Some(build_expression(interface_table, sources, mut counters, env, value))
+      }
+      Derives(_) => {}
+    }
+  }
+  core.DefinitionKind.Type(defaults: own defaults, invariants: own invariants, potential: own potential)
+}
+
+fn build_trait_definition(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  self_type: types.Type,
+  members: List[syntax.Node[syntax.TraitMember]],
+) -> core.DefinitionKind
+  uses Panic, RunForever
+{
+  let env = FormEnv(output: None, self_type: Some(self_type.copy()), bounds: bounds.copy())
+  let body_env = env.copy() with (output: Some(types.bool_type()))
+  var laws: List[core.Law] = []
+  for member in members {
+    if member.syntax is Law(law_decl) {
+      let parameters: List[core.Parameter] = law_decl.parameters.filter_map(fn(parameter) {
+        if parameter.syntax is NamedParameter(name, ..) {
+          Some(
+            core.Parameter(
+              local: core.Local.Declared(origin: name.id, name: name.syntax.text.copy()),
+              mode: language.Mode.Read,
+              type: read_local_type(sources.tables.local_types, name.id),
+              default_value: None,
+              callback_contract: None,
+            ),
+          )
+        } else {
+          None
+        }
+      })
+      var preconditions: List[core.Expression] = List.with_capacity(law_decl.requires.length())
+      for req in law_decl.requires {
+        mut preconditions.push(build_expression(interface_table, sources, mut counters, env, req))
+      }
+      mut laws.push(
+        core.Law(
+          name: law_decl.name.syntax.text.copy(),
+          parameters: own parameters,
+          preconditions: own preconditions,
+          body: build_block(interface_table, sources, mut counters, body_env, law_decl.body),
+          origin: core.Origin.Written(node_id: member.id),
+        ),
+      )
+    }
+  }
+  core.DefinitionKind.Trait(laws: own laws)
+}
+
+fn build_law_proof_definition(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  holds_body: Bool,
+  written: syntax.Node[syntax.Block],
+) -> core.DefinitionKind
+  uses Panic, RunForever
+{
+  var parameters: List[core.Parameter] = List.with_capacity(sources.law_parameters.length())
+  for index, entry in sources.law_parameters.enumerate() {
+    mut parameters.push(
+      core.Parameter(
+        local: core.Local.TraitParameter(index, name: entry.name.copy()),
+        mode: language.Mode.Read,
+        type: entry.value_type.copy(),
+        default_value: None,
+        callback_contract: None,
+      ),
+    )
+  }
+  let body = if holds_body {
+    let env = FormEnv(output: Some(types.unit_type()), self_type: None, bounds: bounds.copy())
+    Some(build_block(interface_table, sources, mut counters, env, written))
+  } else {
+    None
+  }
+  core.DefinitionKind.LawProof(parameters: own parameters, body: own body)
+}
+
+fn build_definition_kind(
+  interface_table: interface.InterfaceTable,
+  sources: FormSources,
+  counters: mut FormCounters,
+  bounds: interface.Bounds,
+  definition_id: names.DefinitionId,
+  definition: syntax.Node[syntax.Definition],
+  definition_interface: interface.Interface,
+  equal_method: EqualMethodKind,
+  checks_body: Bool,
+) -> core.DefinitionKind
+  uses Panic, RunForever
+{
+  match definition.syntax, definition_interface {
+    Function(definition: function_def, ..), FunctionInterface(_) =>
+      build_function_definition(
+        interface_table,
+        sources,
+        mut counters,
+        bounds,
+        equal_method,
+        holds_body: checks_body,
+        written: function_def.signature,
+        body_block: Some(function_def.body),
+        signature: interface.read_signature(interface_table, definition_id),
+      )
+    MethodDeclaration(signature), FunctionInterface(_) =>
+      build_function_definition(
+        interface_table,
+        sources,
+        mut counters,
+        bounds,
+        equal_method,
+        holds_body: checks_body,
+        written: signature,
+        body_block: None,
+        signature: interface.read_signature(interface_table, definition_id),
+      )
+    TypeDefinition(body, clauses, ..), TypeInterface(type_interface) =>
+      build_type_definition(
+        interface_table,
+        sources,
+        mut counters,
+        bounds,
+        types.Type.Declared(
+          definition: definition_id,
+          arguments: types.list_generic_arguments(type_interface.type_generics),
+        ),
+        body,
+        clauses,
+      )
+    Trait(members, ..), TraitInterface(_) =>
+      build_trait_definition(
+        interface_table,
+        sources,
+        mut counters,
+        bounds,
+        types.Type.GenericParameter(parameter: types.make_self_parameter(definition_id)),
+        members,
+      )
+    Constant(value, ..), ConstantInterface(_) => {
+      let built_value = if checks_body {
+        let env = FormEnv(output: None, self_type: None, bounds: bounds.copy())
+        Some(build_expression(interface_table, sources, mut counters, env, value))
+      } else {
+        None
+      }
+      core.DefinitionKind.Constant(value: own built_value)
+    }
+    Test(body, ..), _ => {
+      let built_body = if checks_body {
+        let env = FormEnv(output: Some(types.unit_type()), self_type: None, bounds: bounds.copy())
+        Some(build_block(interface_table, sources, mut counters, env, body))
+      } else {
+        None
+      }
+      core.DefinitionKind.Test(body: own built_body)
+    }
+    TestProvide(runner, body, ..), TestProvideInterface(signature, ..) => {
+      let runner_parameters: List[core.Parameter] = match signature.parameters.get(0) {
+        Some(runner_param) => [
+          core.Parameter(
+            local: core.Local.Declared(origin: runner.id, name: runner.syntax.text.copy()),
+            mode: runner_param.mode,
+            type: runner_param.type.copy(),
+            default_value: None,
+            callback_contract: None,
+          ),
+        ]
+        None => []
+      }
+      let built_body = if checks_body {
+        let env = FormEnv(output: Some(types.unit_type()), self_type: None, bounds: bounds.copy())
+        Some(build_block(interface_table, sources, mut counters, env, body))
+      } else {
+        None
+      }
+      core.DefinitionKind.Function(
+        parameters: own runner_parameters,
+        contract: core.Contract(
+          conditional_uses: [],
+          preconditions: [],
+          postconditions: [],
+          decreases: [],
+          costs: [],
+          transparent_body: None,
+        ),
+        body: own built_body,
+      )
+    }
+    Theorem(parameters, clauses, body, ..), TheoremInterface(signature) => {
+      let env = FormEnv(output: Some(types.unit_type()), self_type: None, bounds: bounds.copy())
+      let built_parameters = build_parameters(
+        interface_table,
+        sources,
+        mut counters,
+        env,
+        parameters,
+        signature.receiver,
+        signature.parameters,
+      )
+      let contract = build_contract(interface_table, sources, mut counters, env, clauses)
+      let built_body = if checks_body {
+        Some(build_block(interface_table, sources, mut counters, env, body))
+      } else {
+        None
+      }
+      core.DefinitionKind.Function(parameters: own built_parameters, contract: own contract, body: own built_body)
+    }
+    LawProof(body, ..), _ =>
+      build_law_proof_definition(interface_table, sources, mut counters, bounds, holds_body: checks_body, written: body)
+    Impl(..) | CapabilityImpl(..) | Capability(..), _ => core.DefinitionKind.Empty
+    _, _ => Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
+  }
+}
+
+type HoleReplacer()
+
+impl types.TypeFolder for HoleReplacer {
+  fn replace_type(mut self, type_value: types.Type) -> Option[types.Type] {
+    if type_value is Hole { Some(types.Type.Never) } else { None }
+  }
+
+  fn folds_capability_types(self) -> Bool {
+    true
+  }
+}
+
+fn build_form(
+  interface_table: interface.InterfaceTable,
+  assert_messages: Map[source.NodeId, String],
+  resolved: resolve.Resolved,
+  tables: Tables,
+  bounds: interface.Bounds,
+  written_capabilities: Map[UInt64, List[types.CapabilityUse]],
+  definition_id: names.DefinitionId,
+  definition: syntax.Node[syntax.Definition],
+  definition_interface: interface.Interface,
+  law_parameters: List[LawParameterType],
+  equal_method: EqualMethodKind,
+  checks_body: Bool,
+) -> core.Definition
+  uses Panic, RunForever
+{
+  let has_holes = exists_type(fn(inner) { inner is Hole }, tables)
+  let replaced_tables = if has_holes {
+    var replacer = HoleReplacer()
+    Some(fold_tables(mut replacer, tables))
+  } else {
+    None
+  }
+  let clean_tables: view Tables = match replaced_tables {
+    Some(folded) => folded
+    None => tables
+  }
+  let holes = if has_holes { collect_hole_ids(tables) } else { empty_hole_ids() }
+  let sources = FormSources(
+    assert_messages,
+    resolved,
+    tables: clean_tables,
+    holes,
+    written_capabilities,
+    law_parameters,
+  )
+  var counters = FormCounters(next_node_id: 0, next_synthetic_local: 0)
+  let kind = build_definition_kind(
+    interface_table,
+    sources,
+    mut counters,
+    bounds,
+    definition_id,
+    definition,
+    definition_interface,
+    equal_method,
+    checks_body,
+  )
+  core.Definition(kind: own kind, origin: core.Origin.Written(node_id: definition.id))
+}

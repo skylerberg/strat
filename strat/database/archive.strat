@@ -1,0 +1,694 @@
+use standard.files
+use standard.sqlite
+use type_checker.names
+
+public type ImportedPackage(
+  name: String,
+  version: String,
+  package_id: UInt64,
+  was_created: Bool,
+)
+  derives Equal
+
+type SourcePackageRow(
+  id: UInt64,
+  name: String,
+  version: String,
+  compiler_version: String,
+  source_hash: List[UInt8],
+  dependency_symbols_hash: Option[List[UInt8]],
+  symbols_hash: Option[List[UInt8]],
+  dependencies: List[PackageDependency],
+)
+
+type SourceDeclarationRow(
+  definition_id: names.DefinitionId,
+  module: String,
+  kind: Int64,
+  file_id: Option[names.FileId],
+  container_id: Option[names.DefinitionId],
+  owner_id: Option[names.DefinitionId],
+  impl_trait_id: Option[names.DefinitionId],
+  impl_for_type_id: Option[names.DefinitionId],
+  impl_is_home: Int64,
+  impl_is_system: Int64,
+  visibility: Int64,
+  is_synthesized: Int64,
+  text_hash: Option[List[UInt8]],
+  interface_text_hash: Option[List[UInt8]],
+  may_change_interface: Int64,
+  dirty_from_pass: Option[Int64],
+  run_sites_hash: Option[List[UInt8]],
+  may_change_run_sites: Int64,
+)
+
+type SourceInterfaceRow(
+  definition_id: names.DefinitionId,
+  interface_hash: List[UInt8],
+  interface_bytes: List[UInt8],
+)
+
+type SourceMirRow(
+  definition_id: names.DefinitionId,
+  mir_hash: List[UInt8],
+  mir: Option[List[UInt8]],
+  tree_body: Option[List[UInt8]],
+  contract: Option[List[UInt8]],
+  disjoint_pairs: Option[List[UInt8]],
+  is_checked: Int64,
+  instantiations: Option[List[UInt8]],
+)
+
+type SourceDependencyEdgeRow(
+  dependent_id: names.DefinitionId,
+  target_id: names.DefinitionId,
+  depth: Int64,
+)
+
+type SourcePackageBundle(
+  package: SourcePackageRow,
+  files: List[FileRecord],
+  declarations: List[SourceDeclarationRow],
+  declared: List[StageBlob],
+  positions: List[StageBlob],
+  resolved: List[StageBlob],
+  interfaces: List[SourceInterfaceRow],
+  mir_rows: List[SourceMirRow],
+  proofs: List[StageBlob],
+  dependency_edges: List[SourceDependencyEdgeRow],
+)
+
+fn row_optional_text(row: sqlite.Row, column: UInt64) -> Result[Option[String], sqlite.Error] {
+  if column >= row.column_count() {
+    return Err(mismatch_error("column index out of bounds"))
+  }
+  Ok(row.optional_text(column))
+}
+
+fn row_optional_int64(row: sqlite.Row, column: UInt64) -> Result[Option[Int64], sqlite.Error] {
+  if column >= row.column_count() {
+    return Err(mismatch_error("column index out of bounds"))
+  }
+  Ok(row.optional_int64(column))
+}
+
+fn read_source_package(
+  source: mut sqlite.Database,
+  package_id: UInt64,
+) -> Result[SourcePackageRow, sqlite.Error]
+  uses RunForever
+{
+  let row = query_one_checked(
+    mut source,
+    sql: "SELECT id, name, version, compiler_version, source_hash, dependency_symbols_hash, symbols_hash FROM package WHERE id = ?1",
+    arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    read: fn(row) {
+      let id = row_uint64(row, column: 0)?
+      let name = row_text(row, column: 1)?
+      let version = row_optional_text(row, column: 2)?.unwrap_or("")
+      let compiler_version = row_text(row, column: 3)?
+      let source_hash = match row_optional_blob(row, column: 4)? {
+        Some(bytes) => own bytes
+        None => return Err(corrupt_row_error("package ${package_id} has no source_hash and cannot be exported"))
+      }
+      let dependency_symbols_hash = row_optional_blob(row, column: 5)?
+      let symbols_hash = row_optional_blob(row, column: 6)?
+      Ok((id, own name, own version, own compiler_version, own source_hash, own dependency_symbols_hash, own symbols_hash))
+    },
+  )?
+  let Some((id, name, version, compiler_version, source_hash, dependency_symbols_hash, symbols_hash)) = own row else {
+    return Err(corrupt_row_error("package ${package_id} does not exist"))
+  }
+  let dependencies = list_package_dependencies_in_tx(mut source, package_id)?
+  Ok(SourcePackageRow(
+    id,
+    own name,
+    own version,
+    own compiler_version,
+    own source_hash,
+    own dependency_symbols_hash,
+    own symbols_hash,
+    own dependencies,
+  ))
+}
+
+fn collect_source_package_order(
+  source: mut sqlite.Database,
+  root_package_ids: List[UInt64],
+) -> Result[List[SourcePackageRow], sqlite.Error]
+  uses RunForever
+{
+  var rows_by_id: Map[UInt64, SourcePackageRow] = Map.with_capacity(root_package_ids.length())
+  var visited: Set[UInt64] = Set.with_capacity(root_package_ids.length())
+  var ordered: List[SourcePackageRow] = []
+  var stack: List[(UInt64, Bool)] = root_package_ids.map(fn(root_id) { (root_id, false) })
+  while mut stack.pop() is Some((package_id, expanded)) {
+    if expanded {
+      if rows_by_id.get(package_id) is Some(row) {
+        mut ordered.push(row.copy())
+      }
+    } else if mut visited.insert_new(package_id) {
+      let row = read_source_package(mut source, package_id)?
+      let deps = row.dependencies.copy()
+      mut rows_by_id.insert(package_id, value: own row)
+      mut stack.push((package_id, true))
+      for dependency in deps {
+        if !visited.contains(dependency.dependency_id) {
+          mut stack.push((dependency.dependency_id, false))
+        }
+      }
+    }
+  }
+  Ok(own ordered)
+}
+
+fn read_source_package_bundle_in_tx(
+  source: mut sqlite.Database,
+  source_package: SourcePackageRow,
+) -> Result[SourcePackageBundle, sqlite.Error]
+  uses RunForever
+{
+  let source_pkg_arg = sqlite.Value.Integer(value: source_package.id.to_signed_bits())
+  let files = query_all_checked(
+    mut source,
+    sql: "SELECT file_id, module, path, source_hash, source, imports FROM file WHERE package_id = ?1 ORDER BY path ASC",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      let file_id = row_file_id(row, column: 0)?
+      let module = row_text(row, column: 1)?
+      let path = row_text(row, column: 2)?
+      let source_hash = row_blob(row, column: 3)?
+      let source_text = row_text(row, column: 4)?
+      let imports = row_optional_blob(row, column: 5)?
+      Ok(FileRecord(package_id: source_package.id, file_id, own module, own path, own source_hash, source: own source_text, own imports))
+    },
+  )?
+  let declarations = query_all_checked(
+    mut source,
+    sql: """
+      SELECT def_id, module, kind, file_id, container_id,
+             owner_id, impl_trait_id, impl_for_type_id, impl_is_home, impl_is_system,
+             visibility, is_synthesized, text_hash,
+             interface_text_hash, may_change_interface, dirty_from_pass,
+             run_sites_hash, may_change_run_sites
+      FROM declaration
+      WHERE package_id = ?1
+      ORDER BY def_id ASC
+      """,
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(
+        SourceDeclarationRow(
+          definition_id: row_definition_id(row, column: 0)?,
+          module: row_text(row, column: 1)?,
+          kind: row_int64(row, column: 2)?,
+          file_id: row_optional_file_id(row, column: 3)?,
+          container_id: row_optional_definition_id(row, column: 4)?,
+          owner_id: row_optional_definition_id(row, column: 5)?,
+          impl_trait_id: row_optional_definition_id(row, column: 6)?,
+          impl_for_type_id: row_optional_definition_id(row, column: 7)?,
+          impl_is_home: row_int64(row, column: 8)?,
+          impl_is_system: row_int64(row, column: 9)?,
+          visibility: row_int64(row, column: 10)?,
+          is_synthesized: row_int64(row, column: 11)?,
+          text_hash: row_optional_blob(row, column: 12)?,
+          interface_text_hash: row_optional_blob(row, column: 13)?,
+          may_change_interface: row_int64(row, column: 14)?,
+          dirty_from_pass: row_optional_int64(row, column: 15)?,
+          run_sites_hash: row_optional_blob(row, column: 16)?,
+          may_change_run_sites: row_int64(row, column: 17)?,
+        ),
+      )
+    },
+  )?
+  let declared = query_all_checked(
+    mut source,
+    sql: "SELECT def_id, declared FROM declaration_declared WHERE package_id = ?1",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(StageBlob(definition_id: row_definition_id(row, column: 0)?, blob: row_blob(row, column: 1)?))
+    },
+  )?
+  let positions = query_all_checked(
+    mut source,
+    sql: "SELECT def_id, positions FROM declaration_positions WHERE package_id = ?1",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(StageBlob(definition_id: row_definition_id(row, column: 0)?, blob: row_blob(row, column: 1)?))
+    },
+  )?
+  let resolved = query_all_checked(
+    mut source,
+    sql: "SELECT def_id, resolved FROM declaration_resolved WHERE package_id = ?1",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(StageBlob(definition_id: row_definition_id(row, column: 0)?, blob: row_blob(row, column: 1)?))
+    },
+  )?
+  let interfaces = query_all_checked(
+    mut source,
+    sql: "SELECT def_id, interface_hash, interface FROM declaration_interface WHERE package_id = ?1",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(
+        SourceInterfaceRow(
+          definition_id: row_definition_id(row, column: 0)?,
+          interface_hash: row_blob(row, column: 1)?,
+          interface_bytes: row_blob(row, column: 2)?,
+        ),
+      )
+    },
+  )?
+  let mir_rows = query_all_checked(
+    mut source,
+    sql: "SELECT def_id, mir_hash, mir, tree_body, contract, disjoint_pairs, is_checked, instantiations FROM declaration_mir WHERE package_id = ?1",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(
+        SourceMirRow(
+          definition_id: row_definition_id(row, column: 0)?,
+          mir_hash: row_blob(row, column: 1)?,
+          mir: row_optional_blob(row, column: 2)?,
+          tree_body: row_optional_blob(row, column: 3)?,
+          contract: row_optional_blob(row, column: 4)?,
+          disjoint_pairs: row_optional_blob(row, column: 5)?,
+          is_checked: row_int64(row, column: 6)?,
+          instantiations: row_optional_blob(row, column: 7)?,
+        ),
+      )
+    },
+  )?
+  let proofs = query_all_checked(
+    mut source,
+    sql: "SELECT def_id, proof FROM declaration_proof WHERE package_id = ?1",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(StageBlob(definition_id: row_definition_id(row, column: 0)?, blob: row_blob(row, column: 1)?))
+    },
+  )?
+  let dependency_edges = query_all_checked(
+    mut source,
+    sql: "SELECT dependent_def_id, target_def_id, depth FROM declaration_dependency WHERE dependent_package_id = ?1",
+    arguments: [source_pkg_arg.copy()],
+    read: fn(row) {
+      Ok(
+        SourceDependencyEdgeRow(
+          dependent_id: row_definition_id(row, column: 0)?,
+          target_id: row_definition_id(row, column: 1)?,
+          depth: row_int64(row, column: 2)?,
+        ),
+      )
+    },
+  )?
+  Ok(
+    SourcePackageBundle(
+      package: source_package.copy(),
+      own files,
+      own declarations,
+      own declared,
+      own positions,
+      own resolved,
+      own interfaces,
+      own mir_rows,
+      own proofs,
+      own dependency_edges,
+    ),
+  )
+}
+
+fn write_package_bundle_in_tx(
+  target: mut sqlite.Database,
+  bundle: SourcePackageBundle,
+  target_package_id: UInt64,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let target_pkg_arg = sqlite.Value.Integer(value: target_package_id.to_signed_bits())
+  for file_record in bundle.files {
+    let _ = mut target.execute(
+      "INSERT INTO file (package_id, file_id, module, path, source_hash, source, imports) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      arguments: [
+        target_pkg_arg.copy(),
+        file_id_value(file_record.file_id),
+        sqlite.Value.Text(value: file_record.module.copy()),
+        sqlite.Value.Text(value: file_record.path.copy()),
+        sqlite.Value.Blob(value: file_record.source_hash.copy()),
+        sqlite.Value.Text(value: file_record.source.copy()),
+        optional_blob_value(file_record.imports),
+      ],
+    )?
+  }
+
+  for decl in bundle.declarations {
+    let dirty_value = match decl.dirty_from_pass {
+      Some(code) => sqlite.Value.Integer(value: code)
+      None => sqlite.Value.Null
+    }
+    let _ = mut target.execute(
+      """
+      INSERT INTO declaration (
+        package_id, def_id, module, kind, file_id, container_id,
+        owner_id, impl_trait_id, impl_for_type_id, impl_is_home, impl_is_system,
+        visibility, is_synthesized, text_hash,
+        interface_text_hash, may_change_interface, dirty_from_pass,
+        run_sites_hash, may_change_run_sites
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+      """,
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(decl.definition_id),
+        sqlite.Value.Text(value: decl.module.copy()),
+        sqlite.Value.Integer(value: decl.kind),
+        optional_file_id_value(decl.file_id),
+        optional_definition_id_value(decl.container_id),
+        optional_definition_id_value(decl.owner_id),
+        optional_definition_id_value(decl.impl_trait_id),
+        optional_definition_id_value(decl.impl_for_type_id),
+        sqlite.Value.Integer(value: decl.impl_is_home),
+        sqlite.Value.Integer(value: decl.impl_is_system),
+        sqlite.Value.Integer(value: decl.visibility),
+        sqlite.Value.Integer(value: decl.is_synthesized),
+        optional_blob_value(decl.text_hash),
+        optional_blob_value(decl.interface_text_hash),
+        sqlite.Value.Integer(value: decl.may_change_interface),
+        own dirty_value,
+        optional_blob_value(decl.run_sites_hash),
+        sqlite.Value.Integer(value: decl.may_change_run_sites),
+      ],
+    )?
+  }
+
+  for row in bundle.declared {
+    let _ = mut target.execute(
+      "INSERT INTO declaration_declared (package_id, def_id, declared) VALUES (?1, ?2, ?3)",
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(row.definition_id),
+        sqlite.Value.Blob(value: row.blob.copy()),
+      ],
+    )?
+  }
+
+  for row in bundle.positions {
+    let _ = mut target.execute(
+      "INSERT INTO declaration_positions (package_id, def_id, positions) VALUES (?1, ?2, ?3)",
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(row.definition_id),
+        sqlite.Value.Blob(value: row.blob.copy()),
+      ],
+    )?
+  }
+
+  for row in bundle.resolved {
+    let _ = mut target.execute(
+      "INSERT INTO declaration_resolved (package_id, def_id, resolved) VALUES (?1, ?2, ?3)",
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(row.definition_id),
+        sqlite.Value.Blob(value: row.blob.copy()),
+      ],
+    )?
+  }
+
+  for row in bundle.interfaces {
+    let _ = mut target.execute(
+      "INSERT INTO declaration_interface (package_id, def_id, interface_hash, interface) VALUES (?1, ?2, ?3, ?4)",
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(row.definition_id),
+        sqlite.Value.Blob(value: row.interface_hash.copy()),
+        sqlite.Value.Blob(value: row.interface_bytes.copy()),
+      ],
+    )?
+  }
+
+  for row in bundle.mir_rows {
+    let _ = mut target.execute(
+      "INSERT INTO declaration_mir (package_id, def_id, mir_hash, mir, tree_body, contract, disjoint_pairs, is_checked, instantiations) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(row.definition_id),
+        sqlite.Value.Blob(value: row.mir_hash.copy()),
+        optional_blob_value(row.mir),
+        optional_blob_value(row.tree_body),
+        optional_blob_value(row.contract),
+        optional_blob_value(row.disjoint_pairs),
+        sqlite.Value.Integer(value: row.is_checked),
+        optional_blob_value(row.instantiations),
+      ],
+    )?
+  }
+
+  for row in bundle.proofs {
+    let _ = mut target.execute(
+      "INSERT INTO declaration_proof (package_id, def_id, proof) VALUES (?1, ?2, ?3)",
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(row.definition_id),
+        sqlite.Value.Blob(value: row.blob.copy()),
+      ],
+    )?
+  }
+
+  for edge in bundle.dependency_edges {
+    let _ = mut target.execute(
+      "INSERT INTO declaration_dependency (dependent_package_id, dependent_def_id, target_def_id, depth) VALUES (?1, ?2, ?3, ?4)",
+      arguments: [
+        target_pkg_arg.copy(),
+        definition_id_value(edge.dependent_id),
+        definition_id_value(edge.target_id),
+        sqlite.Value.Integer(value: edge.depth),
+      ],
+    )?
+  }
+  Ok(Unit)
+}
+
+fn find_already_imported_in_tx(
+  target_tx: mut sqlite.Database,
+  ordered_packages: List[SourcePackageRow],
+  compiler_version: String,
+  now: Int64,
+) -> Result[Option[List[ImportedPackage]], sqlite.Error]
+  uses RunForever
+{
+  var package_id_map: Map[UInt64, UInt64] = Map.with_capacity(ordered_packages.length())
+  var imported: List[ImportedPackage] = List.with_capacity(ordered_packages.length())
+  for source_package in ordered_packages {
+    var remapped_dependencies: List[PackageDependency] = List.with_capacity(source_package.dependencies.length())
+    for dependency in source_package.dependencies {
+      let Some(new_dep_id) = package_id_map.get(dependency.dependency_id) else {
+        return Ok(None)
+      }
+      mut remapped_dependencies.push(
+        PackageDependency(dependency_id: new_dep_id, grants: dependency.grants.copy()),
+      )
+    }
+    let ordered_deps = sorted_dependencies(remapped_dependencies)
+    let content_key = compute_content_key(
+      PackageOrigin.ImportedArchive,
+      compiler_version,
+      name: source_package.name,
+      source_hash: source_package.source_hash,
+      dependencies: ordered_deps,
+    )
+    match find_package_by_content_key_in_tx(mut target_tx, content_key)? {
+      Some((existing_id, _, stored_last_used_at)) if !needs_last_used_update(stored_last_used_at, now) => {
+        mut package_id_map.insert(source_package.id, value: existing_id)
+        mut imported.push(
+          ImportedPackage(
+            name: source_package.name.copy(),
+            version: source_package.version.copy(),
+            package_id: existing_id,
+            was_created: false,
+          ),
+        )
+      }
+      _ => return Ok(None)
+    }
+  }
+  Ok(Some(own imported))
+}
+
+fn copy_package_closure_from_database(
+  source: mut sqlite.Database,
+  target: mut sqlite.Database,
+  root_package_ids: Option[List[UInt64]],
+  compiler_version: String,
+  now: Int64,
+) -> Result[List[ImportedPackage], sqlite.Error]
+  uses RunForever
+{
+  let expected_digest = schema_digest()
+  let ordered_packages = mut source.read_transaction(fn(transaction) {
+    let source_digest = stored_schema_digest(mut transaction)?
+    if !source_digest.contains(expected_digest) {
+      return Err(mismatch_error("package archive schema digest does not match this compiler"))
+    }
+    let resolved_roots = match root_package_ids {
+      Some(ids) => ids.copy()
+      None => query_all_checked(
+        mut transaction,
+        sql: "SELECT id FROM package WHERE workspace_root IS NULL ORDER BY id",
+        read: fn(row) { row_uint64(row, column: 0) },
+      )?
+    }
+    collect_source_package_order(mut transaction, resolved_roots)
+  })?
+  let already_present = mut target.read_transaction(fn(target_tx) {
+    find_already_imported_in_tx(mut target_tx, ordered_packages, compiler_version, now)
+  })?
+  if own already_present is Some(imported) {
+    return Ok(own imported)
+  }
+  let bundles = mut source.read_transaction(fn(transaction) {
+    var collected: List[SourcePackageBundle] = List.with_capacity(ordered_packages.length())
+    for source_package in ordered_packages {
+      mut collected.push(read_source_package_bundle_in_tx(mut transaction, source_package)?)
+    }
+    Ok(own collected)
+  })?
+  mut target.write_transaction(fn(target_tx) {
+    var package_id_map: Map[UInt64, UInt64] = Map.with_capacity(bundles.length())
+    var imported: List[ImportedPackage] = List.with_capacity(bundles.length())
+
+    for bundle in bundles {
+      let source_package = bundle.package
+      var remapped_dependencies: List[PackageDependency] = List.with_capacity(source_package.dependencies.length())
+      for dependency in source_package.dependencies {
+        let Some(new_dep_id) = package_id_map.get(dependency.dependency_id) else {
+          return Err(corrupt_row_error("missing mapped dependency package ${dependency.dependency_id}"))
+        }
+        mut remapped_dependencies.push(
+          PackageDependency(dependency_id: new_dep_id, grants: dependency.grants.copy()),
+        )
+      }
+      let ordered_deps = sorted_dependencies(remapped_dependencies)
+      let content_key = compute_content_key(
+        PackageOrigin.ImportedArchive,
+        compiler_version,
+        name: source_package.name,
+        source_hash: source_package.source_hash,
+        dependencies: ordered_deps,
+      )
+      match find_package_by_content_key_in_tx(mut target_tx, content_key)? {
+        Some((existing_id, _, stored_last_used_at)) => {
+          touch_package_last_used_in_tx(mut target_tx, existing_id, stored_last_used_at, now)?
+          mut package_id_map.insert(source_package.id, value: existing_id)
+          mut imported.push(
+            ImportedPackage(
+              name: source_package.name.copy(),
+              version: source_package.version.copy(),
+              package_id: existing_id,
+              was_created: false,
+            ),
+          )
+        }
+        None => {
+          let _ = mut target_tx.execute(
+            """
+            INSERT INTO package (
+              name, version, compiler_version, source_hash, content_key, workspace_root,
+              dependency_symbols_hash, symbols_hash, last_used_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)
+            """,
+            arguments: [
+              sqlite.Value.Text(value: source_package.name.copy()),
+              sqlite.Value.Text(value: source_package.version.copy()),
+              sqlite.Value.Text(value: compiler_version.copy()),
+              sqlite.Value.Blob(value: source_package.source_hash.copy()),
+              sqlite.Value.Blob(value: content_key.copy()),
+              optional_blob_value(source_package.dependency_symbols_hash),
+              optional_blob_value(source_package.symbols_hash),
+              sqlite.Value.Integer(value: now),
+            ],
+          )?
+          let new_package_id = target_tx.last_insert_rowid().to_unsigned_bits()
+          insert_package_dependencies_in_tx(mut target_tx, new_package_id, dependencies: ordered_deps)?
+          mut package_id_map.insert(source_package.id, value: new_package_id)
+          write_package_bundle_in_tx(mut target_tx, bundle, target_package_id: new_package_id)?
+          mut imported.push(
+            ImportedPackage(
+              name: source_package.name.copy(),
+              version: source_package.version.copy(),
+              package_id: new_package_id,
+              was_created: true,
+            ),
+          )
+        }
+      }
+    }
+    Ok(own imported)
+  })
+}
+
+public fn Store.copy_package_from(
+  mut self,
+  source: mut Store,
+  package_id: UInt64,
+  compiler_version: String,
+  now: Int64,
+) -> Result[List[ImportedPackage], sqlite.Error]
+  uses RunForever
+{
+  copy_package_closure_from_database(
+    mut source.database,
+    mut self.database,
+    root_package_ids: Some([package_id]),
+    compiler_version: compiler_version,
+    now: now,
+  )
+}
+
+public fn Store.export_package(
+  mut self,
+  package_id: UInt64,
+  output_path: files.Path,
+) -> Result[Unit, sqlite.Error]
+  uses FileRead, FileWrite, RunForever
+{
+  let source_row = mut self.database.read_transaction(fn(transaction) {
+    read_source_package(mut transaction, package_id)
+  })?
+  if files.is_present(output_path) {
+    let _ = FileWrite.remove(output_path)
+  }
+  var target_store = Store.open(output_path)?
+  let copy_result = copy_package_closure_from_database(
+    mut self.database,
+    mut target_store.database,
+    root_package_ids: Some([package_id]),
+    compiler_version: source_row.compiler_version,
+    now: 0,
+  )
+  let finalize_result = match own copy_result {
+    Ok(_) => mut target_store.database.execute_script("PRAGMA journal_mode = DELETE;")
+    Err(error) => Err(own error)
+  }
+  let close_result = own target_store.close()
+  finalize_result?
+  close_result
+}
+
+public fn Store.import_package(
+  mut self,
+  archive_path: files.Path,
+  compiler_version: String,
+  now: Int64,
+) -> Result[List[ImportedPackage], sqlite.Error]
+  uses FileRead, RunForever
+{
+  var archive_database = sqlite.Database.open_read_only(archive_path)?
+  let import_result = copy_package_closure_from_database(
+    mut archive_database,
+    mut self.database,
+    root_package_ids: None,
+    compiler_version: compiler_version,
+    now: now,
+  )
+  let close_result = own archive_database.close()
+  let imported = import_result?
+  close_result?
+  Ok(own imported)
+}

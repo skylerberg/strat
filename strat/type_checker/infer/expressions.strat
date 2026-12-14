@@ -1,0 +1,762 @@
+use standard_library.well_known
+use support.language
+use support.number_literal
+use support.path
+use syntax
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+fn check_expression(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let active_env = match value.syntax {
+    If(..) | Match(..) | Block(_) | Parenthesized(_) => env.copy()
+    _ if env.binds_view => env.copy() with (binds_view: false)
+    _ => env.copy()
+  }
+  let value_type = check_expression_kind(mut state, program, active_env, value, expected)?
+  record_expression_type(mut state.tables.types, mut state.lexical.scopes, value, value_type)
+  note_compiled_expression(mut state.lexical.scopes, active_env, value)
+  if resolve_type(state.solver.unifier, value_type) is Variable(index)
+    && active_env.specification
+    && !state.solver.unifier.specification_unknowns.contains(index)
+    && is_in_domain(state.solver.unifier, program.interfaces, value_type, allowed: types.integer_types())
+  {
+    coerce_expression(
+      mut state.tables.conversions,
+      mut state.solver,
+      program.interfaces,
+      active_env,
+      value,
+      actual: value_type,
+      expected: types.Type.Integer,
+    )
+    return Ok(types.Type.Integer)
+  }
+  Ok(own value_type)
+}
+
+fn check_expression_cached(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  match state.tables.types.get(value.id.number()) {
+    Some(Some(existing)) => Ok(existing.copy())
+    _ => check_expression(mut state, program, env, value, None)
+  }
+}
+
+fn check_mode_operand(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  operand: syntax.Node[syntax.Expression],
+  strip_mut: Bool,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  if operand.syntax is Mode(mode: Mut, inner) && find_keyword_operation(inner) is None {
+    let checked = check_expression(mut state, program, env, inner, None)?
+    let actual = read_mutated_type(
+      state.tables,
+      mut state.solver,
+      program.interfaces,
+      value: inner,
+      value_type: checked,
+    )?
+    record_expression_type(mut state.tables.types, mut state.lexical.scopes, operand, actual)
+    check_keyword_operand(
+      state.context,
+      state.tables,
+      state.lexical,
+      mut state.solver,
+      mut state.modes,
+      env,
+      keyword: operand,
+      mutates: true,
+      operand: inner,
+    )
+    return Ok(own actual)
+  }
+  let checked = check_expression(mut state, program, env, operand, None)?
+  if strip_mut {
+    Ok(types.strip_mut(normalize_type(state.solver.unifier, program.interfaces, checked)).copy())
+  } else {
+    Ok(own checked)
+  }
+}
+
+fn check_expression_kind(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  expected: Option[types.Type] = None,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  match value.syntax {
+    Integer(written) => {
+      let number = number_literal.integer_value(written)
+      elaborate(
+        mut state.tables.elaborations,
+        value.id,
+        Elaboration.Literal(literal: Literal.IntegerValue(value: number.copy())),
+      )
+      check_integer_literal(mut state.solver.diagnostics, mut state.solver.unifier, env.specification, value, number, expected)
+    }
+    Float(written) => {
+      let rounded_float32 = round_float32(written)
+      let rounded_float64 = round_float64(written)
+      var allowed: List[language.BuiltinType] = []
+      if rounded_float32 is Some(_) {
+        mut allowed.push(language.BuiltinType.Float32)
+      }
+      if rounded_float64 is Some(_) {
+        mut allowed.push(language.BuiltinType.Float64)
+      }
+      if allowed.is_empty() {
+        return Err(
+          fail(
+            mut state.solver.diagnostics,
+            inference_diagnostics.InferenceDiagnostic.FloatTooLarge(
+              origin: value.id,
+              target: inference_diagnostics.Shown.Exactly(
+                type_value: types.make_primitive(language.Primitive.Float64),
+              ),
+            ),
+          ),
+        )
+      }
+      let literal_type = make_fresh_number(mut state.solver.unifier, domain: allowed)
+      check_when_final(
+        state.solver.unifier.mode,
+        mut state.solver.final_type_checks,
+        FinalCheckKind.FloatLiteral(
+          expression_id: value.id,
+          value_type: literal_type.copy(),
+          rounded_float32,
+          rounded_float64,
+        ),
+      )
+      Ok(own literal_type)
+    }
+    String(literal) => match find_character_tag(state.context.resolved, literal) {
+      Some(primitive) => Ok(
+        check_character_literal(
+          mut state.tables.elaborations,
+          mut state.solver.diagnostics,
+          value.id,
+          literal,
+          primitive,
+        ),
+      )
+      None => check_string_literal(mut state, program, env, value, literal, expected)
+    }
+    True | False => Ok(types.bool_type())
+    Todo => Ok(expected.copy().unwrap_or(types.Type.Hole))
+    Unreachable => {
+      reject_in_formula(
+        mut state.solver.diagnostics,
+        env,
+        core.Origin.Written(node_id: value.id),
+        construct: inference_diagnostics.FormulaConstruct.UnreachableExpression,
+      )
+      Ok(types.Type.Never)
+    }
+    Break => {
+      reject_in_formula(
+        mut state.solver.diagnostics,
+        env,
+        core.Origin.Written(node_id: value.id),
+        construct: inference_diagnostics.FormulaConstruct.BreakExpression,
+      )
+      Ok(types.Type.Never)
+    }
+    Continue => {
+      reject_in_formula(
+        mut state.solver.diagnostics,
+        env,
+        core.Origin.Written(node_id: value.id),
+        construct: inference_diagnostics.FormulaConstruct.ContinueExpression,
+      )
+      Ok(types.Type.Never)
+    }
+    SelfValue => {
+      mut state.lexical.locals_read.push(state.context.definition_node)
+      match env.self_type {
+        Some(self_type) => Ok(self_type.copy())
+        None => Err(
+          fail(
+            mut state.solver.diagnostics,
+            inference_diagnostics.InferenceDiagnostic.SelfOutsideMethod(origin: value.id),
+          ),
+        )
+      }
+    }
+    SelfTypeValue => Err(
+      fail(
+        mut state.solver.diagnostics,
+        inference_diagnostics.InferenceDiagnostic.SelfTypeAsValue(origin: value.id),
+      ),
+    )
+    ValueName(name) | TypeName(name) | ItemReference(name, ..) | TypeItemReference(name, ..) =>
+      match resolve.find_head(state.context.resolved, expression: value) {
+        Some(resolution) => check_name(
+          state.context,
+          mut state.tables,
+          mut state.solver,
+          mut state.lexical,
+          program.interfaces,
+          env,
+          value,
+          resolution,
+        )
+        None => Panic.crash("Infer: the name `${name.syntax.text}` is not resolved")
+      }
+    Member(base, name: member) | TypeMember(base, name: member) =>
+      match resolve.find_head(state.context.resolved, expression: value) {
+        Some(resolution) => check_name(
+          state.context,
+          mut state.tables,
+          mut state.solver,
+          mut state.lexical,
+          program.interfaces,
+          env,
+          value,
+          resolution,
+        )
+        None => check_member_value(mut state, program, env, value, base, member, is_type_member: value.syntax is TypeMember(..))
+      }
+    Bracket(base, items) => check_bracket(mut state, program, env, value, base, items)
+    Call(callee, arguments) => check_call(mut state, program, env, value, callee, arguments, expected)
+    Try(inner) => check_try(mut state, program, env, value, inner)
+    With(base, updates) => check_record_update(mut state, program, env, value, base, updates)
+    Prefix(operator, operand: inner) => check_prefix(mut state, program, env, value, operator, inner, expected)
+    Mode(mode, inner) => {
+      if find_keyword_operation(inner) is Some(operation) {
+        mut state.modes.keyword_modes.insert(operation.operation_id, value: syntax_mode_to_language(mode))
+        let checked = check_expression(mut state, program, env, inner, expected)?
+        check_keyword_operand(
+          state.context,
+          state.tables,
+          state.lexical,
+          mut state.solver,
+          mut state.modes,
+          env,
+          keyword: value,
+          mutates: false,
+          operand: inner,
+        )
+        return Ok(own checked)
+      }
+      if mode is Mut {
+        let inner_expected = match expected {
+          Some(expected_type) => types.find_mut_inner(
+            read_head(mut state.solver, program.interfaces, value_type: expected_type),
+          ).copy()
+          None => None
+        }
+        let checked = check_expression(mut state, program, env, inner, inner_expected)?
+        let inner_type = read_mutated_type(
+          state.tables,
+          mut state.solver,
+          program.interfaces,
+          value: inner,
+          value_type: checked,
+        )?
+        if types.is_view(normalize_type(state.solver.unifier, program.interfaces, inner_type)) {
+          record_interface_diagnostic(
+            mut state.solver.diagnostics,
+            interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+              origin: value.id,
+              place: interface_diagnostics.MisplacedMutPlace.MutView,
+            ),
+          )
+        }
+        check_keyword_operand(
+          state.context,
+          state.tables,
+          state.lexical,
+          mut state.solver,
+          mut state.modes,
+          env,
+          keyword: value,
+          mutates: true,
+          operand: inner,
+        )
+        return Ok(types.make_mut(inner_type))
+      }
+      let checked = check_expression(mut state, program, env, inner, expected)?
+      check_keyword_operand(
+        state.context,
+        state.tables,
+        state.lexical,
+        mut state.solver,
+        mut state.modes,
+        env,
+        keyword: value,
+        mutates: false,
+        operand: inner,
+      )
+      Ok(own checked)
+    }
+    Binary(operator, left, right, ..) => check_binary(mut state, program, env, value, operator, left, right, expected)
+    Is(value: tested, pattern: written, ..) => {
+      let tested_type = with_scope(
+        mut state,
+        program.interfaces,
+        env.specification,
+        core.Origin.Written(node_id: tested.id),
+        fn(inner_state) { check_mode_operand(mut inner_state, program, env, operand: tested, strip_mut: true) },
+      )?
+      let mode = classify_scrutinee_mode(state.context.resolved, state.tables, tested)
+      check_pattern(mut state, program, env, written, tested_type, mode)?
+      Ok(types.bool_type())
+    }
+    Range(start, stop, ..) => {
+      let element = match start, stop {
+        Some(start_expr), Some(stop_expr) => {
+          let start_type = check_expression(mut state, program, env, start_expr, None)?
+          let stop_type = check_expression(mut state, program, env, stop_expr, Some(start_type.copy()))?
+          check_literal_operands(mut state.solver.unifier, program.interfaces, left: start_type, right: stop_type)
+          var int_allowed = types.integer_types()
+          mut int_allowed.push(language.BuiltinType.Integer)
+          if unify(mut state.solver.unifier, program.interfaces, left: start_type, right: stop_type) {
+            own start_type
+          } else if env.specification
+            && is_in_domain(state.solver.unifier, program.interfaces, start_type, int_allowed)
+            && is_in_domain(state.solver.unifier, program.interfaces, stop_type, int_allowed)
+          {
+            coerce_expression(
+              mut state.tables.conversions,
+              mut state.solver,
+              program.interfaces,
+              env,
+              start_expr,
+              actual: start_type,
+              expected: types.Type.Integer,
+            )
+            coerce_expression(
+              mut state.tables.conversions,
+              mut state.solver,
+              program.interfaces,
+              env,
+              stop_expr,
+              actual: stop_type,
+              expected: types.Type.Integer,
+            )
+            types.Type.Integer
+          } else {
+            report_mismatch(
+              mut state.solver.diagnostics,
+              state.solver.unifier,
+              program.interfaces,
+              core.Origin.Written(node_id: stop_expr.id),
+              expected: start_type,
+              actual: stop_type,
+            )
+            own start_type
+          }
+        }
+        Some(start_expr), None => check_expression(mut state, program, env, start_expr, None)?
+        None, Some(stop_expr) => check_expression(mut state, program, env, stop_expr, None)?
+        None, None => Panic.crash("Infer: an open range with no endpoints reached expression checking")
+      }
+      Ok(
+        types.Type.Declared(
+          definition: names.make_well_known_id(well_known.Item.Range),
+          arguments: [types.Argument.Type(value: own element)],
+        ),
+      )
+    }
+    Quantified(quantifier, binder, body) => {
+      match binder {
+        BinderIn(pattern, collection) => {
+          let element = check_collection_element(mut state, program, env, quantifier: value, collection: collection)?
+          check_pattern(mut state, program, env, pattern, expected: element, mode: language.Mode.Read)?
+        }
+        BinderType(name: bound, domain: written_type) => {
+          declare_local(
+            mut state.tables.local_types,
+            state.solver.unifier.mode,
+            mut state.lexical.locals,
+            mut state.lexical.scopes,
+            mut state.solver.final_type_checks,
+            name: bound,
+            value_type: read_written_type(state.context.body.written_types, node_id: written_type.id.number()),
+            binding: Binding.Let,
+            mode: language.Mode.Read,
+          )
+          if !env.specification {
+            return Err(
+              report_proof_only(
+                mut state.solver.diagnostics,
+                mut state.lexical.scopes,
+                inference_diagnostics.InferenceDiagnostic.QuantifierOverTypeInCode(origin: value.id, quantifier),
+              ),
+            )
+          }
+        }
+      }
+      let quantifier_env = env.copy() with (in_quantifier: true)
+      check_against_type(mut state, program, quantifier_env, value: body, expected: types.bool_type())?
+      Ok(types.bool_type())
+    }
+    Echo(inner) | Parenthesized(inner) => check_expression(mut state, program, env, inner, expected)
+    Return(inner) => {
+      reject_in_formula(
+        mut state.solver.diagnostics,
+        env,
+        core.Origin.Written(node_id: value.id),
+        construct: inference_diagnostics.FormulaConstruct.ReturnExpression,
+      )
+      match inner {
+        Some(inner_expr) => match env.output {
+          Some(output) => check_against_type(mut state, program, env, value: inner_expr, expected: output)?
+          None => {
+            let _ = check_expression(mut state, program, env, inner_expr, None)?
+          }
+        }
+        None => if env.output is Some(output)
+          && !unify(mut state.solver.unifier, program.interfaces, left: output, right: types.unit_type())
+        {
+          report_mismatch(
+            mut state.solver.diagnostics,
+            state.solver.unifier,
+            program.interfaces,
+            core.Origin.Written(node_id: value.id),
+            expected: output,
+            actual: types.unit_type(),
+          )
+        }
+      }
+      Ok(types.Type.Never)
+    }
+    Tuple(items) => check_tuple_literal(mut state, program, env, items, expected)
+    List(items) => check_list_literal(mut state, program, env, value, items, expected)
+    Map(entries) => check_map_literal(mut state, program, env, value, entries, expected)
+    Lambda(parameters, modified_captures, body) =>
+      check_lambda(mut state, program, env, value, parameters, modified_captures, body, expected)
+    If(condition, then_block, else_block) => check_if(mut state, program, env, condition, then_block, else_block, expected)
+    Match(scrutinees, arms) => check_match(mut state, program, env, scrutinees, arms, expected)
+    Provide(implementations, body) => {
+      for implementation in implementations {
+        let _ = check_mode_operand(mut state, program, env, operand: implementation, strip_mut: false)?
+      }
+      check_block_value(mut state, program, env, body, expected)
+    }
+    Block(body) => check_block(mut state, program, env, body, expected)
+  }
+}
+
+fn check_member_value(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+  member: syntax.Node[syntax.Name],
+  is_type_member: Bool,
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  match find_static(state.context, mut state.solver, program.interfaces, value: base)? {
+    Some(StaticType(value_type)) => check_static_member(
+      state.context,
+      mut state.tables,
+      mut state.solver,
+      mut state.lexical.scopes,
+      program.declarations,
+      program.members,
+      program.interfaces,
+      env.specification,
+      value,
+      value_type,
+      member,
+      is_type_member,
+    )
+    Some(StaticTrait(trait_definition, arguments: trait_arguments)) => check_trait_value_in_full(
+      mut state.tables,
+      mut state.solver,
+      mut state.lexical.scopes,
+      program.members,
+      program.interfaces,
+      env.specification,
+      value,
+      trait_definition,
+      trait_arguments,
+      member,
+    )
+    Some(StaticCapability(_)) => Err(
+      fail(
+        mut state.solver.diagnostics,
+        inference_diagnostics.InferenceDiagnostic.StaticMethodAsValue(
+          origin: value.id,
+          name: member.syntax.text.copy(),
+        ),
+      ),
+    )
+    None => {
+      let base_type = read_checked_head(mut state, program, env, value: base)?
+      match base_type {
+        Hole => Ok(types.Type.Hole)
+        _ => check_field(
+          state.context,
+          mut state.tables,
+          mut state.solver,
+          program.declarations,
+          program.members,
+          program.interfaces,
+          value,
+          base_type,
+          member,
+        )
+      }
+    }
+  }
+}
+
+fn check_bracket(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+  items: List[syntax.BracketItem],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  match state.context.resolved.find_bracket(value) {
+    Some(TypeArguments) => match resolve.find_head(state.context.resolved, expression: value) {
+      Some(resolution) => check_name(
+        state.context,
+        mut state.tables,
+        mut state.solver,
+        mut state.lexical,
+        program.interfaces,
+        env,
+        value,
+        resolution,
+      )
+      None => Panic.crash("Infer: type arguments are written after an expression that is not a name")
+    }
+    Some(MethodBracket) => match base.syntax {
+      Member(base: inner, name: member) | TypeMember(base: inner, name: member) =>
+        if find_static(state.context, mut state.solver, program.interfaces, value: inner)? is None
+          && is_field_on_expression(mut state, program, env, inner, member)?
+        {
+          check_index(mut state, program, env, value, base, items)
+        } else {
+          Err(
+            fail(
+              mut state.solver.diagnostics,
+              inference_diagnostics.InferenceDiagnostic.MethodWithTypeArgumentsAsValue(origin: value.id),
+            ),
+          )
+        }
+      _ => Err(
+        fail(
+          mut state.solver.diagnostics,
+          inference_diagnostics.InferenceDiagnostic.MethodWithTypeArgumentsAsValue(origin: value.id),
+        ),
+      )
+    }
+    _ => check_index(mut state, program, env, value, base, items)
+  }
+}
+
+fn is_field_on_expression(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  inner: syntax.Node[syntax.Expression],
+  member: syntax.Node[syntax.Name],
+) -> Result[Bool, Stopped]
+  uses Panic, RunForever
+{
+  let base_type = check_expression_cached(mut state, program, env, inner)?
+  let head = read_actual_head(mut state.solver, program.interfaces, value: inner, value_type: base_type)
+  Ok(
+    match types.strip_view(head) {
+      Declared(definition, arguments) => match find_fields(program.interfaces, definition, arguments) {
+        Some(fields) => fields.any(fn(field) { field.field_name == member.syntax.text })
+        None => false
+      }
+      _ => false
+    },
+  )
+}
+
+fn check_index(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  base: syntax.Node[syntax.Expression],
+  items: List[syntax.BracketItem],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let raw_base = check_expression_cached(mut state, program, env, base)?
+  let base_type = read_actual_head(mut state.solver, program.interfaces, value: base, value_type: raw_base)
+  if items.length() != 1 || !(items[0] is Item(_)) {
+    return Err(
+      fail(mut state.solver.diagnostics, inference_diagnostics.InferenceDiagnostic.SeveralIndexes(origin: value.id)),
+    )
+  }
+  let Item(item_expr) = items[0] else {
+    return Err(
+      fail(mut state.solver.diagnostics, inference_diagnostics.InferenceDiagnostic.SeveralIndexes(origin: value.id)),
+    )
+  }
+  if item_expr.syntax is Range(start, stop, ..) {
+    let model_element = types.find_specification_sequence_element(base_type)
+    let bound_type = if model_element is Some(_) {
+      types.Type.Integer
+    } else {
+      types.make_primitive(language.Primitive.UInt64)
+    }
+    if start is Some(start_expr) {
+      check_against_type(mut state, program, env, value: start_expr, expected: bound_type)?
+    }
+    if stop is Some(stop_expr) {
+      check_against_type(mut state, program, env, value: stop_expr, expected: bound_type)?
+    }
+    record_expression_type(
+      mut state.tables.types,
+      mut state.lexical.scopes,
+      item_expr,
+      types.Type.Declared(
+        definition: names.make_well_known_id(well_known.Item.Range),
+        arguments: [types.Argument.Type(value: own bound_type)],
+      ),
+    )
+    return match model_element {
+      Some(element) => Ok(
+        types.Type.Declared(
+          definition: names.make_well_known_id(well_known.Item.Sequence),
+          arguments: [types.Argument.Type(value: element.copy())],
+        ),
+      )
+      None => match types.find_sequence_element(base_type) {
+        Some(element) => Ok(types.make_declared(names.make_well_known_id(well_known.Item.List), [element.copy()]))
+        None => if types.is_well_known(well_known.Item.String, types.strip_view(base_type)) {
+          if state.context.declaration.module_path.package == path.standard_package() {
+            Ok(types.string_type())
+          } else {
+            Err(fail(mut state.solver.diagnostics, inference_diagnostics.InferenceDiagnostic.StringIndexed(origin: value.id)))
+          }
+        } else if base_type is Hole {
+          Ok(types.Type.Hole)
+        } else {
+          Err(
+            fail(
+              mut state.solver.diagnostics,
+              inference_diagnostics.InferenceDiagnostic.NotSliceable(
+                origin: value.id,
+                base: describe_type(state.solver.unifier, program.interfaces, base_type),
+              ),
+            ),
+          )
+        }
+      }
+    }
+  }
+  if types.is_well_known(well_known.Item.String, types.strip_view(base_type)) {
+    return Err(
+      fail(mut state.solver.diagnostics, inference_diagnostics.InferenceDiagnostic.StringIndexed(origin: value.id)),
+    )
+  }
+  if base_type is Hole {
+    let _ = check_expression(mut state, program, env, item_expr, None)?
+    return Ok(types.Type.Hole)
+  }
+  if types.find_sequence_element(base_type) is Some(element) {
+    let uint64 = types.make_primitive(language.Primitive.UInt64)
+    let actual = check_expression(mut state, program, env, item_expr, Some(uint64.copy()))?
+    coerce_expression(
+      mut state.tables.conversions,
+      mut state.solver,
+      program.interfaces,
+      env,
+      item_expr,
+      actual,
+      expected: uint64,
+      argument: Some(language.Mode.Read),
+    )
+    return Ok(element.copy())
+  }
+  let located = well_known.locate_method(well_known.Method.IndexAt)
+  let index_trait = types.make_trait_reference(names.make_well_known_id(located.owner), arguments: [])
+  if find_evidence(state.solver.unifier, program.interfaces, base_type, index_trait) is Some(_) {
+    let key_type = resolve_associated_type(
+      mut state.solver,
+      program.interfaces,
+      base_type,
+      index_trait,
+      associated: well_known.Associated.IndexKey,
+      origin: core.Origin.Written(node_id: value.id),
+    )?
+    let output = resolve_associated_type(
+      mut state.solver,
+      program.interfaces,
+      base_type,
+      index_trait,
+      associated: well_known.Associated.IndexOutput,
+      origin: core.Origin.Written(node_id: value.id),
+    )?
+    let actual = check_expression(mut state, program, env, item_expr, Some(key_type.copy()))?
+    coerce_expression(
+      mut state.tables.conversions,
+      mut state.solver,
+      program.interfaces,
+      env,
+      item_expr,
+      actual,
+      expected: key_type,
+      argument: Some(language.Mode.Read),
+    )
+    let viewed_output = make_view_type(state.solver.unifier, program.interfaces, value_type: output)
+    elaborate(
+      mut state.tables.elaborations,
+      value.id,
+      Elaboration.Call(
+        call: make_method_call(
+          index_trait,
+          method_item: well_known.Method.IndexAt,
+          self_type: base_type,
+          callee_result: viewed_output,
+          arguments: [
+            MethodArgumentInput(expression_id: base.id, mode: language.Mode.Read),
+            MethodArgumentInput(expression_id: item_expr.id, mode: language.Mode.Read),
+          ],
+        ),
+      ),
+    )
+    return Ok(own viewed_output)
+  }
+  Err(
+    fail(
+      mut state.solver.diagnostics,
+      inference_diagnostics.InferenceDiagnostic.NotIndexable(
+        origin: value.id,
+        base: describe_type(state.solver.unifier, program.interfaces, base_type),
+      ),
+    ),
+  )
+}

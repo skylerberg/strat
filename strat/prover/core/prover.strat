@@ -1,0 +1,239 @@
+use prover.diagnostics
+use prover.ir
+use prover.logic
+use prover.size_change
+use prover.solver
+
+public fn prove(unit: own ir.ProofUnit) -> Proof
+  uses Panic, RunForever
+{
+  if unit.preamble.is_empty() && unit.tasks.is_empty() {
+    return Proof(
+      outcome: Outcome(obligations: [], comparisons: [], holes: [], immediate_failures: []),
+      arena: own unit.arena,
+    )
+  }
+  let context = make_obligation_context(
+    signatures: own unit.signatures,
+    datatypes: own unit.datatypes,
+    symbol_axioms: own unit.symbol_axioms,
+    hidden_types: unit.hidden_types,
+    withheld: own unit.withheld,
+    evaluations: own unit.evaluations,
+  )
+  var arena = own unit.arena
+  let outcome = execute_unit(
+    mut arena,
+    context,
+    unit.declarations,
+    unit.preamble,
+    unit.tasks,
+  )
+  Proof(own outcome, own arena)
+}
+
+fn list_requests(obligations: List[Obligation]) -> List[solver.Request] {
+  obligations.map(fn(obligation) { solver.make_request(obligation.query) })
+}
+
+fn list_proven_comparisons(proof_item: Proof) -> Result[List[size_change.Comparison], String]
+  uses solver.SolveProof, Panic, RunForever, Tasks
+{
+  let comparisons = proof_item.outcome.comparisons
+  let solved = solver.solve_all(
+    proof_item.arena,
+    comparisons.map(fn(comparison_query) { solver.make_request(comparison_query.query) }),
+  )?
+  if solved.length() != comparisons.length() {
+    Panic.crash("Prover: ${solved.length()} solver answers for ${comparisons.length()} comparisons")
+  }
+  var proven: List[size_change.Comparison] = []
+  for comparison_query, entry in comparisons.zip(solved) {
+    if entry.answer is Proven {
+      mut proven.push(comparison_query.comparison.copy())
+    }
+  }
+  Ok(own proven)
+}
+
+fn find_refutation_term(refutation: Option[logic.Term], answer: solver.Answer) -> Option[logic.Term] {
+  match answer {
+    Proven => None
+    Falsifiable | Unknown(_) => refutation
+  }
+}
+
+fn list_refutation_requests(obligations: List[Obligation], answers: List[solver.Answer]) -> List[solver.Request]
+  uses Panic
+{
+  if answers.length() != obligations.length() {
+    Panic.crash("Prover: ${answers.length()} solver answers for ${obligations.length()} obligations")
+  }
+  var requests: List[solver.Request] = []
+  for obligation, answer in obligations.zip(answers) {
+    if find_refutation_term(obligation.refutation, answer) is Some(refutation) {
+      mut requests.push(
+        solver.make_refutation_request(
+          logic.Query(
+            declarations: obligation.query.declarations.copy(),
+            facts: obligation.query.facts.copy(),
+            goal: refutation,
+          ),
+        ),
+      )
+    }
+  }
+  requests
+}
+
+fn explain_failure(
+  arena: logic.Arena,
+  query: logic.Query,
+  failed_runs: List[diagnostics.FailedRun],
+  answer: solver.Answer,
+  is_refuted: Bool,
+) -> Option[diagnostics.Failure]
+  uses Panic, RunForever
+{
+  match answer {
+    Proven => None
+    Falsifiable | Unknown(_) if is_refuted => Some(diagnostics.Failure.Refuted)
+    Falsifiable => Some(diagnostics.Failure.Falsifiable(failed_runs: failed_runs.copy()))
+    Unknown(unknown) =>
+      Some(
+        diagnostics.Failure.Undecided(
+          unknown: unknown.copy(),
+          has_untriggered_fact: logic.has_untriggered_fact(arena, query, only_written: true),
+          has_unfactored_forall_exists: logic.has_unfactored_forall_exists_goal(arena, query.goal),
+          failed_runs: failed_runs.copy(),
+        ),
+      )
+  }
+}
+
+fn fail_site(failure: diagnostics.ProverDiagnostic) -> ProofState {
+  ProofState(
+    site: failure.copy(),
+    is_proven: false,
+    trusts_compiled_code: false,
+    failure: Some(failure.copy()),
+  )
+}
+
+fn list_obligation_proof_states(
+  arena: logic.Arena,
+  outcome: Outcome,
+  answers: List[solver.Answer],
+  refutations: List[solver.Answer],
+) -> List[ProofState]
+  uses Panic, RunForever
+{
+  var proof_states: List[ProofState] = []
+  var refutation_index: UInt64 = 0
+  for obligation, answer in outcome.obligations.zip(answers) {
+    let is_refuted = if find_refutation_term(obligation.refutation, answer) is Some(_) {
+      let refuted = refutation_index < refutations.length()
+        && refutations[refutation_index] is Proven
+      refutation_index += 1
+      refuted
+    } else {
+      false
+    }
+    let explained = explain_failure(
+      arena,
+      obligation.query,
+      obligation.failed_runs,
+      answer,
+      is_refuted,
+    )
+    let is_proven = explained is None
+    let failure = match own explained {
+      Some(failure_reason) =>
+        Some(
+          diagnostics.ProverDiagnostic.Unproven(
+            location: obligation.location,
+            instance: obligation.instance.copy(),
+            obligation: obligation.obligation.copy(),
+            failure: own failure_reason,
+            withheld: obligation.withheld.copy(),
+            cited: obligation.cited,
+          ),
+        )
+      None => None
+    }
+    mut proof_states.push(
+      ProofState(
+        site: diagnostics.ProverDiagnostic.Proves(
+          location: obligation.location,
+          instance: obligation.instance.copy(),
+          obligation: obligation.obligation.copy(),
+        ),
+        is_proven,
+        trusts_compiled_code: answer is Proven && obligation.has_run_result,
+        failure: own failure,
+      ),
+    )
+  }
+  for failed in outcome.immediate_failures {
+    mut proof_states.push(fail_site(failed))
+  }
+  proof_states
+}
+
+fn list_answers(solved: own List[solver.Solved]) -> List[solver.Answer] {
+  var answers: List[solver.Answer] = List.with_capacity(solved.length())
+  for entry in own solved {
+    mut answers.push(own entry.answer)
+  }
+  answers
+}
+
+fn solve_proof_states(proof_item: Proof) -> Result[List[ProofState], String]
+  uses solver.SolveProof, Panic, RunForever, Tasks
+{
+  let answers = list_answers(
+    solver.solve_all(proof_item.arena, list_requests(proof_item.outcome.obligations))?,
+  )
+  let refutations = list_answers(
+    solver.solve_all(
+      proof_item.arena,
+      list_refutation_requests(proof_item.outcome.obligations, answers),
+    )?,
+  )
+  Ok(list_obligation_proof_states(proof_item.arena, proof_item.outcome, answers, refutations))
+}
+
+public fn list_definition_proof_states(unit: own ir.ProofUnit) -> Result[List[ProofState], String]
+  uses solver.SolveProof, Panic, RunForever, Tasks
+{
+  solve_proof_states(prove(own unit))
+}
+
+public fn prove_definition(unit: own ir.ProofUnit) -> Result[ProofReport, String]
+  uses solver.SolveProof, Panic, RunForever, Tasks
+{
+  let proof_item = prove(own unit)
+  var failures: List[diagnostics.ProverDiagnostic] = []
+  var seen_sites: List[(diagnostics.Location, diagnostics.Instance, diagnostics.Obligation)] = []
+  for proof_state in solve_proof_states(proof_item)? {
+    if proof_state.failure is Some(failure) {
+      let is_new = match proof_state.site {
+        Proves(location, instance, obligation) => {
+          let site_key = (location, instance.copy(), obligation.copy())
+          if seen_sites.contains(site_key) {
+            false
+          } else {
+            mut seen_sites.push(own site_key)
+            true
+          }
+        }
+        _ => true
+      }
+      if is_new {
+        mut failures.push(failure.copy())
+      }
+    }
+  }
+  let proven_comparisons = list_proven_comparisons(proof_item)?
+  Ok(ProofReport(own failures, holes: own proof_item.outcome.holes, own proven_comparisons))
+}

@@ -1,0 +1,835 @@
+use codegen.lowering
+use database
+use packages.project
+use standard.serialization
+use standard.sqlite
+use standard_library.intrinsic
+use standard_library.well_known
+use support.grant
+use support.language
+use support.path
+use support.source
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+
+type StoredImport(
+  alias: String,
+  module_path: path.ModulePath,
+)
+  derives serialization.Serialize, serialization.Deserialize
+
+type StoredImports(
+  imports: List[StoredImport],
+)
+  derives serialization.Serialize, serialization.Deserialize
+
+fn encode_imports(imports: List[names.ImportEntry]) -> List[UInt8] {
+  let stored = StoredImports(
+    imports: imports.map(fn(entry) {
+      StoredImport(alias: entry.alias.copy(), module_path: entry.module_path.copy())
+    }),
+  )
+  database.encode(stored).bytes
+}
+
+fn decode_imports(bytes_option: Option[List[UInt8]]) -> List[names.ImportEntry] {
+  let Some(bytes) = bytes_option else {
+    return []
+  }
+  match database.decode[StoredImports](bytes) {
+    Ok(stored) => stored.imports.map(fn(entry) {
+      names.ImportEntry(
+        alias: entry.alias.copy(),
+        module_path: entry.module_path.copy(),
+        span: source.Span(start: 0, stop: 0),
+      )
+    })
+    Err(_) => []
+  }
+}
+
+fn definition_kind_to_named_kind(kind: language.DefinitionKind) -> Option[names.NamedKind] {
+  match kind {
+    Function => Some(names.NamedKind.Function)
+    Type => Some(names.NamedKind.Type)
+    Trait => Some(names.NamedKind.Trait)
+    Capability => Some(names.NamedKind.Capability)
+    Constant => Some(names.NamedKind.Constant)
+    Theorem => Some(names.NamedKind.Theorem)
+    Method | MemberConstant | Impl | Test | TestProvide | LawProof => None
+  }
+}
+
+fn parse_package_module_path(package: path.Package, module_name: String) -> Option[path.ModulePath] {
+  let Some(parts) = path.parse_names(module_name) else {
+    return None
+  }
+  let prefix_length = package.parts.length()
+  if parts.length() < prefix_length {
+    return None
+  }
+  for index in 0..prefix_length {
+    if parts[index] != package.parts[index] {
+      return None
+    }
+  }
+  var modules: List[String] = List.with_capacity(parts.length() - prefix_length)
+  for index in prefix_length..parts.length() {
+    mut modules.push(parts[index].copy())
+  }
+  Some(path.ModulePath(package: package.copy(), modules: own modules))
+}
+
+fn load_stored_package_modules(
+  store: mut database.Store,
+  package: path.Package,
+  package_id: UInt64,
+  symbol_table: mut names.SymbolTable,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let module_names = mut store.list_package_modules(package_id)?
+  for module_name in module_names {
+    match parse_package_module_path(package, module_name) {
+      Some(module_path) => mut symbol_table.add_module(own module_path)
+      None => Panic.crash(
+        "Frontend database: stored module ${module_name} does not belong to package ${path.show_package(package)}",
+      )
+    }
+  }
+  Ok(Unit)
+}
+
+fn encode_declared_item(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  file_path: path.FilePath,
+  definition_id: names.DefinitionId,
+) -> List[UInt8]
+  uses Panic
+{
+  let declaration = declaration_table.read_declaration(definition_id)
+  let generic_parameters = match declaration_table.generic_parameters.get(definition_id) {
+    Some(parameters) => parameters.copy()
+    None => []
+  }
+  let capability_names = match declaration_table.capability_names.get(definition_id) {
+    Some(capabilities) => capabilities.copy()
+    None => []
+  }
+  var trait_laws: List[names.StoredTraitLaw] = []
+  if declaration_table.trait_laws.get(definition_id) is Some(laws_by_name) {
+    for entry in laws_by_name {
+      mut trait_laws.push(names.StoredTraitLaw(name: entry.key.copy(), parameters: entry.value.copy()))
+    }
+    mut trait_laws.sort_by_stable(fn(left, right) { left.name.compare(right.name) })
+  }
+  let item = names.StoredDeclaredItem(
+    declaration: declaration.copy(),
+    file_path: file_path.copy(),
+    span: file_table.locate_definition(definition_id),
+    defaults: names.list_stored_defaults(file_table.read_definition(definition_id)),
+    own generic_parameters,
+    own capability_names,
+    own trait_laws,
+  )
+  database.encode(item).bytes
+}
+
+fn find_member_owner(declaration_table: names.DeclarationTable, declaration: names.Declaration) -> Option[names.DefinitionId] {
+  if declaration.container is Some(_) {
+    return None
+  }
+  match declaration.item_path {
+    Method(owner, ..) | MemberConstant(owner, ..) => declaration_table.find_id(owner)
+    _ => None
+  }
+}
+
+fn index_impl_links(
+  package_impls: List[names.ImplRegistration],
+  declaration_table: names.DeclarationTable,
+) -> Map[names.DefinitionId, database.ImplLink]
+  uses Panic
+{
+  var links: Map[names.DefinitionId, database.ImplLink] = Map.with_capacity(package_impls.length())
+  for registration in package_impls {
+    if
+      declaration_table.find_id(registration.impl_path) is Some(impl_id)
+        && declaration_table.find_id(registration.trait_path) is Some(trait_id)
+        && declaration_table.find_id(registration.for_type) is Some(for_type_id)
+    {
+      let impl_module = declaration_table.read_declaration(impl_id).module_path
+      let home_module = declaration_table.locate_home_module(for_type_id)
+      mut links.insert(
+        impl_id,
+        value: database.ImplLink(
+          trait_id,
+          for_type_id,
+          is_home: impl_module == home_module,
+          is_system: well_known.is_system_module(impl_module),
+        ),
+      )
+    }
+  }
+  links
+}
+
+fn insert_stored_symbol_entry(
+  symbol_table: mut names.SymbolTable,
+  declaration: names.Declaration,
+) {
+  if declaration.container is Some(_) || declaration.is_duplicate {
+    return
+  }
+  let Some(named_kind) = definition_kind_to_named_kind(declaration.kind) else {
+    return
+  }
+  if declaration.item_path is Top(module_path, name) {
+    if symbol_table.find_entry(module_path, name) is None {
+      mut symbol_table.insert_entry(
+        module_path,
+        name,
+        names.Entry(
+          name: name.copy(),
+          kind: named_kind,
+          visibility: declaration.visibility,
+          is_generic: declaration.is_generic,
+        ),
+      )
+    }
+  }
+}
+
+fn install_declared_bundle(
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  bundle: database.DeclaredBundle,
+) -> List[names.DefinitionId]
+  uses Panic
+{
+  var decoded_items: List[names.StoredDeclaredItem] = List.with_capacity(bundle.declarations.length())
+  var seen_ids: Set[names.DefinitionId] = Set.with_capacity(bundle.declarations.length())
+  for entry in bundle.declarations {
+    if !declaration_table.is_declared(entry.definition_id) && mut seen_ids.insert_new(entry.definition_id) {
+      match database.decode[names.StoredDeclaredItem](entry.blob) {
+        Ok(item) => mut decoded_items.push(own item)
+        Err(error) => Panic.crash(
+          "Frontend database: could not decode stored ${entry.definition_id}: ${error}",
+        )
+      }
+    }
+  }
+  if decoded_items.is_empty() {
+    return []
+  }
+
+  var file_path_by_id: Map[names.FileId, path.FilePath] = Map.with_capacity(bundle.files.length())
+  for item in decoded_items {
+    let file_id = item.declaration.file
+    if !file_path_by_id.contains(file_id) {
+      mut file_path_by_id.insert(file_id, value: item.file_path.copy())
+    }
+  }
+  for row in bundle.files {
+    if file_path_by_id.get(row.file_id) is Some(file_path) {
+      let imports = decode_imports(row.imports)
+      let file_source = source.Source.create(row.path.copy(), text: "")
+      let _ = mut file_table.ensure_stored_file(
+        file_path,
+        own file_source,
+        own imports,
+        has_source_text: false,
+      )
+    }
+  }
+
+  var newly_loaded_ids: List[names.DefinitionId] = List.with_capacity(decoded_items.length())
+  for item in own decoded_items {
+    insert_stored_symbol_entry(mut symbol_table, item.declaration)
+    let definition_id = mut file_table.add_stored_declaration(
+      mut declaration_table,
+      mut default_table,
+      entry: own item,
+    )
+    mut newly_loaded_ids.push(definition_id)
+  }
+
+  var batch_impls: List[names.ImplRegistration] = []
+  for definition_id in newly_loaded_ids {
+    let declaration = declaration_table.read_declaration(definition_id)
+    if declaration.kind is Impl && !declaration.is_duplicate {
+      if declaration.item_path is Impl(trait_reference, for_type, ..) {
+        if declaration_table.find_id(trait_reference.path) is Some(_)
+          && declaration_table.find_id(for_type) is Some(_)
+        {
+          mut batch_impls.push(
+            names.ImplRegistration(
+              package: declaration.module_path.package.copy(),
+              trait_path: trait_reference.path.copy(),
+              for_type: for_type.copy(),
+              impl_path: declaration.item_path.copy(),
+            ),
+          )
+        }
+      }
+    }
+  }
+  names.finish_declarations_for(
+    mut declaration_table,
+    mut member_table,
+    mut impl_table,
+    definition_ids: newly_loaded_ids,
+    impls: batch_impls,
+  )
+  own newly_loaded_ids
+}
+
+fn load_declaration_closure_into_session(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  seed_ids: List[names.DefinitionId],
+  includes_body_edges: Bool = false,
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  if seed_ids.is_empty() {
+    return Ok([])
+  }
+  let reached = mut store.list_declaration_closure(
+    seed_ids: seed_ids,
+    active_package_ids: session.active_package_ids,
+    includes_body_edges: includes_body_edges,
+  )?
+  load_stored_declarations(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    definition_ids: reached,
+  )?
+  Ok(own reached)
+}
+
+fn load_stored_declarations(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  definition_ids: List[names.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  if session.stored_package_ids.is_empty() {
+    return Ok(Unit)
+  }
+  let missing_ids: List[names.DefinitionId] = definition_ids.filter(fn(definition_id) {
+    names.find_builtin_type(definition_id) is None && !declaration_table.is_declared(definition_id)
+  })
+  if missing_ids.is_empty() {
+    return Ok(Unit)
+  }
+  let bundle = mut store.read_declared_bundle(session.active_package_ids, missing_ids)?
+  let _ = install_declared_bundle(
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    bundle,
+  )
+  Ok(Unit)
+}
+
+fn load_full_stored_packages_into_session(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var package_ids: List[UInt64] = List.with_capacity(session.stored_package_ids.length())
+  for package_id in session.stored_package_ids.values() {
+    mut package_ids.push(package_id)
+  }
+  for package_id in package_ids {
+    load_whole_stored_package(
+      mut store,
+      session,
+      package_id,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      package_files: [],
+    )?
+  }
+  Ok(Unit)
+}
+
+fn add_unparsed_sources(
+  file_table: mut names.FileTable,
+  package_files: List[project.PackageFile],
+  stored_files: List[database.FileMetaRow],
+)
+  uses Panic
+{
+  for package_file in package_files {
+    let file_source = source.Source.decode(package_file.path, package_file.bytes)
+    match file_table.find_file(package_file.file) {
+      Some(file_id) => mut file_table.replace_file_source(file_id, own file_source)
+      None => {
+        let file_id = names.make_file_id(package_file.file)
+        if stored_files.find(fn(row) { row.file_id == file_id }) is Some(row) {
+          let _ = mut file_table.ensure_stored_file(
+            package_file.file,
+            own file_source,
+            decode_imports(row.imports),
+            has_source_text: true,
+          )
+        }
+      }
+    }
+  }
+}
+
+fn load_whole_stored_package(
+  store: mut database.Store,
+  session: DatabaseSession,
+  package_id: UInt64,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  package_files: List[project.PackageFile],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let bundle = mut store.list_package_declared_all(package_id)?
+  add_unparsed_sources(mut file_table, package_files, stored_files: bundle.files)
+  let loaded_ids = install_declared_bundle(
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    bundle,
+  )
+  var unregistered_impls: List[names.ImplRegistration] = []
+  var missing_heads: List[path.ItemPath] = []
+  for definition_id in loaded_ids {
+    let declaration = declaration_table.read_declaration(definition_id)
+    if declaration.kind is Impl && !declaration.is_duplicate && declaration.item_path is Impl(trait_reference, for_type, ..) {
+      let is_trait_declared = declaration_table.find_id(trait_reference.path) is Some(_)
+      let is_type_declared = declaration_table.find_id(for_type) is Some(_)
+      if !is_trait_declared || !is_type_declared {
+        if !is_trait_declared {
+          mut missing_heads.push(trait_reference.path.copy())
+        }
+        if !is_type_declared {
+          mut missing_heads.push(for_type.copy())
+        }
+        mut unregistered_impls.push(
+          names.ImplRegistration(
+            package: declaration.module_path.package.copy(),
+            trait_path: trait_reference.path.copy(),
+            for_type: for_type.copy(),
+            impl_path: declaration.item_path.copy(),
+          ),
+        )
+      }
+    }
+  }
+  if unregistered_impls.is_empty() {
+    return Ok(Unit)
+  }
+  let _ = load_stored_items_by_paths(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    item_paths: missing_heads,
+  )?
+  let registrations = unregistered_impls.filter(fn(registration) {
+    declaration_table.find_id(registration.trait_path) is Some(_) && declaration_table.find_id(registration.for_type) is Some(_)
+  })
+  names.finish_declarations_for(
+    mut declaration_table,
+    mut member_table,
+    mut impl_table,
+    definition_ids: [],
+    impls: registrations,
+  )
+  Ok(Unit)
+}
+
+fn load_stored_modules_top_level(
+  store: mut database.Store,
+  session: mut DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  modules: List[path.ModulePath],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  if session.stored_package_ids.is_empty() || modules.is_empty() {
+    return Ok(Unit)
+  }
+  var modules_by_package: Map[UInt64, List[String]] = Map.with_capacity(4)
+  for module_path in modules {
+    if session.stored_package_ids.get(module_path.package) is Some(package_id) {
+      if mut session.loaded_module_symbols.insert_new(module_path.copy()) {
+        mut modules_by_package.get_or_insert(package_id, default: []).push(path.show_module(module_path))
+      }
+    }
+  }
+  for entry in modules_by_package {
+    let bundle = mut store.list_module_top_level_declared(entry.key, modules: entry.value)?
+    let _ = install_declared_bundle(
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      bundle,
+    )
+  }
+  Ok(Unit)
+}
+
+fn load_stored_items_by_paths(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  item_paths: List[path.ItemPath],
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  if session.stored_package_ids.is_empty() || item_paths.is_empty() {
+    return Ok([])
+  }
+  var ids_by_package: Map[UInt64, List[names.DefinitionId]] = Map.with_capacity(2)
+  for item_path in item_paths {
+    if declaration_table.find_id(item_path) is Some(_) {
+      continue
+    }
+    let module_path = well_known.locate_home_module(item_path)
+    if session.stored_package_ids.get(module_path.package) is Some(package_id) {
+      mut ids_by_package.get_or_insert(package_id, default: []).push(names.make_definition_id(item_path))
+    }
+  }
+  var loaded_ids: List[names.DefinitionId] = []
+  for entry in ids_by_package {
+    let bundle = mut store.list_declared_by_definition_ids(entry.key, definition_ids: entry.value)?
+    mut loaded_ids.append(
+      install_declared_bundle(
+        mut symbol_table,
+        mut file_table,
+        mut declaration_table,
+        mut member_table,
+        mut default_table,
+        mut impl_table,
+        bundle,
+      ),
+    )
+  }
+  Ok(own loaded_ids)
+}
+
+fn load_frontend_standard_roots(
+  store: mut database.Store,
+  session: DatabaseSession,
+  package_graph: names.PackageGraph,
+  package_grants: List[interface.PackageGrantEntry],
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  if session.stored_package_ids.is_empty() {
+    return Ok(Unit)
+  }
+  var item_paths: List[path.ItemPath] = resolve.list_prelude_type_paths()
+  mut item_paths.append(well_known.list_synthesized_items().map(fn(item) { well_known.make_path(item) }))
+  for grant_entry in package_grants {
+    let visible = names.list_visible_packages(package_graph, grant_entry.package)
+    for capability in grant_entry.capabilities {
+      match capability {
+        Prelude(name) => mut item_paths.push(
+          path.ItemPath.Top(module_path: grant.prelude_capability_module(), name: name.copy()),
+        )
+        FullPath(module_path, name) => {
+          if path.split_module(module_path, is_package: fn(candidate) { visible.contains(candidate) }) is Some(resolved_module) {
+            mut item_paths.push(path.ItemPath.Top(module_path: own resolved_module, name: name.copy()))
+          }
+        }
+      }
+    }
+  }
+  let _ = load_stored_items_by_paths(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    item_paths,
+  )?
+  Ok(Unit)
+}
+
+fn load_prover_standard_roots(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  if session.stored_package_ids.is_empty() {
+    return Ok(Unit)
+  }
+  var item_paths: List[path.ItemPath] = [
+    well_known.make_path(well_known.Item.Sequence),
+    well_known.make_path(well_known.Item.FiniteSet),
+    well_known.make_path(well_known.Item.FiniteMap),
+    well_known.make_path(well_known.Item.Model),
+    well_known.make_path(well_known.Item.Index),
+    well_known.make_path(well_known.Item.SeedTotal),
+    well_known.make_path(well_known.Item.RunSeed),
+    well_known.make_method_path(well_known.Method.SequenceLength),
+    well_known.make_method_path(well_known.Method.SequenceRange),
+    well_known.make_method_path(well_known.Method.SequenceSum),
+    well_known.make_method_path(well_known.Method.FiniteSetContains),
+    well_known.make_method_path(well_known.Method.FiniteSetSize),
+    well_known.make_method_path(well_known.Method.FiniteMapContainsKey),
+    well_known.make_method_path(well_known.Method.FiniteMapGet),
+    well_known.make_method_path(well_known.Method.FiniteMapSize),
+    well_known.make_method_path(well_known.Method.ModelModel),
+    well_known.make_method_path(well_known.Method.IndexAt),
+  ]
+  for operation in intrinsic.operations() {
+    if intrinsic.has_contract(operation) {
+      mut item_paths.push(intrinsic.make_contract_path(operation))
+    }
+  }
+  let loaded = load_stored_items_by_paths(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    item_paths,
+  )?
+  if !loaded.is_empty() {
+    let _ = load_declaration_closure_into_session(
+      mut store,
+      session,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      seed_ids: loaded,
+      includes_body_edges: false,
+    )?
+  }
+  Ok(Unit)
+}
+
+fn load_standard_items_by_paths(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  item_paths: List[path.ItemPath],
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  if session.stored_package_ids.is_empty() {
+    return Ok([])
+  }
+  let loaded = load_stored_items_by_paths(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    item_paths,
+  )?
+  if !loaded.is_empty() {
+    let _ = load_declaration_closure_into_session(
+      mut store,
+      session,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      seed_ids: loaded,
+      includes_body_edges: false,
+    )?
+  }
+  Ok(own loaded)
+}
+
+fn load_evaluation_standard_roots(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  load_standard_items_by_paths(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    item_paths: [
+      well_known.make_path(well_known.Item.Option),
+      well_known.make_path(well_known.Item.Ordering),
+      well_known.make_path(well_known.Item.Equal),
+      well_known.make_path(well_known.Item.Ordered),
+      well_known.make_path(well_known.Item.Hash),
+      well_known.make_path(well_known.Item.Default),
+    ],
+  )
+}
+
+fn load_codegen_standard_roots(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  includes_tests: Bool,
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var item_paths: List[path.ItemPath] = [
+    well_known.make_path(well_known.Item.Option),
+    well_known.make_path(well_known.Item.Ordering),
+    well_known.make_path(well_known.Item.Equal),
+    well_known.make_path(well_known.Item.Ordered),
+    well_known.make_path(well_known.Item.Hash),
+    well_known.make_path(well_known.Item.Default),
+    well_known.make_path(well_known.Item.Tasks),
+    well_known.make_path(well_known.Item.String),
+    well_known.make_path(well_known.Item.List),
+  ]
+  mut item_paths.append(
+    lowering.list_runtime_callee_items(includes_tests).map(fn(item) { well_known.make_path(item) }),
+  )
+  for operation in intrinsic.operations() {
+    if intrinsic.has_contract(operation) {
+      mut item_paths.push(intrinsic.make_contract_path(operation))
+    }
+  }
+  load_standard_items_by_paths(
+    mut store,
+    session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    item_paths,
+  )
+}
+
+fn collect_parsed_import_modules(
+  visible_packages: List[path.Package],
+  parsed_files: Map[path.FilePath, resolve.ParsedFile],
+) -> List[path.ModulePath]
+  uses Panic
+{
+  var modules: List[path.ModulePath] = []
+  var seen: Set[path.ModulePath] = Set.with_capacity(16)
+  for parsed in parsed_files.values() {
+    for entry in resolve.list_imports(visible_packages, parsed) {
+      if mut seen.insert_new(entry.module_path.copy()) {
+        mut modules.push(entry.module_path.copy())
+      }
+    }
+  }
+  own modules
+}

@@ -1,0 +1,668 @@
+use prover.diagnostics
+use prover.tree
+use type_checker.callee
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type HoldingNode =
+  | Constant(occurrence: Occurrence)
+  | Enclosing(children: List[UInt64])
+  | OpaqueElements(type_value: types.Type, elements: List[UInt64])
+  | FunctionNode(type_value: types.Type, inputs: List[UInt64], output: UInt64)
+
+type HoldingDiscovery(
+  indexes: Map[types.Type, UInt64],
+  nodes: List[HoldingNode],
+)
+  invariant forall i in 0..nodes.length() => match nodes[i] {
+    Constant(_) => true
+    Enclosing(children) => forall j in 0..children.length() => children[j] < nodes.length()
+    OpaqueElements(elements, ..) => forall j in 0..elements.length() => elements[j] < nodes.length()
+    FunctionNode(inputs, output, ..) => output < nodes.length() && (forall j in 0..inputs.length() => inputs[j] < nodes.length())
+  }
+
+type TraitDeclaration(trait_definition: names.DefinitionId, declaration: names.DefinitionId)
+
+type ResolvedOperand =
+  | ResultValue
+  | FormulaParameter(position: UInt64)
+  | Other
+
+fn mentions(
+  allow_projection_base: Bool,
+  parameter: names.GenericParameter,
+  type_value: types.Type,
+) -> Bool
+  uses RunForever
+{
+  match type_value {
+    GenericParameter(other) => other == parameter
+    Declared(arguments, ..) => arguments.any(fn(argument) { mentions_argument(allow_projection_base, parameter, argument) })
+    Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) =>
+      mentions(allow_projection_base, parameter, type_value: element)
+    AnonymousTuple(elements) => elements.any(fn(element) { mentions(allow_projection_base, parameter, element) })
+    Projection(base, trait: trait_reference, ..) => {
+      let base_mentions = match types.strip_view(base) {
+        GenericParameter(other) if allow_projection_base && other == parameter => false
+        _ => mentions(allow_projection_base, parameter, type_value: base)
+      }
+      base_mentions || mentions_trait(allow_projection_base, parameter, trait_reference)
+    }
+    Function(function_type) =>
+      mentions(allow_projection_base, parameter, function_type.return_type)
+        || function_type.parameters.any(fn(input) { mentions(allow_projection_base, parameter, input.type) })
+    Primitive(_) | Never | Integer | Variable(_) | Hole => false
+  }
+}
+
+fn mentions_argument(
+  allow_projection_base: Bool,
+  parameter: names.GenericParameter,
+  argument: types.Argument,
+) -> Bool
+  uses RunForever
+{
+  match argument {
+    Type(value) => mentions(allow_projection_base, parameter, value)
+    Value(_) => false
+  }
+}
+
+fn mentions_trait(
+  allow_projection_base: Bool,
+  parameter: names.GenericParameter,
+  trait_reference: types.TraitReference,
+) -> Bool
+  uses RunForever
+{
+  trait_reference.trait_arguments.any(fn(argument) { mentions_argument(allow_projection_base, parameter, argument) })
+    || trait_reference.associated.any(fn(binding) { mentions(allow_projection_base, parameter, binding.value) })
+}
+
+fn combine_occurrences(left: own Occurrence, right: own Occurrence) -> Occurrence {
+  match left, right {
+    OutOfReach(_), _ => own left
+    _, OutOfReach(_) => own right
+    Whole | Within, _ => Occurrence.Within
+    Consumed, Whole | Within => Occurrence.Within
+    Consumed, Consumed | Absent => Occurrence.Consumed
+    Absent, Whole | Within => Occurrence.Within
+    Absent, Consumed => Occurrence.Consumed
+    Absent, Absent => Occurrence.Absent
+  }
+}
+
+fn enclose_occurrence(occurrence: own Occurrence) -> Occurrence {
+  match occurrence {
+    Whole => Occurrence.Within
+    Absent | Within | Consumed | OutOfReach(_) => own occurrence
+  }
+}
+
+fn classify(
+  interface_table: interface.InterfaceTable,
+  parameter: names.GenericParameter,
+  visiting: List[names.DefinitionId],
+  type_value: types.Type,
+) -> Occurrence
+  uses Panic, RunForever
+{
+  let stripped = types.strip_view(type_value)
+  if !mentions(allow_projection_base: false, parameter: parameter, type_value: stripped) {
+    return Occurrence.Absent
+  }
+  match stripped {
+    GenericParameter(_) => Occurrence.Whole
+    AnonymousTuple(elements) => {
+      var occurrence = Occurrence.Absent
+      for element in elements {
+        let child = enclose_occurrence(classify(interface_table, parameter, visiting, type_value: element))
+        occurrence = combine_occurrences(own occurrence, right: own child)
+      }
+      occurrence
+    }
+    Array(element, ..) => enclose_occurrence(classify(interface_table, parameter, visiting, type_value: element))
+    Declared(definition, arguments) => {
+      if names.is_built_from_elements(definition) {
+        var occurrence = Occurrence.Absent
+        for element in types.list_type_arguments(arguments) {
+          let child = enclose_occurrence(classify(interface_table, parameter, visiting, type_value: element))
+          occurrence = combine_occurrences(own occurrence, right: own child)
+        }
+        occurrence
+      } else if visiting.contains(definition) {
+        Occurrence.Within
+      } else {
+        let Some(type_interface) = interface.find_type_interface(interface_table, definition) else {
+          return Occurrence.OutOfReach(type_value: stripped.copy())
+        }
+        if type_interface.is_opaque {
+          return Occurrence.OutOfReach(type_value: stripped.copy())
+        }
+        var next_visiting = visiting.copy()
+        mut next_visiting.push(definition)
+        var occurrence = Occurrence.Absent
+        for field_type in types.list_instance_field_types(type_interface.shape, type_interface.type_generics, arguments) {
+          let child = enclose_occurrence(classify(interface_table, parameter, next_visiting, field_type))
+          occurrence = combine_occurrences(own occurrence, right: own child)
+        }
+        occurrence
+      }
+    }
+    Function(function_type) =>
+      if mentions(allow_projection_base: false, parameter: parameter, type_value: function_type.return_type) {
+        Occurrence.OutOfReach(type_value: stripped.copy())
+      } else {
+        Occurrence.Consumed
+      }
+    Primitive(_)
+    | Storage(_)
+    | Shared(_)
+    | View(_)
+    | Mut(_)
+    | Projection(..)
+    | Never
+    | Integer
+    | Variable(_)
+    | Hole => Occurrence.OutOfReach(type_value: stripped.copy())
+  }
+}
+
+type OccurrenceKind = Absent | Consumed | Within | Whole | OutOfReach
+  derives Equal, Ordered
+
+fn occurrence_kind(occurrence: Occurrence) -> OccurrenceKind {
+  match occurrence {
+    Absent => OccurrenceKind.Absent
+    Consumed => OccurrenceKind.Consumed
+    Within => OccurrenceKind.Within
+    Whole => OccurrenceKind.Whole
+    OutOfReach(_) => OccurrenceKind.OutOfReach
+  }
+}
+
+fn find_discovered_type_index(discovery: HoldingDiscovery, type_value: types.Type) -> Option[UInt64]
+  ensures result is Some(index) ==> index < discovery.nodes.length()
+{
+  match discovery.indexes.get(type_value) {
+    Some(index) if index < discovery.nodes.length() => Some(index)
+    _ => None
+  }
+}
+
+fn insert_discovered_type(discovery: mut HoldingDiscovery, type_value: types.Type, index: UInt64)
+  ensures discovery.nodes.length() == old(discovery.nodes.length())
+{
+  mut discovery.indexes.insert(type_value.copy(), index)
+}
+
+fn discover_holding_node(
+  interface_table: interface.InterfaceTable,
+  heads: List[names.DefinitionId],
+  visiting: List[names.DefinitionId],
+  type_value: types.Type,
+  discovery: mut HoldingDiscovery,
+) -> UInt64
+  ensures discovery.nodes.length() >= old(discovery.nodes.length())
+  ensures result < discovery.nodes.length()
+  uses Panic, RunForever
+{
+  let stripped = types.strip_view(type_value)
+  if find_discovered_type_index(discovery, stripped) is Some(index) {
+    return index
+  }
+  let is_cyclic_non_head = match stripped {
+    Declared(definition, ..) => !heads.contains(definition)
+      && !names.is_built_from_elements(definition)
+      && visiting.contains(definition)
+    _ => false
+  }
+  let index = discovery.nodes.length()
+  mut discovery.nodes.push(HoldingNode.Constant(occurrence: Occurrence.Absent))
+  if is_cyclic_non_head {
+    return index
+  }
+  insert_discovered_type(mut discovery, stripped, index)
+  let node = match stripped {
+    Declared(definition, ..) if heads.contains(definition) =>
+      HoldingNode.Constant(occurrence: Occurrence.Whole)
+    AnonymousTuple(elements) =>
+      HoldingNode.Enclosing(children: discover_holding_nodes(interface_table, heads, visiting, elements, mut discovery))
+    Array(element, ..) =>
+      HoldingNode.Enclosing(children: [discover_holding_node(interface_table, heads, visiting, type_value: element, discovery: mut discovery)])
+    Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) =>
+      HoldingNode.OpaqueElements(
+        type_value: stripped.copy(),
+        elements: [discover_holding_node(interface_table, heads, visiting, type_value: element, discovery: mut discovery)],
+      )
+    Declared(definition, arguments) => {
+      if names.is_built_from_elements(definition) {
+        let element_types = types.list_type_arguments(arguments)
+        HoldingNode.Enclosing(children: discover_holding_nodes(interface_table, heads, visiting, element_types, mut discovery))
+      } else {
+        match interface.find_type_interface(interface_table, definition) {
+          Some(type_interface) => {
+            var next_visiting = visiting.copy()
+            mut next_visiting.push(definition)
+            let field_types = types.list_instance_field_types(type_interface.shape, type_interface.type_generics, arguments)
+            HoldingNode.Enclosing(children: discover_holding_nodes(interface_table, heads, next_visiting, field_types, mut discovery))
+          }
+          None => {
+            let element_types = types.list_type_arguments(arguments)
+            HoldingNode.OpaqueElements(
+              type_value: stripped.copy(),
+              elements: discover_holding_nodes(interface_table, heads, visiting, element_types, mut discovery),
+            )
+          }
+        }
+      }
+    }
+    Function(function_type) => {
+      let output_index = discover_holding_node(interface_table, heads, visiting, function_type.return_type, mut discovery)
+      let input_types = function_type.parameters.map(fn(input) { input.type.copy() })
+      HoldingNode.FunctionNode(
+        type_value: stripped.copy(),
+        inputs: discover_holding_nodes(interface_table, heads, visiting, input_types, mut discovery),
+        output: output_index,
+      )
+    }
+    Projection(..) => HoldingNode.Constant(occurrence: Occurrence.OutOfReach(type_value: stripped.copy()))
+    Primitive(_) | GenericParameter(_) | Never | Integer | Variable(_) | Hole =>
+      HoldingNode.Constant(occurrence: Occurrence.Absent)
+  }
+  discovery.nodes[index] = own node
+  index
+}
+
+fn discover_holding_nodes(
+  interface_table: interface.InterfaceTable,
+  heads: List[names.DefinitionId],
+  visiting: List[names.DefinitionId],
+  type_values: List[types.Type],
+  discovery: mut HoldingDiscovery,
+) -> List[UInt64]
+  ensures discovery.nodes.length() >= old(discovery.nodes.length())
+  ensures forall i in 0..result.length() => result[i] < discovery.nodes.length()
+  uses Panic, RunForever
+{
+  var indices: List[UInt64] = List.with_capacity(type_values.length())
+  for type_value in type_values
+    invariant discovery.nodes.length() >= old(discovery.nodes.length())
+    invariant forall i in 0..indices.length() => indices[i] < discovery.nodes.length()
+  {
+    mut indices.push(discover_holding_node(interface_table, heads, visiting, type_value, mut discovery))
+  }
+  indices
+}
+
+internal fn classify_holding(
+  interface_table: interface.InterfaceTable,
+  heads: List[names.DefinitionId],
+  root: types.Type,
+) -> Occurrence
+  uses Panic, RunForever
+{
+  var discovery = HoldingDiscovery(indexes: Map.with_capacity(32), nodes: [])
+  let root_index = discover_holding_node(interface_table, heads, visiting: [], type_value: root, discovery: mut discovery)
+  let count = discovery.nodes.length()
+  var values: List[Occurrence] = List.filled(Occurrence.Absent, count: count)
+  var changed = true
+  while changed
+    invariant values.length() == count
+  {
+    changed = false
+    var step: UInt64 = 0
+    while step < count
+      invariant values.length() == count
+    {
+      let index = count - 1 - step
+      let next = match discovery.nodes[index] {
+        Constant(occurrence) => occurrence.copy()
+        Enclosing(children) => {
+          var occurrence = Occurrence.Absent
+          for child in children {
+            occurrence = combine_occurrences(own occurrence, right: enclose_occurrence(values[child].copy()))
+          }
+          occurrence
+        }
+        OpaqueElements(type_value, elements) =>
+          if elements.any(fn(child) { !(values[child] is Absent) }) {
+            Occurrence.OutOfReach(type_value: type_value.copy())
+          } else {
+            Occurrence.Absent
+          }
+        FunctionNode(type_value, inputs, output) => match values[output] {
+          Absent =>
+            if inputs.any(fn(child) { !(values[child] is Absent) }) {
+              Occurrence.Consumed
+            } else {
+              Occurrence.Absent
+            }
+          Whole | Within | Consumed | OutOfReach(_) => Occurrence.OutOfReach(type_value: type_value.copy())
+        }
+      }
+      if occurrence_kind(next) > occurrence_kind(values[index]) {
+        values[index] = own next
+        changed = true
+      }
+      step += 1
+    }
+  }
+  values[root_index].copy()
+}
+
+internal fn holds_itself(interface_table: interface.InterfaceTable, type_value: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  match types.strip_view(type_value) {
+    Declared(definition, arguments) => match interface.find_type_interface(interface_table, definition) {
+      Some(type_interface) => {
+        let heads = [definition]
+        types.list_instance_field_types(type_interface.shape, type_interface.type_generics, arguments)
+          .any(fn(field_type) { !(classify_holding(interface_table, heads, field_type) is Absent) })
+      }
+      None => false
+    }
+    _ => false
+  }
+}
+
+fn list_declared_types(
+  receiver: Option[types.FunctionParameter],
+  parameters: List[types.ParameterInfo],
+) -> List[types.Type] {
+  var declared: List[types.Type] = List.with_capacity(parameters.length() + 1)
+  if receiver is Some(input) {
+    mut declared.push(input.type.copy())
+  }
+  for parameter in parameters {
+    mut declared.push(parameter.type.copy())
+  }
+  declared
+}
+
+fn list_parameter_positions(
+  target_parameter: names.GenericParameter,
+  signature: types.Signature,
+) -> List[UInt64] {
+  var positions: List[UInt64] = []
+  for position, declared_type in list_declared_types(signature.receiver, signature.parameters).enumerate() {
+    if types.strip_view(declared_type) is GenericParameter(parameter) && parameter == target_parameter {
+      mut positions.push(position)
+    }
+  }
+  positions
+}
+
+fn find_trait_declaration(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  method: names.DefinitionId,
+) -> Option[TraitDeclaration]
+  uses Panic
+{
+  let Some(member) = member_table.find_method_member(declaration_table, method) else {
+    return None
+  }
+  let trait_definition = if declaration_table.is_impl(member.owner) {
+    interface.read_impl_interface(interface_table, member.owner).trait.trait_definition
+  } else {
+    member.owner
+  }
+  interface.find_trait_method(interface_table, trait_definition, member.name).map(fn(trait_method) {
+    TraitDeclaration(trait_definition, declaration: trait_method.method_definition)
+  })
+}
+
+fn list_self_positions(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  method: names.DefinitionId,
+) -> List[UInt64]
+  uses Panic
+{
+  let Some(trait_declaration) = find_trait_declaration(interface_table, declaration_table, member_table, method) else {
+    return []
+  }
+  let signature = interface.read_signature(interface_table, definition: trait_declaration.declaration)
+  list_parameter_positions(types.make_self_parameter(trait_declaration.trait_definition), signature)
+}
+
+fn find_formula_parameter_position(parameters: List[tree.LocalBinding], local: core.Local) -> Option[UInt64] {
+  for position, parameter in parameters.enumerate() {
+    if parameter.local == local {
+      return Some(position)
+    }
+  }
+  None
+}
+
+fn resolve_formula_expr(formula: tree.Formula, expr: tree.Expr) -> ResolvedOperand
+{
+  match expr.kind {
+    Specification(Result) => ResolvedOperand.ResultValue
+    Read(place) if place.projections.is_empty() => match place.root {
+      Local(local, ..) | Entry(local, ..) => match find_formula_parameter_position(formula.parameters, local) {
+        Some(position) => ResolvedOperand.FormulaParameter(position)
+        None => ResolvedOperand.Other
+      }
+      Constant(..) | Literal(..) | Value(_) => ResolvedOperand.Other
+    }
+    Copy(inner) | Operator(Convert(conversion: ToView, value: inner, ..)) => resolve_formula_expr(formula, inner)
+    _ => ResolvedOperand.Other
+  }
+}
+
+fn list_identical_parameters(formula: tree.Formula, expr: tree.Expr) -> Option[List[UInt64]]
+{
+  match expr.kind {
+    Specification(Identical(left, right)) =>
+      match resolve_formula_expr(formula, left), resolve_formula_expr(formula, right) {
+        ResultValue, FormulaParameter(position) => Some([position])
+        FormulaParameter(position), ResultValue => Some([position])
+        _, _ => None
+      }
+    Copy(inner) => list_identical_parameters(formula, inner)
+    Operator(Connective(connective: Or, left, right)) => {
+      var combined = list_identical_parameters(formula, left)?
+      mut combined.append(list_identical_parameters(formula, right)?)
+      Some(own combined)
+    }
+    _ => None
+  }
+}
+
+fn returns_one_of_its_arguments(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  declaration: names.DefinitionId,
+  self_positions: List[UInt64],
+) -> Bool
+  uses Panic
+{
+  let Some(contract) = tree_table.find_source_contract(interface_table, declaration_table, member_table, declaration) else {
+    return false
+  }
+  contract.postconditions.any(fn(formula) {
+    formula.when.is_empty()
+      && match list_identical_parameters(formula, formula.value) {
+        Some(positions) => positions.all(fn(position) { self_positions.contains(position) })
+        None => false
+      }
+  })
+}
+
+fn check_trait_method_makes_values(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  allow_projections: Bool,
+  trait_definition: names.DefinitionId,
+  declared: types.TraitMethod,
+) -> Option[names.DefinitionId]
+  uses Panic, RunForever
+{
+  let declaration = declared.method_definition
+  let self_parameter = types.make_self_parameter(trait_definition)
+  let signature = interface.read_signature(interface_table, definition: declaration)
+  let writes_self = signature.parameters.any(fn(parameter_info) {
+    parameter_info.mode is Mut && mentions(allow_projection_base: false, parameter: self_parameter, type_value: parameter_info.type)
+  })
+    || (signature.receiver is Some(receiver)
+      && receiver.mode is Mut
+      && mentions(allow_projection_base: false, parameter: self_parameter, type_value: receiver.type))
+  if writes_self {
+    return Some(declaration)
+  }
+  let self_positions = list_parameter_positions(self_parameter, signature)
+  let result_type = signature.output
+  let produces_new_value = mentions(allow_projection_base: allow_projections, parameter: self_parameter, type_value: result_type)
+    && !(types.strip_view(result_type) == types.Type.GenericParameter(parameter: self_parameter)
+      && returns_one_of_its_arguments(interface_table, declaration_table, member_table, tree_table, declaration, self_positions))
+  if produces_new_value
+    || (allow_projections
+      && mentions(allow_projection_base: false, parameter: self_parameter, type_value: result_type)
+      && self_positions.is_empty())
+  {
+    Some(declaration)
+  } else {
+    None
+  }
+}
+
+fn check_bound_makes_values(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  allow_projections: Bool,
+  parameter: names.GenericParameter,
+  bound: types.TraitReference,
+) -> Option[names.DefinitionId]
+  uses Panic, RunForever
+{
+  for reference in interface.list_bound_closure(interface_table, types.Type.GenericParameter(parameter), bound) {
+    let trait_interface = interface.read_trait_interface(interface_table, reference.trait_definition)
+    for method in trait_interface.methods {
+      if check_trait_method_makes_values(
+        interface_table, declaration_table, member_table, tree_table,
+        allow_projections, reference.trait_definition, method,
+      ) is Some(maker) {
+        return Some(maker)
+      }
+    }
+  }
+  None
+}
+
+internal fn find_value_maker(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  generics: List[types.Generic],
+  parameter: names.GenericParameter,
+  allow_projections: Bool = false,
+) -> Option[names.DefinitionId]
+  uses Panic, RunForever
+{
+  if types.is_self_parameter(parameter) {
+    let trait_interface = interface.read_trait_interface(interface_table, parameter.owner)
+    let self_trait = types.make_trait_reference(
+      parameter.owner,
+      arguments: types.list_generic_arguments(trait_interface.trait_generics),
+    )
+    if check_bound_makes_values(
+      interface_table, declaration_table, member_table, tree_table,
+      allow_projections, parameter, bound: self_trait,
+    ) is Some(maker) {
+      return Some(maker)
+    }
+  }
+  for generic in generics {
+    if generic.kind is TypeGeneric(bounds) {
+      if generic.generic == parameter {
+        for bound in bounds {
+          if check_bound_makes_values(
+            interface_table, declaration_table, member_table, tree_table,
+            allow_projections, parameter, bound,
+          ) is Some(maker) {
+            return Some(maker)
+          }
+        }
+      } else {
+        for bound in bounds {
+          if mentions_trait(allow_projection_base: false, parameter: parameter, trait_reference: bound) {
+            return Some(bound.trait_definition)
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+fn find_incomparable(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  allow_projections: Bool,
+  signature: types.Signature,
+  parameter: names.GenericParameter,
+) -> Option[diagnostics.Incomparable]
+  uses Panic, RunForever
+{
+  if find_value_maker(
+    interface_table, declaration_table, member_table, tree_table,
+    signature.generics, parameter, allow_projections: allow_projections,
+  ) is Some(maker) {
+    return Some(diagnostics.Incomparable.MakesValues(parameter: declaration_table.show_generic_parameter(parameter), maker))
+  }
+  for declared_type in list_declared_types(signature.receiver, signature.parameters) {
+    if classify(interface_table, parameter, visiting: [], type_value: declared_type) is OutOfReach(type_value) {
+      return Some(
+        diagnostics.Incomparable.HoldsOutOfReach(
+          parameter: declaration_table.show_generic_parameter(parameter),
+          type_value: own type_value,
+        ),
+      )
+    }
+  }
+  None
+}
+
+fn find_assumption_out_of_reach(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  dictionary: callee.Dictionary,
+) -> Option[diagnostics.Incomparable]
+  uses Panic, RunForever
+{
+  for assumption in dictionary.assumptions {
+    let out_of_reach = diagnostics.Incomparable.AssumedByImpl(impl_definition: assumption.assumer)
+    let Some(parameter) = assumption.parameter else {
+      return Some(own out_of_reach)
+    }
+    let impl_interface = interface.read_impl_interface(interface_table, assumption.assumer)
+    if mentions_trait(allow_projection_base: false, parameter: parameter, trait_reference: impl_interface.trait)
+      || find_value_maker(
+        interface_table, declaration_table, member_table, tree_table,
+        impl_interface.impl_generics, parameter,
+      ) is Some(_)
+      || !(classify(interface_table, parameter, visiting: [], type_value: impl_interface.for_type) is Within)
+    {
+      return Some(own out_of_reach)
+    }
+  }
+  None
+}

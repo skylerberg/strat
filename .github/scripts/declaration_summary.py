@@ -54,32 +54,32 @@ def summarize_changes(changes: list[Change]) -> str:
     return "\n".join(lines)
 
 
-def summarize(base: str, head: str, truss_diff: str) -> str:
+def summarize(base: str, head: str, strat_diff: str) -> str:
     merge_base = subprocess.run(
         ["git", "merge-base", base, head], stdout=subprocess.PIPE, check=True
     ).stdout.decode().strip()
-    completed = subprocess.run([truss_diff, merge_base, head], capture_output=True)
+    completed = subprocess.run([strat_diff, merge_base, head], capture_output=True)
     if completed.returncode != 0:
         message = completed.stderr.decode().strip().removeprefix("error: ")
         reason = message or f"it exited with status {completed.returncode}"
-        return f"{HEADING}\n\n`truss-diff` could not compare the revisions: {reason}"
+        return f"{HEADING}\n\n`strat-diff` could not compare the revisions: {reason}"
     return summarize_changes([parse_change(line) for line in completed.stdout.decode().splitlines()])
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Summarize the public types and signatures that a change adds, changes, moves, or removes, "
-        "from the merge base of BASE and HEAD to HEAD, as truss-diff lists them."
+        "from the merge base of BASE and HEAD to HEAD, as strat-diff lists them."
     )
     parser.add_argument("base")
     parser.add_argument("head")
-    parser.add_argument("--truss-diff", required=True, help="the truss-diff program to run")
+    parser.add_argument("--strat-diff", required=True, help="the strat-diff program to run")
     parser.add_argument(
         "--pull-request",
         help="write the summary into this pull request's description instead of printing it",
     )
     arguments = parser.parse_args()
-    summary = summarize(arguments.base, arguments.head, arguments.truss_diff)
+    summary = summarize(arguments.base, arguments.head, arguments.strat_diff)
     if arguments.pull_request:
         pull_request_description.write_section(arguments.pull_request, SECTION, summary)
     else:

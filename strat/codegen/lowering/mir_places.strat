@@ -1,0 +1,1136 @@
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use mir.drops
+use mir.mir
+use mir.moves
+use standard.math
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type SplitArguments(
+  type_arguments: List[ground.Type],
+  value_arguments: List[math.BigInteger],
+)
+
+type VariantFields(variant: Option[types.VariantIndex], fields: List[IndexedGroundField])
+
+type IndexedGroundField(field: types.FieldIndex, field_type: ground.Type)
+
+type BuiltBodyFrame(frame: MirFrame, owned_locals: List[UInt64])
+
+type SequenceKind =
+  | Buffer(buffer: lowered.Place, element: ground.Type)
+  | InlineArray(array: lowered.Place, element: ground.Type, count: math.BigInteger)
+
+fn require_source_definition(code: CodeInfo) -> names.DefinitionId
+  uses Panic
+{
+  match code.source_definition {
+    Some(definition_id) => definition_id
+    None => Panic.crash(
+      "Lower: ${code.definition} is generated code, which has no source",
+    )
+  }
+}
+
+fn locate_site(code: CodeInfo, origin: core.Origin) -> lowered.Site
+  uses Panic
+{
+  lowered.Site(
+    definition: code.definition,
+    source_definition: require_source_definition(code),
+    position: lowered.SitePosition.Node(node: origin.node()),
+  )
+}
+
+fn lookup_local_info(frame: MirFrame, local: UInt64) -> view mir.LocalInfo
+  uses Panic
+  views frame
+{
+  if local >= frame.body.locals.length() {
+    Panic.crash("Lower: local ${local} out of bounds")
+  }
+  frame.body.locals[local]
+}
+
+fn find_core_local(frame: MirFrame, local: UInt64) -> Option[view core.Local]
+  uses Panic
+  views frame
+{
+  match lookup_local_info(frame, local).kind {
+    Source(local: core_local, ..) => Some(core_local)
+    Temporary | Alias(..) => None
+  }
+}
+
+fn find_local_name(frame: MirFrame, local: UInt64) -> Option[view String]
+  uses Panic
+  views frame
+{
+  match find_core_local(frame, local) {
+    Some(core_local) => mir.find_local_name(core_local)
+    None => None
+  }
+}
+
+fn bind_local(frame: mut MirFrame, local: UInt64, place: lowered.Place) {
+  insert_local_binding(mut frame, local, LocalBinding.At(place: place.copy()))
+}
+
+fn insert_local_binding(frame: mut MirFrame, local: UInt64, binding: own LocalBinding) {
+  mut frame.places.insert(local, own binding)
+}
+
+fn find_self_place(frame: MirFrame) -> Option[lowered.Place] {
+  for local, info in frame.body.locals.enumerate() {
+    if info.kind is Source(local: SelfLocal, ..) {
+      return frame.places.get(local).map(fn(binding) { binding.place() })
+    }
+  }
+  None
+}
+
+fn lookup_local_place(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  builder: mut lowered.Builder,
+  local: UInt64,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  if frame.places.get(local) is Some(binding) {
+    return binding.place()
+  }
+  if frame.returned.contains(local) && find_result_place(frame.result) is Some(slot) {
+    bind_local(mut frame, local, place: slot)
+    return slot
+  }
+  let local_type = ground_in_code(context, frame.code, lookup_local_info(frame, local).local_type)
+  let place = allocate_local_place(mut builder, lowered.Type.Value(type: own local_type), find_local_name(frame, local))
+  bind_local(mut frame, local, place)
+  place
+}
+
+fn bind_owned_locals(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  builder: mut lowered.Builder,
+  owned_locals: List[UInt64],
+)
+  uses Panic, RunForever
+{
+  var excluded: Set[UInt64] = Set.with_capacity(frame.body.parameters.length() + 4)
+  for parameter in frame.body.parameters {
+    mut excluded.insert(parameter)
+  }
+  for block in frame.body.blocks {
+    if block.terminator is For(head) {
+      mut excluded.insert(head.part)
+    }
+  }
+  for local in owned_locals {
+    if !excluded.contains(local) {
+      let _ = lookup_local_place(context, mut frame, mut builder, local)
+    }
+  }
+}
+
+fn snapshot_place(cleanups: mut Cleanups, builder: mut lowered.Builder, place: lowered.Place) -> lowered.Place
+  uses Panic
+{
+  var updated: List[lowered.Projection] = List.with_capacity(place.projections.length())
+  for projection in place.projections {
+    match projection {
+      Index(Copy(index_place)) => {
+        let uint64_type = ground.make_primitive(language.Primitive.UInt64)
+        let fixed = mut cleanups.allocate_binding(mut builder, uint64_type)
+        mut builder.assign(fixed.copy(), lowered.make_copy(index_place.copy()))
+        mut updated.push(lowered.Projection.Index(operand: lowered.Operand.Copy(place: own fixed)))
+      }
+      _ => mut updated.push(projection.copy())
+    }
+  }
+  lowered.Place(root: place.root.copy(), projections: own updated)
+}
+
+fn lower_literal_place(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  type_value: ground.Type,
+  literal: language.Literal,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let built = allocate_local_place(mut builder, lowered.Type.Value(type: type_value.copy()))
+  mut builder.assign(
+    built.copy(),
+    lowered.Rvalue.Data(type: type_value.copy(), value: lower_static_literal(mut layout_env, type_value, literal)),
+  )
+  built
+}
+
+fn lower_borrowed_sequence(
+  context: LoweringContext,
+  builder: mut lowered.Builder,
+  sequence_type: ground.Type,
+  buffer: own lowered.Operand,
+  length: own lowered.Operand,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let parts = read_list_parts(context, sequence_type)
+  let borrowed_storage = allocate_local_place(
+    mut builder,
+    lowered.Type.Value(type: parts.storage_type.copy()),
+  )
+  mut builder.assign(borrowed_storage.copy(), storage.build_borrowed(parts.storage_type, own buffer, own length))
+  let borrowed = allocate_local_place(
+    mut builder,
+    lowered.Type.Value(type: sequence_type.copy()),
+  )
+  mut builder.assign(
+    borrowed.copy(),
+    lowered.Rvalue.Build(
+      type: sequence_type.copy(),
+      variant: None,
+      fields: [
+        lowered.FieldOperand(
+          field: parts.field,
+          operand: lowered.Operand.Copy(place: own borrowed_storage),
+        ),
+      ],
+    ),
+  )
+  borrowed
+}
+
+fn lower_static_constant(
+  context: LoweringContext,
+  code: CodeInfo,
+  constant: names.DefinitionId,
+  substitution: types.Substitution,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let item = make_constant_item(context, code, constant, substitution)
+  let combined = types.substitute_substitution(code.substitution, inner: substitution)
+  let constant_type = ground_type_in(
+    context,
+    substitution: combined,
+    type_value: interface.read_constant_type(context.interface_table, context.default_table, constant),
+  )
+  lowered.Place(
+    root: lowered.Root.Static(item: own item, type: own constant_type),
+    projections: [],
+  )
+}
+
+fn ground_mir_argument(
+  context: LoweringContext,
+  code: CodeInfo,
+  argument: types.Argument,
+) -> ground.Argument
+  uses Panic, RunForever
+{
+  ground_argument_in(context, code.substitution, argument)
+}
+
+fn split_type_arguments(
+  context: LoweringContext,
+  code: CodeInfo,
+  type_arguments: List[types.Argument],
+) -> SplitArguments
+  uses Panic, RunForever
+{
+  var grounded_types: List[ground.Type] = []
+  var grounded_values: List[math.BigInteger] = []
+  for argument in type_arguments {
+    match ground_mir_argument(context, code, argument) {
+      Type(type_value) => mut grounded_types.push(own type_value)
+      Value(value) => mut grounded_values.push(own value)
+    }
+  }
+  SplitArguments(type_arguments: own grounded_types, value_arguments: own grounded_values)
+}
+
+fn ground_sequence_type(
+  context: LoweringContext,
+  code: CodeInfo,
+  sequence: types.Type,
+) -> ground.Type
+  uses Panic, RunForever
+{
+  let grounded = ground_in_code(context, code, type_value: sequence)
+  match ground.find_viewed(grounded) {
+    Some(viewed) => viewed.copy()
+    None => grounded
+  }
+}
+
+fn find_sequence_kind(
+  context: LoweringContext,
+  code: CodeInfo,
+  place: lowered.Place,
+  sequence: types.Type,
+) -> SequenceKind
+  uses Panic, RunForever
+{
+  let grounded = ground_sequence_type(context, code, sequence)
+  match grounded {
+    Array(element, count) => SequenceKind.InlineArray(
+      array: place.copy(),
+      element: element.copy(),
+      count: count.copy(),
+    )
+    _ => {
+      let parts = read_list_parts(context, type_value: grounded)
+      SequenceKind.Buffer(
+        buffer: lowered.project(place, lowered.Projection.Field(field: parts.field)),
+        element: own parts.element_type,
+      )
+    }
+  }
+}
+
+fn lower_element_projection(
+  context: LoweringContext,
+  code: CodeInfo,
+  builder: mut lowered.Builder,
+  place: lowered.Place,
+  index: lowered.Operand,
+  sequence: types.Type,
+  origin: core.Origin,
+  trace: Option[lowered.Operand],
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let site = locate_site(code, origin)
+  match find_sequence_kind(context, code, place, sequence) {
+    Buffer(buffer, ..) => {
+      emit_fail_operation_when(
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.GreaterEqual,
+          index.copy(),
+          lowered.Operand.Copy(place: storage.project_length(buffer)),
+        ),
+        message: "index out of bounds",
+        site: site,
+        trace: trace,
+      )
+      storage.index_element(buffer, index.copy())
+    }
+    InlineArray(array, count, ..) => {
+      let count_uint = match count.to_uint64() {
+        Some(value) => value
+        None => Panic.crash("Lower: array length out of range")
+      }
+      emit_fail_operation_when(
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.GreaterEqual,
+          index.copy(),
+          lowered.make_uint64_constant(count_uint),
+        ),
+        message: "index out of bounds",
+        site: site,
+        trace: trace,
+      )
+      lowered.project(array, lowered.Projection.Index(operand: index.copy()))
+    }
+  }
+}
+
+fn lower_range_projection(
+  context: LoweringContext,
+  code: CodeInfo,
+  cleanups: mut Cleanups,
+  builder: mut lowered.Builder,
+  place: lowered.Place,
+  start: lowered.Operand,
+  stop: Option[lowered.Operand],
+  sequence: types.Type,
+  origin: core.Origin,
+  trace: Option[lowered.Operand],
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let seq_kind = find_sequence_kind(context, code, place, sequence)
+  let first = match seq_kind {
+    Buffer(buffer, ..) => storage.index_element(buffer, start.copy())
+    InlineArray(array, ..) =>
+      lowered.project(array, lowered.Projection.Index(operand: start.copy()))
+  }
+  let length = match seq_kind {
+    Buffer(buffer, ..) => lowered.Operand.Copy(place: storage.project_length(buffer))
+    InlineArray(count, ..) => {
+      let count_uint = match count.to_uint64() {
+        Some(value) => value
+        None => Panic.crash("Lower: array length out of range")
+      }
+      lowered.make_uint64_constant(count_uint)
+    }
+  }
+  let element = match seq_kind {
+    Buffer(element, ..) => element.copy()
+    InlineArray(element, ..) => element.copy()
+  }
+  let site = locate_site(code, origin)
+  match stop {
+    Some(stop_operand) => emit_fail_operation_when(
+      mut builder,
+      violation: lowered.make_comparison(lowered.Comparison.Greater, stop_operand.copy(), length.copy()),
+      message: "range out of bounds",
+      site: site,
+      trace: trace,
+    )
+    None => {}
+  }
+  let effective_stop = match stop {
+    Some(stop_operand) => stop_operand.copy()
+    None => own length
+  }
+  emit_fail_operation_when(
+    mut builder,
+    violation: lowered.make_comparison(lowered.Comparison.Greater, start.copy(), effective_stop.copy()),
+    message: "range out of bounds",
+    site: site,
+    trace: trace,
+  )
+  let count = mut cleanups.allocate_temporary(mut builder, type_value: ground.make_primitive(language.Primitive.UInt64))
+  mut builder.assign(
+    count.copy(),
+    lowered.Rvalue.Binary(operator: lowered.Binary.Subtract, left: own effective_stop, right: start.copy()),
+  )
+  let seq_type = ground_sequence_type(context, code, sequence)
+  let range_type = match seq_type {
+    Declared(definition, ..) if names.is_well_known(well_known.Item.String, definition) =>
+      own seq_type
+    _ => ground.Type.Declared(
+      definition: names.make_well_known_id(well_known.Item.List),
+      arguments: [ground.Argument.Type(value: own element)],
+    )
+  }
+  lower_borrowed_sequence(
+    context,
+    mut builder,
+    range_type,
+    buffer: lowered.Operand.Address(place: own first, is_writable: false),
+    length: lowered.Operand.Copy(place: own count),
+  )
+}
+
+fn lower_index_operand(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  index: mir.Operand,
+  panic_trace: Option[lowered.Operand],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  match index {
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => lowered.Operand.Copy(
+      place: lower_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, place, panic_trace),
+    )
+    Immediate(value: Integer(number), ..) => match number.to_uint64() {
+      Some(value) => lowered.make_uint64_constant(value)
+      None => Panic.crash("Lower: index out of range")
+    }
+    Immediate(..) => Panic.crash("Lower: an index that is not an integer")
+  }
+}
+
+fn enter_view(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  place: own lowered.Place,
+  place_type: ground.Type,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  if mut layout_env.views_by_pointer(place_type) {
+    lowered.project(place, projection: lowered.Projection.Deref)
+  } else {
+    own place
+  }
+}
+
+type TypedPlace(place: lowered.Place, place_type: ground.Type)
+
+fn enter_typed_view(layout_env: mut memory_layout.LayoutEnvironment, typed: own TypedPlace) -> TypedPlace
+  uses Panic, RunForever
+{
+  match ground.find_viewed(typed.place_type) {
+    Some(viewed) => TypedPlace(
+      place: enter_view(mut layout_env, own typed.place, typed.place_type),
+      place_type: viewed.copy(),
+    )
+    None => own typed
+  }
+}
+
+fn find_member_type(
+  layout_env: memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+) -> ground.Type
+  uses Panic, RunForever
+{
+  let fields = match layout_env.compute_shape(type_value), variant {
+    ViewOf(viewed), _ => return find_member_type(layout_env, type_value: viewed, variant: variant, field: field)
+    Record(fields), None => fields
+    Sum(variants), Some(variant_index) => match variants.find(fn(shape) { shape.variant == variant_index }) {
+      Some(shape) => shape.fields.copy()
+      None => Panic.crash("Lower: ${ground.show_unnamed(type_value)} has no ${variant_index}")
+    }
+    _, _ => Panic.crash("Lower: ${field} of ${ground.show_unnamed(type_value)}, which has none")
+  }
+  match fields.find(fn(candidate) { candidate.field == field }) {
+    Some(matched) => match matched.member {
+      Typed(field_type) => field_type.copy()
+      Raw(_) => Panic.crash("Lower: ${field} of ${ground.show_unnamed(type_value)}, which no Strat type names")
+    }
+    None => Panic.crash("Lower: ${ground.show_unnamed(type_value)} has no ${field}")
+  }
+}
+
+fn find_dereferenced_type(type_value: ground.Type) -> ground.Type
+  uses Panic
+{
+  match ground.find_mut(type_value) {
+    Some(inner) => inner.copy()
+    None => Panic.crash("Lower: dereference of ${ground.show_unnamed(type_value)}, which is not a mutable borrow")
+  }
+}
+
+fn find_element_type(context: LoweringContext, sequence: ground.Type) -> ground.Type
+  uses Panic, RunForever
+{
+  match sequence {
+    Array(element, ..) => element.copy()
+    _ => read_list_parts(context, type_value: sequence).element_type
+  }
+}
+
+fn find_range_type(sequence: ground.Type) -> ground.Type {
+  match sequence {
+    Array(element, ..) => ground.Type.Declared(
+      definition: names.make_well_known_id(well_known.Item.List),
+      arguments: [ground.Argument.Type(value: element.copy())],
+    )
+    _ => sequence.copy()
+  }
+}
+
+fn lower_mir_viewed_place(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  written: mir.Place,
+  panic_trace: Option[lowered.Operand],
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let typed = lower_typed_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, written, panic_trace)
+  enter_typed_view(mut layout_env, own typed).place
+}
+
+fn lower_mir_place(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  written: mir.Place,
+  panic_trace: Option[lowered.Operand],
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  lower_typed_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, written, panic_trace).place
+}
+
+fn lower_typed_mir_place(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  written: mir.Place,
+  panic_trace: Option[lowered.Operand],
+) -> TypedPlace
+  uses Panic, RunForever
+{
+  var typed = match written.root {
+    Local(local) => TypedPlace(
+      place: lookup_local_place(context, mut frame, mut builder, local),
+      place_type: ground_in_code(
+        context,
+        frame.code,
+        lookup_local_info(frame, local).local_type,
+      ),
+    )
+    Constant(constant: constant_definition, substitution) => {
+      let constant = lower_static_constant(context, frame.code, constant_definition, substitution)
+      let constant_type = match constant.root {
+        Static(type: type_value, ..) => type_value.copy()
+        Local(_) => Panic.crash("Lower: a constant that is not static")
+      }
+      TypedPlace(place: own constant, place_type: own constant_type)
+    }
+    Literal(value, literal_type) => {
+      let grounded = ground_in_code(context, frame.code, literal_type)
+      TypedPlace(place: lower_literal_place(mut layout_env, mut builder, grounded, value), place_type: own grounded)
+    }
+  }
+  for projection in written.projections {
+    typed = enter_typed_view(mut layout_env, own typed)
+    var place = own typed.place
+    let place_type = match projection {
+      Field(field) => {
+        mut place.projections.push(lowered.Projection.Field(field: field))
+        find_member_type(layout_env, typed.place_type, variant: None, field: field)
+      }
+      TupleElement(index) => {
+        let field = types.FieldIndex(index: index)
+        mut place.projections.push(lowered.Projection.Field(field: field))
+        find_member_type(layout_env, typed.place_type, variant: None, field: field)
+      }
+      VariantField(variant, field) => {
+        mut place.projections.push(
+          lowered.Projection.VariantField(variant: variant, field: field),
+        )
+        find_member_type(layout_env, typed.place_type, Some(variant), field: field)
+      }
+      Deref => {
+        mut place.projections.push(lowered.Projection.Deref)
+        find_dereferenced_type(typed.place_type)
+      }
+      Element(index, sequence, origin, ..) => {
+        let index_operand = lower_index_operand(
+          context,
+          mut frame,
+          mut cleanups,
+          mut layout_env,
+          mut builder,
+          index,
+          panic_trace,
+        )
+        place = lower_element_projection(
+          context,
+          frame.code,
+          mut builder,
+          place,
+          index_operand,
+          sequence,
+          origin,
+          trace: if origin.is_desugared_loop() { None } else { panic_trace.copy() },
+        )
+        find_element_type(context, typed.place_type)
+      }
+      Range(start, stop, sequence, origin, ..) => {
+        let start_operand = lower_index_operand(
+          context,
+          mut frame,
+          mut cleanups,
+          mut layout_env,
+          mut builder,
+          start,
+          panic_trace,
+        )
+        let stop_operand: Option[lowered.Operand] = match stop {
+          Some(operand) => Some(
+            lower_index_operand(
+              context,
+              mut frame,
+              mut cleanups,
+              mut layout_env,
+              mut builder,
+              operand,
+              panic_trace,
+            ),
+          )
+          None => None
+        }
+        place = lower_range_projection(
+          context,
+          frame.code,
+          mut cleanups,
+          mut builder,
+          place,
+          start_operand,
+          stop_operand,
+          sequence,
+          origin,
+          trace: panic_trace.copy(),
+        )
+        find_range_type(typed.place_type)
+      }
+    }
+    typed = TypedPlace(place: own place, place_type: own place_type)
+  }
+  typed
+}
+
+fn ground_field_shapes(fields: List[memory_layout.FieldShape]) -> List[IndexedGroundField]
+  uses Panic
+{
+  fields.map(fn(field) {
+    match field.member {
+      Typed(field_type) => IndexedGroundField(field: field.field, field_type: field_type.copy())
+      Raw(_) => Panic.crash(
+        "Lower: ${field.field} has a raw member, which no Strat type names",
+      )
+    }
+  })
+}
+
+fn list_type_variants(
+  layout_env: memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> List[VariantFields]
+  uses Panic, RunForever
+{
+  match layout_env.compute_shape(type_value) {
+    Record(fields) => [
+      VariantFields(
+        variant: None,
+        fields: ground_field_shapes(fields),
+      ),
+    ]
+    Sum(variants) => variants.map(fn(variant) {
+      VariantFields(variant: Some(variant.variant), fields: ground_field_shapes(variant.fields))
+    })
+    ViewOf(viewed) => list_type_variants(layout_env, viewed)
+    Scalar(_) | Array(..) =>
+      Panic.crash("Lower: the fields of ${ground.show_unnamed(type_value)}, which has none")
+  }
+}
+
+fn find_variant_fields(
+  variants: List[VariantFields],
+  variant: Option[types.VariantIndex],
+) -> view List[IndexedGroundField]
+  uses Panic
+  views variants
+{
+  for entry in variants {
+    if entry.variant == variant {
+      return entry.fields
+    }
+  }
+  Panic.crash("Lower: missing variant fields")
+}
+
+fn find_indexed_field_type(
+  fields: List[IndexedGroundField],
+  target: types.FieldIndex,
+) -> view ground.Type
+  uses Panic
+  views fields
+{
+  for entry in fields {
+    if entry.field == target {
+      return entry.field_type
+    }
+  }
+  Panic.crash("Lower: missing ${target}")
+}
+
+fn find_move_projection_type(
+  layout_env: memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  projection: moves.PlaceProjection,
+) -> ground.Type
+  uses Panic, RunForever
+{
+  match projection {
+    Field(field) => find_member_type(layout_env, type_value, variant: None, field: field)
+    TupleElement(index) =>
+      find_member_type(layout_env, type_value, variant: None, field: types.FieldIndex(index: index))
+    VariantField(variant, field) => find_member_type(layout_env, type_value, Some(variant), field: field)
+    Deref => find_dereferenced_type(type_value)
+  }
+}
+
+fn list_typed_field_indices(fields: List[memory_layout.FieldShape]) -> List[types.FieldIndex] {
+  fields.filter_map(fn(field) {
+    match field.member {
+      Typed(_) => Some(field.field)
+      Raw(_) => None
+    }
+  })
+}
+
+fn classify_drop(
+  context: LoweringContext,
+  substitution: types.Substitution,
+  layout_env: memory_layout.LayoutEnvironment,
+  body: mir.GraphBody,
+  place_path: moves.PlacePath,
+) -> drops.Droppable
+  uses Panic, RunForever
+{
+  if place_path.local >= body.locals.length() {
+    Panic.crash("Lower: a drop of local ${place_path.local}, past the ${body.locals.length()} locals")
+  }
+  classify_move_path(
+    layout_env,
+    root_type: ground_type_in(context, substitution, body.locals[place_path.local].local_type),
+    projections: place_path.projections,
+  )
+}
+
+fn classify_move_path(
+  layout_env: memory_layout.LayoutEnvironment,
+  root_type: ground.Type,
+  projections: List[moves.PlaceProjection],
+) -> drops.Droppable
+  uses Panic, RunForever
+{
+  var path_type = root_type.copy()
+  for projection in projections {
+    if ground.find_viewed(path_type) is Some(_) {
+      return drops.Droppable.NoDrop
+    }
+    let projected = find_move_projection_type(layout_env, path_type, projection)
+    path_type = own projected
+  }
+  if layout_env.is_trivial_unmemoized(path_type) {
+    return drops.Droppable.NoDrop
+  }
+  match path_type {
+    AnonymousTuple(elements) => drops.Droppable.Tuple(arity: elements.length())
+    _ => match layout_env.compute_shape(path_type) {
+      Record(fields) => drops.Droppable.Record(fields: list_typed_field_indices(fields))
+      Sum(variants) => drops.Droppable.Sum(
+        variants: variants.map(fn(variant) {
+          drops.SumVariant(variant: variant.variant, fields: list_typed_field_indices(variant.fields))
+        }),
+      )
+      Scalar(_) | Array(..) | ViewOf(_) => drops.Droppable.Whole
+    }
+  }
+}
+
+fn make_body_frame(
+  context: LoweringContext,
+  code: own CodeInfo,
+  layout_env: memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  result_slot: ResultSlot,
+  passed_modes: Option[List[language.Mode]] = None,
+  drops_parameters: Bool,
+  lambdas: List[mir.GraphBody],
+  body: mir.GraphBody,
+) -> BuiltBodyFrame
+  uses Panic, RunForever
+{
+  let elaborated = drops.elaborate(
+    body,
+    classify: fn(place_path) {
+      classify_drop(context, code.substitution, layout_env, body, place_path)
+    },
+    needs_drop: fn(value_type) {
+      let grounded = ground_type_in(context, code.substitution, value_type)
+      !layout_env.is_trivial_unmemoized(grounded)
+    },
+    find_passed: fn(local) {
+      match passed_modes {
+        Some(modes) => match body.parameters.index_of(local) {
+          Some(index) => modes.get(index)
+          None => None
+        }
+        None => None
+      }
+    },
+    drops_parameters: drops_parameters,
+  )
+  var returned: List[UInt64] = []
+  for block in elaborated.body.blocks {
+    match block.terminator {
+      Return(Some(Use(place, ..))) if place.projections.is_empty() => match place.root {
+        Local(local) if local < elaborated.body.locals.length() && elaborated.body.locals[local].kind is Temporary =>
+          mut returned.push(local)
+        _ => {}
+      }
+      _ => {}
+    }
+  }
+  var places: Map[UInt64, LocalBinding] = Map.with_capacity(32)
+  for flag in elaborated.drop_flags {
+    let flag_local = mut builder.allocate_local(
+      lowered.Type.Value(type: ground.make_primitive(language.Primitive.Bool)),
+      is_zeroed: true,
+    )
+    mut places.insert(flag, LocalBinding.At(place: lowered.make_local_place(flag_local)))
+  }
+  BuiltBodyFrame(
+    frame: MirFrame(
+      code: own code,
+      body: own elaborated.body,
+      lambdas: lambdas.copy(),
+      places: own places,
+      result: result_slot.copy(),
+      returned: own returned,
+    ),
+    owned_locals: own elaborated.owned_locals,
+  )
+}
+
+fn make_field_projection(variant: Option[types.VariantIndex], field: types.FieldIndex) -> lowered.Projection {
+  match variant {
+    Some(variant_index) =>
+      lowered.Projection.VariantField(variant: variant_index, field: field)
+    None => lowered.Projection.Field(field: field)
+  }
+}
+
+fn take_mir_place(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  written: mir.Place,
+  type_value: ground.Type,
+  panic_trace: Option[lowered.Operand],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  match written.root {
+    Literal(..) => Panic.crash("Lower: a literal used as an owned value")
+    Constant(..) if !mut layout_env.is_trivial(type_value) => Panic.crash(
+      "Lower: a move out of a constant of ${ground.show_unnamed(type_value)}, whose static data a drop of the moved value would free",
+    )
+    Local(_) | Constant(..) => {
+      let place = lower_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, written, panic_trace)
+      mut cleanups.move_place(place)
+    }
+  }
+}
+
+fn compute_operand_type(
+  context: LoweringContext,
+  code: CodeInfo,
+  operand: mir.Operand,
+) -> ground.Type
+  uses Panic, RunForever
+{
+  ground_in_code(context, code, mir.extract_operand_type(operand))
+}
+
+fn lower_mir_constant(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  value: mir.Constant,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  match value {
+    Unit => Panic.crash("Lower: a unit constant as a value")
+    Integer(number) => lower_literal(
+      mut layout_env,
+      type_value,
+      LiteralValue.IntegerValue(value: number.copy()),
+    )
+    Float(number) => lower_literal(
+      mut layout_env,
+      type_value,
+      LiteralValue.FloatValue(value: number),
+    )
+    Boolean(truth) =>
+      lowered.Operand.Constant(constant: lowered.Constant.Bool(value: truth))
+  }
+}
+
+fn make_mut_borrow_rvalue(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  written: mir.Place,
+  inner: ground.Type,
+  panic_trace: Option[lowered.Operand],
+) -> lowered.Rvalue
+  uses Panic, RunForever
+{
+  let source = lower_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, written, panic_trace)
+  lowered.Rvalue.Convert(
+    operand: lowered.Operand.Address(place: own source, is_writable: true),
+    scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Data(target: inner.copy())),
+  )
+}
+
+fn lower_mir_operand(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  operand: mir.Operand,
+  panic_trace: Option[lowered.Operand],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let operand_type = compute_operand_type(context, frame.code, operand)
+  match operand {
+    Immediate(value, ..) => lower_mir_constant(mut layout_env, operand_type, value)
+    Use(place, ..) | Take(place, ..) =>
+      take_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, place, operand_type, panic_trace)
+    Borrow(..) => lowered.Operand.Copy(
+      place: lower_mir_operand_place(context, mut frame, mut cleanups, mut layout_env, mut builder, operand, panic_trace),
+    )
+  }
+}
+
+fn lower_mir_operand_place(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  operand: mir.Operand,
+  panic_trace: Option[lowered.Operand],
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  lower_typed_mir_operand_place(context, mut frame, mut cleanups, mut layout_env, mut builder, operand, panic_trace).place
+}
+
+fn lower_typed_mir_operand_place(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  operand: mir.Operand,
+  panic_trace: Option[lowered.Operand],
+) -> TypedPlace
+  uses Panic, RunForever
+{
+  let operand_type = compute_operand_type(context, frame.code, operand)
+  match operand {
+    Borrow(mode: Mut, ..) if ground.find_mut(operand_type) is Some(_) => {}
+    Borrow(place, ..) =>
+      return lower_typed_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, place, panic_trace)
+    Use(place: written, ..) | Take(place: written, ..) => match written.root {
+      Local(local) if written.projections.is_empty() && lookup_local_info(frame, local).kind is Temporary =>
+        return lower_typed_mir_place(context, mut frame, mut cleanups, mut layout_env, mut builder, written, panic_trace)
+      _ => {}
+    }
+    Immediate(..) => {}
+  }
+  let held = mut cleanups.allocate_temporary(mut builder, operand_type)
+  write_mir_operand(
+    context,
+    mut frame,
+    mut cleanups,
+    mut layout_env,
+    mut builder,
+    operand,
+    destination: held,
+    panic_trace: panic_trace,
+  )
+  TypedPlace(place: own held, place_type: own operand_type)
+}
+
+fn write_mir_operand(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  operand: mir.Operand,
+  destination: lowered.Place,
+  panic_trace: Option[lowered.Operand],
+)
+  uses Panic, RunForever
+{
+  let operand_type = compute_operand_type(context, frame.code, operand)
+  let rvalue = match operand {
+    Immediate(value: Unit, ..) => return
+    Borrow(place, mode: Mut, ..) if ground.find_mut(operand_type) is Some(inner) => make_mut_borrow_rvalue(
+      context,
+      mut frame,
+      mut cleanups,
+      mut layout_env,
+      mut builder,
+      written: place,
+      inner: inner.copy(),
+      panic_trace: panic_trace,
+    )
+    Immediate(..) | Use(..) | Take(..) | Borrow(..) => lowered.Rvalue.Use(
+      operand: lower_mir_operand(context, mut frame, mut cleanups, mut layout_env, mut builder, operand, panic_trace),
+    )
+  }
+  mut builder.assign(destination.copy(), own rvalue)
+}
+
+fn make_discard_place(cleanups: mut Cleanups, builder: mut lowered.Builder) -> lowered.Place
+  uses Panic
+{
+  mut cleanups.allocate_temporary(mut builder, type_value: ground.make_primitive(language.Primitive.Unit))
+}
+
+fn alias_local(
+  context: LoweringContext,
+  frame: mut MirFrame,
+  cleanups: mut Cleanups,
+  builder: mut lowered.Builder,
+  local: UInt64,
+  source: lowered.Place,
+  is_writable: Bool,
+)
+  uses Panic, RunForever
+{
+  if lookup_local_info(frame, local).has_several_bindings {
+    let bound_pointer: Option[lowered.Place] = match frame.places.get(local) {
+      Some(Through(pointer)) => Some(pointer.copy())
+      _ => None
+    }
+    let pointer = match own bound_pointer {
+      Some(place) => place
+      None => {
+        let local_type = ground_in_code(
+          context,
+          frame.code,
+          lookup_local_info(frame, local).local_type,
+        )
+        let name = find_local_name(frame, local)
+        let pointer_place = allocate_local_place(
+          mut builder,
+          lowered.Type.Pointer(
+            target: lowered.Type.Value(type: own local_type),
+            is_writable: is_writable,
+          ),
+          name,
+        )
+        insert_local_binding(
+          mut frame,
+          local,
+          LocalBinding.Through(pointer: pointer_place.copy()),
+        )
+        pointer_place
+      }
+    }
+    mut builder.assign(
+      own pointer,
+      lowered.Rvalue.Use(operand: lowered.Operand.Address(place: source.copy(), is_writable: is_writable)),
+    )
+  } else {
+    let snapped = snapshot_place(mut cleanups, mut builder, source)
+    bind_local(mut frame, local, place: snapped)
+  }
+}

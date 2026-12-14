@@ -1,8 +1,8 @@
 > 🧔 This doc was written by a human. LLMs are not allowed to edit this file.
 
-# Truss Goals
+# Strat Goals
 
-Truss is built on the premise that LLM inference speeds will improve massively.
+Strat is built on the premise that LLM inference speeds will improve massively.
 
 Fast LLMs will move the bottleneck from inference to tool use and verification.
 
@@ -14,19 +14,19 @@ time will be dominated by:
 * Sorting out conflicts with other agents
 * Dealing with security issues
 
-Truss is meant to be the perfect language to build performant and reliable
+Strat is meant to be the perfect language to build performant and reliable
 software extremely quickly when inference gets fast.
 
 ## Principles
 
 ### Incremental Everything
 
-Whenever we make a change in Truss, we should do the minimum amount of work
+Whenever we make a change in Strat, we should do the minimum amount of work
 possible to build and test the change. That is, we must only rebuild what we
 must and we must perfectly select and run only the tests that may actually be
 affected by the change.
 
-Another way to put this is that changing code in a Truss project should cost
+Another way to put this is that changing code in a Strat project should cost
 O(change) work rather than O(project) work. This applies to building, testing,
 and verifying the correctness of the code.
 
@@ -67,14 +67,14 @@ We can also be confident that the code only affects what we think it should
 
 ### Performant enough for the job
 
-If Truss isn't performant, then people will use other languages or integrate with
+If Strat isn't performant, then people will use other languages or integrate with
 code from other languages for the hard parts of their codebase. Doing so would
 undermine our fixes to all of the problems from the start of this doc.
-Therefore, Truss must be performant enough for most every programming job.
+Therefore, Strat must be performant enough for most every programming job.
 
 We aim to be as fast as languages like go and to be as fast as possible in as
 many cases as it is feasible. Aside from building an operating system, speed
-should never stop someone from using Truss.
+should never stop someone from using Strat.
 
 #### How we do it
 
@@ -84,7 +84,7 @@ expectations.
 
 ### Deterministic testing
 
-Testing in Truss should be thorough, fast, and never flaky.
+Testing in Strat should be thorough, fast, and never flaky.
 
 #### How we do it
 
@@ -103,7 +103,7 @@ easier to write correct code and harder to write incorrect code.
 
 ### Verifiable
 
-LLMs make it more feasible to formally verify your code and Truss must make it
+LLMs make it more feasible to formally verify your code and Strat must make it
 feasible to do so in a fast development loop. Code can include laws that
 constrain how the code operates. This makes the code more trustable and
 reviewable because we can have proven invariants about our code. This helps
@@ -122,10 +122,10 @@ exploits. Together this means our supply chains are a huge threat.
 
 #### How we do it
 
-Truss improves on supply chain security by being batteries included. Truss
+Strat improves on supply chain security by being batteries included. Strat
 should include a comprehensive standard library and a large set of blessed
 packages to limit how many targets there are in the supply chain that can be
-compromised. Furthermore, Truss should limit what dependencies can do by
+compromised. Furthermore, Strat should limit what dependencies can do by
 leveraging its capabilities system.
 
 ### LLM-friendly
@@ -143,9 +143,9 @@ colliding because they can find exactly where and how their work overlapped.
 
 #### How we do it
 
-Truss must include tools that help agents and reviewers assess what each change
-impacts. Truss must include tools to change code in structured ways (e.g., rename
+Strat must include tools that help agents and reviewers assess what each change
+impacts. Strat must include tools to change code in structured ways (e.g., rename
 a definition).
 
-Truss should include tools that help with context management by showing them the
+Strat should include tools that help with context management by showing them the
 signatures of each function that they impacted with their change.

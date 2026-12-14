@@ -1,0 +1,768 @@
+use prover.call_edges
+use prover.diagnostics
+use prover.ir
+use prover.logic
+use prover.reachable
+use prover.size_change
+use prover.tree
+use standard_library.well_known
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type CircularProofEntry(location: diagnostics.Location, circular: diagnostics.CircularProof)
+
+type LawAssumption =
+  | Unbounded
+  | SmallerValues(bound: logic.Term)
+  | Unavailable
+
+type LawAssumptionTarget =
+  | ConcreteImpl(is_proven_by_induction: Bool, is_required_supertrait: Bool)
+  | AbstractBound
+
+type ProvenLawContext(
+  impl_definition: Option[names.DefinitionId],
+  trait_reference: types.TraitReference,
+  for_type: types.Type,
+  induction_bound: Option[logic.Term],
+  inductive_heads: List[names.DefinitionId],
+  law_mentions_equal: Bool = true,
+)
+
+type GraphLookup(
+  interface_table: view interface.InterfaceTable,
+  declaration_table: view names.DeclarationTable,
+  member_table: view names.MemberTable,
+  default_table: view names.DefaultTable,
+  tree_table: view tree.TreeTable,
+  recursion: view RecursionAnalysis,
+)
+
+fn emit_false_assertion(commands: mut List[ir.Command], location: diagnostics.Location, obligation: own diagnostics.Obligation)
+  ensures commands.length() == old(commands.length()) + 1
+{
+  mut commands.push(
+    ir.Command.Assert(check: ir.Check(location, obligation: own obligation, goal: logic.false_term(), is_refutable: false)),
+  )
+}
+
+fn finish_graph_task(commands: own List[ir.Command]) -> Option[ir.Task]
+  ensures match result {
+    Some(task) => !task.commands.is_empty()
+    None => true
+  }
+{
+  if commands.is_empty() {
+    None
+  } else {
+    Some(ir.Task(instance: diagnostics.Instance(builtins: [], condition: []), declarations: [], commands: own commands))
+  }
+}
+
+fn make_diagnostic_dependency(
+  omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted],
+  dependency: call_edges.Dependency,
+) -> diagnostics.Dependency {
+  let kind = match dependency.kind {
+    Read => diagnostics.DependencyKind.Reads
+    DirectCall => diagnostics.DependencyKind.Calls
+    Passed(_) => diagnostics.DependencyKind.Uses
+  }
+  let omitted = match dependency.through_default {
+    Some(default_constant) => match omitted_defaults.get(default_constant) {
+      Some(entry) => Some(entry.copy())
+      None => None
+    }
+    None => None
+  }
+  diagnostics.Dependency(kind, definition: dependency.definition, omitted: own omitted)
+}
+
+fn is_circular_law_impl(
+  in_proof_cycle: Bool,
+  is_proven_by_induction: Bool,
+  assumes_own_laws: Bool,
+  is_required_impl: Bool,
+) -> Bool {
+  in_proof_cycle
+    && !is_proven_by_induction
+    && !(assumes_own_laws && is_required_impl)
+}
+
+fn decide_law_assumption(
+  is_proven_here: Bool,
+  is_home_impl: Bool,
+  in_proof_cycle: Bool,
+  holds_inductive_head: Bool,
+  target: LawAssumptionTarget,
+  induction_bound: Option[logic.Term],
+  has_inductive_heads: Bool,
+) -> LawAssumption {
+  if !is_proven_here && !is_home_impl && !in_proof_cycle && !holds_inductive_head {
+    return LawAssumption.Unbounded
+  }
+  if target is ConcreteImpl(is_required_supertrait: true, ..) && !is_proven_here && !is_home_impl {
+    return LawAssumption.Unbounded
+  }
+  if induction_bound is Some(bound) {
+    let is_allowed_by_induction = holds_inductive_head || match target {
+      ConcreteImpl(is_proven_by_induction, ..) => is_proven_by_induction
+      AbstractBound => has_inductive_heads
+    }
+    if is_allowed_by_induction {
+      return LawAssumption.SmallerValues(bound)
+    }
+  }
+  LawAssumption.Unavailable
+}
+
+fn collect_circular_dependencies(
+  definition_id: names.DefinitionId,
+  proof_cycle: Set[names.DefinitionId],
+  omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted],
+  dependencies: List[call_edges.Dependency],
+  make_proof: (fn(diagnostics.Dependency) -> diagnostics.CircularProof uses generic Granted),
+  entries: mut List[CircularProofEntry],
+)
+  uses generic Granted
+{
+  for dependency in dependencies {
+    if proof_cycle.contains(dependency.definition) {
+      mut entries.push(
+        CircularProofEntry(
+          location: locate(definition_id, dependency.origin),
+          circular: make_proof(make_diagnostic_dependency(omitted_defaults, dependency)),
+        ),
+      )
+    }
+  }
+}
+
+fn collect_circular_instance_uses(
+  definition_id: names.DefinitionId,
+  proof_cycle: Set[names.DefinitionId],
+  instance_uses: List[call_edges.InstanceUse],
+  entries: mut List[CircularProofEntry],
+) {
+  var reported: Set[names.DefinitionId] = Set.with_capacity(instance_uses.length())
+  for instance_use in instance_uses {
+    let cyclic_dependency = instance_use.dependencies.find(fn(dependency) { proof_cycle.contains(dependency) })
+    if cyclic_dependency is Some(dependency) && mut reported.insert_new(dependency) {
+      let location = match instance_use.used.origin {
+        Some(origin) => locate(definition_id, origin)
+        None => diagnostics.Location.WholeDefinition
+      }
+      mut entries.push(
+        CircularProofEntry(
+          location,
+          circular: diagnostics.CircularProof.CircularInstance(
+            type_value: instance_use.used.type_value.copy(),
+            dependency,
+            cyclic: definition_id,
+          ),
+        ),
+      )
+    }
+  }
+}
+
+fn collect_circular_laws(
+  definition_id: names.DefinitionId,
+  proof_cycle: Set[names.DefinitionId],
+  inductive_impls: Set[names.DefinitionId],
+  required_impls: List[names.DefinitionId],
+  assumes_own_laws: Bool,
+  assumed_laws: List[call_edges.AssumedLaws],
+  entries: mut List[CircularProofEntry],
+) {
+  for laws in assumed_laws {
+    let is_circular = is_circular_law_impl(
+      in_proof_cycle: proof_cycle.contains(laws.impl_definition),
+      is_proven_by_induction: inductive_impls.contains(laws.impl_definition),
+      assumes_own_laws: assumes_own_laws,
+      is_required_impl: required_impls.contains(laws.impl_definition),
+    )
+    if is_circular && (laws.is_assumed_by_the_callee || assumes_own_laws) {
+      let location = match laws.origin {
+        Some(origin) => locate(definition_id, origin)
+        None => diagnostics.Location.WholeDefinition
+      }
+      mut entries.push(
+        CircularProofEntry(
+          location,
+          circular: diagnostics.CircularProof.CircularLaws(
+            trait_reference: laws.trait_reference.copy(),
+            type_value: laws.type_value.copy(),
+          ),
+        ),
+      )
+    }
+  }
+}
+
+fn collect_circular_contracts(
+  definition_id: names.DefinitionId,
+  proof_cycle: Set[names.DefinitionId],
+  omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted],
+  contract_dependencies: List[call_edges.Dependency],
+  inherited_contract_dependencies: List[call_edges.Dependency],
+  instance_uses: List[call_edges.InstanceUse],
+) -> List[CircularProofEntry] {
+  var contract_entries: List[CircularProofEntry] = []
+  collect_circular_dependencies(
+    definition_id,
+    proof_cycle,
+    omitted_defaults,
+    dependencies: contract_dependencies,
+    make_proof: fn(dependency: diagnostics.Dependency) {
+      diagnostics.CircularProof.CircularContract(cyclic: definition_id, dependency: dependency.copy())
+    },
+    entries: mut contract_entries,
+  )
+  let inherited_only: List[call_edges.Dependency] = inherited_contract_dependencies.filter(fn(inherited) {
+    !contract_dependencies.any(fn(written) { written.definition == inherited.definition })
+  })
+  var inherited_entries: List[CircularProofEntry] = []
+  collect_circular_dependencies(
+    definition_id,
+    proof_cycle,
+    omitted_defaults,
+    dependencies: inherited_only,
+    make_proof: fn(dependency: diagnostics.Dependency) {
+      diagnostics.CircularProof.CircularInheritedContract(cyclic: definition_id, dependency: dependency.copy())
+    },
+    entries: mut inherited_entries,
+  )
+  for entry in own inherited_entries {
+    mut contract_entries.push(CircularProofEntry(location: diagnostics.Location.WholeDefinition, circular: own entry.circular))
+  }
+  collect_circular_instance_uses(definition_id, proof_cycle, instance_uses, entries: mut contract_entries)
+  contract_entries
+}
+
+fn collect_circular_type_clauses(
+  definition_id: names.DefinitionId,
+  type_generics: List[types.Generic],
+  proof_cycle: Set[names.DefinitionId],
+  omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted],
+  invariant_dependencies: List[call_edges.Dependency],
+  potential_dependencies: List[call_edges.Dependency],
+  include_instance_uses: Bool,
+  instance_uses: List[call_edges.InstanceUse],
+  entries: mut List[CircularProofEntry],
+) {
+  let value_type = types.Type.Declared(definition: definition_id, arguments: types.list_generic_arguments(type_generics))
+  collect_circular_dependencies(
+    definition_id,
+    proof_cycle,
+    omitted_defaults,
+    dependencies: invariant_dependencies,
+    make_proof: fn(dependency: diagnostics.Dependency) {
+      diagnostics.CircularProof.CircularClause(clause: diagnostics.TypeClause.InvariantClause, type_value: value_type.copy(), dependency: dependency.copy())
+    },
+    entries: mut entries,
+  )
+  collect_circular_dependencies(
+    definition_id,
+    proof_cycle,
+    omitted_defaults,
+    dependencies: potential_dependencies,
+    make_proof: fn(dependency: diagnostics.Dependency) {
+      diagnostics.CircularProof.CircularClause(clause: diagnostics.TypeClause.PotentialClause, type_value: value_type.copy(), dependency: dependency.copy())
+    },
+    entries: mut entries,
+  )
+  if include_instance_uses {
+    collect_circular_instance_uses(definition_id, proof_cycle, instance_uses, entries: mut entries)
+  }
+}
+
+fn emit_constant_cycle_obligations(
+  definition_id: names.DefinitionId,
+  is_constant: Bool,
+  omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted],
+  cyclic_dependencies: List[call_edges.Dependency],
+  commands: mut List[ir.Command],
+) {
+  for dependency in cyclic_dependencies {
+    let cyclic = if is_constant { Some(definition_id) } else { dependency.through_default }
+    if cyclic is Some(cyclic_definition) {
+      emit_false_assertion(
+        mut commands,
+        locate(definition_id, dependency.origin),
+        diagnostics.Obligation.ConstantCycle(
+          cyclic: cyclic_definition,
+          dependency: make_diagnostic_dependency(omitted_defaults, dependency),
+        ),
+      )
+    }
+  }
+}
+
+fn is_in_recursion_group(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  cyclic_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  proof_node: names.DefinitionId,
+  target: names.DefinitionId,
+) -> Bool
+  uses Panic
+{
+  if cyclic_groups.get(proof_node) is Some(members) && members.contains(target) {
+    return true
+  }
+  let Some(member) = member_table.find_method_member(declaration_table, proof_node) else {
+    return false
+  }
+  if interface.find_trait_interface(interface_table, member.owner) is Some(_) {
+    if cyclic_groups.get(target) is Some(group_members) {
+      for group_member in group_members {
+        if interface.find_form_origin(interface_table, declaration_table, member_table, group_member)
+          is Some(origin_match)
+          && origin_match.origin is Inherited(definition_id)
+          && definition_id == proof_node
+        {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn is_in_proof_cycle(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  recursion: RecursionAnalysis,
+  definition_id: names.DefinitionId,
+  target: names.DefinitionId,
+) -> Bool
+  uses Panic
+{
+  match recursion.proof_groups.get(definition_id) {
+    Some(proof_group) =>
+      proof_group.contains(target)
+        && !is_in_recursion_group(interface_table, declaration_table, member_table, recursion.cyclic_groups, proof_node: definition_id, target: target)
+    None => false
+  }
+}
+
+fn resolve_omitted_default(
+  interface_table: interface.InterfaceTable,
+  default_table: names.DefaultTable,
+  default_constant: names.DefinitionId,
+) -> Option[diagnostics.Omitted] {
+  let Some(default_name) = default_table.find_default_name(default_constant) else {
+    return None
+  }
+  if default_name.variant is None && interface.find_type_interface(interface_table, default_name.owner) is None {
+    Some(diagnostics.Omitted.OmittedArgument(parameter: default_name.name.copy()))
+  } else {
+    Some(diagnostics.Omitted.OmittedField(field: default_name.name.copy()))
+  }
+}
+
+fn list_inductive_heads(
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  proof_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  definition_id: names.DefinitionId,
+) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  var candidates: List[names.DefinitionId] = match proof_groups.get(definition_id) {
+    Some(members) => members.copy()
+    None => []
+  }
+  if !candidates.contains(definition_id) {
+    mut candidates.push(definition_id)
+  }
+  var heads: List[names.DefinitionId] = []
+  for member in candidates {
+    if declaration_table.is_impl(member) {
+      let impl_interface = interface.read_impl_interface(interface_table, member)
+      let is_structural_equal =
+        names.is_well_known(well_known.Item.Equal, impl_interface.trait.trait_definition)
+          && interface.is_structural_equal(interface_table, impl_interface.for_type)
+      if size_change.holds_itself(interface_table, impl_interface.for_type) && !is_structural_equal {
+        if types.strip_view(impl_interface.for_type) is Declared(definition: head, ..) && !heads.contains(head) {
+          mut heads.push(head)
+        }
+      }
+    }
+  }
+  heads
+}
+
+fn is_proven_by_induction(
+  interface_table: interface.InterfaceTable,
+  inductive_heads: List[names.DefinitionId],
+  impl_definition: names.DefinitionId,
+) -> Bool {
+  match interface.find_impl_interface(interface_table, impl_definition) {
+    Some(impl_interface) => match types.strip_view(impl_interface.for_type) {
+      Declared(definition: head, ..) => inductive_heads.contains(head)
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn list_impls_of_required_traits(
+  interface_table: interface.InterfaceTable,
+  definition_id: names.DefinitionId,
+) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  let Some(impl_interface) = interface.find_impl_interface(interface_table, definition_id) else {
+    return []
+  }
+  var impls: List[names.DefinitionId] = []
+  for required in interface.list_bound_closure(interface_table, impl_interface.for_type, impl_interface.trait) {
+    match interface.resolve_evidence(interface_table, types.Substitution.default(), impl_interface.for_type, trait_reference: required, evidence: types.Evidence.Bound) {
+      Impl(impl: impl_definition, ..) | DerivedForView(viewed_impl: impl_definition, ..) =>
+        mut impls.push(impl_definition)
+      Bound | DerivedForTuple(..) => {}
+    }
+  }
+  impls
+}
+
+fn proves_laws(interface_table: interface.InterfaceTable, definition_id: names.DefinitionId) -> Bool {
+  match interface_table.find_interface(definition_id) {
+    Some(LawProofInterface(..) | ImplInterface(_)) => true
+    _ => false
+  }
+}
+
+fn is_home_proving_impl(
+  declaration_table: names.DeclarationTable,
+  home: names.DefinitionId,
+  impl_definition: names.DefinitionId,
+) -> Bool {
+  if home == impl_definition {
+    return true
+  }
+  match declaration_table.find_declaration(home) {
+    Some(declaration) => declaration.container == Some(impl_definition)
+    None => false
+  }
+}
+
+fn impl_depends_on_proven_trait(
+  interface_table: interface.InterfaceTable,
+  impl_definition: Option[names.DefinitionId],
+  trait_reference: types.TraitReference,
+  proven_trait: types.TraitReference,
+) -> Bool
+  uses Panic
+{
+  if trait_reference.trait_definition == proven_trait.trait_definition {
+    return true
+  }
+  let Some(impl_id) = impl_definition else {
+    return true
+  }
+  let Some(impl_interface) = interface.find_impl_interface(interface_table, impl_id) else {
+    return false
+  }
+  for generic in impl_interface.impl_generics {
+    if generic.kind is TypeGeneric(bounds) {
+      for bound in bounds {
+        let closure = interface.list_bound_closure(interface_table, impl_interface.for_type, bound)
+        if closure.any(fn(required) { required.trait_definition == proven_trait.trait_definition }) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn classify_law_assumption(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  recursion: RecursionAnalysis,
+  graph: reachable.DependencyGraph,
+  proven_law: Option[ProvenLawContext],
+  home: names.DefinitionId,
+  impl_definition: Option[names.DefinitionId],
+  trait_reference: types.TraitReference,
+  value_type: types.Type,
+) -> LawAssumption
+  uses Panic, RunForever
+{
+  let is_proven_here = match proven_law {
+    Some(proven) =>
+      (impl_definition is Some(impl_id) && proven.impl_definition == Some(impl_id))
+        || (proven.trait_reference == trait_reference && proven.for_type == value_type)
+    None => false
+  }
+  let is_home_impl = match impl_definition {
+    Some(impl_id) => is_home_proving_impl(declaration_table, home, impl_definition: impl_id)
+    None => false
+  }
+  let in_proof_cycle = match impl_definition {
+    Some(impl_id) =>
+      if is_in_proof_cycle(interface_table, declaration_table, member_table, recursion, definition_id: home, target: impl_id) {
+        true
+      } else {
+        var proof_roots: List[names.DefinitionId] = [impl_id]
+        for entry in call_edges.list_law_proofs(declaration_table, impl_id) {
+          mut proof_roots.push(entry.definition_id)
+        }
+        reachable.proof_reaches(graph, roots: proof_roots, target: home)
+      }
+    None => false
+  }
+  let holds_inductive_head = match proven_law {
+    Some(proven) if !proven.inductive_heads.is_empty() =>
+      !(size_change.classify_holding(interface_table, proven.inductive_heads, value_type) is Absent)
+        && impl_depends_on_proven_trait(interface_table, impl_definition, trait_reference, proven_trait: proven.trait_reference)
+    _ => false
+  }
+  let target = match impl_definition {
+    Some(impl_id) => {
+      let is_required_supertrait = !is_proven_here
+        && !is_home_impl
+        && (in_proof_cycle || holds_inductive_head)
+        && proves_laws(interface_table, home)
+        && list_impls_of_required_traits(interface_table, definition_id: home).contains(impl_id)
+      let proven_by_induction = match proven_law {
+        Some(proven) if proven.induction_bound is Some(_) && !holds_inductive_head =>
+          is_proven_by_induction(interface_table, proven.inductive_heads, impl_id)
+        _ => false
+      }
+      LawAssumptionTarget.ConcreteImpl(is_proven_by_induction: proven_by_induction, is_required_supertrait: is_required_supertrait)
+    }
+    None => LawAssumptionTarget.AbstractBound
+  }
+  let (induction_bound, has_inductive_heads) = match proven_law {
+    Some(proven) => (proven.induction_bound, !proven.inductive_heads.is_empty())
+    None => (None, false)
+  }
+  decide_law_assumption(
+    is_proven_here, is_home_impl, in_proof_cycle, holds_inductive_head, target, induction_bound, has_inductive_heads,
+  )
+}
+
+fn is_law_impl_circular(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  recursion: RecursionAnalysis,
+  home: names.DefinitionId,
+  impl_definition: names.DefinitionId,
+) -> Bool
+  uses Panic, RunForever
+{
+  if is_home_proving_impl(declaration_table, home, impl_definition) {
+    return true
+  }
+  if !is_in_proof_cycle(interface_table, declaration_table, member_table, recursion, definition_id: home, target: impl_definition) {
+    return false
+  }
+  let inductive_heads = list_inductive_heads(declaration_table, interface_table, recursion.proof_groups, definition_id: home)
+  let assumes_own_laws = proves_laws(interface_table, home)
+  let is_required_impl = assumes_own_laws
+    && list_impls_of_required_traits(interface_table, definition_id: home).contains(impl_definition)
+  is_circular_law_impl(
+    in_proof_cycle: true,
+    is_proven_by_induction: is_proven_by_induction(interface_table, inductive_heads, impl_definition),
+    assumes_own_laws: assumes_own_laws,
+    is_required_impl: is_required_impl,
+  )
+}
+
+fn GraphLookup.collect_facts(self, definition_id: names.DefinitionId) -> call_edges.NodeFacts
+  uses Panic, RunForever
+{
+  call_edges.collect_facts(
+    self.interface_table, self.declaration_table, self.member_table, self.default_table, self.tree_table, definition_id,
+  )
+}
+
+fn GraphLookup.in_recursion_group(self, proof_node: names.DefinitionId, target: names.DefinitionId) -> Bool
+  uses Panic
+{
+  is_in_recursion_group(
+    self.interface_table, self.declaration_table, self.member_table, self.recursion.cyclic_groups, proof_node, target,
+  )
+}
+
+fn GraphLookup.find_proof_cycle_members(self, definition_id: names.DefinitionId) -> Set[names.DefinitionId]
+  uses Panic
+{
+  let Some(proof_group) = self.recursion.proof_groups.get(definition_id) else {
+    return Set.with_capacity(0)
+  }
+  var cycle: Set[names.DefinitionId] = Set.with_capacity(proof_group.length())
+  for member in proof_group {
+    if !self.in_recursion_group(proof_node: definition_id, target: member) {
+      mut cycle.insert(member)
+    }
+  }
+  cycle
+}
+
+fn GraphLookup.collect_omitted_defaults(
+  self,
+  dependencies: List[call_edges.Dependency],
+  omitted: mut Map[names.DefinitionId, diagnostics.Omitted],
+) {
+  for dependency in dependencies {
+    if dependency.through_default is Some(default_constant) && !omitted.contains(default_constant) {
+      if resolve_omitted_default(self.interface_table, self.default_table, default_constant) is Some(entry) {
+        mut omitted.insert(default_constant, own entry)
+      }
+    }
+  }
+}
+
+fn GraphLookup.group_has_circular_type_clause(self, definition_id: names.DefinitionId) -> Bool
+  uses Panic, RunForever
+{
+  let Some(proof_group) = self.recursion.proof_groups.get(definition_id) else {
+    return false
+  }
+  proof_group.any(fn(member) {
+    if interface.find_type_interface(self.interface_table, member) is None {
+      return false
+    }
+    let facts = self.collect_facts(member)
+    facts.invariant_dependencies.any(fn(dependency) { proof_group.contains(dependency.definition) })
+      || facts.potential_dependencies.any(fn(dependency) { proof_group.contains(dependency.definition) })
+  })
+}
+
+fn GraphLookup.check_circular_proofs(
+  self,
+  definition_id: names.DefinitionId,
+  item_interface: interface.Interface,
+  commands: mut List[ir.Command],
+)
+  uses Panic, RunForever
+{
+  let proof_cycle = self.find_proof_cycle_members(definition_id)
+  if proof_cycle.is_empty() {
+    return
+  }
+  let facts = self.collect_facts(definition_id)
+  var entries: List[CircularProofEntry] = []
+  if !facts.assumed_laws.is_empty() {
+    let inductive_heads = list_inductive_heads(self.declaration_table, self.interface_table, self.recursion.proof_groups, definition_id)
+    var inductive_impls: Set[names.DefinitionId] = Set.with_capacity(proof_cycle.length())
+    for member in proof_cycle {
+      if is_proven_by_induction(self.interface_table, inductive_heads, member) {
+        mut inductive_impls.insert(member)
+      }
+    }
+    let assumes_own_laws = proves_laws(self.interface_table, definition_id)
+    let required_impls = if assumes_own_laws {
+      list_impls_of_required_traits(self.interface_table, definition_id)
+    } else {
+      []
+    }
+    collect_circular_laws(
+      definition_id, proof_cycle, inductive_impls, required_impls, assumes_own_laws, facts.assumed_laws, entries: mut entries,
+    )
+  }
+  match item_interface {
+    TypeInterface(type_interface) => {
+      var omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted] = [:]
+      self.collect_omitted_defaults(facts.invariant_dependencies, mut omitted_defaults)
+      self.collect_omitted_defaults(facts.potential_dependencies, mut omitted_defaults)
+      let has_written_clauses = match self.tree_table.find_source_type_clauses(self.interface_table, self.declaration_table, self.member_table, definition_id) {
+        Some(clauses) => !clauses.invariants.is_empty() || clauses.potential is Some(_)
+        None => false
+      }
+      let include_instance_uses = has_written_clauses || !self.group_has_circular_type_clause(definition_id)
+      collect_circular_type_clauses(
+        definition_id, type_interface.type_generics, proof_cycle, omitted_defaults,
+        facts.invariant_dependencies, facts.potential_dependencies, include_instance_uses, facts.instance_uses,
+        entries: mut entries,
+      )
+    }
+    ImplInterface(_) | LawProofInterface(..) => {}
+    _ => {
+      var omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted] = [:]
+      self.collect_omitted_defaults(facts.contract_dependencies, mut omitted_defaults)
+      self.collect_omitted_defaults(facts.inherited_contract_dependencies, mut omitted_defaults)
+      let contract_entries = collect_circular_contracts(
+        definition_id, proof_cycle, omitted_defaults,
+        facts.contract_dependencies, facts.inherited_contract_dependencies, facts.instance_uses,
+      )
+      if !contract_entries.is_empty() && !self.group_has_circular_type_clause(definition_id) {
+        mut entries.append(own contract_entries)
+      }
+    }
+  }
+  for entry in own entries {
+    emit_false_assertion(mut commands, entry.location, diagnostics.Obligation.CircularProof(circular: own entry.circular))
+  }
+}
+
+fn GraphLookup.check_constant_cycles(
+  self,
+  definition_id: names.DefinitionId,
+  is_constant: Bool,
+  commands: mut List[ir.Command],
+)
+  uses Panic, RunForever
+{
+  let has_recursion_group = match self.recursion.cyclic_groups.get(definition_id) {
+    Some(members) => !members.is_empty()
+    None => false
+  }
+  if !has_recursion_group {
+    return
+  }
+  let facts = self.collect_facts(definition_id)
+  var cyclic_dependencies: List[call_edges.Dependency] = []
+  var omitted_defaults: Map[names.DefinitionId, diagnostics.Omitted] = [:]
+  for dependency in facts.code_dependencies {
+    if (is_constant || dependency.through_default is Some(_))
+      && self.in_recursion_group(proof_node: definition_id, target: dependency.definition)
+    {
+      if dependency.through_default is Some(default_constant) && !omitted_defaults.contains(default_constant) {
+        if resolve_omitted_default(self.interface_table, self.default_table, default_constant) is Some(entry) {
+          mut omitted_defaults.insert(default_constant, own entry)
+        }
+      }
+      mut cyclic_dependencies.push(dependency)
+    }
+  }
+  emit_constant_cycle_obligations(definition_id, is_constant, omitted_defaults, cyclic_dependencies, mut commands)
+}
+
+fn build_graph_obligations_task(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  tree_table: tree.TreeTable,
+  recursion: RecursionAnalysis,
+  definition_id: names.DefinitionId,
+  item_interface: interface.Interface,
+) -> Option[ir.Task]
+  uses Panic, RunForever
+{
+  let lookup = GraphLookup(interface_table, declaration_table, member_table, default_table, tree_table, recursion)
+  var commands: List[ir.Command] = []
+  lookup.check_circular_proofs(definition_id, item_interface, mut commands)
+  if !commands.is_empty() {
+    return finish_graph_task(own commands)
+  }
+  match item_interface {
+    ConstantInterface(_) => lookup.check_constant_cycles(definition_id, is_constant: true, commands: mut commands)
+    FunctionInterface(_) | TestInterface(_) | TestProvideInterface(..) | TheoremInterface(_) =>
+      lookup.check_constant_cycles(definition_id, is_constant: false, commands: mut commands)
+    TypeInterface(_) | TraitInterface(_) | ImplInterface(_) | LawProofInterface(..) => {}
+  }
+  finish_graph_task(own commands)
+}

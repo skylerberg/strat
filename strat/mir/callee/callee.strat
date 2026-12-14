@@ -1,0 +1,199 @@
+use mir.mir
+use type_checker.callee
+use type_checker.interface
+use type_checker.intrinsic_signatures
+use type_checker.names
+use type_checker.types
+
+public fn list_callee_modified_parts(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  instance: types.Substitution,
+  called: mir.Callee,
+  position: UInt64,
+) -> Option[List[types.Modified]]
+  uses Panic, RunForever
+{
+  callee.list_target_modified_parts(
+    interface_table,
+    declaration_table,
+    member_table,
+    instance,
+    called.target,
+    position,
+    extract_indirect_type: fn(operand) { mir.extract_operand_type(operand).copy() },
+  )
+}
+
+public fn list_callee_viewed_parts(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  instance: types.Substitution,
+  called: mir.Callee,
+) -> Option[List[types.Viewed]]
+  uses Panic, RunForever
+{
+  match called.target {
+    Function(..) | TraitMethod(..) =>
+      match callee.resolve_callee_target(
+        interface_table,
+        declaration_table,
+        member_table,
+        instance,
+        called.target,
+      ).callee {
+        Some(resolved_callee) => interface.read_signature(interface_table, resolved_callee).views.copy()
+        None => None
+      }
+    CapabilityMethod(method, ..) => interface.read_signature(interface_table, method).views.copy()
+    Intrinsic(operation, ..) =>
+      intrinsic_signatures.make_signature(operation).views
+    Indirect(function_value) => match types.strip_view(mir.extract_operand_type(function_value)) {
+      Function(function_type) => function_type.views.copy()
+      _ => None
+    }
+  }
+}
+
+type PendingGraph(graph: mir.Graph, instance: types.Substitution)
+
+type ConstantReference(constant: names.DefinitionId, substitution: types.Substitution)
+
+fn list_constant_references(body: mir.GraphBody) -> List[ConstantReference] {
+  var constants: List[ConstantReference] = []
+  mir.visit_accessed_places(body, fn(place) modifies constants {
+    if place.root is Constant(constant, substitution) {
+      mut constants.push(ConstantReference(constant, substitution: substitution.copy()))
+    }
+  })
+  constants
+}
+
+fn collect_callee_references(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  instance: types.Substitution,
+  call_target: mir.Callee,
+  references: mut List[names.DefinitionId],
+)
+  uses Panic, RunForever
+{
+  let resolution = callee.resolve_callee(interface_table, declaration_table, member_table, instance, call_target.target)
+  if resolution.target is Some(target) {
+    mut references.push(target)
+  }
+  mut references.append(resolution.dictionaries.flat_map(fn(dictionary) { callee.list_dictionary_methods(dictionary) }))
+}
+
+public fn list_graph_references(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  mir_table: mir.MirTable,
+  definition: names.DefinitionId,
+  includes_evaluated_asserts: Bool = true,
+) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  let owner = match default_table.find_default_name(definition) {
+    Some(default_name) => default_name.owner
+    None => definition
+  }
+  let root_instance = match interface.find_form_origin(interface_table, declaration_table, member_table, owner) {
+    Some(origin_match) => origin_match.substitution
+    None => types.Substitution.default()
+  }
+  let root_code = match default_table.find_default_name(definition) {
+    Some(_) => match mir_table.find_initializer(interface_table, declaration_table, member_table, default_table, definition) {
+      Some(initializer) => Some(initializer.form)
+      None => None
+    }
+    None => mir_table.find_source_code(interface_table, declaration_table, member_table, definition)
+  }
+  var pending: List[PendingGraph] = []
+  if root_code is Some(code) {
+    if code.graph is Some(graph) {
+      mut pending.push(PendingGraph(graph: graph.copy(), instance: root_instance.copy()))
+    }
+    if includes_evaluated_asserts {
+      mut pending.append(code.evaluated_asserts.map(fn(asserted) {
+        PendingGraph(graph: asserted.graph.copy(), instance: root_instance.copy())
+      }))
+    }
+  }
+  var entered_defaults: Set[names.DefinitionId] = []
+  var references: List[names.DefinitionId] = []
+  while mut pending.pop() is Some(item) {
+    let instance = item.instance
+    var bodies: List[mir.GraphBody] = [own item.graph.body]
+    mut bodies.append(own item.graph.lambdas)
+    let constants = bodies.flat_map(list_constant_references)
+    for body in bodies {
+      for basic in body.blocks {
+        for statement in basic.statements {
+          match statement.kind {
+            Basic(Assign(value: FunctionValue(function, instantiation), ..)) => {
+              mut references.push(function)
+              mut references.append(callee.list_code_passed_with_function_value(interface_table, member_table, instance, function, instantiation))
+            }
+            Basic(Call(call, ..)) => collect_callee_references(
+              interface_table,
+              declaration_table,
+              member_table,
+              instance,
+              call.callee,
+              mut references,
+            )
+            ProvideStart(provided, ..) => {
+              for implementation in provided {
+                for provided_capability in implementation.provides {
+                  mut references.append(callee.list_methods_of_evidence(
+                    interface_table,
+                    member_table,
+                    trait_definition: provided_capability.capability,
+                    evidence: types.Evidence.Impl(
+                      impl: provided_capability.impl,
+                      substitution: provided_capability.arguments.copy(),
+                    ),
+                  ))
+                }
+              }
+            }
+            Basic(_) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+          }
+        }
+        if basic.terminator is For(head) && head.iteration is Pull(next, ..) {
+          collect_callee_references(
+            interface_table,
+            declaration_table,
+            member_table,
+            instance,
+            next,
+            mut references,
+          )
+        }
+      }
+    }
+    for entry in constants {
+      mut references.push(entry.constant)
+      if default_table.find_default_name(entry.constant) is Some(_) {
+        if mut entered_defaults.insert_new(entry.constant) {
+          if mir_table.find_initializer(interface_table, declaration_table, member_table, default_table, entry.constant) is Some(initializer) {
+            if initializer.form.graph is Some(graph) {
+              mut pending.push(PendingGraph(
+                graph: graph.copy(),
+                instance: types.substitute_substitution(instance, inner: entry.substitution),
+              ))
+            }
+          }
+        }
+      }
+    }
+  }
+  mut references.sort_unique()
+  references
+}
