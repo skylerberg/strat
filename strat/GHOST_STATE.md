@@ -12,8 +12,8 @@ Ghost state adds no source syntax.
 
 ## Where ghost state lives
 
-The prover verifies `type_checker.core` directly. Ghost state is not part
-of `core`: a definition's ghost state is a `GhostProgram`, defined in
+The prover verifies `type_checker.core` using MIR regions for loop and
+branch effects. A definition’s ghost state is a `GhostProgram`, defined in
 `prover/lowering/ghost.strat`. A producer passes a map from definitions to
 their programs to the prover pass, as `ghost_programs` of
 `pipeline.prove_prepared`, which hands it to `lowering.build_program_model`.
@@ -27,22 +27,18 @@ public type GhostProgram(
   ghost_functions: List[GhostFunction] = [],
   at_body_start: List[GhostAction] = [],
   at_body_end: List[GhostAction] = [],
-  before_statement: Map[UInt64, List[GhostAction]] = [:],
-  after_statement: Map[UInt64, List[GhostAction]] = [:],
-  at_then_end: Map[UInt64, List[GhostAction]] = [:],
-  at_else_end: Map[UInt64, List[GhostAction]] = [:],
-  at_loop_end: Map[UInt64, List[GhostAction]] = [:],
+  actions: Map[mir.ProgramPoint, List[GhostAction]] = [:],
   loop_invariants: Map[UInt64, List[GhostInvariant]] = [:],
 )
 ```
 
-| Field | Where the prover runs it |
+| Field or program point | Where the prover runs it |
 |---|---|
 | `at_body_start` | Before the body's first statement |
 | `at_body_end` | After the body's value, before the return obligations |
-| `before_statement`, `after_statement` | Around the `core.Statement` with that id. A branch of `Concurrent` is a statement, so its actions end that branch. |
-| `at_then_end`, `at_else_end` | At the end of a branch of the `If` expression with that id |
-| `at_loop_end` | At the end of each iteration of the `While` or `For` statement with that id |
+| `BeforeStatement`, `AfterStatement` | Around the `core.Statement` with that id. A branch of `Concurrent` is a statement, so its actions end that branch. |
+| `ThenEnd`, `ElseEnd` | At the end of a branch of the `If` expression with that id |
+| `LoopEnd` | On fallthrough from the body of the `While` or `For` statement with that id |
 | `loop_invariants` | With the written invariants of the loop with that id |
 
 ## Actions and expressions
@@ -80,9 +76,11 @@ obligation, not a contradiction in the facts.
 A written invariant is a `core.LoopClause` of the loop. A generated one is
 a `GhostInvariant(clause, reason)` in `loop_invariants`. The prover joins
 both into one list of `LoopInvariant`, obliges each on entry and at the
-end of every iteration, and assumes each at the head. A ghost that an
-action in the loop's body assigns is a changed part of the loop, so the
-prover havocs it at the head.
+end of every iteration, and assumes each at the head. MIR records the reachable program points in each
+loop and fork region. The prover havocs a ghost at the loop head if an
+assignment or choice targets it at a point in the region or a nested
+region. A while condition belongs to its loop. The actions immediately
+before and after the loop belong to the enclosing scope.
 
 ## Ghost functions
 
