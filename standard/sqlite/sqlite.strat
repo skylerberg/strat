@@ -119,12 +119,11 @@ fn run_pragma_with_busy_retry(database: mut Database, sql: String) -> Result[Uni
 {
   var attempts: UInt64 = 0
   while true {
-    let code = intrinsic.sqlite_exec(database.handle, sql: sql.storage)
-    if code == sqlite_ok {
-      return Ok(Unit)
-    }
-    if (code & 255) != sqlite_busy || attempts >= 8 {
-      return Err(make_error(database.handle, code: code))
+    match mut database.execute_script(sql) {
+      Ok(_) => return Ok(Unit)
+      Err(error) => if error.kind != ErrorKind.Busy || attempts >= 8 {
+        return Err(error.copy())
+      }
     }
     attempts += 1
   }
@@ -379,22 +378,66 @@ fn Database.prepare_cached(mut self, sql: String) -> Result[UInt64, Error] {
   }
 }
 
+fn Database.log_time(self) -> Option[UInt64] {
+  var started: UInt64 = 0
+  if intrinsic.sqlite_log_time(self.handle, nanoseconds: mut started) == 0 {
+    None
+  } else {
+    Some(started)
+  }
+}
+
+fn Database.log_run(self, started: Option[UInt64], rows: UInt64, sql: String)
+  uses RunForever
+{
+  let Some(start) = started else { return }
+  let Some(end) = self.log_time() else { return }
+  if end < start {
+    return
+  }
+  var line = "duration=${end - start}ns rows=${rows} sql=\""
+  var has_text = false
+  var space = false
+  for character in sql.characters() {
+    let code = character.code()
+    if code == 32 || (code >= 9 && code <= 13) {
+      space = has_text
+    } else {
+      if space {
+        mut line.push_byte(32)
+        space = false
+      }
+      if code == 34 || code == 92 {
+        mut line.push_byte(92)
+      }
+      mut line.push_character(character)
+      has_text = true
+    }
+  }
+  mut line.push("\"\n")
+  let _ = intrinsic.sqlite_write_log(self.handle, line: line.storage)
+}
+
 public fn Database.execute_script(mut self, sql: String) -> Result[Unit, Error]
   uses RunForever
 {
-  let code = intrinsic.sqlite_exec(self.handle, sql: sql.storage)
+  var rows: UInt64 = 0
+  let started = self.log_time()
+  let code = intrinsic.sqlite_exec(self.handle, sql: sql.storage, rows: mut rows)
+  self.log_run(started, rows: rows, sql: sql)
   if code != sqlite_ok {
     return Err(make_error(self.handle, code: code))
   }
   Ok(Unit)
 }
 
-public fn Database.execute(
+fn Database.run_statement(
   mut self,
   sql: String,
-  arguments: List[Value] = [],
-) -> Result[UInt64, Error]
-  uses RunForever
+  arguments: List[Value],
+  visit: (fn(Row) -> Bool modifies captures uses generic Granted),
+) -> Result[Unit, Error]
+  uses RunForever, generic Granted
 {
   let statement = mut self.prepare_cached(sql)?
   match bind_arguments(self.handle, statement: statement, arguments: arguments) {
@@ -404,16 +447,37 @@ public fn Database.execute(
       return Err(own error)
     }
   }
+  var rows: UInt64 = 0
+  let started = self.log_time()
   var code = intrinsic.sqlite_step(statement)
   while code == sqlite_row {
+    if rows == UInt64.maximum {
+      intrinsic.crash("the query returned more rows than a UInt64 can count")
+    }
+    rows += 1
+    if !visit(make_row(statement)) {
+      break
+    }
     code = intrinsic.sqlite_step(statement)
   }
-  if code != sqlite_done {
-    let error = make_error(self.handle, code: code)
-    let _ = intrinsic.sqlite_reset(statement)
-    return Err(own error)
+  let outcome = if code == sqlite_done || code == sqlite_row {
+    Ok(Unit)
+  } else {
+    Err(make_error(self.handle, code: code))
   }
   let _ = intrinsic.sqlite_reset(statement)
+  self.log_run(started, rows: rows, sql: sql)
+  own outcome
+}
+
+public fn Database.execute(
+  mut self,
+  sql: String,
+  arguments: List[Value] = [],
+) -> Result[UInt64, Error]
+  uses RunForever
+{
+  mut self.run_statement(sql, arguments: arguments, visit: fn(_) { true })?
   Ok(self.changes())
 }
 
@@ -425,28 +489,12 @@ public fn Database.query_one[Item: Storable](
 ) -> Result[Option[Item], Error]
   uses RunForever, generic Granted
 {
-  let statement = mut self.prepare_cached(sql)?
-  match bind_arguments(self.handle, statement: statement, arguments: arguments) {
-    Ok(_) => {}
-    Err(error) => {
-      let _ = intrinsic.sqlite_reset(statement)
-      return Err(own error)
-    }
-  }
-  let code = intrinsic.sqlite_step(statement)
-  if code == sqlite_row {
-    let row = make_row(statement)
-    let item = read(row)
-    let _ = intrinsic.sqlite_reset(statement)
-    Ok(Some(own item))
-  } else if code == sqlite_done {
-    let _ = intrinsic.sqlite_reset(statement)
-    Ok(None)
-  } else {
-    let error = make_error(self.handle, code: code)
-    let _ = intrinsic.sqlite_reset(statement)
-    Err(own error)
-  }
+  var item: Option[Item] = None
+  mut self.run_statement(sql, arguments: arguments, visit: fn(row) modifies item {
+    item = Some(read(row))
+    false
+  })?
+  Ok(own item)
 }
 
 public fn Database.query_all[Item: Storable](
@@ -457,29 +505,12 @@ public fn Database.query_all[Item: Storable](
 ) -> Result[List[Item], Error]
   uses RunForever, generic Granted
 {
-  let statement = mut self.prepare_cached(sql)?
-  match bind_arguments(self.handle, statement: statement, arguments: arguments) {
-    Ok(_) => {}
-    Err(error) => {
-      let _ = intrinsic.sqlite_reset(statement)
-      return Err(own error)
-    }
-  }
   var items: List[Item] = []
-  while true {
-    let code = intrinsic.sqlite_step(statement)
-    if code == sqlite_row {
-      let row = make_row(statement)
-      mut items.push(read(row))
-    } else if code == sqlite_done {
-      let _ = intrinsic.sqlite_reset(statement)
-      return Ok(own items)
-    } else {
-      let error = make_error(self.handle, code: code)
-      let _ = intrinsic.sqlite_reset(statement)
-      return Err(own error)
-    }
-  }
+  mut self.run_statement(sql, arguments: arguments, visit: fn(row) modifies items {
+    mut items.push(read(row))
+    true
+  })?
+  Ok(own items)
 }
 
 fn Database.run_transaction[Item: Storable](
