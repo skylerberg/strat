@@ -1708,11 +1708,11 @@ fn verify_statement(
       let (rhs, binding) = match value {
         Value(val_expr) if val_expr.kind is BorrowMut(place) => {
           let result_type = substitute_type(body_spec.scope, model.tables.interface_table, val_expr.expression_type)
-          let Some((borrow_typed, evaluated_place)) = verify_borrow_mut(
+          let Some((borrow_typed, updates)) = verify_borrow_mut(
             mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop,
             result_type: own result_type, origin: val_expr.origin, place: place, assume_final_valid: false,
           ) else { return }
-          (own borrow_typed, OpenBinding.MutBorrow(place: own evaluated_place))
+          (own borrow_typed, OpenBinding.MutBorrow(updates: own updates))
         }
         _ => {
           let Some(evaluated_rhs) = verify_operand(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, operand: value) else { return }
@@ -1872,6 +1872,47 @@ fn verify_statement(
   }
 }
 
+type BorrowUses(position: UInt64, ends: Map[core.Local, UInt64])
+
+impl core_walk.Visitor for BorrowUses {
+  fn visit_place(mut self, place: core.Place) {
+    if place.root is Local(local, ..) && self.ends.contains(local) {
+      mut self.ends.insert(local.copy(), value: self.position)
+    }
+  }
+}
+
+fn borrow_ends(block: core.Block) -> Map[core.Local, UInt64] {
+  var borrows = BorrowUses(position: 0, ends: [:])
+  var reborrows: List[(core.Local, core.Local)] = []
+  for index, statement in block.statements.enumerate() {
+    if !borrows.ends.is_empty() {
+      borrows.position = index
+      core_walk.walk_statement(mut borrows, statement)
+    }
+    if statement.kind is Let(pattern, value: Value(expression), ..)
+      && expression.kind is BorrowMut(place)
+      && pattern.kind is Bind(local, ..)
+    {
+      if place.root is Local(local: parent, ..) && borrows.ends.contains(parent) {
+        mut reborrows.push((parent.copy(), local.copy()))
+      }
+      mut borrows.ends.insert(local.copy(), value: index)
+    }
+  }
+  if !borrows.ends.is_empty() && block.value is Some(value) {
+    borrows.position = block.statements.length()
+    core_walk.walk_expression(mut borrows, value)
+  }
+  var ends = own borrows.ends
+  for (parent, child) in reborrows.reversed() {
+    if ends.get(child) is Some(child_end) && ends.get(parent) is Some(parent_end) && parent_end < child_end {
+      mut ends.insert(parent.copy(), value: child_end)
+    }
+  }
+  own ends
+}
+
 fn verify_block(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
@@ -1880,11 +1921,27 @@ fn verify_block(
   uses Panic, RunForever
 {
   let saved_depth = lexical.depth()
-  for statement in block.statements {
+  let ends = borrow_ends(block)
+  var closing: Map[UInt64, List[UInt64]] = [:]
+  for index, statement in block.statements.enumerate() {
     if !path.is_live() {
       break
     }
+    let depth = lexical.bindings.length()
     verify_statement(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, statement)
+    if ends.is_empty() || !path.is_live() {
+      continue
+    }
+    if depth < lexical.bindings.length() && ends.get(lexical.bindings[depth].local) is Some(last) && last < block.statements.length() {
+      mut closing.get_or_insert(last, default: []).push(depth)
+    }
+    if closing.get(index) is Some(expiring) {
+      for slot in expiring.reversed() {
+        let binding = lexical.bindings.get(slot).expect("borrow outlived its lexical scope")
+        close_binding(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, binding)
+        mut path.set_slot(LocalKey.Program(local: binding.local.copy()), value: None)
+      }
+    }
   }
   let result = match block.value {
     Some(value_expr) if path.is_live() => verify_expr(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value_expr)
@@ -2816,7 +2873,7 @@ fn verify_borrow_mut(
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], result_type: own types.Type, origin: core.Origin, place: core.Place,
   assume_final_valid: Bool = true,
-) -> Option[(encoding.TypedTerm, EvaluatedPlace)]
+) -> Option[(encoding.TypedTerm, List[ElementUpdate])]
   uses Panic, RunForever
 {
   let accessed = access_place(
@@ -2832,10 +2889,14 @@ fn verify_borrow_mut(
   } else {
     mut path.arrive(mut symbols, label: "mut.final", value_type: accessed.value.value_type)
   }
-  write_evaluated_place(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, place: accessed.evaluated, new_value: final_term)
+  var updates: List[ElementUpdate] = []
+  update_place(mut symbols, mut axioms, mut path, model, body_spec.scope, mut updates, accessed.evaluated, final_term)
+  if assume_final_valid {
+    check_element_updates(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, updates)
+  }
   let mut_ctor = encoding.make_constructor_symbol(mut symbols.arena, value_type: result_type, variant: None)
   let borrow_term = mut symbols.arena.apply(symbol: mut_ctor, arguments: [accessed.value.term, final_term])
-  Some((encoding.TypedTerm(value_type: own result_type, term: borrow_term), own accessed.evaluated))
+  Some((encoding.TypedTerm(value_type: own result_type, term: borrow_term), own updates))
 }
 
 fn verify_operand(
