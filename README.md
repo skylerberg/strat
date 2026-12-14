@@ -56,8 +56,8 @@ CI builds the compiler the same way, from the latest release.
 `site/build.sh` builds the site of [strat-lang.com](https://strat-lang.com)
 into `site/_build` with pandoc 3.14, which `PANDOC` names when it is not on
 `PATH`. The script renders `site/index.md` as the home page, GUIDE.md as
-`guide/index.html`, and `site/404.md` as the response to a missing path. The
-pages link by absolute path, so preview them from a server:
+`guide/index.html`, and `site/not_found.md` as `404.html`, the response to a
+missing path. The pages link by absolute path, so preview them from a server:
 
 ```sh
 python3 -m http.server -d site/_build

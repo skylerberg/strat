@@ -32,7 +32,7 @@ render "$root/GUIDE.md" guide/index.html \
   --toc \
   --toc-depth=2 \
   --metadata pagetitle="The Strat Programming Language"
-render "$site/404.md" 404.html \
+render "$site/not_found.md" 404.html \
   --from gfm \
   --metadata pagetitle="Page not found"
 
