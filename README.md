@@ -73,8 +73,9 @@ to the S3 bucket that the repository variable `S3_BUCKET` names and
 invalidates the CloudFront distribution that `CLOUDFRONT_DISTRIBUTION_ID`
 names.
 
-CI runs for a change to `site/*.md`, because it checks the pages' Strat
-blocks. It skips a change that edits only the other files of `site/`.
+Before it builds, the Site workflow checks, proves, and tests the Strat blocks
+of `site/*.md` with the latest release, which is the compiler that a visitor
+installs. CI skips a change that edits only `site/`.
 
 ## Layout
 

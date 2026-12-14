@@ -159,8 +159,11 @@ CI is the full gate. It builds the compiler with the latest release. With that
 compiler it proves the standard library and the compiler, and runs the tests of
 the standard library, the compiler, the probes, and the tools. It checks,
 proves, and tests each `strat` block of the Markdown documents at the root of
-the repository and in `site/` as a package of its own. Do not repeat it on the development
-machine, which every session shares.
+the repository as a package of its own. CI skips a change that edits only
+`site/`. The Site workflow checks, proves, and tests the `strat` blocks of the
+site's pages instead, with the latest release, which is the compiler that a
+visitor installs. Do not repeat CI on the development machine, which every
+session shares.
 
 Before you push, run only these, from the root of the repository, with the
 installed release of `strat`. `strat` uses the standard library installed
@@ -183,11 +186,13 @@ standard library that CI gives it:
 3. For a change to a tool, `strat test` of the tool, with the release's
    standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
    strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
-4. For a change to a `strat` block of a document,
-   `strat run -C tools/strat-doctest -- *.md site/*.md` and then
-   `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
-   each block as the `main.strat` of a package named after its document and
-   the line of its opening fence. A diagnostic at line N of
+4. For a change to a `strat` block of a document at the root,
+   `strat run -C tools/strat-doctest -- *.md` and then
+   `STRAT_STANDARD=standard strat test -C _build/doctest`. For a page of the
+   site, `strat run -C tools/strat-doctest -- site/*.md` and then
+   `strat test -C _build/doctest`, with the release's own standard library.
+   The first command writes each block as the `main.strat` of a package
+   named after its document and the line of its opening fence. A diagnostic at line N of
    `guide_line_129/main.strat` is at line 129 + N of GUIDE.md.
 
 If the change needs a feature that the release lacks, build the compiler
