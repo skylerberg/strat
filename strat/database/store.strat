@@ -1250,88 +1250,161 @@ fn load_unfinished(package_ids: List[UInt64]) -> Result[List[UnfinishedDeclarati
   Sql.unfinished(unfinished_declarations_sql, [package_ids_value(package_ids)])
 }
 
-fn interface_batch(
+public type InterfaceComponent(
+  definitions: List[names.DefinitionId],
+  dependencies: List[names.DefinitionId],
+)
+
+public type InterfaceBatch(
+  required: List[names.DefinitionId],
+  conditional: List[InterfaceComponent],
+)
+
+public fn InterfaceBatch.select(self, changed: Set[names.DefinitionId]) -> List[names.DefinitionId] {
+  var selected = self.required.copy()
+  for component in self.conditional {
+    if component.dependencies.any(fn(id) { changed.contains(id) }) {
+      mut selected.append_items(component.definitions)
+    }
+  }
+  selected
+}
+
+public type InterfacePlan(
+  candidates: List[names.DefinitionId],
+  batches: List[InterfaceBatch],
+  hashes: Map[names.DefinitionId, List[UInt8]],
+)
+
+fn schedule_interfaces(
   roots: List[names.DefinitionId],
   edges: List[(names.DefinitionId, names.DefinitionId)],
-) -> List[names.DefinitionId]
+  hashes: own Map[names.DefinitionId, List[UInt8]],
+) -> InterfacePlan
   uses RunForever
 {
   if edges.is_empty() {
-    return roots.copy()
+    return InterfacePlan(candidates: roots.copy(), batches: [InterfaceBatch(required: roots.copy(), conditional: [])], own hashes)
   }
   var dependencies: Map[names.DefinitionId, List[names.DefinitionId]] = [:]
+  var candidates = roots.copy()
   for edge in edges {
     let dependent, target = edge
     mut dependencies.get_or_insert(dependent, default: []).push(target)
+    mut candidates.push(dependent)
   }
+  mut candidates.sort_unique()
   var dirty: Set[names.DefinitionId] = Set.with_capacity(roots.length())
   for id in roots {
     mut dirty.insert(id)
   }
-  let components = graph.strongly_connected_components(roots, successors: fn(id) {
+  let components = graph.strongly_connected_components(candidates, successors: fn(id) {
     dependencies.get(id).copy().unwrap_or([])
   })
-  var waiting: Set[names.DefinitionId] = []
-  var batch: List[names.DefinitionId] = []
-  for component in components {
-    if !component.any(fn(id) { dirty.contains(id) }) || component.any(fn(id) {
-      dependencies.get(id) is Some(targets) && targets.any(fn(target) { waiting.contains(target) })
-    }) {
-      for id in component {
-        mut waiting.insert(id)
+  var levels: Map[names.DefinitionId, UInt64] = [:]
+  var batches: List[InterfaceBatch] = []
+  for component in components
+    invariant forall id: names.DefinitionId => levels.model().contains_key(id) ==> levels.model().get(id) < batches.length()
+  {
+    let required = component.any(fn(id) { dirty.contains(id) })
+    var level: UInt64 = 0
+    var targets: List[names.DefinitionId] = []
+    for id in component
+      invariant level <= batches.length()
+    {
+      if dependencies.get(id) is Some(inputs) {
+        for target in inputs
+          invariant level <= batches.length()
+        {
+          if levels.get(target) is Some(predecessor) {
+            let earliest = if required { predecessor } else { predecessor + 1 }
+            if earliest > level {
+              level = earliest
+            }
+            if !required {
+              mut targets.push(target)
+            }
+          }
+        }
       }
+    }
+    if level == batches.length() {
+      mut batches.push(InterfaceBatch(required: [], conditional: []))
+    }
+    if required {
+      mut batches[level].required.append_items(component)
     } else {
-      mut batch.append_items(component)
+      mut batches[level].conditional.push(InterfaceComponent(definitions: component.copy(), dependencies: own targets))
+    }
+    for id in component
+      invariant forall id: names.DefinitionId => levels.model().contains_key(id) ==> levels.model().get(id) < batches.length()
+    {
+      mut levels.insert(id, level)
     }
   }
-  batch
+  InterfacePlan(own candidates, own batches, own hashes)
 }
 
-public fn Store.list_interface_batch(
+public fn Store.plan_interfaces(
   mut self,
   package_ids: List[UInt64],
   roots: List[names.DefinitionId],
-) -> Result[List[names.DefinitionId], sqlite.Error]
+) -> Result[InterfacePlan, sqlite.Error]
   uses RunForever
 {
   if roots.is_empty() {
-    return Ok([])
+    return Ok(schedule_interfaces(roots, [], [:]))
   }
-  let edges = mut self.read_batch(fn() { load_interface_edges(package_ids, roots) })?
-  Ok(interface_batch(roots, edges))
+  let edges, stored = mut self.read_batch(fn() { load_interface_edges(package_ids, roots) })?
+  var hashes: Map[names.DefinitionId, List[UInt8]] = [:]
+  for entry in stored {
+    mut hashes.insert(entry.definition_id, entry.blob.copy())
+  }
+  Ok(schedule_interfaces(roots, edges, own hashes))
 }
 
 fn load_interface_edges(
   package_ids: List[UInt64],
   roots: List[names.DefinitionId],
-) -> Result[List[(names.DefinitionId, names.DefinitionId)], sqlite.Error]
+) -> Result[(List[(names.DefinitionId, names.DefinitionId)], List[StageBlob]), sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 5
+  cost calls(Sql) <= 2
 {
-  seed_declarations(roots)?
-  select_packages(package_ids)?
   let paths = Sql.interface_edges(
     sql: """
-      WITH RECURSIVE dependents(def_id) AS (
-        SELECT def_id FROM temp.seed_declaration
+      WITH RECURSIVE
+      roots(def_id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
+      active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?2)),
+      dependents(def_id) AS (
+        SELECT def_id FROM roots
         UNION
         SELECT edge.dependent_def_id
         FROM dependents
         CROSS JOIN declaration_dependency edge ON edge.target_def_id = dependents.def_id
-        CROSS JOIN temp.active_package ap ON ap.id = edge.dependent_package_id
         WHERE (edge.depth & ${depth_interface_bits}) != 0
+          AND edge.dependent_package_id IN (SELECT id FROM active)
+      ),
+      interface_edge(dependent_def_id, target_def_id) AS (
+        SELECT edge.dependent_def_id, edge.target_def_id
+        FROM dependents
+        CROSS JOIN declaration_dependency edge ON edge.target_def_id = dependents.def_id
+        WHERE (edge.depth & ${depth_interface_bits}) != 0
+          AND edge.dependent_package_id IN (SELECT id FROM active)
+        UNION
+        SELECT member.def_id, member.container_id
+        FROM dependents
+        CROSS JOIN declaration member ON member.container_id = dependents.def_id
+        WHERE member.package_id IN (SELECT id FROM active) AND member.def_id IN (SELECT def_id FROM roots)
       )
-      SELECT edge.dependent_def_id, edge.target_def_id
-      FROM dependents
-      CROSS JOIN declaration_dependency edge ON edge.target_def_id = dependents.def_id
-      CROSS JOIN temp.active_package ap ON ap.id = edge.dependent_package_id
-      WHERE (edge.depth & ${depth_interface_bits}) != 0
-        AND EXISTS (SELECT def_id FROM dependents EXCEPT SELECT def_id FROM temp.seed_declaration)
+      SELECT dependent_def_id, target_def_id FROM interface_edge
+      WHERE EXISTS (SELECT def_id FROM dependents EXCEPT SELECT def_id FROM roots)
       """,
-    arguments: [],
+    arguments: [definition_ids_value(roots), package_ids_value(package_ids)],
   )?
-  clear_selection()?
-  Ok(own paths)
+  var targets = paths.map(fn((_, target)) { target })
+  mut targets.sort_unique()
+  let hashes = load_blobs(package_ids, targets, selected_blobs_sql("declaration_interface", "interface_hash"))?
+  Ok((own paths, own hashes))
 }
 
 fn clear_selection() -> Result[Unit, sqlite.Error]
@@ -1837,11 +1910,11 @@ public fn Store.write_resolved(
 public fn Store.write_interface(
   mut self,
   writes: List[InterfaceWrite],
-) -> Result[List[PackageDeclaration], sqlite.Error]
+) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   if writes.is_empty() {
-    return Ok([])
+    return Ok(Unit)
   }
   mut self.write_batch(fn() { persist_interfaces(writes) })
 }
