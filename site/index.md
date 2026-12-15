@@ -1,7 +1,5 @@
 :::::::: {#prevent-bugs .section .section-top}
 ::::::: section-head
-<p class="kicker">Compile-time verification</p>
-
 # Prevent Bugs
 
 Strat proves resource bounds, arithmetic and memory safety, termination,
@@ -164,8 +162,6 @@ fn charge(balance: UInt64, total: UInt64) -> UInt64 {
 
 ::::::: {#develop-fast .section .split}
 :::::: section-copy
-<p class="kicker">Code database &amp; cached tests</p>
-
 ## Develop Fast
 
 Strat stores parses, interfaces, MIR, proofs, and deterministic test results in
@@ -244,8 +240,6 @@ test "backup copies a file in memory" {
 
 ::::::: {#run-fast .section .split .flip}
 :::::: section-copy
-<p class="kicker">Native codegen</p>
-
 ## Run Fast
 
 Strat compiles through C to native binaries with deterministic deallocation,
@@ -304,8 +298,6 @@ test "max proves every index in bounds" {
 
 ::::::: {#review-it .section}
 :::::: section-head
-<p class="kicker">Signature-based development</p>
-
 ## Review It
 
 Read a package's manifest and public signatures to verify what it can and cannot
@@ -371,8 +363,6 @@ public fn parse(input: String) -> ParseResult
 
 ::::::: {#compare .section}
 :::::: section-head
-<p class="kicker">Trade-offs</p>
-
 ## Compare Languages
 
 Pick any two dimensions to compare languages across safety, speed, and
@@ -381,12 +371,6 @@ developer workflow. Rankings are our subjective assessment.
 
 <div class="compare-widget" id="language-comparison">
 <div class="compare-toolbar">
-<div class="compare-presets" role="group" aria-label="Comparison presets">
-<button type="button" data-x="runtimeSpeed" data-y="bugPrevention" aria-pressed="true">Safety vs Speed</button>
-<button type="button" data-x="buildSpeed" data-y="runtimeSpeed" aria-pressed="false">Build vs Runtime</button>
-<button type="button" data-x="reviewability" data-y="bugPrevention" aria-pressed="false">Reviewability vs Safety</button>
-<button type="button" data-x="supplyChain" data-y="testDeterminism" aria-pressed="false">Supply Chain vs Tests</button>
-</div>
 <div class="compare-axes">
 <label>
 <span>X axis</span>
@@ -398,19 +382,21 @@ developer workflow. Rankings are our subjective assessment.
 </label>
 </div>
 </div>
+<div class="compare-body">
 <div class="compare-stage">
-<svg class="compare-svg" id="compare-svg" viewBox="0 0 640 420" role="img" aria-label="Interactive scatter chart comparing programming languages"></svg>
+<svg class="compare-svg" id="compare-svg" viewBox="0 0 540 320" role="img" aria-label="Interactive scatter chart comparing programming languages"></svg>
 </div>
+<div class="compare-sidebar">
 <div class="compare-detail" id="compare-detail" aria-live="polite">
 <p class="compare-hint">Select a language on the chart to inspect its scores.</p>
+</div>
+</div>
 </div>
 </div>
 :::::::
 
 ::::::: {#get-started .start}
 :::::: start-lead
-<p class="kicker">Get started</p>
-
 ## Install Strat
 
 ``` {.sh .command}

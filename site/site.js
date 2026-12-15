@@ -195,26 +195,28 @@ function initializeLanguageComparison() {
     {
       id: "strat",
       name: "Strat",
+      color: "#89c5d2",
       featured: true,
-      note: "Proves contracts, termination, cost bounds, and capability grants per signature in a shared code database; pre-1.0 ecosystem.",
+      note: "Proves contracts, termination, cost bounds, and capability grants per signature; incremental builds are fast when cached, while clean proofs and ecosystem maturity are still early.",
       scores: {
-        bugPrevention: 9.6,
-        runtimeSpeed: 8.6,
-        buildSpeed: 8.5,
-        reviewability: 9.6,
-        supplyChain: 9.5,
-        testDeterminism: 9.5,
-        ecosystem: 2.0,
+        bugPrevention: 8.8,
+        runtimeSpeed: 7.8,
+        buildSpeed: 6.8,
+        reviewability: 9.0,
+        supplyChain: 9.0,
+        testDeterminism: 9.0,
+        ecosystem: 1.5,
       },
     },
     {
       id: "rust",
       name: "Rust",
+      color: "#e4572e",
       featured: false,
       note: "Memory and thread safety at native speed, without built-in effect fencing, cost proofs, or fast incremental builds.",
       scores: {
-        bugPrevention: 8.4,
-        runtimeSpeed: 9.7,
+        bugPrevention: 8.2,
+        runtimeSpeed: 9.6,
         buildSpeed: 3.5,
         reviewability: 7.0,
         supplyChain: 3.5,
@@ -225,11 +227,12 @@ function initializeLanguageComparison() {
     {
       id: "go",
       name: "Go",
+      color: "#00add8",
       featured: false,
       note: "Fast compilation and a mature backend ecosystem; relies on a garbage collector, runtime nil checks, and integration tests.",
       scores: {
         bugPrevention: 5.2,
-        runtimeSpeed: 7.3,
+        runtimeSpeed: 7.2,
         buildSpeed: 9.2,
         reviewability: 6.4,
         supplyChain: 3.2,
@@ -240,11 +243,12 @@ function initializeLanguageComparison() {
     {
       id: "zig",
       name: "Zig",
+      color: "#f7a41d",
       featured: false,
       note: "Explicit memory control and fast compilation; leaves aliasing, lifetimes, termination, and effects unchecked.",
       scores: {
         bugPrevention: 6.0,
-        runtimeSpeed: 9.7,
+        runtimeSpeed: 9.5,
         buildSpeed: 7.8,
         reviewability: 5.8,
         supplyChain: 3.5,
@@ -255,11 +259,12 @@ function initializeLanguageComparison() {
     {
       id: "cpp",
       name: "C++",
+      color: "#659ad2",
       featured: false,
       note: "Peak native throughput and vast libraries, paired with undefined behavior and slow clean and incremental builds.",
       scores: {
         bugPrevention: 3.4,
-        runtimeSpeed: 10.0,
+        runtimeSpeed: 9.8,
         buildSpeed: 2.8,
         reviewability: 3.6,
         supplyChain: 2.0,
@@ -270,6 +275,7 @@ function initializeLanguageComparison() {
     {
       id: "typescript",
       name: "TypeScript",
+      color: "#408ee0",
       featured: false,
       note: "Ubiquitous ecosystem with gradual static types; runtime checks, dynamic escapes, and unrestricted package scripts.",
       scores: {
@@ -285,6 +291,7 @@ function initializeLanguageComparison() {
     {
       id: "python",
       name: "Python",
+      color: "#ffd43b",
       featured: false,
       note: "Immediate edit-run feedback and broad libraries; catches most errors only when tests execute the failing path.",
       scores: {
@@ -300,12 +307,13 @@ function initializeLanguageComparison() {
     {
       id: "java",
       name: "Java",
+      color: "#e53e3e",
       featured: false,
       note: "Strong JIT throughput and enterprise tooling; nulls, unchecked exceptions, and reflection limit static guarantees.",
       scores: {
         bugPrevention: 5.8,
-        runtimeSpeed: 7.6,
-        buildSpeed: 6.2,
+        runtimeSpeed: 7.5,
+        buildSpeed: 6.0,
         reviewability: 6.2,
         supplyChain: 3.5,
         testDeterminism: 5.5,
@@ -315,12 +323,13 @@ function initializeLanguageComparison() {
     {
       id: "ocaml",
       name: "OCaml",
+      color: "#d9822b",
       featured: false,
       note: "Sound type inference and fast compilation; garbage-collected and without built-in verification or capability sandboxing.",
       scores: {
-        bugPrevention: 7.6,
-        runtimeSpeed: 7.4,
-        buildSpeed: 8.8,
+        bugPrevention: 7.4,
+        runtimeSpeed: 7.3,
+        buildSpeed: 8.6,
         reviewability: 7.5,
         supplyChain: 3.8,
         testDeterminism: 5.8,
@@ -330,7 +339,6 @@ function initializeLanguageComparison() {
   ];
 
   const dimensionById = Object.fromEntries(dimensions.map((dimension) => [dimension.id, dimension]));
-  const presetButtons = Array.from(widget.querySelectorAll(".compare-presets button"));
 
   dimensions.forEach((dimension) => {
     const xOption = document.createElement("option");
@@ -362,6 +370,7 @@ function initializeLanguageComparison() {
     chip.type = "button";
     chip.textContent = language.name;
     chip.dataset.language = language.id;
+    chip.style.setProperty("--lang-color", language.color);
     if (language.featured) {
       chip.className = "featured";
     }
@@ -385,14 +394,15 @@ function initializeLanguageComparison() {
       role: "button",
       "aria-label": language.name,
     });
+    group.style.setProperty("--lang-color", language.color);
     if (language.featured) {
-      const halo = createSvgElement("circle", { class: "point-halo", r: "13" });
+      const halo = createSvgElement("circle", { class: "point-halo", r: "12" });
       group.append(halo);
     }
     const hitArea = createSvgElement("circle", { class: "point-hit", r: "18" });
     const dot = createSvgElement("circle", {
       class: "point-dot",
-      r: language.featured ? "6.5" : "5",
+      r: language.featured ? "6.5" : "5.5",
     });
     const label = createSvgElement("text", { class: "point-label" });
     label.textContent = language.name;
@@ -418,11 +428,11 @@ function initializeLanguageComparison() {
   });
 
   function computeLayout() {
-    const width = isCompact ? 380 : 640;
-    const height = isCompact ? 350 : 410;
+    const width = isCompact ? 360 : 540;
+    const height = isCompact ? 280 : 320;
     const margin = isCompact
-      ? { top: 22, right: 24, bottom: 52, left: 48 }
-      : { top: 26, right: 34, bottom: 58, left: 66 };
+      ? { top: 16, right: 18, bottom: 34, left: 32 }
+      : { top: 18, right: 24, bottom: 38, left: 38 };
     const plotWidth = width - margin.left - margin.right;
     const plotHeight = height - margin.top - margin.bottom;
     return { width, height, margin, plotWidth, plotHeight };
@@ -450,13 +460,13 @@ function initializeLanguageComparison() {
     });
     gridLayer.append(frame);
 
-    const ticks = [2, 4, 6, 8, 10];
-    ticks.forEach((tick) => {
-      const x = scoreToX(tick, layout);
-      const y = scoreToY(tick, layout);
+    const gridSteps = [3.25, 5.5, 7.75];
+    gridSteps.forEach((step) => {
+      const x = scoreToX(step, layout);
+      const y = scoreToY(step, layout);
       gridLayer.append(
         createSvgElement("line", {
-          class: tick === 6 ? "grid-line mid" : "grid-line",
+          class: step === 5.5 ? "grid-line mid" : "grid-line",
           x1: x,
           y1: layout.margin.top,
           x2: x,
@@ -465,31 +475,13 @@ function initializeLanguageComparison() {
       );
       gridLayer.append(
         createSvgElement("line", {
-          class: tick === 6 ? "grid-line mid" : "grid-line",
+          class: step === 5.5 ? "grid-line mid" : "grid-line",
           x1: layout.margin.left,
           y1: y,
           x2: layout.margin.left + layout.plotWidth,
           y2: y,
         }),
       );
-
-      const xTickLabel = createSvgElement("text", {
-        class: "axis-tick",
-        x,
-        y: layout.margin.top + layout.plotHeight + 18,
-        "text-anchor": "middle",
-      });
-      xTickLabel.textContent = String(tick);
-      axisLayer.append(xTickLabel);
-
-      const yTickLabel = createSvgElement("text", {
-        class: "axis-tick",
-        x: layout.margin.left - 10,
-        y: y + 4,
-        "text-anchor": "end",
-      });
-      yTickLabel.textContent = String(tick);
-      axisLayer.append(yTickLabel);
     });
 
     const xDimension = dimensionById[activeX];
@@ -498,7 +490,7 @@ function initializeLanguageComparison() {
     const xAxisTitle = createSvgElement("text", {
       class: "axis-title",
       x: layout.margin.left + layout.plotWidth / 2,
-      y: layout.height - 12,
+      y: layout.height - 10,
       "text-anchor": "middle",
     });
     xAxisTitle.textContent = `${xDimension.label} →`;
@@ -506,10 +498,10 @@ function initializeLanguageComparison() {
 
     const yAxisTitle = createSvgElement("text", {
       class: "axis-title",
-      x: 16,
+      x: 15,
       y: layout.margin.top + layout.plotHeight / 2,
       "text-anchor": "middle",
-      transform: `rotate(-90 16 ${layout.margin.top + layout.plotHeight / 2})`,
+      transform: `rotate(-90 15 ${layout.margin.top + layout.plotHeight / 2})`,
     });
     yAxisTitle.textContent = `${yDimension.label} →`;
     axisLayer.append(yAxisTitle);
@@ -626,10 +618,7 @@ function initializeLanguageComparison() {
       const isSelected = position.language.id === selectedLanguageId;
       position.node.group.style.transform = `translate(${position.x.toFixed(1)}px, ${position.y.toFixed(1)}px)`;
       position.node.group.classList.toggle("selected", isSelected);
-      position.node.group.setAttribute(
-        "aria-label",
-        `${position.language.name}: ${dimensionById[activeX].label} ${position.language.scores[activeX]} of 10, ${dimensionById[activeY].label} ${position.language.scores[activeY]} of 10`,
-      );
+      position.node.group.setAttribute("aria-label", position.language.name);
       position.node.label.setAttribute("x", String(position.offset.dx));
       position.node.label.setAttribute("y", String(position.offset.dy));
       position.node.label.setAttribute("text-anchor", position.offset.anchor);
@@ -643,6 +632,7 @@ function initializeLanguageComparison() {
     const xScore = language.scores[activeX];
     const yScore = language.scores[activeY];
 
+    detail.style.setProperty("--lang-color", language.color);
     detail.replaceChildren();
 
     const header = document.createElement("div");
@@ -671,15 +661,12 @@ function initializeLanguageComparison() {
       meta.className = "compare-metric-meta";
       const metricLabel = document.createElement("span");
       metricLabel.textContent = pair.label;
-      const metricValue = document.createElement("span");
-      metricValue.className = "compare-metric-score";
-      metricValue.textContent = `${pair.score.toFixed(1)} / 10`;
-      meta.append(metricLabel, metricValue);
+      meta.append(metricLabel);
 
       const track = document.createElement("div");
       track.className = "compare-bar-track";
       const fill = document.createElement("div");
-      fill.className = language.featured ? "compare-bar-fill featured" : "compare-bar-fill";
+      fill.className = "compare-bar-fill";
       fill.style.width = `${pair.score * 10}%`;
       track.append(fill);
 
@@ -694,19 +681,11 @@ function initializeLanguageComparison() {
     });
   }
 
-  function syncPresets() {
-    presetButtons.forEach((button) => {
-      const matches = button.dataset.x === activeX && button.dataset.y === activeY;
-      button.setAttribute("aria-pressed", String(matches));
-    });
-  }
-
   function renderAll() {
     const layout = computeLayout();
     renderGrid(layout);
     renderPoints(layout);
     renderDetail();
-    syncPresets();
   }
 
   function selectLanguage(languageId) {
@@ -723,16 +702,6 @@ function initializeLanguageComparison() {
   ySelect.addEventListener("change", () => {
     activeY = ySelect.value;
     renderAll();
-  });
-
-  presetButtons.forEach((button) => {
-    button.addEventListener("click", () => {
-      activeX = button.dataset.x;
-      activeY = button.dataset.y;
-      xSelect.value = activeX;
-      ySelect.value = activeY;
-      renderAll();
-    });
   });
 
   window.addEventListener("resize", () => {
