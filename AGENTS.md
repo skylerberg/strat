@@ -111,9 +111,11 @@ the tools.
   `expect_diagnostic`, which checks a diagnostic's code, its message, and
   the occurrence of the source text where it starts. A test that calls
   them declares `uses Panic`.
-- **A test does not widen its package's grants.** A grant in `strat.toml`
-  covers the package's code as well as its tests, so a grant added for a
-  test lets the package's code use the capability unchecked.
+- **A dependency or a grant that only tests need is in
+  `[test-dependencies]`.** A grant in `[dependencies]` covers the
+  package's code as well as its tests, so a grant there that only a test
+  needs lets the package's code use the capability unchecked. The
+  `unused-dependency` lint of `strat-lint` reports each one.
 - **A test of a whole program is in the `probes` package.** It builds the
   probe's packages in memory, runs the pipeline on them, and selects the
   diagnostics of the passes under test: `inference_passes` in
