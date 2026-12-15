@@ -1,3 +1,4 @@
+use standard_library.libc
 use database
 use mir.callee
 use mir.mir
@@ -5,7 +6,11 @@ use prover.call_edges
 use standard.binary
 use standard.cryptography
 use standard.sqlite
+use support.path
 use type_checker.core
+use type_checker.core_walk
+use type_checker.infer
+use type_checker.types
 use type_checker.interface
 use type_checker.names
 use type_checker.instantiation
@@ -213,15 +218,33 @@ fn encode_referencing[Value: binary.Encodable](
   own encoded.bytes
 }
 
+type MethodLookups(declarations: view names.DeclarationTable, edges: List[database.DependencyEdge])
+
+impl core_walk.Visitor for MethodLookups {
+  fn visit_callee(mut self, callee: core.Callee, origin: core.Origin) {
+    if callee.target is TraitMethod(method, self_type, ..)
+      && interface.find_head(types.strip_view(self_type)) is Some(receiver)
+      && self.declarations.find_path(receiver) is Some(owner)
+      && self.declarations.find_path(method) is Some(Method(name, ..))
+    {
+      let target_id = names.make_definition_id(path.ItemPath.Method(own owner, own name))
+      mut self.edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.dispatch()))
+    }
+  }
+}
+
 fn persist_mir_entries(
   store: mut database.Store,
   session: DatabaseSession,
   declaration_table: names.DeclarationTable,
   mir_table: mir.MirTable,
+  inferences: infer.InferenceTable,
   core_table: Option[view core.CoreTable],
   definition_ids: List[names.DefinitionId],
   disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
-  ownership_diagnostic_ids: Set[names.DefinitionId],
+  failed: Set[names.DefinitionId],
+  evaluation_dependencies: Map[names.DefinitionId, Set[names.DefinitionId]],
+  evaluations: own Map[names.DefinitionId, List[UInt8]],
   checked_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, sqlite.Error]
@@ -231,6 +254,7 @@ fn persist_mir_entries(
     return Ok(Unit)
   }
   report_progress(Progress.Activity(text: "storing MIR"))
+  var encoded_evaluations = own evaluations
   var ownership_failures: List[database.PackageDeclaration] = []
   var mir_writes: List[database.MirWrite] = List.with_capacity(definition_ids.length())
 
@@ -238,7 +262,7 @@ fn persist_mir_entries(
     let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
       Panic.crash("MIR database: ${definition_id} has no package in the code database")
     }
-    if ownership_diagnostic_ids.contains(definition_id) {
+    if failed.contains(definition_id) {
       mut ownership_failures.push(database.PackageDeclaration(package_id, definition_id))
       continue
     }
@@ -300,10 +324,17 @@ fn persist_mir_entries(
     collect_core_builtins(mut builtin_collector, body_part: core_body_part, contract_part: contract_part)
     builtin_collector.add_to_targets(mut referenced)
 
-    var edges: List[database.DependencyEdge] = List.with_capacity(referenced.length())
+    var lookups = MethodLookups(declarations: declaration_table, edges: List.with_capacity(referenced.length()))
+    core_walk.walk_definition(mut lookups, inferences.read_checked(definition_id).form)
+    var edges = own lookups.edges
+    if evaluation_dependencies.get(definition_id) is Some(targets) {
+      for target_id in targets {
+        mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.evaluation()))
+      }
+    }
     for target_id in referenced {
       if target_id != definition_id {
-        mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.contract()))
+        mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.mir_reference()))
       }
     }
     let run_sites_hash = match core_body_part {
@@ -321,6 +352,7 @@ fn persist_mir_entries(
         disjoint_pairs: own disjoint_pairs_bytes,
         is_checked: true,
         instantiations: own instantiations_bytes,
+        evaluations: mut encoded_evaluations.take(definition_id),
         own run_sites_hash,
         dependencies: own edges,
       ),
@@ -344,8 +376,9 @@ fn hash_run_sites(part: core.BodyPart) -> List[UInt8] {
   digest[..].copy()
 }
 
-public fn lower_and_check_ownership(
-  frontend: FrontendOutput,
+public fn lower_and_check(
+  frontend: mut FrontendOutput,
+  system: libc.System,
   unchecked_definitions: own UncheckedDefinitions,
   store: mut database.Store,
   session: DatabaseSession,
@@ -368,7 +401,7 @@ public fn lower_and_check_ownership(
     report_progress(Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: Some(mir_loaded)))
     report_progress(Progress.StageEnded)
     return DatabaseMirOutcome.LoweredInDatabase(
-      lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: []),
+      lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: [], evaluations: Evaluations(system, outcomes: [:])),
       own core_table,
       stats: MirDatabaseStats(mir_loaded, mir_computed: 0),
     )
@@ -384,14 +417,18 @@ public fn lower_and_check_ownership(
     },
   )
   report_progress(Progress.StageEnded)
-  if keeps_core {
-    for definition_id in unchecked_ids {
-      mut core_table.insert_definition(definition_id, frontend.inferences.read_checked(definition_id).form)
+  for definition_id in unchecked_ids {
+    let form = frontend.inferences.read_checked(definition_id).form
+    if keeps_core || mir_table.find_body_part(definition_id) is Some(Initializer(_))
+      || (mir_table.find_body_part(definition_id) is Some(Body(code)) && !code.evaluated_asserts.is_empty())
+      || (mir_table.find_defaults(definition_id) is Some(defaults) && !defaults.is_empty())
+    {
+      mut core_table.insert_definition(definition_id, form)
     }
   }
 
   var reported: List[Reported] = []
-  let ownership_diagnostic_ids = run_ownership_pass_into(
+  var failed = run_ownership_pass_into(
     frontend.interface_table,
     frontend.file_table,
     frontend.declaration_table,
@@ -409,22 +446,37 @@ public fn lower_and_check_ownership(
   )
   report_progress(Progress.StageEnded)
 
+  var evaluations = Evaluations(system, outcomes: [:])
+  let evaluation_dependencies = if frontend.diagnostics.is_empty() {
+    match evaluate_and_check_patterns(
+      mut frontend, mut mir_table, core_table, unchecked_ids, mut store, session, mut evaluations,
+      mut reported, mut failed, report_progress,
+    ) {
+      Ok(dependencies) => own dependencies
+      Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
+    }
+  } else {
+    [:]
+  }
   if frontend.diagnostics.is_empty() && persist_mir_entries(
     mut store,
     session,
     frontend.declaration_table,
     mir_table,
+    frontend.inferences,
     core_table: if keeps_core { Some(core_table) } else { None },
     definition_ids: unchecked_ids,
-    ownership_diagnostic_ids: ownership_diagnostic_ids,
+    failed: failed,
+    evaluation_dependencies: evaluation_dependencies,
     disjoint_pairs: disjoint_pairs,
+    evaluations: evaluations.encode_by_owner(frontend.default_table, unchecked_ids),
     checked_instantiations: fresh_instantiations,
     report_progress: report_progress,
   ) is Err(error) {
     return DatabaseMirOutcome.MirStoreError(own error)
   }
   DatabaseMirOutcome.LoweredInDatabase(
-    lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported),
+    lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported, own evaluations),
     own core_table,
     stats: MirDatabaseStats(mir_loaded, mir_computed),
   )
