@@ -126,10 +126,15 @@ type MeasuredPayload(payload: Option[Payload], size: UInt64, alignment: UInt64, 
 
 type DatafulVariant(variant: types.VariantIndex, payload: Payload, size: UInt64, alignment: UInt64, niche: Option[Niche])
 
-public opaque type LayoutCache(layouts: Map[ground.Type, Layout], decided_trivial: Map[ground.Type, Bool])
+internal type DropKind =
+  | Trivial
+  | Field(field: types.FieldIndex)
+  | Direct
+
+public opaque type LayoutCache(layouts: Map[ground.Type, Layout], drops: Map[ground.Type, DropKind])
 
 internal fn LayoutCache.create() -> LayoutCache {
-  LayoutCache(layouts: Map.with_capacity(256), decided_trivial: Map.with_capacity(256))
+  LayoutCache(layouts: Map.with_capacity(256), drops: Map.with_capacity(256))
 }
 
 public opaque type LayoutEnvironment(
@@ -138,7 +143,7 @@ public opaque type LayoutEnvironment(
   layouts: Map[ground.Type, Layout],
   in_progress: Set[ground.Type],
   decided_views: Map[ground.Type, Bool],
-  decided_trivial: Map[ground.Type, Bool],
+  drops: Map[ground.Type, DropKind],
 )
 
 public fn LayoutEnvironment.create(
@@ -151,7 +156,7 @@ public fn LayoutEnvironment.create(
     layouts: Map.with_capacity(64),
     in_progress: Set.with_capacity(8),
     decided_views: Map.with_capacity(64),
-    decided_trivial: Map.with_capacity(64),
+    drops: Map.with_capacity(64),
   )
 }
 
@@ -166,12 +171,12 @@ internal fn LayoutEnvironment.from_cache(
     layouts: own cache.layouts,
     in_progress: Set.with_capacity(8),
     decided_views: Map.with_capacity(64),
-    decided_trivial: own cache.decided_trivial,
+    drops: own cache.drops,
   )
 }
 
 internal fn LayoutEnvironment.into_cache(own self) -> LayoutCache {
-  LayoutCache(layouts: own self.layouts, decided_trivial: own self.decided_trivial)
+  LayoutCache(layouts: own self.layouts, drops: own self.drops)
 }
 
 internal fn LayoutEnvironment.system(self) -> libc.System {
@@ -889,65 +894,79 @@ internal fn LayoutEnvironment.is_aggregate(mut self, type_value: ground.Type) ->
   }
 }
 
-fn LayoutEnvironment.decide_trivial(self, decided: mut Map[ground.Type, Bool], type_value: ground.Type) -> Bool
+fn LayoutEnvironment.decide_drop(self, decided: mut Map[ground.Type, DropKind], type_value: ground.Type) -> DropKind
   uses Panic, RunForever
 {
   if decided.get(type_value) is Some(known) {
     return known
   }
-  mut decided.insert(type_value.copy(), false)
-  let is_trivial = match type_value {
-    Storage(_) | Shared(_) | Primitive(Handle) => false
-    View(_) | Mut(_) => true
+  mut decided.insert(type_value.copy(), DropKind.Direct)
+  let kind = match type_value {
+    Storage(_) | Shared(_) | Primitive(Handle) => DropKind.Direct
+    View(_) | Mut(_) => DropKind.Trivial
     Declared(..) | Primitive(_) | Array(..) | AnonymousTuple(_) | Function(_) | Never => match self.compute_shape(type_value) {
-      Scalar(_) | ViewOf(_) => true
-      Record(fields) => self.decide_trivial_fields(mut decided, fields)
-      Array(element, count) => count == 0 || self.decide_trivial(mut decided, element)
+      Scalar(_) | ViewOf(_) => DropKind.Trivial
+      Record(fields) => self.decide_field_drops(mut decided, fields)
+      Array(element, count) => if count == 0 || self.decide_drop(mut decided, element) is Trivial {
+        DropKind.Trivial
+      } else {
+        DropKind.Direct
+      }
       Sum(variants) => {
-        var are_trivial = true
+        var drop = DropKind.Trivial
         for variant in variants {
-          if variant.is_indirect || !self.decide_trivial_fields(mut decided, variant.fields) {
-            are_trivial = false
+          if variant.is_indirect || !(self.decide_field_drops(mut decided, variant.fields) is Trivial) {
+            drop = DropKind.Direct
             break
           }
         }
-        are_trivial
+        drop
       }
     }
   }
-  mut decided.insert(type_value.copy(), is_trivial)
-  is_trivial
+  mut decided.insert(type_value.copy(), kind)
+  kind
 }
 
-fn LayoutEnvironment.decide_trivial_fields(self, decided: mut Map[ground.Type, Bool], fields: List[FieldShape]) -> Bool
+fn LayoutEnvironment.decide_field_drops(self, decided: mut Map[ground.Type, DropKind], fields: List[FieldShape]) -> DropKind
   uses Panic, RunForever
 {
+  var drop = DropKind.Trivial
   for field in fields {
-    if field.member is Typed(field_type) && !self.decide_trivial(mut decided, field_type) {
-      return false
+    if field.member is Typed(field_type) && !(self.decide_drop(mut decided, field_type) is Trivial) {
+      if drop is Field(_) {
+        return DropKind.Direct
+      }
+      drop = DropKind.Field(field: field.field)
     }
   }
-  true
+  drop
+}
+
+internal fn LayoutEnvironment.drop_kind(mut self, type_value: ground.Type) -> DropKind
+  uses Panic, RunForever
+{
+  var decided = own self.drops
+  self.drops = Map.with_capacity(0)
+  let kind = self.decide_drop(mut decided, type_value)
+  self.drops = own decided
+  kind
 }
 
 internal fn LayoutEnvironment.is_trivial(mut self, type_value: ground.Type) -> Bool
   uses Panic, RunForever
 {
-  var decided = own self.decided_trivial
-  self.decided_trivial = Map.with_capacity(0)
-  let is_trivial = self.decide_trivial(mut decided, type_value)
-  self.decided_trivial = own decided
-  is_trivial
+  mut self.drop_kind(type_value) is Trivial
 }
 
 internal fn LayoutEnvironment.is_trivial_unmemoized(self, type_value: ground.Type) -> Bool
   uses Panic, RunForever
 {
-  match self.decided_trivial.get(type_value) {
-    Some(known) => known
+  match self.drops.get(type_value) {
+    Some(known) => known is Trivial
     None => {
-      var decided: Map[ground.Type, Bool] = Map.with_capacity(8)
-      self.decide_trivial(mut decided, type_value)
+      var decided: Map[ground.Type, DropKind] = Map.with_capacity(8)
+      self.decide_drop(mut decided, type_value) is Trivial
     }
   }
 }
