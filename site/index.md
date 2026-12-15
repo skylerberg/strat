@@ -1,167 +1,114 @@
-:::::: hero
-::::: hero-lead
-<p class="eyebrow">The Strat programming language</p>
+:::::::: {#prevent-bugs .section .section-top}
+::::::: section-head
+<p class="kicker">Compile-time verification</p>
 
-# Verify the signature. Trust the code.
+# Prevent Bugs
 
-Strat is a statically verified, native programming language with no garbage
-collector and no lifetime annotations. Its compiler proves types, ownership,
-effects, invariants, and resource bounds against each signature in isolation, so
-humans and models can change code fast without auditing every body.
+Strat proves resource bounds, arithmetic and memory safety, termination,
+capability isolation, and contracts before a binary runs.
+:::::::
 
-[Get started](#get-started){.button} [Read the guide](/guide.html){.button .secondary}
+::::::: {.tabset .bug-tabs label="Bugs prevented at compile time"}
+:::::: {.tab-panel .bug-case #bug-n-plus-one}
+### N+1 Queries
 
-<p class="hero-meta">Native via C <span>·</span> Z3 proofs <span>·</span> Self-hosted <span>·</span> Linux &amp; macOS</p>
-:::::
+<p class="case-lead">Bound external calls in the signature. A loop that queries on every iteration violates <code>cost calls(Sql) &lt;= 1</code> and fails to compile.</p>
 
-::::: hero-demo
-:::: {.file .file-verified file="account.strat" status="Proven"}
-```strat
-use standard.json
-use standard.serialization
-
-type Account(owner: String, balance: Int64)
-  invariant balance >= 0
-  derives Equal, serialization.Deserialize
-
-type ChargeError =
-  | InsufficientFunds
-  derives Equal
-
-fn charge(account: mut Account, amount: Int64) -> Result[Unit, ChargeError]
-  requires amount >= 0
-  ensures match result {
-    Ok(_) => account.balance == old(account.balance) - amount
-    Err(_) => account.balance == old(account.balance)
-  }
-  cost time O(1)
-  cost allocations == 0
+::::: bug-grid
+:::: {.file .file-rejected file="orders.strat" status="Rejected"}
+``` {.strat .rejected}
+fn sum_order_totals(order_count: UInt64) -> UInt64
+  uses Sql
+  cost calls(Sql) <= 1
 {
-  if amount > account.balance {
-    return Err(ChargeError.InsufficientFunds)
+  var total: UInt64 = 0
+  var id: UInt64 = 0
+  while id < order_count {
+    total = total.wrapping_add(Sql.order_total(id))
+    id += 1
   }
-  account.balance -= amount
-  Ok(Unit)
-}
-
-test "charge and json.decode preserve the invariant" {
-  var account = Account(owner: "Ada", balance: 100)
-  assert charge(mut account, amount: 40) == Ok(Unit) && account.balance == 60
-  let invalid: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
-  assert invalid.is_err()
+  total
 }
 ```
 ::::
 
-<div class="proof-bar" aria-label="Properties proved by strat check">
-<span class="proof-heading">Proved by strat check</span>
-<ul>
-<li>No underflow</li>
-<li>Balance ≥ 0 in code &amp; JSON</li>
-<li>O(1) time</li>
-<li>0 heap allocations</li>
-<li>Pure &amp; terminating</li>
-</ul>
-</div>
+<pre class="terminal"><code><span class="prompt">strat check</span>
+<span class="message"><span class="error">error[prover.cost]</span>: cannot prove cost bound: cost may exceed `cost calls(Sql) &lt;= 1` at return</span>
+<span class="gutter"> --&gt;</span> orders.strat:3:3
+<span class="gutter">  |</span>
+<span class="gutter">3 |</span>   cost calls(Sql) &lt;= 1
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^</span></code></pre>
 :::::
 ::::::
 
-::::::: {#capabilities .feature}
-:::::: feature-text
-<p class="kicker">Capabilities</p>
+:::::: {.tab-panel .bug-case #bug-crashes}
+### Crashes
 
-## Every side effect is explicit, swappable, and fenced
+<p class="case-lead">Functions without <code>uses Panic</code> cannot divide by zero, overflow, or index out of bounds. Add <code>uses Panic</code> while prototyping to defer proofs without hiding possible crashes.</p>
 
-Functions declare every effect in `uses`—files, networking, clocks, randomness,
-concurrency, panicking, and non-termination. A function without `uses` is pure
-and terminating.
+::::: bug-grid
+:::: {.file .file-rejected file="math.strat" status="Rejected"}
+``` {.strat .rejected}
+fn average(total: Int64, count: Int64) -> Int64 {
+  total / count
+}
+```
+::::
 
-Tests swap real OS capabilities for in-memory fakes with `provide`, running
-concurrent I/O deterministically without disk, network, or wall clocks.
-`strat test` caches every test that receives no real capability and re-runs it
-only when reachable code changes. Dependencies follow the same rule: each
-`strat.toml` grants exact capabilities, and no tool widens a grant
-automatically.
+<pre class="terminal"><code><span class="prompt">strat check</span>
+<span class="message"><span class="error">error[prover.division]</span>: possible division by zero in `total / count`; check with `if` or use a checked operation</span>
+<span class="gutter"> --&gt;</span> math.strat:2:3
+<span class="gutter">  |</span>
+<span class="gutter">2 |</span>   total / count
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^</span>
+
+<span class="message"><span class="error">error[prover.overflow]</span>: possible arithmetic overflow in `total / count` for `Int64` (minimum value divided by -1); check with `if` or use a checked operation</span>
+<span class="gutter"> --&gt;</span> math.strat:2:3
+<span class="gutter">  |</span>
+<span class="gutter">2 |</span>   total / count
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^</span></code></pre>
+:::::
 ::::::
 
-:::::: feature-demo
-::::: {.tabset .code-tabs label="Capability examples"}
-:::: {.tab-panel #cap-io}
-### Deterministic I/O
+:::::: {.tab-panel .bug-case #bug-hangs}
+### Hangs
 
-::: {.file .file-verified file="archive.strat" status="Proven"}
-```strat
-use standard.console
-use standard.files
-use standard.time
+<p class="case-lead">Loops and recursion prove termination by default. Any loop that might not terminate must declare <code>uses RunForever</code>, so accidental infinite loops fail at compile time.</p>
 
-fn archive(name: String) -> Result[UInt64, SystemError]
-  uses FileRead, FileWrite, Console, Clock
-{
-  let text = FileRead.read_text(files.Path.new(name))?
-  FileWrite.write_text(files.Path.new("${name}.bak"), contents: text)?
-  Console.print_line("${Clock.now().unix_seconds()} archived ${name}")
-  Ok(text.length())
-}
-
-test "archive runs in memory and caches until its code changes" {
-  var disk = files.MemoryFiles.new()
-    .with_text(files.Path.new("notes.txt"), contents: "hello")
-  var screen = console.CapturedConsole.new()
-  let clock = time.FixedClock(
-    time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000),
-  )
-  let size = provide mut disk, mut screen, clock {
-    archive("notes.txt")
+::::: bug-grid
+:::: {.file .file-rejected file="drain.strat" status="Rejected"}
+``` {.strat .rejected}
+fn drain(limit: UInt64) -> UInt64 {
+  var remaining = limit
+  while remaining != 0 {
+    remaining = remaining / 2 + 1
   }
-  assert size == Ok(5)
-  assert disk.text(files.Path.new("notes.txt.bak")) == Some("hello")
-  assert screen.captured_output() == "1700000000 archived notes.txt\n"
+  remaining
 }
 ```
-:::
 ::::
 
-:::: {.tab-panel #cap-concurrency}
-### Concurrent tasks
+<pre class="terminal"><code><span class="prompt">strat check</span>
+<span class="message"><span class="error">error[capabilities.not_available]</span>: loop without a `decreases` clause uses `RunForever`, which is not available here; add `uses RunForever`, or add a `decreases` clause</span>
+<span class="gutter"> --&gt;</span> drain.strat:3:3
+<span class="gutter">  |</span>
+<span class="gutter">3 |</span>   while remaining != 0 {
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^</span>
+<span class="gutter">4 |</span>     remaining = remaining / 2 + 1
+<span class="gutter">5 |</span>   }
+<span class="gutter">  |</span>   <span class="caret">^</span></code></pre>
+:::::
+::::::
 
-::: {.file .file-verified file="compare.strat" status="Proven"}
-```strat
-use standard.files
-use standard.tasks
+:::::: {.tab-panel .bug-case #bug-supply-chain}
+### Supply Chain Attacks
 
-fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
-  uses Tasks, FileRead
-{
-  concurrent {
-    let one = FileRead.read_text(files.Path.new(first))?
-    let two = FileRead.read_text(files.Path.new(second))?
-  }
-  Ok(one == two)
-}
+<p class="case-lead">Dependencies receive only the capabilities granted in <code>strat.toml</code>. Even when your application uses <code>NetworkClient</code>, a dependency granted <code>[]</code> cannot open a socket.</p>
 
-test "concurrent reads schedule deterministically from a seed" uses Panic, RunForever {
-  var disk = files.MemoryFiles.new()
-    .with_text(files.Path.new("a.txt"), contents: "strat")
-    .with_text(files.Path.new("b.txt"), contents: "strat")
-  let equal = provide mut disk, tasks.SeededTasks.new(1) {
-    same_contents("a.txt", second: "b.txt")
-  }
-  assert equal == Ok(true)
-}
-```
-:::
-::::
-
-:::: {.tab-panel #cap-fence}
-### Fenced dependency
-
+::::: bug-grid
+:::: bug-stack
 ::: {.file file="app/strat.toml"}
 ```toml
-[package]
-name = "app"
-strat = "0.1"
-
 [dependencies]
 pretty = []
 ```
@@ -169,229 +116,317 @@ pretty = []
 
 ::: {.file .file-rejected file="app/main.strat" status="Rejected"}
 ``` {.strat .rejected}
-use pretty
-
-fn main(arguments: List[String]) -> ExitCode
-  uses Console, NetworkClient
+fn render(name: String) -> String
+  uses NetworkClient
 {
-  Console.print_line(pretty.indent("hello"))
-  ExitCode.success
+  pretty.format(name)
+}
+```
+:::
+::::
+
+<pre class="terminal"><code><span class="prompt">strat check</span>
+<span class="message"><span class="error">error[capabilities.not_granted]</span>: package `pretty` is not granted capability `NetworkClient` required by `pretty.format`; add "NetworkClient" to `pretty` in `strat.toml`</span>
+<span class="gutter"> --&gt;</span> app/main.strat:4:3
+<span class="gutter">  |</span>
+<span class="gutter">4 |</span>   pretty.format(name)
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^</span></code></pre>
+:::::
+::::::
+
+:::::: {.tab-panel .bug-case #bug-contracts}
+### Pre &amp; Postconditions
+
+<p class="case-lead">Callees prove their <code>ensures</code> postconditions on every exit path, and callers must prove each callee's <code>requires</code> preconditions before the call.</p>
+
+::::: bug-grid
+:::: {.file .file-rejected file="billing.strat" status="Rejected"}
+``` {.strat .rejected}
+fn withdraw(balance: Int64, amount: Int64) -> Int64
+  requires balance >= 0 && amount >= 0 && amount <= balance
+  ensures result == balance - amount
+{
+  balance - amount
+}
+
+fn charge(balance: Int64, total: Int64) -> Int64
+  requires balance >= 0 && total >= 0
+{
+  withdraw(balance, amount: total)
+}
+```
+::::
+
+<pre class="terminal"><code><span class="prompt">strat check</span>
+<span class="message"><span class="error">error[prover.requires]</span>: precondition `balance &gt;= 0 &amp;&amp; amount &gt;= 0 &amp;&amp; amount &lt;= balance` may not hold for this call to `withdraw`</span>
+<span class="gutter"> --&gt;</span> billing.strat:11:3
+<span class="gutter">  |</span>
+<span class="gutter">11 |</span>   withdraw(balance, amount: total)
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
+:::::
+::::::
+:::::::
+::::::::
+
+::::::: {#develop-fast .section .split}
+:::::: section-copy
+<p class="kicker">Code database &amp; cached tests</p>
+
+## Develop Fast
+
+Strat stores parses, interfaces, MIR, proofs, and deterministic test results in
+one SQLite code database shared across checkouts and worktrees, beside a shared
+C object cache.
+
+Callers depend only on signatures, never bodies. Editing a function body
+re-checks and re-proves only that single definition, leaving the rest of the
+project intact.
+
+Tests replace OS capabilities with in-memory fakes via `provide`. Because
+deterministic tests cannot observe external state, `strat test` caches their
+results and re-runs only tests reachable from your edit.
+::::::
+
+:::::: section-demo
+::::: {.tabset .code-tabs label="Incremental build and cached testing"}
+:::: {.tab-panel #dev-database}
+### Incremental Proofs
+
+<div class="db-report">
+<div class="db-command"><span class="prompt">strat check -C tools/strat-lint</span><span class="db-meta">1 function body edited</span></div>
+<table class="db-table">
+<thead>
+<tr><th>Step</th><th>Computed</th><th>Reused</th><th>Time</th></tr>
+</thead>
+<tbody>
+<tr><td>Resolving names</td><td class="num computed">1</td><td class="num stored">17,698</td><td class="num">28µs</td></tr>
+<tr><td>Elaborating interfaces</td><td class="num">0</td><td class="num stored">17,699</td><td class="num">0µs</td></tr>
+<tr class="row-highlight"><td>Checking bodies</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">500µs</td></tr>
+<tr class="row-highlight"><td>Building MIR</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">67µs</td></tr>
+<tr class="row-highlight"><td>Checking ownership</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">126µs</td></tr>
+<tr class="row-highlight"><td>Proving</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">8ms</td></tr>
+</tbody>
+</table>
+<div class="db-footer"><span class="pass">finished in 716ms</span><span class="db-note">1 definition re-proved · 17,006 loaded from database</span></div>
+</div>
+::::
+
+:::: {.tab-panel #dev-test-cache}
+### Cached Deterministic Tests
+
+::: {.file .file-verified file="stamp.strat" status="Cached"}
+```strat
+use standard.files
+use standard.time
+
+fn write_stamp(name: String) -> Result[Unit, SystemError]
+  uses FileWrite, Clock
+{
+  let body = "${Clock.now().unix_seconds()}"
+  FileWrite.write_text(files.Path.new(name), contents: body)
+}
+
+test "write_stamp runs in memory and caches until code changes" {
+  var disk = files.MemoryFiles.new()
+  let clock = time.FixedClock(
+    time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000),
+  )
+  let written = provide mut disk, clock {
+    write_stamp("stamp.txt")
+  }
+  assert written == Ok(Unit)
+  assert disk.text(files.Path.new("stamp.txt")) == Some("1700000000")
 }
 ```
 :::
 
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[capabilities.not_granted]</span>: package `pretty` is not granted capability `NetworkClient` required by `pretty.indent`; add "NetworkClient" to `pretty` in `strat.toml`</span>
-<span class="gutter"> --&gt;</span> app/main.strat:6:22
-<span class="gutter">  |</span>
-<span class="gutter">6 |</span>   Console.print_line(pretty.indent("hello"))
-<span class="gutter">  |</span>                      <span class="caret">^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
+<pre class="terminal"><code><span class="prompt">strat test</span>
+<span class="pass">pass</span> stamp.test "write_stamp runs in memory and caches until code changes" (150µs)
+<span class="prompt">strat test</span>
+<span class="stored">cached</span> stamp.test "write_stamp runs in memory and caches until code changes" (0µs)</code></pre>
 ::::
 :::::
 ::::::
 :::::::
 
-:::::: {#incremental .feature .flip}
-::::: feature-text
-<p class="kicker">Incremental verification</p>
+::::::: {#run-fast .section .split .flip}
+:::::: section-copy
+<p class="kicker">Native codegen</p>
 
-## Edit one function. Re-prove one function.
-
-Callers depend only on signatures, never bodies. Editing a body leaves every
-other definition's checks and proofs intact, so two developers or agents editing
-different bodies cannot break each other's proofs.
-
-Strat keeps parses, interfaces, MIR, proofs, and deterministic test results in
-one SQLite code database shared across checkouts, beside a shared C object
-cache. In `strat-lint` and its dependencies (17,007 definitions), renaming a
-variable in one function re-proves that single definition in 8ms and finishes in
-716ms.
-:::::
-
-::::: feature-demo
-<pre class="terminal table"><code><span class="prompt">git diff --stat</span>
- tools/strat-lint/lints/large_type.strat | 6 +++---
- 1 file changed, 3 insertions(+), 3 deletions(-)
-<span class="prompt">strat check -C tools/strat-lint</span>
-┌────────────────────────────────────────┬─────────────┬──────────┬──────────┐
-│ step                                   │    computed │   stored │     time │
-├────────────────────────────────────────┼─────────────┼──────────┼──────────┤
-│ parsing                                │          <span class="computed">66</span> │      <span class="stored">522</span> │    104ms │
-│ syncing code database                  │             │          │    102ms │
-│ loading interfaces                     │             │          │     19ms │
-│ resolving names                        │           <span class="computed">1</span> │    <span class="stored">17698</span> │     28µs │
-│ storing resolutions                    │             │          │    328µs │
-│ elaborating interfaces                 │           0 │    <span class="stored">17699</span> │      0µs │
-│ listing unchecked definitions          │             │          │    182ms │
-<span class="row-highlight">│ checking bodies                        │           <span class="computed">1</span> │    <span class="stored">17006</span> │    500µs │</span>
-<span class="row-highlight">│ building MIR                           │           <span class="computed">1</span> │    <span class="stored">17006</span> │     67µs │</span>
-<span class="row-highlight">│ checking ownership                     │           <span class="computed">1</span> │    <span class="stored">17006</span> │    126µs │</span>
-│ storing MIR                            │             │          │     33ms │
-│ loading proofs                         │             │          │    163ms │
-│ grouping recursion and deciding termin │             │          │     13ms │
-<span class="row-highlight">│ proving                                │           <span class="computed">1</span> │    <span class="stored">17006</span> │      8ms │</span>
-│ storing proofs                         │             │          │    444µs │
-└────────────────────────────────────────┴─────────────┴──────────┴──────────┘
-<span class="pass">finished in 716ms</span></code></pre>
-:::::
-::::::
-
-:::::: {#diagnostics .feature .stacked}
-::::: feature-text
-<p class="kicker">Compile-time diagnostics</p>
-
-## Entire classes of bugs become compiler errors
-
-`strat check` rules out overflow, out-of-bounds indexing, broken invariants,
-use-after-move, data races, unmet preconditions, undeclared effects, and
-non-termination before a binary ever runs. Prototyping or scripting? Add
-`uses Panic` to defer bounds and overflow proofs—the signature still makes every
-possible crash explicit.
-:::::
-
-::::: {.tabset .gallery label="Programs that strat check rejects"}
-:::: {.tab-panel .case #bug-bounds}
-### Out of bounds
-
-``` {.strat .rejected}
-fn last(values: List[Int64]) -> Int64
-  requires !values.is_empty()
-{
-  values[values.length()]
-}
-```
-
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[prover.out_of_bounds]</span>: index `values[values.length()]` may be out of bounds; always fails when reached; check bounds with `if` or use `get`</span>
-<span class="gutter"> --&gt;</span> main.strat:4:3
-<span class="gutter">  |</span>
-<span class="gutter">4 |</span>   values[values.length()]
-<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
-::::
-
-:::: {.tab-panel .case #bug-invariant}
-### Broken invariant
-
-``` {.strat .rejected}
-type Percent(value: UInt8)
-  invariant value <= 100
-
-fn discount(rate: UInt8) -> Percent {
-  Percent(rate)
-}
-```
-
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[prover.invariant]</span>: invariant of `Percent` may not hold for constructed value</span>
-<span class="gutter"> --&gt;</span> main.strat:5:3
-<span class="gutter">  |</span>
-<span class="gutter">5 |</span>   Percent(rate)
-<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^</span></code></pre>
-::::
-
-:::: {.tab-panel .case #bug-move}
-### Use after move
-
-``` {.strat .rejected}
-fn record(log: mut List[String], entry: own String) -> UInt64 {
-  mut log.push(own entry)
-  entry.length()
-}
-```
-
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[ownership.use_after_move]</span>: use of moved value `entry`</span>
-<span class="gutter"> --&gt;</span> main.strat:3:3
-<span class="gutter">  |</span>
-<span class="gutter">3 |</span>   entry.length()
-<span class="gutter">  |</span>   <span class="caret">^^^^^</span>
-<span class="message"><span class="note">note</span>: value moved here</span>
-<span class="gutter"> --&gt;</span> main.strat:2:20
-<span class="gutter">  |</span>
-<span class="gutter">2 |</span>   mut log.push(own entry)
-<span class="gutter">  |</span>                    <span class="secondary">-----</span></code></pre>
-::::
-
-:::: {.tab-panel .case #bug-race}
-### Data race
-
-``` {.strat .rejected}
-fn tally(counts: mut List[Int64])
-  uses Tasks
-{
-  concurrent {
-    mut counts.push(1)
-    mut counts.push(2)
-  }
-}
-```
-
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[ownership.data_race]</span>: data race on `counts` in `concurrent` block; mutated in one branch and accessed in another</span>
-<span class="gutter"> --&gt;</span> main.strat:5:9
-<span class="gutter">  |</span>
-<span class="gutter">5 |</span>     mut counts.push(1)
-<span class="gutter">  |</span>         <span class="caret">^^^^^^</span></code></pre>
-::::
-
-:::: {.tab-panel .case #bug-effect}
-### Undeclared effect
-
-``` {.strat .rejected}
-fn greeting(name: String) -> String {
-  Console.print_line("greeting ${name}")
-  "Hello, ${name}"
-}
-```
-
-<pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[capabilities.not_available]</span>: this call uses `Console`, which is not available here; add `uses Console`, or `provide` an implementation</span>
-<span class="gutter"> --&gt;</span> main.strat:2:3
-<span class="gutter">  |</span>
-<span class="gutter">2 |</span>   Console.print_line("greeting ${name}")
-<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
-::::
-:::::
-::::::
-
-::::: {#written-in-strat .proof}
-<p class="kicker">Self-hosted</p>
-
-## Built to ship real software
+## Run Fast
 
 Strat compiles through C to native binaries with deterministic deallocation,
-`view` borrows, and call-site `mut` and `own`—no garbage collector and no
-lifetime annotations. The compiler is written in Strat, compiles itself, and
-proves both itself and its standard library in CI on every change.
+`view` borrows, no garbage collector, and no lifetime annotations.
 
-<dl class="stats">
-<div><dt>180,000+</dt><dd>lines in the compiler</dd></div>
-<div><dt>85,000+</dt><dd>lines in the standard library</dd></div>
-<div><dt>5,900+</dt><dd>automated tests</dd></div>
-</dl>
+When `strat check` proves that every index is in bounds and every operation is
+free of overflow, release builds erase those runtime checks completely. Hot
+loops emit direct memory loads without guard branches.
+::::::
 
-<dl class="stdlib-list" aria-label="Standard library highlights">
-<div><dt>Web &amp; Network</dt><dd><code>http</code> <code>tls</code> <code>network</code> <code>url</code> <code>html</code> <code>mail</code></dd></div>
-<div><dt>Data &amp; Text</dt><dd><code>json</code> <code>toml</code> <code>csv</code> <code>binary</code> <code>regex</code> <code>unicode</code> <code>compression</code></dd></div>
-<div><dt>Security</dt><dd><code>cryptography</code> <code>x509</code> <code>jwk</code> <code>jwt</code> <code>password</code> <code>otp</code></dd></div>
-<div><dt>Concurrency &amp; Systems</dt><dd><code>tasks</code> <code>simulation</code> <code>files</code> <code>processes</code> <code>time</code> <code>random</code></dd></div>
-<div><dt>Toolchain</dt><dd><code>strat check</code> <code>strat test</code> <code>strat build</code> <code>strat-show</code> <code>strat-lint</code> <code>strat-format</code> <code>strat-diff</code></dd></div>
-</dl>
+:::::: section-demo
+:::: {.file .file-verified file="max_value.strat" status="Checks Erased"}
+```strat
+fn max_value(values: List[Int64]) -> Int64
+  requires !values.is_empty()
+{
+  var best = values[0]
+  var index: UInt64 = 1
+  while index < values.length() {
+    if values[index] > best {
+      best = values[index]
+    }
+    index += 1
+  }
+  best
+}
+
+test "max_value proves every index in bounds" {
+  assert max_value([3, 9, 2, 7]) == 9
+}
+```
+::::
+
+<div class="proof-bar" aria-label="Erased checks in release build">
+<span class="proof-heading">Erased in release build</span>
+<ul>
+<li>No bounds check on <code>values[0]</code></li>
+<li>No bounds check on <code>values[index]</code></li>
+<li>No overflow check on <code>index += 1</code></li>
+<li>No garbage collector pauses</li>
+</ul>
+</div>
+
+<div class="benchmark-placeholder">
+<div class="benchmark-head">
+<span class="benchmark-title">Benchmarks</span>
+<span class="badge-soon">Placeholder</span>
+</div>
+<p>Reproducible benchmarks comparing Strat, Rust, Go, and C across parsing, JSON decoding, and tight array loops will appear here.</p>
+<div class="benchmark-bars" aria-hidden="true">
+<div class="bench-row"><span>Strat</span><div class="bench-track"><div class="bench-fill bench-strat"></div></div><span>TBD</span></div>
+<div class="bench-row"><span>Rust / C</span><div class="bench-track"><div class="bench-fill bench-ref"></div></div><span>TBD</span></div>
+<div class="bench-row"><span>Go</span><div class="bench-track"><div class="bench-fill bench-mid"></div></div><span>TBD</span></div>
+</div>
+</div>
+::::::
+:::::::
+
+::::::: {#review-it .section}
+:::::: section-head
+<p class="kicker">Signature-based development</p>
+
+## Review It
+
+Read a package's manifest and public signatures to verify what it can and cannot
+do, without auditing the implementation body.
+::::::
+
+:::::: review-layout
+::::: review-boundary
+:::: {.file file="parser/strat.toml"}
+```toml
+[dependencies]
+lexer = []
+syntax = []
+token = []
+```
+::::
+
+:::: {.file .file-verified file="parser/interface.strat" status="Public Boundary"}
+``` {.strat .signature}
+public type ParseDiagnostic(span: Span, message: String)
+
+public type ParsedSource =
+  | Parsed(file: syntax.File)
+  | Rejected(diagnostics: List[ParseDiagnostic])
+    invariant !diagnostics.is_empty()
+
+public fn parse_source(input: String) -> ParsedSource
+  ensures match result {
+    Parsed(_) => true
+    Rejected(diagnostics) =>
+      diagnostics.is_sorted_by_start()
+        && diagnostics.all(fn(item) { item.span.stop <= input.length() })
+  }
+  cost time O(input.length())
+```
+::::
 :::::
 
-:::::: {#get-started .start}
-::::: start-lead
+::::: review-notes
+<dl class="guarantee-list">
+<div>
+<dt>No <code>uses</code> clause</dt>
+<dd>Pure, terminating, and panic-free. Calling <code>parse_source</code> cannot hang, crash, or perform I/O.</dd>
+</div>
+<div>
+<dt><code>lexer = []</code>, <code>syntax = []</code>, <code>token = []</code></dt>
+<dd>No dependency holds filesystem, network, process, or clock capabilities.</dd>
+</div>
+<div>
+<dt><code>cost time O(input.length())</code></dt>
+<dd>Guaranteed linear time in the input length. Cannot exhibit quadratic or exponential backtracking.</dd>
+</div>
+<div>
+<dt><code>Parsed | Rejected</code> &amp; <code>ensures</code></dt>
+<dd>Every failure returns at least one diagnostic, sorted by source offset with every span within <code>input</code>.</dd>
+</div>
+</dl>
+:::::
+::::::
+:::::::
+
+::::::: {#compare .section}
+:::::: section-head
+<p class="kicker">Trade-offs</p>
+
+## Compare Languages
+
+Pick any two dimensions to compare languages across safety, speed, and
+developer workflow. Rankings are our subjective assessment.
+::::::
+
+<div class="compare-widget" id="language-comparison">
+<div class="compare-toolbar">
+<div class="compare-presets" role="group" aria-label="Comparison presets">
+<button type="button" data-x="runtimeSpeed" data-y="bugPrevention" aria-pressed="true">Safety vs Speed</button>
+<button type="button" data-x="buildSpeed" data-y="runtimeSpeed" aria-pressed="false">Build vs Runtime</button>
+<button type="button" data-x="reviewability" data-y="bugPrevention" aria-pressed="false">Reviewability vs Safety</button>
+<button type="button" data-x="supplyChain" data-y="testDeterminism" aria-pressed="false">Supply Chain vs Tests</button>
+</div>
+<div class="compare-axes">
+<label>
+<span>X axis</span>
+<select id="compare-x" aria-label="Horizontal axis"></select>
+</label>
+<label>
+<span>Y axis</span>
+<select id="compare-y" aria-label="Vertical axis"></select>
+</label>
+</div>
+</div>
+<div class="compare-stage">
+<svg class="compare-svg" id="compare-svg" viewBox="0 0 640 420" role="img" aria-label="Interactive scatter chart comparing programming languages"></svg>
+</div>
+<div class="compare-detail" id="compare-detail" aria-live="polite">
+<p class="compare-hint">Select a language on the chart to inspect its scores.</p>
+</div>
+</div>
+:::::::
+
+::::::: {#get-started .start}
+:::::: start-lead
 <p class="kicker">Get started</p>
 
-## Run your first verified program
+## Install Strat
 
 ``` {.sh .command}
 curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh
 ```
 
-`install.sh` downloads the latest release, verifies the archive against
-`SHA256SUMS`, and installs `~/.strat/bin/strat` for Linux on x86-64 and macOS on
-ARM64. Programs compile with `clang` or `cc` and prove with Z3 5.3.3.
+`install.sh` verifies the release archive against `SHA256SUMS` and installs
+`~/.strat/bin/strat` for Linux (x86-64) and macOS (ARM64). Requires `clang` or
+`cc` and Z3 5.3.3.
 
 ``` {.sh .commands}
 strat new hello
@@ -399,13 +434,10 @@ cd hello
 strat run
 ```
 
-Strat is pre-1.0. The language and standard library still change between
-releases, which ship often.
+[Read the guide](/guide.html){.button} [View on GitHub](https://github.com/skylerberg/strat){.button .secondary}
+::::::
 
-[Read the guide](/guide.html){.button} [Read the goals](https://github.com/skylerberg/strat/blob/main/GOALS.md){.button .secondary}
-:::::
-
-::::: start-preview
+:::::: start-preview
 :::: {.file file="hello/strat.toml"}
 ```toml
 [package]
@@ -424,5 +456,5 @@ fn main(arguments: List[String]) -> ExitCode
 }
 ```
 ::::
-:::::
 ::::::
+:::::::
