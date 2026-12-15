@@ -15,26 +15,24 @@ capability isolation, and contracts before a binary runs.
 <p class="case-lead">Bound external calls in the signature. A loop that queries on every iteration violates <code>cost calls(Sql) &lt;= 1</code> and fails to compile.</p>
 
 ::::: bug-grid
-:::: {.file .file-rejected file="orders.strat" status="Rejected"}
+:::: {.file .file-rejected file="friends.strat" status="Rejected"}
 ``` {.strat .rejected}
-fn sum_order_totals(order_count: UInt64) -> UInt64
+fn get_friends() -> List[Friend]
   uses Sql
   cost calls(Sql) <= 1
 {
-  var total: UInt64 = 0
-  var id: UInt64 = 0
-  while id < order_count {
-    total = total.wrapping_add(Sql.order_total(id))
-    id += 1
+  var friends = Sql.get_friends()
+  for friend in mut friends {
+    friend.profile = Sql.get_profile(friend.id)
   }
-  total
+  friends
 }
 ```
 ::::
 
 <pre class="terminal"><code><span class="prompt">strat check</span>
 <span class="message"><span class="error">error[prover.cost]</span>: cannot prove cost bound: cost may exceed `cost calls(Sql) &lt;= 1` at return</span>
-<span class="gutter"> --&gt;</span> orders.strat:3:3
+<span class="gutter"> --&gt;</span> friends.strat:3:3
 <span class="gutter">  |</span>
 <span class="gutter">3 |</span>   cost calls(Sql) &lt;= 1
 <span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^</span></code></pre>
@@ -76,25 +74,23 @@ fn average(total: Int64, count: Int64) -> Int64 {
 <p class="case-lead">Loops and recursion prove termination by default. Any loop that might not terminate must declare <code>uses RunForever</code>, so accidental infinite loops fail at compile time.</p>
 
 ::::: bug-grid
-:::: {.file .file-rejected file="drain.strat" status="Rejected"}
+:::: {.file .file-rejected file="jobs.strat" status="Rejected"}
 ``` {.strat .rejected}
-fn drain(limit: UInt64) -> UInt64 {
-  var remaining = limit
-  while remaining != 0 {
-    remaining = remaining / 2 + 1
+fn poll_job(id: Int64)
+  uses Jobs
+{
+  while !Jobs.is_done(id) {
   }
-  remaining
 }
 ```
 ::::
 
 <pre class="terminal"><code><span class="prompt">strat check</span>
 <span class="message"><span class="error">error[capabilities.not_available]</span>: loop without a `decreases` clause uses `RunForever`, which is not available here; add `uses RunForever`, or add a `decreases` clause</span>
-<span class="gutter"> --&gt;</span> drain.strat:3:3
+<span class="gutter"> --&gt;</span> jobs.strat:4:3
 <span class="gutter">  |</span>
-<span class="gutter">3 |</span>   while remaining != 0 {
-<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^</span>
-<span class="gutter">4 |</span>     remaining = remaining / 2 + 1
+<span class="gutter">4 |</span>   while !Jobs.is_done(id) {
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^^^</span>
 <span class="gutter">5 |</span>   }
 <span class="gutter">  |</span>   <span class="caret">^</span></code></pre>
 :::::
@@ -142,27 +138,25 @@ fn render(name: String) -> String
 ::::: bug-grid
 :::: {.file .file-rejected file="billing.strat" status="Rejected"}
 ``` {.strat .rejected}
-fn withdraw(balance: Int64, amount: Int64) -> Int64
-  requires balance >= 0 && amount >= 0 && amount <= balance
+fn debit(balance: UInt64, amount: UInt64) -> UInt64
+  requires amount <= balance
   ensures result == balance - amount
 {
   balance - amount
 }
 
-fn charge(balance: Int64, total: Int64) -> Int64
-  requires balance >= 0 && total >= 0
-{
-  withdraw(balance, amount: total)
+fn charge(balance: UInt64, total: UInt64) -> UInt64 {
+  debit(balance, amount: total)
 }
 ```
 ::::
 
 <pre class="terminal"><code><span class="prompt">strat check</span>
-<span class="message"><span class="error">error[prover.requires]</span>: precondition `balance &gt;= 0 &amp;&amp; amount &gt;= 0 &amp;&amp; amount &lt;= balance` may not hold for this call to `withdraw`</span>
-<span class="gutter"> --&gt;</span> billing.strat:11:3
+<span class="message"><span class="error">error[prover.requires]</span>: precondition `amount &lt;= balance` may not hold for this call to `debit`</span>
+<span class="gutter"> --&gt;</span> billing.strat:9:3
 <span class="gutter">  |</span>
-<span class="gutter">11 |</span>   withdraw(balance, amount: total)
-<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
+<span class="gutter">9 |</span>   debit(balance, amount: total)
+<span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^^^^^^^^^^^</span></code></pre>
 :::::
 ::::::
 :::::::
@@ -214,36 +208,35 @@ results and re-runs only tests reachable from your edit.
 :::: {.tab-panel #dev-test-cache}
 ### Cached Deterministic Tests
 
-::: {.file .file-verified file="stamp.strat" status="Cached"}
+::: {.file .file-verified file="backup.strat" status="Cached"}
 ```strat
 use standard.files
-use standard.time
 
-fn write_stamp(name: String) -> Result[Unit, SystemError]
-  uses FileWrite, Clock
+fn backup(path: files.Path) -> Result[Unit, SystemError]
+  uses FileRead, FileWrite
 {
-  let body = "${Clock.now().unix_seconds()}"
-  FileWrite.write_text(files.Path.new(name), contents: body)
+  let text = FileRead.read_text(path)?
+  let dest = files.Path.new("backup.txt")
+  FileWrite.write_text(dest, contents: text)
 }
 
-test "write_stamp runs in memory and caches until code changes" {
+test "backup copies a file in memory" {
+  let source = files.Path.new("notes.txt")
   var disk = files.MemoryFiles.new()
-  let clock = time.FixedClock(
-    time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000),
-  )
-  let written = provide mut disk, clock {
-    write_stamp("stamp.txt")
+    .with_text(source, contents: "hello")
+  provide mut disk {
+    assert backup(source) == Ok(Unit)
   }
-  assert written == Ok(Unit)
-  assert disk.text(files.Path.new("stamp.txt")) == Some("1700000000")
+  let saved = disk.text(files.Path.new("backup.txt"))
+  assert saved == Some("hello")
 }
 ```
 :::
 
 <pre class="terminal"><code><span class="prompt">strat test</span>
-<span class="pass">pass</span> stamp.test "write_stamp runs in memory and caches until code changes" (150µs)
+<span class="pass">pass</span> backup.test "backup copies a file in memory" (121µs)
 <span class="prompt">strat test</span>
-<span class="stored">cached</span> stamp.test "write_stamp runs in memory and caches until code changes" (0µs)</code></pre>
+<span class="stored">cached</span> backup.test "backup copies a file in memory" (0µs)</code></pre>
 ::::
 :::::
 ::::::
@@ -264,24 +257,22 @@ loops emit direct memory loads without guard branches.
 ::::::
 
 :::::: section-demo
-:::: {.file .file-verified file="max_value.strat" status="Checks Erased"}
+:::: {.file .file-verified file="max.strat" status="Checks Erased"}
 ```strat
-fn max_value(values: List[Int64]) -> Int64
+fn max(values: List[Int64]) -> Int64
   requires !values.is_empty()
 {
   var best = values[0]
-  var index: UInt64 = 1
-  while index < values.length() {
-    if values[index] > best {
-      best = values[index]
+  for i in 1..values.length() {
+    if values[i] > best {
+      best = values[i]
     }
-    index += 1
   }
   best
 }
 
-test "max_value proves every index in bounds" {
-  assert max_value([3, 9, 2, 7]) == 9
+test "max proves every index in bounds" {
+  assert max([3, 9, 2, 7]) == 9
 }
 ```
 ::::
@@ -290,9 +281,9 @@ test "max_value proves every index in bounds" {
 <span class="proof-heading">Erased in release build</span>
 <ul>
 <li>No bounds check on <code>values[0]</code></li>
-<li>No bounds check on <code>values[index]</code></li>
-<li>No overflow check on <code>index += 1</code></li>
+<li>No bounds check on <code>values[i]</code></li>
 <li>No garbage collector pauses</li>
+<li>No lifetime annotations</li>
 </ul>
 </div>
 
@@ -334,19 +325,21 @@ token = []
 
 :::: {.file .file-verified file="parser/interface.strat" status="Public Boundary"}
 ``` {.strat .signature}
-public type ParseDiagnostic(span: Span, message: String)
+public type ParseError(span: Span, message: String)
 
-public type ParsedSource =
+public type ParseResult =
   | Parsed(file: syntax.File)
-  | Rejected(diagnostics: List[ParseDiagnostic])
-    invariant !diagnostics.is_empty()
+  | Rejected(errors: List[ParseError])
+    invariant !errors.is_empty()
 
-public fn parse_source(input: String) -> ParsedSource
+public fn parse(input: String) -> ParseResult
   ensures match result {
     Parsed(_) => true
-    Rejected(diagnostics) =>
-      diagnostics.is_sorted_by_start()
-        && diagnostics.all(fn(item) { item.span.stop <= input.length() })
+    Rejected(errors) =>
+      errors.is_sorted_by_start()
+        && errors.all(fn(err) {
+          err.span.stop <= input.length()
+        })
   }
   cost time O(input.length())
 ```
@@ -357,7 +350,7 @@ public fn parse_source(input: String) -> ParsedSource
 <dl class="guarantee-list">
 <div>
 <dt>No <code>uses</code> clause</dt>
-<dd>Pure, terminating, and panic-free. Calling <code>parse_source</code> cannot hang, crash, or perform I/O.</dd>
+<dd>Pure, terminating, and panic-free. Calling <code>parse</code> cannot hang, crash, or perform I/O.</dd>
 </div>
 <div>
 <dt><code>lexer = []</code>, <code>syntax = []</code>, <code>token = []</code></dt>
@@ -369,7 +362,7 @@ public fn parse_source(input: String) -> ParsedSource
 </div>
 <div>
 <dt><code>Parsed | Rejected</code> &amp; <code>ensures</code></dt>
-<dd>Every failure returns at least one diagnostic, sorted by source offset with every span within <code>input</code>.</dd>
+<dd>Every failure returns at least one error, sorted by source offset with every span within <code>input</code>.</dd>
 </div>
 </dl>
 :::::
