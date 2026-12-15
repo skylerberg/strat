@@ -1199,6 +1199,7 @@ let clean_proofs_sql: String =
   LEFT JOIN dependent_of_stale stale
     ON stale.package_id = declaration.package_id AND stale.def_id = declaration.def_id
   WHERE declaration.package_id IN (SELECT id FROM requested_package)
+    AND declaration.def_id IN (SELECT c0 FROM strat_rows(?4))
     AND (declaration.dirty_from_pass IS NULL OR declaration.dirty_from_pass > ?2)
     AND stale.def_id IS NULL
   ORDER BY declaration.def_id ASC
@@ -1343,21 +1344,22 @@ fn clear_selection() -> Result[Unit, sqlite.Error]
   Ok(Unit)
 }
 
-public fn Store.list_clean_proofs(
+public fn Store.list_clean_proofs_for_ids(
   mut self,
   package_ids: List[UInt64],
+  definition_ids: List[names.DefinitionId],
 ) -> Result[List[StageBlob], sqlite.Error]
   uses RunForever
 {
-  if package_ids.is_empty() {
+  if package_ids.is_empty() || definition_ids.is_empty() {
     return Ok([])
   }
   provide mut self.database {
-    load_proofs(package_ids)
+    load_proofs(package_ids, definition_ids)
   }
 }
 
-fn load_proofs(package_ids: List[UInt64]) -> Result[List[StageBlob], sqlite.Error]
+fn load_proofs(package_ids: List[UInt64], definition_ids: List[names.DefinitionId]) -> Result[List[StageBlob], sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
 {
@@ -1365,6 +1367,7 @@ fn load_proofs(package_ids: List[UInt64]) -> Result[List[StageBlob], sqlite.Erro
     package_ids_value(package_ids),
     sqlite.Value.Integer(value: Stage.Prove.code()),
     sqlite.Value.Integer(value: Stage.Mir.code()),
+    definition_ids_value(definition_ids),
   ])
 }
 
@@ -2262,11 +2265,11 @@ fn load_modules(modules: Map[UInt64, List[String]]) -> Result[DeclaredBundle, sq
 
 fn declaration_links_sql(column: String, prerequisite: String = "NULL") -> String {
   """
-  SELECT d.def_id, d.${column}, NULL, 0
+  SELECT d.def_id, d.${column}, NULL, NULL
   FROM active_package_ids ap CROSS JOIN declaration d ON d.package_id = ap.id
   WHERE d.${column} IS NOT NULL
   UNION ALL
-  SELECT d.${column}, d.def_id, ${prerequisite}, 0
+  SELECT d.${column}, d.def_id, ${prerequisite}, NULL
   FROM active_package_ids ap CROSS JOIN declaration d ON d.package_id = ap.id
   WHERE d.${column} IS NOT NULL
   """
@@ -2275,10 +2278,14 @@ fn declaration_links_sql(column: String, prerequisite: String = "NULL") -> Strin
 let declaration_edges_sql: String =
   """
   WITH active_package_ids(id) AS (SELECT DISTINCT c0 FROM strat_rows(?2))
-  SELECT edge.dependent_def_id, edge.target_def_id, NULL, (edge.depth & ${depth_interface_bit}) = 0
-  FROM active_package_ids ap
-  CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = ap.id
-  WHERE (edge.depth & ?1) != 0 AND (edge.depth & ~${depth_lookup_bits}) != 0
+  SELECT edge.dependent_def_id,
+         CAST(group_concat(edge.target_def_id, '') FILTER (WHERE (edge.depth & ${depth_interface_bit}) != 0) AS BLOB),
+         NULL,
+         CAST(group_concat(edge.target_def_id, '') FILTER (WHERE (edge.depth & ${depth_interface_bit}) = 0) AS BLOB)
+  FROM declaration_dependency edge
+  WHERE edge.dependent_package_id IN (SELECT id FROM active_package_ids)
+    AND (edge.depth & ?1) != 0 AND (edge.depth & ~${depth_lookup_bits}) != 0
+  GROUP BY edge.dependent_package_id, edge.dependent_def_id
   UNION ALL
   ${declaration_links_sql("container_id")}
   UNION ALL
@@ -2288,7 +2295,7 @@ let declaration_edges_sql: String =
   UNION ALL
   ${declaration_links_sql("impl_trait_id", prerequisite: "CASE WHEN d.impl_is_system = 0 THEN d.impl_for_type_id END")}
   UNION ALL
-  SELECT impl.def_id, sibling.def_id, NULL, 0
+  SELECT impl.def_id, sibling.def_id, NULL, NULL
   FROM active_package_ids ap
   CROSS JOIN declaration impl ON impl.package_id = ap.id
   CROSS JOIN declaration sibling
@@ -2298,13 +2305,13 @@ let declaration_edges_sql: String =
   WHERE impl.kind = 9 AND sibling.def_id != impl.def_id
   """
 
-type DeclarationTarget(
-  id: names.DefinitionId,
+type DeclarationTargets(
+  interfaces: List[names.DefinitionId],
   prerequisite: Option[names.DefinitionId],
-  requires_body: Bool,
+  bodies: List[names.DefinitionId],
 )
 
-public opaque type DeclarationGraph(successors: Map[names.DefinitionId, List[DeclarationTarget]])
+public opaque type DeclarationGraph(successors: Map[names.DefinitionId, List[DeclarationTargets]])
 
 public fn DeclarationGraph.closure(
   self,
@@ -2326,14 +2333,20 @@ public fn DeclarationGraph.closure(
     cursor += 1
     if self.successors.get(id) is Some(targets) {
       for target in targets {
-        if target.requires_body && !includes_body_edges {
-          continue
-        }
         if target.prerequisite is Some(required) && !reached.contains(required) {
           continue
         }
-        if mut reached.insert_new(target.id) {
-          mut ids.push(target.id)
+        for successor in target.interfaces {
+          if mut reached.insert_new(successor) {
+            mut ids.push(successor)
+          }
+        }
+        if includes_body_edges {
+          for successor in target.bodies {
+            if mut reached.insert_new(successor) {
+              mut ids.push(successor)
+            }
+          }
         }
       }
     }
@@ -2377,12 +2390,22 @@ fn Store.read_declaration_graph(
   provide mut self.database { load_graph(active_package_ids, followed_depth_bits) }
 }
 
-fn read_link(row: sqlite.Row) -> Result[(names.DefinitionId, DeclarationTarget), sqlite.Error] {
+fn read_targets(row: sqlite.Row, column: UInt64) -> Result[List[names.DefinitionId], sqlite.Error] {
+  let Some(bytes) = row_optional_blob(row, column)? else { return Ok([]) }
+  var ids: List[names.DefinitionId] = List.with_capacity(bytes.length() / identifier_bytes)
+  for chunk in bytes.chunks(identifier_bytes) {
+    let high, low = decode_id_pair(chunk)?
+    mut ids.push(names.DefinitionId(high, low))
+  }
+  Ok(own ids)
+}
+
+fn read_link(row: sqlite.Row) -> Result[(names.DefinitionId, DeclarationTargets), sqlite.Error] {
   let source = row_definition_id(row, column: 0)?
-  let id = row_definition_id(row, column: 1)?
+  let interfaces = read_targets(row, column: 1)?
   let prerequisite = row_optional_definition_id(row, column: 2)?
-  let requires_body = row_int64(row, column: 3)? != 0
-  Ok((source, DeclarationTarget(id, prerequisite, requires_body)))
+  let bodies = read_targets(row, column: 3)?
+  Ok((source, DeclarationTargets(own interfaces, prerequisite, own bodies)))
 }
 
 fn load_graph(active_package_ids: List[UInt64], followed_depth_bits: UInt64) -> Result[DeclarationGraph, sqlite.Error]
@@ -2393,10 +2416,10 @@ fn load_graph(active_package_ids: List[UInt64], followed_depth_bits: UInt64) -> 
     declaration_edges_sql,
     [sqlite.Value.Integer(value: followed_depth_bits.to_signed_bits()), package_ids_value(active_package_ids)],
   )?
-  var successors: Map[names.DefinitionId, List[DeclarationTarget]] = [:]
+  var successors: Map[names.DefinitionId, List[DeclarationTargets]] = [:]
   for edge in own edges {
     let source, target = own edge
-    mut successors.get_or_insert(source, default: []).push(target)
+    mut successors.get_or_insert(source, default: []).push(own target)
   }
   Ok(DeclarationGraph(own successors))
 }
