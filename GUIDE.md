@@ -131,12 +131,16 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
   holes.
 
-A top-level `let` declares a compile-time constant with an explicit type.
-Initializers can use control flow, local bindings and lambdas. They must
-terminate without capabilities. The resulting value cannot contain a
-function, a handle or shared mutable state. A constant cannot depend on
-itself. `strat check` evaluates constants for proofs. A value that depends
-on the runtime hash seed is initialized at program startup.
+A top-level `let` declares a constant with an explicit type. Initializers
+can use control flow, local bindings and lambdas. They must terminate
+without capabilities. A constant cannot depend on itself or contain a
+handle or shared mutable state.
+
+The compiler evaluates constants for proofs and emits known values as
+static data. A constant initializes at program startup if its value contains
+a function, depends on the runtime hash seed or exceeds the evaluation
+step limit. Arithmetic errors during evaluation are compile-time errors.
+An `assert` with `by evaluation` must still finish within the step limit.
 
 Array lengths and other type-level counts are needed before function bodies
 are checked. They can use `UInt64` constants computed from integer literals,
