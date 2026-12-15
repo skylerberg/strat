@@ -636,6 +636,12 @@ variant. All members must belong to the same sum with the same type
 arguments. Order and repeated members do not affect the type. A match on
 a union needs to cover only its members. The union shares the sum's layout.
 
+A variant union uses its sum's impl of a trait, as long as no method of
+that impl takes a `mut Self` or returns `Self`. So a union can be compared,
+ordered, hashed, used as a map key, and encoded whenever its sum can. A
+derived `binary.Decodable` or `Deserialize` decodes a union field as its sum
+and rejects any other variant.
+
 An immutable local or read parameter can expose variant fields and methods
 after an `is` test. The other branch excludes the variant when the pattern
 matches every payload of that variant. If one branch returns, the other
