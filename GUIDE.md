@@ -1261,7 +1261,7 @@ fixtures = []
   test file. When a package appears in both tables, tests receive the union
   of the grants. In this example, only tests can use `fixtures` or call
   `geometry` functions that use `FileRead`. `strat-lint` reports regular
-  dependencies used only by tests.
+  dependencies and granted capabilities that only tests use.
 - **Dependency cycles:** packages can depend on each other. Each package
   still needs a direct dependency and its own grants for each package it
   uses. A package cannot list itself as a dependency. The `dependency-cycle`
@@ -1570,11 +1570,14 @@ order.
 
 A derived `binary.Decodable` or `serialization.Deserialize` checks each
 `invariant` of its type on the decoded fields before it constructs the value,
-and fails with an error when an invariant does not hold. The invariant reads a
-field by its name or as `self.field`. A sum type's invariant is a `match self`
-whose arms name a variant and bind its fields. An invariant that reads `self`
-itself, or that only a specification can evaluate, requires an explicit
-implementation that checks it.
+and fails with an error (`binary.DecodeError.InvalidValue` or a
+`serialization.Error` at the value's path) when an invariant does not hold.
+The check runs each invariant as code, so an invariant that calls a `proof fn`,
+quantifies over a type, or may overflow at runtime fails to check at the
+invariant. A record's invariant reads a field bare or as `self.field`, and a
+sum's invariant uses `match self` over variant patterns (including guards and
+multiple arms per variant). Any other use of `self`, or a decoder that checks
+more than the invariants state, requires an explicit `impl`.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
