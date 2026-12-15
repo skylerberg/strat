@@ -149,10 +149,31 @@ type ActiveLoop(
   entry_ledger: CostLedger,
   entry_potential: logic.Term,
   changed_locals: List[core.Local],
+  amortized_locals: List[core.Local],
   preserved_locals: List[PreservedLocal],
   body_depth: ScopeDepth,
   step: LoopStep,
 )
+
+fn tracked_amortized_locals(
+  body_spec: BodySpec,
+  active_loop: Option[ActiveLoop],
+) -> List[core.Local] {
+  var tracked: List[core.Local] = []
+  if body_spec.returns.return_costs().any(fn(cost) { cost.clause.is_amortized }) {
+    for param in body_spec.returns.mut_params() {
+      mut tracked.push(param.copy())
+    }
+  }
+  if active_loop is Some(loop_state) {
+    for local in loop_state.amortized_locals {
+      if !tracked.contains(local) {
+        mut tracked.push(local.copy())
+      }
+    }
+  }
+  tracked
+}
 
 type LoopStep =
   | NoStep
@@ -529,6 +550,7 @@ fn check_return_obligations(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, return_value: Option[encoding.TypedTerm], return_origin: core.Origin,
+  active_loop: Option[ActiveLoop] = None,
 )
   uses Panic, RunForever
 {
@@ -590,6 +612,19 @@ fn check_return_obligations(
         }
         for local in matching_dirty {
           settle_dirty_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, local: local)
+        }
+      }
+      if active_loop is Some(loop_state) && !loop_state.amortized_locals.is_empty() {
+        for local in loop_state.amortized_locals {
+          if !(is_amortized_return && mut_params.contains(local)) {
+            if post_valuation.read_local(local) is Some(bound) {
+              let ret_pot = eval_potential(
+                mut symbols, mut axioms, mut path, model, scope: body_spec.scope,
+                value_type: bound.value_type, term: bound.term,
+              )
+              charge_potential_delta(mut symbols, mut path, before: logic.zero_term(), after: ret_pot)
+            }
+          }
         }
       }
       for cost_entry in costs {
@@ -812,15 +847,19 @@ fn push_pattern_open_vars(lexical: mut LexicalScope, pattern: core.Pattern, bind
 }
 
 fn join_typed_branches(
-  symbols: mut SymbolTable, path: mut Path, condition: logic.Term,
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, scope: TypeScope,
+  condition: logic.Term,
   then_path: own Path, then_value: own Option[encoding.TypedTerm],
   else_path: own Path, else_value: own Option[encoding.TypedTerm], result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
-  let then_live = then_path.is_live()
-  let else_live = else_path.is_live()
-  let both_valid = match then_path.view_store(), else_path.view_store(), then_value, else_value {
+  var aligned_then = own then_path
+  var aligned_else = own else_path
+  align_dirty_potentials(mut symbols, mut axioms, then_path: mut aligned_then, else_path: mut aligned_else, model: model, scope: scope)
+  let then_live = aligned_then.is_live()
+  let else_live = aligned_else.is_live()
+  let both_valid = match aligned_then.view_store(), aligned_else.view_store(), then_value, else_value {
     Some(then_store), Some(else_store), Some(then_typed), Some(else_typed) => {
       let resolved = types.erase_views(result_type)
       then_store.is_known_valid(symbols.arena, value_type: resolved, term: then_typed.term)
@@ -828,7 +867,7 @@ fn join_typed_branches(
     }
     _, _, _, _ => false
   }
-  mut path.join_branches(mut symbols, condition, then_path: own then_path, else_path: own else_path)
+  mut path.join_branches(mut symbols, condition, then_path: own aligned_then, else_path: own aligned_else)
   if !path.is_live() {
     return None
   }
@@ -1333,21 +1372,13 @@ fn verify_fork(
     return
   }
   var branch_changed_places: List[List[ChangedPlace]] = List.with_capacity(branches.length())
-  var branch_changed_locals: List[Set[core.Local]] = List.with_capacity(branches.length())
   var branch_may_returns: List[Bool] = List.with_capacity(branches.length())
   var any_branch_may_return = false
   for branch_index in 0..branches.length() {
     let branch = branches[branch_index]
     let task = mir.Task.Branch(branch: mir.BranchId(fork, index: branch_index))
-    let changed_places = body_spec.writes_for(task, branch).places
-    var changed_locals: Set[core.Local] = Set.with_capacity(changed_places.length())
-    for place in changed_places {
-      if place.root is Local(local, ..) {
-        mut changed_locals.insert(local.copy())
-      }
-    }
-    mut branch_changed_places.push(own changed_places)
-    mut branch_changed_locals.push(own changed_locals)
+    let writes = body_spec.writes_for(task, branch)
+    mut branch_changed_places.push(writes.evaluate(mut symbols.arena, pre_store.valuation))
     let may_ret = statement_may_return(branch)
     mut branch_may_returns.push(may_ret)
     if may_ret {
@@ -1361,7 +1392,7 @@ fn verify_fork(
       for other_index in 0..branches.length() {
         if other_index != dry_index {
           for place in branch_changed_places[other_index] {
-            havoc_static_place(mut symbols, mut axioms, mut dry_path, model, scope: body_spec.scope, allowed: allowed, place: place)
+            apply_region_write(mut symbols, mut axioms, mut dry_path, model, scope: body_spec.scope, allowed: allowed, place: place)
           }
         }
       }
@@ -1393,7 +1424,7 @@ fn verify_fork(
     for other_index in 0..branches.length() {
       if other_index != branch_index {
         for place in branch_changed_places[other_index] {
-          havoc_static_place(mut symbols, mut axioms, mut branch_path, model, scope: body_spec.scope, allowed: allowed, place: place)
+          apply_region_write(mut symbols, mut axioms, mut branch_path, model, scope: body_spec.scope, allowed: allowed, place: place)
         }
       }
     }
@@ -1430,7 +1461,7 @@ fn verify_fork(
   for branch_index in 0..branch_valuations.length() {
     for key, bound in branch_valuations[branch_index].bindings {
       let is_own_change = match key {
-        Program(local) => branch_changed_locals[branch_index].contains(local) || pre_store.valuation.read_local(local) is None
+        Program(local) => pre_store.valuation.read_local(local) is None
         GhostSlot(_) => match pre_store.valuation.read(key) {
           Some(prior) => prior.term != bound.term
           None => true
@@ -1458,6 +1489,11 @@ fn verify_fork(
     }
   }
   mut path.set_valuation(own merged_valuation)
+  for index, post in branch_valuations.enumerate() {
+    for place in branch_changed_places[index] {
+      apply_region_write(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, place, branch: Some(post))
+    }
+  }
   mut path.set_ledger(own merged_ledger)
   charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: None)
   for noted_key, noted_val in accumulated_noted {
@@ -1686,8 +1722,10 @@ fn record_written_place_potential(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
   path: mut Path,
+  lexical: LexicalScope,
   model: ProgramModel,
   body_spec: BodySpec,
+  active_loop: Option[ActiveLoop],
   place: EvaluatedPlace,
   before_root: encoding.TypedTerm,
   rhs: encoding.TypedTerm,
@@ -1704,7 +1742,7 @@ fn record_written_place_potential(
     mut path.clear_dirty_potential(local)
     return
   }
-  if !(place.projections[0] is Field(..)) {
+  let Field(field: first_field, ..) = place.projections[0] else {
     return
   }
   let rhs_pot = if body_spec.is_erased || !has_composing_ancestor(
@@ -1715,15 +1753,36 @@ fn record_written_place_potential(
     eval_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, value_type: rhs.value_type, term: rhs.term)
   }
   let prefix_len = place.projections.length() - 1
-  let root_tracks_field = prefix_len == 0
-    || potential_composes_fields(
+  let root_tracks_field = if prefix_len == 0 {
+    potential_mentions_field(
+      model, scope: body_spec.scope, root_type: before_root.value_type, field: first_field,
+    )
+  } else {
+    potential_composes_fields(
       model, scope: body_spec.scope, root_type: before_root.value_type,
       projections: place.projections[..prefix_len].copy(),
     )
+  }
   if root_tracks_field {
-    let is_amortized_param = body_spec.returns.return_costs().any(fn(cost) { cost.clause.is_amortized })
-      && body_spec.returns.mut_params().contains(local)
-    if is_amortized_param {
+    let tracked = tracked_amortized_locals(body_spec, active_loop)
+    let is_amortized_tracked = if tracked.contains(local) {
+      true
+    } else {
+      let borrowed = resolve_borrowed_place(
+        model, scope: body_spec.scope, lexical: lexical,
+        place: EvaluatedPlace(root: place.root.copy(), projections: []),
+      )
+      borrowed.root is Local(local: borrowed_local, value_type: borrowed_type, ..)
+        && tracked.contains(borrowed_local)
+        && (borrowed.projections.is_empty()
+          || potential_composes_fields(
+            model,
+            scope: body_spec.scope,
+            root_type: substitute_type(body_spec.scope, model.interface_table, borrowed_type),
+            projections: borrowed.projections,
+          ))
+    }
+    if is_amortized_tracked {
       return
     }
     let root_declares_potential = match types.strip_view(before_root.value_type) {
@@ -1758,11 +1817,19 @@ fn record_written_place_potential(
     }
     before_current = read_projection(mut symbols, base: before_current, projection: place.projections[position])
     after_current = read_projection(mut symbols, base: after_current, projection: place.projections[position])
-    let sub_tracks = position + 1 == prefix_len
-      || potential_composes_fields(
+    let sub_tracks = if position + 1 == prefix_len {
+      match place.projections[prefix_len] {
+        Field(field: written_field, ..) => potential_mentions_field(
+          model, scope: body_spec.scope, root_type: before_current.value_type, field: written_field,
+        )
+        _ => true
+      }
+    } else {
+      potential_composes_fields(
         model, scope: body_spec.scope, root_type: before_current.value_type,
         projections: place.projections[position + 1..prefix_len].copy(),
       )
+    }
     if sub_tracks {
       let pot_before = eval_potential(
         mut symbols, mut axioms, mut path, model, scope: body_spec.scope,
@@ -1852,6 +1919,7 @@ fn verify_let_statement(
       mut else_path.assume(negate_condition(mut symbols.arena, matched_cond))
       var else_lexical = LexicalScope(bindings: lexical.bindings.copy())
       let _ = verify_block(mut symbols, mut axioms, mut else_path, mut else_lexical, model, allowed, body_spec, active_loop, block: else_block)
+      align_dirty_potentials(mut symbols, mut axioms, then_path: mut match_path, else_path: mut else_path, model: model, scope: body_spec.scope)
       mut path.join_branches(mut symbols, condition: matched_cond, then_path: own match_path, else_path: own else_path)
     }
     None => {
@@ -1917,7 +1985,7 @@ fn verify_statement(
       }
       write_evaluated_place(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, place: accessed.evaluated, new_value: rhs.term)
       if own before_root_opt is Some(before_root) {
-        record_written_place_potential(mut symbols, mut axioms, mut path, model, body_spec, place: accessed.evaluated, before_root: before_root, rhs: rhs)
+        record_written_place_potential(mut symbols, mut axioms, mut path, lexical, model, body_spec, active_loop, place: accessed.evaluated, before_root: before_root, rhs: rhs)
       }
     }
     CompoundAssign(target, operand, bound, value) => {
@@ -1947,22 +2015,22 @@ fn verify_statement(
         }
         write_evaluated_place(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, place: accessed.evaluated, new_value: rhs.term)
         if own before_root_opt is Some(before_root) {
-          record_written_place_potential(mut symbols, mut axioms, mut path, model, body_spec, place: accessed.evaluated, before_root: before_root, rhs: rhs)
+          record_written_place_potential(mut symbols, mut axioms, mut path, lexical, model, body_spec, active_loop, place: accessed.evaluated, before_root: before_root, rhs: rhs)
         }
       }
     }
     While(condition, clauses, body) => verify_while_loop(
-      mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec,
+      mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop,
       statement, clauses: clauses, condition: condition, body: body,
     )
     For(pattern, iteration, clauses, body, mode) => verify_for_loop(
-      mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec,
+      mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop,
       statement, clauses: clauses, schedule: mode, pattern: pattern, iteration: iteration, body: body,
     )
     Concurrent(statements) => verify_fork(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, fork: statement.id, origin: statement.origin, branches: statements)
     Proof(block) => {
       verify_erased(mut path, body_spec, verify: fn(inner_path, erased) modifies symbols, axioms, lexical {
-        let _ = verify_block(mut symbols, mut axioms, mut inner_path, mut lexical, model, AllowedCapabilities.none(), erased, None, block)
+        let _ = verify_block(mut symbols, mut axioms, mut inner_path, mut lexical, model, AllowedCapabilities.none(), erased, active_loop, block)
       })
     }
     Assert(condition, proof_method, ..) => match proof_method {
@@ -2134,6 +2202,7 @@ fn verify_connective(
           }
         }
       }
+      align_dirty_potentials(mut symbols, mut axioms, then_path: mut eval_path, else_path: mut skip_path, model: model, scope: body_spec.scope)
       mut path.join_branches(mut symbols, condition: eval_cond, then_path: own eval_path, else_path: own skip_path)
       if !path.is_live() {
         return None
@@ -2232,10 +2301,17 @@ fn verify_construct_expr(
       mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop,
       field.value, field.is_proof,
     )?
-    if path.tracks_costs && !field.is_proof && potential_composes_fields(
-      model, scope: body_spec.scope, root_type: result_type,
-      projections: [EvaluatedProjection.Field(field: field.field, value_type: value.value_type.copy())],
-    ) {
+    let composes_field = match variant {
+      Some(variant_index) => potential_composes_variant_field(
+        model, scope: body_spec.scope, root_type: result_type,
+        variant: variant_index, field: field.field,
+      )
+      None => potential_composes_fields(
+        model, scope: body_spec.scope, root_type: result_type,
+        projections: [EvaluatedProjection.Field(field: field.field, value_type: value.value_type.copy())],
+      )
+    }
+    if path.tracks_costs && !field.is_proof && composes_field {
       let credit = eval_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, value_type: value.value_type, term: value.term)
       fields_potential = logic.add(mut symbols.arena, left: fields_potential, right: credit)
     }
@@ -2425,7 +2501,7 @@ fn verify_guarded_arm(
     mut symbols, mut axioms, mut fail_path, mut fail_lexical, model, allowed, body_spec, active_loop,
     scrutinees, mut_targets, arms, arm_index: arm_index + 1, result_type: result_type.copy(),
   )
-  join_typed_branches(mut symbols, mut path, condition: guard_term, then_path: own taken_path, then_value: own taken_val, else_path: own fail_path, else_value: own fail_val, result_type: result_type)
+  join_typed_branches(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, condition: guard_term, then_path: own taken_path, then_value: own taken_val, else_path: own fail_path, else_value: own fail_val, result_type: result_type)
 }
 
 fn verify_match_arms(
@@ -2502,6 +2578,7 @@ fn verify_match_arms(
     )
     mut skip_path.assume(negate_condition(mut symbols.arena, branch_cond))
     if !guard_path.is_live() || guard is None {
+      align_dirty_potentials(mut symbols, mut axioms, then_path: mut guard_path, else_path: mut skip_path, model: model, scope: body_spec.scope)
       mut path.join_branches(mut symbols, condition: branch_cond, then_path: own guard_path, else_path: own skip_path)
       return verify_match_arms(
         mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop,
@@ -2520,6 +2597,7 @@ fn verify_match_arms(
     for local in pattern_locals {
       mut guard_path.set_slot(LocalKey.Program(local: local.copy()), value: pre_valuation.read_local(local))
     }
+    align_dirty_potentials(mut symbols, mut axioms, then_path: mut guard_path, else_path: mut skip_path, model: model, scope: body_spec.scope)
     mut path.join_branches(mut symbols, condition: branch_cond, then_path: own guard_path, else_path: own skip_path)
     let arm_taken_cond = bind_phi(
       mut symbols,
@@ -2558,7 +2636,7 @@ fn verify_match_arms(
       scrutinees, mut_targets, arms, arm_index: arm_index + 1, result_type: result_type.copy(),
     )
     return join_typed_branches(
-      mut symbols, mut path, condition: arm_taken_cond,
+      mut symbols, mut axioms, mut path, model, scope: body_spec.scope, condition: arm_taken_cond,
       then_path: own taken_path, then_value: own taken_val,
       else_path: own else_path, else_value: own else_val,
       result_type: result_type,
@@ -2581,7 +2659,7 @@ fn verify_match_arms(
     mut symbols, mut axioms, mut else_path, mut else_lexical, model, allowed, body_spec, active_loop,
     scrutinees, mut_targets, arms, arm_index: arm_index + 1, result_type: result_type.copy(),
   )
-  join_typed_branches(mut symbols, mut path, condition: branch_cond, then_path: own taken_path, then_value: own taken_val, else_path: own else_path, else_value: own else_val, result_type: result_type)
+  join_typed_branches(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, condition: branch_cond, then_path: own taken_path, then_value: own taken_val, else_path: own else_path, else_value: own else_val, result_type: result_type)
 }
 
 fn verify_if_branch(
@@ -2644,7 +2722,7 @@ fn verify_if_expr(
     mut symbols, mut axioms, mut else_path, mut else_lexical, model, allowed, body_spec, active_loop,
     block_opt: else_branch.copy(), result_type: result_type, end_point: else_end,
   )
-  join_typed_branches(mut symbols, mut path, condition: cond_term, then_path: own then_path, then_value: own then_val, else_path: own else_path, else_value: own else_val, result_type: result_type)
+  join_typed_branches(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, condition: cond_term, then_path: own then_path, then_value: own then_val, else_path: own else_path, else_value: own else_val, result_type: result_type)
 }
 
 fn verify_provide_expr(
@@ -2688,7 +2766,7 @@ fn verify_provide_expr(
     }
   }
   for mut_place in call_edges.list_mut_provided_places(implementations) {
-    havoc_static_place(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, place: changed_place(body_spec.scope, model.interface_table, mut_place))
+    apply_region_write(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, place: changed_place(body_spec.scope, model.interface_table, mut_place))
   }
   let provide_spec = body_spec.with_providers(own body_providers)
   verify_block(mut symbols, mut axioms, mut path, mut lexical, model, allowed: body_allowed, body_spec: provide_spec, active_loop: active_loop, block: body)
@@ -3150,7 +3228,11 @@ fn verify_expr(
         body_spec.scope.bounds,
         type_value: types.substitute(body_spec.scope.substitution, operand.value_type()),
       )
-      charge_copy(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, value_type: declared_copy_type, value: copied.term)
+      if is_constant_copy_operand(model, scope: body_spec.scope, operand: operand) {
+        charge_atomic_operation(mut symbols, mut path)
+      } else {
+        charge_copy(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, value_type: declared_copy_type, value: copied.term)
+      }
       Some(own copied)
     }
     FunctionValue(function, instantiation) => {
@@ -3407,7 +3489,7 @@ fn verify_expr(
         }
         None => Some(encoding.TypedTerm(value_type: types.unit_type(), term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
       }
-      check_return_obligations(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, return_value: ret_val, return_origin: expr.origin)
+      check_return_obligations(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, return_value: ret_val, return_origin: expr.origin, active_loop: active_loop)
       None
     }
     Break => {
@@ -3415,6 +3497,7 @@ fn verify_expr(
         var break_lexical = LexicalScope(bindings: lexical.bindings.copy())
         leave_iteration(mut symbols, mut axioms, mut path, mut break_lexical, model, allowed, body_spec, active_loop: loop_state)
       }
+      settle_all_dirty_potentials(mut symbols, mut axioms, mut path, model, scope: body_spec.scope)
       mut path.record_break(mut symbols.arena)
       None
     }

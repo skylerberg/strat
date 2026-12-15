@@ -307,6 +307,7 @@ fn check_loop_iteration_end(
   uses Panic, RunForever
 {
   if !path.is_live() { return }
+  settle_all_dirty_potentials(mut symbols, mut axioms, mut path, model, scope: body_spec.scope)
   check_preserved_local_invariants(mut symbols, mut axioms, mut path, model, allowed, body_spec, loop_origin: active_loop.origin, preserved_locals: active_loop.preserved_locals)
   verify_loop_clause_checks(mut symbols, mut axioms, mut path, model, body_spec, invariants: active_loop.invariants, decreases: active_loop.written_decreases, costs: active_loop.costs)
   check_loop_invariants(mut symbols, mut axioms, mut path, model, allowed, body_spec, invariants: active_loop.invariants, moment: diagnostics.Moment.AfterIteration)
@@ -344,7 +345,7 @@ fn havoc_loop_places_and_ghosts(
     let is_preserved_root = place.root is Local(local, ..)
       && place.projections.is_empty()
       && preserved_locals.any(fn(entry) { entry.local == local })
-    havoc_static_place(
+    apply_region_write(
       mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, place,
       assume_root_valid: !is_preserved_root,
     )
@@ -1003,6 +1004,8 @@ fn reset_and_charge_loop_summary(
   body_spec: BodySpec, entry_ledger: CostLedger, costs: List[core.Conditional[core.Cost]], spent_resources: List[core.Resource],
   loop_count: Option[logic.Term] = None, iter_bounds: UniformIterBounds = UniformIterBounds.empty(),
   is_exact_count: Bool = false, has_recursive_call: Bool = false, is_break_exit: Bool = false,
+  pre_loop_valuation: Valuation = Valuation.empty(), changed_locals: List[core.Local] = [],
+  enclosing_tracked_locals: List[core.Local] = [],
 )
   uses Panic, RunForever
 {
@@ -1018,6 +1021,8 @@ fn reset_and_charge_loop_summary(
     iter_upper_bounds: iter_bounds.concrete, iter_unit_upper_bounds: iter_bounds.units,
     iter_exact_deltas: iter_bounds.exact, is_exact_count: is_exact_count,
     has_recursive_call: has_recursive_call, is_break_exit: is_break_exit,
+    pre_loop_valuation: pre_loop_valuation, changed_locals: changed_locals,
+    enclosing_tracked_locals: enclosing_tracked_locals,
   )
 }
 
@@ -1029,6 +1034,8 @@ fn finalize_normal_exit_path(
   entry_ledger: CostLedger, saved_depth: ScopeDepth,
   body: core.Block, spent_resources: mut List[core.Resource],
   loop_count: Option[logic.Term], iter_bounds: UniformIterBounds,
+  pre_loop_valuation: Valuation, changed_locals: List[core.Local],
+  enclosing_tracked_locals: List[core.Local],
 )
   uses Panic, RunForever
 {
@@ -1051,6 +1058,8 @@ fn finalize_normal_exit_path(
     mut symbols, mut axioms, mut path, model, body_spec, entry_ledger,
     costs: split.costs, spent_resources: spent_resources, loop_count: exit_loop_count, iter_bounds: iter_bounds,
     is_exact_count: is_exact_count, has_recursive_call: has_recursive_call,
+    pre_loop_valuation: pre_loop_valuation, changed_locals: changed_locals,
+    enclosing_tracked_locals: enclosing_tracked_locals,
   )
   match loop_kind {
     WhileLoop(condition, ..) =>
@@ -1070,7 +1079,7 @@ fn finalize_normal_exit_path(
 fn verify_inductive_loop(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, loop_info: LoopInfo, loop_kind: LoopKind, body: core.Block,
+  body_spec: BodySpec, outer_loop: Option[ActiveLoop], loop_info: LoopInfo, loop_kind: LoopKind, body: core.Block,
 )
   uses Panic, RunForever
 {
@@ -1113,6 +1122,11 @@ fn verify_inductive_loop(
       HeaderState.CursorHeader(cursor_type: own cursor_type, element_type: own element_type, option_type: own option_type, entry_model: entry_model)
     }
   }
+  for footprint in loop_info.writes.places {
+    if footprint.root is Local(local, ..) {
+      settle_dirty_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, local: local)
+    }
+  }
   let (entry_valuation, entry_ledger) = match path.view_store() {
     Some(store) => (store.valuation.copy(), store.ledger.copy())
     None => return
@@ -1147,13 +1161,33 @@ fn verify_inductive_loop(
       )
     }
   }
-  let changed_places = loop_info.writes.places.filter(fn(place) {
-    place.root is Local(local, ..) && entry_valuation.read_local(local) is Some(_)
-  })
+  let changed_places = loop_info.writes.evaluate(mut symbols.arena, entry_valuation)
   mut path.set_valuation(own entry_valuation)
 
   let changed_ghosts = loop_info.writes.ghosts
   let changed_locals = collect_changed_locals(changed_places)
+  let has_amortized_cost = split.costs.any(fn(cost) { cost.clause.is_amortized })
+  let pre_loop_valuation = match path.view_store() {
+    Some(pre_loop_store) => pre_loop_store.valuation.copy()
+    None => return
+  }
+  let pre_loop_potential = if has_amortized_cost {
+    sum_valuation_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, valuation: pre_loop_valuation, locals: changed_locals)
+  } else {
+    logic.zero_term()
+  }
+  let enclosing_tracked_locals = tracked_amortized_locals(body_spec, outer_loop)
+  var loop_amortized_locals: List[core.Local] = match outer_loop {
+    Some(outer) => outer.amortized_locals.copy()
+    None => []
+  }
+  if has_amortized_cost {
+    for local in changed_locals {
+      if !loop_amortized_locals.contains(local) {
+        mut loop_amortized_locals.push(local.copy())
+      }
+    }
+  }
   var preserved_locals: List[PreservedLocal] = []
   let pre_loop_snapshot = match path.view_store() {
     Some(pre_loop_store) => Some((pre_loop_store.valuation.copy(), pre_loop_store.valid_terms.copy()))
@@ -1246,13 +1280,17 @@ fn verify_inductive_loop(
   let (step_count_opt, before_visited_opt) = setup_iteration_head(mut symbols, mut axioms, mut step_path, mut step_lexical, model, allowed, body_spec, loop_kind, header, mentions_visited: split.mentions_visited, is_exit: false, label: "visited.before")
   assume_loop_invariants(mut symbols, mut axioms, mut step_path, model, body_spec, invariants: split.invariants)
   let entry_valuation_opt = step_path.copy_valuation()
+  let head_potential = match entry_valuation_opt {
+    Some(head_valuation) if has_amortized_cost => sum_valuation_potential(mut symbols, mut axioms, mut step_path, model, scope: body_spec.scope, valuation: head_valuation, locals: changed_locals)
+    _ => logic.zero_term()
+  }
   if entry_valuation_opt is Some(head_valuation) && !split.costs.is_empty() {
-    assume_loop_head_costs(mut symbols, mut axioms, mut step_path, model, env: loop_spec_env(body_spec, head_valuation), costs: split.costs)
+    assume_loop_head_costs(
+      mut symbols, mut axioms, mut step_path, model, env: loop_spec_env(body_spec, head_valuation), costs: split.costs,
+      pre_loop_potential: pre_loop_potential, head_potential: head_potential,
+    )
   }
-  let entry_potential = match entry_valuation_opt {
-    Some(head_valuation) => sum_valuation_potential(mut symbols, mut axioms, mut step_path, model, scope: body_spec.scope, valuation: head_valuation, locals: changed_locals)
-    None => logic.zero_term()
-  }
+  let entry_potential = pre_loop_potential
   let entry_measures = denote_loop_measures(mut symbols, mut axioms, mut step_path, model, body_spec, decreases: measures)
 
   var step_while_cond_opt: Option[logic.Term] = None
@@ -1329,6 +1367,7 @@ fn verify_inductive_loop(
     entry_ledger: entry_ledger.copy(),
     entry_potential: entry_potential,
     changed_locals: changed_locals.copy(),
+    amortized_locals: own loop_amortized_locals,
     preserved_locals: preserved_locals.copy(),
     body_depth: saved_depth,
     step: own step,
@@ -1440,6 +1479,8 @@ fn verify_inductive_loop(
     mut symbols, mut axioms, mut normal_exit_path, mut lexical, model, allowed,
     body_spec, loop_kind, header, split, changed_places, changed_ghosts, preserved_locals, entry_ledger, saved_depth,
     body, mut spent_resources, loop_count, iter_bounds: iter_bounds.copy(),
+    pre_loop_valuation: pre_loop_valuation, changed_locals: changed_locals,
+    enclosing_tracked_locals: enclosing_tracked_locals,
   )
 
   if step_path.is_live() {
@@ -1463,9 +1504,12 @@ fn verify_inductive_loop(
       mut symbols, mut axioms, mut step_path, model, body_spec, entry_ledger,
       costs: split.costs, spent_resources: spent_resources, loop_count: loop_count, iter_bounds: iter_bounds.copy(),
       has_recursive_call: has_recursive_call, is_break_exit: true,
+      pre_loop_valuation: pre_loop_valuation, changed_locals: changed_locals,
+      enclosing_tracked_locals: enclosing_tracked_locals,
     )
   }
 
+  align_dirty_potentials(mut symbols, mut axioms, then_path: mut step_path, else_path: mut normal_exit_path, model: model, scope: body_spec.scope)
   let step_guard = mut symbols.declare_fresh("loop.step", sort: logic.bool_sort())
   mut path.join_branches(mut symbols, condition: step_guard, then_path: own step_path, else_path: own normal_exit_path)
   if loop_info.schedule is Concurrent {
@@ -1578,19 +1622,19 @@ fn BodySpec.loop_info(
 fn verify_while_loop(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, statement: core.Statement, clauses: List[core.LoopClause], condition: core.Expression, body: core.Block,
+  body_spec: BodySpec, outer_loop: Option[ActiveLoop], statement: core.Statement, clauses: List[core.LoopClause], condition: core.Expression, body: core.Block,
 )
   uses Panic, RunForever
 {
   let loop_info = body_spec.loop_info(statement, clauses, language.LoopMode.Sequential)
   let has_implicit_measure = core_walk.has_implicit_measure(condition)
-  verify_inductive_loop(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, loop_info, loop_kind: LoopKind.WhileLoop(condition: condition.copy(), has_implicit_measure: has_implicit_measure), body: body)
+  verify_inductive_loop(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, outer_loop, loop_info, loop_kind: LoopKind.WhileLoop(condition: condition.copy(), has_implicit_measure: has_implicit_measure), body: body)
 }
 
 fn verify_for_loop(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, statement: core.Statement, clauses: List[core.LoopClause], schedule: language.LoopMode, pattern: core.Pattern, iteration: core.Iteration, body: core.Block,
+  body_spec: BodySpec, outer_loop: Option[ActiveLoop], statement: core.Statement, clauses: List[core.LoopClause], schedule: language.LoopMode, pattern: core.Pattern, iteration: core.Iteration, body: core.Block,
 )
   uses Panic, RunForever
 {
@@ -1600,5 +1644,5 @@ fn verify_for_loop(
     Elements(elements) => LoopKind.ElementsLoop(count: elements.count.copy(), position: elements.position.copy(), element: elements.element.copy(), collection: elements.collection.copy(), mode: elements.mode, pattern: pattern.copy())
     Cursor(cursor, next, next_origin) => LoopKind.CursorLoop(cursor: cursor.copy(), next: next.copy(), next_origin: next_origin, pattern: pattern.copy())
   }
-  verify_inductive_loop(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, loop_info, loop_kind: loop_kind, body: body)
+  verify_inductive_loop(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, outer_loop, loop_info, loop_kind: loop_kind, body: body)
 }
