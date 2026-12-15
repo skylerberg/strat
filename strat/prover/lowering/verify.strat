@@ -827,23 +827,73 @@ fn verify_body_block(
   }
 }
 
-fn push_pattern_open_vars(lexical: mut LexicalScope, pattern: core.Pattern, binding: OpenBinding)
-{
+type MatchedBindings(
+  variables: List[OpenVar],
+  projected: Option[BoundPattern],
+  target: Option[EvaluatedPlace],
+  origin: core.Origin,
+)
+
+fn collect_open_vars(variables: mut List[OpenVar], pattern: core.Pattern, binding: OpenBinding = OpenBinding.LocalVar) {
   match pattern.kind {
     Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
-    Bind(local, ..) => mut lexical.push(
+    Bind(local, ..) => mut variables.push(
       OpenVar(local: local.copy(), value_type: pattern.pattern_type.copy(), origin: pattern.origin, binding: binding.copy()),
     )
     Variant(fields, ..) | Record(fields) => for field in fields {
-      push_pattern_open_vars(mut lexical, pattern: field.pattern, binding: OpenBinding.LocalVar)
+      collect_open_vars(mut variables, field.pattern)
     }
     Tuple(elements) => for element in elements {
-      push_pattern_open_vars(mut lexical, pattern: element, binding: OpenBinding.LocalVar)
+      collect_open_vars(mut variables, element)
     }
     Alternatives(patterns) => if !patterns.is_empty() {
-      push_pattern_open_vars(mut lexical, pattern: patterns[0], binding: OpenBinding.LocalVar)
+      collect_open_vars(mut variables, patterns[0])
     }
   }
+}
+
+fn matched_bindings(
+  pattern: core.Pattern, input: encoding.TypedTerm, target: Option[EvaluatedPlace],
+  bindings: own List[PatternBinding], binding: OpenBinding = OpenBinding.LocalVar,
+) -> MatchedBindings {
+  var variables: List[OpenVar] = []
+  collect_open_vars(mut variables, pattern, binding)
+  let projected = if bindings.is_empty() { None } else {
+    Some(BoundPattern(input: input.copy(), bindings: own bindings))
+  }
+  MatchedBindings(own variables, own projected, target: target.copy(), origin: pattern.origin)
+}
+
+fn open_bindings(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, lexical: mut LexicalScope,
+  model: ProgramModel, scope: TypeScope, matched: MatchedBindings,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() { return }
+  let Some(pattern) = matched.projected else {
+    for variable in matched.variables { mut lexical.push(variable.copy()) }
+    return
+  }
+  var variables = matched.variables.copy()
+  var finals = Valuation.empty()
+  for variable in mut variables {
+    if pattern.bindings.any(fn(binding) { binding.local == variable.local }) {
+      let value_type = substitute_type(scope, model.interface_table, variable.value_type)
+      let final_value = mut path.arrive(mut symbols, label: "mut.final", value_type: value_type)
+      mut finals.bind_local(variable.local, value_type, term: final_value)
+      variable.binding = OpenBinding.Projected(final_value)
+    }
+  }
+  let output = pattern.output(mut symbols.arena, finals)
+  let checks = match matched.target {
+    Some(place) => update_evaluated_place(mut symbols, mut axioms, mut path, model, scope, place, new_value: output.term)
+    None => BorrowChecks(updates: [], temporary: Some((matched.origin, own output)))
+  }
+  mut lexical.bindings.push(ScopedBinding.PatternBorrow(
+    target: matched.target.copy(), bindings: pattern.bindings.copy(), checks: own checks,
+  ))
+  for variable in own variables { mut lexical.push(own variable) }
 }
 
 fn join_typed_branches(
@@ -1558,9 +1608,17 @@ fn verify_point(
     {
       index -= 1
       let scoped = mut lexical.bindings[index]
-      if mut scoped is Variable(binding) && locals.contains(binding.local) && !(binding.binding is Resolved) {
-        close_binding(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, binding)
-        binding.binding = OpenBinding.Resolved
+      match mut scoped {
+        Variable(binding) => if locals.contains(binding.local) && !(binding.binding is Resolved) {
+          close_binding(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, binding)
+          binding.binding = OpenBinding.Resolved
+        }
+        PatternBorrow(bindings, checks, ..) => if !bindings.is_empty() {
+          bindings = bindings.filter(fn(binding) { !locals.contains(binding.local) })
+          if bindings.is_empty() {
+            checks.discharge(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed)
+          }
+        }
       }
     }
   }
@@ -1881,17 +1939,22 @@ fn verify_let_statement(
 )
   uses Panic, RunForever
 {
+  var target: Option[EvaluatedPlace] = None
   let (rhs, binding) = match value {
     Value(val_expr) if val_expr.kind is BorrowMut(place) => {
       let result_type = substitute_type(body_spec.scope, model.interface_table, val_expr.expression_type)
-      let Some((borrow_typed, updates)) = verify_borrow_mut(
+      let Some((borrow_typed, checks)) = verify_borrow_mut(
         mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop,
         result_type: own result_type, origin: val_expr.origin, place: place, assume_final_valid: false,
       ) else { return }
-      (own borrow_typed, OpenBinding.MutBorrow(updates: own updates))
+      (own borrow_typed, OpenBinding.MutBorrow(own checks))
     }
     _ => {
-      let Some(evaluated_rhs) = verify_operand(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, operand: value) else { return }
+      let Some((evaluated_rhs, place)) = evaluate_operand(
+        mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop,
+        operand: value, target: call_edges.mutable_pattern_place(value, pattern),
+      ) else { return }
+      target = own place
       let named_term = name_compound_binding(mut symbols, mut path, value_type: evaluated_rhs.value_type, term: evaluated_rhs.term)
       (encoding.TypedTerm(value_type: evaluated_rhs.value_type.copy(), term: named_term), OpenBinding.LocalVar)
     }
@@ -1900,7 +1963,7 @@ fn verify_let_statement(
   let Some(current_valuation) = path.copy_valuation() else { return }
   var builder = FormulaBuilder.create()
   let env = spec_env(body_spec, current: own current_valuation)
-  let (matched_cond, next_valuation, _) = match_pattern(mut symbols, mut axioms, mut builder, model, env, scrutinee: rhs, pattern: pattern)
+  let (matched_cond, next_valuation, bindings) = match_pattern(mut symbols, mut axioms, mut builder, model, env, scrutinee: rhs, pattern: pattern)
   let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
   match else_branch {
     Some(else_block) => {
@@ -1933,9 +1996,10 @@ fn verify_let_statement(
       mut path.set_valuation(own next_valuation)
     }
   }
-  if path.is_live() {
-    push_pattern_open_vars(mut lexical, pattern, binding)
-  }
+  open_bindings(
+    mut symbols, mut axioms, mut path, mut lexical, model, body_spec.scope,
+    matched: matched_bindings(pattern, rhs, target, own bindings, binding),
+  )
 }
 
 fn verify_statement(
@@ -2110,7 +2174,7 @@ fn verify_block(
 fn verify_condition(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, active_loop: Option[ActiveLoop], expr: core.Expression, borrows: mut List[ScopedBinding],
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], expr: core.Expression, borrows: mut List[MatchedBindings],
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
@@ -2137,11 +2201,7 @@ fn verify_condition(
         )
       }
       mut path.set_valuation(own next_valuation)
-      if own target is Some(place) && !bindings.is_empty() {
-        mut borrows.push(ScopedBinding.PatternBorrow(
-          target: own place, pattern: BoundPattern(input: own val_typed, bindings: own bindings),
-        ))
-      }
+      mut borrows.push(matched_bindings(pattern, input: val_typed, target: target, bindings: own bindings))
       Some(matched_cond)
     }
     _ => {
@@ -2155,11 +2215,11 @@ fn verify_connective(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
-  connective: language.Connective, left: core.Expression, right: core.Expression, borrows: mut List[ScopedBinding],
+  connective: language.Connective, left: core.Expression, right: core.Expression, borrows: mut List[MatchedBindings],
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
-  var left_borrows: List[ScopedBinding] = []
+  var left_borrows: List[MatchedBindings] = []
   let left_term = verify_condition(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, left, mut left_borrows)?
   match connective {
     And if left_term == logic.false_term() => Some(logic.false_term())
@@ -2177,9 +2237,11 @@ fn verify_connective(
       mut eval_path.assume_condition(symbols.arena, eval_cond)
       var eval_lexical = LexicalScope(bindings: lexical.bindings.copy())
       if connective is And | Implies {
-        mut eval_lexical.bindings.append_items(left_borrows)
+        for matched in left_borrows {
+          open_bindings(mut symbols, mut axioms, mut eval_path, mut eval_lexical, model, body_spec.scope, matched)
+        }
       }
-      var right_borrows: List[ScopedBinding] = []
+      var right_borrows: List[MatchedBindings] = []
       let right_opt = verify_condition(mut symbols, mut axioms, mut eval_path, mut eval_lexical, model, allowed, body_spec, active_loop, right, mut right_borrows)
       mut skip_path.assume(negate_condition(mut symbols.arena, eval_cond))
       let eval_live = eval_path.is_live()
@@ -2439,7 +2501,7 @@ fn note_matched_pattern_valid(
 fn verify_matched_arm_body(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, active_loop: Option[ActiveLoop], scrutinees: List[encoding.TypedTerm], arm: core.Arm, borrows: List[ScopedBinding], pat_valuation: Valuation,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], scrutinees: List[encoding.TypedTerm], arm: core.Arm, borrows: List[MatchedBindings], pat_valuation: Valuation,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
@@ -2454,9 +2516,8 @@ fn verify_matched_arm_body(
       )
     }
   }
-  mut lexical.bindings.append_items(borrows)
-  for pattern in arm.patterns {
-    push_pattern_open_vars(mut lexical, pattern, binding: OpenBinding.LocalVar)
+  for matched in borrows {
+    open_bindings(mut symbols, mut axioms, mut path, mut lexical, model, body_spec.scope, matched)
   }
   let body_val = verify_block(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, block: arm.body)
   exit_scope(mut symbols, mut axioms, mut path, mut lexical, to_depth: saved_depth, model: model, scope: body_spec.scope, allowed: allowed)
@@ -2467,7 +2528,7 @@ fn verify_guarded_arm(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], scrutinees: List[encoding.TypedTerm], mut_targets: List[Option[EvaluatedPlace]],
-  arms: List[core.Arm], arm_index: UInt64, pre_valuation: Valuation, pat_valuation: Valuation, borrows: own List[ScopedBinding], guard_expr: core.Expression, result_type: types.Type,
+  arms: List[core.Arm], arm_index: UInt64, pre_valuation: Valuation, pat_valuation: Valuation, borrows: own List[MatchedBindings], guard_expr: core.Expression, result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
@@ -2524,14 +2585,12 @@ fn verify_match_arms(
   var builder = FormulaBuilder.create()
   var pat_valuation = pre_valuation.copy()
   var pat_cond = logic.true_term()
-  var borrows: List[ScopedBinding] = []
+  var borrows: List[MatchedBindings] = []
   let pat_count = if scrutinees.length() < arm.patterns.length() { scrutinees.length() } else { arm.patterns.length() }
   for index in 0..pat_count {
     let env = spec_env(body_spec, current: own pat_valuation)
     let (step_cond, next_val, bindings) = match_pattern(mut symbols, mut axioms, mut builder, model, env, scrutinee: scrutinees[index], pattern: arm.patterns[index])
-    if !bindings.is_empty() && index < mut_targets.length() && mut_targets[index] is Some(target) {
-      mut borrows.push(ScopedBinding.PatternBorrow(target: target.copy(), pattern: BoundPattern(input: scrutinees[index].copy(), bindings: own bindings)))
-    }
+    mut borrows.push(matched_bindings(arm.patterns[index], scrutinees[index], mut_targets[index], own bindings))
     pat_cond = logic.and(mut symbols.arena, left: pat_cond, right: step_cond)
     pat_valuation = own next_val
   }
@@ -2666,12 +2725,14 @@ fn verify_if_branch(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
-  block_opt: Option[core.Block], result_type: types.Type, end_point: mir.ProgramPoint, borrows: own List[ScopedBinding] = [],
+  block_opt: Option[core.Block], result_type: types.Type, end_point: mir.ProgramPoint, borrows: own List[MatchedBindings] = [],
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
   let saved_depth = lexical.depth()
-  mut lexical.bindings.append(own borrows)
+  for matched in borrows {
+    open_bindings(mut symbols, mut axioms, mut path, mut lexical, model, body_spec.scope, matched)
+  }
   let value = match block_opt {
     Some(block) => verify_block(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, block)
     None => Some(encoding.TypedTerm(value_type: result_type.copy(), term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
@@ -2690,7 +2751,7 @@ fn verify_if_expr(
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
-  var borrows: List[ScopedBinding] = []
+  var borrows: List[MatchedBindings] = []
   let cond_term = verify_condition(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, condition, mut borrows)?
   let then_end = mir.ProgramPoint.ThenEnd(node: expr_id)
   let else_end = mir.ProgramPoint.ElseEnd(node: expr_id)
@@ -3093,7 +3154,7 @@ fn verify_borrow_mut(
   lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], result_type: own types.Type, origin: core.Origin, place: core.Place,
   assume_final_valid: Bool = true,
-) -> Option[(encoding.TypedTerm, List[ElementUpdate])]
+) -> Option[(encoding.TypedTerm, BorrowChecks)]
   uses Panic, RunForever
 {
   let accessed = access_place(
@@ -3109,14 +3170,13 @@ fn verify_borrow_mut(
   } else {
     mut path.arrive(mut symbols, label: "mut.final", value_type: accessed.value.value_type)
   }
-  var updates: List[ElementUpdate] = []
-  update_place(mut symbols, mut axioms, mut path, model, body_spec.scope, mut updates, accessed.evaluated, final_term)
+  let checks = update_evaluated_place(mut symbols, mut axioms, mut path, model, body_spec.scope, accessed.evaluated, final_term)
   if assume_final_valid {
-    check_element_updates(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, updates)
+    checks.discharge(mut symbols, mut axioms, mut path, model, body_spec.scope, allowed)
   }
   let mut_ctor = encoding.make_constructor_symbol(mut symbols.arena, value_type: result_type, variant: None)
   let borrow_term = mut symbols.arena.apply(symbol: mut_ctor, arguments: [accessed.value.term, final_term])
-  Some((encoding.TypedTerm(value_type: own result_type, term: borrow_term), own updates))
+  Some((encoding.TypedTerm(value_type: own result_type, term: borrow_term), own checks))
 }
 
 fn evaluate_operand(
@@ -3364,7 +3424,7 @@ fn verify_expr(
       Some(encoding.TypedTerm(value_type: own result_type, term: logic.not(mut symbols.arena, val_typed.term)))
     }
     Connective(..) | Matches(..) => {
-      var borrows: List[ScopedBinding] = []
+      var borrows: List[MatchedBindings] = []
       let term = verify_condition(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, expr, mut borrows)?
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }

@@ -27,14 +27,6 @@ It also rejects valid `cost allocations == 1` bounds on string literals, templat
 
 - `stage0/test/prover_tests.ml:1688`, `1690`, `1819`, `5652`
 
-### Writes through temporary `mut`-returning calls
-
-Assigning through a temporary mutable borrow returned by a call (such as `mut cell.part() = 7` or `mut holder.slot() = Positive(value: 9)`) lowers to a `core.Place` whose root is `PlaceRoot.Temporary(Call(..))`.
-`write_evaluated_place` in `strat/prover/lowering/places.strat` returns early whenever `place.root` is not `Local`, silently dropping the write.
-Dropping the write skips both `final(result)` prophecy resolution (causing valid callers to fail postconditions) and type-invariant checks on the written value.
-
-- `stage0/test/prover_tests.ml:1324`, `1342`, `1345`, `1371`
-
 ### Renamed or swapped capability parameters in impl methods
 
 `make_expected_signature` in `strat/type_checker/interface/impls.strat` calls `rename_as_written` on capability parameters by positional index instead of requiring their names to match the trait declaration.
