@@ -15,9 +15,13 @@ use type_checker.types
 
 type AccessedPlace(evaluated: EvaluatedPlace, value: encoding.TypedTerm)
 
-type PatternBinding(local: core.Local, steps: List[encoding.FieldStep], guard: logic.Term)
+type PatternBinding(local: core.Local, path: encoding.ResolvedFieldPath, guard: logic.Term)
 
-type BoundPattern(input: encoding.TypedTerm, bindings: List[PatternBinding])
+type BoundPattern(
+  input: encoding.TypedTerm,
+  locals: Map[core.Local, core.Origin] = [:],
+  bindings: List[PatternBinding] = [],
+)
 
 fn BoundPattern.output(self, arena: mut logic.Arena, valuation: Valuation) -> encoding.TypedTerm
   uses Panic
@@ -27,7 +31,7 @@ fn BoundPattern.output(self, arena: mut logic.Arena, valuation: Valuation) -> en
     let Some(value) = valuation.read_local(binding.local) else {
       Panic.crash("Prover: missing mutable pattern binding")
     }
-    let updated = encoding.replace_field_path(mut arena, term, binding.steps, value.term)
+    let updated = encoding.replace_field_path(mut arena, term, binding.path.steps, value.term)
     term = logic.ite(mut arena, condition: binding.guard, then_branch: updated, else_branch: term)
   }
   encoding.TypedTerm(value_type: self.input.value_type.copy(), term)
@@ -781,26 +785,6 @@ fn access_place(
   Some(AccessedPlace(evaluated: EvaluatedPlace(root: place.root.copy(), projections: own evaluated_projections, own temporary), value: own current_term))
 }
 
-fn read_place(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  scope: TypeScope,
-  allowed: AllowedCapabilities,
-  disjoint_pairs: List[core.DisjointPair],
-  entry: Valuation,
-  place: core.Place,
-  eval_expr: (fn(mut SymbolTable, mut AxiomQueue, mut Path, core.Expression) -> Option[encoding.TypedTerm] modifies captures uses generic Granted),
-  in_old: Bool = false,
-) -> Option[encoding.TypedTerm]
-  uses Panic, RunForever, generic Granted
-{
-  access_place(mut symbols, mut axioms, mut path, model, scope, allowed, disjoint_pairs, entry, place, eval_expr, in_old).map(
-    fn(accessed) { own accessed.value },
-  )
-}
-
 fn assume_sequence_frame(
   symbols: mut SymbolTable,
   path: mut Path,
@@ -1192,20 +1176,30 @@ fn field_update_preserves_direct_invariants(
   }
 }
 
-type ElementUpdate(origin: core.Origin, element: encoding.TypedTerm, collection: encoding.TypedTerm)
+type BorrowCheck =
+  | Element(origin: core.Origin, element: encoding.TypedTerm, collection: encoding.TypedTerm)
+  | Temporary(origin: core.Origin, value: encoding.TypedTerm, guard: logic.Term = logic.true_term())
 
-fn check_element_updates(
+fn discharge_borrow_checks(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
-  scope: TypeScope, allowed: AllowedCapabilities, updates: List[ElementUpdate],
+  scope: TypeScope, allowed: AllowedCapabilities, checks: List[BorrowCheck],
 )
   uses Panic, RunForever
 {
-  for update in updates {
-    check_valid(
-      mut symbols, mut axioms, mut path, model, scope, allowed,
-      origin: update.origin, value_type: update.element.value_type, term: update.element.term, moment: diagnostics.InvariantMoment.ElementChanged,
-    )
-    assume_valid(mut symbols, mut axioms, mut path, model, scope, value_type: update.collection.value_type, term: update.collection.term)
+  for check in checks {
+    match check {
+      Element(origin, element, collection) => {
+        check_valid(
+          mut symbols, mut axioms, mut path, model, scope, allowed,
+          origin, element.value_type, element.term, moment: diagnostics.InvariantMoment.ElementChanged,
+        )
+        assume_valid(mut symbols, mut axioms, mut path, model, scope, collection.value_type, collection.term)
+      }
+      Temporary(origin, value, guard) => {
+        var visited: Set[types.Type] = Set.with_capacity(4)
+        resolve_mut_value(mut symbols, mut axioms, mut path, model, scope, allowed, origin, guard, value.value_type, value.term, mut visited)
+      }
+    }
   }
 }
 
@@ -1215,7 +1209,7 @@ fn update_chain(
   path: mut Path,
   model: ProgramModel,
   scope: TypeScope,
-  updates: mut List[ElementUpdate],
+  updates: mut List[BorrowCheck],
   base: encoding.TypedTerm,
   projections: List[EvaluatedProjection],
   position: UInt64,
@@ -1340,7 +1334,7 @@ fn update_chain(
         declaration_table: model.declaration_table, interface_table: model.interface_table,
         base_model: base_model, before: base.term, index: index, element_value: updated_element,
       )
-      mut updates.push(ElementUpdate(
+      mut updates.push(BorrowCheck.Element(
         origin,
         element: encoding.TypedTerm(value_type: inner_base.value_type.copy(), term: updated_element),
         collection: encoding.TypedTerm(value_type: base.value_type.copy(), term: updated_col),
@@ -1365,39 +1359,55 @@ fn update_chain(
   }
 }
 
-fn update_place(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  scope: TypeScope,
-  updates: mut List[ElementUpdate],
-  place: EvaluatedPlace,
-  new_value: logic.Term,
-)
+fn BoundPattern.temporary_borrows(
+  self, arena: mut logic.Arena, output: logic.Term, origin: core.Origin,
+) -> List[BorrowCheck]
+  uses Panic
+{
+  var borrows: List[BorrowCheck] = []
+  for binding in self.bindings {
+    for index, step in binding.path.steps.enumerate() {
+      if types.is_mut(step.owner_type) {
+        let term = encoding.select_field_path(mut arena, whole: output, steps: binding.path.steps[..index])
+        if !borrows.any(fn(borrow) { borrow is Temporary(value, guard, ..) && value.term == term && guard == binding.guard }) {
+          let value = encoding.TypedTerm(value_type: step.owner_type.copy(), term)
+          mut borrows.push(BorrowCheck.Temporary(origin, own value, guard: binding.guard))
+        }
+      }
+    }
+  }
+  borrows
+}
+
+fn update_evaluated_place(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
+  scope: TypeScope, place: EvaluatedPlace, new_value: logic.Term,
+) -> List[BorrowCheck]
   uses Panic, RunForever
 {
-  let Local(local, value_type: local_type, ..) = place.root else { return }
-  if !path.is_live() {
-    return
-  }
-  let resolved_local_type = substitute_type(scope, model.interface_table, local_type)
-  let updated_root = if place.projections.is_empty() {
-    new_value
-  } else {
-    let existing_opt = match path.view_store() {
-      Some(store) => store.read_local(local)
-      None => return
+  let Some(store) = path.view_store() else { return [] }
+  let base = match place.root {
+    Local(local, value_type, ..) => {
+      if place.projections.is_empty() {
+        mut path.bind_local(local, substitute_type(scope, model.interface_table, value_type), new_value)
+        return []
+      }
+      let Some(existing) = store.read_local(local) else { Panic.crash("Prover: writing to unbound local") }
+      own existing
     }
-    let Some(existing) = own existing_opt else {
-      Panic.crash("Prover: writing to unbound local")
-    }
-    update_chain(
-      mut symbols, mut axioms, mut path, model, scope, mut updates,
-      base: existing, projections: place.projections, position: 0, new_value: new_value,
-    )
+    Temporary(_) if place.temporary is Some(borrow) => borrow.copy()
+    _ => return []
   }
-  mut path.bind_local(local, value_type: resolved_local_type, term: updated_root)
+  var checks: List[BorrowCheck] = []
+  let updated = update_chain(
+    mut symbols, mut axioms, mut path, model, scope, mut checks, base, place.projections, position: 0, new_value: new_value,
+  )
+  match place.root {
+    Local(local, ..) => mut path.bind_local(local, base.value_type, updated)
+    Temporary(expression) => mut checks.push(BorrowCheck.Temporary(origin: expression.origin, value: encoding.TypedTerm(value_type: own base.value_type, term: updated)))
+    _ => {}
+  }
+  checks
 }
 
 fn write_evaluated_place(
@@ -1406,43 +1416,8 @@ fn write_evaluated_place(
 )
   uses Panic, RunForever
 {
-  var updates: List[ElementUpdate] = []
-  if place.root is Temporary(expression) && place.temporary is Some(borrow) {
-    let updated = update_chain(
-      mut symbols, mut axioms, mut path, model, scope, mut updates,
-      base: borrow, projections: place.projections, position: 0, new_value: new_value,
-    )
-    check_element_updates(mut symbols, mut axioms, mut path, model, scope, allowed, updates)
-    var visited: Set[types.Type] = Set.with_capacity(4)
-    resolve_mut_value(
-      mut symbols, mut axioms, mut path, model, scope, allowed, origin: expression.origin,
-      guard: logic.true_term(), value_type: borrow.value_type, term: updated, visited: mut visited,
-    )
-  } else {
-    update_place(mut symbols, mut axioms, mut path, model, scope, mut updates, place, new_value)
-    check_element_updates(mut symbols, mut axioms, mut path, model, scope, allowed, updates)
-  }
-}
-
-fn write_place(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  scope: TypeScope,
-  allowed: AllowedCapabilities,
-  disjoint_pairs: List[core.DisjointPair],
-  entry: Valuation,
-  place: core.Place,
-  new_value: logic.Term,
-  eval_expr: (fn(mut SymbolTable, mut AxiomQueue, mut Path, core.Expression) -> Option[encoding.TypedTerm] modifies captures uses generic Granted),
-)
-  uses Panic, RunForever, generic Granted
-{
-  let Some(accessed) = access_place(mut symbols, mut axioms, mut path, model, scope, allowed, disjoint_pairs, entry, place, eval_expr) else {
-    return
-  }
-  write_evaluated_place(mut symbols, mut axioms, mut path, model, scope, allowed, place: accessed.evaluated, new_value: new_value)
+  let checks = update_evaluated_place(mut symbols, mut axioms, mut path, model, scope, place, new_value)
+  discharge_borrow_checks(mut symbols, mut axioms, mut path, model, scope, allowed, checks)
 }
 
 type ChangedPlace(root: core.PlaceRoot, projections: List[EvaluatedProjection], is_elements: Bool)
@@ -1905,9 +1880,7 @@ fn resolve_mut_value(
     }
     let resolved_eq = logic.equal(mut symbols.arena, left: final_value, right: current)
     mut path.assume(logic.implies(mut symbols.arena, premise: guard, conclusion: resolved_eq))
-    return
-  }
-  if interface.holds_mut(model.interface_table, scope.bounds, value_type) {
+  } else if interface.holds_mut(model.interface_table, scope.bounds, value_type) {
     if encoding.find_constructors(scope.source, model.declaration_table, model.interface_table, value_type) is Some(shapes) {
       for shape in shapes {
         if !shape.fields.any(fn(entry) { interface.holds_mut(model.interface_table, scope.bounds, entry.field_type) }) {
@@ -1941,6 +1914,7 @@ fn resolve_mut_value(
       }
     }
   }
+  mut visited.remove(value_type)
 }
 
 fn describe_open_var(local: core.Local) -> diagnostics.Value {
@@ -1954,7 +1928,7 @@ fn describe_open_var(local: core.Local) -> diagnostics.Value {
 fn close_binding(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
   scope: TypeScope, allowed: AllowedCapabilities,
-  local: core.Local, declared_type: types.Type, origin: core.Origin, binding: OpenBinding,
+  local: core.Local, origin: core.Origin, binding: OpenBinding,
 )
   uses Panic, RunForever
 {
@@ -1962,13 +1936,20 @@ fn close_binding(
   if binding is Resolved { return }
   let Some(bound) = store.read_local(local) else { return }
   let observes_result = store.valuation.bindings.contains(LocalKey.ResultSlot)
-  let value_type = substitute_type(scope, model.interface_table, declared_type)
+  let value_type = bound.value_type
   if !types.is_mut(value_type) && !(binding is MutParam) {
     check_valid(
       mut symbols, mut axioms, mut path, model, scope, allowed,
       origin: origin, value_type: value_type, term: bound.term,
       moment: diagnostics.InvariantMoment.AtScopeEnd(value: describe_open_var(local)),
     )
+  }
+  if binding is Projected(final_value) {
+    mut path.assume(logic.equal(mut symbols.arena, left: final_value, right: bound.term))
+    if is_known_valid(symbols.arena, path, value_type, term: bound.term) {
+      mut path.note_valid(types.erase_views(value_type), final_value)
+    }
+    return
   }
   if observes_result && binding is LocalVar {
     return
@@ -1978,35 +1959,47 @@ fn close_binding(
     mut symbols, mut axioms, mut path, model, scope, allowed,
     origin: origin, guard: logic.true_term(), value_type: value_type, term: bound.term, visited: mut visited,
   )
-  if binding is MutBorrow(updates) {
-    check_element_updates(mut symbols, mut axioms, mut path, model, scope, allowed, updates)
+  if binding is MutBorrow(checks) {
+    discharge_borrow_checks(mut symbols, mut axioms, mut path, model, scope, allowed, checks)
+  }
+}
+
+fn resolve_bindings(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, lexical: mut LexicalScope,
+  model: ProgramModel, scope: TypeScope, allowed: AllowedCapabilities, depth: ScopeDepth,
+  ending: Option[view List[core.Local]],
+)
+  uses Panic, RunForever
+{
+  var index = lexical.bindings.length()
+  while index > depth.depth
+    decreases index
+  {
+    index -= 1
+    match mut lexical.bindings[index] {
+      Variable(local, origin, binding) => if ending is None || (ending is Some(locals) && locals.contains(local)) {
+        close_binding(mut symbols, mut axioms, mut path, model, scope, allowed, local, origin, binding)
+        binding = OpenBinding.Resolved
+      }
+      PatternBorrow(bindings, checks, ..) => if !bindings.is_empty() && path.is_live() {
+        if ending is Some(locals) {
+          bindings = bindings.filter(fn(binding) { !locals.contains(binding.local) })
+        }
+        if ending is None || bindings.is_empty() {
+          discharge_borrow_checks(mut symbols, mut axioms, mut path, model, scope, allowed, checks)
+        }
+      }
+    }
   }
 }
 
 fn exit_scope(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  lexical: mut LexicalScope,
-  to_depth: ScopeDepth,
-  model: ProgramModel,
-  scope: TypeScope,
-  allowed: AllowedCapabilities,
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, lexical: mut LexicalScope,
+  to_depth: ScopeDepth, model: ProgramModel, scope: TypeScope, allowed: AllowedCapabilities,
 )
   uses Panic, RunForever
   ensures lexical.bindings.length() <= to_depth.depth
 {
-  while lexical.bindings.length() > to_depth.depth
-    decreases lexical.bindings.length()
-  {
-    let Some(binding) = mut lexical.bindings.pop() else { break }
-    match binding {
-      Variable(local, value_type, origin, binding) =>
-        close_binding(mut symbols, mut axioms, mut path, model, scope, allowed, local, value_type, origin, binding)
-      PatternBorrow(target, pattern) => if path.view_store() is Some(store) {
-        let output = pattern.output(mut symbols.arena, store.valuation)
-        write_evaluated_place(mut symbols, mut axioms, mut path, model, scope, allowed, place: target, new_value: output.term)
-      }
-    }
-  }
+  resolve_bindings(mut symbols, mut axioms, mut path, mut lexical, model, scope, allowed, to_depth, None)
+  mut lexical.truncate(to_depth)
 }
