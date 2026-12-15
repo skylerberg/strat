@@ -274,6 +274,12 @@ test "caller with Panic" uses Panic {
 - Arguments are passed positionally, then by parameter label in any order,
   evaluated left to right. Parameters may declare defaults; a label skips
   earlier defaulted parameters (`connect(host, secure: false)`).
+- Each call evaluates omitted arguments in parameter order after the supplied
+  arguments. Each construction evaluates omitted fields in declaration order.
+  A default uses names and generic parameters in scope at its declaration.
+  It cannot refer to sibling parameters or fields or require capabilities.
+  The caller pays the cost of evaluating each default. A read-only parameter
+  can borrow a named constant without copying it.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
@@ -613,6 +619,37 @@ Sum types list variants separated by `|`. Variants are qualified in expressions
 (`Message.Move`) and unqualified in patterns (`Move(x, y)`), where fields match
 by name (`Move(x: column, ..)` renames `x`). Mark recursive variants `indirect`
 to heap-allocate their fields.
+
+Each variant declares a distinct type. `Message.Move` has the fields of
+`Move` and belongs only to `Message`. The variant inherits the visibility
+and generic parameters of the sum. Write `Option.Some[Int64]` for the
+`Some` variant of `Option[Int64]`.
+
+A parameter, return type, or annotation can select the variant type at
+construction. Without that context a constructor infers the sum. A variant
+value converts to its sum. A `mut` parameter requires the exact type, since
+the callee could assign another variant.
+
+In a match arm, `Move as movement` binds the whole variant. Use `match own`
+to move a non-`Plain` payload out of a place. A variant can declare methods,
+implement traits, and enclose its field invariants in braces.
+
+```text
+type Message =
+  | Move(x: Int64, y: Int64)
+  | Stop
+
+fn Message.Move.at_origin(self) -> Bool {
+  self.x == 0 && self.y == 0
+}
+
+fn should_stop(message: Message) -> Bool {
+  match message {
+    Move as movement => movement.at_origin()
+    Stop => true
+  }
+}
+```
 
 Strat has no null. The prelude defines `Option[Value]` (`Some(value)` / `None`)
 and `Result[Value, Error]` (`Ok(value)` / `Err(error)`), whose variants are
