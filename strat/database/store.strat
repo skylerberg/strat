@@ -435,13 +435,6 @@ let dependents_of_declaration_sql: String =
   ${non_aborting_closure_dependents_sql}
   """
 
-let dependents_of_declaration_condition: String = "(package_id, def_id) IN (${dependents_of_declaration_sql})"
-let interface_dependents_of_changed_condition: String = "(package_id, def_id) IN (${interface_dependents_of_changed_sql})"
-let contract_dependents_of_changed_condition: String = "(package_id, def_id) IN (${contract_dependents_of_changed_sql})"
-let dependents_of_changed_condition: String = "(package_id, def_id) IN (${dependents_of_changed_sql})"
-let body_dependents_of_changed_condition: String = "(package_id, def_id) IN (${body_dependents_of_changed_sql})"
-let run_dependents_of_changed_condition: String = "(package_id, def_id) IN (${run_dependents_of_changed_sql})"
-
 let local_dependents_packages_sql: String =
   """
   WITH RECURSIVE local_dependents(id) AS (
@@ -456,34 +449,51 @@ let local_dependents_packages_sql: String =
   SELECT id FROM local_dependents
   """
 
-let changed_dependencies_condition: String =
+let changed_dependencies_sql: String =
   """
-  (package_id, def_id) IN (
-    WITH changed(id) AS (SELECT c0 FROM strat_rows(?2))
-    SELECT edge.dependent_package_id, edge.dependent_def_id
-    FROM changed
-    CROSS JOIN declaration target ON target.package_id = changed.id
-    CROSS JOIN declaration_dependency edge ON edge.target_def_id = target.def_id
-    WHERE edge.dependent_package_id IN (${local_dependents_packages_sql})
-    UNION
-    SELECT dispatch.dependent_package_id, dispatch.dependent_def_id
-    FROM changed
-    CROSS JOIN declaration_dependency member ON member.dependent_package_id = changed.id
-    CROSS JOIN declaration_dependency dispatch ON dispatch.target_def_id = member.target_def_id
-    WHERE (member.depth & ${depth_member_bit}) != 0 AND (dispatch.depth & ${depth_dispatch_bit}) != 0
-      AND dispatch.dependent_package_id IN (${local_dependents_packages_sql})
-  )
+  WITH changed(id) AS (SELECT c0 FROM strat_rows(?2))
+  SELECT edge.dependent_package_id, edge.dependent_def_id
+  FROM changed
+  CROSS JOIN declaration target ON target.package_id = changed.id
+  CROSS JOIN declaration_dependency edge ON edge.target_def_id = target.def_id
+  WHERE edge.dependent_package_id IN (${local_dependents_packages_sql})
+  UNION
+  SELECT dispatch.dependent_package_id, dispatch.dependent_def_id
+  FROM changed
+  CROSS JOIN declaration_dependency member ON member.dependent_package_id = changed.id
+  CROSS JOIN declaration_dependency dispatch ON dispatch.target_def_id = member.target_def_id
+  WHERE (member.depth & ${depth_member_bit}) != 0 AND (dispatch.depth & ${depth_dispatch_bit}) != 0
+    AND dispatch.dependent_package_id IN (${local_dependents_packages_sql})
   """
 
-fn mark_dirty_sql(stage: Stage, condition: String) -> String {
+fn selected_rowids_sql(table: String, selection: String) -> String {
+  """
+  WITH selected(package_id, def_id) AS (${selection})
+  SELECT stored.rowid
+  FROM selected
+  CROSS JOIN ${table} stored ON stored.package_id = selected.package_id AND stored.def_id = selected.def_id
+  """
+}
+
+fn clear_proofs_sql(selection: String) -> String {
+  "DELETE FROM declaration_proof WHERE rowid IN (${selected_rowids_sql("declaration_proof", selection)})"
+}
+
+fn mark_dirty_sql(stage: Stage, selection: String) -> String {
   let stage_code = stage.code()
   let may_change_interface: Int64 = if stage_code <= Stage.Interface.code() { 1 } else { 0 }
   let may_change_run_sites: Int64 = if stage_code <= Stage.Mir.code() { 1 } else { 0 }
-  "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END, may_change_interface = max(may_change_interface, ${may_change_interface}), may_change_run_sites = max(may_change_run_sites, ${may_change_run_sites}) WHERE ${condition}"
+  """
+  UPDATE declaration SET
+    dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END,
+    may_change_interface = max(may_change_interface, ${may_change_interface}),
+    may_change_run_sites = max(may_change_run_sites, ${may_change_run_sites})
+  WHERE rowid IN (${selected_rowids_sql("declaration", selection)})
+  """
 }
 
 fn mark_dirty(
-  condition: String,
+  selection: String,
   stage: Stage,
   clears_proof: Bool = false,
   selection_arguments: List[sqlite.Value] = [],
@@ -492,15 +502,9 @@ fn mark_dirty(
   cost calls(Sql) <= 2
 {
   if clears_proof {
-    let _ = Sql.execute(
-      "DELETE FROM declaration_proof WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM declaration WHERE ${condition})",
-      arguments: selection_arguments,
-    )?
+    let _ = Sql.execute(clear_proofs_sql(selection), arguments: selection_arguments)?
   }
-  let _ = Sql.execute(
-    mark_dirty_sql(stage, condition),
-    arguments: selection_arguments,
-  )?
+  let _ = Sql.execute(mark_dirty_sql(stage, selection), arguments: selection_arguments)?
   Ok(Unit)
 }
 
@@ -932,7 +936,7 @@ fn link_package_in_tx(
         }
         provide mut transaction {
           mark_dirty(
-            changed_dependencies_condition,
+            changed_dependencies_sql,
             Stage.Resolve,
             clears_proof: true,
             selection_arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits()), package_ids_value(changed)],
@@ -1496,6 +1500,34 @@ public fn Store.load_unchecked_definitions(
   mut self.read_batch(fn() { load_unchecked(package_ids, requires_core) })
 }
 
+let unchecked_definitions_sql: String =
+  """
+  WITH RECURSIVE affected(def_id) AS (
+    SELECT declaration.def_id
+    FROM temp.active_package ap
+    CROSS JOIN declaration ON declaration.package_id = ap.id
+    WHERE declaration.dirty_from_pass <= ?1
+    UNION
+    SELECT edge.dependent_def_id
+    FROM affected
+    CROSS JOIN temp.active_package ap
+    CROSS JOIN declaration_dependency edge
+      ON edge.dependent_package_id = ap.id AND edge.target_def_id = affected.def_id
+    WHERE (edge.depth & ${depth_evaluation_bit}) != 0
+  )
+  SELECT declaration.def_id, CASE WHEN declaration_mir.is_checked = 1 THEN declaration_mir.instantiations END
+  FROM temp.active_package ap
+  CROSS JOIN declaration ON declaration.package_id = ap.id
+  LEFT JOIN declaration_mir
+    ON declaration_mir.package_id = declaration.package_id
+    AND declaration_mir.def_id = declaration.def_id
+  WHERE declaration_mir.def_id IS NULL
+    OR declaration_mir.mir IS NULL
+    OR declaration_mir.is_checked = 0
+    OR declaration.def_id IN (SELECT def_id FROM affected)
+    OR (?2 = 1 AND (declaration_mir.core_body IS NULL OR declaration_mir.contract IS NULL))
+  """
+
 fn load_unchecked(
   package_ids: List[UInt64],
   requires_core: Bool,
@@ -1506,31 +1538,7 @@ fn load_unchecked(
   let requires_core_flag: Int64 = if requires_core { 1 } else { 0 }
   select_packages(package_ids)?
   let rows = Sql.unchecked(
-    sql: """
-      WITH RECURSIVE affected(def_id) AS (
-        SELECT declaration.def_id
-        FROM temp.active_package ap
-        CROSS JOIN declaration ON declaration.package_id = ap.id
-        WHERE declaration.dirty_from_pass <= ?1
-        UNION
-        SELECT edge.dependent_def_id
-        FROM affected
-        CROSS JOIN declaration_dependency edge ON edge.target_def_id = affected.def_id
-        CROSS JOIN temp.active_package ap ON ap.id = edge.dependent_package_id
-        WHERE (edge.depth & ${depth_evaluation_bit}) != 0
-      )
-      SELECT declaration.def_id, CASE WHEN declaration_mir.is_checked = 1 THEN declaration_mir.instantiations END
-      FROM temp.active_package ap
-      CROSS JOIN declaration ON declaration.package_id = ap.id
-      LEFT JOIN declaration_mir
-        ON declaration_mir.package_id = declaration.package_id
-        AND declaration_mir.def_id = declaration.def_id
-      WHERE declaration_mir.def_id IS NULL
-        OR declaration_mir.mir IS NULL
-        OR declaration_mir.is_checked = 0
-        OR declaration.def_id IN (SELECT def_id FROM affected)
-        OR (?2 = 1 AND (declaration_mir.core_body IS NULL OR declaration_mir.contract IS NULL))
-      """,
+    sql: unchecked_definitions_sql,
     arguments: [
       sqlite.Value.Integer(value: Stage.Mir.code()),
       sqlite.Value.Integer(value: requires_core_flag),
