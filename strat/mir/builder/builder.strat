@@ -223,7 +223,7 @@ fn list_extended_by(value: core.Expression) -> List[UInt64] {
     | FunctionValue(..)
     | DefaultValue(..) | ValueParameter(_) | Lambda(..) | CollectionLiteral(construction: ProofOnly, ..)
     | MapLiteral(_) | Operator(..) | Compare(..) | Not(_) | Connective(..) | Matches(..)
-    | Convert(conversion: Widen | ToInteger | FromInteger, ..)
+    | Convert(conversion: Widen | Refine(_) | ToInteger | FromInteger, ..)
     | Return(_) | Break | Continue | Todo | Unreachable | Result | Old(_) | CurrentTarget
     | Quantified(..) | Visited | Final(_) | Identical(..) | SpecificationFunction(..)
     | MethodCost(..) => []
@@ -555,6 +555,13 @@ fn make_borrow(written: core.Place, place: mir.Place, mode: language.Mode) -> mi
   )
 }
 
+fn before_refinement(expression: core.Expression) -> view core.Expression {
+  if expression.kind is Convert(conversion: Widen | Refine(_), value) && value.expression_type is Declared(..) {
+    return value
+  }
+  expression
+}
+
 fn lower_operand(
   emitter: mut GraphEmitter,
   mode: language.Mode,
@@ -567,6 +574,13 @@ fn lower_operand(
       Some(place) => Some(make_borrow(written, place, mode))
       None => None
     }
+    Value(value) if mode is Read && value.kind is Convert(conversion: Widen | Refine(_), ..)
+      && before_refinement(value).kind is Use(written) => Some(mir.Operand.Borrow(
+        place: lower_place(mut emitter, written)?,
+        operand_type: value.expression_type.copy(),
+        mode,
+        origin: value.origin,
+      ))
     Value(value) if value.kind is DefaultValue(borrowed: Some(constant), ..) => Some(
       mir.Operand.Borrow(
         place: mir.Place(root: mir.Root.Constant(constant), projections: []),
@@ -619,6 +633,8 @@ fn lower_place(emitter: mut GraphEmitter, written: core.Place) -> Option[mir.Pla
       projections: [],
     )
     Literal(value, value_type, ..) => make_literal_place(value, value_type)
+    Temporary(written_expr) if written_expr.kind is Convert(conversion: Refine(_), value)
+      && value.kind is Use(original) => lower_place(mut emitter, original)?
     Temporary(written_expr) => match lower_expression(mut emitter, written_expr) {
       Some(value) => {
         let local = mut emitter.allocate_place_temporary(
@@ -637,8 +653,13 @@ fn lower_place(emitter: mut GraphEmitter, written: core.Place) -> Option[mir.Pla
     }
   }
   var current_type = written.root.value_type().copy()
-  for projection in written.projections {
+  let narrowed = match written.root {
+    Temporary(expression) if expression.kind is Convert(conversion: Refine(variant), value) && value.kind is Use(_) => variant
+    _ => None
+  }
+  for index, projection in written.projections.enumerate() {
     let lowered_projection = match projection {
+      Field(field, ..) if index == 0 && narrowed is Some(variant) => mir.Projection.VariantField(variant, field)
       Field(field, ..) => mir.Projection.Field(field: field)
       Element(id, index, origin, ..) => {
         let lowered_index = match lower_held_expression(mut emitter, index) {
@@ -860,7 +881,7 @@ fn test_pattern_branch(
   )
   match pattern.kind {
     Wildcard | Bind(..) => {}
-    Variant(variant, fields) => {
+    Variant(variant, fields, ..) => {
       if mut emitter.hold(
         types.bool_type(),
         origin,
@@ -1031,6 +1052,7 @@ fn bind_pattern(
   uses Panic
 {
   let (matched, _) = dereference_borrowed_scrutinee(pattern, scrutinee)
+  let owns_parts = is_owned && !types.is_mut(pattern.pattern_type)
   match pattern.kind {
     Wildcard if !only_owned && mir.is_in_sequence(scrutinee) => {
       let _ = mut emitter.hold_operand(
@@ -1109,7 +1131,10 @@ fn bind_pattern(
         pattern.origin,
       )
     }
-    Variant(variant, fields) => {
+    Variant(variant, fields, binding) => {
+      if binding is Some(whole) {
+        bind_pattern(mut emitter, whole, matched.copy(), scrutinee_origin, is_owned, defer_owned, only_owned, is_local_scrutinee)
+      }
       for field in fields {
         if field.is_proof {
           continue
@@ -1122,7 +1147,7 @@ fn bind_pattern(
             mir.Projection.VariantField(variant: variant, field: field.field),
           ),
           scrutinee_origin,
-          is_owned,
+          owns_parts,
           defer_owned,
           only_owned,
           is_local_scrutinee,
@@ -1139,7 +1164,7 @@ fn bind_pattern(
           field.pattern,
           project_place(matched.copy(), mir.Projection.Field(field: field.field)),
           scrutinee_origin,
-          is_owned,
+          owns_parts,
           defer_owned,
           only_owned,
           is_local_scrutinee,
@@ -1153,7 +1178,7 @@ fn bind_pattern(
           element,
           project_place(matched.copy(), mir.Projection.TupleElement(index: index)),
           scrutinee_origin,
-          is_owned,
+          owns_parts,
           defer_owned,
           only_owned,
           is_local_scrutinee,
@@ -1174,12 +1199,12 @@ fn expand_single_pattern(pattern: core.Pattern) -> List[core.Pattern] {
       }
       result
     }
-    Variant(variant, fields) => {
+    Variant(variant, fields, binding) => {
       var result: List[core.Pattern] = []
       for expanded_fields in expand_field_patterns(fields) {
         mut result.push(
           core.Pattern(
-            kind: core.PatternKind.Variant(variant: variant, fields: own expanded_fields),
+            kind: core.PatternKind.Variant(variant: variant, fields: own expanded_fields, binding: binding.copy()),
             pattern_type: pattern.pattern_type.copy(),
             origin: pattern.origin,
           ),
@@ -1469,6 +1494,7 @@ fn match_patterns_value(
 fn collect_owned_bindings(pattern: core.Pattern, locals: mut List[core.Local]) {
   match pattern.kind {
     Bind(local, mode: Own, is_proof: false, ..) => mut locals.push(local.copy())
+    Variant(binding: Some(whole), ..) => collect_owned_bindings(whole, mut locals)
     Variant(fields, ..) | Record(fields) => {
       for field in fields {
         if !field.is_proof {
@@ -1925,12 +1951,12 @@ fn lower_expression(
       origin,
       mir.Rvalue.ValueParameter(parameter: parameter),
     )
-    Construct(variant, fields) => match construct_fields(mut emitter, fields) {
+    Construct(variant, fields, runtime_variant) => match construct_fields(mut emitter, fields) {
       Some(lowered_fields) => mut emitter.hold(
         node.expression_type,
         origin,
         mir.Rvalue.Construct(
-          variant: variant,
+          variant: if variant is Some(_) { variant } else { runtime_variant },
           fields: own lowered_fields,
           constructed_type: node.expression_type.copy(),
         ),
@@ -2041,8 +2067,9 @@ fn lower_expression(
       None => None
     }
     Connective(..) | Matches(..) => lower_truth_value(mut emitter, node)
+    Convert(conversion: Widen | Refine(_), value) if value.expression_type is Declared(..) => lower_expression(mut emitter, value)
     Convert(conversion: ToView, value: viewed) => {
-      let viewed_place = match viewed.kind {
+      let viewed_place = match before_refinement(viewed).kind {
         Use(place) => place.copy()
         _ => core.Place.temporary(expression: viewed.copy())
       }
@@ -2370,12 +2397,21 @@ fn lower_expression(
   }
 }
 
-fn lower_block(emitter: mut GraphEmitter, body: core.Block) -> Option[mir.Operand]
+fn lower_block_statements(emitter: mut GraphEmitter, body: core.Block)
   uses Panic, RunForever
 {
   for statement in body.statements {
     lower_statement(mut emitter, statement)
   }
+  if body.value is Some(value) {
+    mut emitter.record_point(mir.ProgramPoint.BeforeBlockValue(node: value.id))
+  }
+}
+
+fn lower_block(emitter: mut GraphEmitter, body: core.Block) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  lower_block_statements(mut emitter, body)
   match body.value {
     Some(value) => lower_expression(mut emitter, value)
     None => if emitter.reaches() { Some(unit_value()) } else { None }
@@ -2435,9 +2471,7 @@ fn lower_final_block(
 {
   match body.value {
     Some(value) => {
-      for statement in body.statements {
-        lower_statement(mut emitter, statement)
-      }
+      lower_block_statements(mut emitter, body)
       lower_final_expression(mut emitter, value, return_mode)
     }
     None => {
@@ -2459,9 +2493,7 @@ fn lower_final_block(
           _ => {}
         }
       }
-      for statement in body.statements {
-        lower_statement(mut emitter, statement)
-      }
+      lower_block_statements(mut emitter, body)
       if emitter.reaches() {
         emit_final_return(
           mut emitter,
