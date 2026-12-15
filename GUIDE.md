@@ -2256,9 +2256,8 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
     invariant count.steps == start + added
     decreases limit - count.value
   {
-    count.value += 1
+    count = TrackedCount(value: count.value + 1, steps: count.steps + 1)
     proof {
-      count.steps += 1
       added += 1
     }
   }
