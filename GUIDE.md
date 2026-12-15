@@ -627,10 +627,12 @@ and generic parameters of the sum. Write `Option.Some[Int64]` for the
 
 A parameter, return type, or annotation can select the variant type at
 construction. Without that context a constructor infers the sum. A variant
-value converts to its sum. A `mut` parameter requires the exact type, since
-the callee could assign another variant.
+has the same representation as its sum, including the tag. Passing a variant
+as its sum requires no conversion at runtime. A `mut` parameter requires
+the exact type, since the callee could assign another variant.
 
-In a match arm, `Move as movement` binds the whole variant. Use `match own`
+In a match arm, `Move as movement` binds the whole variant. A read match
+can borrow the variant even when its fields own storage. Use `match own`
 to move a non-`Plain` payload out of a place. A variant can declare methods,
 implement traits, and enclose its field invariants in braces.
 
