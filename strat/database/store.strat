@@ -476,16 +476,25 @@ let changed_dependencies_condition: String =
   )
   """
 
-fn mark_dirty_sql(stage: Stage, condition: String) -> String {
-  let stage_code = stage.code()
-  let may_change_interface: Int64 = if stage_code <= Stage.Interface.code() { 1 } else { 0 }
-  let may_change_run_sites: Int64 = if stage_code <= Stage.Mir.code() { 1 } else { 0 }
-  "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END, may_change_interface = max(may_change_interface, ${may_change_interface}), may_change_run_sites = max(may_change_run_sites, ${may_change_run_sites}) WHERE ${condition}"
+type Computation =
+  | Resolve
+  | Interface
+  | Infer
+  | Prove
+
+fn invalidate_sql(computation: Computation, condition: String) -> String {
+  let assignments = match computation {
+    Resolve => "needs_resolution = 1, needs_interface = 1, needs_body = 1, may_change_run_sites = 1"
+    Interface => "needs_interface = 1, needs_body = 1, may_change_run_sites = 1"
+    Infer => "needs_body = 1, may_change_run_sites = 1"
+    Prove => "needs_proof = 1"
+  }
+  "UPDATE declaration SET ${assignments} WHERE ${condition}"
 }
 
-fn mark_dirty(
+fn invalidate(
   condition: String,
-  stage: Stage,
+  computation: Computation,
   clears_proof: Bool = false,
   selection_arguments: List[sqlite.Value] = [],
 ) -> Result[Unit, sqlite.Error]
@@ -499,7 +508,7 @@ fn mark_dirty(
     )?
   }
   let _ = Sql.execute(
-    mark_dirty_sql(stage, condition),
+    invalidate_sql(computation, condition),
     arguments: selection_arguments,
   )?
   Ok(Unit)
@@ -931,9 +940,9 @@ fn link_package_in_tx(
           }
         }
         provide mut transaction {
-          mark_dirty(
+          invalidate(
             changed_dependencies_condition,
-            Stage.Resolve,
+            Computation.Resolve,
             clears_proof: true,
             selection_arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits()), package_ids_value(changed)],
           )
@@ -1174,7 +1183,7 @@ let pending_proofs_sql: String =
       JOIN declaration_mir
         ON declaration_mir.package_id = declaration.package_id
         AND declaration_mir.def_id = declaration.def_id
-      WHERE declaration.dirty_from_pass IS NOT NULL AND declaration.dirty_from_pass <= ?3
+      WHERE declaration.needs_body = 1
     ),
     stale_run_sites_declaration(package_id, def_id) AS (
       SELECT declaration.package_id, declaration.def_id
@@ -1194,7 +1203,12 @@ let pending_proofs_sql: String =
   SELECT declaration.package_id, declaration.def_id
   FROM requested
   CROSS JOIN declaration ON declaration.package_id = requested.id
-  WHERE declaration.dirty_from_pass IS NOT NULL AND declaration.dirty_from_pass <= ?2
+  WHERE declaration.needs_proof = 1
+  UNION
+  SELECT declaration.package_id, declaration.def_id
+  FROM requested
+  CROSS JOIN declaration ON declaration.package_id = requested.id
+  WHERE declaration.needs_body = 1
   UNION
   SELECT package_id, def_id FROM dependent_of_stale WHERE package_id IN (SELECT id FROM requested)
   """
@@ -1214,8 +1228,8 @@ let clean_proofs_sql: String =
 let unfinished_declarations_sql: String =
   """
   SELECT declaration.def_id,
-         CASE WHEN declaration.dirty_from_pass = ${Stage.Resolve.code()}
-                   AND declaration.may_change_interface = 0
+         CASE WHEN declaration.needs_resolution = 1
+                   AND declaration.needs_interface = 0
                    AND declaration_resolved.def_id IS NOT NULL
               THEN declaration_interface.interface END
   FROM (SELECT DISTINCT c0 AS id FROM strat_rows(?1)) ap
@@ -1226,9 +1240,7 @@ let unfinished_declarations_sql: String =
   LEFT JOIN declaration_interface
     ON declaration_interface.package_id = declaration.package_id
     AND declaration_interface.def_id = declaration.def_id
-  WHERE (declaration.dirty_from_pass <= ${Stage.Interface.code()}
-      OR declaration_resolved.def_id IS NULL
-      OR declaration_interface.def_id IS NULL)
+  WHERE declaration.needs_resolution = 1 OR declaration.needs_interface = 1
   ORDER BY 1 ASC
   """
 
@@ -1449,7 +1461,7 @@ fn load_proofs(requested: List[PackageDeclaration]) -> Result[List[StageBlob], s
   uses Sql
   cost calls(Sql) <= 1
 {
-  Sql.blobs(clean_proofs_sql, proof_arguments(declarations_value(requested)))
+  Sql.blobs(clean_proofs_sql, [declarations_value(requested)])
 }
 
 public fn Store.list_pending_proofs(
@@ -1465,15 +1477,7 @@ fn select_pending_proofs(package_ids: List[UInt64]) -> Result[List[PackageDeclar
   uses Sql
   cost calls(Sql) <= 1
 {
-  Sql.declarations(pending_proofs_sql, proof_arguments(package_ids_value(package_ids)))
-}
-
-fn proof_arguments(selection: own sqlite.Value) -> List[sqlite.Value] {
-  [
-    own selection,
-    sqlite.Value.Integer(value: Stage.Prove.code()),
-    sqlite.Value.Integer(value: Stage.Mir.code()),
-  ]
+  Sql.declarations(pending_proofs_sql, [package_ids_value(package_ids)])
 }
 
 fn read_stage_blob(row: sqlite.Row) -> Result[StageBlob, sqlite.Error] {
@@ -1538,7 +1542,7 @@ fn load_unchecked(
       ),
       affected(package_id, def_id) AS (
         SELECT package_id, def_id FROM declaration
-        WHERE package_id IN active AND dirty_from_pass <= ${Stage.Mir.code()}
+        WHERE package_id IN active AND needs_body = 1
         UNION
         SELECT edge.dependent_package_id, edge.dependent_def_id
         FROM affected
@@ -1673,7 +1677,7 @@ fn selected_mir_sql(includes_mir: Bool, includes_core: Bool) -> String {
   CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = seed.def_id
   CROSS JOIN declaration_mir m ON m.package_id = d.package_id AND m.def_id = d.def_id
   WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2))
-    AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()})
+    AND d.needs_body = 0
     ${required}
   ORDER BY seed.def_id ASC
   """
@@ -1728,17 +1732,17 @@ let positions_sql: String = selected_blobs_sql("declaration_positions", "positio
 let resolved_sql: String = selected_blobs_sql(
   "declaration_resolved",
   "resolved",
-  condition: "AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Resolve.code()})",
+  condition: "AND d.needs_resolution = 0",
 )
 let evaluations_sql: String = selected_blobs_sql(
   "declaration_mir",
   "evaluations",
-  condition: "AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()}) AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
+  condition: "AND d.needs_body = 0 AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
 )
 let interfaces_sql: String = selected_blobs_sql(
   "declaration_interface",
   "interface",
-  condition: "AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Interface.code()})",
+  condition: "AND d.needs_resolution = 0 AND d.needs_interface = 0",
   joins: "CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id",
 )
 
@@ -1904,7 +1908,7 @@ fn load_items(
     JOIN declaration d USING (package_id, def_id)
     JOIN lowered_item i USING (package_id, def_id, profile)
     WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1)) AND pa.profile = ?2 AND pa.lowered = ?3
-      AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()})
+      AND d.needs_body = 0
     """,
     [package_ids_value(package_ids), sqlite.Value.Integer(value: profile.code()), sqlite.Value.Blob(value: target.copy())],
     accepts,
@@ -1939,7 +1943,7 @@ fn load_test_results(package_ids: List[UInt64], profile: Profile) -> Result[List
     JOIN declaration d USING (package_id, def_id)
     WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1))
       AND pa.profile = ?2 AND pa.test_result IS NOT NULL
-      AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()})
+      AND d.needs_body = 0
     ORDER BY pa.def_id ASC
     """,
     [package_ids_value(package_ids), sqlite.Value.Integer(value: profile.code())],
