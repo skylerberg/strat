@@ -75,15 +75,11 @@ fn file_input(
     path: path.copy(),
     source_hash: bytes(source_hash),
     source: source_hash.copy(),
+    syntax: bytes(source_hash),
     imports: imports.copy(),
     declarations: declarations.copy(),
   )
 }
-
-let test_symbol_hashes: PackageSymbolHashes = PackageSymbolHashes(
-  dependency_symbols_hash: bytes("dependency-symbols"),
-  symbols_hash: bytes("symbols"),
-)
 
 fn Store.read_content_identity(mut self, package_id: UInt64) -> Result[PackageContentIdentity, sqlite.Error]
   uses RunForever
@@ -111,6 +107,14 @@ fn Store.read_content_identity(mut self, package_id: UInt64) -> Result[PackageCo
   )
 }
 
+fn Store.list_package_file_stamps(mut self, package_id: UInt64) -> Result[List[FileStamp], sqlite.Error]
+  uses Panic, RunForever
+{
+  var snapshots = mut self.load_package_snapshots([package_id])?
+  let snapshot = mut snapshots.take(package_id).expect("missing package snapshot")
+  Ok(own snapshot.files)
+}
+
 fn sync_files(
   store: mut Store,
   package_id: UInt64,
@@ -119,7 +123,9 @@ fn sync_files(
   uses RunForever
 {
   let content_identity = mut store.read_content_identity(package_id)?
-  mut store.sync_package_files(package_id, files: files, symbol_hashes: test_symbol_hashes, content_identity: content_identity)
+  mut store.sync_package_files([
+    PackageUpdate(package_id, own content_identity, changes: Some(FileChanges(files: files.copy()))),
+  ])
 }
 
 fn list_stored_dependencies(dependencies: List[PackageDependency]) -> List[SourceDependency] {
@@ -197,14 +203,14 @@ fn ensure_shared(
     now: now,
   ).expect("sync shared ${name}")
   if !synced.has_content_key {
-    mut store.publish_package_content(
-      synced.package_id,
-      identity: PackageContentIdentity(
+    mut store.sync_package_files([PackageUpdate(
+      package_id: synced.package_id,
+      content_identity: PackageContentIdentity(
         version: version.copy(),
         source_hash: bytes(source_hash),
         content_key: synced.content_key.copy(),
       ),
-    ).expect("publish shared ${name}")
+    )]).expect("publish shared ${name}")
   }
   synced
 }
@@ -213,10 +219,6 @@ let depth_call_graph_bits: UInt64 = depth_reference_bit | depth_non_aborting_run
 
 fn DependencyDepth.all() -> DependencyDepth {
   DependencyDepth(bits: depth_dependency_bits | depth_call_graph_bits)
-}
-
-fn DependencyDepth.combine(self, other: DependencyDepth) -> DependencyDepth {
-  DependencyDepth(bits: self.bits | other.bits)
 }
 
 fn definition_tag(definition_id: names.DefinitionId) -> String {
@@ -381,7 +383,7 @@ fn Store.list_package_files(
   mut self.database.read_transaction(fn(transaction) {
     query_all_checked(
       mut transaction,
-      sql: "SELECT package_id, file_id, module, path, source_hash, source, imports FROM file WHERE package_id = ?1 ORDER BY path ASC",
+      sql: "SELECT package_id, file_id, module, path, source_hash, source, imports, syntax FROM file WHERE package_id = ?1 ORDER BY path ASC",
       arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
       read: fn(row) {
         let stored_package_id = row_uint64(row, column: 0)?
@@ -398,6 +400,7 @@ fn Store.list_package_files(
           own path,
           own source_hash,
           own source,
+          syntax: row_blob(row, column: 7)?,
           own imports,
         ))
       },
@@ -508,7 +511,7 @@ fn find_stage_blob(
       None
     }
     Prove => {
-      for entry in mut store.list_clean_proofs([package_id]).expect("list clean proofs") {
+      for entry in mut store.list_clean_proofs([PackageDeclaration(package_id, definition_id)]).expect("list clean proofs") {
         if entry.definition_id == definition_id {
           return Some(own entry.blob)
         }
@@ -578,6 +581,32 @@ fn sync_single_declaration(
   find_declaration_id(mut store, package_id, name: name)
 }
 
+fn definition_id_value(definition_id: names.DefinitionId) -> sqlite.Value {
+  sqlite.Value.Blob(value: encode_id_pair(definition_id.high, definition_id.low))
+}
+
+fn list_dependencies_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+) -> Result[List[DependencyEdge], sqlite.Error]
+  uses RunForever
+{
+  query_all_checked(
+    mut transaction,
+    sql: "SELECT target_def_id, depth FROM declaration_dependency WHERE dependent_package_id = ?1 AND dependent_def_id = ?2 ORDER BY target_def_id ASC",
+    arguments: [
+      sqlite.Value.Integer(value: package_id.to_signed_bits()),
+      definition_id_value(definition_id),
+    ],
+    read: fn(row) {
+      let target_id = row_definition_id(row, column: 0)?
+      let depth_bits = row_uint64(row, column: 1)?
+      Ok(DependencyEdge(target_id, depth: DependencyDepth(bits: depth_bits)))
+    },
+  )
+}
+
 fn Store.update_dependencies_batch(
   mut self,
   updates: List[DeclarationDependencies],
@@ -588,12 +617,7 @@ fn Store.update_dependencies_batch(
   if updates.is_empty() {
     return Ok(Unit)
   }
-  mut self.database.write_transaction(fn(transaction) {
-    for update in updates {
-      replace_dependencies_in_tx(mut transaction, update.package_id, update.definition_id, cleared, incoming: update.edges)?
-    }
-    Ok(Unit)
-  })
+  mut self.write_batch(fn() { persist_dependencies(updates, cleared.bits) })
 }
 
 fn set_dependencies(
@@ -947,7 +971,7 @@ test "clean stage queries return only clean non-null entries in declaration orde
       disjoint_pairs: None,
     ),
   ]
-  assert mut store.list_clean_proofs([app.package_id]).expect("clean proof") == [
+  assert mut store.list_clean_proofs(all_ids.map(fn(id) { PackageDeclaration(package_id: app.package_id, definition_id: id) })).expect("clean proof") == [
     StageBlob(definition_id: clean_id, blob: bytes("proof-clean")),
   ]
 
@@ -961,7 +985,7 @@ fn list_unfinished_ids(store: mut Store, package_ids: List[UInt64]) -> List[name
   unfinished.map(fn(entry) { entry.definition_id })
 }
 
-test "list_unfinished_declarations follows interface edges only into the packages that it is given"
+test "an interface batch includes only the active members of a cycle"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -984,12 +1008,13 @@ test "list_unfinished_declarations follows interface edges only into the package
     ],
   ).expect("edit the interface text of element")
 
-  assert list_unfinished_ids(mut store, [app.package_id]) == [element_id]
-  var unfinished_ids = list_unfinished_ids(mut store, [app.package_id, user.package_id])
-  mut unfinished_ids.sort()
+  set_dependencies(mut store, package_id: app.package_id, definition_id: element_id, edges: [
+    DependencyEdge(target_id: consumer_id, depth: DependencyDepth.interface()),
+  ])
+  assert mut store.list_interface_batch([app.package_id], [element_id]).expect("single package") == [element_id]
   var expected = [element_id, consumer_id]
   mut expected.sort()
-  assert unfinished_ids == expected
+  assert mut store.list_interface_batch([app.package_id, user.package_id], [element_id]).expect("cycle") == expected
 
   own store.close().expect("close store")
 }
@@ -1239,8 +1264,8 @@ test "write_mir never skips re-proving after proof dependency invalidation follo
     source_hash: "a-v2-imports",
     imports: Some(bytes("use app.callee_mod; use app.extra")),
     declarations: [
-      decl_input(module: "caller_mod", name: "contract_caller", text_hash: "a-v1"),
-      decl_input(module: "caller_mod", name: "body_caller", text_hash: "b-v1"),
+      decl_input(module: "caller_mod", name: "contract_caller", text_hash: "a-v2"),
+      decl_input(module: "caller_mod", name: "body_caller", text_hash: "b-v2"),
     ],
   )
   let _ = sync_files(
@@ -1334,7 +1359,7 @@ test "lowered_hash early cutoff preserves test_result when unchanged and clears 
     lowered_hash: Some(bytes("dev-h1")),
     test_result: Some(bytes("dev-pass")),
   ))
-  assert mut store.list_profile_test_results(app.package_id, profile: Profile.Development).expect("dev test preserved") == [
+  assert mut store.list_profile_test_results([app.package_id], profile: Profile.Development).expect("dev test preserved") == [
     StageBlob(definition_id: test_id, blob: bytes("dev-pass")),
   ]
 
@@ -1347,7 +1372,7 @@ test "lowered_hash early cutoff preserves test_result when unchanged and clears 
     lowered_hash: Some(bytes("dev-h2")),
     test_result: None,
   ))
-  assert mut store.list_profile_test_results(app.package_id, profile: Profile.Development).expect("dev test cleared").is_empty()
+  assert mut store.list_profile_test_results([app.package_id], profile: Profile.Development).expect("dev test cleared").is_empty()
   assert find_profile_artifact(mut store, package_id: app.package_id, definition_id: test_id, profile: Profile.Release) == Some(ProfileArtifactRow(
     definition_id: test_id,
     lowered: bytes("rel-v1"),
@@ -1358,253 +1383,35 @@ test "lowered_hash early cutoff preserves test_result when unchanged and clears 
   own store.close().expect("close store")
 }
 
-test "open-set invalidation covers imports, visibility scopes, impls, and package dependencies"
+test "a grant edit invalidates only definitions that reference the dependency"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
-  let base = ensure_shared(mut store, name: "base", source_hash: "base-hash")
-  let lib = sync_local(mut store, name: "lib", dependencies: [
-    PackageDependency(dependency_id: base.package_id, grants: bytes("grant-1")),
-  ])
+  let lib = sync_local(mut store, name: "lib")
+  let value = sync_single_declaration(mut store, package_id: lib.package_id, name: "value")
   let app = sync_local(mut store, name: "app", dependencies: [
-    PackageDependency(dependency_id: lib.package_id, grants: bytes("none")),
+    PackageDependency(dependency_id: lib.package_id, grants: bytes("grant-1")),
   ])
-  let unrelated = sync_local(mut store, name: "unrelated")
-
-  let alpha_peer_file = file_input(
-    module: "alpha", path: "alpha/b.strat", source_hash: "b-v1",
-    declarations: [decl_input(module: "alpha", name: "alpha_peer", text_hash: "alpha-peer", visibility: language.Visibility.Private)],
-  )
-  let beta_file = file_input(
-    module: "beta", path: "beta/b.strat", source_hash: "beta-v1",
-    imports: Some(bytes("use lib.alpha")),
-    declarations: [decl_input(module: "beta", name: "beta_fn", text_hash: "beta-fn")],
-  )
-  let gamma_file = file_input(
-    module: "gamma", path: "gamma/g.strat", source_hash: "gamma-v1",
-    declarations: [decl_input(module: "gamma", name: "gamma_fn", text_hash: "gamma-fn")],
-  )
-  let _ = sync_files(mut store, lib.package_id, files: [
-    file_input(
-      module: "alpha", path: "alpha/a.strat", source_hash: "a-v1",
-      imports: Some(bytes("use base")),
-      declarations: [decl_input(module: "alpha", name: "alpha_fn", text_hash: "alpha-fn")],
-    ),
-    alpha_peer_file.copy(),
-    beta_file.copy(),
-    gamma_file.copy(),
-  ]).expect("sync lib")
   let _ = sync_files(mut store, app.package_id, files: [
-    file_input(
-      module: "main", path: "importer.strat", source_hash: "imp-v1",
-      imports: Some(bytes("use lib.alpha")),
-      declarations: [decl_input(module: "main", name: "app_importer", text_hash: "app-imp")],
-    ),
-    file_input(
-      module: "other", path: "other.strat", source_hash: "other-v1",
-      declarations: [decl_input(module: "other", name: "app_other", text_hash: "app-other")],
-    ),
+    file_input(module: "app", path: "app.strat", source_hash: "v1", declarations: [
+      decl_input(module: "app", name: "read", text_hash: "read"),
+      decl_input(module: "app", name: "other", text_hash: "other"),
+    ]),
   ]).expect("sync app")
-  let _ = sync_files(mut store, unrelated.package_id, files: [
-    file_input(
-      module: "main", path: "main.strat", source_hash: "unrel-v1",
-      declarations: [decl_input(module: "main", name: "unrelated_fn", text_hash: "unrel")],
-    ),
-  ]).expect("sync unrelated")
-
-  let alpha_fn_id = find_declaration_id(mut store, package_id: lib.package_id, name: "alpha_fn")
-  let alpha_peer_id = find_declaration_id(mut store, package_id: lib.package_id, name: "alpha_peer")
-  let beta_fn_id = find_declaration_id(mut store, package_id: lib.package_id, name: "beta_fn")
-  let gamma_fn_id = find_declaration_id(mut store, package_id: lib.package_id, name: "gamma_fn")
-  let app_importer_id = find_declaration_id(mut store, package_id: app.package_id, name: "app_importer")
-  let app_other_id = find_declaration_id(mut store, package_id: app.package_id, name: "app_other")
-  let unrelated_id = find_declaration_id(mut store, package_id: unrelated.package_id, name: "unrelated_fn")
-
-  let all_decls = [
-    PackageDeclaration(package_id: lib.package_id, definition_id: alpha_fn_id),
-    PackageDeclaration(package_id: lib.package_id, definition_id: alpha_peer_id),
-    PackageDeclaration(package_id: lib.package_id, definition_id: beta_fn_id),
-    PackageDeclaration(package_id: lib.package_id, definition_id: gamma_fn_id),
-    PackageDeclaration(package_id: app.package_id, definition_id: app_importer_id),
-    PackageDeclaration(package_id: app.package_id, definition_id: app_other_id),
-    PackageDeclaration(package_id: unrelated.package_id, definition_id: unrelated_id),
-  ]
-  for entry in all_decls {
-    make_declaration_clean(mut store, entry.package_id, entry.definition_id, tag: definition_tag(entry.definition_id))
+  let reader = find_declaration_id(mut store, package_id: app.package_id, name: "read")
+  let other = find_declaration_id(mut store, package_id: app.package_id, name: "other")
+  make_declaration_clean(mut store, package_id: app.package_id, definition_id: reader, tag: "reader")
+  make_declaration_clean(mut store, package_id: app.package_id, definition_id: other, tag: "other")
+  set_dependencies(mut store, package_id: app.package_id, definition_id: reader, edges: [
+    DependencyEdge(target_id: value, depth: DependencyDepth.body_resolution()),
+  ])
+  let _ = sync_local(mut store, name: "app", dependencies: [
+    PackageDependency(dependency_id: lib.package_id, grants: bytes("grant-2")),
+  ], now: 200)
+  let pending = list_unfinished_ids(mut store, [app.package_id])
+  if pending != [reader] {
+    Panic.crash("expected only ${reader} to be unresolved, got ${pending}")
   }
-
-  let imports_v2 = Some(bytes("use base; use base.extra"))
-  let _ = sync_files(mut store, lib.package_id, files: [
-    file_input(
-      module: "alpha", path: "alpha/a.strat", source_hash: "a-v2-imports",
-      imports: imports_v2,
-      declarations: [decl_input(module: "alpha", name: "alpha_fn", text_hash: "alpha-fn")],
-    ),
-    alpha_peer_file.copy(),
-    beta_file.copy(),
-    gamma_file.copy(),
-  ]).expect("imports change")
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_peer_id) is None
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: beta_fn_id) is None
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_importer_id) is None
-  make_declaration_clean(mut store, package_id: lib.package_id, definition_id: alpha_fn_id, tag: "clean-2")
-
-  let _ = sync_files(mut store, lib.package_id, files: [
-    file_input(
-      module: "alpha", path: "alpha/a.strat", source_hash: "a-v3-priv",
-      imports: imports_v2,
-      declarations: [
-        decl_input(module: "alpha", name: "alpha_fn", text_hash: "alpha-fn"),
-        decl_input(module: "alpha", name: "helper", text_hash: "helper", visibility: language.Visibility.Private),
-      ],
-    ),
-    alpha_peer_file.copy(),
-    beta_file.copy(),
-    gamma_file.copy(),
-  ]).expect("add private decl")
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_peer_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: beta_fn_id) is None
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: gamma_fn_id) is None
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_importer_id) is None
-  let alpha_peer_tag = definition_tag(alpha_peer_id)
-  assert rerun_through_mir(
-    mut store,
-    package_id: lib.package_id,
-    definition_id: alpha_peer_id,
-    tag: "peer-v3",
-    interface_hash: "ihash-${alpha_peer_tag}",
-    mir_hash: "mhash-${alpha_peer_tag}",
-  ).is_empty()
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_peer_id) is None
-  assert find_stage_blob(mut store, package_id: lib.package_id, definition_id: alpha_peer_id, stage: Stage.Prove) == Some(bytes("proof-${alpha_peer_tag}"))
-
-  let helper_id = find_declaration_id(mut store, package_id: lib.package_id, name: "helper")
-  for definition_id in [alpha_fn_id, helper_id] {
-    make_declaration_clean(mut store, package_id: lib.package_id, definition_id: definition_id, tag: "clean-3-${definition_tag(definition_id)}")
-  }
-
-  let _ = sync_files(mut store, lib.package_id, files: [
-    file_input(
-      module: "alpha", path: "alpha/a.strat", source_hash: "a-v4-int",
-      imports: imports_v2,
-      declarations: [
-        decl_input(module: "alpha", name: "alpha_fn", text_hash: "alpha-fn"),
-        decl_input(module: "alpha", name: "helper", text_hash: "helper", visibility: language.Visibility.Internal),
-      ],
-    ),
-    alpha_peer_file.copy(),
-    beta_file.copy(),
-    gamma_file.copy(),
-  ]).expect("promote to internal")
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: beta_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: gamma_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_importer_id) is None
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_other_id) is None
-  assert dirty_stage(mut store, package_id: unrelated.package_id, definition_id: unrelated_id) is None
-  for definition_id in [alpha_fn_id, alpha_peer_id, beta_fn_id, gamma_fn_id, helper_id] {
-    make_declaration_clean(mut store, package_id: lib.package_id, definition_id: definition_id, tag: "clean-4-${definition_tag(definition_id)}")
-  }
-
-  let _ = sync_files(mut store, lib.package_id, files: [
-    file_input(
-      module: "alpha", path: "alpha/a.strat", source_hash: "a-v5-pub",
-      imports: imports_v2,
-      declarations: [
-        decl_input(module: "alpha", name: "alpha_fn", text_hash: "alpha-fn"),
-        decl_input(module: "alpha", name: "helper", text_hash: "helper", visibility: language.Visibility.Public),
-      ],
-    ),
-    alpha_peer_file.copy(),
-    beta_file.copy(),
-    gamma_file.copy(),
-  ]).expect("promote to public")
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: beta_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: gamma_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_importer_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_other_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: unrelated.package_id, definition_id: unrelated_id) is None
-  let app_other_tag = definition_tag(app_other_id)
-  assert rerun_through_mir(
-    mut store,
-    package_id: app.package_id,
-    definition_id: app_other_id,
-    tag: "app-other-v5",
-    interface_hash: "ihash-${app_other_tag}",
-    mir_hash: "mhash-${app_other_tag}",
-  ).is_empty()
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_other_id) is None
-  for entry in all_decls {
-    make_declaration_clean(mut store, entry.package_id, entry.definition_id, tag: "clean-5-${definition_tag(entry.definition_id)}")
-  }
-  make_declaration_clean(mut store, package_id: lib.package_id, definition_id: helper_id, tag: "clean-5-helper")
-
-  let _ = sync_files(mut store, lib.package_id, files: [
-    file_input(
-      module: "alpha", path: "alpha/a.strat", source_hash: "a-v6-impl-add",
-      imports: imports_v2,
-      declarations: [
-        decl_input(module: "alpha", name: "alpha_fn", text_hash: "alpha-fn"),
-        decl_input(module: "alpha", name: "helper", text_hash: "helper"),
-        decl_input(module: "alpha", name: "Display_Alpha", text_hash: "impl-1", kind: language.DefinitionKind.Impl),
-      ],
-    ),
-    alpha_peer_file.copy(),
-    beta_file.copy(),
-    gamma_file.copy(),
-  ]).expect("add impl")
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_fn_id) is Some(Interface)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: gamma_fn_id) is Some(Interface)
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_other_id) is Some(Interface)
-  assert dirty_stage(mut store, package_id: unrelated.package_id, definition_id: unrelated_id) is None
-  assert rerun_through_mir(
-    mut store,
-    package_id: app.package_id,
-    definition_id: app_other_id,
-    tag: "app-other-v6",
-    interface_hash: "ihash-clean-5-${app_other_tag}",
-    mir_hash: "mhash-clean-5-${app_other_tag}",
-  ).is_empty()
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_other_id) is Some(Prove)
-  for entry in all_decls {
-    make_declaration_clean(mut store, entry.package_id, entry.definition_id, tag: "clean-6-${definition_tag(entry.definition_id)}")
-  }
-
-  let _ = sync_files(mut store, lib.package_id, files: [
-    file_input(
-      module: "alpha", path: "alpha/a.strat", source_hash: "a-v7-impl-rm",
-      imports: imports_v2,
-      declarations: [
-        decl_input(module: "alpha", name: "alpha_fn", text_hash: "alpha-fn"),
-        decl_input(module: "alpha", name: "helper", text_hash: "helper"),
-      ],
-    ),
-    own alpha_peer_file,
-    own beta_file,
-    own gamma_file,
-  ]).expect("remove impl")
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_fn_id) is Some(Interface)
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_other_id) is Some(Interface)
-  assert dirty_stage(mut store, package_id: unrelated.package_id, definition_id: unrelated_id) is None
-  for entry in all_decls {
-    make_declaration_clean(mut store, entry.package_id, entry.definition_id, tag: "clean-7-${definition_tag(entry.definition_id)}")
-  }
-
-  let grants_changed = sync_local(
-    mut store,
-    name: "lib",
-    dependencies: [PackageDependency(dependency_id: base.package_id, grants: bytes("grant-2"))],
-    now: 200,
-  )
-  assert !grants_changed.was_created && grants_changed.dependencies_changed
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: alpha_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: lib.package_id, definition_id: gamma_fn_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: app.package_id, definition_id: app_other_id) is Some(Resolve)
-  assert dirty_stage(mut store, package_id: unrelated.package_id, definition_id: unrelated_id) is None
-
   own store.close().expect("close store")
 }
 
@@ -1657,6 +1464,9 @@ test "deleting a declaration or its file removes the dependency edges into it an
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: use_item_id) is Some(Resolve)
 
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: use_item_id, tag: "use-item-2")
+  set_dependencies(mut store, package_id: app.package_id, definition_id: use_item_id, edges: [
+    DependencyEdge(target_id: show_id, depth: DependencyDepth.resolution()),
+  ])
   sync_files(mut store, app.package_id, files: [own file_b]).expect("remove core file")
   assert find_declaration(mut store, package_id: app.package_id, definition_id: show_id) is None
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: use_item_id) is Some(Resolve)
@@ -1765,6 +1575,70 @@ test "prune_dead_packages keeps a dead workspace's dependency that a live packag
   assert mut store.prune_dead_packages(compiler_versions: [], workspace_roots: ["/worktrees/removed"]).expect("prune") == 0
   assert list_package_names(mut store) == ["app", "library"]
   own store.close().expect("close store")
+}
+
+fn insert_meta_blob(store: mut Store, key: String, byte_count: Int64)
+  uses Panic, RunForever
+{
+  let _ = mut store.database.execute(
+    "INSERT INTO meta (key, value) VALUES (?1, zeroblob(?2))",
+    arguments: [sqlite.Value.Text(value: key.copy()), sqlite.Value.Integer(value: byte_count)],
+  ).expect("insert meta ${key}")
+}
+
+fn delete_meta_entry(store: mut Store, key: String)
+  uses Panic, RunForever
+{
+  let _ = mut store.database.execute(
+    "DELETE FROM meta WHERE key = ?1",
+    arguments: [sqlite.Value.Text(value: key.copy())],
+  ).expect("delete meta ${key}")
+}
+
+fn count_free_pages(store: mut Store) -> Int64
+  uses Panic, RunForever
+{
+  query_page_count(mut store.database, pragma: "freelist_count").expect("count free pages")
+}
+
+fn free_pages_before_and_after_reclaim(retained_byte_count: Int64, deleted_byte_count: Int64) -> (Int64, Int64)
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let free_page_counts = files.with_temporary_directory(fn(directory) {
+    var store = Store.open(directory.join("code.sqlite")).expect("open store")
+    insert_meta_blob(mut store, key: "retained", byte_count: retained_byte_count)
+    insert_meta_blob(mut store, key: "deleted", byte_count: deleted_byte_count)
+    delete_meta_entry(mut store, key: "deleted")
+    let free_before = count_free_pages(mut store)
+    mut store.reclaim_free_pages().expect("reclaim free pages")
+    let free_after = count_free_pages(mut store)
+    own store.close().expect("close store")
+    (free_before, free_after)
+  })
+  (own free_page_counts).expect("create a temporary directory")
+}
+
+test "reclaim_free_pages vacuums a store whose free pages exceed a quarter of its file"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let (_, free_after) = free_pages_before_and_after_reclaim(retained_byte_count: 0, deleted_byte_count: 1048576)
+  if free_after != 0 {
+    Panic.crash("expected no free pages after the vacuum, got ${free_after}")
+  }
+}
+
+test "reclaim_free_pages keeps the free pages of a store while they are at most a quarter of its file"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let (free_before, free_after) = free_pages_before_and_after_reclaim(retained_byte_count: 1048576, deleted_byte_count: 65536)
+  if free_before == 0 || free_after != free_before {
+    Panic.crash("expected the ${free_before} free pages to remain, got ${free_after}")
+  }
+}
+
+test "the vacuum threshold is a quarter of the file's pages" {
+  assert !exceeds_vacuum_threshold(page_count: 100, free_page_count: 25)
+  assert exceeds_vacuum_threshold(page_count: 100, free_page_count: 26)
 }
 
 test "the store lists each compiler version and each workspace root once, without shared packages' roots"
@@ -1882,7 +1756,10 @@ test "proof loading reads multiple packages in one statement"
     let lib = sync_local(mut store, name: "lib")
     let app = sync_local(mut store, name: "app")
     mut store.log_queries(query_log).expect("log proof queries")
-    let _ = mut store.list_clean_proofs([lib.package_id, app.package_id]).expect("list proofs")
+    let _ = mut store.list_clean_proofs([
+      PackageDeclaration(package_id: lib.package_id, definition_id: test_definition_id("probe")),
+      PackageDeclaration(package_id: app.package_id, definition_id: test_definition_id("probe")),
+    ]).expect("list proofs")
     own store.close().expect("close store")
     FileRead.read_text(query_log).expect("read query log")
   }).expect("temporary directory")
@@ -1903,11 +1780,28 @@ test "a batch reads proofs from each requested package once"
   make_declaration_clean(mut store, lib.package_id, first, tag: "first")
   make_declaration_clean(mut store, app.package_id, second, tag: "second")
   expect_sorted_stage_blobs(
-    actual: mut store.list_clean_proofs([lib.package_id, app.package_id, lib.package_id]).expect("list proofs"),
+    actual: mut store.list_clean_proofs([
+      PackageDeclaration(package_id: lib.package_id, definition_id: first),
+      PackageDeclaration(package_id: app.package_id, definition_id: second),
+      PackageDeclaration(package_id: lib.package_id, definition_id: first),
+    ]).expect("list proofs"),
     expected: [
       StageBlob(definition_id: first, blob: bytes("proof-first")),
       StageBlob(definition_id: second, blob: bytes("proof-second")),
     ],
+  )
+  own store.close().expect("close store")
+}
+
+test "proof selection excludes clean siblings" uses Panic, RunForever {
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let chain = make_clean_interface_chain(mut store, app.package_id)
+  make_declaration_clean(mut store, app.package_id, chain.table_id, tag: "table")
+  make_declaration_clean(mut store, app.package_id, chain.reader_id, tag: "reader")
+  expect_sorted_stage_blobs(
+    actual: mut store.list_clean_proofs([PackageDeclaration(package_id: app.package_id, definition_id: chain.reader_id)]).expect("list proofs"),
+    expected: [StageBlob(definition_id: chain.reader_id, blob: bytes("proof-reader"))],
   )
   own store.close().expect("close store")
 }
@@ -1925,7 +1819,11 @@ test "a stale callee excludes only proofs that depend on its package version"
   let independent = sync_single_declaration(mut store, other.package_id, name: "bounded")
   make_declaration_clean(mut store, other.package_id, independent, tag: "independent")
   let _ = sync_files(mut store, library.package_id, files: [call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
-  let proofs = mut store.list_clean_proofs([app.package_id, other.package_id]).expect("list proofs")
+  let proofs = mut store.list_clean_proofs([
+    PackageDeclaration(package_id: app.package_id, definition_id: chain.dependent_id),
+    PackageDeclaration(package_id: app.package_id, definition_id: chain.intermediate_id),
+    PackageDeclaration(package_id: other.package_id, definition_id: independent),
+  ]).expect("list proofs")
   expect_sorted_stage_blobs(
     actual: proofs,
     expected: [
@@ -1982,7 +1880,11 @@ test "prove stage excludes declarations whose body dependency target has stale M
     DependencyEdge(target_id: contract_target_id, depth: DependencyDepth.contract()),
   ])
 
-  assert mut store.list_clean_proofs([app.package_id]).expect("list clean").length() == 2
+  let requested = [
+    PackageDeclaration(package_id: app.package_id, definition_id: body_user_id),
+    PackageDeclaration(package_id: app.package_id, definition_id: contract_user_id),
+  ]
+  assert mut store.list_clean_proofs(requested).expect("list clean").length() == 2
 
   let _ = sync_files(mut store, lib.package_id, files: [
     file_input(
@@ -2002,13 +1904,13 @@ test "prove stage excludes declarations whose body dependency target has stale M
     InterfaceWrite(package_id: lib.package_id, definition_id: contract_target_id, interface: bytes("if-ct"), interface_hash: bytes("ihash-ct"), dependencies: []),
   ]).expect("interface lib unchanged")
 
-  let clean_proofs = mut store.list_clean_proofs([app.package_id]).expect("list clean after edit")
+  let clean_proofs = mut store.list_clean_proofs(requested).expect("list clean after edit")
   assert clean_proofs.length() == 1 && clean_proofs[0].definition_id == contract_user_id
 
   let _ = mut store.write_mir([
     MirWrite(package_id: lib.package_id, definition_id: body_target_id, mir_hash: bytes("mhash-bt"), mir: Some(bytes("mir-bt-v2")), dependencies: []),
   ]).expect("write mir unchanged hash")
-  assert mut store.list_clean_proofs([app.package_id]).expect("list clean restored").length() == 2
+  assert mut store.list_clean_proofs(requested).expect("list clean restored").length() == 2
 
   own store.close().expect("close store")
 }
@@ -2098,14 +2000,19 @@ test "list_clean_profile_artifacts includes Prove and NULL declarations and excl
   ]
 
   expect_sorted_stage_blobs(
-    actual: mut store.list_profile_test_results(app.package_id, profile: Profile.Development).expect("list test results"),
+    actual: mut store.list_profile_test_results([app.package_id], profile: Profile.Development).expect("list test results"),
     expected: [
       StageBlob(definition_id: proved_id, blob: bytes("tr-proved")),
       StageBlob(definition_id: mir_only_id, blob: bytes("tr-mir")),
     ],
   )
 
-  let hashes = mut store.list_package_interface_hashes(app.package_id).expect("list interface hashes")
+  var hashes: List[(names.DefinitionId, List[UInt8])] = []
+  for stamp in mut store.list_declaration_stamps([app.package_id]).expect("list declaration stamps") {
+    if own stamp.interface_hash is Some(hash) {
+      mut hashes.push((stamp.definition_id, own hash))
+    }
+  }
   expect_sorted_interface_hashes(
     actual: hashes,
     expected: [
@@ -2205,7 +2112,7 @@ fn make_clean_interface_chain(store: mut Store, package_id: UInt64) -> Interface
   InterfaceChain(element_id, table_id, reader_id)
 }
 
-test "a changed interface text invalidates the transitive interface dependents and no body dependent"
+test "an interface edit waits for a changed hash before invalidating dependents"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -2214,12 +2121,21 @@ test "a changed interface text invalidates the transitive interface dependents a
 
   sync_interface_chain(mut store, app.package_id, source_hash: "v2", element_text: "element-v2", element_interface_text: "element-v2")
 
-  var invalidated = list_unfinished_ids(mut store, [app.package_id])
-  mut invalidated.sort()
-  var expected = [chain.element_id, chain.table_id, chain.reader_id]
-  mut expected.sort()
-  assert invalidated == expected
+  assert list_unfinished_ids(mut store, [app.package_id]) == [chain.element_id]
 
+  own store.close().expect("close store")
+}
+
+test "an interface batch defers a dirty dependent across a clean intermediate"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let chain = make_clean_interface_chain(mut store, app.package_id)
+  let batch = mut store.list_interface_batch([app.package_id], [chain.reader_id, chain.element_id]).expect("batch")
+  if batch != [chain.element_id] {
+    Panic.crash("expected only ${chain.element_id}, got ${batch}")
+  }
   own store.close().expect("close store")
 }
 
@@ -2237,6 +2153,9 @@ test "a dependency change invalidates the interface of a declaration with a body
     element_interface_text: "element-v2",
     table_text: "table-v2",
   )
+  let _ = mut store.write_interface([
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("new"), interface_hash: bytes("new"), dependencies: []),
+  ]).expect("change element")
   let pending = mut store.list_unfinished_declarations([app.package_id]).expect("list invalidations")
   let invalidated = pending.filter(fn(entry) { entry.reusable_interface is None }).map(fn(entry) { entry.definition_id })
   if !invalidated.contains(chain.table_id) {
@@ -3076,12 +2995,16 @@ test "clearing a proof deletes the proof row and keeps the other stage rows"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
-  let base = ensure_shared(mut store, name: "base", source_hash: "base-hash")
+  let base = sync_local(mut store, name: "base")
+  let callee = sync_single_declaration(mut store, package_id: base.package_id, name: "callee")
   let app = sync_local(mut store, name: "app", dependencies: [
     PackageDependency(dependency_id: base.package_id, grants: bytes("grant-1")),
   ])
   let definition_id = sync_single_declaration(mut store, package_id: app.package_id, name: "run")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: definition_id, tag: "run")
+  set_dependencies(mut store, package_id: app.package_id, definition_id: definition_id, edges: [
+    DependencyEdge(target_id: callee, depth: DependencyDepth.resolution()),
+  ])
   let _ = sync_local(mut store, name: "app", dependencies: [
     PackageDependency(dependency_id: base.package_id, grants: bytes("grant-2")),
   ])
@@ -3430,7 +3353,8 @@ test "an instantiation cycle uses the fresh root and the stored edge back to it"
   let app = sync_local(mut store, name: "app")
   let pair = write_checked_pair_without_core(mut store, app.package_id)
   let call = instantiation.Edge(target: pair.generic_id, grows: false)
-  let graph = mut store.load_instantiation_closure(
+  let stored = mut store.load_instantiations([app.package_id]).expect("load instantiations")
+  let graph = stored.closure(
     app.package_id,
     roots: [pair.plain_id],
     fresh: [pair.plain_id: [call]],
@@ -3449,7 +3373,8 @@ test "a fresh body without instantiations masks its stored edge"
   let call = instantiation.Edge(target: pair.generic_id, grows: false)
   var fresh = [pair.plain_id: [call]]
   mut fresh.insert(pair.generic_id, value: [])
-  let graph = mut store.load_instantiation_closure(
+  let stored = mut store.load_instantiations([app.package_id]).expect("load instantiations")
+  let graph = stored.closure(
     app.package_id,
     roots: [pair.plain_id],
     fresh: fresh,
@@ -3512,26 +3437,23 @@ test "list_reachable_declarations follows dependencies and container relationshi
   own store.close().expect("close store")
 }
 
-test "a sync of package files stores their declared bundles and the package's symbol hashes"
+test "a sync of package files stores their declared bundles"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let first_hashes = PackageSymbolHashes(dependency_symbols_hash: bytes("deps-v1"), symbols_hash: bytes("syms-v1"))
   let initial_file = file_input(
     module: "app",
     path: "main.strat",
     source_hash: "v1",
     declarations: [decl_input(module: "app", name: "entry", text_hash: "h1", declared: Some(bytes("declared-v1")))],
   )
-  let _ = mut store.sync_package_files(
+  let _ = sync_files(
+    mut store,
     app.package_id,
     files: [own initial_file],
-    symbol_hashes: first_hashes.copy(),
-    content_identity: mut store.read_content_identity(app.package_id).expect("read identity"),
   ).expect("initial sync")
   let entry_id = find_declaration_id(mut store, app.package_id, name: "entry")
-  assert mut store.read_package_hashes(app.package_id).expect("read hashes") == Some(first_hashes.copy())
   let declared_bundle = mut store.read_declared_bundle(
     active_package_ids: [app.package_id],
     definition_ids: [entry_id],
@@ -3540,20 +3462,17 @@ test "a sync of package files stores their declared bundles and the package's sy
   assert declared_bundle.files[0].path == "main.strat"
   assert declared_bundle.declarations == [StageBlob(definition_id: entry_id, blob: bytes("declared-v1"))]
 
-  let second_hashes = PackageSymbolHashes(dependency_symbols_hash: bytes("deps-v1"), symbols_hash: bytes("syms-v2"))
   let edited_file = file_input(
     module: "app",
     path: "main.strat",
     source_hash: "v2",
     declarations: [decl_input(module: "app", name: "entry", text_hash: "h2", declared: Some(bytes("declared-v2")))],
   )
-  let _ = mut store.sync_package_files(
+  let _ = sync_files(
+    mut store,
     app.package_id,
     files: [own edited_file],
-    symbol_hashes: second_hashes.copy(),
-    content_identity: mut store.read_content_identity(app.package_id).expect("read identity"),
   ).expect("edited sync")
-  assert mut store.read_package_hashes(app.package_id).expect("read after edit") == Some(second_hashes.copy())
   let edited_bundle = mut store.read_declared_bundle(
     active_package_ids: [app.package_id],
     definition_ids: [entry_id],
@@ -3585,6 +3504,7 @@ test "a sync that fails part way stores none of its file hashes"
     path: "main.strat",
     source_hash: bytes("other"),
     source: "other",
+    syntax: bytes("other"),
     imports: Some([]),
     declarations: [],
   )
@@ -3828,10 +3748,10 @@ test "list_declaration_closure expands dependencies, members, and active impls s
   assert from_handler_and_capability.contains(cap_impl_id)
   assert from_handler_and_capability.contains(system_cap_impl_id)
 
-  let modules = mut store.list_package_modules(lib.package_id).expect("list modules")
-  assert modules == ["lib.core", "lib.extra"]
+  let modules = mut store.list_package_modules([lib.package_id]).expect("list modules")
+  assert modules[lib.package_id].names == ["lib.core", "lib.extra"]
 
-  let top_core = mut store.list_module_top_level_declared(lib.package_id, modules: ["lib.core"]).expect("top level")
+  let top_core = mut store.list_module_top_level_declared([lib.package_id: ["lib.core"]]).expect("top level")
   expect_sorted_stage_blobs(
     actual: top_core.declarations,
     expected: [
@@ -3843,8 +3763,8 @@ test "list_declaration_closure expands dependencies, members, and active impls s
   assert top_core.files.length() == 1
   assert top_core.files[0].path == "core.strat"
 
-  let by_id = mut store.list_declared_by_definition_ids(
-    lib.package_id,
+  let by_id = mut store.read_declared_bundle(
+    [lib.package_id],
     definition_ids: [test_definition_id("lib.core.Widget")],
   ).expect("by definition id")
   assert by_id.files.length() == 1
@@ -4067,7 +3987,8 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
     file_id: names.FileId(high: 3, low: 4),
   )
   let encoded_interface = encode(pair)
-  let _ = mut source_store.sync_package_files(
+  let _ = sync_files(
+    mut source_store,
     lib.package_id,
     files: [
       file_input(
@@ -4086,8 +4007,6 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
         ],
       ),
     ],
-    symbol_hashes: PackageSymbolHashes(dependency_symbols_hash: bytes("dep-hash-lib"), symbols_hash: bytes("sym-hash-lib")),
-    content_identity: mut source_store.read_content_identity(lib.package_id).expect("read identity"),
   ).expect("sync lib")
   let outer_id = find_declaration_id(mut source_store, lib.package_id, name: "outer")
   let inner_id = find_declaration_id(mut source_store, lib.package_id, name: "inner")
@@ -4161,13 +4080,6 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
     .expect("decode interface")
   assert decoded == pair
 
-  let target_hashes = mut target_store.read_package_hashes(imported_pkg_id).expect("read target hashes")
-  assert target_hashes == Some(
-    PackageSymbolHashes(
-      dependency_symbols_hash: bytes("dep-hash-lib"),
-      symbols_hash: bytes("sym-hash-lib"),
-    ),
-  )
   let target_bundle = mut target_store.read_declared_bundle(
     active_package_ids: [imported_pkg_id],
     definition_ids: [target_outer_id],
@@ -4291,9 +4203,10 @@ fn assert_no_table_scan(query_name: String, details: List[String])
 {
   let allowed_scans = [
     "SCAN seed",
+    "SCAN CONSTANT ROW",
     "SCAN temp.",
     "SCAN ap",
-    "SCAN json_each",
+    "SCAN strat_rows",
     "SCAN related",
     "SCAN wanted",
   ]
@@ -4317,13 +4230,8 @@ test "closure and lookup queries use indexes instead of linear table scans"
     "read_file_sources",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT file.file_id, file.path, file.source
-        FROM temp.seed_file seed
-        CROSS JOIN file ON file.file_id = seed.file_id
-        CROSS JOIN temp.active_package ap ON file.package_id = ap.id
-        ORDER BY file.file_id ASC
-        """,
+      sql: selected_files_sql("file.path, file.source"),
+      arguments: [file_ids_value([test_file_id("main.strat")]), package_ids_value([1])],
     ),
   )
   assert_no_table_scan(
@@ -4358,49 +4266,24 @@ test "closure and lookup queries use indexes instead of linear table scans"
     "list_clean_interfaces_for_ids",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT seed.def_id, i.interface
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN declaration_interface i ON i.package_id = d.package_id AND i.def_id = d.def_id
-        CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id
-        WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
-        ORDER BY seed.def_id ASC
-        """,
-      arguments: [sqlite.Value.Integer(value: Stage.Interface.code())],
+      sql: interfaces_sql,
+      arguments: [definition_ids_value([test_definition_id("seed")]), package_ids_value([1])],
     ),
   )
   assert_no_table_scan(
     "list_clean_mir_for_ids",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT seed.def_id, m.mir, m.core_body, m.contract, NULL
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN declaration_mir m ON m.package_id = d.package_id AND m.def_id = d.def_id
-        WHERE (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?1)
-        ORDER BY seed.def_id ASC
-        """,
-      arguments: [sqlite.Value.Integer(value: Stage.Mir.code())],
+      sql: selected_mir_sql(includes_mir: true, includes_core: true),
+      arguments: [definition_ids_value([test_definition_id("seed")]), package_ids_value([1])],
     ),
   )
   assert_no_table_scan(
     "list_module_top_level_declared",
     explain_query_plan_details(
       mut store,
-      sql: """
-        SELECT decl.def_id
-        FROM temp.name_lookup wanted
-        CROSS JOIN declaration decl
-          ON decl.package_id = ?1
-          AND decl.module = wanted.name
-          AND decl.kind IN (1, 2, 3, 4, 5, 6)
-        WHERE decl.container_id IS NULL
-        """,
-      arguments: [sqlite.Value.Integer(value: 1)],
+      sql: module_declarations_sql,
+      arguments: [sqlite.Value.Blob(value: [])],
     ),
   )
   assert_no_table_scan(
@@ -4419,7 +4302,7 @@ test "closure and lookup queries use indexes instead of linear table scans"
     mut store,
     sql: clean_proofs_sql,
     arguments: [
-      package_ids_value([1, 2]),
+      declarations_value([PackageDeclaration(package_id: 1, definition_id: test_definition_id("seed"))]),
       sqlite.Value.Integer(value: Stage.Prove.code()),
       sqlite.Value.Integer(value: Stage.Mir.code()),
     ],
@@ -4566,19 +4449,20 @@ fn sync_workspace(
   uses Panic, RunForever
 {
   let results = link_workspace(mut store, workspace_root, packages)
+  var updates: List[PackageUpdate] = []
   for package, result in packages.zip(results) {
     let source = make_package_source(package)
-    mut store.sync_package_files(
-      result.package_id,
-      files: package.files,
-      symbol_hashes: test_symbol_hashes,
+    mut updates.push(PackageUpdate(
+      package_id: result.package_id,
+      changes: Some(FileChanges(files: package.files.copy())),
       content_identity: PackageContentIdentity(
         version: "1.0.0",
         source_hash: source.source_hash.copy(),
         content_key: result.content_key.copy(),
       ),
-    ).expect("sync the files of ${package.name}")
+    ))
   }
+  mut store.sync_package_files(updates).expect("sync workspace files")
   results.map(fn(result) { result.package_id })
 }
 
@@ -4845,19 +4729,18 @@ test "a file sync publishes the content key it is given, and a dependency change
     source_hash: bytes("app-v2"),
     content_key: bytes("app-v2-key"),
   )
-  let _ = mut store.sync_package_files(
-    app.package_id,
-    files: [
+  let _ = mut store.sync_package_files([PackageUpdate(
+    package_id: app.package_id,
+    content_identity: identity.copy(),
+    changes: Some(FileChanges(files: [
       file_input(
         module: "app",
         path: "app.strat",
         source_hash: "app-v2-file",
         declarations: [decl_input(module: "app", name: "run", text_hash: "t1")],
       ),
-    ],
-    symbol_hashes: test_symbol_hashes,
-    content_identity: identity.copy(),
-  ).expect("sync files publishes content_key")
+    ])),
+  )]).expect("sync files publishes content_key")
   assert query_one_checked(
     mut store.database,
     sql: "SELECT content_key FROM package WHERE id = ?1",
@@ -4871,7 +4754,7 @@ test "a file sync publishes the content key it is given, and a dependency change
     workspace_root: "/ws/b",
     dependencies: [PackageDependency(dependency_id: dep_a.package_id, grants: [])],
   )
-  mut store.publish_package_content(other_app.package_id, identity: identity).expect("duplicate publish does not fail")
+  mut store.sync_package_files([PackageUpdate(package_id: other_app.package_id, content_identity: own identity)]).expect("duplicate publish does not fail")
   assert query_one_checked(
     mut store.database,
     sql: "SELECT content_key FROM package WHERE id = ?1",
@@ -5076,13 +4959,11 @@ test "writing an interface retains the dependencies of name resolution"
     ),
   ]).expect("store interface")
   sync_interface_chain(mut store, package_id: app.package_id, source_hash: "v2", element_text: "v2", element_interface_text: "v2")
-  var invalidated = list_unfinished_ids(mut store, [app.package_id])
-  mut invalidated.sort()
-  var expected = [chain.element_id, chain.table_id, chain.reader_id]
-  mut expected.sort()
-  if invalidated != expected {
-    Panic.crash("expected ${expected.map(definition_tag).join(", ")}, got ${invalidated.map(definition_tag).join(", ")}")
+  let edges = list_dependencies_in_tx(mut store.database, app.package_id, chain.table_id).expect("resolution dependencies")
+  if !edges.contains(edge) {
+    Panic.crash("expected the resolution edge to ${chain.element_id}, got ${edges.length()} edges")
   }
+  own store.close().expect("close store")
 }
 
 test "only lowered items with valid metadata load from the selected target"
@@ -5105,7 +4986,7 @@ test "only lowered items with valid metadata load from the selected target"
     ),
   ]).expect("write items")
   let items = mut store.list_clean_lowered_items(
-    app.package_id,
+    [app.package_id],
     profile: Profile.Release,
     target: bytes("target"),
     accepts: fn(metadata) { metadata == bytes("valid") },
@@ -5113,5 +4994,160 @@ test "only lowered items with valid metadata load from the selected target"
   let expected = [(owner, own valid)]
   if items != expected {
     Panic.crash("expected only the valid item, got ${items.length()} items")
+  }
+}
+
+test "a resolution batch executes nine statements plus begin and commit"
+  uses Clock, Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let logged = files.with_temporary_directory(fn(directory) {
+    let query_log = directory.join("resolutions.log")
+    var store = Store.open_memory().expect("open store")
+    let app = sync_local(mut store, name: "app")
+    let fixture = sync_edge_fixture(mut store, app.package_id)
+    mut store.log_queries(query_log).expect("log resolution writes")
+    mut store.write_resolved([
+      ResolvedWrite(
+        package_id: app.package_id,
+        definition_id: fixture.dependent_id,
+        resolved: bytes("dependent"),
+        dependencies: [
+          DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.resolution()),
+          DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.resolution()),
+        ],
+      ),
+      ResolvedWrite(package_id: app.package_id, definition_id: fixture.first_target_id, resolved: [], dependencies: []),
+    ]).expect("write resolutions")
+    own store.close().expect("close store")
+    FileRead.read_text(query_log).expect("read query log")
+  }).expect("temporary directory")
+  let count = logged.lines().length()
+  if count != 11 {
+    Panic.crash("expected 11 statements for a resolution transaction, got ${count}")
+  }
+}
+
+test "a failed dependency write rolls back the batch before the next resolution"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let fixture = sync_edge_fixture(mut store, app.package_id)
+  mut store.database.execute_script(
+    """
+    CREATE TEMP TRIGGER reject_edge BEFORE INSERT ON declaration_dependency
+      BEGIN SELECT RAISE(ABORT, 'reject edge'); END;
+    """,
+  ).expect("reject dependency writes")
+  let outcome = mut store.write_resolved([
+    ResolvedWrite(
+      package_id: app.package_id,
+      definition_id: fixture.dependent_id,
+      resolved: bytes("dependent"),
+      dependencies: [DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.resolution())],
+    ),
+  ])
+  if outcome is Ok(_) {
+    Panic.crash("expected a failed dependency write")
+  }
+  mut store.database.execute_script("DROP TRIGGER reject_edge").expect("allow dependency writes")
+  mut store.write_resolved([
+    ResolvedWrite(package_id: app.package_id, definition_id: fixture.second_target_id, resolved: [], dependencies: []),
+  ]).expect("write next resolution")
+  expect_sorted_stage_blobs(
+    actual: mut store.list_clean_resolved_for_ids(
+      [app.package_id], [fixture.dependent_id, fixture.second_target_id],
+    ).expect("read resolutions"),
+    expected: [StageBlob(definition_id: fixture.second_target_id, blob: [])],
+  )
+  own store.close().expect("close store")
+}
+
+test "retaining a file in one package does not retain its namesake in another"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let left = sync_local(mut store, name: "left")
+  let right = sync_local(mut store, name: "right")
+  let file = single_declaration_file(module: "shared", name: "entry", text_hash: "v1")
+  sync_files(mut store, left.package_id, [file.copy()]).expect("sync left")
+  sync_files(mut store, right.package_id, [file.copy()]).expect("sync right")
+  let updates = [
+    PackageUpdate(
+      package_id: left.package_id,
+      content_identity: mut store.read_content_identity(left.package_id).expect("left identity"),
+      changes: Some(FileChanges(files: [], retained_files: [file.file_id])),
+    ),
+    PackageUpdate(
+      package_id: right.package_id,
+      content_identity: mut store.read_content_identity(right.package_id).expect("right identity"),
+      changes: Some(FileChanges(files: [])),
+    ),
+  ]
+  mut store.sync_package_files(updates).expect("remove only the right file")
+  let id = test_definition_id("entry")
+  if find_declaration(mut store, left.package_id, id) is None || find_declaration(mut store, right.package_id, id) is Some(_) {
+    Panic.crash("expected entry only in the left package")
+  }
+  own store.close().expect("close store")
+}
+
+fn two_package_updates(store: mut Store, left: UInt64, right: UInt64) -> List[PackageUpdate]
+  uses Panic, RunForever
+{
+  [
+    PackageUpdate(
+      package_id: left,
+      content_identity: mut store.read_content_identity(left).expect("left identity"),
+      changes: Some(FileChanges(files: [single_declaration_file("left", "entry", "v1")])),
+    ),
+    PackageUpdate(
+      package_id: right,
+      content_identity: mut store.read_content_identity(right).expect("right identity"),
+      changes: Some(FileChanges(files: [single_declaration_file("right", "run", "v1")])),
+    ),
+  ]
+}
+
+test "a failed file update rolls back the other packages in the same sync"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let left = sync_local(mut store, name: "left")
+  let right = sync_local(mut store, name: "right")
+  let updates = two_package_updates(mut store, left.package_id, right.package_id)
+  mut store.database.execute_script(
+    """
+    CREATE TEMP TRIGGER reject_right BEFORE INSERT ON file WHEN NEW.module = 'right'
+      BEGIN SELECT RAISE(ABORT, 'reject right'); END;
+    """,
+  ).expect("reject right file")
+  if mut store.sync_package_files(updates) is Ok(_) {
+    Panic.crash("expected the right file to fail")
+  }
+  let files = mut store.list_package_file_stamps(left.package_id).expect("list left files")
+  if !files.is_empty() {
+    Panic.crash("expected no files after rollback, got ${files.length()}")
+  }
+  own store.close().expect("close store")
+}
+
+test "two new packages publish their files and identities in seventeen statements"
+  uses Clock, Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let logged = files.with_temporary_directory(fn(directory) {
+    var store = Store.open_memory().expect("open store")
+    let left = sync_local(mut store, name: "left")
+    let right = sync_local(mut store, name: "right")
+    let updates = two_package_updates(mut store, left.package_id, right.package_id)
+    let log = directory.join("sync.log")
+    mut store.log_queries(log).expect("log file sync")
+    mut store.sync_package_files(updates).expect("sync both packages")
+    own store.close().expect("close store")
+    FileRead.read_text(log).expect("read query log")
+  }).expect("temporary directory")
+  let count = logged.lines().length()
+  if count != 17 {
+    Panic.crash("expected 17 statements for both packages, got ${count}")
   }
 }

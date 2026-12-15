@@ -1,4 +1,3 @@
-use standard_library.intrinsic
 use standard_library.well_known
 use support.language
 use support.source
@@ -144,16 +143,6 @@ fn find_available_panic(scope: CapabilityScope) -> Option[types.CapabilityUse] {
     }
   }
   None
-}
-
-fn scalar_can_fail(operation: intrinsic.Scalar, value_type: types.Type) -> Bool {
-  if !types.is_integer_type(value_type) {
-    return false
-  }
-  match operation {
-    Add | Subtract | Multiply | Divide | Remainder | Negate | ShiftLeft | ShiftRight => true
-    _ => false
-  }
 }
 
 fn compute_callee_uses_in_scope(
@@ -309,6 +298,12 @@ fn CapabilityChecker.use_capabilities(
 )
   uses Panic, RunForever
 {
+  let may_panic_unless_values = types.list_uses(used).any(fn(item) {
+    item.base is BuiltIn(builtin: Panic) && item.condition is UnlessValues
+  })
+  if may_panic_unless_values {
+    mut self.require_panic_of_failing_operation(origin, subject: subject.copy())
+  }
   let stripped = types.remove_value_conditioned(used)
   mut self.require_available(origin, subject, stripped, alternative, indirect_call)
 }
@@ -343,7 +338,7 @@ fn CapabilityChecker.find_enclosing_panic(self) -> Option[types.CapabilityUse] {
   {
     depth -= 1
     let scope = self.read_scope(depth)
-    if find_available_panic(scope) is Some(panic_use) {
+    if find_available_panic(scope) is Some(panic_use) && !(panic_use.condition is UnlessValues) {
       return Some(own panic_use)
     }
     if !(scope.kind is LambdaBody(_) && types.contains_capability_variable(scope.allowed)) {
@@ -353,13 +348,17 @@ fn CapabilityChecker.find_enclosing_panic(self) -> Option[types.CapabilityUse] {
   None
 }
 
-fn CapabilityChecker.require_panic_of_failing_operation(mut self, origin: core.Origin)
+fn CapabilityChecker.require_panic_of_failing_operation(
+  mut self,
+  origin: core.Origin,
+  subject: inference_diagnostics.Subject = inference_diagnostics.Subject.FailingOperation,
+)
   uses Panic, RunForever
 {
   if self.find_enclosing_panic() is Some(panic_use) {
     mut self.require_available(
       origin,
-      subject: inference_diagnostics.Subject.FailingOperation,
+      subject,
       required: types.make_capability_set_from_uses([own panic_use]),
     )
   }
@@ -492,6 +491,16 @@ impl core_walk.Visitor for CapabilityChecker {
     core_walk.walk_pattern_children(mut self, pattern)
   }
 
+  fn visit_place(mut self, place: core.Place)
+    uses Panic, RunForever
+  {
+    for projection in place.projections {
+      if projection.can_fail() {
+        mut self.require_panic_of_failing_operation(projection.origin())
+      }
+    }
+  }
+
   fn visit_loop_clause(mut self, clause: core.LoopClause)
     uses Panic, RunForever
   {
@@ -520,20 +529,45 @@ impl core_walk.Visitor for CapabilityChecker {
         mut self.pop_scope()
       }
       Operator(operation, ..) => {
-        if scalar_can_fail(operation, expression.expression_type) {
+        if core.scalar_can_fail(operation, expression.expression_type) {
           mut self.require_panic_of_failing_operation(expression.origin)
         }
         core_walk.walk_expression_children(mut self, expression)
       }
       Call(call) => {
         if call.callee.target is Intrinsic(operation: Scalar(operation), ..)
-          && scalar_can_fail(operation, expression.expression_type)
+          && core.scalar_can_fail(operation, expression.expression_type)
         {
           mut self.require_panic_of_failing_operation(expression.origin)
         }
         core_walk.walk_expression_children(mut self, expression)
       }
       Provide(implementations, body) => mut self.check_provide(implementations, body)
+      Construct(fields, ..) => {
+        for field in fields {
+          if field.is_proof {
+            mut self.check_expression_in(
+              make_restricted_scope(inference_diagnostics.Restriction.Proof),
+              field.value,
+            )
+          } else {
+            core_walk.walk_expression_shallow(mut self, field.value)
+          }
+        }
+      }
+      RecordUpdate(base, updates) => {
+        core_walk.walk_expression_shallow(mut self, base)
+        for update in updates {
+          if update.is_proof {
+            mut self.check_expression_in(
+              make_restricted_scope(inference_diagnostics.Restriction.Proof),
+              update.value,
+            )
+          } else {
+            core_walk.walk_expression_shallow(mut self, update.value)
+          }
+        }
+      }
       Quantified(..) => {
         mut self.push_scope(make_quantifier_scope())
         core_walk.walk_expression_children(mut self, expression)
@@ -598,6 +632,11 @@ impl core_walk.Visitor for CapabilityChecker {
           }
         }
         core_walk.walk_statement_children(mut self, statement)
+      }
+      Let(is_proof: true, ..) => {
+        mut self.push_scope(make_restricted_scope(inference_diagnostics.Restriction.Proof))
+        core_walk.walk_statement_children(mut self, statement)
+        mut self.pop_scope()
       }
       Proof(body) => {
         mut self.push_scope(make_restricted_scope(inference_diagnostics.Restriction.Proof))
@@ -865,6 +904,7 @@ fn can_call_capability_code(
   interface_table: interface.InterfaceTable,
   bounds: interface.Bounds,
   seen: mut Set[names.DefinitionId],
+  seen_projections: mut Set[types.Type],
   value_type: types.Type,
 ) -> Bool
   uses Panic, RunForever
@@ -875,14 +915,40 @@ fn can_call_capability_code(
         return true
       }
       for input in function_type.parameters {
-        if can_call_capability_code(member_table, interface_table, bounds, mut seen, input.type) {
+        if can_call_capability_code(member_table, interface_table, bounds, mut seen, mut seen_projections, input.type) {
           return true
         }
       }
-      can_call_capability_code(member_table, interface_table, bounds, mut seen, function_type.return_type)
+      can_call_capability_code(
+        member_table,
+        interface_table,
+        bounds,
+        mut seen,
+        mut seen_projections,
+        function_type.return_type,
+      )
     }
-    GenericParameter(parameter) => {
-      for bound in bounds.list(parameter) {
+    GenericParameter(_) | Projection(..) => {
+      if value_type is Projection(..) {
+        if !mut seen_projections.insert_new(value_type.copy()) {
+          return false
+        }
+        let normalized = interface.normalize_projections(interface_table, bounds, value_type)
+        if normalized != value_type {
+          let calls_capability = can_call_capability_code(
+            member_table,
+            interface_table,
+            bounds,
+            mut seen,
+            mut seen_projections,
+            normalized,
+          )
+          let _ = mut seen_projections.remove(value_type)
+          return calls_capability
+        }
+        let _ = mut seen_projections.remove(value_type)
+      }
+      for bound in interface.list_known_bounds(interface_table, bounds, value_type) {
         let trait_interface = interface.read_trait_interface(interface_table, bound.trait_definition)
         for method_info in trait_interface.methods {
           let signature = read_method_signature(
@@ -899,11 +965,11 @@ fn can_call_capability_code(
       false
     }
     Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) =>
-      can_call_capability_code(member_table, interface_table, bounds, mut seen, element)
+      can_call_capability_code(member_table, interface_table, bounds, mut seen, mut seen_projections, element)
     Declared(definition, arguments) => {
       for argument in arguments {
         if argument is Type(arg_type)
-          && can_call_capability_code(member_table, interface_table, bounds, mut seen, arg_type)
+          && can_call_capability_code(member_table, interface_table, bounds, mut seen, mut seen_projections, arg_type)
         {
           return true
         }
@@ -914,7 +980,7 @@ fn can_call_capability_code(
       var calls_capability = false
       if find_fields(interface_table, definition, arguments) is Some(fields) {
         for field in fields {
-          if can_call_capability_code(member_table, interface_table, bounds, mut seen, field.type) {
+          if can_call_capability_code(member_table, interface_table, bounds, mut seen, mut seen_projections, field.type) {
             calls_capability = true
             break
           }
@@ -925,7 +991,14 @@ fn can_call_capability_code(
           for variant in variants {
             if variant.fields is Some(fields) {
               for field in fields {
-                if can_call_capability_code(member_table, interface_table, bounds, mut seen, field.type) {
+                if can_call_capability_code(
+                  member_table,
+                  interface_table,
+                  bounds,
+                  mut seen,
+                  mut seen_projections,
+                  field.type,
+                ) {
                   calls_capability = true
                   break
                 }
@@ -942,13 +1015,13 @@ fn can_call_capability_code(
     }
     AnonymousTuple(elements) => {
       for element in elements {
-        if can_call_capability_code(member_table, interface_table, bounds, mut seen, element) {
+        if can_call_capability_code(member_table, interface_table, bounds, mut seen, mut seen_projections, element) {
           return true
         }
       }
       false
     }
-    _ => false
+    Primitive(_) | Never | Integer | Variable(_) | Hole => false
   }
 }
 
@@ -984,6 +1057,7 @@ fn check_monitor_callbacks(
   uses Panic, RunForever
 {
   var seen: Set[names.DefinitionId] = Set.with_capacity(8)
+  var seen_projections: Set[types.Type] = Set.with_capacity(8)
   for monitor in monitors {
     for capability_definition in monitor.capabilities {
       let cap_interface = interface.read_trait_interface(interface_table, capability_definition)
@@ -1001,6 +1075,7 @@ fn check_monitor_callbacks(
             interface_table,
             method_bounds,
             mut seen,
+            mut seen_projections,
             value_type: parameter.type,
           ) {
             report(
@@ -1129,8 +1204,13 @@ fn check_definition_capabilities(
     }
     Type(defaults, invariants, potential) => {
       for default_entry in defaults {
+        let restriction = if default_entry.is_proof {
+          inference_diagnostics.Restriction.Proof
+        } else {
+          inference_diagnostics.Restriction.ConstantExpression
+        }
         mut checker.check_expression_in(
-          make_restricted_scope(inference_diagnostics.Restriction.ConstantExpression),
+          make_restricted_scope(restriction),
           default_entry.value,
         )
       }

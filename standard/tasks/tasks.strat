@@ -20,30 +20,61 @@ type Queue[Message](
   capacity: UInt64,
   enqueued_count: UInt64,
   dequeued_count: UInt64,
+  waiting_senders: UInt64,
+  waiting_receivers: UInt64,
+  waiting_offers: UInt64,
   closed: Bool,
 )
 
 type EnqueueOutcome[Message] =
-  | Buffered
-  | Offered(position: UInt64)
+  | Buffered(wake_receiver: Bool)
+  | Offered(position: UInt64, wake_receiver: Bool)
   | Full(message: Message)
   | Refused(message: Message)
+  | Aborted(message: Message)
 
-type DequeueOutcome[Message](message: Option[Message], closed: Bool)
+type DequeueOutcome[Message](
+  message: Option[Message],
+  closed: Bool,
+  wake_sender: Bool,
+  wake_offers: Bool,
+)
 
-type Offer = Accepted | Pending | Withdrawn
+type Offer =
+  | Accepted
+  | Pending
+  | Withdrawn(wake_sender: Bool)
 
-fn Queue[Message].enqueue(mut self, message: own Message) -> EnqueueOutcome[Message] {
+type CloseWaiters(senders: Bool, receivers: Bool, offers: Bool)
+
+fn Queue[Message].enqueue(
+  mut self,
+  message: own Message,
+  was_waiting: Bool,
+  cancelled: Bool,
+) -> EnqueueOutcome[Message] {
+  if was_waiting {
+    self.waiting_senders = self.waiting_senders.wrapping_subtract(1)
+  }
   if self.closed {
     return EnqueueOutcome.Refused(message: own message)
   }
   let limit = if self.capacity == 0 { 1 } else { self.capacity }
   if self.incoming.length().saturating_add(self.outgoing.length()) >= limit {
+    if cancelled {
+      return EnqueueOutcome.Aborted(message: own message)
+    }
+    self.waiting_senders = self.waiting_senders.wrapping_add(1)
     return EnqueueOutcome.Full(message: own message)
   }
   mut self.incoming.push(own message)
   self.enqueued_count = self.enqueued_count.saturating_add(1)
-  if self.capacity == 0 { EnqueueOutcome.Offered(position: self.enqueued_count) } else { EnqueueOutcome.Buffered }
+  let wake_receiver = self.waiting_receivers > 0
+  if self.capacity == 0 {
+    EnqueueOutcome.Offered(position: self.enqueued_count, wake_receiver: wake_receiver)
+  } else {
+    EnqueueOutcome.Buffered(wake_receiver: wake_receiver)
+  }
 }
 
 fn Queue[Message].dequeue(mut self) -> DequeueOutcome[Message] {
@@ -55,20 +86,54 @@ fn Queue[Message].dequeue(mut self) -> DequeueOutcome[Message] {
   let message = mut self.outgoing.pop()
   if message is Some(_) {
     self.dequeued_count = self.dequeued_count.saturating_add(1)
+    return DequeueOutcome(
+      message: own message,
+      closed: self.closed,
+      wake_sender: self.waiting_senders > 0,
+      wake_offers: self.waiting_offers > 0,
+    )
   }
-  DequeueOutcome(message: own message, closed: self.closed)
+  DequeueOutcome(message: None, closed: self.closed, wake_sender: false, wake_offers: false)
 }
 
-fn Queue[Message].check_offer(mut self, position: UInt64, withdraw: Bool) -> Offer {
+fn Queue[Message].dequeue_or_wait(mut self, was_waiting: Bool, cancelled: Bool) -> DequeueOutcome[Message] {
+  if was_waiting {
+    self.waiting_receivers = self.waiting_receivers.wrapping_subtract(1)
+  }
+  let outcome = mut self.dequeue()
+  if outcome.message is Some(_) {
+    return own outcome
+  }
+  let closed = outcome.closed
+  if !closed && !cancelled {
+    self.waiting_receivers = self.waiting_receivers.wrapping_add(1)
+  }
+  DequeueOutcome(message: None, closed: closed, wake_sender: false, wake_offers: false)
+}
+
+fn Queue[Message].check_offer(mut self, position: UInt64, was_waiting: Bool, withdraw: Bool) -> Offer {
+  if was_waiting {
+    self.waiting_offers = self.waiting_offers.wrapping_subtract(1)
+  }
   if self.dequeued_count >= position {
     return Offer.Accepted
   }
   if !withdraw && !self.closed {
+    self.waiting_offers = self.waiting_offers.wrapping_add(1)
     return Offer.Pending
   }
   let _ = mut self.incoming.pop()
   self.enqueued_count = self.enqueued_count.saturating_subtract(1)
-  Offer.Withdrawn
+  Offer.Withdrawn(wake_sender: !self.closed && self.waiting_senders > 0)
+}
+
+fn Queue[Message].close(mut self) -> CloseWaiters {
+  self.closed = true
+  CloseWaiters(
+    senders: self.waiting_senders > 0,
+    receivers: self.waiting_receivers > 0,
+    offers: self.waiting_offers > 0,
+  )
 }
 
 public opaque type Channel[Message: Storable](queue: intrinsic.Shared[Queue[Message]])
@@ -77,36 +142,70 @@ public opaque type Channel[Message: Storable](queue: intrinsic.Shared[Queue[Mess
 public fn Channel[Message: Storable].new(capacity: UInt64 = 0) -> Channel[Message] {
   Channel(
     queue: intrinsic.shared_new(
-      Queue(incoming: [], outgoing: [], capacity: capacity, enqueued_count: 0, dequeued_count: 0, closed: false),
+      Queue(
+        incoming: [],
+        outgoing: [],
+        capacity: capacity,
+        enqueued_count: 0,
+        dequeued_count: 0,
+        waiting_senders: 0,
+        waiting_receivers: 0,
+        waiting_offers: 0,
+        closed: false,
+      ),
     ),
   )
+}
+
+fn Channel[Message: Storable].send_key(self) -> UInt64
+  uses Tasks
+{
+  intrinsic.shared_key(self.queue)
+}
+
+fn Channel[Message: Storable].receive_key(self) -> UInt64
+  uses Tasks
+{
+  intrinsic.shared_key(self.queue) | 1
+}
+
+fn Channel[Message: Storable].offer_key(self) -> UInt64
+  uses Tasks
+{
+  intrinsic.shared_key(self.queue) | 2
 }
 
 public fn Channel[Message: Storable].send(self, message: own Message) -> Result[Unit, SendError]
   uses Tasks, RunForever
 {
-  let key = intrinsic.shared_key(self.queue)
+  let send_key = self.send_key()
+  let receive_key = self.receive_key()
   var unsent = own message
+  var was_waiting = false
   while true {
-    let ticket = Tasks.watch(key)
+    let ticket = Tasks.watch(send_key)
+    let cancelled = Tasks.cancelled()
     match intrinsic.shared_update(self.queue, input: own unsent, change: fn(queue, offered) {
-      mut queue.enqueue(own offered)
+      mut queue.enqueue(own offered, was_waiting: was_waiting, cancelled: cancelled)
     }) {
-      Buffered => {
-        Tasks.wake(key)
+      Buffered(wake_receiver) => {
+        if wake_receiver {
+          Tasks.wake_one(receive_key)
+        }
         return Ok(Unit)
       }
-      Offered(position) => {
-        Tasks.wake(key)
+      Offered(position, wake_receiver) => {
+        if wake_receiver {
+          Tasks.wake_one(receive_key)
+        }
         return self.await_receiver(position)
       }
       Refused(_) => return Err(SendError.Closed)
+      Aborted(_) => return Err(SendError.Cancelled)
       Full(rejected) => {
-        if Tasks.cancelled() {
-          return Err(SendError.Cancelled)
-        }
         unsent = own rejected
-        Tasks.wait(key, ticket: ticket, reason: "sending to a full channel")
+        was_waiting = true
+        Tasks.wait(send_key, ticket: ticket, reason: "sending to a full channel")
       }
     }
   }
@@ -115,19 +214,26 @@ public fn Channel[Message: Storable].send(self, message: own Message) -> Result[
 fn Channel[Message: Storable].await_receiver(self, position: UInt64) -> Result[Unit, SendError]
   uses Tasks, RunForever
 {
-  let key = intrinsic.shared_key(self.queue)
+  let send_key = self.send_key()
+  let offer_key = self.offer_key()
+  var was_waiting = false
   while true {
-    let ticket = Tasks.watch(key)
+    let ticket = Tasks.watch(offer_key)
     let cancelled = Tasks.cancelled()
     match intrinsic.shared_update(self.queue, input: 0, change: fn(queue, _) {
-      mut queue.check_offer(position, withdraw: cancelled)
+      mut queue.check_offer(position, was_waiting: was_waiting, withdraw: cancelled)
     }) {
       Accepted => return Ok(Unit)
-      Withdrawn => {
-        Tasks.wake(key)
+      Withdrawn(wake_sender) => {
+        if wake_sender {
+          Tasks.wake_one(send_key)
+        }
         return Err(if cancelled { SendError.Cancelled } else { SendError.Closed })
       }
-      Pending => Tasks.wait(key, ticket: ticket, reason: "sending to a channel that no task is receiving from")
+      Pending => {
+        was_waiting = true
+        Tasks.wait(offer_key, ticket: ticket, reason: "sending to a channel that no task is receiving from")
+      }
     }
   }
 }
@@ -135,23 +241,33 @@ fn Channel[Message: Storable].await_receiver(self, position: UInt64) -> Result[U
 public fn Channel[Message: Storable].receive(self) -> Option[Message]
   uses Tasks, RunForever
 {
-  let key = intrinsic.shared_key(self.queue)
+  let send_key = self.send_key()
+  let receive_key = self.receive_key()
+  let offer_key = self.offer_key()
+  var was_waiting = false
   while true {
-    let ticket = Tasks.watch(key)
+    let ticket = Tasks.watch(receive_key)
+    let cancelled = Tasks.cancelled()
     let dequeue = intrinsic.shared_update(self.queue, input: 0, change: fn(queue, _) {
-      mut queue.dequeue()
+      mut queue.dequeue_or_wait(was_waiting: was_waiting, cancelled: cancelled)
     })
     match own dequeue.message {
       Some(message) => {
-        Tasks.wake(key)
+        if dequeue.wake_offers {
+          Tasks.wake(offer_key)
+        }
+        if dequeue.wake_sender {
+          Tasks.wake_one(send_key)
+        }
         return Some(own message)
       }
       None => {}
     }
-    if dequeue.closed || Tasks.cancelled() {
+    if dequeue.closed || cancelled {
       return None
     }
-    Tasks.wait(key, ticket: ticket, reason: "receiving from an empty channel")
+    was_waiting = true
+    Tasks.wait(receive_key, ticket: ticket, reason: "receiving from an empty channel")
   }
 }
 
@@ -161,8 +277,11 @@ public fn Channel[Message: Storable].try_receive(self) -> Option[Message]
   let dequeue = intrinsic.shared_update(self.queue, input: 0, change: fn(queue, _) {
     mut queue.dequeue()
   })
-  if dequeue.message is Some(_) {
-    Tasks.wake(intrinsic.shared_key(self.queue))
+  if dequeue.wake_offers {
+    Tasks.wake(self.offer_key())
+  }
+  if dequeue.wake_sender {
+    Tasks.wake_one(self.send_key())
   }
   own dequeue.message
 }
@@ -170,10 +289,18 @@ public fn Channel[Message: Storable].try_receive(self) -> Option[Message]
 public fn Channel[Message: Storable].close(self)
   uses Tasks
 {
-  intrinsic.shared_update(self.queue, input: 0, change: fn(queue, _) {
-    queue.closed = true
+  let waiters = intrinsic.shared_update(self.queue, input: 0, change: fn(queue, _) {
+    mut queue.close()
   })
-  Tasks.wake(intrinsic.shared_key(self.queue))
+  if waiters.offers {
+    Tasks.wake(self.offer_key())
+  }
+  if waiters.senders {
+    Tasks.wake(self.send_key())
+  }
+  if waiters.receivers {
+    Tasks.wake(self.receive_key())
+  }
 }
 
 public fn Channel[Message: Storable].is_closed(self) -> Bool
@@ -475,6 +602,48 @@ internal fn Scheduler.wake(mut self, key: UInt64) {
   }
 }
 
+internal fn Scheduler.wake_one(mut self, key: UInt64) {
+  let count = self.tasks.length()
+  var waiting: UInt64 = 0
+  for task in 0..count
+    invariant self.tasks.length() == count
+    invariant self.running < count
+    invariant !(self.next is Some(other) && other >= count)
+    invariant waiting <= task
+  {
+    if self.tasks[task].watched_key == key {
+      if self.tasks[task].status is Waiting(_) {
+        if !self.tasks[task].woken && !self.tasks[task].cancelled {
+          waiting += 1
+        }
+      } else {
+        self.tasks[task].woken = true
+      }
+    }
+  }
+  if waiting == 0 {
+    return
+  }
+  var skipped = mut self.generator.index(waiting)
+  for task in 0..count
+    invariant self.tasks.length() == count
+    invariant self.running < count
+    invariant !(self.next is Some(other) && other >= count)
+  {
+    if self.tasks[task].watched_key == key
+      && self.tasks[task].status is Waiting(_)
+      && !self.tasks[task].woken
+      && !self.tasks[task].cancelled
+    {
+      if skipped == 0 {
+        self.tasks[task].woken = true
+        return
+      }
+      skipped -= 1
+    }
+  }
+}
+
 internal fn Scheduler.lock(mut self, mutex: UInt64) -> Bool {
   if self.locked.contains(mutex) {
     self.tasks[self.running].status = Status.Locking(mutex: mutex)
@@ -738,6 +907,12 @@ impl capability Tasks for SeededTasks
   fn wake(self, key: UInt64) {
     intrinsic.shared_update(self.scheduler, input: 0, change: fn(scheduler, _) {
       mut scheduler.wake(key)
+    })
+  }
+
+  fn wake_one(self, key: UInt64) {
+    intrinsic.shared_update(self.scheduler, input: 0, change: fn(scheduler, _) {
+      mut scheduler.wake_one(key)
     })
   }
 
