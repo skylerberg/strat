@@ -5,6 +5,7 @@ use standard_library.intrinsic
 use standard_library.well_known
 use support.language
 use type_checker.core
+use type_checker.core_walk
 use type_checker.interface
 use type_checker.names
 use type_checker.types
@@ -1470,13 +1471,27 @@ fn Denoter.denote_place(
         Some(value_type.copy())
       _ => None
     }
-    evaluated = match own hidden_field_type {
+    let projected = match own hidden_field_type {
       Some(field_type) => {
         let opaque = mut builder.fresh_hidden_field(mut symbols, value_type: field_type)
         encoding.TypedTerm(value_type: types.erase_views(field_type), term: opaque)
       }
       None => read_projection(mut symbols, base: evaluated, projection: evaluated_projection)
     }
+    if evaluated_projection is Range(start: start_term, stop: stop_term, base_model, ..) {
+      for fact in make_slice_facts(
+        mut symbols,
+        interface_table: self.model.interface_table,
+        base: evaluated,
+        base_model: base_model,
+        slice: projected,
+        start_term: start_term,
+        stop_term: stop_term,
+      ) {
+        mut builder.assume(fact)
+      }
+    }
+    evaluated = own projected
   }
   Some(own evaluated)
 }
@@ -1718,7 +1733,7 @@ fn Denoter.denote_branch_block(
   }
 }
 
-fn Denoter.denote_match_expr(
+fn Denoter.denote_match_state(
   self,
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1727,7 +1742,7 @@ fn Denoter.denote_match_expr(
   scrutinees: List[core.Operand],
   arms: List[core.Arm],
   result_type: types.Type,
-) -> Option[logic.Term]
+) -> Option[(logic.Term, Valuation)]
   uses Panic, RunForever
 {
   if arms.is_empty() {
@@ -1738,6 +1753,7 @@ fn Denoter.denote_match_expr(
     let scrutinee_typed = self.denote_operand(mut symbols, mut axioms, mut builder, current, operand: scrutinee)?
     mut evaluated_scrutinees.push(own scrutinee_typed)
   }
+  var merged = current.copy()
   var prior_failed = logic.true_term()
   var arm_guards: List[logic.Term] = []
   var arm_terms: List[logic.Term] = []
@@ -1754,15 +1770,23 @@ fn Denoter.denote_match_expr(
       )
       arm_condition = logic.and(mut symbols.arena, left: arm_condition, right: pat_condition)
     }
+    if arm_condition == logic.false_term() {
+      continue
+    }
     if arm.guard is Some(guard_expr) {
       let guard_typed = self.denote_expr(mut symbols, mut axioms, mut arm_builder, current: arm_valuation, expression: guard_expr)?
       arm_condition = logic.and(mut symbols.arena, left: arm_condition, right: guard_typed.term)
     }
     let arm_guard = logic.and(mut symbols.arena, left: prior_failed, right: arm_condition)
     if arm_guard != logic.false_term() {
-      let body_formula = self.denote_branch_block(
-        mut symbols, mut axioms, mut builder, arm_valuation, arm.body, result_type,
-      )
+      let body_formula = match self.denote_block_state(mut symbols, mut axioms, arm_valuation, arm.body) {
+        Some((formula, after)) => {
+          merged = merge_valuations(mut symbols.arena, arm_guard, after, merged)
+          own formula
+        }
+        None if core_walk.block_has_mutation(arm.body) => return None
+        None => Formula.pure(mut builder.fresh_value(mut symbols, label: "diverged", value_type: result_type))
+      }
       absorb_guarded(mut symbols, mut builder, guard: arm_guard, branch: arm_builder.finish(logic.true_term()))
       let body_term = body_formula.term
       absorb_guarded(mut symbols, mut builder, guard: arm_guard, branch: own body_formula)
@@ -1782,7 +1806,7 @@ fn Denoter.denote_match_expr(
     index -= 1
     result_term = logic.ite(mut symbols.arena, condition: arm_guards[index], then_branch: arm_terms[index], else_branch: result_term)
   }
-  Some(result_term)
+  Some((result_term, own merged))
 }
 
 fn Denoter.denote_expr_list(
@@ -1983,7 +2007,7 @@ fn Denoter.denote_expr(
     MapLiteral(entries) => self.denote_map_aggregate(mut symbols, mut axioms, mut builder, current, result_type, entries)
     RecordUpdate(base, updates) => {
       let base_typed = self.denote_expr(mut symbols, mut axioms, mut builder, current, expression: base)?
-      var update_pairs: List[(List[encoding.FieldStep], logic.Term)] = List.with_capacity(updates.length())
+      var evaluated_updates: List[EvaluatedUpdate] = List.with_capacity(updates.length())
       for update in updates {
         let update_typed = self.denote_expr(mut symbols, mut axioms, mut builder, current, expression: update.value)?
         let steps = resolve_record_update_path(
@@ -1993,9 +2017,9 @@ fn Denoter.denote_expr(
           target_type: result_type,
           field_path: update.field_path,
         )
-        mut update_pairs.push((own steps, update_typed.term))
+        mut evaluated_updates.push(EvaluatedUpdate(steps: own steps, value: own update_typed, is_proof: update.is_proof))
       }
-      Some(eval_record_update(mut symbols.arena, base: base_typed.term, updates: update_pairs))
+      Some(eval_record_update(mut symbols.arena, base: base_typed.term, updates: evaluated_updates))
     }
     If(condition, then_branch, else_branch) => {
       let (cond_term, then_val) = self.denote_condition(mut symbols, mut axioms, mut builder, current, expression: condition)?
@@ -2026,7 +2050,10 @@ fn Denoter.denote_expr(
         Some(logic.ite(mut symbols.arena, condition: cond_term, then_branch: then_term, else_branch: else_term))
       }
     }
-    Match(scrutinees, arms) => self.denote_match_expr(mut symbols, mut axioms, mut builder, current, scrutinees, arms, result_type)
+    Match(scrutinees, arms) => {
+      let (term, after) = self.denote_match_state(mut symbols, mut axioms, mut builder, current, scrutinees, arms, result_type)?
+      if preserves_bindings(current, after) { Some(term) } else { None }
+    }
     Block(block) => {
       let block_formula = self.denote_block(mut symbols, mut axioms, current, block)?
       Some(mut builder.absorb(own block_formula))
@@ -2269,6 +2296,39 @@ fn Denoter.denote_if_state(
   Some((merged_term, own merged_val))
 }
 
+fn preserves_bindings(before: Valuation, after: Valuation) -> Bool {
+  for key, binding in before.bindings {
+    if !(after.bindings.get(key) is Some(updated) && updated.term == binding.term) { return false }
+  }
+  true
+}
+
+fn Denoter.denote_statement_expr(
+  self,
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  current: mut Valuation,
+  expression: core.Expression,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let (term, after) = match expression.kind {
+    If(condition, then_branch, else_branch) =>
+      self.denote_if_state(mut symbols, mut axioms, mut builder, current, condition, then_branch, else_branch)?
+    Match(scrutinees, arms) => self.denote_match_state(
+      mut symbols, mut axioms, mut builder, current, scrutinees, arms, self.substitute(expression.expression_type),
+    )?
+    Block(block) => {
+      let (formula, next) = self.denote_block_state(mut symbols, mut axioms, current, block)?
+      (mut builder.absorb(own formula), own next)
+    }
+    _ => return Some(self.denote_expr(mut symbols, mut axioms, mut builder, current, expression)?.term)
+  }
+  current = own after
+  Some(term)
+}
+
 fn Denoter.denote_block_state(
   self,
   symbols: mut SymbolTable,
@@ -2285,7 +2345,7 @@ fn Denoter.denote_block_state(
   var local_valuation = current.copy()
   for statement in block.statements {
     match statement.kind {
-      Let(pattern, value, else_branch) => {
+      Let(pattern, value, else_branch, ..) => {
         let rhs = self.denote_operand(mut symbols, mut axioms, mut builder, current: local_valuation, operand: value)?
         let matched_condition = self.match_pattern(
           mut symbols, mut axioms, mut builder, mut local_valuation, rhs, pattern,
@@ -2295,16 +2355,8 @@ fn Denoter.denote_block_state(
         }
         mut builder.assume(matched_condition)
       }
-      Evaluate(expression) => match expression.kind {
-        If(condition, then_branch, else_branch) => {
-          let (_, merged_val) = self.denote_if_state(
-            mut symbols, mut axioms, mut builder, local_valuation, condition, then_branch, else_branch,
-          )?
-          local_valuation = own merged_val
-        }
-        _ => {
-          let _ = self.denote_expr(mut symbols, mut axioms, mut builder, current: local_valuation, expression: expression)?
-        }
+      Evaluate(expression) => {
+        let _ = self.denote_statement_expr(mut symbols, mut axioms, mut builder, mut local_valuation, expression)?
       }
       Assign(target, value) => {
         let rhs = self.denote_expr(mut symbols, mut axioms, mut builder, current: local_valuation, expression: value)?
@@ -2326,30 +2378,22 @@ fn Denoter.denote_block_state(
           return None
         }
       }
-      Proof(_) => {}
+      Proof(proof_block) => {
+        if core_walk.block_has_mutation(proof_block) {
+          let (proof_formula, next_val) = self.denote_block_state(
+            mut symbols, mut axioms, current: local_valuation, block: proof_block,
+          )?
+          let _ = mut builder.absorb(own proof_formula)
+          local_valuation = own next_val
+        }
+      }
       Assert(proof_method: Some(Evaluation), ..) => return None
       Assert(..) => {}
       While(..) | For(..) | Concurrent(_) => return None
     }
   }
   let result_term = match block.value {
-    Some(value_expr) => match value_expr.kind {
-      If(condition, then_branch, else_branch) => {
-        let (if_term, merged_val) = self.denote_if_state(
-          mut symbols, mut axioms, mut builder, local_valuation, condition, then_branch, else_branch,
-        )?
-        local_valuation = own merged_val
-        if_term
-      }
-      Block(inner_block) => {
-        let (inner_formula, inner_val) = self.denote_block_state(
-          mut symbols, mut axioms, current: local_valuation, block: inner_block,
-        )?
-        local_valuation = own inner_val
-        mut builder.absorb(own inner_formula)
-      }
-      _ => self.denote_expr(mut symbols, mut axioms, mut builder, current: local_valuation, expression: value_expr)?.term
-    }
+    Some(value_expr) => self.denote_statement_expr(mut symbols, mut axioms, mut builder, mut local_valuation, value_expr)?
     None => mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])
   }
   Some((builder.finish(result_term), own local_valuation))
@@ -2364,8 +2408,8 @@ fn Denoter.denote_block(
 ) -> Option[Formula]
   uses Panic, RunForever
 {
-  let (formula, _) = self.denote_block_state(mut symbols, mut axioms, current, block)?
-  Some(own formula)
+  let (formula, after) = self.denote_block_state(mut symbols, mut axioms, current, block)?
+  if preserves_bindings(current, after) { Some(own formula) } else { None }
 }
 
 fn match_pattern(

@@ -1570,11 +1570,14 @@ order.
 
 A derived `binary.Decodable` or `serialization.Deserialize` checks each
 `invariant` of its type on the decoded fields before it constructs the value,
-and fails with an error when an invariant does not hold. The invariant reads a
-field by its name or as `self.field`. A sum type's invariant is a `match self`
-whose arms name a variant and bind its fields. An invariant that reads `self`
-itself, or that only a specification can evaluate, requires an explicit
-implementation that checks it.
+and fails with an error (`binary.DecodeError.InvalidValue` or a
+`serialization.Error` at the value's path) when an invariant does not hold.
+The check runs each invariant as code, so an invariant that calls a `proof fn`,
+quantifies over a type, or may overflow at runtime fails to check at the
+invariant. A record's invariant reads a field bare or as `self.field`, and a
+sum's invariant uses `match self` over variant patterns (including guards and
+multiple arms per variant). Any other use of `self`, or a decoder that checks
+more than the invariants state, requires an explicit `impl`.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
@@ -2109,14 +2112,56 @@ test "cost bounds" {
   no compiled code). A recursive theorem with `decreases` proves by induction;
   calling a theorem inside `assert forall i in ... => { ... }` instantiates it
   quantified over elements.
-- **`proof { ... }`**: erased block inside a function containing theorem calls
-  and statically proven `assert`s.
+- **`proof { ... }`**: erased block inside a function containing theorem calls,
+  statically proven `assert`s, and mutations to `proof` bindings and `proof`
+  fields.
+- **`proof let` / `proof var`**: erased local bindings inside a function body
+  whose initializer runs in specification context (may hold proof-only types
+  such as `Integer` or `Sequence[T]`, cannot use capabilities, and never moves
+  runtime values). Subsequent `proof` blocks and loop invariants in the same
+  scope can read them. Runtime code cannot.
+- **`proof` fields**: erased fields on records and sum-type variants (for
+  example `type Counter(value: Int64, proof steps: Integer = 0)`). They occupy
+  no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
+  `Ordered`, `Serialize`, and `Encodable`, may be omitted in patterns without
+  `..`, and may be read or mutated only in specifications and `proof` blocks.
 - **`assert cond by bit_vector`**: proves bitwise integer/boolean identities
   with Z3's bit-vector theory (include any needed surrounding hypotheses).
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
   expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
   functions).
+
+```strat
+type TrackedCount(value: UInt64, proof steps: Integer = 0)
+  invariant steps == value
+  derives Equal, Hash
+
+fn advance_tracked(count: mut TrackedCount, limit: UInt64)
+  requires count.value <= limit
+  ensures count.steps == limit
+{
+  proof let start: Integer = count.steps
+  proof var added: Integer = 0
+  while count.value < limit
+    invariant count.value <= limit
+    invariant count.steps == start + added
+    decreases limit - count.value
+  {
+    count.value += 1
+    proof {
+      count.steps += 1
+      added += 1
+    }
+  }
+}
+
+test "proof fields and proof bindings erase at runtime" {
+  var count = TrackedCount(value: 1, steps: 1)
+  advance_tracked(mut count, limit: 4)
+  assert count == TrackedCount(value: 4, steps: 4)
+}
+```
 
 ```strat
 theorem power_of_two_exceeds(exponent: UInt64)
