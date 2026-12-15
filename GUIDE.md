@@ -617,6 +617,37 @@ test "methods" {
 }
 ```
 
+### Named refinements
+
+A declaration of the form `type T: U` gives a name to values of `U` that
+satisfy the invariants of `T`. The two types share a runtime representation.
+A refinement can build on another refinement. It inherits all the invariants
+of its base. A declaration without a new invariant can name a variant union.
+
+```text
+type Positive: Int64
+  invariant self > 0
+
+type NonEmpty[T]: List[T]
+  invariant !self.is_empty()
+
+fn first(items: NonEmpty[Int64]) -> Int64 { items[0] }
+
+fn first_or_zero(items: List[Int64]) -> Int64 {
+  if items.is_empty() { return 0 }
+  first(items)
+}
+```
+
+The call to `first` requires proof that `items` is nonempty. The early
+return establishes that fact. Inside `first`, the invariant proves the
+index is in bounds. An annotated binding or a return type can require
+the same proof. A failed invariant is an error even with `uses Panic`.
+
+A refined value can widen to its base. A `mut` argument requires the
+exact type. To update a refinement, assign a replacement that satisfies
+its invariants. The compiler rejects writes through a widened receiver.
+
 ### Sum types, recursive types, `Option`, and `Result`
 
 Sum types list variants separated by `|`. Variants are qualified in expressions
