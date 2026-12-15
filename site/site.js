@@ -1,11 +1,11 @@
-function addCopyButton(command) {
+function addCopyButton(commandBlock) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "copy";
   button.textContent = "Copy";
   button.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(command.textContent.trim());
+      await navigator.clipboard.writeText(commandBlock.textContent.trim());
       button.textContent = "Copied";
     } catch {
       button.textContent = "Select and copy";
@@ -14,26 +14,41 @@ function addCopyButton(command) {
       button.textContent = "Copy";
     }, 2000);
   });
-  command.parentElement.append(button);
+  commandBlock.parentElement.append(button);
 }
 
-function makeTabs(gallery) {
-  const panels = Array.from(gallery.querySelectorAll(":scope > .case"));
-  const list = document.createElement("div");
-  list.className = "tabs";
-  list.setAttribute("role", "tablist");
-  list.setAttribute("aria-label", "Programs that strat check rejects");
+function initializeTabset(tabset, tabsetIndex) {
+  const panels = Array.from(tabset.querySelectorAll(":scope > .tab-panel"));
+  if (panels.length === 0) {
+    return;
+  }
 
-  const tabs = panels.map((panel) => {
+  const tablist = document.createElement("div");
+  tablist.className = "tabs";
+  tablist.setAttribute("role", "tablist");
+  if (tabset.dataset.label) {
+    tablist.setAttribute("aria-label", tabset.dataset.label);
+  }
+
+  const tabs = panels.map((panel, panelIndex) => {
+    if (!panel.id) {
+      panel.id = `tabset-${tabsetIndex}-panel-${panelIndex}`;
+    }
+    const heading = panel.querySelector("h3");
     const tab = document.createElement("button");
     tab.type = "button";
     tab.id = `${panel.id}-tab`;
-    tab.textContent = panel.querySelector("h3").textContent;
+    tab.textContent = heading ? heading.textContent : `Example ${panelIndex + 1}`;
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-controls", panel.id);
+    if (panel.querySelector(".file-rejected")) {
+      tab.dataset.tone = "rejected";
+    } else if (panel.querySelector(".file-verified")) {
+      tab.dataset.tone = "verified";
+    }
     panel.setAttribute("role", "tabpanel");
     panel.setAttribute("aria-labelledby", tab.id);
-    list.append(tab);
+    tablist.append(tab);
     return tab;
   });
 
@@ -46,14 +61,15 @@ function makeTabs(gallery) {
     });
   }
 
-  list.addEventListener("click", (event) => {
-    const index = tabs.indexOf(event.target);
+  tablist.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    const index = tabs.indexOf(button);
     if (index >= 0) {
       select(index);
     }
   });
 
-  list.addEventListener("keydown", (event) => {
+  tablist.addEventListener("keydown", (event) => {
     const current = tabs.indexOf(document.activeElement);
     const last = tabs.length - 1;
     const next = {
@@ -69,10 +85,56 @@ function makeTabs(gallery) {
     }
   });
 
-  gallery.prepend(list);
-  gallery.classList.add("tabbed");
+  tabset.prepend(tablist);
+  tabset.classList.add("tabbed");
   select(0);
 }
 
-document.querySelectorAll("pre.command").forEach(addCopyButton);
-document.querySelectorAll(".gallery").forEach(makeTabs);
+function trackGuideContents() {
+  const contents = document.querySelector(".contents");
+  if (!contents || typeof IntersectionObserver === "undefined") {
+    return;
+  }
+
+  const links = Array.from(contents.querySelectorAll('a[href^="#"]'));
+  const targets = links
+    .map((link) => {
+      const targetId = link.getAttribute("href").slice(1);
+      const heading = document.getElementById(targetId);
+      return heading ? { link, heading } : null;
+    })
+    .filter(Boolean);
+
+  if (targets.length === 0) {
+    return;
+  }
+
+  function setCurrent(activeLink) {
+    links.forEach((link) => {
+      if (link === activeLink) {
+        link.setAttribute("aria-current", "true");
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    });
+  }
+
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const visible = entries.find((entry) => entry.isIntersecting);
+      if (visible) {
+        const match = targets.find((item) => item.heading === visible.target);
+        if (match) {
+          setCurrent(match.link);
+        }
+      }
+    },
+    { rootMargin: "-15% 0px -75% 0px", threshold: 0 },
+  );
+
+  targets.forEach((item) => observer.observe(item.heading));
+}
+
+document.querySelectorAll("pre.command, pre.commands").forEach(addCopyButton);
+document.querySelectorAll(".tabset").forEach(initializeTabset);
+trackGuideContents();

@@ -111,12 +111,11 @@ the tools.
   `expect_diagnostic`, which checks a diagnostic's code, its message, and
   the occurrence of the source text where it starts. A test that calls
   them declares `uses Panic`.
-- **A test does not widen its package's grants.** A grant in `strat.toml`
-  covers the package's code as well as its tests, so a grant added for a
-  test lets the package's code use the capability unchecked. A test that
-  needs an operation it cannot prove safe, such as an index it cannot
-  prove in bounds, checks the condition itself and crashes, as
-  `testing.element` does.
+- **A dependency or a grant that only tests need is in
+  `[test-dependencies]`.** A grant in `[dependencies]` covers the
+  package's code as well as its tests, so a grant there that only a test
+  needs lets the package's code use the capability unchecked. The
+  `unused-dependency` lint of `strat-lint` reports each one.
 - **A test of a whole program is in the `probes` package.** It builds the
   probe's packages in memory, runs the pipeline on them, and selects the
   diagnostics of the passes under test: `inference_passes` in
@@ -181,8 +180,7 @@ standard library that CI gives it:
    edits, other than `probes`, with the release's standard library:
    `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
    for a change in the lexer. `strat test` checks and proves the package,
-   then builds and runs its tests. The tests of the driver load the standard
-   library from disk, and a test program has no standard library beside it.
+   then builds and runs its tests.
 3. For a change to a tool, `strat test` of the tool, with the release's
    standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
    strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
@@ -313,3 +311,8 @@ saturating math to avoid an overflow is similarly forbidden. Any technique that
 degrades the semantic meaning for the program to satisfy a constraint is the
 wrong approach.
 
+## Compiler layering
+
+We are building a pipeline compiler, NOT a demand-driven compiler. A later layer
+in the compiler should never make queries back to earlier layers. Layers are
+meant to be strictly separated.

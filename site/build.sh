@@ -25,9 +25,9 @@ mkdir -p "$output"
 
 render "$site/index.md" index.html \
   --from gfm+fenced_divs+attributes \
-  --metadata pagetitle="Strat: reliable software, as fast as models can write it" \
+  --metadata pagetitle="Strat: verify the signature, trust the code" \
   --variable url="$origin/" \
-  --variable description="Strat is a statically verified programming language. Its compiler proves each function against its signature and re-checks only what an edit invalidates."
+  --variable description="Strat is a statically verified, native programming language with no garbage collector and no lifetime annotations. Its compiler proves contracts, invariants, effects, and cost bounds against each signature in isolation."
 render "$root/GUIDE.md" guide.html \
   --from gfm \
   --toc \
@@ -40,4 +40,5 @@ render "$site/not_found.md" 404.html \
   --metadata pagetitle="Page not found" \
   --variable description="No page is at this address."
 
-cp "$site/style.css" "$site/site.js" "$site/favicon.svg" "$site/apple-touch-icon.png" "$site/social.png" "$output/"
+cp "$site/style.css" "$site/site.js" "$site/favicon.svg" "$site/logo.svg" "$site/wordmark.svg" "$site/apple-touch-icon.png" "$site/social.png" "$output/"
+cp -R "$site/fonts" "$output/fonts"

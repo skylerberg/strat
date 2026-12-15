@@ -209,18 +209,18 @@ fn make_place(node: own core.Expression) -> core.Place {
 fn read_expression_type(expression_types: List[Option[types.Type]], value: source.NodeId) -> types.Type
   uses Panic
 {
-  match expression_types.get(value.number()) {
-    Some(Some(value_type)) => value_type.copy()
-    _ => Panic.crash("Infer: ${show_node_id(value.number())} has a core node but no recorded type")
+  match expression_types[value.number()] {
+    Some(value_type) => value_type.copy()
+    None => Panic.crash("Infer: ${show_node_id(value.number())} has a core node but no recorded type")
   }
 }
 
 fn read_local_type(local_types: List[Option[types.Type]], id: source.NodeId) -> types.Type
   uses Panic
 {
-  match local_types.get(id.number()) {
-    Some(Some(value_type)) => value_type.copy()
-    _ => Panic.crash("Infer: local ${show_node_id(id.number())} has no recorded type")
+  match local_types[id.number()] {
+    Some(value_type) => value_type.copy()
+    None => Panic.crash("Infer: local ${show_node_id(id.number())} has no recorded type")
   }
 }
 
@@ -322,10 +322,40 @@ fn make_range_expression_kind(
   )
 }
 
-type FreeVariables(locals: List[core.Local], seen: Set[core.Local])
+type ValueDemand = Owned | Viewed
+
+fn demand_for_mode(mode: language.Mode) -> ValueDemand {
+  match mode {
+    Read => ValueDemand.Viewed
+    Mut | Own => ValueDemand.Owned
+  }
+}
+
+fn make_array_as_list_kind(
+  next_node_id: mut UInt64,
+  origin: core.Origin,
+  array: own core.Expression,
+) -> core.ExpressionKind
+  uses Panic
+{
+  make_range_expression_kind(
+    mut next_node_id,
+    origin,
+    base: make_place(own array),
+    start: None,
+    stop: None,
+    is_inclusive: false,
+  )
+}
+
+type FreeVariables(locals: List[core.Local], seen: Set[core.Local], reach_mode: core_walk.Reach)
 
 impl core_walk.Visitor for FreeVariables {
   capability Uses = Panic
+
+  fn reach(self) -> core_walk.Reach {
+    self.reach_mode
+  }
 
   fn visit_pattern(mut self, pattern: core.Pattern) {
     if pattern.kind is Bind(local, ..) {
@@ -346,23 +376,35 @@ impl core_walk.Visitor for FreeVariables {
   }
 }
 
+fn collect_free_variables(
+  parameters: List[core.Pattern],
+  body: core.Block,
+  reach: core_walk.Reach,
+) -> FreeVariables
+  uses Panic
+{
+  var free = FreeVariables(locals: [], seen: Set.with_capacity(0), reach_mode: reach)
+  for parameter in parameters {
+    core_walk.walk_pattern(mut free, parameter)
+  }
+  core_walk.walk_block(mut free, body)
+  free
+}
+
 fn lambda_captures(
   sources: FormSources,
   env: FormEnv,
   parameters: List[core.Pattern],
   body: core.Block,
-  listed: List[core.Local],
+  listed: List[ModifiedCapture],
 ) -> List[core.Capture]
   uses Panic
 {
-  var free = FreeVariables(locals: [], seen: Set.with_capacity(0))
-  for parameter in parameters {
-    core_walk.walk_pattern(mut free, parameter)
-  }
-  core_walk.walk_block(mut free, body)
-  for local in listed {
-    if mut free.seen.insert_new(local.copy()) {
-      mut free.locals.push(local.copy())
+  var free = collect_free_variables(parameters, body, reach: core_walk.Reach.Everything)
+  let runtime = collect_free_variables(parameters, body, reach: core_walk.Reach.Run)
+  for capture in listed {
+    if mut free.seen.insert_new(capture.local.copy()) {
+      mut free.locals.push(capture.local.copy())
     }
   }
   var captures: List[core.Capture] = []
@@ -377,8 +419,13 @@ fn lambda_captures(
       }
       _ => Panic.crash("Infer: a lambda captures a synthetic local or a trait parameter")
     }
-    let is_modified = listed.contains(local) && (local is SelfLocal || !types.may_modify_captures(value_type))
-    mut captures.push(core.Capture(own local, own value_type, is_modified))
+    let modification = listed.find(fn(capture) { capture.local == local })
+    let is_modified = modification is Some(_) && (local is SelfLocal || !types.may_modify_captures(value_type))
+    let is_proof = match modification {
+      Some(capture) => capture.is_proof
+      None => !runtime.locals.contains(local)
+    }
+    mut captures.push(core.Capture(own local, own value_type, is_modified, is_proof))
   }
   captures
 }
@@ -391,6 +438,10 @@ type ExecutabilityChecker(
 impl core_walk.Visitor for ExecutabilityChecker {
   capability Uses = Panic
 
+  fn reach(self) -> core_walk.Reach {
+    core_walk.Reach.Run
+  }
+
   fn visit_expression(mut self, expression: core.Expression)
     uses Panic
   {
@@ -399,6 +450,8 @@ impl core_walk.Visitor for ExecutabilityChecker {
     }
     match expression.kind {
       Quantified(binder: OverType(..), ..)
+      | CollectionLiteral(construction: ProofOnly, ..)
+      | MapLiteral(_)
       | Result
       | Old(..)
       | Visited
@@ -409,7 +462,12 @@ impl core_walk.Visitor for ExecutabilityChecker {
       | Convert(conversion: ToInteger | FromInteger, ..) => {
         self.is_executable = false
       }
-      _ => {}
+      Integer(_) | Float(_) | Boolean(_) | Literal(_) | Use(_) | BorrowMut(_) | Copy(..)
+      | FunctionValue(..) | ValueParameter(_) | Lambda(..) | Construct(..) | Tuple(_)
+      | CollectionLiteral(construction: Array, ..) | RecordUpdate(..) | Call(_) | Operator(..)
+      | Compare(..) | Not(_) | Connective(..) | Matches(..) | Convert(conversion: Widen | ToView, ..)
+      | If(..) | Match(..) | Block(_) | Provide(..) | Return(_) | Break | Continue | Todo
+      | Unreachable | Echo(_) | CurrentTarget | Quantified(binder: OverRange(..) | OverElements(..), ..) => {}
     }
   }
 
@@ -454,7 +512,7 @@ fn evaluated_operands(kind: CheckedKind) -> List[source.NodeId]
         mut operands.push(expression)
       }
       for index in call.evaluation_order {
-        if read_entry(call.arguments, index) is Supplied(expression, ..) {
+        if call.arguments[index] is Supplied(expression, ..) {
           mut operands.push(expression)
         }
       }
@@ -491,7 +549,9 @@ fn evaluated_operands(kind: CheckedKind) -> List[source.NodeId]
       operands
     }
     Provide(implementations, ..) => implementations.map(fn(operand) { operand.id })
-    _ => []
+    Resource(_) | Core(_) | Name(..) | SelfValue | Wrapper(..) | Return(None)
+    | Quantified(binder: OverType(..), ..) | Lambda(..) | If(..) | Block(_)
+    | MethodCost(..) | Recovery(_) => []
   }
 }
 
