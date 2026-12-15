@@ -121,7 +121,10 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 - `let` binds an immutable variable; `var` binds a mutable variable.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
   variants, traits, and capabilities use `UpperCamelCase`.
-- **No shadowing:** redeclaring a name already in scope is an error.
+- A local binding shadows an earlier binding of the same name until the
+  end of its scope. In `let x = f(x)`, the argument refers to the previous
+  `x`. Each parameter list, pattern, or set of concurrent branches must
+  bind distinct names.
 - **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
   discard explicitly). `strat-lint` reports unused variables, parameters,
   imports, definitions, fields, capabilities, dependencies, unmodified
@@ -129,8 +132,16 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
-Constants are pure data (no capabilities, `Panic`, `RunForever`, functions,
-handles, or cycles), evaluated during `strat check`, and known to proofs:
+Initializers can use control flow, local bindings and lambdas. They must
+terminate without capabilities. The resulting value cannot contain a
+function, a handle or shared mutable state. A constant cannot depend on
+itself. `strat check` evaluates constants for proofs. A value that depends
+on the runtime hash seed is initialized at program startup.
+
+Array lengths and other type-level counts are needed before function bodies
+are checked. They can use `UInt64` constants computed from integer literals,
+integer operators and other such constants. Function calls and record field
+projections are unavailable in these counts.
 
 ```strat
 let seconds_per_hour: UInt64 = 60 * 60
@@ -253,10 +264,10 @@ test "caller with Panic" uses Panic {
 - **Prefer `requires`**, `if` guards, `checked_*`, or `saturating_*` over
   `Panic`. Use `uses Panic unless` only when a function must serve both callers
   that prove the bound and callers that accept a crash; plain `uses Panic`
-  propagates to every caller and disables overflow proofs in that function.
+  propagates to every caller and disables the proofs of that function's failing
+  operations.
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
-- **Indexing is proven even under `uses Panic`** ([Chapter 5](#unrecoverable-errors-with-panic)).
 
 ### Functions and control flow
 
@@ -990,14 +1001,17 @@ and exit with status 101 plus a stack trace.
   `Duration.seconds`) use the same pattern.
 - `Panic.crash(message)` diverges, so subsequent code may rely on the guarded
   condition being false.
-- Indexing is still proven even under `uses Panic`; use `.get(i).expect(...)`
-  to panic on an unproven index.
+- In code that declares `uses Panic`, an overflow, a division by zero, a shift
+  out of range, an index or a slice out of bounds, and a missing key
+  (`ports[name]`) panic where they fail instead of needing a proof. The element
+  that a `for` loop visits, and every index in a `requires`, `ensures`,
+  invariant, or `proof` block, is still proven.
 
 ```strat
-fn third(items: List[Int64]) -> Int64
+fn largest(items: List[Int64]) -> Int64
   uses Panic
 {
-  items.get(2).expect("the list holds at least three items")
+  items.maximum().expect("the list holds at least one item")
 }
 
 fn average(total: UInt64, count: UInt64) -> UInt64
@@ -1010,7 +1024,7 @@ fn average(total: UInt64, count: UInt64) -> UInt64
 }
 
 test "Panic helpers" uses Panic {
-  assert third([10, 20, 30]) == 30
+  assert largest([10, 30, 20]) == 30
   assert average(20, count: 4) == 5
 }
 ```
@@ -1224,6 +1238,10 @@ strat = "0.1"
 
 [dependencies]
 geometry = ["Console"]
+
+[test-dependencies]
+geometry = ["FileRead"]
+fixtures = []
 ```
 
 - A package with a root `main` is an executable; otherwise it is a library.
@@ -1237,6 +1255,19 @@ geometry = ["Console"]
   dependency function that uses an ungranted capability fails with
   `error[capabilities.not_granted]`. No tool widens grants automatically. Unused
   dependencies warn.
+- **Test dependencies:** a `test` or `test provide` declaration in any file
+  and every declaration in a `.tests.strat` file can use both tables.
+  Production code cannot reference a test dependency or a declaration in a
+  test file. When a package appears in both tables, tests receive the union
+  of the grants. In this example, only tests can use `fixtures` or call
+  `geometry` functions that use `FileRead`. `strat-lint` reports regular
+  dependencies and granted capabilities that only tests use.
+- **Dependency cycles:** packages can depend on each other. Each package
+  still needs a direct dependency and its own grants for each package it
+  uses. A package cannot list itself as a dependency. The `dependency-cycle`
+  lint reports cycles formed entirely by `[dependencies]` entries. For
+  example, if `parser` depends on `syntax`, the tests of `syntax` can depend
+  on `parser` through `[test-dependencies]` without a warning.
 - **Projects:** a parent `strat.toml` with `[project]` builds all child packages
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
@@ -1252,8 +1283,8 @@ geometry = ["Console"]
 
 `List[Element]` is a growable heap sequence. Empty literals require a type
 annotation (`var names: List[String] = []`). Indexing (`numbers[1]`) and slices
-(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds; `get`
-returns `Option`.
+(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds, or
+panic out of bounds in code that declares `uses Panic`; `get` returns `Option`.
 
 | Loop form | Behavior |
 |---|---|
@@ -1339,10 +1370,15 @@ test "strings" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
-elements require `Hash` (`derives Equal, Hash`). A lookup, insertion, or
-removal hashes its key once and compares an expected constant number of
-keys, averaged over the seed that the program draws when it starts; at
-worst it compares every key.
+elements require `Hash` (`derives Equal, Hash`).
+
+Lookup, insertion, and removal take expected constant time for integers,
+floats, `Bool`, `Character`, and records that derive `Hash` over these
+types. A lookup can still compare every key in the worst case.
+
+A function that looks up one such key can state `cost time O(1)`. For a
+loop that grows a map or set, state the loop's cost in terms of
+`visited.length()`, as `occurrences` does below.
 
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
@@ -1375,9 +1411,27 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   groups
 }
 
+fn occurrences(items: List[Int64]) -> Map[Int64, UInt64]
+  cost time O(items.length())
+{
+  var counts: Map[Int64, UInt64] = [:]
+  for item in items
+    invariant forall key: Int64 => counts.model().contains_key(key) ==> counts.model().get(key) <= visited.length()
+    cost time O(visited.length())
+  {
+    if counts.get(item) is Some(count) {
+      counts[item] = count + 1
+    } else {
+      counts[item] = 1
+    }
+  }
+  counts
+}
+
 test "maps, sets, and deque" {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
+  assert occurrences([3, -1, 3]).get(3) == Some(2)
   var seen: Set[Int64] = [1, 2]
   mut seen.insert(3)
   mut seen.remove(1)
@@ -1512,8 +1566,18 @@ zero byte so every successful decode advances the cursor.
 
 `binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
 The reader and writer must agree on the schema, including field and variant
-order. A type with an invariant must implement `binary.Decodable` explicitly
-and check the invariant before construction.
+order.
+
+A derived `binary.Decodable` or `serialization.Deserialize` checks each
+`invariant` of its type on the decoded fields before it constructs the value,
+and fails with an error (`binary.DecodeError.InvalidValue` or a
+`serialization.Error` at the value's path) when an invariant does not hold.
+The check runs each invariant as code, so an invariant that calls a `proof fn`,
+quantifies over a type, or may overflow at runtime fails to check at the
+invariant. A record's invariant reads a field bare or as `self.field`, and a
+sum's invariant uses `match self` over variant patterns (including guards and
+multiple arms per variant). Any other use of `self`, or a decoder that checks
+more than the invariants state, requires an explicit `impl`.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
@@ -1525,6 +1589,7 @@ use standard.json
 use standard.serialization
 
 type Account(owner: String, balance: Int64)
+  invariant balance >= 0
   derives Equal, serialization.Serialize, serialization.Deserialize
 
 type Cents(amount: Int64)
@@ -1551,6 +1616,8 @@ test "deriving and custom operators" {
   let account = Account(owner: "Ada", balance: 10)
   let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
   assert decoded == Ok(own account)
+  let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
+  assert overdrawn.is_err()
   assert Cents(250) + Cents(100) == Cents(350) && Cents(1) < Cents(2)
 }
 ```
@@ -1958,8 +2025,8 @@ test "proof functions" {
 A `cost` clause proves resource bounds from the body and callees' `cost`
 clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
-(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
-`time(callback)`.
+(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
+`potential(value)`, and `time(callback)`.
 
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
@@ -1973,13 +2040,14 @@ its arguments' values after the call.
 | `cost allocations == 0` | Zero heap allocations |
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
-| `cost amortized time O(1)` | Amortized bound, only on a method of a type that declares `cost potential` (as on `List.push`) |
+| `cost amortized time O(1)` | Amortized bound, on a method of a type declaring `cost potential` (as on `List.push`) or a function with a `mut` or `own` parameter whose type declares `cost potential` |
 
 Without a loop `cost` clause, the prover multiplies the loop's iteration bound
 by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
 so far, verified on entry, per iteration, and on exit) when that estimate is
 too loose (such as halving loops) or varies per iteration (nested loops over
-`visited`). Loop `cost` clauses are never `amortized`. Callers count an
+`visited`). A loop whose iterations spend or deposit potential on values it
+modifies can declare `cost amortized time O(...)`. Callers count an
 amortized bound as an ordinary `O(...)` bound. A function that calls
 `List.push` once per item states plain `cost time O(items.length())`.
 
@@ -2045,14 +2113,56 @@ test "cost bounds" {
   no compiled code). A recursive theorem with `decreases` proves by induction;
   calling a theorem inside `assert forall i in ... => { ... }` instantiates it
   quantified over elements.
-- **`proof { ... }`**: erased block inside a function containing theorem calls
-  and statically proven `assert`s.
+- **`proof { ... }`**: erased block inside a function containing theorem calls,
+  statically proven `assert`s, and mutations to `proof` bindings and `proof`
+  fields.
+- **`proof let` / `proof var`**: erased local bindings inside a function body
+  whose initializer runs in specification context (may hold proof-only types
+  such as `Integer` or `Sequence[T]`, cannot use capabilities, and never moves
+  runtime values). Subsequent `proof` blocks and loop invariants in the same
+  scope can read them. Runtime code cannot.
+- **`proof` fields**: erased fields on records and sum-type variants (for
+  example `type Counter(value: Int64, proof steps: Integer = 0)`). They occupy
+  no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
+  `Ordered`, `Serialize`, and `Encodable`, may be omitted in patterns without
+  `..`, and may be read or mutated only in specifications and `proof` blocks.
 - **`assert cond by bit_vector`**: proves bitwise integer/boolean identities
   with Z3's bit-vector theory (include any needed surrounding hypotheses).
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
   expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
   functions).
+
+```strat
+type TrackedCount(value: UInt64, proof steps: Integer = 0)
+  invariant steps == value
+  derives Equal, Hash
+
+fn advance_tracked(count: mut TrackedCount, limit: UInt64)
+  requires count.value <= limit
+  ensures count.steps == limit
+{
+  proof let start: Integer = count.steps
+  proof var added: Integer = 0
+  while count.value < limit
+    invariant count.value <= limit
+    invariant count.steps == start + added
+    decreases limit - count.value
+  {
+    count.value += 1
+    proof {
+      count.steps += 1
+      added += 1
+    }
+  }
+}
+
+test "proof fields and proof bindings erase at runtime" {
+  var count = TrackedCount(value: 1, steps: 1)
+  advance_tracked(mut count, limit: 4)
+  assert count == TrackedCount(value: 4, steps: 4)
+}
+```
 
 ```strat
 theorem power_of_two_exceeds(exponent: UInt64)
@@ -2230,7 +2340,7 @@ impl core.Index for Board {
   }
 
   fn at(self, key: UInt64) -> Bool
-    requires key < self.cells.length()
+    uses Panic unless key < self.cells.length()
   {
     self.cells[key]
   }
