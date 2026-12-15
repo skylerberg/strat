@@ -853,6 +853,106 @@ fn charge_copy_metric(
   }
 }
 
+fn is_constant_copy_expr(
+  model: ProgramModel,
+  scope: TypeScope,
+  expression: core.Expression,
+  depth: UInt64 = 0,
+) -> Bool
+  uses Panic, RunForever
+{
+  if depth >= 8 {
+    return false
+  }
+  match expression.kind {
+    Copy(operand: Value(inner), ..) | Convert(value: inner, ..) => is_constant_copy_expr(model, scope, inner, depth: depth + 1)
+    Integer(_) | Float(_) | Boolean(_) => true
+    Literal(_) => interface.is_plain(
+      model.interface_table,
+      scope.bounds,
+      substitute_type(scope, model.interface_table, expression.expression_type),
+    )
+    CollectionLiteral(elements, ..) => elements.is_empty()
+    Tuple(elements) => elements.all(fn(element) { is_constant_copy_expr(model, scope, element, depth: depth + 1) })
+    Construct(variant, fields) => {
+      let expr_type = substitute_type(scope, model.interface_table, expression.expression_type)
+      if variant is Some(variant_index) && is_indirect_variant(model.interface_table, expr_type, variant_index) {
+        return false
+      }
+      fields.all(fn(field) { field.is_proof || is_constant_copy_expr(model, scope, field.value, depth: depth + 1) })
+    }
+    _ => false
+  }
+}
+
+fn find_constant_initializer_expr(
+  model: ProgramModel,
+  constant: names.DefinitionId,
+) -> Option[(names.DefinitionId, core.Expression)]
+  uses Panic
+{
+  if model.declaration_table.find_path(constant) is Some(Default(owner: owner_path, variant, name)) {
+    if model.declaration_table.ids_by_path.get(owner_path) is Some(owner_id) {
+      if interface.find_form_source(
+        model.interface_table,
+        model.declaration_table,
+        model.member_table,
+        owner_id,
+      ) is Some(definition_id) {
+        if model.core_table.find_contract_part(definition_id) is Some(part) {
+          if core.find_default(part.defaults, variant, name) is Some(expression) {
+            return Some((definition_id, expression.copy()))
+          }
+        }
+      }
+    }
+  }
+  if interface.find_form_source(
+    model.interface_table,
+    model.declaration_table,
+    model.member_table,
+    constant,
+  ) is Some(definition_id) {
+    if model.core_table.find_body_part(definition_id) is Some(Initializer(value, ..)) {
+      return Some((definition_id, value.copy()))
+    }
+  }
+  None
+}
+
+fn is_constant_copy_operand(
+  model: ProgramModel,
+  scope: TypeScope,
+  operand: core.Operand,
+) -> Bool
+  uses Panic, RunForever
+{
+  match operand {
+    Place(place) if place.projections.is_empty() => match place.root {
+      Constant(constant, substitution, ..) => match find_constant_initializer_expr(model, constant) {
+        Some((source_id, init_expr)) => {
+          let const_scope = TypeScope(
+            home: scope.home,
+            source: source_id,
+            substitution: types.substitute_substitution(scope.substitution, inner: substitution),
+            bounds: scope.bounds.copy(),
+          )
+          is_constant_copy_expr(model, scope: const_scope, expression: init_expr)
+        }
+        None => false
+      }
+      Literal(value_type, ..) => interface.is_plain(
+        model.interface_table,
+        scope.bounds,
+        substitute_type(scope, model.interface_table, value_type),
+      )
+      _ => false
+    }
+    Value(expression) => is_constant_copy_expr(model, scope, expression)
+    Place(_) => false
+  }
+}
+
 fn charge_copy(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1303,6 +1403,36 @@ fn compute_call_potential_credit(
   logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: before_total, right: after_total))
 }
 
+fn compute_non_amortized_call_potential_credit(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  scope: TypeScope,
+  transition: CallTransition,
+  amortized_mut_indices: List[UInt64],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if amortized_mut_indices.is_empty() {
+    return logic.zero_term()
+  }
+  var total_growth = logic.zero_term()
+  for index in amortized_mut_indices {
+    if index >= transition.inputs.length() {
+      continue
+    }
+    let pre_param = transition.inputs[index]
+    let post_param = transition.outputs[index]
+    let pre_pot = eval_potential(mut symbols, mut axioms, mut path, model, scope, value_type: pre_param.value_type, term: pre_param.term)
+    let post_pot = eval_potential(mut symbols, mut axioms, mut path, model, scope, value_type: post_param.value_type, term: post_param.term)
+    let raw_growth = logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: post_pot, right: pre_pot))
+    let growth = logic.at_least_zero(mut symbols.arena, raw_growth)
+    total_growth = logic.add(mut symbols.arena, left: total_growth, right: growth)
+  }
+  logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: logic.zero_term(), right: total_growth))
+}
+
 fn charge_direct_call(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1372,6 +1502,11 @@ fn charge_direct_call(
           compute_call_potential_credit(
             mut symbols, mut axioms, mut path, model, scope,
             transition, amortized_mut_indices, amortized_own_indices,
+          )
+        } else if !is_amortized && metric is Time && !amortized_mut_indices.is_empty() {
+          compute_non_amortized_call_potential_credit(
+            mut symbols, mut axioms, mut path, model, scope,
+            transition, amortized_mut_indices,
           )
         } else {
           logic.zero_term()
@@ -1931,6 +2066,8 @@ fn assume_loop_head_costs(
   model: ProgramModel,
   env: SpecEnv,
   costs: List[core.Conditional[core.Cost]],
+  pre_loop_potential: logic.Term = logic.zero_term(),
+  head_potential: logic.Term = logic.zero_term(),
 )
   uses Panic, RunForever
 {
@@ -1964,7 +2101,21 @@ fn assume_loop_head_costs(
     )
     match best_cost.bound {
       OrderOf(_) => {
-        let head_amount = order_of_scaled_bound(mut symbols.arena, bound_term)
+        let scaled = order_of_scaled_bound(mut symbols.arena, bound_term)
+        let head_amount = if best_cost.is_amortized && best_cost.resource is Metric(_) {
+          let adjusted = logic.normalize_linear(
+            mut symbols.arena,
+            logic.add(
+              mut symbols.arena,
+              left: scaled,
+              right: logic.subtract(mut symbols.arena, left: pre_loop_potential, right: head_potential),
+            ),
+          )
+          mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: adjusted))
+          adjusted
+        } else {
+          scaled
+        }
         charge_resource(mut symbols, mut path, resource: best_cost.resource, amount: Some(head_amount))
       }
       AtMost(_) => charge_bounded_resource(
@@ -2001,6 +2152,44 @@ fn block_has_recursive_call(
   false
 }
 
+fn compute_loop_potential_credit(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  scope: TypeScope,
+  pre_loop_valuation: Valuation,
+  exit_valuation: Valuation,
+  changed_locals: List[core.Local],
+  enclosing_tracked_locals: List[core.Local],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var total = logic.zero_term()
+  for local in changed_locals {
+    if pre_loop_valuation.read_local(local) is Some(pre_bound)
+      && exit_valuation.read_local(local) is Some(post_bound)
+    {
+      let pre_pot = eval_potential(
+        mut symbols, mut axioms, mut path, model, scope,
+        value_type: pre_bound.value_type, term: pre_bound.term,
+      )
+      let post_pot = eval_potential(
+        mut symbols, mut axioms, mut path, model, scope,
+        value_type: post_bound.value_type, term: post_bound.term,
+      )
+      let raw_delta = logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: pre_pot, right: post_pot))
+      let contribution = if enclosing_tracked_locals.contains(local) {
+        raw_delta
+      } else {
+        logic.at_least_zero(mut symbols.arena, raw_delta)
+      }
+      total = logic.add(mut symbols.arena, left: total, right: contribution)
+    }
+  }
+  logic.normalize_linear(mut symbols.arena, total)
+}
+
 fn charge_loop_summary(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -2016,6 +2205,9 @@ fn charge_loop_summary(
   is_exact_count: Bool = false,
   has_recursive_call: Bool = false,
   is_break_exit: Bool = false,
+  pre_loop_valuation: Valuation = Valuation.empty(),
+  changed_locals: List[core.Local] = [],
+  enclosing_tracked_locals: List[core.Local] = [],
 )
   uses Panic, RunForever
 {
@@ -2047,6 +2239,17 @@ fn charge_loop_summary(
       mut symbols,
       mut path,
     )
+    let potential_credit = if best_cost.is_amortized && best_cost.resource is Metric(_) {
+      compute_loop_potential_credit(
+        mut symbols, mut axioms, mut path, model, scope: env.scope,
+        pre_loop_valuation: pre_loop_valuation,
+        exit_valuation: env.current,
+        changed_locals: changed_locals,
+        enclosing_tracked_locals: enclosing_tracked_locals,
+      )
+    } else {
+      logic.zero_term()
+    }
     charge_bound_kind(
       mut symbols,
       mut path,
@@ -2057,6 +2260,7 @@ fn charge_loop_summary(
       is_recursive: has_recursive_call,
       is_loop_summary: true,
       is_break_exit: is_break_exit,
+      potential_credit: potential_credit,
     )
   }
   for resource in spent_resources {
@@ -2269,6 +2473,235 @@ fn extract_self_field_path(expression: core.Expression) -> Option[List[types.Fie
   }
 }
 
+type PotentialFieldFinder(target_field: types.FieldIndex, mentions_field: Bool)
+
+impl core_walk.Visitor for PotentialFieldFinder {
+  fn visit_place(mut self, place: core.Place) {
+    if self.mentions_field {
+      return
+    }
+    if place.root is Local(local: SelfLocal, ..) {
+      if place.projections.is_empty() {
+        self.mentions_field = true
+      } else {
+        match place.projections[0] {
+          Field(field, ..) if field == self.target_field => self.mentions_field = true
+          Field(..) => {}
+          _ => self.mentions_field = true
+        }
+      }
+    }
+  }
+}
+
+fn callee_tracks_param_potential(
+  model: ProgramModel,
+  callee: names.DefinitionId,
+  index: UInt64,
+) -> Bool
+  uses Panic, RunForever
+{
+  let Some(signature) = interface.find_signature(model.interface_table, callee) else {
+    return false
+  }
+  let param_type_opt = match signature.receiver {
+    Some(receiver) => if index == 0 {
+      Some(receiver.type.copy())
+    } else if index - 1 < signature.parameters.length() {
+      Some(signature.parameters[index - 1].type.copy())
+    } else {
+      None
+    }
+    None => if index < signature.parameters.length() {
+      Some(signature.parameters[index].type.copy())
+    } else {
+      None
+    }
+  }
+  let Some(param_type) = own param_type_opt else {
+    return false
+  }
+  let callee_scope = TypeScope(
+    home: callee,
+    source: callee,
+    substitution: types.Substitution.default(),
+    bounds: callee_bounds_of(model.interface_table, callee),
+  )
+  find_visible_potential_expr(model, scope: callee_scope, root_type: param_type) is Some(_)
+}
+
+fn find_visible_potential_expr(
+  model: ProgramModel,
+  scope: TypeScope,
+  root_type: types.Type,
+) -> Option[(types.Type, core.Expression)]
+  uses Panic, RunForever
+{
+  let stripped = types.strip_view(root_type)
+  let candidate_type = match types.find_mut_inner(stripped) {
+    Some(inner) => inner.copy()
+    None => stripped.copy()
+  }
+  let Declared(definition, ..) = candidate_type else {
+    return None
+  }
+  if encoding.find_visible_type(
+    scope.source,
+    model.declaration_table,
+    model.interface_table,
+    candidate_type,
+  ) is None {
+    return None
+  }
+  let Some(clauses) = call_edges.find_source_type_clauses(
+    model.core_table,
+    model.interface_table,
+    model.declaration_table,
+    model.member_table,
+    definition,
+  ) else {
+    return None
+  }
+  let Some(potential_expr) = clauses.potential else {
+    return None
+  }
+  Some((own candidate_type, potential_expr.copy()))
+}
+
+fn potential_mentions_field(
+  model: ProgramModel,
+  scope: TypeScope,
+  root_type: types.Type,
+  field: types.FieldIndex,
+) -> Bool
+  uses Panic, RunForever
+{
+  let Some((_, potential_expr)) = find_visible_potential_expr(model, scope, root_type) else {
+    return false
+  }
+  var finder = PotentialFieldFinder(target_field: field, mentions_field: false)
+  core_walk.walk_expression(mut finder, potential_expr)
+  finder.mentions_field
+}
+
+fn is_self_place(place: core.Place) -> Bool {
+  place.root is Local(local: SelfLocal, ..) && place.projections.is_empty()
+}
+
+fn is_self_expression(expression: core.Expression) -> Bool {
+  match expression.kind {
+    Copy(operand: Value(inner), ..) | Convert(value: inner, ..) => is_self_expression(inner)
+    Copy(operand: Place(place), ..) | Use(place) => is_self_place(place)
+    _ => false
+  }
+}
+
+fn is_self_operand(operand: core.Operand) -> Bool {
+  match operand {
+    Place(place) => is_self_place(place)
+    Value(expression) => is_self_expression(expression)
+  }
+}
+
+fn extract_local_expression(expression: core.Expression) -> Option[core.Local] {
+  match expression.kind {
+    Copy(operand: Value(inner), ..) | Convert(value: inner, ..) => extract_local_expression(inner)
+    Copy(operand: Place(place), ..) | Use(place) if place.projections.is_empty() => match place.root {
+      Local(local, ..) => Some(local.copy())
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn find_variant_field_local(
+  pattern: core.Pattern,
+  target_variant: types.VariantIndex,
+  target_field: types.FieldIndex,
+) -> Option[core.Local] {
+  match pattern.kind {
+    Variant(variant, fields) if variant == target_variant => {
+      for field_pat in fields {
+        if field_pat.field == target_field && !field_pat.is_proof {
+          if field_pat.pattern.kind is Bind(local, ..) {
+            return Some(local.copy())
+          }
+        }
+      }
+      None
+    }
+    Alternatives(patterns) => {
+      for alternative in patterns {
+        if find_variant_field_local(alternative, target_variant, target_field) is Some(local) {
+          return Some(own local)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+type LocalPotentialFinder(target_local: core.Local, calls_potential: Bool)
+
+impl core_walk.Visitor for LocalPotentialFinder {
+  fn visit_expression(mut self, expression: core.Expression) {
+    if self.calls_potential {
+      return
+    }
+    if expression.kind is SpecificationFunction(function: Potential, arguments) && arguments.length() == 1 {
+      if extract_local_expression(arguments[0]) is Some(local) && local == self.target_local {
+        self.calls_potential = true
+      }
+    }
+  }
+}
+
+type VariantPotentialFinder(
+  target_variant: types.VariantIndex,
+  target_field: types.FieldIndex,
+  composes: Bool,
+)
+
+impl core_walk.Visitor for VariantPotentialFinder {
+  fn visit_expression(mut self, expression: core.Expression) {
+    if self.composes {
+      return
+    }
+    if expression.kind is Match(scrutinees, arms) && scrutinees.length() == 1 && is_self_operand(scrutinees[0]) {
+      for arm in arms {
+        if arm.patterns.length() == 1 && arm.guard is None {
+          if find_variant_field_local(arm.patterns[0], self.target_variant, self.target_field) is Some(bound_local) {
+            var local_finder = LocalPotentialFinder(target_local: own bound_local, calls_potential: false)
+            core_walk.walk_block(mut local_finder, arm.body)
+            if local_finder.calls_potential {
+              self.composes = true
+              return
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn potential_composes_variant_field(
+  model: ProgramModel,
+  scope: TypeScope,
+  root_type: types.Type,
+  variant: types.VariantIndex,
+  field: types.FieldIndex,
+) -> Bool
+  uses Panic, RunForever
+{
+  let Some((_, potential_expr)) = find_visible_potential_expr(model, scope, root_type) else {
+    return false
+  }
+  var finder = VariantPotentialFinder(target_variant: variant, target_field: field, composes: false)
+  core_walk.walk_expression(mut finder, potential_expr)
+  finder.composes
+}
+
 type ComposedPotentialFinder(paths: List[List[types.FieldIndex]])
 
 impl core_walk.Visitor for ComposedPotentialFinder {
@@ -2297,32 +2730,17 @@ fn potential_composes_fields(
   if depth >= 8 {
     return false
   }
-  let stripped = types.strip_view(root_type)
-  let candidate_type = match types.find_mut_inner(stripped) {
-    Some(inner) => inner.copy()
-    None => stripped.copy()
-  }
-  let Declared(definition, ..) = candidate_type else {
+  let Some((candidate_type, potential_expr)) = find_visible_potential_expr(model, scope, root_type) else {
     return false
   }
-  if encoding.find_visible_type(
-    scope.source,
-    model.declaration_table,
-    model.interface_table,
-    candidate_type,
-  ) is None {
-    return false
-  }
-  let Some(clauses) = call_edges.find_source_type_clauses(
-    model.core_table,
-    model.interface_table,
-    model.declaration_table,
-    model.member_table,
-    definition,
-  ) else {
-    return false
-  }
-  let Some(potential_expr) = clauses.potential else {
+  if projections[position] is VariantField(variant, field, value_type: field_type) {
+    if potential_composes_variant_field(model, scope, root_type: candidate_type, variant: variant, field: field) {
+      return position + 1 == projections.length()
+        || potential_composes_fields(
+          model, scope, root_type: field_type, projections: projections,
+          position: position + 1, depth: depth + 1,
+        )
+    }
     return false
   }
   var finder = ComposedPotentialFinder(paths: [])
@@ -2373,6 +2791,58 @@ fn potential_composes_core_fields(
   potential_composes_fields(model, scope, root_type, projections: fields)
 }
 
+fn resolve_borrowed_place(
+  model: ProgramModel,
+  scope: TypeScope,
+  lexical: LexicalScope,
+  place: EvaluatedPlace,
+) -> EvaluatedPlace
+  uses Panic, RunForever
+{
+  var current = place.copy()
+  var index = lexical.bindings.length()
+  while index > 0 {
+    index -= 1
+    let Local(local, ..) = current.root else { break }
+    let PatternBorrow(target, pattern) = lexical.bindings[index] else { continue }
+    var matched_steps: Option[List[encoding.FieldStep]] = None
+    for binding in pattern.bindings {
+      if binding.local == local {
+        if binding.guard == logic.true_term() && matched_steps is None {
+          matched_steps = Some(binding.steps.copy())
+        } else {
+          matched_steps = None
+          break
+        }
+      }
+    }
+    let Some(steps) = own matched_steps else { continue }
+    var combined = target.projections.copy()
+    var valid = true
+    for step in steps {
+      let Some(field_type) = encoding.find_field_type(
+        scope.home, model.declaration_table, model.interface_table,
+        value_type: types.erase_views(step.owner_type), variant: step.variant, field: step.field,
+      ) else {
+        valid = false
+        break
+      }
+      match step.variant {
+        Some(variant) => mut combined.push(EvaluatedProjection.VariantField(variant, field: step.field, value_type: own field_type))
+        None => mut combined.push(EvaluatedProjection.Field(field: step.field, value_type: own field_type))
+      }
+    }
+    if !valid {
+      break
+    }
+    for projection in current.projections {
+      mut combined.push(projection.copy())
+    }
+    current = EvaluatedPlace(root: target.root.copy(), projections: own combined)
+  }
+  current
+}
+
 fn has_composing_ancestor(
   model: ProgramModel,
   scope: TypeScope,
@@ -2386,7 +2856,7 @@ fn has_composing_ancestor(
     if potential_composes_fields(model, scope, owner, projections, position) {
       return true
     }
-    let Field(value_type, ..) = projection else { return false }
+    let Field(value_type, ..) | VariantField(value_type, ..) = projection else { return false }
     owner = value_type.copy()
   }
   false
@@ -2466,6 +2936,73 @@ fn settle_dirty_potential(
     value_type: current.value_type, term: current.term,
   )
   charge_potential_delta(mut symbols, mut path, before: saved_before, after: pot_after)
+}
+
+fn settle_all_dirty_potentials(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  scope: TypeScope,
+)
+  uses Panic, RunForever
+{
+  for local in path.dirty_potential_locals() {
+    settle_dirty_potential(mut symbols, mut axioms, mut path, model, scope, local)
+  }
+}
+
+fn align_dirty_potentials(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  then_path: mut Path,
+  else_path: mut Path,
+  model: ProgramModel,
+  scope: TypeScope,
+)
+  uses Panic, RunForever
+{
+  let (then_only, else_only) = match then_path.view_store(), else_path.view_store() {
+    Some(then_store), Some(else_store) => {
+      if then_store.dirty_potentials.is_empty() && else_store.dirty_potentials.is_empty() {
+        return
+      }
+      var missing_in_else: List[(core.Local, encoding.TypedTerm)] = []
+      for local, _ in then_store.dirty_potentials {
+        if !else_store.dirty_potentials.contains(local) {
+          if else_store.read_local(local) is Some(else_bound) {
+            mut missing_in_else.push((local.copy(), else_bound.copy()))
+          }
+        }
+      }
+      var missing_in_then: List[(core.Local, encoding.TypedTerm)] = []
+      for local, _ in else_store.dirty_potentials {
+        if !then_store.dirty_potentials.contains(local) {
+          if then_store.read_local(local) is Some(then_bound) {
+            mut missing_in_then.push((local.copy(), then_bound.copy()))
+          }
+        }
+      }
+      (own missing_in_else, own missing_in_then)
+    }
+    _, _ => return
+  }
+  for entry in then_only {
+    let (local, else_bound) = entry
+    let else_pot = eval_potential(
+      mut symbols, mut axioms, mut else_path, model, scope,
+      value_type: else_bound.value_type, term: else_bound.term,
+    )
+    mut else_path.record_dirty_potential(mut symbols.arena, local, initial: else_pot, credit: logic.zero_term())
+  }
+  for entry in else_only {
+    let (local, then_bound) = entry
+    let then_pot = eval_potential(
+      mut symbols, mut axioms, mut then_path, model, scope,
+      value_type: then_bound.value_type, term: then_bound.term,
+    )
+    mut then_path.record_dirty_potential(mut symbols.arena, local, initial: then_pot, credit: logic.zero_term())
+  }
 }
 
 fn charge_potential_delta(

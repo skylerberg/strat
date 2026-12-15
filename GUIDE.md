@@ -2046,7 +2046,8 @@ Without a loop `cost` clause, the prover multiplies the loop's iteration bound
 by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
 so far, verified on entry, per iteration, and on exit) when that estimate is
 too loose (such as halving loops) or varies per iteration (nested loops over
-`visited`). Loop `cost` clauses are never `amortized`. Callers count an
+`visited`). A loop whose iterations spend or deposit potential on values it
+modifies can declare `cost amortized time O(...)`. Callers count an
 amortized bound as an ordinary `O(...)` bound. A function that calls
 `List.push` once per item states plain `cost time O(items.length())`.
 
