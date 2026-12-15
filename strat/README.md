@@ -7,6 +7,7 @@ package per directory.
 |---|---|
 | `REGRESSIONS.md` | The claims of the retired OCaml compiler's tests that the compiler does not meet |
 | `GHOST_STATE.md` | The design of ghost state in MIR |
+| `DEPENDENCIES.md` | The input relations of each compiler pass and their invalidation rules |
 
 ## Updating state
 
