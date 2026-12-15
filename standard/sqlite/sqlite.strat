@@ -94,7 +94,11 @@ fn classify_error_code(code: Int32) -> ErrorKind {
 }
 
 fn make_error(database: UInt64, code: Int32) -> Error {
-  let bytes = intrinsic.sqlite_errmsg(database, code: code)
+  let bytes = if database != 0 && intrinsic.sqlite_errcode(database) != sqlite_ok {
+    intrinsic.sqlite_errmsg(database)
+  } else {
+    intrinsic.sqlite_errstr(code)
+  }
   Error(
     kind: classify_error_code(code),
     code: code,
@@ -395,21 +399,36 @@ fn only_space_after(sql: String, consumed: UInt64) -> Bool {
   true
 }
 
+fn prepare_next(database: UInt64, sql: String, offset: mut UInt64) -> Result[UInt64, Error]
+  requires offset <= sql.length()
+{
+  var statement: UInt64 = 0
+  var consumed: UInt64 = 0
+  let code = intrinsic.sqlite_prepare(
+    database,
+    sql: intrinsic.storage_range(sql.storage, start: offset, stop: sql.length()),
+    out_statement: mut statement,
+    consumed: mut consumed,
+  )
+  if code != sqlite_ok {
+    return Err(make_error(database, code: code))
+  }
+  if consumed == 0 || consumed > sql.length() - offset {
+    intrinsic.crash("SQLite returned an invalid statement boundary")
+  }
+  offset += consumed
+  Ok(statement)
+}
+
 fn Database.prepare_cached(mut self, sql: String) -> Result[UInt64, Error] {
   match self.statements.get(sql) {
     Some(statement) => Ok(statement)
     None => {
-      var statement: UInt64 = 0
-      var consumed: UInt64 = 0
-      let code = intrinsic.sqlite_prepare(
-        self.handle,
-        sql: sql.storage,
-        out_statement: mut statement,
-        consumed: mut consumed,
-      )
-      if code != sqlite_ok {
-        return Err(make_error(self.handle, code: code))
+      if sql.find_byte(0) is Some(_) {
+        return Err(make_error(0, code: sqlite_misuse))
       }
+      var consumed: UInt64 = 0
+      let statement = prepare_next(self.handle, sql, mut consumed)?
       if statement == 0 || !only_space_after(sql, consumed) {
         let _ = intrinsic.sqlite_finalize(statement)
         return Err(make_error(self.handle, code: sqlite_misuse))
@@ -463,21 +482,66 @@ fn Database.log_run(self, started: Option[UInt64], rows: UInt64, sql: String)
   }
 }
 
+fn step_statement(
+  database: UInt64,
+  statement: UInt64,
+  rows: mut UInt64,
+  visit: (fn(Row) -> Bool modifies captures uses generic Granted),
+) -> Result[Unit, Error]
+  uses RunForever, generic Granted
+{
+  while true {
+    let code = intrinsic.sqlite_step(statement)
+    if code == sqlite_done {
+      return Ok(Unit)
+    }
+    if code != sqlite_row {
+      return Err(make_error(database, code: code))
+    }
+    if rows == UInt64.maximum {
+      intrinsic.crash("the query returned more rows than a UInt64 can count")
+    }
+    rows += 1
+    if !visit(make_row(statement)) {
+      return Ok(Unit)
+    }
+  }
+}
+
+fn run_script(database: UInt64, sql: String, rows: mut UInt64) -> Result[Unit, Error]
+  uses RunForever
+{
+  if sql.length() > 2147483647 || sql.find_byte(0) is Some(_) {
+    return Err(make_error(0, code: sqlite_misuse))
+  }
+  var offset: UInt64 = 0
+  while offset < sql.length() {
+    let statement = prepare_next(database, sql, mut offset)?
+    if statement != 0 {
+      let outcome = step_statement(database, statement, mut rows, visit: fn(_) { true })
+      let code = intrinsic.sqlite_finalize(statement)
+      outcome?
+      if code != sqlite_ok {
+        return Err(make_error(database, code: code))
+      }
+    }
+  }
+  Ok(Unit)
+}
+
 public fn Database.execute_script(mut self, sql: String) -> Result[Unit, Error]
   uses RunForever
 {
   var rows: UInt64 = 0
   let started = self.log_time()
-  let logging: Int32 = if started is Some(_) { 1 } else { 0 }
-  let code = match terminated(sql) {
-    Ok(script) => intrinsic.sqlite_exec(self.handle, sql: script, rows: mut rows, logging: logging)
-    Err(error) => error.code
-  }
+  let outcome = run_script(self.handle, sql, mut rows)
   self.log_run(started, rows: rows, sql: sql)
-  if code != sqlite_ok {
-    return Err(make_error(self.handle, code: code))
-  }
-  Ok(Unit)
+  own outcome
+}
+
+fn reset_statement(statement: UInt64) {
+  let _ = intrinsic.sqlite_reset(statement)
+  let _ = intrinsic.sqlite_clear_bindings(statement)
 }
 
 fn Database.run_statement(
@@ -492,29 +556,14 @@ fn Database.run_statement(
   match bind_arguments(self.handle, statement: statement, arguments: arguments) {
     Ok(_) => {}
     Err(error) => {
-      let _ = intrinsic.sqlite_reset(statement)
+      reset_statement(statement)
       return Err(own error)
     }
   }
   var rows: UInt64 = 0
   let started = self.log_time()
-  var code = intrinsic.sqlite_step(statement)
-  while code == sqlite_row {
-    if rows == UInt64.maximum {
-      intrinsic.crash("the query returned more rows than a UInt64 can count")
-    }
-    rows += 1
-    if !visit(make_row(statement)) {
-      break
-    }
-    code = intrinsic.sqlite_step(statement)
-  }
-  let outcome = if code == sqlite_done || code == sqlite_row {
-    Ok(Unit)
-  } else {
-    Err(make_error(self.handle, code: code))
-  }
-  let _ = intrinsic.sqlite_reset(statement)
+  let outcome = step_statement(self.handle, statement, mut rows, visit: visit)
+  reset_statement(statement)
   self.log_run(started, rows: rows, sql: sql)
   own outcome
 }
