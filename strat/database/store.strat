@@ -2353,22 +2353,67 @@ fn declaration_links_sql(column: String, prerequisite: String = "NULL") -> Strin
   """
 }
 
-let declaration_edges_sql: String =
+fn declaration_neighbors_sql(column: String, reverse_condition: String = "") -> String {
   """
-  WITH active_package_ids(id) AS (SELECT DISTINCT c0 FROM strat_rows(?2)),
+  SELECT d.${column} FROM reachable seed
+  CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = seed.def_id
+  WHERE d.package_id IN (SELECT id FROM ap) AND d.${column} IS NOT NULL
+  UNION
+  SELECT d.def_id FROM reachable seed
+  CROSS JOIN declaration d ON d.${column} = seed.def_id
+  WHERE d.package_id IN (SELECT id FROM ap) ${reverse_condition}
+  """
+}
+
+let sibling_impls_sql: String =
+  """
+  CROSS JOIN declaration impl INDEXED BY index_declaration_def ON impl.def_id = seed.def_id
+  CROSS JOIN declaration sibling
+    ON sibling.impl_for_type_id = impl.impl_for_type_id
+    AND sibling.package_id = impl.package_id
+    AND sibling.module = impl.module
+  WHERE impl.package_id IN (SELECT id FROM ap) AND impl.kind = 9 AND sibling.def_id != impl.def_id
+  """
+
+let reachable_declarations_sql: String =
+  """
+      SELECT c0 FROM strat_rows(?3)
+      UNION
+      SELECT edge.target_def_id FROM reachable seed
+      CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = seed.def_id
+      CROSS JOIN declaration_dependency edge
+        ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = d.def_id
+      WHERE d.package_id IN (SELECT id FROM ap) AND (edge.depth & ?1 & ~${depth_lookup_bits}) != 0
+      UNION
+      ${declaration_neighbors_sql("container_id")}
+      UNION
+      ${declaration_neighbors_sql("owner_id")}
+      UNION
+      ${declaration_neighbors_sql("impl_for_type_id")}
+      UNION
+      ${declaration_neighbors_sql("impl_trait_id", "AND (d.impl_is_system = 1 OR d.impl_for_type_id IS NULL)")}
+      UNION
+      SELECT sibling.def_id FROM reachable seed ${sibling_impls_sql}
+  """
+
+fn declaration_edges_sql(selection: String) -> String {
+  """
+  WITH RECURSIVE ap(id) AS MATERIALIZED (SELECT DISTINCT c0 FROM strat_rows(?2)),
+    reachable(def_id) AS (${selection}),
     links AS MATERIALIZED (
       SELECT d.def_id, d.container_id, d.owner_id, d.impl_for_type_id, d.impl_trait_id, d.impl_is_home, d.impl_is_system
-      FROM active_package_ids ap CROSS JOIN declaration d ON d.package_id = ap.id
-      WHERE d.container_id IS NOT NULL OR d.owner_id IS NOT NULL
-         OR d.impl_for_type_id IS NOT NULL OR d.impl_trait_id IS NOT NULL
+      FROM reachable seed CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = seed.def_id
+      WHERE d.package_id IN (SELECT id FROM ap) AND (d.container_id IS NOT NULL OR d.owner_id IS NOT NULL
+         OR d.impl_for_type_id IS NOT NULL OR d.impl_trait_id IS NOT NULL)
     )
   SELECT edge.dependent_def_id,
          CAST(group_concat(edge.target_def_id, '') FILTER (WHERE (edge.depth & ${depth_interface_bit}) != 0) AS BLOB),
          NULL,
          CAST(group_concat(edge.target_def_id, '') FILTER (WHERE (edge.depth & ${depth_interface_bit}) = 0) AS BLOB)
-  FROM declaration_dependency edge
-  WHERE edge.dependent_package_id IN (SELECT ap.id FROM active_package_ids ap)
-    AND (edge.depth & ?1) != 0 AND (edge.depth & ~${depth_lookup_bits}) != 0
+  FROM reachable seed CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = seed.def_id
+  CROSS JOIN declaration_dependency edge
+    ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = d.def_id
+  WHERE d.package_id IN (SELECT id FROM ap) AND (edge.depth & ?1 & ~${depth_lookup_bits}) != 0
   GROUP BY edge.dependent_package_id, edge.dependent_def_id
   UNION ALL
   ${declaration_links_sql("container_id")}
@@ -2379,15 +2424,9 @@ let declaration_edges_sql: String =
   UNION ALL
   ${declaration_links_sql("impl_trait_id", prerequisite: "CASE WHEN related.impl_is_system = 0 THEN related.impl_for_type_id END")}
   UNION ALL
-  SELECT impl.def_id, sibling.def_id, NULL, NULL
-  FROM active_package_ids ap
-  CROSS JOIN declaration impl ON impl.package_id = ap.id
-  CROSS JOIN declaration sibling
-    ON sibling.impl_for_type_id = impl.impl_for_type_id
-    AND sibling.package_id = impl.package_id
-    AND sibling.module = impl.module
-  WHERE impl.kind = 9 AND sibling.def_id != impl.def_id
+  SELECT impl.def_id, sibling.def_id, NULL, NULL FROM reachable seed ${sibling_impls_sql}
   """
+}
 
 type DeclarationTargets(
   interfaces: List[names.DefinitionId],
@@ -2451,7 +2490,7 @@ public fn Store.list_declaration_closure(
     return Ok([])
   }
   let followed_depth_bits = if includes_body_edges { UInt64.maximum } else { depth_interface_bit }
-  let graph = mut self.read_declaration_graph(active_package_ids, followed_depth_bits)?
+  let graph = mut self.read_declaration_graph(active_package_ids, followed_depth_bits, seed_ids)?
   Ok(graph.closure(seed_ids, includes_body_edges))
 }
 
@@ -2461,17 +2500,18 @@ public fn Store.load_declaration_graph(
 ) -> Result[DeclarationGraph, sqlite.Error]
   uses RunForever
 {
-  mut self.read_declaration_graph(active_package_ids, UInt64.maximum)
+  mut self.read_declaration_graph(active_package_ids, UInt64.maximum, [])
 }
 
 fn Store.read_declaration_graph(
   mut self,
   active_package_ids: List[UInt64],
   followed_depth_bits: UInt64,
+  roots: List[names.DefinitionId],
 ) -> Result[DeclarationGraph, sqlite.Error]
   uses RunForever
 {
-  provide mut self.database { load_graph(active_package_ids, followed_depth_bits) }
+  provide mut self.database { load_graph(active_package_ids, followed_depth_bits, roots) }
 }
 
 fn read_targets(row: sqlite.Row, column: UInt64) -> Result[List[names.DefinitionId], sqlite.Error] {
@@ -2492,14 +2532,18 @@ fn read_link(row: sqlite.Row) -> Result[(names.DefinitionId, DeclarationTargets)
   Ok((source, DeclarationTargets(own interfaces, prerequisite, own bodies)))
 }
 
-fn load_graph(active_package_ids: List[UInt64], followed_depth_bits: UInt64) -> Result[DeclarationGraph, sqlite.Error]
+fn load_graph(active_package_ids: List[UInt64], followed_depth_bits: UInt64, roots: List[names.DefinitionId]) -> Result[DeclarationGraph, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
 {
-  let edges = Sql.links(
-    declaration_edges_sql,
-    [sqlite.Value.Integer(value: followed_depth_bits.to_signed_bits()), package_ids_value(active_package_ids)],
-  )?
+  var arguments = [sqlite.Value.Integer(value: followed_depth_bits.to_signed_bits()), package_ids_value(active_package_ids)]
+  let selection = if roots.is_empty() {
+    "SELECT d.def_id FROM ap CROSS JOIN declaration d ON d.package_id = ap.id"
+  } else {
+    mut arguments.push(definition_ids_value(roots))
+    reachable_declarations_sql.copy()
+  }
+  let edges = Sql.links(declaration_edges_sql(selection), arguments)?
   var successors: Map[names.DefinitionId, List[DeclarationTargets]] = [:]
   for edge in own edges {
     let source, target = own edge
