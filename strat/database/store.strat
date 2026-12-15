@@ -160,6 +160,7 @@ public type ProofWrite(
   package_id: UInt64,
   definition_id: names.DefinitionId,
   proof_bytes: List[UInt8],
+  comparisons: Option[List[UInt8]] = None,
   dependencies: List[DependencyEdge],
 )
   derives Equal
@@ -1149,12 +1150,12 @@ fn load_snapshots(package_ids: List[UInt64]) -> Result[Map[UInt64, PackageSnapsh
   Ok(own snapshots)
 }
 
-let clean_proofs_sql: String =
+let pending_proofs_sql: String =
   """
   WITH RECURSIVE
-    requested(package_id, def_id) AS (SELECT DISTINCT c0, c1 FROM strat_rows(?1)),
+    requested(package_id) AS (SELECT DISTINCT c0 FROM strat_rows(?1)),
     dependency_package(id) AS (
-      SELECT DISTINCT package_id FROM requested
+      SELECT package_id FROM requested
       UNION
       SELECT package_dependency.dependency_id
       FROM package_dependency
@@ -1169,17 +1170,17 @@ let clean_proofs_sql: String =
     ),
     stale_mir_declaration(package_id, def_id) AS (
       SELECT declaration.package_id, declaration.def_id
-      FROM declaration
-      JOIN dependency_package ON declaration.package_id = dependency_package.id
-      JOIN declaration_mir
+      FROM dependency_package
+      CROSS JOIN declaration ON declaration.package_id = dependency_package.id
+      CROSS JOIN declaration_mir
         ON declaration_mir.package_id = declaration.package_id
         AND declaration_mir.def_id = declaration.def_id
-      WHERE declaration.dirty_from_pass IS NOT NULL AND declaration.dirty_from_pass <= ?3
+      WHERE declaration.dirty_from_pass IS NOT NULL AND declaration.dirty_from_pass <= ${Stage.Mir.code()}
     ),
     stale_run_sites_declaration(package_id, def_id) AS (
       SELECT declaration.package_id, declaration.def_id
-      FROM declaration
-      JOIN dependency_package ON declaration.package_id = dependency_package.id
+      FROM dependency_package
+      CROSS JOIN declaration ON declaration.package_id = dependency_package.id
       WHERE declaration.may_change_run_sites = 1 AND declaration.run_sites_hash IS NOT NULL
     ),
     ${reaches_by_edges_sql(closure: "reaches_by_reference", seeds: "stale_mir_declaration", edge_bit: depth_reference_bit)},
@@ -1191,17 +1192,12 @@ let clean_proofs_sql: String =
       UNION
       ${non_aborting_closure_dependents_sql}
     )
-  SELECT declaration.def_id, declaration_proof.proof
-  FROM requested
-  CROSS JOIN declaration ON declaration.package_id = requested.package_id AND declaration.def_id = requested.def_id
-  CROSS JOIN declaration_proof
-    ON declaration_proof.package_id = declaration.package_id
-    AND declaration_proof.def_id = declaration.def_id
-  LEFT JOIN dependent_of_stale stale
-    ON stale.package_id = declaration.package_id AND stale.def_id = declaration.def_id
-  WHERE (declaration.dirty_from_pass IS NULL OR declaration.dirty_from_pass > ?2)
-    AND stale.def_id IS NULL
-  ORDER BY declaration.def_id ASC
+  SELECT d.package_id, d.def_id
+  FROM requested CROSS JOIN declaration d ON d.package_id = requested.package_id
+  WHERE d.dirty_from_pass IS NOT NULL
+  UNION
+  SELECT package_id, def_id FROM dependent_of_stale
+  WHERE package_id IN (SELECT package_id FROM requested)
   """
 
 let unfinished_declarations_sql: String =
@@ -1343,16 +1339,33 @@ fn clear_selection() -> Result[Unit, sqlite.Error]
   Ok(Unit)
 }
 
-public fn Store.list_clean_proofs(
+public fn Store.list_pending_proofs(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses RunForever
+{
+  provide mut self.database { pending_proofs(package_ids) }
+}
+
+fn pending_proofs(package_ids: List[UInt64]) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  Sql.declarations(pending_proofs_sql, [package_ids_value(package_ids)])
+}
+
+public type ProofEvidence = Reliance | Comparisons
+
+public fn Store.read_proof_evidence(
   mut self,
   requested: List[PackageDeclaration],
+  evidence: ProofEvidence,
 ) -> Result[List[StageBlob], sqlite.Error]
   uses RunForever
 {
-  if requested.is_empty() {
-    return Ok([])
-  }
-  provide mut self.database { load_proofs(requested) }
+  if requested.is_empty() { return Ok([]) }
+  provide mut self.database { load_evidence(requested, evidence) }
 }
 
 fn declarations_value(requested: List[PackageDeclaration]) -> sqlite.Value {
@@ -1365,15 +1378,24 @@ fn declarations_value(requested: List[PackageDeclaration]) -> sqlite.Value {
   own rows.argument()
 }
 
-fn load_proofs(requested: List[PackageDeclaration]) -> Result[List[StageBlob], sqlite.Error]
+fn load_evidence(requested: List[PackageDeclaration], evidence: ProofEvidence) -> Result[List[StageBlob], sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
 {
-  Sql.blobs(clean_proofs_sql, [
-    declarations_value(requested),
-    sqlite.Value.Integer(value: Stage.Prove.code()),
-    sqlite.Value.Integer(value: Stage.Mir.code()),
-  ])
+  let column = match evidence {
+    Reliance => "proof"
+    Comparisons => "comparisons"
+  }
+  Sql.blobs(
+    """
+    WITH requested(package_id, def_id) AS (SELECT DISTINCT c0, c1 FROM strat_rows(?1))
+    SELECT requested.def_id, stored.${column}
+    FROM requested CROSS JOIN declaration_proof stored USING (package_id, def_id)
+    WHERE stored.${column} IS NOT NULL
+    ORDER BY requested.def_id
+    """,
+    [declarations_value(requested)],
+  )
 }
 
 fn read_stage_blob(row: sqlite.Row) -> Result[StageBlob, sqlite.Error] {
