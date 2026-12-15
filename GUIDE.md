@@ -132,11 +132,15 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
+The compiler evaluates the initializer and emits the value as static data.
+No constant initializer runs at program startup.
+
 Initializers can use control flow, local bindings and lambdas. They must
-terminate without capabilities. The resulting value cannot contain a
-function, a handle or shared mutable state. A constant cannot depend on
-itself. `strat check` evaluates constants for proofs. A value that depends
-on the runtime hash seed is initialized at program startup.
+terminate without capabilities and finish within the evaluation step limit.
+A constant can contain a named function. It cannot contain a lambda, a
+handle or shared mutable state. A constant cannot depend on itself or on
+the runtime hash seed. Use a sorted collection for a constant lookup table
+or build a hash table explicitly at runtime.
 
 Array lengths and other type-level counts are needed before function bodies
 are checked. They can use `UInt64` constants computed from integer literals,
