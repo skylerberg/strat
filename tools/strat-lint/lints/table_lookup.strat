@@ -9,7 +9,82 @@ use type_checker.types
 
 type LookupCandidate(first: core.Local, second: core.Local, result_type: types.Type, is_element: Bool, origin: core.Origin)
 
-type LookupCollector(parameters: List[core.Local], candidates: List[LookupCandidate])
+type FunctionRisks(may_panic: Bool, may_run_forever: Bool)
+
+type EffectFinder(risks: FunctionRisks, has_effect: Bool)
+
+impl core_walk.Visitor for EffectFinder {
+  fn visit_callee(mut self, callee: core.Callee, origin: core.Origin) {
+    if !types.list_uses(callee.uses).is_empty() {
+      self.has_effect = true
+    }
+  }
+
+  fn visit_expression(mut self, expression: core.Expression) {
+    let may_fail = match expression.kind {
+      Operator(operation, ..) => core.scalar_can_fail(operation, expression.expression_type)
+      Call(call) =>
+        call.callee.target is Intrinsic(operation: Scalar(operation), ..) && core.scalar_can_fail(operation, expression.expression_type)
+      _ => false
+    }
+    if expression.kind is Todo || (may_fail && self.risks.may_panic) {
+      self.has_effect = true
+    }
+  }
+
+  fn visit_place(mut self, place: core.Place) {
+    if self.risks.may_panic && place.projections.any(fn(projection) { projection.can_fail() }) {
+      self.has_effect = true
+    }
+  }
+
+  fn visit_statement(mut self, statement: core.Statement) {
+    if self.risks.may_run_forever && statement.kind is While(..) | For(..) {
+      self.has_effect = true
+    }
+  }
+}
+
+fn FunctionRisks.is_effectful_expression(self, expression: core.Expression) -> Bool {
+  var finder = EffectFinder(risks: self, has_effect: false)
+  core_walk.walk_expression(mut finder, expression)
+  finder.has_effect
+}
+
+fn FunctionRisks.is_effectful_place(self, place: core.Place) -> Bool {
+  var finder = EffectFinder(risks: self, has_effect: false)
+  core_walk.walk_place(mut finder, place)
+  finder.has_effect
+}
+
+fn FunctionRisks.is_effectful_statement(self, statement: core.Statement) -> Bool {
+  var finder = EffectFinder(risks: self, has_effect: false)
+  core_walk.walk_block(mut finder, core.Block(statements: [statement.copy()], value: None))
+  finder.has_effect
+}
+
+fn read_function_risks(interface_table: interface.InterfaceTable, function: names.DefinitionId) -> FunctionRisks {
+  let Some(signature) = interface.find_signature(interface_table, function) else {
+    return FunctionRisks(may_panic: true, may_run_forever: true)
+  }
+  let declared = types.list_uses(signature.uses)
+  FunctionRisks(
+    may_panic: declared.any(fn(item) { item.base is BuiltIn(builtin: Panic) }),
+    may_run_forever: declared.any(fn(item) { item.base is BuiltIn(builtin: RunForever) }),
+  )
+}
+
+fn may_callee_panic(callee: core.Callee) -> Bool {
+  types.list_uses(callee.uses).any(fn(item) { item.base is BuiltIn(builtin: Panic) })
+}
+
+type LookupCollector(parameters: List[core.Local], candidates: List[LookupCandidate], risks: FunctionRisks, follows_effect: Bool)
+
+fn LookupCollector.add_candidate(mut self, candidate: own LookupCandidate, may_fail: Bool) {
+  if !(may_fail && self.follows_effect) {
+    mut self.candidates.push(own candidate)
+  }
+}
 
 type LocalUseCounter(use_counts: Map[core.Local, UInt64])
 
@@ -73,7 +148,7 @@ fn LookupCollector.add_call(mut self, call: core.Call, expression: core.Expressi
     return
   }
   if first != second {
-    mut self.candidates.push(
+    mut self.add_candidate(
       LookupCandidate(
         first: own first,
         second: own second,
@@ -81,6 +156,7 @@ fn LookupCollector.add_call(mut self, call: core.Call, expression: core.Expressi
         is_element: false,
         origin: expression.origin.copy(),
       ),
+      may_fail: may_callee_panic(call.callee),
     )
   }
 }
@@ -98,8 +174,10 @@ fn LookupCollector.collect_place(mut self, place: core.Place)
     && find_place_local(key_place) is Some(key)
   {
     if self.parameters.contains(key) && table != key {
-      mut self.candidates.push(
+      let may_fail = self.risks.may_panic
+      mut self.add_candidate(
         LookupCandidate(first: table.copy(), second: own key, result_type: value_type.copy(), is_element: true, origin: origin.copy()),
+        may_fail,
       )
     }
   }
@@ -114,6 +192,9 @@ fn LookupCollector.collect_place(mut self, place: core.Place)
       }
       Field(..) | Deref(..) => {}
     }
+  }
+  if self.risks.is_effectful_place(place) {
+    self.follows_effect = true
   }
 }
 
@@ -137,7 +218,7 @@ fn LookupCollector.collect_expression(mut self, expression: core.Expression)
       }
     }
     Use(place) => mut self.collect_place(place)
-    Copy(operand) | Matches(value: operand, ..) => mut self.collect_operand(operand)
+    Copy(operand, ..) | Matches(value: operand, ..) => mut self.collect_operand(operand)
     Convert(value, ..) | Not(value) => mut self.collect_expression(value)
     Operator(arguments, ..) | Tuple(elements: arguments) | CollectionLiteral(elements: arguments, ..) =>
       for argument in arguments {
@@ -170,6 +251,9 @@ fn LookupCollector.collect_expression(mut self, expression: core.Expression)
     }
     Block(block) => mut self.collect_block(block)
     _ => {}
+  }
+  if self.risks.is_effectful_expression(expression) {
+    self.follows_effect = true
   }
 }
 
@@ -204,6 +288,9 @@ fn LookupCollector.collect_block(mut self, block: core.Block)
       return
     }
     mut self.collect_statement(statement)
+    if self.risks.is_effectful_statement(statement) {
+      self.follows_effect = true
+    }
   }
   if block.value is Some(value) {
     mut self.collect_expression(value)
@@ -354,7 +441,12 @@ public fn check_table_lookups(
         mut parameter_locals.push(parameter.local.copy())
       }
     }
-    var collector = LookupCollector(parameters: own parameter_locals, candidates: [])
+    var collector = LookupCollector(
+      parameters: own parameter_locals,
+      candidates: [],
+      risks: read_function_risks(interface_table, function),
+      follows_effect: false,
+    )
     mut collector.collect_block(body)
     if collector.candidates.is_empty() {
       continue
