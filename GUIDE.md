@@ -274,6 +274,12 @@ test "caller with Panic" uses Panic {
 - Arguments are passed positionally, then by parameter label in any order,
   evaluated left to right. Parameters may declare defaults; a label skips
   earlier defaulted parameters (`connect(host, secure: false)`).
+- Each call evaluates omitted arguments in parameter order after the supplied
+  arguments. Each construction evaluates omitted fields in declaration order.
+  A default uses names and generic parameters in scope at its declaration.
+  It cannot refer to sibling parameters or fields or require capabilities.
+  The caller pays the cost of evaluating each default. A read-only parameter
+  can borrow a named constant without copying it.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
