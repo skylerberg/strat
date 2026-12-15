@@ -1261,7 +1261,7 @@ fixtures = []
   test file. When a package appears in both tables, tests receive the union
   of the grants. In this example, only tests can use `fixtures` or call
   `geometry` functions that use `FileRead`. `strat-lint` reports regular
-  dependencies used only by tests.
+  dependencies and granted capabilities that only tests use.
 - **Dependency cycles:** packages can depend on each other. Each package
   still needs a direct dependency and its own grants for each package it
   uses. A package cannot list itself as a dependency. The `dependency-cycle`
