@@ -100,8 +100,8 @@ public fn Evaluator.create(
   )
 }
 
-public fn Evaluator.preload_constant(mut self, constant: names.DefinitionId, outcome: own Evaluation) {
-  mut self.constant_results.insert(constant, CachedConstant(own outcome, dependencies: Set.with_capacity(0)))
+public fn Evaluator.preload_constant(mut self, constant: names.DefinitionId, value: own ConstantValue) {
+  mut self.constant_results.insert(constant, CachedConstant(outcome: Evaluation.Evaluated(own value), dependencies: Set.with_capacity(0)))
 }
 
 public fn Evaluator.dependencies(self) -> view Set[names.DefinitionId] {
@@ -127,7 +127,7 @@ fn Evaluator.find_todo_type(self, type_value: types.Type) -> Option[names.Defini
   uses Panic
 {
   match type_value {
-    Declared(definition, arguments) => {
+    Declared(definition, arguments, ..) => {
       if interface.read_type_interface(self.interface_table, definition).shape is TodoType {
         return Some(definition)
       }
@@ -295,7 +295,7 @@ fn Evaluator.make_literal_value(self, type_value: types.Type, literal: language.
       let capacity = elements.length()
       RuntimeValue.Storage(elements: own elements, capacity: capacity)
     }
-    Declared(definition, arguments) => {
+    Declared(definition, arguments, ..) => {
       let type_interface = interface.read_type_interface(self.interface_table, definition)
       match type_interface.shape {
         Record(fields) if fields.length() == 1 => {
@@ -369,7 +369,7 @@ fn Evaluator.eval_root(mut self, frame: Frame, root: mir.Root) -> Result[Runtime
     Constant(constant) => {
       match mut self.evaluate_constant_internal(constant) {
         Evaluated(value) => Ok(from_constant_value(value))
-        Unfinished(stop) | Stopped(stop) | ComputedAtStart(stop) => Err(own stop)
+        Unfinished(stop) | Stopped(stop) => Err(own stop)
       }
     }
     Literal(value, literal_type) => {
@@ -525,22 +525,61 @@ fn Evaluator.eval_scalar_call(
       None
     }
   })
-  if operation is Discriminant {
-    let Declared(definition, ..) = types.strip_view(resolved_types[0]) else {
-      Panic.crash("Evaluator: Discriminant on non-declared sum type")
+  match operation {
+    Add | Subtract | Multiply | Divide | Remainder | Negate =>
+      eval_checked_arithmetic_op(operation, arguments)
+    WrappingAdd | WrappingSubtract | WrappingMultiply | AddOverflows | SubtractOverflows | MultiplyOverflows =>
+      eval_wrapping_and_overflow_op(operation, arguments)
+    Equal => eval_compare_values(language.Comparison.Equal, arguments[0], arguments[1])
+    Less => eval_compare_values(language.Comparison.Less, arguments[0], arguments[1])
+    Complement | LeadingZeros | TrailingZeros | CountOnes | SwapBytes => eval_unary_bitwise_op(operation, arguments)
+    BitAnd
+    | BitOr
+    | BitXor
+    | ShiftLeft
+    | ShiftRight
+    | RotateLeft
+    | RotateRight
+    | MultiplyHigh => eval_binary_bitwise_op(operation, arguments)
+    IeeeEqual
+    | IeeeLess
+    | SquareRoot
+    | FusedMultiplyAdd
+    | Floor
+    | Ceiling
+    | Truncate
+    | RoundToEven
+    | ToBits
+    | FromBits
+    | IsNan => eval_float_op(operation, arguments)
+    Convert => {
+      let Some(target) = classify_scalar_type(resolved_types[1]) else {
+        Panic.crash("Evaluator: invalid target type for scalar Convert")
+      }
+      eval_convert_scalar(arguments[0], target)
     }
-    let Sum(variants) = interface.read_type_interface(self.interface_table, definition).shape else {
-      Panic.crash("Evaluator: Discriminant on non-sum type")
+    Fits => {
+      let Some(target) = classify_scalar_type(resolved_types[1]) else {
+        Panic.crash("Evaluator: invalid target type for scalar Fits")
+      }
+      eval_fits_scalar(arguments[0], target)
     }
-    let Construct(variant: Some(active), ..) = arguments[0] else {
-      Panic.crash("Evaluator: Discriminant on non-variant value")
+    Discriminant => {
+      let Declared(definition, ..) = types.strip_view(resolved_types[0]) else {
+        Panic.crash("Evaluator: Discriminant on non-declared sum type")
+      }
+      let Sum(variants) = interface.read_type_interface(self.interface_table, definition).shape else {
+        Panic.crash("Evaluator: Discriminant on non-sum type")
+      }
+      let Construct(variant: Some(active), ..) = arguments[0] else {
+        Panic.crash("Evaluator: Discriminant on non-variant value")
+      }
+      if active.index >= variants.length() {
+        Panic.crash("Evaluator: unknown variant ${active.index} for Discriminant")
+      }
+      Ok(make_uint64_value(active.index))
     }
-    if active.index >= variants.length() {
-      Panic.crash("Evaluator: unknown variant ${active.index} for Discriminant")
-    }
-    return Ok(make_uint64_value(active.index))
   }
-  eval_scalar_operation(operation, resolved_types, arguments)
 }
 
 fn Evaluator.eval_rvalue(
@@ -603,15 +642,20 @@ fn Evaluator.eval_rvalue(
       Ok(RuntimeValue.Bool(value: matches))
     }
     Convert(conversion, value) => match conversion {
-      Widen | ToView => mut self.eval_operand(mut frame, value)
+      Widen | Refine(_) | ToView => mut self.eval_operand(mut frame, value)
       ToInteger | FromInteger => Panic.crash("Evaluator: specification-only conversion")
     }
     FunctionValue(function, instantiation) => {
       let resolved_args = instantiation.type_arguments.map(fn(arg) {
         self.normalize_argument(frame.substitution, arg)
       })
-      let resolved = self.make_function_substitution(function, resolved_args)
-      Ok(RuntimeValue.Function(definition: resolved.source_definition, substitution: own resolved.substitution))
+      let capabilities = instantiation.capability_arguments.map(fn(argument) {
+        types.substitute_capabilities(frame.substitution, argument)
+      })
+      Ok(RuntimeValue.Function(
+        definition: function,
+        instantiation: types.Instantiation(type_arguments: own resolved_args, capability_arguments: own capabilities),
+      ))
     }
     Lambda(body, captures) => {
       var captured: List[CapturedValue] = List.with_capacity(captures.length())
@@ -802,30 +846,40 @@ fn Evaluator.eval_intrinsic_call(
       let values = mut self.eval_operand_values(mut frame, param_arguments)?
       self.eval_scalar_call(frame.substitution, scalar_op, type_arguments, values)
     }
-    Buffer(buffer_op) => if is_mutating_buffer_intrinsic(buffer_op) {
-      if param_arguments.is_empty() {
-        Panic.crash("Evaluator: mutating buffer intrinsic missing storage argument")
-      }
-      let storage_location = mut self.eval_mut_operand_location(mut frame, param_arguments[0].value)?
-      var values: List[RuntimeValue] = [RuntimeValue.Unit]
-      mut values.append(mut self.eval_operand_values(mut frame, param_arguments[1..])?)
-      mutate_location(
-        mut self.slots,
-        storage_location,
-        transform: fn(current) {
-          let mutated = eval_mutating_buffer_intrinsic(buffer_op, own current, values)?
-          Ok(PathUpdateResult(updated: own mutated.storage, output: own mutated.result))
-        },
-      )
-    } else {
-      let values = mut self.eval_operand_values(mut frame, param_arguments)?
-      var value_args: List[math.BigInteger] = []
-      for arg in type_arguments {
-        if self.normalize_argument(frame.substitution, arg) is Value(Known(number)) {
-          mut value_args.push(own number)
+    Buffer(buffer_op) => match buffer_op {
+      StorageSetCapacity
+      | StorageLengthen
+      | StorageShorten
+      | StoragePush
+      | StoragePop
+      | StorageInsert
+      | StorageRemove
+      | StorageSwap => {
+        if param_arguments.is_empty() {
+          Panic.crash("Evaluator: mutating buffer intrinsic missing storage argument")
         }
+        let storage_location = mut self.eval_mut_operand_location(mut frame, param_arguments[0].value)?
+        var values: List[RuntimeValue] = [RuntimeValue.Unit]
+        mut values.append(mut self.eval_operand_values(mut frame, param_arguments[1..])?)
+        mutate_location(
+          mut self.slots,
+          storage_location,
+          transform: fn(current) {
+            let mutated = eval_mutating_buffer_intrinsic(buffer_op, own current, values)?
+            Ok(PathUpdateResult(updated: own mutated.storage, output: own mutated.result))
+          },
+        )
       }
-      eval_pure_buffer_intrinsic(buffer_op, value_args, values)
+      pure_op => {
+        let values = mut self.eval_operand_values(mut frame, param_arguments)?
+        var value_args: List[math.BigInteger] = []
+        for arg in type_arguments {
+          if self.normalize_argument(frame.substitution, arg) is Value(Known(number)) {
+            mut value_args.push(own number)
+          }
+        }
+        eval_pure_buffer_intrinsic(pure_op, value_args, values)
+      }
     }
     Runtime(runtime_op) => {
       let values = mut self.eval_operand_values(mut frame, param_arguments)?
@@ -902,7 +956,10 @@ fn Evaluator.eval_call(mut self, frame: mut Frame, call: mir.Call) -> Result[Run
       let callee_value = mut self.eval_operand(mut frame, target_operand)?
       let call_args = mut self.eval_call_arguments(mut frame, param_arguments)?
       match own callee_value {
-        Function(definition, substitution) => mut self.call_function(definition, substitution, call_args)
+        Function(definition, instantiation) => {
+          let resolved = self.make_function_substitution(definition, instantiation.type_arguments)
+          mut self.call_function(resolved.source_definition, resolved.substitution, call_args)
+        }
         Lambda as target => mut self.call_lambda(target, call_args)
         _ => Panic.crash("Evaluator: indirect call target is not a function or lambda")
       }
@@ -1345,9 +1402,15 @@ fn Evaluator.run_frame_blocks(
   }
 }
 
-fn classify_stop(stop: own Stop, is_constant: Bool) -> Evaluation {
-  if is_constant && (stop is DependsOnSeed || stop is FunctionValue || stop is StepLimitExceeded(_)) {
-    return Evaluation.ComputedAtStart(reason: own stop)
+fn finish_evaluation(execution: own Result[RuntimeValue, Stop]) -> Evaluation
+  uses Panic, RunForever
+{
+  let stop = match own execution {
+    Ok(value) => match to_constant_value(value) {
+      Ok(stored) => return Evaluation.Evaluated(value: own stored)
+      Err(stop) => own stop
+    }
+    Err(stop) => own stop
   }
   match own stop {
     TodoReached(message, site) => Evaluation.Unfinished(stop: Stop.TodoReached(message: own message, site))
@@ -1386,32 +1449,22 @@ fn Evaluator.evaluate_constant_internal(mut self, constant: names.DefinitionId) 
   }
   let caller = own self.dependencies
   self.dependencies = Set.with_capacity(0)
-  let outcome = match mut self.eval_initializer(constant, types.Substitution.default()) {
-    Ok(value) => match to_constant_value(value) {
-      Ok(stored) => Evaluation.Evaluated(value: own stored)
-      Err(stop) => classify_stop(own stop, is_constant: true)
-    }
-    Err(stop) => classify_stop(own stop, is_constant: true)
-  }
-  let should_cache = match outcome {
-    ComputedAtStart(StepLimitExceeded(_)) => self.visiting.is_empty()
-    _ => true
-  }
+  let remaining = self.steps_remaining
+  self.steps_remaining = self.step_limit
+  let outcome = finish_evaluation(mut self.eval_initializer(constant, types.Substitution.default()))
+  self.steps_remaining = remaining
   let dependencies = own self.dependencies
   self.dependencies = own caller
   for dependency in dependencies {
     mut self.dependencies.insert(dependency)
   }
-  if should_cache {
-    mut self.constant_results.insert(constant, CachedConstant(outcome: outcome.copy(), own dependencies))
-  }
+  mut self.constant_results.insert(constant, CachedConstant(outcome: outcome.copy(), own dependencies))
   outcome
 }
 
 public fn Evaluator.evaluate_constant(mut self, constant: names.DefinitionId) -> Evaluation
   uses Panic, RunForever
 {
-  self.steps_remaining = self.step_limit
   mut self.dependencies.clear()
   mut self.evaluate_constant_internal(constant)
 }
@@ -1427,11 +1480,5 @@ public fn Evaluator.evaluate_assertion(
   mut self.dependencies.clear()
   let source = GraphSource.EvaluatedAssert(definition, condition)
   let graph = self.find_source_graph(source).copy()
-  match mut self.eval_body(source, types.Substitution.default(), graph.root(), arguments: [], captures: []) {
-    Ok(value) => match to_constant_value(value) {
-      Ok(stored) => Evaluation.Evaluated(value: own stored)
-      Err(stop) => Evaluation.Stopped(stop: own stop)
-    }
-    Err(stop) => classify_stop(own stop, is_constant: false)
-  }
+  finish_evaluation(mut self.eval_body(source, types.Substitution.default(), graph.root(), arguments: [], captures: []))
 }

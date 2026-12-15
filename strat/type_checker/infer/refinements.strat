@@ -1,0 +1,182 @@
+use support.source
+use syntax
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type SavedVariants(local: source.NodeId, variants: List[names.DefinitionId])
+
+fn restore_variants(locals: mut Map[source.NodeId, LocalInfo], saved: List[SavedVariants])
+  uses Panic
+{
+  for index in 0..saved.length() {
+    let entry = saved[saved.length() - 1 - index]
+    locals[entry.local].possible_variants = entry.variants.copy()
+  }
+}
+
+fn variant_member(
+  table: interface.InterfaceTable,
+  value_type: types.Type,
+  name: String,
+) -> Option[names.DefinitionId] {
+  if value_type is Declared(definition, ..)
+    && interface.find_type_interface(table, definition) is Some(owner)
+    && owner.shape is Sum(variants)
+    && variants.find(fn(variant) { variant.variant_name == name }) is Some(member)
+  {
+    return member.definition
+  }
+  None
+}
+
+fn result_variant(table: interface.InterfaceTable, tables: Tables, id: source.NodeId, actual: types.Type) -> Option[names.DefinitionId]
+  uses Panic
+{
+  if find_call(tables.nodes, id.number()) is Some(call)
+    && call.callee is Function(callee, ..)
+    && interface.find_declared_signature(table, callee) is Some(signature)
+    && signature.variant_fact is Some(ResultVariant(name))
+  {
+    return variant_member(table, actual, name)
+  }
+  None
+}
+
+fn possible_variant(pattern: core.Pattern, index: UInt64, positive: Bool) -> Bool {
+  match pattern.kind {
+    Variant(variant, fields, ..) => if positive {
+      index == variant.index
+    } else {
+      index != variant.index || fields.any(fn(field) { !(field.pattern.kind is Bind(..) | Wildcard) })
+    }
+    Alternatives(patterns) => if positive {
+      patterns.any(fn(part) { possible_variant(part, index, true) })
+    } else {
+      patterns.all(fn(part) { possible_variant(part, index, false) })
+    }
+    _ => true
+  }
+}
+
+fn refine_condition(
+  table: interface.InterfaceTable,
+  tables: Tables,
+  locals: mut Map[source.NodeId, LocalInfo],
+  saved: mut List[SavedVariants],
+  condition: syntax.Node[syntax.Expression],
+  positive: Bool,
+)
+  uses Panic
+{
+  match condition.syntax {
+    Parenthesized(inner) => refine_condition(table, tables, mut locals, mut saved, inner, positive)
+    Prefix(operator: Not, operand: inner) => refine_condition(table, tables, mut locals, mut saved, inner, !positive)
+    Binary(operator: Connective(connective), left, right) if (positive && connective is And) || (!positive && connective is Or) => {
+      refine_condition(table, tables, mut locals, mut saved, left, positive)
+      refine_condition(table, tables, mut locals, mut saved, right, positive)
+    }
+    Call(..) if positive && find_call(tables.nodes, condition.id.number()) is Some(call)
+      && call.callee is Function(callee, ..)
+      && interface.find_declared_signature(table, callee) is Some(signature)
+      && signature.variant_fact is Some(Predicate(parameter, name))
+      && call.arguments.get(parameter) is Some(Supplied(expression, ..))
+      && tables.resolutions[expression.number()] is Some(LocalValue(id))
+      && locals.get(id) is Some(info) && !(info.binding is Var) && !(info.mode is Mut) && !info.is_mut_borrow
+      && variant_member(table, info.value_type, name) is Some(member) => {
+        mut saved.push(SavedVariants(local: id, variants: info.possible_variants.copy()))
+        locals[id].possible_variants = [member]
+    }
+    Is(..) if tables.nodes[condition.id.number()].kind is Some(Matches(tested, pattern)) => {
+      let Some(LocalValue(id)) = tables.resolutions[tested.id.number()] else { return }
+      let Some(info) = locals.get(id) else { return }
+      if info.binding is Var || info.mode is Mut || info.is_mut_borrow { return }
+      let Declared(definition, variants: declared, ..) = info.value_type else { return }
+      let Sum(variants) = interface.read_type_interface(table, definition).shape else { return }
+      if !(pattern.kind is Variant(..) | Alternatives(_)) { return }
+      var remaining: List[names.DefinitionId] = []
+      for index, candidate in variants.enumerate() {
+        if candidate.definition is Some(member) && possible_variant(pattern, index, positive)
+          && (declared.is_empty() || declared.contains(member))
+          && (info.possible_variants.is_empty() || info.possible_variants.contains(member))
+        {
+          mut remaining.push(member)
+        }
+      }
+      if !remaining.is_empty() {
+        mut remaining.sort()
+        mut saved.push(SavedVariants(local: id, variants: info.possible_variants.copy()))
+        locals[id].possible_variants = own remaining
+      }
+    }
+    _ => {}
+  }
+}
+
+fn refine_after_statement(
+  table: interface.InterfaceTable,
+  tables: Tables,
+  locals: mut Map[source.NodeId, LocalInfo],
+  saved: mut List[SavedVariants],
+  statement: syntax.Node[syntax.Statement],
+)
+  uses Panic
+{
+  match statement.syntax {
+    Assert(value, ..) => refine_condition(table, tables, mut locals, mut saved, value, true)
+    Expression(value) if value.syntax is If(condition, then_block, else_block) => {
+      let exits = fn(block: syntax.Node[syntax.Block]) {
+        block.syntax.statements.last() is Some(last) && last.syntax is Expression(tail)
+          && tables.types[tail.id.number()] is Some(Never)
+      }
+      if exits(then_block) {
+        refine_condition(table, tables, mut locals, mut saved, condition, false)
+      } else if else_block is Some(alternative) && exits(alternative) {
+        refine_condition(table, tables, mut locals, mut saved, condition, true)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn refine_read(
+  locals: Map[source.NodeId, LocalInfo],
+  tables: mut Tables,
+  program: ProgramTables,
+  written: syntax.Node[syntax.Expression],
+  actual: types.Type,
+  method: Option[view String] = None,
+  scrutinee: Bool = false,
+) -> types.Type
+  uses Panic
+{
+  let members = if tables.resolutions[written.id.number()] is Some(LocalValue(id))
+    && locals.get(id) is Some(info)
+  {
+    info.possible_variants.copy()
+  } else if result_variant(program.interfaces, tables, written.id, actual) is Some(member) {
+    [member]
+  } else {
+    []
+  }
+  if !members.is_empty() && actual is Declared(definition, arguments, ..) {
+    if !scrutinee && members.length() == 1 {
+      let member = members[0]
+      if method is Some(name) && program.members.find_method(member, name) is None {
+        return actual.copy()
+      }
+      if interface.read_type_interface(program.interfaces, member).refinement is Some(record) {
+        let target = types.Type.Declared(definition: member, arguments: arguments.copy())
+        mut tables.nodes[written.id.number()].conversions.push(ConversionStep(
+          coercion: Coercion.Convert(operation: core.Conversion.Refine(variant: Some(record.variant))),
+          expected: target.copy(),
+        ))
+        return own target
+      }
+    } else if scrutinee {
+      return types.Type.Declared(definition, arguments: arguments.copy(), variants: members.copy())
+    }
+  }
+  actual.copy()
+}

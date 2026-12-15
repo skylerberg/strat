@@ -8,14 +8,27 @@ let chain_limit: UInt64 = 10000
 
 type Failure = Failed
 
+type AngleCache(
+  run_start: UInt64,
+  run_stop: UInt64,
+  closers: List[Option[UInt64]],
+)
+  invariant run_stop <= run_start && closers.length() == run_start - run_stop + 1
+  invariant forall i in 0..closers.length() => closers[i] is Some(closer) ==> closer < run_start - i
+
+type TrailingItScan(scanned_to: UInt64, known_it: Option[UInt64])
+  invariant known_it is Some(offset) ==> offset == scanned_to
+
 type TokenCursor(
   reversed_trees: List[token.TokenTree],
   previous: token.Token,
   end: token.Token,
   nesting_depth: UInt64,
   positions: source.Positions,
-  operators: Map[source.NodeId, source.Span],
+  operators: List[Option[source.Span]],
   diagnostics: List[diagnostic.Description[source.Span]],
+  angle_cache: Option[AngleCache],
+  it_lookahead: TrailingItScan,
 )
   invariant end.kind is Punctuation(Close(_)) | EndOfFile
   invariant nesting_depth <= nesting_limit
@@ -57,12 +70,19 @@ fn TokenCursor.create(trees: own List[token.TokenTree]) -> TokenCursor {
     end,
     nesting_depth: 0,
     positions: source.Positions.create(base: 0),
-    operators: Map.with_capacity(0),
+    operators: [],
     diagnostics: [],
+    angle_cache: None,
+    it_lookahead: TrailingItScan(scanned_to: 0, known_it: None),
   )
 }
 
-type EnclosingList(reversed_trees: List[token.TokenTree], previous: token.Token, end: token.Token)
+type EnclosingList(
+  reversed_trees: List[token.TokenTree],
+  previous: token.Token,
+  end: token.Token,
+  angle_cache: Option[AngleCache],
+)
   invariant end.kind is Punctuation(Close(_)) | EndOfFile
 
 fn TokenCursor.enter(
@@ -72,19 +92,25 @@ fn TokenCursor.enter(
   end: token.Token,
 ) -> EnclosingList
   requires end.kind is Punctuation(Close(_)) | EndOfFile
-  modifies self.reversed_trees, self.previous, self.end
+  modifies self.reversed_trees, self.previous, self.end, self.angle_cache
   ensures result.reversed_trees.length() == old(self.reversed_trees.length())
 {
-  let enclosing = EnclosingList(reversed_trees: own self.reversed_trees, previous: self.previous, end: self.end)
+  let enclosing = EnclosingList(
+    reversed_trees: own self.reversed_trees,
+    previous: self.previous,
+    end: self.end,
+    angle_cache: own self.angle_cache,
+  )
   self.reversed_trees = own reversed_trees
   self.previous = previous
   self.end = end
+  self.angle_cache = None
   enclosing
 }
 
 fn TokenCursor.enter_group(mut self) -> EnclosingList
   requires self.peek_kind() is Punctuation(Open(_))
-  modifies self.reversed_trees, self.previous, self.end
+  modifies self.reversed_trees, self.previous, self.end, self.angle_cache
   ensures result.reversed_trees.length() + 1 == old(self.reversed_trees.length())
 {
   let Some(Group(group)) = mut self.reversed_trees.pop() else {
@@ -97,12 +123,13 @@ fn TokenCursor.enter_group(mut self) -> EnclosingList
 }
 
 fn TokenCursor.leave(mut self, enclosing: own EnclosingList)
-  modifies self.reversed_trees, self.previous, self.end
+  modifies self.reversed_trees, self.previous, self.end, self.angle_cache
   ensures self.reversed_trees.length() == old(enclosing.reversed_trees.length())
 {
   self.reversed_trees = own enclosing.reversed_trees
   self.previous = enclosing.previous
   self.end = enclosing.end
+  self.angle_cache = own enclosing.angle_cache
 }
 
 fn TokenCursor.is_at_end(self) -> Bool
@@ -327,7 +354,13 @@ fn TokenCursor.allocate_id(mut self, span: source.Span) -> source.NodeId
 fn TokenCursor.record_operator(mut self, node: source.NodeId, span: source.Span)
   modifies self.operators
 {
-  mut self.operators.insert(node, span)
+  let index = node.number()
+  while self.operators.length() <= index
+    decreases index + 1 - self.operators.length()
+  {
+    mut self.operators.push(None)
+  }
+  self.operators[index] = Some(span)
 }
 
 fn TokenCursor.allocate_id_from(mut self, start: UInt64) -> source.NodeId
@@ -346,7 +379,10 @@ fn TokenCursor.read_span(self, id: source.NodeId) -> source.Span
 fn TokenCursor.locate_operator(self, expression_id: source.NodeId) -> source.Span
   uses Panic
 {
-  self.operators[expression_id]
+  let Some(Some(span)) = self.operators.get(expression_id.number()) else {
+    Panic.crash("node ${expression_id} has no recorded operator span")
+  }
+  span
 }
 
 fn TokenCursor.report(
@@ -490,20 +526,79 @@ fn continues_type_arguments(kind: token.Kind) -> Bool {
   }
 }
 
-fn TokenCursor.find_angle_closer(self) -> Option[UInt64]
-  requires self.peek_kind() is Punctuation(Less)
+fn TokenCursor.scan_nested_angles(mut self, position: UInt64, first_nested: UInt64) -> Option[UInt64]
+  requires !self.is_at_end() && position == self.reversed_trees.length() - 1
+  requires 1 <= first_nested && first_nested < self.reversed_trees.length()
+  modifies self.angle_cache
   ensures result is Some(distance) ==> distance < self.reversed_trees.length()
 {
-  var depth: UInt64 = 1
-  for distance in 1..self.reversed_trees.length()
-    invariant 1 <= depth && depth <= nesting_limit
+  var closers: List[Option[UInt64]] = List.with_capacity(first_nested + 1)
+  for _ in 0..=first_nested
+    invariant closers.length() == visited.length()
+    invariant forall i in 0..closers.length() => closers[i] is None
   {
+    mut closers.push(None)
+  }
+  var open_offsets: List[UInt64] = [0, first_nested]
+  for distance in (first_nested + 1)..self.reversed_trees.length()
+    invariant closers.length() == distance
+    invariant forall i in 0..open_offsets.length() => open_offsets[i] < distance
+    invariant forall i in 0..closers.length() => closers[i] is Some(closer) ==> closer < position - i
+  {
+    mut closers.push(None)
     match self.peek_ahead(distance) {
-      Punctuation(Less) if depth < nesting_limit => depth += 1
-      Punctuation(Greater) if depth == 1 => return Some(distance)
-      Punctuation(Greater) => depth -= 1
-      Punctuation(ShiftRight) if depth == 2 => return Some(distance)
-      Punctuation(ShiftRight) if depth > 2 => depth -= 2
+      Punctuation(Less) => mut open_offsets.push(distance)
+      Punctuation(Greater) => {
+        if mut open_offsets.pop() is Some(open_offset) {
+          closers[open_offset] = Some(position - distance)
+        }
+        if open_offsets.is_empty() {
+          break
+        }
+      }
+      Punctuation(ShiftRight) => {
+        if open_offsets.length() < 2 {
+          break
+        }
+        let _ = mut open_offsets.pop()
+        if mut open_offsets.pop() is Some(open_offset) {
+          closers[open_offset] = Some(position - distance)
+        }
+        if open_offsets.is_empty() {
+          break
+        }
+      }
+      kind => if !continues_type_arguments(kind) {
+        break
+      }
+    }
+  }
+  let run_stop = position + 1 - closers.length()
+  let result = match closers[0] {
+    Some(closer_position) => Some(position - closer_position)
+    None => None
+  }
+  self.angle_cache = Some(AngleCache(run_start: position, run_stop, own closers))
+  result
+}
+
+fn TokenCursor.find_angle_closer(mut self) -> Option[UInt64]
+  requires self.peek_kind() is Punctuation(Less)
+  modifies self.angle_cache
+  ensures result is Some(distance) ==> distance < self.reversed_trees.length()
+{
+  let position = self.reversed_trees.length() - 1
+  if self.angle_cache is Some(cache) && cache.run_stop <= position && position <= cache.run_start {
+    let offset = cache.run_start - position
+    return match cache.closers[offset] {
+      Some(closer_position) => Some(position - closer_position)
+      None => None
+    }
+  }
+  for distance in 1..self.reversed_trees.length() {
+    match self.peek_ahead(distance) {
+      Punctuation(Less) => return mut self.scan_nested_angles(position, first_nested: distance)
+      Punctuation(Greater) => return Some(distance)
       kind => if !continues_type_arguments(kind) {
         return None
       }
@@ -750,7 +845,7 @@ fn parse_piece[Item: Storable](
   let enclosing_operators = own cursor.operators
   cursor.nesting_depth = 0
   cursor.positions = source.Positions.create(base: piece.span.start)
-  cursor.operators = Map.with_capacity(0)
+  cursor.operators = []
   let previous = cursor.previous
   let enclosing = mut cursor.enter(own piece.reversed_trees, previous, end: make_end_token(piece.span.stop))
   let parsed = parse_item(mut cursor)

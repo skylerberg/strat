@@ -4,6 +4,7 @@ use codegen.ground
 use codegen.lowered
 use codegen.lowering
 use codegen.memory_layout
+use codegen.optimization
 use codegen.profile
 use pipeline
 use prover.solver
@@ -11,6 +12,7 @@ use standard.files
 use standard.processes
 use standard_library.libc
 use support.path
+use support.diagnostic
 use support.testing
 use support.x86_64_level
 use type_checker.names
@@ -2091,13 +2093,13 @@ fn compile_run_closure_items(
       Constant(constant) => {
         match closure.constants[constant] {
           Evaluated(value) => lowering.lower_evaluated_constant(lowering_context, mut layout_env, constant, value)
-          ComputedAtStart(_) => lowering.lower_constant_computed_at_start(lowering_context, constant)
           Unfinished(_) | Stopped(_) => Panic.crash("the constant was not evaluated")
         }
       }
       _ => lowering.lower_with_context(lowering_context, mut layout_env, item)
     }
-    let built = emit_c.render_definition(closure.declaration_table, mut layout_env, definition)
+    let optimized = optimization.optimize(mut layout_env, own definition)
+    let built = emit_c.render_definition(closure.declaration_table, mut layout_env, optimized)
     let unit_text = emit_c.render_file(
       closure.declaration_table,
       mut layout_env,
@@ -2154,7 +2156,7 @@ fn make_example_item(
   )
 }
 
-test "codegen: entry wrapper owns and drops SystemConsole" uses Panic, ProbeStore, RunForever {
+test "codegen: the entry wrapper drops the input buffer of SystemConsole" uses Panic, ProbeStore, RunForever {
   let main_using_the_console = """
     fn main(arguments: List[String]) -> ExitCode
       uses Console
@@ -2177,16 +2179,10 @@ test "codegen: entry wrapper owns and drops SystemConsole" uses Panic, ProbeStor
     items: [lowered.Item.Generated(generated: lowered.Generated.ProgramMain(entry: main))],
   )
   let compiled = compiled_items[0]
-  let is_console_drop = compiled.fragment.references().any(fn(reference) {
-    match reference {
-      Drop(type: Declared(definition, ..)) => closure.declaration_table.read_path(
-        definition,
-      ) is Top(name: "SystemConsole", ..)
-      _ => false
-    }
-  })
-  if !is_console_drop {
-    Panic.crash("no drop of the console:\n${compiled.unit_text}")
+  if !compiled.fragment.references().any(fn(reference) {
+    reference is Drop(Storage(Primitive(UInt8)))
+  }) {
+    Panic.crash("expected a drop of the console input buffer:\n${compiled.unit_text}")
   }
 }
 
@@ -2591,18 +2587,13 @@ test "codegen: proven-safe multiply checks obligation in dev and emits raw mul i
   }
 }
 
-test "const eval: constant Set and constant derived from it evaluate at startup" uses Panic, ProbeStore {
-  let constant_set_and_a_constant_read_from_it = """
-    let colors: Set[String] = ["red", "green", "red"]
-    let color_count: UInt64 = colors.length()
-
-    test "reads a constant set and a constant computed from it" {
-      assert colors.contains("red") && colors.contains("green") && !colors.contains("blue")
-      assert color_count == 2
-    }
-
-    """
-  expect_output(constant_set_and_a_constant_read_from_it, expected: "test 0 passed\n")
+test "a constant cannot depend on the runtime hash seed" uses Panic, ProbeStore {
+  expect_one_diagnostic(
+    "let colors: Set[String] = [\"red\", \"green\"]\n",
+    code: diagnostic.Code.Prover(diagnostic.ProverCode.Evaluation),
+    passes: evaluation_passes,
+    says: Some("depends on `core.seed()`, which is only known at runtime"),
+  )
 }
 
 test "const eval: overflowing constant addition reports constant_overflow" uses Panic, ProbeStore {
@@ -2613,7 +2604,7 @@ test "const eval: overflowing constant addition reports constant_overflow" uses 
   )
 }
 
-test "a constant containing a function initializes at startup" uses Panic, ProbeStore {
+test "a constant record stores a named function as static data" uses Panic, ProbeStore {
   expect_output("""
     type Handler(run: fn(Int64) -> Int64)
 
@@ -2627,7 +2618,10 @@ test "a constant containing a function initializes at startup" uses Panic, Probe
 
     let handler: Handler = make_handler()
 
+    let answer: Int64 = (handler.run)(42)
+
     test "calls the stored function" {
+      assert answer == 42
       assert (handler.run)(42) == 42
     }
     """, expected: "test 0 passed\n")
@@ -2663,7 +2657,7 @@ fn list_example_unshippable(lowered_probe: own LoweredCheckedProbe) -> List[Show
       programs_directory: setup.programs_dir,
       constants: closure.constants,
     )
-    mut code_backend.trace_program(main).unshippable
+    mut code_backend.trace_program(main, fn(_) {}).unshippable
   })
   match listed {
     Ok(unshippable) => unshippable.map(fn(reached) {
@@ -2700,6 +2694,17 @@ fn expect_one_unshippable(text: String, unfinished: lowered.Unfinished, line: UI
   if only.way.length() < way_start.length() || only.way[0..way_start.length()] != way_start {
     Panic.crash("reached by ${only.way.join(", ")}")
   }
+}
+
+test "a reachable unfinished constant reports its todo site" uses Environment, FileRead, FileWrite, Panic, ProbeStore, Processes, Random, RunForever {
+  let text = """
+    let status: ExitCode = todo
+
+    fn main(arguments: List[String]) -> ExitCode {
+      status
+    }
+    """
+  expect_one_unshippable(text, unfinished: lowered.Unfinished.Todo, line: 1, way_start: ["main", "status"])
 }
 
 test "todo: build rejects reachable todo from main with call path" uses Environment, FileRead, FileWrite, Panic, ProbeStore, Processes, Random, RunForever {
@@ -3229,4 +3234,109 @@ test "an owned variant retains its payload through injection and matching" uses 
     }
     """
   expect_output(text, expected: "test 0 passed\n")
+}
+
+test "a borrowed variant widens without consuming its payload" uses Panic, ProbeStore {
+  let text = """
+    type Entry = Empty | Named(name: String)
+    fn has_name(entry: Entry) -> Bool {
+      match entry {
+        Named as named => named.name == "Ada"
+        Empty => false
+      }
+    }
+    test "borrow twice" {
+      let named: Entry.Named = Entry.Named(name: "Ada")
+      assert has_name(named)
+      assert named.name == "Ada"
+    }
+    """
+  expect_output(text, expected: "test 0 passed\n")
+}
+
+test "an indirect variant retains its tag through generic widening" uses Panic, ProbeStore {
+  let text = """
+    type Box[T] = Empty | indirect Full(value: T)
+    fn pack[T](box: own Box.Full[T]) -> Box[T] { own box }
+    fn take(box: own Box[String]) -> String {
+      match own box {
+        Full as full => own full.value
+        Empty => ""
+      }
+    }
+    test "move from the block" {
+      let full: Box.Full[String] = Box.Full(value: "Ada")
+      assert take(pack(own full)) == "Ada"
+    }
+    """
+  expect_output(text, expected: "test 0 passed\n")
+}
+
+test "a generic record selects the associated type of its variant argument" uses Panic, ProbeStore {
+  let text = """
+    type Message = Stop | Move(x: Int64)
+    trait Shown {
+      type Part
+    }
+    impl Shown for Message.Move {
+      type Part = String
+    }
+    impl Shown for Message {
+      type Part = Int64
+    }
+    type Holder[Source: Shown](part: Source.Part)
+    test "variant argument" {
+      let value: Holder[Message.Move] = Holder(part: "Ada")
+      assert value.part == "Ada"
+    }
+    """
+  expect_output(text, expected: "test 0 passed\n")
+}
+
+test "a variant union is exhaustive in either member order" uses Panic, ProbeStore {
+  let text = """
+    type Message = Move(x: Int64) | Stop | Pause
+    fn wrap(move: Message.Move) -> Message.Stop | Message.Move { move }
+    fn read(message: Message.Move | Message.Stop) -> Int64 {
+      match message {
+        Move(x) => x
+        Stop => 0
+      }
+    }
+    test "union" {
+      assert read(wrap(Message.Move(x: 7))) == 7
+    }
+    """
+  expect_output(text, expected: "test 0 passed\n")
+}
+
+test "returning from a negative variant test refines the remaining path" uses Panic, ProbeStore {
+  let text = """
+    type Entry = Empty | indirect Named(name: String)
+    fn matches(entry: Entry) -> Bool {
+      if !(entry is Named(..)) { return false }
+      entry.name == "Ada"
+    }
+    test "borrow through a refinement" {
+      assert matches(Entry.Named(name: "Ada"))
+    }
+    """
+  expect_output(text, expected: "test 0 passed\n")
+}
+
+test "codegen: let else binds the payload of a borrowed variant by reference" uses Panic, ProbeStore {
+  let set_payload = """
+    fn set(item: mut Option[Int64]) {
+      let Some(value) = mut item else { return }
+      value = 7
+    }
+
+    test "set" {
+      var item: Option[Int64] = Some(1)
+      set(mut item)
+      assert item == Some(7)
+    }
+
+    """
+  expect_outcomes(set_payload, expected: [ExpectedOutcome(name: "set", outcome: backend.TestOutcome.Passed)])
 }

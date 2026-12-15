@@ -1,6 +1,6 @@
-:::::::: {#prevent-bugs .section .section-top}
-::::::: section-head
-# Prevent Bugs
+:::::::: {#prevent-bugs .band .band-top}
+::::::: band-head
+# Prevent Bugs {#prevent-bugs-heading}
 
 Strat proves resource bounds, arithmetic and memory safety, termination,
 capability isolation, and contracts before a binary runs.
@@ -160,9 +160,9 @@ fn charge(balance: UInt64, total: UInt64) -> UInt64 {
 :::::::
 ::::::::
 
-::::::: {#develop-fast .section .split}
-:::::: section-copy
-## Develop Fast
+::::::: {#develop-fast .band .split}
+:::::: band-copy
+## Develop Fast {#develop-fast-heading}
 
 Strat stores parses, interfaces, MIR, proofs, and deterministic test results in
 one SQLite code database shared across checkouts and worktrees, beside a shared
@@ -177,7 +177,7 @@ deterministic tests cannot observe external state, `strat test` caches their
 results and re-runs only tests reachable from your edit.
 ::::::
 
-:::::: section-demo
+:::::: band-demo
 ::::: {.tabset .code-tabs label="Incremental build and cached testing"}
 :::: {.tab-panel #dev-database}
 ### Incremental Proofs
@@ -238,9 +238,9 @@ test "backup copies a file in memory" {
 ::::::
 :::::::
 
-::::::: {#run-fast .section .split .flip}
-:::::: section-copy
-## Run Fast
+::::::: {#run-fast .band .split .flip}
+:::::: band-copy
+## Run Fast {#run-fast-heading}
 
 Strat compiles through C to native binaries with deterministic deallocation,
 `view` borrows, no garbage collector, and no lifetime annotations.
@@ -250,7 +250,7 @@ free of overflow, release builds erase those runtime checks completely. Hot
 loops emit direct memory loads without guard branches.
 ::::::
 
-:::::: section-demo
+:::::: band-demo
 :::: {.file .file-verified file="max.strat" status="Checks Erased"}
 ```strat
 fn max(values: List[Int64]) -> Int64
@@ -296,9 +296,9 @@ test "max proves every index in bounds" {
 ::::::
 :::::::
 
-::::::: {#review-it .section}
-:::::: section-head
-## Review It
+::::::: {#review-it .band}
+:::::: band-head
+## Review It {#review-it-heading}
 
 Read a package's manifest and public signatures to verify what it can and cannot
 do, without auditing the implementation body.
@@ -361,8 +361,8 @@ public fn parse(input: String) -> ParseResult
 ::::::
 :::::::
 
-::::::: {#compare .section}
-:::::: section-head
+::::::: {#compare .band}
+:::::: band-head
 ## Compare Languages
 
 Pick any two dimensions to compare languages across safety, speed, and

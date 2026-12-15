@@ -131,16 +131,16 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
   holes.
 
-A top-level `let` declares a constant with an explicit type. Initializers
-can use control flow, local bindings and lambdas. They must terminate
-without capabilities. A constant cannot depend on itself or contain a
-handle or shared mutable state.
+A top-level `let` declares a compile-time constant with an explicit type.
+The compiler evaluates the initializer and emits the value as static data.
+No constant initializer runs at program startup.
 
-The compiler evaluates constants for proofs and emits known values as
-static data. A constant initializes at program startup if its value contains
-a function, depends on the runtime hash seed or exceeds the evaluation
-step limit. Arithmetic errors during evaluation are compile-time errors.
-An `assert` with `by evaluation` must still finish within the step limit.
+Initializers can use control flow, local bindings and lambdas. They must
+terminate without capabilities and finish within the evaluation step limit.
+A constant can contain a named function. It cannot contain a lambda, a
+handle or shared mutable state. A constant cannot depend on itself or on
+the runtime hash seed. Use a sorted collection for a constant lookup table
+or build a hash table explicitly at runtime.
 
 Array lengths and other type-level counts are needed before function bodies
 are checked. They can use `UInt64` constants computed from integer literals,
@@ -631,10 +631,40 @@ and generic parameters of the sum. Write `Option.Some[Int64]` for the
 
 A parameter, return type, or annotation can select the variant type at
 construction. Without that context a constructor infers the sum. A variant
-value converts to its sum. A `mut` parameter requires the exact type, since
-the callee could assign another variant.
+has the same representation as its sum, including the tag. Passing a variant
+as its sum requires no conversion at runtime. A `mut` parameter requires
+the exact type, since the callee could assign another variant.
 
-In a match arm, `Move as movement` binds the whole variant. Use `match own`
+A variant union such as `Message.Move | Message.Stop` accepts either
+variant. All members must belong to the same sum with the same type
+arguments. Order and repeated members do not affect the type. A match on
+a union needs to cover only its members. The union shares the sum's layout.
+
+An immutable local or read parameter can expose variant fields and methods
+after an `is` test. The other branch excludes the variant when the pattern
+matches every payload of that variant. If one branch returns, the other
+branch's refinement continues after the conditional. An assertion or an
+unconditional `requires` clause can establish the same fact.
+
+At an argument, return, or annotated binding, the expected type can narrow
+a sum to a variant or union. The prover checks membership using the facts
+available at that point, including postconditions. The compiler emits no
+runtime tag check for this conversion. A failed proof reports
+`prover.variant_not_proven` even in a function that uses `Panic`.
+
+```text
+type Message = Move(x: Int64) | Stop | Pause
+
+fn coordinate(move: Message.Move) -> Int64 { move.x }
+
+fn read(message: Message.Move | Message.Stop) -> Int64 {
+  if message is Stop { return 0 }
+  coordinate(message)
+}
+```
+
+In a match arm, `Move as movement` binds the whole variant. A read match
+can borrow the variant even when its fields own storage. Use `match own`
 to move a non-`Plain` payload out of a place. A variant can declare methods,
 implement traits, and enclose its field invariants in braces.
 
