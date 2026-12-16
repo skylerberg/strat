@@ -20,7 +20,7 @@ cannot introduce a dependency.
 | Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
 | Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
-| Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, defaults, methods, providers and type facts. |
+| Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
 | Interfaces | Provided members | A visible implementation can change method selection for this receiver and name. |
 | Inference and lowering | References | The typed definition and MIR local types refer to these declarations. |
 | Inference | Method lookups | A trait method call depends on lookup for this receiver and method name. |

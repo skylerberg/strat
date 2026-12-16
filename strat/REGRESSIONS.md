@@ -143,9 +143,9 @@ Stage1 returns `Err(Stopped)` or exits before `final_type_checks` on the first e
 | Missing secondary diagnostic | First error that stops checking | Stage0 tests |
 |---|---|---|
 | `types.redundant_mode` on `own` applied to `view String` | `types.mismatch` before `final_type_checks` | `infer_tests.ml:830` |
-| Additional `types.missing_label` diagnostics | First unlabeled argument in `list_argument_indexes` | `infer_tests.ml:1574`, `1579` |
-| Second `types.out_of_order` on swapped tuple fields | First out-of-order argument in `list_argument_indexes` | `infer_tests.ml:1595` |
-| `types.string_addition` in an extra argument | `types.positional_after_labeled` before checking argument expressions | `infer_tests.ml:957` |
+| Additional `types.missing_label` diagnostics | First unlabeled argument in `match_fields` | `infer_tests.ml:1574`, `1579` |
+| Second `types.out_of_order` on swapped tuple pattern fields | First out-of-order field in `check_tuple_fields` | `infer_tests.ml:1595` |
+| `types.string_addition` in an extra argument | `types.arity` before checking argument expressions | `infer_tests.ml:957` |
 | `types.unsatisfied_bound` on `core.Add[String].add(1, 2)` | `types.mismatch` on argument `2` against `String` before solving `Add[String]` | `infer_tests.ml:2285` |
 
 ### Suppressed `copy()` advice for copyable views
@@ -164,9 +164,9 @@ That inverted guard suppresses the `copy()` advice in `strat/type_checker/infere
 
 ### Prover diagnostic notes, cross-file clauses, and withheld callees
 
-Three diagnostic fields are partially wired but dropped before rendering in `strat/prover/diagnostics/describe.strat`:
+Three parts of a prover diagnostic are missing from what `strat/prover/diagnostics/describe.strat` renders:
 
-- `describe.strat` discards `cited` and always emits `notes: []`; `verify_bitvector_assertion` in `strat/prover/lowering/verify.strat` also omits `cited` for assertions inside law proofs.
+- `describe.strat` gives a prover diagnostic no note. A call's `requires` that may not hold has no note at the clause, and a failing bit-vector assertion in a law's proof has no note at the assertion in its impl's diagnostic.
 - `describe.strat` does not receive `FileTable`, so it cannot format the file path and line number of a callee's clause in another file.
 - `lower.strat` hardcodes `withheld: [:]`, so `describe_withheld` never names a non-returning callee whose contract was withheld from a specification.
 
