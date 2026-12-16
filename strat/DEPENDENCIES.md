@@ -23,6 +23,10 @@ cannot introduce a dependency.
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
 | Interfaces | Provided members | A visible implementation can change method selection for this receiver and name. |
 | Inference and lowering | References | The typed definition and MIR local types refer to these declarations. |
+| MIR | Executable inputs | Calls, function values, dictionaries and constant reads supply runtime code. Inherited methods also require the trait body and implementation evidence. |
+| MIR | Assertion inputs | Evaluation also needs the calls in evaluated assertions. |
+| Core | Logical inputs | Proof preparation follows the direct targets of typed terms. |
+| Evaluation | Constant functions | Runtime code uses functions and dictionaries in the resulting value of a constant. |
 | Inference | Method lookups | A trait method call depends on lookup for this receiver and method name. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
@@ -49,7 +53,10 @@ the next components. Signature checking runs once over the selected
 definitions. Separate pending sets retain unfinished resolution,
 interface, body and proof work across commands.
 
-MIR publication compares the previous and current hashes. A changed body
+The interface hash covers typed signatures and type facts. MIR publication
+compares typed contracts separately from body hashes. A change to a
+postcondition invalidates proofs that rely on the contract. It leaves
+the MIR of callers with unchanged signatures intact. A changed body
 invalidates its own proof and direct body consumers. The reverse reference
 closure carries the cost change separately. A function with a declared
 allocation bound can return a different integer without affecting the cost
@@ -61,7 +68,7 @@ information requires conservative invalidation. Evaluation still depends
 on the executable body in all these cases.
 
 A change can affect several paths through a recursive group. The recursive
-query deduplicates by package, definition and cost change. A path carrying
+query deduplicates by package, definition, body change and cost change. A path carrying
 a cost change must survive even if another path reached the same definition
 first. The database materializes the affected consumers once for proof and
 artifact invalidation.
@@ -74,8 +81,14 @@ require both branches to be available even though only one branch ran.
 A new call requires its current callee even when the previous definition
 had no such edge.
 
-The interface hash still includes contract text. Run sites approximate
-changes to call topology. Proof preparation and MIR loading still expand
-frontiers with database access. Package linking still issues queries per
-package. Local SQL cost bounds therefore do not establish a bound for a
-whole command. Publication currently uses individual batch transactions.
+A recursive SQL statement selects executable inputs. A fresh definition
+replaces its stored edges even when the new body has no outgoing edges.
+Evaluation follows constant initializers. Runtime selection follows the
+functions in constant values. Dictionary selection can include unused
+methods of a satisfied bound.
+
+Proof preparation reads graph metadata for active packages. It selects
+Core inputs in memory before reading their payloads in one batch.
+Run sites approximate changes to call topology. Package linking still
+issues queries per package. Local SQL cost bounds therefore do not
+establish a bound for a whole command.
