@@ -28,12 +28,6 @@ public type PatternSpace =
   | Constructed(constructor: PatternConstructor, arguments: List[PatternSpace])
   | Alternatives(alternatives: List[PatternSpace])
 
-fn strip_pattern_wrappers(value_type: types.Type) -> view types.Type
-  cost time O(1)
-{
-  types.strip_view(types.strip_mut(value_type))
-}
-
 fn read_pattern_constructor_fields(
   interface_table: interface.InterfaceTable,
   value_type: types.Type,
@@ -41,7 +35,7 @@ fn read_pattern_constructor_fields(
 ) -> List[types.Field]
   uses Panic
 {
-  match strip_pattern_wrappers(value_type), constructor {
+  match types.strip_wrappers(value_type), constructor {
     Declared(definition, arguments, ..), Variant(name) => match find_variants(interface_table, definition, arguments) {
       Some(variants) => {
         for variant in variants {
@@ -69,7 +63,7 @@ fn list_constructors(
 ) -> Option[List[ConstructorEntry]]
   uses Panic
 {
-  match strip_pattern_wrappers(value_type) {
+  match types.strip_wrappers(value_type) {
     Declared(definition, arguments, variants: allowed) => {
       let type_interface = interface.read_type_interface(interface_table, definition)
       match type_interface.shape {
@@ -374,7 +368,7 @@ fn split_value_ranges(
   value_type: types.Type,
   column: List[PatternSpace],
 ) -> List[PatternConstructor] {
-  types.list_value_ranges(strip_pattern_wrappers(value_type)).flat_map(fn(range) { split_intervals(range, column) })
+  types.list_value_ranges(types.strip_wrappers(value_type)).flat_map(fn(range) { split_intervals(range, column) })
 }
 
 fn read_field_types(
@@ -385,7 +379,7 @@ fn read_field_types(
   uses Panic
 {
   match constructor {
-    Tuple => match strip_pattern_wrappers(value_type) {
+    Tuple => match types.strip_wrappers(value_type) {
       AnonymousTuple(elements) => elements.copy()
       _ => []
     }
@@ -408,24 +402,40 @@ fn compute_pattern_signature(
   }
 }
 
-public fn is_row_useful(
+fn prepend_constructed_witness(
+  constructor: PatternConstructor,
+  width: UInt64,
+  witness: List[PatternSpace],
+) -> List[PatternSpace] {
+  let split = width.min(witness.length())
+  var full: List[PatternSpace] = [
+    PatternSpace.Constructed(
+      constructor: constructor.copy(),
+      arguments: witness[..split].copy(),
+    ),
+  ]
+  mut full.append_items(witness[split..])
+  own full
+}
+
+fn find_useful_witness(
   interface_table: interface.InterfaceTable,
   column_types: List[types.Type],
   rows: List[List[PatternSpace]],
   row: List[PatternSpace],
-) -> Bool
+) -> Option[List[PatternSpace]]
   uses Panic, RunForever
 {
   if column_types.is_empty() && row.is_empty() {
-    return rows.is_empty()
+    return if rows.is_empty() { Some([]) } else { None }
   }
   if column_types.is_empty() || row.is_empty() {
-    return false
+    return None
   }
   let head_type = column_types[0]
   let rest_types = column_types[1..]
-  if head_type is Hole {
-    return true
+  if head_type is Hole | Never {
+    return None
   }
   let first = row[0]
   let rest = row[1..]
@@ -434,11 +444,11 @@ public fn is_row_useful(
       for alt in alternatives {
         var candidate: List[PatternSpace] = [alt.copy()]
         mut candidate.append_items(rest)
-        if is_row_useful(interface_table, column_types, rows, candidate) {
-          return true
+        if find_useful_witness(interface_table, column_types, rows, candidate) is Some(witness) {
+          return Some(own witness)
         }
       }
-      false
+      None
     }
     Constructed(constructor, arguments) => {
       if constructor is Interval(..) {
@@ -453,21 +463,24 @@ public fn is_row_useful(
           for part in parts {
             if constructor_covers(constructor, target: part) {
               let sub_rows = specialize_rows(width: 0, constructor: part, rows)
-              if is_row_useful(interface_table, rest_types, sub_rows, rest) {
-                return true
+              if find_useful_witness(interface_table, rest_types, sub_rows, rest) is Some(tail_witness) {
+                return Some(prepend_constructed_witness(part, width: 0, witness: tail_witness))
               }
             }
           }
-          return false
+          return None
         }
       }
       let field_types = read_field_types(interface_table, head_type, constructor)
+      let width = field_types.length()
       var sub_types = field_types.copy()
       mut sub_types.append_items(rest_types)
-      let sub_rows = specialize_rows(field_types.length(), constructor, rows)
+      let sub_rows = specialize_rows(width, constructor, rows)
       var sub_row = arguments.copy()
       mut sub_row.append_items(rest)
-      is_row_useful(interface_table, sub_types, sub_rows, sub_row)
+      find_useful_witness(interface_table, sub_types, sub_rows, sub_row).map(fn(witness) {
+        prepend_constructed_witness(constructor, width, witness)
+      })
     }
     Wild => {
       let column: List[PatternSpace] = rows.filter_map(fn(existing_row) {
@@ -477,25 +490,42 @@ public fn is_row_useful(
       for item in column {
         collect_head_constructors_into(item, output: mut present)
       }
-      if compute_pattern_signature(interface_table, head_type, column) is Some(all) && !all.is_empty() {
-        let all_present = all.all(fn(entry) {
-          present.any(fn(other) { constructor_covers(other, target: entry.constructor) })
-        })
-        if all_present {
-          for entry in all {
-            var sub_types = entry.field_types.copy()
-            mut sub_types.append_items(rest_types)
-            let sub_rows = specialize_rows(entry.field_types.length(), entry.constructor, rows)
-            var sub_row = List.filled(PatternSpace.Wild, count: entry.field_types.length())
-            mut sub_row.append_items(rest)
-            if is_row_useful(interface_table, sub_types, sub_rows, sub_row) {
-              return true
-            }
+      let signature = compute_pattern_signature(interface_table, head_type, column)
+      let missing_entry: Option[ConstructorEntry] = match signature {
+        Some(all) if !all.is_empty() => all.find(fn(entry) {
+          !present.any(fn(other) { constructor_covers(other, target: entry.constructor) })
+        }).copy()
+        _ => None
+      }
+      if signature is Some(all) && !all.is_empty() && missing_entry is None {
+        for entry in all {
+          let width = entry.field_types.length()
+          var sub_types = entry.field_types.copy()
+          mut sub_types.append_items(rest_types)
+          let sub_rows = specialize_rows(width, entry.constructor, rows)
+          var sub_row = List.filled(PatternSpace.Wild, count: width)
+          mut sub_row.append_items(rest)
+          if find_useful_witness(interface_table, sub_types, sub_rows, sub_row) is Some(witness) {
+            return Some(prepend_constructed_witness(entry.constructor, width, witness))
           }
-          return false
+        }
+        return None
+      }
+      match find_useful_witness(interface_table, rest_types, build_default_matrix(rows), rest) {
+        None => None
+        Some(tail_witness) => {
+          let head_space = match missing_entry {
+            Some(entry) if !present.is_empty() => PatternSpace.Constructed(
+              constructor: entry.constructor.copy(),
+              arguments: List.filled(PatternSpace.Wild, count: entry.field_types.length()),
+            )
+            _ => PatternSpace.Wild
+          }
+          var full: List[PatternSpace] = [own head_space]
+          mut full.append_items(tail_witness)
+          Some(own full)
         }
       }
-      is_row_useful(interface_table, rest_types, build_default_matrix(rows), rest)
     }
   }
 }
@@ -507,63 +537,18 @@ fn find_witness(
 ) -> Option[List[PatternSpace]]
   uses Panic, RunForever
 {
-  if column_types.is_empty() {
-    return if rows.is_empty() { Some([]) } else { None }
-  }
-  let head_type = column_types[0]
-  let rest_types = column_types[1..]
-  if head_type is Hole | Never {
-    return None
-  }
-  let column: List[PatternSpace] = rows.filter_map(fn(row) {
-    if !row.is_empty() { Some(row[0].copy()) } else { None }
-  })
-  var present: List[PatternConstructor] = []
-  for item in column {
-    collect_head_constructors_into(item, output: mut present)
-  }
-  let signature = compute_pattern_signature(interface_table, head_type, column)
-  let missing_entry: Option[ConstructorEntry] = match signature {
-    Some(all) if !all.is_empty() => all.find(fn(entry) {
-      !present.any(fn(other) { constructor_covers(other, target: entry.constructor) })
-    }).copy()
-    _ => None
-  }
-  if signature is Some(all) && !all.is_empty() && missing_entry is None {
-    for entry in all {
-      let width = entry.field_types.length()
-      var sub_types = entry.field_types.copy()
-      mut sub_types.append_items(rest_types)
-      let sub_rows = specialize_rows(width, entry.constructor, rows)
-      if find_witness(interface_table, sub_types, sub_rows) is Some(witness) {
-        let split = width.min(witness.length())
-        var full: List[PatternSpace] = [
-          PatternSpace.Constructed(
-            constructor: entry.constructor.copy(),
-            arguments: witness[..split].copy(),
-          ),
-        ]
-        mut full.append_items(witness[split..])
-        return Some(own full)
-      }
-    }
-    return None
-  }
-  match find_witness(interface_table, rest_types, build_default_matrix(rows)) {
-    None => None
-    Some(tail_witness) => {
-      let head_space = match missing_entry {
-        Some(entry) if !present.is_empty() => PatternSpace.Constructed(
-          constructor: entry.constructor.copy(),
-          arguments: List.filled(PatternSpace.Wild, count: entry.field_types.length()),
-        )
-        _ => PatternSpace.Wild
-      }
-      var full: List[PatternSpace] = [own head_space]
-      mut full.append_items(tail_witness)
-      Some(own full)
-    }
-  }
+  find_useful_witness(interface_table, column_types, rows, row: List.filled(PatternSpace.Wild, count: column_types.length()))
+}
+
+public fn is_row_useful(
+  interface_table: interface.InterfaceTable,
+  column_types: List[types.Type],
+  rows: List[List[PatternSpace]],
+  row: List[PatternSpace],
+) -> Bool
+  uses Panic, RunForever
+{
+  find_useful_witness(interface_table, column_types, rows, row) is Some(_)
 }
 
 fn build_field_witnesses(
@@ -609,7 +594,7 @@ fn build_witness(
     Constructed(constructor: Boolean(value), ..) =>
       inference_diagnostics.Witness.Boolean(value: value)
     Constructed(constructor: Interval(low, high), ..) => {
-      let ranges = types.list_value_ranges(strip_pattern_wrappers(value_type))
+      let ranges = types.list_value_ranges(types.strip_wrappers(value_type))
       if ranges.length() == 1 && ranges[0].low == low && ranges[0].high == high {
         inference_diagnostics.Witness.Any
       } else {
@@ -634,7 +619,7 @@ fn build_witness(
       ),
     )
     Constructed(constructor: Tuple, arguments) => {
-      let element_types = match strip_pattern_wrappers(value_type) {
+      let element_types = match types.strip_wrappers(value_type) {
         AnonymousTuple(elements) => elements.copy()
         _ => []
       }
