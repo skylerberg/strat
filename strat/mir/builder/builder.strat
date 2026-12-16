@@ -217,13 +217,12 @@ fn list_extended_by(value: core.Expression) -> List[UInt64] {
     }
     Match(arms, ..) => arms.flat_map(fn(arm) { list_extended_by_block(arm.body) })
     Block(body) | Provide(body, ..) => list_extended_by_block(body)
-    Call(arguments, viewed_arguments, ..) => {
+    Call(arguments, ..) => {
       var extended: List[UInt64] = []
-      for viewed_argument in viewed_arguments {
-        if viewed_argument.position < arguments.length() {
-          let argument = arguments[viewed_argument.position]
+      for argument in arguments {
+        if argument.result_view is Some(result_view) {
           match argument.value {
-            Value(expression) if viewed_argument.extends_value => {
+            Value(expression) if result_view is Direct => {
               mut extended.push(expression.id)
               mut extended.append(list_extended_by(expression))
             }
@@ -351,66 +350,31 @@ fn lower_callee(emitter: mut GraphEmitter, callee: core.Callee) -> Option[mir.Ca
   }
 }
 
-fn lower_call_arguments(emitter: mut GraphEmitter, arguments: List[core.Argument], evaluation_order: List[UInt64]) -> Option[List[mir.Argument]]
+fn lower_call_arguments(emitter: mut GraphEmitter, call: core.ExpressionKind.Call) -> Option[List[mir.Argument]]
   uses Panic, RunForever
-  requires forall i in 0..evaluation_order.length() => evaluation_order[i] < arguments.length()
 {
-  var order_state = InOrderState.create(evaluation_order.length())
-  var ordered_results: List[Option[mir.Argument]] = List.filled(None, count: arguments.length())
-  for index in 0..evaluation_order.length() {
-    let position = evaluation_order[index]
-    let argument = arguments[position]
-    let arg_type = argument.value.value_type()
-    let arg_origin = argument.value.origin()
-    mut order_state.record_origin(arg_origin)
-    let evaluated = match lower_operand(mut emitter, argument.mode, argument.value) {
-      Some(passed) => passed
-      None => {
-        order_state.finish(mut emitter)
-        return None
-      }
-    }
-    let held = mut order_state.step(
-      mut emitter,
-      value: evaluated,
-      value_type: arg_type,
-      origin: arg_origin,
-    )
-    ordered_results[position] = Some(
-      mir.Argument(
-        mode: argument.mode,
-        value: own held,
-        is_borrowed_capture: false,
-      ),
-    )
-  }
+  var order_state = InOrderState.create(call.arguments.length())
+  let lowered = core.evaluate_arguments(call, fn(argument) modifies emitter, order_state {
+    let origin = argument.value.origin()
+    mut order_state.record_origin(origin)
+    let evaluated = lower_operand(mut emitter, argument.mode, argument.value)?
+    let held = mut order_state.step(mut emitter, value: evaluated, value_type: argument.value.value_type(), origin: origin)
+    Some(mir.Argument(mode: argument.mode, value: own held, is_borrowed_capture: false))
+  })
   order_state.finish(mut emitter)
-  var arguments: List[mir.Argument] = List.with_capacity(ordered_results.length())
-  for result in own ordered_results {
-    match own result {
-      Some(argument) => mut arguments.push(own argument)
-      None => Panic.crash("compiler bug in MIR: missing evaluated call argument")
-    }
-  }
-  Some(own arguments)
+  own lowered
 }
 
 fn lower_call(
   emitter: mut GraphEmitter,
-  callee: core.Callee,
-  arguments: List[core.Argument],
-  evaluation_order: List[UInt64],
+  call: core.ExpressionKind.Call,
   origin: core.Origin,
 ) -> Option[mir.Call]
   uses Panic, RunForever
-  requires forall i in 0..evaluation_order.length() => evaluation_order[i] < arguments.length()
 {
-  let callee = match lower_callee(mut emitter, callee) {
-    Some(lowered) => lowered
-    None => return None
-  }
-  var lowered_arguments = lower_call_arguments(mut emitter, arguments, evaluation_order)?
-  for argument in arguments {
+  let callee = lower_callee(mut emitter, call.callee)?
+  var lowered_arguments = lower_call_arguments(mut emitter, call)?
+  for argument in call.arguments {
     let captures = core_walk.Reach.Run.list_modified_captures(argument.value)
     for capture in own captures {
       match lower_operand(mut emitter, language.Mode.Mut, core.Operand.Place(own capture)) {
@@ -427,17 +391,14 @@ fn lower_call(
 fn lower_call_value(
   emitter: mut GraphEmitter,
   node: core.Expression,
-  callee: core.Callee,
-  arguments: List[core.Argument],
-  evaluation_order: List[UInt64],
+  call: core.ExpressionKind.Call,
 ) -> Option[mir.Operand]
   uses Panic, RunForever
-  requires forall i in 0..evaluation_order.length() => evaluation_order[i] < arguments.length()
 {
   let origin = node.origin
-  match callee.target {
+  match call.callee.target {
     Intrinsic(operation: Scalar(scalar_op), type_arguments) => {
-      let arguments = lower_call_arguments(mut emitter, arguments, evaluation_order)?
+      let arguments = lower_call_arguments(mut emitter, call)?
       var operands: List[mir.Operand] = List.with_capacity(arguments.length())
       for argument in own arguments {
         mut operands.push(own argument.value)
@@ -453,10 +414,7 @@ fn lower_call_value(
       )
     }
     _ => {
-      let call = match lower_call(mut emitter, callee, arguments, evaluation_order, origin) {
-        Some(lowered) => lowered
-        None => return None
-      }
+      let call = lower_call(mut emitter, call, origin)?
       if diverges(node.expression_type) {
         mut emitter.emit_basic(mir.Basic.Call(destination: None, call: own call), origin)
         mut emitter.close_current(mir.Terminator.Unreachable, origin)
@@ -2048,7 +2006,7 @@ fn lower_expression(
         ),
       )
     }
-    Call(callee, arguments, evaluation_order, ..) => lower_call_value(mut emitter, node, callee, arguments, evaluation_order)
+    Call(..) => lower_call_value(mut emitter, node, node.kind)
     Operator(operation, arguments) => match lower_operands(mut emitter, nodes: arguments) {
       Some(operands) => {
         let type_arguments: List[types.Argument] = arguments.map(fn(argument) { types.Argument.Type(value: argument.expression_type.copy()) })
@@ -2854,10 +2812,10 @@ fn lower_call_element(
 ) -> Option[(mir.Place, mir.LoopElements)]
   uses Panic, RunForever
 {
-  let Call(callee, arguments, evaluation_order, ..) = element_call.kind else {
+  let Call(..) = element_call.kind else {
     Panic.crash("compiler bug in MIR: a loop over elements that no call returns")
   }
-  let call = lower_call(mut emitter, callee, arguments, evaluation_order, origin: element_call.origin)?
+  let call = lower_call(mut emitter, element_call.kind, origin: element_call.origin)?
   let collection_operand = call.arguments[0].value.copy()
   let collection = match collection_operand {
     Borrow(place, ..) | Use(place, ..) => emitter.borrow_place(place)
