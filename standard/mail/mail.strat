@@ -45,24 +45,32 @@ fn system[Value](outcome: own Result[Value, SystemError]) -> Result[Value, Error
   }
 }
 
-public type Address(email: String, name: Option[String] = None)
+public type Address(email: String, name: Option[String])
   derives Equal
 
 public type Attachment(filename: String, content_type: String, bytes: List[UInt8])
   derives Equal
 
+public type Body =
+  | Text(text: String)
+  | Html(html: String)
+  | Alternative(text: String, html: String)
+  derives Equal
+
 public type Message(
   from: Address,
   to: List[Address],
+  cc: List[Address],
+  bcc: List[Address],
   subject: String,
-  text: Option[String] = None,
-  html: Option[String] = None,
-  cc: List[Address] = [],
-  bcc: List[Address] = [],
-  reply_to: Option[Address] = None,
-  attachments: List[Attachment] = [],
+  body: Body,
+  attachments: List[Attachment],
 )
   derives Equal
+
+public fn Message.new(from: own Address, to: own List[Address], subject: own String, body: own Body) -> Message {
+  Message(from: own from, to: own to, cc: [], bcc: [], subject: own subject, body: own body, attachments: [])
+}
 
 fn has_line_break(text: String) -> Bool {
   text.contains("\r") || text.contains("\n")
@@ -93,7 +101,7 @@ fn encoded_word(text: String) -> String {
   if is_ascii(text) {
     return text.copy()
   }
-  "=?UTF-8?B?${base64.encode(text.bytes(), alphabet: base64.Alphabet.Standard, padding: true)}?="
+  "=?UTF-8?B?${base64.encode(text.bytes())}?="
 }
 
 fn quoted_name(name: String) -> String {
@@ -177,7 +185,7 @@ fn quoted_printable(text: String) -> String {
 }
 
 fn wrapped_base64(bytes: List[UInt8]) -> String {
-  let encoded = base64.encode(bytes, alphabet: base64.Alphabet.Standard, padding: true)
+  let encoded = base64.encode(bytes)
   var output = ""
   var start: UInt64 = 0
   let length = encoded.length()
@@ -260,10 +268,6 @@ public fn Message.encode(self) -> Result[String, Error]
   for address in self.bcc {
     check_address(address)?
   }
-  match self.reply_to {
-    Some(address) => check_address(address)?
-    None => {}
-  }
   if has_line_break(self.subject) {
     return Err(malformed("a subject with a line break"))
   }
@@ -282,27 +286,19 @@ public fn Message.encode(self) -> Result[String, Error]
   if !self.cc.is_empty() {
     mut head.push("Cc: ${mailbox_list(self.cc)}\r\n")
   }
-  match self.reply_to {
-    Some(address) => mut head.push("Reply-To: ${mailbox(address)}\r\n")
-    None => {}
-  }
   mut head.push("Subject: ${encoded_word(self.subject)}\r\n")
   mut head.push("Date: ${message_date(Clock.now())}\r\n")
   mut head.push("Message-ID: <${Random.next().format(radix: 16, minimum_digits: 16, uppercase: false)}${Random.next().format(radix: 16, minimum_digits: 16, uppercase: false)}@${domain_of(self.from.email)}>\r\n")
   mut head.push("MIME-Version: 1.0\r\n")
-  var bodies: List[String] = []
-  match self.text {
-    Some(text) => mut bodies.push(text_part("text/plain", body: text))
-    None => {}
+  let content = match self.body {
+    Text(text) => text_part("text/plain", body: text)
+    Html(html) => text_part("text/html", body: html)
+    Alternative(text, html) => multipart(
+      "alternative",
+      boundary: boundary(),
+      parts: [text_part("text/plain", body: text), text_part("text/html", body: html)],
+    )
   }
-  match self.html {
-    Some(html) => mut bodies.push(text_part("text/html", body: html))
-    None => {}
-  }
-  if bodies.is_empty() {
-    mut bodies.push(text_part("text/plain", body: ""))
-  }
-  let content = if bodies.length() == 1 { bodies[0].copy() } else { multipart("alternative", boundary: boundary(), parts: bodies) }
   if self.attachments.is_empty() {
     return Ok("${head}${content}")
   }
@@ -313,19 +309,22 @@ public fn Message.encode(self) -> Result[String, Error]
   Ok("${head}${multipart("mixed", boundary: boundary(), parts: parts)}")
 }
 
-public type Security = StartTls | Implicit | Plain
+public type Security =
+  | StartTls(trust: x509.TrustAnchors)
+  | Implicit(trust: x509.TrustAnchors)
+  | Plain
   derives Equal
 
-public type SmtpOptions(
+public type Credentials(username: String, password: String)
+
+public type SmtpServer(
   host: String,
-  port: UInt16 = 587,
-  security: Security = Security.StartTls,
-  username: Option[String] = None,
-  password: Option[String] = None,
-  client_name: String = "localhost",
-  timeout_seconds: Int64 = 30,
-  roots: Option[List[x509.Certificate]] = None,
+  port: UInt16,
+  security: Security,
+  credentials: Option[Credentials],
 )
+
+let socket_timeout_seconds: Int64 = 30
 
 type Reply(code: UInt16, lines: List[String])
 
@@ -459,35 +458,33 @@ fn dot_stuffed(body: String) -> String {
   output
 }
 
-fn authenticate[Stream: streams.Duplex](stream: Stream, inbox: mut streams.ByteQueue, features: Reply, options: SmtpOptions) -> Result[Unit, Error]
+fn authenticate[Stream: streams.Duplex](stream: Stream, inbox: mut streams.ByteQueue, features: Reply, account: Credentials) -> Result[Unit, Error]
   uses Handles, Tasks, RunForever
 {
-  let username = match options.username {
-    Some(username) => username.copy()
-    None => return Ok(Unit)
-  }
-  let password = options.password.copy().unwrap_or("")
   if offers_mechanism(features, mechanism: "PLAIN") {
-    var credentials: List[UInt8] = [0]
-    mut credentials.append_items(username.bytes())
-    mut credentials.push(0)
-    mut credentials.append_items(password.bytes())
-    let _ = command(stream, inbox: mut inbox, line: "AUTH PLAIN ${base64.encode(credentials, alphabet: base64.Alphabet.Standard, padding: true)}", lowest: 235, highest: 235)?
+    var initial_response: List[UInt8] = [0]
+    mut initial_response.append_items(account.username.bytes())
+    mut initial_response.push(0)
+    mut initial_response.append_items(account.password.bytes())
+    let _ = command(stream, inbox: mut inbox, line: "AUTH PLAIN ${base64.encode(initial_response)}", lowest: 235, highest: 235)?
     return Ok(Unit)
   }
   if offers_mechanism(features, mechanism: "LOGIN") {
     let _ = command(stream, inbox: mut inbox, line: "AUTH LOGIN", lowest: 334, highest: 334)?
-    let _ = command(stream, inbox: mut inbox, line: base64.encode(username.bytes(), alphabet: base64.Alphabet.Standard, padding: true), lowest: 334, highest: 334)?
-    let _ = command(stream, inbox: mut inbox, line: base64.encode(password.bytes(), alphabet: base64.Alphabet.Standard, padding: true), lowest: 235, highest: 235)?
+    let _ = command(stream, inbox: mut inbox, line: base64.encode(account.username.bytes()), lowest: 334, highest: 334)?
+    let _ = command(stream, inbox: mut inbox, line: base64.encode(account.password.bytes()), lowest: 235, highest: 235)?
     return Ok(Unit)
   }
   Err(Error.Unsupported(message: "a mail server that offers neither AUTH PLAIN nor AUTH LOGIN"))
 }
 
-fn deliver[Stream: streams.Duplex](stream: Stream, inbox: mut streams.ByteQueue, features: Reply, message: Message, encoded: String, options: SmtpOptions) -> Result[Unit, Error]
+fn deliver[Stream: streams.Duplex](stream: Stream, inbox: mut streams.ByteQueue, features: Reply, message: Message, encoded: String, credentials: Option[Credentials]) -> Result[Unit, Error]
   uses Handles, Tasks, RunForever
 {
-  authenticate(stream, inbox: mut inbox, features: features, options: options)?
+  match credentials {
+    Some(account) => authenticate(stream, inbox: mut inbox, features: features, account: account)?
+    None => {}
+  }
   let _ = command(stream, inbox: mut inbox, line: "MAIL FROM:<${message.from.email}>", lowest: 250, highest: 250)?
   for list in [message.to.copy(), message.cc.copy(), message.bcc.copy()] {
     for address in list {
@@ -511,43 +508,40 @@ fn quit_after[Stream: streams.Duplex, Value](stream: Stream, outcome: own Result
   outcome
 }
 
-fn client_config(options: SmtpOptions) -> Result[tls.ClientConfig, Error]
+fn client_config(trust: x509.TrustAnchors) -> Result[tls.ClientConfig, Error]
   uses FileRead, Panic
 {
-  let roots = match options.roots {
-    Some(roots) => roots.copy()
-    None => system(x509.system_roots())?
-  }
-  Ok(tls.ClientConfig(roots: own roots))
+  let roots = system(trust.certificates())?
+  Ok(tls.ClientConfig(roots: own roots, protocols: [], identity: None))
 }
 
-public fn send(message: Message, options: SmtpOptions) -> Result[Unit, Error]
+public fn send(message: Message, server: SmtpServer) -> Result[Unit, Error]
   uses NetworkClient, Handles, Tasks, Random, Clock, FileRead, Panic, RunForever
 {
   let encoded = message.encode()?
-  let timeout = if options.timeout_seconds > 0 && options.timeout_seconds <= 1000000000 { Some(Duration.seconds(options.timeout_seconds)) } else { None }
-  var connection = system(network.connect(options.host, port: options.port, timeout: timeout))?
+  let timeout = Some(Duration.seconds(socket_timeout_seconds))
+  var connection = system(network.connect(server.host, port: server.port, timeout: timeout))?
   let _ = mut connection.set_read_timeout(timeout)
   let _ = mut connection.set_write_timeout(timeout)
-  let greeting = "EHLO ${options.client_name}"
-  match options.security {
+  let greeting = "EHLO localhost"
+  match server.security {
     Plain => {
       var inbox: streams.ByteQueue = []
       let _ = expect(connection, inbox: mut inbox, lowest: 220, highest: 220)?
       let features = quit_after(connection, outcome: command(connection, inbox: mut inbox, line: greeting, lowest: 250, highest: 250))?
-      quit_after(connection, outcome: deliver(connection, inbox: mut inbox, features: features, message: message, encoded: encoded, options: options))
+      quit_after(connection, outcome: deliver(connection, inbox: mut inbox, features: features, message: message, encoded: encoded, credentials: server.credentials))
     }
-    Implicit => {
-      let secured = match tls.connect(own connection, host: options.host, config: client_config(options)?) {
+    Implicit(trust) => {
+      let secured = match tls.connect(own connection, host: server.host, config: client_config(trust)?) {
         Ok(secured) => own secured
         Err(error) => return Err(Error.Tls(error: own error))
       }
       var inbox: streams.ByteQueue = []
       let _ = expect(secured, inbox: mut inbox, lowest: 220, highest: 220)?
       let features = quit_after(secured, outcome: command(secured, inbox: mut inbox, line: greeting, lowest: 250, highest: 250))?
-      quit_after(secured, outcome: deliver(secured, inbox: mut inbox, features: features, message: message, encoded: encoded, options: options))
+      quit_after(secured, outcome: deliver(secured, inbox: mut inbox, features: features, message: message, encoded: encoded, credentials: server.credentials))
     }
-    StartTls => {
+    StartTls(trust) => {
       var inbox: streams.ByteQueue = []
       let _ = expect(connection, inbox: mut inbox, lowest: 220, highest: 220)?
       let offered = quit_after(connection, outcome: command(connection, inbox: mut inbox, line: greeting, lowest: 250, highest: 250))?
@@ -558,13 +552,13 @@ public fn send(message: Message, options: SmtpOptions) -> Result[Unit, Error]
       if !inbox.is_empty() {
         return Err(malformed("a mail server that sent bytes before the TLS handshake"))
       }
-      let secured = match tls.connect(own connection, host: options.host, config: client_config(options)?) {
+      let secured = match tls.connect(own connection, host: server.host, config: client_config(trust)?) {
         Ok(secured) => own secured
         Err(error) => return Err(Error.Tls(error: own error))
       }
       var secured_inbox: streams.ByteQueue = []
       let features = quit_after(secured, outcome: command(secured, inbox: mut secured_inbox, line: greeting, lowest: 250, highest: 250))?
-      quit_after(secured, outcome: deliver(secured, inbox: mut secured_inbox, features: features, message: message, encoded: encoded, options: options))
+      quit_after(secured, outcome: deliver(secured, inbox: mut secured_inbox, features: features, message: message, encoded: encoded, credentials: server.credentials))
     }
   }
 }

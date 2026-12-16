@@ -23,13 +23,14 @@ them needs a case to erase one.
 
 ```text
 public type GhostProgram(
-  ghosts: List[GhostDeclaration] = [],
-  ghost_functions: List[GhostFunction] = [],
-  at_body_start: List[GhostAction] = [],
-  at_body_end: List[GhostAction] = [],
-  actions: Map[mir.ProgramPoint, List[GhostAction]] = [:],
-  loop_invariants: Map[UInt64, List[GhostInvariant]] = [:],
+  ghosts: List[GhostDeclaration],
+  ghost_functions: List[GhostFunction],
+  at_body_start: List[GhostAction],
+  at_body_end: List[GhostAction],
+  actions: Map[mir.ProgramPoint, List[GhostAction]],
+  loop_invariants: Map[UInt64, List[GhostInvariant]],
 )
+  derives Default
 ```
 
 | Field or program point | Where the prover runs it |
