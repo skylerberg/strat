@@ -92,37 +92,36 @@ fn builds_view_of(
   }
 }
 
-fn prepare_construction(
-  context: DefinitionInfo,
-  solver: mut SolverState,
-  declaration_table: names.DeclarationTable,
-  interface_table: interface.InterfaceTable,
+fn check_construction(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
   value: syntax.Node[syntax.Expression],
   type_definition: names.DefinitionId,
   variant: Option[String],
   expected: Option[types.Type],
   type_arguments: Option[List[types.Argument]],
-) -> Result[Option[PreparedCall], Stopped]
+  arguments: List[syntax.Argument],
+) -> Result[types.Type, Stopped]
   uses Panic, RunForever
 {
   if variant is Some(tag) && expected is Some(hint)
-    && read_head(mut solver, interface_table, value_type: hint, default_at: None) is Declared(definition: record, ..)
+    && read_head(mut state.solver, program.interfaces, value_type: hint, default_at: None) is Declared(definition: record, ..)
     && record != type_definition
-    && interface.find_type_interface(interface_table, type_definition) is Some(parent)
+    && interface.find_type_interface(program.interfaces, type_definition) is Some(parent)
     && parent.shape is Sum(variants)
     && variants.any(fn(candidate) { candidate.variant_name == tag && candidate.definition == Some(record) })
   {
-    return prepare_construction(
-      context, mut solver, declaration_table, interface_table, value, record,
-      variant: None, expected: expected, type_arguments: type_arguments,
+    return check_construction(
+      mut state, program, env, value, record, None, expected, type_arguments, arguments,
     )
   }
-  let package = context.declaration.module_path.package
+  let package = state.context.declaration.module_path.package
   let resolved_type_args = match type_arguments {
     Some(written) => written.copy()
     None => instantiate_type(
-      mut solver,
-      interface_table,
+      mut state.solver,
+      program.interfaces,
       written: value.id,
       definition: type_definition,
     )?
@@ -130,31 +129,31 @@ fn prepare_construction(
   let owner_type = types.Type.Declared(definition: type_definition, arguments: resolved_type_args.copy())
   let builds_view = match expected {
     Some(expected_type) =>
-      builds_view_of(package, mut solver, declaration_table, interface_table, expected_type, type_definition)
+      builds_view_of(package, mut state.solver, program.declarations, program.interfaces, expected_type, type_definition)
     None => false
   }
   if expected is Some(expected_type) {
     let hinted = if builds_view {
       types.strip_view(
-        read_head(mut solver, interface_table, value_type: expected_type, default_at: None),
+        read_head(mut state.solver, program.interfaces, value_type: expected_type, default_at: None),
       )
     } else {
       expected_type.copy()
     }
-    unify_as_hint(mut solver, interface_table, actual: owner_type, expected: hinted)
+    unify_as_hint(mut state.solver, program.interfaces, actual: owner_type, expected: hinted)
   }
   let (variant_index, fields): (Option[types.VariantIndex], List[types.Field]) = match variant {
     None => match find_record_fields(
-      mut solver.diagnostics,
-      solver.unifier,
-      interface_table,
+      mut state.solver.diagnostics,
+      state.solver.unifier,
+      program.interfaces,
       core.Origin.Written(node_id: value.id),
       owner_type,
     )? {
       Some(record_fields) => (None, own record_fields.fields)
-      None => return Ok(None)
+      None => return recover_call(mut state, program, env, value, arguments)
     }
-    Some(variant_name) => match find_variants(interface_table, type_definition, arguments: resolved_type_args) {
+    Some(variant_name) => match find_variants(program.interfaces, type_definition, arguments: resolved_type_args) {
       Some(variants) => {
         var matched_variant: Option[(types.VariantIndex, types.Variant)] = None
         for index, written in variants.enumerate() {
@@ -168,7 +167,7 @@ fn prepare_construction(
             Some(field_list) => (Some(index), own field_list)
             None => return Err(
               fail(
-                mut solver.diagnostics,
+                mut state.solver.diagnostics,
                 inference_diagnostics.InferenceDiagnostic.VariantWithoutFields(
                   origin: value.id,
                   variant: variant_name.copy(),
@@ -178,10 +177,10 @@ fn prepare_construction(
           }
           None => return Err(
             fail(
-              mut solver.diagnostics,
+              mut state.solver.diagnostics,
               inference_diagnostics.InferenceDiagnostic.UnknownVariant(
                 origin: value.id,
-                type_value: normalize_known(solver.unifier, interface_table, owner_type),
+                type_value: normalize_known(state.solver.unifier, program.interfaces, owner_type),
                 variant: variant_name.copy(),
               ),
             ),
@@ -190,10 +189,10 @@ fn prepare_construction(
       }
       None => return Err(
         fail(
-          mut solver.diagnostics,
+          mut state.solver.diagnostics,
           inference_diagnostics.InferenceDiagnostic.UnknownVariant(
             origin: value.id,
-            type_value: normalize_known(solver.unifier, interface_table, owner_type),
+            type_value: normalize_known(state.solver.unifier, program.interfaces, owner_type),
             variant: variant_name.copy(),
           ),
         ),
@@ -202,58 +201,103 @@ fn prepare_construction(
   }
   check_opaque_construction(
     package,
-    mut solver.diagnostics,
-    solver.unifier,
-    declaration_table,
-    interface_table,
+    mut state.solver.diagnostics,
+    state.solver.unifier,
+    program.declarations,
+    program.interfaces,
     core.Origin.Written(node_id: value.id),
     type_definition,
     owner_type,
   )?
-  let parameters = fields.map(fn(field) {
-    types.ParameterInfo(
-      name: field.field_name.copy(),
-      mode: if builds_view || field.is_proof { language.Mode.Read } else { language.Mode.Own },
-      type: if builds_view && !field.is_proof {
-        make_view_type(solver.unifier, interface_table, field.type)
+  let owner = match variant {
+    None => inference_diagnostics.Owner.TypeNamed(
+      type_value: types.Type.Declared(definition: type_definition, arguments: []),
+    )
+    Some(name) => inference_diagnostics.Owner.VariantName(name: name.copy())
+  }
+  if arguments.length() > fields.length() {
+    return Err(fail_arity(
+      mut state.solver.diagnostics,
+      inference_diagnostics.CountedCallee.FieldsOf(owner: own owner),
+      value,
+      fields.length(),
+      arguments.length(),
+    ))
+  }
+  let site = if variant is None && is_tuple_type(program.interfaces, type_definition) {
+    FieldSite.TupleConstructionSite(owner: own owner)
+  } else {
+    FieldSite.ConstructionSite(owner: own owner)
+  }
+  let matched = match_fields(
+    mut state.solver.diagnostics,
+    site,
+    fields.map(fn(field) { field.field_name.copy() }),
+    arguments.map(field_entry),
+  )?
+  var initializers: List[CheckedField] = List.with_capacity(fields.length())
+  var order = InferenceOrder()
+  var proofs: List[UInt64] = []
+  let mode = if builds_view { language.Mode.Read } else { language.Mode.Own }
+  for position, field_index in matched.indexes.enumerate() {
+    let expression = arguments[position].value
+    mut initializers.push(CheckedField(index: field_index, initializer: FieldInitializer.Explicit(expression: expression.id)))
+    if fields[field_index].is_proof {
+      mut proofs.push(position)
+    } else {
+      mut order.schedule(position, expression.syntax, fields[field_index].type, mode)
+    }
+  }
+  for index, field in fields.enumerate() {
+    if matched.present[index] {
+      continue
+    }
+    let Some(definition) = program.defaults.find_default(type_definition, variant, field.field_name) else {
+      return Err(fail(
+        mut state.solver.diagnostics,
+        inference_diagnostics.InferenceDiagnostic.MissingField(origin: value.id, field: field.field_name.copy()),
+      ))
+    }
+    mut initializers.push(CheckedField(index, initializer: FieldInitializer.Default(definition)))
+  }
+  for group in [own order.ordinary, own order.late, own order.lambdas, own proofs] {
+    for position in group {
+      let field = fields[matched.indexes[position]]
+      let expected_type = if builds_view && !field.is_proof {
+        make_view_type(state.solver.unifier, program.interfaces, field.type)
       } else {
         field.type.copy()
-      },
-    )
-  })
-  let bare_named = types.Type.Declared(definition: type_definition, arguments: [])
-  let site = match variant {
-    None => if is_tuple_type(interface_table, type_definition) {
-      ArgumentSite.TupleConstructionSite(
-        owner: inference_diagnostics.Owner.TypeNamed(type_value: own bare_named),
-      )
-    } else {
-      ArgumentSite.ConstructionSite(
-        owner: inference_diagnostics.Owner.TypeNamed(type_value: own bare_named),
-      )
+      }
+      let flat_type = flatten_type(
+        mut state.solver,
+        program.interfaces,
+        Cause.Bound(origin: core.Origin.Written(node_id: value.id), of_type: None),
+        expected_type,
+      )?
+      let expression = arguments[position].value
+      if field.is_proof {
+        check_proof_argument(mut state, program, env, expression, field.field_name, flat_type)?
+      } else {
+        check_argument(mut state, program, env, expression, field.field_name, mode, flat_type)?
+      }
     }
-    Some(variant_name) => ArgumentSite.ConstructionSite(
-      owner: inference_diagnostics.Owner.VariantName(name: variant_name.copy()),
-    )
   }
-  Ok(
-    Some(
-      PreparedCall(
-        site: own site,
-        parameters: parameters.copy(),
-        declared: own parameters,
-        flatten_origin: core.Origin.Written(node_id: value.id),
-        receiver: Receiver.NoReceiver,
-        callee: Callee.Constructor(
-          type_definition,
-          variant: variant_index,
-          type_arguments: own resolved_type_args,
-        ),
-        output: if builds_view { types.make_view(owner_type) } else { own owner_type },
-        proof_only_definition: None,
-      ),
-    ),
+  record_node(
+    mut state.tables.nodes,
+    value.id,
+    CheckedKind.Construct(construction: Construction(
+      type_definition,
+      variant: variant_index,
+      type_arguments: own resolved_type_args,
+      fields: own initializers,
+      builds_view,
+    )),
   )
+  if builds_view {
+    Ok(normalize_known(state.solver.unifier, program.interfaces, types.make_view(owner_type)))
+  } else {
+    Ok(own owner_type)
+  }
 }
 
 type UpdateEntry(field_path: List[syntax.Node[syntax.Name]], value: syntax.Node[syntax.Expression])
@@ -331,12 +375,12 @@ fn check_updates(
   let zonked = zonk_type(state.solver.unifier, record_type)
   let match_result = match_fields(
     mut state.solver.diagnostics,
-    ArgumentSite.ConstructionSite(owner: inference_diagnostics.Owner.TypeNamed(type_value: own zonked)),
+    FieldSite.ConstructionSite(owner: inference_diagnostics.Owner.TypeNamed(type_value: own zonked)),
     record_fields.fields.map(fn(field) { field.field_name.copy() }),
-    groups.map(fn(group) { argument_entry(group.argument) }),
+    groups.map(fn(group) { field_entry(group.argument) }),
   )?
   var paths: List[FieldPathEntry] = []
-  for argument_index, parameter_index in match_result.parameter_indexes.enumerate() {
+  for argument_index, parameter_index in match_result.indexes.enumerate() {
     let declared = record_fields.fields[parameter_index]
     let flat_type = flatten_type(
       mut state.solver,
