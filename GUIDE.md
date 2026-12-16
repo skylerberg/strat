@@ -183,7 +183,7 @@ an annotation when needed (`let small: UInt8 = 3`).
 | `Bool` | `true` or `false`; no implicit truthiness |
 | `Character` | Unicode scalar value; tagged literal `Character"é"` |
 | `String` | UTF-8 text; `"${expr}"` interpolation; no `+` operator ([Chapter 6](#strings)) |
-| `Unit` | Single value `Unit`; default return type when `->` is omitted |
+| `Unit` | Single value `Unit`; the return type when `->` is omitted |
 | `Never` | Uninhabited type of diverging expressions (`return`, `break`, `continue`) |
 | `Array[Element, count]` | Fixed-size inline array; literal `[a, b, c]` when an array type is expected |
 
@@ -276,9 +276,9 @@ test "caller with Panic" uses Panic {
 ### Functions and control flow
 
 - A call supplies every argument in parameter order. Arguments evaluate from
-  left to right. Each argument may carry the label of its parameter, as in
-  `resize(image, width: 800, 600)`. Calls through function values do not take
-  argument labels.
+  left to right. A label on an argument is optional and must name the
+  parameter at its position, as in `resize(image, width: 800, 600)`. Calls
+  through function values do not take argument labels.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
@@ -320,6 +320,16 @@ test "functions and control flow" {
   }
   assert seen == [1, 3, 4]
 }
+```
+
+A label that names the parameter at another position is an error:
+
+```text
+main.strat:6:12: error[types.argument_label_mismatch]: expected argument for parameter `name`, found label `punctuation`
+  |   greeting(punctuation: "!", name: "Ada")
+  |            ^^^^^^^^^^^
+
+1 error
 ```
 
 ### Comments
@@ -517,21 +527,22 @@ test "moving out of places and scrutinees" {
 
 ### Records and tuple types
 
-A *record* has unordered named fields. Construct it with field labels in any
-order (or bare variable shorthand `Rectangle(width, height)`), update fields
-non-destructively with `with`, attach field defaults or type constants, and
-destructure by name with `let (x, y) = point`. A single-field record accepts a
-positional argument (`UserId(7)`) and creates a distinct newtype. Construction
-evaluates supplied fields in source order, then omitted fields in declaration
-order. A field default uses names and generic parameters in scope at its
-declaration; it cannot refer to sibling fields or require capabilities, and
-the caller pays its evaluation cost.
+A *record* has named fields. A construction supplies every field exactly once,
+labeled, in any order. It evaluates the field values in source order. A bare
+variable named after a field is shorthand for `name: name`, as in
+`Rectangle(width, height)`. A record with one field is a newtype: its
+construction may leave the value unlabeled, as in `UserId(7)`. `with` updates
+fields non-destructively. `let (x, y) = point` destructures by name. A type
+constant such as `Config.quiet` names one value of its type. The trait
+`Default` gives a type a default value, `T.default()`, derived or written by
+hand. `with` adjusts that value: `Config.default() with (verbose: true)`.
 
-A *tuple type* (`tuple type`) fixes field order, has no field defaults,
-constructs in field order with optional matching field labels like a function
-call, and destructures positionally without parentheses after `let`, `var`, or
-`for`. Using another field's name in the wrong position (`let end, start = span`)
-is a compile error. Map entries, `enumerate`, and `zip` yield tuple types.
+A *tuple type* (`tuple type`) fixes the order of its fields. It constructs
+like a call: it takes every field in declaration order, and a label is
+optional and must name the field at its position. It destructures positionally
+without parentheses after `let`, `var`, or `for`. A binding named after
+another field at the wrong position (`let end, start = span`) is a compile
+error. Map entries, `enumerate`, and `zip` yield tuple types.
 
 ### Type invariants
 
@@ -549,10 +560,16 @@ have no run-time cost.
 type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
-type Config(retries: UInt64 = 3, verbose: Bool = false)
+type Config(retries: UInt64, verbose: Bool)
   derives Equal
 
-let Config.quiet: Config = Config(retries: 0)
+impl Default for Config {
+  fn default() -> Config {
+    Config(retries: 3, verbose: false)
+  }
+}
+
+let Config.quiet: Config = Config(retries: 0, verbose: false)
 
 type UserId(number: UInt64)
   derives Equal
@@ -578,8 +595,9 @@ fn width(span: Span) -> UInt64 {
 
 test "records, tuple types, and invariants" {
   let frame = Rectangle(width: 30, height: 50)
-  assert (frame with (width: 60)) == Rectangle(width: 60, height: 50)
-  assert Config.quiet == Config(retries: 0, verbose: false)
+  assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
+  assert (Config.default() with (verbose: true)) == Config(retries: 3, verbose: true)
+  assert Config.quiet.retries == 0
   assert UserId(7) == UserId(number: 7)
   assert width(Span(2, 7)) == 5
   assert Percent.new(30).map(fn(p) { p.complement().value }) == Some(70)
@@ -1250,8 +1268,8 @@ LoadedDie`) or a user-defined `capability`. Capability declarations omit bodies
 and `self`; implementations add `self` or `mut self`. Inside an implementation
 that declares `uses Cap`, calling `Cap.method(...)` delegates to the next outer
 provider (narrowing, like `files.FilesWithin`). Capability methods return once
-and cannot retain views. Only standard capabilities have runtime defaults;
-custom capabilities are provided in `main` or tests.
+and cannot retain views. `main` receives runtime implementations of standard
+capabilities only. A custom capability is provided in `main` or in a test.
 
 ```strat
 capability Inventory {
@@ -1667,6 +1685,17 @@ test "traits and conditional impl" {
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
 manually implemented). `derives` requires every field's type to implement the
 trait.
+
+A derived `Default` gives every field `Default.default()`. A type implements
+`Default` by hand when its default value differs from the default values of
+its fields, as `Config` does in [Chapter 3](#records-and-tuple-types). A
+caller adjusts the default value with `with`, as in
+`Config.default() with (retries: 5)`.
+
+A derived `serialization.Deserialize` reads every field. A missing key of an
+`Option` field reads as `None`, and a missing key of any other field is an
+error. `Default`, `binary.Decodable`, and `Deserialize` construct a value, so
+a type with a `proof` field cannot derive them.
 
 `standard.binary` encodes a record by concatenating its fields in declaration
 order. A sum starts with the zero-based index of its variant. The encoder
@@ -2233,7 +2262,7 @@ test "cost bounds" {
   runtime values). Subsequent `proof` blocks and loop invariants in the same
   scope can read them. Runtime code cannot.
 - **`proof` fields**: erased fields on records and sum-type variants (for
-  example `type Counter(value: Int64, proof steps: Integer = 0)`). They occupy
+  example `type Counter(value: Int64, proof steps: Integer)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
   `Ordered`, `Serialize`, and `Encodable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
@@ -2245,7 +2274,7 @@ test "cost bounds" {
   functions).
 
 ```strat
-type TrackedCount(value: UInt64, proof steps: Integer = 0)
+type TrackedCount(value: UInt64, proof steps: Integer)
   invariant steps == value
   derives Equal, Hash
 
