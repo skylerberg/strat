@@ -993,7 +993,7 @@ fn first_power_of_two_above(limit: UInt64) -> UInt64
 fn sum_popped(items: own List[UInt64]) -> UInt64 {
   var remaining = own items
   var total: UInt64 = 0
-  while mut remaining.pop() is Some(value)
+  while mut remaining.try_pop() is Some(value)
     decreases remaining.length()
   {
     total = total.saturating_add(value)
@@ -1450,7 +1450,7 @@ test "lists" {
   var numbers = [5, 3, 8]
   mut numbers.push(1)
   mut numbers.insert_at(0, item: 9)
-  assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == Some(1)
+  assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
   assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
   assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
   assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
