@@ -7,11 +7,7 @@ use prover.lowering
 use standard.binary
 use standard.cryptography
 use standard.sqlite
-use support.path
 use type_checker.core
-use type_checker.core_walk
-use type_checker.infer
-use type_checker.types
 use type_checker.interface
 use type_checker.names
 use type_checker.instantiation
@@ -54,6 +50,8 @@ public opaque type UncheckedDefinitions(
   stored_count: UInt64,
   target_count: UInt64,
   instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
+  dependencies: Map[names.DefinitionId, BodyDependencies],
+  pattern_constants: Map[names.DefinitionId, Set[names.DefinitionId]],
   keeps_core: Bool,
 )
 
@@ -173,7 +171,7 @@ fn load_core_for_definitions(
   Ok(Unit)
 }
 
-fn collect_mir_graph_builtins(collector: mut BuiltinTypeCollector, graph: mir.Graph) {
+fn collect_graph_types(collector: mut TypeReferences, graph: mir.Graph) {
   for body in graph.bodies {
     for local in body.locals {
       mut collector.collect_type(local.local_type)
@@ -181,58 +179,12 @@ fn collect_mir_graph_builtins(collector: mut BuiltinTypeCollector, graph: mir.Gr
   }
 }
 
-fn collect_mir_code_builtins(collector: mut BuiltinTypeCollector, code: mir.Code) {
+fn collect_code_types(collector: mut TypeReferences, code: mir.Code) {
   if code.graph is Some(graph) {
-    collect_mir_graph_builtins(mut collector, graph)
+    collect_graph_types(mut collector, graph)
   }
   for evaluated in code.evaluated_asserts {
-    collect_mir_graph_builtins(mut collector, evaluated.graph)
-  }
-}
-
-fn collect_core_builtins(
-  collector: mut BuiltinTypeCollector,
-  body_part: Option[view core.BodyPart],
-  contract_part: Option[view core.ContractPart],
-) {
-  if body_part is Some(part) {
-    for type_use in call_edges.list_body_part_type_uses(part) {
-      mut collector.collect_type(type_use.type_value)
-    }
-  }
-  if contract_part is Some(part) {
-    for type_use in call_edges.list_contract_part_type_uses(part) {
-      mut collector.collect_type(type_use.type_value)
-    }
-  }
-}
-
-fn encode_referencing[Value: binary.Encodable](
-  value: Value,
-  declaration_table: names.DeclarationTable,
-  referenced: mut Set[names.DefinitionId],
-) -> List[UInt8] {
-  let encoded = database.encode(value)
-  for target_def in encoded.referenced_definitions {
-    if declaration_table.is_declared(target_def) || names.find_builtin_type(target_def) is Some(_) {
-      mut referenced.insert(target_def)
-    }
-  }
-  own encoded.bytes
-}
-
-type MethodLookups(declarations: view names.DeclarationTable, methods: List[names.DefinitionId])
-
-impl core_walk.Visitor for MethodLookups {
-  fn visit_callee(mut self, callee: core.Callee, origin: core.Origin) {
-    if callee.target is TraitMethod(method, self_type, ..)
-      && interface.find_head(types.strip_view(self_type)) is Some(receiver)
-      && self.declarations.find_path(receiver) is Some(owner)
-      && self.declarations.find_path(method) is Some(Method(name, ..))
-    {
-      let target_id = names.make_definition_id(path.ItemPath.Method(own owner, own name))
-      mut self.methods.push(target_id)
-    }
+    collect_graph_types(mut collector, evaluated.graph)
   }
 }
 
@@ -243,7 +195,7 @@ fn persist_mir_entries(
   interface_table: interface.InterfaceTable,
   member_table: names.MemberTable,
   mir_table: mir.MirTable,
-  inferences: infer.InferenceTable,
+  dependencies: own Map[names.DefinitionId, BodyDependencies],
   core_table: Option[view core.CoreTable],
   definition_ids: List[names.DefinitionId],
   disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
@@ -260,6 +212,7 @@ fn persist_mir_entries(
   }
   report_progress(Progress.Activity(text: "storing MIR"))
   var encoded_evaluations = own evaluations
+  var body_inputs = own dependencies
   var ownership_failures: List[database.PackageDeclaration] = []
   var mir_writes: List[database.MirWrite] = List.with_capacity(definition_ids.length())
 
@@ -287,18 +240,13 @@ fn persist_mir_entries(
       None => None
     }
 
-    var referenced: Set[names.DefinitionId] = Set.with_capacity(8)
-    let mir_bytes = Some(encode_referencing(
-      StoredGraphMirView(body_part: body_part, default_graphs: default_graphs),
-      declaration_table,
-      mut referenced,
-    ))
+    let mir_bytes = Some(binary.encode(StoredGraphMirView(body_part: body_part, default_graphs: default_graphs)))
     let core_body_bytes = match core_body_part {
-      Some(part) => Some(encode_referencing(part, declaration_table, mut referenced))
+      Some(part) => Some(binary.encode(part))
       None => None
     }
     let contract_bytes = match contract_part {
-      Some(part) => Some(encode_referencing(part, declaration_table, mut referenced))
+      Some(part) => Some(binary.encode(part))
       None => None
     }
     let disjoint_pairs_bytes = if !pairs.is_empty() {
@@ -317,25 +265,20 @@ fn persist_mir_entries(
     hash_component(mut hasher, component: disjoint_pairs_bytes)
     let digest = own hasher.finish()
     let mir_hash = digest[..].copy()
-    var builtin_collector = BuiltinTypeCollector.new()
+    let inputs = mut body_inputs.take(definition_id).expect("missing inferred dependencies")
+    var references = own inputs.references
     if body_part is Some(Body(code) | Initializer(code)) {
-      collect_mir_code_builtins(mut builtin_collector, code)
+      collect_code_types(mut references, code)
     }
     if default_graphs is Some(defaults) {
       for field_default in defaults {
-        collect_mir_code_builtins(mut builtin_collector, field_default.value)
+        collect_code_types(mut references, field_default.value)
       }
     }
-    collect_core_builtins(mut builtin_collector, body_part: core_body_part, contract_part: contract_part)
-    builtin_collector.add_to_targets(mut referenced)
-
-    var lookups = MethodLookups(declarations: declaration_table, methods: [])
-    core_walk.walk_definition(mut lookups, inferences.read_checked(definition_id).form)
     let evaluated_calls = match evaluation_dependencies.get(definition_id) {
       Some(targets) => targets.map(fn(target) { target })
       None => []
     }
-    mut referenced.remove(definition_id)
     let run_sites_hash = match core_body_part {
       Some(part) => Some(hash_run_sites(part))
       None => None
@@ -358,8 +301,14 @@ fn persist_mir_entries(
           Method => lowering.is_structural_trait_method(interface_table, declaration_table, member_table, definition_id)
           _ => true
         },
-        references: referenced.map(fn(target) { target }),
-        method_lookups: own lookups.methods,
+        references: references.definitions.filter_map(fn(target) {
+          if target != definition_id && (declaration_table.is_declared(target) || names.find_builtin_type(target) is Some(_)) {
+            Some(target)
+          } else {
+            None
+          }
+        }),
+        method_lookups: own inputs.method_lookups,
         own evaluated_calls,
       ),
     )
@@ -454,7 +403,8 @@ public fn lower_and_check(
   var evaluations = Evaluations(system, outcomes: [:])
   let evaluation_dependencies = if frontend.diagnostics.is_empty() {
     match evaluate_and_check_patterns(
-      mut frontend, mut mir_table, core_table, unchecked_ids, mut store, session, mut evaluations,
+      mut frontend, mut mir_table, core_table, unchecked_ids, own unchecked_definitions.pattern_constants,
+      mut store, session, mut evaluations,
       mut reported, mut failed, report_progress,
     ) {
       Ok(dependencies) => own dependencies
@@ -470,7 +420,7 @@ public fn lower_and_check(
     frontend.interface_table,
     frontend.member_table,
     mir_table,
-    frontend.inferences,
+    dependencies: own unchecked_definitions.dependencies,
     core_table: if keeps_core { Some(core_table) } else { None },
     definition_ids: unchecked_ids,
     failed: failed,
