@@ -164,9 +164,9 @@ That inverted guard suppresses the `copy()` advice in `strat/type_checker/infere
 
 ### Prover diagnostic notes, cross-file clauses, and withheld callees
 
-Three diagnostic fields are partially wired but dropped before rendering in `strat/prover/diagnostics/describe.strat`:
+Three parts of a prover diagnostic are missing from what `strat/prover/diagnostics/describe.strat` renders:
 
-- `describe.strat` discards `cited` and always emits `notes: []`; `verify_bitvector_assertion` in `strat/prover/lowering/verify.strat` also omits `cited` for assertions inside law proofs.
+- `describe.strat` gives a prover diagnostic no note. A call's `requires` that may not hold has no note at the clause, and a failing bit-vector assertion in a law's proof has no note at the assertion in its impl's diagnostic.
 - `describe.strat` does not receive `FileTable`, so it cannot format the file path and line number of a callee's clause in another file.
 - `lower.strat` hardcodes `withheld: [:]`, so `describe_withheld` never names a non-returning callee whose contract was withheld from a specification.
 
