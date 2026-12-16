@@ -275,15 +275,14 @@ test "caller with Panic" uses Panic {
 
 ### Functions and control flow
 
-- Arguments are passed positionally, then by parameter label in any order,
-  evaluated left to right. Parameters may declare defaults; a label skips
-  earlier defaulted parameters (`connect(host, secure: false)`).
-- Each call evaluates omitted arguments in parameter order after the supplied
-  arguments. Each construction evaluates omitted fields in declaration order.
-  A default uses names and generic parameters in scope at its declaration.
-  It cannot refer to sibling parameters or fields or require capabilities.
-  The caller pays the cost of evaluating each default. A read-only parameter
-  can borrow a named constant without copying it.
+- A call supplies every argument in parameter order. Arguments evaluate from
+  left to right. Each argument may carry the label of its parameter, as in
+  `resize(image, width: 800, 600)`. Calls through function values take
+  positional arguments because function types omit parameter names.
+- A construction evaluates supplied fields in source order, then omitted
+  fields in declaration order. A field default uses names and generic
+  parameters in scope at its declaration. It cannot refer to sibling fields
+  or require capabilities. The caller pays its evaluation cost.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
@@ -295,7 +294,7 @@ test "caller with Panic" uses Panic {
 - `match` must be exhaustive (`_` is the wildcard).
 
 ```strat
-fn greeting(name: String, punctuation: String = "!") -> String {
+fn greeting(name: String, punctuation: String) -> String {
   "Hello, ${name}${punctuation}"
 }
 
@@ -309,7 +308,7 @@ fn describe_count(count: UInt64) -> String {
 }
 
 test "functions and control flow" {
-  assert greeting("Ada") == "Hello, Ada!"
+  assert greeting("Ada", "!") == "Hello, Ada!"
   assert greeting("Ada", punctuation: "?") == "Hello, Ada?"
   assert describe_count(5) == "a few"
   var count = 0
@@ -1202,7 +1201,7 @@ fn stamp(message: String) -> String
 
 test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
-  var screen = console.CapturedConsole.new()
+  var screen = console.CapturedConsole.new(input: [])
   let size = provide mut disk, mut screen {
     archive("notes.txt")
   }
@@ -1603,8 +1602,7 @@ test "generics" {
 ### Traits, `impl`, and coherence
 
 - A `trait` declares required methods and optional *provided* methods (with
-  bodies that an `impl` may override). Only non-overridable provided methods
-  may declare default parameter values.
+  bodies that an `impl` may override).
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
 - **Orphan / coherence rules:** an `impl` must live in the module of the
@@ -1727,9 +1725,15 @@ impl core.Add[Cents] for Cents {
 
 test "deriving and custom operators" {
   let account = Account(owner: "Ada", balance: 10)
-  let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
+  let decoded: Result[Account, json.Error] = json.decode(
+    json.encode(account, names: serialization.Names.AsWritten),
+    names: serialization.Names.AsWritten,
+  )
   assert decoded == Ok(own account)
-  let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
+  let overdrawn: Result[Account, json.Error] = json.decode(
+    """{"owner": "Ada", "balance": -5}""",
+    names: serialization.Names.AsWritten,
+  )
   assert overdrawn.is_err()
   assert Cents(250) + Cents(100) == Cents(350) && Cents(1) < Cents(2)
 }
@@ -1952,7 +1956,7 @@ fn parity_check() -> fn(Int64) -> Bool {
 }
 
 test "lambdas, capability parameters, and callback contracts" {
-  var screen = console.CapturedConsole.new()
+  var screen = console.CapturedConsole.new(input: [])
   provide mut screen {
     visit_all(["a", "b"], visit: fn(name) { Console.print_line(name) })
   }
@@ -2009,7 +2013,7 @@ fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
 fn produce_and_consume() -> List[Int64]
   uses Tasks, RunForever
 {
-  let channel: tasks.Channel[Int64] = tasks.Channel.new()
+  let channel: tasks.Channel[Int64] = tasks.Channel.new(capacity: 0)
   concurrent {
     {
       for number in 1..=3 {
