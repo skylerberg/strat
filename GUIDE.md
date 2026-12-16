@@ -536,10 +536,15 @@ construction, and destructures positionally without parentheses after `let`,
 
 ### Type invariants
 
-An `invariant` on a type is proven at every construction and `with` update,
-assumed on every received value, and carries zero run-time cost. Combined with
-`public opaque` ([Chapter 6](#visibility)), invariants make invalid states
-unrepresentable:
+The compiler proves a type's `invariant` at construction and after each
+assignment. A later assignment cannot repair a violation. To change related
+fields together, use a single `with` update. The compiler checks the resulting
+value once. A call that takes several `mut` arguments also commits all its
+outputs together. When a mutable borrow ends, the enclosing value must
+satisfy its invariant.
+
+The compiler assumes the invariant on every received value. These proofs
+have no run-time cost.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
@@ -2257,9 +2262,8 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
     invariant count.steps == start + added
     decreases limit - count.value
   {
-    count.value += 1
+    count = TrackedCount(value: count.value + 1, steps: count.steps + 1)
     proof {
-      count.steps += 1
       added += 1
     }
   }
