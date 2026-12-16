@@ -30,7 +30,6 @@ public type DatabaseProofOutcome =
 type StoredProof(
   holes: List[ir.Hole],
   relied_on: List[names.DefinitionId],
-  proven_comparisons: List[size_change.Comparison],
 )
   derives Equal, binary.Encodable, binary.Decodable
 
@@ -66,7 +65,7 @@ fn locate_stored_proof(
   Some(ProofNode(own holes, own relied_on))
 }
 
-fn load_stored_proofs(
+fn select_unproved(
   store: mut database.Store,
   session: DatabaseSession,
   symbol_table: mut names.SymbolTable,
@@ -77,10 +76,18 @@ fn load_stored_proofs(
   impl_table: mut names.ImplTable,
   definition_ids: List[names.DefinitionId],
   proof_graph: mut ProofGraph,
-  stored_comparisons: mut Map[names.DefinitionId, List[size_change.Comparison]],
-) -> Result[Set[names.DefinitionId], sqlite.Error]
+  needs_reliance: Bool,
+) -> Result[List[names.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
+  if !needs_reliance {
+    let pending = mut store.list_pending_proofs(session.checked_package_ids)?
+    var missing: Set[names.DefinitionId] = Set.with_capacity(pending.length())
+    for entry in pending {
+      mut missing.insert(entry.definition_id)
+    }
+    return Ok(definition_ids.filter(fn(id) { missing.contains(id) }))
+  }
   let requested = definition_ids.filter_map(fn(definition_id) {
     let package_id = session.find_declaration_package_id(declaration_table, definition_id)?
     Some(database.PackageDeclaration(package_id, definition_id))
@@ -124,13 +131,10 @@ fn load_stored_proofs(
     let definition_id, decoded = own stored_proof
     if locate_stored_proof(file_table, declaration_table, decoded.holes, own decoded.relied_on) is Some(proof_node) {
       mut proof_graph.nodes.insert(definition_id, own proof_node)
-      if !decoded.proven_comparisons.is_empty() {
-        mut stored_comparisons.insert(definition_id, own decoded.proven_comparisons)
-      }
       mut loaded_ids.insert(definition_id)
     }
   }
-  Ok(own loaded_ids)
+  Ok(definition_ids.filter(fn(id) { !loaded_ids.contains(id) }))
 }
 
 fn collect_in_memory_core_seeds(
@@ -543,7 +547,9 @@ fn list_evaluated_definitions(evaluations: List[ir.Evaluation]) -> Set[names.Def
   evaluated
 }
 
-fn list_inherited_sources(member_table: names.MemberTable, node: names.DefinitionId) -> List[names.DefinitionId] {
+fn list_inherited_sources(member_table: names.MemberTable, node: names.DefinitionId) -> List[names.DefinitionId]
+  cost time O(1)
+{
   match member_table.find_inherited_method(node) {
     Some(inherited) => [inherited.impl_definition, inherited.trait_method]
     None => []
@@ -606,29 +612,8 @@ fn list_declared_closure_roots(
   }
 }
 
-fn list_call_graph_edges(
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  graph: reachable.DependencyGraph,
-  aborting_definitions: Set[names.DefinitionId],
-  node_index: UInt64,
-  node_id: names.DefinitionId,
-) -> List[database.DependencyEdge]
-  uses RunForever
-{
-  var edges: List[database.DependencyEdge] = []
-  for target_id in list_declared_successors(declaration_table, member_table, graph.nodes, graph.references, start_index: node_index) {
-    mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.reference()))
-  }
-  if graph.nodes.get(node_index) is Some(node) && !aborting_definitions.contains(node) {
-    for target_id in list_declared_successors(declaration_table, member_table, graph.nodes, graph.runs, start_index: node_index) {
-      mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.non_aborting_run()))
-    }
-  }
-  edges.filter(fn(edge) { edge.target_id != node_id })
-}
-
-fn build_proof_dependency_edges(
+fn make_proof_write(
+  package_id: UInt64,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   graph: reachable.DependencyGraph,
@@ -637,12 +622,13 @@ fn build_proof_dependency_edges(
   evaluated_definitions: Set[names.DefinitionId],
   aborting_definitions: Set[names.DefinitionId],
   entry: ProvedDefinition,
-) -> List[database.DependencyEdge]
+) -> database.ProofWrite
   uses Panic, RunForever
 {
   var contract_targets: Set[names.DefinitionId] = Set.with_capacity(entry.relied_on.length() + 8)
   var body_targets: Set[names.DefinitionId] = Set.with_capacity(8)
-  var reference_closure_roots: Set[UInt64] = Set.with_capacity(8)
+  var evaluation_indices: Set[UInt64] = []
+  var cost_roots: List[names.DefinitionId] = []
   var non_aborting_closure_roots: Set[UInt64] = Set.with_capacity(8)
 
   for relied in entry.relied_on {
@@ -664,11 +650,13 @@ fn build_proof_dependency_edges(
         mut non_aborting_closure_roots.insert(callee_index)
       }
     }
-    if evaluated_definitions.contains(entry.definition_id) || entry.has_cost_clauses {
-      if graph.references.get(node_index) is Some(references) {
+    if graph.references.get(node_index) is Some(references) {
+      if evaluated_definitions.contains(entry.definition_id) {
         for reference_index in references {
-          mut reference_closure_roots.insert(reference_index)
+          mut evaluation_indices.insert(reference_index)
         }
+      } else if entry.has_cost_clauses {
+        cost_roots = list_declared_successors(declaration_table, member_table, graph.nodes, graph.references, start_index: node_index)
       }
     }
   }
@@ -708,41 +696,38 @@ fn build_proof_dependency_edges(
     }
     if evaluated_definitions.contains(target) {
       match graph.node_indices.get(target) {
-        Some(target_index) => mut reference_closure_roots.insert(target_index)
+        Some(target_index) => mut evaluation_indices.insert(target_index)
         None => mut body_targets.insert(target)
       }
     }
   }
 
-  var edges: List[database.DependencyEdge] = List.with_capacity(
-    contract_targets.length() + entry.holes.length() + body_targets.length(),
-  )
-  for target in contract_targets {
-    if declaration_table.is_declared(target) {
-      mut edges.push(database.DependencyEdge(target_id: target, depth: database.DependencyDepth.contract()))
-    }
-  }
   for hole in entry.holes {
-    if declaration_table.is_declared(hole.definition_id) {
-      mut edges.push(database.DependencyEdge(target_id: hole.definition_id, depth: database.DependencyDepth.contract()))
-    }
+    mut contract_targets.insert(hole.definition_id)
   }
-  for target in body_targets {
-    if declaration_table.is_declared(target) {
-      mut edges.push(database.DependencyEdge(target_id: target, depth: database.DependencyDepth.body()))
-    }
+  var evaluation_roots: List[names.DefinitionId] = []
+  for root_index in evaluation_indices {
+    mut evaluation_roots.append(list_declared_closure_roots(declaration_table, member_table, graph.nodes, graph.references, root_index))
   }
-  for root_index in reference_closure_roots {
-    for target_id in list_declared_closure_roots(declaration_table, member_table, graph.nodes, graph.references, root_index) {
-      mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.reference_closure()))
-    }
-  }
+  var non_aborting_roots: List[names.DefinitionId] = []
   for root_index in non_aborting_closure_roots {
-    for target_id in list_declared_closure_roots(declaration_table, member_table, graph.nodes, graph.runs, root_index) {
-      mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.non_aborting_closure()))
-    }
+    mut non_aborting_roots.append(list_declared_closure_roots(declaration_table, member_table, graph.nodes, graph.runs, root_index))
   }
-  edges.filter(fn(edge) { edge.target_id != entry.definition_id })
+  database.ProofWrite(
+    package_id,
+    definition_id: entry.definition_id,
+    proof_bytes: binary.encode(StoredProof(holes: entry.holes.copy(), relied_on: entry.relied_on.copy())),
+    comparisons: if entry.proven_comparisons.is_empty() { None } else { Some(binary.encode(entry.proven_comparisons)) },
+    contracts: contract_targets.filter_map(fn(target) {
+      if target != entry.definition_id && declaration_table.is_declared(target) { Some(target) } else { None }
+    }),
+    bodies: body_targets.filter_map(fn(target) {
+      if target != entry.definition_id && declaration_table.is_declared(target) { Some(target) } else { None }
+    }),
+    cost_roots: cost_roots.filter(fn(target) { target != entry.definition_id }),
+    evaluation_roots: evaluation_roots.filter(fn(target) { target != entry.definition_id }),
+    non_aborting_roots: non_aborting_roots.filter(fn(target) { target != entry.definition_id }),
+  )
 }
 
 fn persist_passing_proofs(
@@ -762,7 +747,6 @@ fn persist_passing_proofs(
   let evaluated_definitions = list_evaluated_definitions(evaluations)
 
   var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
-  var proved_ids: Set[names.DefinitionId] = Set.with_capacity(definitions.length())
 
   for entry in definitions {
     if !entry.passed {
@@ -771,11 +755,8 @@ fn persist_passing_proofs(
     let Some(package_id) = session.find_declaration_package_id(declaration_table, entry.definition_id) else {
       Panic.crash("Proof database: ${entry.definition_id} has no package in the code database")
     }
-    mut proved_ids.insert(entry.definition_id)
-    let encoded_proof = binary.encode(
-      StoredProof(holes: entry.holes.copy(), relied_on: entry.relied_on.copy(), proven_comparisons: entry.proven_comparisons.copy()),
-    )
-    var edges = build_proof_dependency_edges(
+    mut proof_writes.push(make_proof_write(
+      package_id,
       declaration_table,
       member_table,
       graph,
@@ -784,34 +765,28 @@ fn persist_passing_proofs(
       evaluated_definitions,
       aborting_definitions,
       entry,
-    )
-    if graph.node_indices.get(entry.definition_id) is Some(node_index) {
-      mut edges.append(list_call_graph_edges(declaration_table, member_table, graph, aborting_definitions, node_index, node_id: entry.definition_id))
-    }
-    mut proof_writes.push(
-      database.ProofWrite(
-        package_id,
-        definition_id: entry.definition_id,
-        proof_bytes: own encoded_proof,
-        dependencies: own edges,
-      ),
-    )
+    ))
   }
 
-  var call_graph_dependencies: List[database.DeclarationDependencies] = List.with_capacity(graph.nodes.length())
+  var call_graph_dependencies: List[database.CallGraphWrite] = List.with_capacity(graph.nodes.length())
   for node_index, node in graph.nodes.enumerate() {
-    if !proved_ids.contains(node) {
-      if session.find_declaration_package_id(declaration_table, node) is Some(package_id) {
-        let edges = list_call_graph_edges(declaration_table, member_table, graph, aborting_definitions, node_index, node_id: node)
-        if !edges.is_empty() {
-          mut call_graph_dependencies.push(
-            database.DeclarationDependencies(package_id, definition_id: node, own edges),
-          )
-        }
+    if session.find_declaration_package_id(declaration_table, node) is Some(package_id) {
+      let references = list_declared_successors(declaration_table, member_table, graph.nodes, graph.references, start_index: node_index)
+      let runs = if aborting_definitions.contains(node) {
+        []
+      } else {
+        list_declared_successors(declaration_table, member_table, graph.nodes, graph.runs, start_index: node_index)
+      }
+      if !references.is_empty() || !runs.is_empty() {
+        mut call_graph_dependencies.push(database.CallGraphWrite(
+          package_id,
+          definition_id: node,
+          references: references.filter(fn(target) { target != node }),
+          non_aborting_calls: runs.filter(fn(target) { target != node }),
+        ))
       }
     }
   }
-
   mut store.write_proof(proof_writes, call_graph_dependencies)
 }
 
@@ -831,13 +806,13 @@ public fn prove(
   session: DatabaseSession,
   definition_ids: List[names.DefinitionId],
   report_progress: (fn(Progress) uses generic Granted),
+  needs_reliance: Bool = false,
 ) -> DatabaseProofOutcome
   uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
 {
   var proof_graph = ProofGraph.default()
-  var stored_comparisons: Map[names.DefinitionId, List[size_change.Comparison]] = [:]
-  report_progress(Progress.Activity(text: "loading proofs"))
-  let loaded_ids = match load_stored_proofs(
+  report_progress(Progress.Activity(text: "selecting proofs"))
+  let unproved_ids = match select_unproved(
     mut store,
     session,
     mut symbol_table,
@@ -848,13 +823,12 @@ public fn prove(
     mut impl_table,
     definition_ids,
     mut proof_graph,
-    mut stored_comparisons,
+    needs_reliance,
   ) {
-    Ok(loaded) => own loaded
+    Ok(pending) => own pending
     Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
   }
 
-  let unproved_ids: List[names.DefinitionId] = definition_ids.filter(fn(definition_id) { !loaded_ids.contains(definition_id) })
   let proof_computed = unproved_ids.length()
   let proof_loaded = definition_ids.length() - proof_computed
   if unproved_ids.is_empty() {
@@ -886,18 +860,52 @@ public fn prove(
     Ok(value) => own value
     Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
   }
-  let prover_result = run_prover_pass(
+  let analysis = prepare_proof_analysis(
     interface_table,
     file_table,
     declaration_table,
     member_table,
     default_table,
     mir_table,
-    own proof_closure,
-    ghost_programs: [:],
+    closure: proof_closure,
     definition_ids: unproved_ids,
+    report_progress: report_progress,
+    ghost_programs: [:],
+  )
+  let inputs = analysis.termination.comparison_inputs()
+  var required: Set[names.DefinitionId] = Set.with_capacity(inputs.length())
+  for id in inputs {
+    mut required.insert(id)
+  }
+  for id in unproved_ids {
+    mut required.remove(id)
+  }
+  var peers: List[database.PackageDeclaration] = []
+  if !required.is_empty() {
+    for definition_id in definition_ids {
+      if required.contains(definition_id) {
+        if session.find_declaration_package_id(declaration_table, definition_id) is Some(package_id) {
+          mut peers.push(database.PackageDeclaration(package_id, definition_id))
+        }
+      }
+    }
+  }
+  var stored_comparisons: Map[names.DefinitionId, List[size_change.Comparison]] = [:]
+  let comparisons = match mut store.list_comparisons(peers) {
+    Ok(rows) => own rows
+    Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
+  }
+  for entry in comparisons {
+    let Ok(decoded) = binary.decode[List[size_change.Comparison]](entry.blob) else {
+      return DatabaseProofOutcome.ProofStoreError(database.corrupt_row_error("Invalid termination comparisons"))
+    }
+    mut stored_comparisons.insert(entry.definition_id, own decoded)
+  }
+  let prover_result = run_prover_pass(
+    own analysis,
     stored_comparisons: own stored_comparisons,
     proof_graph: mut proof_graph,
+    needs_reliance: needs_reliance,
     report_progress: fn(progress) {
       report_progress(attach_stage_stored(progress, stage_activity: "proving", stored_count: proof_loaded))
     },
@@ -914,8 +922,8 @@ public fn prove(
     declaration_table,
     member_table,
     output.definitions,
-    output.graph,
-    output.evaluations,
+    proof_closure.graph,
+    proof_closure.evaluations,
   ) is Err(error) {
     return DatabaseProofOutcome.ProofStoreError(own error)
   }

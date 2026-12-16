@@ -132,11 +132,15 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
+The compiler evaluates the initializer and emits the value as static data.
+No constant initializer runs at program startup.
+
 Initializers can use control flow, local bindings and lambdas. They must
-terminate without capabilities. The resulting value cannot contain a
-function, a handle or shared mutable state. A constant cannot depend on
-itself. `strat check` evaluates constants for proofs. A value that depends
-on the runtime hash seed is initialized at program startup.
+terminate without capabilities and finish within the evaluation step limit.
+A constant can contain a named function. It cannot contain a lambda, a
+handle or shared mutable state. A constant cannot depend on itself or on
+the runtime hash seed. Use a sorted collection for a constant lookup table
+or build a hash table explicitly at runtime.
 
 Array lengths and other type-level counts are needed before function bodies
 are checked. They can use `UInt64` constants computed from integer literals,
@@ -532,10 +536,15 @@ construction, and destructures positionally without parentheses after `let`,
 
 ### Type invariants
 
-An `invariant` on a type is proven at every construction and `with` update,
-assumed on every received value, and carries zero run-time cost. Combined with
-`public opaque` ([Chapter 6](#visibility)), invariants make invalid states
-unrepresentable:
+The compiler proves a type's `invariant` at construction and after each
+assignment. A later assignment cannot repair a violation. To change related
+fields together, use a single `with` update. The compiler checks the resulting
+value once. A call that takes several `mut` arguments also commits all its
+outputs together. When a mutable borrow ends, the enclosing value must
+satisfy its invariant.
+
+The compiler assumes the invariant on every received value. These proofs
+have no run-time cost.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
@@ -612,6 +621,37 @@ test "methods" {
   assert frame.width == 50 && Rectangle.square(10).area() == 100
 }
 ```
+
+### Named refinements
+
+A declaration of the form `type T: U` gives a name to values of `U` that
+satisfy the invariants of `T`. The two types share a runtime representation.
+A refinement can build on another refinement. It inherits all the invariants
+of its base. A declaration without a new invariant can name a variant union.
+
+```text
+type Positive: Int64
+  invariant self > 0
+
+type NonEmpty[T]: List[T]
+  invariant !self.is_empty()
+
+fn first(items: NonEmpty[Int64]) -> Int64 { items[0] }
+
+fn first_or_zero(items: List[Int64]) -> Int64 {
+  if items.is_empty() { return 0 }
+  first(items)
+}
+```
+
+The call to `first` requires proof that `items` is nonempty. The early
+return establishes that fact. Inside `first`, the invariant proves the
+index is in bounds. An annotated binding or a return type can require
+the same proof. A failed invariant is an error even with `uses Panic`.
+
+A refined value can widen to its base. A `mut` argument requires the
+exact type. To update a refinement, assign a replacement that satisfies
+its invariants. The compiler rejects writes through a widened receiver.
 
 ### Sum types, recursive types, `Option`, and `Result`
 
@@ -2222,9 +2262,8 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
     invariant count.steps == start + added
     decreases limit - count.value
   {
-    count.value += 1
+    count = TrackedCount(value: count.value + 1, steps: count.steps + 1)
     proof {
-      count.steps += 1
       added += 1
     }
   }

@@ -27,9 +27,9 @@ type Start =
     group_runner: Option[String] = None,
   )
 
-fn render_start(start: Start, seed_initializer: String, initializers: List[String]) -> String {
+fn render_start(start: Start, seed_initializer: String) -> String {
   match start {
-    ProgramStart(entry) => startup.render_program_start(entry, seed_initializer: Some(seed_initializer.copy()), initializers: initializers)
+    ProgramStart(entry) => startup.render_program_start(entry, seed_initializer: Some(seed_initializer.copy()))
     TestsStart(
       time_limit_ms,
       runner,
@@ -44,12 +44,11 @@ fn render_start(start: Start, seed_initializer: String, initializers: List[Strin
         seed_initializer: seed_initializer,
         group_entries: group_entries,
         group_runner: group_runner,
-        initializers: initializers,
       )
   }
 }
 
-public type Phase = Lowering | Optimizing | Emitting
+public type Phase = Lowering | Optimizing | Emitting | Summarizing
 
 public type Progress =
   | Generating(phase: Phase)
@@ -65,17 +64,12 @@ public type Unshippable(
 )
   derives Equal
 
-public type LoweredItem =
-  | Compiled(fragment: emit_c.Fragment)
-  | Unfinished(constant: names.DefinitionId, stop: evaluator.Stop)
-  | Stopped(constant: names.DefinitionId, stop: evaluator.Stop)
-
 public type ProgramTrace(reached_definitions: List[names.DefinitionId], unshippable: List[Unshippable])
 
 let report_chunk_size: UInt64 = 65536
 
 type LinkedItem =
-  | Ready(item: lowered.Item, fragment: emit_c.Fragment)
+  | Ready(item: lowered.Item)
   | Unfinished(constant: names.DefinitionId, stop: evaluator.Stop)
   | Stopped(constant: names.DefinitionId, stop: evaluator.Stop)
 
@@ -90,10 +84,10 @@ public type Backend(
   next_program_id: UInt64,
   file_table: view names.FileTable,
   lowering_context: lowering.LoweringContext,
-  mir_evaluator: evaluator.Evaluator,
+  constants: view Map[names.DefinitionId, evaluator.Evaluation],
   layout_cache: memory_layout.LayoutCache,
-  lowered_items: Map[lowered.Item, LoweredItem],
-  preloaded_items: Map[lowered.Item, LoweredItem],
+  lowered_items: Map[lowered.Item, emit_c.Fragment],
+  preloaded_items: Map[lowered.Item, emit_c.Fragment],
   reused_count: UInt64,
 )
 
@@ -108,8 +102,7 @@ public fn Backend.create(
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   programs_directory: files.Path,
-  evaluation_step_limit: UInt64 = evaluator.default_step_limit,
-  constants: own Map[names.DefinitionId, evaluator.ConstantValue] = [:],
+  constants: view Map[names.DefinitionId, evaluator.Evaluation],
 ) -> Backend {
   let lowering_context = lowering.make_lowering_context(
     interface_table,
@@ -119,18 +112,6 @@ public fn Backend.create(
     impl_table,
     mir_table,
   )
-  var mir_evaluator = evaluator.Evaluator.create(
-    interface_table,
-    declaration_table,
-    member_table,
-    default_table,
-    mir_table,
-    system: compiler.system,
-    step_limit: evaluation_step_limit,
-  )
-  for constant, value in own constants {
-    mut mir_evaluator.preload_constant(constant, own value)
-  }
   Backend(
     compiler: compiler.copy(),
     build_profile: build_profile,
@@ -138,7 +119,7 @@ public fn Backend.create(
     next_program_id: 0,
     file_table,
     lowering_context: own lowering_context,
-    mir_evaluator: own mir_evaluator,
+    constants,
     layout_cache: memory_layout.LayoutCache.create(),
     lowered_items: Map.with_capacity(64),
     preloaded_items: Map.with_capacity(64),
@@ -153,7 +134,9 @@ fn path_string(file_path: files.Path) -> String {
   }
 }
 
-fn test_program_outcome(status: processes.ExitStatus) -> diagnostics.TestProgramOutcome {
+fn test_program_outcome(status: processes.ExitStatus) -> diagnostics.TestProgramOutcome
+  cost time O(1)
+{
   match status {
     Exited(code) => diagnostics.TestProgramOutcome.Exited(code)
     Signaled(signal) => diagnostics.TestProgramOutcome.Signaled(signal)
@@ -183,20 +166,30 @@ public fn Backend.make_program_path(mut self) -> files.Path
   self.programs_directory.join("program-${process_identifier}-${sequence}")
 }
 
+public fn Backend.summarize_wrappers(self, report_progress: (fn(Progress) uses generic Granted)) -> optimization.Wrappers
+  uses generic Granted
+{
+  report_progress(Progress.Generating(Phase.Summarizing))
+  let wrappers = optimization.summarize(self.lowering_context.mir_table.body_parts)
+  report_progress(Progress.Generating(Phase.Lowering))
+  own wrappers
+}
+
 fn Backend.ensure_lowered(
   mut self,
+  wrappers: optimization.Wrappers,
   item: lowered.Item,
   report_progress: (fn(Progress) uses generic Granted),
-)
+) -> LinkedItem
   uses Panic, RunForever, generic Granted
 {
   if self.lowered_items.contains(item) {
-    return
+    return LinkedItem.Ready(item.copy())
   }
   if mut self.preloaded_items.take(item) is Some(preloaded) {
     mut self.lowered_items.insert(item.copy(), own preloaded)
     self.reused_count += 1
-    return
+    return LinkedItem.Ready(item.copy())
   }
   let context = self.lowering_context
   var layout_env = memory_layout.LayoutEnvironment.from_cache(
@@ -211,32 +204,33 @@ fn Backend.ensure_lowered(
       )
     },
   )
-  let result: Result[lowered.Definition, LoweredItem] = match item {
-    Constant(constant) => match mut self.mir_evaluator.evaluate_constant(constant) {
+  let result: Result[lowered.Definition, LinkedItem] = match item {
+    Constant(constant) => match self.constants[constant] {
       Evaluated(value) => Ok(lowering.lower_evaluated_constant(context, mut layout_env, constant, value))
-      ComputedAtStart => Ok(lowering.lower_constant_computed_at_start(context, constant))
-      Unfinished(stop) => Err(LoweredItem.Unfinished(constant, stop: own stop))
-      Stopped(stop) => Err(LoweredItem.Stopped(constant, stop: own stop))
+      Unfinished(stop) => Err(LinkedItem.Unfinished(constant, stop: stop.copy()))
+      Stopped(stop) => Err(LinkedItem.Stopped(constant, stop: stop.copy()))
     }
     _ => Ok(lowering.lower_with_context(context, mut layout_env, item))
   }
-  let lowered_item = match own result {
+  let linked = match own result {
     Err(failure) => own failure
     Ok(definition) => {
       report_progress(Progress.Generating(Phase.Optimizing))
-      let optimized = optimization.optimize(mut layout_env, own definition)
+      let optimized = optimization.optimize(mut layout_env, own definition, wrappers)
       report_progress(Progress.Generating(Phase.Emitting))
       let fragment = emit_c.render_definition(context.declaration_table, mut layout_env, optimized)
       report_progress(Progress.Generating(Phase.Lowering))
-      LoweredItem.Compiled(own fragment)
+      mut self.lowered_items.insert(item.copy(), own fragment)
+      LinkedItem.Ready(item.copy())
     }
   }
   self.layout_cache = own layout_env.into_cache()
-  mut self.lowered_items.insert(item.copy(), own lowered_item)
+  own linked
 }
 
 fn Backend.collect_linked(
   mut self,
+  wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> List[LinkedItem]
@@ -250,20 +244,12 @@ fn Backend.collect_linked(
   while head < queue.length() {
     let index = head
     head += 1
-    if !visited.contains(queue[index]) {
-      let item = queue[index].copy()
-      mut visited.insert(item.copy())
-      mut self.ensure_lowered(item, report_progress)
-      match self.lowered_items[item] {
-        Compiled(fragment) => {
-          mut queue.append_items(fragment.references())
-          mut linked.push(LinkedItem.Ready(item: own item, fragment: fragment.copy()))
-        }
-        Unfinished(constant, stop) =>
-          mut linked.push(LinkedItem.Unfinished(constant, stop: stop.copy()))
-        Stopped(constant, stop) =>
-          mut linked.push(LinkedItem.Stopped(constant, stop: stop.copy()))
+    if mut visited.insert_new(queue[index].copy()) {
+      let entry = mut self.ensure_lowered(wrappers, queue[index], report_progress)
+      if entry is Ready(item) {
+        mut queue.append_items(self.lowered_items[item].references())
       }
+      mut linked.push(own entry)
     }
   }
   linked
@@ -360,18 +346,20 @@ fn read_test_report(
 
 fn Backend.resolve_linked_units(
   mut self,
+  wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[List[CompiledUnit], diagnostics.Failure]
   uses Panic, RunForever, generic Granted
 {
-  report_progress(Progress.Generating(Phase.Lowering))
-  let linked = mut self.collect_linked(roots, report_progress)
+  let linked = mut self.collect_linked(wrappers, roots, report_progress)
   var units: List[CompiledUnit] = List.with_capacity(linked.length())
   for entry in own linked {
     match own entry {
-      Ready(item, fragment) =>
-        mut units.push(CompiledUnit(item: own item, fragment: own fragment))
+      Ready(item) => {
+        let fragment = self.lowered_items[item].copy()
+        mut units.push(CompiledUnit(item: own item, own fragment))
+      }
       Unfinished(constant, stop) | Stopped(constant, stop) =>
         return Err(diagnostics.Failure.EvaluationStopped(constant, stop: own stop))
     }
@@ -405,7 +393,7 @@ fn find_type_owner(type_value: ground.Type) -> Option[names.DefinitionId] {
 fn find_item_owner(item: lowered.Item) -> Option[names.DefinitionId] {
   match item {
     Code(definition, ..) => Some(definition)
-    Constant(constant) | Initializer(constant) | DefaultValue(definition: constant, ..) => Some(constant)
+    Constant(constant) | DefaultValue(definition: constant, ..) => Some(constant)
     Drop(type) | Copy(type) | Debug(type) | UntypedDrop(type) => find_type_owner(type)
     Generated(Entry(impl: impl_definition, ..)) => Some(impl_definition)
     Generated(LockedEntry(capability, ..)) => Some(capability)
@@ -539,6 +527,7 @@ fn Backend.render_unit_batches(
 
 fn Backend.build_executable_from_roots(
   mut self,
+  wrappers: optimization.Wrappers,
   build_profile: profile.Profile,
   roots: List[lowered.Item],
   start: Start,
@@ -551,17 +540,14 @@ fn Backend.build_executable_from_roots(
 {
   let seed_initializer = lowering.seed_initializer_item()
   let scheduler = lowering.scheduler_item()
-  let queue = lowering.runnable_queue_item()
   var entry_points = roots.copy()
   mut entry_points.push(scheduler.copy())
-  mut entry_points.push(queue.copy())
   mut entry_points.push(seed_initializer.copy())
-  let units = mut self.resolve_linked_units(entry_points, report_progress)?
+  let units = mut self.resolve_linked_units(wrappers, entry_points, report_progress)?
   report_progress(Progress.Generating(Phase.Emitting))
   let startup_source = render_start(
     start,
     seed_initializer: emit_c.make_symbol(self.lowering_context.declaration_table, seed_initializer),
-    initializers: order_initializers(self.lowering_context.declaration_table, units),
   )
   let plan = plan_batches(self.lowering_context.declaration_table, own units, entry_points, build_profile)
   let compiler = self.compiler
@@ -589,20 +575,9 @@ fn Backend.build_executable_from_roots(
       text: startup.render_runtime(
         tests,
         scheduler: emit_c.make_symbol(declaration_table, scheduler),
-        queue: emit_c.make_symbol(declaration_table, queue),
       ),
     ),
   )
-  let uses_sqlite = plan.fragments.any(fn(fragment) { fragment.uses_sqlite() })
-  if uses_sqlite {
-    mut compile_jobs.push(
-      c_compiler.CompileJob(
-        name: "sqlite runtime",
-        contents: c_compiler.Contents.Code,
-        text: startup.render_sqlite_runtime(),
-      ),
-    )
-  }
   mut compile_jobs.append(own batch_jobs)
   mut compile_jobs.push(
     c_compiler.CompileJob(
@@ -651,7 +626,13 @@ fn Backend.build_executable_from_roots(
     Err(message) => return Err(diagnostics.Failure.CCompilerFailed(message: own message))
   }
 
-  let libraries: List[String] = if uses_sqlite { ["-lsqlite3"] } else { [] }
+  var libraries: List[String] = []
+  for fragment in plan.fragments {
+    for library in fragment.links().libraries {
+      let flag = "-l${library}"
+      if !libraries.contains(flag) { mut libraries.push(flag.copy()) }
+    }
+  }
   report_progress(Progress.Linking(objects: object_paths.length()))
   let link_result = match dsym_bundle {
     None => c_compiler.link_objects(self.compiler, build_profile, object_paths, output, libraries: libraries)
@@ -672,6 +653,7 @@ fn Backend.build_executable_from_roots(
 
 fn Backend.build_test_program(
   mut self,
+  wrappers: optimization.Wrappers,
   build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
@@ -730,6 +712,7 @@ fn Backend.build_test_program(
     group_runner: own group_runner,
   )
   mut self.build_executable_from_roots(
+    wrappers,
     build_profile,
     all_roots,
     start,
@@ -749,7 +732,7 @@ public fn Backend.build_program(
 ) -> Result[Unit, diagnostics.Failure]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  report_progress(Progress.Generating(Phase.Lowering))
+  let wrappers = self.summarize_wrappers(report_progress)
   let root = lowering.make_root(self.lowering_context.declaration_table, main)
   let build_profile = self.build_profile
   let dsym_bundle = if build_profile is Release
@@ -762,6 +745,7 @@ public fn Backend.build_program(
   }
   let start = Start.ProgramStart(entry: emit_c.make_symbol(self.lowering_context.declaration_table, root))
   mut self.build_executable_from_roots(
+    wrappers,
     build_profile,
     [own root],
     start,
@@ -786,23 +770,27 @@ fn Backend.make_incomplete_record(self, failure: diagnostics.Failure) -> TestRec
 public fn Backend.insert_preloaded(
   mut self,
   item: own lowered.Item,
-  lowered_item: own LoweredItem,
+  fragment: own emit_c.Fragment,
 ) {
-  mut self.preloaded_items.insert(own item, own lowered_item)
+  mut self.preloaded_items.insert(own item, own fragment)
 }
 
 public fn Backend.lowering_progress(self) -> Progress
   uses Panic
+  cost time O(1)
 {
   Progress.Lowered(lowered: self.lowered_items.length() - self.reused_count, reused: self.reused_count)
 }
 
-public fn Backend.lowered_entries(self) -> view Map[lowered.Item, LoweredItem] {
+public fn Backend.lowered_entries(self) -> view Map[lowered.Item, emit_c.Fragment]
+  cost time O(1)
+{
   self.lowered_items
 }
 
 public fn Backend.collect_test_closure(
   mut self,
+  wrappers: optimization.Wrappers,
   test_definition: names.DefinitionId,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[Option[List[CompiledUnit]], diagnostics.Failure]
@@ -817,7 +805,6 @@ public fn Backend.collect_test_closure(
   var closure_roots: List[lowered.Item] = [
     lowering.seed_initializer_item(),
     lowering.scheduler_item(),
-    lowering.runnable_queue_item(),
     lowering.test_runner_item(),
     root.copy(),
   ]
@@ -826,13 +813,14 @@ public fn Backend.collect_test_closure(
     mut closure_roots.push(own group_root)
     mut closure_roots.push(lowering.test_group_runner_item())
   }
-  report_progress(Progress.Generating(Phase.Lowering))
-  let linked = mut self.collect_linked(closure_roots, report_progress)
+  let linked = mut self.collect_linked(wrappers, closure_roots, report_progress)
   var units: List[CompiledUnit] = List.with_capacity(linked.length())
   for entry in own linked {
     match own entry {
-      Ready(item, fragment) =>
-        mut units.push(CompiledUnit(item: own item, fragment: own fragment))
+      Ready(item) => {
+        let fragment = self.lowered_items[item].copy()
+        mut units.push(CompiledUnit(item: own item, own fragment))
+      }
       Unfinished(..) => return Ok(None)
       Stopped(constant, stop) => return Err(diagnostics.Failure.EvaluationStopped(constant, stop: own stop))
     }
@@ -850,9 +838,10 @@ public fn Backend.build_tests_binary(
 ) -> Result[Unit, diagnostics.Failure]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  report_progress(Progress.Generating(Phase.Lowering))
+  let wrappers = self.summarize_wrappers(report_progress)
   let build_profile = self.build_profile
   mut self.build_test_program(
+    wrappers,
     build_profile,
     time_limit_ms,
     tests: tests,
@@ -931,6 +920,7 @@ public fn run_prebuilt_tests(
 
 public fn Backend.run_tests(
   mut self,
+  wrappers: optimization.Wrappers,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
@@ -945,7 +935,7 @@ public fn Backend.run_tests(
   var records: Map[UInt64, TestRecord] = Map.with_capacity(pending.length())
   var runnable: List[PendingTest] = []
   for entry in own pending {
-    let linked = mut self.collect_linked([lowering.make_test_root(entry.test)], report_progress)
+    let linked = mut self.collect_linked(wrappers, [lowering.make_test_root(entry.test)], report_progress)
     var incomplete: Option[diagnostics.Failure] = None
     for linked_entry in own linked {
       match own linked_entry {
@@ -966,6 +956,7 @@ public fn Backend.run_tests(
     let program_path = mut self.make_program_path()
     let build_profile = self.build_profile
     mut self.build_test_program(
+      wrappers,
       build_profile,
       time_limit_ms,
       tests: runnable_tests,
@@ -993,63 +984,6 @@ public fn Backend.run_tests(
   Ok(own results)
 }
 
-fn order_initializers(declaration_table: names.DeclarationTable, units: List[CompiledUnit]) -> List[String]
-  uses Panic, RunForever
-{
-  var initialized: List[names.DefinitionId] = []
-  var initialized_set: Set[names.DefinitionId] = Set.with_capacity(units.length())
-  var references_by_constant: Map[names.DefinitionId, List[lowered.Item]] = Map.with_capacity(units.length())
-  for unit in units {
-    if unit.item is Initializer(constant) {
-      mut initialized.push(constant)
-      mut initialized_set.insert(constant)
-      mut references_by_constant.get_or_insert(constant, default: []).append_items(unit.fragment.references())
-    }
-  }
-  mut initialized.sort()
-  var ordered: List[names.DefinitionId] = []
-  var ordered_set: Set[names.DefinitionId] = Set.with_capacity(initialized.length())
-  var pending = initialized.copy()
-  while !pending.is_empty() {
-    var ready: List[names.DefinitionId] = []
-    var waiting: List[names.DefinitionId] = []
-    for constant in pending {
-      let reads_waiting = references_by_constant.get(constant) is Some(references)
-        && references.any(fn(read) {
-          read is Constant(read_constant) && read_constant != constant && initialized_set.contains(read_constant)
-            && !ordered_set.contains(read_constant)
-        })
-      if reads_waiting {
-        mut waiting.push(constant)
-      } else {
-        mut ready.push(constant)
-      }
-    }
-    if ready.is_empty() {
-      Panic.crash("Backend: constants computed at the start read each other")
-    }
-    for constant in ready {
-      mut ordered_set.insert(constant)
-    }
-    mut ordered.append_items(ready)
-    pending = own waiting
-  }
-  ordered.map(fn(constant) { emit_c.make_symbol(declaration_table, lowered.Item.Initializer(constant)) })
-}
-
-fn find_traced_links(lowered_items: Map[lowered.Item, LoweredItem], item: lowered.Item) -> Option[view lowered.Links]
-  views lowered_items
-{
-  match lowered_items.get(item) {
-    Some(Compiled(fragment)) => Some(fragment.links())
-    Some(Unfinished(constant, ..) | Stopped(constant, ..)) => match lowered_items.get(lowered.Item.Initializer(constant)) {
-      Some(Compiled(fragment)) => Some(fragment.links())
-      _ => None
-    }
-    None => None
-  }
-}
-
 fn Backend.trace_item(
   mut self,
   root_item: lowered.Item,
@@ -1057,27 +991,38 @@ fn Backend.trace_item(
 ) -> List[lowered.Reached]
   uses Panic, RunForever, generic Granted
 {
-  var visited: Set[lowered.Item] = Set.with_capacity(256)
-  var queue: List[lowered.Item] = [root_item.copy()]
-  var head: UInt64 = 0
-  while head < queue.length() {
-    let item = queue[head].copy()
-    head += 1
-    if mut visited.insert_new(item.copy()) {
-      mut self.ensure_lowered(item, report_progress)
-      if self.lowered_items.get(item) is Some(Unfinished(constant, ..) | Stopped(constant, ..)) {
-        mut self.ensure_lowered(lowered.Item.Initializer(constant), report_progress)
+  var unfinished: Map[lowered.Item, lowered.Links] = [:]
+  let wrappers = self.summarize_wrappers(report_progress)
+  let linked = mut self.collect_linked(wrappers, [root_item.copy()], report_progress)
+  for entry in linked {
+    if entry is Unfinished(constant, stop) {
+      let site = match stop {
+        TodoReached(site: Some(origin), ..) => {
+          let owner = match self.lowering_context.default_table.find_default_name(origin.definition) {
+            Some(default_name) => default_name.owner
+            None => origin.definition
+          }
+          Some(lowered.Site(definition: owner, source_definition: owner, position: lowered.SitePosition.Node(origin.node)))
+        }
+        TodoReached(..) => Some(lowered.Site(definition: constant, source_definition: constant, position: lowered.SitePosition.Definition))
+        _ => None
       }
-      if find_traced_links(self.lowered_items, item) is Some(links) {
-        mut queue.append_items(links.references)
-      }
+      let item = lowered.Item.Constant(constant)
+      mut unfinished.insert(item.copy(), lowered.unfinished_links(item, site))
     }
   }
   let lowered_items = self.lowered_items
-  lowered.trace_reachable([root_item.copy()], lookup: fn(item) { find_traced_links(lowered_items, item) })
+  lowered.trace_reachable([root_item.copy()], lookup: fn(item) {
+    match lowered_items.get(item) {
+      Some(fragment) => Some(fragment.links())
+      _ => unfinished.get(item)
+    }
+  })
 }
 
-fn extend_way(way: mut List[names.DefinitionId], definition: names.DefinitionId) {
+fn extend_way(way: mut List[names.DefinitionId], definition: names.DefinitionId)
+  cost time O(1)
+{
   if way.is_empty() || way[way.length() - 1] != definition {
     mut way.push(definition)
   }

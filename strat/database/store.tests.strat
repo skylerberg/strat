@@ -215,11 +215,40 @@ fn ensure_shared(
   synced
 }
 
-let depth_call_graph_bits: UInt64 = depth_reference_bit | depth_non_aborting_run_bit
+type DependencyEdge(
+  target_id: names.DefinitionId,
+  kind: DependencyKind,
+)
+  derives Equal
 
-fn DependencyDepth.all() -> DependencyDepth {
-  DependencyDepth(bits: depth_dependency_bits | depth_call_graph_bits)
+type DeclarationDependencies(
+  package_id: UInt64,
+  definition_id: names.DefinitionId,
+  edges: List[DependencyEdge],
+)
+  derives Equal
+
+fn persist_dependencies(updates: List[DeclarationDependencies], cleared: List[DependencyKind]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 6
+{
+  var dependencies = Dependencies.new()
+  for update in updates {
+    mut dependencies.declare(update.package_id, update.definition_id)
+    for edge in update.edges {
+      mut dependencies.insert(update.package_id, update.definition_id, edge.kind, edge.target_id)
+    }
+  }
+  stage_dependencies(own dependencies)?
+  replace_dependencies(cleared)
 }
+
+let all_dependencies: List[DependencyKind] = [
+  DependencyKind.Interface, DependencyKind.Contract, DependencyKind.Body, DependencyKind.Reference,
+  DependencyKind.NonAbortingRun, DependencyKind.ReferenceClosure, DependencyKind.NonAbortingClosure,
+  DependencyKind.Resolution, DependencyKind.Evaluation, DependencyKind.BodyResolution, DependencyKind.Lookup,
+  DependencyKind.MemberLookup, DependencyKind.MirReference, DependencyKind.Dispatch, DependencyKind.Cost,
+]
 
 fn definition_tag(definition_id: names.DefinitionId) -> String {
   "${definition_id.high}:${definition_id.low}"
@@ -260,13 +289,12 @@ fn Store.list_clean_profile_artifacts(
         WHERE pa.package_id = ?1
           AND pa.profile = ?2
           AND pa.lowered IS NOT NULL
-          AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?3)
+          AND d.needs_body = 0
         ORDER BY pa.def_id ASC
         """,
       arguments: [
         sqlite.Value.Integer(value: package_id.to_signed_bits()),
         sqlite.Value.Integer(value: profile.code()),
-        sqlite.Value.Integer(value: Stage.Mir.code()),
       ],
       read: fn(row) {
         let definition_id = row_definition_id(row, column: 0)?
@@ -293,7 +321,9 @@ fn expect_sorted_dependencies(actual: List[DependencyEdge], expected: List[Depen
   uses Panic
 {
   var sorted_expected = expected.copy()
-  mut sorted_expected.sort_by(fn(left, right) { left.target_id.compare(right.target_id) })
+  mut sorted_expected.sort_by(fn(left, right) {
+    if left.target_id == right.target_id { left.kind.compare(right.kind) } else { left.target_id.compare(right.target_id) }
+  })
   if actual != sorted_expected {
     Panic.crash("dependency edges did not match expected set")
   }
@@ -316,6 +346,14 @@ fn expect_sorted_interface_hashes(
   }
 }
 
+type Stage =
+  | Resolve
+  | Interface
+  | Infer
+  | Mir
+  | Prove
+  derives Equal
+
 type DeclarationRecord(
   package_id: UInt64,
   definition_id: names.DefinitionId,
@@ -326,7 +364,7 @@ type DeclarationRecord(
   visibility: language.Visibility,
   is_synthesized: Bool,
   text_hash: Option[List[UInt8]],
-  dirty_from_pass: Option[Stage],
+  pending: Option[Stage],
 )
   derives Equal
 
@@ -340,7 +378,17 @@ fn read_declaration_record(row: sqlite.Row) -> Result[DeclarationRecord, sqlite.
   let visibility = row_visibility(row, column: 6)?
   let is_synthesized = row_int64(row, column: 7)? != 0
   let text_hash = row_optional_blob(row, column: 8)?
-  let dirty_from_pass = row_optional_stage(row, column: 9)?
+  let pending = if row_int64(row, column: 9)? == 1 {
+    Some(Stage.Resolve)
+  } else if row_int64(row, column: 10)? == 1 {
+    Some(Stage.Interface)
+  } else if row_int64(row, column: 11)? == 1 {
+    Some(Stage.Infer)
+  } else if row_int64(row, column: 12)? == 1 {
+    Some(Stage.Prove)
+  } else {
+    None
+  }
   Ok(DeclarationRecord(
     package_id,
     definition_id,
@@ -351,12 +399,12 @@ fn read_declaration_record(row: sqlite.Row) -> Result[DeclarationRecord, sqlite.
     visibility,
     is_synthesized,
     own text_hash,
-    dirty_from_pass,
+    pending,
   ))
 }
 
 let declaration_record_columns: String =
-  "package_id, def_id, module, kind, file_id, container_id, visibility, is_synthesized, text_hash, dirty_from_pass"
+  "package_id, def_id, module, kind, file_id, container_id, visibility, is_synthesized, text_hash, needs_resolution, needs_interface, needs_body, needs_proof"
 
 fn Store.list_declaration_records(
   mut self,
@@ -473,7 +521,7 @@ fn dirty_stage(
 ) -> Option[Stage]
   uses Panic, RunForever
 {
-  find_declaration(mut store, package_id, definition_id).expect("declaration exists").dirty_from_pass
+  find_declaration(mut store, package_id, definition_id).expect("declaration exists").pending
 }
 
 fn find_stage_blob(
@@ -594,15 +642,14 @@ fn list_dependencies_in_tx(
 {
   query_all_checked(
     mut transaction,
-    sql: "SELECT target_def_id, depth FROM declaration_dependency WHERE dependent_package_id = ?1 AND dependent_def_id = ?2 ORDER BY target_def_id ASC",
+    sql: "SELECT target_def_id, input_kind FROM declaration_dependency WHERE dependent_package_id = ?1 AND dependent_def_id = ?2 ORDER BY target_def_id ASC, input_kind ASC",
     arguments: [
       sqlite.Value.Integer(value: package_id.to_signed_bits()),
       definition_id_value(definition_id),
     ],
     read: fn(row) {
       let target_id = row_definition_id(row, column: 0)?
-      let depth_bits = row_uint64(row, column: 1)?
-      Ok(DependencyEdge(target_id, depth: DependencyDepth(bits: depth_bits)))
+      Ok(DependencyEdge(target_id, kind: read_dependency_kind(row, column: 1)?))
     },
   )
 }
@@ -610,14 +657,14 @@ fn list_dependencies_in_tx(
 fn Store.update_dependencies_batch(
   mut self,
   updates: List[DeclarationDependencies],
-  cleared: DependencyDepth,
+  cleared: List[DependencyKind],
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   if updates.is_empty() {
     return Ok(Unit)
   }
-  mut self.write_batch(fn() { persist_dependencies(updates, cleared.bits) })
+  mut self.write_batch(fn() { persist_dependencies(updates, cleared) })
 }
 
 fn set_dependencies(
@@ -630,7 +677,7 @@ fn set_dependencies(
 {
   mut store.update_dependencies_batch(
     [DeclarationDependencies(package_id, definition_id, edges: edges.copy())],
-    cleared: DependencyDepth.all(),
+    cleared: all_dependencies,
   ).expect("replace dependencies")
 }
 
@@ -643,7 +690,7 @@ fn make_declaration_clean(
   uses Panic, RunForever
 {
   mut store.write_resolved([
-    ResolvedWrite(package_id, definition_id, resolved: bytes("resolved-${tag}"), dependencies: []),
+    ResolvedWrite(package_id, definition_id, resolved: bytes("resolved-${tag}")),
   ]).expect("write resolved")
   mut store.write_interface([
     InterfaceWrite(
@@ -651,7 +698,6 @@ fn make_declaration_clean(
       definition_id,
       interface: bytes("interface-${tag}"),
       interface_hash: bytes("ihash-${tag}"),
-      dependencies: [],
     ),
   ]).expect("write interface")
   let _ = mut store.write_mir([
@@ -660,11 +706,10 @@ fn make_declaration_clean(
       definition_id,
       mir_hash: bytes("mhash-${tag}"),
       mir: Some(bytes("mir-${tag}")),
-      dependencies: [],
     ),
   ]).expect("write mir")
   mut store.write_proof([
-    ProofWrite(package_id, definition_id, proof_bytes: bytes("proof-${tag}"), dependencies: []),
+    ProofWrite(package_id, definition_id, proof_bytes: bytes("proof-${tag}")),
   ], call_graph_dependencies: []).expect("write proof")
 }
 
@@ -679,7 +724,7 @@ fn rerun_through_mir(
   uses Panic, RunForever
 {
   mut store.write_resolved([
-    ResolvedWrite(package_id, definition_id, resolved: bytes("resolved-${tag}"), dependencies: []),
+    ResolvedWrite(package_id, definition_id, resolved: bytes("resolved-${tag}")),
   ]).expect("write resolved")
   mut store.write_interface([
     InterfaceWrite(
@@ -687,7 +732,6 @@ fn rerun_through_mir(
       definition_id,
       interface: bytes("interface-${tag}"),
       interface_hash: bytes(interface_hash),
-      dependencies: [],
     ),
   ]).expect("write interface")
   mut store.write_mir([
@@ -696,7 +740,6 @@ fn rerun_through_mir(
       definition_id,
       mir_hash: bytes(mir_hash),
       mir: Some(bytes("mir-${tag}")),
-      dependencies: [],
     ),
   ]).expect("write mir")
 }
@@ -920,7 +963,7 @@ test "clean stage queries return only clean non-null entries in declaration orde
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: clean_id, tag: "clean")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: dirty_id, tag: "dirty")
   mut store.write_resolved([
-    ResolvedWrite(package_id: app.package_id, definition_id: partial_id, resolved: bytes("resolved-partial"), dependencies: []),
+    ResolvedWrite(package_id: app.package_id, definition_id: partial_id, resolved: bytes("resolved-partial")),
   ]).expect("partial resolved")
   mut store.write_interface([
     InterfaceWrite(
@@ -928,7 +971,6 @@ test "clean stage queries return only clean non-null entries in declaration orde
       definition_id: partial_id,
       interface: bytes("interface-partial"),
       interface_hash: bytes("ihash-partial"),
-      dependencies: [],
     ),
   ]).expect("partial interface")
 
@@ -996,7 +1038,7 @@ test "an interface batch includes only the active members of a cycle"
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: element_id, tag: "element")
   make_declaration_clean(mut store, package_id: user.package_id, definition_id: consumer_id, tag: "consumer")
   set_dependencies(mut store, package_id: user.package_id, definition_id: consumer_id, edges: [
-    DependencyEdge(target_id: element_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: element_id, kind: DependencyKind.Interface),
   ])
   let _ = sync_files(
     mut store,
@@ -1009,7 +1051,7 @@ test "an interface batch includes only the active members of a cycle"
   ).expect("edit the interface text of element")
 
   set_dependencies(mut store, package_id: app.package_id, definition_id: element_id, edges: [
-    DependencyEdge(target_id: consumer_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: consumer_id, kind: DependencyKind.Interface),
   ])
   let local = mut store.plan_interfaces([app.package_id], [element_id]).expect("single package")
   assert local.batches.first().expect("first batch").required == [element_id]
@@ -1048,10 +1090,10 @@ test "interface_hash early cutoff isolates callers on body edits and dirties cal
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: body_user_id, tag: "body")
 
   set_dependencies(mut store, package_id: app.package_id, definition_id: sig_user_id, edges: [
-    DependencyEdge(target_id: callee_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: callee_id, kind: DependencyKind.Interface),
   ])
   set_dependencies(mut store, package_id: app.package_id, definition_id: body_user_id, edges: [
-    DependencyEdge(target_id: callee_id, depth: DependencyDepth.body()),
+    DependencyEdge(target_id: callee_id, kind: DependencyKind.Body),
   ])
 
   let _ = sync_files(
@@ -1067,7 +1109,7 @@ test "interface_hash early cutoff isolates callers on body edits and dirties cal
   ).expect("sync v2")
 
   mut store.write_resolved([
-    ResolvedWrite(package_id: app.package_id, definition_id: callee_id, resolved: bytes("resolved-callee-v2"), dependencies: []),
+    ResolvedWrite(package_id: app.package_id, definition_id: callee_id, resolved: bytes("resolved-callee-v2")),
   ]).expect("resolved v2")
   mut store.write_interface([
     InterfaceWrite(
@@ -1075,7 +1117,6 @@ test "interface_hash early cutoff isolates callers on body edits and dirties cal
       definition_id: callee_id,
       interface: bytes("interface-callee"),
       interface_hash: bytes("ihash-callee"),
-      dependencies: [],
     ),
   ]).expect("unchanged interface")
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: sig_user_id) is None
@@ -1087,7 +1128,6 @@ test "interface_hash early cutoff isolates callers on body edits and dirties cal
       definition_id: callee_id,
       interface: bytes("interface-callee-v3"),
       interface_hash: bytes("ihash-callee-v3"),
-      dependencies: [],
     ),
   ]).expect("changed interface")
 
@@ -1129,10 +1169,10 @@ test "mir_hash early cutoff preserves proof and profile artifact when unchanged 
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: caller_id, tag: "caller")
 
   set_dependencies(mut store, package_id: app.package_id, definition_id: lemma_id, edges: [
-    DependencyEdge(target_id: helper_id, depth: DependencyDepth.body()),
+    DependencyEdge(target_id: helper_id, kind: DependencyKind.Body),
   ])
   set_dependencies(mut store, package_id: app.package_id, definition_id: caller_id, edges: [
-    DependencyEdge(target_id: helper_id, depth: DependencyDepth.contract()),
+    DependencyEdge(target_id: helper_id, kind: DependencyKind.Contract),
   ])
 
   let _ = mut store.write_profile_artifact([
@@ -1178,7 +1218,7 @@ test "mir_hash early cutoff preserves proof and profile artifact when unchanged 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: caller_id) is None
 
   assert mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: helper_id, mir_hash: bytes("mhash-helper-v3"), mir: Some(bytes("mir-helper-v3")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id: helper_id, mir_hash: bytes("mhash-helper-v3"), mir: Some(bytes("mir-helper-v3"))),
   ]).expect("changed mir") == [PackageDeclaration(package_id: app.package_id, definition_id: helper_id)]
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: helper_id) is Some(Prove)
   assert find_stage_blob(mut store, package_id: app.package_id, definition_id: helper_id, stage: Stage.Prove) is None
@@ -1190,7 +1230,7 @@ test "mir_hash early cutoff preserves proof and profile artifact when unchanged 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: caller_id) is None
 
   mut store.write_proof([
-    ProofWrite(package_id: app.package_id, definition_id: lemma_id, proof_bytes: bytes("proof-lemma-v2"), dependencies: []),
+    ProofWrite(package_id: app.package_id, definition_id: lemma_id, proof_bytes: bytes("proof-lemma-v2")),
   ], call_graph_dependencies: []).expect("reprove lemma")
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: lemma_id) is None
   assert find_stage_blob(mut store, package_id: app.package_id, definition_id: lemma_id, stage: Stage.Prove) == Some(bytes("proof-lemma-v2"))
@@ -1232,10 +1272,10 @@ test "write_mir never skips re-proving after proof dependency invalidation follo
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: body_caller_id, tag: "body")
 
   set_dependencies(mut store, package_id: app.package_id, definition_id: contract_caller_id, edges: [
-    DependencyEdge(target_id: contract_callee_id, depth: DependencyDepth.contract()),
+    DependencyEdge(target_id: contract_callee_id, kind: DependencyKind.Contract),
   ])
   set_dependencies(mut store, package_id: app.package_id, definition_id: body_caller_id, edges: [
-    DependencyEdge(target_id: body_callee_id, depth: DependencyDepth.body()),
+    DependencyEdge(target_id: body_callee_id, kind: DependencyKind.Body),
   ])
 
   mut store.write_interface([
@@ -1244,7 +1284,6 @@ test "write_mir never skips re-proving after proof dependency invalidation follo
       definition_id: contract_callee_id,
       interface: bytes("interface-cc-v2"),
       interface_hash: bytes("ihash-cc-v2"),
-      dependencies: [],
     ),
   ]).expect("change callee contract")
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: contract_caller_id) is Some(Infer)
@@ -1255,7 +1294,6 @@ test "write_mir never skips re-proving after proof dependency invalidation follo
       definition_id: body_callee_id,
       mir_hash: bytes("mhash-bc-v2"),
       mir: Some(bytes("mir-bc-v2")),
-      dependencies: [],
     ),
   ]).expect("change callee body") == [PackageDeclaration(package_id: app.package_id, definition_id: body_callee_id)]
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: body_caller_id) is Some(Prove)
@@ -1405,7 +1443,7 @@ test "a grant edit invalidates only definitions that reference the dependency"
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: reader, tag: "reader")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: other, tag: "other")
   set_dependencies(mut store, package_id: app.package_id, definition_id: reader, edges: [
-    DependencyEdge(target_id: value, depth: DependencyDepth.body_resolution()),
+    DependencyEdge(target_id: value, kind: DependencyKind.BodyResolution),
   ])
   let _ = sync_local(mut store, name: "app", dependencies: [
     PackageDependency(dependency_id: lib.package_id, grants: bytes("grant-2")),
@@ -1444,12 +1482,11 @@ test "deleting a declaration or its file removes the dependency edges into it an
   let use_item_id = find_declaration_id(mut store, package_id: app.package_id, name: "use_item")
 
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: use_item_id, tag: "use-item")
-  let combined_depth = DependencyDepth.interface().combine(DependencyDepth.body())
   set_dependencies(mut store, package_id: app.package_id, definition_id: use_item_id, edges: [
-    DependencyEdge(target_id: item_id, depth: DependencyDepth.interface()),
-    DependencyEdge(target_id: item_id, depth: DependencyDepth.body()),
+    DependencyEdge(target_id: item_id, kind: DependencyKind.Interface),
+    DependencyEdge(target_id: item_id, kind: DependencyKind.Body),
   ])
-  assert list_dependencies_in_tx(mut store.database, app.package_id, use_item_id).expect("dependencies") == [DependencyEdge(target_id: item_id, depth: combined_depth)]
+  assert list_dependencies_in_tx(mut store.database, app.package_id, use_item_id).expect("dependencies") == [DependencyEdge(target_id: item_id, kind: DependencyKind.Interface), DependencyEdge(target_id: item_id, kind: DependencyKind.Body)]
 
   let _ = sync_files(mut store, app.package_id, files: [
     file_input(
@@ -1467,7 +1504,7 @@ test "deleting a declaration or its file removes the dependency edges into it an
 
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: use_item_id, tag: "use-item-2")
   set_dependencies(mut store, package_id: app.package_id, definition_id: use_item_id, edges: [
-    DependencyEdge(target_id: show_id, depth: DependencyDepth.resolution()),
+    DependencyEdge(target_id: show_id, kind: DependencyKind.Resolution),
   ])
   sync_files(mut store, app.package_id, files: [own file_b]).expect("remove core file")
   assert find_declaration(mut store, package_id: app.package_id, definition_id: show_id) is None
@@ -1522,7 +1559,7 @@ test "prune_unused_packages deletes stale unreferenced chains and retains active
   let dead_id = find_declaration_id(mut store, package_id: stale_lib.package_id, name: "dead")
   let stale_main_id = find_declaration_id(mut store, package_id: stale_app.package_id, name: "main")
   set_dependencies(mut store, package_id: stale_app.package_id, definition_id: stale_main_id, edges: [
-    DependencyEdge(target_id: dead_id, depth: DependencyDepth.body()),
+    DependencyEdge(target_id: dead_id, kind: DependencyKind.Body),
   ])
   let _ = mut store.write_profile_artifact([
     ProfileArtifactWrite(package_id: stale_app.package_id, definition_id: stale_main_id, profile: Profile.Development, lowered: bytes("obj"), lowered_hash: bytes("lh")),
@@ -1576,6 +1613,19 @@ test "prune_dead_packages keeps a dead workspace's dependency that a live packag
   )
   assert mut store.prune_dead_packages(compiler_versions: [], workspace_roots: ["/worktrees/removed"]).expect("prune") == 0
   assert list_package_names(mut store) == ["app", "library"]
+  own store.close().expect("close store")
+}
+
+test "a pruned package's id is never given to a later package"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let removed = sync_local(mut store, name: "app", workspace_root: "/worktrees/removed")
+  assert mut store.prune_dead_packages(compiler_versions: [], workspace_roots: ["/worktrees/removed"]).expect("prune") == 1
+  let later = sync_local(mut store, name: "app", workspace_root: "/worktrees/later")
+  if later.package_id == removed.package_id {
+    Panic.crash("the later package was given the pruned package's id ${removed.package_id}")
+  }
   own store.close().expect("close store")
 }
 
@@ -1656,7 +1706,7 @@ test "the store lists each compiler version and each workspace root once, withou
   own store.close().expect("close store")
 }
 
-test "update_dependencies_batch merges and clears selected depth bits atomically"
+test "update_dependencies_batch merges and clears selected dependency kinds atomically"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -1681,12 +1731,12 @@ test "update_dependencies_batch merges and clears selected depth bits atomically
         package_id: app.package_id,
         definition_id: caller_id,
         edges: [
-          DependencyEdge(target_id: target_a_id, depth: DependencyDepth.interface()),
-          DependencyEdge(target_id: target_b_id, depth: DependencyDepth.interface()),
+          DependencyEdge(target_id: target_a_id, kind: DependencyKind.Interface),
+          DependencyEdge(target_id: target_b_id, kind: DependencyKind.Interface),
         ],
       ),
     ],
-    cleared: DependencyDepth.interface(),
+    cleared: [DependencyKind.Interface],
   ).expect("write interface deps")
 
   mut store.update_dependencies_batch(
@@ -1695,20 +1745,21 @@ test "update_dependencies_batch merges and clears selected depth bits atomically
         package_id: app.package_id,
         definition_id: caller_id,
         edges: [
-          DependencyEdge(target_id: target_a_id, depth: DependencyDepth.contract()),
-          DependencyEdge(target_id: target_a_id, depth: DependencyDepth.body()),
+          DependencyEdge(target_id: target_a_id, kind: DependencyKind.Contract),
+          DependencyEdge(target_id: target_a_id, kind: DependencyKind.Body),
         ],
       ),
     ],
-    cleared: DependencyDepth.contract().combine(DependencyDepth.body()),
+    cleared: [DependencyKind.Contract, DependencyKind.Body],
   ).expect("write proof deps")
 
-  let all_three = DependencyDepth.interface().combine(DependencyDepth.contract()).combine(DependencyDepth.body())
   expect_sorted_dependencies(
     actual: list_dependencies_in_tx(mut store.database, app.package_id, caller_id).expect("after proof"),
     expected: [
-      DependencyEdge(target_id: target_a_id, depth: all_three),
-      DependencyEdge(target_id: target_b_id, depth: DependencyDepth.interface()),
+      DependencyEdge(target_id: target_a_id, kind: DependencyKind.Interface),
+      DependencyEdge(target_id: target_a_id, kind: DependencyKind.Contract),
+      DependencyEdge(target_id: target_a_id, kind: DependencyKind.Body),
+      DependencyEdge(target_id: target_b_id, kind: DependencyKind.Interface),
     ],
   )
 
@@ -1717,14 +1768,16 @@ test "update_dependencies_batch merges and clears selected depth bits atomically
       DeclarationDependencies(
         package_id: app.package_id,
         definition_id: caller_id,
-        edges: [DependencyEdge(target_id: target_a_id, depth: DependencyDepth.interface())],
+        edges: [DependencyEdge(target_id: target_a_id, kind: DependencyKind.Interface)],
       ),
     ],
-    cleared: DependencyDepth.interface(),
+    cleared: [DependencyKind.Interface],
   ).expect("refresh interface deps")
 
   assert list_dependencies_in_tx(mut store.database, app.package_id, caller_id).expect("after interface refresh") == [
-    DependencyEdge(target_id: target_a_id, depth: all_three),
+    DependencyEdge(target_id: target_a_id, kind: DependencyKind.Interface),
+      DependencyEdge(target_id: target_a_id, kind: DependencyKind.Contract),
+      DependencyEdge(target_id: target_a_id, kind: DependencyKind.Body),
   ]
 
   mut store.update_dependencies_batch(
@@ -1732,17 +1785,17 @@ test "update_dependencies_batch merges and clears selected depth bits atomically
       DeclarationDependencies(
         package_id: app.package_id,
         definition_id: caller_id,
-        edges: [DependencyEdge(target_id: target_b_id, depth: DependencyDepth.contract())],
+        edges: [DependencyEdge(target_id: target_b_id, kind: DependencyKind.Contract)],
       ),
     ],
-    cleared: DependencyDepth.contract().combine(DependencyDepth.body()),
+    cleared: [DependencyKind.Contract, DependencyKind.Body],
   ).expect("replace proof deps")
 
   expect_sorted_dependencies(
     actual: list_dependencies_in_tx(mut store.database, app.package_id, caller_id).expect("after proof replace"),
     expected: [
-      DependencyEdge(target_id: target_a_id, depth: DependencyDepth.interface()),
-      DependencyEdge(target_id: target_b_id, depth: DependencyDepth.contract()),
+      DependencyEdge(target_id: target_a_id, kind: DependencyKind.Interface),
+      DependencyEdge(target_id: target_b_id, kind: DependencyKind.Contract),
     ],
   )
 
@@ -1876,10 +1929,10 @@ test "prove stage excludes declarations whose body dependency target has stale M
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: contract_user_id, tag: "cu")
 
   set_dependencies(mut store, package_id: app.package_id, definition_id: body_user_id, edges: [
-    DependencyEdge(target_id: body_target_id, depth: DependencyDepth.body()),
+    DependencyEdge(target_id: body_target_id, kind: DependencyKind.Body),
   ])
   set_dependencies(mut store, package_id: app.package_id, definition_id: contract_user_id, edges: [
-    DependencyEdge(target_id: contract_target_id, depth: DependencyDepth.contract()),
+    DependencyEdge(target_id: contract_target_id, kind: DependencyKind.Contract),
   ])
 
   let requested = [
@@ -1898,19 +1951,19 @@ test "prove stage excludes declarations whose body dependency target has stale M
     ),
   ]).expect("edit lib")
   mut store.write_resolved([
-    ResolvedWrite(package_id: lib.package_id, definition_id: body_target_id, resolved: bytes("res-bt-v2"), dependencies: []),
-    ResolvedWrite(package_id: lib.package_id, definition_id: contract_target_id, resolved: bytes("res-ct-v2"), dependencies: []),
+    ResolvedWrite(package_id: lib.package_id, definition_id: body_target_id, resolved: bytes("res-bt-v2")),
+    ResolvedWrite(package_id: lib.package_id, definition_id: contract_target_id, resolved: bytes("res-ct-v2")),
   ]).expect("resolve lib")
   mut store.write_interface([
-    InterfaceWrite(package_id: lib.package_id, definition_id: body_target_id, interface: bytes("if-bt"), interface_hash: bytes("ihash-bt"), dependencies: []),
-    InterfaceWrite(package_id: lib.package_id, definition_id: contract_target_id, interface: bytes("if-ct"), interface_hash: bytes("ihash-ct"), dependencies: []),
+    InterfaceWrite(package_id: lib.package_id, definition_id: body_target_id, interface: bytes("if-bt"), interface_hash: bytes("ihash-bt")),
+    InterfaceWrite(package_id: lib.package_id, definition_id: contract_target_id, interface: bytes("if-ct"), interface_hash: bytes("ihash-ct")),
   ]).expect("interface lib unchanged")
 
   let clean_proofs = mut store.list_clean_proofs(requested).expect("list clean after edit")
   assert clean_proofs.length() == 1 && clean_proofs[0].definition_id == contract_user_id
 
   let _ = mut store.write_mir([
-    MirWrite(package_id: lib.package_id, definition_id: body_target_id, mir_hash: bytes("mhash-bt"), mir: Some(bytes("mir-bt-v2")), dependencies: []),
+    MirWrite(package_id: lib.package_id, definition_id: body_target_id, mir_hash: bytes("mhash-bt"), mir: Some(bytes("mir-bt-v2"))),
   ]).expect("write mir unchanged hash")
   assert mut store.list_clean_proofs(requested).expect("list clean restored").length() == 2
 
@@ -1942,16 +1995,16 @@ test "list_clean_profile_artifacts includes Prove and NULL declarations and excl
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: proved_id, tag: "proved")
 
   mut store.write_resolved([
-    ResolvedWrite(package_id: app.package_id, definition_id: mir_only_id, resolved: bytes("res-mir"), dependencies: []),
-    ResolvedWrite(package_id: app.package_id, definition_id: interface_only_id, resolved: bytes("res-interface"), dependencies: []),
-    ResolvedWrite(package_id: app.package_id, definition_id: resolved_only_id, resolved: bytes("res-only"), dependencies: []),
+    ResolvedWrite(package_id: app.package_id, definition_id: mir_only_id, resolved: bytes("res-mir")),
+    ResolvedWrite(package_id: app.package_id, definition_id: interface_only_id, resolved: bytes("res-interface")),
+    ResolvedWrite(package_id: app.package_id, definition_id: resolved_only_id, resolved: bytes("res-only")),
   ]).expect("resolve")
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: mir_only_id, interface: bytes("if-mir"), interface_hash: bytes("ih-mir"), dependencies: []),
-    InterfaceWrite(package_id: app.package_id, definition_id: interface_only_id, interface: bytes("if-interface"), interface_hash: bytes("ih-interface"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: mir_only_id, interface: bytes("if-mir"), interface_hash: bytes("ih-mir")),
+    InterfaceWrite(package_id: app.package_id, definition_id: interface_only_id, interface: bytes("if-interface"), interface_hash: bytes("ih-interface")),
   ]).expect("interface")
   let _ = mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: mir_only_id, mir_hash: bytes("mh-mir"), mir: Some(bytes("mir-only")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id: mir_only_id, mir_hash: bytes("mh-mir"), mir: Some(bytes("mir-only"))),
   ]).expect("mir")
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: proved_id) is None
@@ -2108,9 +2161,9 @@ fn make_clean_interface_chain(store: mut Store, package_id: UInt64) -> Interface
   make_declaration_clean(mut store, package_id, definition_id: table_id, tag: "table")
   make_declaration_clean(mut store, package_id, definition_id: reader_id, tag: "reader")
   make_declaration_clean(mut store, package_id, definition_id: body_user_id, tag: "body_user")
-  set_dependencies(mut store, package_id, definition_id: table_id, edges: [DependencyEdge(target_id: element_id, depth: DependencyDepth.interface())])
-  set_dependencies(mut store, package_id, definition_id: reader_id, edges: [DependencyEdge(target_id: table_id, depth: DependencyDepth.interface())])
-  set_dependencies(mut store, package_id, definition_id: body_user_id, edges: [DependencyEdge(target_id: element_id, depth: DependencyDepth.body())])
+  set_dependencies(mut store, package_id, definition_id: table_id, edges: [DependencyEdge(target_id: element_id, kind: DependencyKind.Interface)])
+  set_dependencies(mut store, package_id, definition_id: reader_id, edges: [DependencyEdge(target_id: table_id, kind: DependencyKind.Interface)])
+  set_dependencies(mut store, package_id, definition_id: body_user_id, edges: [DependencyEdge(target_id: element_id, kind: DependencyKind.Body)])
   InterfaceChain(element_id, table_id, reader_id)
 }
 
@@ -2156,7 +2209,7 @@ test "one interface plan selects each dependent only after its immediate depende
   own store.close().expect("close store")
 }
 
-test "an interface batch defers a dirty dependent across a clean intermediate"
+test "an interface plan elaborates a clean declaration between two dirty declarations in the first batch"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -2164,25 +2217,24 @@ test "an interface batch defers a dirty dependent across a clean intermediate"
   let chain = make_clean_interface_chain(mut store, app.package_id)
   let plan = mut store.plan_interfaces([app.package_id], [chain.reader_id, chain.element_id]).expect("plan")
   let batch = plan.batches.first().expect("first batch").required
-  if batch != [chain.element_id] {
-    Panic.crash("expected only ${chain.element_id}, got ${batch}")
+  let expected = [chain.element_id, chain.table_id, chain.reader_id]
+  if batch != expected {
+    Panic.crash("expected ${expected}, got ${batch}")
   }
   own store.close().expect("close store")
 }
 
-test "an interface batch defers a member with no stored edges while its container waits"
+test "an interface plan elaborates the clean container of a dirty member in the first batch"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
   let element_id = test_definition_id("Element")
-  let table_id = test_definition_id("Table")
   let implementation_id = test_definition_id("implementation")
   let method_id = test_definition_id("size")
   sync_files(mut store, app.package_id, files: [
     file_input(module: "app", path: "main.strat", source_hash: "v1", declarations: [
       decl_input(module: "app", name: "Element", text_hash: "Element", kind: language.DefinitionKind.Type),
-      decl_input(module: "app", name: "Table", text_hash: "Table", kind: language.DefinitionKind.Type),
       decl_input(module: "app", name: "implementation", text_hash: "implementation", kind: language.DefinitionKind.Impl),
       decl_input(
         module: "app",
@@ -2193,16 +2245,14 @@ test "an interface batch defers a member with no stored edges while its containe
       ),
     ]),
   ]).expect("sync declarations")
-  set_dependencies(mut store, app.package_id, definition_id: table_id, edges: [
-    DependencyEdge(target_id: element_id, depth: DependencyDepth.interface()),
-  ])
   set_dependencies(mut store, app.package_id, definition_id: implementation_id, edges: [
-    DependencyEdge(target_id: table_id, depth: DependencyDepth.resolution()),
+    DependencyEdge(target_id: element_id, kind: DependencyKind.Interface),
   ])
-  let plan = mut store.plan_interfaces([app.package_id], [element_id, implementation_id, method_id]).expect("plan")
+  let plan = mut store.plan_interfaces([app.package_id], [element_id, method_id]).expect("plan")
   let batch = plan.batches.first().expect("first batch").required
-  if batch != [element_id] {
-    Panic.crash("expected only ${element_id}, got ${batch}")
+  let expected = [element_id, implementation_id, method_id]
+  if batch != expected {
+    Panic.crash("expected ${expected}, got ${batch}")
   }
   own store.close().expect("close store")
 }
@@ -2222,7 +2272,7 @@ test "a dependency change invalidates the interface of a declaration with a body
     table_text: "table-v2",
   )
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("new"), interface_hash: bytes("new"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("new"), interface_hash: bytes("new")),
   ]).expect("change element")
   let pending = mut store.list_unfinished_declarations([app.package_id]).expect("list invalidations")
   let invalidated = pending.filter(fn(entry) { entry.reusable_interface is None }).map(fn(entry) { entry.definition_id })
@@ -2259,8 +2309,11 @@ test "write_interface ends the invalidation that a changed interface text starte
   let chain = make_clean_interface_chain(mut store, app.package_id)
   sync_interface_chain(mut store, app.package_id, source_hash: "v2", element_text: "element-v2", element_interface_text: "element-v2")
 
+  mut store.write_resolved([
+    ResolvedWrite(package_id: app.package_id, definition_id: chain.element_id, resolved: bytes("resolved-element")),
+  ]).expect("resolve element")
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("interface-element"), interface_hash: bytes("ihash-element"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("interface-element"), interface_hash: bytes("ihash-element")),
   ]).expect("write interface")
 
   assert mut store.list_unfinished_declarations([app.package_id]).expect("written interface").is_empty()
@@ -2276,8 +2329,8 @@ test "write_interface marks a dependent written in the same call dirty from infe
   let chain = make_clean_interface_chain(mut store, app.package_id)
 
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("interface-element-v2"), interface_hash: bytes("ihash-element-v2"), dependencies: []),
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.table_id, interface: bytes("interface-table"), interface_hash: bytes("ihash-table"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("interface-element-v2"), interface_hash: bytes("ihash-element-v2")),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.table_id, interface: bytes("interface-table"), interface_hash: bytes("ihash-table")),
   ]).expect("changed interface")
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: chain.table_id) is Some(Infer)
@@ -2307,8 +2360,8 @@ fn call_chain_leaf_file(text_hash: String) -> FileInput {
 fn make_clean_call_chain(
   store: mut Store,
   package_id: UInt64,
-  closure: DependencyDepth,
-  call_edge: DependencyDepth,
+  closure: List[DependencyKind],
+  call_edge: List[DependencyKind],
 ) -> CallChain
   uses Panic, RunForever
 {
@@ -2322,8 +2375,8 @@ fn make_clean_call_chain(
   write_run_sites_hash(mut store, package_id, definition_id: dependent_id, tag: "bounded", run_sites_hash: "run-sites-bounded")
   write_run_sites_hash(mut store, package_id, definition_id: intermediate_id, tag: "forward", run_sites_hash: "run-sites-forward")
   write_run_sites_hash(mut store, package_id, definition_id: callee_id, tag: "leaf", run_sites_hash: "run-sites-leaf")
-  set_dependencies(mut store, package_id, definition_id: dependent_id, edges: [DependencyEdge(target_id: intermediate_id, depth: closure)])
-  set_dependencies(mut store, package_id, definition_id: intermediate_id, edges: [DependencyEdge(target_id: callee_id, depth: call_edge)])
+  set_dependencies(mut store, package_id, definition_id: dependent_id, edges: closure.map(fn(kind) { DependencyEdge(target_id: intermediate_id, kind) }))
+  set_dependencies(mut store, package_id, definition_id: intermediate_id, edges: call_edge.map(fn(kind) { DependencyEdge(target_id: callee_id, kind) }))
   CallChain(dependent_id, intermediate_id, callee_id)
 }
 
@@ -2343,7 +2396,6 @@ fn write_run_sites_hash(
       mir_hash: bytes("mhash-${tag}"),
       mir: Some(bytes("mir-${tag}")),
       run_sites_hash: Some(bytes(run_sites_hash)),
-      dependencies: [],
     ),
   ]).expect("write run sites hash")
 }
@@ -2375,10 +2427,10 @@ test "a changed MIR of a transitive callee invalidates a proof that depends on t
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.reference_closure(), call_edge: DependencyDepth.reference())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
 
   assert mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf-v2"), mir: Some(bytes("mir-leaf-v2")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf-v2"), mir: Some(bytes("mir-leaf-v2"))),
   ]).expect("change leaf mir") == [PackageDeclaration(package_id: app.package_id, definition_id: chain.callee_id)]
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: chain.dependent_id) is Some(Prove)
@@ -2391,7 +2443,7 @@ test "a proof that depends on the bodies it reaches is not loaded while a transi
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.reference_closure(), call_edge: DependencyDepth.reference())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
 
   let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file(), call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
 
@@ -2416,8 +2468,8 @@ fn make_clean_cross_package_call_chain(
   make_declaration_clean(mut store, package_id: caller_package_id, definition_id: dependent_id, tag: "bounded")
   make_declaration_clean(mut store, package_id: caller_package_id, definition_id: intermediate_id, tag: "forward")
   make_declaration_clean(mut store, package_id: callee_package_id, definition_id: callee_id, tag: "leaf")
-  set_dependencies(mut store, package_id: caller_package_id, definition_id: dependent_id, edges: [DependencyEdge(target_id: intermediate_id, depth: DependencyDepth.reference_closure())])
-  set_dependencies(mut store, package_id: caller_package_id, definition_id: intermediate_id, edges: [DependencyEdge(target_id: callee_id, depth: DependencyDepth.reference())])
+  set_dependencies(mut store, package_id: caller_package_id, definition_id: dependent_id, edges: [DependencyEdge(target_id: intermediate_id, kind: DependencyKind.ReferenceClosure)])
+  set_dependencies(mut store, package_id: caller_package_id, definition_id: intermediate_id, edges: [DependencyEdge(target_id: callee_id, kind: DependencyKind.Reference)])
   CallChain(dependent_id, intermediate_id, callee_id)
 }
 
@@ -2460,10 +2512,10 @@ test "a changed interface of a transitive callee clears a proof that relies on i
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.non_aborting_closure(), call_edge: DependencyDepth.non_aborting_run())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.NonAbortingClosure], call_edge: [DependencyKind.NonAbortingRun])
 
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.callee_id, interface: bytes("interface-leaf-v2"), interface_hash: bytes("ihash-leaf-v2"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.callee_id, interface: bytes("interface-leaf-v2"), interface_hash: bytes("ihash-leaf-v2")),
   ]).expect("change leaf interface")
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: chain.dependent_id) is Some(Infer)
@@ -2477,10 +2529,10 @@ test "a changed interface of a transitive callee dirties a proof that depends on
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.reference_closure(), call_edge: DependencyDepth.reference())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
 
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.callee_id, interface: bytes("interface-leaf-v2"), interface_hash: bytes("ihash-leaf-v2"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.callee_id, interface: bytes("interface-leaf-v2"), interface_hash: bytes("ihash-leaf-v2")),
   ]).expect("change leaf interface")
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: chain.dependent_id) is Some(Infer)
@@ -2494,7 +2546,7 @@ test "deleting a transitive callee clears a proof that depends on the bodies it 
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.reference_closure(), call_edge: DependencyDepth.reference())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
 
   let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file()]).expect("delete leaf")
 
@@ -2509,7 +2561,7 @@ test "deleting a transitive callee clears a proof that relies on its non-abortin
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.non_aborting_closure(), call_edge: DependencyDepth.non_aborting_run())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.NonAbortingClosure], call_edge: [DependencyKind.NonAbortingRun])
 
   let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file()]).expect("delete leaf")
 
@@ -2524,7 +2576,7 @@ test "a changed run sites hash of a transitive callee clears a proof that relies
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.non_aborting_closure(), call_edge: DependencyDepth.non_aborting_run())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.NonAbortingClosure], call_edge: [DependencyKind.NonAbortingRun])
 
   write_run_sites_hash(mut store, package_id: app.package_id, definition_id: chain.callee_id, tag: "leaf", run_sites_hash: "run-sites-leaf-v2")
 
@@ -2539,7 +2591,7 @@ test "a proof that relies on its non-aborting callees is not loaded while a tran
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.non_aborting_closure(), call_edge: DependencyDepth.non_aborting_run())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.NonAbortingClosure], call_edge: [DependencyKind.NonAbortingRun])
 
   let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file(), call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
 
@@ -2554,7 +2606,7 @@ test "an unchanged run sites hash of an edited transitive callee keeps a proof t
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.non_aborting_closure(), call_edge: DependencyDepth.non_aborting_run())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.NonAbortingClosure], call_edge: [DependencyKind.NonAbortingRun])
   let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file(), call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
 
   write_run_sites_hash(mut store, package_id: app.package_id, definition_id: chain.callee_id, tag: "leaf", run_sites_hash: "run-sites-leaf")
@@ -2567,8 +2619,8 @@ test "an unchanged run sites hash of an edited transitive callee keeps a proof t
 fn make_clean_callers_of_unlowered_callee(
   store: mut Store,
   package_id: UInt64,
-  closure: DependencyDepth,
-  call_edge: DependencyDepth,
+  closure: List[DependencyKind],
+  call_edge: List[DependencyKind],
 ) -> CallChain
   uses Panic, RunForever
 {
@@ -2579,8 +2631,8 @@ fn make_clean_callers_of_unlowered_callee(
   make_declaration_clean(mut store, package_id, definition_id: dependent_id, tag: "bounded")
   make_declaration_clean(mut store, package_id, definition_id: intermediate_id, tag: "forward")
   let _ = sync_files(mut store, package_id, files: [call_chain_main_file(), call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
-  set_dependencies(mut store, package_id, definition_id: dependent_id, edges: [DependencyEdge(target_id: intermediate_id, depth: closure)])
-  set_dependencies(mut store, package_id, definition_id: intermediate_id, edges: [DependencyEdge(target_id: callee_id, depth: call_edge)])
+  set_dependencies(mut store, package_id, definition_id: dependent_id, edges: closure.map(fn(kind) { DependencyEdge(target_id: intermediate_id, kind) }))
+  set_dependencies(mut store, package_id, definition_id: intermediate_id, edges: call_edge.map(fn(kind) { DependencyEdge(target_id: callee_id, kind) }))
   CallChain(dependent_id, intermediate_id, callee_id)
 }
 
@@ -2589,7 +2641,7 @@ test "a proof that depends on the bodies it reaches is loaded while a transitive
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: DependencyDepth.reference_closure(), call_edge: DependencyDepth.reference())
+  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: chain.callee_id) is Some(Resolve)
   assert find_stage_blob(mut store, package_id: app.package_id, definition_id: chain.dependent_id, stage: Stage.Prove) == Some(bytes("proof-bounded"))
@@ -2602,10 +2654,10 @@ test "the first MIR of a transitive callee clears a proof that depends on the bo
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: DependencyDepth.reference_closure(), call_edge: DependencyDepth.reference())
+  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
 
   let _ = mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf"), mir: Some(bytes("mir-leaf")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf"), mir: Some(bytes("mir-leaf"))),
   ]).expect("write first leaf mir")
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: chain.dependent_id) is Some(Prove)
@@ -2619,7 +2671,7 @@ test "a proof that relies on its non-aborting callees is loaded while a transiti
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: DependencyDepth.non_aborting_closure(), call_edge: DependencyDepth.non_aborting_run())
+  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: [DependencyKind.NonAbortingClosure], call_edge: [DependencyKind.NonAbortingRun])
 
   assert read_run_sites_state(mut store, package_id: app.package_id, definition_id: chain.callee_id) == Some((None, true))
   assert find_stage_blob(mut store, package_id: app.package_id, definition_id: chain.dependent_id, stage: Stage.Prove) == Some(bytes("proof-bounded"))
@@ -2632,7 +2684,7 @@ test "the first run sites hash of a transitive callee clears a proof that relies
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: DependencyDepth.non_aborting_closure(), call_edge: DependencyDepth.non_aborting_run())
+  let chain = make_clean_callers_of_unlowered_callee(mut store, app.package_id, closure: [DependencyKind.NonAbortingClosure], call_edge: [DependencyKind.NonAbortingRun])
 
   write_run_sites_hash(mut store, package_id: app.package_id, definition_id: chain.callee_id, tag: "leaf", run_sites_hash: "run-sites-leaf")
 
@@ -2642,7 +2694,7 @@ test "the first run sites hash of a transitive callee clears a proof that relies
   own store.close().expect("close store")
 }
 
-test "a changed run sites hash removes the non-aborting run edges of the declaration and keeps its other dependency bits"
+test "a changed run sites hash removes the non-aborting run edges of the declaration and keeps its other dependency kinds"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -2650,14 +2702,14 @@ test "a changed run sites hash removes the non-aborting run edges of the declara
   let chain = make_clean_call_chain(
     mut store,
     app.package_id,
-    closure: DependencyDepth.non_aborting_closure(),
-    call_edge: DependencyDepth.non_aborting_run().combine(DependencyDepth.contract()),
+    closure: [DependencyKind.NonAbortingClosure],
+    call_edge: [DependencyKind.NonAbortingRun, DependencyKind.Contract],
   )
 
   write_run_sites_hash(mut store, package_id: app.package_id, definition_id: chain.intermediate_id, tag: "forward", run_sites_hash: "run-sites-forward-v2")
 
   assert list_dependencies_in_tx(mut store.database, app.package_id, chain.intermediate_id).expect("forward dependencies") == [
-    DependencyEdge(target_id: chain.callee_id, depth: DependencyDepth.contract()),
+    DependencyEdge(target_id: chain.callee_id, kind: DependencyKind.Contract),
   ]
 
   own store.close().expect("close store")
@@ -2668,15 +2720,20 @@ test "a MIR write of a declaration dirty at the MIR stage removes the stored par
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.contract(), call_edge: DependencyDepth.contract())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.Contract], call_edge: [DependencyKind.Contract])
   let _ = mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf"), core_body: Some(bytes("core-leaf")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf"), core_body: Some(bytes("core-leaf"))),
   ]).expect("add leaf core")
   let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file(), call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
 
-  assert mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf"), mir: Some(bytes("mir-leaf")), dependencies: []),
-  ]).expect("rewrite leaf mir").is_empty()
+  assert rerun_through_mir(
+    mut store,
+    app.package_id,
+    definition_id: chain.callee_id,
+    tag: "leaf",
+    interface_hash: "ihash-leaf",
+    mir_hash: "mhash-leaf",
+  ).is_empty()
 
   assert mut store.list_clean_mir_for_ids(
     active_package_ids: [app.package_id],
@@ -2690,7 +2747,7 @@ test "a MIR write of a declaration dirty at the MIR stage removes the stored par
   own store.close().expect("close store")
 }
 
-test "a changed MIR removes the reference edges of the declaration and keeps its other dependency bits"
+test "a changed MIR removes the reference edges of the declaration and keeps its other dependency kinds"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -2698,22 +2755,22 @@ test "a changed MIR removes the reference edges of the declaration and keeps its
   let chain = make_clean_call_chain(
     mut store,
     app.package_id,
-    closure: DependencyDepth.reference_closure(),
-    call_edge: DependencyDepth.reference().combine(DependencyDepth.contract()),
+    closure: [DependencyKind.ReferenceClosure],
+    call_edge: [DependencyKind.Reference, DependencyKind.Contract],
   )
 
   assert mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: chain.intermediate_id, mir_hash: bytes("mhash-forward-v2"), mir: Some(bytes("mir-forward-v2")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id: chain.intermediate_id, mir_hash: bytes("mhash-forward-v2"), mir: Some(bytes("mir-forward-v2"))),
   ]).expect("change forward mir") == [PackageDeclaration(package_id: app.package_id, definition_id: chain.intermediate_id)]
 
   assert list_dependencies_in_tx(mut store.database, app.package_id, chain.intermediate_id).expect("forward dependencies") == [
-    DependencyEdge(target_id: chain.callee_id, depth: DependencyDepth.contract()),
+    DependencyEdge(target_id: chain.callee_id, kind: DependencyKind.Contract),
   ]
 
   own store.close().expect("close store")
 }
 
-test "update_dependencies_batch writes no row for an edge whose depth does not change"
+test "update_dependencies_batch writes no row for an edge whose kind does not change"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -2721,8 +2778,8 @@ test "update_dependencies_batch writes no row for an edge whose depth does not c
   let chain = make_clean_call_chain(
     mut store,
     app.package_id,
-    closure: DependencyDepth.contract().combine(DependencyDepth.reference()),
-    call_edge: DependencyDepth.reference(),
+    closure: [DependencyKind.Contract, DependencyKind.Reference],
+    call_edge: [DependencyKind.Reference],
   )
   mut store.database.execute_script(
     """
@@ -2741,10 +2798,10 @@ test "update_dependencies_batch writes no row for an edge whose depth does not c
       DeclarationDependencies(
         package_id: app.package_id,
         definition_id: chain.dependent_id,
-        edges: [DependencyEdge(target_id: chain.intermediate_id, depth: DependencyDepth.contract())],
+        edges: [DependencyEdge(target_id: chain.intermediate_id, kind: DependencyKind.Contract)],
       ),
     ],
-    cleared: DependencyDepth.of_proof(),
+    cleared: proof_inputs,
   ).expect("rewrite the same proof dependencies")
 
   assert query_all_checked(
@@ -2761,15 +2818,15 @@ test "write_interface dirties a dependent of several changed interfaces from the
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
-  let chain = make_clean_call_chain(mut store, app.package_id, closure: DependencyDepth.contract(), call_edge: DependencyDepth.contract())
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.Contract], call_edge: [DependencyKind.Contract])
   set_dependencies(mut store, package_id: app.package_id, definition_id: chain.dependent_id, edges: [
-    DependencyEdge(target_id: chain.intermediate_id, depth: DependencyDepth.contract()),
-    DependencyEdge(target_id: chain.callee_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: chain.intermediate_id, kind: DependencyKind.Contract),
+    DependencyEdge(target_id: chain.callee_id, kind: DependencyKind.Interface),
   ])
 
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.intermediate_id, interface: bytes("interface-forward-v2"), interface_hash: bytes("ihash-forward-v2"), dependencies: []),
-    InterfaceWrite(package_id: app.package_id, definition_id: chain.callee_id, interface: bytes("interface-leaf-v2"), interface_hash: bytes("ihash-leaf-v2"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.intermediate_id, interface: bytes("interface-forward-v2"), interface_hash: bytes("ihash-forward-v2")),
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.callee_id, interface: bytes("interface-leaf-v2"), interface_hash: bytes("ihash-leaf-v2")),
   ]).expect("change both interfaces")
 
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: chain.dependent_id) is Some(Interface)
@@ -2829,9 +2886,8 @@ test "a layer write for a missing declaration stores no dependency edge"
   let missing_package_id: UInt64 = 999
   let missing_id = test_definition_id("missing")
   let target_id = test_definition_id("target")
-  let edge = DependencyEdge(target_id, depth: DependencyDepth.interface())
   mut store.write_resolved([
-    ResolvedWrite(package_id: missing_package_id, definition_id: missing_id, resolved: bytes("resolved"), dependencies: [edge]),
+    ResolvedWrite(package_id: missing_package_id, definition_id: missing_id, resolved: bytes("resolved"), header_bindings: [target_id]),
   ]).expect("write resolved")
   mut store.write_interface([
     InterfaceWrite(
@@ -2839,14 +2895,14 @@ test "a layer write for a missing declaration stores no dependency edge"
       definition_id: missing_id,
       interface: bytes("interface"),
       interface_hash: bytes("ihash"),
-      dependencies: [edge],
+      signature_inputs: [target_id],
     ),
   ]).expect("write interface")
   let _ = mut store.write_mir([
-    MirWrite(package_id: missing_package_id, definition_id: missing_id, mir_hash: bytes("mhash"), dependencies: [edge]),
+    MirWrite(package_id: missing_package_id, definition_id: missing_id, mir_hash: bytes("mhash"), references: [target_id]),
   ]).expect("write mir")
   mut store.write_proof([
-    ProofWrite(package_id: missing_package_id, definition_id: missing_id, proof_bytes: bytes("proof"), dependencies: [edge]),
+    ProofWrite(package_id: missing_package_id, definition_id: missing_id, proof_bytes: bytes("proof"), contracts: [target_id]),
   ], call_graph_dependencies: []).expect("write proof")
   assert list_dependencies_in_tx(mut store.database, missing_package_id, missing_id).expect("dependencies").is_empty()
   own store.close().expect("close store")
@@ -2859,7 +2915,7 @@ test "write_resolved adds the edges of a resolution to the existing edges of its
   let app = sync_local(mut store, name: "app")
   let fixture = sync_edge_fixture(mut store, app.package_id)
   set_dependencies(mut store, package_id: app.package_id, definition_id: fixture.dependent_id, edges: [
-    DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.Interface),
   ])
 
   mut store.write_resolved([
@@ -2867,26 +2923,27 @@ test "write_resolved adds the edges of a resolution to the existing edges of its
       package_id: app.package_id,
       definition_id: fixture.dependent_id,
       resolved: bytes("resolved-dependent"),
-      dependencies: [DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.interface())],
+      header_bindings: [fixture.second_target_id],
     ),
   ]).expect("write resolved")
 
   assert list_dependencies_in_tx(mut store.database, app.package_id, fixture.dependent_id).expect("dependencies") == sort_edges([
-    DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.interface()),
-    DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.Interface),
+    DependencyEdge(target_id: fixture.second_target_id, kind: DependencyKind.Resolution),
   ])
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: fixture.dependent_id) is Some(Interface)
   own store.close().expect("close store")
 }
 
-test "write_interface replaces the interface edges of its declaration and keeps the declaration's other dependency bits"
+test "write_interface replaces the interface edges of its declaration and keeps the declaration's other dependency kinds"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
   let fixture = sync_edge_fixture(mut store, app.package_id)
   set_dependencies(mut store, package_id: app.package_id, definition_id: fixture.dependent_id, edges: [
-    DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.interface().combine(DependencyDepth.body())),
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.Interface),
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.Body),
   ])
 
   mut store.write_interface([
@@ -2895,18 +2952,18 @@ test "write_interface replaces the interface edges of its declaration and keeps 
       definition_id: fixture.dependent_id,
       interface: bytes("interface-dependent"),
       interface_hash: bytes("ihash-dependent"),
-      dependencies: [DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.interface())],
+      signature_inputs: [fixture.second_target_id],
     ),
   ]).expect("write interface")
 
   assert list_dependencies_in_tx(mut store.database, app.package_id, fixture.dependent_id).expect("dependencies") == sort_edges([
-    DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.body()),
-    DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.Body),
+    DependencyEdge(target_id: fixture.second_target_id, kind: DependencyKind.Interface),
   ])
   own store.close().expect("close store")
 }
 
-test "write_mir stores the contract edges and the run sites hash of its declaration"
+test "write_mir stores the references and the run sites hash of its declaration"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -2920,12 +2977,12 @@ test "write_mir stores the contract edges and the run sites hash of its declarat
       mir_hash: bytes("mhash-dependent"),
       mir: Some(bytes("mir-dependent")),
       run_sites_hash: Some(bytes("run-sites-dependent")),
-      dependencies: [DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.contract())],
+      references: [fixture.first_target_id],
     ),
   ]).expect("write mir")
 
   assert list_dependencies_in_tx(mut store.database, app.package_id, fixture.dependent_id).expect("dependencies") == [
-    DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.contract()),
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.MirReference),
   ]
   assert read_run_sites_state(mut store, package_id: app.package_id, definition_id: fixture.dependent_id) == Some(
     (Some(bytes("run-sites-dependent")), false),
@@ -2940,7 +2997,7 @@ test "write_proof replaces the proof edges of each proved declaration and adds t
   let app = sync_local(mut store, name: "app")
   let fixture = sync_edge_fixture(mut store, app.package_id)
   set_dependencies(mut store, package_id: app.package_id, definition_id: fixture.dependent_id, edges: [
-    DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.body()),
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.Body),
   ])
 
   mut store.write_proof([
@@ -2948,21 +3005,22 @@ test "write_proof replaces the proof edges of each proved declaration and adds t
       package_id: app.package_id,
       definition_id: fixture.dependent_id,
       proof_bytes: bytes("proof-dependent"),
-      dependencies: [DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.contract())],
+      contracts: [fixture.second_target_id],
     ),
   ], call_graph_dependencies: [
-    DeclarationDependencies(
+    CallGraphWrite(
       package_id: app.package_id,
       definition_id: fixture.first_target_id,
-      edges: [DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.reference())],
+      references: [fixture.second_target_id],
+      non_aborting_calls: [],
     ),
   ]).expect("write proof")
 
   assert list_dependencies_in_tx(mut store.database, app.package_id, fixture.dependent_id).expect("proved dependencies") == [
-    DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.contract()),
+    DependencyEdge(target_id: fixture.second_target_id, kind: DependencyKind.Contract),
   ]
   assert list_dependencies_in_tx(mut store.database, app.package_id, fixture.first_target_id).expect("call graph dependencies") == [
-    DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.reference()),
+    DependencyEdge(target_id: fixture.second_target_id, kind: DependencyKind.Reference),
   ]
   own store.close().expect("close store")
 }
@@ -3071,7 +3129,7 @@ test "clearing a proof deletes the proof row and keeps the other stage rows"
   let definition_id = sync_single_declaration(mut store, package_id: app.package_id, name: "run")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: definition_id, tag: "run")
   set_dependencies(mut store, package_id: app.package_id, definition_id: definition_id, edges: [
-    DependencyEdge(target_id: callee, depth: DependencyDepth.resolution()),
+    DependencyEdge(target_id: callee, kind: DependencyKind.Resolution),
   ])
   let _ = sync_local(mut store, name: "app", dependencies: [
     PackageDependency(dependency_id: base.package_id, grants: bytes("grant-2")),
@@ -3092,7 +3150,7 @@ test "write_mir with a changed hash deletes the proof row"
   let definition_id = sync_single_declaration(mut store, package_id: app.package_id, name: "run")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: definition_id, tag: "run")
   let _ = mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id, mir_hash: bytes("mhash-run-v2"), mir: Some(bytes("mir-run-v2")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id, mir_hash: bytes("mhash-run-v2"), mir: Some(bytes("mir-run-v2"))),
   ]).expect("write changed mir")
   expect_table_names(
     "stage tables with a row",
@@ -3110,7 +3168,7 @@ test "write_mir with an unchanged hash replaces the stored MIR"
   let definition_id = sync_single_declaration(mut store, package_id: app.package_id, name: "run")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: definition_id, tag: "run")
   let _ = mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id, mir_hash: bytes("mhash-run"), mir: Some(bytes("mir-run-rebuilt")), dependencies: []),
+    MirWrite(package_id: app.package_id, definition_id, mir_hash: bytes("mhash-run"), mir: Some(bytes("mir-run-rebuilt"))),
   ]).expect("write mir with an unchanged hash")
   assert find_stage_blob(mut store, package_id: app.package_id, definition_id: definition_id, stage: Stage.Mir) == Some(bytes("mir-run-rebuilt"))
   own store.close().expect("close store")
@@ -3124,7 +3182,7 @@ test "write_proof keeps the declaration's MIR"
   let definition_id = sync_single_declaration(mut store, package_id: app.package_id, name: "run")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: definition_id, tag: "run")
   mut store.write_proof([
-    ProofWrite(package_id: app.package_id, definition_id, proof_bytes: bytes("proof-run-v2"), dependencies: []),
+    ProofWrite(package_id: app.package_id, definition_id, proof_bytes: bytes("proof-run-v2")),
   ], call_graph_dependencies: []).expect("write proof")
   assert find_stage_blob(mut store, package_id: app.package_id, definition_id: definition_id, stage: Stage.Mir) == Some(bytes("mir-run"))
   own store.close().expect("close store")
@@ -3137,7 +3195,7 @@ test "write_proof keeps a declaration dirty from an earlier stage"
   let app = sync_local(mut store, name: "app")
   let definition_id = sync_single_declaration(mut store, package_id: app.package_id, name: "run")
   mut store.write_proof([
-    ProofWrite(package_id: app.package_id, definition_id, proof_bytes: bytes("proof-run"), dependencies: []),
+    ProofWrite(package_id: app.package_id, definition_id, proof_bytes: bytes("proof-run")),
   ], call_graph_dependencies: []).expect("write proof")
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: definition_id) is Some(Resolve)
   own store.close().expect("close store")
@@ -3151,7 +3209,7 @@ test "write_resolved keeps a clean declaration clean"
   let definition_id = sync_single_declaration(mut store, package_id: app.package_id, name: "run")
   make_declaration_clean(mut store, package_id: app.package_id, definition_id: definition_id, tag: "run")
   mut store.write_resolved([
-    ResolvedWrite(package_id: app.package_id, definition_id, resolved: bytes("resolved-run-v2"), dependencies: []),
+    ResolvedWrite(package_id: app.package_id, definition_id, resolved: bytes("resolved-run-v2")),
   ]).expect("write resolved")
   assert dirty_stage(mut store, package_id: app.package_id, definition_id: definition_id) is None
   own store.close().expect("close store")
@@ -3273,12 +3331,12 @@ fn write_checked_pair_without_core(store: mut Store, package_id: UInt64) -> Chec
   ).expect("sync both")
   let plain_id = find_declaration_id(mut store, package_id, name: "run_plain")
   mut store.write_resolved([
-    ResolvedWrite(package_id, definition_id: generic_id, resolved: bytes("resolved-generic"), dependencies: []),
-    ResolvedWrite(package_id, definition_id: plain_id, resolved: bytes("resolved-plain"), dependencies: []),
+    ResolvedWrite(package_id, definition_id: generic_id, resolved: bytes("resolved-generic")),
+    ResolvedWrite(package_id, definition_id: plain_id, resolved: bytes("resolved-plain")),
   ]).expect("write resolved")
   mut store.write_interface([
-    InterfaceWrite(package_id, definition_id: generic_id, interface: bytes("if-generic"), interface_hash: bytes("ih-generic"), dependencies: []),
-    InterfaceWrite(package_id, definition_id: plain_id, interface: bytes("if-plain"), interface_hash: bytes("ih-plain"), dependencies: []),
+    InterfaceWrite(package_id, definition_id: generic_id, interface: bytes("if-generic"), interface_hash: bytes("ih-generic")),
+    InterfaceWrite(package_id, definition_id: plain_id, interface: bytes("if-plain"), interface_hash: bytes("ih-plain")),
   ]).expect("write interface")
   let _ = mut store.write_mir([
     MirWrite(
@@ -3288,8 +3346,7 @@ fn write_checked_pair_without_core(store: mut Store, package_id: UInt64) -> Chec
       mir: Some(bytes("mir-run")),
       disjoint_pairs: Some(bytes("pairs-run")),
       is_checked: true,
-      instantiations: Some(encode([instantiation.Edge(target: plain_id, grows: true)]).bytes),
-      dependencies: [],
+      instantiations: Some(binary.encode([instantiation.Edge(target: plain_id, grows: true)])),
     ),
     MirWrite(
       package_id,
@@ -3298,7 +3355,6 @@ fn write_checked_pair_without_core(store: mut Store, package_id: UInt64) -> Chec
       mir: Some(bytes("mir-plain")),
       is_checked: true,
       instantiations: None,
-      dependencies: [],
     ),
   ]).expect("write mir without core")
   CheckedPair(generic_id, plain_id)
@@ -3338,12 +3394,12 @@ test "load_unchecked_definitions lists a definition lowered on demand and one ne
   let lowered_id = find_declaration_id(mut store, package_id: app.package_id, name: "lowered_fn")
   let unlowered_id = find_declaration_id(mut store, package_id: app.package_id, name: "unlowered_fn")
   mut store.write_resolved([
-    ResolvedWrite(package_id: app.package_id, definition_id: lowered_id, resolved: bytes("resolved-lowered"), dependencies: []),
-    ResolvedWrite(package_id: app.package_id, definition_id: unlowered_id, resolved: bytes("resolved-unlowered"), dependencies: []),
+    ResolvedWrite(package_id: app.package_id, definition_id: lowered_id, resolved: bytes("resolved-lowered")),
+    ResolvedWrite(package_id: app.package_id, definition_id: unlowered_id, resolved: bytes("resolved-unlowered")),
   ]).expect("write resolved")
   mut store.write_interface([
-    InterfaceWrite(package_id: app.package_id, definition_id: lowered_id, interface: bytes("if-lowered"), interface_hash: bytes("ih-lowered"), dependencies: []),
-    InterfaceWrite(package_id: app.package_id, definition_id: unlowered_id, interface: bytes("if-unlowered"), interface_hash: bytes("ih-unlowered"), dependencies: []),
+    InterfaceWrite(package_id: app.package_id, definition_id: lowered_id, interface: bytes("if-lowered"), interface_hash: bytes("ih-lowered")),
+    InterfaceWrite(package_id: app.package_id, definition_id: unlowered_id, interface: bytes("if-unlowered"), interface_hash: bytes("ih-unlowered")),
   ]).expect("write interface")
   let _ = mut store.write_mir([
     MirWrite(
@@ -3351,7 +3407,6 @@ test "load_unchecked_definitions lists a definition lowered on demand and one ne
       definition_id: lowered_id,
       mir_hash: bytes("mh-lowered"),
       mir: Some(bytes("mir-lowered")),
-      dependencies: [],
     ),
   ]).expect("write mir lowered on demand")
 
@@ -3377,7 +3432,6 @@ test "write_mir merges a core body onto a clean checked row"
       mir_hash: bytes("mh-2"),
       core_body: Some(bytes("core-run")),
       contract: Some(bytes("contract-run")),
-      dependencies: [],
     ),
   ]).expect("merge core onto clean mir row")
 
@@ -3489,7 +3543,7 @@ test "list_reachable_declarations follows dependencies and container relationshi
   let unused_id = find_declaration_id(mut store, package_id: app.package_id, name: "unused")
 
   set_dependencies(mut store, package_id: app.package_id, definition_id: entry_id, edges: [
-    DependencyEdge(target_id: box_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: box_id, kind: DependencyKind.Interface),
   ])
 
   let reached = mut store.list_declaration_closure(
@@ -3627,7 +3681,7 @@ test "a body traversal leaves interface reachability unchanged"
   }
 }
 
-test "declaration closures share one graph read across seed sets and depths"
+test "declaration closures share one graph read across seed sets and projections"
   uses Clock, Environment, FileRead, FileWrite, Panic, Random, RunForever
 {
   let logged = files.with_temporary_directory(fn(directory) {
@@ -3919,8 +3973,8 @@ test "list_declaration_closure loads an impl whose type and trait are reached in
   let built_id = find_declaration_id(mut store, lib.package_id, name: "lib.core.Built")
   let shown_id = find_declaration_id(mut store, lib.package_id, name: "lib.core.Shown")
   set_dependencies(mut store, lib.package_id, definition_id: find_declaration_id(mut store, lib.package_id, name: "lib.extra.impl_built.build"), edges: [
-    DependencyEdge(target_id: find_declaration_id(mut store, lib.package_id, name: "lib.core.Gadget"), depth: DependencyDepth.interface()),
-    DependencyEdge(target_id: find_declaration_id(mut store, lib.package_id, name: "lib.core.Hashed"), depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: find_declaration_id(mut store, lib.package_id, name: "lib.core.Gadget"), kind: DependencyKind.Interface),
+    DependencyEdge(target_id: find_declaration_id(mut store, lib.package_id, name: "lib.core.Hashed"), kind: DependencyKind.Interface),
   ])
 
   let closure = mut store.list_declaration_closure(seed_ids: [widget_id, built_id, shown_id], active_package_ids: [lib.package_id]).expect("closure")
@@ -4054,7 +4108,7 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
     definition_id: names.DefinitionId(high: 1, low: 2),
     file_id: names.FileId(high: 3, low: 4),
   )
-  let encoded_interface = encode(pair)
+  let encoded_interface = binary.encode(pair)
   let _ = sync_files(
     mut source_store,
     lib.package_id,
@@ -4069,7 +4123,7 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
             name: "outer",
             text_hash: "h-outer",
             positions: Some("pos-outer"),
-            declared: Some(encoded_interface.bytes.copy()),
+            declared: Some(encoded_interface.copy()),
           ),
           decl_input(module: "lib", name: "inner", text_hash: "h-inner", owner: Some("outer")),
         ],
@@ -4083,19 +4137,18 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
   let source_file_id = source_files[0].file_id
 
   mut source_store.write_resolved([
-    ResolvedWrite(package_id: lib.package_id, definition_id: outer_id, resolved: encoded_interface.bytes.copy(), dependencies: []),
+    ResolvedWrite(package_id: lib.package_id, definition_id: outer_id, resolved: encoded_interface.copy()),
   ]).expect("write resolved")
   mut source_store.write_interface([
     InterfaceWrite(
       package_id: lib.package_id,
       definition_id: outer_id,
-      interface: encoded_interface.bytes.copy(),
+      interface: encoded_interface.copy(),
       interface_hash: bytes("iface-outer"),
-      dependencies: [],
     ),
   ]).expect("write interface")
   set_dependencies(mut source_store, package_id: lib.package_id, definition_id: outer_id, edges: [
-    DependencyEdge(target_id: inner_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: inner_id, kind: DependencyKind.Interface),
   ])
 
   var target_store = Store.open_memory().expect("open target store")
@@ -4143,7 +4196,7 @@ test "copy_package_from preserves encoded blobs verbatim across stores and is id
     definition_ids: [target_outer_id],
   ).expect("list interfaces")
   assert target_interfaces.length() == 1
-  assert target_interfaces[0].blob == encoded_interface.bytes
+  assert target_interfaces[0].blob == encoded_interface
   let decoded = binary.decode[ArchiveTestPair](target_interfaces[0].blob)
     .expect("decode interface")
   assert decoded == pair
@@ -4358,8 +4411,8 @@ test "closure and lookup queries use indexes instead of linear table scans"
     "list_declaration_closure",
     explain_query_plan_details(
       mut store,
-      sql: declaration_edges_sql,
-      arguments: [sqlite.Value.Integer(value: depth_interface_bit.to_signed_bits()), package_ids_value([1])],
+      sql: interface_edges_sql,
+      arguments: [package_ids_value([1])],
     ),
   )
   assert_no_table_scan(
@@ -4371,8 +4424,6 @@ test "closure and lookup queries use indexes instead of linear table scans"
     sql: clean_proofs_sql,
     arguments: [
       declarations_value([PackageDeclaration(package_id: 1, definition_id: test_definition_id("seed"))]),
-      sqlite.Value.Integer(value: Stage.Prove.code()),
-      sqlite.Value.Integer(value: Stage.Mir.code()),
     ],
   )
   for detail in clean_proofs_plan {
@@ -4618,7 +4669,7 @@ test "a fork's dependent is linked to the fork before the fork's files sync, so 
   let run_id = find_declaration_id(mut store, package_id: main_app, name: "run")
   make_declaration_clean(mut store, package_id: main_app, definition_id: run_id, tag: "main-run")
   set_dependencies(mut store, package_id: main_app, definition_id: run_id, edges: [
-    DependencyEdge(target_id: helper_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: helper_id, kind: DependencyKind.Interface),
   ])
 
   let feature_ids = sync_workspace(mut store, workspace_root: "/feature", packages: [
@@ -4666,7 +4717,7 @@ test "a local package whose dependency is forked is relinked to the fork and kee
   make_declaration_clean(mut store, package_id: main_app, definition_id: run_id, tag: "run")
   make_declaration_clean(mut store, package_id: main_app, definition_id: unrelated_id, tag: "unrelated")
   set_dependencies(mut store, package_id: main_app, definition_id: run_id, edges: [
-    DependencyEdge(target_id: helper_id, depth: DependencyDepth.interface()),
+    DependencyEdge(target_id: helper_id, kind: DependencyKind.Interface),
   ])
 
   let feature_ids = sync_workspace(mut store, workspace_root: "/feature", packages: [
@@ -4702,7 +4753,6 @@ test "a local package whose dependency is forked is relinked to the fork and kee
       definition_id: helper_id,
       interface: bytes("interface-helper-v2"),
       interface_hash: bytes("ihash-helper-v2"),
-      dependencies: [],
     ),
   ]).expect("write the fork's interface of helper")
   assert dirty_stage(mut store, package_id: main_app, definition_id: run_id) is Some(Interface)
@@ -4900,15 +4950,15 @@ test "list_declaration_closure activates built-in type impls only for reached bu
       DeclarationDependencies(
         package_id: lib.package_id,
         definition_id: returns_int_id,
-        edges: [DependencyEdge(target_id: builtin_int, depth: DependencyDepth.interface())],
+        edges: [DependencyEdge(target_id: builtin_int, kind: DependencyKind.Interface)],
       ),
       DeclarationDependencies(
         package_id: lib.package_id,
         definition_id: body_uses_float_id,
-        edges: [DependencyEdge(target_id: builtin_float, depth: DependencyDepth.contract())],
+        edges: [DependencyEdge(target_id: builtin_float, kind: DependencyKind.Contract)],
       ),
     ],
-    cleared: DependencyDepth.interface(),
+    cleared: [DependencyKind.Interface],
   ).expect("write builtin dependencies")
 
   let trait_only = mut source_store.list_declaration_closure(
@@ -4969,7 +5019,7 @@ test "list_declaration_closure activates built-in type impls only for reached bu
 
   mut source_store.update_dependencies_batch(
     updates: [DeclarationDependencies(package_id: lib.package_id, definition_id: returns_int_id, edges: [])],
-    cleared: DependencyDepth.interface(),
+    cleared: [DependencyKind.Interface],
   ).expect("clear builtin dependency")
   let cleared_closure = mut source_store.list_declaration_closure(
     seed_ids: [returns_int_id],
@@ -5013,9 +5063,8 @@ test "writing an interface retains the dependencies of name resolution"
   var store = Store.open_memory().expect("open store")
   let app = sync_local(mut store, name: "app")
   let chain = make_clean_interface_chain(mut store, package_id: app.package_id)
-  let edge = DependencyEdge(target_id: chain.element_id, depth: DependencyDepth.resolution())
   mut store.write_resolved([
-    ResolvedWrite(package_id: app.package_id, definition_id: chain.table_id, resolved: bytes("table"), dependencies: [own edge]),
+    ResolvedWrite(package_id: app.package_id, definition_id: chain.table_id, resolved: bytes("table"), header_bindings: [chain.element_id]),
   ]).expect("store resolution")
   mut store.write_interface([
     InterfaceWrite(
@@ -5023,12 +5072,11 @@ test "writing an interface retains the dependencies of name resolution"
       definition_id: chain.table_id,
       interface: bytes("table"),
       interface_hash: bytes("ihash-table"),
-      dependencies: [],
     ),
   ]).expect("store interface")
   sync_interface_chain(mut store, package_id: app.package_id, source_hash: "v2", element_text: "v2", element_interface_text: "v2")
   let edges = list_dependencies_in_tx(mut store.database, app.package_id, chain.table_id).expect("resolution dependencies")
-  if !edges.contains(edge) {
+  if !edges.contains(DependencyEdge(target_id: chain.element_id, kind: DependencyKind.Resolution)) {
     Panic.crash("expected the resolution edge to ${chain.element_id}, got ${edges.length()} edges")
   }
   own store.close().expect("close store")
@@ -5065,7 +5113,7 @@ test "only lowered items with valid metadata load from the selected target"
   }
 }
 
-test "a resolution batch executes nine statements plus begin and commit"
+test "a resolution batch executes eight statements plus begin and commit"
   uses Clock, Environment, FileRead, FileWrite, Panic, Random, RunForever
 {
   let logged = files.with_temporary_directory(fn(directory) {
@@ -5079,19 +5127,16 @@ test "a resolution batch executes nine statements plus begin and commit"
         package_id: app.package_id,
         definition_id: fixture.dependent_id,
         resolved: bytes("dependent"),
-        dependencies: [
-          DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.resolution()),
-          DependencyEdge(target_id: fixture.second_target_id, depth: DependencyDepth.resolution()),
-        ],
+        header_bindings: [fixture.first_target_id, fixture.second_target_id],
       ),
-      ResolvedWrite(package_id: app.package_id, definition_id: fixture.first_target_id, resolved: [], dependencies: []),
+      ResolvedWrite(package_id: app.package_id, definition_id: fixture.first_target_id, resolved: []),
     ]).expect("write resolutions")
     own store.close().expect("close store")
     FileRead.read_text(query_log).expect("read query log")
   }).expect("temporary directory")
   let count = logged.lines().length()
-  if count != 11 {
-    Panic.crash("expected 11 statements for a resolution transaction, got ${count}")
+  if count != 10 {
+    Panic.crash("expected 10 statements for a resolution transaction, got ${count}")
   }
 }
 
@@ -5112,7 +5157,7 @@ test "a failed dependency write rolls back the batch before the next resolution"
       package_id: app.package_id,
       definition_id: fixture.dependent_id,
       resolved: bytes("dependent"),
-      dependencies: [DependencyEdge(target_id: fixture.first_target_id, depth: DependencyDepth.resolution())],
+      header_bindings: [fixture.first_target_id],
     ),
   ])
   if outcome is Ok(_) {
@@ -5120,7 +5165,7 @@ test "a failed dependency write rolls back the batch before the next resolution"
   }
   mut store.database.execute_script("DROP TRIGGER reject_edge").expect("allow dependency writes")
   mut store.write_resolved([
-    ResolvedWrite(package_id: app.package_id, definition_id: fixture.second_target_id, resolved: [], dependencies: []),
+    ResolvedWrite(package_id: app.package_id, definition_id: fixture.second_target_id, resolved: []),
   ]).expect("write next resolution")
   expect_sorted_stage_blobs(
     actual: mut store.list_clean_resolved_for_ids(
@@ -5218,4 +5263,132 @@ test "two new packages publish their files and identities in seventeen statement
   if count != 17 {
     Panic.crash("expected 17 statements for both packages, got ${count}")
   }
+}
+
+test "pending proofs include transitive body dependencies but exclude clean intermediate calls"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
+  let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file(), call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
+  let pending = mut store.list_pending_proofs([app.package_id]).expect("pending proofs")
+  var ids = pending.map(fn(entry) { entry.definition_id })
+  var expected = [chain.dependent_id, chain.callee_id]
+  mut expected.sort()
+  mut ids.sort()
+  assert ids == expected
+  own store.close().expect("close store")
+}
+
+test "a proof can replace its comparisons without changing its reliance report"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let package_id = app.package_id
+  let definition_id = sync_single_declaration(mut store, package_id, name: "run")
+  make_declaration_clean(mut store, package_id, definition_id, tag: "run")
+  mut store.write_proof([
+    ProofWrite(package_id, definition_id, proof_bytes: bytes("proof-run"), comparisons: Some(bytes("measure"))),
+  ], call_graph_dependencies: []).expect("write comparisons")
+  let requested = [PackageDeclaration(package_id, definition_id)]
+  expect_sorted_stage_blobs(
+    actual: mut store.list_comparisons(requested).expect("read comparisons"),
+    expected: [StageBlob(definition_id, blob: bytes("measure"))],
+  )
+  own store.close().expect("close store")
+}
+
+test "advancing resolutions looks up both keys of each declaration"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let details = explain_query_plan_details(
+    mut store,
+    sql: advance_resolutions_sql,
+    arguments: [declarations_value([PackageDeclaration(package_id: 1, definition_id: test_definition_id("seed"))])],
+  )
+  if !details.any(fn(detail) {
+    detail.starts_with("SEARCH declaration ") && detail.contains("package_id=?") && detail.contains("def_id=?")
+  }) {
+    Panic.crash("Resolution plan lacks a declaration key lookup ${details.join(", ")}")
+  }
+  own store.close().expect("close store")
+}
+
+test "inference projects a checked call chain onto its external callee"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let library = sync_local(mut store, name: "library")
+  let app = sync_local(mut store, name: "app", dependencies: [
+    PackageDependency(dependency_id: library.package_id, grants: []),
+  ])
+  let chain = make_clean_cross_package_call_chain(mut store, caller_package_id: app.package_id, callee_package_id: library.package_id)
+  let graph, roots = mut store.inference_inputs(
+    active_packages: [app.package_id, library.package_id],
+    checked_packages: [app.package_id],
+  ).expect("select external inputs")
+  assert roots == [chain.callee_id]
+  assert !graph.successors.contains(chain.intermediate_id)
+  own store.close().expect("close store")
+}
+
+test "extending a declaration closure returns only newly reached definitions"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let chain = make_clean_call_chain(mut store, app.package_id, closure: [DependencyKind.ReferenceClosure], call_edge: [DependencyKind.Reference])
+  let graph = mut store.load_declaration_graph([app.package_id]).expect("load declaration graph")
+  var reached: Set[names.DefinitionId] = []
+  let _ = graph.extend_closure(mut reached, seed_ids: [chain.intermediate_id], includes_body_edges: true)
+  let added = graph.extend_closure(mut reached, seed_ids: [chain.dependent_id], includes_body_edges: true)
+  assert added == [chain.dependent_id]
+  own store.close().expect("close store")
+}
+
+test "an observed evaluation target does not supply a body requirement"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let fixture = sync_edge_fixture(mut store, app.package_id)
+  set_dependencies(mut store, package_id: app.package_id, definition_id: fixture.dependent_id, edges: [
+    DependencyEdge(target_id: fixture.first_target_id, kind: DependencyKind.Evaluation),
+    DependencyEdge(target_id: fixture.second_target_id, kind: DependencyKind.MirReference),
+  ])
+  let graph = mut store.load_declaration_graph([app.package_id]).expect("load graph")
+  let reached = graph.closure([fixture.dependent_id], includes_body_edges: true)
+  assert !reached.contains(fixture.first_target_id)
+  assert reached.contains(fixture.second_target_id)
+  own store.close().expect("close store")
+}
+
+test "writing an interface leaves unresolved names pending"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let chain = make_clean_interface_chain(mut store, app.package_id)
+  sync_interface_chain(mut store, app.package_id, source_hash: "v2", element_text: "v2", element_interface_text: "v2")
+  mut store.write_interface([
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("element"), interface_hash: bytes("ihash-element")),
+  ]).expect("write interface")
+  assert find_stage_blob(mut store, app.package_id, definition_id: chain.element_id, stage: Stage.Resolve) is None
+  own store.close().expect("close store")
+}
+
+test "publishing MIR cannot certify a body with unresolved inputs"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let definition_id = sync_single_declaration(mut store, app.package_id, name: "run")
+  let _ = mut store.write_mir([
+    MirWrite(package_id: app.package_id, definition_id, mir_hash: bytes("hash"), mir: Some(bytes("mir"))),
+  ]).expect("write mir")
+  assert find_stage_blob(mut store, app.package_id, definition_id, stage: Stage.Mir) is None
+  own store.close().expect("close store")
 }

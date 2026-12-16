@@ -5,11 +5,14 @@ use codegen.lowered
 use codegen.lowering
 use codegen.profile
 use database
+use evaluator
 use mir.mir
+use prover.ir
 use standard.binary
 use standard.sqlite
 use standard_library.libc
 use support.x86_64_level
+use type_checker.callee
 use type_checker.interface
 use type_checker.names
 use type_checker.types
@@ -85,14 +88,18 @@ type SortedClosureUnit(
   fragment: view emit_c.Fragment,
 )
 
-fn to_database_profile(build_profile: profile.Profile) -> database.Profile {
+fn to_database_profile(build_profile: profile.Profile) -> database.Profile
+  cost time O(1)
+{
   match build_profile {
     Development => database.Profile.Development
     Release => database.Profile.Release
   }
 }
 
-fn make_target_fingerprint(compiler: c_compiler.Compiler) -> LoweredTargetFingerprint {
+fn make_target_fingerprint(compiler: c_compiler.Compiler) -> LoweredTargetFingerprint
+  cost time O(1)
+{
   LoweredTargetFingerprint(
     system: compiler.system,
     x86_64: compiler.x86_64_level,
@@ -251,6 +258,21 @@ fn collect_owner_direct_type_definitions(
   }
 }
 
+fn insert_impls_of_types(
+  impls_by_type: Map[names.DefinitionId, List[names.DefinitionId]],
+  definitions: mut Set[names.DefinitionId],
+) {
+  var impls: List[names.DefinitionId] = []
+  for definition in definitions {
+    if impls_by_type.get(definition) is Some(type_impls) {
+      mut impls.append_items(type_impls)
+    }
+  }
+  for impl_definition in impls {
+    mut definitions.insert(impl_definition)
+  }
+}
+
 fn expand_transitive_type_definitions(
   interface_table: interface.InterfaceTable,
   seeds: Set[names.DefinitionId],
@@ -309,6 +331,31 @@ fn expand_transitive_type_definitions(
   queue
 }
 
+fn collect_constant_functions(
+  interface_table: interface.InterfaceTable,
+  member_table: names.MemberTable,
+  value: evaluator.ConstantValue,
+  functions: mut List[names.DefinitionId],
+)
+  uses Panic, RunForever
+{
+  match value {
+    Function(definition, instantiation) => {
+      mut functions.push(definition)
+      mut functions.append(callee.list_code_passed_with_function_value(
+        interface_table, member_table, types.Substitution.default(), definition, instantiation,
+      ))
+    }
+    Construct(fields, ..) => for field in fields {
+      collect_constant_functions(interface_table, member_table, field.value, mut functions)
+    }
+    Array(elements) | Storage(elements, ..) => for element in elements {
+      collect_constant_functions(interface_table, member_table, element, mut functions)
+    }
+    Unit | Bool(_) | Integer(..) | Float32(_) | Float64(_) | Character(_) => {}
+  }
+}
+
 public fn load_run_closure(
   interface_table: mut interface.InterfaceTable,
   symbol_table: mut names.SymbolTable,
@@ -319,6 +366,7 @@ public fn load_run_closure(
   impl_table: mut names.ImplTable,
   mir_table: mut mir.MirTable,
   evaluations: mut Evaluations,
+  system: libc.System,
   store: mut database.Store,
   session: DatabaseSession,
   entries: List[names.DefinitionId],
@@ -355,7 +403,7 @@ public fn load_run_closure(
     mut interface_table,
     declaration_graph: Some(declaration_graph),
   )?
-  let run_roots = lowering.list_run_roots(
+  var run_roots = lowering.list_run_roots(
     interface_table,
     declaration_table,
     member_table,
@@ -363,24 +411,45 @@ public fn load_run_closure(
     entries,
     includes_tests: includes_tests,
   )
-  let position_targets = load_mir_closure(
-    mut interface_table,
-    mut symbol_table,
-    mut file_table,
-    mut declaration_table,
-    mut member_table,
-    mut default_table,
-    mut impl_table,
-    mut mir_table,
-    mut store,
-    session,
-    declaration_graph,
-    seeds: run_roots,
-    includes_evaluated_asserts: false,
-  )?
-  mut evaluations.load_constants(
-    mut store, session, mir_table, position_targets, excluded: Set.with_capacity(0),
-  )?
+  if evaluations.system != system {
+    evaluations = Evaluations(system, outcomes: [:])
+  }
+  var visited: Set[names.DefinitionId] = Set.with_capacity(run_roots.length())
+  var position_targets: List[names.DefinitionId] = []
+  while !run_roots.is_empty() {
+    let reached = load_mir_closure(
+      mut interface_table, mut symbol_table, mut file_table, mut declaration_table,
+      mut member_table, mut default_table, mut impl_table, mut mir_table,
+      mut store, session, declaration_graph, seeds: run_roots, seen_closure: mut visited,
+      for_evaluation: false,
+    )?
+    var constants: List[ir.Evaluation] = []
+    for definition in reached {
+      if interface_table.find_interface(definition) is Some(ConstantInterface(_)) {
+        mut constants.push(ir.Evaluation.ConstantValue(constant: definition))
+      }
+    }
+    mut position_targets.append(own reached)
+    if constants.is_empty() {
+      break
+    }
+    let _ = evaluate_batch(
+      mut interface_table, mut symbol_table, mut file_table, mut declaration_table,
+      mut member_table, mut default_table, mut impl_table, mut mir_table,
+      mut store, session, declaration_graph, constants, mut evaluations,
+      fresh: [], report_progress: fn(_) {},
+    )?
+    run_roots = []
+    for constant in constants {
+      match evaluations.outcomes[constant] {
+        Evaluated(value) => collect_constant_functions(interface_table, member_table, value, mut run_roots)
+        Unfinished(TodoReached(site: Some(site), ..)) =>
+          mut position_targets.push(resolve_owner_definition(default_table, site.definition))
+        Unfinished(_) | Stopped(_) => {}
+      }
+    }
+  }
+  mut position_targets.sort_unique()
   load_positions_for_definitions(
     mut store,
     session,
@@ -439,10 +508,7 @@ public fn prepare_backend(
     let (definition_id, item) = own pair
     if binary.decode[emit_c.Fragment](item.payload) is Ok(fragment) {
       mut loaded_items.insert(fragment.item().copy())
-      mut code_backend.insert_preloaded(
-        fragment.item().copy(),
-        backend.LoweredItem.Compiled(fragment: own fragment),
-      )
+      mut code_backend.insert_preloaded(fragment.item().copy(), own fragment)
       mut digests_by_owner.get_or_insert(definition_id, default: []).push(
         ItemDigest(item_hash: own item.item_hash, metadata_hash: sha256_bytes(item.metadata)),
       )
@@ -468,6 +534,7 @@ public fn persist_backend_lowered(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
   mir_table: mir.MirTable,
   code_backend: backend.Backend,
   loaded_state: LoadedLoweredState,
@@ -479,6 +546,7 @@ public fn persist_backend_lowered(
   let lowered_loaded = loaded_state.loaded_items.length()
   var lowered_computed: UInt64 = 0
   var direct_type_fields: Map[names.DefinitionId, List[names.DefinitionId]] = Map.with_capacity(64)
+  let impls_by_type = impl_table.index_impls_by_type()
   var new_entries_by_owner: Map[database.PackageDeclaration, List[database.LoweredItem]] = Map.with_capacity(64)
 
   for entry in code_backend.lowered_entries() {
@@ -488,7 +556,7 @@ public fn persist_backend_lowered(
     if entry.key is Constant(..) {
       continue
     }
-    let Compiled(fragment) = entry.value else { continue }
+    let fragment = entry.value
     let Some(owner_id) = lowered.find_definition(default_table, entry.key) else {
       continue
     }
@@ -498,7 +566,7 @@ public fn persist_backend_lowered(
     lowered_computed += 1
 
     let encoded_item = binary.encode(entry.key)
-    let encoded_entry = database.encode(fragment)
+    let encoded_entry = binary.encode(fragment)
     let site_definitions = collect_fragment_site_definitions(fragment)
     var site_source_stamps: List[DefinitionSourceStamp] = List.with_capacity(site_definitions.length())
     var all_stamps_available = true
@@ -519,14 +587,13 @@ public fn persist_backend_lowered(
     }
     mut site_source_stamps.sort_by_key_stable(fn(stamp) { stamp.definition_id })
 
-    var seed_definitions: Set[names.DefinitionId] = Set.with_capacity(
-      encoded_entry.referenced_definitions.length() + 4,
-    )
+    var seed_definitions = fragment.interface_dependencies()
     mut seed_definitions.insert(owner_id)
-    for target_def in encoded_entry.referenced_definitions {
-      mut seed_definitions.insert(target_def)
+    for site in site_definitions {
+      mut seed_definitions.insert(site)
     }
     collect_owner_direct_type_definitions(interface_table, mir_table, owner_id, mut seed_definitions)
+    insert_impls_of_types(impls_by_type, mut seed_definitions)
     let expanded_defs = expand_transitive_type_definitions(
       interface_table,
       seeds: seed_definitions,
@@ -547,7 +614,7 @@ public fn persist_backend_lowered(
     }
 
     let metadata = LoweredMetadata(
-      payload_hash: sha256_bytes(encoded_entry.bytes),
+      payload_hash: sha256_bytes(encoded_entry),
       own site_source_stamps,
       own dependency_definitions,
       own dependencies_interface_hash,
@@ -558,7 +625,7 @@ public fn persist_backend_lowered(
     ).push(database.LoweredItem(
         item_hash: sha256_bytes(encoded_item),
         metadata: binary.encode(metadata),
-        payload: own encoded_entry.bytes,
+        payload: own encoded_entry,
       ))
   }
 
@@ -651,7 +718,9 @@ fn is_deterministic_test(
   }
 }
 
-fn is_storable_test_outcome(outcome: backend.TestOutcome) -> Bool {
+fn is_storable_test_outcome(outcome: backend.TestOutcome) -> Bool
+  cost time O(1)
+{
   match outcome {
     Passed | Failed | Panicked => true
     Incomplete | TimedOut | Crashed => false
@@ -702,6 +771,7 @@ public fn run_tests(
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
   mir_table: mir.MirTable,
   code_backend: own backend.Backend,
   compiler: c_compiler.Compiler,
@@ -743,10 +813,12 @@ public fn run_tests(
   var pending_runs: List[PendingTestRun] = []
   var tests_loaded: UInt64 = 0
 
+  let wrappers = local_backend.summarize_wrappers(fn(progress) { report_progress(Progress.Building(progress: progress)) })
   for index, test_id in tests.enumerate() {
     let test_package_id = session.find_declaration_package_id(declaration_table, test_id)
     if is_deterministic_test(interface_table, declaration_table, test_id) && test_package_id is Some(package_id) {
       let closure_units = match mut local_backend.collect_test_closure(
+        wrappers,
         test_id,
         report_progress: fn(progress) { report_progress(Progress.Building(progress: progress)) },
       ) {
@@ -766,7 +838,7 @@ public fn run_tests(
           if stored_test_results.get(test_id) is Some(result_blob) {
             if binary.decode[StoredTestResult](result_blob) is Ok(stored_result) {
               if stored_result.closure_hash == closure_hash {
-                ordered_records[index] = Some(own stored_result.record)
+                ordered_records[index] = Some(own stored_result.record with (cached: true))
                 tests_loaded += 1
                 continue
               }
@@ -800,6 +872,7 @@ public fn run_tests(
   if !pending_runs.is_empty() {
     let pending_test_ids = pending_runs.map(fn(run) { run.test_id })
     let fresh_records = match mut local_backend.run_tests(
+      wrappers,
       time_limit_ms,
       pending_test_ids,
       report_progress: fn(progress) {
@@ -849,6 +922,7 @@ public fn run_tests(
     interface_table,
     declaration_table,
     default_table,
+    impl_table,
     mir_table,
     local_backend,
     loaded_state,

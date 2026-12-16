@@ -126,7 +126,9 @@ public type ResolvedWrite(
   package_id: UInt64,
   definition_id: names.DefinitionId,
   resolved: List[UInt8],
-  dependencies: List[DependencyEdge],
+  header_bindings: List[names.DefinitionId] = [],
+  body_bindings: List[names.DefinitionId] = [],
+  absent_names: List[names.DefinitionId] = [],
   reuses_interface: Bool = false,
 )
   derives Equal
@@ -136,7 +138,8 @@ public type InterfaceWrite(
   definition_id: names.DefinitionId,
   interface: List[UInt8],
   interface_hash: List[UInt8],
-  dependencies: List[DependencyEdge],
+  signature_inputs: List[names.DefinitionId] = [],
+  provided_members: List[names.DefinitionId] = [],
 )
   derives Equal
 
@@ -152,7 +155,10 @@ public type MirWrite(
   instantiations: Option[List[UInt8]] = None,
   evaluations: Option[List[UInt8]] = None,
   run_sites_hash: Option[List[UInt8]] = None,
-  dependencies: List[DependencyEdge],
+  exports_body_cost: Bool = true,
+  references: List[names.DefinitionId] = [],
+  method_lookups: List[names.DefinitionId] = [],
+  evaluated_calls: List[names.DefinitionId] = [],
 )
   derives Equal
 
@@ -160,7 +166,12 @@ public type ProofWrite(
   package_id: UInt64,
   definition_id: names.DefinitionId,
   proof_bytes: List[UInt8],
-  dependencies: List[DependencyEdge],
+  comparisons: Option[List[UInt8]] = None,
+  contracts: List[names.DefinitionId] = [],
+  bodies: List[names.DefinitionId] = [],
+  evaluation_roots: List[names.DefinitionId] = [],
+  cost_roots: List[names.DefinitionId] = [],
+  non_aborting_roots: List[names.DefinitionId] = [],
 )
   derives Equal
 
@@ -182,22 +193,22 @@ public type TestResultWrite(
 )
   derives Equal
 
-public type DependencyEdge(
-  target_id: names.DefinitionId,
-  depth: DependencyDepth,
-)
-  derives Equal
-
-public type DeclarationDependencies(
+public type CallGraphWrite(
   package_id: UInt64,
   definition_id: names.DefinitionId,
-  edges: List[DependencyEdge],
+  references: List[names.DefinitionId],
+  non_aborting_calls: List[names.DefinitionId],
 )
-  derives Equal
 
 let create_batch_tables_sql: String =
   """
+  CREATE TEMP TABLE body_dependents (
+    package_id INTEGER NOT NULL,
+    def_id BLOB NOT NULL,
+    PRIMARY KEY (package_id, def_id)
+  ) WITHOUT ROWID;
   CREATE TEMP TABLE changed_declaration (
+    cost_changed INTEGER NOT NULL DEFAULT 1,
     package_id INTEGER NOT NULL,
     def_id BLOB NOT NULL,
     PRIMARY KEY (package_id, def_id)
@@ -211,8 +222,8 @@ let create_batch_tables_sql: String =
     package_id INTEGER NOT NULL,
     def_id BLOB NOT NULL,
     target_id BLOB NOT NULL,
-    depth INTEGER NOT NULL,
-    PRIMARY KEY (package_id, def_id, target_id)
+    input_kind INTEGER NOT NULL,
+    PRIMARY KEY (package_id, def_id, target_id, input_kind)
   ) WITHOUT ROWID;
   CREATE TEMP TABLE seed_declaration (
     def_id BLOB PRIMARY KEY
@@ -311,7 +322,7 @@ fn package_dependent_ctes_sql(seed_packages_sql: String) -> String {
   """
 }
 
-fn reaches_by_edges_sql(closure: String, seeds: String, edge_bit: UInt64) -> String {
+fn reaches_by_edges_sql(closure: String, seeds: String, kind: DependencyKind) -> String {
   """
   ${closure}(package_id, def_id) AS (
     SELECT package_id, def_id FROM ${seeds}
@@ -322,12 +333,12 @@ fn reaches_by_edges_sql(closure: String, seeds: String, edge_bit: UInt64) -> Str
     CROSS JOIN declaration_dependency edge
       ON edge.target_def_id = reached.def_id
       AND edge.dependent_package_id = pd.package_id
-    WHERE (edge.depth & ${edge_bit}) != 0
+    WHERE edge.input_kind = ${kind.code()}
   )
   """
 }
 
-fn dependents_through_sql(targets: String, depth_bits: UInt64) -> String {
+fn dependents_through_sql(targets: String, kinds: List[DependencyKind]) -> String {
   """
   SELECT edge.dependent_package_id, edge.dependent_def_id
   FROM ${targets} target
@@ -335,7 +346,7 @@ fn dependents_through_sql(targets: String, depth_bits: UInt64) -> String {
   CROSS JOIN declaration_dependency edge
     ON edge.target_def_id = target.def_id
     AND edge.dependent_package_id = pd.package_id
-  WHERE (edge.depth & ${depth_bits}) != 0
+  WHERE edge.input_kind IN (${dependency_codes(kinds)})
   """
 }
 
@@ -346,27 +357,38 @@ let reaches_changed_by_reference_sql: String =
   reaches_by_edges_sql(
     closure: "reaches_by_reference",
     seeds: "temp.changed_declaration",
-    edge_bit: depth_reference_bit,
+    kind: DependencyKind.Reference,
   )
 
 let reaches_changed_by_run_sql: String =
   reaches_by_edges_sql(
     closure: "reaches_by_run",
     seeds: "temp.changed_declaration",
-    edge_bit: depth_non_aborting_run_bit,
+    kind: DependencyKind.NonAbortingRun,
   )
 
 let non_aborting_closure_dependents_sql: String =
-  dependents_through_sql(targets: "reaches_by_run", depth_bits: depth_non_aborting_closure_bit)
+  dependents_through_sql(targets: "reaches_by_run", kinds: [DependencyKind.NonAbortingClosure])
 
-let body_dependents_of_changed_sql: String =
+let select_body_dependents_sql: String =
   """
   WITH RECURSIVE
     ${changed_package_ctes_sql},
-    ${reaches_changed_by_reference_sql}
-  ${dependents_through_sql(targets: "temp.changed_declaration", depth_bits: depth_body_bit)}
+    affected(package_id, def_id, cost_changed) AS (
+      SELECT package_id, def_id, cost_changed FROM temp.changed_declaration
+      UNION
+      SELECT edge.dependent_package_id, edge.dependent_def_id, affected.cost_changed
+      FROM affected
+      CROSS JOIN package_dependent pd ON pd.source_package_id = affected.package_id
+      CROSS JOIN declaration_dependency edge ON edge.target_def_id = affected.def_id
+        AND edge.dependent_package_id = pd.package_id
+      WHERE edge.input_kind = ${DependencyKind.Reference.code()}
+    )
+  INSERT INTO temp.body_dependents
+  ${dependents_through_sql(targets: "temp.changed_declaration", kinds: [DependencyKind.Body])}
   UNION
-  ${dependents_through_sql(targets: "reaches_by_reference", depth_bits: depth_reference_closure_bit)}
+  ${dependents_through_sql(targets: "affected", kinds: [DependencyKind.ReferenceClosure, DependencyKind.Cost])}
+    AND (edge.input_kind != ${DependencyKind.Cost.code()} OR target.cost_changed)
   """
 
 let dependents_of_changed_sql: String =
@@ -374,9 +396,9 @@ let dependents_of_changed_sql: String =
   WITH RECURSIVE
     ${changed_package_ctes_sql},
     ${reaches_changed_by_reference_sql}
-  ${dependents_through_sql(targets: "temp.changed_declaration", depth_bits: depth_dependency_bits)}
+  ${dependents_through_sql(targets: "temp.changed_declaration", kinds: declaration_consumers)}
   UNION
-  ${dependents_through_sql(targets: "reaches_by_reference", depth_bits: depth_reference_closure_bit)}
+  ${dependents_through_sql(targets: "reaches_by_reference", kinds: [DependencyKind.ReferenceClosure, DependencyKind.Cost])}
   """
 
 let implementation_dependents_sql: String =
@@ -391,7 +413,7 @@ let implementation_dependents_sql: String =
     ON trait_use.dependent_package_id = receiver.dependent_package_id
     AND trait_use.dependent_def_id = receiver.dependent_def_id
     AND trait_use.target_def_id = impl.impl_trait_id
-  WHERE impl.impl_for_type_id IS NOT NULL AND (receiver.depth & ${depth_mir_bit}) != 0
+  WHERE impl.impl_for_type_id IS NOT NULL AND receiver.input_kind = ${DependencyKind.MirReference.code()}
   """
 
 let contract_dependents_of_changed_sql: String =
@@ -399,7 +421,7 @@ let contract_dependents_of_changed_sql: String =
   WITH RECURSIVE
     ${changed_package_ctes_sql},
     ${reaches_changed_by_run_sql}
-  ${dependents_through_sql(targets: "temp.changed_declaration", depth_bits: depth_interface_bits | depth_body_resolution_bit | depth_mir_bit | depth_contract_bit)}
+  ${dependents_through_sql(targets: "temp.changed_declaration", kinds: signature_consumers)}
   UNION
   ${non_aborting_closure_dependents_sql}
   UNION
@@ -417,7 +439,7 @@ let run_dependents_of_changed_sql: String =
 let interface_dependents_of_changed_sql: String =
   """
   WITH RECURSIVE ${changed_package_ctes_sql}
-  ${dependents_through_sql(targets: "temp.changed_declaration", depth_bits: depth_interface_bits)}
+  ${dependents_through_sql(targets: "temp.changed_declaration", kinds: interface_inputs)}
   EXCEPT
   SELECT package_id, def_id FROM temp.written_declaration
   """
@@ -428,9 +450,9 @@ let dependents_of_declaration_sql: String =
     ${changed_package_ctes_sql},
     ${reaches_changed_by_reference_sql},
     ${reaches_changed_by_run_sql}
-  ${dependents_through_sql(targets: "temp.changed_declaration", depth_bits: depth_dependency_bits)}
+  ${dependents_through_sql(targets: "temp.changed_declaration", kinds: declaration_consumers)}
   UNION
-  ${dependents_through_sql(targets: "reaches_by_reference", depth_bits: depth_reference_closure_bit)}
+  ${dependents_through_sql(targets: "reaches_by_reference", kinds: [DependencyKind.ReferenceClosure, DependencyKind.Cost])}
   UNION
   ${non_aborting_closure_dependents_sql}
   """
@@ -439,7 +461,7 @@ let dependents_of_declaration_condition: String = "(package_id, def_id) IN (${de
 let interface_dependents_of_changed_condition: String = "(package_id, def_id) IN (${interface_dependents_of_changed_sql})"
 let contract_dependents_of_changed_condition: String = "(package_id, def_id) IN (${contract_dependents_of_changed_sql})"
 let dependents_of_changed_condition: String = "(package_id, def_id) IN (${dependents_of_changed_sql})"
-let body_dependents_of_changed_condition: String = "(package_id, def_id) IN (${body_dependents_of_changed_sql})"
+let body_dependents_of_changed_condition: String = "(package_id, def_id) IN (SELECT package_id, def_id FROM temp.body_dependents)"
 let run_dependents_of_changed_condition: String = "(package_id, def_id) IN (${run_dependents_of_changed_sql})"
 
 let local_dependents_packages_sql: String =
@@ -470,21 +492,30 @@ let changed_dependencies_condition: String =
     FROM changed
     CROSS JOIN declaration_dependency member ON member.dependent_package_id = changed.id
     CROSS JOIN declaration_dependency dispatch ON dispatch.target_def_id = member.target_def_id
-    WHERE (member.depth & ${depth_member_bit}) != 0 AND (dispatch.depth & ${depth_dispatch_bit}) != 0
+    WHERE member.input_kind = ${DependencyKind.MemberLookup.code()} AND dispatch.input_kind = ${DependencyKind.Dispatch.code()}
       AND dispatch.dependent_package_id IN (${local_dependents_packages_sql})
   )
   """
 
-fn mark_dirty_sql(stage: Stage, condition: String) -> String {
-  let stage_code = stage.code()
-  let may_change_interface: Int64 = if stage_code <= Stage.Interface.code() { 1 } else { 0 }
-  let may_change_run_sites: Int64 = if stage_code <= Stage.Mir.code() { 1 } else { 0 }
-  "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ${stage_code} THEN ${stage_code} ELSE dirty_from_pass END, may_change_interface = max(may_change_interface, ${may_change_interface}), may_change_run_sites = max(may_change_run_sites, ${may_change_run_sites}) WHERE ${condition}"
+type Computation =
+  | Resolve
+  | Interface
+  | Infer
+  | Prove
+
+fn invalidate_sql(computation: Computation, condition: String) -> String {
+  let assignments = match computation {
+    Resolve => "needs_resolution = 1, needs_interface = 1, needs_body = 1, may_change_run_sites = 1"
+    Interface => "needs_interface = 1, needs_body = 1, may_change_run_sites = 1"
+    Infer => "needs_body = 1, may_change_run_sites = 1"
+    Prove => "needs_proof = 1"
+  }
+  "UPDATE declaration SET ${assignments} WHERE ${condition}"
 }
 
-fn mark_dirty(
+fn invalidate(
   condition: String,
-  stage: Stage,
+  computation: Computation,
   clears_proof: Bool = false,
   selection_arguments: List[sqlite.Value] = [],
 ) -> Result[Unit, sqlite.Error]
@@ -498,7 +529,7 @@ fn mark_dirty(
     )?
   }
   let _ = Sql.execute(
-    mark_dirty_sql(stage, condition),
+    invalidate_sql(computation, condition),
     arguments: selection_arguments,
   )?
   Ok(Unit)
@@ -533,16 +564,15 @@ fn select_packages(package_ids: List[UInt64]) -> Result[Unit, sqlite.Error]
   Ok(Unit)
 }
 
-fn remove_edges_of_changed(depth_bit: UInt64) -> Result[Unit, sqlite.Error]
+fn remove_edges_of_changed(kind: DependencyKind) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 2
+  cost calls(Sql) <= 1
 {
   let _ = Sql.execute(
-    "UPDATE declaration_dependency SET depth = depth & ~${depth_bit} WHERE (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration) AND (depth & ${depth_bit}) != 0",
-    [],
-  )?
-  let _ = Sql.execute(
-    "DELETE FROM declaration_dependency WHERE (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration) AND depth = 0",
+    """
+    DELETE FROM declaration_dependency WHERE input_kind = ${kind.code()}
+      AND (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)
+    """,
     [],
   )?
   Ok(Unit)
@@ -588,7 +618,9 @@ fn insert_package_dependencies(
   Ok(Unit)
 }
 
-fn needs_last_used_update(stored_last_used_at: Int64, now: Int64) -> Bool {
+fn needs_last_used_update(stored_last_used_at: Int64, now: Int64) -> Bool
+  cost time O(1)
+{
   match now.checked_subtract(stored_last_used_at) {
     Some(elapsed) => elapsed >= seconds_per_day
     None => now > stored_last_used_at
@@ -931,9 +963,9 @@ fn link_package_in_tx(
           }
         }
         provide mut transaction {
-          mark_dirty(
+          invalidate(
             changed_dependencies_condition,
-            Stage.Resolve,
+            Computation.Resolve,
             clears_proof: true,
             selection_arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits()), package_ids_value(changed)],
           )
@@ -1149,12 +1181,12 @@ fn load_snapshots(package_ids: List[UInt64]) -> Result[Map[UInt64, PackageSnapsh
   Ok(own snapshots)
 }
 
-let clean_proofs_sql: String =
+let pending_proofs_sql: String =
   """
   WITH RECURSIVE
-    requested(package_id, def_id) AS (SELECT DISTINCT c0, c1 FROM strat_rows(?1)),
+    requested(id) AS (SELECT DISTINCT c0 FROM strat_rows(?1)),
     dependency_package(id) AS (
-      SELECT DISTINCT package_id FROM requested
+      SELECT id FROM requested
       UNION
       SELECT package_dependency.dependency_id
       FROM package_dependency
@@ -1174,7 +1206,7 @@ let clean_proofs_sql: String =
       JOIN declaration_mir
         ON declaration_mir.package_id = declaration.package_id
         AND declaration_mir.def_id = declaration.def_id
-      WHERE declaration.dirty_from_pass IS NOT NULL AND declaration.dirty_from_pass <= ?3
+      WHERE declaration.needs_body = 1
     ),
     stale_run_sites_declaration(package_id, def_id) AS (
       SELECT declaration.package_id, declaration.def_id
@@ -1182,33 +1214,45 @@ let clean_proofs_sql: String =
       JOIN dependency_package ON declaration.package_id = dependency_package.id
       WHERE declaration.may_change_run_sites = 1 AND declaration.run_sites_hash IS NOT NULL
     ),
-    ${reaches_by_edges_sql(closure: "reaches_by_reference", seeds: "stale_mir_declaration", edge_bit: depth_reference_bit)},
-    ${reaches_by_edges_sql(closure: "reaches_by_run", seeds: "stale_run_sites_declaration", edge_bit: depth_non_aborting_run_bit)},
+    ${reaches_by_edges_sql(closure: "reaches_by_reference", seeds: "stale_mir_declaration", kind: DependencyKind.Reference)},
+    ${reaches_by_edges_sql(closure: "reaches_by_run", seeds: "stale_run_sites_declaration", kind: DependencyKind.NonAbortingRun)},
     dependent_of_stale(package_id, def_id) AS (
-      ${dependents_through_sql(targets: "stale_mir_declaration", depth_bits: depth_body_bit)}
+      ${dependents_through_sql(targets: "stale_mir_declaration", kinds: [DependencyKind.Body])}
       UNION
-      ${dependents_through_sql(targets: "reaches_by_reference", depth_bits: depth_reference_closure_bit)}
+      ${dependents_through_sql(targets: "reaches_by_reference", kinds: [DependencyKind.ReferenceClosure, DependencyKind.Cost])}
       UNION
       ${non_aborting_closure_dependents_sql}
     )
-  SELECT declaration.def_id, declaration_proof.proof
+  SELECT declaration.package_id, declaration.def_id
   FROM requested
-  CROSS JOIN declaration ON declaration.package_id = requested.package_id AND declaration.def_id = requested.def_id
-  CROSS JOIN declaration_proof
-    ON declaration_proof.package_id = declaration.package_id
-    AND declaration_proof.def_id = declaration.def_id
-  LEFT JOIN dependent_of_stale stale
-    ON stale.package_id = declaration.package_id AND stale.def_id = declaration.def_id
-  WHERE (declaration.dirty_from_pass IS NULL OR declaration.dirty_from_pass > ?2)
-    AND stale.def_id IS NULL
-  ORDER BY declaration.def_id ASC
+  CROSS JOIN declaration ON declaration.package_id = requested.id
+  WHERE declaration.needs_proof = 1
+  UNION
+  SELECT declaration.package_id, declaration.def_id
+  FROM requested
+  CROSS JOIN declaration ON declaration.package_id = requested.id
+  WHERE declaration.needs_body = 1
+  UNION
+  SELECT package_id, def_id FROM dependent_of_stale WHERE package_id IN (SELECT id FROM requested)
+  """
+
+let clean_proofs_sql: String =
+  """
+  WITH pending AS (${pending_proofs_sql}),
+       selection(package_id, def_id) AS (SELECT DISTINCT c0, c1 FROM strat_rows(?1))
+  SELECT selection.def_id, report.proof
+  FROM selection
+  CROSS JOIN declaration_proof report USING (package_id, def_id)
+  LEFT JOIN pending USING (package_id, def_id)
+  WHERE pending.def_id IS NULL
+  ORDER BY selection.def_id ASC
   """
 
 let unfinished_declarations_sql: String =
   """
   SELECT declaration.def_id,
-         CASE WHEN declaration.dirty_from_pass = ${Stage.Resolve.code()}
-                   AND declaration.may_change_interface = 0
+         CASE WHEN declaration.needs_resolution = 1
+                   AND declaration.needs_interface = 0
                    AND declaration_resolved.def_id IS NOT NULL
               THEN declaration_interface.interface END
   FROM (SELECT DISTINCT c0 AS id FROM strat_rows(?1)) ap
@@ -1219,9 +1263,7 @@ let unfinished_declarations_sql: String =
   LEFT JOIN declaration_interface
     ON declaration_interface.package_id = declaration.package_id
     AND declaration_interface.def_id = declaration.def_id
-  WHERE (declaration.dirty_from_pass <= ${Stage.Interface.code()}
-      OR declaration_resolved.def_id IS NULL
-      OR declaration_interface.def_id IS NULL)
+  WHERE declaration.needs_resolution = 1 OR declaration.needs_interface = 1
   ORDER BY 1 ASC
   """
 
@@ -1294,46 +1336,54 @@ fn schedule_interfaces(
     mut candidates.push(dependent)
   }
   mut candidates.sort_unique()
-  var dirty: Set[names.DefinitionId] = Set.with_capacity(roots.length())
-  for id in roots {
-    mut dirty.insert(id)
-  }
   let components = graph.strongly_connected_components(candidates, successors: fn(id) {
     dependencies.get(id).copy().unwrap_or([])
   })
+  var required_ids: Set[names.DefinitionId] = Set.with_capacity(roots.length())
+  for id in roots {
+    mut required_ids.insert(id)
+  }
+  for component in components.reversed() {
+    if component.any(fn(id) { required_ids.contains(id) }) {
+      for id in component {
+        if dependencies.get(id) is Some(inputs) {
+          for target in inputs {
+            mut required_ids.insert(target)
+          }
+        }
+      }
+    }
+  }
   var levels: Map[names.DefinitionId, UInt64] = [:]
-  var batches: List[InterfaceBatch] = []
+  var batches: List[InterfaceBatch] = [InterfaceBatch(required: [], conditional: [])]
   for component in components
+    invariant batches.length() > 0
     invariant forall id: names.DefinitionId => levels.model().contains_key(id) ==> levels.model().get(id) < batches.length()
   {
-    let required = component.any(fn(id) { dirty.contains(id) })
     var level: UInt64 = 0
-    var targets: List[names.DefinitionId] = []
-    for id in component
-      invariant level <= batches.length()
-    {
-      if dependencies.get(id) is Some(inputs) {
-        for target in inputs
-          invariant level <= batches.length()
-        {
-          if levels.get(target) is Some(predecessor) {
-            let earliest = if required { predecessor } else { predecessor + 1 }
-            if earliest > level {
-              level = earliest
-            }
-            if !required {
+    if component.any(fn(id) { required_ids.contains(id) }) {
+      mut batches[0].required.append_items(component)
+    } else {
+      var targets: List[names.DefinitionId] = []
+      for id in component
+        invariant level <= batches.length()
+      {
+        if dependencies.get(id) is Some(inputs) {
+          for target in inputs
+            invariant level <= batches.length()
+          {
+            if levels.get(target) is Some(predecessor) {
+              if predecessor >= level {
+                level = predecessor + 1
+              }
               mut targets.push(target)
             }
           }
         }
       }
-    }
-    if level == batches.length() {
-      mut batches.push(InterfaceBatch(required: [], conditional: []))
-    }
-    if required {
-      mut batches[level].required.append_items(component)
-    } else {
+      if level == batches.length() {
+        mut batches.push(InterfaceBatch(required: [], conditional: []))
+      }
       mut batches[level].conditional.push(InterfaceComponent(definitions: component.copy(), dependencies: own targets))
     }
     for id in component
@@ -1381,14 +1431,14 @@ fn load_interface_edges(
         SELECT edge.dependent_def_id
         FROM dependents
         CROSS JOIN declaration_dependency edge ON edge.target_def_id = dependents.def_id
-        WHERE (edge.depth & ${depth_interface_bits}) != 0
+        WHERE edge.input_kind IN (${dependency_codes(interface_inputs)})
           AND edge.dependent_package_id IN (SELECT id FROM active)
       ),
       interface_edge(dependent_def_id, target_def_id) AS (
         SELECT edge.dependent_def_id, edge.target_def_id
         FROM dependents
         CROSS JOIN declaration_dependency edge ON edge.target_def_id = dependents.def_id
-        WHERE (edge.depth & ${depth_interface_bits}) != 0
+        WHERE edge.input_kind IN (${dependency_codes(interface_inputs)})
           AND edge.dependent_package_id IN (SELECT id FROM active)
         UNION
         SELECT member.def_id, member.container_id
@@ -1442,11 +1492,23 @@ fn load_proofs(requested: List[PackageDeclaration]) -> Result[List[StageBlob], s
   uses Sql
   cost calls(Sql) <= 1
 {
-  Sql.blobs(clean_proofs_sql, [
-    declarations_value(requested),
-    sqlite.Value.Integer(value: Stage.Prove.code()),
-    sqlite.Value.Integer(value: Stage.Mir.code()),
-  ])
+  Sql.blobs(clean_proofs_sql, [declarations_value(requested)])
+}
+
+public fn Store.list_pending_proofs(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses RunForever
+{
+  provide mut self.database { select_pending_proofs(package_ids) }
+}
+
+fn select_pending_proofs(package_ids: List[UInt64]) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  Sql.declarations(pending_proofs_sql, [package_ids_value(package_ids)])
 }
 
 fn read_stage_blob(row: sqlite.Row) -> Result[StageBlob, sqlite.Error] {
@@ -1493,7 +1555,7 @@ public fn Store.load_unchecked_definitions(
   if package_ids.is_empty() {
     return Ok([:])
   }
-  mut self.read_batch(fn() { load_unchecked(package_ids, requires_core) })
+  provide mut self.database { load_unchecked(package_ids, requires_core) }
 }
 
 fn load_unchecked(
@@ -1501,42 +1563,39 @@ fn load_unchecked(
   requires_core: Bool,
 ) -> Result[Map[names.DefinitionId, List[instantiation.Edge]], sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 3
+  cost calls(Sql) <= 1
 {
   let requires_core_flag: Int64 = if requires_core { 1 } else { 0 }
-  select_packages(package_ids)?
   let rows = Sql.unchecked(
     sql: """
-      WITH RECURSIVE affected(def_id) AS (
-        SELECT declaration.def_id
-        FROM temp.active_package ap
-        CROSS JOIN declaration ON declaration.package_id = ap.id
-        WHERE declaration.dirty_from_pass <= ?1
+      WITH RECURSIVE active(id) AS MATERIALIZED (
+        SELECT DISTINCT c0 FROM strat_rows(?1)
+      ),
+      affected(package_id, def_id) AS (
+        SELECT package_id, def_id FROM declaration
+        WHERE package_id IN active AND needs_body = 1
         UNION
-        SELECT edge.dependent_def_id
+        SELECT edge.dependent_package_id, edge.dependent_def_id
         FROM affected
         CROSS JOIN declaration_dependency edge ON edge.target_def_id = affected.def_id
-        CROSS JOIN temp.active_package ap ON ap.id = edge.dependent_package_id
-        WHERE (edge.depth & ${depth_evaluation_bit}) != 0
+        CROSS JOIN active ON active.id = edge.dependent_package_id
+        WHERE edge.input_kind = ${DependencyKind.Evaluation.code()}
+      ),
+      pending(package_id, def_id) AS (
+        SELECT package_id, def_id FROM affected
+        UNION
+        SELECT package_id, def_id FROM declaration_mir INDEXED BY index_unchecked_mir
+        WHERE package_id IN active AND (is_checked = 0 OR mir IS NULL)
+        UNION
+        SELECT package_id, def_id FROM declaration_mir INDEXED BY index_missing_core
+        WHERE ?2 = 1 AND package_id IN active AND (core_body IS NULL OR contract IS NULL)
       )
-      SELECT declaration.def_id, CASE WHEN declaration_mir.is_checked = 1 THEN declaration_mir.instantiations END
-      FROM temp.active_package ap
-      CROSS JOIN declaration ON declaration.package_id = ap.id
-      LEFT JOIN declaration_mir
-        ON declaration_mir.package_id = declaration.package_id
-        AND declaration_mir.def_id = declaration.def_id
-      WHERE declaration_mir.def_id IS NULL
-        OR declaration_mir.mir IS NULL
-        OR declaration_mir.is_checked = 0
-        OR declaration.def_id IN (SELECT def_id FROM affected)
-        OR (?2 = 1 AND (declaration_mir.core_body IS NULL OR declaration_mir.contract IS NULL))
+      SELECT pending.def_id, CASE WHEN stored.is_checked = 1 THEN stored.instantiations END
+      FROM pending
+      LEFT JOIN declaration_mir stored USING (package_id, def_id)
       """,
-    arguments: [
-      sqlite.Value.Integer(value: Stage.Mir.code()),
-      sqlite.Value.Integer(value: requires_core_flag),
-    ],
+    arguments: [package_ids_value(package_ids), sqlite.Value.Integer(value: requires_core_flag)],
   )?
-  let _ = Sql.execute("DELETE FROM temp.active_package", [])?
   var previous: Map[names.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(rows.length())
   for row in own rows {
     let definition_id, edges = own row
@@ -1649,7 +1708,7 @@ fn selected_mir_sql(includes_mir: Bool, includes_core: Bool) -> String {
   CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = seed.def_id
   CROSS JOIN declaration_mir m ON m.package_id = d.package_id AND m.def_id = d.def_id
   WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2))
-    AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()})
+    AND d.needs_body = 0
     ${required}
   ORDER BY seed.def_id ASC
   """
@@ -1704,17 +1763,17 @@ let positions_sql: String = selected_blobs_sql("declaration_positions", "positio
 let resolved_sql: String = selected_blobs_sql(
   "declaration_resolved",
   "resolved",
-  condition: "AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Resolve.code()})",
+  condition: "AND d.needs_resolution = 0",
 )
 let evaluations_sql: String = selected_blobs_sql(
   "declaration_mir",
   "evaluations",
-  condition: "AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()}) AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
+  condition: "AND d.needs_body = 0 AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
 )
 let interfaces_sql: String = selected_blobs_sql(
   "declaration_interface",
   "interface",
-  condition: "AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Interface.code()})",
+  condition: "AND d.needs_resolution = 0 AND d.needs_interface = 0",
   joins: "CROSS JOIN declaration_resolved r ON r.package_id = d.package_id AND r.def_id = d.def_id",
 )
 
@@ -1730,6 +1789,33 @@ fn load_blobs(
     return Ok([])
   }
   Sql.blobs(sql, [definition_ids_value(ids), package_ids_value(package_ids)])
+}
+
+public fn Store.list_comparisons(
+  mut self,
+  requested: List[PackageDeclaration],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  if requested.is_empty() {
+    return Ok([])
+  }
+  provide mut self.database { select_comparisons(requested) }
+}
+
+fn select_comparisons(requested: List[PackageDeclaration]) -> Result[List[StageBlob], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  Sql.blobs(
+    """
+    SELECT stored.def_id, stored.comparisons
+    FROM strat_rows(?1) seed
+    CROSS JOIN declaration_proof stored ON stored.package_id = seed.c0 AND stored.def_id = seed.c1
+    WHERE stored.comparisons IS NOT NULL
+    """,
+    [declarations_value(requested)],
+  )
 }
 
 public fn Store.list_positions_for_ids(
@@ -1853,7 +1939,7 @@ fn load_items(
     JOIN declaration d USING (package_id, def_id)
     JOIN lowered_item i USING (package_id, def_id, profile)
     WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1)) AND pa.profile = ?2 AND pa.lowered = ?3
-      AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()})
+      AND d.needs_body = 0
     """,
     [package_ids_value(package_ids), sqlite.Value.Integer(value: profile.code()), sqlite.Value.Blob(value: target.copy())],
     accepts,
@@ -1888,7 +1974,7 @@ fn load_test_results(package_ids: List[UInt64], profile: Profile) -> Result[List
     JOIN declaration d USING (package_id, def_id)
     WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1))
       AND pa.profile = ?2 AND pa.test_result IS NOT NULL
-      AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ${Stage.Mir.code()})
+      AND d.needs_body = 0
     ORDER BY pa.def_id ASC
     """,
     [package_ids_value(package_ids), sqlite.Value.Integer(value: profile.code())],
@@ -1935,7 +2021,7 @@ public fn Store.write_mir(
 public fn Store.write_proof(
   mut self,
   writes: List[ProofWrite],
-  call_graph_dependencies: List[DeclarationDependencies],
+  call_graph_dependencies: List[CallGraphWrite],
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
@@ -2005,7 +2091,9 @@ fn query_page_count(database: mut sqlite.Database, pragma: String) -> Result[Int
   }
 }
 
-fn exceeds_vacuum_threshold(page_count: Int64, free_page_count: Int64) -> Bool {
+fn exceeds_vacuum_threshold(page_count: Int64, free_page_count: Int64) -> Bool
+  cost time O(1)
+{
   free_page_count > page_count / 4
 }
 
@@ -2353,9 +2441,24 @@ fn declaration_links_sql(column: String, prerequisite: String = "NULL") -> Strin
   """
 }
 
-let declaration_edges_sql: String =
+let declaration_requirements: String = dependency_codes([
+  DependencyKind.Interface,
+  DependencyKind.Resolution,
+  DependencyKind.BodyResolution,
+  DependencyKind.MirReference,
+  DependencyKind.Reference,
+  DependencyKind.Contract,
+  DependencyKind.Body,
+])
+
+fn declaration_edges_sql(includes_body_edges: Bool) -> String {
+  let inputs = if includes_body_edges {
+    "edge.input_kind IN (${declaration_requirements})"
+  } else {
+    "edge.input_kind = ${DependencyKind.Interface.code()}"
+  }
   """
-  WITH active_package_ids(id) AS (SELECT DISTINCT c0 FROM strat_rows(?2)),
+  WITH active_package_ids(id) AS (SELECT DISTINCT c0 FROM strat_rows(?1)),
     links AS MATERIALIZED (
       SELECT d.def_id, d.container_id, d.owner_id, d.impl_for_type_id, d.impl_trait_id, d.impl_is_home, d.impl_is_system
       FROM active_package_ids ap CROSS JOIN declaration d ON d.package_id = ap.id
@@ -2363,12 +2466,12 @@ let declaration_edges_sql: String =
          OR d.impl_for_type_id IS NOT NULL OR d.impl_trait_id IS NOT NULL
     )
   SELECT edge.dependent_def_id,
-         CAST(group_concat(edge.target_def_id, '') FILTER (WHERE (edge.depth & ${depth_interface_bit}) != 0) AS BLOB),
+         CAST(group_concat(edge.target_def_id, '') FILTER (WHERE edge.input_kind = ${DependencyKind.Interface.code()}) AS BLOB),
          NULL,
-         CAST(group_concat(edge.target_def_id, '') FILTER (WHERE (edge.depth & ${depth_interface_bit}) = 0) AS BLOB)
+         CAST(group_concat(edge.target_def_id, '') FILTER (WHERE edge.input_kind != ${DependencyKind.Interface.code()}) AS BLOB)
   FROM declaration_dependency edge
   WHERE edge.dependent_package_id IN (SELECT ap.id FROM active_package_ids ap)
-    AND (edge.depth & ?1) != 0 AND (edge.depth & ~${depth_lookup_bits}) != 0
+    AND ${inputs}
   GROUP BY edge.dependent_package_id, edge.dependent_def_id
   UNION ALL
   ${declaration_links_sql("container_id")}
@@ -2388,6 +2491,10 @@ let declaration_edges_sql: String =
     AND sibling.module = impl.module
   WHERE impl.kind = 9 AND sibling.def_id != impl.def_id
   """
+}
+
+let interface_edges_sql: String = declaration_edges_sql(includes_body_edges: false)
+let body_edges_sql: String = declaration_edges_sql(includes_body_edges: true)
 
 type DeclarationTargets(
   interfaces: List[names.DefinitionId],
@@ -2405,6 +2512,17 @@ public fn DeclarationGraph.closure(
   uses RunForever
 {
   var reached: Set[names.DefinitionId] = Set.with_capacity(seed_ids.length())
+  self.extend_closure(mut reached, seed_ids, includes_body_edges)
+}
+
+public fn DeclarationGraph.extend_closure(
+  self,
+  reached: mut Set[names.DefinitionId],
+  seed_ids: List[names.DefinitionId],
+  includes_body_edges: Bool,
+) -> List[names.DefinitionId]
+  uses RunForever
+{
   var ids: List[names.DefinitionId] = List.with_capacity(seed_ids.length())
   for seed in seed_ids {
     if mut reached.insert_new(seed) {
@@ -2450,9 +2568,68 @@ public fn Store.list_declaration_closure(
   if seed_ids.is_empty() || active_package_ids.is_empty() {
     return Ok([])
   }
-  let followed_depth_bits = if includes_body_edges { UInt64.maximum } else { depth_interface_bit }
-  let graph = mut self.read_declaration_graph(active_package_ids, followed_depth_bits)?
+  let graph = mut self.read_declaration_graph(active_package_ids, includes_body_edges)?
   Ok(graph.closure(seed_ids, includes_body_edges))
+}
+
+fn structural_targets_sql(packages: String) -> String {
+  """
+  SELECT container_id FROM declaration WHERE package_id IN ${packages} AND container_id IS NOT NULL
+  UNION SELECT owner_id FROM declaration WHERE package_id IN ${packages} AND owner_id IS NOT NULL
+  UNION SELECT impl_for_type_id FROM declaration WHERE package_id IN ${packages} AND impl_for_type_id IS NOT NULL
+  UNION SELECT impl_trait_id FROM declaration WHERE package_id IN ${packages} AND impl_trait_id IS NOT NULL
+  """
+}
+
+let external_inputs_sql: String =
+  """
+  WITH checked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
+       external(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?2)),
+       inputs(def_id) AS (
+         SELECT def_id FROM declaration WHERE package_id IN external
+         UNION ${structural_targets_sql("external")}
+       ),
+       structural(def_id) AS (${structural_targets_sql("checked")})
+  SELECT def_id FROM inputs
+  WHERE def_id IN structural OR EXISTS (
+    SELECT 1 FROM declaration_dependency edge
+    CROSS JOIN checked ON checked.id = edge.dependent_package_id
+    WHERE edge.target_def_id = inputs.def_id AND edge.input_kind IN (${declaration_requirements})
+  )
+  """
+
+public fn Store.inference_inputs(
+  mut self,
+  active_packages: List[UInt64],
+  checked_packages: List[UInt64],
+) -> Result[(DeclarationGraph, List[names.DefinitionId]), sqlite.Error]
+  uses RunForever
+{
+  let external = active_packages.filter(fn(id) { !checked_packages.contains(id) })
+  mut self.read_batch(fn() { load_inference_inputs(checked_packages, external) })
+}
+
+fn load_inference_inputs(
+  checked_packages: List[UInt64],
+  external: List[UInt64],
+) -> Result[(DeclarationGraph, List[names.DefinitionId]), sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 2
+{
+  let roots = Sql.identifiers(external_inputs_sql, [package_ids_value(checked_packages), package_ids_value(external)])?
+  let graph = load_graph(external, includes_body_edges: true)?
+  Ok((own graph, own roots))
+}
+
+public fn Store.include_checked_inputs(
+  mut self,
+  graph: mut DeclarationGraph,
+  checked_packages: List[UInt64],
+  includes_body_edges: Bool,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  provide mut self.database { extend_graph(mut graph, checked_packages, includes_body_edges) }
 }
 
 public fn Store.load_declaration_graph(
@@ -2461,17 +2638,17 @@ public fn Store.load_declaration_graph(
 ) -> Result[DeclarationGraph, sqlite.Error]
   uses RunForever
 {
-  mut self.read_declaration_graph(active_package_ids, UInt64.maximum)
+  mut self.read_declaration_graph(active_package_ids, includes_body_edges: true)
 }
 
 fn Store.read_declaration_graph(
   mut self,
   active_package_ids: List[UInt64],
-  followed_depth_bits: UInt64,
+  includes_body_edges: Bool,
 ) -> Result[DeclarationGraph, sqlite.Error]
   uses RunForever
 {
-  provide mut self.database { load_graph(active_package_ids, followed_depth_bits) }
+  provide mut self.database { load_graph(active_package_ids, includes_body_edges) }
 }
 
 fn read_targets(row: sqlite.Row, column: UInt64) -> Result[List[names.DefinitionId], sqlite.Error] {
@@ -2492,20 +2669,32 @@ fn read_link(row: sqlite.Row) -> Result[(names.DefinitionId, DeclarationTargets)
   Ok((source, DeclarationTargets(own interfaces, prerequisite, own bodies)))
 }
 
-fn load_graph(active_package_ids: List[UInt64], followed_depth_bits: UInt64) -> Result[DeclarationGraph, sqlite.Error]
+fn load_graph(active_package_ids: List[UInt64], includes_body_edges: Bool) -> Result[DeclarationGraph, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  var graph = DeclarationGraph(successors: [:])
+  extend_graph(mut graph, active_package_ids, includes_body_edges)?
+  Ok(own graph)
+}
+
+fn extend_graph(
+  graph: mut DeclarationGraph,
+  active_package_ids: List[UInt64],
+  includes_body_edges: Bool,
+) -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
 {
   let edges = Sql.links(
-    declaration_edges_sql,
-    [sqlite.Value.Integer(value: followed_depth_bits.to_signed_bits()), package_ids_value(active_package_ids)],
+    sql: if includes_body_edges { body_edges_sql } else { interface_edges_sql },
+    arguments: [package_ids_value(active_package_ids)],
   )?
-  var successors: Map[names.DefinitionId, List[DeclarationTargets]] = [:]
   for edge in own edges {
     let source, target = own edge
-    mut successors.get_or_insert(source, default: []).push(own target)
+    mut graph.successors.get_or_insert(source, default: []).push(own target)
   }
-  Ok(DeclarationGraph(own successors))
+  Ok(Unit)
 }
 
 public fn Store.mark_package_seeded(

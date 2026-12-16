@@ -232,16 +232,18 @@ fn check_preserved_local_invariants(
   }
 }
 
-fn denote_loop_measures(symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, body_spec: BodySpec, decreases: List[core.Expression]) -> List[logic.Term]
+fn denote_loop_measures(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
+  body_spec: BodySpec, valuation: Valuation, decreases: List[core.Expression],
+) -> List[logic.Term]
   uses Panic, RunForever
+  ensures result.length() == decreases.length()
 {
-  let valuation = match path.view_store() {
-    Some(store) => store.valuation.copy()
-    None => return []
-  }
   let env = loop_spec_env(body_spec, valuation)
   var terms: List[logic.Term] = List.with_capacity(decreases.length())
-  for measure in decreases {
+  for measure in decreases
+    invariant terms.length() == visited.length()
+  {
     mut terms.push(denote_spec_expr(mut symbols, mut axioms, model, env, expression: measure).emit(mut symbols, mut path))
   }
   terms
@@ -305,20 +307,14 @@ fn check_loop_iteration_end(
   uses Panic, RunForever
 {
   if !path.is_live() { return }
-  settle_all_dirty_potentials(mut symbols, mut axioms, mut path, model, scope: body_spec.scope)
   check_preserved_local_invariants(mut symbols, mut axioms, mut path, model, allowed, body_spec, loop_origin: active_loop.origin, preserved_locals: active_loop.preserved_locals)
   verify_loop_clause_checks(mut symbols, mut axioms, mut path, model, body_spec, invariants: active_loop.invariants, decreases: active_loop.written_decreases, costs: active_loop.costs)
   check_loop_invariants(mut symbols, mut axioms, mut path, model, allowed, body_spec, invariants: active_loop.invariants, moment: diagnostics.Moment.AfterIteration)
-  if !active_loop.decreases.is_empty() && !active_loop.entry_measures.is_empty() {
-    let post_measures = denote_loop_measures(mut symbols, mut axioms, mut path, model, body_spec, decreases: active_loop.decreases)
-    if post_measures.length() == active_loop.entry_measures.length() {
-      let goal = logic.decreases_lexicographically(mut symbols.arena, before: active_loop.entry_measures, after: post_measures)
-      mut path.assert_check(allowed, check: ir.Check(location: locate(body_spec.scope.source, active_loop.origin), obligation: diagnostics.Obligation.LoopMeasureMayNotDecrease, goal: goal))
-    }
-  }
-  let valuation = match path.view_store() {
-    Some(store) => store.valuation.copy()
-    None => return
+  let Some(valuation) = path.copy_valuation() else { return }
+  if active_loop.measure is Some(measure) {
+    let after = denote_loop_measures(mut symbols, mut axioms, mut path, model, body_spec, valuation, decreases: measure.expressions)
+    let goal = logic.decreases_lexicographically(mut symbols.arena, before: measure.entry, after: after)
+    mut path.assert_check(allowed, check: ir.Check(location: locate(body_spec.scope.source, active_loop.origin), obligation: diagnostics.Obligation.LoopMeasureMayNotDecrease, goal: goal))
   }
   let potential_after = sum_valuation_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, valuation: valuation, locals: active_loop.changed_locals)
   check_cost_clauses(mut symbols, mut axioms, mut path, model, allowed, env: loop_spec_env(body_spec, valuation), costs: active_loop.costs, kind: CostCheckKind.LoopCost(loop_origin: active_loop.origin, moment: diagnostics.Moment.AfterIteration), entry_ledger: active_loop.entry_ledger, potential_before: active_loop.entry_potential, potential_after: potential_after)
@@ -803,16 +799,6 @@ fn term_mentions_only_older_symbols(
   )
 }
 
-type UniformIterBounds(
-  concrete: Map[core.Resource, logic.Term],
-  units: Map[core.Resource, logic.Term],
-  exact: Map[core.Resource, logic.Term],
-)
-
-fn UniformIterBounds.empty() -> UniformIterBounds {
-  UniformIterBounds(concrete: [:], units: [:], exact: [:])
-}
-
 fn upper_bound_monotone_symbol(
   arena: mut logic.Arena,
   term: logic.Term,
@@ -928,53 +914,48 @@ fn resolve_uniform_upper_delta(
   None
 }
 
-fn collect_uniform_iter_upper_bounds(
-  arena: mut logic.Arena,
-  after: CostLedger,
-  before: CostLedger,
-  max_symbol_count: UInt64,
-  step_upper_bound: Option[(logic.Symbol, logic.Term)] = None,
-) -> UniformIterBounds
+fn uniform_upper(
+  arena: mut logic.Arena, after: Option[logic.Term], before: Option[logic.Term], max_symbol_count: UInt64,
+  step_upper_bound: Option[(logic.Symbol, logic.Term)], commands: List[ir.Command],
+) -> Option[logic.Term]
   uses Panic, RunForever
 {
-  var concrete: Map[core.Resource, logic.Term] = [:]
-  var units: Map[core.Resource, logic.Term] = [:]
-  var exact: Map[core.Resource, logic.Term] = [:]
-  for resource, after_cost in after.entries {
-    let before_cost = before.read_cost(resource)
-    if after_cost.exact == before_cost.exact && after_cost.units == before_cost.units {
+  let delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after?, right: before?))
+  if !commands.is_empty() {
+    return bound_lambda_cost_delta(mut arena, commands, max_symbol_count, delta)
+  }
+  resolve_uniform_upper_delta(mut arena, max_symbol_count, delta, step_upper_bound)
+}
+
+fn uniform_costs(
+  arena: mut logic.Arena, after: CostLedger, before: CostLedger, max_symbol_count: UInt64,
+  step_upper_bound: Option[(logic.Symbol, logic.Term)] = None, commands: List[ir.Command] = [],
+) -> Map[core.Resource, UniformCost]
+  uses Panic, RunForever
+{
+  var costs: Map[core.Resource, UniformCost] = [:]
+  for resource, spent in after.entries {
+    let prior = before.read_cost(resource)
+    if spent.exact == prior.exact && spent.units == prior.units {
       continue
     }
-    let exact_delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after_cost.exact, right: before_cost.exact))
-    if term_mentions_only_older_symbols(arena, max_symbol_count, term: exact_delta) {
-      mut exact.insert(resource.copy(), value: exact_delta)
+    let delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: spent.exact, right: prior.exact))
+    let exact = if term_mentions_only_older_symbols(arena, max_symbol_count, delta) { Some(delta) } else { None }
+    let upper = uniform_upper(mut arena, spent.upper, prior.upper, max_symbol_count, step_upper_bound, commands)
+    let units = if spent.unit_upper == spent.upper && prior.unit_upper == prior.upper {
+      upper
+    } else {
+      uniform_upper(mut arena, spent.unit_upper, prior.unit_upper, max_symbol_count, step_upper_bound, commands)
     }
-    match after_cost.upper, before_cost.upper {
-      Some(after_upper), Some(before_upper) => {
-        let delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after_upper, right: before_upper))
-        if resolve_uniform_upper_delta(mut arena, max_symbol_count, delta, step_upper_bound) is Some(uniform) {
-          mut concrete.insert(resource.copy(), value: uniform)
-        }
-      }
-      _, _ => {}
-    }
-    match after_cost.unit_upper, before_cost.unit_upper {
-      Some(after_unit), Some(before_unit) => {
-        let delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after_unit, right: before_unit))
-        if resolve_uniform_upper_delta(mut arena, max_symbol_count, delta, step_upper_bound) is Some(uniform) {
-          mut units.insert(resource.copy(), value: uniform)
-        }
-      }
-      _, _ => {}
-    }
+    mut costs.insert(resource.copy(), value: UniformCost(exact, upper, units))
   }
-  UniformIterBounds(concrete: own concrete, units: own units, exact: own exact)
+  costs
 }
 
 fn reset_and_charge_loop_summary(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
   body_spec: BodySpec, entry_ledger: CostLedger, costs: List[core.Conditional[core.Cost]], spent_resources: List[core.Resource],
-  loop_count: Option[logic.Term] = None, iter_bounds: UniformIterBounds = UniformIterBounds.empty(),
+  loop_count: Option[logic.Term] = None, iter_bounds: Map[core.Resource, UniformCost] = [:],
   is_exact_count: Bool = false, has_recursive_call: Bool = false, is_break_exit: Bool = false,
   pre_loop_valuation: Valuation = Valuation.empty(), changed_locals: List[core.Local] = [],
   enclosing_tracked_locals: List[core.Local] = [],
@@ -990,8 +971,7 @@ fn reset_and_charge_loop_summary(
   charge_loop_summary(
     mut symbols, mut axioms, mut path, model, env: env, costs: costs,
     spent_resources: spent_resources, loop_count: loop_count,
-    iter_upper_bounds: iter_bounds.concrete, iter_unit_upper_bounds: iter_bounds.units,
-    iter_exact_deltas: iter_bounds.exact, is_exact_count: is_exact_count,
+    iter_bounds: iter_bounds, is_exact_count: is_exact_count,
     has_recursive_call: has_recursive_call, is_break_exit: is_break_exit,
     pre_loop_valuation: pre_loop_valuation, changed_locals: changed_locals,
     enclosing_tracked_locals: enclosing_tracked_locals,
@@ -1005,7 +985,7 @@ fn finalize_normal_exit_path(
   changed_places: List[ChangedPlace], changed_ghosts: List[UInt64], preserved_locals: List[PreservedLocal],
   entry_ledger: CostLedger, saved_depth: ScopeDepth,
   body: core.Block, spent_resources: mut List[core.Resource],
-  loop_count: Option[logic.Term], iter_bounds: UniformIterBounds,
+  loop_count: Option[logic.Term], iter_bounds: Map[core.Resource, UniformCost],
   pre_loop_valuation: Valuation, changed_locals: List[core.Local],
   enclosing_tracked_locals: List[core.Local],
 )
@@ -1092,11 +1072,6 @@ fn verify_inductive_loop(
         None => None
       }
       HeaderState.CursorHeader(cursor_type: own cursor_type, element_type: own element_type, option_type: own option_type, entry_model: entry_model)
-    }
-  }
-  for footprint in loop_info.writes.places {
-    if footprint.root is Local(local, ..) {
-      settle_dirty_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, local: local)
     }
   }
   let (entry_valuation, entry_ledger) = match path.view_store() {
@@ -1221,17 +1196,15 @@ fn verify_inductive_loop(
     && measures.length() == 1
     && header is WhileHeader | CursorHeader(..)
   {
-    let pre_measures = denote_loop_measures(mut symbols, mut axioms, mut path, model, body_spec, decreases: measures)
-    if pre_measures.length() == 1 {
-      let measure_type = substitute_type(body_spec.scope, model.interface_table, measures[0].expression_type)
-      let is_nonnegative_type = match encoding.find_bounds(measure_type) {
-        Some(bounds) => bounds.low.sign() >= 0
-        None => false
-      }
-      Some((pre_measures[0], is_nonnegative_type))
-    } else {
-      None
+    let Some(valuation) = path.copy_valuation() else { return }
+    let env = loop_spec_env(body_spec, valuation)
+    let initial = denote_spec_expr(mut symbols, mut axioms, model, env, expression: measures[0]).emit(mut symbols, mut path)
+    let measure_type = substitute_type(body_spec.scope, model.interface_table, measures[0].expression_type)
+    let is_nonnegative_type = match encoding.find_bounds(measure_type) {
+      Some(bounds) => bounds.low.sign() >= 0
+      None => false
     }
+    Some((initial, is_nonnegative_type))
   } else {
     None
   }
@@ -1263,7 +1236,12 @@ fn verify_inductive_loop(
     )
   }
   let entry_potential = pre_loop_potential
-  let entry_measures = denote_loop_measures(mut symbols, mut axioms, mut step_path, model, body_spec, decreases: measures)
+  let measure = if !measures.is_empty() && entry_valuation_opt is Some(valuation) {
+    let entry = denote_loop_measures(mut symbols, mut axioms, mut step_path, model, body_spec, valuation, decreases: measures)
+    Some(LoopMeasure(expressions: own measures, entry: own entry))
+  } else {
+    None
+  }
 
   var step_while_cond_opt: Option[logic.Term] = None
   match loop_kind {
@@ -1276,7 +1254,7 @@ fn verify_inductive_loop(
       if guard is Some(term) && step_path.is_live() {
         step_while_cond_opt = Some(term)
         mut step_path.assume_condition(symbols.arena, term)
-        open_bindings(mut symbols, mut axioms, mut step_path, mut step_lexical, model, body_spec.scope, borrows)
+        open_bindings(mut symbols, mut axioms, mut step_path, mut step_lexical, model, body_spec.scope, borrows, tracked_amortized_locals(body_spec, outer_loop))
       } else { mut step_path.stop() }
     }
     RangeLoop(..) => if header is RangeHeader(start_typed, count_term, ranged_type, element_type) && step_count_opt is Some(step_count) {
@@ -1296,7 +1274,7 @@ fn verify_inductive_loop(
           }
           let bindings = match_pattern_on_path(mut symbols, mut axioms, mut step_path, model, body_spec, scrutinee: accessed.value, pattern: pattern)
           if mode is Mut {
-            bindings.open(mut symbols, mut axioms, mut step_path, mut step_lexical, model, body_spec.scope, Some(own accessed.evaluated), pattern.origin)
+            bindings.open(mut symbols, mut axioms, mut step_path, mut step_lexical, model, body_spec.scope, Some(own accessed.evaluated), pattern.origin, tracked_amortized_locals(body_spec, outer_loop))
           }
         }
         _ => mut step_path.stop()
@@ -1330,9 +1308,8 @@ fn verify_inductive_loop(
   let active_loop = ActiveLoop(
     origin: loop_info.origin,
     invariants: split.invariants.copy(),
-    decreases: measures.copy(),
+    measure: own measure,
     written_decreases: split.decreases.copy(),
-    entry_measures: own entry_measures,
     costs: split.costs.copy(),
     entry_ledger: entry_ledger.copy(),
     entry_potential: entry_potential,
@@ -1344,7 +1321,7 @@ fn verify_inductive_loop(
   )
 
   var spent_resources: List[core.Resource] = []
-  var iter_bounds = UniformIterBounds.empty()
+  var iter_bounds: Map[core.Resource, UniformCost] = [:]
   let body_branch_opt = step_path.fork_branch()
   if own body_branch_opt is Some(forked_body) {
     var body_path = own forked_body
@@ -1354,9 +1331,9 @@ fn verify_inductive_loop(
     }
     let _ = verify_block(mut symbols, mut axioms, mut body_path, mut step_lexical, model, allowed, body_spec, active_loop: Some(active_loop.copy()), block: body)
     verify_point(mut symbols, mut axioms, mut body_path, mut step_lexical, model, allowed, body_spec, mir.ProgramPoint.LoopEnd(node: loop_info.id))
-    let continue_ledger = mut body_path.continues.take()
+    let continue_ledger = mut body_path.exits.continues.take()
     let end_ledger_opt = match body_path.view_store() {
-      Some(body_store) => combine_continue_ledgers(
+      Some(body_store) => combine_exit_costs(
         mut symbols,
         condition: None,
         first: Some(body_store.ledger.copy()),
@@ -1373,7 +1350,7 @@ fn verify_inductive_loop(
         }
         _, _ => None
       }
-      iter_bounds = collect_uniform_iter_upper_bounds(
+      iter_bounds = uniform_costs(
         mut symbols.arena, after: end_ledger, before: entry_ledger, max_symbol_count: symbols_before_step,
         step_upper_bound: step_upper_bound,
       )
@@ -1383,9 +1360,9 @@ fn verify_inductive_loop(
           if return_cost.bound is Exactly(_)
             && return_cost.resource is Calls(_)
             && !split.costs.any(fn(loop_cost) { loop_cost.clause.resource == return_cost.resource })
-            && !iter_bounds.exact.contains(return_cost.resource)
+            && mut iter_bounds.get_mut(return_cost.resource) is Some(cost) && cost.exact is None
           {
-            if iter_bounds.concrete.get(return_cost.resource) is Some(uniform_upper) {
+            if cost.upper is Some(uniform_upper) {
               let exact_delta = logic.normalize_linear(
                 mut symbols.arena,
                 logic.subtract(
@@ -1402,7 +1379,7 @@ fn verify_inductive_loop(
                   goal: logic.equal(mut symbols.arena, left: exact_delta, right: uniform_upper),
                 ),
               )
-              mut iter_bounds.exact.insert(return_cost.resource.copy(), value: uniform_upper)
+              cost.exact = Some(uniform_upper)
             }
           }
         }
@@ -1414,6 +1391,7 @@ fn verify_inductive_loop(
     } else {
       mut step_lexical.truncate(to_depth: saved_depth)
     }
+    step_path.exits.returns = combine_exit_costs(mut symbols, None, own step_path.exits.returns, mut body_path.exits.returns.take())
     let break_exits = mut step_path.catch_break_body(own body_path)
     if break_exits is Some(break_exit) {
       collect_spent_resources(after: break_exit.store.ledger, before: entry_ledger, out: mut spent_resources)
@@ -1423,8 +1401,8 @@ fn verify_inductive_loop(
   let measure_iteration_bound: Option[logic.Term] = match pre_measure_info {
     Some((pre_measure, is_nonnegative_type)) => {
       let condition_implies_positive = match step_while_cond_opt {
-        Some(step_cond) if active_loop.entry_measures.length() == 1 =>
-          term_condition_implies_measure_positive(symbols.arena, condition_term: step_cond, measure_term: active_loop.entry_measures[0])
+        Some(step_cond) if active_loop.measure is Some(measure) && measure.entry.length() == 1 =>
+          term_condition_implies_measure_positive(symbols.arena, condition_term: step_cond, measure_term: measure.entry[0])
         _ => false
       }
       let nonneg_entry = logic.at_least_zero(mut symbols.arena, pre_measure)
@@ -1479,7 +1457,6 @@ fn verify_inductive_loop(
     )
   }
 
-  align_dirty_potentials(mut symbols, mut axioms, then_path: mut step_path, else_path: mut normal_exit_path, model: model, scope: body_spec.scope)
   let step_guard = mut symbols.declare_fresh("loop.step", sort: logic.bool_sort())
   mut path.join_branches(mut symbols, condition: step_guard, then_path: own step_path, else_path: own normal_exit_path)
   if loop_info.schedule is Concurrent {
@@ -1494,6 +1471,7 @@ fn term_condition_implies_measure_positive(
   measure_term: logic.Term,
 ) -> Bool
   uses Panic
+  cost time O(1)
 {
   let (cond_low, cond_high) = match arena.read_term(condition_term) {
     Operation(operator: Less, arguments) if arguments.length() == 2 => (arguments[0], arguments[1])
@@ -1578,7 +1556,7 @@ fn BodySpec.loop_info(
   clauses: List[core.LoopClause],
   schedule: language.LoopMode,
 ) -> LoopInfo
-  uses Panic, RunForever
+  uses RunForever
 {
   LoopInfo(
     id: statement.id,
