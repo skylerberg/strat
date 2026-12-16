@@ -107,10 +107,13 @@ the tools.
   fails to compile instead of failing when it runs.
 - **A check crashes with the expected and the actual value.** A failed
   `assert` reports only its line. `support.testing` holds the checks that
-  every stage's tests share: `expect_strings`, `expect_codes`, and
-  `expect_diagnostic`, which checks a diagnostic's code, its message, and
-  the occurrence of the source text where it starts. A test that calls
-  them declares `uses Panic`.
+  every stage's tests share: `expect_strings`, `expect_codes`,
+  `expect_diagnostic`, `expect_start`, and `expect_message`.
+  `expect_diagnostic` checks that a stage reported one diagnostic, with
+  the expected code and a clean headline, and returns the diagnostic.
+  `expect_start` checks the occurrence of the source text where the
+  diagnostic starts, and `expect_message` checks the words of its message.
+  A test that calls them declares `uses Panic`.
 - **A dependency or a grant that only tests need is in
   `[test-dependencies]`.** A grant in `[dependencies]` covers the
   package's code as well as its tests, so a grant there that only a test
