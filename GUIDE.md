@@ -536,10 +536,15 @@ construction, and destructures positionally without parentheses after `let`,
 
 ### Type invariants
 
-An `invariant` on a type is proven at every construction and `with` update,
-assumed on every received value, and carries zero run-time cost. Combined with
-`public opaque` ([Chapter 6](#visibility)), invariants make invalid states
-unrepresentable:
+The compiler proves a type's `invariant` at construction and after each
+assignment. A later assignment cannot repair a violation. To change related
+fields together, use a single `with` update. The compiler checks the resulting
+value once. A call that takes several `mut` arguments also commits all its
+outputs together. When a mutable borrow ends, the enclosing value must
+satisfy its invariant.
+
+The compiler assumes the invariant on every received value. These proofs
+have no run-time cost.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
@@ -617,6 +622,37 @@ test "methods" {
 }
 ```
 
+### Named refinements
+
+A declaration of the form `type T: U` gives a name to values of `U` that
+satisfy the invariants of `T`. The two types share a runtime representation.
+A refinement can build on another refinement. It inherits all the invariants
+of its base. A declaration without a new invariant can name a variant union.
+
+```text
+type Positive: Int64
+  invariant self > 0
+
+type NonEmpty[T]: List[T]
+  invariant !self.is_empty()
+
+fn first(items: NonEmpty[Int64]) -> Int64 { items[0] }
+
+fn first_or_zero(items: List[Int64]) -> Int64 {
+  if items.is_empty() { return 0 }
+  first(items)
+}
+```
+
+The call to `first` requires proof that `items` is nonempty. The early
+return establishes that fact. Inside `first`, the invariant proves the
+index is in bounds. An annotated binding or a return type can require
+the same proof. A failed invariant is an error even with `uses Panic`.
+
+A refined value can widen to its base. A `mut` argument requires the
+exact type. To update a refinement, assign a replacement that satisfies
+its invariants. The compiler rejects writes through a widened receiver.
+
 ### Sum types, recursive types, `Option`, and `Result`
 
 Sum types list variants separated by `|`. Variants are qualified in expressions
@@ -639,6 +675,12 @@ A variant union such as `Message.Move | Message.Stop` accepts either
 variant. All members must belong to the same sum with the same type
 arguments. Order and repeated members do not affect the type. A match on
 a union needs to cover only its members. The union shares the sum's layout.
+
+A variant union uses its sum's impl of a trait, as long as no method of
+that impl takes a `mut Self` or returns `Self`. So a union can be compared,
+ordered, hashed, used as a map key, and encoded whenever its sum can. A
+derived `binary.Decodable` or `Deserialize` decodes a union field as its sum
+and rejects any other variant.
 
 An immutable local or read parameter can expose variant fields and methods
 after an `is` test. The other branch excludes the variant when the pattern
@@ -2220,9 +2262,8 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
     invariant count.steps == start + added
     decreases limit - count.value
   {
-    count.value += 1
+    count = TrackedCount(value: count.value + 1, steps: count.steps + 1)
     proof {
-      count.steps += 1
       added += 1
     }
   }
