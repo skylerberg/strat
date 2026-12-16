@@ -4,6 +4,7 @@ use standard.graph
 use type_checker.core
 use type_checker.interface
 use type_checker.names
+use type_checker.types
 
 public type DependencyGraph(
   nodes: List[names.DefinitionId],
@@ -13,6 +14,9 @@ public type DependencyGraph(
   relied_on: List[List[UInt64]],
   runs: List[List[UInt64]],
   has_abort_site: List[Bool],
+  cyclic_defaults: Set[types.FieldDefaultKey] = [],
+  non_constant_default_cycles: Set[types.FieldDefaultKey] = [],
+  aborting_defaults: Set[types.FieldDefaultKey] = [],
 )
   invariant references.length() == nodes.length()
   invariant proof_dependencies.length() == nodes.length()
@@ -27,6 +31,9 @@ fn DependencyGraph.create(
   relied_on: own List[List[UInt64]],
   runs: own List[List[UInt64]],
   has_abort_site: own List[Bool],
+  cyclic_defaults: own Set[types.FieldDefaultKey],
+  non_constant_default_cycles: own Set[types.FieldDefaultKey],
+  aborting_defaults: own Set[types.FieldDefaultKey],
 ) -> DependencyGraph
   requires references.length() == nodes.length()
   requires proof_dependencies.length() == nodes.length()
@@ -46,6 +53,9 @@ fn DependencyGraph.create(
     relied_on: own relied_on,
     runs: own runs,
     has_abort_site: own has_abort_site,
+    cyclic_defaults: own cyclic_defaults,
+    non_constant_default_cycles: own non_constant_default_cycles,
+    aborting_defaults: own aborting_defaults,
   )
 }
 
@@ -85,7 +95,6 @@ public fn list_node_targets(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
-  default_table: names.DefaultTable,
   core_table: core.CoreTable,
   node: names.DefinitionId,
 ) -> List[names.DefinitionId]
@@ -95,7 +104,6 @@ public fn list_node_targets(
     interface_table,
     declaration_table,
     member_table,
-    default_table,
     core_table,
     node,
   )
@@ -107,11 +115,140 @@ public fn list_node_targets(
   targets
 }
 
+type CycleNode =
+  | Definition(id: names.DefinitionId)
+  | FieldDefault(key: types.FieldDefaultKey)
+  derives Equal, Hash
+
+fn analyze_default_cycles(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  core_table: core.CoreTable,
+  definition_nodes: List[names.DefinitionId],
+  definition_references: List[List[UInt64]],
+  definition_defaults: List[List[types.FieldDefaultKey]],
+  roots: List[names.DefinitionId],
+  aborting_definitions: Set[names.DefinitionId],
+) -> (Set[types.FieldDefaultKey], Set[types.FieldDefaultKey], Set[types.FieldDefaultKey])
+  uses Panic, RunForever
+{
+  var cycle_nodes: collections.Interner[CycleNode] = collections.Interner.default()
+  var default_keys: List[types.FieldDefaultKey] = []
+  for def_id in definition_nodes {
+    let _ = mut cycle_nodes.intern(CycleNode.Definition(id: def_id))
+  }
+  for root in roots {
+    if core_table.find_contract_part(root) is Some(Type(defaults, ..)) {
+      for entry in defaults {
+        let key = types.FieldDefaultKey(type_definition: root, variant: entry.variant, field: entry.field)
+        let before = cycle_nodes.length()
+        let _ = mut cycle_nodes.intern(CycleNode.FieldDefault(key))
+        if cycle_nodes.length() > before {
+          mut default_keys.push(key)
+        }
+      }
+    }
+  }
+  for defaults in definition_defaults {
+    for key in defaults {
+      let before = cycle_nodes.length()
+      let _ = mut cycle_nodes.intern(CycleNode.FieldDefault(key))
+      if cycle_nodes.length() > before {
+        mut default_keys.push(key)
+      }
+    }
+  }
+  if default_keys.is_empty() {
+    return ([], [], [])
+  }
+  var successors: List[List[UInt64]] = List.with_capacity(cycle_nodes.length())
+  for index in 0..definition_nodes.length() {
+    var edges: List[UInt64] = []
+    if definition_references.get(index) is Some(def_edges) {
+      mut edges.append_items(def_edges)
+    }
+    if definition_defaults.get(index) is Some(defaults) {
+      for key in defaults {
+        mut edges.push(mut cycle_nodes.intern(CycleNode.FieldDefault(key)))
+      }
+    }
+    mut successors.push(own edges)
+  }
+  var aborting_defaults: Set[types.FieldDefaultKey] = []
+  var cursor = definition_nodes.length()
+  while cursor < cycle_nodes.length()
+    invariant cursor <= cycle_nodes.length()
+    invariant successors.length() == cursor
+  {
+    let node = cycle_nodes[cursor].copy()
+    cursor += 1
+    match node {
+      Definition(id) => {
+        let refs = call_edges.list_code_references(interface_table, declaration_table, member_table, core_table, id)
+        var edges: List[UInt64] = []
+        for target in refs {
+          mut edges.push(mut cycle_nodes.intern(CycleNode.Definition(id: target)))
+        }
+        mut successors.push(own edges)
+      }
+      FieldDefault(key) => {
+        let (defs, nested_defaults) = call_edges.list_default_references(
+          interface_table, declaration_table, member_table, core_table, key,
+        )
+        var edges: List[UInt64] = []
+        for target in defs {
+          mut edges.push(mut cycle_nodes.intern(CycleNode.Definition(id: target)))
+        }
+        for nested in nested_defaults {
+          mut edges.push(mut cycle_nodes.intern(CycleNode.FieldDefault(key: nested)))
+        }
+        mut successors.push(own edges)
+        let run_facts = call_edges.list_default_run_facts(
+          interface_table, declaration_table, member_table, core_table, key,
+        )
+        if run_facts.has_abort_site || run_facts.callees.any(fn(callee) { aborting_definitions.contains(callee) }) {
+          mut aborting_defaults.insert(key)
+        }
+      }
+    }
+  }
+  var successor_graph: graph.Graph[UInt64] = graph.Graph.new()
+  for node_index, targets in successors.enumerate() {
+    mut successor_graph.add_node(node_index)
+    for target in targets {
+      mut successor_graph.add_edge(from: node_index, to: target)
+    }
+  }
+  let components = successor_graph.strongly_connected_components(List.generate(cycle_nodes.length(), make: fn(index) { index }))
+  var cyclic_defaults: Set[types.FieldDefaultKey] = []
+  var non_constant_default_cycles: Set[types.FieldDefaultKey] = []
+  for component in components {
+    var is_cyclic = component.length() > 1
+    if component.get(0) is Some(single) {
+      is_cyclic = is_cyclic || successors[single].contains(single)
+    }
+    if is_cyclic {
+      let has_constant = component.any(fn(index) {
+        cycle_nodes[index] is Definition(id) && interface_table.find_interface(id) is Some(ConstantInterface(_))
+      })
+      for index in component {
+        if cycle_nodes[index] is FieldDefault(key) {
+          mut cyclic_defaults.insert(key)
+          if !has_constant {
+            mut non_constant_default_cycles.insert(key)
+          }
+        }
+      }
+    }
+  }
+  (own cyclic_defaults, own non_constant_default_cycles, own aborting_defaults)
+}
+
 public fn build_proof_graph(
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
-  default_table: names.DefaultTable,
   core_table: core.CoreTable,
   roots: List[names.DefinitionId],
 ) -> DependencyGraph
@@ -121,33 +258,27 @@ public fn build_proof_graph(
   for root in roots {
     let _ = mut nodes.intern(root)
   }
-  for root in roots {
-    if core_table.find_contract_part(root) is Some(part) {
-      for entry in part.defaults {
-        if default_table.find_default(root, entry.variant, entry.field) is Some(default_id) {
-          let _ = mut nodes.intern(default_id)
-        }
-      }
-    }
-  }
   var references: List[List[UInt64]] = List.with_capacity(nodes.length())
+  var definition_defaults: List[List[types.FieldDefaultKey]] = List.with_capacity(nodes.length())
   var proof_dependencies: List[List[UInt64]] = List.with_capacity(nodes.length())
   var relied_on: List[List[UInt64]] = List.with_capacity(nodes.length())
   var runs: List[List[UInt64]] = List.with_capacity(nodes.length())
   var has_abort_site: List[Bool] = List.with_capacity(nodes.length())
   while references.length() < nodes.length()
     invariant references.length() <= nodes.length()
+    invariant definition_defaults.length() == references.length()
     invariant proof_dependencies.length() == references.length()
     invariant relied_on.length() == references.length()
     invariant runs.length() == references.length()
     invariant has_abort_site.length() == references.length()
   {
     let node = nodes[references.length()].copy()
-    let facts = call_edges.collect_facts(interface_table, declaration_table, member_table, default_table, core_table, node)
+    let facts = call_edges.collect_facts(interface_table, declaration_table, member_table, core_table, node)
     let referenced = intern_targets(mut nodes, facts.list_references())
     var proof_targets = referenced.copy()
     mut proof_targets.append(intern_targets(mut nodes, facts.list_assumed()))
     mut references.push(own referenced)
+    mut definition_defaults.push(facts.read_defaults.copy())
     mut proof_dependencies.push(own proof_targets)
     for definition in list_read_types(interface_table, node, facts)
       invariant references.length() <= nodes.length()
@@ -163,7 +294,6 @@ public fn build_proof_graph(
         interface_table,
         declaration_table,
         member_table,
-        default_table,
         core_table,
         node,
       )
@@ -171,13 +301,34 @@ public fn build_proof_graph(
       mut has_abort_site.push(run_facts.has_abort_site)
     }
   }
-  DependencyGraph.create(
-    nodes: own nodes.to_list(),
-    references: own references,
+  let node_list = own nodes.to_list()
+  let base_graph = DependencyGraph.create(
+    nodes: node_list.copy(),
+    references: references.copy(),
     proof_dependencies: own proof_dependencies,
     relied_on: own relied_on,
     runs: own runs,
     has_abort_site: own has_abort_site,
+    cyclic_defaults: [],
+    non_constant_default_cycles: [],
+    aborting_defaults: [],
+  )
+  let aborting_definitions = list_aborting_definitions(base_graph)
+  let (cyclic_defaults, non_constant_default_cycles, aborting_defaults) = analyze_default_cycles(
+    interface_table,
+    declaration_table,
+    member_table,
+    core_table,
+    node_list,
+    references,
+    definition_defaults,
+    roots,
+    aborting_definitions,
+  )
+  own base_graph with (
+    cyclic_defaults: own cyclic_defaults,
+    non_constant_default_cycles: own non_constant_default_cycles,
+    aborting_defaults: own aborting_defaults,
   )
 }
 

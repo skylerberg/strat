@@ -144,8 +144,8 @@ Stage1 returns `Err(Stopped)` or exits before `final_type_checks` on the first e
 |---|---|---|
 | `types.redundant_mode` on `own` applied to `view String` | `types.mismatch` before `final_type_checks` | `infer_tests.ml:830` |
 | Additional `types.missing_label` diagnostics | First unlabeled argument in `match_fields` | `infer_tests.ml:1574`, `1579` |
-| Second `types.out_of_order` on swapped tuple fields | First out-of-order argument in `match_fields` | `infer_tests.ml:1595` |
-| `types.string_addition` in an extra argument | `types.too_many_arguments` before checking argument expressions | `infer_tests.ml:957` |
+| Second `types.out_of_order` on swapped tuple pattern fields | First out-of-order field in `check_tuple_fields` | `infer_tests.ml:1595` |
+| `types.string_addition` in an extra argument | `types.arity` before checking argument expressions | `infer_tests.ml:957` |
 | `types.unsatisfied_bound` on `core.Add[String].add(1, 2)` | `types.mismatch` on argument `2` against `String` before solving `Add[String]` | `infer_tests.ml:2285` |
 
 ### Suppressed `copy()` advice for copyable views

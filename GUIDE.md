@@ -277,12 +277,8 @@ test "caller with Panic" uses Panic {
 
 - A call supplies every argument in parameter order. Arguments evaluate from
   left to right. Each argument may carry the label of its parameter, as in
-  `resize(image, width: 800, 600)`. Calls through function values take
-  positional arguments because function types omit parameter names.
-- A construction evaluates supplied fields in source order, then omitted
-  fields in declaration order. A field default uses names and generic
-  parameters in scope at its declaration. It cannot refer to sibling fields
-  or require capabilities. The caller pays its evaluation cost.
+  `resize(image, width: 800, 600)`. Calls through function values do not take
+  argument labels.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
@@ -525,13 +521,17 @@ A *record* has unordered named fields. Construct it with field labels in any
 order (or bare variable shorthand `Rectangle(width, height)`), update fields
 non-destructively with `with`, attach field defaults or type constants, and
 destructure by name with `let (x, y) = point`. A single-field record accepts a
-positional argument (`UserId(7)`) and creates a distinct newtype.
+positional argument (`UserId(7)`) and creates a distinct newtype. Construction
+evaluates supplied fields in source order, then omitted fields in declaration
+order. A field default uses names and generic parameters in scope at its
+declaration; it cannot refer to sibling fields or require capabilities, and
+the caller pays its evaluation cost.
 
-A *tuple type* (`tuple type`) fixes field order, supports positional-then-labeled
-construction, and destructures positionally without parentheses after `let`,
-`var`, or `for`. Using another field's name in the wrong position
-(`let end, start = span`) is a compile error. Map entries, `enumerate`, and
-`zip` yield tuple types.
+A *tuple type* (`tuple type`) fixes field order, has no field defaults,
+constructs in field order with optional matching field labels like a function
+call, and destructures positionally without parentheses after `let`, `var`, or
+`for`. Using another field's name in the wrong position (`let end, start = span`)
+is a compile error. Map entries, `enumerate`, and `zip` yield tuple types.
 
 ### Type invariants
 
@@ -1725,15 +1725,9 @@ impl core.Add[Cents] for Cents {
 
 test "deriving and custom operators" {
   let account = Account(owner: "Ada", balance: 10)
-  let decoded: Result[Account, json.Error] = json.decode(
-    json.encode(account, names: serialization.Names.AsWritten),
-    names: serialization.Names.AsWritten,
-  )
+  let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
   assert decoded == Ok(own account)
-  let overdrawn: Result[Account, json.Error] = json.decode(
-    """{"owner": "Ada", "balance": -5}""",
-    names: serialization.Names.AsWritten,
-  )
+  let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
   assert Cents(250) + Cents(100) == Cents(350) && Cents(1) < Cents(2)
 }

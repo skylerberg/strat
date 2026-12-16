@@ -27,6 +27,9 @@ fn check_call(
       }
       return match find_static(state.context, mut state.solver, program.interfaces, value: base)? {
         Some(StaticType(value_type)) => {
+          if value_type is Hole {
+            return recover_call(mut state, program, env, value, arguments)
+          }
           if callee.syntax is TypeMember(..) && value_type is Declared(definition, arguments: type_arguments, ..) {
             return check_construction(
               mut state, program, env, value, definition, Some(name.syntax.text.copy()), expected, Some(type_arguments.copy()), arguments,
@@ -221,7 +224,7 @@ fn check_method_call(
     var operands = arguments.map(fn(argument) { argument.value.id })
     mut operands.insert_at(0, base.id)
     record_node(mut state.tables.nodes, value.id, CheckedKind.Recovery(operands: own operands))
-    return check_arguments_alone(mut state, program, env, arguments)
+    return check_expressions_alone(mut state, program, env, arguments.map(fn(argument) { argument.value.copy() }))
   }
   let prepared = resolve_method_call(
     state.context,
@@ -244,25 +247,44 @@ fn check_method_call(
   check_prepared_call(mut state, program, env, value, prepared, arguments)
 }
 
+fn check_positional_label(
+  diagnostics: mut List[RecordedDiagnostic],
+  argument: syntax.Argument,
+  expected: String,
+  is_field: Bool,
+) -> Result[Unit, Stopped] {
+  if argument.label is Some(label) && label.syntax.text != expected {
+    return Err(
+      fail(
+        mut diagnostics,
+        inference_diagnostics.InferenceDiagnostic.ArgumentLabelMismatch(
+          label: label.id,
+          written: label.syntax.text.copy(),
+          expected: expected.copy(),
+          is_field,
+        ),
+      ),
+    )
+  }
+  Ok(Unit)
+}
+
 fn check_prepared_call(
   state: mut InferenceState,
   program: ProgramTables,
   env: Env,
   value: syntax.Node[syntax.Expression],
-  prepared_option: Option[PreparedCall],
+  prepared: PreparedCall,
   arguments: List[syntax.Argument],
 ) -> Result[types.Type, Stopped]
   uses Panic, RunForever
 {
-  let Some(prepared) = prepared_option else {
-    return recover_call(mut state, program, env, value, arguments)
-  }
   var receiver: Option[CallArgument] = None
-  var remaining_arguments: view List[syntax.Argument] = arguments
+  var remaining: view List[syntax.Argument] = arguments
   match prepared.receiver {
     NoReceiver => {}
     CheckedReceiver(expression, mode) => { receiver = Some(CallArgument(expression, mode)) }
-    WrittenReceiver(parameter) => {
+    WrittenReceiver(written) => {
       if arguments.is_empty() || arguments[0].label is Some(_) {
         return Err(
           fail(
@@ -272,20 +294,80 @@ fn check_prepared_call(
         )
       }
       let receiver_arg = arguments[0]
-      check_argument(mut state, program, env, receiver_arg.value, parameter.name, parameter.mode, parameter.type)?
-      receiver = Some(CallArgument(expression: receiver_arg.value.id, mode: parameter.mode))
+      check_argument(mut state, program, env, receiver_arg.value, "self", written.mode, written.type)?
+      receiver = Some(CallArgument(expression: receiver_arg.value.id, mode: written.mode))
       check_when_final(
         state.solver.unifier.mode,
         mut state.solver.final_type_checks,
         FinalCheckKind.CheckMutParameterType(
           origin: receiver_arg.value.id,
-          value_type: parameter.type.copy(),
+          value_type: written.type.copy(),
         ),
       )
-      remaining_arguments = arguments[1..]
+      remaining = arguments[1..]
     }
   }
-  check_arguments(mut state, program, env, value, prepared, receiver, remaining_arguments)
+  let parameters = prepared.parameters
+  if remaining.length() != parameters.length() {
+    return Err(
+      fail_arity(
+        mut state.solver.diagnostics,
+        has_receiver: receiver is Some(_),
+        value: value,
+        parameter_count: parameters.length(),
+        argument_count: remaining.length(),
+      ),
+    )
+  }
+  let input_count = remaining.length() + (if receiver is Some(_) { 1 } else { 0 })
+  var inputs: List[CallArgument] = List.with_capacity(input_count)
+  if receiver is Some(argument) {
+    mut inputs.push(argument)
+  }
+  var ordinary: List[UInt64] = []
+  var late: List[UInt64] = []
+  var lambdas: List[UInt64] = []
+  for index, argument in remaining.enumerate() {
+    let parameter = parameters[index]
+    check_positional_label(mut state.solver.diagnostics, argument, expected: parameter.name, is_field: false)?
+    mut inputs.push(CallArgument(expression: argument.value.id, mode: parameter.mode))
+    if argument.value.syntax is Lambda(..) {
+      mut lambdas.push(index)
+    } else if prepared.late_parameters[index] {
+      mut late.push(index)
+    } else {
+      mut ordinary.push(index)
+    }
+  }
+  let call_origin = core.Origin.Written(node_id: value.id)
+  for group in [own ordinary, own late, own lambdas] {
+    for index in group {
+      let parameter = parameters[index]
+      let flat_type = flatten_type(
+        mut state.solver,
+        program.interfaces,
+        Cause.Bound(origin: call_origin, of_type: None),
+        parameter.type,
+      )?
+      let argument = remaining[index]
+      check_argument(mut state, program, env, argument.value, parameter.name, parameter.mode, flat_type)?
+      check_when_final(
+        state.solver.unifier.mode,
+        mut state.solver.final_type_checks,
+        FinalCheckKind.CheckMutParameterType(origin: argument.value.id, value_type: own flat_type),
+      )
+    }
+  }
+  finish_call(
+    mut state.tables,
+    mut state.solver,
+    mut state.lexical.scopes,
+    program.interfaces,
+    env.is_specification(),
+    value,
+    prepared,
+    own inputs,
+  )
 }
 
 fn recover_call(
@@ -299,22 +381,22 @@ fn recover_call(
 {
   let operands = arguments.map(fn(argument) { argument.value.id })
   record_node(mut state.tables.nodes, value.id, CheckedKind.Recovery(operands: own operands))
-  check_arguments_alone(mut state, program, env, arguments)
+  check_expressions_alone(mut state, program, env, arguments.map(fn(argument) { argument.value.copy() }))
 }
 
-fn check_arguments_alone(
+fn check_expressions_alone(
   state: mut InferenceState,
   program: ProgramTables,
   env: Env,
-  arguments: List[syntax.Argument],
+  expressions: List[syntax.Node[syntax.Expression]],
 ) -> Result[types.Type, Stopped]
   uses Panic, RunForever
 {
-  for argument in arguments {
-    if argument.value.syntax is Lambda(..) {
-      let _ = check_expression(mut state, program, env, argument.value, Some(types.Type.Hole))?
+  for expression in expressions {
+    if expression.syntax is Lambda(..) {
+      let _ = check_expression(mut state, program, env, expression, Some(types.Type.Hole))?
     } else {
-      let checked = check_expression(mut state, program, env, argument.value, None)?
+      let checked = check_expression(mut state, program, env, expression, None)?
       let _ = unify(mut state.solver.unifier, program.interfaces, left: checked, right: types.Type.Hole, stripping: ViewStripping.NoViews)
     }
   }
@@ -323,7 +405,7 @@ fn check_arguments_alone(
 
 fn fail_arity(
   diagnostics: mut List[RecordedDiagnostic],
-  callee: own inference_diagnostics.CountedCallee,
+  has_receiver: Bool,
   value: syntax.Node[syntax.Expression],
   parameter_count: UInt64,
   argument_count: UInt64,
@@ -332,7 +414,7 @@ fn fail_arity(
     mut diagnostics,
     inference_diagnostics.InferenceDiagnostic.ArgumentCount(
       origin: value.id,
-      callee: own callee,
+      has_receiver,
       expected: parameter_count,
       supplied: argument_count,
     ),
@@ -390,7 +472,7 @@ fn check_function_value_call(
         return Err(
           fail_arity(
             mut state.solver.diagnostics,
-            inference_diagnostics.CountedCallee.PlainFunction,
+            has_receiver: false,
             value: value,
             parameter_count: function_type.parameters.length(),
             argument_count: arguments.length(),
@@ -449,7 +531,7 @@ fn check_function_value_call(
       var operands = arguments.map(fn(argument) { argument.value.id })
       mut operands.insert_at(0, callee.id)
       record_node(mut state.tables.nodes, value.id, CheckedKind.Recovery(operands: own operands))
-      check_arguments_alone(mut state, program, env, arguments)
+      check_expressions_alone(mut state, program, env, arguments.map(fn(argument) { argument.value.copy() }))
     }
     _ => Err(
       fail(
@@ -463,7 +545,7 @@ fn check_function_value_call(
   }
 }
 
-fn check_proof_argument(
+fn check_proof_field(
   state: mut InferenceState,
   program: ProgramTables,
   env: Env,
@@ -479,8 +561,30 @@ fn check_proof_argument(
     env,
     core.Origin.Written(node_id: value.id),
     fn(inner_state, proof_env) {
-      check_argument(mut inner_state, program, proof_env, value, name, language.Mode.Read, expected)
+      check_field_value(mut inner_state, program, proof_env, value, name, language.Mode.Read, expected)
     },
+  )
+}
+
+fn check_field_value(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  value: syntax.Node[syntax.Expression],
+  name: String,
+  mode: language.Mode,
+  expected: types.Type,
+) -> Result[Unit, Stopped]
+  uses Panic, RunForever
+{
+  check_passed(
+    mut state,
+    program,
+    env,
+    value,
+    inference_diagnostics.Recipient.NamedField(name: name.copy()),
+    mode,
+    expected,
   )
 }
 
@@ -521,7 +625,7 @@ fn satisfies_type_bounds(
   let substitution = types.make_substitution(generics, arguments)
   let required = interface.list_required_bounds_of_parameters(generics, substitution)
   required.all(fn(item) {
-    find_evidence(unifier, interface_table, value_type: item.argument, trait_reference: item.bound, checks_conditions: true) is Some(_)
+    find_evidence(unifier, interface_table, value_type: item.argument, trait_reference: item.bound) is Some(_)
   })
 }
 
@@ -787,91 +891,4 @@ fn check_passed(
     normalized_type,
   )
   Ok(Unit)
-}
-
-fn check_arguments(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  prepared: PreparedCall,
-  receiver: Option[CallArgument],
-  arguments: List[syntax.Argument],
-) -> Result[types.Type, Stopped]
-  uses Panic, RunForever
-{
-  let parameters = prepared.parameters
-  if arguments.length() != parameters.length() {
-    return Err(
-      fail_arity(
-        mut state.solver.diagnostics,
-        if receiver is Some(_) {
-          inference_diagnostics.CountedCallee.MethodBesidesSelf
-        } else {
-          inference_diagnostics.CountedCallee.PlainFunction
-        },
-        value,
-        parameter_count: parameters.length(),
-        argument_count: arguments.length(),
-      ),
-    )
-  }
-  var inputs: List[CallArgument] = List.with_capacity(arguments.length())
-  if receiver is Some(argument) {
-    mut inputs.push(argument)
-  }
-  var order = InferenceOrder()
-  for index, argument in arguments.enumerate() {
-    let parameter = parameters[index]
-    if argument.label is Some(label) && label.syntax.text != parameter.name {
-      return Err(fail(
-        mut state.solver.diagnostics,
-        inference_diagnostics.InferenceDiagnostic.ArgumentLabelMismatch(
-          label: label.id, written: label.syntax.text.copy(), expected: parameter.name.copy(),
-        ),
-      ))
-    }
-    mut inputs.push(CallArgument(expression: argument.value.id, mode: parameter.mode))
-    mut order.schedule(index, argument.value.syntax, prepared.declared[index].type, parameter.mode)
-  }
-  for group in [own order.ordinary, own order.late, own order.lambdas] {
-    for index in group {
-      let parameter = parameters[index]
-      let flat_type = flatten_type(
-        mut state.solver,
-        program.interfaces,
-        Cause.Bound(origin: prepared.flatten_origin, of_type: None),
-        parameter.type,
-      )?
-      let argument = arguments[index]
-      check_argument(mut state, program, env, argument.value, parameter.name, parameter.mode, flat_type)?
-      check_when_final(
-        state.solver.unifier.mode,
-        mut state.solver.final_type_checks,
-        FinalCheckKind.CheckMutParameterType(origin: argument.value.id, value_type: own flat_type),
-      )
-    }
-  }
-  finish_call(
-    mut state.tables,
-    mut state.solver,
-    mut state.lexical.scopes,
-    program.interfaces,
-    env.is_specification(),
-    value,
-    prepared,
-    own inputs,
-  )
-}
-
-type InferenceOrder(ordinary: List[UInt64] = [], late: List[UInt64] = [], lambdas: List[UInt64] = [])
-
-fn InferenceOrder.schedule(mut self, index: UInt64, expression: syntax.Expression, declared: types.Type, mode: language.Mode) {
-  if expression is Lambda(..) {
-    mut self.lambdas.push(index)
-  } else if declared is Projection(..) || (declared is GenericParameter(_) && mode is Read) {
-    mut self.late.push(index)
-  } else {
-    mut self.ordinary.push(index)
-  }
 }
