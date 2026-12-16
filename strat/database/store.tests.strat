@@ -261,13 +261,12 @@ fn Store.list_clean_profile_artifacts(
         WHERE pa.package_id = ?1
           AND pa.profile = ?2
           AND pa.lowered IS NOT NULL
-          AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?3)
+          AND d.needs_body = 0
         ORDER BY pa.def_id ASC
         """,
       arguments: [
         sqlite.Value.Integer(value: package_id.to_signed_bits()),
         sqlite.Value.Integer(value: profile.code()),
-        sqlite.Value.Integer(value: Stage.Mir.code()),
       ],
       read: fn(row) {
         let definition_id = row_definition_id(row, column: 0)?
@@ -319,6 +318,14 @@ fn expect_sorted_interface_hashes(
   }
 }
 
+type Stage =
+  | Resolve
+  | Interface
+  | Infer
+  | Mir
+  | Prove
+  derives Equal
+
 type DeclarationRecord(
   package_id: UInt64,
   definition_id: names.DefinitionId,
@@ -329,7 +336,7 @@ type DeclarationRecord(
   visibility: language.Visibility,
   is_synthesized: Bool,
   text_hash: Option[List[UInt8]],
-  dirty_from_pass: Option[Stage],
+  pending: Option[Stage],
 )
   derives Equal
 
@@ -343,7 +350,17 @@ fn read_declaration_record(row: sqlite.Row) -> Result[DeclarationRecord, sqlite.
   let visibility = row_visibility(row, column: 6)?
   let is_synthesized = row_int64(row, column: 7)? != 0
   let text_hash = row_optional_blob(row, column: 8)?
-  let dirty_from_pass = row_optional_stage(row, column: 9)?
+  let pending = if row_int64(row, column: 9)? == 1 {
+    Some(Stage.Resolve)
+  } else if row_int64(row, column: 10)? == 1 {
+    Some(Stage.Interface)
+  } else if row_int64(row, column: 11)? == 1 {
+    Some(Stage.Infer)
+  } else if row_int64(row, column: 12)? == 1 {
+    Some(Stage.Prove)
+  } else {
+    None
+  }
   Ok(DeclarationRecord(
     package_id,
     definition_id,
@@ -354,12 +371,12 @@ fn read_declaration_record(row: sqlite.Row) -> Result[DeclarationRecord, sqlite.
     visibility,
     is_synthesized,
     own text_hash,
-    dirty_from_pass,
+    pending,
   ))
 }
 
 let declaration_record_columns: String =
-  "package_id, def_id, module, kind, file_id, container_id, visibility, is_synthesized, text_hash, dirty_from_pass"
+  "package_id, def_id, module, kind, file_id, container_id, visibility, is_synthesized, text_hash, needs_resolution, needs_interface, needs_body, needs_proof"
 
 fn Store.list_declaration_records(
   mut self,
@@ -476,7 +493,7 @@ fn dirty_stage(
 ) -> Option[Stage]
   uses Panic, RunForever
 {
-  find_declaration(mut store, package_id, definition_id).expect("declaration exists").dirty_from_pass
+  find_declaration(mut store, package_id, definition_id).expect("declaration exists").pending
 }
 
 fn find_stage_blob(
@@ -2273,6 +2290,9 @@ test "write_interface ends the invalidation that a changed interface text starte
   let chain = make_clean_interface_chain(mut store, app.package_id)
   sync_interface_chain(mut store, app.package_id, source_hash: "v2", element_text: "element-v2", element_interface_text: "element-v2")
 
+  mut store.write_resolved([
+    ResolvedWrite(package_id: app.package_id, definition_id: chain.element_id, resolved: bytes("resolved-element"), dependencies: []),
+  ]).expect("resolve element")
   mut store.write_interface([
     InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("interface-element"), interface_hash: bytes("ihash-element"), dependencies: []),
   ]).expect("write interface")
@@ -2688,9 +2708,14 @@ test "a MIR write of a declaration dirty at the MIR stage removes the stored par
   ]).expect("add leaf core")
   let _ = sync_files(mut store, app.package_id, files: [call_chain_main_file(), call_chain_leaf_file("leaf-v2")]).expect("edit leaf")
 
-  assert mut store.write_mir([
-    MirWrite(package_id: app.package_id, definition_id: chain.callee_id, mir_hash: bytes("mhash-leaf"), mir: Some(bytes("mir-leaf")), dependencies: []),
-  ]).expect("rewrite leaf mir").is_empty()
+  assert rerun_through_mir(
+    mut store,
+    app.package_id,
+    definition_id: chain.callee_id,
+    tag: "leaf",
+    interface_hash: "ihash-leaf",
+    mir_hash: "mhash-leaf",
+  ).is_empty()
 
   assert mut store.list_clean_mir_for_ids(
     active_package_ids: [app.package_id],
@@ -4386,8 +4411,6 @@ test "closure and lookup queries use indexes instead of linear table scans"
     sql: clean_proofs_sql,
     arguments: [
       declarations_value([PackageDeclaration(package_id: 1, definition_id: test_definition_id("seed"))]),
-      sqlite.Value.Integer(value: Stage.Prove.code()),
-      sqlite.Value.Integer(value: Stage.Mir.code()),
     ],
   )
   for detail in clean_proofs_plan {
@@ -5333,5 +5356,32 @@ test "an observed evaluation target does not supply a body requirement"
   let reached = graph.closure([fixture.dependent_id], includes_body_edges: true)
   assert !reached.contains(fixture.first_target_id)
   assert reached.contains(fixture.second_target_id)
+  own store.close().expect("close store")
+}
+
+test "writing an interface leaves unresolved names pending"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let chain = make_clean_interface_chain(mut store, app.package_id)
+  sync_interface_chain(mut store, app.package_id, source_hash: "v2", element_text: "v2", element_interface_text: "v2")
+  mut store.write_interface([
+    InterfaceWrite(package_id: app.package_id, definition_id: chain.element_id, interface: bytes("element"), interface_hash: bytes("ihash-element"), dependencies: []),
+  ]).expect("write interface")
+  assert find_stage_blob(mut store, app.package_id, definition_id: chain.element_id, stage: Stage.Resolve) is None
+  own store.close().expect("close store")
+}
+
+test "publishing MIR cannot certify a body with unresolved inputs"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, name: "app")
+  let definition_id = sync_single_declaration(mut store, app.package_id, name: "run")
+  let _ = mut store.write_mir([
+    MirWrite(package_id: app.package_id, definition_id, mir_hash: bytes("hash"), mir: Some(bytes("mir")), dependencies: []),
+  ]).expect("write mir")
+  assert find_stage_blob(mut store, app.package_id, definition_id, stage: Stage.Mir) is None
   own store.close().expect("close store")
 }
