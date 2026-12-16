@@ -1,3 +1,4 @@
+use support.language
 use type_checker.core
 use standard.binary
 use standard.files
@@ -2352,29 +2353,6 @@ fn load_modules(modules: Map[UInt64, List[String]]) -> Result[DeclaredBundle, sq
   load_selected_declarations()
 }
 
-fn declaration_links_sql(column: String, prerequisite: String) -> String {
-  """
-  SELECT related.def_id, related.${column}, NULL
-  FROM links AS related
-  WHERE related.${column} IS NOT NULL
-  UNION ALL
-  SELECT related.${column}, related.def_id, ${prerequisite}
-  FROM links AS related
-  WHERE related.${column} IS NOT NULL
-  """
-}
-
-let declaration_requirements: String = dependency_codes([
-  DependencyKind.Interface,
-  DependencyKind.Resolution,
-  DependencyKind.BodyResolution,
-  DependencyKind.MirReference,
-  DependencyKind.Reference,
-  DependencyKind.Dictionary,
-  DependencyKind.Contract,
-  DependencyKind.Body,
-])
-
 fn structural_step(column: String, condition: String) -> String {
   """
   UNION
@@ -2388,180 +2366,93 @@ fn structural_step(column: String, condition: String) -> String {
   """
 }
 
-fn reachable_declarations_sql(inputs: String) -> String {
+let declaration_closure_sql: String =
   """
+  WITH RECURSIVE active_package_ids(id) AS MATERIALIZED (SELECT DISTINCT c0 FROM strat_rows(?1)),
+  unchecked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?3)),
   reachable(id) AS (
     SELECT c0 FROM strat_rows(?2)
     UNION
     SELECT edge.target_def_id FROM reachable frontier
     CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
     CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = frontier.id
-    WHERE d.package_id IN (SELECT ap.id FROM active_package_ids ap) AND ${inputs}
+    WHERE d.package_id IN active_package_ids AND (
+      edge.input_kind = ${DependencyKind.Interface.code()}
+      OR (d.kind IN (${definition_kind_code(language.DefinitionKind.Trait)}, ${definition_kind_code(language.DefinitionKind.Method)})
+          AND edge.input_kind = ${DependencyKind.Assumption.code()})
+      OR (frontier.id IN unchecked AND edge.input_kind IN (${dependency_codes([DependencyKind.Resolution, DependencyKind.BodyResolution])}))
+    )
     ${structural_step("container_id", "")}
     ${structural_step("owner_id", "")}
     ${structural_step("impl_for_type_id", "")}
-    ${structural_step("impl_trait_id", "AND (d.impl_is_system OR d.impl_for_type_id IS NULL)")}
-  ),
-  selected AS MATERIALIZED (
-    SELECT d.package_id, d.def_id, d.container_id, d.owner_id, d.impl_for_type_id, d.impl_trait_id, d.impl_is_home, d.impl_is_system, d.kind, d.module
-    FROM reachable frontier CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
-    WHERE d.package_id IN (SELECT ap.id FROM active_package_ids ap)
+    ${structural_step("impl_trait_id", "AND d.impl_is_system")}
   )
+  SELECT id FROM reachable ORDER BY id
   """
-}
-
-fn declaration_edges_sql(includes_body_edges: Bool) -> String {
-  let inputs = if includes_body_edges {
-    "edge.input_kind IN (${declaration_requirements})"
-  } else {
-    "edge.input_kind = ${DependencyKind.Interface.code()}"
-  }
-  """
-  WITH RECURSIVE active_package_ids(id) AS MATERIALIZED (SELECT DISTINCT c0 FROM strat_rows(?1)),
-    ${reachable_declarations_sql(inputs)},
-    links AS MATERIALIZED (
-      SELECT selected.def_id, selected.container_id, selected.owner_id, selected.impl_for_type_id, selected.impl_trait_id, selected.impl_is_home, selected.impl_is_system
-      FROM selected
-      WHERE selected.container_id IS NOT NULL OR selected.owner_id IS NOT NULL
-         OR selected.impl_for_type_id IS NOT NULL OR selected.impl_trait_id IS NOT NULL
-    )
-  SELECT edge.dependent_def_id,
-         CAST(group_concat(edge.target_def_id, '') AS BLOB), NULL
-  FROM selected CROSS JOIN declaration_dependency edge
-    ON edge.dependent_package_id = selected.package_id AND edge.dependent_def_id = selected.def_id
-  WHERE ${inputs}
-  GROUP BY edge.dependent_package_id, edge.dependent_def_id
-  UNION ALL
-  ${declaration_links_sql("container_id", prerequisite: "NULL")}
-  UNION ALL
-  ${declaration_links_sql("owner_id", prerequisite: "NULL")}
-  UNION ALL
-  ${declaration_links_sql("impl_for_type_id", prerequisite: "CASE WHEN related.impl_is_home = 0 THEN related.impl_trait_id END")}
-  UNION ALL
-  ${declaration_links_sql("impl_trait_id", prerequisite: "CASE WHEN related.impl_is_system = 0 THEN related.impl_for_type_id END")}
-  UNION ALL
-  SELECT selected.def_id, sibling.def_id, NULL
-  FROM selected
-  CROSS JOIN declaration sibling
-    ON sibling.impl_for_type_id = selected.impl_for_type_id
-    AND sibling.package_id = selected.package_id
-    AND sibling.module = selected.module
-  WHERE selected.kind = 9 AND sibling.def_id != selected.def_id
-  """
-}
-
-type DeclarationTargets(
-  targets: List[names.DefinitionId],
-  prerequisite: Option[names.DefinitionId],
-)
-
-fn declaration_closure(
-  seed_ids: List[names.DefinitionId],
-  active_package_ids: List[UInt64],
-  includes_body_edges: Bool,
-) -> Result[List[names.DefinitionId], sqlite.Error]
-  uses Sql, RunForever
-  cost calls(Sql) <= 1
-{
-  let edges = Sql.links(
-    sql: declaration_edges_sql(includes_body_edges),
-    arguments: [package_ids_value(active_package_ids), definition_ids_value(seed_ids)],
-  )?
-  var successors: Map[names.DefinitionId, List[DeclarationTargets]] = [:]
-  for source, target in own edges {
-    mut successors.get_or_insert(source, default: []).push(own target)
-  }
-  var reached: Set[names.DefinitionId] = Set.with_capacity(seed_ids.length())
-  var ids: List[names.DefinitionId] = List.with_capacity(seed_ids.length())
-  for seed in seed_ids {
-    if mut reached.insert_new(seed) {
-      mut ids.push(seed)
-    }
-  }
-  var cursor: UInt64 = 0
-  while cursor < ids.length() {
-    let id = ids[cursor]
-    cursor += 1
-    if successors.get(id) is Some(targets) {
-      for target in targets {
-        if target.prerequisite is Some(required) && !reached.contains(required) {
-          continue
-        }
-        for successor in target.targets {
-          if mut reached.insert_new(successor) {
-            mut ids.push(successor)
-          }
-        }
-      }
-    }
-  }
-  mut ids.sort()
-  Ok(own ids)
-}
 
 public fn Store.list_declaration_closure(
   mut self,
   seed_ids: List[names.DefinitionId],
   active_package_ids: List[UInt64],
-  includes_body_edges: Bool,
+  unchecked: List[names.DefinitionId],
 ) -> Result[List[names.DefinitionId], sqlite.Error]
   uses RunForever
 {
-  if seed_ids.is_empty() || active_package_ids.is_empty() {
-    return Ok([])
-  }
-  provide mut self.database { declaration_closure(seed_ids, active_package_ids, includes_body_edges) }
+  provide mut self.database { declaration_closure(seed_ids, active_package_ids, unchecked) }
 }
 
-fn structural_targets_sql(packages: String) -> String {
-  """
-  SELECT container_id FROM declaration WHERE package_id IN ${packages} AND container_id IS NOT NULL
-  UNION SELECT owner_id FROM declaration WHERE package_id IN ${packages} AND owner_id IS NOT NULL
-  UNION SELECT impl_for_type_id FROM declaration WHERE package_id IN ${packages} AND impl_for_type_id IS NOT NULL
-  UNION SELECT impl_trait_id FROM declaration WHERE package_id IN ${packages} AND impl_trait_id IS NOT NULL
-  """
+fn declaration_closure(
+  seed_ids: List[names.DefinitionId],
+  active_package_ids: List[UInt64],
+  unchecked: List[names.DefinitionId],
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  Sql.identifiers(declaration_closure_sql, [
+    package_ids_value(active_package_ids), definition_ids_value(seed_ids), definition_ids_value(unchecked),
+  ])
 }
 
-let external_inputs_sql: String =
-  """
-  WITH checked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
-       external(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?2)),
-       inputs(def_id) AS (
-         SELECT def_id FROM declaration WHERE package_id IN external
-         UNION ${structural_targets_sql("external")}
-       ),
-       structural(def_id) AS (${structural_targets_sql("checked")})
-  SELECT def_id FROM inputs
-  WHERE def_id IN structural OR EXISTS (
-    SELECT 1 FROM declaration_dependency edge
-    CROSS JOIN checked ON checked.id = edge.dependent_package_id
-    WHERE edge.target_def_id = inputs.def_id AND edge.input_kind IN (${declaration_requirements})
-  )
-  """
-
-public fn Store.inference_inputs(
+public fn Store.list_required_bodies(
   mut self,
   active_packages: List[UInt64],
   checked_packages: List[UInt64],
-  roots: List[names.DefinitionId],
+  unchecked: List[names.DefinitionId],
 ) -> Result[List[names.DefinitionId], sqlite.Error]
   uses RunForever
 {
-  let external = active_packages.filter(fn(id) { !checked_packages.contains(id) })
-  provide mut self.database { load_inference_inputs(checked_packages, external, roots) }
+  provide mut self.database { required_bodies(active_packages, checked_packages, unchecked) }
 }
 
-fn load_inference_inputs(
+fn required_bodies(
+  active_packages: List[UInt64],
   checked_packages: List[UInt64],
-  external: List[UInt64],
-  roots: List[names.DefinitionId],
+  unchecked: List[names.DefinitionId],
 ) -> Result[List[names.DefinitionId], sqlite.Error]
-  uses Sql, RunForever
-  cost calls(Sql) <= 2
+  uses Sql
+  cost calls(Sql) <= 1
 {
-  var inputs = Sql.identifiers(external_inputs_sql, [package_ids_value(checked_packages), package_ids_value(external)])?
-  mut inputs.append_items(roots)
-  declaration_closure(inputs, external, includes_body_edges: true)
+  Sql.identifiers(
+    """
+    WITH RECURSIVE active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
+    checked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?2)),
+    unchecked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?3)),
+    consumers(root, package_id, id) AS (
+      SELECT u.id, d.package_id, u.id FROM unchecked u
+      CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = u.id
+      WHERE d.package_id IN active
+      UNION
+      SELECT c.root, edge.dependent_package_id, edge.dependent_def_id
+      FROM consumers c CROSS JOIN declaration_dependency edge ON edge.target_def_id = c.id
+      WHERE c.package_id NOT IN checked AND edge.dependent_package_id IN active
+        AND edge.dependent_def_id NOT IN unchecked
+        AND edge.input_kind IN (${dependency_codes([DependencyKind.MirReference, DependencyKind.Reference, DependencyKind.Dictionary, DependencyKind.Executable, DependencyKind.Assertion, DependencyKind.Assumption])})
+    )
+    SELECT DISTINCT root FROM consumers WHERE package_id IN checked
+    """,
+    [package_ids_value(active_packages), package_ids_value(checked_packages), definition_ids_value(unchecked)],
+  )
 }
 
 fn read_targets(row: sqlite.Row, column: UInt64) -> Result[List[names.DefinitionId], sqlite.Error] {
@@ -2572,13 +2463,6 @@ fn read_targets(row: sqlite.Row, column: UInt64) -> Result[List[names.Definition
     mut ids.push(names.DefinitionId(high, low))
   }
   Ok(own ids)
-}
-
-fn read_link(row: sqlite.Row) -> Result[(names.DefinitionId, DeclarationTargets), sqlite.Error] {
-  let source = row_definition_id(row, column: 0)?
-  let targets = read_targets(row, column: 1)?
-  let prerequisite = row_optional_definition_id(row, column: 2)?
-  Ok((source, DeclarationTargets(own targets, prerequisite)))
 }
 
 public fn Store.mark_package_seeded(
