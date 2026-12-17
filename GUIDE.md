@@ -2284,6 +2284,12 @@ test "cost bounds" uses Panic {
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
   `Ordered`, `Serialize`, and `Encodable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
+- **Borrowing in proof code**: a `proof` block that assigns, a `proof let`,
+  and the value of a `proof` field follow the borrowing rules of code that
+  runs. None of them reads a place while a live mutable binding borrows it
+  (`error[ownership.conflicting_loan]`), and a `modifies` clause names each
+  `proof` field that a `proof` block writes. An `assert` may read a borrowed
+  place.
 - **`assert cond by bit_vector`**: proves bitwise integer/boolean identities
   with Z3's bit-vector theory (include any needed surrounding hypotheses).
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
