@@ -49,9 +49,14 @@ the next components. Signature checking runs once over the selected
 definitions. Separate pending sets retain unfinished resolution,
 interface, body and proof work across commands.
 
-MIR publication compares the previous and current hashes. A changed body
-invalidates its own proof and direct body consumers. The reverse reference
-closure carries the cost change separately. A function with a declared
+The interface hash covers the elaborated signature. MIR publication compares
+the encoded typed contract and the body hash independently. The contract
+includes the defining equation of a transparent proof function. Proofs
+that rely on a specification wait for its typed contract. A contract edit
+invalidates those proofs without scheduling inference in callers. Proofs
+that rely on a whole definition depend on both its contract and its body.
+
+The reverse reference closure carries body and cost changes separately. A function with a declared
 allocation bound can return a different integer without affecting the cost
 of a call. A changed contract or changed run sites can affect that cost.
 The prover can infer allocations from implementations of `Default`,
@@ -61,10 +66,10 @@ information requires conservative invalidation. Evaluation still depends
 on the executable body in all these cases.
 
 A change can affect several paths through a recursive group. The recursive
-query deduplicates by package, definition and cost change. A path carrying
-a cost change must survive even if another path reached the same definition
-first. The database materializes the affected consumers once for proof and
-artifact invalidation.
+query visits each package and definition at most once per change kind
+(body, cost, or both). The database groups consumers by declaration.
+Only body changes invalidate lowered artifacts, including when a proof
+also depends on a changed contract.
 
 ## Boundaries
 
@@ -74,7 +79,7 @@ require both branches to be available even though only one branch ran.
 A new call requires its current callee even when the previous definition
 had no such edge.
 
-The interface hash still includes contract text. Run sites approximate
+Run sites approximate
 changes to call topology. Proof preparation and MIR loading still expand
 frontiers with database access. Package linking still issues queries per
 package. Local SQL cost bounds therefore do not establish a bound for a

@@ -1,5 +1,4 @@
 use codegen.c_compiler
-use codegen.diagnostics
 use codegen.emit_c
 use codegen.ground
 use codegen.lowered
@@ -7,7 +6,6 @@ use codegen.lowering
 use codegen.memory_layout
 use codegen.monomorphic
 use codegen.optimization
-use codegen.profile
 use codegen.startup
 use evaluator
 use mir.mir
@@ -15,6 +13,8 @@ use standard.files
 use standard.processes
 use standard.tasks
 use standard_library.libc
+use support.language
+use support.profile
 use type_checker.interface
 use type_checker.names
 
@@ -45,8 +45,10 @@ public type Progress =
   | Running(ended: UInt64, total: UInt64)
 
 public type Unshippable(
-  unfinished: lowered.Unfinished,
-  location: diagnostics.Location,
+  unfinished: language.Unfinished,
+  file: String,
+  line: UInt64,
+  column: UInt64,
   way: List[names.DefinitionId],
 )
   derives Equal
@@ -77,6 +79,7 @@ public type Backend(
   preloaded_items: Map[lowered.Item, emit_c.Fragment],
   reused_count: UInt64,
 )
+  invariant reused_count <= lowered_items.length()
 
 public fn Backend.create(
   interface_table: view interface.InterfaceTable,
@@ -119,27 +122,43 @@ fn path_string(file_path: files.Path) -> String {
   }
 }
 
-fn test_program_outcome(status: processes.ExitStatus) -> diagnostics.TestProgramOutcome
-  cost time O(1)
-{
-  match status {
-    Exited(code) => diagnostics.TestProgramOutcome.Exited(code)
-    Signaled(signal) => diagnostics.TestProgramOutcome.Signaled(signal)
+fn describe_signal(signal: processes.Signal) -> String {
+  match signal {
+    HangUp => "SIGHUP".copy()
+    Interrupt => "SIGINT".copy()
+    Quit => "SIGQUIT".copy()
+    Kill => "SIGKILL".copy()
+    User1 => "SIGUSR1".copy()
+    User2 => "SIGUSR2".copy()
+    Terminate => "SIGTERM".copy()
+    Other(number) => "${number}"
   }
 }
 
-fn compare_location(left: diagnostics.Location, right: diagnostics.Location) -> Ordering {
-  "${left.file}".compare("${right.file}")
-    .then(left.line.compare(right.line))
-    .then(left.column.compare(right.column))
+fn describe_exit_status(status: processes.ExitStatus, errors: String) -> String {
+  match status {
+    Exited(code) => "test runner exited with status ${code} before finishing:\n${errors}"
+    Signaled(signal) => "test runner terminated by signal ${describe_signal(signal)} before finishing:\n${errors}"
+  }
+}
+
+fn describe_evaluation_stop(
+  declaration_table: names.DeclarationTable,
+  constant: names.DefinitionId,
+  stop: evaluator.Stop,
+) -> String {
+  "failed to evaluate constant `${declaration_table.show(constant)}`: ${evaluator.describe_stop(declaration_table, stop)}"
 }
 
 fn compare_unshippable(left: Unshippable, right: Unshippable) -> Ordering {
-  compare_location(left.location, right.location).then(left.unfinished.compare(right.unfinished))
+  left.file.compare(right.file)
+    .then(left.line.compare(right.line))
+    .then(left.column.compare(right.column))
+    .then(left.unfinished.compare(right.unfinished))
 }
 
-public fn Backend.describe_failure(self, failure: diagnostics.Failure) -> String {
-  failure.describe(self.lowering_context.declaration_table)
+fn same_unshippable_location(left: Unshippable, right: Unshippable) -> Bool {
+  left.file == right.file && left.line == right.line && left.column == right.column
 }
 
 public fn Backend.make_program_path(mut self) -> files.Path
@@ -240,8 +259,12 @@ fn run_test_program(
   test_count: UInt64,
   report_ended: (fn(UInt64) -> Unit uses generic Granted),
   arguments: List[String],
-) -> Result[List[TestRecord], diagnostics.Failure]
-  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+) -> Result[List[TestRecord], String]
+  ensures match result {
+    Ok(records) => records.length() == test_count
+    Err(_) => true
+  }
+  uses Handles, Processes, RunForever, Tasks, generic Granted
 {
   let command = processes.Command.new(path_string(program_path))
     .arguments(arguments)
@@ -255,17 +278,16 @@ fn read_test_report(
   command: processes.Command,
   test_count: UInt64,
   report_ended: (fn(UInt64) -> Unit uses generic Granted),
-) -> Result[List[TestRecord], diagnostics.Failure]
-  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+) -> Result[List[TestRecord], String]
+  ensures match result {
+    Ok(records) => records.length() == test_count
+    Err(_) => true
+  }
+  uses Handles, Processes, RunForever, Tasks, generic Granted
 {
   var child = match Processes.spawn(command) {
     Ok(spawned) => own spawned
-    Err(error) => return Err(
-      diagnostics.Failure.TestProgramEnded(
-        outcome: diagnostics.TestProgramOutcome.FailedToStart,
-        errors: "${error}",
-      ),
-    )
+    Err(error) => return Err("test runner failed to start:\n${error}")
   }
   var reader = ReportReader.create(test_count)
   var unreadable_reason: Option[String] = None
@@ -276,7 +298,9 @@ fn read_test_report(
     if own report_pipe is Some(pipe) {
       var report = own pipe
       var chunk: List[UInt8] = List.with_capacity(report_chunk_size)
-      while true {
+      while true
+        invariant reader.records.length() == test_count
+      {
         mut chunk.clear()
         match mut report.read(mut chunk, limit: report_chunk_size) {
           Ok(0) => break
@@ -300,22 +324,20 @@ fn read_test_report(
   }
   let status = mut child.wait()
   if own unreadable_reason is Some(message) {
-    return Err(diagnostics.Failure.UnreadableTestReport(message: own message))
+    return Err("failed to read test report: ${message}")
   }
   if reader.has_pending_bytes() {
-    return Err(diagnostics.Failure.UnreadableTestReport(message: "it ends partway through a record"))
+    return Err("failed to read test report: it ends partway through a record")
   }
   match (own reader).finish() {
     Some(records) => Ok(own records)
-    None => Err(
-      diagnostics.Failure.TestProgramEnded(
-        outcome: match status {
-          Ok(exit_status) => test_program_outcome(exit_status)
-          Err(error) => diagnostics.TestProgramOutcome.WaitFailed(error: "${error}")
-        },
-        errors: String.from_utf8_lossy(error_output),
-      ),
-    )
+    None => {
+      let errors = String.from_utf8_lossy(error_output)
+      match status {
+        Ok(exit_status) => Err(describe_exit_status(exit_status, errors))
+        Err(error) => Err("test runner stopped reporting before finishing, and its exit status cannot be read: ${error}\n${errors}")
+      }
+    }
   }
 }
 
@@ -324,7 +346,7 @@ fn Backend.resolve_linked_units(
   wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
-) -> Result[List[CompiledUnit], diagnostics.Failure]
+) -> Result[List[CompiledUnit], String]
   uses Panic, RunForever, generic Granted
 {
   let linked = mut self.collect_linked(wrappers, roots, report_progress)
@@ -336,7 +358,7 @@ fn Backend.resolve_linked_units(
         mut units.push(CompiledUnit(item: own item, own fragment))
       }
       Unfinished(constant, stop) | Stopped(constant, stop) =>
-        return Err(diagnostics.Failure.EvaluationStopped(constant, stop: own stop))
+        return Err(describe_evaluation_stop(self.lowering_context.declaration_table, constant, stop))
     }
   }
   report_progress(self.lowering_progress())
@@ -507,7 +529,7 @@ fn Backend.build_executable_from_roots(
   output: files.Path,
   dsym_bundle: Option[files.Path],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
-) -> Result[Unit, diagnostics.Failure]
+) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   let build_profile = self.build_profile
@@ -568,7 +590,7 @@ fn Backend.build_executable_from_roots(
     ),
   )
 
-  let object_paths = match c_compiler.compile_objects(
+  let object_paths = c_compiler.compile_objects(
     compiler,
     build_profile,
     compile_jobs,
@@ -595,10 +617,7 @@ fn Backend.build_executable_from_roots(
         ),
       )
     },
-  ) {
-    Ok(paths) => own paths
-    Err(message) => return Err(diagnostics.Failure.CCompilerFailed(message: own message))
-  }
+  )?
 
   var libraries: List[String] = []
   for fragment in plan.fragments {
@@ -608,7 +627,7 @@ fn Backend.build_executable_from_roots(
     }
   }
   report_progress(Progress.Linking(objects: object_paths.length()))
-  let link_result = match dsym_bundle {
+  match dsym_bundle {
     None => c_compiler.link_objects(self.compiler, build_profile, object_paths, output, libraries: libraries)
     Some(bundle) => c_compiler.link_with_dsym_bundle(
       self.compiler,
@@ -619,10 +638,6 @@ fn Backend.build_executable_from_roots(
       libraries: libraries,
     )
   }
-  match own link_result {
-    Ok(_) => Ok(Unit)
-    Err(message) => Err(diagnostics.Failure.CCompilerFailed(message: own message))
-  }
 }
 
 fn Backend.build_test_program(
@@ -632,7 +647,7 @@ fn Backend.build_test_program(
   tests: List[names.DefinitionId],
   output: files.Path,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
-) -> Result[Unit, diagnostics.Failure]
+) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   let runner_item = lowering.test_runner_item()
@@ -704,7 +719,7 @@ public fn Backend.build_program(
   output: files.Path,
   is_kept: Bool,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
-) -> Result[Unit, diagnostics.Failure]
+) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   let wrappers = self.summarize_wrappers(report_progress)
@@ -729,10 +744,10 @@ public fn Backend.build_program(
   )
 }
 
-fn Backend.make_incomplete_record(self, failure: diagnostics.Failure) -> TestRecord {
+fn make_incomplete_record(message: own String) -> TestRecord {
   TestRecord(
     outcome: TestOutcome.Incomplete,
-    message: Some(self.describe_failure(failure)),
+    message: Some(own message),
     echoed: None,
     output: None,
     microseconds: 0,
@@ -749,7 +764,6 @@ public fn Backend.insert_preloaded(
 }
 
 public fn Backend.lowering_progress(self) -> Progress
-  uses Panic
   cost time O(1)
 {
   Progress.Lowered(lowered: self.lowered_items.length() - self.reused_count, reused: self.reused_count)
@@ -766,7 +780,7 @@ public fn Backend.collect_test_closure(
   wrappers: optimization.Wrappers,
   test_definition: names.DefinitionId,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
-) -> Result[Option[List[CompiledUnit]], diagnostics.Failure]
+) -> Result[Option[List[CompiledUnit]], String]
   uses Panic, RunForever, generic Granted
 {
   let root = lowering.make_test_root(test_definition)
@@ -795,7 +809,8 @@ public fn Backend.collect_test_closure(
         mut units.push(CompiledUnit(item: own item, own fragment))
       }
       Unfinished(..) => return Ok(None)
-      Stopped(constant, stop) => return Err(diagnostics.Failure.EvaluationStopped(constant, stop: own stop))
+      Stopped(constant, stop) =>
+        return Err(describe_evaluation_stop(self.lowering_context.declaration_table, constant, stop))
     }
   }
   report_progress(self.lowering_progress())
@@ -808,7 +823,7 @@ public fn Backend.build_tests_binary(
   tests: List[names.DefinitionId],
   output: files.Path,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
-) -> Result[Unit, diagnostics.Failure]
+) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   let wrappers = self.summarize_wrappers(report_progress)
@@ -840,8 +855,8 @@ public fn run_prebuilt_tests(
   program_path: files.Path,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
   share: Option[(UInt64, UInt64)],
-) -> Result[List[(String, TestRecord)], diagnostics.Failure]
-  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+) -> Result[List[(String, TestRecord)], String]
+  uses Handles, Processes, RunForever, Tasks, generic Granted
 {
   let run_arguments = match share {
     Some((index, count)) => ["--share", "${index}/${count}"]
@@ -856,18 +871,10 @@ public fn run_prebuilt_tests(
     .error_output(processes.Redirect.Capture)
   let list_output = match Processes.run(list_command) {
     Ok(output) => own output
-    Err(error) => return Err(
-      diagnostics.Failure.TestProgramEnded(
-        outcome: diagnostics.TestProgramOutcome.FailedToStart,
-        errors: "${error}",
-      ),
-    )
+    Err(error) => return Err("test runner failed to start:\n${error}")
   }
   if !list_output.status.is_success() {
-    return Err(diagnostics.Failure.TestProgramEnded(
-      outcome: test_program_outcome(list_output.status),
-      errors: String.from_utf8_lossy(list_output.error_output),
-    ))
+    return Err(describe_exit_status(list_output.status, String.from_utf8_lossy(list_output.error_output)))
   }
   let selected_names = listed_tests(String.from_utf8_lossy(list_output.output), share)
   if selected_names.is_empty() {
@@ -894,7 +901,7 @@ public fn Backend.run_tests(
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
-) -> Result[List[TestRecord], diagnostics.Failure]
+) -> Result[List[TestRecord], String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
   ensures match result {
     Ok(records) => records.length() == tests.length()
@@ -910,18 +917,19 @@ public fn Backend.run_tests(
   var runnable: List[PendingTest] = []
   for entry in own pending {
     let linked = mut self.collect_linked(wrappers, [lowering.make_test_root(entry.test)], report_progress)
-    var incomplete: Option[diagnostics.Failure] = None
+    var incomplete: Option[String] = None
     for linked_entry in own linked {
       match own linked_entry {
         Ready(..) => {}
         Unfinished(constant, stop) => if incomplete is None {
-          incomplete = Some(diagnostics.Failure.EvaluationStopped(constant, stop: own stop))
+          incomplete = Some(describe_evaluation_stop(self.lowering_context.declaration_table, constant, stop))
         }
-        Stopped(constant, stop) => return Err(diagnostics.Failure.EvaluationStopped(constant, stop: own stop))
+        Stopped(constant, stop) =>
+          return Err(describe_evaluation_stop(self.lowering_context.declaration_table, constant, stop))
       }
     }
     match own incomplete {
-      Some(failure) => mut records.insert(entry.index, self.make_incomplete_record(failure))
+      Some(message) => mut records.insert(entry.index, make_incomplete_record(own message))
       None => mut runnable.push(entry)
     }
   }
@@ -1047,9 +1055,9 @@ public fn Backend.trace_program(
     }
     let way = collect_definition_way(main, entry.chain)
     for unfinished_site in entry.unfinished {
-      let location = lowered.locate_in_file(
-        self.file_table,
+      let position = lowered.resolve_position(
         self.lowering_context.declaration_table,
+        self.file_table,
         unfinished_site.site,
       )
       var unfinished_way = way.copy()
@@ -1057,7 +1065,9 @@ public fn Backend.trace_program(
       mut reports.push(
         Unshippable(
           unfinished: unfinished_site.unfinished,
-          location: own location,
+          file: own position.file,
+          line: position.line,
+          column: position.column,
           way: own unfinished_way,
         ),
       )
@@ -1066,7 +1076,7 @@ public fn Backend.trace_program(
   mut reports.sort_by_stable(fn(left, right) { compare_unshippable(left, right) })
   var deduplicated: List[Unshippable] = []
   for report in own reports {
-    if deduplicated.is_empty() || deduplicated[deduplicated.length() - 1].location != report.location {
+    if deduplicated.is_empty() || !same_unshippable_location(deduplicated[deduplicated.length() - 1], report) {
       mut deduplicated.push(own report)
     }
   }

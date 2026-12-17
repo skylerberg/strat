@@ -1,0 +1,598 @@
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use type_checker.core
+use type_checker.elaborator
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.intrinsic_signatures
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+internal type ResolvedField(
+  receiver_type: types.Type,
+  field: types.FieldIndex,
+  field_type: types.Type,
+  is_proof: Bool,
+)
+
+internal type MethodCandidate =
+  | Inherent(definition: names.DefinitionId, receiver_type: types.Type, is_widened: Bool)
+  | TraitMethod(
+      trait_reference: types.TraitReference,
+      method: names.DefinitionId,
+      self_type: types.Type,
+    )
+  | CopyMethod(self_type: types.Type)
+
+internal fn check_member_visibility(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  member_id: names.DefinitionId,
+) -> Bool
+{
+  if program.declaration_table.find_declaration(member_id) is Some(declaration) {
+    if names.find_hidden_visibility(
+      from: env.declaration.module_path,
+      module_path: declaration.module_path,
+      visibility: declaration.visibility,
+    ) is Some(hidden) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.HiddenMember(origin, hidden: member_id, visibility: hidden),
+      )
+      return false
+    }
+  }
+  true
+}
+
+internal fn is_builtin_scalar_for_arithmetic(type_value: types.Type) -> Bool
+  cost time O(1)
+{
+  let stripped = types.strip_wrappers(type_value)
+  stripped is Integer || types.is_integer_type(stripped) || types.is_float_type(stripped)
+}
+
+internal fn is_builtin_scalar_for_compare(type_value: types.Type) -> Bool
+  cost time O(1)
+{
+  let stripped = types.strip_wrappers(type_value)
+  stripped is Integer
+    || types.is_integer_type(stripped)
+    || types.is_float_type(stripped)
+    || stripped is Primitive(Bool | Character)
+}
+
+internal fn is_builtin_scalar_for_order(type_value: types.Type) -> Bool
+  cost time O(1)
+{
+  let stripped = types.strip_wrappers(type_value)
+  stripped is Integer
+    || types.is_integer_type(stripped)
+    || types.is_float_type(stripped)
+    || stripped is Primitive(Bool | Character)
+}
+
+internal fn check_non_modifying_type_arguments(
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  generics: List[types.Generic],
+  arguments: List[types.Argument],
+)
+{
+  let _ = generics
+  for argument in arguments {
+    if argument is Type(argument_type) && types.holds_modifying_function(argument_type) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
+          origin,
+          copy: inference_diagnostics.ModifyingFunctionCopy.TypeArgumentCopy(parameter: "generic"),
+        ),
+      )
+    }
+  }
+}
+
+internal fn argument_scope(program: ProgramView, env: DefinitionEnv) -> elaborator.ArgumentScope
+  views program, env
+{
+  elaborator.ArgumentScope(
+    table: program.interface_table,
+    members: program.member_table,
+    resolved: env.resolved,
+    self_type: env.self_type,
+    written_types: env.body.written_types,
+  )
+}
+
+internal fn find_inherent_method(
+  program: ProgramView,
+  receiver_type: types.Type,
+  name: String,
+) -> Option[(names.DefinitionId, types.Type, Bool)]
+  uses Panic, RunForever
+{
+  let stripped = types.strip_wrappers(receiver_type)
+  if interface.find_head(stripped) is Some(owner) {
+    if program.member_table.find_method(owner, name) is Some(method_id) {
+      return Some((method_id, stripped.copy(), false))
+    }
+  }
+  if stripped is Array(element, ..) {
+    let list_id = names.make_well_known_id(well_known.Item.List)
+    if program.member_table.find_method(list_id, name) is Some(method_id) {
+      let method_sig = interface.read_signature(program.interface_table, method_id)
+      let fixed_length_mut = method_sig.receiver is Some(rec)
+        && rec.mode is Mut
+        && !method_sig.modifies.is_empty()
+        && method_sig.modifies.all(fn(part) { part.position != 0 || part.is_elements })
+      if (method_sig.receiver is Some(rec) && rec.mode is Read) || fixed_length_mut {
+        let list_type = types.make_declared(list_id, [element.copy()])
+        return Some((method_id, own list_type, true))
+      }
+    }
+  }
+  let chain = unwrap_refinement_chain(program.interface_table, stripped)
+  if chain.length() > 1 {
+    for ancestor in chain[1..] {
+      if interface.find_head(ancestor) is Some(owner) {
+        if program.member_table.find_method(owner, name) is Some(method_id) {
+          return Some((method_id, ancestor.copy(), true))
+        }
+      }
+    }
+  }
+  if find_variant_of_sum(program.interface_table, stripped) is Some((parent, args, _, _)) {
+    if program.member_table.find_method(parent, name) is Some(method_id) {
+      let sum_type = types.Type.Declared(definition: parent, arguments: own args)
+      return Some((method_id, own sum_type, true))
+    }
+  }
+  None
+}
+
+internal fn lookup_field_on_type(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  base_type: types.Type,
+  field_name: String,
+  in_specification: Bool,
+) -> Option[ResolvedField]
+  uses Panic, RunForever
+{
+  let resolved = mut store.resolve_type_shallow(base_type)
+  if resolved is Hole | Never {
+    return None
+  }
+  let is_mut_borrowed = resolved is Mut(_)
+  let unwrapped = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(resolved))
+  let (definition, arguments) = match unwrapped {
+    Declared(definition, arguments) => (definition, arguments.copy())
+    _ => {
+      if find_inherent_method(program, resolved, field_name) is Some(_) {
+        mut tables.report(inference_diagnostics.InferenceDiagnostic.MethodAsField(origin, name: field_name.copy()))
+      } else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.UnknownField(
+            origin,
+            base: store.show_type(resolved),
+            name: field_name.copy(),
+          ),
+        )
+      }
+      return None
+    }
+  }
+  let Some(type_interface) = interface.find_type_interface(program.interface_table, definition) else {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.UnknownField(
+        origin,
+        base: store.show_type(resolved),
+        name: field_name.copy(),
+      ),
+    )
+    return None
+  }
+  if type_interface.shape is Record(..) {
+    if type_interface.is_opaque
+      && program.declaration_table.locate_package(definition) != env.declaration.module_path.package
+    {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.OpaqueFieldRead(origin, type_value: resolved.copy()),
+      )
+      return None
+    }
+    let Some(fields) = types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments) else {
+      return None
+    }
+    for index, field in fields.enumerate() {
+      if field.field_name == field_name {
+        if field.is_proof && !in_specification {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
+              origin,
+              kind: inference_diagnostics.ProofOnlyValue.ProofField(name: field_name.copy()),
+            ),
+          )
+        }
+        let field_type = if is_mut_borrowed {
+          field.type.copy()
+        } else {
+          field.type.copy()
+        }
+        return Some(
+          ResolvedField(
+            receiver_type: unwrapped.copy(),
+            field: types.FieldIndex(index),
+            own field_type,
+            is_proof: field.is_proof,
+          ),
+        )
+      }
+    }
+  }
+  let has_visible_inherent = match find_inherent_method(program, resolved, field_name) {
+    Some((method_id, _, _)) => {
+      let decl = program.declaration_table.read_declaration(method_id)
+      names.find_hidden_visibility(from: env.declaration.module_path, module_path: decl.module_path, visibility: decl.visibility) is None
+    }
+    None => false
+  }
+  if has_visible_inherent
+    || !lookup_trait_methods(program, env, mut tables.evidence_inputs, receiver_type: resolved, name: field_name, wants_receiver: true).candidates.is_empty()
+  {
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.MethodAsField(origin, name: field_name.copy()))
+  } else {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.UnknownField(
+        origin,
+        base: store.show_type(resolved),
+        name: field_name.copy(),
+      ),
+    )
+  }
+  None
+}
+
+internal type TraitMethodLookup(
+  candidates: List[MethodCandidate],
+  unsatisfied: List[(types.TraitReference, names.DefinitionId, types.Type)],
+  hidden: Option[(names.DefinitionId, language.HiddenVisibility)],
+  static_mismatch: Option[names.DefinitionId],
+)
+
+internal fn lookup_trait_methods(
+  program: ProgramView,
+  env: DefinitionEnv,
+  inputs: mut interface.EvidenceInputs,
+  receiver_type: types.Type,
+  name: String,
+  wants_receiver: Bool,
+) -> TraitMethodLookup
+  uses Panic, RunForever
+{
+  var candidates: List[MethodCandidate] = []
+  var unsatisfied: List[(types.TraitReference, names.DefinitionId, types.Type)] = []
+  var hidden: Option[(names.DefinitionId, language.HiddenVisibility)] = None
+  var static_mismatch: Option[names.DefinitionId] = None
+  var seen_traits: Set[names.DefinitionId] = Set.with_capacity(4)
+  let table = program.interface_table
+  let stripped = types.strip_mut(receiver_type)
+  if wants_receiver && name == "copy" {
+    let copyable_id = names.make_well_known_id(well_known.Item.Copyable)
+    let copy_ref = types.make_trait_reference(copyable_id, arguments: [])
+    if scoped_solution(program, env, mut inputs, type_value: types.strip_view(stripped), wanted: copy_ref, checks_conditions: true) is Some(Evidence(_) | BuiltIn) {
+      mut candidates.push(MethodCandidate.CopyMethod(self_type: types.strip_view(stripped).copy()))
+      return TraitMethodLookup(own candidates, own unsatisfied, hidden, static_mismatch)
+    }
+  }
+  let base_subject = types.strip_view(stripped)
+  if base_subject is GenericParameter(_) {
+    for bound_method in interface.list_bound_methods(table, env.bounds, self_type: base_subject, name) {
+      let sig = interface.read_method_signature(table, bound_method.method)
+      if wants_receiver != (sig.receiver is Some(_)) {
+        if static_mismatch is None {
+          static_mismatch = Some(bound_method.method)
+        }
+        continue
+      }
+      mut candidates.push(
+        MethodCandidate.TraitMethod(
+          trait_reference: bound_method.trait_reference.copy(),
+          method: bound_method.method,
+          self_type: base_subject.copy(),
+        ),
+      )
+    }
+    return TraitMethodLookup(own candidates, own unsatisfied, hidden, static_mismatch)
+  }
+  if interface.find_head(base_subject) is Some(receiver) {
+    mut inputs.lookups.insert(interface.method_lookup_id(program.declaration_table.read_path(receiver), name))
+  }
+  for entry in table.list_trait_methods_named(name) {
+    if seen_traits.contains(entry.trait_definition) {
+      continue
+    }
+    let visibility = env.lookup.find_method_trait_visibility(
+      mut inputs,
+      table,
+      env.bounds,
+      subject: stripped,
+      trait_definition: entry.trait_definition,
+    )
+    let open_ref = interface.make_open_trait_reference(table, entry.trait_definition)
+    if visibility is Some(HiddenTrait(hidden_vis)) {
+      if hidden is None
+        && interface.find_evidence(table, env.bounds, type_value: types.strip_view(stripped), wanted: open_ref) is Some(_)
+      {
+        hidden = Some((entry.method_info.method_definition, hidden_vis))
+      }
+      continue
+    }
+    if !(visibility is Some(VisibleTrait | ImportedTrait(_))) {
+      continue
+    }
+    var diagnostic_inputs = interface.EvidenceInputs.default()
+    if wants_receiver != (entry.method_info.method_receiver is Some(_)) {
+      if static_mismatch is None && scoped_solution(program, env, mut diagnostic_inputs, type_value: base_subject, wanted: open_ref, checks_conditions: true) is Some(Evidence(_) | BuiltIn) {
+        static_mismatch = Some(entry.method_info.method_definition)
+      }
+      continue
+    }
+    if program.member_table.find_owner(env.declaration.id) is Some(enclosing_owner)
+      && interface.find_impl_interface(table, enclosing_owner) is Some(impl_iface)
+      && impl_iface.trait.trait_definition == entry.trait_definition
+      && types.strip_view(impl_iface.for_type) == types.strip_view(stripped)
+      && mut seen_traits.insert_new(entry.trait_definition)
+    {
+      mut candidates.push(
+        MethodCandidate.TraitMethod(
+          trait_reference: impl_iface.trait.copy(),
+          method: entry.method_info.method_definition,
+          self_type: stripped.copy(),
+        ),
+      )
+      continue
+    }
+    let (trait_reference, self_type) = match scoped_solution(program, env, mut inputs, type_value: stripped, wanted: open_ref, checks_conditions: true) {
+      Some(Evidence(evidence)) => (interface.resolve_trait_from_evidence(table, env.bounds, stripped, open_ref, evidence), stripped.copy())
+      Some(BuiltIn) => (open_ref.copy(), stripped.copy())
+      _ => {
+        if stripped is View(inner)
+          && scoped_solution(program, env, mut inputs, type_value: inner, wanted: open_ref, checks_conditions: true) is Some(Evidence(evidence))
+        {
+          (interface.resolve_trait_from_evidence(table, env.bounds, inner, open_ref, evidence), inner.copy())
+        } else {
+          if scoped_solution(program, env, mut diagnostic_inputs, type_value: base_subject, wanted: open_ref, checks_conditions: false) is Some(Evidence(evidence)) {
+            let resolved = interface.resolve_trait_from_evidence(table, env.bounds, base_subject, open_ref, evidence)
+            mut unsatisfied.push((own resolved, entry.method_info.method_definition, base_subject.copy()))
+          }
+          continue
+        }
+      }
+    }
+    mut seen_traits.insert(entry.trait_definition)
+    mut candidates.push(MethodCandidate.TraitMethod(own trait_reference, method: entry.method_info.method_definition, own self_type))
+  }
+  if candidates.is_empty() && unsatisfied.is_empty() && hidden is None && static_mismatch is None {
+    if find_variant_of_sum(table, base_subject) is Some((parent, parent_args, _, _)) {
+      let parent_sum = types.Type.Declared(definition: parent, arguments: own parent_args)
+      let widened_receiver = if stripped is View(_) {
+        types.make_view(parent_sum)
+      } else {
+        own parent_sum
+      }
+      return lookup_trait_methods(program, env, mut inputs, receiver_type: widened_receiver, name, wants_receiver)
+    }
+  }
+  TraitMethodLookup(own candidates, own unsatisfied, hidden, static_mismatch)
+}
+
+internal fn is_syntax_place(
+  program: ProgramView,
+  env: DefinitionEnv,
+  expression: syntax.Node[syntax.Expression],
+) -> Bool {
+  match expression.syntax {
+    ValueName(_) | SelfValue | ItemReference(..) => true
+    Member(base, name) => match resolve.find_head(env.resolved, base) {
+      Some((target: Definition(kind: Type, definition), ..)) => {
+        program.member_table.find_member_constant(owner: definition, name: name.syntax.text) is Some(_)
+      }
+      _ => is_syntax_place(program, env, base)
+    }
+    TypeMember(base, name) => match resolve.find_head(env.resolved, base) {
+      Some((target: Definition(kind: Type, definition), ..)) => {
+        program.member_table.find_member_constant(owner: definition, name: name.syntax.text) is Some(_)
+      }
+      _ => false
+    }
+    Bracket(base, ..) | Parenthesized(inner: base) => is_syntax_place(program, env, base)
+    _ => false
+  }
+}
+
+internal fn strip_mode_expression(
+  resolved: resolve.Resolved,
+  expression: syntax.Node[syntax.Expression],
+) -> (Option[(syntax.Mode, source.NodeId)], syntax.Node[syntax.Expression]) {
+  match expression.syntax {
+    Mode(mode, inner) => {
+      if attach_mode_to_postfix(resolved, mode, mode_id: expression.id, inner) is Some(_) {
+        (None, expression.copy())
+      } else {
+        (Some((mode, expression.id)), inner.copy())
+      }
+    }
+    Parenthesized(inner) => strip_mode_expression(resolved, inner)
+    _ => (None, expression.copy())
+  }
+}
+
+internal fn convert_syntax_mode(mode: syntax.Mode) -> language.Mode
+  cost time O(1)
+{
+  match mode {
+    Mut => language.Mode.Mut
+    Own => language.Mode.Own
+  }
+}
+
+internal fn expression_to_operand(
+  expression: own core.Expression,
+  mode: language.Mode,
+) -> core.Operand
+  cost time O(1)
+{
+  match mode {
+    Read => match own expression.kind {
+      Use(place) | BorrowMut(place) => core.Operand.Place(own place)
+      Literal(literal) => core.Operand.Place(
+        core.Place(
+          root: core.PlaceRoot.Literal(
+            value: own literal,
+            value_type: own expression.expression_type,
+            origin: expression.origin,
+          ),
+          projections: [],
+        ),
+      )
+      other => core.Operand.Value(
+        core.Expression(
+          id: expression.id,
+          origin: expression.origin,
+          expression_type: own expression.expression_type,
+          kind: own other,
+        ),
+      )
+    }
+    Mut => match own expression.kind {
+      Use(place) | BorrowMut(place) => core.Operand.Place(own place)
+      other => core.Operand.Value(
+        core.Expression(
+          id: expression.id,
+          origin: expression.origin,
+          expression_type: own expression.expression_type,
+          kind: own other,
+        ),
+      )
+    }
+    Own => core.Operand.Value(own expression)
+  }
+}
+
+internal fn compute_viewed_arguments(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  return_type: types.Type,
+  parameters: List[types.FunctionParameter],
+  views_clause: Option[List[types.Viewed]],
+) -> List[core.ViewedArgument]
+  uses Panic
+{
+  if !interface.may_be_view(table, bounds, return_type) && !interface.holds_mut(table, bounds, return_type) {
+    return []
+  }
+  match views_clause {
+    Some(parts) => {
+      var seen: Set[UInt64] = Set.with_capacity(parts.length())
+      var result: List[core.ViewedArgument] = []
+      for part in parts {
+        if part.position < parameters.length() && mut seen.insert_new(part.position) {
+          mut result.push(
+            core.ViewedArgument(
+              position: part.position,
+              extends_value: !part.carried_only,
+            ),
+          )
+        }
+      }
+      result
+    }
+    None => {
+      var result: List[core.ViewedArgument] = []
+      for index, parameter in parameters.enumerate() {
+        let extends_value = !(parameter.mode is Own)
+        let carries_view = interface.may_be_view(table, bounds, parameter.type)
+        if extends_value || carries_view {
+          mut result.push(core.ViewedArgument(position: index, extends_value))
+        }
+      }
+      result
+    }
+  }
+}
+
+internal fn find_arithmetic_trait(operation: syntax.Arithmetic) -> (well_known.Item, well_known.Method, intrinsic.Scalar)
+  cost time O(1)
+{
+  match operation {
+    Add => (well_known.Item.Add, well_known.Method.AddAdd, intrinsic.Scalar.Add)
+    Subtract => (well_known.Item.Subtract, well_known.Method.SubtractSubtract, intrinsic.Scalar.Subtract)
+    Multiply => (well_known.Item.Multiply, well_known.Method.MultiplyMultiply, intrinsic.Scalar.Multiply)
+    Divide => (well_known.Item.Divide, well_known.Method.DivideDivide, intrinsic.Scalar.Divide)
+    Remainder => (well_known.Item.Remainder, well_known.Method.RemainderRemainder, intrinsic.Scalar.Remainder)
+  }
+}
+
+internal fn are_same_pure_place(
+  resolved: resolve.Resolved,
+  left: syntax.Node[syntax.Expression],
+  right: syntax.Node[syntax.Expression],
+) -> Bool {
+  match left.syntax, right.syntax {
+    Parenthesized(inner), _ => are_same_pure_place(resolved, inner, right)
+    _, Parenthesized(inner) => are_same_pure_place(resolved, left, inner)
+    SelfValue, SelfValue => true
+    ValueName(left_name), ValueName(right_name) =>
+      left_name.syntax.text == right_name.syntax.text
+        && resolved.find_target(left_name) == resolved.find_target(right_name)
+        && resolved.find_target(left_name) is Some(Local(_) | LawParameter(_) | Field(_) | ValueParameter(_))
+    Member(base: left_base, name: left_field), Member(base: right_base, name: right_field) =>
+      left_field.syntax.text == right_field.syntax.text
+        && are_same_pure_place(resolved, left_base, right_base)
+    Bracket(base: left_base, items: left_items), Bracket(base: right_base, items: right_items) =>
+      if left_items.length() == 1 && right_items.length() == 1 {
+        match left_items[0], right_items[0] {
+          Item(left_idx), Item(right_idx) =>
+            are_same_pure_place(resolved, left_base, right_base)
+              && match left_idx.syntax, right_idx.syntax {
+                Integer(l), Integer(r) => l == r
+                _, _ => are_same_pure_place(resolved, left_idx, right_idx)
+              }
+          _, _ => false
+        }
+      } else {
+        false
+      }
+    _, _ => false
+  }
+}
+
+internal fn make_ordering_variant(
+  tables: mut CheckTables,
+  origin: core.Origin,
+  variant: well_known.Variant,
+) -> core.Expression
+  uses Panic
+{
+  let ordering_type = types.make_declared(names.make_well_known_id(well_known.Item.Ordering), [])
+  make_expression(
+    mut tables,
+    origin,
+    expression_type: own ordering_type,
+    kind: core.ExpressionKind.Construct(
+      variant: Some(types.well_known_variant_index(variant)),
+      fields: [],
+      runtime_variant: None,
+    ),
+  )
+}
