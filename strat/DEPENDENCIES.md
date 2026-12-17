@@ -130,3 +130,8 @@ constructs its inputs. The following criteria apply to the combined change.
 10. The combined implementation must be smaller and have fewer concepts.
     Compare production code against the base independently of test and
     documentation changes.
+11. The structure of each database operation must make its asymptotic
+    work apparent. Identify the keys that bound every intermediate
+    relation, including recursive frontiers and join results. Account
+    for candidate rows examined before filtering or deduplication.
+    Query counts, query plans and benchmarks verify those bounds.
