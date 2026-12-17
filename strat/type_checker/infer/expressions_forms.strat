@@ -6,6 +6,7 @@ use support.number_literal
 use support.source
 use syntax
 use type_checker.core
+use type_checker.core_walk
 use type_checker.inference_diagnostics
 use type_checker.interface
 use type_checker.intrinsic_signatures
@@ -2399,8 +2400,51 @@ internal fn check_condition_expression(
       check_is_expression(program, env, mut store, mut tables, mut queue, mut state, written.id, value, pattern, bind_in_scope: true)
     _ => {
       let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written, expected: Some(types.bool_type()))
-      coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: types.bool_type(), context: UnifyContext.Standard, in_specification: in_spec)
+      let coerced = coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: types.bool_type(), context: UnifyContext.Standard, in_specification: in_spec)
+      if coerced.kind is Call(callee, arguments, ..) {
+        let callee_id: Option[names.DefinitionId] = match callee.target {
+          Function(callee: id, ..) | TraitMethod(method: id, ..) | CapabilityMethod(method: id, ..) => Some(id)
+          Intrinsic(..) | Indirect(_) => None
+        }
+        if callee_id is Some(id)
+          && interface.find_signature(program.interface_table, id) is Some(sig)
+          && sig.variant_fact is Some(Predicate(parameter, name))
+        {
+          let arg_index = if sig.receiver is Some(_) { parameter + 1 } else { parameter }
+          if arg_index < arguments.length()
+            && arguments[arg_index].value is Place(place)
+            && place.projections.is_empty()
+            && place.root is Local(local, value_type, ..)
+          {
+            let resolved_arg = mut store.resolve_type_shallow(value_type)
+            if extract_single_variant_narrowing(program.interface_table, resolved_arg, variant_name: name) is Some(narrowed) {
+              mut state.refinements.refine(local, own narrowed)
+            }
+          }
+        }
+      }
+      coerced
     }
+  }
+}
+
+fn widen_refinement_scrutinee(
+  table: interface.InterfaceTable,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  expr: own core.Expression,
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let raw_type = mut store.resolve_type_shallow(expr.expression_type)
+  let stripped = types.strip_wrappers(raw_type)
+  let base_type = unwrap_to_non_refinement(table, stripped)
+  if base_type != stripped {
+    let target_type = if raw_type is View(_) { types.make_view(base_type) } else { base_type.copy() }
+    let expr_origin = expr.origin
+    make_widen_expression(table, mut tables, origin: expr_origin, target_type, expr: own expr)
+  } else {
+    own expr
   }
 }
 
@@ -2439,14 +2483,7 @@ fn check_is_expression(
   } else {
     initial_pat_mode
   }
-  let raw_val_type = mut store.resolve_type_shallow(unrefined_val.expression_type)
-  let base_val_type = unwrap_to_non_refinement(program.interface_table, raw_val_type)
-  let checked_val = if base_val_type != raw_val_type {
-    let val_origin = unrefined_val.origin
-    make_widen_expression(program.interface_table, mut tables, origin: val_origin, target_type: base_val_type, expr: own unrefined_val)
-  } else {
-    own unrefined_val
-  }
+  let checked_val = widen_refinement_scrutinee(program.interface_table, mut store, mut tables, own unrefined_val)
   let val_type = mut store.resolve_type_shallow(checked_val.expression_type)
   let pat_context = PatternContext(
     mode: pat_mode,
@@ -2846,6 +2883,52 @@ fn check_tuple_expression(
   )
 }
 
+fn check_collection_element(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  written: syntax.Node[syntax.Expression],
+  expected_type: types.Type,
+  allow_owned_local: Bool,
+  in_specification: Bool,
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let (written_mode, inner) = strip_mode_expression(env.resolved, written)
+  if written_mode is Some((Own, mode_id)) && is_syntax_place(inner) {
+    mut tables.record_mode_keyword(expression_id: inner.id, keyword_id: mode_id)
+  }
+  let hint: Option[types.Type] = if expected_type is Variable(_) {
+    match mut store.resolve_type_shallow(expected_type) {
+      Variable(_) => None
+      known => Some(own known)
+    }
+  } else {
+    Some(expected_type.copy())
+  }
+  let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner, expected: hint)
+  promote_var_for_view(
+    program,
+    env,
+    mut store,
+    queue,
+    state,
+    origin: inner.id,
+    written_mode,
+    checked,
+    expected_type,
+    allow_owned_local,
+    in_specification,
+  )
+  if written_mode is None && is_syntax_place(inner) && !in_specification && !(mut store.resolve_type_shallow(expected_type) is View(_)) {
+    mut tables.record_place_without_keyword(node_id: inner.id, mode: language.Mode.Own)
+  }
+  coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: expected_type, context: UnifyContext.Standard, in_specification)
+}
+
 fn check_list_expression(
   program: ProgramView,
   env: DefinitionEnv,
@@ -2931,37 +3014,9 @@ fn check_list_expression(
   }
   var checked_items: List[core.Expression] = List.with_capacity(items.length())
   for item in items {
-    let (written_mode, inner) = strip_mode_expression(env.resolved, item)
-    if written_mode is Some((Own, mode_id)) && is_syntax_place(inner) {
-      mut tables.record_mode_keyword(expression_id: inner.id, keyword_id: mode_id)
-    }
-    let elem_hint: Option[types.Type] = if elem_expected is Variable(_) {
-      match mut store.resolve_type_shallow(elem_expected) {
-        Variable(_) => None
-        known => Some(own known)
-      }
-    } else {
-      Some(elem_expected.copy())
-    }
-    let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner, expected: elem_hint)
-    promote_var_for_view(
-      program,
-      env,
-      mut store,
-      queue,
-      state,
-      origin: inner.id,
-      written_mode,
-      checked,
-      expected_type: elem_expected,
-      allow_owned_local: resolved_expected is None,
-      in_specification: in_spec,
+    mut checked_items.push(
+      check_collection_element(program, env, mut store, mut tables, mut queue, mut state, written: item, expected_type: elem_expected, allow_owned_local: resolved_expected is None, in_specification: in_spec),
     )
-    if written_mode is None && is_syntax_place(inner) && !in_spec && !(mut store.resolve_type_shallow(elem_expected) is View(_)) {
-      mut tables.record_place_without_keyword(node_id: inner.id, mode: language.Mode.Own)
-    }
-    let coerced = coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: elem_expected, context: UnifyContext.Standard, in_specification: in_spec)
-    mut checked_items.push(own coerced)
   }
   make_expression(
     mut tables,
@@ -3031,66 +3086,8 @@ fn check_map_expression(
   }
   var checked_entries: List[core.MapEntry] = List.with_capacity(entries.length())
   for entry in entries {
-    let (key_mode, key_inner) = strip_mode_expression(env.resolved, entry.key)
-    if key_mode is Some((Own, mode_id)) && is_syntax_place(key_inner) {
-      mut tables.record_mode_keyword(expression_id: key_inner.id, keyword_id: mode_id)
-    }
-    let key_hint: Option[types.Type] = if key_expected is Variable(_) {
-      match mut store.resolve_type_shallow(key_expected) {
-        Variable(_) => None
-        known => Some(own known)
-      }
-    } else {
-      Some(key_expected.copy())
-    }
-    let checked_key = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: key_inner, expected: key_hint)
-    promote_var_for_view(
-      program,
-      env,
-      mut store,
-      queue,
-      state,
-      origin: key_inner.id,
-      written_mode: key_mode,
-      checked: checked_key,
-      expected_type: key_expected,
-      allow_owned_local: resolved_expected is None,
-      in_specification: in_spec,
-    )
-    if key_mode is None && is_syntax_place(key_inner) && !in_spec && !(mut store.resolve_type_shallow(key_expected) is View(_)) {
-      mut tables.record_place_without_keyword(node_id: key_inner.id, mode: language.Mode.Own)
-    }
-    let coerced_key = coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked_key, expected: key_expected, context: UnifyContext.Standard, in_specification: in_spec)
-    let (val_mode, val_inner) = strip_mode_expression(env.resolved, entry.value)
-    if val_mode is Some((Own, mode_id)) && is_syntax_place(val_inner) {
-      mut tables.record_mode_keyword(expression_id: val_inner.id, keyword_id: mode_id)
-    }
-    let val_hint: Option[types.Type] = if val_expected is Variable(_) {
-      match mut store.resolve_type_shallow(val_expected) {
-        Variable(_) => None
-        known => Some(own known)
-      }
-    } else {
-      Some(val_expected.copy())
-    }
-    let checked_val = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: val_inner, expected: val_hint)
-    promote_var_for_view(
-      program,
-      env,
-      mut store,
-      queue,
-      state,
-      origin: val_inner.id,
-      written_mode: val_mode,
-      checked: checked_val,
-      expected_type: val_expected,
-      allow_owned_local: resolved_expected is None,
-      in_specification: in_spec,
-    )
-    if val_mode is None && is_syntax_place(val_inner) && !in_spec && !(mut store.resolve_type_shallow(val_expected) is View(_)) {
-      mut tables.record_place_without_keyword(node_id: val_inner.id, mode: language.Mode.Own)
-    }
-    let coerced_val = coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked_val, expected: val_expected, context: UnifyContext.Standard, in_specification: in_spec)
+    let coerced_key = check_collection_element(program, env, mut store, mut tables, mut queue, mut state, written: entry.key, expected_type: key_expected, allow_owned_local: resolved_expected is None, in_specification: in_spec)
+    let coerced_val = check_collection_element(program, env, mut store, mut tables, mut queue, mut state, written: entry.value, expected_type: val_expected, allow_owned_local: resolved_expected is None, in_specification: in_spec)
     mut checked_entries.push(core.MapEntry(key: own coerced_key, value: own coerced_val))
   }
   if types.is_well_known(well_known.Item.Map, map_type) {
@@ -3117,304 +3114,133 @@ fn enclosing_has_unconditional(enclosing_uses: types.CapabilitySet, capability: 
   })
 }
 
-fn collect_uses_in_expression(
-  program: ProgramView,
-  enclosing_uses: types.CapabilitySet,
-  store: TypeStore,
-  expression: core.Expression,
+type LambdaUsesCollector(
+  interface_table: view interface.InterfaceTable,
+  enclosing_uses: view types.CapabilitySet,
+  store: view TypeStore,
   provided: Set[names.DefinitionId],
-  collected: mut List[types.CapabilityUse],
+  collected: List[types.CapabilityUse],
 )
-  uses Panic, RunForever
-{
-  match expression.kind {
-    Lambda(..) => {}
-    Call(callee, arguments, ..) => {
-      let resolved_uses = store.resolve_capability_set_readonly(callee.uses)
-      for item in types.list_uses(resolved_uses) {
-        let is_provided = match item.base {
-          Capability(definition: capability) => provided.contains(capability)
-          _ => false
+
+fn LambdaUsesCollector.record_unconditional_panic(mut self) {
+  let panic_cap = types.Capability.BuiltIn(language.BuiltinCapability.Panic)
+  if enclosing_has_unconditional(self.enclosing_uses, panic_cap) {
+    mut self.collected.push(types.CapabilityUse(base: panic_cap, condition: types.UseCondition.Unconditional))
+  }
+}
+
+fn LambdaUsesCollector.record_uses(mut self, uses: types.CapabilitySet, inherit_conditional: Bool) {
+  for item in types.list_uses(uses) {
+    let is_provided = match item.base {
+      Capability(definition: capability) => self.provided.contains(capability)
+      _ => false
+    }
+    if !is_provided && !(item.base is CapabilityVariable(_)) {
+      if !(item.condition is UnlessValues) {
+        mut self.collected.push(item)
+      } else if inherit_conditional && enclosing_has_unconditional(self.enclosing_uses, item.base) {
+        mut self.collected.push(types.CapabilityUse(base: item.base, condition: types.UseCondition.Unconditional))
+      }
+    }
+  }
+}
+
+impl core_walk.Visitor[{Panic, RunForever}] for LambdaUsesCollector {
+  fn reach(self) -> core_walk.Reach {
+    core_walk.Reach.Run
+  }
+
+  fn visit_expression(mut self, expression: core.Expression)
+    uses Panic, RunForever
+  {
+    match expression.kind {
+      Lambda(..) => {}
+      Provide(implementations, body) => {
+        for implementation in implementations {
+          core_walk.walk_operand_shallow(mut self, implementation.value)
         }
-        if !is_provided && !(item.base is CapabilityVariable(_)) {
-          if !(item.condition is UnlessValues) {
-            mut collected.push(item)
-          } else if enclosing_has_unconditional(enclosing_uses, item.base) {
-            mut collected.push(
-              types.CapabilityUse(
-                base: item.base,
-                condition: types.UseCondition.Unconditional,
-              ),
-            )
+        let saved_provided = self.provided.copy()
+        for implementation in implementations {
+          for cap in implementation.provides {
+            mut self.provided.insert(cap.capability)
+            let impl_interface = interface.read_impl_interface(self.interface_table, cap.impl)
+            let impl_uses = types.substitute_capabilities(cap.arguments, impl_interface.uses)
+            for item in types.list_uses(impl_uses) {
+              let is_outer = match item.base {
+                Capability(definition: cap_def) => saved_provided.contains(cap_def)
+                _ => false
+              }
+              if !is_outer && !(item.base is CapabilityVariable(_)) && !(item.condition is UnlessValues) {
+                mut self.collected.push(item)
+              }
+            }
           }
         }
+        core_walk.walk_block_shallow(mut self, body)
+        self.provided = own saved_provided
       }
-      if callee.target is Indirect(target_expr) {
-        collect_uses_in_operand(program, enclosing_uses, store, target_expr, provided, mut collected)
-      }
-      for arg in arguments {
-        collect_uses_in_operand(program, enclosing_uses, store, arg.value, provided, mut collected)
-      }
-    }
-    Provide(implementations, body) => {
-      for implementation in implementations {
-        collect_uses_in_operand(program, enclosing_uses, store, implementation.value, provided, mut collected)
-      }
-      var inner_provided = provided.copy()
-      for implementation in implementations {
-        for cap in implementation.provides {
-          mut inner_provided.insert(cap.capability)
-          let impl_interface = interface.read_impl_interface(program.interface_table, cap.impl)
-          let impl_uses = types.substitute_capabilities(cap.arguments, impl_interface.uses)
-          for used_item in types.list_uses(impl_uses) {
-            let is_outer_provided = match used_item.base {
-              Capability(definition: cap_def) => provided.contains(cap_def)
-              _ => false
-            }
-            if !is_outer_provided && !(used_item.base is CapabilityVariable(_)) && !(used_item.condition is UnlessValues) {
-              mut collected.push(used_item)
-            }
-          }
+      Operator(operation: Add | Subtract | Multiply | Divide | Remainder | Negate, ..) => {
+        let op_type = types.strip_wrappers(self.store.resolve_type_shallow_readonly(expression.expression_type))
+        if !(op_type is Integer | Primitive(Float32 | Float64)) {
+          mut self.record_unconditional_panic()
         }
+        core_walk.walk_expression_children(mut self, expression)
       }
-      collect_uses_in_block(program, enclosing_uses, store, body, inner_provided, mut collected)
+      Convert(conversion: FromInteger, ..) => {
+        mut self.record_unconditional_panic()
+        core_walk.walk_expression_children(mut self, expression)
+      }
+      _ => core_walk.walk_expression_children(mut self, expression)
     }
-    Block(block) => collect_uses_in_block(program, enclosing_uses, store, block, provided, mut collected)
-    If(condition, then_branch, else_branch) => {
-      collect_uses_in_expression(program, enclosing_uses, store, condition, provided, mut collected)
-      collect_uses_in_block(program, enclosing_uses, store, then_branch, provided, mut collected)
-      if else_branch is Some(else_block) {
-        collect_uses_in_block(program, enclosing_uses, store, else_block, provided, mut collected)
-      }
-    }
-    Match(scrutinees, arms) => {
-      for scrutinee in scrutinees {
-        collect_uses_in_operand(program, enclosing_uses, store, scrutinee, provided, mut collected)
-      }
-      for arm in arms {
-        if arm.guard is Some(guard_expr) {
-          collect_uses_in_expression(program, enclosing_uses, store, guard_expr, provided, mut collected)
-        }
-        collect_uses_in_block(program, enclosing_uses, store, arm.body, provided, mut collected)
-      }
-    }
-    Use(place) | BorrowMut(place) => collect_uses_in_place(program, enclosing_uses, store, place, provided, mut collected)
-    Copy(operand, ..) => collect_uses_in_operand(program, enclosing_uses, store, operand, provided, mut collected)
-    Construct(fields, ..) => {
-      for field in fields {
-        if !field.is_proof {
-          collect_uses_in_expression(program, enclosing_uses, store, field.value, provided, mut collected)
-        }
-      }
-    }
-    Tuple(elements) | CollectionLiteral(elements, ..) => {
-      for element in elements {
-        collect_uses_in_expression(program, enclosing_uses, store, element, provided, mut collected)
-      }
-    }
-    Operator(operation, arguments: elements) => {
-      if operation is Add | Subtract | Multiply | Divide | Remainder | Negate {
-        let op_type = types.strip_wrappers(store.resolve_type_shallow_readonly(expression.expression_type))
-        let panic_cap = types.Capability.BuiltIn(language.BuiltinCapability.Panic)
-        if !(op_type is Integer | Primitive(Float32 | Float64))
-          && enclosing_has_unconditional(enclosing_uses, panic_cap)
-        {
-          mut collected.push(
-            types.CapabilityUse(base: panic_cap, condition: types.UseCondition.Unconditional),
-          )
-        }
-      }
-      for element in elements {
-        collect_uses_in_expression(program, enclosing_uses, store, element, provided, mut collected)
-      }
-    }
-    MapLiteral(entries) => {
-      for entry in entries {
-        collect_uses_in_expression(program, enclosing_uses, store, entry.key, provided, mut collected)
-        collect_uses_in_expression(program, enclosing_uses, store, entry.value, provided, mut collected)
-      }
-    }
-    RecordUpdate(base, updates) => {
-      collect_uses_in_expression(program, enclosing_uses, store, base, provided, mut collected)
-      for update in updates {
-        if !update.is_proof {
-          collect_uses_in_expression(program, enclosing_uses, store, update.value, provided, mut collected)
-        }
-      }
-    }
-    Not(value) | Echo(value) =>
-      collect_uses_in_expression(program, enclosing_uses, store, value, provided, mut collected)
-    Convert(conversion, value) => {
-      if conversion is FromInteger {
-        let panic_cap = types.Capability.BuiltIn(language.BuiltinCapability.Panic)
-        if enclosing_has_unconditional(enclosing_uses, panic_cap) {
-          mut collected.push(
-            types.CapabilityUse(base: panic_cap, condition: types.UseCondition.Unconditional),
-          )
-        }
-      }
-      collect_uses_in_expression(program, enclosing_uses, store, value, provided, mut collected)
-    }
-    Matches(value, ..) =>
-      collect_uses_in_operand(program, enclosing_uses, store, value, provided, mut collected)
-    Compare(left, right, ..) | Connective(left, right, ..) => {
-      collect_uses_in_expression(program, enclosing_uses, store, left, provided, mut collected)
-      collect_uses_in_expression(program, enclosing_uses, store, right, provided, mut collected)
-    }
-    Return(Some(value)) => collect_uses_in_expression(program, enclosing_uses, store, value, provided, mut collected)
-    _ => {}
   }
-}
 
-fn collect_uses_in_operand(
-  program: ProgramView,
-  enclosing_uses: types.CapabilitySet,
-  store: TypeStore,
-  operand: core.Operand,
-  provided: Set[names.DefinitionId],
-  collected: mut List[types.CapabilityUse],
-)
-  uses Panic, RunForever
-{
-  match operand {
-    Place(place) => collect_uses_in_place(program, enclosing_uses, store, place, provided, mut collected)
-    Value(expr) => collect_uses_in_expression(program, enclosing_uses, store, expr, provided, mut collected)
-  }
-}
-
-fn collect_uses_in_place(
-  program: ProgramView,
-  enclosing_uses: types.CapabilitySet,
-  store: TypeStore,
-  place: core.Place,
-  provided: Set[names.DefinitionId],
-  collected: mut List[types.CapabilityUse],
-)
-  uses Panic, RunForever
-{
-  if place.root is Temporary(expr) {
-    collect_uses_in_expression(program, enclosing_uses, store, expr, provided, mut collected)
-  }
-  for proj in place.projections {
-    match proj {
-      Element(index, ..) => {
-        let panic_cap = types.Capability.BuiltIn(language.BuiltinCapability.Panic)
-        if enclosing_has_unconditional(enclosing_uses, panic_cap) {
-          mut collected.push(
-            types.CapabilityUse(base: panic_cap, condition: types.UseCondition.Unconditional),
+  fn visit_statement(mut self, statement: core.Statement)
+    uses Panic, RunForever
+  {
+    match statement.kind {
+      Proof(_) | Assert(..) => {}
+      While(clauses, ..) => {
+        if !clauses.any(fn(clause) { clause.kind is Decreases(_) }) {
+          mut self.collected.push(
+            types.CapabilityUse(base: types.Capability.BuiltIn(language.BuiltinCapability.RunForever), condition: types.UseCondition.Unconditional),
           )
         }
-        collect_uses_in_expression(program, enclosing_uses, store, index, provided, mut collected)
+        core_walk.walk_statement_children(mut self, statement)
       }
-      Range(start, stop, ..) => {
-        let panic_cap = types.Capability.BuiltIn(language.BuiltinCapability.Panic)
-        if enclosing_has_unconditional(enclosing_uses, panic_cap) {
-          mut collected.push(
-            types.CapabilityUse(base: panic_cap, condition: types.UseCondition.Unconditional),
+      For(mode, ..) => {
+        if mode is Concurrent {
+          mut self.collected.push(
+            types.CapabilityUse(base: types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks)), condition: types.UseCondition.Unconditional),
           )
         }
-        collect_uses_in_expression(program, enclosing_uses, store, start, provided, mut collected)
-        if stop is Some(stop_expr) {
-          collect_uses_in_expression(program, enclosing_uses, store, stop_expr, provided, mut collected)
-        }
+        core_walk.walk_statement_children(mut self, statement)
       }
-      _ => {}
-    }
-  }
-}
-
-fn collect_uses_in_statement(
-  program: ProgramView,
-  enclosing_uses: types.CapabilitySet,
-  store: TypeStore,
-  stmt: core.Statement,
-  provided: Set[names.DefinitionId],
-  collected: mut List[types.CapabilityUse],
-)
-  uses Panic, RunForever
-{
-  match stmt.kind {
-    Let(value, else_branch, is_proof, ..) => {
-      if !is_proof {
-        collect_uses_in_operand(program, enclosing_uses, store, value, provided, mut collected)
-        if else_branch is Some(else_block) {
-          collect_uses_in_block(program, enclosing_uses, store, else_block, provided, mut collected)
-        }
-      }
-    }
-    Evaluate(value) => collect_uses_in_expression(program, enclosing_uses, store, value, provided, mut collected)
-    Assign(target, value) | CompoundAssign(target, value, ..) => {
-      collect_uses_in_place(program, enclosing_uses, store, target, provided, mut collected)
-      collect_uses_in_expression(program, enclosing_uses, store, value, provided, mut collected)
-    }
-    While(condition, clauses, body) => {
-      if !clauses.any(fn(clause) { clause.kind is Decreases(_) }) {
-        mut collected.push(
-          types.CapabilityUse(
-            base: types.Capability.BuiltIn(language.BuiltinCapability.RunForever),
-            condition: types.UseCondition.Unconditional,
-          ),
+      Concurrent(_) => {
+        mut self.collected.push(
+          types.CapabilityUse(base: types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks)), condition: types.UseCondition.Unconditional),
         )
+        core_walk.walk_statement_children(mut self, statement)
       }
-      collect_uses_in_expression(program, enclosing_uses, store, condition, provided, mut collected)
-      collect_uses_in_block(program, enclosing_uses, store, body, provided, mut collected)
+      _ => core_walk.walk_statement_children(mut self, statement)
     }
-    For(iteration, body, mode, ..) => {
-      if mode is Concurrent {
-        mut collected.push(
-          types.CapabilityUse(
-            base: types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks)),
-            condition: types.UseCondition.Unconditional,
-          ),
-        )
-      }
-      match iteration {
-        IntegerRange(start, stop, ..) => {
-          collect_uses_in_expression(program, enclosing_uses, store, start, provided, mut collected)
-          collect_uses_in_expression(program, enclosing_uses, store, stop, provided, mut collected)
-        }
-        Elements(elements) => collect_uses_in_place(program, enclosing_uses, store, elements.collection, provided, mut collected)
-        Cursor(cursor, next, ..) => {
-          collect_uses_in_place(program, enclosing_uses, store, cursor, provided, mut collected)
-          for item in types.list_uses(store.resolve_capability_set_readonly(next.uses)) {
-            if !(item.base is CapabilityVariable(_)) {
-              mut collected.push(item)
-            }
-          }
-        }
-      }
-      collect_uses_in_block(program, enclosing_uses, store, body, provided, mut collected)
-    }
-    Concurrent(branches) => {
-      mut collected.push(
-        types.CapabilityUse(
-          base: types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks)),
-          condition: types.UseCondition.Unconditional,
-        ),
-      )
-      for branch in branches {
-        collect_uses_in_statement(program, enclosing_uses, store, branch, provided, mut collected)
-      }
-    }
-    Proof(_) | Assert(..) => {}
   }
-}
 
-fn collect_uses_in_block(
-  program: ProgramView,
-  enclosing_uses: types.CapabilitySet,
-  store: TypeStore,
-  block: core.Block,
-  provided: Set[names.DefinitionId],
-  collected: mut List[types.CapabilityUse],
-)
-  uses Panic, RunForever
-{
-  for stmt in block.statements {
-    collect_uses_in_statement(program, enclosing_uses, store, stmt, provided, mut collected)
+  fn visit_callee(mut self, callee: core.Callee, origin: core.Origin)
+    uses Panic, RunForever
+  {
+    let _ = origin
+    let resolved_uses = self.store.resolve_capability_set_readonly(callee.uses)
+    mut self.record_uses(resolved_uses, inherit_conditional: true)
   }
-  if block.value is Some(tail_expr) {
-    collect_uses_in_expression(program, enclosing_uses, store, tail_expr, provided, mut collected)
+
+  fn visit_place(mut self, place: core.Place)
+    uses Panic, RunForever
+  {
+    for proj in place.projections {
+      if proj is Element(..) | Range(..) {
+        mut self.record_unconditional_panic()
+      }
+    }
   }
 }
 
@@ -3426,10 +3252,15 @@ fn collect_lambda_body_uses(
 ) -> types.CapabilitySet
   uses Panic, RunForever
 {
-  var collected: List[types.CapabilityUse] = []
-  let empty_provided: Set[names.DefinitionId] = Set.with_capacity(0)
-  collect_uses_in_block(program, enclosing_uses, store, body, empty_provided, mut collected)
-  types.make_capability_set_from_uses(collected)
+  var collector = LambdaUsesCollector(
+    interface_table: program.interface_table,
+    enclosing_uses,
+    store,
+    provided: Set.with_capacity(0),
+    collected: [],
+  )
+  core_walk.walk_block_shallow(mut collector, body)
+  types.make_capability_set_from_uses(collector.collected)
 }
 
 fn check_lambda_expression(
@@ -4042,10 +3873,15 @@ fn check_match_expression(
     } else {
       initial_mode
     }
-    let scr_type = mut store.resolve_type_shallow(checked.expression_type)
+    let final_checked = if !(mode is Mut) {
+      widen_refinement_scrutinee(program.interface_table, mut store, mut tables, own checked)
+    } else {
+      own checked
+    }
+    let scr_type = mut store.resolve_type_shallow(final_checked.expression_type)
     mut scrutinee_types.push(own scr_type)
     mut scrutinee_modes.push(mode)
-    mut core_scrutinees.push(expression_to_operand(own checked, mode))
+    mut core_scrutinees.push(expression_to_operand(own final_checked, mode))
   }
   var result_type = match expected {
     Some(target) => target.copy()
