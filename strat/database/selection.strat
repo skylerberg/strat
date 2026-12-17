@@ -1,0 +1,236 @@
+use type_checker.core
+use standard.sqlite
+use support.language
+use type_checker.names
+use type_checker.instantiation
+
+public type Execution =
+  | Runtime
+  | Evaluation
+
+fn executable_inputs(execution: Execution) -> String {
+  match execution {
+    Evaluation => "edge.input_kind IN (${dependency_codes([DependencyKind.Executable, DependencyKind.Assertion])})"
+    Runtime => """
+      edge.input_kind = CASE WHEN d.kind IN (
+        ${definition_kind_code(language.DefinitionKind.Constant)}, ${definition_kind_code(language.DefinitionKind.MemberConstant)}
+      ) THEN ${DependencyKind.ConstantFunction.code()} ELSE ${DependencyKind.Executable.code()} END
+      """
+  }
+}
+
+fn fresh_closure_sql(inputs: String) -> String {
+  """
+    WITH RECURSIVE
+      fresh(source, target) AS MATERIALIZED (SELECT c0, c1 FROM strat_rows(?3)),
+      reachable(id) AS (
+        SELECT c0 FROM strat_rows(?1)
+        UNION
+        SELECT fresh.target FROM reachable r JOIN fresh ON fresh.source = r.id WHERE fresh.target IS NOT NULL
+        UNION
+        SELECT edge.target_def_id
+        FROM reachable r
+        CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = r.id
+        CROSS JOIN declaration_dependency edge
+          ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = r.id
+        WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2))
+          AND r.id NOT IN (SELECT source FROM fresh)
+          AND ${inputs}
+      )
+    """
+}
+
+fn fresh_edges_value(fresh: Map[names.DefinitionId, List[names.DefinitionId]]) -> sqlite.Value {
+  var edges = sqlite.Rows.new()
+  for entry in fresh {
+    let source = encode_id_pair(entry.key.high, entry.key.low)
+    if entry.value.is_empty() {
+      mut edges.blob(source)
+      mut edges.null()
+      mut edges.end_row()
+    }
+    for target in entry.value {
+      mut edges.blob(source)
+      mut edges.blob(encode_id_pair(target.high, target.low))
+      mut edges.end_row()
+    }
+  }
+  own edges.argument()
+}
+
+fn executable_closure(
+  packages: List[UInt64],
+  roots: List[names.DefinitionId],
+  execution: Execution,
+  fresh: Map[names.DefinitionId, List[names.DefinitionId]],
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  Sql.identifiers(
+    """
+    ${fresh_closure_sql(executable_inputs(execution))}
+    SELECT id FROM reachable
+    """,
+    [definition_ids_value(roots), package_ids_value(packages), fresh_edges_value(fresh)],
+  )
+}
+
+public fn Store.select_executable(
+  mut self,
+  packages: List[UInt64],
+  roots: List[names.DefinitionId],
+  execution: Execution,
+  fresh: Map[names.DefinitionId, List[names.DefinitionId]],
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  provide mut self.database { executable_closure(packages, roots, execution, fresh) }
+}
+
+public fn Store.select_instantiations(
+  mut self,
+  packages: List[UInt64],
+  roots: List[names.DefinitionId],
+  fresh: Map[names.DefinitionId, List[instantiation.Edge]],
+) -> Result[Map[names.DefinitionId, List[instantiation.Edge]], sqlite.Error]
+  uses RunForever
+{
+  var edges: Map[names.DefinitionId, List[names.DefinitionId]] = Map.with_capacity(fresh.length())
+  for entry in fresh {
+    mut edges.insert(entry.key, entry.value.map(fn(edge) { edge.target }))
+  }
+  let selected = provide mut self.database {
+    select_instantiation_edges(packages, roots, edges)?
+  }
+  var graph: Map[names.DefinitionId, List[instantiation.Edge]] = [:]
+  for id, stored in own selected {
+    if fresh.get(id) is Some(current) {
+      if !current.is_empty() {
+        mut graph.insert(id, current.copy())
+      }
+    } else if !stored.is_empty() {
+      mut graph.insert(id, own stored)
+    }
+  }
+  Ok(own graph)
+}
+
+fn select_instantiation_edges(
+  packages: List[UInt64],
+  roots: List[names.DefinitionId],
+  fresh: Map[names.DefinitionId, List[names.DefinitionId]],
+) -> Result[List[(names.DefinitionId, List[instantiation.Edge])], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  let inputs = "edge.input_kind IN (${dependency_codes(instantiation_inputs)})"
+  Sql.unchecked(
+    """
+    ${fresh_closure_sql(inputs)}
+    SELECT r.id, ${targets_sql(DependencyKind.Instantiation)}, ${targets_sql(DependencyKind.GrowingInstantiation)}
+    FROM reachable r
+    LEFT JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = r.id AND d.package_id IN (SELECT c0 FROM strat_rows(?2))
+    LEFT JOIN declaration_dependency edge ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = r.id
+      AND ${inputs} AND r.id NOT IN (SELECT source FROM fresh)
+    GROUP BY r.id
+    """,
+    [definition_ids_value(roots), package_ids_value(packages), fresh_edges_value(fresh)],
+  )
+}
+
+type ProofNode(definition: names.DefinitionId, edges: core.ProofEdges)
+
+fn read_proof_node(row: sqlite.Row) -> Result[ProofNode, sqlite.Error] {
+  let definition = row_definition_id(row, column: 0)?
+  let has_abort_site = row_int64(row, column: 1)? != 0
+  let references = read_targets(row, column: 2)?
+  let dictionaries = read_targets(row, column: 3)?
+  let assumed = read_targets(row, column: 4)?
+  let read_types = read_targets(row, column: 5)?
+  let runs = read_targets(row, column: 6)?
+  Ok(ProofNode(definition, edges: core.ProofEdges(own references, own dictionaries, own assumed, own read_types, own runs, has_abort_site)))
+}
+
+fn targets_sql(kind: DependencyKind) -> String {
+  "CAST(group_concat(edge.target_def_id, '') FILTER (WHERE edge.input_kind = ${kind.code()}) AS BLOB)"
+}
+
+fn proof_closure(
+  packages: List[UInt64],
+  roots: List[names.DefinitionId],
+) -> Result[Map[names.DefinitionId, core.ProofEdges], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  let selected = Sql.proof_nodes(
+    """
+    WITH RECURSIVE active(id) AS MATERIALIZED (SELECT DISTINCT c0 FROM strat_rows(?2)), reachable(id) AS (
+      SELECT c0 FROM strat_rows(?1)
+      UNION
+      SELECT edge.target_def_id
+      FROM reachable r
+      CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = r.id
+      CROSS JOIN declaration_dependency edge
+        ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = r.id
+      WHERE d.package_id IN active
+        AND edge.input_kind IN (${dependency_codes(logical_inputs)})
+    )
+    SELECT r.id, COALESCE(m.has_abort_site, 0),
+           ${targets_sql(DependencyKind.Reference)}, ${targets_sql(DependencyKind.Dictionary)},
+           ${targets_sql(DependencyKind.Assumption)}, ${targets_sql(DependencyKind.ReadType)},
+           ${targets_sql(DependencyKind.Run)}
+    FROM reachable r
+    LEFT JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = r.id AND d.package_id IN active
+    LEFT JOIN declaration_mir m ON m.package_id = d.package_id AND m.def_id = r.id
+    LEFT JOIN declaration_dependency edge ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = r.id
+      AND edge.input_kind IN (${dependency_codes([DependencyKind.Reference, DependencyKind.Dictionary, DependencyKind.Assumption, DependencyKind.ReadType, DependencyKind.Run])})
+    GROUP BY r.id
+    """,
+    [definition_ids_value(roots), package_ids_value(packages)],
+  )?
+  var graph: Map[names.DefinitionId, core.ProofEdges] = Map.with_capacity(selected.length())
+  for node in own selected {
+    mut graph.insert(node.definition, own node.edges)
+  }
+  Ok(own graph)
+}
+
+public fn Store.select_proof_inputs(
+  mut self,
+  packages: List[UInt64],
+  roots: List[names.DefinitionId],
+) -> Result[Map[names.DefinitionId, core.ProofEdges], sqlite.Error]
+  uses RunForever
+{
+  provide mut self.database { proof_closure(packages, roots) }
+}
+
+fn body_types(
+  packages: List[UInt64],
+  definitions: List[names.DefinitionId],
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 1
+{
+  Sql.identifiers(
+    """
+    SELECT DISTINCT edge.target_def_id
+    FROM strat_rows(?1) r
+    CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = r.c0
+    CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = r.c0
+    WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2)) AND edge.input_kind = ${DependencyKind.MirReference.code()}
+    """,
+    [definition_ids_value(definitions), package_ids_value(packages)],
+  )
+}
+
+public fn Store.list_body_types(
+  mut self,
+  packages: List[UInt64],
+  definitions: List[names.DefinitionId],
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  provide mut self.database { body_types(packages, definitions) }
+}

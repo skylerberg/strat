@@ -1,7 +1,6 @@
 use database
 use mir.mir
 use packages.project_diagnostics
-use prover.call_edges
 use prover.ir
 use prover.lowering
 use prover.reachable
@@ -14,7 +13,6 @@ use support.language
 use type_checker.core
 use type_checker.interface
 use type_checker.names
-use type_checker.types
 
 public type ProofDatabaseStats(
   proof_loaded: UInt64,
@@ -65,6 +63,11 @@ fn locate_stored_proof(
   Some(ProofNode(own holes, own relied_on))
 }
 
+public type ProofSelection =
+  | All
+  | Share(index: UInt64, count: UInt64)
+  | Definitions(ids: List[names.DefinitionId])
+
 fn select_unproved(
   store: mut database.Store,
   session: DatabaseSession,
@@ -73,7 +76,7 @@ fn select_unproved(
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
   impl_table: mut names.ImplTable,
-  definition_ids: List[names.DefinitionId],
+  selection: ProofSelection,
   proof_graph: mut ProofGraph,
   needs_reliance: Bool,
 ) -> Result[List[names.DefinitionId], sqlite.Error]
@@ -81,12 +84,27 @@ fn select_unproved(
 {
   if !needs_reliance {
     let pending = mut store.list_pending_proofs(session.checked_package_ids)?
-    var missing: Set[names.DefinitionId] = Set.with_capacity(pending.length())
-    for entry in pending {
-      mut missing.insert(entry.definition_id)
+    match selection {
+      All => return Ok(pending.map(fn(entry) { entry.definition_id }))
+      Share(index, count) => return Ok(pending.filter_map(fn(entry) {
+        if count > 0 && entry.definition_id.high % count == index { Some(entry.definition_id) } else { None }
+      }))
+      Definitions(ids) => {
+        var requested: Set[names.DefinitionId] = Set.with_capacity(ids.length())
+        for id in ids {
+          mut requested.insert(id)
+        }
+        return Ok(pending.filter_map(fn(entry) {
+          if requested.contains(entry.definition_id) { Some(entry.definition_id) } else { None }
+        }))
+      }
     }
-    return Ok(definition_ids.filter(fn(id) { missing.contains(id) }))
   }
+  let definition_ids = mut store.list_definition_ids(session.checked_package_ids)?
+  load_stored_declarations(
+    mut store, session, mut symbol_table, mut file_table, mut declaration_table,
+    mut member_table, mut impl_table, definition_ids,
+  )?
   let requested = definition_ids.filter_map(fn(definition_id) {
     let package_id = session.find_declaration_package_id(declaration_table, definition_id)?
     Some(database.PackageDeclaration(package_id, definition_id))
@@ -135,62 +153,6 @@ fn select_unproved(
   Ok(definition_ids.filter(fn(id) { !loaded_ids.contains(id) }))
 }
 
-fn collect_in_memory_core_seeds(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  core_table: core.CoreTable,
-  roots: List[names.DefinitionId],
-) -> List[names.DefinitionId]
-  uses Panic, RunForever
-{
-  var seeds = roots.copy()
-  for root in roots {
-    if core_table.find_body_part(root) is Some(_) || core_table.find_contract_part(root) is Some(_) {
-      let facts = call_edges.collect_facts(
-        interface_table,
-        declaration_table,
-        member_table,
-        core_table,
-        root,
-      )
-      mut seeds.append(facts.list_references())
-      mut seeds.append(facts.list_assumed())
-      mut seeds.append(own facts.contract_targets)
-      for instance_use in facts.instance_uses {
-        mut seeds.append(interface.list_named_definitions(instance_use.used.type_value))
-      }
-    }
-    if interface.find_type_interface(interface_table, root) is Some(type_interface) {
-      mut seeds.append(interface.list_field_type_definitions(type_interface.shape))
-    }
-  }
-  seeds
-}
-
-let implicit_prover_traits: List[names.DefinitionId] = [
-  names.make_well_known_id(well_known.Item.Model),
-  names.make_well_known_id(well_known.Item.FiniteCursor),
-]
-
-fn include_trait_impls(
-  interface_table: interface.InterfaceTable,
-  head: names.DefinitionId,
-  trait_definition: names.DefinitionId,
-  seen: mut Set[names.DefinitionId],
-  extra_ids: mut List[names.DefinitionId],
-) {
-  let impls = interface_table.list_impls_of_trait(head, trait_definition)
-  if !impls.is_empty() && mut seen.insert_new(trait_definition) {
-    mut extra_ids.push(trait_definition)
-  }
-  for indexed in impls {
-    if mut seen.insert_new(indexed.impl_definition) {
-      mut extra_ids.push(indexed.impl_definition)
-    }
-  }
-}
-
 fn list_builtin_array_prover_impls(interface_table: interface.InterfaceTable) -> List[names.DefinitionId] {
   let array_id = names.make_builtin_type_id(language.BuiltinType.Array)
   let traits = [
@@ -230,12 +192,10 @@ fn prepare_proof_closure_in_database(
   var working_core = own core_table
   var working_disjoint_pairs = own disjoint_pairs
 
-  let declaration_graph = mut store.load_declaration_graph(session.active_package_ids)?
   let prover_paths = list_prover_standard_paths()
-  let _ = load_standard_items_by_paths(
+  let _ = load_stored_items_by_paths(
     mut store,
     session,
-    declaration_graph,
     mut symbol_table,
     mut file_table,
     mut declaration_table,
@@ -245,229 +205,28 @@ fn prepare_proof_closure_in_database(
   )?
 
   let proof_roots = list_proof_roots(declaration_table, root_ids)
-  var frontier = collect_in_memory_core_seeds(
-    interface_table,
-    declaration_table,
-    member_table,
-    working_core,
-    proof_roots,
-  )
-  mut frontier.append(prover_paths.filter_map(fn(item) { declaration_table.find_id(item) }))
-
-  var seen_core_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
-  var core_node_ids: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
-  var expanded_definitions: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
-  var walked_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
-  var loaded_array_impls = false
-
-  while !frontier.is_empty() {
-    var wave_ids: List[names.DefinitionId] = []
-    for id in frontier {
-      if mut seen_core_nodes.insert_new(id) {
-        mut wave_ids.push(id)
-        mut core_node_ids.push(id)
-      }
+  var seeds = proof_roots.copy()
+  mut seeds.append(prover_paths.filter_map(fn(item) { declaration_table.find_id(item) }))
+  mut seeds.append(list_builtin_array_prover_impls(interface_table))
+  let inputs = mut store.select_proof_inputs(session.active_package_ids, seeds)?
+  let core_node_ids = inputs.map(fn(entry) { entry.key })
+  load_stored_declarations(
+    mut store, session, mut symbol_table, mut file_table, mut declaration_table,
+    mut member_table, mut impl_table, definition_ids: core_node_ids,
+  )?
+  ensure_interfaces_loaded_for_definitions(
+    mut store, session, declaration_table, member_table, impl_table, core_node_ids, mut interface_table,
+  )?
+  load_core_for_definitions(
+    mut store, session, definition_ids: core_node_ids,
+    core_table: mut working_core, disjoint_pairs: mut working_disjoint_pairs,
+  )?
+  for node in core_node_ids {
+    if declaration_table.is_declared(node)
+      && (working_core.find_body_part(node) is None || working_core.find_contract_part(node) is None)
+    {
+      Panic.crash("Missing checked definition for ${declaration_table.show(node)}")
     }
-    if wave_ids.is_empty() {
-      break
-    }
-    load_reachable_interfaces(
-      mut store,
-      session,
-      declaration_graph,
-      mut symbol_table,
-      mut file_table,
-      mut declaration_table,
-      mut member_table,
-      mut impl_table,
-      mut interface_table,
-      mut expanded_definitions,
-      seeds: wave_ids,
-    )?
-    if !loaded_array_impls {
-      loaded_array_impls = true
-      for array_impl_id in list_builtin_array_prover_impls(interface_table) {
-        if mut seen_core_nodes.insert_new(array_impl_id) {
-          mut wave_ids.push(array_impl_id)
-          mut core_node_ids.push(array_impl_id)
-        }
-      }
-    }
-    var extra_cursor: UInt64 = 0
-    while extra_cursor < wave_ids.length() {
-      var extra_ids: List[names.DefinitionId] = []
-      while extra_cursor < wave_ids.length() {
-        let id = wave_ids[extra_cursor]
-        extra_cursor += 1
-        if member_table.find_declared_trait_method(id) is Some(trait_method) {
-          if mut seen_core_nodes.insert_new(trait_method) {
-            mut extra_ids.push(trait_method)
-          }
-        }
-        if declaration_table.find_declaration(id) is Some(declaration) {
-          if declaration.container is Some(container_id) {
-            if mut seen_core_nodes.insert_new(container_id) {
-              mut extra_ids.push(container_id)
-            }
-          }
-          if declaration.kind is Type {
-            for trait_definition in implicit_prover_traits {
-              include_trait_impls(interface_table, id, trait_definition, mut seen_core_nodes, mut extra_ids)
-            }
-          } else if declaration.kind is Trait {
-            if interface.find_trait_interface(interface_table, id) is Some(trait_interface) {
-              for trait_method in trait_interface.methods {
-                if mut seen_core_nodes.insert_new(trait_method.method_definition) {
-                  mut extra_ids.push(trait_method.method_definition)
-                }
-              }
-              for restated in trait_interface.restated {
-                if mut seen_core_nodes.insert_new(restated.declared_by) {
-                  mut extra_ids.push(restated.declared_by)
-                }
-                if mut seen_core_nodes.insert_new(restated.declared_method) {
-                  mut extra_ids.push(restated.declared_method)
-                }
-                if member_table.find_method(id, restated.restated_name) is Some(restating_id) {
-                  if mut seen_core_nodes.insert_new(restating_id) {
-                    mut extra_ids.push(restating_id)
-                  }
-                }
-              }
-              for supertrait in trait_interface.supertraits {
-                if mut seen_core_nodes.insert_new(supertrait.trait_definition) {
-                  mut extra_ids.push(supertrait.trait_definition)
-                }
-              }
-              for required in trait_interface.requires {
-                if mut seen_core_nodes.insert_new(required.trait_definition) {
-                  mut extra_ids.push(required.trait_definition)
-                }
-              }
-            }
-            if types.find_integer_implementors(id) is Some(builtins) {
-              let bound_closure = interface.list_bound_closure(
-                interface_table,
-                types.make_primitive(language.Primitive.Int64),
-                interface.make_open_trait_reference(interface_table, id),
-              )
-              for builtin in builtins {
-                let builtin_head = names.make_builtin_type_id(builtin)
-                for required in bound_closure {
-                  include_trait_impls(
-                    interface_table,
-                    builtin_head,
-                    required.trait_definition,
-                    mut seen_core_nodes,
-                    mut extra_ids,
-                  )
-                }
-              }
-            }
-          } else if declaration.kind is Impl {
-            if interface.find_impl_interface(interface_table, id) is Some(impl_interface) {
-              let trait_id = impl_interface.trait.trait_definition
-              if mut seen_core_nodes.insert_new(trait_id) {
-                mut extra_ids.push(trait_id)
-              }
-              for method_name in impl_interface.impl_methods {
-                if member_table.find_method(id, method_name) is Some(method_id) {
-                  if mut seen_core_nodes.insert_new(method_id) {
-                    mut extra_ids.push(method_id)
-                  }
-                }
-              }
-              let impl_bounds = interface.Bounds.close(interface_table, impl_interface.impl_generics)
-              for required in interface.list_bound_closure(interface_table, impl_interface.for_type, impl_interface.trait) {
-                if interface.find_evidence(
-                  interface_table,
-                  bounds: impl_bounds,
-                  type_value: impl_interface.for_type,
-                  wanted: required,
-                ) is Some(Evidence(Impl(impl: required_impl, ..) | Forwarded(impl: required_impl, ..))) {
-                  if mut seen_core_nodes.insert_new(required_impl) {
-                    mut extra_ids.push(required_impl)
-                  }
-                }
-              }
-              if declaration.is_derived {
-                if interface.find_head(impl_interface.for_type) is Some(for_type_head) {
-                  if interface.find_type_interface(interface_table, for_type_head) is Some(type_interface) {
-                    for field_type_head in interface.list_field_type_definitions(type_interface.shape) {
-                      for indexed in interface_table.list_impls_of_trait(field_type_head, trait_id) {
-                        if mut seen_core_nodes.insert_new(indexed.impl_definition) {
-                          mut extra_ids.push(indexed.impl_definition)
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          } else if declaration.kind is Method {
-            for added in interface.list_added_clauses(interface_table, declaration_table, member_table, id) {
-              if mut seen_core_nodes.insert_new(added.restating_method) {
-                mut extra_ids.push(added.restating_method)
-              }
-            }
-          }
-        }
-      }
-      if !extra_ids.is_empty() {
-        let unexpanded_extras: List[names.DefinitionId] = extra_ids.filter(fn(extra_id) { !expanded_definitions.contains(extra_id) })
-        if !unexpanded_extras.is_empty() {
-          ensure_interfaces_loaded_for_closure(
-            mut store,
-            session,
-            mut symbol_table,
-            mut file_table,
-            mut declaration_table,
-            mut member_table,
-            mut impl_table,
-            unexpanded_extras,
-            mut interface_table,
-            declaration_graph: Some(declaration_graph),
-          )?
-          for extra_id in unexpanded_extras {
-            mut expanded_definitions.insert(extra_id)
-          }
-        }
-        for extra_id in extra_ids {
-          mut wave_ids.push(extra_id)
-          mut core_node_ids.push(extra_id)
-        }
-      }
-    }
-    load_core_for_definitions(
-      mut store,
-      session,
-      definition_ids: wave_ids,
-      core_table: mut working_core,
-      disjoint_pairs: mut working_disjoint_pairs,
-    )?
-
-    var next_frontier: List[names.DefinitionId] = []
-    for node in wave_ids {
-      if declaration_table.is_declared(node)
-        && (working_core.find_body_part(node) is None || working_core.find_contract_part(node) is None)
-      {
-        Panic.crash("Missing checked definition for ${declaration_table.show(node)}")
-      }
-      if mut walked_nodes.insert_new(node) {
-        for target in reachable.list_node_targets(
-          interface_table,
-          declaration_table,
-          member_table,
-          working_core,
-          node,
-        ) {
-          if !seen_core_nodes.contains(target) {
-            mut next_frontier.push(target)
-          }
-        }
-      }
-    }
-    frontier = own next_frontier
   }
   let missing_mir = root_ids.filter_map(fn(root) {
     let source = interface.find_form_source(interface_table, declaration_table, member_table, root)?
@@ -480,6 +239,7 @@ fn prepare_proof_closure_in_database(
     member_table,
     working_core,
     roots: proof_roots,
+    edges: inputs,
   )
   load_positions_for_definitions(
     mut store,
@@ -499,8 +259,8 @@ fn prepare_proof_closure_in_database(
   })
   let _ = evaluate_batch(
     mut interface_table, mut symbol_table, mut file_table, mut declaration_table, mut member_table,
-    mut impl_table, mut mir_table, mut store, session, declaration_graph, evaluations,
-    mut checked_evaluations, fresh: [], report_progress: fn(_) {},
+    mut impl_table, mut mir_table, mut store, session, evaluations,
+    mut checked_evaluations, fresh: [:], report_progress: fn(_) {},
   )?
   var runs: Map[ir.Evaluation, ir.EvaluationRun] = Map.with_capacity(evaluations.length())
   for evaluation in evaluations {
@@ -523,15 +283,6 @@ fn list_evaluated_definitions(evaluations: List[ir.Evaluation]) -> Set[names.Def
     mut evaluated.insert(locate_evaluation(evaluation))
   }
   evaluated
-}
-
-fn list_inherited_sources(member_table: names.MemberTable, node: names.DefinitionId) -> List[names.DefinitionId]
-  cost time O(1)
-{
-  match member_table.find_inherited_method(node) {
-    Some(inherited) => [inherited.impl_definition, inherited.trait_method]
-    None => []
-  }
 }
 
 fn list_declared_successors(
@@ -557,7 +308,7 @@ fn list_declared_successors(
           if declaration_table.is_declared(node) {
             mut declared_successors.push(node)
           } else {
-            mut declared_successors.append(list_inherited_sources(member_table, node))
+            mut declared_successors.append(member_table.inherited_sources(node))
             mut stack.push(neighbor)
           }
         }
@@ -580,7 +331,7 @@ fn list_declared_closure_roots(
     Some(root) => if declaration_table.is_declared(root) {
       [root]
     } else {
-      var roots = list_inherited_sources(member_table, node: root)
+      var roots = member_table.inherited_sources(root)
       mut roots.append(
         list_declared_successors(declaration_table, member_table, graph_nodes, successors, start_index: root_index),
       )
@@ -715,13 +466,11 @@ fn persist_passing_proofs(
   member_table: names.MemberTable,
   definitions: List[ProvedDefinition],
   graph: reachable.DependencyGraph,
+  recursion: lowering.RecursionAnalysis,
   evaluations: List[ir.Evaluation],
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  let recursion_groups = reachable.list_cyclic_groups(graph.nodes, graph.references)
-  let proof_groups = reachable.list_cyclic_groups(graph.nodes, graph.proof_dependencies)
-  let aborting_definitions = reachable.list_aborting_definitions(graph)
   let evaluated_definitions = list_evaluated_definitions(evaluations)
 
   var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
@@ -738,34 +487,15 @@ fn persist_passing_proofs(
       declaration_table,
       member_table,
       graph,
-      recursion_groups,
-      proof_groups,
+      recursion.cyclic_groups,
+      recursion.proof_groups,
       evaluated_definitions,
-      aborting_definitions,
+      recursion.aborting,
       entry,
     ))
   }
 
-  var call_graph_dependencies: List[database.CallGraphWrite] = List.with_capacity(graph.nodes.length())
-  for node_index, node in graph.nodes.enumerate() {
-    if session.find_declaration_package_id(declaration_table, node) is Some(package_id) {
-      let references = list_declared_successors(declaration_table, member_table, graph.nodes, graph.references, start_index: node_index)
-      let runs = if aborting_definitions.contains(node) {
-        []
-      } else {
-        list_declared_successors(declaration_table, member_table, graph.nodes, graph.runs, start_index: node_index)
-      }
-      if !references.is_empty() || !runs.is_empty() {
-        mut call_graph_dependencies.push(database.CallGraphWrite(
-          package_id,
-          definition_id: node,
-          references: references.filter(fn(target) { target != node }),
-          non_aborting_calls: runs.filter(fn(target) { target != node }),
-        ))
-      }
-    }
-  }
-  mut store.write_proof(proof_writes, call_graph_dependencies)
+  mut store.write_proof(proof_writes)
 }
 
 public fn prove(
@@ -781,7 +511,8 @@ public fn prove(
   checked_evaluations: mut Evaluations,
   store: mut database.Store,
   session: DatabaseSession,
-  definition_ids: List[names.DefinitionId],
+  selection: ProofSelection,
+  checked_count: UInt64,
   report_progress: (fn(Progress) uses generic Granted),
   needs_reliance: Bool,
 ) -> DatabaseProofOutcome
@@ -797,7 +528,7 @@ public fn prove(
     mut declaration_table,
     mut member_table,
     mut impl_table,
-    definition_ids,
+    selection,
     mut proof_graph,
     needs_reliance,
   ) {
@@ -806,7 +537,7 @@ public fn prove(
   }
 
   let proof_computed = unproved_ids.length()
-  let proof_loaded = definition_ids.length() - proof_computed
+  let proof_loaded = checked_count - proof_computed
   if unproved_ids.is_empty() {
     report_progress(Progress.Step(activity: "proving", completed: 0, total: 0, stored: Some(proof_loaded)))
     report_progress(Progress.StageEnded)
@@ -855,13 +586,11 @@ public fn prove(
     mut required.remove(id)
   }
   var peers: List[database.PackageDeclaration] = []
-  if !required.is_empty() {
-    for definition_id in definition_ids {
-      if required.contains(definition_id) {
-        if session.find_declaration_package_id(declaration_table, definition_id) is Some(package_id) {
-          mut peers.push(database.PackageDeclaration(package_id, definition_id))
-        }
-      }
+  for definition_id in required {
+    if session.find_declaration_package_id(declaration_table, definition_id) is Some(package_id)
+      && session.checked_package_ids.contains(package_id)
+    {
+      mut peers.push(database.PackageDeclaration(package_id, definition_id))
     }
   }
   var stored_comparisons: Map[names.DefinitionId, List[size_change.Comparison]] = [:]
@@ -896,6 +625,7 @@ public fn prove(
     member_table,
     output.definitions,
     proof_closure.graph,
+    output.recursion,
     proof_closure.evaluations,
   ) is Err(error) {
     return DatabaseProofOutcome.ProofStoreError(own error)

@@ -1,3 +1,4 @@
+use prover.reachable
 use standard_library.libc
 use database
 use mir.callee
@@ -42,53 +43,6 @@ public opaque type UncheckedDefinitions(
   pattern_constants: Map[names.DefinitionId, Set[names.DefinitionId]],
   keeps_core: Bool,
 )
-
-fn load_reachable_interfaces(
-  store: mut database.Store,
-  session: DatabaseSession,
-  declaration_graph: database.DeclarationGraph,
-  symbol_table: mut names.SymbolTable,
-  file_table: mut names.FileTable,
-  declaration_table: mut names.DeclarationTable,
-  member_table: mut names.MemberTable,
-  impl_table: mut names.ImplTable,
-  interface_table: mut interface.InterfaceTable,
-  expanded_definitions: mut Set[names.DefinitionId],
-  seeds: List[names.DefinitionId],
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  let seed_ids = seeds.filter(fn(id) { !expanded_definitions.contains(id) })
-  if seed_ids.is_empty() {
-    return Ok(Unit)
-  }
-  let closure_seeds = collect_closure_seed_ids(member_table, seed_ids)
-  var definitions = load_declaration_closure_into_session(
-    mut store,
-    session,
-    mut symbol_table,
-    mut file_table,
-    mut declaration_table,
-    mut member_table,
-    mut impl_table,
-    seed_ids: closure_seeds,
-    includes_body_edges: true,
-    declaration_graph: Some(declaration_graph),
-  )?
-  mut definitions.append_items(seed_ids)
-  for id in definitions {
-    mut expanded_definitions.insert(id)
-  }
-  ensure_interfaces_loaded_for_definitions(
-    mut store,
-    session,
-    declaration_table,
-    member_table,
-    impl_table,
-    definition_ids: definitions,
-    interface_table: mut interface_table,
-  )
-}
 
 fn load_mir_for_definitions(
   store: mut database.Store,
@@ -153,13 +107,15 @@ fn persist_mir_entries(
   interface_table: interface.InterfaceTable,
   member_table: names.MemberTable,
   mir_table: mir.MirTable,
+  calls_by_definition: own Map[names.DefinitionId, callee.GraphReferences],
   dependencies: own Map[names.DefinitionId, BodyDependencies],
   core_table: Option[view core.CoreTable],
+  proof_sources: Map[names.DefinitionId, List[names.DefinitionId]],
   definition_ids: List[names.DefinitionId],
   disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
   failed: Set[names.DefinitionId],
   evaluation_dependencies: Map[names.DefinitionId, Set[names.DefinitionId]],
-  evaluations: own Map[names.DefinitionId, List[UInt8]],
+  evaluations: own Map[names.DefinitionId, EvaluationOutputs],
   checked_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, sqlite.Error]
@@ -170,6 +126,7 @@ fn persist_mir_entries(
   }
   report_progress(Progress.Activity(text: "storing MIR"))
   var encoded_evaluations = own evaluations
+  var calls_by_id = own calls_by_definition
   var body_inputs = own dependencies
   var ownership_failures: List[database.PackageDeclaration] = []
   var mir_writes: List[database.MirWrite] = List.with_capacity(definition_ids.length())
@@ -214,14 +171,9 @@ fn persist_mir_entries(
     } else {
       None
     }
-    let instantiations_bytes = match checked_instantiations.get(definition_id) {
-      Some(edges) if !edges.is_empty() => Some(binary.encode(edges))
-      _ => None
-    }
     var hasher = cryptography.Sha256.new()
     hash_component(mut hasher, component: mir_bytes)
     hash_component(mut hasher, component: core_body_bytes)
-    hash_component(mut hasher, component: contract_bytes)
     hash_component(mut hasher, component: disjoint_pairs_bytes)
     let digest = own hasher.finish()
     let mir_hash = digest[..].copy()
@@ -243,6 +195,34 @@ fn persist_mir_entries(
       Some(part) => Some(hash_run_sites(part))
       None => None
     }
+    let calls = mut calls_by_id.take(definition_id).expect("missing code references")
+    let proof_edges, logical = match core_table {
+      Some(table) => {
+        var edges, targets = reachable.proof_edges(interface_table, declaration_table, member_table, core_table: table, node: definition_id)
+        if proof_sources.get(definition_id) is Some(sources) {
+          mut targets.append_items(sources)
+        }
+        for target in edges.references {
+          mut targets.append(member_table.inherited_sources(target))
+        }
+        for target in edges.dictionaries {
+          mut targets.append(member_table.inherited_sources(target))
+        }
+        for target in edges.assumed {
+          mut targets.append(member_table.inherited_sources(target))
+        }
+        add_proof_inputs(interface_table, declaration_table, member_table, definition_id, mut targets)
+        let additional = targets.filter(fn(id) {
+          id != definition_id && !edges.references.contains(id) && !edges.dictionaries.contains(id) && !edges.assumed.contains(id) && !edges.read_types.contains(id)
+        })
+        (own edges, own additional)
+      }
+      None => (core.ProofEdges.empty(), [])
+    }
+    let values, functions = match mut encoded_evaluations.take(definition_id) {
+      Some(outputs) => (Some(own outputs.bytes), own outputs.functions)
+      None => (None, [])
+    }
     mut mir_writes.push(
       database.MirWrite(
         package_id,
@@ -252,8 +232,8 @@ fn persist_mir_entries(
         core_body: own core_body_bytes,
         contract: own contract_bytes,
         disjoint_pairs: own disjoint_pairs_bytes,
-        instantiations: own instantiations_bytes,
-        evaluations: mut encoded_evaluations.take(definition_id),
+        instantiations: checked_instantiations[definition_id].copy(),
+        evaluations: own values,
         own run_sites_hash,
         exports_body_cost: match declaration_table.read_declaration(definition_id).kind {
           Function => false
@@ -270,6 +250,11 @@ fn persist_mir_entries(
         method_lookups: own inputs.method_lookups,
         body_imports: own inputs.body_imports,
         own evaluated_calls,
+        constant_functions: own functions,
+        own logical,
+        own proof_edges,
+        assertions: own calls.assertions,
+        executable: own calls.executable,
       ),
     )
   }
@@ -356,10 +341,22 @@ public fn lower_and_check(
   )
   report_progress(Progress.StageEnded)
 
+  var calls: Map[names.DefinitionId, callee.GraphReferences] = Map.with_capacity(unchecked_ids.length())
+  if frontend.diagnostics.is_empty() {
+    for id in unchecked_ids {
+      let references = callee.list_graph_references(
+        frontend.interface_table, frontend.declaration_table, frontend.member_table, mir_table, definition: id,
+      )
+      mut calls.insert(id, callee.GraphReferences(
+        executable: executable_sources(frontend.interface_table, frontend.member_table, own references.executable),
+        assertions: executable_sources(frontend.interface_table, frontend.member_table, own references.assertions),
+      ))
+    }
+  }
   var evaluations = Evaluations.empty(system)
   let evaluation_dependencies = if frontend.diagnostics.is_empty() {
     match evaluate_and_check_patterns(
-      mut frontend, mut mir_table, core_table, unchecked_ids, own unchecked_definitions.pattern_constants,
+      mut frontend, mut mir_table, core_table, unchecked_ids, calls, own unchecked_definitions.pattern_constants,
       mut store, session, mut evaluations,
       mut reported, mut failed, report_progress,
     ) {
@@ -369,6 +366,23 @@ public fn lower_and_check(
   } else {
     [:]
   }
+  var proof_sources: Map[names.DefinitionId, List[names.DefinitionId]] = [:]
+  if keeps_core && frontend.diagnostics.is_empty() {
+    var sources: List[names.DefinitionId] = []
+    for id in unchecked_ids {
+      let inputs = list_proof_sources(frontend.interface_table, frontend.declaration_table, frontend.member_table, id)
+      if !inputs.is_empty() {
+        for source in inputs {
+          mut sources.push(source)
+        }
+        mut proof_sources.insert(id, own inputs)
+      }
+    }
+    mut sources.sort_unique()
+    if load_core_for_definitions(mut store, session, sources, mut core_table, mut disjoint_pairs) is Err(error) {
+      return DatabaseMirOutcome.MirStoreError(own error)
+    }
+  }
   if frontend.diagnostics.is_empty() && persist_mir_entries(
     mut store,
     session,
@@ -376,13 +390,15 @@ public fn lower_and_check(
     frontend.interface_table,
     frontend.member_table,
     mir_table,
+    calls_by_definition: own calls,
     dependencies: own unchecked_definitions.dependencies,
     core_table: if keeps_core { Some(core_table) } else { None },
+    proof_sources,
     definition_ids: unchecked_ids,
     disjoint_pairs: disjoint_pairs,
     failed: failed,
     evaluation_dependencies: evaluation_dependencies,
-    evaluations: evaluations.encode_by_owner(unchecked_ids),
+    evaluations: evaluations.encode_by_owner(frontend.interface_table, frontend.member_table, unchecked_ids),
     checked_instantiations: fresh_instantiations,
     report_progress: report_progress,
   ) is Err(error) {
@@ -405,78 +421,34 @@ fn load_mir_closure(
   mir_table: mut mir.MirTable,
   store: mut database.Store,
   session: DatabaseSession,
-  declaration_graph: database.DeclarationGraph,
   seeds: List[names.DefinitionId],
-  seen_closure: mut Set[names.DefinitionId],
-  for_evaluation: Bool,
+  execution: database.Execution,
+  fresh: Map[names.DefinitionId, List[names.DefinitionId]],
 ) -> Result[List[names.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
-  var frontier = seeds.copy()
-  var position_targets: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
-  var expanded_definitions: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
-
-  while !frontier.is_empty() {
-    var wave_ids: List[names.DefinitionId] = []
-    for id in frontier {
-      if mut seen_closure.insert_new(id) {
-        mut wave_ids.push(id)
-        mut position_targets.push(id)
-      }
+  let selected = mut store.select_executable(session.active_package_ids, seeds, execution, fresh)?
+  var interface_ids = mut store.list_body_types(session.active_package_ids, selected)?
+  mut interface_ids.append_items(selected)
+  ensure_interfaces_loaded_for_closure(
+    mut store, session, mut symbol_table, mut file_table, mut declaration_table,
+    mut member_table, mut impl_table, seed_ids: interface_ids, interface_table: mut interface_table,
+  )?
+  var sources: List[names.DefinitionId] = []
+  for id in selected {
+    if execution is Runtime && interface_table.find_interface(id) is Some(ConstantInterface(_)) {
+      continue
     }
-    if !wave_ids.is_empty() {
-      load_reachable_interfaces(
-        mut store,
-        session,
-        declaration_graph,
-        mut symbol_table,
-        mut file_table,
-        mut declaration_table,
-        mut member_table,
-        mut impl_table,
-        mut interface_table,
-        mut expanded_definitions,
-        seeds: wave_ids,
-      )?
-      var sources: List[names.DefinitionId] = []
-      if !for_evaluation {
-        wave_ids = wave_ids.filter(fn(id) { !(interface_table.find_interface(id) is Some(ConstantInterface(_))) })
-      }
-      for id in wave_ids {
-        if interface.find_form_source(interface_table, declaration_table, member_table, id) is Some(source) {
-          mut sources.push(source)
-          if source != id {
-            mut position_targets.push(source)
-          }
-        }
-      }
-      mut sources.sort_unique()
-      load_mir_for_definitions(mut store, session, definition_ids: sources, mir_table: mut mir_table)?
-      for source in sources {
-        if mir_table.find_body_part(source) is None {
-          Panic.crash("Missing MIR for ${declaration_table.show(source)}")
-        }
-      }
+    if interface.find_form_source(interface_table, declaration_table, member_table, id) is Some(source) {
+      mut sources.push(source)
     }
-
-    var next_frontier: List[names.DefinitionId] = []
-    for node in wave_ids {
-      let references = callee.list_graph_references(
-        interface_table,
-        declaration_table,
-        member_table,
-        mir_table,
-        node,
-        includes_evaluated_asserts: for_evaluation,
-      )
-      for reference in references {
-        if !seen_closure.contains(reference) {
-          mut next_frontier.push(reference)
-        }
-      }
-    }
-    frontier = own next_frontier
   }
-  mut position_targets.sort_unique()
-  Ok(own position_targets)
+  mut sources.sort_unique()
+  load_mir_for_definitions(mut store, session, definition_ids: sources, mir_table: mut mir_table)?
+  for source in sources {
+    if mir_table.find_body_part(source) is None {
+      Panic.crash("Missing MIR for ${declaration_table.show(source)}")
+    }
+  }
+  Ok(own selected)
 }
