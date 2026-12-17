@@ -954,7 +954,8 @@ A loop terminates when its measure strictly decreases on each iteration:
 The prover checks recursion by size-change termination. At each recursive
 call it compares the callee's sizes with the caller's sizes on entry.
 Every cycle must strictly decrease some size without letting it grow on
-the rest of the cycle.
+the rest of the cycle. A call in a `proof` block or in the condition of an
+`assert` is a recursive call like a call that runs.
 
 Each function chooses its sizes independently, even in mutual recursion.
 If any `decreases` clauses apply, their measures are the function's only
