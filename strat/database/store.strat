@@ -141,6 +141,8 @@ public type ResolvedWrite(
   header_bindings: List[names.DefinitionId],
   body_bindings: List[names.DefinitionId],
   absent_names: List[names.DefinitionId],
+  member_names: List[names.DefinitionId],
+  member_name: Option[names.DefinitionId],
   reuses_interface: Bool,
 )
   derives Equal
@@ -151,6 +153,8 @@ public type InterfaceWrite(
   interface: List[UInt8],
   interface_hash: List[UInt8],
   signature_inputs: List[names.DefinitionId],
+  supertraits: List[names.DefinitionId],
+  parameter_bounds: List[names.DefinitionId],
   provided_members: List[names.DefinitionId],
   signature_imports: List[names.DefinitionId],
 )
@@ -1557,17 +1561,19 @@ public type InferenceSelection(
 public fn Store.select_inference(
   mut self,
   active_packages: List[UInt64],
+  synced_packages: List[UInt64],
   checked_packages: List[UInt64],
   standard: List[names.DefinitionId],
   requires_core: Bool,
 ) -> Result[InferenceSelection, sqlite.Error]
   uses RunForever
 {
-  provide mut self.database { select_inference(active_packages, checked_packages, standard, requires_core) }
+  provide mut self.database { select_inference(active_packages, synced_packages, checked_packages, standard, requires_core) }
 }
 
 fn select_inference(
   active_packages: List[UInt64],
+  synced_packages: List[UInt64],
   checked_packages: List[UInt64],
   standard: List[names.DefinitionId],
   requires_core: Bool,
@@ -1578,26 +1584,27 @@ fn select_inference(
   let requires_core_flag: Int64 = if requires_core { 1 } else { 0 }
   let rows = Sql.inference_inputs(
     """
-      WITH RECURSIVE active_package_ids(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
+      WITH RECURSIVE active_package_ids(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?5)),
+      synced(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
       checked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?3)),
       affected(package_id, def_id) AS (
         SELECT package_id, def_id FROM declaration
-        WHERE package_id IN active_package_ids AND needs_body = 1
+        WHERE package_id IN synced AND needs_body = 1
         UNION
         SELECT edge.dependent_package_id, edge.dependent_def_id
         FROM affected
         CROSS JOIN declaration_dependency edge ON edge.target_def_id = affected.def_id
-        CROSS JOIN active_package_ids active ON active.id = edge.dependent_package_id
+        CROSS JOIN synced active ON active.id = edge.dependent_package_id
         WHERE edge.input_kind = ${DependencyKind.Evaluation.code()}
       ),
       pending(package_id, def_id) AS MATERIALIZED (
         SELECT package_id, def_id FROM affected
         UNION
         SELECT package_id, def_id FROM declaration_mir INDEXED BY index_unchecked_mir
-        WHERE package_id IN active_package_ids AND (is_checked = 0 OR mir IS NULL)
+        WHERE package_id IN synced AND (is_checked = 0 OR mir IS NULL)
         UNION
         SELECT package_id, def_id FROM declaration_mir INDEXED BY index_missing_core
-        WHERE ?2 = 1 AND package_id IN active_package_ids AND (core_body IS NULL OR contract IS NULL)
+        WHERE ?2 = 1 AND package_id IN synced AND (core_body IS NULL OR contract IS NULL)
       ),
       unchecked(id) AS MATERIALIZED (SELECT def_id FROM pending),
       consumers(root, package_id, id) AS (
@@ -1605,7 +1612,7 @@ fn select_inference(
         UNION
         SELECT c.root, edge.dependent_package_id, edge.dependent_def_id
         FROM consumers c CROSS JOIN declaration_dependency edge ON edge.target_def_id = c.id
-        WHERE c.package_id NOT IN checked AND edge.dependent_package_id IN active_package_ids
+        WHERE c.package_id NOT IN checked AND edge.dependent_package_id IN synced
           AND edge.dependent_def_id NOT IN unchecked
           AND edge.input_kind IN (${dependency_codes([DependencyKind.MirReference, DependencyKind.Reference, DependencyKind.Dictionary, DependencyKind.Executable, DependencyKind.Assertion, DependencyKind.Assumption])})
       ),
@@ -1625,8 +1632,8 @@ fn select_inference(
         AND edge.input_kind IN (${dependency_codes(instantiation_inputs)})
       GROUP BY r.id
       """,
-    [package_ids_value(active_packages), sqlite.Value.Integer(value: requires_core_flag),
-     package_ids_value(checked_packages), definition_ids_value(standard)],
+    [package_ids_value(synced_packages), sqlite.Value.Integer(value: requires_core_flag),
+     package_ids_value(checked_packages), definition_ids_value(standard), package_ids_value(active_packages)],
   )?
   var inputs: List[names.DefinitionId] = List.with_capacity(rows.length())
   var previous: Map[names.DefinitionId, List[instantiation.Edge]] = [:]
@@ -2336,37 +2343,98 @@ public fn Store.list_module_top_level_declared(
   provide mut self.database { load_declarations(module_declarations_sql, [own batch.argument()]) }
 }
 
-fn structural_step(column: String, condition: String) -> String {
+fn declaration_steps(source: String, expand: String) -> String {
   """
-  UNION
-  SELECT d.${column} FROM reachable frontier
-  CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
-  WHERE d.package_id IN (SELECT ap.id FROM active_package_ids ap) AND d.${column} IS NOT NULL
-  UNION
-  SELECT d.def_id FROM reachable frontier
-  CROSS JOIN declaration d ON d.${column} = frontier.id
-  WHERE d.package_id IN (SELECT ap.id FROM active_package_ids ap) ${condition}
+    UNION
+    SELECT edge.target_def_id FROM ${source} frontier
+    CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
+    CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = frontier.id
+    WHERE ${expand} d.package_id IN active_package_ids AND (
+      edge.input_kind IN (${dependency_codes([DependencyKind.Interface, DependencyKind.Supertrait, DependencyKind.ParameterBound])})
+      OR (d.kind = ${definition_kind_code(language.DefinitionKind.Trait)} AND edge.input_kind = ${DependencyKind.MirReference.code()})
+      OR (d.kind = ${definition_kind_code(language.DefinitionKind.Method)} AND edge.input_kind = ${DependencyKind.Assumption.code()})
+      OR (frontier.id NOT IN seeds AND (edge.input_kind = ${DependencyKind.Resolution.code()}
+        OR (frontier.id IN unchecked AND edge.input_kind = ${DependencyKind.BodyResolution.code()})))
+    )
+    UNION
+    SELECT COALESCE(d.container_id, d.owner_id) FROM ${source} frontier
+    CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
+    WHERE ${expand} d.package_id IN active_package_ids AND (d.container_id IS NOT NULL OR d.owner_id IS NOT NULL)
+    UNION
+    SELECT d.def_id FROM ${source} frontier CROSS JOIN declaration d ON d.container_id = frontier.id
+    WHERE ${expand} d.package_id IN active_package_ids
+    UNION
+    SELECT d.def_id FROM ${source} frontier CROSS JOIN declaration d ON d.owner_id = frontier.id
+    WHERE ${expand} d.package_id IN active_package_ids AND d.def_id IN (SELECT id FROM members)
+    UNION
+    SELECT d.impl_for_type_id FROM ${source} frontier
+    CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
+    WHERE ${expand} d.package_id IN active_package_ids AND d.impl_for_type_id IS NOT NULL
+    UNION
+    SELECT d.impl_trait_id FROM ${source} frontier
+    CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
+    WHERE ${expand} d.package_id IN active_package_ids AND d.impl_trait_id IS NOT NULL
+    UNION
+    SELECT d.def_id FROM ${source} frontier CROSS JOIN declaration d ON d.impl_trait_id = frontier.id
+    WHERE ${expand} d.package_id IN active_package_ids AND d.impl_is_system
   """
 }
 
 let declaration_reachability: String =
   """
-  reachable(id) AS (
+  bindings(id) AS MATERIALIZED (
     SELECT id FROM seeds
     UNION
-    SELECT edge.target_def_id FROM reachable frontier
-    CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = frontier.id
-    CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = d.package_id AND edge.dependent_def_id = frontier.id
-    WHERE d.package_id IN active_package_ids AND (
-      edge.input_kind IN (${dependency_codes(interface_inputs)})
-      OR (d.kind = ${definition_kind_code(language.DefinitionKind.Trait)} AND edge.input_kind = ${DependencyKind.MirReference.code()})
-      OR (d.kind = ${definition_kind_code(language.DefinitionKind.Method)} AND edge.input_kind = ${DependencyKind.Assumption.code()})
-      OR (frontier.id IN unchecked AND edge.input_kind = ${DependencyKind.BodyResolution.code()})
+    SELECT edge.target_def_id FROM seeds
+    CROSS JOIN declaration_dependency edge ON edge.dependent_def_id = seeds.id
+    WHERE edge.dependent_package_id IN active_package_ids AND (
+      edge.input_kind = ${DependencyKind.Resolution.code()}
+      OR (seeds.id IN unchecked AND edge.input_kind = ${DependencyKind.BodyResolution.code()})
     )
-    ${structural_step("container_id", "")}
-    ${structural_step("owner_id", "")}
-    ${structural_step("impl_for_type_id", "")}
-    ${structural_step("impl_trait_id", "AND d.impl_is_system")}
+  ),
+  members(id, container) AS MATERIALIZED (
+    SELECT DISTINCT member.def_id, member.container_id
+    FROM (
+      SELECT DISTINCT request.target_def_id FROM seeds
+      CROSS JOIN declaration_dependency request ON request.dependent_def_id = seeds.id
+      WHERE request.dependent_package_id IN active_package_ids AND request.input_kind = ${DependencyKind.MemberUse.code()}
+    ) request
+    CROSS JOIN declaration_dependency provider ON provider.target_def_id = request.target_def_id
+      AND provider.input_kind = ${DependencyKind.MemberName.code()} AND provider.dependent_package_id IN active_package_ids
+    CROSS JOIN declaration member ON member.package_id = provider.dependent_package_id AND member.def_id = provider.dependent_def_id
+  ),
+  direct(id) AS MATERIALIZED (
+    SELECT id FROM bindings
+    ${declaration_steps("direct", "")}
+  ),
+  requested(id) AS MATERIALIZED (
+    SELECT id FROM bindings
+    UNION SELECT container FROM members WHERE container IS NOT NULL
+    UNION
+    SELECT bound.target_def_id FROM direct
+    CROSS JOIN declaration_dependency bound ON bound.dependent_def_id = direct.id
+    WHERE bound.dependent_package_id IN active_package_ids AND bound.input_kind = ${DependencyKind.ParameterBound.code()}
+  ),
+  reachable(id) AS (
+    SELECT id FROM direct
+    ${declaration_steps("reachable", "frontier.id NOT IN direct AND")}
+    UNION
+    SELECT d.def_id FROM reachable frontier
+    CROSS JOIN declaration d ON d.impl_for_type_id = frontier.id
+    WHERE d.package_id IN active_package_ids AND d.impl_trait_id IN requested
+    UNION
+    SELECT d.def_id FROM reachable frontier
+    CROSS JOIN declaration implementation INDEXED BY index_declaration_def ON implementation.def_id = frontier.id
+    CROSS JOIN declaration_dependency bound ON bound.dependent_def_id = implementation.impl_trait_id
+      AND bound.dependent_package_id IN active_package_ids AND bound.input_kind = ${DependencyKind.Supertrait.code()}
+    CROSS JOIN declaration d ON d.impl_for_type_id = implementation.impl_for_type_id AND d.impl_trait_id = bound.target_def_id
+    WHERE implementation.package_id IN active_package_ids AND d.package_id IN active_package_ids
+    UNION
+    SELECT d.def_id FROM reachable frontier
+    CROSS JOIN declaration_dependency bound ON bound.dependent_def_id = frontier.id
+      AND bound.dependent_package_id IN active_package_ids AND bound.input_kind = ${DependencyKind.ParameterBound.code()}
+    CROSS JOIN declaration d ON d.impl_trait_id = bound.target_def_id AND d.impl_for_type_id IN direct
+    WHERE frontier.id NOT IN direct AND d.package_id IN active_package_ids
   )
   """
 
