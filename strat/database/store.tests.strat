@@ -4382,6 +4382,9 @@ fn assert_no_table_scan(query_name: String, details: List[String])
     "SCAN wanted",
   ]
   for detail in details {
+    if detail.contains("def_id=?") && !detail.contains("package_id=?") {
+      Panic.crash("${query_name} expected a package constraint on the declaration lookup, got ${detail}")
+    }
     if detail.contains("AUTOMATIC") {
       Panic.crash("${query_name} planned an automatic index: ${detail}")
     }
@@ -4425,33 +4428,11 @@ test "closure and lookup queries use indexes instead of linear table scans"
   )
   assert_no_table_scan(
     "read_declared_bundle_blobs",
-    explain_query_plan_details(
-      mut store,
-      sql: """
-        SELECT seed.def_id, dd.declared
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN declaration_declared dd ON dd.package_id = d.package_id AND dd.def_id = d.def_id
-        ORDER BY seed.def_id ASC
-        """,
-      arguments: [],
-    ),
+    explain_query_plan_details(mut store, sql: selected_declarations_sql, arguments: []),
   )
   assert_no_table_scan(
     "read_declared_bundle_files",
-    explain_query_plan_details(
-      mut store,
-      sql: """
-        SELECT DISTINCT f.file_id, f.path, f.imports
-        FROM temp.seed_declaration seed
-        CROSS JOIN declaration d ON d.def_id = seed.def_id
-        CROSS JOIN temp.active_package ap ON d.package_id = ap.id
-        CROSS JOIN file f ON f.package_id = d.package_id AND f.file_id = d.file_id
-        ORDER BY f.file_id ASC
-        """,
-      arguments: [],
-    ),
+    explain_query_plan_details(mut store, sql: selected_metadata_sql, arguments: []),
   )
   assert_no_table_scan(
     "list_clean_interfaces_for_ids",
@@ -4497,18 +4478,9 @@ test "closure and lookup queries use indexes instead of linear table scans"
     "read_declared_bundle_containers",
     explain_query_plan_details(mut store, sql: expand_declared_containers_sql, arguments: []),
   )
-  let clean_proofs_plan = explain_query_plan_details(
-    mut store,
-    sql: clean_proofs_sql,
-    arguments: [
-      declarations_value([PackageDeclaration(package_id: 1, definition_id: test_definition_id("seed"))]),
-    ],
-  )
-  for detail in clean_proofs_plan {
-    if detail.contains("SEARCH edge USING PRIMARY KEY (dependent_package_id=?)") {
-      Panic.crash("clean_proofs_sql scanned package edges without target_def_id: ${detail}")
-    }
-  }
+  expect_scoped_edges(mut store, clean_proofs_sql, [
+    declarations_value([PackageDeclaration(package_id: 1, definition_id: test_definition_id("seed"))]),
+  ])
   own store.close().expect("close store")
 }
 
@@ -5638,6 +5610,84 @@ test "a contract edit with unchanged MIR invalidates the direct proof and preser
   }
   if find_profile_artifact(mut store, app.package_id, chain.callee_id, Profile.Development) is None {
     Panic.crash("expected the lowered leaf, got no artifact")
+  }
+  own store.close().expect("close store")
+}
+
+fn expect_scoped_edges(store: mut Store, sql: String, arguments: List[sqlite.Value])
+  uses Panic, RunForever
+{
+  let plan = explain_query_plan_details(mut store, sql, arguments)
+  var has_search = false
+  for step in plan {
+    if step.starts_with("SCAN edge") || step.starts_with("SCAN dispatch") {
+      Panic.crash("expected an indexed dependency lookup, got ${step}")
+    }
+    if step.starts_with("SEARCH edge ") || step.starts_with("SEARCH dispatch ") {
+      if !step.contains("target_def_id=?") || !step.contains("dependent_package_id=?") {
+        Panic.crash("expected a target and package lookup, got ${step}")
+      }
+      has_search = true
+    }
+  }
+  if !has_search {
+    Panic.crash("missing dependency lookup in ${plan.join(", ")}")
+  }
+}
+
+test "inference and evaluation constrain reverse edges by target and package" uses Panic, RunForever {
+  var store = Store.open_memory().expect("open store")
+  expect_scoped_edges(mut store, external_inputs_sql, [package_ids_value([1]), package_ids_value([2])])
+  expect_scoped_edges(mut store, unchecked_sql, [package_ids_value([1]), sqlite.Value.Integer(value: 1)])
+  own store.close().expect("close store")
+}
+
+test "lookup invalidation constrains reverse edges by target and package" uses Panic, RunForever {
+  var store = Store.open_memory().expect("open store")
+  let lookup = lookup_dependents_condition([DependencyKind.MemberLookup, DependencyKind.SignatureImport])
+  expect_scoped_edges(mut store, invalidate_sql(Computation.Interface, condition: lookup), [])
+  expect_scoped_edges(mut store, invalidate_sql(Computation.Infer, condition: changed_dispatch_condition), [])
+  own store.close().expect("close store")
+}
+
+test "an inactive version of a checked package supplies no inference roots" uses Panic, RunForever {
+  var store = Store.open_memory().expect("open store")
+  let library = sync_local(mut store, local_package("library"))
+  let app = local_package("app") with (dependencies: [PackageDependency(dependency_id: library.package_id, grants: [])])
+  let inactive = sync_local(mut store, app.copy() with (workspace_root: "/other"))
+  let active = sync_local(mut store, app)
+  let _ = make_clean_cross_package_call_chain(mut store, caller_package_id: inactive.package_id, callee_package_id: library.package_id)
+  let _ = sync_files(mut store, active.package_id, files: [call_chain_main_file()]).expect("sync active app")
+  let _, roots = mut store.inference_inputs(
+    active_packages: [active.package_id, library.package_id], checked_packages: [active.package_id],
+  ).expect("select active inputs")
+  if !roots.is_empty() {
+    Panic.crash("expected no roots, got ${roots.length()}")
+  }
+  own store.close().expect("close store")
+}
+
+test "the declaration requirement range selects only dependencies needed to load declarations"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let app = sync_local(mut store, local_package("app"))
+  let fixture = sync_edge_fixture(mut store, app.package_id)
+  set_dependencies(mut store, app.package_id, fixture.dependent_id, edges: all_dependencies.map(fn(kind) {
+    DependencyEdge(target_id: fixture.first_target_id, kind)
+  }))
+  let kinds = query_all_checked(
+    mut store.database,
+    sql: "SELECT input_kind FROM declaration_dependency edge WHERE ${declaration_requirement} ORDER BY input_kind",
+    arguments: [],
+    read: fn(row) { read_dependency_kind(row, column: 0) },
+  ).expect("read declaration requirements")
+  let expected = [
+    DependencyKind.Interface, DependencyKind.Contract, DependencyKind.Body, DependencyKind.Reference,
+    DependencyKind.Resolution, DependencyKind.BodyResolution, DependencyKind.MirReference,
+  ]
+  if kinds != expected {
+    Panic.crash("expected dependency codes ${dependency_codes(expected)}, got ${dependency_codes(kinds)}")
   }
   own store.close().expect("close store")
 }
