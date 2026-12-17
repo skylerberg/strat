@@ -942,10 +942,10 @@ A loop terminates when its measure strictly decreases on each iteration:
 | Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
-| `for` loop over a `core.FiniteCursor` | `remaining()` |
+| `for` loop over a finite `core.Cursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
 | Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
-| Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+| Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
 
 The prover checks recursion by size-change termination. At each recursive
 call it compares the callee's sizes with the caller's sizes on entry.
@@ -959,7 +959,7 @@ sizes. Otherwise the prover infers sizes from the parameters.
 | Function | Sizes | Example |
 |---|---|---|
 | With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
-| With `decreases m when C` and `RunForever unless C` | The measure when `C` holds | `decreases source.remaining() when Source: core.FiniteCursor` |
+| With `decreases m unless RunForever in E` | The measure when `E` excludes `RunForever` | `decreases source.remaining() unless RunForever in Exhaust` |
 | Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
 | Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
 
@@ -2404,16 +2404,18 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 ### Cursors
 
 A *cursor* yields owned values one at a time via `core.Cursor[out Element,
-out capability Uses = {}]` (`fn next(mut self) -> Option[Element] uses Uses`).
-Implementing `core.FiniteCursor[Element, Uses]` (`remaining()`) proves that
-`for` loops and provided terminal methods terminate without `RunForever`.
+out capability Uses = {}, out capability Exhaust = {}]` (`fn next(mut self) ->
+Option[Element] uses Uses`). By default `Exhaust` is `{}`, so the cursor is
+finite and implements `proof fn remaining(self) -> Integer` so `for` loops and
+terminal methods terminate without `RunForever`. An unbounded cursor sets
+`Exhaust = {RunForever}` and inherits the default `remaining()`.
 
-- Provided methods: `to_list`, `count`, `last`, `fold`, `find` (declare
-  `uses Uses, RunForever unless Self: core.FiniteCursor[Element, Uses]`) and chainable
-  adapters `skip`, `take`, `step_by`, `chain`, `zip`, `enumerate`, `peekable`.
-  `take` is always a `core.FiniteCursor`; `skip`, `step_by`, `enumerate`, and `zip`
-  preserve finiteness (`zip` from its first cursor); `chain` and `peekable`
-  yield plain `core.Cursor`.
+- Provided methods: `to_list`, `count`, `last`, `fold`, `find`, `any`, `all`
+  (declare `uses Uses, Exhaust`) and chainable adapters `skip`, `take`,
+  `step_by`, `chain`, `zip`, `enumerate`, `peekable`. `take` always sets
+  `Exhaust = {}`; `skip`, `step_by`, `enumerate`, and `peekable` forward
+  `Exhaust`; `zip` forwards its first cursor's `Exhaust`; `chain` combines both
+  cursors' `Exhaust`.
 - `core.IntoCursor` (`items.cursor()`) yields an owning finite cursor used by
   `for item in own items`.
 
@@ -2423,6 +2425,12 @@ use standard.core
 type Countdown(left: UInt64)
 
 impl core.Cursor[UInt64] for Countdown {
+  proof fn remaining(self) -> Integer
+    ensures result == self.left
+  {
+    self.left
+  }
+
   fn next(mut self) -> Option[UInt64]
     ensures (result is Some(_)) ==> self.left < old(self.left)
   {
@@ -2431,14 +2439,6 @@ impl core.Cursor[UInt64] for Countdown {
     }
     self.left -= 1
     Some(self.left)
-  }
-}
-
-impl core.FiniteCursor[UInt64] for Countdown {
-  fn remaining(self) -> UInt64
-    ensures result == self.left
-  {
-    self.left
   }
 }
 
@@ -2666,7 +2666,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `collections` | `Deque`, `Heap`, `SortedMap`, `SortedSet`, `BitSet`, `LruCache` |
 | `compression` | Data compression/decompression |
 | `console` | `CapturedConsole`, terminal styles, secret input |
-| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `FiniteCursor`, `IntoCursor`, `Model`, and the arithmetic traits |
+| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `IntoCursor`, `Model`, and the arithmetic traits |
 | `cron` | Cron schedule parsing and execution |
 | `cryptography` | Hashing, MACs, ciphers, signatures, key agreement |
 | `csv` | CSV reader/writer |
