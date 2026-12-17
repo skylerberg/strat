@@ -1,9 +1,14 @@
 use standard.binary
 use standard.files
 use standard.graph
+use standard.specification
 use standard.sqlite
 use type_checker.names
 use type_checker.instantiation
+
+transparent proof fn count_unvisited(visited: Sequence[Bool]) -> Integer {
+  visited.sum(fn(is_visited) { if is_visited { 0 } else { 1 } })
+}
 
 public opaque type Store(database: sqlite.Database)
 
@@ -1331,9 +1336,7 @@ fn schedule_interfaces(
   roots: List[names.DefinitionId],
   edges: List[(names.DefinitionId, names.DefinitionId)],
   hashes: own Map[names.DefinitionId, List[UInt8]],
-) -> InterfacePlan
-  uses RunForever
-{
+) -> InterfacePlan {
   if edges.is_empty() {
     return InterfacePlan(candidates: roots.copy(), batches: [InterfaceBatch(required: roots.copy(), conditional: [])], own hashes)
   }
@@ -1345,9 +1348,7 @@ fn schedule_interfaces(
     mut candidates.push(dependent)
   }
   mut candidates.sort_unique()
-  let components = graph.strongly_connected_components(candidates, successors: fn(id) {
-    dependencies.get(id).copy().unwrap_or([])
-  })
+  let components = graph.Graph.from_successors(dependencies).strongly_connected_components(candidates)
   var required_ids: Set[names.DefinitionId] = Set.with_capacity(roots.length())
   for id in roots {
     mut required_ids.insert(id)
@@ -1612,7 +1613,32 @@ fn load_unchecked(
   Ok(own previous)
 }
 
-public opaque type StoredInstantiations(edges: Map[PackageDeclaration, List[UInt8]])
+type PackageInstantiations(
+  indices: Map[names.DefinitionId, UInt64],
+  blobs: List[List[UInt8]],
+)
+  invariant forall key: names.DefinitionId =>
+    !indices.model().contains_key(key) || indices.model().get(key) < blobs.length()
+
+fn PackageInstantiations.empty() -> PackageInstantiations {
+  PackageInstantiations(indices: [:], blobs: [])
+}
+
+fn PackageInstantiations.insert(mut self, definition_id: names.DefinitionId, blob: own List[UInt8]) {
+  match self.indices.get(definition_id) {
+    Some(index) => self.blobs[index] = own blob
+    None => {
+      let index = self.blobs.length()
+      var blobs = own self.blobs
+      mut blobs.push(own blob)
+      var indices = own self.indices
+      mut indices.insert(definition_id, value: index)
+      self = PackageInstantiations(own indices, own blobs)
+    }
+  }
+}
+
+public opaque type StoredInstantiations(by_package: Map[UInt64, PackageInstantiations])
 
 public fn Store.load_instantiations(
   mut self,
@@ -1634,12 +1660,15 @@ fn load_stored_instantiations(package_ids: List[UInt64]) -> Result[StoredInstant
     """,
     [package_ids_value(package_ids)],
   )?
-  var edges: Map[PackageDeclaration, List[UInt8]] = Map.with_capacity(rows.length())
+  var by_package: Map[UInt64, PackageInstantiations] = Map.with_capacity(package_ids.length())
   for row in own rows {
     let declaration, blob = own row
-    mut edges.insert(declaration, own blob)
+    mut by_package.get_or_insert(declaration.package_id, default: PackageInstantiations.empty()).insert(
+      declaration.definition_id,
+      own blob,
+    )
   }
-  Ok(StoredInstantiations(own edges))
+  Ok(StoredInstantiations(own by_package))
 }
 
 public fn StoredInstantiations.closure(
@@ -1647,21 +1676,55 @@ public fn StoredInstantiations.closure(
   package_id: UInt64,
   roots: List[names.DefinitionId],
   fresh: Map[names.DefinitionId, List[instantiation.Edge]],
-) -> Result[Map[names.DefinitionId, List[instantiation.Edge]], sqlite.Error]
-  uses RunForever
-{
+) -> Result[Map[names.DefinitionId, List[instantiation.Edge]], sqlite.Error] {
+  var fresh_indices: Map[names.DefinitionId, UInt64] = Map.with_capacity(fresh.length())
+  var fresh_edges: List[List[instantiation.Edge]] = List.with_capacity(fresh.length())
+  for entry in fresh
+    invariant forall key: names.DefinitionId =>
+      !fresh_indices.model().contains_key(key) || fresh_indices.model().get(key) < fresh_edges.length()
+  {
+    let index = fresh_edges.length()
+    mut fresh_edges.push(entry.value.copy())
+    mut fresh_indices.insert(entry.key, value: index)
+  }
+  let stored_package = self.by_package.get(package_id)
+  let stored_count = match stored_package {
+    Some(package_instantiations) => package_instantiations.blobs.length()
+    None => 0
+  }
+  var visited_fresh = List.filled(false, count: fresh_edges.length())
+  var visited_stored = List.filled(false, count: stored_count)
   var pending = roots.copy()
-  var reached: Set[names.DefinitionId] = Set.with_capacity(roots.length())
   var graph: Map[names.DefinitionId, List[instantiation.Edge]] = [:]
-  while mut pending.try_pop() is Some(target) {
-    if !mut reached.insert_new(target) {
-      continue
+  while mut pending.try_pop() is Some(target)
+    invariant visited_fresh.length() == fresh_edges.length()
+    invariant visited_stored.length() == stored_count
+    decreases count_unvisited(visited_fresh.model()) + count_unvisited(visited_stored.model()), pending.length()
+  {
+    proof {
+      specification.sum_is_at_least_zero(visited_fresh.model(), measure: fn(is_visited) { if is_visited { 0 } else { 1 } })
+      specification.sum_is_at_least_zero(visited_stored.model(), measure: fn(is_visited) { if is_visited { 0 } else { 1 } })
     }
-    let edges = match fresh.get(target) {
-      Some(calls) => calls.copy()
-      None => {
-        let Some(blob) = self.edges.get(PackageDeclaration(package_id, definition_id: target)) else { continue }
-        decode_instantiations(target, blob)?
+    let edges = match fresh_indices.get(target) {
+      Some(index) => {
+        if visited_fresh[index] {
+          continue
+        }
+        visited_fresh[index] = true
+        fresh_edges[index].copy()
+      }
+      None => match stored_package {
+        Some(package_instantiations) => match package_instantiations.indices.get(target) {
+          Some(index) => {
+            if visited_stored[index] {
+              continue
+            }
+            visited_stored[index] = true
+            decode_instantiations(target, package_instantiations.blobs[index])?
+          }
+          None => continue
+        }
+        None => continue
       }
     }
     if !edges.is_empty() {
@@ -2493,15 +2556,32 @@ type DeclarationTargets(
   bodies: List[names.DefinitionId],
 )
 
-public opaque type DeclarationGraph(successors: Map[names.DefinitionId, List[DeclarationTargets]])
+public opaque type DeclarationGraph(
+  indices: Map[names.DefinitionId, UInt64],
+  successors: List[List[DeclarationTargets]],
+)
+  invariant forall key: names.DefinitionId =>
+    !indices.model().contains_key(key) || indices.model().get(key) < successors.length()
+
+fn DeclarationGraph.add_targets(mut self, source: names.DefinitionId, target: own DeclarationTargets) {
+  match self.indices.get(source) {
+    Some(index) => mut self.successors[index].push(own target)
+    None => {
+      let index = self.successors.length()
+      var successors = own self.successors
+      mut successors.push([own target])
+      var indices = own self.indices
+      mut indices.insert(source, value: index)
+      self = DeclarationGraph(own indices, own successors)
+    }
+  }
+}
 
 public fn DeclarationGraph.closure(
   self,
   seed_ids: List[names.DefinitionId],
   includes_body_edges: Bool,
-) -> List[names.DefinitionId]
-  uses RunForever
-{
+) -> List[names.DefinitionId] {
   var reached: Set[names.DefinitionId] = Set.with_capacity(seed_ids.length())
   self.reach(mut reached, seed_ids, includes_body_edges)
 }
@@ -2510,9 +2590,7 @@ public fn DeclarationGraph.extend_closure(
   self,
   reached: mut Set[names.DefinitionId],
   seed_ids: List[names.DefinitionId],
-) -> List[names.DefinitionId]
-  uses RunForever
-{
+) -> List[names.DefinitionId] {
   self.reach(mut reached, seed_ids, includes_body_edges: true)
 }
 
@@ -2521,31 +2599,48 @@ fn DeclarationGraph.reach(
   reached: mut Set[names.DefinitionId],
   seed_ids: List[names.DefinitionId],
   includes_body_edges: Bool,
-) -> List[names.DefinitionId]
-  uses RunForever
-{
+) -> List[names.DefinitionId] {
   var ids: List[names.DefinitionId] = List.with_capacity(seed_ids.length())
   for seed in seed_ids {
     if mut reached.insert_new(seed) {
       mut ids.push(seed)
     }
   }
+  let count = self.successors.length()
+  var visited = List.filled(false, count: count)
   var cursor: UInt64 = 0
-  while cursor < ids.length() {
+  while cursor < ids.length()
+    invariant visited.length() == count
+    invariant cursor <= ids.length()
+    decreases count_unvisited(visited.model()), ids.length() - cursor
+  {
+    proof {
+      specification.sum_is_at_least_zero(visited.model(), measure: fn(is_visited) { if is_visited { 0 } else { 1 } })
+    }
     let id = ids[cursor]
     cursor += 1
-    if self.successors.get(id) is Some(targets) {
-      for target in targets {
+    if self.indices.get(id) is Some(index) && !visited[index] {
+      visited[index] = true
+      for target in self.successors[index]
+        invariant visited.length() == count
+        invariant cursor <= ids.length()
+      {
         if target.prerequisite is Some(required) && !reached.contains(required) {
           continue
         }
-        for successor in target.interfaces {
+        for successor in target.interfaces
+          invariant visited.length() == count
+          invariant cursor <= ids.length()
+        {
           if mut reached.insert_new(successor) {
             mut ids.push(successor)
           }
         }
         if includes_body_edges {
-          for successor in target.bodies {
+          for successor in target.bodies
+            invariant visited.length() == count
+            invariant cursor <= ids.length()
+          {
             if mut reached.insert_new(successor) {
               mut ids.push(successor)
             }
@@ -2674,7 +2769,7 @@ fn load_graph(active_package_ids: List[UInt64], includes_body_edges: Bool) -> Re
   uses Sql
   cost calls(Sql) <= 1
 {
-  var graph = DeclarationGraph(successors: [:])
+  var graph = DeclarationGraph(indices: [:], successors: [])
   extend_graph(mut graph, active_package_ids, includes_body_edges)?
   Ok(own graph)
 }
@@ -2693,7 +2788,7 @@ fn extend_graph(
   )?
   for edge in own edges {
     let source, target = own edge
-    mut graph.successors.get_or_insert(source, default: []).push(own target)
+    mut graph.add_targets(source, own target)
   }
   Ok(Unit)
 }
