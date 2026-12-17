@@ -2181,6 +2181,12 @@ clauses (any function called from a cost-bounded function must also state a
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
 `potential(value)`, and `time(callback)`.
 
+`O(log(n))` is not `O(1)`. The prover does not bound `log(n)` by the width of
+the type of `n`, so a binary search of a list does not prove `cost time O(1)`.
+When the width is the intended constant, as for the digits of a machine
+integer, state it in a `proof` block:
+`assert log(value) <= log(18446744073709551615)`.
+
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
 A function that advances a `mut` cursor can bound its cost by how far it
