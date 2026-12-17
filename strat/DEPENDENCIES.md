@@ -1,5 +1,8 @@
 # Compiler dependencies
 
+The [semantic input audit](SEMANTIC_INPUTS.md) traces pass inputs to their
+producers and identifies where selection loses precision.
+
 Each compiler pass defines its input relations. A row identifies the
 package and definition that consume an input, the input role and the
 target definition or lookup key. The database resolves package versions
