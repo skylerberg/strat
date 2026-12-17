@@ -130,7 +130,7 @@ description by `check`.
 
 ## Tests
 
-There is no producer yet, so the probes in `probes/ghost.tests.strat`
+There is no producer yet, so the tests in `pipeline/ghost_state.tests.strat`
 build a `GhostProgram` from the checked core body, keyed by the ids of its
 statements and expressions, and pass it to `pipeline.prove_prepared`.
 
