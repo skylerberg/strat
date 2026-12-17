@@ -21,7 +21,7 @@ let channel_depth_per_worker: UInt64 = 2
 type ProofClosure(
   core_table: type_core.CoreTable,
   graph: reachable.DependencyGraph,
-  disjoint_pairs: Map[names.DefinitionId, List[type_core.DisjointPair]],
+  ownership_facts: Map[names.DefinitionId, mir.OwnershipFacts],
   evaluations: List[ir.Evaluation],
   runs: Map[ir.Evaluation, ir.EvaluationRun],
 )
@@ -104,7 +104,10 @@ fn list_relied_on(graph: reachable.DependencyGraph, definition_id: names.Definit
   relied_nodes
 }
 
-type DefinitionOutcome(index: UInt64, report: Result[core.ProofReport, String])
+type DefinitionProofWork(
+  definition_id: names.DefinitionId,
+  report: Result[core.ProofReport, String],
+)
 
 type ProvedDefinition(
   definition_id: names.DefinitionId,
@@ -186,52 +189,36 @@ fn run_prover_pass(
       report_progress(Progress.Step(activity: "proving", completed: total, total: total, stored))
     }
   } else {
-    let worker_count = solver.SolveProof.worker_count().min(total)
-    let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
-    let outcomes = tasks.Channel[DefinitionOutcome].new(capacity: worker_count * channel_depth_per_worker)
-    var reports: List[Option[Result[core.ProofReport, String]]] = List.filled(None, count: total)
-    var worker_slots: List[UInt64] = List.with_capacity(worker_count)
-    for worker in 0..worker_count {
-      mut worker_slots.push(worker)
+    let limiter = tasks.Limiter.new(solver.SolveProof.worker_count().min(total))
+    let completed: tasks.Cell[UInt64] = tasks.Cell.new(0)
+    var work_items: List[DefinitionProofWork] = List.with_capacity(total)
+    for definition_id in definition_ids {
+      mut work_items.push(
+        DefinitionProofWork(
+          definition_id,
+          report: Err("Prover pass: definition proof did not run".copy()),
+        ),
+      )
     }
     report_progress(Progress.Step(activity: "proving", completed: 0, total: total, stored))
-    concurrent {
-      {
-        concurrent for _ in worker_slots {
-          while true {
-            let index = next_index.update(fn(cursor: mut UInt64) {
-              let claimed = cursor
-              if cursor < total {
-                cursor = cursor + 1
-              }
-              claimed
-            })
-            if index >= total {
-              break
-            }
-            let definition_id = definition_ids[index]
-            let proof_report = core.prove_definition(fn(selection) { analysis.lower_definition(definition_id, selection) })
-            if outcomes.send(DefinitionOutcome(index: index, report: own proof_report)) is Err(_) {
-              Panic.crash("Prover pass: the channel of proof reports closed while definition ${index} was proving")
-            }
+    concurrent for item in mut work_items {
+      let definition_id = item.definition_id
+      item.report = limiter.hold(fn() {
+        let report = core.prove_definition(fn(selection) { analysis.lower_definition(definition_id, selection) })
+        let done = completed.update(fn(count: mut UInt64) {
+          if count < total {
+            count = count + 1
           }
-        }
-        outcomes.close()
-      }
-      {
-        var completed: UInt64 = 0
-        while outcomes.receive() is Some(outcome) {
-          reports[outcome.index] = Some(own outcome.report)
-          completed += 1
-          report_progress(Progress.Step(activity: "proving", completed: completed, total: total, stored))
-        }
-      }
+          count
+        })
+        report_progress(Progress.Step(activity: "proving", completed: done, total: total, stored))
+        report
+      }).unwrap_or(Err("Prover pass: proving was cancelled".copy()))
     }
-    for slot in own reports {
-      match own slot {
-        Some(Ok(report)) => mut proof_reports.push(own report)
-        Some(Err(message)) => return Err(own message)
-        None => Panic.crash("Prover pass: definition ${proof_reports.length()} of ${total} has no proof report")
+    for item in own work_items {
+      match own item.report {
+        Ok(report) => mut proof_reports.push(own report)
+        Err(message) => return Err(own message)
       }
     }
   }
@@ -293,7 +280,7 @@ public fn prepare_proof(
   impl_table: own names.ImplTable,
   mir_table: own mir.MirTable,
   core_table: own type_core.CoreTable,
-  disjoint_pairs: own Map[names.DefinitionId, List[type_core.DisjointPair]],
+  ownership_facts: own Map[names.DefinitionId, mir.OwnershipFacts],
   checked_evaluations: own Evaluations,
   store: mut database.Store,
   session: DatabaseSession,
@@ -318,7 +305,7 @@ public fn prepare_proof(
     mut proof_impl_table,
     mut proof_mir_table,
     own core_table,
-    own disjoint_pairs,
+    own ownership_facts,
     mut evaluations,
     mut store,
     session,
@@ -417,7 +404,7 @@ public fn ProofAnalysis.lower_definition(
     self.termination,
     self.closure.graph,
     self.mir_table,
-    self.closure.disjoint_pairs.get(definition_id).copy().unwrap_or([]),
+    self.closure.ownership_facts.get(definition_id).copy().unwrap_or(mir.OwnershipFacts.default()),
     definition_id,
     selection,
   )
@@ -447,69 +434,10 @@ fn count_workers() -> UInt64
   Environment.platform().processor_count.max(1)
 }
 
-fn visit_proofs(
-  analysis: ProofAnalysis,
-  report_progress: (fn(Progress) uses generic Granted),
-  visit: (fn(names.DefinitionId, own core.Proof) modifies captures uses generic Granted),
+type PreparedProofWork(
+  definition_id: names.DefinitionId,
+  definition_proof: Result[core.Proof, String],
 )
-  uses Environment, Panic, RunForever, Tasks, generic Granted
-{
-  let definition_ids = analysis.definition_ids
-  let total = definition_ids.length()
-  let workers = count_workers()
-  if total <= 1 || workers <= 1 {
-    for index in 0..total {
-      report_progress(Progress.Step(activity: "generating obligations", completed: index, total: total, stored: None))
-      let definition_id = definition_ids[index]
-      visit(definition_id, core.prove(analysis.lower_definition(definition_id, selection: ir.LawSelection.AllCases)))
-    }
-    if total > 0 {
-      report_progress(Progress.Step(activity: "generating obligations", completed: total, total: total, stored: None))
-    }
-  } else {
-    let worker_count = workers.min(total)
-    let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
-    let outcomes = tasks.Channel[DefinitionProofItem].new(capacity: worker_count * channel_depth_per_worker)
-    var worker_slots: List[UInt64] = List.with_capacity(worker_count)
-    for worker in 0..worker_count {
-      mut worker_slots.push(worker)
-    }
-    report_progress(Progress.Step(activity: "generating obligations", completed: 0, total: total, stored: None))
-    concurrent {
-      {
-        concurrent for _ in worker_slots {
-          while true {
-            let index = next_index.update(fn(cursor: mut UInt64) {
-              let claimed = cursor
-              if cursor < total {
-                cursor = cursor + 1
-              }
-              claimed
-            })
-            if index >= total {
-              break
-            }
-            let definition_id = definition_ids[index]
-            let definition_proof = core.prove(analysis.lower_definition(definition_id, selection: ir.LawSelection.AllCases))
-            if outcomes.send(DefinitionProofItem(definition_id: definition_id, definition_proof: own definition_proof)) is Err(_) {
-              Panic.crash("Prover pass: the channel of proofs closed while ${definition_id} was proving")
-            }
-          }
-        }
-        outcomes.close()
-      }
-      {
-        var completed: UInt64 = 0
-        while outcomes.receive() is Some(item) {
-          visit(item.definition_id, own item.definition_proof)
-          completed += 1
-          report_progress(Progress.Step(activity: "generating obligations", completed: completed, total: total, stored: None))
-        }
-      }
-    }
-  }
-  report_progress(Progress.StageEnded)
-}
 
 public fn list_prepared_proofs(
   prepared: own PreparedProof,
@@ -520,25 +448,52 @@ public fn list_prepared_proofs(
   let analysis = analyze_prepared_proof(prepared, report_progress)
   let definition_ids = analysis.definition_ids
   let total = definition_ids.length()
-  var indices: Map[names.DefinitionId, UInt64] = Map.with_capacity(total)
-  for index in 0..total {
-    mut indices.insert(definition_ids[index], index)
-  }
-  var ordered: List[Option[DefinitionProofItem]] = List.filled(None, count: total)
-  visit_proofs(
-    analysis,
-    report_progress,
-    visit: fn(definition_id, definition_proof) modifies ordered {
-      let index = indices[definition_id]
-      ordered[index] = Some(DefinitionProofItem(definition_id: definition_id, definition_proof: own definition_proof))
-    },
-  )
+  let workers = count_workers()
   var proofs: List[DefinitionProofItem] = List.with_capacity(total)
-  for slot in own ordered {
-    match own slot {
-      Some(item) => mut proofs.push(own item)
-      None => Panic.crash("Prover pass: a definition of the closure was never proven")
+  if total <= 1 || workers <= 1 {
+    for index in 0..total {
+      report_progress(Progress.Step(activity: "generating obligations", completed: index, total: total, stored: None))
+      let definition_id = definition_ids[index]
+      let definition_proof = core.prove(analysis.lower_definition(definition_id, selection: ir.LawSelection.AllCases))
+      mut proofs.push(DefinitionProofItem(definition_id, own definition_proof))
+    }
+    if total > 0 {
+      report_progress(Progress.Step(activity: "generating obligations", completed: total, total: total, stored: None))
+    }
+  } else {
+    let limiter = tasks.Limiter.new(workers.min(total))
+    let completed: tasks.Cell[UInt64] = tasks.Cell.new(0)
+    var work_items: List[PreparedProofWork] = List.with_capacity(total)
+    for definition_id in definition_ids {
+      mut work_items.push(
+        PreparedProofWork(
+          definition_id,
+          definition_proof: Err("Prover pass: definition proof did not run".copy()),
+        ),
+      )
+    }
+    report_progress(Progress.Step(activity: "generating obligations", completed: 0, total: total, stored: None))
+    concurrent for item in mut work_items {
+      let definition_id = item.definition_id
+      item.definition_proof = limiter.hold(fn() {
+        let definition_proof = core.prove(analysis.lower_definition(definition_id, selection: ir.LawSelection.AllCases))
+        let done = completed.update(fn(count: mut UInt64) {
+          if count < total {
+            count = count + 1
+          }
+          count
+        })
+        report_progress(Progress.Step(activity: "generating obligations", completed: done, total: total, stored: None))
+        Ok(own definition_proof)
+      }).unwrap_or(Err("Prover pass: generating obligations was cancelled".copy()))
+    }
+    for item in own work_items {
+      match own item.definition_proof {
+        Ok(definition_proof) => mut proofs.push(DefinitionProofItem(definition_id: item.definition_id, own definition_proof))
+        Err(message) => return Err(own message)
+      }
     }
   }
+  report_progress(Progress.StageEnded)
   Ok(own proofs)
 }

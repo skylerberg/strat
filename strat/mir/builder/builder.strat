@@ -3,6 +3,7 @@ use standard.math
 use support.language
 use type_checker.core
 use type_checker.core_walk
+use type_checker.names
 use type_checker.types
 
 type ScrutineeKind = Value | Variable | Place
@@ -265,21 +266,47 @@ fn make_literal_place(value: language.Literal, literal_type: types.Type) -> mir.
   )
 }
 
-fn read_literal(
-  value: language.Literal,
-  literal_type: types.Type,
-  origin: core.Origin,
-) -> mir.Operand {
+fn make_constant_place(constant: names.DefinitionId) -> mir.Place {
+  mir.Place(
+    root: mir.Root.Constant(constant),
+    projections: [],
+  )
+}
+
+fn read_place(place: mir.Place, operand_type: types.Type, origin: core.Origin) -> mir.Operand
+  ensures result is Borrow(..)
+{
   mir.Operand.Borrow(
-    place: make_literal_place(value, literal_type),
-    operand_type: literal_type.copy(),
+    place: place.copy(),
+    operand_type: operand_type.copy(),
     mode: language.Mode.Read,
     origin: origin,
   )
 }
 
+fn read_literal(
+  value: language.Literal,
+  literal_type: types.Type,
+  origin: core.Origin,
+) -> mir.Operand {
+  read_place(make_literal_place(value, literal_type), literal_type, origin)
+}
+
+fn make_call_argument(
+  mode: language.Mode,
+  value: own mir.Operand,
+  is_borrowed_capture: Bool,
+) -> mir.Argument {
+  let passed = match mode, own value {
+    Read, Use(place, operand_type, origin) | Take(place, operand_type, origin) if place.root is Constant(_) | Literal(..) =>
+      read_place(place, operand_type, origin)
+    _, operand => own operand
+  }
+  mir.Argument(mode, value: own passed, is_borrowed_capture)
+}
+
 fn lower_pattern_constant(pattern: core.Pattern, value: core.PatternConstant) -> mir.Operand {
-  let value_type = pattern.pattern_type
+  let value_type = pattern.value_type()
   match value {
     BooleanConstant(boolean) => mir.Operand.Immediate(
       value: mir.Constant.Boolean(value: boolean),
@@ -294,13 +321,10 @@ fn lower_pattern_constant(pattern: core.Pattern, value: core.PatternConstant) ->
       value_type,
       pattern.origin,
     )
-    NamedConstant(constant) => mir.Operand.Use(
-      place: mir.Place(
-        root: mir.Root.Constant(constant),
-        projections: [],
-      ),
-      operand_type: value_type.copy(),
-      origin: pattern.origin,
+    NamedConstant(constant) => read_place(
+      make_constant_place(constant),
+      value_type,
+      pattern.origin,
     )
   }
 }
@@ -374,13 +398,7 @@ fn lower_call_arguments(emitter: mut GraphEmitter, arguments: List[core.Argument
       value_type: arg_type,
       origin: arg_origin,
     )
-    mut lowered.push(
-      mir.Argument(
-        mode: argument.mode,
-        value: own held,
-        is_borrowed_capture: false,
-      ),
-    )
+    mut lowered.push(make_call_argument(argument.mode, own held, is_borrowed_capture: false))
   }
   loans.finish(mut emitter)
   Some(own lowered)
@@ -561,7 +579,9 @@ fn make_borrow(written: core.Place, place: mir.Place, mode: language.Mode) -> mi
 fn before_refinement(expression: core.Expression) -> view core.Expression
   cost time O(1)
 {
-  if expression.kind is Convert(conversion: Widen | Refine(_), value) && (value.expression_type is Declared(..) || expression.expression_type is Declared(..)) {
+  if expression.kind is Convert(conversion: Widen | Refine(_), value)
+    && (value.expression_type is Declared(..) | VariantUnion(..) || expression.expression_type is Declared(..) | VariantUnion(..))
+  {
     return value
   }
   expression
@@ -625,10 +645,7 @@ fn lower_place(emitter: mut GraphEmitter, written: core.Place) -> Option[mir.Pla
   }
   var place = match written.root {
     Local(local, ..) => make_local_place(emitter.read_source(local))
-    Constant(constant, ..) => mir.Place(
-      root: mir.Root.Constant(constant),
-      projections: [],
-    )
+    Constant(constant, ..) => make_constant_place(constant)
     Literal(value, value_type, ..) => make_literal_place(value, value_type)
     Temporary(written_expr) if written_expr.kind is Convert(conversion: Widen | Refine(_), value)
       && value.kind is Use(original) => lower_place(mut emitter, original)?
@@ -998,21 +1015,8 @@ fn test_pattern_branch(
             call: mir.Call(
               callee: own callee,
               arguments: [
-                mir.Argument(
-                  mode: language.Mode.Read,
-                  value: mir.Operand.Borrow(
-                    place: matched.copy(),
-                    operand_type: matched_type.copy(),
-                    mode: language.Mode.Read,
-                    origin: origin,
-                  ),
-                  is_borrowed_capture: false,
-                ),
-                mir.Argument(
-                  mode: language.Mode.Read,
-                  value: lower_pattern_constant(pattern, value),
-                  is_borrowed_capture: false,
-                ),
+                make_call_argument(language.Mode.Read, read_place(matched, matched_type, origin), is_borrowed_capture: false),
+                make_call_argument(language.Mode.Read, lower_pattern_constant(pattern, value), is_borrowed_capture: false),
               ],
               origin: origin,
             ),
@@ -1034,6 +1038,71 @@ fn test_pattern_branch(
     }
     Alternatives(_) =>
       Panic.crash("compiler bug in MIR: alternatives are expanded before they are tested")
+  }
+}
+
+fn loan_proof_pattern(
+  emitter: mut GraphEmitter,
+  pattern: core.Pattern,
+  scrutinee: mir.Place,
+  scrutinee_origin: core.Origin,
+)
+  uses Panic
+{
+  let (matched, _) = dereference_borrowed_scrutinee(pattern, scrutinee)
+  match pattern.kind {
+    Bind(mode: Mut, is_proof: true, ..) => {
+      let _ = mut emitter.start_body_loan(
+        mir.Operand.Borrow(
+          place: matched.copy(),
+          operand_type: pattern.pattern_type.copy(),
+          mode: language.Mode.Mut,
+          origin: scrutinee_origin,
+        ),
+        mode: language.Mode.Mut,
+        duration: mir.LoanDuration.MatchArm,
+        origin: pattern.origin,
+      )
+    }
+    Variant(variant, fields, ..) => {
+      for field in fields {
+        loan_proof_pattern(
+          mut emitter,
+          field.pattern,
+          project_place(
+            matched.copy(),
+            mir.Projection.VariantField(variant: variant, field: field.field),
+          ),
+          scrutinee_origin,
+        )
+      }
+    }
+    Record(fields) => {
+      for field in fields {
+        loan_proof_pattern(
+          mut emitter,
+          field.pattern,
+          project_place(matched.copy(), mir.Projection.Field(field: field.field)),
+          scrutinee_origin,
+        )
+      }
+    }
+    Tuple(elements) => {
+      for index, element in elements.enumerate() {
+        loan_proof_pattern(
+          mut emitter,
+          element,
+          project_place(matched.copy(), mir.Projection.TupleElement(index: index)),
+          scrutinee_origin,
+        )
+      }
+    }
+    Alternatives(alternatives) => {
+      for alternative in alternatives {
+        loan_proof_pattern(mut emitter, alternative, matched.copy(), scrutinee_origin)
+      }
+    }
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) => {}
   }
 }
 
@@ -1064,6 +1133,9 @@ fn bind_pattern(
         pattern.pattern_type,
         pattern.origin,
       )
+    }
+    Bind(mode: Mut, is_proof: true, ..) if binding is AsWritten => {
+      loan_proof_pattern(mut emitter, pattern, scrutinee, scrutinee_origin)
     }
     Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(is_proof: true, ..) => {}
     Bind(mode: Read | Mut, ..) if binding is OwnedOnly => {}
@@ -1136,16 +1208,20 @@ fn bind_pattern(
         bind_pattern(mut emitter, whole, matched.copy(), scrutinee_origin, binding, is_local_scrutinee)
       }
       for field in fields {
+        let projected = project_place(
+          matched.copy(),
+          mir.Projection.VariantField(variant: variant, field: field.field),
+        )
         if field.is_proof {
+          if part_binding is AsWritten {
+            loan_proof_pattern(mut emitter, field.pattern, projected, scrutinee_origin)
+          }
           continue
         }
         bind_pattern(
           mut emitter,
           field.pattern,
-          project_place(
-            matched.copy(),
-            mir.Projection.VariantField(variant: variant, field: field.field),
-          ),
+          projected,
           scrutinee_origin,
           part_binding,
           is_local_scrutinee,
@@ -1154,13 +1230,17 @@ fn bind_pattern(
     }
     Record(fields) => {
       for field in fields {
+        let projected = project_place(matched.copy(), mir.Projection.Field(field: field.field))
         if field.is_proof {
+          if part_binding is AsWritten {
+            loan_proof_pattern(mut emitter, field.pattern, projected, scrutinee_origin)
+          }
           continue
         }
         bind_pattern(
           mut emitter,
           field.pattern,
-          project_place(matched.copy(), mir.Projection.Field(field: field.field)),
+          projected,
           scrutinee_origin,
           part_binding,
           is_local_scrutinee,
@@ -1239,8 +1319,11 @@ fn expand_single_pattern(pattern: core.Pattern) -> List[core.Pattern] {
 fn expand_field_patterns(fields: List[core.FieldPattern]) -> List[List[core.FieldPattern]] {
   var combinations: List[List[core.FieldPattern]] = [[]]
   for field in fields {
-    if field.is_proof { continue }
-    let expanded_inner = expand_single_pattern(field.pattern)
+    let expanded_inner = if field.is_proof {
+      [field.pattern.copy()]
+    } else {
+      expand_single_pattern(field.pattern)
+    }
     var next_combinations: List[List[core.FieldPattern]] = []
     for prefix in combinations {
       for inner in expanded_inner {
@@ -1634,7 +1717,9 @@ fn lower_match(
   var evaluated: List[mir.Operand] = []
   var scrutinee_places: List[Scrutinee] = []
   var evaluation_succeeded = true
-  for scrutinee in scrutinees {
+  for scrutinee in scrutinees
+    invariant evaluation_succeeded ==> evaluated.length() == visited.length()
+  {
     let scrutinee_type = scrutinee.value_type()
     let scrutinee_origin = scrutinee.origin()
     mut loans.record_origin(scrutinee_origin)
@@ -1651,9 +1736,6 @@ fn lower_match(
   }
   loans.finish(mut emitter)
   if evaluation_succeeded {
-    if evaluated.length() != scrutinees.length() {
-      Panic.crash("compiler bug in MIR: evaluated scrutinee count does not match scrutinee count")
-    }
     for scrutinee, evaluated_element in scrutinees.zip(evaluated) {
       let place = lower_scrutinee_place(
         mut emitter,
@@ -1961,7 +2043,9 @@ fn lower_expression(emitter: mut GraphEmitter, node: core.Expression) -> Option[
         }
       }
       var update_values: List[mir.Operand] = []
-      for update in runtime_updates {
+      for update in runtime_updates
+        invariant update_values.length() == visited.length()
+      {
         mut loans.record_origin(update.value.origin)
         match lower_expression(mut emitter, update.value) {
           Some(value) => {
@@ -1982,9 +2066,6 @@ fn lower_expression(emitter: mut GraphEmitter, node: core.Expression) -> Option[
       loans.finish(mut emitter)
       let local = mut emitter.allocate_temporary(node.expression_type, origin)
       mut emitter.assign(make_local_place(local), mir.Rvalue.Operand(value: own base_value), origin)
-      if update_values.length() != runtime_updates.length() {
-        Panic.crash("compiler bug in MIR: record update value count does not match update count")
-      }
       for update, update_value in runtime_updates.zip(update_values) {
         mut emitter.assign(
           make_field_path(make_local_place(local), update.field_path),
@@ -2038,7 +2119,7 @@ fn lower_expression(emitter: mut GraphEmitter, node: core.Expression) -> Option[
     }
     Connective(..) | Matches(..) => lower_truth_value(mut emitter, node)
     Convert(conversion: Refine(_), value) => lower_expression(mut emitter, value)
-    Convert(conversion: Widen, value) if value.expression_type is Declared(..) => lower_expression(mut emitter, value)
+    Convert(conversion: Widen, value) if value.expression_type is Declared(..) | VariantUnion(..) => lower_expression(mut emitter, value)
     Convert(conversion: ToView, value: viewed) => {
       let viewed_place = match before_refinement(viewed).kind {
         Use(place) => place.copy()
@@ -3361,8 +3442,8 @@ fn lower_lambda(
 ) -> mir.Rvalue
   uses Panic, RunForever
 {
-  var inner = GraphEmitter.create(bodies: own emitter.bodies)
-  emitter.bodies = []
+  var inner = GraphEmitter.create(lambdas: own emitter.lambdas)
+  emitter.lambdas = []
   let runtime_captures = core_walk.Reach.Run.captures(captures)
   var capture_locals: List[UInt64] = []
   for capture in runtime_captures {
@@ -3387,7 +3468,9 @@ fn lower_lambda(
     mut capture_locals.push(local)
   }
   var parameter_locals: List[UInt64] = []
-  for pattern in parameters {
+  for pattern in parameters
+    invariant parameter_locals.length() == visited.length()
+  {
     let local = match pattern.kind {
       Bind(local: core_local, is_var, mode, ..) => mut inner.bind_source(
         core_local,
@@ -3402,9 +3485,6 @@ fn lower_lambda(
   }
   let end_origin = compute_end_origin(origin, body)
   let _ = mut inner.enter_scope()
-  if parameter_locals.length() != parameters.length() {
-    Panic.crash("compiler bug in MIR: parameter local count does not match parameter count")
-  }
   for pattern, parameter_local in parameters.zip(parameter_locals) {
     match pattern.kind {
       Bind(..) => {}
@@ -3419,19 +3499,14 @@ fn lower_lambda(
   }
   lower_body(mut inner, body, returns_value: true, origin: end_origin)
   mut inner.exit_scope(end_origin)
-  let lambda_graph = own inner.finish(
-    parameters: own parameter_locals,
-    captures: capture_locals.copy(),
-    modified_parts: modified_parts.copy(),
-    viewed_parts: viewed_parts.copy(),
-  )
+  let lambda_body, nested_lambdas = own inner.finish_body(parameters: own parameter_locals)
   var lowered_captures: List[mir.Capture] = []
   for capture, capture_local in runtime_captures.zip(capture_locals) {
     let place = make_local_place(emitter.read_source(capture.local))
     let borrowed_places = if capture.is_modified {
       [place.copy()]
     } else {
-      list_accessed_parts(lambda_graph.root(), capture_local, variable: place)
+      list_accessed_parts(lambda_body, capture_local, variable: place)
     }
     mut lowered_captures.push(
       mir.Capture(
@@ -3442,8 +3517,15 @@ fn lower_lambda(
       ),
     )
   }
-  let index = lambda_graph.root_index()
-  emitter.bodies = own lambda_graph.bodies
+  let lambda = mir.LambdaBody.from_fields(
+    body: own lambda_body,
+    captures: own capture_locals,
+    modifies: modified_parts.copy(),
+    views: viewed_parts.copy(),
+  ).unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") })
+  emitter.lambdas = own nested_lambdas
+  let index = emitter.lambdas.length()
+  mut emitter.lambdas.push(own lambda)
   mir.Rvalue.Lambda(body: index, captures: own lowered_captures)
 }
 
@@ -3459,7 +3541,7 @@ fn compute_parameter_origin(enclosing: core.Origin, parameter: core.Parameter) -
 fn build_expression_graph(written: core.Expression) -> mir.Graph
   uses Panic, RunForever
 {
-  var emitter = GraphEmitter.create(bodies: [])
+  var emitter = GraphEmitter.create(lambdas: [])
   let _ = mut emitter.enter_scope()
   let _ = mut emitter.enter_statement()
   match lower_expression(mut emitter, written) {
@@ -3468,7 +3550,7 @@ fn build_expression_graph(written: core.Expression) -> mir.Graph
   }
   mut emitter.exit_scope(written.origin)
   mut emitter.exit_scope(written.origin)
-  own emitter.finish(parameters: [], captures: [], modified_parts: [], viewed_parts: None)
+  own emitter.finish(parameters: [])
 }
 
 fn build_body_graph(
@@ -3479,7 +3561,7 @@ fn build_body_graph(
 ) -> mir.Graph
   uses Panic, RunForever
 {
-  var emitter = GraphEmitter.create(bodies: [])
+  var emitter = GraphEmitter.create(lambdas: [])
   var locals: List[UInt64] = []
   for parameter in parameters {
     let local = mut emitter.bind_source(
@@ -3495,5 +3577,5 @@ fn build_body_graph(
   let _ = mut emitter.enter_scope()
   lower_body(mut emitter, body, returns_value, end_origin)
   mut emitter.exit_scope(end_origin)
-  own emitter.finish(parameters: own locals, captures: [], modified_parts: [], viewed_parts: None)
+  own emitter.finish(parameters: own locals)
 }
