@@ -1630,6 +1630,14 @@ test "generics" {
   current module, and traits in modules imported with `use` (along with their
   supertraits). Disambiguate colliding names with the trait
   (`Ordered.compare(first, second)`).
+- **Generic evidence.** A generic application uses the same trait scope as
+  a dot call. A type parameter can also supply evidence through its declared
+  bounds. When an implementation requires further bounds, the compiler
+  checks them in the scope of the application. For example, if an
+  implementation of `Ready` for `Box[T]` requires `T: Tagged`, the caller
+  must have evidence for `Tagged` on the element type. Importing the module
+  of `Tagged` only in the file that declares the implementation does not
+  bring the trait into scope at the call.
 
 ```strat
 trait Summary {
