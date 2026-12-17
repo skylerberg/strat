@@ -1,0 +1,1263 @@
+use standard.math
+use standard_library.well_known
+use support.diagnostic
+use support.language
+use support.number_literal
+use support.source
+use syntax
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+internal type PatternContext(
+  mode: language.Mode,
+  is_var: Bool,
+  is_proof: Bool,
+  is_parameter: Bool,
+  view_origin: Option[source.NodeId],
+  in_specification: Bool,
+)
+
+internal fn is_copied_read_binding(
+  interfaces: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  value_type: types.Type,
+) -> Bool
+  uses Panic
+{
+  value_type is View(_)
+    || (!types.contains_unsolved(value_type)
+      && !(value_type is Mut(_) | Hole | Never)
+      && interface.is_plain(interfaces, bounds, value_type))
+}
+
+internal fn make_equal_callee(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  value_type: types.Type,
+) -> core.Callee
+  uses Panic, RunForever
+{
+  let equal_trait = names.make_well_known_id(well_known.Item.Equal)
+  let equal_method = names.make_well_known_method_id(well_known.Method.EqualEqual)
+  let trait_ref = types.make_trait_reference(equal_trait, arguments: [])
+  let stripped = types.strip_wrappers(value_type)
+  let evidence = resolve_evidence_for_call(
+    program.interface_table,
+    env.lookup,
+    env.bounds,
+    mut tables.evidence_inputs,
+    self_type: stripped,
+    trait_reference: trait_ref,
+  )
+  let uses = resolve_trait_method_uses(
+    program.interface_table,
+    program.member_table,
+    self_type: stripped,
+    trait_reference: trait_ref,
+    method: equal_method,
+    instantiation: [],
+    evidence,
+  )
+  core.Callee(
+    target: core.Target.TraitMethod(
+      trait: own trait_ref,
+      method: equal_method,
+      self_type: stripped.copy(),
+      instantiation: [],
+      own evidence,
+    ),
+    own uses,
+  )
+}
+
+fn resolve_pattern_constant_id(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  constant: syntax.Constant,
+) -> Option[names.DefinitionId]
+  uses Panic
+{
+  match constant {
+    ModuleConstant(name, ..) => match env.resolved.find_target(name) {
+      Some(Definition(kind: Constant, definition)) => {
+        let _ = check_member_visibility(program, env, mut tables, origin, member_id: definition)
+        Some(definition)
+      }
+      _ => {
+        mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAConstant(origin))
+        None
+      }
+    }
+    TypeConstant(owner, name) => match env.resolved.find_target(owner.last()) {
+      Some(Definition(kind: Type, definition)) => {
+        match program.member_table.find_member_constant(owner: definition, name: name.syntax.text) {
+          Some(member_id) => {
+            let _ = check_member_visibility(program, env, mut tables, origin: name.id, member_id)
+            Some(member_id)
+          }
+          None => {
+            mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAConstant(origin: name.id))
+            None
+          }
+        }
+      }
+      _ => {
+        mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAConstant(origin))
+        None
+      }
+    }
+  }
+}
+
+fn check_scalar_string_literal(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  literal: syntax.Node[syntax.StringLiteral],
+  expected_type: types.Type,
+  in_specification: Bool,
+) -> Option[math.BigInteger]
+  uses Panic, RunForever
+{
+  let Some(tag_path) = literal.syntax.tag else {
+    return None
+  }
+  let Some(Definition(kind: Type, definition)) = env.resolved.find_target(tag_path.last()) else {
+    return None
+  }
+  let Some(builtin) = names.find_builtin_type(definition) else {
+    return None
+  }
+  if !(builtin is Character | UInt8) {
+    return None
+  }
+  let target_type = types.make_builtin_type(builtin, arguments: [])
+  let _ = unify_types(
+    mut store,
+    program.interface_table,
+    env.bounds,
+    mut tables.diagnostics,
+    origin,
+    context: UnifyContext.Standard,
+    expected: expected_type,
+    actual: target_type,
+    in_specification,
+  )
+  if !literal.syntax.rest.is_empty() {
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.CharacterLiteral(origin, tag: builtin))
+    return Some(math.BigInteger.zero())
+  }
+  match builtin.find_scalar_literal(literal.syntax.first.syntax) {
+    Some(code) => Some(math.BigInteger.from(code))
+    None => {
+      mut tables.report(inference_diagnostics.InferenceDiagnostic.CharacterLiteral(origin, tag: builtin))
+      Some(math.BigInteger.zero())
+    }
+  }
+}
+
+fn is_pattern_constant_type(
+  table: interface.InterfaceTable,
+  value_type: types.Type,
+  seen: List[types.Type],
+) -> Bool
+  uses Panic, RunForever
+{
+  let stripped = types.strip_wrappers(value_type)
+  if types.is_integer_type(stripped)
+    || stripped is Primitive(Bool | Character | Unit)
+    || types.is_well_known(well_known.Item.String, stripped)
+  {
+    return true
+  }
+  if seen.contains(stripped) {
+    return true
+  }
+  var next_seen = seen.copy()
+  mut next_seen.push(stripped.copy())
+  match stripped {
+    AnonymousTuple(elements) => elements.all(fn(elem) { is_pattern_constant_type(table, elem, next_seen) })
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      let equal_trait = names.make_well_known_id(well_known.Item.Equal)
+      match interface.find_type_interface(table, definition) {
+        Some(type_interface) if (type_interface.shape is Record(..) | Refinement(_) | Sum(_))
+          && !(type_interface.is_opaque && !type_interface.type_generics.is_empty())
+          && !type_interface.shape.has_proof_fields()
+          && type_interface.derives.contains(equal_trait) =>
+          types.list_instance_field_types(type_interface, arguments).all(fn(field_type) {
+            is_pattern_constant_type(table, field_type, next_seen)
+          })
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn check_range_end(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  range_end: syntax.Node[syntax.RangeEnd],
+  expected_type: types.Type,
+  in_specification: Bool,
+) -> core.RangeBound
+  uses Panic, RunForever
+{
+  match range_end.syntax {
+    EndLiteral(LiteralInteger(written, is_negative)) => {
+      let magnitude = number_literal.integer_value(written)
+      let signed = if is_negative { -magnitude } else { magnitude.copy() }
+      let constraint = IntegerConstraint(origin: range_end.id, value: own magnitude, is_negative)
+      let stripped = types.strip_wrappers(mut store.resolve_type_shallow(expected_type))
+      if stripped is Variable(root) && root < store.type_slots.length() {
+        let lit_var = mut store.fresh_integer_var(range_end.id, value: constraint.value.copy(), is_negative, in_specification)
+        let _ = unify_types(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables.diagnostics,
+          origin: range_end.id,
+          context: UnifyContext.Standard,
+          expected: stripped,
+          actual: lit_var,
+          in_specification,
+        )
+      } else if is_integer_or_bounded_integer(env.bounds, stripped) {
+        let _ = validate_integer_literals(env.bounds, mut tables.diagnostics, target: stripped, literals: [own constraint], signed_only: is_negative, origin: range_end.id)
+      } else if !(stripped is Hole | Never) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.RangePatternType(
+            origin: range_end.id,
+            excluded: store.show_type(stripped),
+          ),
+        )
+      }
+      core.RangeBound.IntegerBound(value: own signed)
+    }
+    EndLiteral(LiteralString(string_literal)) => {
+      match check_scalar_string_literal(
+        program,
+        env,
+        mut store,
+        mut tables,
+        origin: range_end.id,
+        literal: string_literal,
+        expected_type,
+        in_specification,
+      ) {
+        Some(code) => core.RangeBound.IntegerBound(value: own code)
+        None => {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.RangePatternType(
+              origin: range_end.id,
+              excluded: inference_diagnostics.Shown.Exactly(types.string_type()),
+            ),
+          )
+          core.RangeBound.IntegerBound(value: math.BigInteger.zero())
+        }
+      }
+    }
+    EndLiteral(LiteralTrue | LiteralFalse) => {
+      if !(mut store.resolve_type_shallow(expected_type) is Hole) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.RangePatternType(
+            origin: range_end.id,
+            excluded: inference_diagnostics.Shown.Exactly(types.bool_type()),
+          ),
+        )
+        mut store.suppress_unsolved_in_type(expected_type)
+      }
+      core.RangeBound.IntegerBound(value: math.BigInteger.zero())
+    }
+    EndConstant(constant) => match resolve_pattern_constant_id(program, env, mut tables, origin: range_end.id, constant) {
+      Some(constant_id) => {
+        let constant_type = interface.read_constant_type(program.interface_table, constant_id)
+        let _ = unify_types(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables.diagnostics,
+          origin: range_end.id,
+          context: UnifyContext.Standard,
+          expected: types.strip_wrappers(expected_type),
+          actual: constant_type,
+          in_specification,
+        )
+        core.RangeBound.ConstantBound(constant: constant_id)
+      }
+      None => core.RangeBound.IntegerBound(value: math.BigInteger.zero())
+    }
+  }
+}
+
+fn needs_read_through_view(
+  program: ProgramView,
+  env: DefinitionEnv,
+  is_viewed: Bool,
+  value_type: types.Type,
+) -> Bool
+  uses Panic
+{
+  if !is_viewed {
+    return false
+  }
+  let viewed = interface.normalize_view(program.interface_table, env.bounds, value_type)
+  interface.may_be_view(program.interface_table, env.bounds, viewed)
+}
+
+fn check_field_patterns(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  pattern_id: source.NodeId,
+  owner: inference_diagnostics.Owner,
+  is_tuple_type: Bool,
+  declared_fields: List[types.Field],
+  written_fields: List[syntax.Node[syntax.PatternField]],
+  is_viewed: Bool,
+  context: PatternContext,
+) -> List[core.FieldPattern]
+  uses Panic, RunForever
+{
+  var field_patterns: List[core.FieldPattern] = []
+  var matched_indices: Set[UInt64] = Set.with_capacity(declared_fields.length())
+  var has_rest = false
+  var had_field_error = false
+  let single_runtime_field: Option[(UInt64, view types.Field)] = {
+    var runtime_count: UInt64 = 0
+    var sole: Option[(UInt64, view types.Field)] = None
+    for idx, field in declared_fields.enumerate() {
+      if !field.is_proof {
+        runtime_count += 1
+        sole = Some((idx, field))
+      }
+    }
+    if runtime_count == 1 { sole } else { None }
+  }
+  for written_field in written_fields {
+    match written_field.syntax {
+      Rest => {
+        has_rest = true
+      }
+      NamedField(name, pattern: inner) => {
+        let field_name = name.syntax.text
+        var matched: Option[(UInt64, types.Field)] = None
+        for idx, field in declared_fields.enumerate() {
+          if field.field_name == field_name {
+            matched = Some((idx, field.copy()))
+            break
+          }
+        }
+        match own matched {
+          None => {
+            had_field_error = true
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.UnknownFieldLabel(
+                label: name.id,
+                written: field_name.copy(),
+                owner: owner.copy(),
+              ),
+            )
+          }
+          Some((idx, field)) => {
+            if !mut matched_indices.insert_new(idx) {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.RepeatedField(
+                  origin: name.id,
+                  name: field_name.copy(),
+                ),
+              )
+            }
+            if field.is_proof && !context.in_specification && !(inner.syntax is Binding(_) | Wildcard) {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
+                  origin: inner.id,
+                  kind: inference_diagnostics.ProofOnlyValue.ProofPattern(field: field_name.copy()),
+                ),
+              )
+            }
+            let expected_field_type = field.type.copy()
+            let field_needs_view = needs_read_through_view(program, env, is_viewed, field.type)
+            let field_is_viewed = field_needs_view || expected_field_type is View(_)
+            let field_mode = if field_needs_view || (is_viewed && context.mode is Mut) || (field_is_viewed && context.mode is Mut) {
+              language.Mode.Read
+            } else {
+              context.mode
+            }
+            let field_context = context with (
+              mode: field_mode,
+              is_proof: context.is_proof || field.is_proof,
+              view_origin: if field_is_viewed && context.view_origin is None { Some(inner.id) } else { context.view_origin },
+            )
+            let checked = check_pattern(
+              program,
+              env,
+              mut store,
+              mut tables,
+              mut queue,
+              mut state,
+              written: inner,
+              expected_type: expected_field_type,
+              context: field_context,
+            )
+            mut field_patterns.push(
+              core.FieldPattern(field: types.FieldIndex(idx), pattern: own checked, is_proof: field.is_proof),
+            )
+          }
+        }
+      }
+      Field(inner) => {
+        let bare_binding_name: Option[String] = match inner.syntax {
+          Binding(name) => Some(name.syntax.text.copy())
+          _ => None
+        }
+        var matched: Option[(UInt64, types.Field)] = None
+        if bare_binding_name is Some(binding_name) {
+          for idx, field in declared_fields.enumerate() {
+            if field.field_name == binding_name {
+              matched = Some((idx, field.copy()))
+              break
+            }
+          }
+        }
+        if matched is None && written_fields.length() == 1 && single_runtime_field is Some((idx, field)) {
+          matched = Some((idx, field.copy()))
+        }
+        match own matched {
+          Some((idx, field)) => {
+            if !mut matched_indices.insert_new(idx) {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.RepeatedField(
+                  origin: written_field.id,
+                  name: field.field_name.copy(),
+                ),
+              )
+            }
+            if field.is_proof && !context.in_specification && !(inner.syntax is Binding(_) | Wildcard) {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
+                  origin: inner.id,
+                  kind: inference_diagnostics.ProofOnlyValue.ProofPattern(field: field.field_name.copy()),
+                ),
+              )
+            }
+            let expected_field_type = field.type.copy()
+            let field_needs_view = needs_read_through_view(program, env, is_viewed, field.type)
+            let field_is_viewed = field_needs_view || expected_field_type is View(_)
+            let field_mode = if field_needs_view || (is_viewed && context.mode is Mut) || (field_is_viewed && context.mode is Mut) {
+              language.Mode.Read
+            } else {
+              context.mode
+            }
+            let field_context = context with (
+              mode: field_mode,
+              is_proof: context.is_proof || field.is_proof,
+              view_origin: if field_is_viewed && context.view_origin is None { Some(inner.id) } else { context.view_origin },
+            )
+            let checked = check_pattern(
+              program,
+              env,
+              mut store,
+              mut tables,
+              mut queue,
+              mut state,
+              written: inner,
+              expected_type: expected_field_type,
+              context: field_context,
+            )
+            mut field_patterns.push(
+              core.FieldPattern(field: types.FieldIndex(idx), pattern: own checked, is_proof: field.is_proof),
+            )
+          }
+          None => {
+            if !had_field_error {
+              had_field_error = true
+              let field_names = declared_fields.filter_map(fn(field) {
+                if field.is_proof { None } else { Some(field.field_name.copy()) }
+              })
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.BareValue(
+                  argument: written_field.id,
+                  owner: inference_diagnostics.BareOwner.PatternOwner(owner: owner.copy(), is_tuple_type),
+                  fields: own field_names,
+                ),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+  if !has_rest && !had_field_error {
+    var missing: List[String] = []
+    for idx, field in declared_fields.enumerate() {
+      if !field.is_proof && !matched_indices.contains(idx) {
+        mut missing.push(field.field_name.copy())
+      }
+    }
+    if !missing.is_empty() {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.UnmatchedFields(origin: pattern_id, own missing),
+      )
+    }
+  }
+  field_patterns
+}
+
+internal fn check_pattern(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  written: syntax.Node[syntax.Pattern],
+  expected_type: types.Type,
+  context: PatternContext,
+) -> core.Pattern
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: written.id)
+  let resolved_expected = mut store.resolve_type_shallow(expected_type)
+  mut tables.record_type(written.id, resolved_expected)
+  match written.syntax {
+    Wildcard => core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+    Binding(name) => {
+      let copies_read_binding = !context.is_parameter
+        && !context.is_var
+        && context.mode is Read
+        && is_copied_read_binding(program.interface_table, env.bounds, resolved_expected)
+      let local_mode = if copies_read_binding { language.Mode.Own } else { context.mode }
+      let local_view_origin = if copies_read_binding { None } else { context.view_origin }
+      let existing_target = env.resolved.find_target(name)
+      match existing_target {
+        Some(Local(first_binding)) => {
+          let local = core.Local.Declared(origin: first_binding, name: name.syntax.text.copy())
+          if state.find_local(first_binding) is Some(existing) {
+            let bound_type = resolved_expected.copy()
+            if existing.is_proof != context.is_proof {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
+                  origin: name.id,
+                  kind: inference_diagnostics.ProofOnlyValue.MixedAlternative(name: name.syntax.text.copy()),
+                ),
+              )
+            }
+            var alt_diagnostics: List[inference_diagnostics.InferenceDiagnostic] = []
+            if !unify_types(
+              mut store,
+              program.interface_table,
+              env.bounds,
+              mut alt_diagnostics,
+              origin: name.id,
+              context: UnifyContext.Standard,
+              expected: existing.value_type,
+              actual: bound_type,
+              in_specification: context.in_specification,
+            ) {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.AlternativeTypeMismatch(
+                  origin: name.id,
+                  name: name.syntax.text.copy(),
+                  first: existing.value_type.copy(),
+                  here: own bound_type,
+                ),
+              )
+            }
+          }
+          mut tables.record_local_type(name.id, resolved_expected)
+          core.Pattern(
+            origin,
+            pattern_type: resolved_expected.copy(),
+            kind: core.PatternKind.Bind(
+              own local,
+              is_var: context.is_var,
+              mode: local_mode,
+              is_proof: context.is_proof,
+            ),
+          )
+        }
+        _ => {
+          let local = core.Local.Declared(origin: name.id, name: name.syntax.text.copy())
+          let local_type = resolved_expected.copy()
+          if context.is_var && !types.contains_unsolved(local_type)
+            && interface.holds_mut(program.interface_table, env.bounds, local_type)
+          {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.MutVar(origin: name.id, type_value: local_type.copy()),
+            )
+          }
+          mut tables.record_local_type(name.id, local_type)
+          mut state.insert_local(
+            LocalBinding(
+              local: local.copy(),
+              name: name.syntax.text.copy(),
+              node_id: name.id,
+              value_type: own local_type,
+              mode: local_mode,
+              is_var: context.is_var,
+              is_proof: context.is_proof,
+              is_parameter: context.is_parameter,
+              view_origin: local_view_origin,
+              lambda_depth: state.lambda_depth(),
+              modifies_captures: types.may_modify_captures(resolved_expected),
+            ),
+          )
+          core.Pattern(
+            origin,
+            pattern_type: resolved_expected.copy(),
+            kind: core.PatternKind.Bind(
+              own local,
+              is_var: context.is_var,
+              mode: local_mode,
+              is_proof: context.is_proof,
+            ),
+          )
+        }
+      }
+    }
+    Literal(literal) => match literal {
+      LiteralTrue => {
+        let _ = unify_types(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables.diagnostics,
+          origin: written.id,
+          context: UnifyContext.Standard,
+          expected: types.strip_wrappers(resolved_expected),
+          actual: types.bool_type(),
+          in_specification: context.in_specification,
+        )
+        core.Pattern(
+          origin,
+          pattern_type: resolved_expected.copy(),
+          kind: core.PatternKind.Literal(constant: core.PatternConstant.BooleanConstant(value: true)),
+        )
+      }
+      LiteralFalse => {
+        let _ = unify_types(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables.diagnostics,
+          origin: written.id,
+          context: UnifyContext.Standard,
+          expected: types.strip_wrappers(resolved_expected),
+          actual: types.bool_type(),
+          in_specification: context.in_specification,
+        )
+        core.Pattern(
+          origin,
+          pattern_type: resolved_expected.copy(),
+          kind: core.PatternKind.Literal(constant: core.PatternConstant.BooleanConstant(value: false)),
+        )
+      }
+      LiteralInteger(written: text, is_negative) => {
+        let magnitude = number_literal.integer_value(text)
+        let signed = if is_negative { -magnitude } else { magnitude.copy() }
+        let stripped = types.strip_wrappers(resolved_expected)
+        if stripped is Variable(_) {
+          let lit_var = mut store.fresh_integer_var(written.id, value: magnitude.copy(), is_negative, in_specification: context.in_specification)
+          let _ = unify_types(
+            mut store,
+            program.interface_table,
+            env.bounds,
+            mut tables.diagnostics,
+            origin: written.id,
+            context: UnifyContext.Standard,
+            expected: stripped,
+            actual: lit_var,
+            in_specification: context.in_specification,
+          )
+        } else if is_integer_or_bounded_integer(env.bounds, stripped) {
+          let constraint = IntegerConstraint(origin: written.id, value: own magnitude, is_negative)
+          let _ = validate_integer_literals(env.bounds, mut tables.diagnostics, target: stripped, literals: [own constraint], signed_only: is_negative, origin: written.id)
+        } else if !(stripped is Hole | Never) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.IntegerPatternType(
+              origin: written.id,
+              excluded: store.show_type(stripped),
+            ),
+          )
+        }
+        core.Pattern(
+          origin,
+          pattern_type: resolved_expected.copy(),
+          kind: core.PatternKind.Literal(constant: core.PatternConstant.IntegerConstant(value: own signed)),
+        )
+      }
+      LiteralString(string_literal) => {
+        if check_scalar_string_literal(
+          program,
+          env,
+          mut store,
+          mut tables,
+          origin: written.id,
+          literal: string_literal,
+          expected_type: types.strip_wrappers(resolved_expected),
+          in_specification: context.in_specification,
+        ) is Some(code) {
+          return core.Pattern(
+            origin,
+            pattern_type: resolved_expected.copy(),
+            kind: core.PatternKind.Literal(constant: core.PatternConstant.IntegerConstant(value: own code)),
+          )
+        }
+        let stripped = types.strip_wrappers(resolved_expected)
+        if !(stripped is Variable(_) | Hole | Never) && !types.is_well_known(well_known.Item.String, stripped) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.StringPatternType(
+              origin: written.id,
+              type_value: stripped.copy(),
+            ),
+          )
+        } else {
+          let _ = unify_types(
+            mut store,
+            program.interface_table,
+            env.bounds,
+            mut tables.diagnostics,
+            origin: written.id,
+            context: UnifyContext.Standard,
+            expected: stripped,
+            actual: types.string_type(),
+            in_specification: context.in_specification,
+          )
+        }
+        let equal_callee = make_equal_callee(program, env, mut tables, types.string_type())
+        core.Pattern(
+          origin,
+          pattern_type: resolved_expected.copy(),
+          kind: core.PatternKind.EqualTo(
+            value: core.PatternConstant.StringConstant(value: string_literal.syntax.first.syntax.copy()),
+            equal: own equal_callee,
+          ),
+        )
+      }
+    }
+    QualifiedConstant(constant) => {
+      match resolve_pattern_constant_id(program, env, mut tables, origin: written.id, constant) {
+        None => core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+        Some(constant_id) => {
+          let constant_type = interface.read_constant_type(program.interface_table, constant_id)
+          let stripped = types.strip_wrappers(resolved_expected)
+          let _ = unify_types(
+            mut store,
+            program.interface_table,
+            env.bounds,
+            mut tables.diagnostics,
+            origin: written.id,
+            context: UnifyContext.Standard,
+            expected: stripped,
+            actual: constant_type,
+            in_specification: context.in_specification,
+          )
+          let unwrapped = unwrap_to_non_refinement(program.interface_table, constant_type)
+          if is_builtin_scalar_for_compare(unwrapped) && !types.is_float_type(unwrapped) {
+            core.Pattern(
+              origin,
+              pattern_type: resolved_expected.copy(),
+              kind: core.PatternKind.Literal(constant: core.PatternConstant.NamedConstant(constant: constant_id)),
+            )
+          } else {
+            if !is_pattern_constant_type(program.interface_table, unwrapped, []) {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.NotStructural(
+                  origin: written.id,
+                  type_value: constant_type.copy(),
+                ),
+              )
+            }
+            let equal_callee = make_equal_callee(program, env, mut tables, constant_type)
+            core.Pattern(
+              origin,
+              pattern_type: resolved_expected.copy(),
+              kind: core.PatternKind.EqualTo(
+                value: core.PatternConstant.NamedConstant(constant: constant_id),
+                equal: own equal_callee,
+              ),
+            )
+          }
+        }
+      }
+    }
+    PatternRange(start, stop, is_inclusive) => {
+      let stripped = types.strip_wrappers(resolved_expected)
+      if !(stripped is Variable(_) | Hole | Never | Primitive(Character))
+        && !is_integer_or_bounded_integer(env.bounds, stripped)
+      {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.RangePatternType(
+            origin: start.id,
+            excluded: store.show_type(stripped),
+          ),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let start_bound = check_range_end(program, env, mut store, mut tables, start, expected_type: stripped, in_specification: context.in_specification)
+      let stop_expected = mut store.resolve_type_shallow(stripped)
+      let stop_bound = check_range_end(program, env, mut store, mut tables, stop, expected_type: stop_expected, in_specification: context.in_specification)
+      core.Pattern(
+        origin,
+        pattern_type: resolved_expected.copy(),
+        kind: core.PatternKind.Range(start: own start_bound, stop: own stop_bound, is_inclusive),
+      )
+    }
+    Variant(name, fields: fields_opt) => {
+      let is_viewed = resolved_expected is View(_)
+      let unwrapped = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(resolved_expected))
+      if unwrapped is Hole | Never | Variable(_) {
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let (sum_def, sum_args, allowed_variants) = match unwrapped {
+        Declared(definition, arguments) => match find_variant_of_sum(program.interface_table, unwrapped) {
+          Some((parent, parent_args, _, _)) => (parent, own parent_args, None)
+          None => (definition, arguments.copy(), None)
+        }
+        VariantUnion(definition, arguments, variants) => (definition, arguments.copy(), Some(variants.copy()))
+        _ => {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.NoVariants(origin: name.id, type_value: unwrapped.copy()),
+          )
+          return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+        }
+      }
+      let Some(type_interface) = interface.find_type_interface(program.interface_table, sum_def) else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.NoVariants(origin: name.id, type_value: unwrapped.copy()),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      if type_interface.is_opaque
+        && program.declaration_table.locate_package(sum_def) != env.declaration.module_path.package
+      {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.OpaquePattern(origin: written.id, type_value: unwrapped.copy()),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let Some(variants) = types.instantiate_variants(type_interface.shape, type_interface.type_generics, sum_args) else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.NoVariants(origin: name.id, type_value: unwrapped.copy()),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      var matched_variant: Option[(UInt64, types.Variant)] = None
+      for idx, variant in variants.enumerate() {
+        if variant.variant_name == name.syntax.text {
+          matched_variant = Some((idx, variant.copy()))
+          break
+        }
+      }
+      let Some((variant_idx, variant_info)) = own matched_variant else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.UnknownVariant(
+            origin: name.id,
+            type_value: unwrapped.copy(),
+            variant: name.syntax.text.copy(),
+          ),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let variant_index = types.VariantIndex(variant_idx)
+      let field_patterns = match variant_info.fields, fields_opt {
+        None, None => []
+        None, Some(written_fields) => {
+          let is_rest_only = written_fields.length() == 1 && written_fields[0].syntax is Rest
+          if !is_rest_only {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.VariantWithoutFields(
+                origin: written.id,
+                variant: name.syntax.text.copy(),
+              ),
+            )
+          }
+          []
+        }
+        Some(declared_fields), None => {
+          if declared_fields.any(fn(field) { !field.is_proof }) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.VariantPatternWithoutFields(
+                origin: written.id,
+                variant: name.syntax.text.copy(),
+              ),
+            )
+          }
+          []
+        }
+        Some(declared_fields), Some(written_fields) => check_field_patterns(
+          program,
+          env,
+          mut store,
+          mut tables,
+          mut queue,
+          mut state,
+          pattern_id: written.id,
+          owner: inference_diagnostics.Owner.VariantName(name: name.syntax.text.copy()),
+          is_tuple_type: false,
+          declared_fields,
+          written_fields,
+          is_viewed,
+          context: if resolved_expected is Mut(_) { context with (mode: language.Mode.Mut, view_origin: None) } else { context },
+        )
+      }
+      core.Pattern(
+        origin,
+        pattern_type: resolved_expected.copy(),
+        kind: core.PatternKind.Variant(variant: variant_index, fields: own field_patterns),
+      )
+    }
+    Record(written_fields) => {
+      let is_viewed = resolved_expected is View(_)
+      let unwrapped = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(resolved_expected))
+      if unwrapped is Hole | Never | Variable(_) {
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      if unwrapped is AnonymousTuple(elements) {
+        var has_invalid = false
+        for written_field in written_fields {
+          match written_field.syntax {
+            NamedField(name, ..) => {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.AnonymousTupleNamedField(
+                  origin: name.id,
+                  type_value: unwrapped.copy(),
+                  name: name.syntax.text.copy(),
+                ),
+              )
+              has_invalid = true
+            }
+            Rest => {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.AnonymousTupleRest(
+                  origin: written_field.id,
+                  type_value: unwrapped.copy(),
+                ),
+              )
+              has_invalid = true
+            }
+            Field(_) => {}
+          }
+        }
+        if has_invalid {
+          return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+        }
+        if elements.length() != written_fields.length() {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.AnonymousTuplePatternArity(
+              origin: written.id,
+              type_value: unwrapped.copy(),
+              expected: elements.length(),
+              actual: written_fields.length(),
+            ),
+          )
+          return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+        }
+        var checked_elements: List[core.Pattern] = List.with_capacity(written_fields.length())
+        for written_field, elem_type in written_fields.zip(elements) {
+          if written_field.syntax is Field(inner) {
+            let expected_elem = elem_type.copy()
+            let elem_needs_view = needs_read_through_view(program, env, is_viewed, elem_type)
+            let elem_is_viewed = elem_needs_view || expected_elem is View(_)
+            let elem_context = if elem_needs_view || (elem_is_viewed && context.mode is Mut) {
+              context with (
+                mode: language.Mode.Read,
+                view_origin: if context.view_origin is None { Some(inner.id) } else { context.view_origin },
+              )
+            } else {
+              context
+            }
+            mut checked_elements.push(
+              check_pattern(program, env, mut store, mut tables, mut queue, mut state, written: inner, expected_type: expected_elem, context: elem_context),
+            )
+          }
+        }
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Tuple(elements: own checked_elements))
+      }
+      let Declared(definition, arguments) = unwrapped else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.NotARecordPattern(
+            origin: written.id,
+            type_value: store.show_type(unwrapped),
+          ),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let Some(type_interface) = interface.find_type_interface(program.interface_table, definition) else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.NotARecordPattern(
+            origin: written.id,
+            type_value: store.show_type(unwrapped),
+          ),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let Record(kind, ..) = type_interface.shape else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.NotARecordPattern(
+            origin: written.id,
+            type_value: store.show_type(unwrapped),
+          ),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      if type_interface.is_opaque
+        && program.declaration_table.locate_package(definition) != env.declaration.module_path.package
+      {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.OpaquePattern(origin: written.id, type_value: unwrapped.copy()),
+        )
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let Some(declared_fields) = types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments) else {
+        return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+      }
+      let is_tuple_type = kind is Tuple
+      let field_patterns = check_field_patterns(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        pattern_id: written.id,
+        owner: inference_diagnostics.Owner.TypeNamed(type_value: unwrapped.copy()),
+        is_tuple_type,
+        declared_fields,
+        written_fields,
+        is_viewed,
+        context: if resolved_expected is Mut(_) { context with (mode: language.Mode.Mut, view_origin: None) } else { context },
+      )
+      core.Pattern(
+        origin,
+        pattern_type: resolved_expected.copy(),
+        kind: core.PatternKind.Record(fields: own field_patterns),
+      )
+    }
+    Tuple(patterns) => {
+      let is_viewed = resolved_expected is View(_)
+      let unwrapped = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(resolved_expected))
+      if unwrapped is Variable(_) {
+        var elem_types: List[types.Type] = List.with_capacity(patterns.length())
+        for sub in patterns {
+          mut elem_types.push(
+            mut store.fresh_type_var(sub.id, local: None, in_specification: context.in_specification, is_lambda_parameter: false),
+          )
+        }
+        let tuple_type = types.Type.AnonymousTuple(elements: elem_types.copy())
+        let _ = unify_types(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables.diagnostics,
+          origin: written.id,
+          context: UnifyContext.Standard,
+          expected: unwrapped,
+          actual: tuple_type,
+          in_specification: context.in_specification,
+        )
+        var checked_elements: List[core.Pattern] = List.with_capacity(patterns.length())
+        for sub, elem_type in patterns.zip(elem_types) {
+          mut checked_elements.push(
+            check_pattern(program, env, mut store, mut tables, mut queue, mut state, written: sub, expected_type: elem_type, context),
+          )
+        }
+        return core.Pattern(
+          origin,
+          pattern_type: resolved_expected.copy(),
+          kind: core.PatternKind.Tuple(elements: own checked_elements),
+        )
+      }
+      match unwrapped {
+        AnonymousTuple(elements) => {
+          if elements.length() != patterns.length() {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.AnonymousTuplePatternArity(
+                origin: written.id,
+                type_value: unwrapped.copy(),
+                expected: elements.length(),
+                actual: patterns.length(),
+              ),
+            )
+            return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+          }
+          var checked_elements: List[core.Pattern] = List.with_capacity(patterns.length())
+          for sub, elem_type in patterns.zip(elements) {
+            let expected_elem = elem_type.copy()
+            let elem_needs_view = needs_read_through_view(program, env, is_viewed, elem_type)
+            let elem_is_viewed = elem_needs_view || expected_elem is View(_)
+            let elem_context = if elem_needs_view || (elem_is_viewed && context.mode is Mut) {
+              context with (
+                mode: language.Mode.Read,
+                view_origin: if context.view_origin is None { Some(sub.id) } else { context.view_origin },
+              )
+            } else {
+              context
+            }
+            mut checked_elements.push(
+              check_pattern(program, env, mut store, mut tables, mut queue, mut state, written: sub, expected_type: expected_elem, context: elem_context),
+            )
+          }
+          core.Pattern(
+            origin,
+            pattern_type: resolved_expected.copy(),
+            kind: core.PatternKind.Tuple(elements: own checked_elements),
+          )
+        }
+        Declared(definition, arguments) => {
+          let Some(type_interface) = interface.find_type_interface(program.interface_table, definition) else {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NotATupleTypePattern(
+                origin: written.id,
+                type_value: store.show_type(unwrapped),
+              ),
+            )
+            return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+          }
+          match type_interface.shape {
+            Record(kind: Tuple, ..) => {
+              if type_interface.is_opaque
+                && program.declaration_table.locate_package(definition) != env.declaration.module_path.package
+              {
+                mut tables.report(
+                  inference_diagnostics.InferenceDiagnostic.OpaquePattern(origin: written.id, type_value: unwrapped.copy()),
+                )
+                return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+              }
+              let Some(declared_fields) = types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments) else {
+                return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+              }
+              var runtime_fields: List[(UInt64, types.Field)] = []
+              for idx, field in declared_fields.enumerate() {
+                if !field.is_proof {
+                  mut runtime_fields.push((idx, field.copy()))
+                }
+              }
+              if runtime_fields.length() != patterns.length() {
+                let field_names = runtime_fields.map(fn((_, field)) { field.field_name.copy() })
+                mut tables.report(
+                  inference_diagnostics.InferenceDiagnostic.TuplePatternArity(
+                    origin: written.id,
+                    type_value: unwrapped.copy(),
+                    fields: own field_names,
+                    supplied: patterns.length(),
+                  ),
+                )
+                return core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+              }
+              var field_patterns: List[core.FieldPattern] = List.with_capacity(patterns.length())
+              var reported_out_of_order = false
+              for sub, (field_idx, field) in patterns.zip(runtime_fields) {
+                if !reported_out_of_order && sub.syntax is Binding(binding_name) {
+                  let text = binding_name.syntax.text
+                  if text != field.field_name && runtime_fields.any(fn((_, other)) { other.field_name == text }) {
+                    reported_out_of_order = true
+                    mut tables.report(
+                      inference_diagnostics.InferenceDiagnostic.TuplePatternOutOfOrder(
+                        origin: binding_name.id,
+                        type_value: unwrapped.copy(),
+                        name: text.copy(),
+                        bound_field: field.field_name.copy(),
+                      ),
+                    )
+                  }
+                }
+                let expected_field = field.type.copy()
+                let field_needs_view = needs_read_through_view(program, env, is_viewed, field.type)
+                let field_is_viewed = field_needs_view || expected_field is View(_)
+                let field_context = if field_needs_view || (field_is_viewed && context.mode is Mut) {
+                  context with (
+                    mode: language.Mode.Read,
+                    view_origin: if context.view_origin is None { Some(sub.id) } else { context.view_origin },
+                  )
+                } else {
+                  context
+                }
+                let checked = check_pattern(
+                  program,
+                  env,
+                  mut store,
+                  mut tables,
+                  mut queue,
+                  mut state,
+                  written: sub,
+                  expected_type: expected_field,
+                  context: field_context,
+                )
+                mut field_patterns.push(
+                  core.FieldPattern(field: types.FieldIndex(field_idx), pattern: own checked, is_proof: false),
+                )
+              }
+              core.Pattern(
+                origin,
+                pattern_type: resolved_expected.copy(),
+                kind: core.PatternKind.Record(fields: own field_patterns),
+              )
+            }
+            Record(fields, ..) => {
+              let field_names = fields.filter_map(fn(field) {
+                if field.is_proof { None } else { Some(field.field_name.copy()) }
+              })
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.TuplePatternForRecord(
+                  origin: written.id,
+                  type_value: unwrapped.copy(),
+                  fields: own field_names,
+                  form: None,
+                ),
+              )
+              core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+            }
+            _ => {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.NotATupleTypePattern(
+                  origin: written.id,
+                  type_value: store.show_type(unwrapped),
+                ),
+              )
+              core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+            }
+          }
+        }
+        Hole | Never => core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+        _ => {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.NotATupleTypePattern(
+              origin: written.id,
+              type_value: store.show_type(unwrapped),
+            ),
+          )
+          core.Pattern(origin, pattern_type: resolved_expected.copy(), kind: core.PatternKind.Wildcard)
+        }
+      }
+    }
+    Alternatives(alternatives) => {
+      var checked: List[core.Pattern] = List.with_capacity(alternatives.length())
+      for alt in alternatives {
+        mut checked.push(
+          check_pattern(program, env, mut store, mut tables, mut queue, mut state, written: alt, expected_type: resolved_expected, context),
+        )
+      }
+      core.Pattern(
+        origin,
+        pattern_type: resolved_expected.copy(),
+        kind: core.PatternKind.Alternatives(patterns: own checked),
+      )
+    }
+  }
+}
