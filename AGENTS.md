@@ -128,6 +128,14 @@ the tools.
   inference. These tests load the standard library from disk, which needs
   `FileRead` and `Environment` granted to `packages`, and `probes` keeps
   that grant out of every other package.
+- **A probe asserts the behavior of a Strat program.** It checks the codes
+  of the program's diagnostics, the type of an expression, or the output of
+  a run, so it holds across every refactoring that preserves the language.
+  A test that reads core, MIR, the call graph, a solver query, or emitted C
+  is a unit test of the package that owns the structure. If it needs a
+  whole program, it is a test of `pipeline`, where
+  `check_and_lower_target` and `prepare_app_proof` check source text
+  against a stub of the standard library.
 - **A probe adds no file to the `standard` package.** A probe is a
   program in a package of its own that depends on the prebuilt standard
   library. A rule that only code in `standard` can reach, such as the
