@@ -1,0 +1,825 @@
+use standard.math
+use standard_library.well_known
+use support.language
+use support.path
+use support.source
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+internal type TraitObligation(
+  origin: source.NodeId,
+  subject: types.Type,
+  bound: types.TraitReference,
+  of_type: Option[types.Type],
+  impl_need: Option[inference_diagnostics.ImplNeed],
+  is_operator: Bool,
+  is_iteration: Bool,
+  suppress_diagnostic: Bool,
+)
+
+internal type UndeterminedCheck(
+  origin: source.NodeId,
+  type_value: types.Type,
+  kind: inference_diagnostics.Undetermined,
+)
+
+internal type ProofOnlyCheck(
+  origin: source.NodeId,
+  subject: inference_diagnostics.ProofOnlySubject,
+  type_value: types.Type,
+)
+
+internal type GoalSet(
+  trait_obligations: List[TraitObligation],
+  undetermined_checks: List[UndeterminedCheck],
+  proof_only_checks: List[ProofOnlyCheck],
+  diagnostics: List[inference_diagnostics.InferenceDiagnostic],
+)
+
+internal fn GoalSet.empty() -> GoalSet
+  cost time O(1)
+{
+  GoalSet(
+    trait_obligations: [],
+    undetermined_checks: [],
+    proof_only_checks: [],
+    diagnostics: [],
+  )
+}
+
+internal fn GoalSet.push_diagnostic(mut self, diagnostic: own inference_diagnostics.InferenceDiagnostic)
+  cost time O(1)
+{
+  mut self.diagnostics.push(own diagnostic)
+}
+
+internal fn GoalSet.require_trait(mut self, obligation: own TraitObligation)
+  cost time O(1)
+{
+  mut self.trait_obligations.push(own obligation)
+}
+
+internal fn GoalSet.require_determined(
+  mut self,
+  origin: source.NodeId,
+  type_value: types.Type,
+  kind: inference_diagnostics.Undetermined,
+) {
+  mut self.undetermined_checks.push(UndeterminedCheck(origin, type_value: type_value.copy(), kind))
+}
+
+internal fn GoalSet.require_runtime_type(
+  mut self,
+  origin: source.NodeId,
+  subject: inference_diagnostics.ProofOnlySubject,
+  type_value: types.Type,
+) {
+  mut self.proof_only_checks.push(ProofOnlyCheck(origin, subject, type_value: type_value.copy()))
+}
+
+internal fn make_shown(unifier: mut Unifier, type_value: types.Type) -> inference_diagnostics.Shown
+  uses Panic, RunForever
+{
+  let resolved = mut unifier.resolve_type_shallow(type_value)
+  match resolved {
+    Variable(id) => {
+      let root = mut unifier.find_type_root(id)
+      match unifier.type_kind[root] {
+        IntegerLiteral(_) => inference_diagnostics.Shown.SomeInteger
+        FloatLiteral(..) => inference_diagnostics.Shown.SomeFloat
+        General => inference_diagnostics.Shown.Exactly(type_value: resolved.copy())
+      }
+    }
+    _ => inference_diagnostics.Shown.Exactly(type_value: resolved.copy())
+  }
+}
+
+internal fn report_unify_mismatch(
+  unifier: mut Unifier,
+  goals: mut GoalSet,
+  origin: source.NodeId,
+  expected: types.Type,
+  actual: types.Type,
+  mismatch: UnifyMismatch,
+)
+  uses Panic, RunForever
+{
+  match mismatch.copy() {
+    Types(left, right) => {
+      let holds_view = types.strip_view(right) == left && right is View(_)
+      let expected_shown = make_shown(mut unifier, expected)
+      let actual_shown = make_shown(mut unifier, actual)
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.Mismatch(
+          origin,
+          mismatch: inference_diagnostics.Mismatch.Expected(
+            expected: own expected_shown,
+            actual: own actual_shown,
+            holds_view,
+          ),
+        ),
+      )
+    }
+    Integers(left, right) =>
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.Mismatch(
+          origin,
+          mismatch: inference_diagnostics.Mismatch.MismatchedIntegers(left: own left, right: own right),
+        ),
+      )
+    IntegerForFloat(wanted, literals) => {
+      let mapped = literals.map(fn(entry) {
+        let signed_val = if entry.is_negated { -entry.value } else { entry.value.copy() }
+        inference_diagnostics.IntegerLiteral(origin: entry.origin, value: own signed_val)
+      })
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.IntegerForFloat(
+          origin,
+          wanted: inference_diagnostics.Shown.Exactly(type_value: own wanted),
+          literals: own mapped,
+        ),
+      )
+    }
+    Capabilities(left, right) =>
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.CapabilityMismatch(origin, left: own left, right: own right),
+      )
+    Values => {
+      let expected_shown = make_shown(mut unifier, expected)
+      let actual_shown = make_shown(mut unifier, actual)
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.Mismatch(
+          origin,
+          mismatch: inference_diagnostics.Mismatch.Expected(
+            expected: own expected_shown,
+            actual: own actual_shown,
+            holds_view: false,
+          ),
+        ),
+      )
+    }
+  }
+}
+
+internal fn unify_expecting(
+  unifier: mut Unifier,
+  goals: mut GoalSet,
+  origin: source.NodeId,
+  expected: types.Type,
+  actual: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  match mut unifier.unify_types(expected, actual) {
+    Ok(_) => true
+    Err(mismatch) => {
+      report_unify_mismatch(mut unifier, mut goals, origin, expected, actual, mismatch)
+      false
+    }
+  }
+}
+
+fn is_narrower_union(
+  narrow_variants: List[names.DefinitionId],
+  wide_variants: List[names.DefinitionId],
+) -> Bool {
+  narrow_variants.all(fn(variant) { wide_variants.contains(variant) })
+}
+
+fn variant_union_conversion(
+  interface_table: interface.InterfaceTable,
+  unifier: mut Unifier,
+  actual: types.Type,
+  expected: types.Type,
+) -> Option[(core.Conversion, List[types.Argument], List[types.Argument])]
+  uses Panic, RunForever
+{
+  let resolved_actual = mut unifier.resolve_type_shallow(actual)
+  let resolved_expected = mut unifier.resolve_type_shallow(expected)
+  match resolved_actual, resolved_expected {
+    Declared(definition: actual_def, arguments: actual_args), Declared(definition: expected_def, arguments: expected_args) => {
+      if interface.find_refinement(interface_table, resolved_actual) is Some(record)
+        && record.parent == expected_def
+        && actual_args.length() == expected_args.length()
+      {
+        return Some((core.Conversion.Widen, actual_args.copy(), expected_args.copy()))
+      }
+      if interface.find_refinement(interface_table, resolved_expected) is Some(record)
+        && record.parent == actual_def
+        && actual_args.length() == expected_args.length()
+      {
+        return Some((core.Conversion.Refine(variant: Some(record.variant)), actual_args.copy(), expected_args.copy()))
+      }
+      None
+    }
+    Declared(definition: actual_def, arguments: actual_args), VariantUnion(definition: expected_def, arguments: expected_args, variants: expected_variants) => {
+      if interface.find_refinement(interface_table, resolved_actual) is Some(record)
+        && record.parent == expected_def
+        && actual_args.length() == expected_args.length()
+      {
+        let variant_def = match interface.find_type_interface(interface_table, expected_def) {
+          Some(ti) if ti.shape is Sum(variants) && record.variant.index < variants.length() =>
+            Some(variants[record.variant.index].definition)
+          _ => None
+        }
+        if variant_def is Some(vd) && expected_variants.contains(vd) {
+          return Some((core.Conversion.Widen, actual_args.copy(), expected_args.copy()))
+        }
+      }
+      if actual_def == expected_def && actual_args.length() == expected_args.length() {
+        return Some((core.Conversion.Refine(variant: None), actual_args.copy(), expected_args.copy()))
+      }
+      None
+    }
+    VariantUnion(definition: actual_def, arguments: actual_args, variants: actual_variants), Declared(definition: expected_def, arguments: expected_args) => {
+      if actual_def == expected_def && actual_args.length() == expected_args.length() {
+        return Some((core.Conversion.Widen, actual_args.copy(), expected_args.copy()))
+      }
+      if interface.find_refinement(interface_table, resolved_expected) is Some(record)
+        && record.parent == actual_def
+        && actual_args.length() == expected_args.length()
+      {
+        let variant_def = match interface.find_type_interface(interface_table, actual_def) {
+          Some(ti) if ti.shape is Sum(variants) && record.variant.index < variants.length() =>
+            Some(variants[record.variant.index].definition)
+          _ => None
+        }
+        if variant_def is Some(vd) && actual_variants.contains(vd) {
+          return Some((core.Conversion.Refine(variant: Some(record.variant)), actual_args.copy(), expected_args.copy()))
+        }
+      }
+      None
+    }
+    VariantUnion(definition: actual_def, arguments: actual_args, variants: actual_variants), VariantUnion(definition: expected_def, arguments: expected_args, variants: expected_variants) if actual_def == expected_def && actual_args.length() == expected_args.length() => {
+      if is_narrower_union(actual_variants, expected_variants) {
+        Some((core.Conversion.Widen, actual_args.copy(), expected_args.copy()))
+      } else if is_narrower_union(expected_variants, actual_variants) {
+        Some((core.Conversion.Refine(variant: None), actual_args.copy(), expected_args.copy()))
+      } else {
+        None
+      }
+    }
+    _, _ => None
+  }
+}
+
+fn wrap_conversion(
+  tables: mut TableBuilder,
+  conversion: core.Conversion,
+  expression: own core.Expression,
+  target_type: types.Type,
+) -> core.Expression
+  uses Panic
+{
+  let origin = expression.origin
+  core.Expression(
+    id: mut tables.allocate_id(),
+    origin,
+    expression_type: target_type.copy(),
+    kind: core.ExpressionKind.Convert(conversion, value: own expression),
+  )
+}
+
+internal fn is_place_like_expression(expression: core.Expression) -> Bool {
+  match expression.kind {
+    Use(_) => true
+    Convert(conversion: Widen | Refine(_), value) => is_place_like_expression(value)
+    _ => false
+  }
+}
+
+internal fn adapt_expression(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  restriction: RestrictionState,
+  expression: own core.Expression,
+  expected: types.Type,
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let actual = mut unifier.resolve_type_shallow(expression.expression_type)
+  let target = mut unifier.resolve_type_shallow(expected)
+  if actual == target || target is Hole || actual is Hole {
+    return expression
+  }
+  if actual is Never {
+    return expression
+  }
+  if restriction.is_formula() {
+    if target is Integer && types.is_integer_type(actual) {
+      return wrap_conversion(mut tables, core.Conversion.ToInteger, own expression, target)
+    }
+    if actual is Integer && types.is_integer_type(target) {
+      return wrap_conversion(mut tables, core.Conversion.FromInteger, own expression, target)
+    }
+  }
+  if variant_union_conversion(env.interface_table, mut unifier, actual, target) is Some((conversion, actual_args, expected_args)) {
+    for left_arg, right_arg in actual_args.zip(expected_args) {
+      if mut unifier.unify_arguments(left_arg, right_arg) is Err(mismatch) {
+        report_unify_mismatch(mut unifier, mut goals, expression.origin.node(), expected: target, actual, mismatch)
+        return expression
+      }
+    }
+    return wrap_conversion(mut tables, conversion, own expression, target)
+  }
+  if interface.refinement_base(env.interface_table, actual) is Some(base) {
+    let widened = wrap_conversion(mut tables, core.Conversion.Widen, own expression, base)
+    return adapt_expression(env, mut unifier, mut tables, mut goals, restriction, own widened, target)
+  }
+  if interface.refinement_base(env.interface_table, target) is Some(base) {
+    let inner_adapted = adapt_expression(env, mut unifier, mut tables, mut goals, restriction, own expression, base)
+    return wrap_conversion(mut tables, core.Conversion.Refine(variant: None), own inner_adapted, target)
+  }
+  if target is View(inner) && !(actual is View(_)) {
+    let viewed_inner = adapt_expression(env, mut unifier, mut tables, mut goals, restriction, own expression, inner)
+    return wrap_conversion(mut tables, core.Conversion.ToView, own viewed_inner, target)
+  }
+  let normalized_target_view = interface.normalize_view(env.interface_table, env.bounds, actual)
+  if !(actual is View(_)) && normalized_target_view == target && actual != target {
+    return wrap_conversion(mut tables, core.Conversion.ToView, own expression, target)
+  }
+  let _ = unify_expecting(mut unifier, mut goals, expression.origin.node(), expected: target, actual)
+  expression
+}
+
+internal fn adapt_operand(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  restriction: RestrictionState,
+  operand: own core.Operand,
+  mode: language.Mode,
+  expected: types.Type,
+) -> core.Operand
+  uses Panic, RunForever
+{
+  let target = mut unifier.resolve_type_shallow(expected)
+  match own operand {
+    Place(place) => {
+      let actual = mut unifier.resolve_type_shallow(place.value_type())
+      if actual == target || target is Hole || actual is Hole {
+        return core.Operand.Place(own place)
+      }
+      if mode is Mut {
+        let _ = unify_expecting(mut unifier, mut goals, place.origin().node(), expected: target, actual)
+        return core.Operand.Place(own place)
+      }
+      let use_expr = core.Expression(
+        id: mut tables.allocate_id(),
+        origin: place.origin(),
+        expression_type: actual.copy(),
+        kind: core.ExpressionKind.Use(own place),
+      )
+      let adapted = adapt_expression(env, mut unifier, mut tables, mut goals, restriction, own use_expr, target)
+      match own adapted.kind {
+        Use(unwrapped_place) if !(mode is Own) => core.Operand.Place(own unwrapped_place)
+        kind => core.Operand.Value(
+          expression: core.Expression(
+            id: adapted.id,
+            origin: adapted.origin,
+            expression_type: own adapted.expression_type,
+            kind: own kind,
+          ),
+        )
+      }
+    }
+    Value(expression) => {
+      let adapted = adapt_expression(env, mut unifier, mut tables, mut goals, restriction, own expression, target)
+      core.Operand.Value(expression: own adapted)
+    }
+  }
+}
+
+internal fn operand_from_expression(
+  tables: mut TableBuilder,
+  expression: own core.Expression,
+  mode: language.Mode,
+) -> core.Operand {
+  if !(mode is Own) && expression.kind is Use(place) {
+    core.Operand.Place(place: place.copy())
+  } else {
+    core.Operand.Value(expression: own expression)
+  }
+}
+
+internal type GoalStep =
+  | Solved
+  | Pending
+  | Failed
+
+internal fn try_solve_trait_obligation(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  obligation: TraitObligation,
+  made_progress: mut Bool,
+) -> GoalStep
+  uses Panic, RunForever
+{
+  var zonker = Zonker.create(env.interface_table, env.bounds, own unifier)
+  let subject = mut zonker.zonk_type(obligation.subject)
+  let bound = mut zonker.zonk_trait(obligation.bound)
+  unifier = own zonker.unifier
+  let solution = interface.find_evidence_in_scope(
+    scope: interface.EvidenceScope.Scoped(env.lookup),
+    evidence_inputs: mut tables.evidence_inputs,
+    table: env.interface_table,
+    bounds: env.bounds,
+    type_value: subject,
+    wanted: bound,
+    checks_conditions: true,
+    excluded_impl: None,
+  )
+  match own solution {
+    Some(BuiltIn) => GoalStep.Solved
+    Some(Accepted(_)) => GoalStep.Pending
+    Some(Evidence(evidence)) => {
+      let resolved_bound = interface.resolve_trait_from_evidence(
+        env.interface_table,
+        env.bounds,
+        self_type: subject,
+        wanted: bound,
+        evidence,
+      )
+      for left_arg, right_arg in bound.trait_arguments.zip(resolved_bound.trait_arguments) {
+        let before = mut unifier.resolve_argument_equal(left_arg, right_arg)
+        if !before {
+          let _ = mut unifier.unify_arguments(left_arg, right_arg)
+          made_progress = true
+        }
+      }
+      GoalStep.Solved
+    }
+    None => {
+      if types.contains_unsolved(subject) || bound.trait_arguments.any(fn(arg) {
+        arg is Type(child) && types.contains_unsolved(child)
+      }) {
+        GoalStep.Pending
+      } else {
+        GoalStep.Failed
+      }
+    }
+  }
+}
+
+fn Unifier.resolve_argument_equal(mut self, left: types.Argument, right: types.Argument) -> Bool
+  uses Panic, RunForever
+{
+  match left, right {
+    Type(l), Type(r) => mut self.resolve_type_shallow(l) == mut self.resolve_type_shallow(r)
+    Value(l), Value(r) => mut self.resolve_value_shallow(l) == mut self.resolve_value_shallow(r)
+    Capability(l), Capability(r) => mut self.resolve_cap_shallow(l) == mut self.resolve_cap_shallow(r)
+    _, _ => false
+  }
+}
+
+fn emit_trait_failure(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  goals: mut GoalSet,
+  obligation: TraitObligation,
+)
+  uses Panic, RunForever
+{
+  if obligation.suppress_diagnostic {
+    return
+  }
+  var zonker = Zonker.create(env.interface_table, env.bounds, own unifier)
+  let subject = mut zonker.zonk_type(obligation.subject)
+  let bound = mut zonker.zonk_trait(obligation.bound)
+  let of_type = match obligation.of_type {
+    Some(type_value) => Some(mut zonker.zonk_type(type_value))
+    None => None
+  }
+  let impl_need = match obligation.impl_need {
+    Some(need) => Some(
+      inference_diagnostics.ImplNeed(
+        needing: mut zonker.zonk_type(need.needing),
+        condition: mut zonker.zonk_trait(need.condition),
+      ),
+    )
+    None => None
+  }
+  unifier = own zonker.unifier
+  if obligation.is_operator {
+    mut goals.push_diagnostic(
+      inference_diagnostics.InferenceDiagnostic.OperatorNotImplemented(
+        origin: obligation.origin,
+        subject: own subject,
+        trait_reference: own bound,
+        impl_need: own impl_need,
+      ),
+    )
+  } else if obligation.is_iteration {
+    mut goals.push_diagnostic(
+      inference_diagnostics.InferenceDiagnostic.NotImplemented(
+        origin: obligation.origin,
+        subject: own subject,
+        trait_reference: own bound,
+        is_iteration: true,
+        impl_need: own impl_need,
+      ),
+    )
+  } else {
+    let missing_import = env.lookup.find_missing_trait_import(
+      env.interface_table,
+      env.bounds,
+      subject,
+      wanted: bound,
+    )
+    let unmet = match own missing_import {
+      Some(module_path) => inference_diagnostics.UnmetBound.TraitNotInScope(own module_path)
+      None => if subject is View(_) {
+        inference_diagnostics.UnmetBound.DoesNotHoldForView
+      } else {
+        inference_diagnostics.UnmetBound.DoesNotHold
+      }
+    }
+    mut goals.push_diagnostic(
+      inference_diagnostics.InferenceDiagnostic.Mismatch(
+        origin: obligation.origin,
+        mismatch: inference_diagnostics.Mismatch.UnsatisfiedBound(
+          of_type: own of_type,
+          subject: own subject,
+          bound: own bound,
+          unmet: own unmet,
+          impl_need: own impl_need,
+        ),
+      ),
+    )
+  }
+}
+
+fn check_literal_entries_against_type(
+  env: DefinitionEnv,
+  goals: mut GoalSet,
+  entries: List[IntegerLiteralEntry],
+  target_type: types.Type,
+)
+  uses Panic
+{
+  let stripped = types.strip_wrappers(target_type)
+  if stripped is Integer | Never | Hole {
+    return
+  }
+  if types.is_float_type(stripped) {
+    let mapped = entries.map(fn(entry) {
+      let signed_val = if entry.is_negated { -entry.value } else { entry.value.copy() }
+      inference_diagnostics.IntegerLiteral(origin: entry.origin, value: own signed_val)
+    })
+    if !entries.is_empty() {
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.IntegerForFloat(
+          origin: entries[0].origin,
+          wanted: inference_diagnostics.Shown.Exactly(type_value: target_type.copy()),
+          literals: own mapped,
+        ),
+      )
+    }
+    return
+  }
+  if types.find_integer_bits(stripped) is Some(bits) {
+    for entry in entries {
+      let signed_val = if entry.is_negated { -entry.value } else { entry.value.copy() }
+      if entry.is_negated && !bits.is_signed {
+        mut goals.push_diagnostic(
+          inference_diagnostics.InferenceDiagnostic.NegatedUnsigned(
+            origin: entry.origin,
+            excluded: inference_diagnostics.Shown.Exactly(type_value: target_type.copy()),
+            is_unsigned: true,
+          ),
+        )
+      } else if !bits.can_represent(signed_val) {
+        mut goals.push_diagnostic(
+          inference_diagnostics.InferenceDiagnostic.LiteralDoesNotFit(
+            origin: entry.origin,
+            number: own signed_val,
+            excluded: inference_diagnostics.Shown.Exactly(type_value: target_type.copy()),
+            low: bits.minimum(),
+            high: bits.maximum(),
+          ),
+        )
+      }
+    }
+    return
+  }
+  if stripped is GenericParameter(parameter) {
+    let bounds = env.bounds.list(parameter)
+    if types.find_bound_integer_implementors(bounds) is Some(allowed_builtins) {
+      for entry in entries {
+        let signed_val = if entry.is_negated { -entry.value } else { entry.value.copy() }
+        if entry.is_negated && allowed_builtins.any(fn(builtin) {
+          builtin.find_primitive() is Some(primitive) && types.find_primitive_integer_bits(primitive) is Some(bits) && !bits.is_signed
+        }) {
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.NegatedUnsigned(
+              origin: entry.origin,
+              excluded: inference_diagnostics.Shown.Exactly(type_value: target_type.copy()),
+              is_unsigned: false,
+            ),
+          )
+        } else {
+          let fits_all = allowed_builtins.all(fn(builtin) {
+            builtin.find_primitive() is Some(primitive)
+              && types.find_primitive_integer_bits(primitive) is Some(bits)
+              && bits.can_represent(signed_val)
+          })
+          if !fits_all {
+            var low = math.BigInteger.zero()
+            var high = math.BigInteger.zero()
+            var first = true
+            for builtin in allowed_builtins {
+              if builtin.find_primitive() is Some(primitive) && types.find_primitive_integer_bits(primitive) is Some(bits) {
+                if first {
+                  low = bits.minimum()
+                  high = bits.maximum()
+                  first = false
+                } else {
+                  low = low.copy().max(bits.minimum())
+                  high = high.copy().min(bits.maximum())
+                }
+              }
+            }
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.LiteralDoesNotFit(
+                origin: entry.origin,
+                number: own signed_val,
+                excluded: inference_diagnostics.Shown.Exactly(type_value: target_type.copy()),
+                low: own low,
+                high: own high,
+              ),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+fn default_numeric_variables(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  goals: mut GoalSet,
+)
+  uses Panic, RunForever
+{
+  let default_int = if env.is_specification {
+    types.Type.Integer
+  } else {
+    types.make_primitive(language.Primitive.Int64)
+  }
+  let default_float = types.make_primitive(language.Primitive.Float64)
+  var literal_checks: List[(List[IntegerLiteralEntry], types.Type)] = []
+  var float_checks: List[(source.NodeId, Float64, types.Type)] = []
+  for id in 0..unifier.type_parent.length() {
+    let root = mut unifier.find_type_root(id)
+    if root == id && unifier.type_solved[root] is None {
+      match unifier.type_kind[root] {
+        IntegerLiteral(_) => {
+          unifier.type_solved[root] = Some(default_int.copy())
+        }
+        FloatLiteral(..) => {
+          unifier.type_solved[root] = Some(default_float.copy())
+        }
+        General => {}
+      }
+    }
+    match unifier.type_kind[id].copy() {
+      IntegerLiteral(entries) => {
+        let resolved = mut unifier.resolve_type_shallow(types.Type.Variable(id))
+        mut literal_checks.push((own entries, own resolved))
+      }
+      FloatLiteral(origin, value) => {
+        let resolved = mut unifier.resolve_type_shallow(types.Type.Variable(id))
+        mut float_checks.push((origin, value, own resolved))
+      }
+      General => {}
+    }
+  }
+  for entries, resolved in own literal_checks {
+    check_literal_entries_against_type(env, mut goals, entries, resolved)
+  }
+  for origin, value, resolved in own float_checks {
+    if types.is_primitive(language.Primitive.Float32, resolved) {
+      let as_f32 = value.to_float32()
+      if value.is_finite() && !as_f32.is_finite() {
+        mut goals.push_diagnostic(
+          inference_diagnostics.InferenceDiagnostic.FloatTooLarge(
+            origin,
+            target: inference_diagnostics.Shown.Exactly(type_value: own resolved),
+          ),
+        )
+      }
+    }
+  }
+}
+
+internal fn solve_all_goals(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+)
+  uses Panic, RunForever
+{
+  var pending = own goals.trait_obligations
+  goals.trait_obligations = []
+  while !pending.is_empty() {
+    var next_pending: List[TraitObligation] = []
+    var made_progress = false
+    for obligation in own pending {
+      match try_solve_trait_obligation(env, mut unifier, mut tables, obligation, mut made_progress) {
+        Solved => {}
+        Pending => mut next_pending.push(own obligation)
+        Failed => emit_trait_failure(env, mut unifier, mut goals, obligation)
+      }
+    }
+    pending = own next_pending
+    if !made_progress {
+      break
+    }
+  }
+  default_numeric_variables(env, mut unifier, mut goals)
+  while !pending.is_empty() {
+    var next_pending: List[TraitObligation] = []
+    var made_progress = false
+    for obligation in own pending {
+      match try_solve_trait_obligation(env, mut unifier, mut tables, obligation, mut made_progress) {
+        Solved => {}
+        Pending => mut next_pending.push(own obligation)
+        Failed => emit_trait_failure(env, mut unifier, mut goals, obligation)
+      }
+    }
+    pending = own next_pending
+    if !made_progress {
+      break
+    }
+  }
+  for remaining in own pending {
+    var zonker = Zonker.create(env.interface_table, env.bounds, own unifier)
+    let subject = mut zonker.zonk_type(remaining.subject)
+    let bound = mut zonker.zonk_trait(remaining.bound)
+    unifier = own zonker.unifier
+    if subject is Variable(_) {
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.TypesUndetermined(origin: remaining.origin),
+      )
+    } else if bound.trait_arguments.any(fn(arg) {
+      arg is Type(child) && types.contains_unsolved(child)
+    }) {
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.TraitArgumentsUndetermined(
+          origin: remaining.origin,
+          trait_definition: bound.trait_definition,
+        ),
+      )
+    } else {
+      emit_trait_failure(env, mut unifier, mut goals, remaining)
+    }
+  }
+}
+
+internal fn run_post_zonk_checks(
+  env: DefinitionEnv,
+  zonker: mut Zonker,
+  goals: mut GoalSet,
+)
+  uses Panic, RunForever
+{
+  let undetermined_checks = own goals.undetermined_checks
+  goals.undetermined_checks = []
+  for check in own undetermined_checks {
+    let resolved = mut zonker.zonk_type(check.type_value)
+    if types.contains_unsolved(resolved) {
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.Undetermined(
+          origin: check.origin,
+          undetermined: check.kind,
+        ),
+      )
+    }
+  }
+  if !env.is_specification {
+    let proof_checks = own goals.proof_only_checks
+    goals.proof_only_checks = []
+    for check in own proof_checks {
+      let resolved = mut zonker.zonk_type(check.type_value)
+      if types.find_proof_only_type(resolved) is Some(spec_type) {
+        mut goals.push_diagnostic(
+          inference_diagnostics.InferenceDiagnostic.ProofOnlyType(
+            origin: check.origin,
+            subject: check.subject,
+            type_value: own resolved,
+            specification_type: own spec_type,
+          ),
+        )
+      }
+    }
+  }
+}

@@ -1,0 +1,860 @@
+use standard_library.well_known
+use support.language
+use support.path
+use support.source
+use syntax
+use type_checker.core
+use type_checker.core_walk
+use type_checker.elaborator
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+fn find_signature_parameter_nodes(
+  definition: syntax.Node[syntax.Definition],
+) -> List[syntax.Node[syntax.Parameter]] {
+  match definition.syntax {
+    Function(definition: fn_def, ..) => fn_def.signature.parameters.copy()
+    MethodDeclaration(signature) => signature.parameters.copy()
+    Theorem(parameters, ..) => parameters.copy()
+    _ => []
+  }
+}
+
+fn find_signature_clauses(
+  definition: syntax.Node[syntax.Definition],
+) -> List[syntax.Node[syntax.Clause]] {
+  match definition.syntax {
+    Function(definition: fn_def, ..) => fn_def.signature.clauses.copy()
+    MethodDeclaration(signature) => signature.clauses.copy()
+    Theorem(clauses, ..) => clauses.copy()
+    _ => []
+  }
+}
+
+fn check_function_contract(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  scope: mut LocalScope,
+  clauses: List[syntax.Node[syntax.Clause]],
+  transparent_body: Option[core.Origin],
+) -> core.Contract
+  uses Panic, RunForever
+{
+  let bool_ty = types.bool_type()
+  let int_ty = types.Type.Integer
+  var conditional_uses: List[core.ConditionalUse] = []
+  var preconditions: List[core.Conditional[core.Condition]] = []
+  var postconditions: List[core.Conditional[core.Expression]] = []
+  var decreases: List[core.Conditional[core.Expression]] = []
+  var costs: List[core.Conditional[core.Cost]] = []
+  for clause in clauses {
+    let exclusions = env.written_exclusions.get(clause.id).map(fn(entries) { entries.copy() }).unwrap_or([])
+    match clause.syntax {
+      Uses(entries) => {
+        for entry in entries {
+          if !entry.unless_values.is_empty() {
+            let cap_id = match env.resolved.find_target(
+              match entry.capability.syntax {
+                CapabilityPath(pt) => pt.syntax.path.last().copy()
+                GenericCapability(n) => n.copy()
+              },
+            ) {
+              Some(Definition(definition, ..)) => types.make_capability(definition)
+              Some(CapabilityParameter(param)) => types.Capability.CapabilityParameter(param)
+              _ => types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic)
+            }
+            let mark = scope.mark()
+            scope.restriction = RestrictionState.Restricted(inference_diagnostics.Restriction.Specification)
+            var unless_exprs: List[core.Expression] = List.with_capacity(entry.unless_values.length())
+            for cond_expr in entry.unless_values {
+              let checked = check_condition_expression(env, mut unifier, mut tables, mut goals, mut scope, expr: cond_expr)
+              mut unless_exprs.push(adapt_expression(env, mut unifier, mut tables, mut goals, scope.restriction, own checked, bool_ty))
+            }
+            mut scope.restore(own mark)
+            mut conditional_uses.push(core.ConditionalUse(capability: cap_id, unless: own unless_exprs))
+          }
+        }
+      }
+      Requires(value: val, ..) => {
+        let mark = scope.mark()
+        scope.restriction = RestrictionState.Restricted(inference_diagnostics.Restriction.Specification)
+        let checked = check_condition_expression(env, mut unifier, mut tables, mut goals, mut scope, expr: val)
+        let adapted = adapt_expression(env, mut unifier, mut tables, mut goals, scope.restriction, own checked, bool_ty)
+        mut scope.restore(own mark)
+        mut preconditions.push(
+          core.Conditional(
+            exclusions: exclusions.copy(),
+            clause: core.Condition(value: own adapted, is_executable: false),
+          ),
+        )
+      }
+      Ensures(value: val, ..) => {
+        let mark = scope.mark()
+        scope.restriction = RestrictionState.Restricted(inference_diagnostics.Restriction.Specification)
+        let checked = check_condition_expression(env, mut unifier, mut tables, mut goals, mut scope, expr: val)
+        let adapted = adapt_expression(env, mut unifier, mut tables, mut goals, scope.restriction, own checked, bool_ty)
+        mut scope.restore(own mark)
+        mut postconditions.push(
+          core.Conditional(exclusions: exclusions.copy(), clause: own adapted),
+        )
+      }
+      Decreases(measures, ..) => {
+        let mark = scope.mark()
+        scope.restriction = RestrictionState.Restricted(inference_diagnostics.Restriction.Specification)
+        for measure in measures {
+          let checked = check_expression_with_hint(env, mut unifier, mut tables, mut goals, mut scope, expr: measure, expected: Some(int_ty.copy()))
+          let m_ty = mut unifier.resolve_type_shallow(checked.expression_type)
+          if !(m_ty is Variable(_) | Hole | Integer || types.is_integer_type(m_ty)) {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.NotAnInteger(
+                origin: measure.id,
+                subject: inference_diagnostics.IntegerSubject.DecreasesMeasure,
+                excluded: make_shown(mut unifier, m_ty),
+              ),
+            )
+          }
+          let adapted = adapt_expression(env, mut unifier, mut tables, mut goals, scope.restriction, own checked, int_ty)
+          mut decreases.push(
+            core.Conditional(exclusions: exclusions.copy(), clause: own adapted),
+          )
+        }
+        mut scope.restore(own mark)
+      }
+      Cost(cost: cost_clause, ..) => {
+        let bound = check_cost_bound(env, mut unifier, mut tables, mut goals, mut scope, cost_clause, is_loop_cost: false)
+        let resource = match cost_clause.resource {
+          Metric(metric) => core.Resource.Metric(metric)
+          Calls(target) => match target {
+            CallParameter(name) => match env.resolved.find_target(name) {
+              Some(Local(local_id)) => match scope.find_local(local_id) {
+                Some(entry) => core.Resource.Calls(
+                  target: core.CallsTarget.FunctionParameter(local: entry.local.copy()),
+                )
+                None => core.Resource.Metric(language.Metric.Time)
+              }
+              _ => core.Resource.Metric(language.Metric.Time)
+            }
+            CallCapability(path_type) => match env.resolved.find_target(path_type.syntax.path.last()) {
+              Some(Definition(kind: Capability, definition)) => core.Resource.Calls(
+                target: core.CallsTarget.Capability(capability: definition),
+              )
+              _ => core.Resource.Metric(language.Metric.Time)
+            }
+            CallMethod(path_type, name) => match env.resolved.find_target(path_type.syntax.path.last()) {
+              Some(Definition(kind: Capability, definition)) => {
+                let method_id = env.member_table.find_method(definition, name.syntax.text).unwrap_or(definition)
+                core.Resource.Calls(
+                  target: core.CallsTarget.CapabilityMethod(capability: definition, method: method_id),
+                )
+              }
+              _ => core.Resource.Metric(language.Metric.Time)
+            }
+          }
+        }
+        mut costs.push(
+          core.Conditional(
+            exclusions: exclusions.copy(),
+            clause: core.Cost(
+              origin: core.Origin.Written(node_id: clause.id),
+              is_amortized: cost_clause.is_amortized,
+              is_expected: cost_clause.is_expected,
+              resource: own resource,
+              bound: own bound,
+            ),
+          ),
+        )
+      }
+      Uses(..) | Modifies(..) | Views(..) => {}
+    }
+  }
+  core.Contract(
+    conditional_uses: own conditional_uses,
+    preconditions: own preconditions,
+    postconditions: own postconditions,
+    decreases: own decreases,
+    costs: own costs,
+    transparent_body,
+  )
+}
+
+fn bind_signature_parameters(
+  env: DefinitionEnv,
+  tables: mut TableBuilder,
+  scope: mut LocalScope,
+  signature: types.Signature,
+  param_nodes: List[syntax.Node[syntax.Parameter]],
+) -> List[core.Parameter]
+  uses Panic
+{
+  var core_params: List[core.Parameter] = []
+  var value_param_idx: UInt64 = 0
+  if signature.receiver is Some(recv) {
+    let self_origin = match param_nodes.first() {
+      Some(param_node) if param_node.syntax is SelfParameter(_) => param_node.id
+      _ => env.file_table.read_definition(env.definition_id).id
+    }
+    let self_entry = LocalEntry(
+      origin: self_origin,
+      local: core.Local.SelfLocal,
+      name: "self".copy(),
+      value_type: recv.type.copy(),
+      mode: recv.mode,
+      is_var: false,
+      is_proof: false,
+      is_parameter: true,
+      parameter_position: Some(0),
+      is_function_parameter: false,
+    )
+    scope.self_entry = Some(own self_entry)
+    mut core_params.push(
+      core.Parameter(
+        local: core.Local.SelfLocal,
+        mode: recv.mode,
+        type: recv.type.copy(),
+        callback_contract: None,
+      ),
+    )
+  }
+  for param_node in param_nodes {
+    match param_node.syntax {
+      SelfParameter(_) => {}
+      NamedParameter(name, ..) => {
+        if value_param_idx < signature.parameters.length() {
+          let param_info = signature.parameters[value_param_idx]
+          let local = core.Local.Declared(origin: name.id, name: name.syntax.text.copy())
+          let pos = if signature.receiver is Some(_) { value_param_idx + 1 } else { value_param_idx }
+          mut scope.insert_local(
+            name.id,
+            LocalEntry(
+              origin: name.id,
+              local: local.copy(),
+              name: name.syntax.text.copy(),
+              value_type: param_info.type.copy(),
+              mode: param_info.mode,
+              is_var: false,
+              is_proof: false,
+              is_parameter: true,
+              parameter_position: Some(pos),
+              is_function_parameter: param_info.type is Function(_),
+            ),
+          )
+          mut tables.record_local_type(name.id, param_info.type)
+          mut core_params.push(
+            core.Parameter(
+              local: own local,
+              mode: param_info.mode,
+              type: param_info.type.copy(),
+              callback_contract: None,
+            ),
+          )
+        }
+        value_param_idx += 1
+      }
+    }
+  }
+  core_params
+}
+
+fn zonk_arguments(zonker: mut Zonker, arguments: List[types.Argument]) -> List[types.Argument]
+  uses Panic, RunForever
+{
+  var zonked: List[types.Argument] = List.with_capacity(arguments.length())
+  for arg in arguments {
+    mut zonked.push(mut zonker.zonk_argument(arg))
+  }
+  zonked
+}
+
+fn zonk_published_tables(tables: mut TableBuilder, zonker: mut Zonker)
+  uses Panic, RunForever
+{
+  for idx in 0..tables.types.length() {
+    if tables.types[idx] is Some(type_value) {
+      tables.types[idx] = Some(mut zonker.zonk_type(type_value))
+    }
+  }
+  for idx in 0..tables.local_types.length() {
+    if tables.local_types[idx] is Some(type_value) {
+      tables.local_types[idx] = Some(mut zonker.zonk_type(type_value))
+    }
+  }
+  for idx in 0..tables.resolutions.length() {
+    if tables.resolutions[idx] is Some(res) {
+      let next_res: Resolution = match res.copy() {
+        Global(definition, instantiation) => Resolution.Global(
+          definition,
+          instantiation: zonk_arguments(mut zonker, instantiation),
+        )
+        TraitMethodValue(method_info) => Resolution.TraitMethodValue(
+          method_info: TraitMethod(
+            trait_reference: mut zonker.zonk_trait(method_info.trait_reference),
+            method: method_info.method,
+            self_type: mut zonker.zonk_type(method_info.self_type),
+            instantiation: zonk_arguments(mut zonker, method_info.instantiation),
+          ),
+        )
+        FieldAccess(receiver_type, field, is_proof) => Resolution.FieldAccess(
+          receiver_type: mut zonker.zonk_type(receiver_type),
+          field,
+          is_proof,
+        )
+        VariantValue(owner_type, variant) => Resolution.VariantValue(
+          owner_type: mut zonker.zonk_type(owner_type),
+          variant,
+        )
+        TypeName(value_type) => Resolution.TypeName(value_type: mut zonker.zonk_type(value_type))
+        other => other
+      }
+      tables.resolutions[idx] = Some(own next_res)
+    }
+  }
+}
+
+type ConstantSpaceCollector(
+  interface_table: view interface.InterfaceTable,
+  spaces: Map[names.DefinitionId, PatternSpace],
+)
+
+impl core_walk.Visitor for ConstantSpaceCollector {
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    match pattern.kind {
+      Literal(NamedConstant(constant)) | EqualTo(value: NamedConstant(constant), ..) => {
+        if !self.spaces.contains(constant) {
+          if self.interface_table.find_constant_value(constant) is Known(val) {
+            mut self.spaces.insert(constant, integer_space(val))
+          }
+        }
+      }
+      Range(start, stop, ..) => {
+        if start is ConstantBound(constant) && !self.spaces.contains(constant) {
+          if self.interface_table.find_constant_value(constant) is Known(val) {
+            mut self.spaces.insert(constant, integer_space(val))
+          }
+        }
+        if stop is ConstantBound(constant) && !self.spaces.contains(constant) {
+          if self.interface_table.find_constant_value(constant) is Known(val) {
+            mut self.spaces.insert(constant, integer_space(val))
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+fn collect_pattern_constants(
+  interface_table: interface.InterfaceTable,
+  form: core.Definition,
+) -> Map[names.DefinitionId, PatternSpace]
+  uses Panic, RunForever
+{
+  var collector = ConstantSpaceCollector(interface_table, spaces: Map.with_capacity(4))
+  core_walk.walk_definition(mut collector, form)
+  collector.spaces
+}
+
+internal fn check_definition_body(
+  package_graph: names.PackageGraph,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  resolutions: resolve.ResolutionTable,
+  interface_table: interface.InterfaceTable,
+  definition_id: names.DefinitionId,
+) -> Result[Checked, List[inference_diagnostics.InferenceDiagnostic]]
+  uses Panic, RunForever
+{
+  let declaration = declaration_table.read_declaration(definition_id)
+  let resolved = resolutions.read_resolved(definition_id)
+  let file = file_table.read_file(declaration.file)
+  let node_count = resolved.names.length()
+  var tables = TableBuilder.create(node_count)
+  let Some(syntax_def) = file_table.find_definition(definition_id) else {
+    var empty_positions = source.Positions.create(base: 0)
+    let empty_id = mut empty_positions.allocate(source.make_zero_width(0))
+    let empty_form = core.Definition(
+      kind: core.DefinitionKind.Empty,
+      origin: core.Origin.Written(node_id: empty_id),
+    )
+    return Ok(
+      Checked(
+        evidence_inputs: interface.EvidenceInputs.default(),
+        form: own empty_form,
+        tables: own tables.finish(),
+        places_without_keyword: [],
+        mode_keywords: [],
+      ),
+    )
+  }
+  let lookup = interface.LookupScope.of_file(package_graph, file, declaration.test_only)
+  let scope_info = interface.read_scope(interface_table, definition_id)
+  let elaborated_body = match elaborator.elaborate_body(
+    interface_table,
+    declaration_table,
+    resolved,
+    definition: syntax_def,
+    scope: scope_info,
+  ) {
+    Ok(eb) => eb
+    Err(iface_diags) => {
+      return Err(
+        iface_diags.map(fn(diag) {
+          inference_diagnostics.InferenceDiagnostic.Interface(interface_diagnostic: diag.copy())
+        }),
+      )
+    }
+  }
+  let bounds = interface.Bounds.of_known(scope_info.bounds)
+  let item_interface = interface_table.read_interface(definition_id)
+  let signature_opt: Option[types.Signature] = match item_interface {
+    FunctionInterface(sig) | TheoremInterface(sig) | TestInterface(sig) | TestProvideInterface(signature: sig, ..) =>
+      Some(sig.copy())
+    _ => interface.find_signature(interface_table, definition_id).map(fn(sig) { sig.copy() })
+  }
+  let return_type = match signature_opt {
+    Some(sig) => sig.output.copy()
+    None => match item_interface {
+      ConstantInterface(ci) => ci.type.copy()
+      _ => types.unit_type()
+    }
+  }
+  var allowed_uses = match signature_opt {
+    Some(sig) => sig.uses.copy()
+    None => types.no_capabilities()
+  }
+  if item_interface is TestProvideInterface(provided, ..) {
+    var extra_caps: List[types.Capability] = []
+    for cap_def in provided {
+      mut extra_caps.push(types.make_capability(cap_def))
+    }
+    allowed_uses = types.union_capabilities(allowed_uses.copy(), types.make_capability_set(extra_caps))
+  }
+  let is_specification = interface.is_specification(item_interface)
+  let env = DefinitionEnv(
+    package_graph,
+    file_table,
+    declaration_table,
+    member_table,
+    resolutions,
+    interface_table,
+    resolved,
+    definition_id,
+    package: declaration.module_path.package.copy(),
+    module_path: declaration.module_path.copy(),
+    lookup: lookup.copy(),
+    self_type: scope_info.self_type.copy(),
+    bounds: bounds.copy(),
+    written_types: elaborated_body.written_types.copy(),
+    written_exclusions: elaborated_body.written_exclusions.copy(),
+    cost_operands: elaborated_body.cost_operands.copy(),
+    return_type: return_type.copy(),
+    allowed_uses: allowed_uses.copy(),
+    is_specification,
+    clause_parameters: [],
+  )
+  var unifier = Unifier.empty()
+  var goals = GoalSet.empty()
+  let initial_restriction = if is_specification {
+    RestrictionState.Restricted(inference_diagnostics.Restriction.Specification)
+  } else {
+    RestrictionState.Runtime
+  }
+  var scope = LocalScope.create(return_type, restriction: initial_restriction, available_uses: allowed_uses.copy())
+  let def_origin = core.Origin.Written(node_id: syntax_def.id)
+  var core_def = match syntax_def.syntax {
+    Function(definition: fn_def, ..) => {
+      let sig = signature_opt.copy().expect("function has signature")
+      let core_params = bind_signature_parameters(
+        env,
+        mut tables,
+        mut scope,
+        sig,
+        find_signature_parameter_nodes(syntax_def),
+      )
+      let transparent_origin = if fn_def.signature.is_transparent {
+        Some(core.Origin.Written(node_id: fn_def.body.id))
+      } else {
+        None
+      }
+      let contract = check_function_contract(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        find_signature_clauses(syntax_def),
+        transparent_origin,
+      )
+      let body_block, body_ty = check_block(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        block: fn_def.body,
+        expected: Some(sig.output.copy()),
+      )
+      let final_body = if !(sig.output == types.unit_type()) && body_block.value is None && !(mut unifier.resolve_type_shallow(body_ty) is Never) {
+        if fn_def.body.syntax.statements.is_empty() {
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.BodyEndsWithoutValue(
+              body: fn_def.body.id,
+              output: sig.output.copy(),
+            ),
+          )
+        } else {
+          let last_stmt = fn_def.body.syntax.statements[fn_def.body.syntax.statements.length() - 1]
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.LastStatementWithoutValue(
+              statement: last_stmt.id,
+              output: sig.output.copy(),
+            ),
+          )
+        }
+        body_block
+      } else if body_block.value is Some(tail_val) {
+        let adapted_tail = adapt_expression(
+          env,
+          mut unifier,
+          mut tables,
+          mut goals,
+          scope.restriction,
+          tail_val.copy(),
+          sig.output,
+        )
+        core.Block(statements: own body_block.statements, value: Some(own adapted_tail))
+      } else {
+        body_block
+      }
+      core.Definition(
+        kind: core.DefinitionKind.Function(
+          parameters: own core_params,
+          contract: own contract,
+          body: Some(own final_body),
+        ),
+        origin: def_origin,
+      )
+    }
+    MethodDeclaration(sig_syntax) => {
+      let sig = signature_opt.copy().expect("method declaration has signature")
+      let core_params = bind_signature_parameters(
+        env,
+        mut tables,
+        mut scope,
+        sig,
+        find_signature_parameter_nodes(syntax_def),
+      )
+      let contract = check_function_contract(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        sig_syntax.clauses,
+        transparent_body: None,
+      )
+      core.Definition(
+        kind: core.DefinitionKind.Function(
+          parameters: own core_params,
+          contract: own contract,
+          body: None,
+        ),
+        origin: def_origin,
+      )
+    }
+    Theorem(clauses, body, ..) => {
+      let sig = signature_opt.copy().expect("theorem has signature")
+      let core_params = bind_signature_parameters(
+        env,
+        mut tables,
+        mut scope,
+        sig,
+        find_signature_parameter_nodes(syntax_def),
+      )
+      let contract = check_function_contract(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        clauses,
+        transparent_body: None,
+      )
+      let body_block, _ = check_block(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        block: body,
+        expected: Some(types.unit_type()),
+      )
+      core.Definition(
+        kind: core.DefinitionKind.Function(
+          parameters: own core_params,
+          contract: own contract,
+          body: Some(own body_block),
+        ),
+        origin: def_origin,
+      )
+    }
+    Test(body, ..) => {
+      let body_block, _ = check_block(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        block: body,
+        expected: Some(types.unit_type()),
+      )
+      core.Definition(
+        kind: core.DefinitionKind.Test(body: Some(own body_block)),
+        origin: def_origin,
+      )
+    }
+    TestProvide(runner, body, ..) => {
+      let sig = signature_opt.copy().expect("test provide has signature")
+      if !sig.parameters.is_empty() {
+        let runner_ty = sig.parameters[0].type.copy()
+        let runner_local = core.Local.Declared(origin: runner.id, name: runner.syntax.text.copy())
+        mut scope.insert_local(
+          runner.id,
+          LocalEntry(
+            origin: runner.id,
+            local: own runner_local,
+            name: runner.syntax.text.copy(),
+            value_type: runner_ty.copy(),
+            mode: sig.parameters[0].mode,
+            is_var: false,
+            is_proof: false,
+            is_parameter: true,
+            parameter_position: Some(0),
+            is_function_parameter: true,
+          ),
+        )
+        mut tables.record_local_type(runner.id, runner_ty)
+      }
+      let body_block, _ = check_block(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        block: body,
+        expected: Some(types.unit_type()),
+      )
+      core.Definition(
+        kind: core.DefinitionKind.Test(body: Some(own body_block)),
+        origin: def_origin,
+      )
+    }
+    Constant(value, ..) => {
+      scope.restriction = RestrictionState.Restricted(inference_diagnostics.Restriction.ConstantExpression)
+      let checked_val = check_expression_with_hint(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        mut scope,
+        expr: value,
+        expected: Some(return_type.copy()),
+      )
+      let adapted_val = adapt_expression(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        scope.restriction,
+        own checked_val,
+        return_type,
+      )
+      core.Definition(
+        kind: core.DefinitionKind.Constant(value: Some(own adapted_val)),
+        origin: def_origin,
+      )
+    }
+    TypeDefinition(clauses, ..) => {
+      let bool_ty = types.bool_type()
+      let int_ty = types.Type.Integer
+      var invariants: List[core.Condition] = []
+      var potential: Option[core.Expression] = None
+      for clause in clauses {
+        match clause.syntax {
+          TypeInvariant(val) => {
+            let checked = check_condition_expression(env, mut unifier, mut tables, mut goals, mut scope, expr: val)
+            let adapted = adapt_expression(env, mut unifier, mut tables, mut goals, scope.restriction, own checked, bool_ty)
+            mut invariants.push(core.Condition(value: own adapted, is_executable: true))
+          }
+          Potential(val) => {
+            let checked = check_expression_with_hint(env, mut unifier, mut tables, mut goals, mut scope, expr: val, expected: Some(int_ty.copy()))
+            let p_ty = mut unifier.resolve_type_shallow(checked.expression_type)
+            if !(p_ty is Variable(_) | Hole | Integer || types.is_integer_type(p_ty)) {
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.NotAnInteger(
+                  origin: val.id,
+                  subject: inference_diagnostics.IntegerSubject.Potential,
+                  excluded: make_shown(mut unifier, p_ty),
+                ),
+              )
+            }
+            potential = Some(adapt_expression(env, mut unifier, mut tables, mut goals, scope.restriction, own checked, int_ty))
+          }
+          Derives(_) => {}
+        }
+      }
+      core.Definition(
+        kind: core.DefinitionKind.Type(invariants: own invariants, potential: own potential),
+        origin: def_origin,
+      )
+    }
+    Trait(members, ..) => {
+      let trait_iface = interface.read_trait_interface(interface_table, definition_id)
+      var core_laws: List[core.Law] = []
+      for member in members {
+        if member.syntax is Law(name, parameters, requires: premises, body) {
+          let law_mark = scope.mark()
+          var core_law_params: List[core.Parameter] = []
+          let iface_law_opt = trait_iface.laws.find(fn(trait_law) { trait_law.name == name.syntax.text })
+          for index, param in parameters.enumerate() {
+            if param.syntax is NamedParameter(name: param_name, ..) {
+              let param_ty = match iface_law_opt {
+                Some(il) if index < il.parameters.length() => il.parameters[index].type.copy()
+                _ => types.Type.Hole
+              }
+              let local = core.Local.Declared(origin: param_name.id, name: param_name.syntax.text.copy())
+              mut scope.insert_local(
+                param_name.id,
+                LocalEntry(
+                  origin: param_name.id,
+                  local: local.copy(),
+                  name: param_name.syntax.text.copy(),
+                  value_type: param_ty.copy(),
+                  mode: language.Mode.Read,
+                  is_var: false,
+                  is_proof: true,
+                  is_parameter: true,
+                  parameter_position: Some(index),
+                  is_function_parameter: false,
+                ),
+              )
+              mut tables.record_local_type(param_name.id, param_ty)
+              mut core_law_params.push(
+                core.Parameter(
+                  local: own local,
+                  mode: language.Mode.Read,
+                  type: own param_ty,
+                  callback_contract: None,
+                ),
+              )
+            }
+          }
+          let bool_ty = types.bool_type()
+          var core_pres: List[core.Expression] = List.with_capacity(premises.length())
+          for pre in premises {
+            let checked = check_condition_expression(env, mut unifier, mut tables, mut goals, mut scope, expr: pre)
+            mut core_pres.push(adapt_expression(env, mut unifier, mut tables, mut goals, scope.restriction, own checked, bool_ty))
+          }
+          let law_body, _ = check_block(env, mut unifier, mut tables, mut goals, mut scope, block: body, expected: Some(bool_ty.copy()))
+          mut scope.restore(own law_mark)
+          mut core_laws.push(
+            core.Law(
+              name: name.syntax.text.copy(),
+              parameters: own core_law_params,
+              preconditions: own core_pres,
+              body: own law_body,
+              origin: core.Origin.Written(node_id: member.id),
+            ),
+          )
+        }
+      }
+      core.Definition(
+        kind: core.DefinitionKind.Trait(laws: own core_laws),
+        origin: def_origin,
+      )
+    }
+    LawProof(law, body) => {
+      var core_law_params: List[core.Parameter] = []
+      if item_interface is LawProofInterface(trait: trait_ref, for_type, ..) {
+        let trait_iface = interface.read_trait_interface(interface_table, trait_ref.trait_definition)
+        let sub = types.make_trait_substitution(trait_iface.trait_generics, for_type, trait_ref)
+        if trait_iface.laws.find(fn(trait_law) { trait_law.name == law.syntax.text }) is Some(trait_law) {
+          for index, lp in trait_law.parameters.enumerate() {
+            let param_ty = types.substitute(sub, lp.type)
+            let local = core.Local.TraitParameter(index, name: lp.name.copy())
+            mut scope.law_parameters.push(
+              LocalEntry(
+                origin: law.id,
+                local: local.copy(),
+                name: lp.name.copy(),
+                value_type: param_ty.copy(),
+                mode: language.Mode.Read,
+                is_var: false,
+                is_proof: true,
+                is_parameter: true,
+                parameter_position: Some(index),
+                is_function_parameter: false,
+              ),
+            )
+            mut core_law_params.push(
+              core.Parameter(
+                local: own local,
+                mode: language.Mode.Read,
+                type: own param_ty,
+                callback_contract: None,
+              ),
+            )
+          }
+        }
+      }
+      let law_body, _ = check_block(env, mut unifier, mut tables, mut goals, mut scope, block: body, expected: Some(types.unit_type()))
+      core.Definition(
+        kind: core.DefinitionKind.LawProof(
+          parameters: own core_law_params,
+          body: Some(own law_body),
+        ),
+        origin: def_origin,
+      )
+    }
+    Impl(..) | CapabilityImpl(..) | Capability(..) => core.Definition(
+      kind: core.DefinitionKind.Empty,
+      origin: def_origin,
+    )
+  }
+  solve_all_goals(env, mut unifier, mut tables, mut goals)
+  var zonker = Zonker.create(interface_table, bounds, own unifier)
+  core.fold_types(mut zonker, mut core_def)
+  zonk_published_tables(mut tables, mut zonker)
+  run_post_zonk_checks(env, mut zonker, mut goals)
+  let app_diags = interface.check_body_applications(
+    lookup,
+    mut tables.evidence_inputs,
+    interface_table,
+    declaration_table,
+    member_table,
+    declaration,
+    bounds,
+    elaborated_body.applications,
+  )
+  for d in own app_diags {
+    mut goals.push_diagnostic(
+      inference_diagnostics.InferenceDiagnostic.Interface(interface_diagnostic: own d),
+    )
+  }
+  check_definition_capabilities(env, mut goals, core_def)
+  let constant_spaces = collect_pattern_constants(interface_table, core_def)
+  let exhaustiveness_diags = check_exhaustiveness(interface_table, constant_spaces, core_def)
+  for d in own exhaustiveness_diags {
+    mut goals.push_diagnostic(own d)
+  }
+  if !goals.diagnostics.is_empty() {
+    Err(own goals.diagnostics)
+  } else {
+    Ok(own tables.into_checked(own core_def))
+  }
+}

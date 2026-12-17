@@ -1,0 +1,1140 @@
+use standard.math
+use standard_library.well_known
+use support.diagnostic
+use support.language
+use support.number_literal
+use support.path
+use support.source
+use syntax
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+internal fn find_variants(
+  interface_table: interface.InterfaceTable,
+  definition: names.DefinitionId,
+  arguments: List[types.Argument],
+) -> Option[List[types.Variant]]
+  uses Panic
+{
+  let type_interface = interface.read_type_interface(interface_table, definition)
+  types.instantiate_variants(type_interface.shape, type_interface.type_generics, arguments)
+}
+
+internal fn find_fields(
+  interface_table: interface.InterfaceTable,
+  definition: names.DefinitionId,
+  arguments: List[types.Argument],
+) -> Option[List[types.Field]]
+  uses Panic
+{
+  let type_interface = interface.read_type_interface(interface_table, definition)
+  types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments)
+}
+
+internal type PatternCheckResult(
+  pattern: core.Pattern,
+  bound_names: List[source.NodeId],
+)
+
+internal type PatternContext(
+  mode: language.Mode,
+  is_var: Bool,
+  is_proof: Bool,
+)
+
+fn compute_bound_type(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  pattern_type: types.Type,
+  mode: language.Mode,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let resolved = mut unifier.resolve_type_shallow(pattern_type)
+  match mode {
+    Own | Mut => resolved
+    Read => interface.normalize_view(env.interface_table, env.bounds, resolved)
+  }
+}
+
+fn check_literal_pattern_value(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  origin: source.NodeId,
+  pattern_type: types.Type,
+  literal: syntax.Literal,
+) -> core.PatternConstant
+  uses Panic, RunForever
+{
+  let stripped = mut unifier.resolve_type_shallow(types.strip_wrappers(mut unifier.resolve_type_shallow(pattern_type)))
+  match literal {
+    LiteralTrue => {
+      let _ = unify_expecting(mut unifier, mut goals, origin, expected: types.bool_type(), actual: stripped)
+      core.PatternConstant.BooleanConstant(value: true)
+    }
+    LiteralFalse => {
+      let _ = unify_expecting(mut unifier, mut goals, origin, expected: types.bool_type(), actual: stripped)
+      core.PatternConstant.BooleanConstant(value: false)
+    }
+    LiteralInteger(written, is_negative) => {
+      let magnitude = number_literal.integer_value(written)
+      let number = if is_negative { -magnitude } else { magnitude.copy() }
+      match stripped {
+        Variable(id) => {
+          let root = mut unifier.find_type_root(id)
+          if unifier.type_kind[root] is IntegerLiteral(existing) {
+            var merged = existing.copy()
+            mut merged.push(IntegerLiteralEntry(origin, value: own magnitude, is_negated: is_negative))
+            unifier.type_kind[root] = VariableKind.IntegerLiteral(entries: own merged)
+          } else {
+            let int_var = mut unifier.fresh_integer_literal(origin, value: magnitude, is_negated: is_negative)
+            let _ = unify_expecting(mut unifier, mut goals, origin, expected: int_var, actual: stripped)
+          }
+        }
+        Integer => {}
+        Primitive(primitive) if types.find_primitive_integer_bits(primitive) is Some(bits) => {
+          if is_negative && !bits.is_signed {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.NegatedUnsigned(
+                origin,
+                excluded: inference_diagnostics.Shown.Exactly(type_value: stripped.copy()),
+                is_unsigned: true,
+              ),
+            )
+          } else if !bits.can_represent(number) {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.LiteralDoesNotFit(
+                origin,
+                number: number.copy(),
+                excluded: inference_diagnostics.Shown.Exactly(type_value: stripped.copy()),
+                low: bits.minimum(),
+                high: bits.maximum(),
+              ),
+            )
+          }
+        }
+        GenericParameter(_) => {
+          let int_var = mut unifier.fresh_integer_literal(origin, value: magnitude, is_negated: is_negative)
+          let _ = unify_expecting(mut unifier, mut goals, origin, expected: int_var, actual: stripped)
+        }
+        _ => mut goals.push_diagnostic(
+          inference_diagnostics.InferenceDiagnostic.IntegerPatternType(
+            origin,
+            excluded: make_shown(mut unifier, stripped),
+          ),
+        )
+      }
+      core.PatternConstant.IntegerConstant(value: own number)
+    }
+    LiteralString(string_literal) => {
+      if string_literal.syntax.tag is Some(tag_path) {
+        let last = tag_path.last()
+        match env.resolved.find_target(last) {
+          Some(Definition(kind: Type, definition)) => {
+            match names.find_builtin_type(definition) {
+              Some(builtin) if builtin is Character | UInt8 => {
+                let target_type = types.make_builtin_type(builtin, [])
+                let _ = unify_expecting(mut unifier, mut goals, origin, expected: target_type, actual: stripped)
+                if !string_literal.syntax.rest.is_empty() {
+                  mut goals.push_diagnostic(
+                    inference_diagnostics.InferenceDiagnostic.CharacterLiteral(origin, tag: builtin),
+                  )
+                  return core.PatternConstant.IntegerConstant(value: math.BigInteger.zero())
+                }
+                match builtin.find_scalar_literal(string_literal.syntax.first.syntax) {
+                  Some(code_point) =>
+                    return core.PatternConstant.IntegerConstant(value: math.BigInteger.from(code_point))
+                  None => {
+                    mut goals.push_diagnostic(
+                      inference_diagnostics.InferenceDiagnostic.CharacterLiteral(origin, tag: builtin),
+                    )
+                    return core.PatternConstant.IntegerConstant(value: math.BigInteger.zero())
+                  }
+                }
+              }
+              _ => {
+                mut goals.push_diagnostic(
+                  inference_diagnostics.InferenceDiagnostic.NotATag(
+                    origin,
+                    tag_type: types.make_declared(definition, []),
+                  ),
+                )
+              }
+            }
+          }
+          _ => mut goals.push_diagnostic(inference_diagnostics.InferenceDiagnostic.TagNotAType(origin))
+        }
+      }
+      let str_type = types.string_type()
+      if stripped is Variable(_) || stripped is Hole {
+        let _ = unify_expecting(mut unifier, mut goals, origin, expected: str_type, actual: stripped)
+      } else if stripped != str_type {
+        mut goals.push_diagnostic(
+          inference_diagnostics.InferenceDiagnostic.StringPatternType(origin, type_value: stripped.copy()),
+        )
+      }
+      core.PatternConstant.StringConstant(value: string_literal.syntax.first.syntax.copy())
+    }
+  }
+}
+
+fn resolve_constant_pattern(
+  env: DefinitionEnv,
+  goals: mut GoalSet,
+  origin: source.NodeId,
+  constant: syntax.Constant,
+) -> Option[(names.DefinitionId, types.Type)]
+  uses Panic
+{
+  match constant {
+    ModuleConstant(name, ..) => match env.resolved.find_target(name) {
+      Some(Definition(kind: Constant, definition)) =>
+        Some((definition, interface.read_constant_type(env.interface_table, definition)))
+      _ => {
+        mut goals.push_diagnostic(inference_diagnostics.InferenceDiagnostic.NotAConstant(origin: name.id))
+        None
+      }
+    }
+    TypeConstant(owner, name) => match env.resolved.find_target(owner.last()) {
+      Some(Definition(kind: Type, definition: type_def)) =>
+        match env.member_table.find_member_constant(type_def, name: name.syntax.text) {
+          Some(member_const) =>
+            Some((member_const, interface.read_constant_type(env.interface_table, member_const)))
+          None => {
+            mut goals.push_diagnostic(inference_diagnostics.InferenceDiagnostic.NotAConstant(origin: name.id))
+            None
+          }
+        }
+      _ => {
+        mut goals.push_diagnostic(inference_diagnostics.InferenceDiagnostic.NotAConstant(origin))
+        None
+      }
+    }
+  }
+}
+
+fn check_range_end(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  pattern_type: types.Type,
+  range_end: syntax.Node[syntax.RangeEnd],
+) -> core.RangeBound
+  uses Panic, RunForever
+{
+  match range_end.syntax {
+    EndLiteral(literal) => {
+      let constant = check_literal_pattern_value(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        origin: range_end.id,
+        pattern_type,
+        literal,
+      )
+      match own constant {
+        IntegerConstant(value) => core.RangeBound.IntegerBound(own value)
+        BooleanConstant(_) | StringConstant(_) | NamedConstant(_) =>
+          core.RangeBound.IntegerBound(value: math.BigInteger.zero())
+      }
+    }
+    EndConstant(constant) => match resolve_constant_pattern(env, mut goals, origin: range_end.id, constant) {
+      Some((definition, const_type)) => {
+        let stripped = types.strip_wrappers(mut unifier.resolve_type_shallow(pattern_type))
+        let _ = unify_expecting(mut unifier, mut goals, origin: range_end.id, expected: stripped, actual: const_type)
+        mut tables.record_resolution(range_end.id, Resolution.MemberConstant(constant: definition))
+        core.RangeBound.ConstantBound(constant: definition)
+      }
+      None => core.RangeBound.IntegerBound(value: math.BigInteger.zero())
+    }
+  }
+}
+
+fn build_equal_callee(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  origin: source.NodeId,
+  value_type: types.Type,
+) -> core.Callee
+  uses Panic, RunForever
+{
+  let equal_trait_id = names.make_well_known_id(well_known.Item.Equal)
+  let equal_method_id = names.make_well_known_method_id(well_known.Method.EqualEqual)
+  let trait_ref = types.make_trait_reference(equal_trait_id, [])
+  let stripped = types.strip_wrappers(mut unifier.resolve_type_shallow(value_type))
+  let evidence = match interface.find_evidence_in_scope(
+    scope: interface.EvidenceScope.Scoped(env.lookup),
+    evidence_inputs: mut tables.evidence_inputs,
+    table: env.interface_table,
+    bounds: env.bounds,
+    type_value: stripped,
+    wanted: trait_ref,
+    checks_conditions: true,
+    excluded_impl: None,
+  ) {
+    Some(Evidence(ev)) => own ev
+    Some(BuiltIn) | Some(Accepted(_)) | None => {
+      mut goals.require_trait(
+        TraitObligation(
+          origin,
+          subject: stripped.copy(),
+          bound: trait_ref.copy(),
+          of_type: None,
+          impl_need: None,
+          is_operator: false,
+          is_iteration: false,
+          suppress_diagnostic: true,
+        ),
+      )
+      types.Evidence.Bound
+    }
+  }
+  core.Callee(
+    target: core.Target.TraitMethod(
+      trait: trait_ref.copy(),
+      method: equal_method_id,
+      self_type: stripped.copy(),
+      instantiation: [],
+      evidence: own evidence,
+    ),
+    uses: types.no_capabilities(),
+  )
+}
+
+fn check_labeled_fields(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  scope: mut LocalScope,
+  pattern_origin: source.NodeId,
+  owner: inference_diagnostics.Owner,
+  declared_fields: List[types.Field],
+  written_fields: List[syntax.Node[syntax.PatternField]],
+  context: PatternContext,
+  bound_names: mut List[source.NodeId],
+) -> List[core.FieldPattern]
+  uses Panic, RunForever
+{
+  var seen_names: Set[String] = Set.with_capacity(written_fields.length())
+  var has_rest = false
+  var result_fields: List[core.FieldPattern] = []
+  var field_map: Map[String, (UInt64, types.Field)] = Map.with_capacity(declared_fields.length())
+  for index, field in declared_fields.enumerate() {
+    mut field_map.insert(field.field_name.copy(), (index, field.copy()))
+  }
+  for field_node in written_fields {
+    match field_node.syntax {
+      Rest => { has_rest = true }
+      NamedField(name, pattern: sub_pattern) => {
+        let field_name = name.syntax.text
+        if !mut seen_names.insert_new(field_name.copy()) {
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.RepeatedField(origin: name.id, name: field_name.copy()),
+          )
+          continue
+        }
+        match field_map.get(field_name) {
+          Some((index, declared_field)) => {
+            if declared_field.is_proof && !scope.restriction.allows_proof() && !(sub_pattern.syntax is Wildcard) {
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
+                  origin: sub_pattern.id,
+                  kind: inference_diagnostics.ProofOnlyValue.ProofPattern(field: field_name.copy()),
+                ),
+              )
+            }
+            let sub_context = PatternContext(
+              mode: context.mode,
+              is_var: context.is_var,
+              is_proof: context.is_proof || declared_field.is_proof,
+            )
+            let checked_sub = check_pattern(
+              env,
+              mut unifier,
+              mut tables,
+              mut goals,
+              mut scope,
+              pattern: sub_pattern,
+              pattern_type: declared_field.type,
+              context: sub_context,
+              mut bound_names,
+            )
+            mut result_fields.push(
+              core.FieldPattern(
+                field: types.FieldIndex(index),
+                pattern: own checked_sub,
+                is_proof: declared_field.is_proof,
+              ),
+            )
+          }
+          None => mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.UnknownFieldLabel(
+              label: name.id,
+              written: field_name.copy(),
+              owner: owner.copy(),
+            ),
+          )
+        }
+      }
+      Field(pattern: sub_pattern) => match sub_pattern.syntax {
+        Binding(name) => {
+          let field_name = name.syntax.text
+          if !mut seen_names.insert_new(field_name.copy()) {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.RepeatedField(origin: name.id, name: field_name.copy()),
+            )
+            continue
+          }
+          match field_map.get(field_name) {
+            Some((index, declared_field)) => {
+              if declared_field.is_proof && !scope.restriction.allows_proof() {
+                mut goals.push_diagnostic(
+                  inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
+                    origin: sub_pattern.id,
+                    kind: inference_diagnostics.ProofOnlyValue.ProofPattern(field: field_name.copy()),
+                  ),
+                )
+              }
+              let sub_context = PatternContext(
+                mode: context.mode,
+                is_var: context.is_var,
+                is_proof: context.is_proof || declared_field.is_proof,
+              )
+              let checked_sub = check_pattern(
+                env,
+                mut unifier,
+                mut tables,
+                mut goals,
+                mut scope,
+                pattern: sub_pattern,
+                pattern_type: declared_field.type,
+                context: sub_context,
+                mut bound_names,
+              )
+              mut result_fields.push(
+                core.FieldPattern(
+                  field: types.FieldIndex(index),
+                  pattern: own checked_sub,
+                  is_proof: declared_field.is_proof,
+                ),
+              )
+            }
+            None => mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.UnknownFieldLabel(
+                label: name.id,
+                written: field_name.copy(),
+                owner: owner.copy(),
+              ),
+            )
+          }
+        }
+        _ => {
+          let field_names = declared_fields.filter_map(fn(field) {
+            if field.is_proof { None } else { Some(field.field_name.copy()) }
+          })
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.BareValue(
+              argument: sub_pattern.id,
+              owner: inference_diagnostics.BareOwner.PatternOwner(owner: owner.copy(), is_tuple_type: false),
+              fields: own field_names,
+            ),
+          )
+        }
+      }
+    }
+  }
+  if !has_rest {
+    var missing: List[String] = []
+    for declared_field in declared_fields {
+      if !declared_field.is_proof && !seen_names.contains(declared_field.field_name) {
+        mut missing.push(declared_field.field_name.copy())
+      }
+    }
+    if !missing.is_empty() {
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.UnmatchedFields(origin: pattern_origin, missing: own missing),
+      )
+    }
+  }
+  result_fields
+}
+
+fn check_single_field_or_tuple_record(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  scope: mut LocalScope,
+  pattern_origin: source.NodeId,
+  owner_type: types.Type,
+  record_kind: types.RecordKind,
+  declared_fields: List[types.Field],
+  written_fields: List[syntax.Node[syntax.PatternField]],
+  context: PatternContext,
+  bound_names: mut List[source.NodeId],
+) -> List[core.FieldPattern]
+  uses Panic, RunForever
+{
+  let runtime_fields = declared_fields.filter(fn(field) { !field.is_proof })
+  if written_fields.length() == 1
+    && written_fields[0].syntax is Field(sub_pattern)
+    && !(sub_pattern.syntax is Binding(_))
+    && runtime_fields.length() == 1
+  {
+    let target_field = runtime_fields[0]
+    let checked_sub = check_pattern(
+      env,
+      mut unifier,
+      mut tables,
+      mut goals,
+      mut scope,
+      pattern: sub_pattern,
+      pattern_type: target_field.type,
+      context,
+      mut bound_names,
+    )
+    return [core.FieldPattern(field: types.FieldIndex(index: 0), pattern: own checked_sub, is_proof: target_field.is_proof)]
+  }
+  if record_kind is Tuple && written_fields.all(fn(field) { field.syntax is Field(_) }) {
+    let sub_ids = written_fields.filter_map(fn(field) {
+      match field.syntax {
+        Field(sub) => Some(sub.id)
+        _ => None
+      }
+    })
+    if sub_ids.length() >= 2 {
+      mut goals.push_diagnostic(
+        inference_diagnostics.InferenceDiagnostic.ParenthesizedTuplePattern(
+          origin: pattern_origin,
+          patterns: diagnostic.NodeRange(first: sub_ids[0], rest: sub_ids[1..].copy()),
+          type_value: owner_type.copy(),
+        ),
+      )
+    }
+  }
+  check_labeled_fields(
+    env,
+    mut unifier,
+    mut tables,
+    mut goals,
+    mut scope,
+    pattern_origin,
+    owner: inference_diagnostics.Owner.TypeNamed(type_value: owner_type.copy()),
+    declared_fields,
+    written_fields,
+    context,
+    mut bound_names,
+  )
+}
+
+internal fn check_pattern(
+  env: DefinitionEnv,
+  unifier: mut Unifier,
+  tables: mut TableBuilder,
+  goals: mut GoalSet,
+  scope: mut LocalScope,
+  pattern: syntax.Node[syntax.Pattern],
+  pattern_type: types.Type,
+  context: PatternContext,
+  bound_names: mut List[source.NodeId],
+) -> core.Pattern
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: pattern.id)
+  let resolved_type = mut unifier.resolve_type_shallow(pattern_type)
+  mut tables.record_type(pattern.id, resolved_type)
+  match pattern.syntax {
+    Wildcard => core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+    Binding(name) => {
+      let bound_type = compute_bound_type(env, mut unifier, resolved_type, context.mode)
+      let local = match env.resolved.find_target(name) {
+        Some(Local(first_id)) => match scope.find_local(first_id) {
+          Some(existing) => {
+            if existing.is_proof != context.is_proof {
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
+                  origin: name.id,
+                  kind: inference_diagnostics.ProofOnlyValue.MixedAlternative(name: name.syntax.text.copy()),
+                ),
+              )
+            }
+            if mut unifier.unify_types(existing.value_type, bound_type) is Err(_) {
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.AlternativeTypeMismatch(
+                  origin: name.id,
+                  name: name.syntax.text.copy(),
+                  first: existing.value_type.copy(),
+                  here: bound_type.copy(),
+                ),
+              )
+            }
+            existing.local.copy()
+          }
+          None => {
+            let fresh_local = core.Local.Declared(origin: name.id, name: name.syntax.text.copy())
+            mut scope.insert_local(
+              name.id,
+              LocalEntry(
+                origin: name.id,
+                local: fresh_local.copy(),
+                name: name.syntax.text.copy(),
+                value_type: bound_type.copy(),
+                mode: context.mode,
+                is_var: context.is_var,
+                is_proof: context.is_proof,
+                is_parameter: false,
+                parameter_position: None,
+                is_function_parameter: false,
+              ),
+            )
+            mut bound_names.push(name.id)
+            fresh_local
+          }
+        }
+        _ => {
+          let fresh_local = core.Local.Declared(origin: name.id, name: name.syntax.text.copy())
+          mut scope.insert_local(
+            name.id,
+            LocalEntry(
+              origin: name.id,
+              local: fresh_local.copy(),
+              name: name.syntax.text.copy(),
+              value_type: bound_type.copy(),
+              mode: context.mode,
+              is_var: context.is_var,
+              is_proof: context.is_proof,
+              is_parameter: false,
+              parameter_position: None,
+              is_function_parameter: false,
+            ),
+          )
+          mut bound_names.push(name.id)
+          fresh_local
+        }
+      }
+      if !context.is_proof && !scope.restriction.allows_proof() {
+        mut goals.require_runtime_type(
+          name.id,
+          inference_diagnostics.ProofOnlySubject.BindingSubject(binding: name.id),
+          bound_type,
+        )
+      }
+      mut tables.record_local_type(name.id, bound_type)
+      mut tables.record_type(name.id, bound_type)
+      core.Pattern(
+        origin,
+        pattern_type: own resolved_type,
+        kind: core.PatternKind.Bind(
+          local: own local,
+          is_var: context.is_var,
+          mode: context.mode,
+          is_proof: context.is_proof,
+        ),
+      )
+    }
+    Literal(literal) => {
+      let constant = check_literal_pattern_value(
+        env,
+        mut unifier,
+        mut tables,
+        mut goals,
+        origin: pattern.id,
+        pattern_type: resolved_type,
+        literal,
+      )
+      core.Pattern(
+        origin,
+        pattern_type: own resolved_type,
+        kind: core.PatternKind.Literal(constant: own constant),
+      )
+    }
+    PatternRange(start, stop, is_inclusive) => {
+      let stripped = types.strip_wrappers(resolved_type)
+      if !(stripped is Variable(_) | Hole | Integer || types.is_integer_type(stripped) || stripped is Primitive(Character)) {
+        mut goals.push_diagnostic(
+          inference_diagnostics.InferenceDiagnostic.RangePatternType(
+            origin: pattern.id,
+            excluded: make_shown(mut unifier, stripped),
+          ),
+        )
+      }
+      let start_bound = check_range_end(env, mut unifier, mut tables, mut goals, resolved_type, start)
+      let stop_bound = check_range_end(env, mut unifier, mut tables, mut goals, resolved_type, stop)
+      core.Pattern(
+        origin,
+        pattern_type: own resolved_type,
+        kind: core.PatternKind.Range(start: own start_bound, stop: own stop_bound, is_inclusive),
+      )
+    }
+    QualifiedConstant(constant) => match resolve_constant_pattern(env, mut goals, origin: pattern.id, constant) {
+      Some((definition, const_type)) => {
+        let stripped = types.strip_wrappers(resolved_type)
+        let _ = unify_expecting(mut unifier, mut goals, origin: pattern.id, expected: stripped, actual: const_type)
+        mut tables.record_resolution(pattern.id, Resolution.MemberConstant(constant: definition))
+        let resolved_const = mut unifier.resolve_type_shallow(const_type)
+        if !interface.is_structural_equal(env.interface_table, resolved_const) {
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.NotStructural(
+              origin: pattern.id,
+              type_value: own resolved_const,
+            ),
+          )
+        }
+        let equal_callee = build_equal_callee(env, mut unifier, mut tables, mut goals, pattern.id, const_type)
+        core.Pattern(
+          origin,
+          pattern_type: own resolved_type,
+          kind: core.PatternKind.EqualTo(
+            value: core.PatternConstant.NamedConstant(constant: definition),
+            equal: own equal_callee,
+          ),
+        )
+      }
+      None => core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+    }
+    Variant(name, fields) => {
+      let stripped = types.strip_wrappers(resolved_type)
+      match stripped {
+        Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+          let type_interface = interface.read_type_interface(env.interface_table, definition)
+          if type_interface.is_opaque && env.declaration_table.locate_package(definition) != env.package {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.OpaquePattern(
+                origin: pattern.id,
+                type_value: stripped.copy(),
+              ),
+            )
+            return core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+          }
+          match types.instantiate_variants(type_interface.shape, type_interface.type_generics, arguments) {
+            Some(variants) => {
+              var matched_variant: Option[(UInt64, types.Variant)] = None
+              for index, variant in variants.enumerate() {
+                if variant.variant_name == name.syntax.text {
+                  matched_variant = Some((index, variant.copy()))
+                  break
+                }
+              }
+              match own matched_variant {
+                Some((variant_idx, variant_info)) => {
+                  let variant_index = types.VariantIndex(index: variant_idx)
+                  mut tables.record_resolution(
+                    name.id,
+                    Resolution.VariantValue(owner_type: stripped.copy(), variant: variant_index),
+                  )
+                  let declared_fields = variant_info.fields.copy().unwrap_or([])
+                  let built_fields = match fields {
+                    None => {
+                      if declared_fields.any(fn(field) { !field.is_proof }) {
+                        mut goals.push_diagnostic(
+                          inference_diagnostics.InferenceDiagnostic.VariantPatternWithoutFields(
+                            origin: pattern.id,
+                            variant: name.syntax.text.copy(),
+                          ),
+                        )
+                      }
+                      []
+                    }
+                    Some(written_fields) => {
+                      let runtime_fields = declared_fields.filter(fn(field) { !field.is_proof })
+                      if written_fields.length() == 1
+                        && written_fields[0].syntax is Field(sub_pattern)
+                        && !(sub_pattern.syntax is Binding(_))
+                        && runtime_fields.length() == 1
+                      {
+                        let target_field = runtime_fields[0]
+                        let checked_sub = check_pattern(
+                          env,
+                          mut unifier,
+                          mut tables,
+                          mut goals,
+                          mut scope,
+                          pattern: sub_pattern,
+                          pattern_type: target_field.type,
+                          context,
+                          mut bound_names,
+                        )
+                        [
+                          core.FieldPattern(
+                            field: types.FieldIndex(index: 0),
+                            pattern: own checked_sub,
+                            is_proof: target_field.is_proof,
+                          ),
+                        ]
+                      } else {
+                        check_labeled_fields(
+                          env,
+                          mut unifier,
+                          mut tables,
+                          mut goals,
+                          mut scope,
+                          pattern_origin: pattern.id,
+                          owner: inference_diagnostics.Owner.VariantName(name: name.syntax.text.copy()),
+                          declared_fields,
+                          written_fields,
+                          context,
+                          mut bound_names,
+                        )
+                      }
+                    }
+                  }
+                  core.Pattern(
+                    origin,
+                    pattern_type: own resolved_type,
+                    kind: core.PatternKind.Variant(variant: variant_index, fields: own built_fields),
+                  )
+                }
+                None => {
+                  mut goals.push_diagnostic(
+                    inference_diagnostics.InferenceDiagnostic.UnknownVariant(
+                      origin: name.id,
+                      type_value: stripped.copy(),
+                      variant: name.syntax.text.copy(),
+                    ),
+                  )
+                  core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+                }
+              }
+            }
+            None => {
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.NoVariants(
+                  origin: pattern.id,
+                  type_value: stripped.copy(),
+                ),
+              )
+              core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+            }
+          }
+        }
+        _ => {
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.NoVariants(
+              origin: pattern.id,
+              type_value: stripped.copy(),
+            ),
+          )
+          core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+        }
+      }
+    }
+    Record(fields) => {
+      let stripped = types.strip_wrappers(resolved_type)
+      match stripped {
+        Declared(definition, arguments) => {
+          let type_interface = interface.read_type_interface(env.interface_table, definition)
+          if type_interface.is_opaque && env.declaration_table.locate_package(definition) != env.package {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.OpaquePattern(
+                origin: pattern.id,
+                type_value: stripped.copy(),
+              ),
+            )
+            return core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+          }
+          match type_interface.shape {
+            Record(kind, ..) => {
+              let declared_fields = types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments).unwrap_or([])
+              let built_fields = check_single_field_or_tuple_record(
+                env,
+                mut unifier,
+                mut tables,
+                mut goals,
+                mut scope,
+                pattern_origin: pattern.id,
+                owner_type: stripped,
+                record_kind: kind,
+                declared_fields,
+                written_fields: fields,
+                context,
+                mut bound_names,
+              )
+              core.Pattern(
+                origin,
+                pattern_type: own resolved_type,
+                kind: core.PatternKind.Record(fields: own built_fields),
+              )
+            }
+            _ => {
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.NotARecordPattern(
+                  origin: pattern.id,
+                  type_value: make_shown(mut unifier, stripped),
+                ),
+              )
+              core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+            }
+          }
+        }
+        AnonymousTuple(elements) => {
+          var built_elements: List[core.Pattern] = []
+          for index, field_node in fields.enumerate() {
+            match field_node.syntax {
+              Rest => mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.AnonymousTupleRest(
+                  origin: field_node.id,
+                  type_value: stripped.copy(),
+                ),
+              )
+              NamedField(name, ..) => mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.AnonymousTupleNamedField(
+                  origin: name.id,
+                  type_value: stripped.copy(),
+                  name: name.syntax.text.copy(),
+                ),
+              )
+              Field(sub_pattern) => {
+                let elem_type = if index < elements.length() { elements[index].copy() } else { types.Type.Hole }
+                mut built_elements.push(
+                  check_pattern(
+                    env,
+                    mut unifier,
+                    mut tables,
+                    mut goals,
+                    mut scope,
+                    pattern: sub_pattern,
+                    pattern_type: elem_type,
+                    context,
+                    mut bound_names,
+                  ),
+                )
+              }
+            }
+          }
+          if built_elements.length() != elements.length() {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.AnonymousTuplePatternArity(
+                origin: pattern.id,
+                type_value: stripped.copy(),
+                expected: elements.length(),
+                actual: built_elements.length(),
+              ),
+            )
+          }
+          core.Pattern(
+            origin,
+            pattern_type: own resolved_type,
+            kind: core.PatternKind.Tuple(elements: own built_elements),
+          )
+        }
+        _ => {
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.NotARecordPattern(
+              origin: pattern.id,
+              type_value: make_shown(mut unifier, stripped),
+            ),
+          )
+          core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+        }
+      }
+    }
+    Tuple(patterns) => {
+      let stripped = types.strip_wrappers(resolved_type)
+      match stripped {
+        AnonymousTuple(elements) => {
+          if patterns.length() != elements.length() {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.AnonymousTuplePatternArity(
+                origin: pattern.id,
+                type_value: stripped.copy(),
+                expected: elements.length(),
+                actual: patterns.length(),
+              ),
+            )
+          }
+          var built_elements: List[core.Pattern] = List.with_capacity(patterns.length())
+          for index, sub_pattern in patterns.enumerate() {
+            let elem_type = if index < elements.length() { elements[index].copy() } else { types.Type.Hole }
+            mut built_elements.push(
+              check_pattern(
+                env,
+                mut unifier,
+                mut tables,
+                mut goals,
+                mut scope,
+                pattern: sub_pattern,
+                pattern_type: elem_type,
+                context,
+                mut bound_names,
+              ),
+            )
+          }
+          core.Pattern(
+            origin,
+            pattern_type: own resolved_type,
+            kind: core.PatternKind.Tuple(elements: own built_elements),
+          )
+        }
+        Declared(definition, arguments) => {
+          let type_interface = interface.read_type_interface(env.interface_table, definition)
+          if type_interface.is_opaque && env.declaration_table.locate_package(definition) != env.package {
+            mut goals.push_diagnostic(
+              inference_diagnostics.InferenceDiagnostic.OpaquePattern(
+                origin: pattern.id,
+                type_value: stripped.copy(),
+              ),
+            )
+            return core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+          }
+          match type_interface.shape {
+            Record(kind: Tuple, ..) => {
+              let declared_fields = types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments).unwrap_or([])
+              let runtime_fields = declared_fields.filter(fn(field) { !field.is_proof })
+              if patterns.length() != runtime_fields.length() {
+                mut goals.push_diagnostic(
+                  inference_diagnostics.InferenceDiagnostic.TuplePatternArity(
+                    origin: pattern.id,
+                    type_value: stripped.copy(),
+                    fields: runtime_fields.map(fn(field) { field.field_name.copy() }),
+                    supplied: patterns.length(),
+                  ),
+                )
+              }
+              var built_fields: List[core.FieldPattern] = []
+              var runtime_pos: UInt64 = 0
+              for index, declared_field in declared_fields.enumerate() {
+                if declared_field.is_proof {
+                  continue
+                }
+                if runtime_pos < patterns.length() {
+                  let sub_pattern = patterns[runtime_pos]
+                  if sub_pattern.syntax is Binding(name) && name.syntax.text != declared_field.field_name {
+                    let matches_other = runtime_fields.any(fn(other) { other.field_name == name.syntax.text })
+                    if matches_other {
+                      mut goals.push_diagnostic(
+                        inference_diagnostics.InferenceDiagnostic.TuplePatternOutOfOrder(
+                          origin: name.id,
+                          type_value: stripped.copy(),
+                          name: name.syntax.text.copy(),
+                          bound_field: declared_field.field_name.copy(),
+                        ),
+                      )
+                    }
+                  }
+                  let checked_sub = check_pattern(
+                    env,
+                    mut unifier,
+                    mut tables,
+                    mut goals,
+                    mut scope,
+                    pattern: sub_pattern,
+                    pattern_type: declared_field.type,
+                    context,
+                    mut bound_names,
+                  )
+                  mut built_fields.push(
+                    core.FieldPattern(
+                      field: types.FieldIndex(index),
+                      pattern: own checked_sub,
+                      is_proof: false,
+                    ),
+                  )
+                }
+                runtime_pos += 1
+              }
+              core.Pattern(
+                origin,
+                pattern_type: own resolved_type,
+                kind: core.PatternKind.Record(fields: own built_fields),
+              )
+            }
+            Record(fields: raw_fields, kind: Plain | VariantRecord(_)) => {
+              let field_names = raw_fields.filter_map(fn(field) {
+                if field.is_proof { None } else { Some(field.field_name.copy()) }
+              })
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.TuplePatternForRecord(
+                  origin: pattern.id,
+                  type_value: stripped.copy(),
+                  fields: own field_names,
+                  form: None,
+                ),
+              )
+              core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+            }
+            _ => {
+              mut goals.push_diagnostic(
+                inference_diagnostics.InferenceDiagnostic.NotATupleTypePattern(
+                  origin: pattern.id,
+                  type_value: make_shown(mut unifier, stripped),
+                ),
+              )
+              core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+            }
+          }
+        }
+        Variable(_) => {
+          var elem_types: List[types.Type] = List.with_capacity(patterns.length())
+          var built_elements: List[core.Pattern] = List.with_capacity(patterns.length())
+          for sub_pattern in patterns {
+            let elem_type = mut unifier.fresh_type()
+            mut elem_types.push(elem_type.copy())
+            mut built_elements.push(
+              check_pattern(
+                env,
+                mut unifier,
+                mut tables,
+                mut goals,
+                mut scope,
+                pattern: sub_pattern,
+                pattern_type: elem_type,
+                context,
+                mut bound_names,
+              ),
+            )
+          }
+          let tuple_type = types.Type.AnonymousTuple(elements: own elem_types)
+          let _ = unify_expecting(mut unifier, mut goals, origin: pattern.id, expected: tuple_type, actual: resolved_type)
+          core.Pattern(
+            origin,
+            pattern_type: own resolved_type,
+            kind: core.PatternKind.Tuple(elements: own built_elements),
+          )
+        }
+        _ => {
+          mut goals.push_diagnostic(
+            inference_diagnostics.InferenceDiagnostic.NotATupleTypePattern(
+              origin: pattern.id,
+              type_value: make_shown(mut unifier, stripped),
+            ),
+          )
+          core.Pattern(origin, pattern_type: own resolved_type, kind: core.PatternKind.Wildcard)
+        }
+      }
+    }
+    Alternatives(alternatives) => {
+      var built_alternatives: List[core.Pattern] = List.with_capacity(alternatives.length())
+      for alt in alternatives {
+        mut built_alternatives.push(
+          check_pattern(
+            env,
+            mut unifier,
+            mut tables,
+            mut goals,
+            mut scope,
+            pattern: alt,
+            pattern_type: resolved_type,
+            context,
+            mut bound_names,
+          ),
+        )
+      }
+      core.Pattern(
+        origin,
+        pattern_type: own resolved_type,
+        kind: core.PatternKind.Alternatives(patterns: own built_alternatives),
+      )
+    }
+  }
+}
