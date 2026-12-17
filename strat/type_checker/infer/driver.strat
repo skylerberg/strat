@@ -10,28 +10,123 @@ use type_checker.names
 use type_checker.resolve
 use type_checker.types
 
-fn is_expression_executable(expression: core.Expression) -> Bool {
-  match expression.kind {
-    Quantified(binder: OverType(..), ..) | Old(_) | Final(_) | Identical(..)
-    | SpecificationFunction(..) | MethodCost(..) | Result | Visited => false
-    _ => types.find_proof_only_type(expression.expression_type) is None
+fn is_callee_proof_only(interface_table: interface.InterfaceTable, callee: core.Callee) -> Bool {
+  match callee.target {
+    Function(callee: target_id, ..) | TraitMethod(method: target_id, ..) | CapabilityMethod(method: target_id, ..) => {
+      match interface.find_signature(interface_table, target_id) {
+        Some(sig) => sig.is_proof_only
+        None => false
+      }
+    }
+    Intrinsic(..) | Indirect(_) => false
   }
 }
 
-type ExecutabilityChecker(is_executable: Bool)
+fn is_expression_executable(interface_table: interface.InterfaceTable, expression: core.Expression) -> Bool {
+  if types.find_proof_only_type(expression.expression_type) is Some(_) {
+    return false
+  }
+  match expression.kind {
+    Quantified(binder: OverType(..), ..) | Old(_) | Final(_) | Identical(..)
+    | SpecificationFunction(..) | MethodCost(..) | Result | Visited => false
+    Call(callee, ..) => !is_callee_proof_only(interface_table, callee)
+    Construct(fields, ..) => !fields.any(fn(field) { field.is_proof })
+    RecordUpdate(updates, ..) => !updates.any(fn(update) { update.is_proof })
+    _ => true
+  }
+}
+
+type ExecutabilityChecker(interface_table: view interface.InterfaceTable, is_executable: Bool)
 
 impl core_walk.Visitor for ExecutabilityChecker {
   fn visit_expression(mut self, expression: core.Expression) {
-    if !is_expression_executable(expression) {
+    if !is_expression_executable(self.interface_table, expression) {
       self.is_executable = false
+    }
+  }
+
+  fn visit_statement(mut self, statement: core.Statement) {
+    match statement.kind {
+      Proof(_) | Let(is_proof: true, ..) => self.is_executable = false
+      _ => {}
     }
   }
 }
 
-fn check_condition_executable(expression: core.Expression) -> Bool {
-  var checker = ExecutabilityChecker(is_executable: true)
+internal fn check_condition_executable(interface_table: interface.InterfaceTable, expression: core.Expression) -> Bool {
+  var checker = ExecutabilityChecker(interface_table, is_executable: true)
   core_walk.walk_expression(mut checker, expression)
   checker.is_executable
+}
+
+fn strip_transparent_proof_in_expression(expression: core.Expression) -> core.Expression {
+  let updated_kind = match expression.kind {
+    If(condition, then_branch, else_branch) => core.ExpressionKind.If(
+      condition: strip_transparent_proof_in_expression(condition),
+      then_branch: strip_transparent_proof_statements(then_branch),
+      else_branch: match else_branch {
+        Some(branch) => Some(strip_transparent_proof_statements(branch))
+        None => None
+      },
+    )
+    Match(scrutinees, arms) => core.ExpressionKind.Match(
+      scrutinees: scrutinees.copy(),
+      arms: arms.map(fn(arm) {
+        core.Arm(
+          patterns: arm.patterns.copy(),
+          guard: arm.guard.copy(),
+          body: strip_transparent_proof_statements(arm.body),
+          origin: arm.origin,
+        )
+      }),
+    )
+    Block(block) => core.ExpressionKind.Block(block: strip_transparent_proof_statements(block))
+    _ => return expression.copy()
+  }
+  core.Expression(
+    id: expression.id,
+    origin: expression.origin,
+    expression_type: expression.expression_type.copy(),
+    kind: own updated_kind,
+  )
+}
+
+fn strip_transparent_proof_statements(block: core.Block) -> core.Block {
+  var stripped_statements: List[core.Statement] = List.with_capacity(block.statements.length())
+  for statement in block.statements {
+    match statement.kind {
+      Proof(proof_block) if !core_walk.block_has_mutation(proof_block) => {}
+      Assert(proof_method: None | Some(BitVector), ..) => {}
+      Evaluate(expr) => mut stripped_statements.push(
+        core.Statement(
+          id: statement.id,
+          origin: statement.origin,
+          kind: core.StatementKind.Evaluate(expression: strip_transparent_proof_in_expression(expr)),
+        ),
+      )
+      Let(pattern, value: Value(val_expr), else_branch, is_proof) => mut stripped_statements.push(
+        core.Statement(
+          id: statement.id,
+          origin: statement.origin,
+          kind: core.StatementKind.Let(
+            pattern: pattern.copy(),
+            value: core.Operand.Value(expression: strip_transparent_proof_in_expression(val_expr)),
+            else_branch: match else_branch {
+              Some(branch) => Some(strip_transparent_proof_statements(branch))
+              None => None
+            },
+            is_proof,
+          ),
+        ),
+      )
+      _ => mut stripped_statements.push(statement.copy())
+    }
+  }
+  let stripped_value = match block.value {
+    Some(value_expr) => Some(strip_transparent_proof_in_expression(value_expr))
+    None => None
+  }
+  core.Block(statements: own stripped_statements, value: own stripped_value)
 }
 
 type HiddenReferenceChecker(
@@ -279,7 +374,7 @@ fn check_function_parameters_and_contract(
         let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: value, expected: Some(types.bool_type()))
         let coerced = coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: types.bool_type(), context: UnifyContext.Standard, in_specification: true)
         check_hidden_in_public_clause(program, env, mut tables, coerced)
-        let is_exec = check_condition_executable(coerced)
+        let is_exec = check_condition_executable(program.interface_table, coerced)
         mut preconditions.push(core.Conditional(own exclusions, clause: core.Condition(value: own coerced, is_executable: is_exec)))
       }
       Ensures(value, ..) => {
@@ -456,29 +551,6 @@ internal fn check_definition_body(
         block: func_def.body,
         expected: Some(sig.output.copy()),
       )
-      if func_def.signature.is_transparent && core_walk.is_functional(checked_body) {
-        let transparent_origin = core.Origin.Desugared(construct: func_def.body.id, desugaring: core.Desugaring.Rewrite)
-        let body_expr = make_expression(
-          mut tables,
-          origin: transparent_origin,
-          expression_type: sig.output.copy(),
-          kind: core.ExpressionKind.Block(block: checked_body.copy()),
-        )
-        let result_expr = make_expression(
-          mut tables,
-          origin: transparent_origin,
-          expression_type: sig.output.copy(),
-          kind: core.ExpressionKind.Result,
-        )
-        let eq_expr = make_expression(
-          mut tables,
-          origin: transparent_origin,
-          expression_type: types.bool_type(),
-          kind: core.ExpressionKind.Identical(left: own result_expr, right: own body_expr),
-        )
-        contract.transparent_body = Some(transparent_origin)
-        mut contract.postconditions.push(core.Conditional(exclusions: [], clause: own eq_expr))
-      }
       core.Definition(
         kind: core.DefinitionKind.Function(parameters: own core_params, own contract, body: Some(own checked_body)),
         origin: def_origin,
@@ -562,7 +634,7 @@ internal fn check_definition_body(
             if !type_interface.is_opaque {
               check_hidden_in_public_clause(program, env, mut tables, coerced)
             }
-            let is_exec = check_condition_executable(coerced)
+            let is_exec = check_condition_executable(interface_table, coerced)
             mut invariants.push(core.Condition(value: own coerced, is_executable: is_exec))
           }
           Potential(value) => {
@@ -735,6 +807,35 @@ internal fn check_definition_body(
   }
   settle_obligations(mut store, interface_table, env.lookup, env.bounds, mut tables, mut queue, report_failures: true)
   finalize_definition(program, env, store, mut tables, mut core_def)
+  if syntax_definition.syntax is Function(definition: func_def, ..) && func_def.signature.is_transparent {
+    let sig = interface.read_signature(interface_table, definition_id)
+    if mut core_def.kind is Function(contract, body: Some(finalized_body), ..) {
+      let stripped_body = strip_transparent_proof_statements(finalized_body)
+      if core_walk.is_functional(stripped_body) {
+        let transparent_origin = core.Origin.Desugared(construct: func_def.body.id, desugaring: core.Desugaring.Rewrite)
+        let body_expr = make_expression(
+          mut tables,
+          origin: transparent_origin,
+          expression_type: sig.output.copy(),
+          kind: core.ExpressionKind.Block(block: own stripped_body),
+        )
+        let result_expr = make_expression(
+          mut tables,
+          origin: transparent_origin,
+          expression_type: sig.output.copy(),
+          kind: core.ExpressionKind.Result,
+        )
+        let eq_expr = make_expression(
+          mut tables,
+          origin: transparent_origin,
+          expression_type: types.bool_type(),
+          kind: core.ExpressionKind.Identical(left: own result_expr, right: own body_expr),
+        )
+        contract.transparent_body = Some(transparent_origin)
+        mut contract.postconditions.push(core.Conditional(exclusions: [], clause: own eq_expr))
+      }
+    }
+  }
   check_definition_capabilities(program, env, mut tables, core_def)
   if !tables.diagnostics.is_empty() {
     return Err(own tables.diagnostics)
