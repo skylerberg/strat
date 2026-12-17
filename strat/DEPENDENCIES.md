@@ -68,6 +68,10 @@ artifact invalidation.
 
 ## Boundaries
 
+[Selecting inference inputs after an edit](INFERENCE_SELECTION.md) records
+the locality invariant, the limits of the stored relationships and the
+open design questions for the database rewrite.
+
 The scheduler uses forward requirements to prepare inputs. Reverse
 invalidation uses the previous program's relations. An evaluation can
 require both branches to be available even though only one branch ran.
