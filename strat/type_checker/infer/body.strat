@@ -162,26 +162,124 @@ fn check_body_block(
   program: ProgramTables,
   env: Env,
   written: syntax.Node[syntax.Block],
-) -> Result[Unit, Stopped]
+) -> Result[CheckedBlock, Stopped]
   uses Panic, RunForever
 {
-  let block = with_scope(
+  with_scope(
     mut state,
     program.interfaces,
     env.is_specification(),
     core.Origin.Written(node_id: written.id),
     fn(inner_state) { check_body_statements(mut inner_state, program, env, written) },
-  )?
-  record_node(mut state.tables.nodes, written.id, CheckedKind.Block(body: own block))
-  Ok(Unit)
+  )
 }
 
-fn declare_parameters(
+fn read_clause_exclusions(
+  written_exclusions: Map[source.NodeId, List[types.CapabilityExclusion]],
+  id: source.NodeId,
+) -> List[types.CapabilityExclusion] {
+  match written_exclusions.get(id) {
+    Some(exclusions) => exclusions.copy()
+    None => []
+  }
+}
+
+fn empty_checked_contract() -> CheckedContract {
+  CheckedContract(
+    conditional_uses: [],
+    preconditions: [],
+    postconditions: [],
+    decreases: [],
+    costs: [],
+  )
+}
+
+fn check_callback_contract(
   state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  parameter_type: syntax.Node[syntax.TypeExpression],
+  info: types.ParameterInfo,
+) -> Result[Option[CheckedCallbackContract], Stopped]
+  uses Panic, RunForever
+{
+  let FunctionType(fn_type) = parameter_type.syntax else {
+    return Ok(None)
+  }
+  let fn_parameters = fn_type.parameters
+  let clauses = fn_type.clauses
+  if !fn_parameters.all(fn(fn_parameter) { fn_parameter.name.is_some() })
+    || !clauses.any(fn(clause) { clause.syntax is Requires(..) | Ensures(..) })
+  {
+    return Ok(None)
+  }
+  let Function(elaborated) = info.type else {
+    return Ok(None)
+  }
+  var parameter_locals: List[core.Local] = List.with_capacity(fn_parameters.length())
+  for index in 0..fn_parameters.length() {
+    if fn_parameters[index].name is Some(parameter_name) {
+      mut parameter_locals.push(core.Local.Declared(origin: parameter_name.id, name: parameter_name.syntax.text.copy()))
+      if index < elaborated.parameters.length() {
+        let parameter_info = elaborated.parameters[index]
+        declare_local(
+          mut state.tables.local_types,
+          state.solver.unifier.mode,
+          mut state.lexical.locals,
+          mut state.lexical.scopes,
+          mut state.solver.final_type_checks,
+          parameter_name,
+          parameter_info.type,
+          binding: Binding.Let,
+          mode: parameter_info.mode,
+          is_proof: true,
+          is_mut_borrow: false,
+        )
+      }
+    }
+  }
+  let spec_env = make_specification_env(env)
+  let ensures_env = spec_env.copy() with (output: Some(elaborated.return_type.copy()))
+  var preconditions: List[source.NodeId] = []
+  var postconditions: List[source.NodeId] = []
+  for clause in clauses {
+    match clause.syntax {
+      Requires(value, ..) => {
+        with_scope(
+          mut state,
+          program.interfaces,
+          spec_env.is_specification(),
+          core.Origin.Written(node_id: value.id),
+          fn(inner_state) { check_against_type(mut inner_state, program, spec_env, value, expected: types.bool_type()) },
+        )?
+        mut preconditions.push(value.id)
+      }
+      Ensures(value, ..) => {
+        with_scope(
+          mut state,
+          program.interfaces,
+          ensures_env.is_specification(),
+          core.Origin.Written(node_id: value.id),
+          fn(inner_state) { check_against_type(mut inner_state, program, ensures_env, value, expected: types.bool_type()) },
+        )?
+        mut postconditions.push(value.id)
+      }
+      _ => {}
+    }
+  }
+  Ok(Some(CheckedCallbackContract(parameters: own parameter_locals, own preconditions, own postconditions)))
+}
+
+fn check_parameters(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
   written: List[syntax.Node[syntax.Parameter]],
+  receiver: Option[types.FunctionParameter],
   parameters: List[types.ParameterInfo],
-)
-  uses Panic
+  checks_callbacks: Bool,
+) -> Result[List[CheckedParameter], Stopped]
+  uses Panic, RunForever
 {
   var parameter_index: UInt64 = 0
   for parameter in written {
@@ -204,6 +302,43 @@ fn declare_parameters(
       parameter_index += 1
     }
   }
+  var checked: List[CheckedParameter] = List.with_capacity(written.length())
+  var build_index: UInt64 = 0
+  for parameter in written {
+    match parameter.syntax {
+      SelfParameter(_) => match receiver {
+        Some(input) => mut checked.push(
+          CheckedParameter(
+            local: core.Local.SelfLocal,
+            mode: input.mode,
+            type: input.type.copy(),
+            callback_contract: None,
+          ),
+        )
+        None => Panic.crash("Infer: a parameter that the signature does not hold")
+      }
+      NamedParameter(name, type: parameter_type, ..) => {
+        let Some(info) = parameters.get(build_index) else {
+          Panic.crash("Infer: a parameter that the signature does not hold")
+        }
+        build_index += 1
+        let callback_contract = if checks_callbacks {
+          check_callback_contract(mut state, program, env, parameter_type, info)?
+        } else {
+          None
+        }
+        mut checked.push(
+          CheckedParameter(
+            local: core.Local.Declared(origin: name.id, name: name.syntax.text.copy()),
+            mode: info.mode,
+            type: info.type.copy(),
+            own callback_contract,
+          ),
+        )
+      }
+    }
+  }
+  Ok(own checked)
 }
 
 fn classify_self_mode(receiver: Option[types.FunctionParameter]) -> language.Mode
@@ -220,102 +355,65 @@ fn check_clauses(
   program: ProgramTables,
   env: Env,
   clauses: List[syntax.Node[syntax.Clause]],
-) -> Result[Unit, Stopped]
+) -> Result[CheckedContract, Stopped]
   uses Panic, RunForever
 {
+  let written_capabilities = program.interfaces.read_elaborated(state.context.declaration.id).written_capabilities
+  var preconditions: List[CheckedConditional[source.NodeId]] = []
+  var postconditions: List[CheckedConditional[source.NodeId]] = []
+  var decreases_clauses: List[CheckedConditional[source.NodeId]] = []
+  var costs: List[CheckedConditional[CheckedCost]] = []
+  var conditional_uses: List[CheckedConditionalUse] = []
   for clause in clauses {
     match clause.syntax {
-      Requires(value, ..) | Ensures(value, ..) => check_condition_clause(mut state, program, env, value)?
-      Decreases(measures, ..) => check_measures(mut state, program, env, measures)?
-      Cost(cost: cost_clause, ..) => check_cost_clause(mut state, program, env, clause.id, cost_clause)?
+      Requires(value, ..) => {
+        check_condition_clause(mut state, program, env, value)?
+        let exclusions = read_clause_exclusions(state.context.body.written_exclusions, clause.id)
+        mut preconditions.push(CheckedConditional(own exclusions, clause: value.id))
+      }
+      Ensures(value, ..) => {
+        check_condition_clause(mut state, program, env, value)?
+        let exclusions = read_clause_exclusions(state.context.body.written_exclusions, clause.id)
+        mut postconditions.push(CheckedConditional(own exclusions, clause: value.id))
+      }
+      Decreases(measures, ..) => {
+        check_measures(mut state, program, env, measures)?
+        let exclusions = read_clause_exclusions(state.context.body.written_exclusions, clause.id)
+        for measure in measures {
+          mut decreases_clauses.push(CheckedConditional(exclusions: exclusions.copy(), clause: measure.id))
+        }
+      }
+      Cost(cost: cost_clause, ..) => {
+        if check_cost_clause(mut state, program, env, clause.id, cost_clause)? is Some(checked_cost) {
+          let exclusions = read_clause_exclusions(state.context.body.written_exclusions, clause.id)
+          mut costs.push(CheckedConditional(own exclusions, clause: own checked_cost))
+        }
+      }
       Uses(uses_list) => {
         for capability_use in uses_list {
-          for unless_value in capability_use.unless_values {
-            check_condition_clause(mut state, program, env, unless_value)?
+          if !capability_use.unless_values.is_empty() {
+            var unless_ids: List[source.NodeId] = List.with_capacity(capability_use.unless_values.length())
+            for unless_value in capability_use.unless_values {
+              check_condition_clause(mut state, program, env, unless_value)?
+              mut unless_ids.push(unless_value.id)
+            }
+            let capability = written_capabilities[capability_use.capability.id]
+            mut conditional_uses.push(CheckedConditionalUse(capability, unless: own unless_ids))
           }
         }
       }
       Modifies(_) | Views(_) => {}
     }
   }
-  Ok(Unit)
-}
-
-fn check_callback_contracts(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  written: List[syntax.Node[syntax.Parameter]],
-  parameters: List[types.ParameterInfo],
-) -> Result[Unit, Stopped]
-  uses Panic, RunForever
-{
-  let spec_env = make_specification_env(env)
-  var parameter_index: UInt64 = 0
-  for parameter in written {
-    let NamedParameter(type: parameter_type, ..) = parameter.syntax else {
-      continue
-    }
-    let current_index = parameter_index
-    parameter_index += 1
-    let FunctionType(fn_type) = parameter_type.syntax else {
-      continue
-    }
-    let fn_parameters = fn_type.parameters
-    let clauses = fn_type.clauses
-    if !fn_parameters.all(fn(fn_parameter) { fn_parameter.name.is_some() })
-      || !clauses.any(fn(clause) { clause.syntax is Requires(..) | Ensures(..) })
-    {
-      continue
-    }
-    let Some(info) = parameters.get(current_index) else {
-      continue
-    }
-    let Function(elaborated) = info.type else {
-      continue
-    }
-    for index in 0..fn_parameters.length() {
-      if index < elaborated.parameters.length() {
-        if fn_parameters[index].name is Some(parameter_name) {
-          let parameter_info = elaborated.parameters[index]
-          declare_local(
-            mut state.tables.local_types,
-            state.solver.unifier.mode,
-            mut state.lexical.locals,
-            mut state.lexical.scopes,
-            mut state.solver.final_type_checks,
-            parameter_name,
-            parameter_info.type,
-            binding: Binding.Let,
-            mode: parameter_info.mode,
-            is_proof: true,
-            is_mut_borrow: false,
-          )
-        }
-      }
-    }
-    let ensures_env = spec_env.copy() with (output: Some(elaborated.return_type.copy()))
-    for clause in clauses {
-      match clause.syntax {
-        Requires(value, ..) => with_scope(
-          mut state,
-          program.interfaces,
-          spec_env.is_specification(),
-          core.Origin.Written(node_id: value.id),
-          fn(inner_state) { check_against_type(mut inner_state, program, spec_env, value, expected: types.bool_type()) },
-        )?
-        Ensures(value, ..) => with_scope(
-          mut state,
-          program.interfaces,
-          ensures_env.is_specification(),
-          core.Origin.Written(node_id: value.id),
-          fn(inner_state) { check_against_type(mut inner_state, program, ensures_env, value, expected: types.bool_type()) },
-        )?
-        _ => {}
-      }
-    }
-  }
-  Ok(Unit)
+  Ok(
+    CheckedContract(
+      own conditional_uses,
+      own preconditions,
+      own postconditions,
+      decreases: own decreases_clauses,
+      own costs,
+    ),
+  )
 }
 
 fn check_function_definition(
@@ -324,7 +422,7 @@ fn check_function_definition(
   written: syntax.Signature,
   body_block: Option[view syntax.Node[syntax.Block]],
   signature: types.Signature,
-) -> Result[Unit, Stopped]
+) -> Result[CheckedDefinition, Stopped]
   uses Panic, RunForever
 {
   let self_type = match signature.receiver {
@@ -335,22 +433,41 @@ fn check_function_definition(
   let env = make_no_output_env() with (
     output: Some(signature.output.copy()),
     evaluation,
-    self_type: own self_type,
+    self_type: self_type.copy(),
     self_mode: classify_self_mode(signature.receiver),
   )
-  declare_parameters(mut state, written.parameters, signature.parameters)
-  check_callback_contracts(mut state, program, env, written.parameters, signature.parameters)?
-  check_clauses(mut state, program, env, written.clauses)?
-  if body_block is Some(block) {
-    var saved: List[SavedVariants] = []
-    for clause in written.clauses {
-      if clause.syntax is Requires(value, exclusions) && exclusions.is_empty() {
-        refine_condition(program.interfaces, state.tables, mut state.lexical.locals, mut saved, value, true)
+  let parameters = check_parameters(
+    mut state,
+    program,
+    env,
+    written.parameters,
+    signature.receiver,
+    signature.parameters,
+    checks_callbacks: true,
+  )?
+  let contract = check_clauses(mut state, program, env, written.clauses)?
+  let body = match body_block {
+    Some(block) => {
+      var saved: List[SavedVariants] = []
+      for clause in written.clauses {
+        if clause.syntax is Requires(value, exclusions) && exclusions.is_empty() {
+          refine_condition(program.interfaces, state.tables, mut state.lexical.locals, mut saved, value, true)
+        }
       }
+      let checked_block = check_body_block(mut state, program, env, block)?
+      Some(CheckedFunctionBody(id: block.id, block: own checked_block, is_transparent: written.is_transparent))
     }
-    check_body_block(mut state, program, env, block)?
+    None => None
   }
-  Ok(Unit)
+  Ok(
+    CheckedDefinition.Function(
+      own parameters,
+      own contract,
+      own body,
+      own self_type,
+      output: signature.output.copy(),
+    ),
+  )
 }
 
 type BitVectorNameChecker(diagnostics: List[inference_diagnostics.InferenceDiagnostic])
@@ -396,7 +513,7 @@ fn check_definition(
   program: ProgramTables,
   definition: syntax.Node[syntax.Definition],
   definition_interface: interface.Interface,
-) -> Result[Unit, Stopped]
+) -> Result[CheckedDefinition, Stopped]
   uses Panic, RunForever
 {
   let definition_id = state.context.declaration.id
@@ -409,46 +526,59 @@ fn check_definition(
         written: function_def.signature,
         body_block: Some(function_def.body),
         signature: effective,
-      )?
+      )
     } else {
       Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
     }
     MethodDeclaration(signature) => if definition_interface is FunctionInterface(_) {
       let effective = interface.read_signature(program.interfaces, definition_id)
-      check_function_definition(mut state, program, written: signature, body_block: None, signature: effective)?
+      check_function_definition(mut state, program, written: signature, body_block: None, signature: effective)
     } else {
       Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
     }
     TypeDefinition(clauses, ..) => if definition_interface is TypeInterface(type_interface) {
       let self_type = types.Type.Declared(definition: definition_id, arguments: types.list_generic_arguments(type_interface.type_generics))
-      let env = make_no_output_env() with (evaluation: EvaluationContext.Specification, self_type: Some(own self_type))
+      let env = make_no_output_env() with (evaluation: EvaluationContext.Specification, self_type: Some(self_type.copy()))
+      var invariants: List[source.NodeId] = []
+      var potential: Option[source.NodeId] = None
       for clause in clauses {
         match clause.syntax {
-          TypeInvariant(value) => with_scope(
-            mut state,
-            program.interfaces,
-            env.is_specification(),
-            core.Origin.Written(node_id: value.id),
-            fn(inner_state) { check_against_type(mut inner_state, program, env, value, expected: types.bool_type()) },
-          )?
-          Potential(value) => check_integer_clause(
-            mut state,
-            program,
-            env,
-            value,
-            subject: inference_diagnostics.IntegerSubject.Potential,
-          )?
+          TypeInvariant(value) => {
+            with_scope(
+              mut state,
+              program.interfaces,
+              env.is_specification(),
+              core.Origin.Written(node_id: value.id),
+              fn(inner_state) { check_against_type(mut inner_state, program, env, value, expected: types.bool_type()) },
+            )?
+            mut invariants.push(value.id)
+          }
+          Potential(value) => {
+            check_integer_clause(
+              mut state,
+              program,
+              env,
+              value,
+              subject: inference_diagnostics.IntegerSubject.Potential,
+            )?
+            if potential is None {
+              potential = Some(value.id)
+            }
+          }
           Derives(_) => {}
         }
       }
+      Ok(CheckedDefinition.Type(own self_type, own invariants, potential))
     } else {
       Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
     }
     Trait(members, ..) => if definition_interface is TraitInterface(trait_interface) {
       let self_type = types.Type.GenericParameter(parameter: types.make_self_parameter(definition_id))
+      var laws: List[CheckedLaw] = []
       for member in members {
         if member.syntax is Law(name: law_name, parameters: law_parameters, requires: premises, body: law_body) {
           let env = make_no_output_env() with (evaluation: EvaluationContext.Specification, self_type: Some(self_type.copy()))
+          var checked_law_parameters: List[CheckedParameter] = []
           for elaborated_law in trait_interface.laws {
             if elaborated_law.name == law_name.syntax.text {
               var parameter_index: UInt64 = 0
@@ -468,12 +598,21 @@ fn check_definition(
                       is_proof: true,
                       is_mut_borrow: false,
                     )
+                    mut checked_law_parameters.push(
+                      CheckedParameter(
+                        local: core.Local.Declared(origin: name.id, name: name.syntax.text.copy()),
+                        mode: language.Mode.Read,
+                        type: declared.type.copy(),
+                        callback_contract: None,
+                      ),
+                    )
                   }
                   parameter_index += 1
                 }
               }
             }
           }
+          var preconditions: List[source.NodeId] = List.with_capacity(premises.length())
           for requirement in premises {
             with_scope(
               mut state,
@@ -484,11 +623,22 @@ fn check_definition(
                 check_against_type(mut inner_state, program, env, value: requirement, expected: types.bool_type())
               },
             )?
+            mut preconditions.push(requirement.id)
           }
           let law_env = env.copy() with (output: Some(types.bool_type()))
-          check_body_block(mut state, program, law_env, law_body)?
+          let body = check_body_block(mut state, program, law_env, law_body)?
+          mut laws.push(
+            CheckedLaw(
+              name: law_name.syntax.text.copy(),
+              parameters: own checked_law_parameters,
+              own preconditions,
+              own body,
+              origin: core.Origin.Written(node_id: member.id),
+            ),
+          )
         }
       }
+      Ok(CheckedDefinition.Trait(own self_type, own laws))
     } else {
       Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
     }
@@ -501,14 +651,17 @@ fn check_definition(
         core.Origin.Written(node_id: value.id),
         fn(inner_state) { check_against_type(mut inner_state, program, env, value, constant.type) },
       )?
+      Ok(CheckedDefinition.Constant(value: value.id))
     } else {
       Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
     }
     Test(body, ..) => {
       let env = make_no_output_env() with (output: Some(types.unit_type()))
-      check_body_block(mut state, program, env, body)?
+      let checked_body = check_body_block(mut state, program, env, body)?
+      Ok(CheckedDefinition.Test(body: own checked_body))
     }
     TestProvide(runner, body, ..) => if definition_interface is TestProvideInterface(signature, ..) {
+      var runner_parameters: List[CheckedParameter] = []
       if signature.parameters.get(0) is Some(runner_param) {
         declare_local(
           mut state.tables.local_types,
@@ -523,27 +676,61 @@ fn check_definition(
           is_proof: false,
           is_mut_borrow: false,
         )
+        mut runner_parameters.push(
+          CheckedParameter(
+            local: core.Local.Declared(origin: runner.id, name: runner.syntax.text.copy()),
+            mode: runner_param.mode,
+            type: runner_param.type.copy(),
+            callback_contract: None,
+          ),
+        )
       }
       let env = make_no_output_env() with (output: Some(types.unit_type()))
-      check_body_block(mut state, program, env, body)?
+      let checked_body = check_body_block(mut state, program, env, body)?
+      Ok(
+        CheckedDefinition.Function(
+          parameters: own runner_parameters,
+          contract: empty_checked_contract(),
+          body: Some(CheckedFunctionBody(id: body.id, block: own checked_body, is_transparent: false)),
+          self_type: None,
+          output: types.unit_type(),
+        ),
+      )
     } else {
       Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
     }
     Theorem(parameters, clauses, body, ..) => if definition_interface is TheoremInterface(signature) {
-      declare_parameters(mut state, parameters, signature.parameters)
       let env = make_no_output_env() with (output: Some(types.unit_type()), evaluation: EvaluationContext.Specification)
-      check_clauses(mut state, program, env, clauses)?
-      check_body_block(mut state, program, env, body)?
+      let checked_parameters = check_parameters(
+        mut state,
+        program,
+        env,
+        parameters,
+        signature.receiver,
+        signature.parameters,
+        checks_callbacks: false,
+      )?
+      let contract = check_clauses(mut state, program, env, clauses)?
+      let checked_body = check_body_block(mut state, program, env, body)?
+      Ok(
+        CheckedDefinition.Function(
+          parameters: own checked_parameters,
+          own contract,
+          body: Some(CheckedFunctionBody(id: body.id, block: own checked_body, is_transparent: false)),
+          self_type: None,
+          output: types.unit_type(),
+        ),
+      )
     } else {
       Panic.crash("Infer: ${definition_id} has an interface of another kind than its syntax")
     }
     LawProof(body, ..) => {
       let env = make_no_output_env() with (output: Some(types.unit_type()), evaluation: EvaluationContext.Specification)
-      check_body_block(mut state, program, env, body)?
+      let checked_body = check_body_block(mut state, program, env, body)?
+      Ok(CheckedDefinition.LawProof(body: own checked_body))
     }
-    _ => {}
+    _ => Ok(CheckedDefinition.Empty)
   }
-  Ok(Unit)
 }
 
 fn list_law_parameters(
@@ -759,8 +946,9 @@ fn check_definition_body(
   )
   let root_env = make_no_output_env()
   let previous = enter_scope(mut state, root_env.is_specification(), core.Origin.Written(node_id: definition_node))
-  if check_definition(mut state, program, definition_syntax, definition_interface) is Err(_) {
-    return finish_failed_body(node_ids, state)
+  var checked_definition = match check_definition(mut state, program, definition_syntax, definition_interface) {
+    Ok(checked) => own checked
+    Err(_) => return finish_failed_body(node_ids, state)
   }
   if settle_scope(
     state.context.order,
@@ -788,6 +976,7 @@ fn check_definition_body(
   }
   var finalizer = Finalizer(unifier: state.solver.unifier, interface_table, is_inside_normalized: false)
   fold_tables(mut finalizer, mut state.tables)
+  fold_definition(mut finalizer, mut checked_definition)
   check_exported_parts(
     state.context.declaration.visibility,
     node_ids,
@@ -802,7 +991,6 @@ fn check_definition_body(
   if !state.solver.diagnostics.is_empty() {
     return finish_failed_body(node_ids, state)
   }
-  let written_capabilities = interface_table.read_elaborated(definition_id).written_capabilities
   let assertions = AssertionSource(
     text: file_table.read_file_of(declaration_table, definition_id).file_source,
     positions: file_table.read_positions(definition_id),
@@ -814,11 +1002,8 @@ fn check_definition_body(
     finalizer,
     state.tables,
     state.solver.unifier.mode.bounds,
-    written_capabilities,
-    state.context.body.written_exclusions,
-    definition_id,
-    definition_syntax,
-    definition_interface,
+    definition_node,
+    checked_definition,
     state.context.law_parameters,
     equal_method,
   )
