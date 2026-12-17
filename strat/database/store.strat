@@ -486,36 +486,26 @@ let dependents_of_changed_condition: String = "(package_id, def_id) IN (${depend
 let body_dependents_of_changed_condition: String = "(package_id, def_id) IN (SELECT package_id, def_id FROM temp.body_dependents)"
 let run_dependents_of_changed_condition: String = "(package_id, def_id) IN (${run_dependents_of_changed_sql})"
 
-let local_dependents_packages_sql: String =
-  """
-  WITH RECURSIVE local_dependents(id) AS (
-    SELECT ?1
-    UNION
-    SELECT pd.package_id
-    FROM package_dependency pd
-    JOIN local_dependents ld ON pd.dependency_id = ld.id
-    JOIN package p ON p.id = pd.package_id
-    WHERE p.workspace_root IS NOT NULL
-  )
-  SELECT id FROM local_dependents
-  """
-
 let changed_dependencies_condition: String =
   """
   (package_id, def_id) IN (
-    WITH changed(id) AS (SELECT c0 FROM strat_rows(?2))
-    SELECT edge.dependent_package_id, edge.dependent_def_id
-    FROM changed
-    CROSS JOIN declaration target ON target.package_id = changed.id
-    CROSS JOIN declaration_dependency edge ON edge.target_def_id = target.def_id
-    WHERE edge.dependent_package_id IN (${local_dependents_packages_sql})
+    WITH RECURSIVE affected(package_id, dependency_id) AS (
+      SELECT c0, c1 FROM strat_rows(?1)
+      UNION
+      SELECT pd.package_id, a.dependency_id FROM affected a
+      JOIN package_dependency pd ON pd.dependency_id = a.package_id
+      JOIN package p ON p.id = pd.package_id WHERE p.workspace_root IS NOT NULL
+    )
+    SELECT a.package_id, edge.dependent_def_id
+    FROM affected a
+    CROSS JOIN declaration target ON target.package_id = a.dependency_id
+    CROSS JOIN declaration_dependency edge ON edge.target_def_id = target.def_id AND edge.dependent_package_id = a.package_id
     UNION
-    SELECT dispatch.dependent_package_id, dispatch.dependent_def_id
-    FROM changed
-    CROSS JOIN declaration_dependency member ON member.dependent_package_id = changed.id
-    CROSS JOIN declaration_dependency dispatch ON dispatch.target_def_id = member.target_def_id
+    SELECT a.package_id, dispatch.dependent_def_id
+    FROM affected a
+    CROSS JOIN declaration_dependency member ON member.dependent_package_id = a.dependency_id
+    CROSS JOIN declaration_dependency dispatch ON dispatch.target_def_id = member.target_def_id AND dispatch.dependent_package_id = a.package_id
     WHERE member.input_kind = ${DependencyKind.MemberLookup.code()} AND dispatch.input_kind = ${DependencyKind.Dispatch.code()}
-      AND dispatch.dependent_package_id IN (${local_dependents_packages_sql})
   )
   """
 
@@ -551,16 +541,6 @@ fn invalidate(
     let _ = Sql.execute(clear_proofs_sql(condition), [])?
   }
   let _ = Sql.execute(invalidate_sql(computation, condition), [])?
-  Ok(Unit)
-}
-
-fn invalidate_changed_dependencies(package_id: UInt64, changed: List[UInt64]) -> Result[Unit, sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 2
-{
-  let arguments = [sqlite.Value.Integer(value: package_id.to_signed_bits()), package_ids_value(changed)]
-  let _ = Sql.execute(clear_proofs_sql(changed_dependencies_condition), arguments)?
-  let _ = Sql.execute(invalidate_sql(Computation.Resolve, changed_dependencies_condition), arguments)?
   Ok(Unit)
 }
 
@@ -679,28 +659,6 @@ fn find_package_by_content_key_in_tx(
   )
 }
 
-fn find_local_package_in_tx(
-  transaction: mut sqlite.Database,
-  compiler_version: String,
-  workspace_root: String,
-  name: String,
-) -> Result[Option[(UInt64, Int64, Bool)], sqlite.Error]
-  uses RunForever
-{
-  query_one_checked(
-    mut transaction,
-    sql: "SELECT id, last_used_at, content_key IS NOT NULL FROM package WHERE compiler_version = ?1 AND workspace_root = ?2 AND name = ?3",
-    arguments: [
-      sqlite.Value.Text(value: compiler_version.copy()),
-      sqlite.Value.Text(value: workspace_root.copy()),
-      sqlite.Value.Text(value: name.copy()),
-    ],
-    read: fn(row) {
-      Ok((row_uint64(row, column: 0)?, row_int64(row, column: 1)?, row_int64(row, column: 2)? != 0))
-    },
-  )
-}
-
 fn touch_package_last_used_in_tx(
   transaction: mut sqlite.Database,
   package_id: UInt64,
@@ -721,320 +679,316 @@ fn touch_package_last_used_in_tx(
   Ok(Unit)
 }
 
-type LinkedPackage(package_id: UInt64, fork_source_id: UInt64)
-
-type LinkedDependencies(
-  dependencies: List[PackageDependency],
-  fork_source_dependencies: List[PackageDependency],
-)
-
-type ForkCandidate(
-  package_id: UInt64,
-  source_hash: Option[List[UInt8]],
-  content_key: Option[List[UInt8]],
-)
-
-fn ForkCandidate.is_imported_archive(
-  self,
-  compiler_version: String,
+type PackageVersion(
+  id: UInt64,
   name: String,
+  workspace: Option[String],
+  last_used: Int64,
+  key: Option[List[UInt8]],
+  source: Option[List[UInt8]],
   dependencies: List[PackageDependency],
-) -> Bool {
-  match self.content_key, self.source_hash {
-    Some(content_key), Some(source_hash) =>
-      content_key == compute_content_key(PackageOrigin.ImportedArchive, compiler_version, name, source_hash, dependencies)
-    _, _ => false
-  }
-}
+)
 
-fn resolve_package_dependencies(
-  package: PackageSource,
-  linked_packages: Map[String, LinkedPackage],
-) -> Result[LinkedDependencies, sqlite.Error] {
-  var dependencies: List[PackageDependency] = List.with_capacity(package.dependencies.length())
-  var fork_source_dependencies: List[PackageDependency] = List.with_capacity(package.dependencies.length())
-  for dependency in package.dependencies {
-    let dependency_id, fork_source_id = match dependency.package {
-      Stored(package_id) => (package_id, package_id)
-      Synced(name) => match linked_packages.get(name) {
-        Some(linked) => (linked.package_id, linked.fork_source_id)
-        None => return Err(mismatch_error("package ${package.name} depends on ${name}, which the sync has not linked before it"))
-      }
-    }
-    mut dependencies.push(PackageDependency(dependency_id, grants: dependency.grants.copy()))
-    mut fork_source_dependencies.push(PackageDependency(dependency_id: fork_source_id, grants: dependency.grants.copy()))
-  }
-  mut dependencies.sort_by_key(fn(dependency) { dependency.dependency_id })
-  mut fork_source_dependencies.sort_by_key(fn(dependency) { dependency.dependency_id })
-  Ok(LinkedDependencies(own dependencies, own fork_source_dependencies))
-}
-
-fn read_fork_candidate(row: sqlite.Row) -> Result[ForkCandidate, sqlite.Error] {
-  let package_id = row_uint64(row, column: 0)?
-  let source_hash = row_optional_blob(row, column: 1)?
-  let content_key = row_optional_blob(row, column: 2)?
-  Ok(ForkCandidate(package_id, own source_hash, own content_key))
-}
-
-fn find_fork_source(
-  compiler_version: String,
-  package: PackageSource,
-  fork_source_dependencies: List[PackageDependency],
-) -> Result[Option[UInt64], sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 1
+fn read_package_versions(
+  database: mut sqlite.Database,
+  sql: String,
+  arguments: List[sqlite.Value],
+) -> Result[List[PackageVersion], sqlite.Error]
+  uses RunForever
 {
-  if package.source_hash_by_path.is_empty() {
-    return Ok(None)
-  }
-  var sources = sqlite.Rows.new()
-  for entry in package.source_hash_by_path {
-    mut sources.blob(entry.key.bytes())
-    mut sources.blob(entry.value)
-    mut sources.end_row()
-  }
-  var arguments = dependency_arguments(fork_source_dependencies)
-  mut arguments.push(own sources.argument())
-  mut arguments.push(sqlite.Value.Text(value: compiler_version.copy()))
-  mut arguments.push(sqlite.Value.Text(value: package.name.copy()))
-  let candidates = Sql.forks(
-    """
-    WITH ${expected_dependencies_sql},
-    wanted(path, source_hash) AS MATERIALIZED (
-      SELECT CAST(c0 AS TEXT), c1 FROM strat_rows(?2)
+  let rows = query_all_checked(mut database, sql, arguments, fn(row) {
+    let version = PackageVersion(
+      id: row_uint64(row, column: 0)?,
+      name: row_text(row, column: 1)?,
+      workspace: row_optional_text(row, column: 2)?,
+      last_used: row_int64(row, column: 3)?,
+      key: row_optional_blob(row, column: 4)?,
+      source: row_optional_blob(row, column: 5)?,
+      dependencies: [],
     )
-    SELECT p.id, p.source_hash, p.content_key
-    FROM package p
-    CROSS JOIN wanted
-    CROSS JOIN file f ON f.package_id = p.id AND f.path = wanted.path AND f.source_hash = wanted.source_hash
-    WHERE p.compiler_version = ?3 AND p.name = ?4
-      AND (SELECT count(*) FROM package_dependency WHERE package_id = p.id) = (SELECT count(*) FROM expected)
-      AND NOT EXISTS (
-        SELECT dependency_id, grants FROM package_dependency WHERE package_id = p.id
-        EXCEPT SELECT dependency_id, grants FROM expected
-      )
-    GROUP BY p.id
-    ORDER BY count(*) DESC, p.last_used_at DESC, p.id DESC
+    let dependency = match row_optional_blob(row, column: 7)? {
+      Some(grants) => Some(PackageDependency(dependency_id: row_uint64(row, column: 6)?, own grants))
+      None => None
+    }
+    Ok((own version, own dependency))
+  })?
+  var versions: List[PackageVersion] = []
+  for row in own rows {
+    var version, dependency = own row
+    if versions.last() is Some(previous) && previous.id == version.id {
+      version = mut versions.pop()
+    }
+    if own dependency is Some(required) {
+      mut version.dependencies.push(own required)
+    }
+    mut versions.push(own version)
+  }
+  Ok(own versions)
+}
+
+let selected_packages_sql: String =
+  """
+  WITH wanted(name, hash) AS MATERIALIZED (SELECT CAST(c0 AS TEXT), c1 FROM strat_rows(?1)),
+  selected(id) AS (
+    SELECT p.id FROM wanted w CROSS JOIN package p
+    WHERE p.compiler_version = ?2 AND p.name = w.name AND p.workspace_root = ?3
+    UNION
+    SELECT p.id FROM wanted w CROSS JOIN package p
+    WHERE p.compiler_version = ?2 AND p.name = w.name AND p.source_hash = w.hash AND p.content_key IS NOT NULL
+  )
+  SELECT p.id, p.name, p.workspace_root, p.last_used_at, p.content_key, p.source_hash, dep.dependency_id, dep.grants
+  FROM selected s CROSS JOIN package p ON p.id = s.id
+  LEFT JOIN package_dependency dep ON dep.package_id = s.id AND p.workspace_root = ?3
+  ORDER BY s.id, dep.dependency_id
+  """
+
+let fork_sources_sql: String =
+  """
+  WITH matches(id, overlap) AS (
+    SELECT p.id, count(*) FROM strat_rows(?1) w
+    CROSS JOIN file f ON f.path = CAST(w.c1 AS TEXT) AND f.source_hash = w.c2
+    CROSS JOIN package p ON p.id = f.package_id
+    WHERE p.name = CAST(w.c0 AS TEXT) AND p.compiler_version = ?2 GROUP BY p.id
+  )
+  SELECT p.id, p.name, p.workspace_root, p.last_used_at, p.content_key, p.source_hash, dep.dependency_id, dep.grants
+  FROM matches m CROSS JOIN package p ON p.id = m.id
+  LEFT JOIN package_dependency dep ON dep.package_id = p.id
+  ORDER BY m.overlap DESC, p.last_used_at DESC, p.id DESC, dep.dependency_id
+  """
+
+fn copy_package_rows(forks: own sqlite.Rows, tables: List[PackageTable]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 2 * tables.length()
+{
+  let arguments = [own forks.argument()]
+  for table in tables
+    cost calls(Sql) <= 2 * visited.length()
+  {
+    copy_package_table(arguments, table)?
+  }
+  Ok(Unit)
+}
+
+fn copy_package_table(arguments: List[sqlite.Value], table: PackageTable) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 2
+{
+  let columns = Sql.columns(table.name)?
+  let selected = columns.map(fn(column) {
+    if column == table.package_column { "f.c1" } else { "source.${column}" }
+  })
+  let _ = Sql.execute(
+    """
+    INSERT INTO ${table.name} (${columns.join(", ")})
+    SELECT ${selected.join(", ")} FROM strat_rows(?1) f
+    CROSS JOIN ${table.name} source ON source.${table.package_column} = f.c0
     """,
     arguments,
   )?
-  for candidate in candidates {
-    if !candidate.is_imported_archive(compiler_version, name: package.name, dependencies: fork_source_dependencies) {
-      return Ok(Some(candidate.package_id))
-    }
-  }
-  Ok(None)
+  Ok(Unit)
 }
 
-fn insert_package_in_tx(
-  transaction: mut sqlite.Database,
+type PackageEdit(result: PackageSyncResult, name: String, previous: List[PackageDependency], required: List[PackageDependency])
+
+fn publish_package_edits(
   compiler_version: String,
   workspace_root: String,
-  name: String,
-  fork_source_id: Option[UInt64],
   now: Int64,
-) -> Result[UInt64, sqlite.Error]
-  uses RunForever
-{
-  match fork_source_id {
-    Some(source_package_id) => {
-      let _ = mut transaction.execute(
-        """
-        INSERT INTO package (
-          name, version, compiler_version, source_hash, content_key, workspace_root,
-          last_used_at
-        )
-        SELECT name, version, compiler_version, source_hash, NULL, ?2, ?3
-        FROM package
-        WHERE id = ?1
-        """,
-        arguments: [
-          sqlite.Value.Integer(value: source_package_id.to_signed_bits()),
-          sqlite.Value.Text(value: workspace_root.copy()),
-          sqlite.Value.Integer(value: now),
-        ],
-      )?
-    }
-    None => {
-      let _ = mut transaction.execute(
-        "INSERT INTO package (name, version, compiler_version, source_hash, content_key, workspace_root, last_used_at) VALUES (?1, NULL, ?2, NULL, NULL, ?3, ?4)",
-        arguments: [
-          sqlite.Value.Text(value: name.copy()),
-          sqlite.Value.Text(value: compiler_version.copy()),
-          sqlite.Value.Text(value: workspace_root.copy()),
-          sqlite.Value.Integer(value: now),
-        ],
-      )?
-    }
-  }
-  Ok(transaction.last_insert_rowid().to_unsigned_bits())
-}
-
-fn copy_package_rows_in_tx(
-  transaction: mut sqlite.Database,
-  source_package_id: UInt64,
-  target_package_id: UInt64,
+  edits: List[PackageEdit],
+  sources: own sqlite.Rows,
 ) -> Result[Unit, sqlite.Error]
-  uses RunForever
+  uses Sql
+  cost calls(Sql) <= 7 + 2 * package_tables.length()
 {
-  for table in package_tables {
-    let columns = query_all_checked(
-      mut transaction,
-      sql: "SELECT name FROM pragma_table_info(?1) ORDER BY cid",
-      arguments: [sqlite.Value.Text(value: table.name.copy())],
-      read: fn(row) { row_text(row, column: 0) },
-    )?
-    let selected_columns = columns.map(fn(column) {
-      if column == table.package_column {
-        "?2"
+  let candidates = if sources.is_empty() { [] } else {
+    Sql.versions(fork_sources_sql, [own sources.argument(), sqlite.Value.Text(value: compiler_version.copy())])?
+  }
+  var original: Map[UInt64, UInt64] = [:]
+  var created = sqlite.Rows.new()
+  var forks = sqlite.Rows.new()
+  var dependencies = sqlite.Rows.new()
+  var relinked: List[UInt64] = []
+  var changed = sqlite.Rows.new()
+  for edit in edits {
+    let id = edit.result.package_id
+    var expected = edit.required.copy()
+    for required in mut expected {
+      if original.get(required.dependency_id) is Some(source) {
+        required.dependency_id = source
+      }
+    }
+    mut expected.sort_by_key(fn(required) { required.dependency_id })
+    if edit.result.link is Created {
+      mut created.integer(id.to_signed_bits())
+      mut created.blob(edit.name.bytes())
+      let source = candidates.find(fn(candidate) {
+        candidate.name == edit.name && candidate.dependencies == expected
+          && !(candidate.source is Some(hash) && candidate.key is Some(key)
+            && key == compute_content_key(PackageOrigin.ImportedArchive, compiler_version, edit.name, hash, expected))
+      })
+      if source is Some(base) {
+        mut original.insert(id, base.id)
+        mut created.integer(base.id.to_signed_bits())
+        mut forks.integer(base.id.to_signed_bits())
+        mut forks.integer(id.to_signed_bits())
+        mut forks.end_row()
       } else {
-        column.copy()
+        mut created.null()
       }
-    })
-    let _ = mut transaction.execute(
-      "INSERT INTO ${table.name} (${columns.join(", ")}) SELECT ${selected_columns.join(", ")} FROM ${table.name} WHERE ${table.package_column} = ?1",
-      arguments: [
-        sqlite.Value.Integer(value: source_package_id.to_signed_bits()),
-        sqlite.Value.Integer(value: target_package_id.to_signed_bits()),
-      ],
+      mut created.end_row()
+    } else {
+      mut relinked.push(id)
+      for prior in edit.previous {
+        if !expected.contains(prior) {
+          mut changed.integer(id.to_signed_bits())
+          mut changed.integer(prior.dependency_id.to_signed_bits())
+          mut changed.end_row()
+        }
+      }
+      for required in expected {
+        if !edit.previous.contains(required) {
+          mut changed.integer(id.to_signed_bits())
+          mut changed.integer(required.dependency_id.to_signed_bits())
+          mut changed.end_row()
+        }
+      }
+    }
+    for required in edit.required {
+      mut dependencies.integer(id.to_signed_bits())
+      mut dependencies.integer(required.dependency_id.to_signed_bits())
+      mut dependencies.blob(required.grants)
+      mut dependencies.end_row()
+    }
+  }
+  if !created.is_empty() {
+    let _ = Sql.execute(
+      """
+      INSERT INTO package (id, name, compiler_version, workspace_root, last_used_at, version, source_hash)
+      SELECT c0, CAST(c1 AS TEXT), ?2, ?3, ?4, p.version, p.source_hash
+      FROM strat_rows(?1) LEFT JOIN package p ON p.id = c2
+      """,
+      [own created.argument(), sqlite.Value.Text(value: compiler_version.copy()),
+        sqlite.Value.Text(value: workspace_root.copy()), sqlite.Value.Integer(value: now)],
     )?
   }
+  if !relinked.is_empty() {
+    let arguments = [package_ids_value(relinked)]
+    let _ = Sql.execute("DELETE FROM package_dependency WHERE package_id IN (SELECT c0 FROM strat_rows(?1))", arguments)?
+    let _ = Sql.execute("UPDATE package SET content_key = NULL WHERE id IN (SELECT c0 FROM strat_rows(?1))", arguments)?
+  }
+  if !dependencies.is_empty() {
+    let _ = Sql.execute(
+      "INSERT INTO package_dependency (package_id, dependency_id, grants) SELECT c0, c1, c2 FROM strat_rows(?1)",
+      [own dependencies.argument()],
+    )?
+  }
+  if !forks.is_empty() {
+    copy_package_rows(own forks, package_tables)?
+  }
+  if !changed.is_empty() {
+    let arguments = [own changed.argument()]
+    let _ = Sql.execute(clear_proofs_sql(changed_dependencies_condition), arguments)?
+    let _ = Sql.execute(invalidate_sql(Computation.Resolve, changed_dependencies_condition), arguments)?
+  }
   Ok(Unit)
 }
 
-fn replace_package_dependencies_in_tx(
-  transaction: mut sqlite.Database,
-  package_id: UInt64,
-  dependencies: List[PackageDependency],
-) -> Result[Unit, sqlite.Error]
-  uses RunForever
-{
-  let _ = mut transaction.execute(
-    "DELETE FROM package_dependency WHERE package_id = ?1",
-    arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-  )?
-  provide mut transaction { insert_package_dependencies(package_id, dependencies) }?
-  let _ = mut transaction.execute(
-    "UPDATE package SET content_key = NULL WHERE id = ?1",
-    arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-  )?
-  Ok(Unit)
-}
-
-fn link_package_in_tx(
-  transaction: mut sqlite.Database,
-  compiler_version: String,
-  workspace_root: String,
-  package: PackageSource,
-  linked_dependencies: LinkedDependencies,
-  now: Int64,
-) -> Result[(PackageSyncResult, UInt64), sqlite.Error]
-  uses RunForever
-{
-  let content_key = compute_content_key(
-    PackageOrigin.CheckedSource,
-    compiler_version,
-    name: package.name,
-    source_hash: package.source_hash,
-    dependencies: linked_dependencies.dependencies,
-  )
-  if find_package_by_content_key_in_tx(mut transaction, content_key)? is Some((existing_id, stored_workspace_root, stored_last_used_at)) {
-    if stored_workspace_root is Some(root) && root != workspace_root {
-      let _ = mut transaction.execute(
-        "UPDATE package SET workspace_root = NULL WHERE id = ?1",
-        arguments: [sqlite.Value.Integer(value: existing_id.to_signed_bits())],
-      )?
-    }
-    touch_package_last_used_in_tx(mut transaction, existing_id, stored_last_used_at, now)?
-    return Ok(
-      (
-        PackageSyncResult(
-          package_id: existing_id,
-          own content_key,
-          link: if stored_workspace_root == Some(workspace_root.copy()) { PackageLink.Reused } else { PackageLink.Shared },
-        ),
-        existing_id,
-      ),
-    )
-  }
-
-  if find_local_package_in_tx(mut transaction, compiler_version, workspace_root, name: package.name)? is Some((package_id, stored_last_used_at, has_content_key)) {
-    touch_package_last_used_in_tx(mut transaction, package_id, stored_last_used_at, now)?
-    let stored_dependencies = list_package_dependencies_in_tx(mut transaction, package_id)?
-    let dependencies_changed = stored_dependencies != linked_dependencies.dependencies
-    if dependencies_changed {
-      replace_package_dependencies_in_tx(mut transaction, package_id, dependencies: linked_dependencies.dependencies)?
-      if stored_dependencies != linked_dependencies.fork_source_dependencies {
-        var changed: List[UInt64] = []
-        for dependency in stored_dependencies {
-          if !linked_dependencies.fork_source_dependencies.contains(dependency) {
-            mut changed.push(dependency.dependency_id)
-          }
-        }
-        for dependency in linked_dependencies.fork_source_dependencies {
-          if !stored_dependencies.contains(dependency) {
-            mut changed.push(dependency.dependency_id)
-          }
-        }
-        provide mut transaction { invalidate_changed_dependencies(package_id, changed) }?
-      }
-    }
-    return Ok(
-      (
-        PackageSyncResult(
-          package_id,
-          own content_key,
-          link: if dependencies_changed { PackageLink.Relinked } else { PackageLink.Kept(has_content_key) },
-        ),
-        package_id,
-      ),
-    )
-  }
-
-  let fork_source_id = provide mut transaction {
-    find_fork_source(compiler_version, package, linked_dependencies.fork_source_dependencies)
-  }?
-  let package_id = insert_package_in_tx(mut transaction, compiler_version, workspace_root, name: package.name, fork_source_id: fork_source_id, now: now)?
-  provide mut transaction { insert_package_dependencies(package_id, linked_dependencies.dependencies) }?
-  if fork_source_id is Some(source_package_id) {
-    copy_package_rows_in_tx(mut transaction, source_package_id, target_package_id: package_id)?
-  }
-  Ok(
-    (
-      PackageSyncResult(package_id, own content_key, link: PackageLink.Created),
-      fork_source_id.unwrap_or(package_id),
-    ),
-  )
-}
-
-fn link_packages_in_tx(
-  transaction: mut sqlite.Database,
+fn link_packages(
   compiler_version: String,
   workspace_root: String,
   packages: List[PackageSource],
   now: Int64,
 ) -> Result[List[PackageSyncResult], sqlite.Error]
-  uses RunForever
+  uses Sql
+  cost calls(Sql) <= 10 + 2 * package_tables.length()
 {
-  var linked_packages: Map[String, LinkedPackage] = Map.with_capacity(packages.length())
-  var linked: List[PackageSyncResult] = List.with_capacity(packages.length())
+  var wanted = sqlite.Rows.new()
   for package in packages {
-    let linked_dependencies = resolve_package_dependencies(package, linked_packages)?
-    let result, fork_source_id = link_package_in_tx(
-      mut transaction,
-      compiler_version,
-      workspace_root,
-      package,
-      linked_dependencies,
-      now,
-    )?
-    mut linked_packages.insert(
-      package.name.copy(),
-      value: LinkedPackage(package_id: result.package_id, fork_source_id),
-    )
-    mut linked.push(own result)
+    mut wanted.blob(package.name.bytes())
+    mut wanted.blob(package.source_hash)
+    mut wanted.end_row()
   }
-  Ok(own linked)
+  let candidates = Sql.versions(selected_packages_sql, [
+    own wanted.argument(), sqlite.Value.Text(value: compiler_version.copy()), sqlite.Value.Text(value: workspace_root.copy()),
+  ])?
+  var by_name: Map[String, List[PackageVersion]] = [:]
+  for candidate in own candidates {
+    mut by_name.get_or_insert(candidate.name.copy(), default: []).push(own candidate)
+  }
+  var sequence = Sql.package_sequence()?
+  var linked: Map[String, UInt64] = [:]
+  var edits: List[PackageEdit] = []
+  var sources = sqlite.Rows.new()
+  var updates = sqlite.Rows.new()
+  var results: List[PackageSyncResult] = []
+  for package in packages {
+    var required: List[PackageDependency] = []
+    for dependency in package.dependencies {
+      let id = match dependency.package {
+        Stored(package_id) => package_id
+        Synced(name) => match linked.get(name) {
+          Some(package_id) => package_id
+          None => return Err(mismatch_error("package ${package.name} depends on ${name}, which the sync has not linked before it"))
+        }
+      }
+      mut required.push(PackageDependency(dependency_id: id, grants: dependency.grants.copy()))
+    }
+    mut required.sort_by_key(fn(dependency) { dependency.dependency_id })
+    let content_key = compute_content_key(PackageOrigin.CheckedSource, compiler_version, package.name, package.source_hash, required)
+    let versions = mut by_name.take(package.name).unwrap_or([])
+    let local = versions.find(fn(candidate) { candidate.workspace is Some(root) && root == workspace_root })
+    let exact = versions.find(fn(candidate) { candidate.key is Some(key) && key == content_key })
+    let selected = if exact is Some(_) { exact } else { local }
+    let id, link = if exact is Some(version) {
+      (version.id, if version.workspace is Some(root) && root == workspace_root { PackageLink.Reused } else { PackageLink.Shared })
+    } else if local is Some(version) {
+      (version.id, if version.dependencies == required { PackageLink.Kept(has_content_key: version.key is Some(_)) } else { PackageLink.Relinked })
+    } else {
+      let Some(next) = sequence.checked_add(1) else { return Err(mismatch_error("package identifiers exhausted")) }
+      sequence = next
+      (next.to_unsigned_bits(), PackageLink.Created)
+    }
+    if link is Created {
+      for entry in package.source_hash_by_path {
+        mut sources.blob(package.name.bytes())
+        mut sources.blob(entry.key.bytes())
+        mut sources.blob(entry.value)
+        mut sources.end_row()
+      }
+    } else if selected is Some(version) {
+      let share = link is Shared && version.workspace is Some(_)
+      let touch = needs_last_used_update(version.last_used, now)
+      if share || touch {
+        mut updates.integer(id.to_signed_bits())
+        mut updates.integer(if share { 1 } else { 0 })
+        mut updates.integer(if touch { now } else { version.last_used })
+        mut updates.end_row()
+      }
+    }
+    let result = PackageSyncResult(package_id: id, own content_key, link)
+    if link is Created | Relinked {
+      let previous = match local {
+        Some(version) => version.dependencies.copy()
+        None => []
+      }
+      mut edits.push(PackageEdit(result: result.copy(), name: package.name.copy(), own previous, own required))
+    }
+    mut linked.insert(package.name.copy(), id)
+    mut results.push(own result)
+  }
+  if !updates.is_empty() {
+    let _ = Sql.execute(
+      """
+      UPDATE package SET workspace_root = CASE WHEN c1 THEN NULL ELSE workspace_root END, last_used_at = c2
+      FROM strat_rows(?1) WHERE id = c0
+      """,
+      [own updates.argument()],
+    )?
+  }
+  if !edits.is_empty() {
+    publish_package_edits(compiler_version, workspace_root, now, edits, own sources)?
+  }
+  Ok(own results)
 }
 
 public fn Store.sync_packages(
@@ -1047,11 +1001,11 @@ public fn Store.sync_packages(
   uses RunForever
 {
   let result = mut self.database.read_transaction(fn(transaction) {
-    link_packages_in_tx(mut transaction, compiler_version, workspace_root, packages, now)
+    provide mut transaction { link_packages(compiler_version, workspace_root, packages, now) }
   })
   if result is Err(error) && error.kind is Busy {
     return mut self.database.write_transaction(fn(transaction) {
-      link_packages_in_tx(mut transaction, compiler_version, workspace_root, packages, now)
+      provide mut transaction { link_packages(compiler_version, workspace_root, packages, now) }
     })
   }
   own result
