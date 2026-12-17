@@ -43,11 +43,10 @@ fn delete_obsolete_dependencies_sql(roles: List[DependencyKind]) -> String {
   """
 }
 
-fn replace_dependencies(edges: own sqlite.Rows, roles: List[DependencyKind]) -> Result[Unit, sqlite.Error]
+fn replace_dependencies(arguments: List[sqlite.Value], roles: List[DependencyKind]) -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 2
 {
-  let arguments = [own edges.argument()]
   let _ = Sql.execute(delete_obsolete_dependencies_sql(roles), arguments)?
   insert_dependencies(arguments)
 }
@@ -123,7 +122,7 @@ fn persist_resolutions(writes: List[ResolvedWrite]) -> Result[Unit, sqlite.Error
     arguments,
   )?
   select_writes(arguments)?
-  replace_dependencies(own edges, resolution_inputs)?
+  replace_dependencies([own edges.argument()], resolution_inputs)?
   clear_writes()
 }
 
@@ -199,7 +198,7 @@ fn persist_proofs(
     """,
     [],
   )?
-  replace_dependencies(own edges, proof_inputs)?
+  replace_dependencies([own edges.argument()], proof_inputs)?
   clear_writes()
 }
 
@@ -285,46 +284,79 @@ fn persist_test_results(writes: List[TestResultWrite]) -> Result[Unit, sqlite.Er
   Ok(Unit)
 }
 
-let changed_local_dependents_sql: String =
+fn declaration_dependents_sql(removed: Bool) -> String {
+  let resolve = if removed { "1" } else { "0" }
   """
-  WITH RECURSIVE local_dependents(source, id) AS (
-    SELECT DISTINCT package_id, package_id FROM temp.changed_declaration
-    UNION
-    SELECT ld.source, pd.package_id
-    FROM local_dependents ld
-    JOIN package_dependency pd ON pd.dependency_id = ld.id
-    JOIN package p ON p.id = pd.package_id
-    WHERE p.workspace_root IS NOT NULL
-  )
-  """
-
-let changed_dispatch_condition: String =
-  """
-  (package_id, def_id) IN (
-    ${changed_local_dependents_sql}
-    SELECT dispatch.dependent_package_id, dispatch.dependent_def_id
+  WITH RECURSIVE
+  ${changed_package_ctes_sql},
+  ${reaches_changed_by_reference_sql},
+  ${reaches_changed_by_run_sql},
+  providers(package_id, def_id, target_def_id, input_kind) AS (
+    SELECT changed.package_id, changed.def_id, old.target_def_id, old.input_kind
     FROM temp.changed_declaration changed
-    CROSS JOIN declaration_dependency member ON member.dependent_package_id = changed.package_id AND member.dependent_def_id = changed.def_id
-    CROSS JOIN local_dependents ld ON ld.source = changed.package_id
-    CROSS JOIN declaration_dependency dispatch ON dispatch.target_def_id = member.target_def_id AND dispatch.dependent_package_id = ld.id
-    WHERE member.input_kind = ${DependencyKind.MemberLookup.code()} AND dispatch.input_kind = ${DependencyKind.Dispatch.code()}
+    CROSS JOIN declaration_dependency old
+      ON old.dependent_package_id = changed.package_id AND old.dependent_def_id = changed.def_id
+    WHERE old.input_kind IN (${provider_codes})
+    UNION
+    SELECT c0, c1, c3, c2 FROM strat_rows(?1)
+    CROSS JOIN temp.changed_declaration changed ON changed.package_id = c0 AND changed.def_id = c1
+    WHERE c2 IN (${provider_codes})
+  ), keys(package_id, target_id, module) AS (
+    SELECT DISTINCT pd.package_id, provider.target_def_id, ${provider_scope_sql}
+    FROM providers provider CROSS JOIN declaration d USING (package_id, def_id)
+    CROSS JOIN package_dependent pd ON pd.source_package_id = provider.package_id
+  ), dependents(package_id, def_id, needs_resolution, needs_interface, clears_proof) AS (
+    SELECT edge.dependent_package_id, edge.dependent_def_id, ${resolve},
+      edge.input_kind IN (${dependency_codes(interface_inputs)}),
+      edge.input_kind IN (${dependency_codes(signature_consumers)})
+    FROM temp.changed_declaration changed
+    CROSS JOIN package_dependent pd ON pd.source_package_id = changed.package_id
+    CROSS JOIN declaration_dependency edge ON edge.target_def_id = changed.def_id AND edge.dependent_package_id = pd.package_id
+    WHERE edge.input_kind IN (${dependency_codes(declaration_consumers)})
+    UNION ALL
+    SELECT *, ${resolve}, 0, ${resolve} FROM (
+      ${dependents_through_sql(targets: "reaches_by_reference", kinds: [DependencyKind.ReferenceClosure, DependencyKind.Cost])}
+    )
+    UNION ALL
+    SELECT *, ${resolve}, 0, 1 FROM (${non_aborting_closure_dependents_sql})
+    UNION ALL
+    SELECT *, 0, 0, 1 FROM (${lookup_consumers_sql})
   )
+  INSERT INTO temp.affected_declaration (package_id, def_id, needs_resolution, needs_interface, clears_proof)
+  SELECT package_id, def_id, MAX(needs_resolution), MAX(needs_interface), MAX(clears_proof OR needs_resolution)
+  FROM dependents GROUP BY package_id, def_id
   """
+}
 
-fn invalidate_interfaces() -> Result[Unit, sqlite.Error]
+let changed_interface_users_sql: String = declaration_dependents_sql(removed: false)
+let removed_declaration_users_sql: String = declaration_dependents_sql(removed: true)
+
+fn invalidate_users(selection: String, arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 5
+  cost calls(Sql) <= 4
 {
-  let update = invalidate_sql(Computation.Interface, condition: interface_dependents_of_changed_condition)
-  let _ = Sql.execute(update, [])?
-  invalidate(signature_dependents_of_changed_condition, Computation.Infer, clears_proof: true)?
-  invalidate(dependents_of_changed_condition, Computation.Infer, clears_proof: false)?
+  if Sql.execute(selection, arguments)? == 0 {
+    return Ok(Unit)
+  }
+  let _ = Sql.execute(
+    """
+    UPDATE declaration AS d SET body_status = max(body_status, ${stale_body}), may_change_run_sites = 1,
+      needs_resolution = d.needs_resolution OR a.needs_resolution,
+      needs_interface = d.needs_interface OR a.needs_resolution OR
+        (a.needs_interface AND (a.package_id, a.def_id) NOT IN temp.written_declaration)
+    FROM temp.affected_declaration a WHERE d.package_id = a.package_id AND d.def_id = a.def_id
+    """, [],
+  )?
+  let _ = Sql.execute(
+    "DELETE FROM declaration_proof WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.affected_declaration WHERE clears_proof)", [],
+  )?
+  let _ = Sql.execute("DELETE FROM temp.affected_declaration", [])?
   Ok(Unit)
 }
 
 fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 15
+  cost calls(Sql) <= 12
 {
   var batch = sqlite.Rows.new()
   var edges = sqlite.Rows.new()
@@ -336,11 +368,12 @@ fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error
     for target in entry.signature_inputs {
       add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.Interface, target)
     }
-    for target in entry.signature_imports {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.SignatureImport, target)
+    for target in entry.signature_lookups {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.SignatureLookup, target)
     }
-    for target in entry.provided_members {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.MemberLookup, target)
+    let kind = if entry.scoped { DependencyKind.ScopedProvider } else { DependencyKind.Provides }
+    for target in entry.provided_lookups {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, kind, target)
     }
   }
   let arguments = [own batch.argument()]
@@ -374,20 +407,29 @@ fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error
     """,
     [],
   )?
+  let dependencies = [own edges.argument()]
   if changed != 0 {
-    invalidate_interfaces()?
-  }
-  replace_dependencies(own edges, [DependencyKind.Interface, DependencyKind.MemberLookup, DependencyKind.SignatureImport])?
-  if changed != 0 {
-    invalidate(changed_dispatch_condition, Computation.Infer, clears_proof: true)?
+    invalidate_users(changed_interface_users_sql, dependencies)?
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
+  replace_dependencies(dependencies, [DependencyKind.Interface, DependencyKind.Provides, DependencyKind.ScopedProvider, DependencyKind.SignatureLookup])?
   clear_writes()
+}
+
+fn invalidate_proofs(selection: String) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 3
+{
+  let _ = Sql.execute(selection, [])?
+  let affected = "(package_id, def_id) IN (SELECT package_id, def_id FROM temp.affected_declaration)"
+  let _ = Sql.execute("DELETE FROM declaration_proof WHERE ${affected}", [])?
+  let _ = Sql.execute("UPDATE declaration SET needs_proof = 1 WHERE ${affected}", [])?
+  Ok(Unit)
 }
 
 fn persist_run_sites(batch: own sqlite.Rows) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 6
+  cost calls(Sql) <= 8
 {
   if batch.is_empty() {
     return Ok(Unit)
@@ -412,7 +454,8 @@ fn persist_run_sites(batch: own sqlite.Rows) -> Result[Unit, sqlite.Error]
     arguments,
   )?
   if changed != 0 {
-    invalidate(run_dependents_of_changed_condition, Computation.Prove, clears_proof: true)?
+    invalidate_proofs(select_run_dependents_sql)?
+    let _ = Sql.execute("DELETE FROM temp.affected_declaration", [])?
     remove_edges_of_changed(DependencyKind.NonAbortingRun)?
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
@@ -423,8 +466,7 @@ fn invalidate_proof_inputs() -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 7
 {
-  let _ = Sql.execute(select_proof_dependents_sql, [])?
-  invalidate(affected_declarations_condition, Computation.Prove, clears_proof: true)?
+  invalidate_proofs(select_proof_dependents_sql)?
   let _ = Sql.execute(
     """
     UPDATE profile_artifact SET lowered = NULL WHERE (package_id, def_id) IN (
@@ -514,7 +556,7 @@ fn persist_mir(
   ownership_failures: List[PackageDeclaration],
 ) -> Result[List[PackageDeclaration], sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 24
+  cost calls(Sql) <= 26
 {
   if !ownership_failures.is_empty() {
     clear_ownership_failures(ownership_failures)?
@@ -536,11 +578,8 @@ fn persist_mir(
     for target in entry.references {
       add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.MirReference, target)
     }
-    for target in entry.body_imports {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.BodyImport, target)
-    }
-    for target in entry.method_lookups {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.Dispatch, target)
+    for target in entry.body_lookups {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.BodyLookup, target)
     }
     for target in entry.evaluated_calls {
       add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.Evaluation, target)
@@ -605,7 +644,7 @@ fn persist_mir(
   if !changed.is_empty() {
     invalidate_proof_inputs()?
   }
-  replace_dependencies(own edges, [DependencyKind.MirReference, DependencyKind.Dispatch, DependencyKind.BodyImport, DependencyKind.Evaluation])?
+  replace_dependencies([own edges.argument()], [DependencyKind.MirReference, DependencyKind.BodyLookup, DependencyKind.Evaluation])?
   clear_writes()?
   persist_run_sites(own run_sites)?
   Ok(own changed)
