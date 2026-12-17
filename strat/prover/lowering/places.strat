@@ -15,7 +15,12 @@ use type_checker.types
 
 type AccessedPlace(evaluated: EvaluatedPlace, value: encoding.TypedTerm)
 
-type PatternBinding(local: core.Local, path: encoding.ResolvedFieldPath, guard: logic.Term)
+type PatternBinding(
+  local: core.Local,
+  path: encoding.ResolvedFieldPath,
+  guard: logic.Term,
+  is_proof: Bool,
+)
 
 type BoundPattern(
   input: encoding.TypedTerm,
@@ -1753,7 +1758,10 @@ fn collect_body_effects(
 {
   let Some(code) = executable else { return BodyEffects.default() }
   let Some(graph) = code.graph else { return BodyEffects.default() }
-  var collector = RegionWriteCollector(interface_table: model.interface_table, scope, regions: [], proof_writes: [:], indices: [:])
+  var collector = RegionWriteCollector(
+    interface_table: model.interface_table, scope, regions: [],
+    proof_writes: [:], indices: [:], pattern_bindings: [:],
+  )
   var writes: Map[mir.Task, RegionWrites] = [:]
   var resolutions: Map[mir.ProgramPoint, List[core.Local]] = [:]
   for resolution in borrow_resolutions {
@@ -1787,19 +1795,151 @@ fn changed_place(scope: TypeScope, interface_table: interface.InterfaceTable, pl
   ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: false)
 }
 
+type PatternWriteTarget(footprint: WriteFootprint, region_depth: UInt64)
+
 type RegionWriteCollector(
   interface_table: view interface.InterfaceTable,
   scope: view TypeScope,
   regions: List[mir.Task],
   indices: Map[UInt64, core.Local],
   proof_writes: Map[mir.Task, List[WriteFootprint]],
+  pattern_bindings: Map[core.Local, PatternWriteTarget],
 )
+
+fn extend_write_footprint(base: WriteFootprint, step: own EvaluatedProjection) -> WriteFootprint {
+  if base.is_elements {
+    return base.copy()
+  }
+  var projections = base.projections.copy()
+  mut projections.push(WriteStep.Static(own step))
+  WriteFootprint(root: base.root.copy(), projections: own projections, is_elements: false)
+}
+
+fn combine_write_footprints(base: WriteFootprint, tail: WriteFootprint) -> WriteFootprint {
+  if base.is_elements {
+    return base.copy()
+  }
+  var projections = base.projections.copy()
+  mut projections.append(tail.projections.copy())
+  WriteFootprint(root: base.root.copy(), projections: own projections, is_elements: tail.is_elements)
+}
+
+fn same_local_root(left: core.PlaceRoot, right: core.PlaceRoot) -> Bool {
+  match left, right {
+    Local(local: left_local, ..), Local(local: right_local, ..) => left_local == right_local
+    _, _ => false
+  }
+}
+
+fn same_write_step(left: WriteStep, right: WriteStep) -> Bool {
+  match left, right {
+    Static(Field(field: left_field, ..)), Static(Field(field: right_field, ..)) =>
+      left_field == right_field
+    Static(VariantField(variant: left_variant, field: left_field, ..)),
+      Static(VariantField(variant: right_variant, field: right_field, ..)) =>
+      left_variant == right_variant && left_field == right_field
+    Static(TupleElement(index: left_index, ..)), Static(TupleElement(index: right_index, ..)) =>
+      left_index == right_index
+    _, _ => false
+  }
+}
+
+fn common_footprint_prefix(left: WriteFootprint, right: WriteFootprint) -> WriteFootprint {
+  var prefix: List[WriteStep] = []
+  let limit = left.projections.length().min(right.projections.length())
+  for index in 0..limit {
+    if !same_write_step(left.projections[index], right.projections[index]) {
+      break
+    }
+    mut prefix.push(left.projections[index].copy())
+  }
+  let is_elements = prefix.length() == left.projections.length()
+    && prefix.length() == right.projections.length()
+    && (left.is_elements || right.is_elements)
+  WriteFootprint(root: left.root.copy(), projections: own prefix, is_elements)
+}
+
+fn collect_pattern_write_targets(
+  scope: TypeScope,
+  interface_table: interface.InterfaceTable,
+  base: WriteFootprint,
+  region_depth: UInt64,
+  pattern: core.Pattern,
+  targets: mut Map[core.Local, PatternWriteTarget],
+)
+  uses Panic, RunForever
+{
+  match pattern.kind {
+    Bind(local, mode: Mut, is_proof: true, ..) => {
+      let footprint = match targets.get(local) {
+        Some(existing) if existing.region_depth == region_depth && same_local_root(existing.footprint.root, base.root) =>
+          common_footprint_prefix(existing.footprint, base)
+        _ => base.copy()
+      }
+      mut targets.insert(local.copy(), PatternWriteTarget(footprint: own footprint, region_depth))
+    }
+    Variant(variant, fields, ..) => {
+      for field in fields {
+        let field_type = substitute_type(scope, interface_table, field.pattern.pattern_type)
+        let projected = extend_write_footprint(
+          base,
+          EvaluatedProjection.VariantField(variant, field: field.field, value_type: own field_type),
+        )
+        collect_pattern_write_targets(scope, interface_table, projected, region_depth, field.pattern, mut targets)
+      }
+    }
+    Record(fields) => {
+      for field in fields {
+        let field_type = substitute_type(scope, interface_table, field.pattern.pattern_type)
+        let projected = extend_write_footprint(
+          base,
+          EvaluatedProjection.Field(field: field.field, value_type: own field_type),
+        )
+        collect_pattern_write_targets(scope, interface_table, projected, region_depth, field.pattern, mut targets)
+      }
+    }
+    Tuple(elements) => {
+      for index, element in elements.enumerate() {
+        let element_type = substitute_type(scope, interface_table, element.pattern_type)
+        let projected = extend_write_footprint(
+          base,
+          EvaluatedProjection.TupleElement(index, value_type: own element_type),
+        )
+        collect_pattern_write_targets(scope, interface_table, projected, region_depth, element, mut targets)
+      }
+    }
+    Alternatives(alternatives) => {
+      for alternative in alternatives {
+        collect_pattern_write_targets(scope, interface_table, base, region_depth, alternative, mut targets)
+      }
+    }
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) => {}
+  }
+}
+
+fn RegionWriteCollector.resolve_footprint(
+  self,
+  footprint: WriteFootprint,
+  task_index: UInt64,
+) -> WriteFootprint {
+  var resolved = footprint.copy()
+  for _ in 0..self.pattern_bindings.length() {
+    let Local(local, ..) = resolved.root else { break }
+    let Some(target) = self.pattern_bindings.get(local) else { break }
+    if target.region_depth <= task_index {
+      break
+    }
+    resolved = combine_write_footprints(target.footprint, resolved)
+  }
+  resolved
+}
 
 fn RegionWriteCollector.record_changes(mut self, changes: List[WriteFootprint]) {
   if changes.is_empty() { return }
-  for task in self.regions {
+  for task_index, task in self.regions.enumerate() {
+    let resolved_changes = changes.map(fn(change) { self.resolve_footprint(change, task_index) })
     let writes = mut self.proof_writes.get_or_insert(task.copy(), default: [])
-    mut writes.append_items(changes)
+    mut writes.append_items(resolved_changes)
   }
 }
 
@@ -1851,23 +1991,56 @@ impl core_walk.Visitor[{Panic, RunForever}] for RegionWriteCollector {
   fn visit_expression(mut self, expression: core.Expression)
     uses Panic, RunForever
   {
-    if !self.regions.is_empty() && expression.kind is Lambda(captures, ..) {
-      let changes = captures.filter_map(fn(capture) {
-        if capture.is_proof && capture.is_modified {
-          Some(WriteFootprint(
-            root: core.PlaceRoot.Local(
-              local: capture.local.copy(),
-              value_type: capture.value_type.copy(),
-              origin: expression.origin,
-            ),
-            projections: [],
-            is_elements: false,
-          ))
-        } else {
-          None
+    if !self.regions.is_empty() {
+      match expression.kind {
+        Match(scrutinees, arms) => {
+          for scrutinee in scrutinees {
+            core_walk.walk_operand_shallow(mut self, scrutinee)
+          }
+          let region_depth = self.regions.length()
+          for arm in arms {
+            let saved_bindings = self.pattern_bindings.copy()
+            for scrutinee, pattern in scrutinees.zip(arm.patterns) {
+              if scrutinee is Place(place) && place.root is Local(..) {
+                let change = changed_place(self.scope, self.interface_table, place)
+                let base = WriteFootprint(
+                  root: own change.root,
+                  projections: change.projections.map(fn(step) { WriteStep.Static(step.copy()) }),
+                  is_elements: change.is_elements,
+                )
+                collect_pattern_write_targets(
+                  self.scope, self.interface_table, base, region_depth, pattern, mut self.pattern_bindings,
+                )
+              }
+            }
+            if arm.guard is Some(guard) {
+              core_walk.walk_expression_shallow(mut self, guard)
+            }
+            core_walk.walk_block_shallow(mut self, arm.body)
+            self.pattern_bindings = own saved_bindings
+          }
+          return
         }
-      })
-      mut self.record_changes(changes)
+        Lambda(captures, ..) => {
+          let changes = captures.filter_map(fn(capture) {
+            if capture.is_proof && capture.is_modified {
+              Some(WriteFootprint(
+                root: core.PlaceRoot.Local(
+                  local: capture.local.copy(),
+                  value_type: capture.value_type.copy(),
+                  origin: expression.origin,
+                ),
+                projections: [],
+                is_elements: false,
+              ))
+            } else {
+              None
+            }
+          })
+          mut self.record_changes(changes)
+        }
+        _ => {}
+      }
     }
     core_walk.walk_expression_children(mut self, expression)
   }
