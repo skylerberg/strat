@@ -865,15 +865,40 @@ fn lower_truth_value(emitter: mut GraphEmitter, node: core.Expression) -> Option
 
 fn dereference_borrowed_scrutinee(pattern: core.Pattern, scrutinee: mir.Place) -> (mir.Place, types.Type) {
   match pattern.kind {
-    Variant(..) | Record(_) | Tuple(_) | Literal(_) | Range(..) | EqualTo(..) if types.is_mut(pattern.pattern_type) => (
+    Variant(..) | VariantBinding(..) | Record(_) | Tuple(_) | Literal(_) | Range(..) | EqualTo(..) if types.is_mut(pattern.pattern_type) => (
       project_place(scrutinee.copy(), mir.Projection.Deref),
       types.strip_mut(pattern.pattern_type).copy(),
     )
-    Wildcard | Bind(..) | Variant(..) | Record(_) | Tuple(_) | Literal(_) | Range(..) | EqualTo(..) | Alternatives(_) => (
+    Wildcard | Bind(..) | Variant(..) | VariantBinding(..) | Record(_) | Tuple(_) | Literal(_) | Range(..) | EqualTo(..) | Alternatives(_) => (
       scrutinee.copy(),
       pattern.pattern_type.copy(),
     )
   }
+}
+
+fn test_variant_branch(
+  emitter: mut GraphEmitter,
+  matched: mir.Place,
+  variant: types.VariantIndex,
+  fail_block: UInt64,
+  origin: core.Origin,
+) -> Bool
+  uses Panic
+{
+  let Some(check) = mut emitter.hold(
+    types.bool_type(),
+    origin,
+    mir.Rvalue.IsVariant(place: matched.copy(), variant: variant),
+  ) else {
+    return false
+  }
+  let passed = mut emitter.allocate_block()
+  mut emitter.branch_on(check, yes: passed, no: fail_block, origin: origin)
+  if !emitter.is_block_reached(passed) {
+    return false
+  }
+  mut emitter.start_block(passed)
+  true
 }
 
 fn test_pattern_branch(
@@ -896,19 +921,8 @@ fn test_pattern_branch(
   )
   match pattern.kind {
     Wildcard | Bind(..) => {}
-    Variant(variant, fields, ..) => {
-      if mut emitter.hold(
-        types.bool_type(),
-        origin,
-        mir.Rvalue.IsVariant(place: matched.copy(), variant: variant),
-      ) is Some(check) {
-        let passed = mut emitter.allocate_block()
-        mut emitter.branch_on(check, yes: passed, no: fail_block, origin: origin)
-        if !emitter.is_block_reached(passed) {
-          return
-        }
-        mut emitter.start_block(passed)
-      } else {
+    Variant(variant, fields) => {
+      if !test_variant_branch(mut emitter, matched, variant, fail_block, origin) {
         return
       }
       for field in fields {
@@ -925,6 +939,9 @@ fn test_pattern_branch(
           fail_block,
         )
       }
+    }
+    VariantBinding(variant, ..) => {
+      let _ = test_variant_branch(mut emitter, matched, variant, fail_block, origin)
     }
     Record(fields) => {
       for field in fields {
@@ -1041,6 +1058,28 @@ fn test_pattern_branch(
   }
 }
 
+fn loan_proof_binding(
+  emitter: mut GraphEmitter,
+  place: mir.Place,
+  value_type: types.Type,
+  scrutinee_origin: core.Origin,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  let _ = mut emitter.start_body_loan(
+    mir.Operand.Borrow(
+      place: place.copy(),
+      operand_type: value_type.copy(),
+      mode: language.Mode.Mut,
+      origin: scrutinee_origin,
+    ),
+    mode: language.Mode.Mut,
+    duration: mir.LoanDuration.MatchArm,
+    origin: origin,
+  )
+}
+
 fn loan_proof_pattern(
   emitter: mut GraphEmitter,
   pattern: core.Pattern,
@@ -1051,20 +1090,11 @@ fn loan_proof_pattern(
 {
   let (matched, _) = dereference_borrowed_scrutinee(pattern, scrutinee)
   match pattern.kind {
-    Bind(mode: Mut, is_proof: true, ..) => {
-      let _ = mut emitter.start_body_loan(
-        mir.Operand.Borrow(
-          place: matched.copy(),
-          operand_type: pattern.pattern_type.copy(),
-          mode: language.Mode.Mut,
-          origin: scrutinee_origin,
-        ),
-        mode: language.Mode.Mut,
-        duration: mir.LoanDuration.MatchArm,
-        origin: pattern.origin,
-      )
-    }
-    Variant(variant, fields, ..) => {
+    Bind(mode: Mut, is_proof: true, ..) =>
+      loan_proof_binding(mut emitter, matched, pattern.pattern_type, scrutinee_origin, pattern.origin)
+    VariantBinding(mode: Mut, is_proof: true, binding_type, binding_origin, ..) =>
+      loan_proof_binding(mut emitter, matched, binding_type, scrutinee_origin, binding_origin)
+    Variant(variant, fields) => {
       for field in fields {
         loan_proof_pattern(
           mut emitter,
@@ -1102,8 +1132,97 @@ fn loan_proof_pattern(
         loan_proof_pattern(mut emitter, alternative, matched.copy(), scrutinee_origin)
       }
     }
-    Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) => {}
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) | VariantBinding(..) => {}
   }
+}
+
+fn bind_local_pattern(
+  emitter: mut GraphEmitter,
+  local: core.Local,
+  is_var: Bool,
+  mode: language.Mode,
+  is_proof: Bool,
+  value_type: types.Type,
+  origin: core.Origin,
+  place: mir.Place,
+  scrutinee_origin: core.Origin,
+  binding: PatternBinding,
+  is_local_scrutinee: Bool,
+)
+  uses Panic
+{
+  if is_proof {
+    if mode is Mut && binding is AsWritten {
+      loan_proof_binding(mut emitter, place, value_type, scrutinee_origin, origin)
+    }
+    return
+  }
+  if binding is OwnedOnly && mode is Read | Mut {
+    return
+  }
+  if binding is GuardView && mode is Own {
+    let bound = mut emitter.bind_guard_view(local, value_type, origin)
+    if is_local_scrutinee {
+      mut emitter.note_bound_from_a_local(bound)
+    }
+    if emitter.reaches() {
+      mut emitter.note_bound_to_place(bound)
+    }
+    mut emitter.emit_basic(mir.Basic.Live(local: bound), origin)
+    mut emitter.assign(
+      make_local_place(bound),
+      mir.Rvalue.Operand(
+        value: mir.Operand.Borrow(
+          place: place.copy(),
+          operand_type: value_type.copy(),
+          mode: language.Mode.Read,
+          origin: scrutinee_origin,
+        ),
+      ),
+      origin,
+    )
+    return
+  }
+  let is_owned = binding is OwningParts
+  let bound_mode = if is_owned { language.Mode.Own } else { mode }
+  let bound = mut emitter.bind_source(
+    local,
+    bound_mode,
+    value_type,
+    origin,
+    is_var,
+  )
+  if is_local_scrutinee {
+    mut emitter.note_bound_from_a_local(bound)
+  }
+  match mode {
+    Read | Mut if !is_owned && emitter.reaches() => mut emitter.note_bound_to_place(bound)
+    _ => {}
+  }
+  mut emitter.emit_basic(mir.Basic.Live(local: bound), origin)
+  let assigned_operand = match mode {
+    Own => mir.Operand.Use(
+      place: place.copy(),
+      operand_type: value_type.copy(),
+      origin: scrutinee_origin,
+    )
+    Read | Mut if is_owned => mir.Operand.Use(
+      place: place.copy(),
+      operand_type: value_type.copy(),
+      origin: scrutinee_origin,
+    )
+    Read | Mut => mir.Operand.Borrow(
+      place: place.copy(),
+      operand_type: value_type.copy(),
+      mode: mode,
+      origin: scrutinee_origin,
+    )
+  }
+  mut emitter.assign(
+    make_local_place(bound),
+    mir.Rvalue.Operand(value: own assigned_operand),
+    origin,
+  )
 }
 
 fn bind_pattern(
@@ -1134,79 +1253,21 @@ fn bind_pattern(
         pattern.origin,
       )
     }
-    Bind(mode: Mut, is_proof: true, ..) if binding is AsWritten => {
-      loan_proof_pattern(mut emitter, pattern, scrutinee, scrutinee_origin)
-    }
-    Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(is_proof: true, ..) => {}
-    Bind(mode: Read | Mut, ..) if binding is OwnedOnly => {}
-    Bind(local, mode: Own, ..) if binding is GuardView => {
-      let bound = mut emitter.bind_guard_view(local, pattern.pattern_type, pattern.origin)
-      if is_local_scrutinee {
-        mut emitter.note_bound_from_a_local(bound)
-      }
-      if emitter.reaches() {
-        mut emitter.note_bound_to_place(bound)
-      }
-      mut emitter.emit_basic(mir.Basic.Live(local: bound), pattern.origin)
-      mut emitter.assign(
-        make_local_place(bound),
-        mir.Rvalue.Operand(
-          value: mir.Operand.Borrow(
-            place: scrutinee.copy(),
-            operand_type: pattern.pattern_type.copy(),
-            mode: language.Mode.Read,
-            origin: scrutinee_origin,
-          ),
-        ),
-        pattern.origin,
-      )
-    }
-    Bind(local, is_var, mode, ..) => {
-      let is_owned = binding is OwningParts
-      let bound_mode = if is_owned { language.Mode.Own } else { mode }
-      let bound = mut emitter.bind_source(
-        local,
-        bound_mode,
-        pattern.pattern_type,
-        pattern.origin,
-        is_var,
-      )
-      if is_local_scrutinee {
-        mut emitter.note_bound_from_a_local(bound)
-      }
-      match mode {
-        Read | Mut if !is_owned && emitter.reaches() => mut emitter.note_bound_to_place(bound)
-        _ => {}
-      }
-      mut emitter.emit_basic(mir.Basic.Live(local: bound), pattern.origin)
-      let assigned_operand = match mode {
-        Own => mir.Operand.Use(
-          place: scrutinee.copy(),
-          operand_type: pattern.pattern_type.copy(),
-          origin: scrutinee_origin,
-        )
-        Read | Mut if is_owned => mir.Operand.Use(
-          place: scrutinee.copy(),
-          operand_type: pattern.pattern_type.copy(),
-          origin: scrutinee_origin,
-        )
-        Read | Mut => mir.Operand.Borrow(
-          place: scrutinee.copy(),
-          operand_type: pattern.pattern_type.copy(),
-          mode: mode,
-          origin: scrutinee_origin,
-        )
-      }
-      mut emitter.assign(
-        make_local_place(bound),
-        mir.Rvalue.Operand(value: own assigned_operand),
-        pattern.origin,
-      )
-    }
-    Variant(variant, fields, binding: whole_binding) => {
-      if whole_binding is Some(whole) {
-        bind_pattern(mut emitter, whole, matched.copy(), scrutinee_origin, binding, is_local_scrutinee)
-      }
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
+    Bind(local, is_var, mode, is_proof) => bind_local_pattern(
+      mut emitter,
+      local,
+      is_var,
+      mode,
+      is_proof,
+      value_type: pattern.pattern_type,
+      origin: pattern.origin,
+      place: scrutinee,
+      scrutinee_origin,
+      binding,
+      is_local_scrutinee,
+    )
+    Variant(variant, fields) => {
       for field in fields {
         let projected = project_place(
           matched.copy(),
@@ -1228,6 +1289,19 @@ fn bind_pattern(
         )
       }
     }
+    VariantBinding(local, mode, is_proof, binding_type, binding_origin, ..) => bind_local_pattern(
+      mut emitter,
+      local,
+      is_var: false,
+      mode,
+      is_proof,
+      value_type: binding_type,
+      origin: binding_origin,
+      place: matched,
+      scrutinee_origin,
+      binding,
+      is_local_scrutinee,
+    )
     Record(fields) => {
       for field in fields {
         let projected = project_place(matched.copy(), mir.Projection.Field(field: field.field))
@@ -1273,12 +1347,12 @@ fn expand_single_pattern(pattern: core.Pattern) -> List[core.Pattern] {
       }
       result
     }
-    Variant(variant, fields, binding) => {
+    Variant(variant, fields) => {
       var result: List[core.Pattern] = []
       for expanded_fields in expand_field_patterns(fields) {
         mut result.push(
           core.Pattern(
-            kind: core.PatternKind.Variant(variant: variant, fields: own expanded_fields, binding: binding.copy()),
+            kind: core.PatternKind.Variant(variant: variant, fields: own expanded_fields),
             pattern_type: pattern.pattern_type.copy(),
             origin: pattern.origin,
           ),
@@ -1551,8 +1625,8 @@ fn match_patterns_value(
 
 fn collect_owned_bindings(pattern: core.Pattern, locals: mut List[core.Local]) {
   match pattern.kind {
-    Bind(local, mode: Own, is_proof: false, ..) => mut locals.push(local.copy())
-    Variant(binding: Some(whole), ..) => collect_owned_bindings(whole, mut locals)
+    Bind(local, mode: Own, is_proof: false, ..) | VariantBinding(local, mode: Own, is_proof: false, ..) =>
+      mut locals.push(local.copy())
     Variant(fields, ..) | Record(fields) => {
       for field in fields {
         if !field.is_proof {
@@ -1567,7 +1641,7 @@ fn collect_owned_bindings(pattern: core.Pattern, locals: mut List[core.Local]) {
     }
     Alternatives(alternatives) if !alternatives.is_empty() =>
       collect_owned_bindings(alternatives[0], mut locals)
-    Alternatives(_) | Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) => {}
+    Alternatives(_) | Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) | VariantBinding(..) => {}
   }
 }
 
