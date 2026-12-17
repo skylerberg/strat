@@ -1508,16 +1508,21 @@ fn read_core_record(row: sqlite.Row) -> Result[CoreRecord, sqlite.Error] {
   Ok(CoreRecord(definition_id, own core_body, own contract, own ownership_facts))
 }
 
-type PendingBody(definition_id: names.DefinitionId, checked: Bool, previous: List[instantiation.Edge])
+type PendingBody =
+  | Root(definition_id: names.DefinitionId)
+  | Body(definition_id: names.DefinitionId, checked: Bool, previous: List[instantiation.Edge])
 
 fn read_pending_body(row: sqlite.Row) -> Result[PendingBody, sqlite.Error] {
   let definition_id = row_definition_id(row, column: 0)?
-  let checked = row_int64(row, column: 1)? != 0
+  if row.column_count() > 1 && row.is_null(1) {
+    return Ok(PendingBody.Root(definition_id))
+  }
+  let checked = row_int64(row, column: 1)?
   let previous = match row_optional_blob(row, column: 2)? {
     Some(blob) => decode_instantiations(definition_id, blob)?
     None => []
   }
-  Ok(PendingBody(definition_id, checked, own previous))
+  Ok(PendingBody.Body(definition_id, checked: checked != 0, own previous))
 }
 
 fn decode_instantiations(
@@ -1533,6 +1538,7 @@ fn decode_instantiations(
 public type PendingBodies(
   checked: List[names.DefinitionId],
   external: Set[names.DefinitionId],
+  roots: List[names.DefinitionId],
   previous: Map[names.DefinitionId, List[instantiation.Edge]],
 )
 
@@ -1576,6 +1582,26 @@ let unchecked_sql: String =
     WHERE ?2 = 1 AND package_id IN active AND (core_body IS NULL OR contract IS NULL)
   ),
   external(id) AS MATERIALIZED (SELECT id FROM active EXCEPT SELECT id FROM checked),
+  consumers(def_id) AS (
+    SELECT def_id FROM pending WHERE package_id IN external
+    UNION
+    SELECT edge.dependent_def_id
+    FROM consumers
+    CROSS JOIN declaration_dependency edge ON edge.target_def_id = consumers.def_id
+    WHERE edge.dependent_package_id IN external AND edge.input_kind = ${DependencyKind.MirReference.code()}
+    UNION
+    SELECT d.container_id FROM consumers CROSS JOIN declaration d ON d.def_id = consumers.def_id
+    WHERE d.package_id IN external AND d.container_id IS NOT NULL
+  ),
+  roots(def_id) AS (
+    SELECT consumers.def_id FROM consumers
+    WHERE EXISTS (
+      SELECT 1 FROM declaration_dependency edge
+      WHERE edge.target_def_id = consumers.def_id AND edge.dependent_package_id IN checked
+        AND edge.input_kind = ${DependencyKind.MirReference.code()}
+        AND edge.dependent_def_id NOT IN (SELECT def_id FROM pending)
+    )
+  ),
   required_packages(id) AS (
     SELECT package_id FROM pending
     UNION
@@ -1591,6 +1617,8 @@ let unchecked_sql: String =
   UNION ALL
   SELECT def_id, 0, NULL FROM declaration
   WHERE package_id IN (SELECT id FROM required_packages INTERSECT SELECT id FROM external) AND body_status = ${unbuilt_body}
+  UNION ALL
+  SELECT def_id, NULL, NULL FROM roots
   """
 
 fn load_unchecked(
@@ -1610,20 +1638,26 @@ fn load_unchecked(
       package_ids_value(checked_packages), definition_ids_value(implicit_roots),
     ],
   )?
+  var roots: List[names.DefinitionId] = []
   var checked: List[names.DefinitionId] = []
   var external: Set[names.DefinitionId] = []
   var previous: Map[names.DefinitionId, List[instantiation.Edge]] = [:]
   for row in own rows {
-    if row.checked {
-      mut checked.push(row.definition_id)
-    } else {
-      mut external.insert(row.definition_id)
-    }
-    if !row.previous.is_empty() {
-      mut previous.insert(row.definition_id, own row.previous)
+    match own row {
+      Root(id) => mut roots.push(id)
+      Body(definition_id, checked: is_checked, previous: edges) => {
+        if is_checked {
+          mut checked.push(definition_id)
+        } else {
+          mut external.insert(definition_id)
+        }
+        if !edges.is_empty() {
+          mut previous.insert(definition_id, own edges)
+        }
+      }
     }
   }
-  Ok(PendingBodies(own checked, own external, own previous))
+  Ok(PendingBodies(own checked, own external, own roots, own previous))
 }
 
 type PackageInstantiations(
@@ -2669,55 +2703,6 @@ public fn Store.list_declaration_closure(
   }
   let graph = mut self.read_declaration_graph(active_package_ids, includes_body_edges)?
   Ok(graph.closure(seed_ids, includes_body_edges))
-}
-
-fn structural_targets_sql(packages: String) -> String {
-  """
-  SELECT container_id FROM declaration WHERE package_id IN ${packages} AND container_id IS NOT NULL
-  UNION SELECT owner_id FROM declaration WHERE package_id IN ${packages} AND owner_id IS NOT NULL
-  UNION SELECT impl_for_type_id FROM declaration WHERE package_id IN ${packages} AND impl_for_type_id IS NOT NULL
-  UNION SELECT impl_trait_id FROM declaration WHERE package_id IN ${packages} AND impl_trait_id IS NOT NULL
-  """
-}
-
-let external_inputs_sql: String =
-  """
-  WITH checked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
-       external(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?2)),
-       inputs(def_id) AS (
-         SELECT def_id FROM declaration WHERE package_id IN external
-         UNION ${structural_targets_sql("external")}
-       ),
-       structural(def_id) AS (${structural_targets_sql("checked")})
-  SELECT def_id FROM inputs
-  WHERE def_id IN structural OR EXISTS (
-    SELECT 1 FROM declaration_dependency edge
-    WHERE edge.target_def_id = inputs.def_id AND edge.dependent_package_id IN checked
-      AND ${declaration_requirement}
-  )
-  """
-
-public fn Store.inference_inputs(
-  mut self,
-  active_packages: List[UInt64],
-  checked_packages: List[UInt64],
-) -> Result[(DeclarationGraph, List[names.DefinitionId]), sqlite.Error]
-  uses RunForever
-{
-  let external = active_packages.filter(fn(id) { !checked_packages.contains(id) })
-  mut self.read_batch(fn() { load_inference_inputs(checked_packages, external) })
-}
-
-fn load_inference_inputs(
-  checked_packages: List[UInt64],
-  external: List[UInt64],
-) -> Result[(DeclarationGraph, List[names.DefinitionId]), sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 2
-{
-  let roots = Sql.identifiers(external_inputs_sql, [package_ids_value(checked_packages), package_ids_value(external)])?
-  let graph = load_graph(external, includes_body_edges: true)?
-  Ok((own graph, own roots))
 }
 
 public fn Store.include_checked_inputs(
