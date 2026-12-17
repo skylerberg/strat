@@ -14,7 +14,6 @@ use support.language
 use support.path
 use support.source
 use syntax
-use syntax.printer
 use syntax.walk
 use type_checker.elaborator
 use type_checker.front_diagnostics
@@ -86,7 +85,6 @@ type InterfaceFingerprint(
   constant_value: Option[view interface.ConstantOutcome],
   type_facts: Option[view interface.TypeFacts],
   merged_signature: Option[view types.Signature],
-  contract_text: Option[String],
 )
   derives binary.Encodable
 
@@ -95,7 +93,6 @@ public opaque type DatabaseSession(
   active_package_ids: List[UInt64],
   checked_package_ids: List[UInt64],
   synced_package_ids: List[UInt64],
-  prebuilt_package_ids: Map[path.Package, UInt64],
   loaded_module_symbols: Set[path.ModulePath],
 )
 
@@ -103,6 +100,13 @@ public fn DatabaseSession.package_ids(self) -> view Map[path.Package, UInt64]
   cost time O(1)
 {
   self.package_ids_by_name
+}
+
+public fn DatabaseSession.checks(self, declarations: names.DeclarationTable, id: names.DefinitionId) -> Bool {
+  match self.find_declaration_package_id(declarations, id) {
+    Some(package_id) => self.checked_package_ids.contains(package_id)
+    None => false
+  }
 }
 
 fn DatabaseSession.find_declaration_package_id(
@@ -133,7 +137,7 @@ type PrepareDatabaseOutcome =
     member_table: names.MemberTable,
     impl_table: names.ImplTable,
     package_grants: List[interface.PackageGrantEntry],
-    checked_ids: List[names.DefinitionId],
+    checked_count: UInt64,
     session: DatabaseSession,
   )
   | PrepareFailed(errors: FrontendErrors)
@@ -197,16 +201,12 @@ fn compute_package_source_hash(files: List[ProjectFileEntry]) -> List[UInt8] {
 type ComponentReference(root: path.Package, reference: database.PackageReference)
 
 fn component_dependencies(
-  members: List[project.Package],
+  members: List[path.Package],
+  packages: Map[path.Package, project.Package],
   references: Map[path.Package, ComponentReference],
 ) -> (String, List[database.SourceDependency])
-  requires !members.is_empty()
   uses Panic
 {
-  var member_names: Set[path.Package] = Set.with_capacity(members.length())
-  for member in members {
-    mut member_names.insert(member.name.copy())
-  }
   var external: Map[path.Package, binary.Encoder] = [:]
   var internal_edges = binary.Encoder.new()
   let standard = path.standard_package()
@@ -214,16 +214,16 @@ fn component_dependencies(
     mut external.insert(reference.root.copy(), binary.Encoder.new())
   }
   for member in members {
-    var dependencies = member.dependencies.copy()
+    var dependencies = packages[member].dependencies.copy()
     mut dependencies.sort_by_key(fn(dependency) { dependency.package().copy() })
     for dependency in dependencies {
       let dep_package = dependency.package()
-      if member_names.contains(dep_package) {
-        write_dependency(mut internal_edges, member.name, dependency)
+      if members.contains(dep_package) {
+        write_dependency(mut internal_edges, member, dependency)
       } else {
         let root = references[dep_package].root
         let encoder = mut external.get_or_insert(root.copy(), default: binary.Encoder.new())
-        write_dependency(mut encoder, member.name, dependency)
+        write_dependency(mut encoder, member, dependency)
       }
     }
   }
@@ -235,9 +235,9 @@ fn component_dependencies(
     ))
   }
   let name = if members.length() == 1 {
-    "${members[0].name}"
+    "${members[0]}"
   } else {
-    let names = members.map(fn(member) { "${member.name}" }).join("+")
+    let names = members.map(fn(member) { "${member}" }).join("+")
     let digest = hex.encode(sha256_bytes(own internal_edges.finish()))
     "${names}@${digest}"
   }
@@ -251,28 +251,28 @@ type PackageFiles(
 )
 
 fn sync_project_packages(
-  components: List[List[project.Package]],
+  components: List[List[path.Package]],
+  packages: Map[path.Package, project.Package],
   checked_packages: Set[path.Package],
   store: mut database.Store,
   database_context: DatabaseContext,
 ) -> Result[(Map[path.Package, PackageFiles], List[database.PackageSyncResult]), sqlite.Error]
-  requires forall i in 0..components.length() => !components[i].is_empty()
   uses Panic, RunForever
 {
-  var references: Map[path.Package, ComponentReference] = Map.with_capacity(components.length())
+  var references: Map[path.Package, ComponentReference] = Map.with_capacity(packages.length())
   var package_sources: List[database.PackageSource] = List.with_capacity(components.length())
   var package_files: Map[path.Package, PackageFiles] = Map.with_capacity(components.length())
   for members in components {
-    let root = members[0].name
+    let root = members[0]
     if database_context.prebuilt_packages.get(root) is Some(prebuilt_package_id) && !checked_packages.contains(root) {
       mut references.insert(root.copy(), ComponentReference(root: root.copy(), reference: database.PackageReference.Stored(package_id: prebuilt_package_id)))
       continue
     }
-    let name, dependencies = component_dependencies(members, references)
+    let name, dependencies = component_dependencies(members, packages, references)
     var project_file_entries: List[ProjectFileEntry] = []
     for member in members {
-      mut project_file_entries.append(collect_project_file_entries(member))
-      mut references.insert(member.name.copy(), ComponentReference(root: root.copy(), reference: database.PackageReference.Synced(name.copy())))
+      mut project_file_entries.append(collect_project_file_entries(packages[member]))
+      mut references.insert(member.copy(), ComponentReference(root: root.copy(), reference: database.PackageReference.Synced(name.copy())))
     }
     let source_hash = compute_package_source_hash(project_file_entries)
     var source_hash_by_path: Map[String, List[UInt8]] = Map.with_capacity(project_file_entries.length())
@@ -321,12 +321,6 @@ fn collect_project_file_entries(package: project.Package) -> List[ProjectFileEnt
 
 type FileSyntax(written: List[UInt8], expansions: List[resolve.CachedExpansion])
   derives binary.Encodable, binary.Decodable
-
-type ModuleInput(
-  module_path: path.ModulePath,
-  file_ids: List[names.FileId],
-  files: List[resolve.ModuleFile],
-)
 
 fn decode_file_syntax(blob: List[UInt8]) -> Result[FileSyntax, sqlite.Error] {
   match binary.decode[FileSyntax](blob) {
@@ -399,47 +393,27 @@ fn read_syntax(
 
 fn restore_files(
   store: mut database.Store,
-  package_id: UInt64,
-  modules: List[project.ModuleSources],
+  package_ids: List[UInt64],
+  sources: List[project.PackageFile],
   file_ids: List[names.FileId],
-  module_inputs: mut List[ModuleInput],
+  files: mut Map[names.FileId, resolve.ModuleFile],
   written: mut Map[names.FileId, List[UInt8]],
 ) -> Result[Unit, sqlite.Error]
-  uses RunForever
+  uses Panic, RunForever
 {
   if file_ids.is_empty() { return Ok(Unit) }
-  var requested: Set[names.FileId] = Set.with_capacity(file_ids.length())
-  for file_id in file_ids {
-    mut requested.insert(file_id)
-  }
-  var blobs = mut store.read_file_syntax([package_id], file_ids)?
-  for module_index, module in modules.enumerate() {
-    let Some(module_input) = mut module_inputs.get_mut(module_index) else {
-      return Err(database.corrupt_row_error("Missing module input for ${module.module_path}"))
+  var blobs = mut store.read_file_syntax(package_ids, file_ids)?
+  for package_file in sources {
+    let file_id = names.make_file_id(package_file.file)
+    let Some(blob) = mut blobs.take(file_id) else { continue }
+    let file = mut files[file_id]
+    let tree = decode_file_syntax(blob)?
+    file.declarations.expansions = own tree.expansions
+    if file.parsed is None {
+      let file_source = source.Source.decode(package_file.path, package_file.bytes)
+      file.parsed = Some(read_syntax(tree.written, package_file.file, own file_source)?)
+      mut written.insert(file_id, value: own tree.written)
     }
-    for file_index, package_file in module.files.enumerate() {
-      let file_id = names.make_file_id(package_file.file)
-      if !requested.contains(file_id) {
-        continue
-      }
-      mut requested.remove(file_id)
-      let Some(blob) = mut blobs.take(file_id) else {
-        return Err(database.corrupt_row_error("Missing file syntax for ${package_file.file}"))
-      }
-      let Some(file) = mut module_input.files.get_mut(file_index) else {
-        return Err(database.corrupt_row_error("Missing module file for ${package_file.file}"))
-      }
-      let tree = decode_file_syntax(blob)?
-      file.declarations.expansions = own tree.expansions
-      if file.parsed is None {
-        let file_source = source.Source.decode(package_file.path, package_file.bytes)
-        file.parsed = Some(read_syntax(tree.written, package_file.file, own file_source)?)
-        mut written.insert(file_id, value: own tree.written)
-      }
-    }
-  }
-  if !requested.is_empty() {
-    return Err(database.corrupt_row_error("Missing source file for requested syntax"))
   }
   Ok(Unit)
 }
@@ -447,17 +421,13 @@ fn restore_files(
 fn list_unchanged_files(
   entries: List[ProjectFileEntry],
   stamps: List[database.FileStamp],
-) -> Set[names.FileId]
-  ensures result.length() <= entries.length()
-{
+) -> Set[names.FileId] {
   var hashes: Map[names.FileId, List[UInt8]] = Map.with_capacity(stamps.length())
   for stamp in stamps {
     mut hashes.insert(stamp.file_id, value: stamp.source_hash.copy())
   }
   var unchanged: Set[names.FileId] = Set.with_capacity(entries.length())
-  for entry in entries
-    invariant unchanged.length() <= visited.length()
-  {
+  for entry in entries {
     if hashes.get(entry.file_id).contains(entry.source_hash) {
       mut unchanged.insert(entry.file_id)
     }
@@ -541,13 +511,12 @@ fn build_package_file_inputs(
   package_file_entries: List[ProjectFileEntry],
   files: Map[names.FileId, resolve.ModuleFile],
   syntax_blobs: mut Map[names.FileId, List[UInt8]],
-  package_impls: List[names.ImplRegistration],
+  impl_links: Map[names.DefinitionId, database.ImplLink],
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
 ) -> Result[List[database.FileInput], sqlite.Error]
   uses Panic
 {
-  let impl_links = index_impl_links(package_impls, declaration_table)
   var file_inputs: List[database.FileInput] = List.with_capacity(package_file_entries.length())
   for entry in package_file_entries {
     let program_file = file_table.read_file(entry.file_id)
@@ -572,13 +541,30 @@ fn build_package_file_inputs(
       if !file.namespace.imports.is_empty() {
         walk.walk_definition(mut imports, definition)
       }
-      let text_hash = if declaration.is_derived {
-        let printed = printer.show_definition(definition)
-        imports.hash_text(printed.bytes(), file.namespace.imports, trait_modules, before: None)
+      let text_hash = if declaration.is_derived || !declaration.methods.is_empty() {
+        var encoder = binary.Encoder.new()
+        definition.syntax.encode_binary(mut encoder)
+        declaration.methods.encode_binary(mut encoder)
+        if declaration.kind is Trait | Capability {
+          for method in declaration.methods {
+            match file_table.read_definition(method).syntax {
+              Function(definition: written, ..) => {
+                true.encode_binary(mut encoder)
+                written.signature.encode_binary(mut encoder)
+              }
+              MethodDeclaration(signature) => {
+                false.encode_binary(mut encoder)
+                signature.encode_binary(mut encoder)
+              }
+              _ => return Err(database.corrupt_row_error("unexpected trait or capability member"))
+            }
+          }
+        }
+        imports.hash_text(own encoder.finish(), file.namespace.imports, trait_modules, before: None)
       } else {
         imports.hash_text(source_bytes[span.start..span.stop], file.namespace.imports, trait_modules, before: None)
       }
-      let interface_text_hash = match find_body_outside_interface(declaration, definition) {
+      let interface_text_hash = match resolve.find_body_outside_interface(declaration, definition) {
         Some(body) => {
           let body_start = locations.locate(body.id).start
           let relative_start = locations.list_relative_spans()[body.id.number()].start
@@ -591,6 +577,12 @@ fn build_package_file_inputs(
           definition_id,
           module: "${declaration.module_path}",
           kind: declaration.kind,
+          test_name_id: match declaration.item_path {
+            Test(name, ..) if !declaration.is_duplicate => Some(names.make_definition_id(path.ItemPath.Test(
+              module_path: path.ModulePath(package: declaration.module_path.package.copy(), modules: []), name: name.copy(),
+            )))
+            _ => None
+          },
           container: declaration.container,
           visibility: declaration.visibility,
           is_synthesized: declaration.is_derived,
@@ -741,7 +733,7 @@ fn attach_syntax_for_definitions(
   let syntax_blobs = mut store.read_file_syntax(session.active_package_ids, file_ids)?
   for file_id in file_ids {
     let Some(blob) = syntax_blobs.get(file_id) else {
-      return Err(database.corrupt_row_error("Missing file syntax for ${file_id}"))
+      return Err(database.corrupt_row_error("missing file syntax"))
     }
     let tree = decode_file_syntax(blob)?
     let file = file_table.read_file(file_id)
@@ -810,7 +802,6 @@ fn prepare_and_sync_frontend(
   var impl_table = names.ImplTable.default()
 
   var package_grants: List[interface.PackageGrantEntry] = []
-  var registrations: List[names.ImplRegistration] = []
   var updates: List[database.PackageUpdate] = []
   var declared_ids: List[names.DefinitionId] = []
   var rejected: List[Reported] = []
@@ -821,11 +812,12 @@ fn prepare_and_sync_frontend(
     active_package_ids: List.with_capacity(active_packages.length()),
     checked_package_ids: List.with_capacity(checked_packages.length()),
     synced_package_ids: List.with_capacity(active_packages.length()),
-    prebuilt_package_ids: Map.with_capacity(active_packages.length()),
     loaded_module_symbols: Set.with_capacity(32),
   )
 
+  var total_files: UInt64 = 0
   for package in own active_packages {
+    total_files += package.files.length()
     for dependency in package.dependencies {
       match dependency {
         Runtime(package: dep_package, capabilities, test_capabilities) => {
@@ -855,50 +847,68 @@ fn prepare_and_sync_frontend(
 
     mut packages.insert(package.name.copy(), own package)
   }
-  var grouped_components: List[List[project.Package]] = List.with_capacity(components.length())
-  for members in components
-    invariant forall i in 0..grouped_components.length() => !grouped_components[i].is_empty()
-  {
-    var component_packages: List[project.Package] = List.with_capacity(members.length())
-    for member in members {
-      if mut packages.take(member) is Some(package) {
-        mut component_packages.push(own package)
-      }
-    }
-    if !component_packages.is_empty() {
-      mut grouped_components.push(own component_packages)
-    }
-  }
   var parsed_files_count: UInt64 = 0
   var stored_files_count: UInt64 = 0
 
   report_progress(Progress.Activity(text: "loading package snapshots"))
-  let package_files, sync_results = match sync_project_packages(grouped_components, checked_packages, mut store, database_context) {
+  let package_files, sync_results = match sync_project_packages(components, packages, checked_packages, mut store, database_context) {
     Ok(synced) => own synced
     Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
   }
-  let synced_ids = sync_results.map(fn(package) { package.package_id })
-  var snapshots = match mut store.load_package_snapshots(synced_ids) {
+  let revised_ids = sync_results.filter_map(fn(package) {
+    match package.link {
+      Reused | Shared => None
+      Kept(_) | Relinked | Created => Some(package.package_id)
+    }
+  })
+  var stamps = match mut store.load_file_stamps(revised_ids) {
     Ok(stored) => own stored
     Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
   }
-  var expected_parsed: UInt64 = 0
-  var unchanged_by_package: Map[UInt64, Set[names.FileId]] = Map.with_capacity(package_files.length())
+  var changed_modules: Set[String] = []
+  var unchanged: Set[names.FileId] = []
+  var selected_modules: Map[UInt64, Set[String]] = [:]
   for entry in package_files {
-    let synced_package = sync_results[entry.value.result_index]
-    let Some(stored) = snapshots.get(synced_package.package_id) else {
-      return PrepareDatabaseOutcome.PrepareStoreError(
-        database.corrupt_row_error("Frontend database: missing package snapshot for ${synced_package.package_id}"),
-      )
+    let id = sync_results[entry.value.result_index].package_id
+    if sync_results[entry.value.result_index].link is Reused | Shared {
+      continue
     }
-    let unchanged = list_unchanged_files(entry.value.project_file_entries, stored.files)
-    expected_parsed += entry.value.project_file_entries.length() - unchanged.length()
-    mut unchanged_by_package.insert(synced_package.package_id, value: own unchanged)
+    let files = mut stamps.get_or_insert(id, default: [])
+    for id in list_unchanged_files(entry.value.project_file_entries, files) {
+      mut unchanged.insert(id)
+    }
+    for file in files {
+      if !unchanged.contains(file.file_id) {
+        mut changed_modules.insert(file.module.copy())
+      }
+    }
+    for file in entry.value.project_file_entries {
+      if !unchanged.contains(file.file_id) {
+        mut changed_modules.insert(file.module.copy())
+      }
+    }
+  }
+  var namespaces: Map[names.FileId, resolve.Namespace] = [:]
+  for entry in stamps {
+    for file in entry.value {
+      let namespace = match decode_namespace(file.imports) {
+        Ok(namespace) => own namespace
+        Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
+      }
+      if changed_modules.contains(file.module) || namespace.lookups.any(fn(lookup) { changed_modules.contains("${lookup.module_path}") }) {
+        mut selected_modules.get_or_insert(entry.key, default: []).insert(file.module.copy())
+      }
+      mut namespaces.insert(file.file_id, own namespace)
+    }
   }
   report_progress(Progress.Activity(text: "reconstructing declarations"))
+  let declarations = match mut store.load_module_declarations(selected_modules) {
+    Ok(stored) => own stored
+    Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
+  }
   var prebuilt_ids: List[UInt64] = []
-  for component_packages in grouped_components {
-    let root = component_packages[0].name
+  for members in components {
+    let root = members[0]
     if !package_files.contains(root) {
       mut prebuilt_ids.push(database_context.prebuilt_packages[root])
     }
@@ -907,14 +917,16 @@ fn prepare_and_sync_frontend(
     Ok(modules) => own modules
     Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
   }
-  for component_packages in own grouped_components {
-    let root = component_packages[0].name.copy()
+  var sources: List[project.PackageFile] = []
+  var visible: Map[path.Package, List[path.Package]] = [:]
+  var identities: Map[UInt64, database.PackageContentIdentity] = [:]
+  for members in components {
+    let root = members[0]
     let is_checked = checked_packages.contains(root)
     let Some(files) = package_files.get(root) else {
       let prebuilt_package_id = database_context.prebuilt_packages[root]
       mut session.package_ids_by_name.insert(root.copy(), value: prebuilt_package_id)
       mut session.active_package_ids.push(prebuilt_package_id)
-      mut session.prebuilt_package_ids.insert(root.copy(), value: prebuilt_package_id)
       let prebuilt_file_count = match prebuilt_modules.get(prebuilt_package_id) {
         Some(modules) => {
           if install_stored_package_modules(root, modules.names, mut symbol_table) is Err(error) {
@@ -924,34 +936,28 @@ fn prepare_and_sync_frontend(
         }
         None => 0
       }
+      if prebuilt_file_count > packages[root].files.length() {
+        let extra_files = prebuilt_file_count - packages[root].files.length()
+        total_files = match total_files.checked_add(extra_files) {
+          Some(sum) => sum
+          None => return PrepareDatabaseOutcome.PrepareStoreError(database.corrupt_row_error("Frontend database: total file count overflow"))
+        }
+      }
       stored_files_count = match stored_files_count.checked_add(prebuilt_file_count) {
         Some(sum) => sum
-        None => return PrepareDatabaseOutcome.PrepareStoreError(
-          database.corrupt_row_error("Frontend database: stored file count overflow"),
-        )
+        None => return PrepareDatabaseOutcome.PrepareStoreError(database.corrupt_row_error("Frontend database: stored file count overflow"))
       }
       continue
     }
 
     let synced_package = sync_results[files.result_index]
-    let project_file_entries = files.project_file_entries
-    let version = match component_packages[0].strat {
+    let version = match packages[root].strat {
       Some(strat_version) => strat_version.copy()
       None => database_context.compiler_version.copy()
     }
     let package_id = synced_package.package_id
-    let content_identity = database.PackageContentIdentity(
-      version: own version,
-      source_hash: files.source_hash.copy(),
-      content_key: synced_package.content_key.copy(),
-    )
-
-    var sources: List[project.PackageFile] = []
-    var visible: Map[path.Package, List[path.Package]] = [:]
-    for package in own component_packages {
-      mut session.package_ids_by_name.insert(package.name.copy(), value: package_id)
-      mut visible.insert(package.name.copy(), names.list_visible_packages(package_graph, package.name))
-      mut sources.append(own package.files)
+    for member in members {
+      mut session.package_ids_by_name.insert(member.copy(), value: package_id)
     }
     mut session.active_package_ids.push(package_id)
     mut session.synced_package_ids.push(package_id)
@@ -959,344 +965,297 @@ fn prepare_and_sync_frontend(
       mut session.checked_package_ids.push(package_id)
     }
 
-    let Some(stored) = mut snapshots.take(package_id) else {
-      return PrepareDatabaseOutcome.PrepareStoreError(
-        database.corrupt_row_error("Frontend database: missing package snapshot for ${package_id}"),
-      )
-    }
-    let Some(unchanged) = mut unchanged_by_package.take(package_id) else {
-      return PrepareDatabaseOutcome.PrepareStoreError(
-        database.corrupt_row_error("Frontend database: missing unchanged file set for ${package_id}"),
-      )
-    }
-    let modules = project.list_module_files(sources)
-    var by_file = match group_declarations(stored.declarations) {
-      Ok(grouped) => own grouped
-      Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
-    }
-    var removed_imports: List[names.DefinitionId] = []
-    var namespaces: Map[names.FileId, resolve.Namespace] = [:]
-    for row in stored.files {
-      let decoded_namespace = match decode_namespace(row.imports) {
-        Ok(namespace) => own namespace
-        Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
-      }
-      mut namespaces.insert(row.file_id, value: own decoded_namespace)
-    }
-    var module_inputs: List[ModuleInput] = List.with_capacity(modules.length())
-    var syntax_blobs: Map[names.FileId, List[UInt8]] = Map.with_capacity(sources.length())
-    stored_files_count += unchanged.length()
-    for module in modules {
-      var module_file_ids: List[names.FileId] = List.with_capacity(module.files.length())
-      var module_files: List[resolve.ModuleFile] = List.with_capacity(module.files.length())
-      for package_file in module.files {
-        let visible_packages = visible[package_file.file.module_path.package]
-        mut symbol_table.add_module(package_file.file.module_path.copy())
-        let file_id = names.make_file_id(package_file.file)
-        let items = mut by_file.take(file_id).unwrap_or([])
-        var namespace = mut namespaces.take(file_id).unwrap_or(resolve.Namespace.default())
-        let parsed = if unchanged.contains(file_id) {
-          for item in items {
-            insert_stored_symbol_entry(mut symbol_table, item.declaration)
-          }
-          None
-        } else {
-          let file_source = source.Source.decode(package_file.path, package_file.bytes)
-          report_progress(
-            Progress.Step(
-              activity: "parsing",
-              completed: parsed_files_count,
-              total: expected_parsed,
-              stored: if stored_files_count > 0 { Some(stored_files_count) } else { None },
-            ),
-          )
-          parsed_files_count += 1
-          match parser.parse_source(own file_source) {
-            Parsed(source: parsed_text, file, positions) => {
-              let tree = StoredSyntax(own file, own positions)
-              mut syntax_blobs.insert(file_id, value: binary.encode(tree))
-              let parsed = resolve.ParsedFile(
-                file_path: package_file.file.copy(),
-                file_source: own parsed_text,
-                syntax_file: own tree.file,
-                positions: own tree.positions,
-              )
-              update_imports(mut namespace, visible_packages, parsed, file_id, mut removed_imports)
-              for entry in resolve.list_entries(parsed.syntax_file) {
-                if symbol_table.find_entry(package_file.file.module_path, entry.name) is None {
-                  mut symbol_table.insert_entry(package_file.file.module_path, entry.name, entry.copy())
-                }
-              }
-              Some(own parsed)
-            }
-            Rejected(source: rejected_text, lexer_diagnostics, parser_diagnostics) => {
-              for item in lexer_diagnostics {
-                mut rejected.push(
-                  Reported(pass: Pass.Lexing, file: package_file.file.copy(), diagnostic: item.copy()),
-                )
-              }
-              for item in parser_diagnostics {
-                mut rejected.push(
-                  Reported(pass: Pass.Parsing, file: package_file.file.copy(), diagnostic: item.copy()),
-                )
-              }
-              mut unparsed_sources.push(SourceFile(file: package_file.file.copy(), file_source: own rejected_text))
-              continue
-            }
-          }
-        }
-        mut module_file_ids.push(file_id)
-        mut module_files.push(
-          resolve.ModuleFile(own parsed, declarations: resolve.FileDeclarations.default(), own namespace, own items),
-        )
-      }
-      mut module_inputs.push(
-        ModuleInput(
-          module_path: module.module_path.copy(),
-          file_ids: own module_file_ids,
-          files: own module_files,
-        ),
-      )
-    }
-
-    if !rejected.is_empty() {
-      continue
-    }
-
-    if !session.prebuilt_package_ids.is_empty() {
-      if load_frontend_standard_roots(
-        mut store,
-        session,
-        package_graph,
-        package_grants,
-        mut symbol_table,
-        mut file_table,
-        mut declaration_table,
-        mut member_table,
-        mut impl_table,
-      ) is Err(error) {
-        return PrepareDatabaseOutcome.PrepareStoreError(own error)
-      }
-      let imported_modules = collect_import_modules(module_inputs)
-      if load_stored_modules_top_level(
-        mut store,
-        mut session,
-        mut symbol_table,
-        mut file_table,
-        mut declaration_table,
-        mut member_table,
-        mut impl_table,
-        modules: imported_modules,
-      ) is Err(error) {
-        return PrepareDatabaseOutcome.PrepareStoreError(own error)
-      }
-    }
-
-    var affected: Set[names.FileId] = Set.with_capacity(sources.length())
-    var changed_paths: Set[path.ItemPath] = Set.with_capacity(16)
-    for entry in by_file {
-      for item in entry.value {
-        mut changed_paths.insert(item.declaration.item_path.copy())
-      }
-    }
-    var missing_syntax: List[names.FileId] = []
-    for module_input in module_inputs {
-      let visible_packages = visible[module_input.module_path.package]
-      for file_index, file in module_input.files.enumerate() {
-        let file_id = module_input.file_ids[file_index]
-        if file.parsed is Some(_) || !file.namespace.is_current(symbol_table, visible_packages) {
-          mut affected.insert(file_id)
-          if file.parsed is None || file.items.any(fn(item) { item.declaration.is_derived }) {
-            mut missing_syntax.push(file_id)
-          }
-        }
-      }
-    }
-    if restore_files(mut store, package_id, modules, missing_syntax, mut module_inputs, mut syntax_blobs) is Err(error) {
-      return PrepareDatabaseOutcome.PrepareStoreError(own error)
-    }
-    for module_input in mut module_inputs {
-      for file_index in 0..module_input.files.length() {
-        let header = mut module_input.files[file_index]
-        let file_id = module_input.file_ids[file_index]
-        if !affected.contains(file_id) {
-          continue
-        }
-        let Some(parsed) = header.parsed else {
-          return PrepareDatabaseOutcome.PrepareStoreError(
-            database.corrupt_row_error("Frontend database: missing file syntax for ${file_id}"),
-          )
-        }
-        let visible_packages = visible[parsed.file_path.module_path.package]
-        if unchanged.contains(file_id) {
-          update_imports(mut header.namespace, visible_packages, parsed, file_id, mut removed_imports)
-        }
-        let written = resolve.declare_written(symbol_table, visible_packages, parsed, mut header.namespace)
-        let previous = header.items.filter_map(fn(item) {
-          if item.declaration.is_derived { None } else { Some(item.declaration.item_path.copy()) }
-        })
-        let current = written.map(fn(item) { item.item_path.copy() })
-        if previous != current {
-          for item in previous {
-            if !current.contains(item) {
-              mut changed_paths.insert(item.copy())
-            }
-          }
-          for item in current {
-            if !previous.contains(item) {
-              mut changed_paths.insert(item.copy())
-            }
-          }
-        }
-        header.declarations.written = own written
-      }
-    }
-    var changed_impl_types: Set[path.ItemPath] = Set.with_capacity(8)
-    for item in changed_paths {
-      if item is Impl(for_type, ..) {
-        mut changed_impl_types.insert(for_type.copy())
-      }
-    }
-    var retained_files: List[names.FileId] = []
-    var retained_ids: List[names.DefinitionId] = []
-    var additional_syntax: List[names.FileId] = []
-    for module_index, module in modules.enumerate() {
-      let module_input = mut module_inputs[module_index]
-      for file_index, package_file in module.files.enumerate() {
-        let file_id = module_input.file_ids[file_index]
-        let header = mut module_input.files[file_index]
-        if affected.contains(file_id) {
-          continue
-        }
-        if header.items.any(fn(item) { changed_paths.contains(item.declaration.item_path) })
-          || (header.items.any(fn(item) { item.declaration.is_derived })
-              && header.items.any(fn(item) { !item.declaration.is_derived && changed_impl_types.contains(item.declaration.item_path) }))
-        {
-          mut affected.insert(file_id)
-          header.declarations = file_declarations(header.items)
-          mut additional_syntax.push(file_id)
-          continue
-        }
-        mut retained_files.push(file_id)
-        let _ = mut file_table.ensure_file(
-          package_file.file,
-          source.Source.decode(package_file.path, package_file.bytes),
-          header.namespace.imports.copy(),
-          has_source_text: true,
-        )
-        for item in header.items {
-          mut retained_ids.push(item.declaration.id)
-        }
-      }
-    }
-    if restore_files(mut store, package_id, modules, additional_syntax, mut module_inputs, mut syntax_blobs) is Err(error) {
-      return PrepareDatabaseOutcome.PrepareStoreError(own error)
-    }
-    var package_derive_diagnostics: List[resolve.DeriveDiagnosticEntry] = []
-    for module_input in mut module_inputs {
-      let needs_ordinals = module_input.file_ids.any(fn(file_id) { affected.contains(file_id) })
-      if needs_ordinals {
-        for input in mut module_input.files {
-          if input.parsed is None {
-            input.declarations = file_declarations(input.items)
-          }
-        }
-      }
-      let diagnostics = resolve.declare_module(
-        symbol_table,
-        mut file_table,
-        mut declaration_table,
-        package: module_input.module_path.package,
-        visible_packages: visible[module_input.module_path.package],
-        files: mut module_input.files,
-      )
-      mut package_derive_diagnostics.append(own diagnostics)
-    }
-    for entry in package_derive_diagnostics {
-      report_description(
-        mut rejected,
-        file_table,
-        declaration_table,
-        entry.definition_id,
-        front_diagnostics.describe_derive(entry.diagnostic),
-        pass: Pass.Deriving,
-      )
-    }
-    var test_names: Set[(path.Package, String)] = []
-    var stored_locations: List[names.DefinitionId] = []
-    for definition_id in retained_ids {
-      if declaration_table.read_declaration(definition_id).kind is Test | Impl | TestProvide {
-        mut stored_locations.push(definition_id)
-      }
-    }
-    if load_positions_for_definitions(mut store, session, mut file_table, stored_locations) is Err(error) {
-      return PrepareDatabaseOutcome.PrepareStoreError(own error)
-    }
-    var package_ids: List[names.DefinitionId] = []
-    for module in modules {
-      for package_file in module.files {
-        let file = file_table.read_file(names.make_file_id(package_file.file))
-        report_import_diagnostics(symbol_table, package_graph, file, mut rejected)
-        for definition_id in file.definitions {
-          let declaration = declaration_table.read_declaration(definition_id)
-          if declaration.item_path is Test(name, ..)
-            && !declaration.is_duplicate
-            && !mut test_names.insert_new((module.module_path.package.copy(), name.copy()))
-          {
-            report_description(
-              mut rejected,
-              file_table,
-              declaration_table,
-              definition_id,
-              interface_diagnostics.describe_duplicate_test(name),
-              pass: Pass.Resolution,
-            )
-          }
-        }
-        mut package_ids.append_items(file.definitions)
-      }
-    }
-    if !rejected.is_empty() {
-      continue
-    }
-
-    let package_impls = names.list_declared_impls(declaration_table, package_ids)
-    mut declared_ids.append(own package_ids)
-
-    if !affected.is_empty() || retained_files.length() != stored.files.length() {
-      var affected_files: Map[names.FileId, resolve.ModuleFile] = Map.with_capacity(affected.length())
-      for module_input in own module_inputs {
-        var file_index: UInt64 = 0
-        for file in own module_input.files {
-          if module_input.file_ids.get(file_index) is Some(file_id) && affected.contains(file_id) {
-            mut affected_files.insert(file_id, value: own file)
-          }
-          file_index += 1
-        }
-      }
-      let file_inputs = match build_package_file_inputs(
-        project_file_entries.filter(fn(entry) { affected.contains(entry.file_id) }),
-        affected_files,
-        mut syntax_blobs,
-        package_impls,
-        file_table,
-        declaration_table,
-      ) {
-        Ok(built_inputs) => own built_inputs
-        Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
-      }
-      mut updates.push(database.PackageUpdate(
-        package_id,
-        own content_identity,
-        changes: Some(database.FileChanges(files: own file_inputs, own retained_files, own removed_imports)),
+    let revised = stamps.contains(package_id)
+    if revised {
+      mut identities.insert(package_id, database.PackageContentIdentity(
+        own version, source_hash: files.source_hash.copy(), content_key: synced_package.content_key.copy(),
       ))
-    } else if !synced_package.has_content_key() {
-      mut updates.push(database.PackageUpdate(package_id, own content_identity, changes: None))
     }
-    mut registrations.append(own package_impls)
+    for member in members {
+      let Some(package) = mut packages.take(member) else {
+        return PrepareDatabaseOutcome.PrepareStoreError(database.corrupt_row_error("missing package in dependency component"))
+      }
+      if revised {
+        mut visible.insert(member.copy(), names.list_visible_packages(package_graph, member))
+      }
+      for file in own package.files {
+        let module = file.file.module_path
+        mut symbol_table.add_module(module.copy())
+        if revised && (changed_modules.contains("${module}") || (selected_modules.get(package_id) is Some(selected) && selected.contains("${module}"))) {
+          mut session.loaded_module_symbols.insert(module.copy())
+          mut sources.push(own file)
+        } else {
+          stored_files_count += 1
+        }
+      }
+    }
   }
 
-  if parsed_files_count > 0 || stored_files_count > 0 {
+  let modules = project.list_module_files(sources)
+  var by_file = match group_declarations(declarations) {
+    Ok(grouped) => own grouped
+    Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
+  }
+  var removed_by_package: Map[UInt64, List[names.DefinitionId]] = [:]
+  var inputs: Map[names.FileId, resolve.ModuleFile] = Map.with_capacity(sources.length())
+  var syntax_blobs: Map[names.FileId, List[UInt8]] = Map.with_capacity(sources.length())
+  stored_files_count += sources.count_where(fn(file) { unchanged.contains(names.make_file_id(file.file)) })
+  for package_file in sources {
+    let visible_packages = visible[package_file.file.module_path.package]
+    let file_id = names.make_file_id(package_file.file)
+    let items = mut by_file.take(file_id).unwrap_or([])
+    var namespace = mut namespaces.take(file_id).unwrap_or(resolve.Namespace.default())
+    let parsed = if unchanged.contains(file_id) {
+      for item in items {
+        insert_stored_symbol_entry(mut symbol_table, item.declaration)
+      }
+      None
+    } else {
+      let file_source = source.Source.decode(package_file.path, package_file.bytes)
+      let expected_parsed = if total_files >= stored_files_count {
+        total_files - stored_files_count
+      } else {
+        return PrepareDatabaseOutcome.PrepareStoreError(database.corrupt_row_error("Frontend database: stored file count exceeds total files"))
+      }
+      report_progress(
+        Progress.Step(
+          activity: "parsing",
+          completed: parsed_files_count,
+          total: expected_parsed,
+          stored: if stored_files_count > 0 { Some(stored_files_count) } else { None },
+        ),
+      )
+      parsed_files_count += 1
+      match parser.parse_source(own file_source) {
+        Parsed(source: parsed_text, file, positions) => {
+          let tree = StoredSyntax(own file, own positions)
+          mut syntax_blobs.insert(file_id, value: binary.encode(tree))
+          let parsed = resolve.ParsedFile(
+            file_path: package_file.file.copy(),
+            file_source: own parsed_text,
+            syntax_file: own tree.file,
+            positions: own tree.positions,
+          )
+          let package_id = session.package_ids_by_name[package_file.file.module_path.package]
+          update_imports(mut namespace, visible_packages, parsed, file_id, mut removed_by_package.get_or_insert(package_id, default: []))
+          for entry in resolve.list_entries(parsed.syntax_file) {
+            if symbol_table.find_entry(package_file.file.module_path, entry.name) is None {
+              mut symbol_table.insert_entry(package_file.file.module_path, entry.name, entry.copy())
+            }
+          }
+          Some(own parsed)
+        }
+        Rejected(source: rejected_text, lexer_diagnostics, parser_diagnostics) => {
+          for item in lexer_diagnostics {
+            mut rejected.push(
+              Reported(pass: Pass.Lexing, file: package_file.file.copy(), diagnostic: item.copy()),
+            )
+          }
+          for item in parser_diagnostics {
+            mut rejected.push(
+              Reported(pass: Pass.Parsing, file: package_file.file.copy(), diagnostic: item.copy()),
+            )
+          }
+          mut unparsed_sources.push(SourceFile(file: package_file.file.copy(), file_source: own rejected_text))
+          continue
+        }
+      }
+    }
+    mut inputs.insert(
+      file_id,
+      value: resolve.ModuleFile(own parsed, declarations: resolve.FileDeclarations.default(), own namespace, own items),
+    )
+  }
+
+  if !rejected.is_empty() {
+    report_progress(Progress.StageEnded)
+    return PrepareDatabaseOutcome.PrepareFailed(FrontendErrors(diagnostics: own rejected, sources: own unparsed_sources))
+  }
+
+  if !sources.is_empty() {
+    if load_frontend_standard_roots(
+      mut store,
+      session,
+      package_graph,
+      package_grants,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut impl_table,
+    ) is Err(error) {
+      return PrepareDatabaseOutcome.PrepareStoreError(own error)
+    }
+    var imported_modules: List[path.ModulePath] = []
+    for package_file in sources {
+      let input = inputs[names.make_file_id(package_file.file)]
+      for entry in input.namespace.imports {
+        mut imported_modules.push(entry.module_path.copy())
+      }
+      for lookup in input.namespace.lookups {
+        mut imported_modules.push(lookup.module_path.copy())
+      }
+    }
+    if load_stored_modules_top_level(
+      mut store,
+      mut session,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut impl_table,
+      modules: imported_modules,
+    ) is Err(error) {
+      return PrepareDatabaseOutcome.PrepareStoreError(own error)
+    }
+  }
+
+  var affected: Set[names.FileId] = Set.with_capacity(sources.length())
+  var changed_paths: Set[path.ItemPath] = Set.with_capacity(16)
+  for entry in by_file {
+    for item in entry.value {
+      mut changed_paths.insert(item.declaration.item_path.copy())
+    }
+  }
+  var missing_syntax: List[names.FileId] = []
+  for package_file in sources {
+    let file_id = names.make_file_id(package_file.file)
+    let file = inputs[file_id]
+    let visible_packages = visible[package_file.file.module_path.package]
+    if file.parsed is Some(_) || !file.namespace.is_current(symbol_table, visible_packages) {
+      mut affected.insert(file_id)
+      if file.parsed is None || file.items.any(fn(item) { item.declaration.is_derived }) {
+        mut missing_syntax.push(file_id)
+      }
+    }
+  }
+  if restore_files(mut store, session.active_package_ids, sources, missing_syntax, mut inputs, mut syntax_blobs) is Err(error) {
+    return PrepareDatabaseOutcome.PrepareStoreError(own error)
+  }
+  for file_id in affected {
+    let header = mut inputs[file_id]
+    let Some(parsed) = header.parsed else { return PrepareDatabaseOutcome.PrepareStoreError(database.corrupt_row_error("Missing file syntax")) }
+    let visible_packages = visible[parsed.file_path.module_path.package]
+    if unchanged.contains(file_id) {
+      let package_id = session.package_ids_by_name[parsed.file_path.module_path.package]
+      update_imports(mut header.namespace, visible_packages, parsed, file_id, mut removed_by_package.get_or_insert(package_id, default: []))
+    }
+    let written = resolve.declare_written(symbol_table, visible_packages, parsed, mut header.namespace)
+    let previous = header.items.filter_map(fn(item) {
+      if item.declaration.is_derived { None } else { Some(item.declaration.item_path.copy()) }
+    })
+    let current = written.map(fn(item) { item.item_path.copy() })
+    if previous != current {
+      for item in previous {
+        if !current.contains(item) {
+          mut changed_paths.insert(item.copy())
+        }
+      }
+      for item in current {
+        if !previous.contains(item) {
+          mut changed_paths.insert(item.copy())
+        }
+      }
+    }
+    header.declarations.written = own written
+  }
+  var changed_impl_types: Set[path.ItemPath] = Set.with_capacity(8)
+  for item in changed_paths {
+    if item is Impl(for_type, ..) {
+      mut changed_impl_types.insert(for_type.copy())
+    }
+  }
+  var retained_ids: List[names.DefinitionId] = []
+  var additional_syntax: List[names.FileId] = []
+  for module in modules {
+    for package_file in module.files {
+      let file_id = names.make_file_id(package_file.file)
+      let header = inputs[file_id]
+      if affected.contains(file_id) {
+        continue
+      }
+      if header.items.any(fn(item) { changed_paths.contains(item.declaration.item_path) })
+        || (header.items.any(fn(item) { item.declaration.is_derived })
+            && header.items.any(fn(item) { !item.declaration.is_derived && changed_impl_types.contains(item.declaration.item_path) }))
+      {
+        mut affected.insert(file_id)
+        inputs[file_id].declarations = file_declarations(header.items)
+        mut additional_syntax.push(file_id)
+        continue
+      }
+      let _ = mut file_table.ensure_file(
+        package_file.file,
+        source.Source.decode(package_file.path, package_file.bytes),
+        header.namespace.imports.copy(),
+        has_source_text: true,
+      )
+      for item in header.items {
+        mut retained_ids.push(item.declaration.id)
+      }
+    }
+  }
+  if restore_files(mut store, session.active_package_ids, sources, additional_syntax, mut inputs, mut syntax_blobs) is Err(error) {
+    return PrepareDatabaseOutcome.PrepareStoreError(own error)
+  }
+  var package_derive_diagnostics: List[resolve.DeriveDiagnosticEntry] = []
+  for module in modules {
+    let needs_ordinals = module.files.any(fn(file) { affected.contains(names.make_file_id(file.file)) })
+    var files: List[resolve.ModuleFile] = []
+    for package_file in module.files {
+      let file_id = names.make_file_id(package_file.file)
+      let Some(file) = mut inputs.take(file_id) else { return PrepareDatabaseOutcome.PrepareStoreError(database.corrupt_row_error("Missing ${file_id}")) }
+      var input = own file
+      if needs_ordinals && input.parsed is None {
+        input.declarations = file_declarations(input.items)
+      }
+      mut files.push(own input)
+    }
+    let diagnostics = resolve.declare_module(
+      symbol_table,
+      mut file_table,
+      mut declaration_table,
+      package: module.module_path.package,
+      visible_packages: visible[module.module_path.package],
+      files: mut files,
+    )
+    var index: UInt64 = 0
+    for file in own files {
+      let file_id = names.make_file_id(module.files[index].file)
+      index += 1
+      if affected.contains(file_id) {
+        mut inputs.insert(file_id, value: own file)
+      }
+    }
+    mut package_derive_diagnostics.append(own diagnostics)
+  }
+  for entry in package_derive_diagnostics {
+    report_description(
+      mut rejected,
+      file_table,
+      declaration_table,
+      entry.definition_id,
+      front_diagnostics.describe_derive(entry.diagnostic),
+      pass: Pass.Deriving,
+    )
+  }
+  var stored_locations: List[names.DefinitionId] = []
+  for definition_id in retained_ids {
+    if declaration_table.read_declaration(definition_id).kind is Test | Impl | TestProvide {
+      mut stored_locations.push(definition_id)
+    }
+  }
+  if load_positions_for_definitions(mut store, session, mut file_table, stored_locations) is Err(error) {
+    return PrepareDatabaseOutcome.PrepareStoreError(own error)
+  }
+  for module in modules {
+    for package_file in module.files {
+      let file = file_table.read_file(names.make_file_id(package_file.file))
+      report_import_diagnostics(symbol_table, package_graph, file, mut rejected)
+      mut declared_ids.append_items(file.definitions)
+    }
+  }
+
+  if total_files > 0 {
     report_progress(
       Progress.Step(
         activity: "parsing",
@@ -1316,20 +1275,30 @@ fn prepare_and_sync_frontend(
   }
 
   report_progress(Progress.Activity(text: "syncing code database"))
-  if mut store.sync_package_files(updates) is Err(error) {
-    return PrepareDatabaseOutcome.PrepareStoreError(own error)
+  let registrations = names.list_declared_impls(declaration_table, declared_ids)
+  let impl_links = index_impl_links(registrations, declaration_table)
+  for entry in package_files {
+    let synced = sync_results[entry.value.result_index]
+    let package_id = synced.package_id
+    let Some(content_identity) = mut identities.take(package_id) else { continue }
+    let entries = entry.value.project_file_entries
+    let changed = entries.filter(fn(file) { affected.contains(file.file_id) })
+    if !changed.is_empty() || entries.length() != stamps[package_id].length() {
+      let file_inputs = match build_package_file_inputs(changed, inputs, mut syntax_blobs, impl_links, file_table, declaration_table) {
+        Ok(files) => own files
+        Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
+      }
+      let retained_files = entries.filter_map(fn(file) { if affected.contains(file.file_id) { None } else { Some(file.file_id) } })
+      let removed_imports = mut removed_by_package.take(package_id).unwrap_or([])
+      mut updates.push(database.PackageUpdate(
+        package_id, own content_identity,
+        changes: Some(database.FileChanges(files: own file_inputs, own retained_files, own removed_imports)),
+      ))
+    } else if !synced.has_content_key() {
+      mut updates.push(database.PackageUpdate(package_id, own content_identity, changes: None))
+    }
   }
-  if load_frontend_standard_roots(
-    mut store,
-    session,
-    package_graph,
-    package_grants,
-    mut symbol_table,
-    mut file_table,
-    mut declaration_table,
-    mut member_table,
-    mut impl_table,
-  ) is Err(error) {
+  if mut store.sync_package_files(updates) is Err(error) {
     return PrepareDatabaseOutcome.PrepareStoreError(own error)
   }
   names.finish_declarations_for(
@@ -1340,15 +1309,10 @@ fn prepare_and_sync_frontend(
     impls: registrations,
   )
 
-  let all_ids = file_table.list_ids()
-  var checked_ids: List[names.DefinitionId] = []
-  for definition_id in all_ids {
-    let package = declaration_table.read_declaration(definition_id).module_path.package
-    if checked_packages.contains(package) {
-      mut checked_ids.push(definition_id)
-    }
+  let checked_count = match mut store.count_definitions(session.checked_package_ids) {
+    Ok(ids) => own ids
+    Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
   }
-
   PrepareDatabaseOutcome.Prepared(
     own symbol_table,
     own package_graph,
@@ -1357,7 +1321,7 @@ fn prepare_and_sync_frontend(
     own member_table,
     own impl_table,
     own package_grants,
-    own checked_ids,
+    checked_count,
     own session,
   )
 }
@@ -1372,40 +1336,24 @@ fn report_instantiation_cycles(
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
-  var by_package: Map[UInt64, List[names.DefinitionId]] = [:]
+  var roots: List[names.DefinitionId] = []
+  var changed: Map[names.DefinitionId, List[instantiation.Edge]] = [:]
   for entry in fresh_instantiations {
-    if !entry.value.is_empty() && !previous_instantiations.get(entry.key).contains(entry.value) {
-      let Some(package_id) = session.find_declaration_package_id(output.declaration_table, entry.key) else {
-        return Err(database.corrupt_row_error("Frontend database: ${entry.key} has no package in the code database"))
+    if !previous_instantiations.get(entry.key).contains(entry.value) {
+      mut changed.insert(entry.key, entry.value.copy())
+      if !entry.value.is_empty() {
+        mut roots.push(entry.key)
       }
-      mut by_package.get_or_insert(package_id, default: []).push(entry.key)
     }
   }
-  if by_package.is_empty() {
+  if roots.is_empty() {
     return Ok(Unit)
   }
-  var growing: List[names.DefinitionId] = []
-  report_progress(
-    Progress.Step(activity: "checking instantiation cycles", completed: 0, total: by_package.length(), stored: None),
-  )
-  var package_ids: List[UInt64] = List.with_capacity(by_package.length())
-  for package_id in by_package.keys() {
-    mut package_ids.push(package_id)
-  }
-  let stored = mut store.load_instantiations(package_ids)?
-  for entry in by_package {
-    let roots = entry.value
-    let instantiations = stored.closure(entry.key, roots, fresh: fresh_instantiations)?
-    mut growing.append(instantiation.find_growing_cycles(instantiations, roots))
-  }
-  report_progress(
-    Progress.Step(
-      activity: "checking instantiation cycles",
-      completed: by_package.length(),
-      total: by_package.length(),
-      stored: None,
-    ),
-  )
+  report_progress(Progress.Step(activity: "checking instantiation cycles", completed: 0, total: roots.length(), stored: None))
+  let edges = mut store.select_instantiations(session.synced_package_ids, roots, fresh: changed)?
+  let growing = instantiation.find_growing_cycles(edges, roots)
+  report_progress(Progress.Step(activity: "checking instantiation cycles", completed: roots.length(), total: roots.length(), stored: None))
+  report_progress(Progress.StageEnded)
   attach_syntax_for_definitions(
     mut store,
     mut session,
@@ -1481,22 +1429,6 @@ fn make_synthesized_definitions() -> List[names.DefinitionId] {
 
 let synthesized_definitions: List[names.DefinitionId] = make_synthesized_definitions()
 
-fn add_module_traits(
-  declaration_table: names.DeclarationTable,
-  module_path: path.ModulePath,
-  seen_modules: mut Set[path.ModulePath],
-  seeds: mut List[names.DefinitionId],
-) {
-  if !mut seen_modules.insert_new(module_path.copy()) {
-    return
-  }
-  for definition_id in declaration_table.list_module_definitions(module_path) {
-    if declaration_table.find_declaration(definition_id) is Some(declaration) && declaration.kind is Trait | Capability {
-      mut seeds.push(definition_id)
-    }
-  }
-}
-
 fn list_test_provider_seeds(
   declaration_table: names.DeclarationTable,
   definition_ids: List[names.DefinitionId],
@@ -1514,46 +1446,11 @@ fn list_test_provider_seeds(
   providers
 }
 
-fn list_inference_seeds(
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  resolutions: resolve.ResolutionTable,
-  definition_ids: List[names.DefinitionId],
-) -> List[names.DefinitionId] {
-  var seeds = synthesized_definitions.copy()
-  mut seeds.append_items(definition_ids)
-  mut seeds.append(list_test_provider_seeds(declaration_table, definition_ids))
-  var named_ids: Set[names.DefinitionId] = Set.with_capacity(definition_ids.length())
-  var seen_files: Set[names.FileId] = Set.with_capacity(16)
-  var seen_modules: Set[path.ModulePath] = Set.with_capacity(16)
-  for definition_id in definition_ids {
-    if resolutions.find_resolved(definition_id) is Some(resolved) {
-      for resolved_name in resolved.names {
-        match resolved_name {
-          Some(Definition(definition, ..)) | Some(Variant(type_definition: definition, ..)) =>
-            if mut named_ids.insert_new(definition) {
-              mut seeds.push(definition)
-            }
-          _ => {}
-        }
-      }
-    }
-    if declaration_table.find_declaration(definition_id) is Some(declaration) {
-      if declaration.container is Some(owner) && mut named_ids.insert_new(owner) {
-        mut seeds.push(owner)
-      }
-      add_module_traits(declaration_table, declaration.module_path, mut seen_modules, mut seeds)
-      if mut seen_files.insert_new(declaration.file) && file_table.files.get(declaration.file) is Some(program_file) {
-        for import_entry in program_file.imports {
-          add_module_traits(declaration_table, import_entry.module_path, mut seen_modules, mut seeds)
-        }
-      }
-    }
-  }
-  seeds
-}
-
-type TypeReferences(definitions: Set[names.DefinitionId])
+type TypeReferences(
+  definitions: Set[names.DefinitionId],
+  supertraits: Set[names.DefinitionId],
+  parameter_bounds: Set[names.DefinitionId],
+)
   derives Default
 
 impl types.TypeVisitor for TypeReferences {
@@ -1636,6 +1533,7 @@ fn TypeReferences.collect_generics(mut self, generics: List[types.Generic]) {
     mut self.definitions.insert(generic.generic.owner)
     if generic.kind is TypeGeneric(bounds) {
       for bound in bounds {
+        mut self.parameter_bounds.insert(bound.trait_definition)
         mut self.collect_trait_reference(bound)
       }
     }
@@ -1717,6 +1615,7 @@ fn TypeReferences.collect_interface(mut self, definition_interface: interface.In
         mut self.collect_trait_reference(bound)
       }
       for bound in trait_interface.supertraits {
+        mut self.supertraits.insert(bound.trait_definition)
         mut self.collect_trait_reference(bound)
       }
       for law in trait_interface.laws {
@@ -1794,12 +1693,9 @@ fn collect_closure_seed_ids(
         mut expanded.push(trait_method)
       }
     }
-    if member_table.find_inherited_method(seed_id) is Some(inherited) {
-      if mut seen.insert_new(inherited.impl_definition) {
-        mut expanded.push(inherited.impl_definition)
-      }
-      if mut seen.insert_new(inherited.trait_method) {
-        mut expanded.push(inherited.trait_method)
+    for source in member_table.inherited_sources(seed_id) {
+      if mut seen.insert_new(source) {
+        mut expanded.push(source)
       }
     }
   }
@@ -1829,7 +1725,7 @@ fn load_missing_interfaces(
   skip_ids: Set[names.DefinitionId],
   definition_ids: List[names.DefinitionId],
   interface_table: mut interface.InterfaceTable,
-) -> Result[UInt64, sqlite.Error]
+) -> Result[List[names.DefinitionId], sqlite.Error]
   uses RunForever
 {
   var needed_ids: List[names.DefinitionId] = List.with_capacity(definition_ids.length())
@@ -1843,15 +1739,19 @@ fn load_missing_interfaces(
     }
   }
   if needed_ids.is_empty() {
-    return Ok(0)
+    return Ok([])
   }
   let interface_blobs = mut store.list_clean_interfaces_for_ids(session.active_package_ids, needed_ids)?
+  var implementations: List[names.DefinitionId] = []
   for entry in interface_blobs {
     if !load_stored_interface(mut interface_table, declaration_table, impl_table, entry.definition_id, entry.blob) {
       return Err(database.corrupt_row_error("Invalid stored interface for ${entry.definition_id}"))
     }
+    if declaration_table.is_impl(entry.definition_id) {
+      mut implementations.push(entry.definition_id)
+    }
   }
-  Ok(interface_blobs.length())
+  Ok(own implementations)
 }
 
 fn ensure_interfaces_loaded_for_definitions(
@@ -1875,9 +1775,7 @@ fn ensure_interfaces_loaded_for_definitions(
     definition_ids,
     mut interface_table,
   )?
-  if loaded > 0 {
-    interface.compute_inherited_signatures(mut interface_table, declaration_table, member_table, only_missing: true)
-  }
+  interface.compute_inherited_signatures(mut interface_table, declaration_table, member_table, implementations: loaded)
   Ok(Unit)
 }
 
@@ -1891,7 +1789,6 @@ fn ensure_interfaces_loaded_for_closure(
   impl_table: mut names.ImplTable,
   seed_ids: List[names.DefinitionId],
   interface_table: mut interface.InterfaceTable,
-  declaration_graph: Option[view database.DeclarationGraph],
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
@@ -1905,8 +1802,7 @@ fn ensure_interfaces_loaded_for_closure(
     mut member_table,
     mut impl_table,
     seed_ids: closure_seeds,
-    includes_body_edges: false,
-    declaration_graph: declaration_graph,
+    unchecked: [],
   )?
   ensure_interfaces_loaded_for_definitions(
     mut store,
@@ -1923,7 +1819,6 @@ fn prepare_definitions_for_inference(
   store: mut database.Store,
   session: mut DatabaseSession,
   symbol_table: mut names.SymbolTable,
-  package_graph: names.PackageGraph,
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
@@ -1931,35 +1826,11 @@ fn prepare_definitions_for_inference(
   interface_table: mut interface.InterfaceTable,
   resolutions: mut resolve.ResolutionTable,
   definition_ids: List[names.DefinitionId],
-  declaration_graph: Option[view database.DeclarationGraph],
+  inputs: List[names.DefinitionId],
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
   let resolution_ids = definition_ids.filter(fn(id) { !resolutions.contains(id) })
-  let needs_declarations = !resolution_ids.is_empty() && !session.prebuilt_package_ids.is_empty()
-  let body_graph = if needs_declarations && declaration_graph is None {
-    Some(mut store.load_declaration_graph(session.active_package_ids)?)
-  } else {
-    None
-  }
-  let graph: Option[view database.DeclarationGraph] = match body_graph {
-    Some(links) => Some(links)
-    None => declaration_graph
-  }
-  if needs_declarations {
-    let _ = load_declaration_closure_into_session(
-      mut store,
-      session,
-      mut symbol_table,
-      mut file_table,
-      mut declaration_table,
-      mut member_table,
-      mut impl_table,
-      seed_ids: resolution_ids,
-      includes_body_edges: true,
-      declaration_graph: graph,
-    )?
-  }
   if !resolution_ids.is_empty() {
     load_resolutions(mut store, session, definition_ids: resolution_ids, resolutions: mut resolutions)?
   }
@@ -1979,17 +1850,8 @@ fn prepare_definitions_for_inference(
     mut impl_table,
     definition_ids: syntax_ids,
   )?
-  ensure_interfaces_loaded_for_closure(
-    mut store,
-    session,
-    mut symbol_table,
-    mut file_table,
-    mut declaration_table,
-    mut member_table,
-    mut impl_table,
-    seed_ids: list_inference_seeds(file_table, declaration_table, resolutions, definition_ids),
-    interface_table: mut interface_table,
-    declaration_graph: graph,
+  ensure_interfaces_loaded_for_definitions(
+    mut store, session, declaration_table, member_table, impl_table, inputs, mut interface_table,
   )
 }
 
@@ -2007,80 +1869,15 @@ fn load_resolutions(
   }
   let resolved_blobs = mut store.list_clean_resolved_for_ids(session.active_package_ids, missing_ids)?
   for entry in resolved_blobs {
-    if binary.decode[resolve.ResolvedDefinition](entry.blob) is Ok(resolved_definition) {
-      mut resolutions.insert(entry.definition_id, own resolved_definition)
+    let Ok(definition) = binary.decode[resolve.ResolvedDefinition](entry.blob) else {
+      return Err(database.corrupt_row_error("Invalid resolution for ${entry.definition_id}"))
     }
+    mut resolutions.insert(entry.definition_id, own definition)
   }
   Ok(Unit)
 }
 
-fn find_body_outside_interface(
-  declaration: names.Declaration,
-  definition: syntax.Node[syntax.Definition],
-) -> Option[view syntax.Node[syntax.Block]]
-  views definition
-  cost time O(1)
-{
-  if declaration.is_derived {
-    return None
-  }
-  match definition.syntax {
-    Function(definition: written, ..) if !written.signature.is_transparent => Some(written.body)
-    Theorem(body, ..) => Some(body)
-    TestProvide(body, ..) => Some(body)
-    _ => None
-  }
-}
-
-fn extract_contract_fingerprint(
-  definition: syntax.Node[syntax.Definition],
-) -> Option[String] {
-  match definition.syntax {
-    Function(definition: written, ..) => if written.signature.is_transparent {
-      Some(printer.show_definition(definition))
-    } else {
-      Some(printer.show_signature(written.signature))
-    }
-    MethodDeclaration(signature) => Some(printer.show_signature(signature))
-    Theorem(name, generics, parameters, clauses, ..) => Some(
-      printer.show_signature(
-        syntax.Signature(
-          is_proof_fn: true,
-          is_transparent: false,
-          name: syntax.DefinitionName.PlainName(name: name.copy()),
-          generics: generics.copy(),
-          parameters: parameters.copy(),
-          output: None,
-          clauses: clauses.copy(),
-        ),
-      ),
-    )
-    TypeDefinition(..) | Capability(..) => Some(printer.show_definition(definition))
-    Trait(visibility, name, generics, supertraits, members) => {
-      let contract_members = members.filter(fn(member) { !(member.syntax is Method(..)) })
-      Some(
-        printer.show_definition(
-          syntax.Node(
-            syntax: syntax.Definition.Trait(
-              visibility,
-              name: name.copy(),
-              generics: generics.copy(),
-              supertraits: supertraits.copy(),
-              members: own contract_members,
-            ),
-            id: definition.id,
-          ),
-        ),
-      )
-    }
-    Impl(..) | CapabilityImpl(..) | Constant(..) | Test(..) | TestProvide(..) | LawProof(..) => None
-  }
-}
-
-fn compute_interface_hash(
-  definition: syntax.Node[syntax.Definition],
-  stored_interface: StoredInterfaceView,
-) -> List[UInt8] {
+fn compute_interface_hash(stored_interface: StoredInterfaceView) -> List[UInt8] {
   let fingerprint = InterfaceFingerprint(
     header: stored_interface.header,
     interface: stored_interface.elaborated.interface,
@@ -2088,84 +1885,12 @@ fn compute_interface_hash(
     constant_value: stored_interface.constant_value,
     type_facts: stored_interface.type_facts,
     merged_signature: stored_interface.merged_signature,
-    contract_text: extract_contract_fingerprint(definition),
   )
   sha256_bytes(binary.encode(fingerprint))
 }
 
-fn binding_target(target: resolve.Target) -> Option[names.DefinitionId] {
-  match target {
-    Definition(definition, ..) | Variant(type_definition: definition, ..) => Some(definition)
-    TypeParameter(parameter) | CapabilityParameter(parameter) | ValueParameter(parameter) => Some(parameter.owner)
-    Binding | Local(_) | LawParameter(_) | Module(_) | Field(_) | ResultValue | Old | Identical
-    | Visited | Final | SpecificationFunction(_) => None
-  }
-}
-
-fn persist_resolutions(
-  store: mut database.Store,
-  file_table: names.FileTable,
-  session: DatabaseSession,
-  declaration_table: names.DeclarationTable,
-  resolutions: resolve.ResolutionTable,
-  dirty_interfaces: Set[names.DefinitionId],
-  definition_ids: List[names.DefinitionId],
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  var resolved_writes: List[database.ResolvedWrite] = List.with_capacity(definition_ids.length())
-  for definition_id in definition_ids {
-    let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
-      return Err(database.corrupt_row_error("Frontend database: ${definition_id} has no package in the code database"))
-    }
-    let resolved_definition = resolutions.read(definition_id)
-    let declaration = declaration_table.read_declaration(definition_id)
-    let spans = file_table.read_positions(definition_id).list_relative_spans()
-    let body = find_body_outside_interface(declaration, file_table.read_definition(definition_id))
-    var header_bindings: Set[names.DefinitionId] = []
-    var body_bindings: Set[names.DefinitionId] = []
-    var absent_names: List[names.DefinitionId] = []
-    for index, binding in resolved_definition.resolved.names.enumerate() {
-      if binding is Some(target) && binding_target(target) is Some(id) && id != definition_id
-        && (declaration_table.is_declared(id) || names.find_builtin_type(id) is Some(_))
-      {
-        if body is Some(block) && spans[index].start >= spans[block.id.number()].start {
-          mut body_bindings.insert(id)
-        } else {
-          mut header_bindings.insert(id)
-        }
-      }
-    }
-    for hole in resolved_definition.holes {
-      for value in hole.values {
-        if value.binding is ValueGeneric(parameter) && parameter.owner != definition_id {
-          mut body_bindings.insert(parameter.owner)
-        }
-      }
-    }
-    mut body_bindings.remove_all(header_bindings)
-    for name in resolved_definition.absent_names {
-      let target_id = names.make_definition_id(path.ItemPath.Top(module_path: declaration.module_path.copy(), name: name.copy()))
-      mut absent_names.push(target_id)
-    }
-    mut resolved_writes.push(
-      database.ResolvedWrite(
-        package_id,
-        definition_id,
-        resolved: binary.encode(resolved_definition),
-        reuses_interface: !dirty_interfaces.contains(definition_id),
-        header_bindings: header_bindings.map(fn(id) { id }),
-        body_bindings: body_bindings.map(fn(id) { id }),
-        own absent_names,
-      ),
-    )
-  }
-  mut store.write_resolved(resolved_writes)
-}
-
 fn encode_interfaces(
   session: DatabaseSession,
-  file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   interface_table: interface.InterfaceTable,
@@ -2181,14 +1906,13 @@ fn encode_interfaces(
     let Some(stored_interface) = find_stored_interface(interface_table, definition_id) else {
       return Err(database.corrupt_row_error("Frontend database: ${definition_id} was checked and has no interface to store"))
     }
-    let Some(definition) = file_table.find_definition(definition_id) else {
-      return Err(database.corrupt_row_error("Frontend database: ${definition_id} has no syntax definition to hash"))
-    }
-    let interface_hash = compute_interface_hash(definition, stored_interface)
+    let interface_hash = compute_interface_hash(stored_interface)
     var references = TypeReferences.default()
     mut references.collect_stored_interface(stored_interface)
     var dependency_targets = own references.definitions
     mut dependency_targets.remove(definition_id)
+    mut dependency_targets.remove_all(references.supertraits)
+    mut dependency_targets.remove_all(references.parameter_bounds)
     let declaration = declaration_table.read_declaration(definition_id)
     if declaration.container is Some(container_id) && container_id != definition_id {
       mut dependency_targets.insert(container_id)
@@ -2236,6 +1960,8 @@ fn encode_interfaces(
         signature_inputs: dependency_targets.filter_map(fn(target) {
           if declaration_table.is_declared(target) || names.find_builtin_type(target) is Some(_) { Some(target) } else { None }
         }),
+        supertraits: references.supertraits.map(fn(id) { id }),
+        parameter_bounds: references.parameter_bounds.map(fn(id) { id }),
         own provided_members,
         signature_imports: [],
       ),
@@ -2265,21 +1991,40 @@ fn resolve_and_persist_definitions(
   load_resolutions(mut store, session, definition_ids, resolutions: mut resolutions)?
   let unresolved_ids = definition_ids.filter(fn(definition_id) { !resolutions.contains(definition_id) })
   let resolution_stored_count = definition_count - unresolved_ids.length()
-  let is_resolved = resolve_definitions_into(
-    mut resolutions,
-    symbol_table,
-    package_graph,
-    file_table,
-    declaration_table,
-    definition_ids: unresolved_ids,
-    reported: mut reported,
-    stored_count: resolution_stored_count,
-    report_progress: report_progress,
+  let inputs, failures = resolve.resolve_into(
+    mut resolutions, symbol_table, package_graph, file_table, declaration_table, unresolved_ids,
+    report_progress: fn(activity, completed, total) {
+      report_progress(Progress.Step(activity: activity.copy(), completed, total, stored: Some(resolution_stored_count)))
+    },
   )
-  let resolved_ids = unresolved_ids.filter(fn(definition_id) { resolutions.contains(definition_id) })
-  if !resolved_ids.is_empty() {
+  for failure in failures {
+    for item in failure.diagnostics {
+      report_description(
+        mut reported, file_table, declaration_table, failure.definition_id,
+        front_diagnostics.describe_resolve(declaration_table, item), pass: Pass.Resolution,
+      )
+    }
+  }
+  let is_resolved = failures.is_empty() && reported.is_empty()
+  if !is_resolved {
+    report_progress(Progress.StageEnded)
+  }
+  if !inputs.is_empty() {
     report_progress(Progress.Activity(text: "storing resolutions"))
-    persist_resolutions(mut store, file_table, session, declaration_table, resolutions, dirty_interfaces, definition_ids: resolved_ids)?
+    var writes: List[database.ResolvedWrite] = List.with_capacity(inputs.length())
+    for entry in own inputs {
+      let definition_id = entry.definition_id
+      let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
+        return Err(database.corrupt_row_error("Frontend database: ${definition_id} has no package in the code database"))
+      }
+      mut writes.push(database.ResolvedWrite(
+        package_id, definition_id, resolved: binary.encode(resolutions.read(definition_id)),
+        header_bindings: own entry.header_bindings, body_bindings: own entry.body_bindings,
+        absent_names: own entry.absent_names, member_names: own entry.member_names,
+        member_name: entry.member_name, reuses_interface: !dirty_interfaces.contains(definition_id),
+      ))
+    }
+    mut store.write_resolved(writes)?
   }
   Ok(ResolveOutcome(computed_count: unresolved_ids.length(), is_resolved))
 }
@@ -2296,6 +2041,7 @@ type ElaborateInterfacesOutcome =
 fn elaborate_interfaces(
   package_graph: names.PackageGraph,
   plan: database.InterfacePlan,
+  loaded_impls: own List[names.DefinitionId],
   session: DatabaseSession,
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
@@ -2303,7 +2049,6 @@ fn elaborate_interfaces(
   impl_table: names.ImplTable,
   resolutions: resolve.ResolutionTable,
   interface_table: mut interface.InterfaceTable,
-  checked_ids: List[names.DefinitionId],
   total_loaded: UInt64,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> ElaborateInterfacesOutcome
@@ -2311,10 +2056,6 @@ fn elaborate_interfaces(
 {
   var changed: Set[names.DefinitionId] = []
   var writes: List[database.InterfaceWrite] = []
-  var checked: Set[names.DefinitionId] = Set.with_capacity(checked_ids.length())
-  for id in checked_ids {
-    mut checked.insert(id)
-  }
   var signatures: List[names.DefinitionId] = []
   for batch in plan.batches {
     let dirty_ids = batch.select(changed)
@@ -2324,7 +2065,7 @@ fn elaborate_interfaces(
     for id in dirty_ids {
       mut interface_table.remove(id)
     }
-    let dirty_checked_ids = dirty_ids.filter(fn(id) { checked.contains(id) })
+    let dirty_checked_ids = dirty_ids.filter(fn(id) { session.checks(declaration_table, id) })
     let previous = writes.length()
     let interface_stored_count = total_loaded - previous - dirty_ids.length()
     if dirty_ids.is_empty() {
@@ -2356,8 +2097,8 @@ fn elaborate_interfaces(
       return ElaborateInterfacesOutcome.ElaborateFailed(own failures)
     }
     mut signatures.append(own dirty_checked_ids)
-    let encoded = match encode_interfaces(session, file_table, declaration_table, member_table, interface_table, dirty_ids) {
-      Ok(interface_writes) => own interface_writes
+    let encoded = match encode_interfaces(session, declaration_table, member_table, interface_table, dirty_ids) {
+      Ok(entries) => own entries
       Err(error) => return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
     for entry in encoded {
@@ -2368,9 +2109,13 @@ fn elaborate_interfaces(
     }
     mut writes.append(own encoded)
   }
-  if !writes.is_empty() {
-    interface.compute_inherited_signatures(mut interface_table, declaration_table, member_table, only_missing: false)
+  var implementations = own loaded_impls
+  for write in writes {
+    if declaration_table.is_impl(write.definition_id) {
+      mut implementations.push(write.definition_id)
+    }
   }
+  interface.compute_inherited_signatures(mut interface_table, declaration_table, member_table, implementations)
   let failures = interface.check_signatures(
     package_graph, mut interface_table, file_table, declaration_table, member_table, impl_table, resolutions,
     signatures,
@@ -2404,7 +2149,7 @@ fn run_resolve_and_interfaces_in_database(
   member_table: mut names.MemberTable,
   impl_table: mut names.ImplTable,
   package_grants: List[interface.PackageGrantEntry],
-  checked_ids: List[names.DefinitionId],
+  checked_count: UInt64,
   reported: mut List[Reported],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> DatabaseStagesOutcome
@@ -2415,15 +2160,27 @@ fn run_resolve_and_interfaces_in_database(
     Ok(listed) => own listed
     Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
   }
+  if !unfinished.is_empty() {
+    if load_frontend_standard_roots(
+      mut store, session, package_graph, package_grants, mut symbol_table,
+      mut file_table, mut declaration_table, mut member_table, mut impl_table,
+    ) is Err(error) {
+      return DatabaseStagesOutcome.StageStoreError(own error)
+    }
+  }
+  if load_stored_declarations(
+    mut store, session, mut symbol_table, mut file_table, mut declaration_table, mut member_table, mut impl_table,
+    definition_ids: unfinished.map(fn(entry) { entry.definition_id }),
+  ) is Err(error) {
+    return DatabaseStagesOutcome.StageStoreError(own error)
+  }
   var interface_table = interface.InterfaceTable.empty()
   var stage_ids: Set[names.DefinitionId] = Set.with_capacity(unfinished.length())
   var dirty_interfaces: Set[names.DefinitionId] = Set.with_capacity(unfinished.length())
   for entry in unfinished {
     let definition_id = entry.definition_id
     if !declaration_table.is_declared(definition_id) {
-      return DatabaseStagesOutcome.StageStoreError(
-        database.corrupt_row_error("Missing declaration for unfinished ${definition_id}"),
-      )
+      return DatabaseStagesOutcome.StageStoreError(database.corrupt_row_error("Missing declaration for unfinished ${definition_id}"))
     }
     mut stage_ids.insert(definition_id)
     if entry.reusable_interface is Some(blob) && load_stored_interface(mut interface_table, declaration_table, impl_table, definition_id, blob) {
@@ -2432,9 +2189,6 @@ fn run_resolve_and_interfaces_in_database(
     mut dirty_interfaces.insert(definition_id)
   }
   let pending = file_table.list_ids().filter(fn(definition_id) { stage_ids.contains(definition_id) })
-  for definition_id in checked_ids {
-    mut stage_ids.insert(definition_id)
-  }
   var resolutions = resolve.ResolutionTable.empty()
   var resolved_count: UInt64 = 0
   let roots = pending.filter(fn(id) { dirty_interfaces.contains(id) })
@@ -2451,6 +2205,30 @@ fn run_resolve_and_interfaces_in_database(
     ) is Err(error) {
       return DatabaseStagesOutcome.StageStoreError(own error)
     }
+    let duplicates = match mut store.list_duplicate_tests(session.synced_package_ids) {
+      Ok(ids) => own ids
+      Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
+    }
+    if !duplicates.is_empty() {
+      if load_stored_declarations(
+        mut store, session, mut symbol_table, mut file_table, mut declaration_table,
+        mut member_table, mut impl_table, duplicates,
+      ) is Err(error) {
+        return DatabaseStagesOutcome.StageStoreError(own error)
+      }
+      if load_positions_for_definitions(mut store, session, mut file_table, duplicates) is Err(error) {
+        return DatabaseStagesOutcome.StageStoreError(own error)
+      }
+      if load_file_sources_for_definitions(mut store, session, declaration_table, mut file_table, duplicates) is Err(error) {
+        return DatabaseStagesOutcome.StageStoreError(own error)
+      }
+      for id in duplicates {
+        if declaration_table.read_declaration(id).item_path is Test(name, ..) {
+          report_description(mut reported, file_table, declaration_table, id, interface_diagnostics.describe_duplicate_test(name), pass: Pass.Resolution)
+        }
+      }
+      return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))
+    }
     match resolve_and_persist_definitions(
       mut store,
       session,
@@ -2461,7 +2239,7 @@ fn run_resolve_and_interfaces_in_database(
       mut resolutions,
       dirty_interfaces,
       definition_ids: pending,
-      definition_count: stage_ids.length(),
+      definition_count: checked_count + pending.count_where(fn(id) { !session.checks(declaration_table, id) }),
       reported: mut reported,
       report_progress: report_progress,
     ) {
@@ -2484,6 +2262,12 @@ fn run_resolve_and_interfaces_in_database(
     mut stage_ids.insert(id)
   }
   if !additional.is_empty() {
+    if load_stored_declarations(
+      mut store, session, mut symbol_table, mut file_table, mut declaration_table, mut member_table, mut impl_table,
+      definition_ids: additional,
+    ) is Err(error) {
+      return DatabaseStagesOutcome.StageStoreError(own error)
+    }
     if attach_syntax_for_definitions(
       mut store,
       mut session,
@@ -2500,7 +2284,9 @@ fn run_resolve_and_interfaces_in_database(
       return DatabaseStagesOutcome.StageStoreError(own error)
     }
   }
-  var interface_seeds = list_inference_seeds(file_table, declaration_table, resolutions, plan.candidates)
+  var interface_seeds = plan.candidates.copy()
+  mut interface_seeds.append_items(synthesized_definitions)
+  mut interface_seeds.append(list_test_provider_seeds(declaration_table, plan.candidates))
   for grant in package_grants {
     let resolved = interface.resolve_grant(
       symbol_table, package_graph, declaration_table, grant.package, grant.capabilities,
@@ -2513,10 +2299,6 @@ fn run_resolve_and_interfaces_in_database(
   let interface_ids = if plan.candidates.is_empty() {
     []
   } else {
-    let closure_seeds = collect_closure_seed_ids(
-      member_table,
-      interface_seeds,
-    )
     match load_declaration_closure_into_session(
       mut store,
       session,
@@ -2525,15 +2307,14 @@ fn run_resolve_and_interfaces_in_database(
       mut declaration_table,
       mut member_table,
       mut impl_table,
-      seed_ids: closure_seeds,
-      includes_body_edges: false,
-      declaration_graph: None,
+      seed_ids: interface_seeds,
+      unchecked: [],
     ) {
       Ok(reached) => own reached
       Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
     }
   }
-  if load_missing_interfaces(
+  var loaded_impls = match load_missing_interfaces(
     mut store,
     session,
     declaration_table,
@@ -2541,8 +2322,14 @@ fn run_resolve_and_interfaces_in_database(
     dirty_interfaces,
     definition_ids: interface_ids,
     interface_table: mut interface_table,
-  ) is Err(error) {
-    return DatabaseStagesOutcome.StageStoreError(own error)
+  ) {
+    Ok(implementations) => own implementations
+    Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
+  }
+  for id in pending {
+    if !dirty_interfaces.contains(id) && declaration_table.is_impl(id) {
+      mut loaded_impls.push(id)
+    }
   }
 
   for definition_id in interface_ids {
@@ -2550,7 +2337,7 @@ fn run_resolve_and_interfaces_in_database(
       mut stage_ids.insert(definition_id)
     }
   }
-  let total_loaded = stage_ids.length()
+  let total_loaded = checked_count + stage_ids.count_where(fn(id) { !session.checks(declaration_table, id) })
   if pending.is_empty() {
     report_progress(
       Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: Some(total_loaded)),
@@ -2559,6 +2346,7 @@ fn run_resolve_and_interfaces_in_database(
   let writes = match elaborate_interfaces(
     package_graph,
     plan,
+    own loaded_impls,
     session,
     file_table,
     declaration_table,
@@ -2566,11 +2354,10 @@ fn run_resolve_and_interfaces_in_database(
     impl_table,
     resolutions,
     mut interface_table,
-    checked_ids,
     total_loaded,
     report_progress,
   ) {
-    ElaboratedInterfaces(encoded) => own encoded
+    ElaboratedInterfaces(writes) => own writes
     ElaborateStoreError(error) => return DatabaseStagesOutcome.StageStoreError(own error)
     ElaborateFailed(failures) => {
       if attach_syntax_for_definitions(
