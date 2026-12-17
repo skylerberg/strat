@@ -33,12 +33,16 @@ fn hash_component(hasher: mut cryptography.Sha256, component: Option[List[UInt8]
   }
 }
 
+type UncheckedDefinition(
+  definition_id: names.DefinitionId,
+  instantiations: List[instantiation.Edge],
+  dependencies: BodyDependencies,
+)
+
 public opaque type UncheckedDefinitions(
-  ids: List[names.DefinitionId],
+  definitions: List[UncheckedDefinition],
   stored_count: UInt64,
   target_count: UInt64,
-  instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
-  dependencies: Map[names.DefinitionId, BodyDependencies],
   pattern_constants: Map[names.DefinitionId, Set[names.DefinitionId]],
   keeps_core: Bool,
 )
@@ -102,9 +106,10 @@ fn load_mir_for_definitions(
     mir_table.find_body_part(definition_id) is None
   })
   for entry in mut store.list_clean_mir_for_ids(session.active_package_ids, query_ids)? {
-    if binary.decode[mir.BodyPart](entry.blob) is Ok(body_part) {
-      mut mir_table.insert_body_part(entry.definition_id, own body_part)
+    let Ok(body_part) = binary.decode[mir.BodyPart](entry.blob) else {
+      return Err(database.corrupt_row_error("Invalid stored MIR for ${entry.definition_id}"))
     }
+    mut mir_table.insert_body_part(entry.definition_id, own body_part)
   }
   Ok(Unit)
 }
@@ -123,13 +128,22 @@ fn load_core_for_definitions(
   })
   for record in mut store.list_clean_core_for_ids(session.active_package_ids, query_ids)? {
     let definition_id = record.definition_id
-    if record.core_body is Some(body_blob) && binary.decode[core.BodyPart](body_blob) is Ok(body_part) {
+    if record.core_body is Some(body_blob) {
+      let Ok(body_part) = binary.decode[core.BodyPart](body_blob) else {
+        return Err(database.corrupt_row_error("Invalid stored core body for ${definition_id}"))
+      }
       mut core_table.insert_body_part(definition_id, own body_part)
     }
-    if record.contract is Some(contract_blob) && binary.decode[core.ContractPart](contract_blob) is Ok(contract_part) {
+    if record.contract is Some(contract_blob) {
+      let Ok(contract_part) = binary.decode[core.ContractPart](contract_blob) else {
+        return Err(database.corrupt_row_error("Invalid stored contract for ${definition_id}"))
+      }
       mut core_table.insert_contract_part(definition_id, own contract_part)
     }
-    if record.ownership_facts is Some(facts_blob) && binary.decode[mir.OwnershipFacts](facts_blob) is Ok(facts) {
+    if record.ownership_facts is Some(facts_blob) {
+      let Ok(facts) = binary.decode[mir.OwnershipFacts](facts_blob) else {
+        return Err(database.corrupt_row_error("Invalid stored ownership facts for ${definition_id}"))
+      }
       if !facts.is_empty() {
         mut ownership_facts.insert(definition_id, value: own facts)
       }
@@ -153,30 +167,28 @@ fn persist_mir_entries(
   interface_table: interface.InterfaceTable,
   member_table: names.MemberTable,
   mir_table: mir.MirTable,
-  dependencies: own Map[names.DefinitionId, BodyDependencies],
   core_table: Option[view core.CoreTable],
-  definition_ids: List[names.DefinitionId],
+  definitions: own List[UncheckedDefinition],
   ownership_facts: Map[names.DefinitionId, mir.OwnershipFacts],
   failed: Set[names.DefinitionId],
   evaluation_dependencies: Map[names.DefinitionId, Set[names.DefinitionId]],
   evaluations: own Map[names.DefinitionId, List[UInt8]],
-  checked_instantiations: Map[names.DefinitionId, List[instantiation.Edge]],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
-  if definition_ids.is_empty() {
+  if definitions.is_empty() {
     return Ok(Unit)
   }
   report_progress(Progress.Activity(text: "storing MIR"))
   var encoded_evaluations = own evaluations
-  var body_inputs = own dependencies
   var ownership_failures: List[database.PackageDeclaration] = []
-  var mir_writes: List[database.MirWrite] = List.with_capacity(definition_ids.length())
+  var mir_writes: List[database.MirWrite] = List.with_capacity(definitions.length())
 
-  for definition_id in definition_ids {
+  for entry in own definitions {
+    let definition_id = entry.definition_id
     let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
-      Panic.crash("MIR database: ${definition_id} has no package in the code database")
+      return Err(database.corrupt_row_error("MIR database: ${definition_id} has no package in the code database"))
     }
     if failed.contains(definition_id) {
       mut ownership_failures.push(database.PackageDeclaration(package_id, definition_id))
@@ -214,9 +226,10 @@ fn persist_mir_entries(
     } else {
       None
     }
-    let instantiations_bytes = match checked_instantiations.get(definition_id) {
-      Some(edges) if !edges.is_empty() => Some(binary.encode(edges))
-      _ => None
+    let instantiations_bytes = if !entry.instantiations.is_empty() {
+      Some(binary.encode(entry.instantiations))
+    } else {
+      None
     }
     var hasher = cryptography.Sha256.new()
     hash_component(mut hasher, component: mir_bytes)
@@ -225,8 +238,7 @@ fn persist_mir_entries(
     hash_component(mut hasher, component: ownership_facts_bytes)
     let digest = own hasher.finish()
     let mir_hash = digest[..].copy()
-    let inputs = mut body_inputs.take(definition_id).expect("missing inferred dependencies")
-    var references = own inputs.references
+    var references = own entry.dependencies.references
     if body_part is Some(Body(code) | Initializer(code)) {
       if code.graph is Some(graph) {
         collect_graph_types(mut references, graph)
@@ -267,8 +279,8 @@ fn persist_mir_entries(
             None
           }
         }),
-        method_lookups: own inputs.method_lookups,
-        body_imports: own inputs.body_imports,
+        method_lookups: own entry.dependencies.method_lookups,
+        body_imports: own entry.dependencies.body_imports,
         own evaluated_calls,
       ),
     )
@@ -301,8 +313,8 @@ public fn lower_and_check(
 ) -> DatabaseMirOutcome
   uses Panic, RunForever, generic Granted
 {
-  let unchecked_ids = own unchecked_definitions.ids
-  let fresh_instantiations = own unchecked_definitions.instantiations
+  let definitions = own unchecked_definitions.definitions
+  let unchecked_ids = definitions.map(fn(entry) { entry.definition_id })
   let keeps_core = unchecked_definitions.keeps_core
   let mir_computed = unchecked_definitions.target_count
   let mir_loaded = unchecked_definitions.stored_count
@@ -310,7 +322,7 @@ public fn lower_and_check(
   var core_table = core.CoreTable.default()
   var ownership_facts: Map[names.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(mir_computed)
 
-  if unchecked_ids.is_empty() {
+  if definitions.is_empty() {
     report_progress(Progress.Step(activity: "building MIR", completed: 0, total: 0, stored: Some(mir_loaded)))
     report_progress(Progress.StageEnded)
     report_progress(Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: Some(mir_loaded)))
@@ -322,19 +334,18 @@ public fn lower_and_check(
     )
   }
 
-  lower_graph_checked(
+  let lowered_parts = lower_graph_checked(
     frontend.interface_table,
-    mut mir_table,
     frontend.inferences,
     unchecked_ids,
     stored_count: mir_loaded,
     report_progress: report_progress,
   )
   report_progress(Progress.StageEnded)
-  for definition_id in unchecked_ids {
+  for definition_id, body_part in lowered_parts {
     let form = frontend.inferences.read_checked(definition_id).form
-    if keeps_core || mir_table.find_body_part(definition_id) is Some(Initializer(_))
-      || (mir_table.find_body_part(definition_id) is Some(Body(code)) && !code.evaluated_asserts.is_empty())
+    if keeps_core || body_part is Initializer(_)
+      || (body_part is Body(code) && !code.evaluated_asserts.is_empty())
     {
       mut core_table.insert_definition(definition_id, form)
     }
@@ -347,13 +358,15 @@ public fn lower_and_check(
     frontend.declaration_table,
     frontend.member_table,
     frontend.inferences,
-    mir_table,
-    unchecked_ids,
+    lowered_parts,
     mut ownership_facts,
     mut reported,
     stored_count: mir_loaded,
     report_progress: report_progress,
   )
+  for definition_id, body_part in own lowered_parts {
+    mut mir_table.insert_body_part(definition_id, own body_part)
+  }
   report_progress(Progress.StageEnded)
 
   var evaluations = Evaluations.empty(system)
@@ -376,14 +389,12 @@ public fn lower_and_check(
     frontend.interface_table,
     frontend.member_table,
     mir_table,
-    dependencies: own unchecked_definitions.dependencies,
     core_table: if keeps_core { Some(core_table) } else { None },
-    definition_ids: unchecked_ids,
+    definitions: own definitions,
     ownership_facts: ownership_facts,
     failed: failed,
     evaluation_dependencies: evaluation_dependencies,
     evaluations: evaluations.encode_by_owner(unchecked_ids),
-    checked_instantiations: fresh_instantiations,
     report_progress: report_progress,
   ) is Err(error) {
     return DatabaseMirOutcome.MirStoreError(own error)
@@ -454,7 +465,7 @@ fn load_mir_closure(
       load_mir_for_definitions(mut store, session, definition_ids: sources, mir_table: mut mir_table)?
       for source in sources {
         if mir_table.find_body_part(source) is None {
-          Panic.crash("Missing MIR for ${declaration_table.show(source)}")
+          return Err(database.corrupt_row_error("Missing MIR for ${declaration_table.show(source)}"))
         }
       }
     }
