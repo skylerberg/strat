@@ -1377,6 +1377,43 @@ type PlaceWrite =
   | Assignment
   | ProofAssignment
 
+fn update_base_projections(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
+  scope: TypeScope, base: encoding.TypedTerm, projections: List[EvaluatedProjection], new_value: logic.Term,
+  tracked: Option[logic.Term], write: PlaceWrite,
+) -> (logic.Term, List[BorrowCheck])
+  uses Panic, RunForever
+{
+  var checks: List[BorrowCheck] = []
+  let updated = update_chain(
+    mut symbols, mut axioms, mut path, model, scope, mut checks, base, projections, position: 0, new_value: new_value,
+  )
+  if tracked is Some(covered) && (path.tracks_costs || write is ProofAssignment) {
+    charge_projection_changes(mut symbols, mut axioms, mut path, model, scope, base, updated, projections, covered, write)
+  }
+  (updated, own checks)
+}
+
+fn update_local_place(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
+  scope: TypeScope, local: core.Local, value_type: types.Type, projections: List[EvaluatedProjection], new_value: logic.Term,
+  tracked: Option[logic.Term], write: PlaceWrite,
+) -> List[BorrowCheck]
+  uses Panic, RunForever
+{
+  if projections.is_empty() {
+    mut path.bind_local(local, value_type, new_value)
+    return []
+  }
+  let Some(store) = path.view_store() else { return [] }
+  let Some(base) = store.read_local(local) else { Panic.crash("Prover: writing to unbound local") }
+  let (updated, checks) = update_base_projections(
+    mut symbols, mut axioms, mut path, model, scope, base, projections, new_value, tracked, write,
+  )
+  mut path.bind_local(local, base.value_type, updated)
+  checks
+}
+
 fn update_evaluated_place(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
   scope: TypeScope, place: EvaluatedPlace, new_value: logic.Term,
@@ -1384,32 +1421,22 @@ fn update_evaluated_place(
 ) -> List[BorrowCheck]
   uses Panic, RunForever
 {
-  let Some(store) = path.view_store() else { return [] }
-  let base = match place.root {
-    Local(local, value_type, ..) => {
-      if place.projections.is_empty() {
-        mut path.bind_local(local, types.substitute_erased(scope.substitution, value_type), new_value)
-        return []
-      }
-      let Some(existing) = store.read_local(local) else { Panic.crash("Prover: writing to unbound local") }
-      own existing
-    }
-    Temporary(_) if place.temporary is Some(borrow) => borrow.copy()
-    _ => return []
-  }
-  var checks: List[BorrowCheck] = []
-  let updated = update_chain(
-    mut symbols, mut axioms, mut path, model, scope, mut checks, base, place.projections, position: 0, new_value: new_value,
-  )
-  if tracked is Some(covered) && (path.tracks_costs || write is ProofAssignment) {
-    charge_projection_changes(mut symbols, mut axioms, mut path, model, scope, base, updated, place.projections, covered, write)
-  }
   match place.root {
-    Local(local, ..) => mut path.bind_local(local, base.value_type, updated)
-    Temporary(expression) => mut checks.push(BorrowCheck.Temporary(origin: expression.origin, value: encoding.TypedTerm(value_type: own base.value_type, term: updated), guard: logic.true_term()))
-    _ => {}
+    Local(local, value_type, ..) => update_local_place(
+      mut symbols, mut axioms, mut path, model, scope,
+      local, value_type: types.substitute_erased(scope.substitution, value_type), projections: place.projections, new_value, tracked, write,
+    )
+    Temporary(expression) if place.temporary is Some(borrow) => {
+      if !path.is_live() { return [] }
+      let (updated, borrow_checks) = update_base_projections(
+        mut symbols, mut axioms, mut path, model, scope, base: borrow, projections: place.projections, new_value, tracked, write,
+      )
+      var checks = own borrow_checks
+      mut checks.push(BorrowCheck.Temporary(origin: expression.origin, value: encoding.TypedTerm(value_type: borrow.value_type.copy(), term: updated), guard: logic.true_term()))
+      checks
+    }
+    _ => []
   }
-  checks
 }
 
 fn check_mutated_place(
@@ -1451,7 +1478,15 @@ fn write_evaluated_place(
   discharge_borrow_checks(mut symbols, mut axioms, mut path, model, scope, allowed, checks)
 }
 
-type ChangedPlace(root: core.PlaceRoot, projections: List[EvaluatedProjection], is_elements: Bool)
+type ChangedPlace(local: core.Local, projections: List[EvaluatedProjection], is_elements: Bool)
+
+fn ChangedPlace.to_footprint(self) -> WriteFootprint {
+  WriteFootprint(
+    local: self.local.copy(),
+    projections: self.projections.map(fn(step) { WriteStep.Static(step.copy()) }),
+    is_elements: self.is_elements,
+  )
+}
 
 fn assume_length_preserved(
   arena: mut logic.Arena, path: mut Path,
@@ -1476,9 +1511,8 @@ fn apply_region_write(
 )
   uses Panic, RunForever
 {
-  let Local(local, ..) = place.root else { return }
   let Some(store) = path.view_store() else { return }
-  let Some(root) = store.read_local(local) else { return }
+  let Some(root) = store.read_local(place.local) else { return }
   var current = own root
   var guard = logic.true_term()
   for projection in place.projections {
@@ -1515,8 +1549,7 @@ fn write_region_value(
 {
   let value = match source {
     Branch(post) => {
-      let Local(local, ..) = place.root else { return }
-      let Some(root) = post.read_local(local) else { Panic.crash("Prover: missing local after a concurrent branch") }
+      let Some(root) = post.read_local(place.local) else { Panic.crash("Prover: missing local after a concurrent branch") }
       var output = own root
       for projection in place.projections {
         output = read_projection(mut symbols, base: output, projection: projection)
@@ -1534,11 +1567,12 @@ fn write_region_value(
       fresh
     }
   }
-  write_evaluated_place(
-    mut symbols, mut axioms, mut path, model, scope, allowed,
-    place: EvaluatedPlace(root: place.root.copy(), projections: place.projections.copy(), temporary: None), new_value: value, tracked: None,
+  let checks = update_local_place(
+    mut symbols, mut axioms, mut path, model, scope,
+    local: place.local, value_type: current.value_type, projections: place.projections, new_value: value, tracked: None,
     write: PlaceWrite.Update,
   )
+  discharge_borrow_checks(mut symbols, mut axioms, mut path, model, scope, allowed, checks)
 }
 
 fn projection_matches(left: EvaluatedProjection, right: EvaluatedProjection) -> Bool
@@ -1559,13 +1593,7 @@ fn projection_matches(left: EvaluatedProjection, right: EvaluatedProjection) -> 
 }
 
 fn place_covers(broader: ChangedPlace, narrower: ChangedPlace) -> Bool {
-  let Local(local: broader_local, ..) = broader.root else {
-    return false
-  }
-  let Local(local: narrower_local, ..) = narrower.root else {
-    return false
-  }
-  if broader_local != narrower_local || broader.projections.length() > narrower.projections.length() {
+  if broader.local != narrower.local || broader.projections.length() > narrower.projections.length() {
     return false
   }
   for index in 0..broader.projections.length() {
@@ -1599,7 +1627,7 @@ type WriteStep =
   | Static(projection: EvaluatedProjection)
   | Element(node: UInt64, index: WriteIndex, sequence: SequenceModel, origin: core.Origin)
 
-type WriteFootprint(root: core.PlaceRoot, projections: List[WriteStep], is_elements: Bool)
+type WriteFootprint(local: core.Local, projections: List[WriteStep], is_elements: Bool)
 
 fn WriteFootprint.evaluate(self, arena: mut logic.Arena, entry: Valuation, written: Set[core.Local]) -> ChangedPlace {
   var projections: List[EvaluatedProjection] = []
@@ -1613,7 +1641,7 @@ fn WriteFootprint.evaluate(self, arena: mut logic.Arena, entry: Valuation, writt
           Local(_) => None
         }
         let Some(term) = position else {
-          return ChangedPlace(root: self.root.copy(), projections: own projections, is_elements: true)
+          return ChangedPlace(local: self.local.copy(), projections: own projections, is_elements: true)
         }
         mut projections.push(EvaluatedProjection.Element(
           node, index: term, base_model: sequence.copy(), value_type: sequence.element_type.copy(), origin: origin,
@@ -1621,17 +1649,17 @@ fn WriteFootprint.evaluate(self, arena: mut logic.Arena, entry: Valuation, writt
       }
     }
   }
-  ChangedPlace(root: self.root.copy(), projections: own projections, is_elements: self.is_elements)
+  ChangedPlace(local: self.local.copy(), projections: own projections, is_elements: self.is_elements)
 }
 
 fn RegionWrites.evaluate(self, arena: mut logic.Arena, entry: Valuation) -> List[ChangedPlace] {
   var written: Set[core.Local] = []
   for footprint in self.places {
-    if footprint.root is Local(local, ..) { mut written.insert(local.copy()) }
+    mut written.insert(footprint.local.copy())
   }
   var changes: List[ChangedPlace] = []
   for footprint in self.places {
-    if footprint.root is Local(local, ..) && entry.read_local(local) is Some(_) {
+    if entry.read_local(footprint.local) is Some(_) {
       mut changes.push(footprint.evaluate(mut arena, entry, written))
     }
   }
@@ -1647,7 +1675,6 @@ fn source_write(
   let Local(index) = change.place.root else { return None }
   let info = locals[index]
   let Source(local, ..) = info.kind else { return None }
-  let root = core.PlaceRoot.Local(local: local.copy(), value_type: info.local_type.copy(), origin: info.origin)
   var projections: List[WriteStep] = []
   var current = types.substitute_erased(scope.substitution, info.local_type)
   for projection in change.place.projections {
@@ -1662,9 +1689,9 @@ fn source_write(
           mut projections.push(WriteStep.Element(node, index: selected.copy(), sequence: own sequence, origin: origin))
           continue
         }
-        return Some(WriteFootprint(root: own root, projections: own projections, is_elements: true))
+        return Some(WriteFootprint(local: local.copy(), projections: own projections, is_elements: true))
       }
-      Range(..) => return Some(WriteFootprint(root: own root, projections: own projections, is_elements: false))
+      Range(..) => return Some(WriteFootprint(local: local.copy(), projections: own projections, is_elements: false))
       Deref => EvaluatedProjection.Deref(value_type: types.strip_mut(current).copy())
       TupleElement(index: position) => {
         let tuple = types.strip_mut(types.strip_view(current))
@@ -1683,7 +1710,7 @@ fn source_write(
           scope.home, model.declaration_table, model.interface_table,
           value_type: types.erase_views(current), variant: variant, field: field,
         ) else {
-          return Some(WriteFootprint(root: own root, projections: own projections, is_elements: false))
+          return Some(WriteFootprint(local: local.copy(), projections: own projections, is_elements: false))
         }
         match variant {
           Some(selected) => EvaluatedProjection.VariantField(variant: selected, field, value_type: own field_type)
@@ -1694,7 +1721,7 @@ fn source_write(
     current = extract_evaluated_projection_type(step).copy()
     mut projections.push(WriteStep.Static(own step))
   }
-  Some(WriteFootprint(root: own root, projections: own projections, is_elements: change.is_elements))
+  Some(WriteFootprint(local: local.copy(), projections: own projections, is_elements: change.is_elements))
 }
 
 type RegionWrites(places: List[WriteFootprint], ghosts: List[UInt64])
@@ -1778,12 +1805,13 @@ fn collect_body_effects(
   BodyEffects(writes: own writes, resolutions: own resolutions)
 }
 
-fn changed_place(scope: TypeScope, place: core.Place) -> ChangedPlace {
+fn changed_place(scope: TypeScope, place: core.Place) -> Option[ChangedPlace] {
+  let Local(local, value_type, ..) = place.root else { return None }
   var projections: List[EvaluatedProjection] = []
-  var current = types.substitute_erased(scope.substitution, place.root.value_type())
+  var current = types.substitute_erased(scope.substitution, value_type)
   for projection in place.projections {
     if projection is Element(..) | Range(..) {
-      return ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: projection is Element(..))
+      return Some(ChangedPlace(local: local.copy(), projections: own projections, is_elements: projection is Element(..)))
     }
     let step = evaluate_static_projection(scope, projection)
     let selected = match own step {
@@ -1794,7 +1822,7 @@ fn changed_place(scope: TypeScope, place: core.Place) -> ChangedPlace {
     current = extract_evaluated_projection_type(selected).copy()
     mut projections.push(own selected)
   }
-  ChangedPlace(root: place.root.copy(), projections: own projections, is_elements: false)
+  Some(ChangedPlace(local: local.copy(), projections: own projections, is_elements: false))
 }
 
 type PatternWriteTarget(footprint: WriteFootprint, region_depth: UInt64)
@@ -1813,7 +1841,7 @@ fn extend_write_footprint(base: WriteFootprint, step: own EvaluatedProjection) -
   }
   var projections = base.projections.copy()
   mut projections.push(WriteStep.Static(own step))
-  WriteFootprint(root: base.root.copy(), projections: own projections, is_elements: false)
+  WriteFootprint(local: base.local.copy(), projections: own projections, is_elements: false)
 }
 
 fn combine_write_footprints(base: WriteFootprint, tail: WriteFootprint) -> WriteFootprint {
@@ -1822,14 +1850,7 @@ fn combine_write_footprints(base: WriteFootprint, tail: WriteFootprint) -> Write
   }
   var projections = base.projections.copy()
   mut projections.append(tail.projections.copy())
-  WriteFootprint(root: base.root.copy(), projections: own projections, is_elements: tail.is_elements)
-}
-
-fn same_local_root(left: core.PlaceRoot, right: core.PlaceRoot) -> Bool {
-  match left, right {
-    Local(local: left_local, ..), Local(local: right_local, ..) => left_local == right_local
-    _, _ => false
-  }
+  WriteFootprint(local: base.local.copy(), projections: own projections, is_elements: tail.is_elements)
 }
 
 fn same_write_step(left: WriteStep, right: WriteStep) -> Bool {
@@ -1857,7 +1878,7 @@ fn common_footprint_prefix(left: WriteFootprint, right: WriteFootprint) -> Write
   let is_elements = prefix.length() == left.projections.length()
     && prefix.length() == right.projections.length()
     && (left.is_elements || right.is_elements)
-  WriteFootprint(root: left.root.copy(), projections: own prefix, is_elements)
+  WriteFootprint(local: left.local.copy(), projections: own prefix, is_elements)
 }
 
 fn collect_pattern_write_targets(
@@ -1870,7 +1891,7 @@ fn collect_pattern_write_targets(
   match pattern.kind {
     Bind(local, mode: Mut, is_proof: true, ..) | VariantBinding(local, mode: Mut, is_proof: true, ..) => {
       let footprint = match targets.get(local) {
-        Some(existing) if existing.region_depth == region_depth && same_local_root(existing.footprint.root, base.root) =>
+        Some(existing) if existing.region_depth == region_depth && existing.footprint.local == base.local =>
           common_footprint_prefix(existing.footprint, base)
         _ => base.copy()
       }
@@ -1922,8 +1943,7 @@ fn RegionWriteCollector.resolve_footprint(
 ) -> WriteFootprint {
   var resolved = footprint.copy()
   for _ in 0..self.pattern_bindings.length() {
-    let Local(local, ..) = resolved.root else { break }
-    let Some(target) = self.pattern_bindings.get(local) else { break }
+    let Some(target) = self.pattern_bindings.get(resolved.local) else { break }
     if target.region_depth <= task_index {
       break
     }
@@ -1972,13 +1992,7 @@ impl core_walk.Visitor[{Panic, RunForever}] for RegionWriteCollector {
       }
       Proof(block) if !self.regions.is_empty() => {
         let changes = call_edges.list_block_writes(block).filter_map(fn(place) {
-          if !(place.root is Local(..)) { return None }
-          let change = changed_place(self.scope, place)
-          Some(WriteFootprint(
-            root: own change.root,
-            projections: change.projections.map(fn(step) { WriteStep.Static(step.copy()) }),
-            is_elements: change.is_elements,
-          ))
+          changed_place(self.scope, place).map(fn(change) { change.to_footprint() })
         })
         mut self.record_changes(changes)
       }
@@ -1999,15 +2013,9 @@ impl core_walk.Visitor[{Panic, RunForever}] for RegionWriteCollector {
           for arm in arms {
             let saved_bindings = self.pattern_bindings.copy()
             for scrutinee, pattern in scrutinees.zip(arm.patterns) {
-              if scrutinee is Place(place) && place.root is Local(..) {
-                let change = changed_place(self.scope, place)
-                let base = WriteFootprint(
-                  root: own change.root,
-                  projections: change.projections.map(fn(step) { WriteStep.Static(step.copy()) }),
-                  is_elements: change.is_elements,
-                )
+              if scrutinee is Place(place) && changed_place(self.scope, place) is Some(change) {
                 collect_pattern_write_targets(
-                  self.scope, base, region_depth, pattern, mut self.pattern_bindings,
+                  self.scope, change.to_footprint(), region_depth, pattern, mut self.pattern_bindings,
                 )
               }
             }
@@ -2023,11 +2031,7 @@ impl core_walk.Visitor[{Panic, RunForever}] for RegionWriteCollector {
           let changes = captures.filter_map(fn(capture) {
             if capture.is_proof && capture.is_modified {
               Some(WriteFootprint(
-                root: core.PlaceRoot.Local(
-                  local: capture.local.copy(),
-                  value_type: capture.value_type.copy(),
-                  origin: expression.origin,
-                ),
+                local: capture.local.copy(),
                 projections: [],
                 is_elements: false,
               ))
@@ -2056,8 +2060,8 @@ fn BodySpec.writes_for(self, task: mir.Task, statement: core.Statement) -> Regio
   if self.tables.effects.writes.get(task) is Some(writes) {
     return writes.copy()
   }
-  let places = call_edges.list_written_roots(statement, reach: core_walk.Reach.Everything).map(fn(root) {
-    WriteFootprint(root: root.copy(), projections: [], is_elements: false)
+  let places = call_edges.list_written_locals(statement, reach: core_walk.Reach.Everything).map(fn(local) {
+    WriteFootprint(local: local.copy(), projections: [], is_elements: false)
   })
   var ghosts: List[UInt64] = []
   for _, actions in self.ghost_program.actions {
