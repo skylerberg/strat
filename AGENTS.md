@@ -315,6 +315,20 @@ saturating math to avoid an overflow is similarly forbidden. Any technique that
 degrades the semantic meaning for the program to satisfy a constraint is the
 wrong approach.
 
+State the failure instead:
+
+- `requires`, when the caller must guarantee the bound.
+- `checked_*` or an `if` guard, when the failure is part of the result.
+- `uses Panic unless <bound>`, when a crash is the right outcome. Callers that
+  prove the bound need no `Panic`.
+
+Saturating or wrapping arithmetic is right only where the specification that
+the code implements defines it, such as a hash function or a checksum.
+
+A loop to a fixpoint runs until nothing changes, not for a guessed number of
+rounds. When the checker cannot prove that it terminates, declare
+`RunForever`.
+
 ## Compiler layering
 
 We are building a pipeline compiler, NOT a demand-driven compiler. A later layer

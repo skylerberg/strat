@@ -265,11 +265,15 @@ test "caller with Panic" uses Panic {
 }
 ```
 
-- **Prefer `requires`**, `if` guards, `checked_*`, or `saturating_*` over
-  `Panic`. Use `uses Panic unless` only when a function must serve both callers
-  that prove the bound and callers that accept a crash; plain `uses Panic`
-  propagates to every caller and disables the proofs of that function's failing
-  operations.
+- **State what an overflow means; never clamp it away to satisfy the prover.**
+  Use `requires` when the caller must guarantee the bound. Use `checked_*` or
+  an `if` guard when the failure is part of the result. Use
+  `uses Panic unless <bound>` when a crash is the right outcome: callers that
+  prove the bound need no `Panic`. Plain `uses Panic` propagates to every
+  caller and disables the proofs of that function's failing operations.
+- **Use `saturating_*` and `wrapping_*` only when the clamped or modular value
+  is the intended result**, as in `add_clamped`, or as the specification of a
+  hash or a codec requires.
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
 
@@ -990,21 +994,24 @@ fn first_power_of_two_above(limit: UInt64) -> UInt64
   power
 }
 
-fn sum_popped(items: own List[UInt64]) -> UInt64 {
+fn count_popped(items: own List[UInt64]) -> UInt64
+  ensures result == old(items.length())
+{
   var remaining = own items
-  var total: UInt64 = 0
-  while mut remaining.try_pop() is Some(value)
+  var count: UInt64 = 0
+  while mut remaining.try_pop() is Some(_)
+    invariant count + remaining.length() == old(items.length())
     decreases remaining.length()
   {
-    total = total.saturating_add(value)
+    count += 1
   }
-  total
+  count
 }
 
 test "termination" {
   assert gcd(12, 18) == 6
   assert first_power_of_two_above(5) == 8
-  assert sum_popped([2, 3, 5]) == 10
+  assert count_popped([2, 3, 5]) == 3
 }
 ```
 
@@ -1242,17 +1249,17 @@ fails):
 use standard.files
 
 fn count_lines(name: String) -> Result[UInt64, SystemError]
-  uses FileRead, Handles, RunForever
+  uses FileRead, Handles, Panic, RunForever
 {
   var reader = FileRead.open(files.Path.new(name))?
   var count: UInt64 = 0
   while mut reader.read_line()? is Some(_) {
-    count = count.saturating_add(1)
+    count += 1
   }
   Ok(count)
 }
 
-test "file handle" uses RunForever {
+test "file handle" uses Panic, RunForever {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
   let counted = provide mut disk {
     count_lines("a.txt")
@@ -1522,12 +1529,12 @@ loop that grows a map or set, state the loop's cost in terms of
 ```strat
 use standard.collections
 
-fn count_words(text: String) -> Map[String, UInt64] {
+fn count_words(text: String) -> Map[String, UInt64]
+  uses Panic
+{
   var counts: Map[String, UInt64] = [:]
   for word in text.split_whitespace() {
-    mut counts.update(word.copy(), default: 0, change: fn(count) {
-      count = count.saturating_add(1)
-    })
+    mut counts.update(word.copy(), default: 0, change: fn(count) { count += 1 })
   }
   counts
 }
@@ -1558,7 +1565,7 @@ fn occurrences(items: List[Int64]) -> Map[Int64, UInt64]
   counts
 }
 
-test "maps, sets, and deque" {
+test "maps, sets, and deque" uses Panic {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
   assert occurrences([3, -1, 3]).get(3) == Some(2)
@@ -2230,20 +2237,19 @@ fn Reader.skip_digits(mut self)
 }
 
 fn count_cells(rows: List[List[Int64]]) -> UInt64
+  uses Panic
   cost time O(rows.length() + rows.model().sum(fn(cells) { cells.length() }))
 {
   var count: UInt64 = 0
   for row in rows
     cost time O(visited.length() + visited.sum(fn(cells) { cells.length() }))
   {
-    for _ in row {
-      count = count.saturating_add(1)
-    }
+    count += row.length()
   }
   count
 }
 
-test "cost bounds" {
+test "cost bounds" uses Panic {
   assert halvings(0) == 0 && halvings(12) == 4
   assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
   var reader = Reader(text: "12ab", position: 0)
@@ -2340,9 +2346,10 @@ fn count_bits(nibble: UInt64) -> UInt64 {
   var value = nibble
   var bits: UInt64 = 0
   while value > 0
+    invariant bits + value <= nibble
     decreases value
   {
-    bits = bits.saturating_add(value & 1)
+    bits += low_bit(value)
     value = value >> 1
   }
   bits
@@ -2393,7 +2400,7 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 
 | Diagnostic | Remedy |
 |---|---|
-| `"may not hold"` / `"may overflow"` (no solver limit) | Missing fact: add `requires`, an `if`, checked/saturating arithmetic, a callee `ensures`, or a loop `invariant` |
+| `"may not hold"` / `"may overflow"` (no solver limit) | Missing fact: add `requires`, an `if`, `checked_*` arithmetic, a callee `ensures`, a loop `invariant`, or `uses Panic unless` the bound |
 | `"This fails every time the code reaches it"` | Path assumptions refute the goal; fix the code or prove the path unreachable |
 | `"The solver reached its step limit"` | Split reasoning with intermediate `assert`s in a `proof` block or a `theorem` |
 | `ensures` fails at a `return` / `requires` fails at a call | Inspect the note pointing to the failing clause and strengthen the missing path fact |
