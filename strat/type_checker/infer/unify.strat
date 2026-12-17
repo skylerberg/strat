@@ -35,6 +35,7 @@ type Unifier(
   next_id: UInt64,
   type_solutions: Map[UInt64, types.Type],
   value_solutions: Map[UInt64, types.Value],
+  capability_solutions: Map[UInt64, types.CapabilitySet],
   capability_variable_count: UInt64,
   deferred_capability_equalities: List[CapabilityEquality],
   numeric_domains: Map[UInt64, List[language.BuiltinType]],
@@ -47,6 +48,7 @@ fn create_unifier(bounds: interface.Bounds) -> Unifier {
     next_id: 0,
     type_solutions: Map.with_capacity(16),
     value_solutions: Map.with_capacity(4),
+    capability_solutions: Map.with_capacity(4),
     capability_variable_count: 0,
     deferred_capability_equalities: [],
     numeric_domains: Map.with_capacity(8),
@@ -90,11 +92,11 @@ fn make_fresh_value(unifier: mut Unifier) -> types.Value
 
 fn make_fresh_argument(unifier: mut Unifier, generic_parameter: types.Generic) -> types.Argument
   uses Panic
-  cost time O(1)
 {
   match generic_parameter.kind {
     ValueGeneric => types.Argument.Value(value: make_fresh_value(mut unifier))
     TypeGeneric(_) => types.Argument.Type(value: make_fresh_type(mut unifier))
+    CapabilityGeneric(_) => types.Argument.Capability(value: make_fresh_capability_variable(mut unifier))
   }
 }
 
@@ -158,6 +160,106 @@ fn resolve_value(unifier: Unifier, value: types.Value) -> types.Value
   }
 }
 
+fn resolve_capability_set_with_visited(
+  unifier: Unifier,
+  capabilities: types.CapabilitySet,
+  visited: mut Set[UInt64],
+) -> types.CapabilitySet
+  uses RunForever
+{
+  var expanded: List[types.CapabilityUse] = []
+  var changed = false
+  for item in types.list_uses(capabilities) {
+    if item.base is CapabilityVariable(id) {
+      if unifier.capability_solutions.get(id) is Some(bound) && mut visited.insert_new(id) {
+        let resolved = resolve_capability_set_with_visited(unifier, bound, mut visited)
+        for member in types.list_uses(resolved) {
+          let combined_condition = match item.condition, member.condition {
+            Unconditional, other => other.copy()
+            other, Unconditional => other.copy()
+            UnlessBounds(left), UnlessBounds(right) => {
+              var all = left.copy()
+              mut all.append_items(right)
+              types.UseCondition.UnlessBounds(condition: own all)
+            }
+            UnlessValues, _ => types.UseCondition.UnlessValues
+            _, UnlessValues => types.UseCondition.UnlessValues
+          }
+          mut expanded.push(types.CapabilityUse(base: member.base.copy(), condition: own combined_condition))
+        }
+        changed = true
+        continue
+      }
+    }
+    mut expanded.push(item.copy())
+  }
+  if changed {
+    types.make_capability_set_from_uses(expanded)
+  } else {
+    capabilities.copy()
+  }
+}
+
+fn resolve_capability_set(unifier: Unifier, capabilities: types.CapabilitySet) -> types.CapabilitySet
+  uses RunForever
+{
+  if unifier.capability_solutions.is_empty() || !types.has_unsolved_capabilities(capabilities) {
+    return capabilities.copy()
+  }
+  var visited: Set[UInt64] = Set.with_capacity(4)
+  resolve_capability_set_with_visited(unifier, capabilities, mut visited)
+}
+
+fn single_capability_variable(capabilities: types.CapabilitySet) -> Option[UInt64] {
+  let members = types.list_uses(capabilities)
+  if members.length() == 1 && members[0].condition is Unconditional {
+    if members[0].base is CapabilityVariable(id) {
+      return Some(id)
+    }
+  }
+  None
+}
+
+fn capability_set_mentions_variable(capabilities: types.CapabilitySet, target: UInt64) -> Bool {
+  for item in types.list_uses(capabilities) {
+    if item.base is CapabilityVariable(id) && id == target {
+      return true
+    }
+  }
+  false
+}
+
+fn unify_capability_arguments(
+  unifier: mut Unifier,
+  left: types.CapabilitySet,
+  right: types.CapabilitySet,
+) -> Result[Unit, UnifyFailure]
+  uses RunForever
+{
+  let resolved_left = resolve_capability_set(unifier, left)
+  let resolved_right = resolve_capability_set(unifier, right)
+  if resolved_left == resolved_right {
+    return Ok(Unit)
+  }
+  if single_capability_variable(resolved_left) is Some(left_id)
+    && !capability_set_mentions_variable(resolved_right, left_id)
+  {
+    mut unifier.capability_solutions.insert(left_id, own resolved_right)
+    return Ok(Unit)
+  }
+  if single_capability_variable(resolved_right) is Some(right_id)
+    && !capability_set_mentions_variable(resolved_left, right_id)
+  {
+    mut unifier.capability_solutions.insert(right_id, own resolved_left)
+    return Ok(Unit)
+  }
+  if unify_capabilities(mut unifier.deferred_capability_equalities, resolved_left, resolved_right) {
+    Ok(Unit)
+  } else {
+    Err(UnifyFailure.Mismatch)
+  }
+}
+
 type Zonker(unifier: view Unifier)
 
 impl types.TypeFolder for Zonker {
@@ -179,6 +281,12 @@ impl types.TypeFolder for Zonker {
     uses RunForever
   {
     resolve_value(self.unifier, value)
+  }
+
+  fn fold_capabilities(mut self, capabilities: own types.CapabilitySet) -> types.CapabilitySet
+    uses RunForever
+  {
+    resolve_capability_set(self.unifier, capabilities)
   }
 
   fn folds_capability_types(self) -> Bool {
@@ -684,6 +792,8 @@ fn unify_arguments(
       Type(left_type), Type(right_type) =>
         unify_types(mut unifier, interface_table, left_type, right_type, stripping)?
       Value(left_value), Value(right_value) => unify_value(mut unifier, left_value, right_value)?
+      Capability(left_caps), Capability(right_caps) =>
+        unify_capability_arguments(mut unifier, left_caps, right_caps)?
       _, _ => return Err(UnifyFailure.Mismatch)
     }
   }
@@ -809,6 +919,16 @@ fn normalize_trait(
         types.Argument.Type(value: normalize_zonked(unifier, interface_table, zonked: value_type)),
       )
       Value(_) => mut arguments.push(argument.copy())
+      Capability(capabilities) =>
+        mut arguments.push(
+          types.Argument.Capability(
+            value: interface.normalize_capabilities(
+              interface_table,
+              unifier.mode.bounds,
+              resolve_capability_set(unifier, capabilities),
+            ),
+          ),
+        )
     }
   }
   let associated: List[types.AssociatedTypeBinding] = zonked.associated.map(fn(binding) {
