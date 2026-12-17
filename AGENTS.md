@@ -177,6 +177,12 @@ proves, and tests each `strat` block of the Markdown documents at the root of
 the repository and in `site/` as a package of its own. Do not repeat it on the development
 machine, which every session shares.
 
+Every build of the compiler proves it. The latest release proves the compiler
+against the release's standard library, and the compiler that the release
+builds proves it again against the checkout's. A proof in `strat/` therefore
+holds under both provers and both libraries: it may rely on a fact of the
+standard library only once a release states that fact.
+
 Before you push, run only these, from the root of the repository, with the
 installed release of `strat`. `strat` uses the standard library installed
 beside it unless `STRAT_STANDARD` names another, so each command names the
