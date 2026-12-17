@@ -1,0 +1,748 @@
+use standard_library.well_known
+use support.language
+use support.source
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+internal fn find_fields(
+  interface_table: interface.InterfaceTable,
+  definition: names.DefinitionId,
+  arguments: List[types.Argument],
+) -> Option[List[types.Field]]
+  uses Panic
+{
+  let type_interface = interface.find_type_interface(interface_table, definition)?
+  types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments)
+}
+
+internal fn find_variants(
+  interface_table: interface.InterfaceTable,
+  definition: names.DefinitionId,
+  arguments: List[types.Argument],
+) -> Option[List[types.Variant]]
+  uses Panic
+{
+  let type_interface = interface.find_type_interface(interface_table, definition)?
+  types.instantiate_variants(type_interface.shape, type_interface.type_generics, arguments)
+}
+
+internal type ObligationKind =
+  | Bound(of_type: Option[types.Type])
+  | Operator
+  | Iteration
+  | General
+
+internal type TraitObligation(
+  origin: source.NodeId,
+  subject: types.Type,
+  bound: types.TraitReference,
+  kind: ObligationKind,
+  in_specification: Bool,
+)
+
+internal type ObligationQueue(
+  pending: List[TraitObligation],
+)
+
+internal fn ObligationQueue.empty() -> ObligationQueue
+  cost time O(1)
+{
+  ObligationQueue(pending: [])
+}
+
+internal fn ObligationQueue.push(mut self, obligation: own TraitObligation)
+  cost time O(1)
+{
+  mut self.pending.push(own obligation)
+}
+
+internal fn ObligationQueue.push_bound(
+  mut self,
+  origin: source.NodeId,
+  subject: types.Type,
+  bound: types.TraitReference,
+  of_type: Option[types.Type],
+  in_specification: Bool,
+) {
+  mut self.pending.push(
+    TraitObligation(
+      origin,
+      subject: subject.copy(),
+      bound: bound.copy(),
+      kind: ObligationKind.Bound(of_type: of_type.copy()),
+      in_specification,
+    ),
+  )
+}
+
+type SolveOutcome =
+  | Solved(progressed: Bool)
+  | Deferred
+  | Failed
+
+fn find_impl_need(
+  table: interface.InterfaceTable,
+  lookup: interface.LookupScope,
+  bounds: interface.Bounds,
+  subject: types.Type,
+  wanted: types.TraitReference,
+) -> Option[inference_diagnostics.ImplNeed]
+  uses Panic, RunForever
+{
+  let stripped = types.strip_view(subject)
+  for candidate in interface.list_matching_impls(table, stripped, wanted, visible_packages: Some(lookup.visible_packages)) {
+    let impl_interface = interface.read_impl_interface(table, candidate.impl_definition)
+    for required in interface.list_required_bounds_of_parameters(impl_interface.impl_generics, candidate.substitution) {
+      var ignored = interface.EvidenceInputs.default()
+      if interface.find_evidence_in_scope(
+        scope: interface.EvidenceScope.Scoped(lookup),
+        evidence_inputs: mut ignored,
+        table,
+        bounds,
+        type_value: required.condition.subject,
+        wanted: required.condition.bound,
+        checks_conditions: true,
+        excluded_impl: None,
+      ) is None {
+        return Some(
+          inference_diagnostics.ImplNeed(
+            needing: required.condition.subject.copy(),
+            condition: required.condition.bound.copy(),
+          ),
+        )
+      }
+    }
+  }
+  None
+}
+
+fn unify_trait_outputs(
+  store: mut TypeStore,
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  wanted: types.TraitReference,
+  resolved: types.TraitReference,
+  in_specification: Bool,
+) -> Bool
+  uses Panic, RunForever
+{
+  if wanted.trait_arguments.length() != resolved.trait_arguments.length() {
+    return false
+  }
+  var progressed = false
+  for wanted_arg, resolved_arg in wanted.trait_arguments.zip(resolved.trait_arguments) {
+    if wanted_arg != resolved_arg {
+      let _ = unify_arguments(
+        mut store,
+        table,
+        bounds,
+        mut diagnostics,
+        origin,
+        expected: [resolved_arg.copy()],
+        actual: [wanted_arg.copy()],
+        in_specification,
+      )
+      progressed = true
+    }
+  }
+  progressed
+}
+
+fn is_unresolved_subject(store: TypeStore, subject: types.Type) -> Bool
+  uses RunForever
+{
+  match store.resolve_type_shallow_readonly(subject) {
+    Variable(_) => true
+    View(inner) | Mut(inner) => is_unresolved_subject(store, inner)
+    _ => false
+  }
+}
+
+fn try_solve_obligation(
+  store: mut TypeStore,
+  table: interface.InterfaceTable,
+  lookup: interface.LookupScope,
+  bounds: interface.Bounds,
+  tables: mut CheckTables,
+  obligation: TraitObligation,
+) -> SolveOutcome
+  uses Panic, RunForever
+{
+  let subject = zonk_type(store, table, bounds, obligation.subject)
+  let bound = zonk_trait(store, table, bounds, obligation.bound)
+  if subject is Hole | Never {
+    return SolveOutcome.Solved(progressed: false)
+  }
+  if is_unresolved_subject(store, subject) {
+    if types.strip_wrappers(subject) is Variable(root) && root < store.type_slots.length() {
+      let resolved_root = mut store.find_type_root(root)
+      if store.type_slots[resolved_root].state is Integer(..) {
+        let is_arith = names.is_well_known(well_known.Item.Add, bound.trait_definition)
+          || names.is_well_known(well_known.Item.Subtract, bound.trait_definition)
+          || names.is_well_known(well_known.Item.Multiply, bound.trait_definition)
+          || names.is_well_known(well_known.Item.Divide, bound.trait_definition)
+          || names.is_well_known(well_known.Item.Remainder, bound.trait_definition)
+        if is_arith && bound.trait_arguments.length() == 2 {
+          if bound.trait_arguments[1] is Type(out_ty) && is_integer_or_bounded_integer(bounds, out_ty) {
+            let _ = unify_types(
+              mut store,
+              table,
+              bounds,
+              mut tables.diagnostics,
+              origin: obligation.origin,
+              context: UnifyContext.Standard,
+              expected: out_ty,
+              actual: types.Type.Variable(resolved_root),
+              in_specification: obligation.in_specification,
+            )
+            return SolveOutcome.Solved(progressed: true)
+          }
+          if bound.trait_arguments[0] is Type(right_ty) && is_integer_or_bounded_integer(bounds, right_ty) {
+            let _ = unify_types(
+              mut store,
+              table,
+              bounds,
+              mut tables.diagnostics,
+              origin: obligation.origin,
+              context: UnifyContext.Standard,
+              expected: right_ty,
+              actual: types.Type.Variable(resolved_root),
+              in_specification: obligation.in_specification,
+            )
+            if bound.trait_arguments[1] is Type(out_ty) {
+              let _ = unify_types(
+                mut store,
+                table,
+                bounds,
+                mut tables.diagnostics,
+                origin: obligation.origin,
+                context: UnifyContext.Standard,
+                expected: right_ty,
+                actual: out_ty,
+                in_specification: obligation.in_specification,
+              )
+            }
+            return SolveOutcome.Solved(progressed: true)
+          }
+        }
+      }
+    }
+    return SolveOutcome.Deferred
+  }
+  var local_inputs = interface.EvidenceInputs.default()
+  match interface.find_evidence_in_scope(
+    scope: interface.EvidenceScope.Scoped(lookup),
+    evidence_inputs: mut local_inputs,
+    table,
+    bounds,
+    type_value: subject,
+    wanted: bound,
+    checks_conditions: true,
+    excluded_impl: None,
+  ) {
+    Some(BuiltIn) => {
+      mut tables.evidence_inputs.include(own local_inputs)
+      SolveOutcome.Solved(progressed: false)
+    }
+    Some(Accepted(_)) => SolveOutcome.Deferred
+    Some(Evidence(evidence)) => {
+      mut tables.evidence_inputs.include(own local_inputs)
+      var progressed = false
+      if evidence is Impl(impl: impl_id, substitution) {
+        let impl_iface = interface.read_impl_interface(table, impl_id)
+        let impl_for = types.substitute(substitution, impl_iface.for_type)
+        if impl_for != subject && types.contains_unsolved(subject) {
+          let _ = unify_types(
+            mut store,
+            table,
+            bounds,
+            mut tables.diagnostics,
+            origin: obligation.origin,
+            context: UnifyContext.Standard,
+            expected: impl_for,
+            actual: subject,
+            in_specification: obligation.in_specification,
+          )
+          progressed = true
+        }
+      }
+      let resolved_trait = interface.resolve_trait_from_evidence(table, bounds, subject, bound, evidence)
+      let out_progressed = unify_trait_outputs(
+        mut store,
+        table,
+        bounds,
+        mut tables.diagnostics,
+        obligation.origin,
+        wanted: bound,
+        resolved: resolved_trait,
+        in_specification: obligation.in_specification,
+      )
+      SolveOutcome.Solved(progressed: progressed || out_progressed)
+    }
+    None => {
+      if types.contains_unsolved(subject) || bound.trait_arguments.any(fn(arg) {
+        match arg {
+          Type(arg_type) => types.contains_unsolved(arg_type)
+          Value(ValueVariable(_)) => true
+          Capability(caps) => types.contains_capability_variable(caps)
+          Value(_) => false
+        }
+      }) {
+        return SolveOutcome.Deferred
+      }
+      SolveOutcome.Failed
+    }
+  }
+}
+
+fn report_failed_obligation(
+  store: TypeStore,
+  table: interface.InterfaceTable,
+  lookup: interface.LookupScope,
+  bounds: interface.Bounds,
+  tables: mut CheckTables,
+  obligation: TraitObligation,
+)
+  uses Panic, RunForever
+{
+  let subject = zonk_type(store, table, bounds, obligation.subject)
+  let bound = zonk_trait(store, table, bounds, obligation.bound)
+  if subject is Hole | Never {
+    return
+  }
+  let impl_need = find_impl_need(table, lookup, bounds, subject, bound)
+  match obligation.kind {
+    Operator => mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.OperatorNotImplemented(
+        origin: obligation.origin,
+        subject: own subject,
+        trait_reference: own bound,
+        own impl_need,
+      ),
+    )
+    Iteration => mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.NotImplemented(
+        origin: obligation.origin,
+        subject: own subject,
+        trait_reference: own bound,
+        is_iteration: true,
+        own impl_need,
+      ),
+    )
+    General => mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.NotImplemented(
+        origin: obligation.origin,
+        subject: own subject,
+        trait_reference: own bound,
+        is_iteration: false,
+        own impl_need,
+      ),
+    )
+    Bound(of_type) => {
+      let unmet = if subject is View(inner) && interface.find_evidence(table, bounds, type_value: inner, wanted: bound) is Some(_) {
+        inference_diagnostics.UnmetBound.DoesNotHoldForView
+      } else {
+        match lookup.find_missing_trait_import(table, bounds, subject, wanted: bound) {
+          Some(module_path) => inference_diagnostics.UnmetBound.TraitNotInScope(own module_path)
+          None => inference_diagnostics.UnmetBound.DoesNotHold
+        }
+      }
+      let zonked_of = match of_type {
+        Some(owner_type) => Some(zonk_type(store, table, bounds, owner_type))
+        None => None
+      }
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.Mismatch(
+          origin: obligation.origin,
+          mismatch: inference_diagnostics.Mismatch.UnsatisfiedBound(
+            of_type: own zonked_of,
+            subject: own subject,
+            bound: own bound,
+            own unmet,
+            own impl_need,
+          ),
+        ),
+      )
+    }
+  }
+}
+
+fn default_single_numeric_slot(
+  store: mut TypeStore,
+  bounds: interface.Bounds,
+  tables: mut CheckTables,
+  index: UInt64,
+) -> Bool
+  requires index < store.type_slots.length()
+  ensures store.type_slots.length() == old(store.type_slots.length())
+  uses Panic
+{
+  if store.type_slots[index].parent != index {
+    return false
+  }
+  let state = store.type_slots[index].state.copy()
+  match own state {
+    Integer(literals, signed_only, unsigned_only, in_specification) => {
+      if signed_only && unsigned_only && !in_specification {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ShiftAmountNotUnsigned(
+            origin: store.type_slots[index].meta.origin,
+            excluded: inference_diagnostics.Shown.SomeInteger,
+          ),
+        )
+        store.type_slots[index].state = TypeVarState.Resolved(value: types.Type.Hole)
+        return true
+      }
+      let target = if in_specification {
+        types.Type.Integer
+      } else {
+        var fits_int64 = true
+        var fits_uint64 = !signed_only
+        var fits_any = true
+        for literal in literals {
+          let signed_value = if literal.is_negative { -literal.value } else { literal.value.copy() }
+          if !types.int64_bits.can_represent(signed_value) {
+            fits_int64 = false
+          }
+          if !types.uint64_bits.can_represent(signed_value) {
+            fits_uint64 = false
+          }
+          if types.list_fitting_integer_types(signed_value).is_empty() {
+            fits_any = false
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.LiteralFitsNoInteger(
+                origin: literal.origin,
+                number: own signed_value,
+              ),
+            )
+          }
+        }
+        if !fits_any {
+          types.Type.Hole
+        } else if unsigned_only && fits_uint64 {
+          types.make_primitive(language.Primitive.UInt64)
+        } else if fits_int64 {
+          types.make_primitive(language.Primitive.Int64)
+        } else if fits_uint64 {
+          types.make_primitive(language.Primitive.UInt64)
+        } else {
+          types.make_primitive(language.Primitive.Int64)
+        }
+      }
+      if !(target is Hole) {
+        validate_integer_literals(
+          bounds,
+          mut tables.diagnostics,
+          target,
+          literals,
+          signed_only,
+          origin: store.type_slots[index].meta.origin,
+        )
+      }
+      store.type_slots[index].state = TypeVarState.Resolved(value: own target)
+      true
+    }
+    Float(literals) => {
+      let target = types.make_primitive(language.Primitive.Float64)
+      validate_float_literals(bounds, mut tables.diagnostics, target, literals)
+      store.type_slots[index].state = TypeVarState.Resolved(value: own target)
+      true
+    }
+    General | Resolved(_) => false
+  }
+}
+
+internal fn default_numeric_vars(
+  store: mut TypeStore,
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  tables: mut CheckTables,
+  pending: List[TraitObligation],
+  from_var: UInt64,
+) -> Bool
+  uses Panic, RunForever
+{
+  for obligation in pending {
+    let subj = mut store.resolve_type_shallow(obligation.subject)
+    if types.strip_wrappers(subj) is Variable(root) && root < store.type_slots.length() {
+      if names.is_well_known(well_known.Item.UnsignedInteger, obligation.bound.trait_definition) {
+        mut store.mark_unsigned_only(types.Type.Variable(root))
+      } else if names.is_well_known(well_known.Item.SignedInteger, obligation.bound.trait_definition)
+        || names.is_well_known(well_known.Item.Negate, obligation.bound.trait_definition)
+      {
+        mut store.mark_signed_only(types.Type.Variable(root))
+      }
+    }
+  }
+  var output_roots: Set[UInt64] = Set.with_capacity(4)
+  for obligation in pending {
+    if interface.find_trait_interface(table, obligation.bound.trait_definition) is Some(trait_iface) {
+      for generic, arg in trait_iface.trait_generics.zip(obligation.bound.trait_arguments) {
+        if generic.is_output && arg is Type(arg_ty) {
+          let resolved_arg = types.strip_wrappers(mut store.resolve_type_shallow(arg_ty))
+          if resolved_arg is Variable(root) && root < store.type_slots.length() {
+            mut output_roots.insert(root)
+          }
+        }
+      }
+    }
+  }
+  for obligation in pending {
+    let subj = types.strip_wrappers(mut store.resolve_type_shallow(obligation.subject))
+    if subj is Variable(root) && root < store.type_slots.length() && !output_roots.contains(root) {
+      if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
+        return true
+      }
+    }
+    for arg in obligation.bound.trait_arguments {
+      if arg is Type(arg_ty) {
+        let resolved_arg = types.strip_wrappers(mut store.resolve_type_shallow(arg_ty))
+        if resolved_arg is Variable(root) && root < store.type_slots.length() && !output_roots.contains(root) {
+          if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  for obligation in pending {
+    let subj = types.strip_wrappers(mut store.resolve_type_shallow(obligation.subject))
+    if subj is Variable(root) && root < store.type_slots.length() {
+      if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
+        return true
+      }
+    }
+  }
+  var changed = false
+  let count = store.type_slots.length()
+  var index = from_var
+  while index < count
+    invariant store.type_slots.length() == count
+    decreases count - index
+  {
+    if default_single_numeric_slot(mut store, bounds, mut tables, index) {
+      changed = true
+    }
+    index += 1
+  }
+  changed
+}
+
+internal fn settle_obligations(
+  store: mut TypeStore,
+  table: interface.InterfaceTable,
+  lookup: interface.LookupScope,
+  bounds: interface.Bounds,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  report_failures: Bool,
+)
+  uses Panic, RunForever
+{
+  while true {
+    var progressed = false
+    var remaining: List[TraitObligation] = []
+    let current_batch = own queue.pending
+    queue.pending = []
+    for obligation in own current_batch {
+      match try_solve_obligation(mut store, table, lookup, bounds, mut tables, obligation) {
+        Solved(did_progress) => {
+          if did_progress {
+            progressed = true
+          }
+        }
+        Deferred => mut remaining.push(own obligation)
+        Failed => if report_failures {
+          report_failed_obligation(store, table, lookup, bounds, mut tables, obligation)
+        } else {
+          mut remaining.push(own obligation)
+        }
+      }
+    }
+    mut remaining.append(own queue.pending)
+    queue.pending = own remaining
+    if !progressed {
+      break
+    }
+  }
+  if report_failures {
+    let leftover = own queue.pending
+    queue.pending = []
+    for obligation in own leftover {
+      match try_solve_obligation(mut store, table, lookup, bounds, mut tables, obligation) {
+        Solved(_) => {}
+        Deferred | Failed => {
+          let subject = zonk_type(store, table, bounds, obligation.subject)
+          if !(subject is Variable(_) | Hole | Never) {
+            report_failed_obligation(store, table, lookup, bounds, mut tables, obligation)
+          }
+        }
+      }
+    }
+  }
+}
+
+internal fn settle_statement(
+  store: mut TypeStore,
+  table: interface.InterfaceTable,
+  lookup: interface.LookupScope,
+  bounds: interface.Bounds,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  var_checkpoint: UInt64,
+)
+  uses Panic, RunForever
+{
+  let _ = var_checkpoint
+  settle_obligations(mut store, table, lookup, bounds, mut tables, mut queue, report_failures: false)
+}
+
+internal fn instantiate_generics(
+  store: mut TypeStore,
+  queue: mut ObligationQueue,
+  generics: List[types.Generic],
+  explicit_arguments: Option[List[types.Argument]],
+  origin: source.NodeId,
+  of_type: Option[types.Type],
+  in_specification: Bool,
+) -> (types.Substitution, List[types.Argument])
+  uses Panic
+{
+  instantiate_generics_with_base(
+    mut store,
+    mut queue,
+    base_substitution: types.Substitution.default(),
+    generics,
+    explicit_arguments,
+    origin,
+    of_type,
+    in_specification,
+  )
+}
+
+internal fn instantiate_generics_with_base(
+  store: mut TypeStore,
+  queue: mut ObligationQueue,
+  base_substitution: types.Substitution,
+  generics: List[types.Generic],
+  explicit_arguments: Option[List[types.Argument]],
+  origin: source.NodeId,
+  of_type: Option[types.Type],
+  in_specification: Bool,
+) -> (types.Substitution, List[types.Argument])
+  uses Panic
+{
+  var substitution = types.Substitution.default()
+  var arguments: List[types.Argument] = List.with_capacity(generics.length())
+  var explicit_index: UInt64 = 0
+  for generic in generics {
+    let argument = if !generic.is_output
+      && explicit_arguments is Some(supplied)
+      && explicit_index < supplied.length()
+    {
+      let chosen = supplied[explicit_index].copy()
+      explicit_index += 1
+      own chosen
+    } else {
+      match generic.kind {
+        TypeGeneric(_) => types.Argument.Type(
+          value: mut store.fresh_type_var(origin, local: None, in_specification, is_lambda_parameter: false),
+        )
+        ValueGeneric => types.Argument.Value(value: mut store.fresh_value_var())
+        CapabilityGeneric(_) => types.Argument.Capability(
+          value: types.make_capability_set([mut store.fresh_capability_var()]),
+        )
+      }
+    }
+    substitution = types.bind_argument(generic.generic, argument, own substitution)
+    mut arguments.push(own argument)
+  }
+  let combined = types.combine_substitutions(substitution, right: base_substitution)
+  for generic, argument in generics.zip(arguments) {
+    if generic.kind is TypeGeneric(declared_bounds) && argument is Type(subject_type) {
+      for bound in declared_bounds {
+        mut queue.push_bound(
+          origin,
+          subject: subject_type,
+          bound: types.substitute_trait(combined, bound),
+          of_type,
+          in_specification,
+        )
+      }
+    }
+  }
+  (own substitution, own arguments)
+}
+
+internal fn resolve_evidence_for_call(
+  table: interface.InterfaceTable,
+  lookup: interface.LookupScope,
+  bounds: interface.Bounds,
+  evidence_inputs: mut interface.EvidenceInputs,
+  self_type: types.Type,
+  trait_reference: types.TraitReference,
+) -> types.Evidence
+  uses Panic, RunForever
+{
+  if self_type is Hole | Never | Variable(_) {
+    return types.Evidence.Bound
+  }
+  match interface.find_evidence_in_scope(
+    scope: interface.EvidenceScope.Scoped(lookup),
+    evidence_inputs: mut evidence_inputs,
+    table,
+    bounds,
+    type_value: self_type,
+    wanted: trait_reference,
+    checks_conditions: true,
+    excluded_impl: None,
+  ) {
+    Some(Evidence(evidence)) => own evidence
+    _ => types.Evidence.Bound
+  }
+}
+
+internal fn resolve_trait_method_uses(
+  table: interface.InterfaceTable,
+  member_table: names.MemberTable,
+  self_type: types.Type,
+  trait_reference: types.TraitReference,
+  method: names.DefinitionId,
+  instantiation: List[types.Argument],
+  evidence: types.Evidence,
+) -> types.CapabilitySet
+  uses Panic
+{
+  let trait_interface = interface.read_trait_interface(table, trait_reference.trait_definition)
+  let declared_signature = interface.read_signature(table, method)
+  let trait_sub = types.make_trait_substitution(trait_interface.trait_generics, self_type, trait_reference)
+  let method_sub = types.make_method_substitution(
+    declared_signature.generics,
+    instantiation,
+    owner: trait_reference.trait_definition,
+    owner_substitution: trait_sub,
+  )
+  let declared_uses = types.substitute_capabilities(method_sub, declared_signature.uses)
+  match interface.locate_method(table, evidence, method) {
+    Some(MethodOfImpl(impl_definition, substitution: impl_sub)) => {
+      let impl_method = member_table.read_method_of_impl(impl_definition, method)
+      match interface.find_signature(table, impl_method) {
+        Some(impl_sig) => {
+          let full_sub = types.make_method_substitution(
+            impl_sig.generics,
+            instantiation,
+            owner: impl_definition,
+            owner_substitution: impl_sub,
+          )
+          types.substitute_capabilities(full_sub, impl_sig.uses)
+        }
+        None => declared_uses
+      }
+    }
+    Some(ProvidedMethod) | Some(SynthesizedForTuple(..)) | None => declared_uses
+  }
+}

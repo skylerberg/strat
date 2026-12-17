@@ -8,1212 +8,913 @@ use type_checker.interface
 use type_checker.names
 use type_checker.types
 
-type UseSiteContext =
-  | FunctionSite
-  | LambdaSite(lambda: source.NodeId)
-  | RestrictedSite(restriction: inference_diagnostics.Restriction, allowed: List[types.CapabilityUse])
-
-type MissingCapabilitiesKind =
-  | CapabilityUseSite(
-    origin: core.Origin,
-    subject: inference_diagnostics.Subject,
-    context: UseSiteContext,
-  )
-  | FunctionWideningSite(
-    origin: core.Origin,
-    expected: types.Type,
-    actual: types.Type,
-  )
-  | DeferredEqualitySite(
-    origin: core.Origin,
-    left: types.CapabilitySet,
-    right: types.CapabilitySet,
-  )
-
-type SubsetConstraint(
-  subset: types.CapabilitySet,
-  restriction: Option[types.CapabilitySet],
-  superset: types.CapabilitySet,
-  report_kind: MissingCapabilitiesKind,
-)
-
-fn substitute_capability_variables(
-  solution: Map[UInt64, types.CapabilitySet],
-  capabilities: types.CapabilitySet,
-) -> types.CapabilitySet {
-  if !types.contains_capability_variable(capabilities) {
-    return capabilities.copy()
-  }
-  types.replace_capabilities(
-    find_replacement: fn(entry) {
-      match entry {
-        CapabilityVariable(variable) => match solution.get(variable) {
-          Some(resolved) => Some(resolved)
-          None => Some(types.empty_capabilities)
-        }
-        _ => None
-      }
-    },
-    capabilities: capabilities,
-  )
-}
-
-type CapabilitySubstituter(solution: view Map[UInt64, types.CapabilitySet])
-
-impl types.TypeFolder for CapabilitySubstituter {
-  fn fold_capabilities(mut self, capabilities: own types.CapabilitySet) -> types.CapabilitySet {
-    substitute_capability_variables(self.solution, capabilities)
-  }
-}
-
-fn substitute_capabilities_in_type(
-  solution: Map[UInt64, types.CapabilitySet],
-  value_type: types.Type,
-) -> types.Type {
-  var substituter = CapabilitySubstituter(solution)
-  types.fold_type(mut substituter, value_type)
-}
-
-fn tasks_capability() -> types.Capability {
-  types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks))
-}
-
-type MonitorImplementation(
-  origin: source.NodeId,
-  value_type: types.Type,
-  capabilities: List[names.DefinitionId],
-)
-
-type ProvideCheck(
-  available: types.CapabilitySet,
-  provides_tasks: Bool,
-  monitors: List[MonitorImplementation],
-  tasks_summary: core_walk.TasksUseSummary,
-)
-
-type ScopeKind =
-  | FunctionBody(implemented_capability: Option[types.Capability])
-  | LambdaBody(origin: core.Origin)
-  | Restricted(restriction: inference_diagnostics.Restriction)
-
 type CapabilityScope(
-  allowed: types.CapabilitySet,
-  provided: types.CapabilitySet,
-  kind: ScopeKind,
+  available: types.CapabilitySet,
+  restriction: Option[inference_diagnostics.Restriction],
+  lambda_origin: Option[source.NodeId],
+  lambda_allowed: Option[types.CapabilitySet],
+  in_proof_context: Bool,
 )
 
-fn make_restricted_scope(restriction: inference_diagnostics.Restriction) -> CapabilityScope {
-  let allowed = match restriction {
-    QuantifierBody => types.make_capability_set([types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)])
-    Proof | Specification | Law | ConstantExpression => types.no_capabilities()
-  }
-  CapabilityScope(
-    allowed: own allowed,
-    provided: types.no_capabilities(),
-    kind: ScopeKind.Restricted(restriction),
-  )
+fn capability_is_available(
+  capability: types.Capability,
+  available: types.CapabilitySet,
+) -> Bool {
+  types.may_use(capability, available)
 }
 
-fn compute_available(scope: CapabilityScope) -> types.CapabilitySet {
-  types.union_capabilities(scope.allowed.copy(), right: scope.provided)
+fn can_provide_capability(capability: types.Capability) -> Bool
+  cost time O(1)
+{
+  match capability {
+    BuiltIn(_) | CapabilityParameter(_) | CapabilityVariable(_) => false
+    Capability(_) => true
+  }
 }
 
-fn find_available_panic(scope: CapabilityScope) -> Option[types.CapabilityUse] {
-  for item in types.list_uses(scope.allowed) {
-    if item.base is BuiltIn(builtin: Panic) {
-      return Some(item.copy())
-    }
-  }
-  for item in types.list_uses(scope.provided) {
-    if item.base is BuiltIn(builtin: Panic) {
-      return Some(item.copy())
-    }
-  }
-  None
-}
-
-fn compute_callee_uses_in_scope(
+fn require_capability(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
   scope: CapabilityScope,
-  callee: core.Callee,
-) -> types.CapabilitySet
-{
-  if callee.target is Intrinsic(..) && scope.kind is FunctionBody(implemented_capability: Some(_)) {
-    return types.subtract_capabilities(
-      left: callee.uses,
-      right: types.make_capability_set([tasks_capability()]),
-    )
-  }
-  callee.uses.copy()
-}
-
-fn find_loop_measure_exclusions(
-  clauses: List[core.LoopClause],
-) -> Option[List[types.CapabilityExclusion]] {
-  var first_exclusions: Option[List[types.CapabilityExclusion]] = None
-  for clause in clauses {
-    if clause.kind is Decreases(_) {
-      if clause.exclusions.is_empty() {
-        return Some([])
-      }
-      if first_exclusions is None {
-        first_exclusions = Some(clause.exclusions.copy())
-      }
-    }
-  }
-  first_exclusions
-}
-
-type CapabilityChecker(
-  interface_table: view interface.InterfaceTable,
-  member_table: view names.MemberTable,
-  diagnostics: List[RecordedDiagnostic],
-  constraints: List[SubsetConstraint],
-  provides: List[ProvideCheck],
-  current_scope: CapabilityScope,
-  enclosing_scopes: List[CapabilityScope],
-)
-
-fn CapabilityChecker.push_scope(mut self, next_scope: own CapabilityScope)
-  cost time O(1)
-{
-  let previous = own self.current_scope
-  self.current_scope = own next_scope
-  mut self.enclosing_scopes.push(own previous)
-}
-
-fn CapabilityChecker.pop_scope(mut self)
-  cost time O(1)
-{
-  if mut self.enclosing_scopes.try_pop() is Some(previous) {
-    self.current_scope = own previous
-  }
-}
-
-fn CapabilityChecker.read_scope(self, depth: UInt64) -> view CapabilityScope
-  requires depth <= self.enclosing_scopes.length()
-  cost time O(1)
-{
-  if depth == self.enclosing_scopes.length() {
-    self.current_scope
-  } else {
-    self.enclosing_scopes[depth]
-  }
-}
-
-fn CapabilityChecker.require_available(
-  mut self,
-  origin: core.Origin,
-  subject: inference_diagnostics.Subject,
-  required: types.CapabilitySet,
-  indirect_call: Bool,
-)
-  modifies self.constraints
-{
-  if required == types.no_capabilities() {
-    return
-  }
-  var restriction: Option[types.CapabilitySet] = None
-  var depth = self.enclosing_scopes.length()
-  while true
-    invariant depth <= self.enclosing_scopes.length()
-    decreases depth
-  {
-    let scope = self.read_scope(depth)
-    let available = compute_available(scope)
-    let superset = match indirect_call, scope.kind {
-      true, FunctionBody(implemented_capability: Some(implemented)) => types.union_capabilities(
-        own available,
-        right: types.make_capability_set([implemented.copy()]),
-      )
-      _, _ => own available
-    }
-    let context = match scope.kind {
-      LambdaBody(origin: lambda_origin) => UseSiteContext.LambdaSite(lambda: lambda_origin.node())
-      Restricted(restriction: scope_restriction, ..) => UseSiteContext.RestrictedSite(
-        restriction: scope_restriction,
-        allowed: types.list_uses(scope.allowed).copy(),
-      )
-      FunctionBody(_) => UseSiteContext.FunctionSite
-    }
-    let next_allowed = if scope.kind is Restricted(restriction: QuantifierBody) && depth > 0 {
-      Some(scope.allowed.copy())
-    } else {
-      None
-    }
-    mut self.constraints.push(
-      SubsetConstraint(
-        subset: required.copy(),
-        restriction: restriction.copy(),
-        superset: own superset,
-        report_kind: MissingCapabilitiesKind.CapabilityUseSite(
-          origin,
-          subject: subject.copy(),
-          context: own context,
-        ),
-      ),
-    )
-    if own next_allowed is Some(passed) {
-      restriction = Some(
-        match own restriction {
-          Some(existing) => types.intersect_capabilities(sets: [own existing, own passed])
-          None => own passed
-        },
-      )
-      depth -= 1
-    } else {
-      return
-    }
-  }
-}
-
-fn CapabilityChecker.use_capabilities(
-  mut self,
-  origin: core.Origin,
-  subject: inference_diagnostics.Subject,
-  used: types.CapabilitySet,
-  indirect_call: Bool,
-) {
-  let may_panic_unless_values = types.list_uses(used).any(fn(item) {
-    item.base is BuiltIn(builtin: Panic) && item.condition is UnlessValues
-  })
-  if may_panic_unless_values {
-    mut self.require_panic_of_failing_operation(origin, subject: subject.copy())
-  }
-  let stripped = types.remove_value_conditioned(used)
-  mut self.require_available(origin, subject, stripped, indirect_call)
-}
-
-fn CapabilityChecker.require_callee_uses(
-  mut self,
-  origin: core.Origin,
-  callee: core.Callee,
-) {
-  let used = compute_callee_uses_in_scope(self.current_scope, callee)
-  mut self.use_capabilities(
-    origin,
-    subject: inference_diagnostics.Subject.Call,
-    used: used,
-    indirect_call: callee.target is Indirect(_),
-  )
-}
-
-fn CapabilityChecker.find_enclosing_panic(self) -> Option[types.CapabilityUse] {
-  if !(self.current_scope.kind is LambdaBody(_)
-    && find_available_panic(self.current_scope) is None
-    && types.contains_capability_variable(self.current_scope.allowed))
-  {
-    return None
-  }
-  var depth = self.enclosing_scopes.length()
-  while depth > 0
-    invariant depth <= self.enclosing_scopes.length()
-    decreases depth
-  {
-    depth -= 1
-    let scope = self.read_scope(depth)
-    if find_available_panic(scope) is Some(panic_use) && !(panic_use.condition is UnlessValues) {
-      return Some(panic_use)
-    }
-    if !(scope.kind is LambdaBody(_) && types.contains_capability_variable(scope.allowed)) {
-      return None
-    }
-  }
-  None
-}
-
-fn CapabilityChecker.require_panic_of_failing_operation(
-  mut self,
-  origin: core.Origin,
-  subject: inference_diagnostics.Subject,
-) {
-  if self.find_enclosing_panic() is Some(panic_use) {
-    mut self.require_available(
-      origin,
-      subject,
-      required: types.make_capability_set_from_uses([own panic_use]),
-      indirect_call: false,
-    )
-  }
-}
-
-fn CapabilityChecker.check_provide(
-  mut self,
-  implementations: List[core.Implementation],
-  body: core.Block,
+  origin: source.NodeId,
+  subject: own inference_diagnostics.Subject,
+  needed: types.CapabilityUse,
 )
   uses Panic, RunForever
 {
-  let tasks_id = names.make_well_known_id(well_known.Item.Tasks)
-  var provided = types.no_capabilities()
-  var provides_tasks = false
-  var monitors: List[MonitorImplementation] = []
-  for implementation in implementations {
-    core_walk.walk_operand_shallow(mut self, implementation.value)
-    if implementation.provides.is_empty() {
-      report(
-        mut self.diagnostics,
-        inference_diagnostics.InferenceDiagnostic.NotAnImplementation(
-          implementation: implementation.origin.node(),
-          type_value: implementation.value_type.copy(),
-        ),
-      )
-    }
-    var mutates = false
-    var added_caps: List[types.Capability] = List.with_capacity(implementation.provides.length())
-    var capability_ids: List[names.DefinitionId] = List.with_capacity(implementation.provides.length())
-    for entry in implementation.provides {
-      let impl_interface = interface.read_impl_interface(self.interface_table, entry.impl)
-      if !mutates {
-        mutates = impl_interface.impl_methods.any(fn(method_name) {
-          let signature = interface.read_signature(
-            self.interface_table,
-            self.member_table.read_method(entry.impl, method_name),
-          )
-          signature.receiver is Some(receiver) && receiver.mode is Mut
-        })
-      }
-      mut self.use_capabilities(
-        implementation.origin,
-        subject: inference_diagnostics.Subject.Implementation,
-        used: impl_interface.uses,
-        indirect_call: false,
-      )
-      if entry.capability == tasks_id {
-        provides_tasks = true
-      }
-      mut added_caps.push(types.make_capability(entry.capability))
-      mut capability_ids.push(entry.capability)
-    }
-    let provided_mut = implementation.mode is Mut
-    let is_place = implementation.value is Place(_)
-    if is_place && mutates && !provided_mut {
-      report(
-        mut self.diagnostics,
-        inference_diagnostics.InferenceDiagnostic.ProvideMissingMut(
-          implementation: implementation.origin.node(),
-        ),
-      )
-    } else if provided_mut && !mutates {
-      report(
-        mut self.diagnostics,
-        inference_diagnostics.InferenceDiagnostic.ProvideNeedlessMut(
-          implementation: implementation.origin.node(),
-        ),
-      )
-    }
-    if provided_mut {
-      mut monitors.push(
-        MonitorImplementation(
-          origin: implementation.origin.node(),
-          value_type: implementation.value_type.copy(),
-          capabilities: own capability_ids,
-        ),
-      )
-    }
-    provided = types.union_capabilities(own provided, right: types.make_capability_set(added_caps))
-  }
-  if !monitors.is_empty() {
-    mut self.provides.push(
-      ProvideCheck(
-        available: compute_available(self.current_scope),
-        provides_tasks,
-        monitors: own monitors,
-        tasks_summary: core_walk.collect_tasks_use(body),
-      ),
-    )
-  }
-  let previous_provided = own self.current_scope.provided
-  self.current_scope.provided = types.union_capabilities(previous_provided.copy(), right: provided)
-  core_walk.walk_block_shallow(mut self, body)
-  self.current_scope.provided = own previous_provided
-}
-
-fn CapabilityChecker.check_conditional_measure(
-  mut self,
-  origin: core.Origin,
-  exclusions: List[types.CapabilityExclusion],
-) {
-  if exclusions.is_empty() {
+  if needed.condition is UnlessValues {
     return
   }
-  let run_forever = types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)
-  if types.has_capability(run_forever, compute_available(self.current_scope)) {
+  if needed.base is CapabilityVariable(_) {
     return
   }
-  let required = if exclusions.all(fn(exclusion) { exclusion.capability == run_forever }) {
-    types.make_capability_set(
-      exclusions.map(fn(exclusion) { types.Capability.CapabilityParameter(parameter: exclusion.parameter) }),
-    )
-  } else {
-    types.make_capability_set([run_forever])
+  if scope.lambda_origin is Some(lambda_id) && scope.lambda_allowed is Some(allowed) {
+    if !capability_is_available(needed.base, allowed) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.LambdaUses(
+          lambda: lambda_id,
+          needed_capability: needed.copy(),
+          capability_use: Some(inference_diagnostics.CapabilityUse(origin, subject: subject.copy())),
+        ),
+      )
+      return
+    }
   }
-  mut self.use_capabilities(
-    origin,
-    subject: inference_diagnostics.Subject.ConditionallyMeasuredLoop(exclusions: exclusions.copy()),
-    used: required,
-    indirect_call: false,
+  if scope.restriction is Some(restriction) {
+    if needed.base is BuiltIn(RunForever) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.MustTerminate(origin, subject: own subject, restriction),
+      )
+    } else {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.NotInRestriction(
+          origin,
+          subject: own subject,
+          needed_capability: needed.copy(),
+          restriction,
+          allowed: [],
+        ),
+      )
+    }
+    return
+  }
+  if capability_is_available(needed.base, scope.available) {
+    return
+  }
+  let declaration = interface.find_capability_declaration(
+    program.interface_table,
+    program.declaration_table,
+    program.member_table,
+    definition: env.definition_id,
+    target_capability: needed,
+  )
+  mut tables.report(
+    inference_diagnostics.InferenceDiagnostic.NotAvailable(
+      origin,
+      subject: own subject,
+      needed_capability: needed.copy(),
+      own declaration,
+      can_provide: can_provide_capability(needed.base),
+    ),
   )
 }
 
-impl core_walk.Visitor[{Panic, RunForever}] for CapabilityChecker {
-  fn visit_callee(mut self, callee: core.Callee, origin: core.Origin)
-    uses Panic, RunForever
-  {
-    mut self.require_callee_uses(origin, callee)
+fn check_callee_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
+  origin: source.NodeId,
+  callee: core.Callee,
+)
+  uses Panic, RunForever
+{
+  let effective_scope = match callee.target {
+    Indirect(_) | Intrinsic(..) => {
+      if program.member_table.find_owner(env.definition_id) is Some(owner_id)
+        && interface.find_impl_interface(program.interface_table, owner_id) is Some(impl_iface)
+        && interface.find_trait_interface(program.interface_table, impl_iface.trait.trait_definition) is Some(trait_iface)
+        && trait_iface.is_capability
+      {
+        let self_cap = types.make_capability_set([
+          types.Capability.Capability(definition: impl_iface.trait.trait_definition),
+        ])
+        scope.copy() with (available: types.union_capabilities(scope.available.copy(), right: self_cap))
+      } else {
+        scope.copy()
+      }
+    }
+    _ => scope.copy()
   }
-
-  fn visit_pattern(mut self, pattern: core.Pattern)
-    uses Panic, RunForever
-  {
-    core_walk.walk_pattern_children(mut self, pattern)
+  for item in types.list_uses(callee.uses) {
+    require_capability(
+      program,
+      env,
+      mut tables,
+      scope: effective_scope,
+      origin,
+      subject: inference_diagnostics.Subject.Call,
+      needed: item,
+    )
   }
+}
 
-  fn visit_place(mut self, place: core.Place)
-    uses Panic, RunForever
-  {
-    for projection in place.projections {
-      if projection.can_fail() {
-        mut self.require_panic_of_failing_operation(projection.origin(), subject: inference_diagnostics.Subject.FailingOperation)
+fn impl_requires_mut(
+  program: ProgramView,
+  impl_definition: names.DefinitionId,
+) -> Bool
+  uses Panic
+{
+  let impl_decl = program.declaration_table.read_declaration(impl_definition)
+  for method_id in impl_decl.methods {
+    if interface.find_signature(program.interface_table, method_id) is Some(sig) {
+      if sig.receiver is Some(rec) && rec.mode is Mut {
+        return true
       }
     }
   }
+  false
+}
 
-  fn visit_loop_clause(mut self, clause: core.LoopClause)
-    uses Panic, RunForever
-  {
-    mut self.push_scope(make_restricted_scope(inference_diagnostics.Restriction.Specification))
-    core_walk.walk_loop_clause_children(mut self, clause)
-    mut self.pop_scope()
+fn has_blocking_capability(uses: types.CapabilitySet) -> Bool {
+  types.list_uses(uses).any(fn(item) {
+    match item.base {
+      BuiltIn(Panic | RunForever) => false
+      _ => true
+    }
+  })
+}
+
+fn bound_methods_use_blocking_capability(
+  table: interface.InterfaceTable,
+  trait_ref: types.TraitReference,
+  visited: mut Set[names.DefinitionId],
+) -> Bool
+  uses Panic, RunForever
+{
+  if !mut visited.insert_new(trait_ref.trait_definition) {
+    return false
   }
-
-  fn visit_expression(mut self, expression: core.Expression)
-    uses Panic, RunForever
-  {
-    match expression.kind {
-      Lambda(body, ..) => {
-        let allowed = match expression.expression_type {
-          Function(function_type) => function_type.uses.copy()
-          _ => types.no_capabilities()
-        }
-        mut self.push_scope(
-          CapabilityScope(
-            allowed: own allowed,
-            provided: types.no_capabilities(),
-            kind: ScopeKind.LambdaBody(origin: expression.origin),
-          ),
-        )
-        core_walk.walk_block_shallow(mut self, body)
-        mut self.pop_scope()
+  let Some(trait_iface) = interface.find_trait_interface(table, trait_ref.trait_definition) else {
+    return false
+  }
+  for method in trait_iface.methods {
+    if interface.find_signature(table, method.method_definition) is Some(method_sig) {
+      if has_blocking_capability(method_sig.uses) {
+        return true
       }
-      Operator(operation, ..) => {
-        if core.scalar_can_fail(operation, expression.expression_type) {
-          mut self.require_panic_of_failing_operation(expression.origin, subject: inference_diagnostics.Subject.FailingOperation)
-        }
-        core_walk.walk_expression_children(mut self, expression)
-      }
-      Call(callee, ..) => {
-        if callee.target is Intrinsic(operation: Scalar(operation), ..)
-          && core.scalar_can_fail(operation, expression.expression_type)
-        {
-          mut self.require_panic_of_failing_operation(expression.origin, subject: inference_diagnostics.Subject.FailingOperation)
-        }
-        core_walk.walk_expression_children(mut self, expression)
-      }
-      Provide(implementations, body) => mut self.check_provide(implementations, body)
-      Construct(fields, ..) => {
-        for field in fields {
-          if field.is_proof {
-            mut self.check_expression_in(
-              make_restricted_scope(inference_diagnostics.Restriction.Proof),
-              field.value,
-            )
-          } else {
-            core_walk.walk_expression_shallow(mut self, field.value)
-          }
-        }
-      }
-      RecordUpdate(base, updates) => {
-        core_walk.walk_expression_shallow(mut self, base)
-        for update in updates {
-          if update.is_proof {
-            mut self.check_expression_in(
-              make_restricted_scope(inference_diagnostics.Restriction.Proof),
-              update.value,
-            )
-          } else {
-            core_walk.walk_expression_shallow(mut self, update.value)
-          }
-        }
-      }
-      Quantified(..) => {
-        mut self.push_scope(make_restricted_scope(inference_diagnostics.Restriction.QuantifierBody))
-        core_walk.walk_expression_children(mut self, expression)
-        mut self.pop_scope()
-      }
-      _ => core_walk.walk_expression_children(mut self, expression)
     }
   }
-
-  fn visit_statement(mut self, statement: core.Statement)
-    uses Panic, RunForever
-  {
-    let run_forever = types.make_capability_set([types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)])
-    match statement.kind {
-      Concurrent(_) => {
-        mut self.use_capabilities(
-          statement.origin,
-          subject: inference_diagnostics.Subject.ConcurrentBlock,
-          used: types.make_capability_set([tasks_capability()]),
-          indirect_call: false,
-        )
-        core_walk.walk_statement_children(mut self, statement)
-      }
-      For(iteration, clauses, mode, ..) => {
-        match find_loop_measure_exclusions(clauses) {
-          None => if iteration is Cursor(..) {
-            mut self.use_capabilities(
-              statement.origin,
-              subject: inference_diagnostics.Subject.UnmeasuredLoop,
-              used: run_forever,
-              indirect_call: false,
-            )
-          }
-          Some(exclusions) => mut self.check_conditional_measure(statement.origin, exclusions)
+  for supertrait in trait_iface.supertraits {
+    if bound_methods_use_blocking_capability(table, supertrait, mut visited) {
+      return true
+    }
+  }
+  for generic in trait_iface.trait_generics {
+    if generic.kind is TypeGeneric(bounds) {
+      for bound in bounds {
+        if bound_methods_use_blocking_capability(table, bound, mut visited) {
+          return true
         }
-        if mode is Concurrent {
-          mut self.use_capabilities(
-            statement.origin,
-            subject: inference_diagnostics.Subject.ConcurrentForLoop,
-            used: types.make_capability_set([tasks_capability()]),
-            indirect_call: false,
+      }
+    }
+  }
+  false
+}
+
+fn check_monitor_callbacks(
+  program: ProgramView,
+  tables: mut CheckTables,
+  implementation_origin: source.NodeId,
+  provided: core.Provided,
+)
+  uses Panic, RunForever
+{
+  let Some(cap_interface) = interface.find_trait_interface(program.interface_table, provided.capability) else {
+    return
+  }
+  for method in cap_interface.methods {
+    if interface.find_signature(program.interface_table, method.method_definition) is Some(sig) {
+      for param in sig.parameters {
+        let stripped = types.strip_view(param.type)
+        let may_deadlock = match stripped {
+          Function(fn_type) => has_blocking_capability(fn_type.uses)
+          GenericParameter(generic_param) => {
+            var has_blocking = false
+            for generic in sig.generics {
+              if generic.generic == generic_param && generic.kind is TypeGeneric(bounds) {
+                for bound in bounds {
+                  var visited: Set[names.DefinitionId] = Set.with_capacity(4)
+                  if bound_methods_use_blocking_capability(program.interface_table, bound, mut visited) {
+                    has_blocking = true
+                  }
+                }
+              }
+            }
+            has_blocking
+          }
+          _ => false
+        }
+        if may_deadlock {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.CallbackMayDeadlock(
+              implementation: implementation_origin,
+              capability_definition: provided.capability,
+              method_name: method.method_name.copy(),
+              parameter: param.name.copy(),
+            ),
           )
         }
-        core_walk.walk_statement_children(mut self, statement)
       }
-      While(condition, clauses, ..) => {
-        if !core_walk.has_implicit_measure(condition) {
-          match find_loop_measure_exclusions(clauses) {
-            Some(exclusions) => if !exclusions.is_empty() {
-              mut self.check_conditional_measure(statement.origin, exclusions)
-            }
-            None => mut self.use_capabilities(
-              statement.origin,
-              subject: inference_diagnostics.Subject.UnmeasuredLoop,
-              used: run_forever,
-              indirect_call: false,
-            )
-          }
-        }
-        core_walk.walk_statement_children(mut self, statement)
-      }
-      Let(is_proof: true, ..) => {
-        mut self.push_scope(make_restricted_scope(inference_diagnostics.Restriction.Proof))
-        core_walk.walk_statement_children(mut self, statement)
-        mut self.pop_scope()
-      }
-      Proof(body) => {
-        mut self.push_scope(make_restricted_scope(inference_diagnostics.Restriction.Proof))
-        core_walk.walk_block_shallow(mut self, body)
-        mut self.pop_scope()
-      }
-      Assert(condition, proof_method: Some(Evaluation), ..) => {
-        mut self.push_scope(make_restricted_scope(inference_diagnostics.Restriction.ConstantExpression))
-        core_walk.walk_expression_shallow(mut self, condition.value)
-        mut self.pop_scope()
-      }
-      _ => core_walk.walk_statement_children(mut self, statement)
     }
   }
 }
 
-fn CapabilityChecker.check_expression_in(
-  mut self,
-  scope: own CapabilityScope,
+fn check_place_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
+  place: core.Place,
+)
+  uses Panic, RunForever
+{
+  if place.root is Temporary(expr) {
+    check_expr_capabilities(program, env, mut tables, scope, expr)
+  }
+  for projection in place.projections {
+    match projection {
+      Element(index, ..) => check_expr_capabilities(program, env, mut tables, scope, index)
+      Range(start, stop, ..) => {
+        check_expr_capabilities(program, env, mut tables, scope, start)
+        if stop is Some(stop_expr) {
+          check_expr_capabilities(program, env, mut tables, scope, stop_expr)
+        }
+      }
+      Field(..) | Deref(..) => {}
+    }
+  }
+}
+
+fn check_operand_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
+  operand: core.Operand,
+)
+  uses Panic, RunForever
+{
+  match operand {
+    Place(place) => check_place_capabilities(program, env, mut tables, scope, place)
+    Value(expr) => check_expr_capabilities(program, env, mut tables, scope, expr)
+  }
+}
+
+fn check_pattern_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
+  pattern: core.Pattern,
+)
+  uses Panic, RunForever
+{
+  if !scope.in_proof_context {
+    if pattern.kind is Bind(is_proof: false, ..) {
+      if types.find_proof_only_type(pattern.pattern_type) is Some(spec_type) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ProofOnlyType(
+            origin: pattern.origin.node(),
+            subject: inference_diagnostics.ProofOnlySubject.BindingSubject(binding: pattern.origin.node()),
+            type_value: pattern.pattern_type.copy(),
+            specification_type: own spec_type,
+          ),
+        )
+      }
+    }
+  }
+  match pattern.kind {
+    EqualTo(equal, ..) => check_callee_capabilities(program, env, mut tables, scope, pattern.origin.node(), equal)
+    Record(fields) | Variant(fields, ..) => {
+      for field in fields {
+        if !field.is_proof {
+          check_pattern_capabilities(program, env, mut tables, scope, field.pattern)
+        }
+      }
+    }
+    Tuple(elements: items) | Alternatives(patterns: items) => {
+      for item in items {
+        check_pattern_capabilities(program, env, mut tables, scope, item)
+      }
+    }
+    Wildcard | Bind(..) | VariantBinding(..) | Literal(_) | Range(..) => {}
+  }
+}
+
+fn check_block_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
+  block: core.Block,
+)
+  uses Panic, RunForever
+{
+  for statement in block.statements {
+    check_statement_capabilities(program, env, mut tables, scope, statement)
+  }
+  if block.value is Some(expr) {
+    check_expr_capabilities(program, env, mut tables, scope, expr)
+  }
+}
+
+fn check_loop_termination_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
+  origin: source.NodeId,
+  clauses: List[core.LoopClause],
+  has_implicit_measure: Bool,
+)
+  uses Panic, RunForever
+{
+  if has_implicit_measure {
+    return
+  }
+  var conditional_exclusions: Option[List[types.CapabilityExclusion]] = None
+  for clause in clauses {
+    if clause.kind is Decreases(_) {
+      if clause.exclusions.is_empty() {
+        return
+      }
+      conditional_exclusions = Some(clause.exclusions.copy())
+    }
+  }
+  let run_forever = types.CapabilityUse(
+    base: types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever),
+    condition: types.UseCondition.Unconditional,
+  )
+  match own conditional_exclusions {
+    Some(exclusions) => {
+      let satisfied = exclusions.all(fn(exclusion) {
+        capability_is_available(types.Capability.CapabilityParameter(exclusion.parameter), scope.available)
+          || capability_is_available(run_forever.base, scope.available)
+      })
+      if !satisfied {
+        require_capability(
+          program,
+          env,
+          mut tables,
+          scope,
+          origin,
+          subject: inference_diagnostics.Subject.ConditionallyMeasuredLoop(own exclusions),
+          needed: run_forever,
+        )
+      }
+    }
+    None => require_capability(
+      program,
+      env,
+      mut tables,
+      scope,
+      origin,
+      subject: inference_diagnostics.Subject.UnmeasuredLoop,
+      needed: run_forever,
+    )
+  }
+}
+
+fn check_loop_clause_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  clauses: List[core.LoopClause],
+)
+  uses Panic, RunForever
+{
+  let spec_scope = CapabilityScope(
+    available: types.no_capabilities(),
+    restriction: Some(inference_diagnostics.Restriction.Specification),
+    lambda_origin: None,
+    lambda_allowed: None,
+    in_proof_context: true,
+  )
+  for clause in clauses {
+    match clause.kind {
+      Invariant(expr) => check_expr_capabilities(program, env, mut tables, spec_scope, expr)
+      Decreases(exprs) => for expr in exprs {
+        if !(expr.origin is Desugared(desugaring: ForLoop, ..)) {
+          check_expr_capabilities(program, env, mut tables, spec_scope, expr)
+        }
+      }
+      Cost(cost) => check_expr_capabilities(program, env, mut tables, spec_scope, cost.bound.expression())
+    }
+  }
+}
+
+fn check_statement_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
+  statement: core.Statement,
+)
+  uses Panic, RunForever
+{
+  let origin = statement.origin.node()
+  match statement.kind {
+    Let(pattern, value, else_branch, is_proof) => {
+      let let_scope = if is_proof {
+        CapabilityScope(
+          available: types.no_capabilities(),
+          restriction: Some(inference_diagnostics.Restriction.Specification),
+          lambda_origin: None,
+          lambda_allowed: None,
+          in_proof_context: true,
+        )
+      } else {
+        scope.copy()
+      }
+      check_operand_capabilities(program, env, mut tables, let_scope, value)
+      check_pattern_capabilities(program, env, mut tables, let_scope, pattern)
+      if else_branch is Some(else_block) {
+        check_block_capabilities(program, env, mut tables, scope, else_block)
+      }
+    }
+    Evaluate(expr) => check_expr_capabilities(program, env, mut tables, scope, expr)
+    Assign(target, value) => {
+      check_place_capabilities(program, env, mut tables, scope, target)
+      check_expr_capabilities(program, env, mut tables, scope, value)
+    }
+    CompoundAssign(target, operand, value, ..) => {
+      check_place_capabilities(program, env, mut tables, scope, target)
+      check_operand_capabilities(program, env, mut tables, scope, operand)
+      check_expr_capabilities(program, env, mut tables, scope, value)
+    }
+    For(pattern, iteration, clauses, body, mode) => {
+      if mode is Concurrent {
+        let tasks_use = types.CapabilityUse(
+          base: types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks)),
+          condition: types.UseCondition.Unconditional,
+        )
+        require_capability(program, env, mut tables, scope, origin, subject: inference_diagnostics.Subject.ConcurrentForLoop, needed: tasks_use)
+      }
+      match iteration {
+        IntegerRange(start, stop, ..) => {
+          check_expr_capabilities(program, env, mut tables, scope, start)
+          check_expr_capabilities(program, env, mut tables, scope, stop)
+        }
+        Elements(elements) => {
+          check_expr_capabilities(program, env, mut tables, scope, elements.count)
+          check_place_capabilities(program, env, mut tables, scope, elements.element)
+        }
+        Cursor(cursor, next, next_origin) => {
+          check_place_capabilities(program, env, mut tables, scope, cursor)
+          check_callee_capabilities(program, env, mut tables, scope, next_origin.node(), next)
+          check_loop_termination_capabilities(program, env, mut tables, scope, origin, clauses, has_implicit_measure: false)
+        }
+      }
+      check_pattern_capabilities(program, env, mut tables, scope, pattern)
+      check_loop_clause_capabilities(program, env, mut tables, clauses)
+      check_block_capabilities(program, env, mut tables, scope, body)
+    }
+    While(condition, clauses, body) => {
+      check_expr_capabilities(program, env, mut tables, scope, condition)
+      check_loop_termination_capabilities(
+        program,
+        env,
+        mut tables,
+        scope,
+        origin,
+        clauses,
+        has_implicit_measure: core_walk.has_implicit_measure(condition),
+      )
+      check_loop_clause_capabilities(program, env, mut tables, clauses)
+      check_block_capabilities(program, env, mut tables, scope, body)
+    }
+    Concurrent(branches) => {
+      let tasks_use = types.CapabilityUse(
+        base: types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks)),
+        condition: types.UseCondition.Unconditional,
+      )
+      require_capability(program, env, mut tables, scope, origin, subject: inference_diagnostics.Subject.ConcurrentBlock, needed: tasks_use)
+      for branch in branches {
+        check_statement_capabilities(program, env, mut tables, scope, branch)
+      }
+    }
+    Proof(block) => {
+      let proof_scope = CapabilityScope(
+        available: types.no_capabilities(),
+        restriction: Some(inference_diagnostics.Restriction.Proof),
+        lambda_origin: None,
+        lambda_allowed: None,
+        in_proof_context: true,
+      )
+      check_block_capabilities(program, env, mut tables, proof_scope, block)
+    }
+    Assert(condition, ..) => {
+      let assert_scope = if condition.is_executable && !scope.in_proof_context {
+        scope.copy()
+      } else {
+        CapabilityScope(
+          available: types.no_capabilities(),
+          restriction: Some(inference_diagnostics.Restriction.Proof),
+          lambda_origin: None,
+          lambda_allowed: None,
+          in_proof_context: true,
+        )
+      }
+      check_expr_capabilities(program, env, mut tables, assert_scope, condition.value)
+    }
+  }
+}
+
+fn check_expr_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  scope: CapabilityScope,
   expression: core.Expression,
 )
   uses Panic, RunForever
 {
-  mut self.push_scope(own scope)
-  core_walk.walk_expression_shallow(mut self, expression)
-  mut self.pop_scope()
-}
-
-fn CapabilityChecker.check_block_in(
-  mut self,
-  scope: own CapabilityScope,
-  body: core.Block,
-)
-  uses Panic, RunForever
-{
-  mut self.push_scope(own scope)
-  core_walk.walk_block_shallow(mut self, body)
-  mut self.pop_scope()
-}
-
-fn compute_constraint_missing(
-  solution: Map[UInt64, types.CapabilitySet],
-  constraint_item: SubsetConstraint,
-) -> types.CapabilitySet {
-  let sub_subset = substitute_capability_variables(solution, constraint_item.subset)
-  let sub_superset = substitute_capability_variables(solution, constraint_item.superset)
-  let base_missing = types.subtract_capabilities(sub_subset, right: sub_superset)
-  match constraint_item.restriction {
-    Some(restriction) => {
-      let sub_restriction = substitute_capability_variables(solution, restriction)
-      types.intersect_capabilities(sets: [own base_missing, own sub_restriction])
-    }
-    None => own base_missing
-  }
-}
-
-fn report_missing_capabilities(
-  identity: names.DefinitionId,
-  diagnostics: mut List[RecordedDiagnostic],
-  unifier: Unifier,
-  solution: Map[UInt64, types.CapabilitySet],
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  interface_table: interface.InterfaceTable,
-  report_kind: MissingCapabilitiesKind,
-  missing: types.CapabilitySet,
-)
-  uses Panic, RunForever
-{
-  match report_kind {
-    DeferredEqualitySite(origin, left, right) => {
-      let resolved_left = substitute_capability_variables(
-        solution,
-        resolve_capability_set(unifier, left),
-      )
-      let resolved_right = substitute_capability_variables(
-        solution,
-        resolve_capability_set(unifier, right),
-      )
-      report(
-        mut diagnostics,
-        inference_diagnostics.InferenceDiagnostic.CapabilityMismatch(
-          origin: origin.node(),
-          left: own resolved_left,
-          right: own resolved_right,
+  let origin = expression.origin.node()
+  if !scope.in_proof_context {
+    if types.find_proof_only_type(expression.expression_type) is Some(spec_type) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.ProofOnlyType(
+          origin,
+          subject: inference_diagnostics.ProofOnlySubject.ValueSubject,
+          type_value: expression.expression_type.copy(),
+          specification_type: own spec_type,
         ),
       )
     }
-    FunctionWideningSite(origin, expected, actual) => {
-      let resolved_expected = substitute_capabilities_in_type(
-        solution,
-        finalize_type(unifier, interface_table, expected),
+  }
+  match expression.kind {
+    Use(place) | BorrowMut(place) => check_place_capabilities(program, env, mut tables, scope, place)
+    Copy(operand, ..) => check_operand_capabilities(program, env, mut tables, scope, operand)
+    Lambda(parameters, body, ..) => {
+      let lambda_uses = match types.strip_view(expression.expression_type) {
+        Function(fn_type) => fn_type.uses.copy()
+        _ => types.no_capabilities()
+      }
+      let inner_scope = CapabilityScope(
+        available: if scope.restriction is Some(_) { types.no_capabilities() } else { types.union_capabilities(scope.available.copy(), right: lambda_uses) },
+        restriction: scope.restriction,
+        lambda_origin: Some(origin),
+        lambda_allowed: Some(own lambda_uses),
+        in_proof_context: scope.in_proof_context,
       )
-      let resolved_actual = substitute_capabilities_in_type(
-        solution,
-        finalize_type(unifier, interface_table, actual),
-      )
-      report_mismatch(mut diagnostics, unifier, interface_table, origin, resolved_expected, resolved_actual, refused: None)
+      for param in parameters {
+        check_pattern_capabilities(program, env, mut tables, inner_scope, param)
+      }
+      check_block_capabilities(program, env, mut tables, inner_scope, body)
     }
-    CapabilityUseSite(origin, subject, context) => {
-      for cap in types.list_uses(missing) {
-        match context {
-          LambdaSite(lambda) => {
-            let use_info = if subject is UnmeasuredLoop {
-              Some(inference_diagnostics.CapabilityUse(origin: origin.node(), subject: subject.copy()))
-            } else {
-              None
-            }
-            report(
-              mut diagnostics,
-              inference_diagnostics.InferenceDiagnostic.LambdaUses(
-                lambda,
-                needed_capability: cap.copy(),
-                capability_use: own use_info,
-              ),
-            )
-          }
-          RestrictedSite(restriction, allowed) => if cap.condition is Unconditional
-            && cap.base is BuiltIn(builtin: RunForever)
-          {
-            report(
-              mut diagnostics,
-              inference_diagnostics.InferenceDiagnostic.MustTerminate(
-                origin: origin.node(),
-                subject: subject.copy(),
-                restriction,
-              ),
-            )
-          } else {
-            report(
-              mut diagnostics,
-              inference_diagnostics.InferenceDiagnostic.NotInRestriction(
-                origin: origin.node(),
-                subject: subject.copy(),
-                needed_capability: cap.copy(),
-                restriction,
-                allowed: allowed.copy(),
-              ),
-            )
-          }
-          FunctionSite => {
-            let can_provide = cap.base is Capability(_)
-            let declaration = interface.find_capability_declaration(
-              interface_table,
-              declaration_table,
-              member_table,
-              identity,
-              cap,
-            )
-            report(
-              mut diagnostics,
-              inference_diagnostics.InferenceDiagnostic.NotAvailable(
-                origin: origin.node(),
-                subject: subject.copy(),
-                needed_capability: cap.copy(),
-                declaration: own declaration,
-                can_provide,
-              ),
-            )
-          }
+    Construct(fields, ..) => {
+      for field in fields {
+        let field_scope = if field.is_proof {
+          CapabilityScope(available: types.no_capabilities(), restriction: Some(inference_diagnostics.Restriction.Specification), lambda_origin: None, lambda_allowed: None, in_proof_context: true)
+        } else {
+          scope.copy()
         }
+        check_expr_capabilities(program, env, mut tables, field_scope, field.value)
       }
     }
-  }
-}
-
-fn solve_capability_constraints(
-  identity: names.DefinitionId,
-  diagnostics: mut List[RecordedDiagnostic],
-  unifier: Unifier,
-  raw_constraints: own List[SubsetConstraint],
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  interface_table: interface.InterfaceTable,
-) -> Map[UInt64, types.CapabilitySet]
-  uses Panic, RunForever
-{
-  var constraints: List[SubsetConstraint] = List.with_capacity(raw_constraints.length())
-  var has_variable_superset = false
-  for constraint_item in own raw_constraints {
-    let subset = resolve_capability_set(unifier, constraint_item.subset)
-    let restriction = match constraint_item.restriction {
-      Some(restriction_set) => Some(resolve_capability_set(unifier, restriction_set))
-      None => None
+    Tuple(elements) | CollectionLiteral(elements, ..) | Operator(arguments: elements, ..) | SpecificationFunction(arguments: elements, ..) => {
+      for elem in elements {
+        check_expr_capabilities(program, env, mut tables, scope, elem)
+      }
     }
-    let superset = resolve_capability_set(unifier, constraint_item.superset)
-    if !has_variable_superset && types.contains_capability_variable(superset) {
-      has_variable_superset = true
+    MapLiteral(entries) => {
+      for entry in entries {
+        check_expr_capabilities(program, env, mut tables, scope, entry.key)
+        check_expr_capabilities(program, env, mut tables, scope, entry.value)
+      }
     }
-    mut constraints.push(
-      SubsetConstraint(
-        subset: own subset,
-        restriction: own restriction,
-        superset: own superset,
-        report_kind: own constraint_item.report_kind,
-      ),
-    )
-  }
-  var solution: Map[UInt64, types.CapabilitySet] = Map.with_capacity(if has_variable_superset { 8 } else { 0 })
-  if has_variable_superset {
-    while true {
-      var changed = false
-      for constraint_item in constraints {
-        if !types.contains_capability_variable(constraint_item.superset) {
+    RecordUpdate(base, updates) => {
+      check_expr_capabilities(program, env, mut tables, scope, base)
+      for update in updates {
+        let update_scope = if update.is_proof {
+          CapabilityScope(available: types.no_capabilities(), restriction: Some(inference_diagnostics.Restriction.Specification), lambda_origin: None, lambda_allowed: None, in_proof_context: true)
+        } else {
+          scope.copy()
+        }
+        check_expr_capabilities(program, env, mut tables, update_scope, update.value)
+      }
+    }
+    Call(callee, arguments, ..) => {
+      if callee.target is Indirect(operand) {
+        check_operand_capabilities(program, env, mut tables, scope, operand)
+      }
+      for arg in arguments {
+        check_operand_capabilities(program, env, mut tables, scope, arg.value)
+      }
+      check_callee_capabilities(program, env, mut tables, scope, origin, callee)
+    }
+    Compare(left, right, ..) | Connective(left, right, ..) | Identical(left, right) => {
+      check_expr_capabilities(program, env, mut tables, scope, left)
+      check_expr_capabilities(program, env, mut tables, scope, right)
+    }
+    Not(inner) | Echo(inner) | Old(inner) | Final(inner) | Convert(value: inner, ..) =>
+      check_expr_capabilities(program, env, mut tables, scope, inner)
+    Matches(value, pattern) => {
+      check_operand_capabilities(program, env, mut tables, scope, value)
+      check_pattern_capabilities(program, env, mut tables, scope, pattern)
+    }
+    If(condition, then_branch, else_branch) => {
+      check_expr_capabilities(program, env, mut tables, scope, condition)
+      check_block_capabilities(program, env, mut tables, scope, then_branch)
+      if else_branch is Some(else_block) {
+        check_block_capabilities(program, env, mut tables, scope, else_block)
+      }
+    }
+    Match(scrutinees, arms) => {
+      for scr in scrutinees {
+        check_operand_capabilities(program, env, mut tables, scope, scr)
+      }
+      for arm in arms {
+        for pat in arm.patterns {
+          check_pattern_capabilities(program, env, mut tables, scope, pat)
+        }
+        if arm.guard is Some(guard) {
+          check_expr_capabilities(program, env, mut tables, scope, guard)
+        }
+        check_block_capabilities(program, env, mut tables, scope, arm.body)
+      }
+    }
+    Block(block) => check_block_capabilities(program, env, mut tables, scope, block)
+    Provide(implementations, body) => {
+      var provided_caps: List[types.Capability] = []
+      for implementation in implementations {
+        check_operand_capabilities(program, env, mut tables, scope, implementation.value)
+        let impl_origin = implementation.origin.node()
+        if implementation.provides.is_empty() {
+          if !(implementation.value_type is Hole | Never) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NotAnImplementation(
+                implementation: impl_origin,
+                type_value: implementation.value_type.copy(),
+              ),
+            )
+          }
           continue
         }
-        let missing = compute_constraint_missing(solution, constraint_item)
-        if missing != types.no_capabilities() {
-          for item in types.list_uses(constraint_item.superset) {
-            if item.condition is Unconditional && item.base is CapabilityVariable(variable) {
-              let current = mut solution.get_or_insert(variable, default: types.no_capabilities())
-              let grown = types.union_capabilities(missing.copy(), right: current)
-              if grown != current {
-                current = own grown
-                changed = true
-              }
+        var any_needs_mut = false
+        for provided in implementation.provides {
+          mut provided_caps.push(types.make_capability(provided.capability))
+          if impl_requires_mut(program, provided.impl) {
+            any_needs_mut = true
+          }
+          let impl_interface = interface.read_impl_interface(program.interface_table, provided.impl)
+          let impl_uses = types.substitute_capabilities(provided.arguments, impl_interface.uses)
+          for used_item in types.list_uses(impl_uses) {
+            require_capability(
+              program,
+              env,
+              mut tables,
+              scope,
+              origin: impl_origin,
+              subject: inference_diagnostics.Subject.Implementation,
+              needed: used_item,
+            )
+          }
+        }
+        if any_needs_mut && implementation.mode is Read {
+          mut tables.report(inference_diagnostics.InferenceDiagnostic.ProvideMissingMut(implementation: impl_origin))
+        } else if !any_needs_mut && implementation.mode is Mut {
+          mut tables.report(inference_diagnostics.InferenceDiagnostic.ProvideNeedlessMut(implementation: impl_origin))
+        }
+      }
+      let provided_cap_set = types.make_capability_set(provided_caps)
+      let next_available = types.union_capabilities(scope.available.copy(), right: provided_cap_set)
+      let next_lambda_allowed: Option[types.CapabilitySet] = match scope.lambda_allowed {
+        Some(allowed) => Some(types.union_capabilities(allowed.copy(), right: provided_cap_set))
+        None => None
+      }
+      let tasks_cap = types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks))
+      let body_uses_tasks = core_walk.can_use_tasks(body)
+      let has_generic_cap = types.list_uses(next_available).any(fn(item) { item.base is CapabilityParameter(_) })
+      if body_uses_tasks {
+        for implementation in implementations {
+          if implementation.mode is Mut && !implementation.provides.is_empty() {
+            if !capability_is_available(tasks_cap, next_available) && !has_generic_cap {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.MonitorNeedsTasks(
+                  implementation: implementation.origin.node(),
+                  type_value: implementation.value_type.copy(),
+                ),
+              )
+            }
+            for provided in implementation.provides {
+              check_monitor_callbacks(program, mut tables, implementation.origin.node(), provided)
             }
           }
         }
       }
-      if !changed {
-        break
+      let body_scope = scope.copy() with (available: own next_available, lambda_allowed: own next_lambda_allowed)
+      check_block_capabilities(program, env, mut tables, body_scope, body)
+    }
+    Return(value) => {
+      if value is Some(returned) {
+        check_expr_capabilities(program, env, mut tables, scope, returned)
       }
     }
-  }
-  for constraint_item in constraints {
-    let missing = compute_constraint_missing(solution, constraint_item)
-    if missing != types.no_capabilities() {
-      report_missing_capabilities(
-        identity,
-        mut diagnostics,
-        unifier,
-        solution,
-        declaration_table,
-        member_table,
-        interface_table,
-        constraint_item.report_kind,
-        missing,
+    Quantified(binder, body, ..) => {
+      match binder {
+        OverType(..) => {}
+        OverRange(pattern, start, stop, ..) => {
+          check_expr_capabilities(program, env, mut tables, scope, start)
+          check_expr_capabilities(program, env, mut tables, scope, stop)
+          check_pattern_capabilities(program, env, mut tables, scope, pattern)
+        }
+        OverElements(pattern, elements) => {
+          check_expr_capabilities(program, env, mut tables, scope, elements.count)
+          check_place_capabilities(program, env, mut tables, scope, elements.element)
+          check_pattern_capabilities(program, env, mut tables, scope, pattern)
+        }
+      }
+      let body_scope = CapabilityScope(
+        available: types.no_capabilities(),
+        restriction: Some(inference_diagnostics.Restriction.QuantifierBody),
+        lambda_origin: None,
+        lambda_allowed: None,
+        in_proof_context: true,
       )
+      check_expr_capabilities(program, env, mut tables, body_scope, body)
     }
-  }
-  solution
-}
-
-fn can_call_capability_code(
-  member_table: names.MemberTable,
-  interface_table: interface.InterfaceTable,
-  bounds: interface.Bounds,
-  value_type: types.Type,
-) -> Bool
-  uses Panic, RunForever
-{
-  var seen: Set[names.DefinitionId] = Set.with_capacity(8)
-  reaches_capability_code(member_table, interface_table, bounds, mut seen, value_type)
-}
-
-fn reaches_capability_code(
-  member_table: names.MemberTable,
-  interface_table: interface.InterfaceTable,
-  bounds: interface.Bounds,
-  seen: mut Set[names.DefinitionId],
-  value_type: types.Type,
-) -> Bool
-  uses Panic, RunForever
-{
-  match value_type {
-    Function(function_type) => {
-      if types.list_uses(function_type.uses).any(fn(item) { !(item.base is BuiltIn(_)) }) {
-        return true
-      }
-      for input in function_type.parameters {
-        if reaches_capability_code(member_table, interface_table, bounds, mut seen, input.type) {
-          return true
-        }
-      }
-      reaches_capability_code(
-        member_table,
-        interface_table,
-        bounds,
-        mut seen,
-        function_type.return_type,
-      )
-    }
-    GenericParameter(_) => {
-      for bound in interface.list_known_bounds(bounds, value_type) {
-        let trait_interface = interface.read_trait_interface(interface_table, bound.trait_definition)
-        for method_info in trait_interface.methods {
-          let signature = read_method_signature(
-            interface_table,
-            member_table,
-            bound.trait_definition,
-            method_info.method_name,
-          )
-          if types.list_uses(signature.uses).any(fn(item) { !(item.base is BuiltIn(_)) }) {
-            return true
-          }
-        }
-      }
-      false
-    }
-    Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) =>
-      reaches_capability_code(member_table, interface_table, bounds, mut seen, element)
-    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
-      for argument in arguments {
-        if argument is Type(arg_type)
-          && reaches_capability_code(member_table, interface_table, bounds, mut seen, arg_type)
-        {
-          return true
-        }
-      }
-      if !mut seen.insert_new(definition) {
-        return false
-      }
-      var calls_capability = false
-      if find_fields(interface_table, definition, arguments) is Some(fields) {
-        for field in fields {
-          if reaches_capability_code(member_table, interface_table, bounds, mut seen, field.type) {
-            calls_capability = true
-            break
-          }
-        }
-      }
-      if !calls_capability {
-        if find_variants(interface_table, definition, arguments) is Some(variants) {
-          for variant in variants {
-            if variant.fields is Some(fields) {
-              for field in fields {
-                if reaches_capability_code(
-                  member_table,
-                  interface_table,
-                  bounds,
-                  mut seen,
-                  field.type,
-                ) {
-                  calls_capability = true
-                  break
-                }
-              }
-            }
-            if calls_capability {
-              break
-            }
-          }
-        }
-      }
-      let _ = mut seen.remove(definition)
-      calls_capability
-    }
-    AnonymousTuple(elements) => {
-      for element in elements {
-        if reaches_capability_code(member_table, interface_table, bounds, mut seen, element) {
-          return true
-        }
-      }
-      false
-    }
-    Primitive(_) | Never | Integer | Variable(_) | Hole => false
+    Integer(_) | Float(_) | Boolean(_) | Literal(_) | FunctionValue(..) | ValueParameter(_)
+    | Break | Continue | Todo | Unreachable | Result | Visited | CurrentTarget | MethodCost(..) => {}
   }
 }
 
-fn check_monitor_lock(
-  diagnostics: mut List[RecordedDiagnostic],
-  solution: Map[UInt64, types.CapabilitySet],
-  provide_check: ProvideCheck,
-) {
-  if provide_check.provides_tasks {
-    return
-  }
-  let resolved_available = substitute_capability_variables(solution, provide_check.available)
-  if types.has_capability(tasks_capability(), resolved_available) {
-    return
-  }
-  for monitor in provide_check.monitors {
-    report(
-      mut diagnostics,
-      inference_diagnostics.InferenceDiagnostic.MonitorNeedsTasks(
-        implementation: monitor.origin,
-        type_value: monitor.value_type.copy(),
-      ),
-    )
-  }
-}
-
-fn check_monitor_callbacks(
-  diagnostics: mut List[RecordedDiagnostic],
-  member_table: names.MemberTable,
-  interface_table: interface.InterfaceTable,
-  monitors: List[MonitorImplementation],
+internal fn check_definition_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  definition: core.Definition,
 )
   uses Panic, RunForever
 {
-  for monitor in monitors {
-    for capability_definition in monitor.capabilities {
-      let cap_interface = interface.read_trait_interface(interface_table, capability_definition)
-      for method_info in cap_interface.methods {
-        let signature = read_method_signature(
-          interface_table,
-          member_table,
-          capability_definition,
-          method_info.method_name,
-        )
-        let method_bounds = interface.Bounds.close(interface_table, signature.generics)
-        for parameter in signature.parameters {
-          if can_call_capability_code(member_table, interface_table, method_bounds, value_type: parameter.type) {
-            report(
-              mut diagnostics,
-              inference_diagnostics.InferenceDiagnostic.CallbackMayDeadlock(
-                implementation: monitor.origin,
-                capability_definition,
-                method_name: method_info.method_name.copy(),
-                parameter: parameter.name.copy(),
-              ),
-            )
-            break
-          }
-        }
-      }
-    }
-  }
-}
-
-fn find_implemented_capability_of_definition(
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  interface_table: interface.InterfaceTable,
-  identity: names.DefinitionId,
-) -> Option[types.Capability]
-  uses Panic
-{
-  let Some(member) = member_table.find_method_member(declaration_table, identity) else {
-    return None
-  }
-  if !declaration_table.is_impl(member.owner) {
-    return None
-  }
-  match interface.find_implementation(interface_table, impl_definition: member.owner) {
-    Some(implementation) if implementation.trait_interface.is_capability =>
-      Some(types.make_capability(implementation.impl_interface.trait.trait_definition))
-    _ => None
-  }
-}
-
-fn check_definition_capabilities(
-  identity: names.DefinitionId,
-  is_theorem: Bool,
-  diagnostics: mut List[RecordedDiagnostic],
-  unifier: Unifier,
-  capability_constraints: mut List[SubsetConstraint],
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  interface_table: interface.InterfaceTable,
-  definition_interface: interface.Interface,
-  form: core.Definition,
-) -> Map[UInt64, types.CapabilitySet]
-  uses Panic, RunForever
-{
-  let initial_diagnostics = own diagnostics
-  diagnostics = []
-  let initial_constraints = own capability_constraints
-  capability_constraints = []
-  var checker = CapabilityChecker(
-    interface_table,
-    member_table,
-    diagnostics: own initial_diagnostics,
-    constraints: own initial_constraints,
-    provides: [],
-    current_scope: make_restricted_scope(inference_diagnostics.Restriction.Specification),
-    enclosing_scopes: [],
+  let spec_scope = CapabilityScope(
+    available: types.no_capabilities(),
+    restriction: Some(inference_diagnostics.Restriction.Specification),
+    lambda_origin: None,
+    lambda_allowed: None,
+    in_proof_context: true,
   )
-  match form.kind {
+  match definition.kind {
     Function(parameters, contract, body) => {
-      for parameter in parameters {
-        if parameter.callback_contract is Some(cb_contract) {
-          for precondition in cb_contract.preconditions {
-            core_walk.walk_expression_shallow(mut checker, precondition)
+      for param in parameters {
+        if param.callback_contract is Some(cb) {
+          for pre in cb.preconditions {
+            check_expr_capabilities(program, env, mut tables, spec_scope, pre)
           }
-          for postcondition in cb_contract.postconditions {
-            core_walk.walk_expression_shallow(mut checker, postcondition)
+          for post in cb.postconditions {
+            check_expr_capabilities(program, env, mut tables, spec_scope, post)
           }
         }
       }
-      for conditional in contract.conditional_uses {
-        for unless_expr in conditional.unless {
-          core_walk.walk_expression_shallow(mut checker, unless_expr)
+      for cond_use in contract.conditional_uses {
+        for unless_expr in cond_use.unless {
+          check_expr_capabilities(program, env, mut tables, spec_scope, unless_expr)
         }
       }
-      for precondition in contract.preconditions {
-        core_walk.walk_expression_shallow(mut checker, precondition.clause.value)
+      for pre in contract.preconditions {
+        check_expr_capabilities(program, env, mut tables, spec_scope, pre.clause.value)
       }
-      for postcondition in contract.postconditions {
-        core_walk.walk_expression_shallow(mut checker, postcondition.clause)
+      for post in contract.postconditions {
+        check_expr_capabilities(program, env, mut tables, spec_scope, post.clause)
       }
-      for measure in contract.decreases {
-        core_walk.walk_expression_shallow(mut checker, measure.clause)
+      for dec in contract.decreases {
+        check_expr_capabilities(program, env, mut tables, spec_scope, dec.clause)
       }
-      for cost_clause in contract.costs {
-        match cost_clause.clause.bound {
-          OrderOf(expr) | AtMost(expr) | Exactly(expr) => core_walk.walk_expression_shallow(mut checker, expr)
-        }
+      for cost in contract.costs {
+        check_expr_capabilities(program, env, mut tables, spec_scope, cost.clause.bound.expression())
       }
-      if body is Some(function_body) {
-        let body_scope = if is_theorem {
-          make_restricted_scope(inference_diagnostics.Restriction.Proof)
-        } else if definition_interface is FunctionInterface(_) | TestProvideInterface(..) {
-          let signature = interface.read_signature(interface_table, identity)
-          let allowed = signature.uses.copy()
-          let implemented_capability = find_implemented_capability_of_definition(
-            declaration_table,
-            member_table,
-            interface_table,
-            identity,
-          )
+      if body is Some(block) {
+        let body_scope = if env.is_proof_definition {
           CapabilityScope(
-            allowed: own allowed,
-            provided: types.no_capabilities(),
-            kind: ScopeKind.FunctionBody(implemented_capability: implemented_capability),
+            available: types.no_capabilities(),
+            restriction: Some(if env.declaration.kind is Theorem {
+              inference_diagnostics.Restriction.Proof
+            } else {
+              inference_diagnostics.Restriction.Specification
+            }),
+            lambda_origin: None,
+            lambda_allowed: None,
+            in_proof_context: true,
           )
         } else {
-          Panic.crash("Infer: a body whose definition has an interface of another kind")
-        }
-        mut checker.push_scope(own body_scope)
-        let has_unconditional_decreases = contract.decreases.any(fn(measure) { measure.exclusions.is_empty() })
-        if !has_unconditional_decreases {
-          for measure in contract.decreases {
-            mut checker.check_conditional_measure(measure.clause.origin, measure.exclusions)
+          var available_caps = env.enclosing_uses.copy()
+          if program.member_table.find_owner(env.definition_id) is Some(owner_id)
+            && interface.find_impl_interface(program.interface_table, owner_id) is Some(impl_iface)
+            && interface.find_trait_interface(program.interface_table, impl_iface.trait.trait_definition) is Some(trait_iface)
+            && trait_iface.is_capability
+          {
+            let tasks_id = names.make_well_known_id(well_known.Item.Tasks)
+            if impl_iface.trait.trait_definition != tasks_id
+              && find_provided_capabilities(program, env, impl_iface.for_type).any(fn(provided) {
+                provided.capability == tasks_id
+              })
+            {
+              let tasks_set = types.make_capability_set([types.Capability.Capability(definition: tasks_id)])
+              available_caps = types.union_capabilities(own available_caps, right: tasks_set)
+            }
           }
+          CapabilityScope(
+            available: own available_caps,
+            restriction: None,
+            lambda_origin: None,
+            lambda_allowed: None,
+            in_proof_context: false,
+          )
         }
-        core_walk.walk_block_shallow(mut checker, function_body)
-        mut checker.pop_scope()
+        check_block_capabilities(program, env, mut tables, body_scope, block)
       }
     }
     Type(invariants, potential) => {
-      for invariant_entry in invariants {
-        core_walk.walk_expression_shallow(mut checker, invariant_entry.value)
+      for inv in invariants {
+        check_expr_capabilities(program, env, mut tables, spec_scope, inv.value)
       }
-      if potential is Some(potential_expr) {
-        core_walk.walk_expression_shallow(mut checker, potential_expr)
+      if potential is Some(pot) {
+        check_expr_capabilities(program, env, mut tables, spec_scope, pot)
       }
     }
     Trait(laws) => {
-      for law_entry in laws {
-        for precondition in law_entry.preconditions {
-          core_walk.walk_expression_shallow(mut checker, precondition)
+      let law_scope = CapabilityScope(
+        available: types.no_capabilities(),
+        restriction: Some(inference_diagnostics.Restriction.Law),
+        lambda_origin: None,
+        lambda_allowed: None,
+        in_proof_context: true,
+      )
+      for law in laws {
+        for pre in law.preconditions {
+          check_expr_capabilities(program, env, mut tables, law_scope, pre)
         }
-        mut checker.check_block_in(
-          make_restricted_scope(inference_diagnostics.Restriction.Law),
-          law_entry.body,
-        )
+        check_block_capabilities(program, env, mut tables, law_scope, law.body)
       }
     }
-    Test(Some(body)) => if definition_interface is TestInterface(_) {
-      let signature = interface.read_signature(interface_table, identity)
-      let allowed = signature.uses.copy()
-      mut checker.check_block_in(
-        CapabilityScope(
-          allowed: own allowed,
-          provided: types.no_capabilities(),
-          kind: ScopeKind.FunctionBody(implemented_capability: None),
-        ),
-        body,
-      )
-    } else {
-      Panic.crash("Infer: a body whose definition has an interface of another kind")
-    }
-    LawProof(body: Some(body), ..) => mut checker.check_block_in(
-      make_restricted_scope(inference_diagnostics.Restriction.Proof),
-      body,
-    )
-    Constant(Some(value)) => mut checker.check_expression_in(
-      make_restricted_scope(inference_diagnostics.Restriction.ConstantExpression),
-      value,
-    )
-    Test(None) | LawProof(body: None, ..) | Constant(None) | Empty => {}
-  }
-  diagnostics = own checker.diagnostics
-  let solution = solve_capability_constraints(
-    identity,
-    mut diagnostics,
-    unifier,
-    own checker.constraints,
-    declaration_table,
-    member_table,
-    interface_table,
-  )
-  for provide_check in checker.provides {
-    let usage = core_walk.resolve_tasks_use(provide_check.tasks_summary, solution)
-    match usage {
-      NoTasks => {}
-      ThroughParameter => check_monitor_callbacks(
-        mut diagnostics,
-        member_table,
-        interface_table,
-        provide_check.monitors,
-      )
-      UsesTasks => {
-        check_monitor_callbacks(
-          mut diagnostics,
-          member_table,
-          interface_table,
-          provide_check.monitors,
+    LawProof(body, ..) => {
+      if body is Some(block) {
+        let proof_scope = CapabilityScope(
+          available: types.no_capabilities(),
+          restriction: Some(inference_diagnostics.Restriction.Proof),
+          lambda_origin: None,
+          lambda_allowed: None,
+          in_proof_context: true,
         )
-        check_monitor_lock(mut diagnostics, solution, provide_check)
+        check_block_capabilities(program, env, mut tables, proof_scope, block)
       }
     }
+    Test(body) => {
+      if body is Some(block) {
+        let test_scope = CapabilityScope(
+          available: env.enclosing_uses.copy(),
+          restriction: None,
+          lambda_origin: None,
+          lambda_allowed: None,
+          in_proof_context: false,
+        )
+        check_block_capabilities(program, env, mut tables, test_scope, block)
+      }
+    }
+    Constant(value) => {
+      if value is Some(expr) {
+        let const_scope = CapabilityScope(
+          available: types.no_capabilities(),
+          restriction: Some(inference_diagnostics.Restriction.ConstantExpression),
+          lambda_origin: None,
+          lambda_allowed: None,
+          in_proof_context: false,
+        )
+        check_expr_capabilities(program, env, mut tables, const_scope, expr)
+      }
+    }
+    Empty => {}
   }
-  solution
 }

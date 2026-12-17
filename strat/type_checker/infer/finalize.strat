@@ -1,0 +1,934 @@
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.source
+use type_checker.core
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.intrinsic_signatures
+use type_checker.names
+use type_checker.types
+
+internal fn build_list_from_elements(
+  tables: mut CheckTables,
+  origin: core.Origin,
+  element_type: types.Type,
+  elements: own List[core.Expression],
+) -> core.Expression
+  uses Panic
+{
+  let list_id = names.make_well_known_id(well_known.Item.List)
+  let list_type = types.make_declared(list_id, [element_type.copy()])
+  let storage_type = types.Type.Storage(element: element_type.copy())
+  let from_storage_id = names.make_well_known_method_id(well_known.Method.ListFromStorage)
+  let storage_expr = if elements.is_empty() {
+    make_expression(
+      mut tables,
+      origin,
+      expression_type: storage_type.copy(),
+      kind: core.ExpressionKind.Call(
+        callee: core.Callee(
+          target: core.Target.Intrinsic(
+            operation: intrinsic.Operation.Buffer(intrinsic.Buffer.StorageEmpty),
+            type_arguments: [types.Argument.Type(element_type.copy())],
+          ),
+          uses: types.no_capabilities(),
+        ),
+        arguments: [],
+        viewed_arguments: [],
+      ),
+    )
+  } else {
+    let count = elements.length()
+    let array_type = types.Type.Array(element: element_type.copy(), count: types.Value.Known(math.BigInteger.from(count)))
+    let array_expr = make_expression(
+      mut tables,
+      origin,
+      expression_type: array_type.copy(),
+      kind: core.ExpressionKind.CollectionLiteral(elements: own elements, construction: core.Construction.Array),
+    )
+    make_expression(
+      mut tables,
+      origin,
+      expression_type: storage_type.copy(),
+      kind: core.ExpressionKind.Call(
+        callee: core.Callee(
+          target: core.Target.Intrinsic(
+            operation: intrinsic.Operation.Buffer(intrinsic.Buffer.StorageFromArray),
+            type_arguments: [
+              types.Argument.Type(element_type.copy()),
+              types.Argument.Value(types.Value.Known(math.BigInteger.from(count))),
+            ],
+          ),
+          uses: types.no_capabilities(),
+        ),
+        arguments: [core.Argument(mode: language.Mode.Own, value: core.Operand.Value(own array_expr))],
+        viewed_arguments: [],
+      ),
+    )
+  }
+  make_expression(
+    mut tables,
+    origin,
+    expression_type: own list_type,
+    kind: core.ExpressionKind.Call(
+      callee: core.Callee(
+        target: core.Target.Function(callee: from_storage_id, instantiation: [types.Argument.Type(element_type.copy())]),
+        uses: types.no_capabilities(),
+      ),
+      arguments: [core.Argument(mode: language.Mode.Own, value: core.Operand.Value(own storage_expr))],
+      viewed_arguments: [],
+    ),
+  )
+}
+
+internal fn find_provided_capabilities(
+  program: ProgramView,
+  env: DefinitionEnv,
+  value_type: types.Type,
+) -> List[core.Provided]
+  uses Panic
+{
+  let stripped = types.strip_wrappers(value_type)
+  let Some(head) = interface.find_head(stripped) else {
+    return []
+  }
+  let Some(by_trait) = program.interface_table.impls_by_type.get(head) else {
+    return []
+  }
+  var provided: List[core.Provided] = []
+  for trait_definition, impls in by_trait {
+    let Some(trait_interface) = interface.find_trait_interface(program.interface_table, trait_definition) else {
+      continue
+    }
+    if !trait_interface.is_capability {
+      continue
+    }
+    for indexed in impls {
+      if !env.lookup.visible_packages.contains(indexed.package) {
+        continue
+      }
+      let Some(impl_interface) = interface.find_impl_interface(program.interface_table, indexed.impl_definition) else {
+        continue
+      }
+      if interface.match_type(
+        impl_interface.impl_generics,
+        types.Substitution.default(),
+        pattern: impl_interface.for_type,
+        type_value: stripped,
+      ) is Some(substitution) {
+        mut provided.push(
+          core.Provided(
+            capability: trait_definition,
+            impl: indexed.impl_definition,
+            arguments: own substitution,
+          ),
+        )
+        break
+      }
+    }
+  }
+  provided
+}
+
+fn finalize_callee(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  callee: mut core.Callee,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  match mut callee.target {
+    TraitMethod(trait: trait_ref, method, self_type, instantiation, evidence) => {
+      let normalized_self = interface.normalize(program.interface_table, env.bounds, self_type)
+      let normalized_trait = interface.normalize_trait(program.interface_table, env.bounds, trait_ref)
+      let resolved_ev = resolve_evidence_for_call(
+        program.interface_table,
+        env.lookup,
+        env.bounds,
+        mut tables.evidence_inputs,
+        self_type: normalized_self,
+        trait_reference: normalized_trait,
+      )
+      let resolved_trait = interface.resolve_trait_from_evidence(
+        program.interface_table,
+        env.bounds,
+        normalized_self,
+        normalized_trait,
+        resolved_ev,
+      )
+      let resolved_uses = resolve_trait_method_uses(
+        program.interface_table,
+        program.member_table,
+        normalized_self,
+        resolved_trait,
+        method,
+        instantiation,
+        resolved_ev,
+      )
+      self_type = own normalized_self
+      trait_ref = own resolved_trait
+      evidence = own resolved_ev
+      callee.uses = own resolved_uses
+    }
+    Function(callee: func_id, instantiation) => {
+      let sig = interface.read_signature(program.interface_table, func_id)
+      if sig.generics.length() == instantiation.length() {
+        let sub = types.make_substitution(sig.generics, instantiation)
+        callee.uses = types.substitute_capabilities(sub, sig.uses)
+      }
+    }
+    CapabilityMethod(capability, method, instantiation) => {
+      let sig = interface.read_signature(program.interface_table, method)
+      let base_uses = if sig.generics.length() == instantiation.length() {
+        types.substitute_capabilities(types.make_substitution(sig.generics, instantiation), sig.uses)
+      } else {
+        sig.uses.copy()
+      }
+      callee.uses = types.union_capabilities(own base_uses, right: types.make_capability_set([types.make_capability(capability)]))
+    }
+    Indirect(operand) => {
+      finalize_operand(program, env, mut tables, mut operand, in_specification)
+      if types.strip_view(operand.value_type()) is Function(fn_type) {
+        callee.uses = fn_type.uses.copy()
+      }
+    }
+    Intrinsic(..) => {}
+  }
+}
+
+fn finalize_place(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  place: mut core.Place,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  if mut place.root is Temporary(expr) {
+    finalize_expression(program, env, mut tables, mut expr, in_specification)
+  }
+  for projection in mut place.projections {
+    match mut projection {
+      Element(index, ..) => finalize_expression(program, env, mut tables, mut index, in_specification)
+      Range(start, stop, ..) => {
+        finalize_expression(program, env, mut tables, mut start, in_specification)
+        if mut stop is Some(stop_expr) {
+          finalize_expression(program, env, mut tables, mut stop_expr, in_specification)
+        }
+      }
+      Field(..) | Deref(..) => {}
+    }
+  }
+}
+
+fn finalize_operand(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  operand: mut core.Operand,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  match mut operand {
+    Place(place) => finalize_place(program, env, mut tables, mut place, in_specification)
+    Value(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification)
+  }
+}
+
+fn finalize_pattern(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  pattern: mut core.Pattern,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  match mut pattern.kind {
+    Record(fields) | Variant(fields, ..) => {
+      for field in mut fields {
+        finalize_pattern(program, env, mut tables, mut field.pattern, in_specification: in_specification || field.is_proof)
+      }
+    }
+    Tuple(elements: items) | Alternatives(patterns: items) => {
+      for item in mut items {
+        finalize_pattern(program, env, mut tables, mut item, in_specification)
+      }
+    }
+    EqualTo(equal, ..) => finalize_callee(program, env, mut tables, mut equal, in_specification)
+    Wildcard | Bind(..) | VariantBinding(..) | Literal(_) | Range(..) => {}
+  }
+}
+
+fn finalize_elements(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  elements: mut core.Elements,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  finalize_expression(program, env, mut tables, mut elements.count, in_specification)
+  finalize_pattern(program, env, mut tables, mut elements.position, in_specification)
+  finalize_place(program, env, mut tables, mut elements.element, in_specification)
+  finalize_place(program, env, mut tables, mut elements.collection, in_specification)
+}
+
+fn finalize_block(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  block: mut core.Block,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  for statement in mut block.statements {
+    finalize_statement(program, env, mut tables, mut statement, in_specification)
+  }
+  if mut block.value is Some(value) {
+    finalize_expression(program, env, mut tables, mut value, in_specification)
+  }
+}
+
+fn finalize_statement(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  statement: mut core.Statement,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  match mut statement.kind {
+    Let(pattern, value, else_branch, is_proof) => {
+      let let_spec = in_specification || is_proof
+      finalize_pattern(program, env, mut tables, mut pattern, in_specification: let_spec)
+      finalize_operand(program, env, mut tables, mut value, in_specification: let_spec)
+      if mut else_branch is Some(else_block) {
+        finalize_block(program, env, mut tables, mut else_block, in_specification: let_spec)
+      }
+    }
+    Evaluate(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification)
+    Assign(target, value) => {
+      finalize_place(program, env, mut tables, mut target, in_specification)
+      finalize_expression(program, env, mut tables, mut value, in_specification)
+    }
+    CompoundAssign(target, operand, value, ..) => {
+      finalize_place(program, env, mut tables, mut target, in_specification)
+      finalize_operand(program, env, mut tables, mut operand, in_specification)
+      finalize_expression(program, env, mut tables, mut value, in_specification)
+    }
+    For(pattern, iteration, clauses, body, ..) => {
+      finalize_pattern(program, env, mut tables, mut pattern, in_specification)
+      match mut iteration {
+        IntegerRange(start, stop, ..) => {
+          finalize_expression(program, env, mut tables, mut start, in_specification)
+          finalize_expression(program, env, mut tables, mut stop, in_specification)
+        }
+        Elements(elements) => finalize_elements(program, env, mut tables, mut elements, in_specification)
+        Cursor(cursor, next, ..) => {
+          finalize_place(program, env, mut tables, mut cursor, in_specification)
+          finalize_callee(program, env, mut tables, mut next, in_specification)
+        }
+      }
+      for clause in mut clauses {
+        match mut clause.kind {
+          Invariant(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification: true)
+          Decreases(exprs) => for expr in mut exprs {
+            finalize_expression(program, env, mut tables, mut expr, in_specification: true)
+          }
+          Cost(cost) => match mut cost.bound {
+            OrderOf(expr) | AtMost(expr) | Exactly(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification: true)
+          }
+        }
+      }
+      finalize_block(program, env, mut tables, mut body, in_specification)
+    }
+    While(condition, clauses, body) => {
+      finalize_expression(program, env, mut tables, mut condition, in_specification)
+      for clause in mut clauses {
+        match mut clause.kind {
+          Invariant(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification: true)
+          Decreases(exprs) => for expr in mut exprs {
+            finalize_expression(program, env, mut tables, mut expr, in_specification: true)
+          }
+          Cost(cost) => match mut cost.bound {
+            OrderOf(expr) | AtMost(expr) | Exactly(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification: true)
+          }
+        }
+      }
+      finalize_block(program, env, mut tables, mut body, in_specification)
+    }
+    Concurrent(branches) => {
+      for branch in mut branches {
+        finalize_statement(program, env, mut tables, mut branch, in_specification)
+      }
+    }
+    Proof(block) => finalize_block(program, env, mut tables, mut block, in_specification: true)
+    Assert(condition, ..) => finalize_expression(program, env, mut tables, mut condition.value, in_specification: !condition.is_executable)
+  }
+}
+
+fn finalize_expression(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  expression: mut core.Expression,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  let origin = expression.origin
+  let expr_type = expression.expression_type.copy()
+  match mut expression.kind {
+    Use(place) | BorrowMut(place) => finalize_place(program, env, mut tables, mut place, in_specification)
+    Copy(operand, preserves_views) => {
+      finalize_operand(program, env, mut tables, mut operand, in_specification)
+      if !types.contains_unsolved(expr_type) {
+        preserves_views = interface.may_be_view(program.interface_table, env.bounds, expr_type)
+      }
+    }
+    Lambda(parameters, body, ..) => {
+      for param in mut parameters {
+        finalize_pattern(program, env, mut tables, mut param, in_specification)
+      }
+      finalize_block(program, env, mut tables, mut body, in_specification)
+    }
+    Construct(fields, ..) => {
+      for field in mut fields {
+        finalize_expression(program, env, mut tables, mut field.value, in_specification: in_specification || field.is_proof)
+      }
+    }
+    Tuple(elements) | SpecificationFunction(arguments: elements, ..) => {
+      for element in mut elements {
+        finalize_expression(program, env, mut tables, mut element, in_specification)
+      }
+    }
+    Operator(operation, arguments) => {
+      for argument in mut arguments {
+        finalize_expression(program, env, mut tables, mut argument, in_specification)
+      }
+      if !arguments.is_empty() {
+        let arg_type = types.strip_wrappers(arguments[0].expression_type)
+        let is_arith = match operation {
+          Add | Subtract | Multiply | Divide | Remainder | Negate => true
+          _ => false
+        }
+        if is_arith && !is_builtin_scalar_for_arithmetic(arg_type) && !(arg_type is Hole | Never | Variable(_)) {
+          let maybe_trait: Option[(well_known.Item, well_known.Method)] = match operation {
+            Add => Some((well_known.Item.Add, well_known.Method.AddAdd))
+            Subtract => Some((well_known.Item.Subtract, well_known.Method.SubtractSubtract))
+            Multiply => Some((well_known.Item.Multiply, well_known.Method.MultiplyMultiply))
+            Divide => Some((well_known.Item.Divide, well_known.Method.DivideDivide))
+            Remainder => Some((well_known.Item.Remainder, well_known.Method.RemainderRemainder))
+            Negate => Some((well_known.Item.Negate, well_known.Method.NegateNegate))
+            _ => None
+          }
+          if own maybe_trait is Some((trait_item, method_item)) {
+            let trait_def = names.make_well_known_id(trait_item)
+            let method_def = names.make_well_known_method_id(method_item)
+            let trait_args = if arguments.length() == 2 {
+              [types.Argument.Type(types.strip_wrappers(arguments[1].expression_type).copy()), types.Argument.Type(expr_type.copy())]
+            } else {
+              [types.Argument.Type(expr_type.copy())]
+            }
+            let trait_ref = types.make_trait_reference(trait_def, own trait_args)
+            let evidence = resolve_evidence_for_call(program.interface_table, env.lookup, env.bounds, mut tables.evidence_inputs, arg_type, trait_ref)
+            let resolved_trait = interface.resolve_trait_from_evidence(program.interface_table, env.bounds, arg_type, trait_ref, evidence)
+            let uses = resolve_trait_method_uses(program.interface_table, program.member_table, arg_type, resolved_trait, method_def, instantiation: [], evidence)
+            let call_args = arguments.map(fn(arg) {
+              core.Argument(mode: language.Mode.Read, value: expression_to_operand(arg.copy(), mode: language.Mode.Read))
+            })
+            expression.kind = core.ExpressionKind.Call(
+              callee: core.Callee(
+                target: core.Target.TraitMethod(trait: own resolved_trait, method: method_def, self_type: arg_type.copy(), instantiation: [], own evidence),
+                own uses,
+              ),
+              arguments: own call_args,
+              viewed_arguments: [],
+            )
+          }
+        }
+      }
+    }
+    Compare(comparison, left, right) => {
+      finalize_expression(program, env, mut tables, mut left, in_specification)
+      finalize_expression(program, env, mut tables, mut right, in_specification)
+      let operand_type = types.strip_wrappers(left.expression_type)
+      let is_equality = comparison is Equal | NotEqual
+      let is_scalar = if is_equality { is_builtin_scalar_for_compare(operand_type) } else { is_builtin_scalar_for_order(operand_type) }
+      if !is_scalar && !(operand_type is Hole | Never | Variable(_)) {
+        if is_equality {
+          let equal_callee = make_equal_callee(program, env, mut tables, operand_type)
+          let equal_call = make_expression(
+            mut tables,
+            origin,
+            expression_type: types.bool_type(),
+            kind: core.ExpressionKind.Call(
+              callee: own equal_callee,
+              arguments: [
+                core.Argument(mode: language.Mode.Read, value: expression_to_operand(left.copy(), mode: language.Mode.Read)),
+                core.Argument(mode: language.Mode.Read, value: expression_to_operand(right.copy(), mode: language.Mode.Read)),
+              ],
+              viewed_arguments: [],
+            ),
+          )
+          expression.kind = if comparison is NotEqual {
+            core.ExpressionKind.Not(value: own equal_call)
+          } else {
+            own equal_call.kind
+          }
+        } else {
+          let ordered_trait = names.make_well_known_id(well_known.Item.Ordered)
+          let compare_method = names.make_well_known_method_id(well_known.Method.OrderedCompare)
+          let trait_ref = types.make_trait_reference(ordered_trait, [])
+          let evidence = resolve_evidence_for_call(program.interface_table, env.lookup, env.bounds, mut tables.evidence_inputs, operand_type, trait_ref)
+          let uses = resolve_trait_method_uses(program.interface_table, program.member_table, operand_type, trait_ref, compare_method, instantiation: [], evidence)
+          let ordering_type = types.make_declared(names.make_well_known_id(well_known.Item.Ordering), [])
+          let compare_call = make_expression(
+            mut tables,
+            origin,
+            expression_type: ordering_type.copy(),
+            kind: core.ExpressionKind.Call(
+              callee: core.Callee(
+                target: core.Target.TraitMethod(trait: own trait_ref, method: compare_method, self_type: operand_type.copy(), instantiation: [], own evidence),
+                own uses,
+              ),
+              arguments: [
+                core.Argument(mode: language.Mode.Read, value: expression_to_operand(left.copy(), mode: language.Mode.Read)),
+                core.Argument(mode: language.Mode.Read, value: expression_to_operand(right.copy(), mode: language.Mode.Read)),
+              ],
+              viewed_arguments: [],
+            ),
+          )
+          let (target_variant, negate) = match comparison {
+            Less => (well_known.Variant.OrderingLess, false)
+            LessEqual => (well_known.Variant.OrderingGreater, true)
+            Greater => (well_known.Variant.OrderingGreater, false)
+            GreaterEqual => (well_known.Variant.OrderingLess, true)
+            Equal | NotEqual => (well_known.Variant.OrderingEqual, false)
+          }
+          let pat = core.Pattern(
+            origin,
+            pattern_type: own ordering_type,
+            kind: core.PatternKind.Variant(variant: types.well_known_variant_index(target_variant), fields: []),
+          )
+          let matches_expr = make_expression(
+            mut tables,
+            origin,
+            expression_type: types.bool_type(),
+            kind: core.ExpressionKind.Matches(value: core.Operand.Value(own compare_call), pattern: own pat),
+          )
+          expression.kind = if negate {
+            core.ExpressionKind.Not(value: own matches_expr)
+          } else {
+            own matches_expr.kind
+          }
+        }
+      }
+    }
+    CollectionLiteral(elements, construction) => {
+      for element in mut elements {
+        finalize_expression(program, env, mut tables, mut element, in_specification)
+      }
+      if !in_specification && construction is ProofOnly {
+        let stripped = types.strip_wrappers(expr_type)
+        match stripped {
+          Array(..) => {
+            construction = core.Construction.Array
+          }
+          Declared(definition, arguments) if names.is_well_known(well_known.Item.List, definition) && arguments.length() == 1 => {
+            if arguments[0] is Type(elem_type) {
+              let lowered = build_list_from_elements(mut tables, origin, elem_type, elements: elements.copy())
+              expression.kind = own lowered.kind
+            }
+          }
+          Declared(..) => {
+            let from_elems_trait = names.make_well_known_id(well_known.Item.FromElements)
+            let from_elems_method = names.make_well_known_method_id(well_known.Method.FromElementsFromElements)
+            let open_ref = interface.make_open_trait_reference(program.interface_table, from_elems_trait)
+            let evidence = resolve_evidence_for_call(program.interface_table, env.lookup, env.bounds, mut tables.evidence_inputs, stripped, open_ref)
+            let resolved_trait = interface.resolve_trait_from_evidence(program.interface_table, env.bounds, stripped, open_ref, evidence)
+            if resolved_trait.trait_arguments.get(0) is Some(Type(elem_type)) {
+              let list_expr = build_list_from_elements(mut tables, origin, elem_type, elements: elements.copy())
+              let uses = resolve_trait_method_uses(program.interface_table, program.member_table, stripped, resolved_trait, from_elems_method, instantiation: [], evidence)
+              expression.kind = core.ExpressionKind.Call(
+                callee: core.Callee(
+                  target: core.Target.TraitMethod(trait: own resolved_trait, method: from_elems_method, self_type: stripped.copy(), instantiation: [], own evidence),
+                  own uses,
+                ),
+                arguments: [core.Argument(mode: language.Mode.Own, value: core.Operand.Value(own list_expr))],
+                viewed_arguments: [],
+              )
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    MapLiteral(entries) => {
+      for entry in mut entries {
+        finalize_expression(program, env, mut tables, mut entry.key, in_specification)
+        finalize_expression(program, env, mut tables, mut entry.value, in_specification)
+      }
+      if !in_specification {
+        let stripped = types.strip_wrappers(expr_type)
+        let from_entries_trait = names.make_well_known_id(well_known.Item.FromEntries)
+        let from_entries_method = names.make_well_known_method_id(well_known.Method.FromEntriesFromEntries)
+        let open_ref = interface.make_open_trait_reference(program.interface_table, from_entries_trait)
+        let evidence = resolve_evidence_for_call(program.interface_table, env.lookup, env.bounds, mut tables.evidence_inputs, stripped, open_ref)
+        let resolved_trait = interface.resolve_trait_from_evidence(program.interface_table, env.bounds, stripped, open_ref, evidence)
+        if resolved_trait.trait_arguments.length() == 2
+          && resolved_trait.trait_arguments[0] is Type(key_type)
+          && resolved_trait.trait_arguments[1] is Type(val_type)
+        {
+            let entry_id = names.make_well_known_id(well_known.Item.Entry)
+            let entry_type = types.make_declared(entry_id, [key_type.copy(), val_type.copy()])
+            var entry_exprs: List[core.Expression] = List.with_capacity(entries.length())
+            for entry in entries {
+              mut entry_exprs.push(
+                make_expression(
+                  mut tables,
+                  origin: entry.key.origin,
+                  expression_type: entry_type.copy(),
+                  kind: core.ExpressionKind.Construct(
+                    variant: None,
+                    fields: [
+                      core.FieldValue(field: types.well_known_field_index(well_known.Field.EntryKey), value: entry.key.copy(), is_proof: false),
+                      core.FieldValue(field: types.well_known_field_index(well_known.Field.EntryValue), value: entry.value.copy(), is_proof: false),
+                    ],
+                    runtime_variant: None,
+                  ),
+                ),
+              )
+            }
+            let list_expr = build_list_from_elements(mut tables, origin, element_type: entry_type, elements: own entry_exprs)
+            let uses = resolve_trait_method_uses(program.interface_table, program.member_table, stripped, resolved_trait, from_entries_method, instantiation: [], evidence)
+            expression.kind = core.ExpressionKind.Call(
+              callee: core.Callee(
+                target: core.Target.TraitMethod(trait: own resolved_trait, method: from_entries_method, self_type: stripped.copy(), instantiation: [], own evidence),
+                own uses,
+              ),
+              arguments: [core.Argument(mode: language.Mode.Own, value: core.Operand.Value(own list_expr))],
+              viewed_arguments: [],
+            )
+          }
+      }
+    }
+    RecordUpdate(base, updates) => {
+      finalize_expression(program, env, mut tables, mut base, in_specification)
+      for update in mut updates {
+        finalize_expression(program, env, mut tables, mut update.value, in_specification: in_specification || update.is_proof)
+      }
+    }
+    Call(callee, arguments, viewed_arguments) => {
+      finalize_callee(program, env, mut tables, mut callee, in_specification)
+      for argument in mut arguments {
+        finalize_operand(program, env, mut tables, mut argument.value, in_specification)
+      }
+      let expected_param_types: Option[List[types.Type]] = match callee.target {
+        Function(callee: id, instantiation) =>
+          interface.find_signature(program.interface_table, id).map(fn(sig) {
+            let sub = types.make_substitution(sig.generics, instantiation)
+            var list: List[types.Type] = []
+            if sig.receiver is Some(rec) {
+              mut list.push(types.substitute(sub, rec.type))
+            }
+            for param in sig.parameters {
+              mut list.push(types.substitute(sub, param.type))
+            }
+            list
+          })
+        _ => None
+      }
+      if expected_param_types is Some(param_types) {
+        for index in 0..arguments.length() {
+          if index < param_types.length() && arguments[index].mode is Read {
+            let expected_ty = types.strip_view(param_types[index])
+            let actual_ty = types.strip_wrappers(arguments[index].value.value_type())
+            if types.is_well_known(well_known.Item.List, expected_ty) && actual_ty is Array(..) {
+              let slice_type = types.make_view(expected_ty)
+              let arg_origin = arguments[index].value.origin()
+              let zero_start = make_expression(
+                mut tables,
+                origin: arg_origin,
+                expression_type: types.make_primitive(language.Primitive.UInt64),
+                kind: core.ExpressionKind.Integer(value: math.BigInteger.zero()),
+              )
+              let range_proj = core.PlaceProjection.Range(
+                id: mut tables.allocate_id(),
+                start: own zero_start,
+                stop: None,
+                value_type: slice_type.copy(),
+                origin: arg_origin,
+              )
+              let base_place = match arguments[index].value.copy() {
+                Place(place) => own place
+                Value(expr) => core.Place.temporary(expression: own expr)
+              }
+              arguments[index].value = core.Operand.Place(core.project_place(own base_place, own range_proj))
+            }
+          }
+        }
+      }
+      if !types.contains_unsolved(expr_type) {
+        let params: List[types.FunctionParameter] = arguments.map(fn(arg) {
+          types.FunctionParameter(mode: arg.mode, type: arg.value.value_type().copy())
+        })
+        let views_clause: Option[List[types.Viewed]] = match callee.target {
+          Function(callee: id, ..) | TraitMethod(method: id, ..) | CapabilityMethod(method: id, ..) =>
+            interface.find_signature(program.interface_table, id).and_then(fn(sig) { sig.views.copy() })
+          Intrinsic(operation, ..) => intrinsic_signatures.make_signature(operation).views
+          Indirect(operand) => match types.strip_view(operand.value_type()) {
+            Function(fn_type) => fn_type.views.copy()
+            _ => None
+          }
+        }
+        viewed_arguments = compute_viewed_arguments(
+          program.interface_table,
+          env.bounds,
+          return_type: expr_type,
+          parameters: params,
+          views_clause,
+        )
+      }
+    }
+    Convert(conversion, value: inner) => {
+      if !in_specification
+        && conversion is ToView
+        && inner.kind is CollectionLiteral(elements, ..)
+        && elements.is_empty()
+        && types.is_well_known(well_known.Item.List, types.strip_wrappers(expr_type))
+      {
+        expression.kind = core.ExpressionKind.Literal(literal: language.Literal.Elements(elements: []))
+      } else {
+        finalize_expression(program, env, mut tables, mut inner, in_specification)
+      }
+    }
+    Not(inner) | Echo(inner) | Old(inner) | Final(inner) =>
+      finalize_expression(program, env, mut tables, mut inner, in_specification)
+    Connective(left, right, ..) | Identical(left, right) => {
+      finalize_expression(program, env, mut tables, mut left, in_specification)
+      finalize_expression(program, env, mut tables, mut right, in_specification)
+    }
+    Matches(value, pattern) => {
+      finalize_operand(program, env, mut tables, mut value, in_specification)
+      finalize_pattern(program, env, mut tables, mut pattern, in_specification)
+    }
+    If(condition, then_branch, else_branch) => {
+      finalize_expression(program, env, mut tables, mut condition, in_specification)
+      finalize_block(program, env, mut tables, mut then_branch, in_specification)
+      if mut else_branch is Some(else_block) {
+        finalize_block(program, env, mut tables, mut else_block, in_specification)
+      }
+    }
+    Match(scrutinees, arms) => {
+      for scrutinee in mut scrutinees {
+        finalize_operand(program, env, mut tables, mut scrutinee, in_specification)
+      }
+      for arm in mut arms {
+        for pat in mut arm.patterns {
+          finalize_pattern(program, env, mut tables, mut pat, in_specification)
+        }
+        if mut arm.guard is Some(guard) {
+          finalize_expression(program, env, mut tables, mut guard, in_specification)
+        }
+        finalize_block(program, env, mut tables, mut arm.body, in_specification)
+      }
+    }
+    Block(block) => finalize_block(program, env, mut tables, mut block, in_specification)
+    Provide(implementations, body) => {
+      for implementation in mut implementations {
+        finalize_operand(program, env, mut tables, mut implementation.value, in_specification)
+        implementation.provides = find_provided_capabilities(program, env, implementation.value_type)
+      }
+      finalize_block(program, env, mut tables, mut body, in_specification)
+    }
+    Return(value) => {
+      if mut value is Some(returned) {
+        finalize_expression(program, env, mut tables, mut returned, in_specification)
+      }
+    }
+    Quantified(binder, body, ..) => {
+      let body_in_spec = in_specification || binder is OverType(..)
+      match mut binder {
+        OverType(..) => {}
+        OverRange(pattern, start, stop, ..) => {
+          finalize_pattern(program, env, mut tables, mut pattern, in_specification)
+          finalize_expression(program, env, mut tables, mut start, in_specification)
+          finalize_expression(program, env, mut tables, mut stop, in_specification)
+        }
+        OverElements(pattern, elements) => {
+          finalize_pattern(program, env, mut tables, mut pattern, in_specification)
+          finalize_elements(program, env, mut tables, mut elements, in_specification)
+        }
+      }
+      finalize_expression(program, env, mut tables, mut body, in_specification: body_in_spec)
+    }
+    Integer(_) | Float(_) | Boolean(_) | Literal(_) | FunctionValue(..) | ValueParameter(_)
+    | Break | Continue | Todo | Unreachable | Result | Visited | CurrentTarget | MethodCost(..) => {}
+  }
+}
+
+internal fn finalize_definition(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: TypeStore,
+  tables: mut CheckTables,
+  definition: mut core.Definition,
+)
+  uses Panic, RunForever
+{
+  var zonker = Zonker.create_final(store, program.interface_table, env.bounds)
+  core.fold_types(mut zonker, mut definition)
+  for slot in mut tables.types {
+    if mut slot is Some(ty) {
+      ty = types.fold_type(mut zonker, ty)
+    }
+  }
+  for slot in mut tables.local_types {
+    if mut slot is Some(ty) {
+      ty = types.fold_type(mut zonker, ty)
+    }
+  }
+  for slot in mut tables.resolutions {
+    if mut slot is Some(res) {
+      match mut res {
+        Global(instantiation, ..) => { instantiation = types.fold_arguments(mut zonker, instantiation) }
+        TraitMethodValue(method_info) => {
+          method_info.trait_reference = types.fold_trait_reference(mut zonker, method_info.trait_reference)
+          method_info.self_type = types.fold_type(mut zonker, method_info.self_type)
+          method_info.instantiation = types.fold_arguments(mut zonker, method_info.instantiation)
+        }
+        FieldAccess(receiver_type, ..) => { receiver_type = types.fold_type(mut zonker, receiver_type) }
+        VariantValue(owner_type, ..) => { owner_type = types.fold_type(mut zonker, owner_type) }
+        TypeName(value_type) => { value_type = types.fold_type(mut zonker, value_type) }
+        LocalValue(_) | MemberConstant(_) | UnitValue | ValueParameter(_) | SpecificationValue => {}
+      }
+    }
+  }
+  let body_in_spec = env.is_proof_definition
+  match mut definition.kind {
+    Function(parameters, contract, body) => {
+      for param in mut parameters {
+        if mut param.callback_contract is Some(cb) {
+          for pre in mut cb.preconditions {
+            finalize_expression(program, env, mut tables, mut pre, in_specification: true)
+          }
+          for post in mut cb.postconditions {
+            finalize_expression(program, env, mut tables, mut post, in_specification: true)
+          }
+        }
+      }
+      for cond_use in mut contract.conditional_uses {
+        for unless_expr in mut cond_use.unless {
+          finalize_expression(program, env, mut tables, mut unless_expr, in_specification: true)
+        }
+      }
+      for pre in mut contract.preconditions {
+        finalize_expression(program, env, mut tables, mut pre.clause.value, in_specification: true)
+      }
+      for post in mut contract.postconditions {
+        finalize_expression(program, env, mut tables, mut post.clause, in_specification: true)
+      }
+      for dec in mut contract.decreases {
+        finalize_expression(program, env, mut tables, mut dec.clause, in_specification: true)
+      }
+      for cost in mut contract.costs {
+        match mut cost.clause.bound {
+          OrderOf(expr) | AtMost(expr) | Exactly(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification: true)
+        }
+      }
+      if mut body is Some(block) {
+        finalize_block(program, env, mut tables, mut block, in_specification: body_in_spec)
+      }
+    }
+    Type(invariants, potential) => {
+      for inv in mut invariants {
+        finalize_expression(program, env, mut tables, mut inv.value, in_specification: true)
+      }
+      if mut potential is Some(pot) {
+        finalize_expression(program, env, mut tables, mut pot, in_specification: true)
+      }
+    }
+    Trait(laws) => {
+      for law in mut laws {
+        for pre in mut law.preconditions {
+          finalize_expression(program, env, mut tables, mut pre, in_specification: true)
+        }
+        finalize_block(program, env, mut tables, mut law.body, in_specification: true)
+      }
+    }
+    LawProof(body, ..) => {
+      if mut body is Some(block) {
+        finalize_block(program, env, mut tables, mut block, in_specification: true)
+      }
+    }
+    Test(body) => {
+      if mut body is Some(block) {
+        finalize_block(program, env, mut tables, mut block, in_specification: false)
+      }
+    }
+    Constant(value) => {
+      if mut value is Some(expr) {
+        finalize_expression(program, env, mut tables, mut expr, in_specification: false)
+      }
+    }
+    Empty => {}
+  }
+  for (mode_id, pending_type) in tables.deferred_own_checks.copy() {
+    let zonked = types.fold_type(mut zonker, pending_type)
+    if !env.declaration.is_derived && is_plain_or_copyable_skip_own(program.interface_table, env.bounds, zonked) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.RedundantOwn(origin: mode_id, type_value: own zonked),
+      )
+    }
+  }
+  check_remaining_type_vars(store, mut tables)
+}
+
+fn check_remaining_type_vars(store: TypeStore, tables: mut CheckTables) {
+  for index in 0..store.type_slots.length() {
+    if store.type_slots[index].parent != index {
+      continue
+    }
+    let meta = store.type_slots[index].meta
+    if meta.decided_in_spec is Some(spec_origin) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.DecidedInSpecification(
+          origin: spec_origin,
+          local: meta.local,
+        ),
+      )
+    }
+    if store.type_slots[index].state is General {
+      if meta.is_lambda_parameter {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.Undetermined(
+            origin: meta.origin,
+            undetermined: inference_diagnostics.Undetermined.LambdaParameter,
+          ),
+        )
+      } else if meta.local is Some(local_origin) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.Undetermined(
+            origin: local_origin,
+            undetermined: inference_diagnostics.Undetermined.BindingType,
+          ),
+        )
+      } else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.TypesUndetermined(origin: meta.origin),
+        )
+      }
+    }
+  }
+}
