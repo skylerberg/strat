@@ -135,37 +135,97 @@ fn find_consuming_loop(
   ))))
 }
 
+fn check_range_endpoints(
+  state: mut InferenceState,
+  program: ProgramTables,
+  env: Env,
+  start_expr: syntax.Node[syntax.Expression],
+  stop_expr: syntax.Node[syntax.Expression],
+) -> Result[types.Type, Stopped]
+  uses Panic, RunForever
+{
+  let start_type = check_expression(mut state, program, env, start_expr, None)?
+  let stop_type = check_expression(mut state, program, env, stop_expr, Some(start_type.copy()))?
+  check_literal_operands(mut state.solver.unifier, program.interfaces, left: start_type, right: stop_type)
+  var int_allowed = types.integer_types()
+  mut int_allowed.push(language.BuiltinType.Integer)
+  match unify(mut state.solver.unifier, program.interfaces, left: start_type, right: stop_type) {
+    Ok(_) => Ok(own start_type)
+    Err(_) if env.is_specification()
+      && is_in_domain(state.solver.unifier, program.interfaces, start_type, int_allowed)
+      && is_in_domain(state.solver.unifier, program.interfaces, stop_type, int_allowed) => {
+      coerce_expression(
+        mut state.tables.nodes,
+        mut state.solver,
+        program.interfaces,
+        env,
+        start_expr,
+        actual: start_type,
+        expected: types.Type.Integer,
+        argument: None,
+      )
+      coerce_expression(
+        mut state.tables.nodes,
+        mut state.solver,
+        program.interfaces,
+        env,
+        stop_expr,
+        actual: stop_type,
+        expected: types.Type.Integer,
+        argument: None,
+      )
+      Ok(types.Type.Integer)
+    }
+    Err(failure) => {
+      report_mismatch(
+        mut state.solver.diagnostics,
+        state.solver.unifier,
+        program.interfaces,
+        core.Origin.Written(node_id: stop_expr.id),
+        expected: start_type,
+        actual: stop_type,
+        refused: failure.refused(),
+      )
+      Ok(own start_type)
+    }
+  }
+}
+
 fn check_loop_iterable(
   state: mut InferenceState,
   program: ProgramTables,
   env: Env,
-  written: syntax.Node[syntax.Statement],
   mode: language.Mode,
   iterable: syntax.Node[syntax.Expression],
-) -> Result[(types.Type, language.Mode), Stopped]
+) -> Result[(types.Type, language.Mode, Option[LoopElaboration]), Stopped]
   uses Panic, RunForever
 {
   if iterable.syntax is Range(start: Some(start), stop: Some(stop), is_inclusive, ..) {
-    let checked = check_expression(mut state, program, env, iterable, None)?
-    let range_type = normalize_type(state.solver.unifier, program.interfaces, value_type: checked)
-    if range_type is Declared(arguments, ..) && arguments.length() == 1 && arguments[0] is Type(element) {
-      record_node(
-        mut state.tables.nodes,
-        written.id,
-        CheckedKind.Loop(iteration: LoopElaboration.IntegerRange(start: start.id, stop: stop.id, is_inclusive)),
-      )
-      check_when_final(
-        state.solver.unifier.mode,
-        mut state.solver.final_type_checks,
-        FinalCheckKind.RangeElement(
-          owner: inference_diagnostics.RangeOwner.RangeOfLoop,
-          range_id: iterable.id,
-          element: element.copy(),
-        ),
-      )
-      return Ok((element.copy(), mode))
-    }
-    Panic.crash("Infer: a range is not of the range type")
+    let active_env = if env.binds_view { env.copy() with (binds_view: false) } else { env.copy() }
+    record_node(
+      mut state.tables.nodes,
+      iterable.id,
+      CheckedKind.Range(start: Some(start.id), stop: Some(stop.id), is_inclusive),
+    )
+    let element = check_range_endpoints(mut state, program, active_env, start, stop)?
+    let range_type = types.make_declared(names.make_well_known_id(well_known.Item.Range), [element.copy()])
+    record_expression_type(mut state.tables.types, mut state.lexical.scopes, iterable, range_type)
+    note_compiled_expression(mut state.lexical.scopes, active_env, iterable)
+    let normalized_element = normalize_type(state.solver.unifier, program.interfaces, value_type: element)
+    check_when_final(
+      state.solver.unifier.mode,
+      mut state.solver.final_type_checks,
+      FinalCheckKind.RangeElement(
+        owner: inference_diagnostics.RangeOwner.RangeOfLoop,
+        range_id: iterable.id,
+        element: normalized_element.copy(),
+      ),
+    )
+    return Ok((
+      own normalized_element,
+      mode,
+      Some(LoopElaboration.IntegerRange(start: start.id, stop: stop.id, is_inclusive)),
+    ))
   }
   let origin = core.Origin.Written(node_id: iterable.id)
   let checked_iterable = read_checked_head(mut state, program, env, value: iterable)?
@@ -181,18 +241,16 @@ fn check_loop_iterable(
     own checked_iterable
   }
   if value_type is Hole {
-    return Ok((types.Type.Hole, mode))
+    return Ok((types.Type.Hole, mode, None))
   }
   let cause = Cause.Loop(origin)
   if mode is Own || (mode is Read && !is_borrowed(state.context.resolved, state.tables, iterable)) {
     if find_consuming_loop(mut state.solver, program.interfaces, cause, origin, value_type)? is Some((element, iteration)) {
-      record_node(mut state.tables.nodes, written.id, CheckedKind.Loop(iteration: own iteration))
-      return Ok((own element, language.Mode.Own))
+      return Ok((own element, language.Mode.Own, Some(own iteration)))
     }
   }
   if !(mode is Own) && find_elements_loop(mut state.solver, program.interfaces, cause, value_type, mode)? is Some((element, iteration)) {
-    record_node(mut state.tables.nodes, written.id, CheckedKind.Loop(iteration: own iteration))
-    return Ok((own element, mode))
+    return Ok((own element, mode, Some(own iteration)))
   }
   let cursor_trait = make_fresh_trait_reference(
     mut state.solver.unifier,
@@ -200,18 +258,12 @@ fn check_loop_iterable(
     names.make_well_known_id(well_known.Item.Cursor),
   )
   if require_if_implemented(mut state.solver, program.interfaces, cause, value_type, cursor_trait)? {
-    record_node(
-      mut state.tables.nodes,
-      written.id,
-      CheckedKind.Loop(
-        iteration: LoopElaboration.Pulled(
-          next: make_trait_method(cursor_trait, well_known.Method.CursorNext, value_type),
-          cursor_method: None,
-        ),
-      ),
+    let iteration = LoopElaboration.Pulled(
+      next: make_trait_method(cursor_trait, well_known.Method.CursorNext, value_type),
+      cursor_method: None,
     )
     let element = read_trait_output_type(state.solver.unifier, program.interfaces, cursor_trait, well_known.Output.Element)
-    return Ok((own element, language.Mode.Own))
+    return Ok((own element, language.Mode.Own, Some(own iteration)))
   }
   Err(
     fail(
