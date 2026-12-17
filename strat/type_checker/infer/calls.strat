@@ -1,917 +1,2693 @@
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
 use support.language
 use support.source
 use syntax
 use type_checker.core
 use type_checker.inference_diagnostics
 use type_checker.interface
+use type_checker.intrinsic_signatures
 use type_checker.names
 use type_checker.resolve
 use type_checker.types
 
-fn check_call(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  callee: syntax.Node[syntax.Expression],
-  arguments: List[syntax.Argument],
-  expected: Option[types.Type],
-) -> Result[types.Type, Stopped]
+internal fn make_hole_expression(tables: mut CheckTables, origin: core.Origin) -> core.Expression
+  uses Panic
+  cost time O(1)
+{
+  make_expression(mut tables, origin, expression_type: types.Type.Hole, kind: core.ExpressionKind.Todo)
+}
+
+internal fn unwrap_variant_record_place_expression(
+  expression: own core.Expression,
+) -> core.Expression
+  cost time O(1)
+{
+  match own expression.kind {
+    Convert(conversion: Refine(Some(_)), value) if value.kind is Use(_) => own value
+    other => core.Expression(
+      id: expression.id,
+      origin: expression.origin,
+      expression_type: own expression.expression_type,
+      kind: own other,
+    )
+  }
+}
+
+internal fn unwrap_refined_place_expression(
+  expression: own core.Expression,
+) -> core.Expression
+  cost time O(1)
+{
+  match own expression.kind {
+    Convert(conversion: Refine(_), value) if value.kind is Use(_) => own value
+    other => core.Expression(
+      id: expression.id,
+      origin: expression.origin,
+      expression_type: own expression.expression_type,
+      kind: own other,
+    )
+  }
+}
+
+internal fn unwrap_place_for_use(
+  tables: mut CheckTables,
+  expression: own core.Expression,
+) -> core.Place
+  uses Panic
+{
+  match own expression.kind {
+    Use(place) | BorrowMut(place) => own place
+    other => core.Place.temporary(
+      expression: core.Expression(
+        id: expression.id,
+        origin: expression.origin,
+        expression_type: own expression.expression_type,
+        kind: own other,
+      ),
+    )
+  }
+}
+
+internal fn promote_var_for_view(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  queue: ObligationQueue,
+  state: BodyState,
+  origin: source.NodeId,
+  written_mode: Option[(syntax.Mode, source.NodeId)],
+  checked: core.Expression,
+  expected_type: types.Type,
+  allow_owned_local: Bool,
+  in_specification: Bool,
+)
   uses Panic, RunForever
 {
-  let head = resolve.find_head(state.context.resolved, expression: callee)
-  match callee.syntax {
-    Member(base, name) | TypeMember(base, name) if head is None => {
-      if name.syntax.text == "ensures" {
-        return check_callback_ensures(mut state, program, env, value, base, arguments)
+  if in_specification || !(written_mode is None) {
+    return
+  }
+  let Variable(expected_var_id) = expected_type else {
+    return
+  }
+  if expected_var_id >= store.type_slots.length() {
+    return
+  }
+  let var_root = mut store.find_type_root(expected_var_id)
+  let actual_head = zonk_type(store, program.interface_table, env.bounds, checked.expression_type)
+  if actual_head is Mut(_) | Variable(_) | Hole | Never || types.contains_unsolved(actual_head) {
+    return
+  }
+  let is_place = if allow_owned_local {
+    is_unowned_place_expression(state, checked)
+  } else {
+    is_borrowed_place_expression(state, checked)
+  }
+  let candidate_view: Option[types.Type] = if actual_head is View(_) {
+    Some(actual_head.copy())
+  } else if is_place && interface.is_header(program.interface_table, actual_head) {
+    Some(interface.normalize_view(program.interface_table, env.bounds, actual_head))
+  } else {
+    None
+  }
+  let Some(viewed_actual) = own candidate_view else {
+    return
+  }
+  let current_state = store.type_slots[var_root].state.copy()
+  let should_promote = match own current_state {
+    General => true
+    Resolved(prev_ty) if !(prev_ty is View(_)) => {
+      let viewed_inner = types.strip_view(viewed_actual)
+      try_unify_silent(
+        mut store,
+        program.interface_table,
+        env.bounds,
+        origin,
+        expected: prev_ty,
+        actual: viewed_inner,
+        in_specification,
+      )
+    }
+    _ => false
+  }
+  if !should_promote {
+    return
+  }
+  var view_ok = true
+  for obligation in queue.pending {
+    let subj = mut store.resolve_type_shallow(obligation.subject)
+    if subj is Variable(subj_id)
+      && subj_id < store.type_slots.length()
+      && store.find_type_root_readonly(subj_id) == var_root
+    {
+      if !has_scoped_evidence(program, env, type_value: viewed_actual, wanted: obligation.bound) {
+        view_ok = false
+        break
       }
-      return match find_static(state.context, mut state.solver, program.interfaces, value: base)? {
-        Some(StaticType(value_type)) => {
-          if value_type is Hole {
-            return recover_call(mut state, program, env, value, arguments)
+    }
+  }
+  if view_ok {
+    store.type_slots[var_root].state = TypeVarState.Resolved(value: own viewed_actual)
+  }
+}
+
+internal fn check_value_for_mode(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  written: syntax.Node[syntax.Expression],
+  expected_mode: language.Mode,
+  expected_type: types.Type,
+  recipient: inference_diagnostics.Recipient,
+) -> core.Argument
+  uses Panic, RunForever
+{
+  let in_spec = state.context.is_specification()
+  let (written_mode, inner) = strip_mode_expression(env.resolved, written)
+  match expected_mode {
+    Read => {
+      if written_mode is Some((_, mode_id)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ModeOnReadArgument(origin: mode_id, recipient: recipient.copy()),
+        )
+      }
+      let checked = {
+        let stripped_expected = types.strip_view(expected_type)
+        let is_custom_collection_literal = match inner.syntax {
+          List(_) => !types.is_well_known(well_known.Item.List, stripped_expected)
+          Map(_) => !types.is_well_known(well_known.Item.Map, stripped_expected)
+          _ => false
+        }
+        let defer_expected_for_views = !(expected_type is View(_))
+          && !types.contains_unsolved(expected_type)
+          && !is_custom_collection_literal
+          && !contains_function_or_array(stripped_expected)
+          && (has_header_view_part(program.interface_table, stripped_expected)
+            || (inner.syntax is If(..) | Match(..) | Block(_)
+              && interface.is_header(program.interface_table, stripped_expected)))
+        let arg_expected: Option[types.Type] = if defer_expected_for_views {
+          if inner.syntax is If(..) | Match(..) | Block(_) {
+            let view_expected = match stripped_expected {
+              Declared(definition, arguments) if names.is_well_known(well_known.Item.List, definition)
+                && arguments.length() == 1
+                && arguments[0] is Type(elem)
+                && interface.is_header(program.interface_table, elem) =>
+                types.make_view(
+                  types.make_declared(definition, [interface.normalize_view(program.interface_table, env.bounds, elem)]),
+                )
+              _ => interface.normalize_view(program.interface_table, env.bounds, expected_type)
+            }
+            Some(own view_expected)
+          } else {
+            None
           }
-          if callee.syntax is TypeMember(..) && value_type is Declared(definition, arguments: type_arguments, ..) {
-            return check_construction(
-              mut state,
-              program,
-              env,
-              value,
-              definition,
-              variant: Some(name.syntax.text.copy()),
-              expected: expected,
-              type_arguments: Some(type_arguments.copy()),
-              arguments: arguments,
-            )
-          }
-          let prepared = resolve_static_call(
-            mut state.solver,
-            program.declarations,
-            program.members,
-            program.interfaces,
-            value,
-            value_type,
-            name,
-            arguments,
-            expected,
-          )?
-          check_prepared_call(mut state, program, env, value, prepared, arguments)
+        } else {
+          Some(expected_type.copy())
         }
-        Some(StaticTrait(trait_definition, arguments: trait_arguments)) => {
-          let prepared = resolve_trait_call_in_full(
-            mut state.solver,
-            program.members,
-            program.interfaces,
-            value,
-            trait_definition,
-            trait_arguments,
-            name,
-          )?
-          check_prepared_call(mut state, program, env, value, prepared, arguments)
-        }
-        Some(StaticCapability(capability_definition)) => {
-          let prepared = resolve_capability_call(
-            mut state.solver,
-            program.members,
-            program.interfaces,
-            value,
-            capability_definition,
-            name,
-          )?
-          check_prepared_call(mut state, program, env, value, prepared, arguments)
-        }
-        None => check_method_call(
-          mut state,
+        check_expression(
           program,
           env,
-          value,
-          base,
-          name,
-          type_arguments: [],
-          arguments: arguments,
-          expected: expected,
+          mut store,
+          mut tables,
+          mut queue,
+          mut state,
+          written: inner,
+          expected: arg_expected,
+        )
+      }
+      let checked_type_now = mut store.resolve_type_shallow(checked.expression_type)
+      let is_pending_bytes_array = types.is_well_known(well_known.Item.List, types.strip_view(expected_type))
+        && checked_type_now is Variable(var_root)
+        && queue.pending.any(fn(obligation) {
+          names.is_well_known(well_known.Item.FixedWidthInteger, obligation.bound.trait_definition)
+            && obligation.bound.trait_arguments.length() >= 1
+            && match obligation.bound.trait_arguments[0] {
+              Type(Variable(bytes_id)) if bytes_id < store.type_slots.length() =>
+                store.find_type_root_readonly(bytes_id) == var_root
+              _ => false
+            }
+        })
+      let coerced = if is_pending_bytes_array {
+        own checked
+      } else {
+        coerce_for_read_parameter(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables,
+          own checked,
+          parameter_type: expected_type,
+          in_specification: in_spec,
+        )
+      }
+      core.Argument(mode: language.Mode.Read, value: expression_to_operand(own coerced, mode: language.Mode.Read))
+    }
+    Mut => {
+      if written_mode is None && !is_syntax_place(program, env, inner) {
+        let checked_expr = check_expression(
+          program,
+          env,
+          mut store,
+          mut tables,
+          mut queue,
+          mut state,
+          written: inner,
+          expected: Some(types.make_mut(expected_type)),
+        )
+        let expr_type = mut store.resolve_type_shallow(checked_expr.expression_type)
+        if expr_type is Mut(actual_inner) {
+          let _ = unify_types(
+            mut store,
+            program.interface_table,
+            env.bounds,
+            mut tables.diagnostics,
+            origin: inner.id,
+            context: UnifyContext.Standard,
+            expected: expected_type,
+            actual: actual_inner,
+            in_specification: in_spec,
+          )
+          let deref_origin = checked_expr.origin
+          let deref_place = core.project_place(
+            base: core.Place.temporary(own checked_expr),
+            projection: core.PlaceProjection.Deref(value_type: actual_inner.copy(), origin: deref_origin),
+          )
+          return core.Argument(mode: language.Mode.Mut, value: core.Operand.Place(own deref_place))
+        }
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.TemporaryPassedMut(origin: inner.id, recipient: recipient.copy()),
+        )
+        return core.Argument(mode: language.Mode.Mut, value: expression_to_operand(own checked_expr, mode: language.Mode.Mut))
+      }
+      let mut_origin = match written_mode {
+        Some((Mut, mode_id)) => {
+          mut tables.record_mode_keyword(expression_id: inner.id, keyword_id: mode_id)
+          Some(mode_id)
+        }
+        Some((Own, mode_id)) => {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.MissingMutArgument(origin: mode_id, recipient: recipient.copy()),
+          )
+          Some(mode_id)
+        }
+        None => {
+          if is_syntax_place(program, env, inner) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.MissingMutArgument(origin: inner.id, recipient: recipient.copy()),
+            )
+          } else {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.TemporaryPassedMut(origin: inner.id, recipient: recipient.copy()),
+            )
+          }
+          None
+        }
+      }
+      if mut_origin is Some(_) && !is_syntax_place(program, env, inner) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.TemporaryPassedMut(origin: inner.id, recipient: recipient.copy()),
+        )
+      }
+      let raw_checked = check_mutable_place_expression(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        written: inner,
+        mutation: inference_diagnostics.Mutation.PassedMut,
+      )
+      let checked = unwrap_refined_place_expression(own raw_checked)
+      let resolved_actual = mut store.resolve_type_shallow(checked.expression_type)
+      if resolved_actual is View(_) && !(mut store.resolve_type_shallow(expected_type) is View(_)) {
+        mut tables.report(inference_diagnostics.InferenceDiagnostic.ViewPassedMut(origin: inner.id))
+      } else {
+        let actual_inner = types.strip_mut(resolved_actual)
+        let _ = unify_types(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables.diagnostics,
+          origin: inner.id,
+          context: UnifyContext.Standard,
+          expected: expected_type,
+          actual: actual_inner,
+          in_specification: in_spec,
+        )
+      }
+      let final_mut = if resolved_actual is Mut(actual_inner) && !(mut store.resolve_type_shallow(expected_type) is Mut(_)) {
+        let deref_origin = checked.origin
+        let deref_place = core.project_place(
+          base: unwrap_place_for_use(mut tables, own checked),
+          projection: core.PlaceProjection.Deref(value_type: actual_inner.copy(), origin: deref_origin),
+        )
+        core.Operand.Place(own deref_place)
+      } else {
+        expression_to_operand(own checked, mode: language.Mode.Mut)
+      }
+      core.Argument(mode: language.Mode.Mut, value: own final_mut)
+    }
+    Own => {
+      let resolved_expected = mut store.resolve_type_shallow(expected_type)
+      if written_mode is Some((Mut, _)) && resolved_expected is Mut(_) | Variable(_) {
+        let checked = check_expression(
+          program,
+          env,
+          mut store,
+          mut tables,
+          mut queue,
+          mut state,
+          written,
+          expected: Some(expected_type.copy()),
+        )
+        let coerced = coerce_expression(
+          mut store,
+          program.interface_table,
+          env.bounds,
+          mut tables,
+          own checked,
+          expected: expected_type,
+          context: UnifyContext.Standard,
+          in_specification: in_spec,
+        )
+        return core.Argument(mode: language.Mode.Own, value: expression_to_operand(own coerced, mode: language.Mode.Own))
+      }
+      match written_mode {
+        Some((Mut, mode_id)) => {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.MutForOwn(origin: mode_id, recipient: recipient.copy()),
+          )
+        }
+        Some((Own, mode_id)) => {
+          if !is_syntax_place(program, env, inner) {
+            mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAPlace(origin: mode_id))
+          } else {
+            mut tables.record_mode_keyword(expression_id: inner.id, keyword_id: mode_id)
+          }
+        }
+        None => {
+          if is_syntax_place(program, env, inner) {
+            mut tables.record_place_without_keyword(node_id: inner.id, mode: language.Mode.Own)
+          }
+        }
+      }
+      let checked = check_expression(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        written: inner,
+        expected: Some(expected_type.copy()),
+      )
+      if !env.declaration.is_derived && written_mode is Some((Own, mode_id)) && is_syntax_place(program, env, inner) {
+        let declared_type = match inner.syntax {
+          ValueName(var_name) => match env.resolved.find_target(var_name) {
+            Some(Local(local_id)) => match state.find_local(local_id) {
+              Some(binding) => mut store.resolve_type_shallow(binding.value_type)
+              None => mut store.resolve_type_shallow(checked.expression_type)
+            }
+            _ => mut store.resolve_type_shallow(checked.expression_type)
+          }
+          _ => mut store.resolve_type_shallow(checked.expression_type)
+        }
+        if types.contains_unsolved(declared_type) {
+          mut tables.deferred_own_checks.push((mode_id, own declared_type))
+        } else if is_plain_or_copyable_skip_own(program.interface_table, env.bounds, declared_type) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.RedundantOwn(origin: mode_id, type_value: own declared_type),
+          )
+        }
+      }
+      promote_var_for_view(
+        program,
+        env,
+        mut store,
+        queue,
+        state,
+        origin: inner.id,
+        written_mode,
+        checked,
+        expected_type,
+        allow_owned_local: false,
+        in_specification: in_spec,
+      )
+      let coerced = coerce_expression(
+        mut store,
+        program.interface_table,
+        env.bounds,
+        mut tables,
+        own checked,
+        expected: expected_type,
+        context: UnifyContext.Standard,
+        in_specification: in_spec,
+      )
+      core.Argument(mode: language.Mode.Own, value: expression_to_operand(own coerced, mode: language.Mode.Own))
+    }
+  }
+}
+
+internal fn check_call_arguments(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  call_origin: source.NodeId,
+  parameters: List[types.ParameterInfo],
+  written_arguments: List[syntax.Argument],
+  has_receiver: Bool,
+  is_indirect: Bool,
+) -> (List[core.Argument], Bool)
+  uses Panic, RunForever
+{
+  var had_error = false
+  if written_arguments.length() != parameters.length() {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.ArgumentCount(
+        origin: call_origin,
+        has_receiver,
+        expected: parameters.length(),
+        supplied: written_arguments.length(),
+      ),
+    )
+    had_error = true
+  } else {
+    for index, written_argument in written_arguments.enumerate() {
+      let parameter = parameters[index]
+      if written_argument.label is Some(label) {
+        if is_indirect {
+          mut tables.report(inference_diagnostics.InferenceDiagnostic.LabelInIndirectCall(label: label.id))
+          had_error = true
+          break
+        } else if label.syntax.text != parameter.name {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.ArgumentLabelMismatch(
+              label: label.id,
+              written: label.syntax.text.copy(),
+              expected: parameter.name.copy(),
+              is_field: false,
+            ),
+          )
+          had_error = true
+          break
+        }
+      }
+    }
+  }
+  if had_error {
+    for param in parameters {
+      mut store.suppress_unsolved_in_type(param.type)
+    }
+    var checked_arguments: List[core.Argument] = List.with_capacity(written_arguments.length())
+    for written_argument in written_arguments {
+      let checked_arg = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: written_argument.value, expected: Some(types.Type.Hole))
+      mut store.suppress_unsolved_in_type(checked_arg.expression_type)
+      mut checked_arguments.push(core.Argument(mode: language.Mode.Read, value: expression_to_operand(own checked_arg, mode: language.Mode.Read)))
+    }
+    return (own checked_arguments, true)
+  }
+  var checked_arguments: List[core.Argument] = List.with_capacity(written_arguments.length())
+  for index, written_argument in written_arguments.enumerate() {
+    let parameter = parameters[index]
+    let recipient = if is_indirect {
+      inference_diagnostics.Recipient.FunctionValue
+    } else {
+      inference_diagnostics.Recipient.NamedParameter(name: parameter.name.copy())
+    }
+    mut checked_arguments.push(
+      check_value_for_mode(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        written: written_argument.value,
+        expected_mode: parameter.mode,
+        expected_type: parameter.type,
+        recipient,
+      ),
+    )
+  }
+  (own checked_arguments, false)
+}
+
+internal fn check_mutable_place_expression(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  written: syntax.Node[syntax.Expression],
+  mutation: inference_diagnostics.Mutation,
+) -> core.Expression
+  uses Panic, RunForever
+{
+  if written.syntax is Parenthesized(inner) {
+    return check_mutable_place_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner, mutation)
+  }
+  if written.syntax is Member(base, name) && env.resolved.find_target(name) is None {
+    let checked_base_expr = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: base, expected: None)
+    let peek_base_type = mut store.resolve_type_shallow(checked_base_expr.expression_type)
+    let is_target_proof_field = match lookup_field_on_type(
+      program,
+      env,
+      mut store,
+      mut tables,
+      origin: name.id,
+      base_type: peek_base_type,
+      field_name: name.syntax.text,
+      in_specification: true,
+    ) {
+      Some(info) => info.is_proof
+      None => false
+    }
+    let checked_base = if is_target_proof_field {
+      let base_place_check = unwrap_place_for_use(mut tables, checked_base_expr.copy())
+      let _ = check_place_mutable(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut state,
+        place: base_place_check,
+        origin: base.id,
+        mutation,
+        is_proof_field_ok: true,
+      )
+      own checked_base_expr
+    } else {
+      check_mutable_place_expression(program, env, mut store, mut tables, mut queue, mut state, written: base, mutation)
+    }
+    let base_type = mut store.resolve_type_shallow(checked_base.expression_type)
+    let origin = core.Origin.Written(node_id: written.id)
+    if base_type is Hole {
+      return make_hole_expression(mut tables, origin)
+    }
+    let Some(field_info) = lookup_field_on_type(
+      program,
+      env,
+      mut store,
+      mut tables,
+      origin: name.id,
+      base_type,
+      field_name: name.syntax.text,
+      in_specification: state.context.is_specification(),
+    ) else {
+      return make_hole_expression(mut tables, origin)
+    }
+    let base_place = unwrap_place_for_use(mut tables, own checked_base)
+    let projected = if base_type is Mut(_) {
+      let derefed = core.project_place(
+        own base_place,
+        core.PlaceProjection.Deref(value_type: types.strip_mut(base_type).copy(), origin),
+      )
+      core.project_place(
+        own derefed,
+        core.PlaceProjection.Field(field: field_info.field, value_type: field_info.field_type.copy(), origin),
+      )
+    } else {
+      core.project_place(
+        own base_place,
+        core.PlaceProjection.Field(field: field_info.field, value_type: field_info.field_type.copy(), origin),
+      )
+    }
+    if !check_place_mutable(
+      program,
+      env,
+      mut store,
+      mut tables,
+      mut state,
+      place: projected,
+      origin: written.id,
+      mutation,
+      is_proof_field_ok: field_info.is_proof,
+    ) {
+      return make_hole_expression(mut tables, origin)
+    }
+    mut tables.record_resolution(
+      written.id,
+      Resolution.FieldAccess(receiver_type: own field_info.receiver_type, field: field_info.field, is_proof: field_info.is_proof),
+    )
+    mut tables.record_type(written.id, field_info.field_type)
+    return make_expression(mut tables, origin, expression_type: own field_info.field_type, kind: core.ExpressionKind.Use(own projected))
+  }
+  if written.syntax is Bracket(base, items)
+    && env.resolved.find_bracket(written) is Some(Index | MethodBracket)
+    && items.length() == 1
+    && items[0] is Item(index_expr)
+    && !(index_expr.syntax is Range(..))
+  {
+    let checked_base = check_mutable_place_expression(program, env, mut store, mut tables, mut queue, mut state, written: base, mutation)
+    let resolved_base = mut store.resolve_type_shallow(checked_base.expression_type)
+    if resolved_base is Hole {
+      let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: index_expr, expected: None)
+      return make_hole_expression(mut tables, core.Origin.Written(node_id: written.id))
+    }
+    let stripped_base = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(resolved_base))
+    if !types.is_well_known(well_known.Item.List, stripped_base)
+      && !(stripped_base is Array(..) | Storage(_))
+      && !(stripped_base is Hole | Never | Variable(_))
+    {
+      let index_mut_trait = names.make_well_known_id(well_known.Item.IndexMut)
+      let open_index_mut = interface.make_open_trait_reference(program.interface_table, index_mut_trait)
+      match find_scoped_evidence(program, env, mut tables, type_value: stripped_base, wanted: open_index_mut, checks_conditions: false) {
+        Some(evidence) => {
+          let resolved_trait = interface.resolve_trait_from_evidence(
+            program.interface_table,
+            env.bounds,
+            stripped_base,
+            open_index_mut,
+            evidence,
+          )
+          mut queue.push(
+            TraitObligation(
+              origin: written.id,
+              subject: stripped_base.copy(),
+              bound: resolved_trait.copy(),
+              kind: ObligationKind.IndexMut(mutation),
+              in_specification: state.context.is_specification(),
+            ),
+          )
+          let key_type = match resolved_trait.trait_arguments.get(0) {
+            Some(Type(ty)) => ty.copy()
+            _ => types.Type.Hole
+          }
+          let output_type = match resolved_trait.trait_arguments.get(1) {
+            Some(Type(ty)) => ty.copy()
+            _ => types.Type.Hole
+          }
+          let checked_key = check_expression(
+            program,
+            env,
+            mut store,
+            mut tables,
+            mut queue,
+            mut state,
+            written: index_expr,
+            expected: Some(key_type.copy()),
+          )
+          let coerced_key = coerce_for_read_parameter(
+            mut store,
+            program.interface_table,
+            env.bounds,
+            mut tables,
+            own checked_key,
+            parameter_type: key_type,
+            in_specification: state.context.is_specification(),
+          )
+          let at_mut_method = names.make_well_known_method_id(well_known.Method.IndexMutAtMut)
+          let uses = resolve_trait_method_uses(
+            program.interface_table,
+            program.member_table,
+            stripped_base,
+            resolved_trait,
+            at_mut_method,
+            instantiation: [],
+            evidence,
+          )
+          let call_origin = core.Origin.Written(node_id: written.id)
+          let mut_result_type = types.make_mut(output_type)
+          let call_expr = make_expression(
+            mut tables,
+            call_origin,
+            expression_type: mut_result_type.copy(),
+            kind: core.ExpressionKind.Call(
+              callee: core.Callee(
+                target: core.Target.TraitMethod(
+                  trait: own resolved_trait,
+                  method: at_mut_method,
+                  self_type: stripped_base.copy(),
+                  instantiation: [],
+                  own evidence,
+                ),
+                own uses,
+              ),
+              arguments: [
+                core.Argument(mode: language.Mode.Mut, value: expression_to_operand(own checked_base, mode: language.Mode.Mut)),
+                core.Argument(mode: language.Mode.Read, value: expression_to_operand(own coerced_key, mode: language.Mode.Read)),
+              ],
+              viewed_arguments: [core.ViewedArgument(position: 0, extends_value: true)],
+            ),
+          )
+          let deref_place = core.project_place(
+            base: core.Place.temporary(own call_expr),
+            projection: core.PlaceProjection.Deref(value_type: output_type.copy(), origin: call_origin),
+          )
+          mut tables.record_type(written.id, output_type)
+          return make_expression(
+            mut tables,
+            call_origin,
+            expression_type: own output_type,
+            kind: core.ExpressionKind.Use(place: own deref_place),
+          )
+        }
+        _ => {
+          let index_trait = names.make_well_known_id(well_known.Item.Index)
+          let open_index = interface.make_open_trait_reference(program.interface_table, index_trait)
+          if interface.find_evidence(program.interface_table, env.bounds, type_value: stripped_base, wanted: open_index) is Some(_) {
+            let assign_trait = names.make_well_known_id(well_known.Item.IndexAssign)
+            let open_assign = interface.make_open_trait_reference(program.interface_table, assign_trait)
+            let assigns = interface.find_evidence(program.interface_table, env.bounds, type_value: stripped_base, wanted: open_assign) is Some(_)
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.IndexNotMutable(
+                origin: written.id,
+                mutation,
+                self_type: stripped_base.copy(),
+                assigns,
+              ),
+            )
+            let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: index_expr, expected: None)
+            return make_hole_expression(mut tables, core.Origin.Written(node_id: written.id))
+          }
+        }
+      }
+    }
+  }
+  let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written, expected: None)
+  let checked_place = unwrap_place_for_use(mut tables, checked.copy())
+  if !check_place_mutable(
+    program,
+    env,
+    mut store,
+    mut tables,
+    mut state,
+    place: checked_place,
+    origin: written.id,
+    mutation,
+    is_proof_field_ok: false,
+  ) {
+    return make_hole_expression(mut tables, checked.origin)
+  }
+  checked
+}
+
+internal fn check_direct_signature_call(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  call_id: source.NodeId,
+  target_kind: own DirectCallKind,
+  signature: types.Signature,
+  explicit_type_args: Option[List[syntax.BracketItem]],
+  written_arguments: List[syntax.Argument],
+  receiver_arg: own Option[(core.Argument, types.Type, types.Substitution)],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: call_id)
+  let in_spec = state.context.is_specification()
+  let (owner_sub_base, method_generics) = match target_kind {
+    TraitCall(trait_reference: trait_ref, self_type, ..) => {
+      let own_generics = signature.generics.filter(fn(generic) {
+        generic.generic.owner != trait_ref.trait_definition
+      })
+      let trait_interface = interface.read_trait_interface(program.interface_table, trait_ref.trait_definition)
+      let trait_sub = types.make_trait_substitution(trait_interface.trait_generics, self_type, trait_ref)
+      (own trait_sub, own own_generics)
+    }
+    _ => match receiver_arg {
+      Some((_, _, owner_sub)) => {
+        let unbound = signature.generics.filter(fn(generic) {
+          types.find_argument(generic.generic, owner_sub) is None
+        })
+        (owner_sub.copy(), own unbound)
+      }
+      None => (types.Substitution.default(), signature.generics.copy())
+    }
+  }
+  let explicit_args = match explicit_type_args {
+    Some(items) => elaborate_bracket_arguments(
+      program,
+      env,
+      mut tables,
+      origin: call_id,
+      generics: method_generics,
+      items,
+      type_definition: None,
+      trait_reference: None,
+    )
+    None => None
+  }
+  let (inst_sub, inst_args) = instantiate_generics_with_base(
+    mut store,
+    mut queue,
+    base_substitution: owner_sub_base,
+    generics: method_generics,
+    explicit_arguments: explicit_args,
+    origin: call_id,
+    of_type: None,
+    in_specification: in_spec,
+  )
+  let full_sub = types.combine_substitutions(inst_sub, right: owner_sub_base)
+  for generic in signature.generics {
+    if types.find_argument(generic.generic, owner_sub_base) is Some(Type(subject_type)) {
+      if generic.kind is TypeGeneric(declared_bounds) {
+        for bound in declared_bounds {
+          mut queue.push_bound(
+            origin: call_id,
+            subject: subject_type,
+            bound: types.substitute_trait(full_sub, bound),
+            of_type: None,
+            in_specification: in_spec,
+          )
+        }
+      }
+    }
+  }
+  let instantiated_sig = types.substitute_signature(full_sub, signature)
+  var all_args: List[core.Argument] = []
+  var all_params: List[types.FunctionParameter] = []
+  var has_receiver = false
+  match own receiver_arg {
+    Some((rec_arg, _, _)) => {
+      has_receiver = true
+      if instantiated_sig.receiver is Some(rec_param) {
+        mut all_params.push(rec_param.copy())
+      }
+      mut all_args.push(own rec_arg)
+    }
+    None => {
+      if instantiated_sig.receiver is Some(rec_param) {
+        mut all_params.push(rec_param.copy())
+      }
+    }
+  }
+  var expected_params: List[types.ParameterInfo] = []
+  if !has_receiver {
+    if instantiated_sig.receiver is Some(rec_param) {
+      mut expected_params.push(
+        types.ParameterInfo(name: "self", mode: rec_param.mode, type: rec_param.type.copy()),
+      )
+    }
+  }
+  for param in instantiated_sig.parameters {
+    mut all_params.push(types.FunctionParameter(mode: param.mode, type: param.type.copy()))
+    mut expected_params.push(param.copy())
+  }
+  let checked_rest, args_failed = check_call_arguments(
+    program,
+    env,
+    mut store,
+    mut tables,
+    mut queue,
+    mut state,
+    call_origin: call_id,
+    parameters: expected_params,
+    written_arguments,
+    has_receiver,
+    is_indirect: false,
+  )
+  if args_failed {
+    mut store.suppress_unsolved_in_type(instantiated_sig.output)
+    return make_hole_expression(mut tables, origin)
+  }
+  if !in_spec {
+    let proof_call: Option[(names.DefinitionId, inference_diagnostics.ProofOnlyCall)] = match target_kind {
+      FunctionCall(callee) => if program.declaration_table.read_declaration(callee).kind is Theorem {
+        Some((callee, inference_diagnostics.ProofOnlyCall.TheoremCall))
+      } else if signature.is_proof_only {
+        Some((callee, inference_diagnostics.ProofOnlyCall.ProofFunctionCall))
+      } else {
+        None
+      }
+      TraitCall(method: callee, ..) if signature.is_proof_only =>
+        Some((callee, inference_diagnostics.ProofOnlyCall.ProofFunctionCall))
+      _ => None
+    }
+    if own proof_call is Some((callee, call)) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.ProofOnlyCallInCode(origin: call_id, callee, call),
+      )
+      mut store.suppress_unsolved_in_type(instantiated_sig.output)
+      return make_hole_expression(mut tables, origin)
+    }
+  }
+  mut all_args.append(own checked_rest)
+  let output_type = zonk_type(store, program.interface_table, env.bounds, instantiated_sig.output)
+  let viewed_arguments = compute_viewed_arguments(
+    program.interface_table,
+    env.bounds,
+    return_type: output_type,
+    parameters: all_params,
+    views_clause: instantiated_sig.views,
+  )
+  let (core_target, uses_set): (core.Target[core.Operand], types.CapabilitySet) = match own target_kind {
+    FunctionCall(callee_id) => {
+      mut tables.record_callee(call_id, callee_id)
+      let full_instantiation = if has_receiver {
+        types.list_bound_arguments(signature.generics, full_sub)
+      } else {
+        own inst_args
+      }
+      (core.Target.Function(callee: callee_id, instantiation: own full_instantiation), instantiated_sig.uses.copy())
+    }
+    TraitCall(trait_reference: trait_ref, method: method_id, self_type, evidence) => {
+      mut tables.record_callee(call_id, method_id)
+      let resolved_uses = if evidence is Bound {
+        instantiated_sig.uses.copy()
+      } else {
+        resolve_trait_method_uses(
+          program.interface_table,
+          program.member_table,
+          self_type,
+          trait_ref,
+          method_id,
+          instantiation: inst_args,
+          evidence,
+        )
+      }
+      (
+        core.Target.TraitMethod(
+          trait: own trait_ref,
+          method: method_id,
+          self_type: own self_type,
+          instantiation: own inst_args,
+          own evidence,
+        ),
+        own resolved_uses,
+      )
+    }
+    CapabilityCall(capability: capability_id, method: method_id) => {
+      mut tables.record_callee(call_id, method_id)
+      let cap_use = types.make_capability_set([types.make_capability(capability_id)])
+      let combined_uses = types.union_capabilities(instantiated_sig.uses.copy(), right: cap_use)
+      (
+        core.Target.CapabilityMethod(
+          capability: capability_id,
+          method: method_id,
+          instantiation: own inst_args,
+        ),
+        own combined_uses,
+      )
+    }
+    IntrinsicCall(operation) => {
+      (core.Target.Intrinsic(operation, type_arguments: own inst_args), instantiated_sig.uses.copy())
+    }
+  }
+  mut tables.record_type(call_id, output_type)
+  let call_expr = make_expression(
+    mut tables,
+    origin,
+    expression_type: output_type.copy(),
+    kind: core.ExpressionKind.Call(
+      callee: core.Callee(target: own core_target, uses: own uses_set),
+      arguments: own all_args,
+      own viewed_arguments,
+    ),
+  )
+  if signature.variant_fact is Some(ResultVariant(variant_name))
+    && extract_single_variant_narrowing(program.interface_table, output_type, variant_name) is Some(narrowed)
+  {
+    let variant_idx: Option[types.VariantIndex] = match find_variant_of_sum(program.interface_table, types.strip_wrappers(narrowed)) {
+      Some((_, _, refinement, _)) => Some(refinement.variant)
+      None => None
+    }
+    mut tables.record_type(call_id, narrowed)
+    return make_refine_expression(program.interface_table, mut tables, origin, target_type: narrowed, variant: variant_idx, expr: own call_expr)
+  }
+  call_expr
+}
+
+internal type DirectCallKind =
+  | FunctionCall(callee: names.DefinitionId)
+  | TraitCall(
+      trait_reference: types.TraitReference,
+      method: names.DefinitionId,
+      self_type: types.Type,
+      evidence: types.Evidence,
+    )
+  | CapabilityCall(capability: names.DefinitionId, method: names.DefinitionId)
+  | IntrinsicCall(operation: intrinsic.Operation)
+
+internal fn check_record_construction(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  origin_id: source.NodeId,
+  type_definition: names.DefinitionId,
+  explicit_type_args: Option[List[syntax.BracketItem]],
+  written_arguments: List[syntax.Argument],
+  expected_type: Option[types.Type],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: origin_id)
+  let in_spec = state.context.is_specification()
+  let Some(type_interface) = interface.find_type_interface(program.interface_table, type_definition) else {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.NotARecordConstruction(
+        origin: origin_id,
+        type_value: types.make_declared(type_definition, []),
+      ),
+    )
+    return make_hole_expression(mut tables, origin)
+  }
+  let explicit_args = match explicit_type_args {
+    Some(items) => elaborate_bracket_arguments(
+      program,
+      env,
+      mut tables,
+      origin: origin_id,
+      generics: type_interface.type_generics,
+      items,
+      type_definition: Some(type_definition),
+      trait_reference: None,
+    )
+    None => None
+  }
+  let (substitution, type_args) = instantiate_generics(
+    mut store,
+    mut queue,
+    generics: type_interface.type_generics,
+    explicit_arguments: explicit_args,
+    origin: origin_id,
+    of_type: Some(types.Type.Declared(definition: type_definition, arguments: types.list_generic_arguments(type_interface.type_generics))),
+    in_specification: in_spec,
+  )
+  let constructed_type = types.Type.Declared(definition: type_definition, arguments: type_args.copy())
+  if expected_type is Some(target) {
+    let stripped_target = types.strip_view(mut store.resolve_type_shallow(target))
+    if stripped_target is Declared(definition: target_def, ..) && target_def == type_definition {
+      let _ = try_unify_silent(mut store, program.interface_table, env.bounds, origin: origin_id, expected: stripped_target, actual: constructed_type, in_specification: in_spec)
+    }
+  }
+  if type_interface.is_opaque
+    && program.declaration_table.locate_package(type_definition) != env.declaration.module_path.package
+  {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.OpaqueConstruction(origin: origin_id, type_value: constructed_type.copy()),
+    )
+    return make_hole_expression(mut tables, origin)
+  }
+  let Record(fields, kind) = type_interface.shape else {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.NotARecordConstruction(origin: origin_id, type_value: constructed_type.copy()),
+    )
+    return make_hole_expression(mut tables, origin)
+  }
+  let is_view_construction = match expected_type {
+    Some(target) => {
+      let resolved_target = mut store.resolve_type_shallow(target)
+      resolved_target is View(_) && interface.classify_view_by_value(type_interface) is Some(_)
+    }
+    None => false
+  }
+  let instantiated_fields = fields.map(fn(field) {
+    let base_field_type = types.substitute(substitution, field.type)
+    let final_field_type = if is_view_construction {
+      interface.normalize_view(program.interface_table, env.bounds, base_field_type)
+    } else {
+      own base_field_type
+    }
+    types.Field(
+      field_name: field.field_name.copy(),
+      type: own final_field_type,
+      is_proof: field.is_proof,
+    )
+  })
+  let runtime_variant = match kind {
+    VariantRecord(refinement) => Some(refinement.variant)
+    Plain | Tuple => None
+  }
+  let field_values = check_constructed_fields(
+    program,
+    env,
+    mut store,
+    mut tables,
+    mut queue,
+    mut state,
+    origin_id,
+    owner: inference_diagnostics.Owner.TypeNamed(type_value: constructed_type.copy()),
+    is_tuple_type: kind is Tuple,
+    declared_fields: instantiated_fields,
+    written_arguments,
+  )
+  let result_type = if is_view_construction {
+    types.make_view(constructed_type)
+  } else {
+    own constructed_type
+  }
+  mut tables.record_type(origin_id, result_type)
+  make_expression(
+    mut tables,
+    origin,
+    expression_type: own result_type,
+    kind: core.ExpressionKind.Construct(variant: None, fields: own field_values, runtime_variant),
+  )
+}
+
+internal fn check_variant_construction(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  origin_id: source.NodeId,
+  sum_definition: names.DefinitionId,
+  variant_name: String,
+  explicit_type_args: Option[List[syntax.BracketItem]],
+  written_arguments: Option[List[syntax.Argument]],
+  expected_type: Option[types.Type],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: origin_id)
+  let in_spec = state.context.is_specification()
+  let Some(type_interface) = interface.find_type_interface(program.interface_table, sum_definition) else {
+    return make_hole_expression(mut tables, origin)
+  }
+  let explicit_args = match explicit_type_args {
+    Some(items) => elaborate_bracket_arguments(
+      program,
+      env,
+      mut tables,
+      origin: origin_id,
+      generics: type_interface.type_generics,
+      items,
+      type_definition: Some(sum_definition),
+      trait_reference: None,
+    )
+    None => None
+  }
+  let (substitution, type_args) = instantiate_generics(
+    mut store,
+    mut queue,
+    generics: type_interface.type_generics,
+    explicit_arguments: explicit_args,
+    origin: origin_id,
+    of_type: Some(types.Type.Declared(definition: sum_definition, arguments: types.list_generic_arguments(type_interface.type_generics))),
+    in_specification: in_spec,
+  )
+  let sum_type = types.Type.Declared(definition: sum_definition, arguments: type_args.copy())
+  if type_interface.is_opaque
+    && program.declaration_table.locate_package(sum_definition) != env.declaration.module_path.package
+  {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.OpaqueConstruction(origin: origin_id, type_value: sum_type.copy()),
+    )
+    return make_hole_expression(mut tables, origin)
+  }
+  let Sum(variants) = type_interface.shape else {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.NoVariants(origin: origin_id, type_value: sum_type.copy()),
+    )
+    return make_hole_expression(mut tables, origin)
+  }
+  var matched: Option[(UInt64, types.Variant)] = None
+  for idx, variant in variants.enumerate() {
+    if variant.variant_name == variant_name {
+      matched = Some((idx, variant.copy()))
+      break
+    }
+  }
+  let Some((variant_idx, variant_info)) = own matched else {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.UnknownVariant(origin: origin_id, type_value: sum_type.copy(), variant: variant_name.copy()),
+    )
+    return make_hole_expression(mut tables, origin)
+  }
+  let variant_index = types.VariantIndex(variant_idx)
+  let wants_variant_record = match expected_type {
+    Some(target) => {
+      let stripped = types.strip_view(mut store.resolve_type_shallow(target))
+      match stripped {
+        Declared(definition: target_def, arguments: target_args) if target_def == variant_info.definition => {
+          let _ = try_unify_silent(
+            mut store,
+            program.interface_table,
+            env.bounds,
+            origin: origin_id,
+            expected: types.Type.Declared(definition: sum_definition, arguments: target_args.copy()),
+            actual: sum_type,
+            in_specification: in_spec,
+          )
+          true
+        }
+        Declared(definition: target_def, ..) if target_def == sum_definition => {
+          let _ = try_unify_silent(mut store, program.interface_table, env.bounds, origin: origin_id, expected: stripped, actual: sum_type, in_specification: in_spec)
+          false
+        }
+        VariantUnion(definition: target_def, arguments: target_args, ..) if target_def == sum_definition => {
+          let _ = try_unify_silent(
+            mut store,
+            program.interface_table,
+            env.bounds,
+            origin: origin_id,
+            expected: types.Type.Declared(definition: sum_definition, arguments: target_args.copy()),
+            actual: sum_type,
+            in_specification: in_spec,
+          )
+          false
+        }
+        _ => false
+      }
+    }
+    None => false
+  }
+  let field_values = match variant_info.fields, written_arguments {
+    None, None => []
+    None, Some(args) => {
+      if !args.is_empty() {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.VariantWithoutFields(origin: origin_id, variant: variant_name.copy()),
+        )
+      }
+      []
+    }
+    Some(fields), None => {
+      let runtime_field_count = fields.filter(fn(field) { !field.is_proof }).length()
+      if runtime_field_count == 1
+        && expected_type is Some(target)
+        && types.strip_view(mut store.resolve_type_shallow(target)) is Function(_)
+      {
+        let instantiated = fields.map(fn(field) {
+          types.Field(
+            field_name: field.field_name.copy(),
+            type: types.substitute(substitution, field.type),
+            is_proof: field.is_proof,
+          )
+        })
+        var fn_params: List[types.FunctionParameter] = List.with_capacity(instantiated.length())
+        var param_patterns: List[core.Pattern] = List.with_capacity(instantiated.length())
+        var field_exprs: List[core.FieldValue] = List.with_capacity(instantiated.length())
+        for idx, field in instantiated.enumerate() {
+          if !field.is_proof {
+            let param_mode = if types.is_mut(field.type) {
+              language.Mode.Mut
+            } else if types.is_view(field.type) {
+              language.Mode.Read
+            } else {
+              language.Mode.Own
+            }
+            mut fn_params.push(types.FunctionParameter(mode: param_mode, type: field.type.copy()))
+            let local = mut tables.allocate_synthetic_local()
+            mut param_patterns.push(
+              core.Pattern(
+                origin,
+                pattern_type: field.type.copy(),
+                kind: core.PatternKind.Bind(local: local.copy(), is_var: false, mode: param_mode, is_proof: false),
+              ),
+            )
+            let place = core.Place.local(local: own local, value_type: field.type.copy(), origin)
+            mut field_exprs.push(
+              core.FieldValue(
+                field: types.FieldIndex(idx),
+                value: make_expression(mut tables, origin, expression_type: field.type.copy(), kind: core.ExpressionKind.Use(own place)),
+                is_proof: false,
+              ),
+            )
+          }
+        }
+        let construct_expr = make_expression(
+          mut tables,
+          origin,
+          expression_type: sum_type.copy(),
+          kind: core.ExpressionKind.Construct(variant: Some(variant_index), fields: own field_exprs, runtime_variant: None),
+        )
+        let fn_type = types.Type.Function(
+          types.FunctionType(
+            parameters: own fn_params,
+            return_type: sum_type.copy(),
+            uses: types.no_capabilities(),
+            costs: [],
+            modifies: [],
+            views: None,
+            may_modify_captures: false,
+          ),
+        )
+        mut tables.record_type(origin_id, fn_type)
+        return make_expression(
+          mut tables,
+          origin,
+          expression_type: own fn_type,
+          kind: core.ExpressionKind.Lambda(
+            parameters: own param_patterns,
+            captures: [],
+            body: core.Block(statements: [], value: Some(own construct_expr)),
+          ),
+        )
+      }
+      let names_list = fields.map(fn(field) { field.field_name.copy() })
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.VariantWithFieldsAsFunction(
+          origin: origin_id,
+          variant: variant_name.copy(),
+          fields: own names_list,
+        ),
+      )
+      return make_hole_expression(mut tables, origin)
+    }
+    Some(fields), Some(args) => {
+      let instantiated = fields.map(fn(field) {
+        types.Field(
+          field_name: field.field_name.copy(),
+          type: types.substitute(substitution, field.type),
+          is_proof: field.is_proof,
+        )
+      })
+      check_constructed_fields(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        origin_id,
+        owner: inference_diagnostics.Owner.VariantName(name: variant_name.copy()),
+        is_tuple_type: false,
+        declared_fields: instantiated,
+        written_arguments: args,
+      )
+    }
+  }
+  let (result_type, core_variant, runtime_variant) = if wants_variant_record {
+    (
+      types.Type.Declared(definition: variant_info.definition, arguments: own type_args),
+      None,
+      Some(variant_index),
+    )
+  } else {
+    (own sum_type, Some(variant_index), None)
+  }
+  mut tables.record_type(origin_id, result_type)
+  mut tables.record_resolution(origin_id, Resolution.VariantValue(owner_type: result_type.copy(), variant: variant_index))
+  make_expression(
+    mut tables,
+    origin,
+    expression_type: own result_type,
+    kind: core.ExpressionKind.Construct(variant: core_variant, fields: own field_values, runtime_variant),
+  )
+}
+
+fn check_constructed_fields(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  origin_id: source.NodeId,
+  owner: inference_diagnostics.Owner,
+  is_tuple_type: Bool,
+  declared_fields: List[types.Field],
+  written_arguments: List[syntax.Argument],
+) -> List[core.FieldValue]
+  uses Panic, RunForever
+{
+  if is_tuple_type {
+    if written_arguments.length() < declared_fields.length() {
+      for missing_index in written_arguments.length()..declared_fields.length() {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.MissingField(
+            origin: origin_id,
+            field: declared_fields[missing_index].field_name.copy(),
+          ),
+        )
+      }
+    } else if written_arguments.length() > declared_fields.length() {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.FieldCount(
+          origin: origin_id,
+          owner: owner.copy(),
+          expected: declared_fields.length(),
+          supplied: written_arguments.length(),
+        ),
+      )
+    }
+    var values: List[core.FieldValue] = List.with_capacity(written_arguments.length())
+    var reported_label_mismatch = false
+    for index, argument in written_arguments.enumerate() {
+      if index >= declared_fields.length() {
+        let checked_extra = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: argument.value, expected: Some(types.Type.Hole))
+        mut store.suppress_unsolved_in_type(checked_extra.expression_type)
+        continue
+      }
+      let field = declared_fields[index]
+      if !reported_label_mismatch && argument.label is Some(label) && label.syntax.text != field.field_name {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ArgumentLabelMismatch(
+            label: label.id,
+            written: label.syntax.text.copy(),
+            expected: field.field_name.copy(),
+            is_field: true,
+          ),
+        )
+        reported_label_mismatch = true
+      }
+      let saved_context = state.context
+      if field.is_proof && !state.context.is_specification() {
+        state.context = ContextMode.Specification(restriction: inference_diagnostics.Restriction.Specification)
+      }
+      let checked = check_field_argument_value(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        written: argument.value,
+        field,
+      )
+      state.context = saved_context
+      mut values.push(core.FieldValue(field: types.FieldIndex(index), value: own checked, is_proof: field.is_proof))
+    }
+    return values
+  }
+  if declared_fields.length() == 1 && written_arguments.length() > 1 {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.FieldCount(
+        origin: origin_id,
+        owner: owner.copy(),
+        expected: 1,
+        supplied: written_arguments.length(),
+      ),
+    )
+    for argument in written_arguments {
+      let checked_arg = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: argument.value, expected: Some(types.Type.Hole))
+      mut store.suppress_unsolved_in_type(checked_arg.expression_type)
+    }
+    return []
+  }
+  var values: List[core.FieldValue] = List.with_capacity(written_arguments.length())
+  var assigned: Set[UInt64] = Set.with_capacity(declared_fields.length())
+  var had_field_error = false
+  let single_field = declared_fields.length() == 1
+  for argument in written_arguments {
+    let matched: Option[(UInt64, types.Field)] = match argument.label {
+      Some(label) => {
+        var located: Option[(UInt64, types.Field)] = None
+        for idx, field in declared_fields.enumerate() {
+          if field.field_name == label.syntax.text {
+            located = Some((idx, field.copy()))
+            break
+          }
+        }
+        if located is None {
+          had_field_error = true
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.UnknownFieldLabel(
+              label: label.id,
+              written: label.syntax.text.copy(),
+              owner: owner.copy(),
+            ),
+          )
+        }
+        own located
+      }
+      None => {
+        let (_, inner_expr) = strip_mode_expression(env.resolved, argument.value)
+        let bare_name: Option[String] = match inner_expr.syntax {
+          ValueName(name) => Some(name.syntax.text.copy())
+          _ => None
+        }
+        var located: Option[(UInt64, types.Field)] = None
+        if bare_name is Some(name_text) {
+          for idx, field in declared_fields.enumerate() {
+            if field.field_name == name_text {
+              located = Some((idx, field.copy()))
+              break
+            }
+          }
+        }
+        if located is None && single_field && written_arguments.length() == 1 {
+          located = Some((0, declared_fields[0].copy()))
+        }
+        if located is None {
+          had_field_error = true
+          let field_names = declared_fields.map(fn(field) { field.field_name.copy() })
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.BareValue(
+              argument: argument.value.id,
+              owner: inference_diagnostics.BareOwner.ConstructionOwner(owner: owner.copy()),
+              fields: own field_names,
+            ),
+          )
+        }
+        own located
+      }
+    }
+    match own matched {
+      Some((idx, field)) => {
+        if !mut assigned.insert_new(idx) {
+          let dup_origin = match argument.label {
+            Some(label) => label.id
+            None => argument.value.id
+          }
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.RepeatedField(origin: dup_origin, name: field.field_name.copy()),
+          )
+        }
+        let saved_context = state.context
+        if field.is_proof && !state.context.is_specification() {
+          state.context = ContextMode.Specification(restriction: inference_diagnostics.Restriction.Specification)
+        }
+        let checked = check_field_argument_value(
+          program,
+          env,
+          mut store,
+          mut tables,
+          mut queue,
+          mut state,
+          written: argument.value,
+          field,
+        )
+        state.context = saved_context
+        mut values.push(core.FieldValue(field: types.FieldIndex(idx), value: own checked, is_proof: field.is_proof))
+      }
+      None => {
+        let checked_err = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: argument.value, expected: Some(types.Type.Hole))
+        mut store.suppress_unsolved_in_type(checked_err.expression_type)
+      }
+    }
+  }
+  if !had_field_error {
+    for idx, field in declared_fields.enumerate() {
+      if !assigned.contains(idx) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.MissingField(origin: origin_id, field: field.field_name.copy()),
         )
       }
     }
-    Bracket(base: bracket_base, items) if state.context.resolved.find_bracket(callee) is Some(MethodBracket)
-      && bracket_base.syntax is Member(base, name) | TypeMember(base, name) =>
-      return check_method_call(mut state, program, env, value, base, name, items, arguments, expected)
-    _ => {}
   }
-  match head {
-    Some(resolution) => check_named_call(mut state, program, env, value, callee, resolution, arguments, expected)
-    None => check_function_value_call(mut state, program, env, value, callee, arguments)
-  }
+  values
 }
 
-fn check_named_call(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  callee: syntax.Node[syntax.Expression],
-  resolution: resolve.Head,
-  arguments: List[syntax.Argument],
-  expected: Option[types.Type],
-) -> Result[types.Type, Stopped]
+fn check_field_argument_value(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  written: syntax.Node[syntax.Expression],
+  field: types.Field,
+) -> core.Expression
   uses Panic, RunForever
 {
-  if !env.is_specification() && resolution.target is Old | Identical | SpecificationFunction(_) {
-    return Err(report_proof_only(
-      mut state.solver.diagnostics,
-      mut state.lexical.scopes,
-      inference_diagnostics.InferenceDiagnostic.ProofOnlyValueInCode(
-        origin: callee.id,
-        kind: inference_diagnostics.ProofOnlyValue.ProofOperation(name: resolution.name.syntax.text.copy()),
-      ),
-    ))
-  }
-  match resolution.target {
-    Old => check_old_call(mut state, program, env, value, arguments, expected)
-    Final => check_final_call(mut state, program, env, value, arguments)
-    Identical => check_identical_call(mut state, program, env, value, arguments)
-    SpecificationFunction(CallCost(metric)) => check_callee_cost(mut state, program, env, value, metric, arguments)
-    SpecificationFunction(Log) =>
-      check_specification_function(mut state, program, env, value, core.SpecificationFunction.Log, arguments)
-    SpecificationFunction(Power) =>
-      check_specification_function(mut state, program, env, value, core.SpecificationFunction.Power, arguments)
-    SpecificationFunction(Calls) =>
-      check_specification_function(mut state, program, env, value, core.SpecificationFunction.Calls, arguments)
-    SpecificationFunction(Potential) =>
-      check_specification_function(mut state, program, env, value, core.SpecificationFunction.Potential, arguments)
-    Definition(kind: Type, definition) => {
-      let type_arguments = match check_named_type(
-        state.context,
-        mut state.solver,
-        program.interfaces,
-        value: callee,
-        definition: definition,
-        type_arguments: resolution.type_arguments,
-      )? {
-        Declared(arguments: written_arguments, ..) => Some(own written_arguments)
-        _ => None
-      }
-      check_construction(mut state, program, env, value, definition, variant: None, expected: expected, type_arguments: type_arguments, arguments: arguments)
-    }
-    Variant(type_definition, variant) =>
-      check_construction(mut state, program, env, value, type_definition, variant: Some(variant.copy()), expected: expected, type_arguments: None, arguments: arguments)
-    Definition(kind: Function | Theorem, definition) => {
-      let signature = read_function_signature(program.interfaces, definition)
-      let written_type_args = resolution.type_arguments.copy().unwrap_or([])
-      let prepared = prepare_function(
-        state.context,
-        mut state.solver,
-        program.interfaces,
-        value,
-        definition,
-        signature,
-        written_type_args,
-        expected,
-      )?
-      check_prepared_call(mut state, program, env, value, prepared, arguments)
-    }
-    Definition(kind: Trait | Capability, ..) | TypeParameter(_) | CapabilityParameter(_) => Err(
-      fail(
-        mut state.solver.diagnostics,
-        inference_diagnostics.InferenceDiagnostic.NotAFunctionOrType(
-          origin: callee.id,
-          name: resolution.name.syntax.text.copy(),
-        ),
-      ),
-    )
-    Local(_)
-    | LawParameter(_)
-    | ValueParameter(_)
-    | Definition(kind: Constant, ..)
-    | Field(_)
-    | ResultValue
-    | Visited => check_function_value_call(mut state, program, env, value, callee, arguments)
-    Binding | Module(_) => Panic.crash("Infer: the name `${resolution.name.syntax.text}` is not resolved")
-  }
-}
-
-fn check_method_call(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  base: syntax.Node[syntax.Expression],
-  member: syntax.Node[syntax.Name],
-  type_arguments: List[syntax.BracketItem],
-  arguments: List[syntax.Argument],
-  expected: Option[types.Type],
-) -> Result[types.Type, Stopped]
-  uses Panic, RunForever
-{
-  let original = check_expression(mut state, program, env, base, None)?
-  let checked_base = refine_read(state.lexical.locals, mut state.tables, program, base, original, ReadSite.Receiver(method: member.syntax.text.copy()))
-  let base_head = read_head(mut state.solver, program.interfaces, value_type: checked_base)
-  let written_receiver_type = if has_sealed_method(
-    state.solver.unifier,
-    program.interfaces,
-    receiver_type: base_head,
-    name: member.syntax.text,
-  ) {
-    own base_head
+  let in_spec = state.context.is_specification()
+  let resolved_field_type = mut store.resolve_type_shallow(field.type)
+  let (written_mode, inner) = strip_mode_expression(env.resolved, written)
+  let field_mode = if types.is_mut(resolved_field_type)
+    || (resolved_field_type is Variable(_) && written_mode is Some((Mut, _)))
+  {
+    language.Mode.Mut
+  } else if types.is_view(resolved_field_type) {
+    language.Mode.Read
   } else {
-    let actual_head = read_actual_head(mut state.solver, program.interfaces, value: base, value_type: base_head)
-    default_numeric_variable(
-      mut state.solver,
-      program.interfaces,
-      origin: core.Origin.Written(node_id: value.id),
-      value_type: actual_head,
-    )
+    language.Mode.Own
   }
-  let receiver_type = read_head(
-    mut state.solver,
-    program.interfaces,
-    types.strip_view(types.strip_mut(written_receiver_type)),
-  )
-  if receiver_type is Hole {
-    var operands = arguments.map(fn(argument) { argument.value.id })
-    mut operands.insert_at(0, base.id)
-    record_node(mut state.tables.nodes, value.id, CheckedKind.Recovery(operands: own operands))
-    return check_expressions_alone(mut state, program, env, arguments.map(fn(argument) { argument.value.copy() }))
-  }
-  let prepared = resolve_method_call(
-    state.context,
-    mut state.tables,
-    mut state.solver,
-    state.lexical,
-    mut state.modes,
-    program.declarations,
-    program.members,
-    program.interfaces,
-    env,
-    value,
-    base,
-    written_receiver_type,
-    receiver_type,
-    member,
-    type_arguments,
-    expected,
-  )?
-  check_prepared_call(mut state, program, env, value, prepared, arguments)
-}
-
-type ArgumentGroup = Ordinary | Late | Lambda | Proof
-  derives Equal
-
-fn is_late_type(value_type: types.Type, mode: language.Mode) -> Bool
-  cost time O(1)
-{
-  value_type is GenericParameter(_) && mode is Read
-}
-
-fn find_argument_group(value: syntax.Node[syntax.Expression], is_proof: Bool, is_late: Bool) -> ArgumentGroup
-  cost time O(1)
-{
-  if is_proof {
-    ArgumentGroup.Proof
-  } else if value.syntax is Lambda(..) {
-    ArgumentGroup.Lambda
-  } else if is_late {
-    ArgumentGroup.Late
-  } else {
-    ArgumentGroup.Ordinary
-  }
-}
-
-fn order_checks(groups: List[ArgumentGroup]) -> List[UInt64] {
-  var order: List[UInt64] = List.with_capacity(groups.length())
-  for group in [ArgumentGroup.Ordinary, ArgumentGroup.Late, ArgumentGroup.Lambda, ArgumentGroup.Proof] {
-    for index, candidate in groups.enumerate() {
-      if candidate == group {
-        mut order.push(index)
+  match field_mode {
+    Mut => {
+      if written_mode is Some((Mut, mode_id)) {
+        mut tables.record_mode_keyword(expression_id: inner.id, keyword_id: mode_id)
       }
+      let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written, expected: Some(field.type.copy()))
+      coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: field.type, context: UnifyContext.Standard, in_specification: in_spec)
+    }
+    Read => {
+      if written_mode is Some((_, mode_id)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ModeOnReadArgument(
+            origin: mode_id,
+            recipient: inference_diagnostics.Recipient.NamedField(name: field.field_name.copy()),
+          ),
+        )
+      }
+      let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner, expected: Some(field.type.copy()))
+      promote_var_for_view(
+        program,
+        env,
+        mut store,
+        queue,
+        state,
+        origin: inner.id,
+        written_mode,
+        checked,
+        expected_type: resolved_field_type,
+        allow_owned_local: false,
+        in_specification: in_spec,
+      )
+      coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: field.type, context: UnifyContext.Standard, in_specification: in_spec)
+    }
+    Own => {
+      if !field.is_proof {
+        match written_mode {
+          Some((Mut, mode_id)) => mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.MutForOwn(
+              origin: mode_id,
+              recipient: inference_diagnostics.Recipient.NamedField(name: field.field_name.copy()),
+            ),
+          )
+          Some((Own, mode_id)) => {
+            if !is_syntax_place(program, env, inner) {
+              mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAPlace(origin: mode_id))
+            } else {
+              mut tables.record_mode_keyword(expression_id: inner.id, keyword_id: mode_id)
+            }
+          }
+          None => {
+            if is_syntax_place(program, env, inner) {
+              mut tables.record_place_without_keyword(node_id: inner.id, mode: language.Mode.Own)
+            }
+          }
+        }
+      }
+      let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner, expected: Some(field.type.copy()))
+      promote_var_for_view(
+        program,
+        env,
+        mut store,
+        queue,
+        state,
+        origin: inner.id,
+        written_mode,
+        checked,
+        expected_type: resolved_field_type,
+        allow_owned_local: false,
+        in_specification: in_spec,
+      )
+      if !env.declaration.is_derived && !field.is_proof && written_mode is Some((Own, mode_id)) && is_syntax_place(program, env, inner) {
+        let declared_type = match inner.syntax {
+          ValueName(var_name) => match env.resolved.find_target(var_name) {
+            Some(Local(local_id)) => match state.find_local(local_id) {
+              Some(binding) => mut store.resolve_type_shallow(binding.value_type)
+              None => mut store.resolve_type_shallow(checked.expression_type)
+            }
+            _ => mut store.resolve_type_shallow(checked.expression_type)
+          }
+          _ => mut store.resolve_type_shallow(checked.expression_type)
+        }
+        if is_plain_or_copyable_skip_own(program.interface_table, env.bounds, declared_type) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.RedundantOwn(origin: mode_id, type_value: own declared_type),
+          )
+        }
+      }
+      coerce_expression(mut store, program.interface_table, env.bounds, mut tables, own checked, expected: field.type, context: UnifyContext.Standard, in_specification: in_spec)
     }
   }
-  order
 }
 
-fn check_positional_label(
-  diagnostics: mut List[RecordedDiagnostic],
-  argument: syntax.Argument,
-  expected: String,
-  is_field: Bool,
-) -> Result[Unit, Stopped] {
-  if argument.label is Some(label) && label.syntax.text != expected {
-    return Err(
-      fail(
-        mut diagnostics,
-        inference_diagnostics.InferenceDiagnostic.ArgumentLabelMismatch(
-          label: label.id,
-          written: label.syntax.text.copy(),
-          expected: expected.copy(),
-          is_field,
-        ),
-      ),
-    )
+fn list_numeric_var_candidates(
+  store: mut TypeStore,
+  type_value: types.Type,
+) -> Option[List[types.Type]]
+  uses RunForever
+{
+  let resolved = types.strip_wrappers(mut store.resolve_type_shallow(type_value))
+  let Variable(root) = resolved else { return None }
+  if root >= store.type_slots.length() {
+    return None
   }
-  Ok(Unit)
+  match store.type_slots[root].state {
+    Integer(signed_only, unsigned_only, ..) => {
+      var list: List[types.Type] = []
+      if !unsigned_only {
+        mut list.push(types.make_primitive(language.Primitive.Int64))
+        mut list.push(types.make_primitive(language.Primitive.Int32))
+        mut list.push(types.make_primitive(language.Primitive.Int16))
+        mut list.push(types.make_primitive(language.Primitive.Int8))
+      }
+      if !signed_only {
+        mut list.push(types.make_primitive(language.Primitive.UInt64))
+        mut list.push(types.make_primitive(language.Primitive.UInt32))
+        mut list.push(types.make_primitive(language.Primitive.UInt16))
+        mut list.push(types.make_primitive(language.Primitive.UInt8))
+      }
+      Some(own list)
+    }
+    Float(_) => Some([
+      types.make_primitive(language.Primitive.Float64),
+      types.make_primitive(language.Primitive.Float32),
+    ])
+    General | Resolved(_) => None
+  }
 }
 
-type ScheduledCall(inputs: List[CallArgument], order: List[UInt64])
-
-fn schedule_call_arguments(
-  diagnostics: mut List[RecordedDiagnostic],
-  value: syntax.Node[syntax.Expression],
-  prepared: PreparedCall,
-  arguments: List[syntax.Argument],
-) -> Result[ScheduledCall, Stopped] {
-  let parameters = prepared.parameters
-  if arguments.length() != parameters.length() {
-    return Err(
-      fail_arity(
-        mut diagnostics,
-        has_receiver: prepared.receiver is Some(_),
-        value: value,
-        parameter_count: parameters.length(),
-        argument_count: arguments.length(),
-      ),
-    )
-  }
-  var inputs: List[CallArgument] = List.with_capacity(arguments.length() + 1)
-  if prepared.receiver is Some(receiver) {
-    mut inputs.push(receiver.copy())
-  }
-  var groups: List[ArgumentGroup] = List.with_capacity(arguments.length())
-  for argument, parameter in arguments.zip(parameters) {
-    check_positional_label(mut diagnostics, argument, expected: parameter.parameter.name, is_field: false)?
-    mut inputs.push(CallArgument(expression: argument.value.id, mode: parameter.parameter.mode))
-    mut groups.push(find_argument_group(argument.value, is_proof: false, is_late: parameter.is_late))
-  }
-  Ok(ScheduledCall(own inputs, order: order_checks(groups)))
-}
-
-fn check_prepared_call(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  prepared: PreparedCall,
-  arguments: List[syntax.Argument],
-) -> Result[types.Type, Stopped]
+fn find_numeric_var_method_candidate(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  call_id: source.NodeId,
+  receiver_var: types.Type,
+  method_text: String,
+  in_spec: Bool,
+) -> Option[MethodCandidate]
   uses Panic, RunForever
 {
-  let scheduled = schedule_call_arguments(mut state.solver.diagnostics, value, prepared, arguments)?
-  for index in scheduled.order {
-    let parameter = prepared.parameters[index].parameter
-    let argument = arguments[index]
-    check_argument(mut state, program, env, argument.value, parameter.name, parameter.mode, parameter.type)?
-    check_when_final(
-      state.solver.unifier.mode,
-      mut state.solver.final_type_checks,
-      FinalCheckKind.CheckMutParameterType(origin: argument.value.id, value_type: parameter.type.copy()),
-    )
+  let numeric_types = list_numeric_var_candidates(mut store, receiver_var)?
+  if numeric_types.is_empty() {
+    return None
   }
-  finish_call(
-    mut state.tables,
-    mut state.solver,
-    mut state.lexical.scopes,
-    program.interfaces,
-    env.is_specification(),
-    value,
-    prepared,
-    own scheduled.inputs,
-  )
-}
-
-fn recover_call(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  arguments: List[syntax.Argument],
-) -> Result[types.Type, Stopped]
-  uses Panic, RunForever
-{
-  let operands = arguments.map(fn(argument) { argument.value.id })
-  record_node(mut state.tables.nodes, value.id, CheckedKind.Recovery(operands: own operands))
-  check_expressions_alone(mut state, program, env, arguments.map(fn(argument) { argument.value.copy() }))
-}
-
-fn check_expressions_alone(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  expressions: List[syntax.Node[syntax.Expression]],
-) -> Result[types.Type, Stopped]
-  uses Panic, RunForever
-{
-  for expression in expressions {
-    if expression.syntax is Lambda(..) {
-      let _ = check_expression(mut state, program, env, expression, Some(types.Type.Hole))?
+  let table = program.interface_table
+  let declared_list = table.list_trait_methods_named(method_text).copy()
+  var matching_entries: List[(names.DefinitionId, names.DefinitionId, List[types.Type])] = []
+  var seen_traits: Set[names.DefinitionId] = Set.with_capacity(4)
+  for entry in declared_list {
+    if !(entry.method_info.method_receiver is Some(_)) {
+      continue
+    }
+    if seen_traits.contains(entry.trait_definition) {
+      continue
+    }
+    let open_ref = interface.make_open_trait_reference(table, entry.trait_definition)
+    var impl_types: List[types.Type] = []
+    for candidate_type in numeric_types {
+      let visibility = env.lookup.find_method_trait_visibility(
+        table,
+        env.bounds,
+        subject: candidate_type,
+        trait_definition: entry.trait_definition,
+      )
+      if !(visibility is Some(VisibleTrait | ImportedTrait(_))) {
+        continue
+      }
+      if has_scoped_evidence(program, env, type_value: candidate_type, wanted: open_ref) {
+        mut impl_types.push(candidate_type.copy())
+      }
+    }
+    if !impl_types.is_empty() && mut seen_traits.insert_new(entry.trait_definition) {
+      mut matching_entries.push((entry.trait_definition, entry.method_info.method_definition, own impl_types))
+    }
+  }
+  if matching_entries.is_empty() {
+    let default_type = numeric_types[0]
+    if find_inherent_method(program, default_type, method_text) is Some((method_id, owner_type, is_widened)) {
+      if in_spec && types.strip_wrappers(mut store.resolve_type_shallow(receiver_var)) is Variable(root)
+        && root < store.type_slots.length()
+        && store.type_slots[root].meta.defined_in_runtime
+      {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.DecidedInSpecification(
+            origin: call_id,
+            local: store.type_slots[root].meta.local,
+          ),
+        )
+        return None
+      }
+      let _ = unify_types(
+        mut store,
+        table,
+        env.bounds,
+        mut tables.diagnostics,
+        origin: call_id,
+        context: UnifyContext.Standard,
+        expected: default_type,
+        actual: receiver_var,
+        in_specification: in_spec,
+      )
+      return Some(MethodCandidate.Inherent(definition: method_id, receiver_type: own owner_type, is_widened))
+    }
+    return None
+  }
+  let chosen_entry = if matching_entries.length() == 1 {
+    matching_entries[0].copy()
+  } else {
+    let default_type = numeric_types[0]
+    let default_matches = matching_entries.filter(fn((_, _, types_list)) {
+      types_list.contains(default_type)
+    })
+    if default_matches.length() == 1 {
+      default_matches[0].copy()
     } else {
-      let checked = check_expression(mut state, program, env, expression, None)?
-      let _ = unify(mut state.solver.unifier, program.interfaces, left: checked, right: types.Type.Hole)
+      return None
     }
   }
-  Ok(types.Type.Hole)
-}
-
-fn fail_arity(
-  diagnostics: mut List[RecordedDiagnostic],
-  has_receiver: Bool,
-  value: syntax.Node[syntax.Expression],
-  parameter_count: UInt64,
-  argument_count: UInt64,
-) -> Stopped {
-  fail(
-    mut diagnostics,
-    inference_diagnostics.InferenceDiagnostic.ArgumentCount(
-      origin: value.id,
-      has_receiver,
-      expected: parameter_count,
-      supplied: argument_count,
+  let (trait_def, method_def, impl_types) = own chosen_entry
+  var all_signed = true
+  var all_unsigned = true
+  for impl_ty in impl_types {
+    if types.find_integer_bits(impl_ty) is Some(bits) {
+      if bits.is_signed {
+        all_unsigned = false
+      } else {
+        all_signed = false
+      }
+    } else {
+      all_signed = false
+      all_unsigned = false
+    }
+  }
+  if impl_types.length() == 1 {
+    let _ = unify_types(
+      mut store,
+      table,
+      env.bounds,
+      mut tables.diagnostics,
+      origin: call_id,
+      context: UnifyContext.Standard,
+      expected: impl_types[0],
+      actual: receiver_var,
+      in_specification: in_spec,
+    )
+  } else {
+    if all_signed && !all_unsigned {
+      let _ = mut store.mark_signed_only(receiver_var, in_specification: in_spec)
+    } else if all_unsigned && !all_signed {
+      mut store.mark_unsigned_only(receiver_var)
+    }
+  }
+  let trait_interface = interface.read_trait_interface(table, trait_def)
+  let (_, raw_trait_args) = instantiate_generics(
+    mut store,
+    mut queue,
+    generics: trait_interface.trait_generics,
+    explicit_arguments: None,
+    origin: call_id,
+    of_type: None,
+    in_specification: in_spec,
+  )
+  let open_trait_ref = interface.make_open_trait_reference(table, trait_def)
+  var trait_args = own raw_trait_args
+  for arg_index in 0..trait_interface.trait_generics.length() {
+    if arg_index < trait_args.length() && trait_interface.trait_generics[arg_index].is_output {
+      var all_output_self = !impl_types.is_empty()
+      for impl_ty in impl_types {
+        match find_scoped_evidence(program, env, mut tables, type_value: impl_ty, wanted: open_trait_ref, checks_conditions: true) {
+          Some(ev) => {
+            let resolved_impl_trait = interface.resolve_trait_from_evidence(table, env.bounds, impl_ty, open_trait_ref, ev)
+            if !(arg_index < resolved_impl_trait.trait_arguments.length()
+              && resolved_impl_trait.trait_arguments[arg_index] is Type(out_ty)
+              && out_ty == impl_ty)
+            {
+              all_output_self = false
+              break
+            }
+          }
+          None => {
+            all_output_self = false
+            break
+          }
+        }
+      }
+      if all_output_self {
+        let _ = unify_arguments(
+          mut store,
+          table,
+          env.bounds,
+          mut tables.diagnostics,
+          origin: call_id,
+          expected: [types.Argument.Type(value: receiver_var.copy())],
+          actual: [trait_args[arg_index].copy()],
+          in_specification: in_spec,
+        )
+        trait_args[arg_index] = types.Argument.Type(value: receiver_var.copy())
+      }
+    }
+  }
+  let trait_ref = types.make_trait_reference(trait_def, own trait_args)
+  let subject_now = zonk_type(store, table, env.bounds, receiver_var)
+  mut queue.push_bound(origin: call_id, subject: subject_now, bound: trait_ref, of_type: None, in_specification: in_spec)
+  Some(
+    MethodCandidate.TraitMethod(
+      trait_reference: own trait_ref,
+      method: method_def,
+      self_type: own subject_now,
     ),
   )
 }
 
-fn check_modifying_function_use(
-  context: DefinitionInfo,
-  diagnostics: mut List[RecordedDiagnostic],
-  lexical: LexicalState,
-  written: syntax.Node[syntax.Expression],
-)
-  uses Panic
-{
-  match written.syntax {
-    Parenthesized(inner) => check_modifying_function_use(context, mut diagnostics, lexical, written: inner)
-    ValueName(name) | TypeName(name) | ItemReference(name, ..) | TypeItemReference(name, ..) =>
-      if find_immutable_name(context.resolved, context.order, lexical.locals, lexical.lambdas, name) is Some(Captured(_)) {
-        report(
-          mut diagnostics,
-          inference_diagnostics.InferenceDiagnostic.UnlistedModifyingCapture(
-            origin: written.id,
-            name: name.syntax.text.copy(),
-          ),
-        )
-      }
-    Lambda(..) => {}
-    _ => report(
-      mut diagnostics,
-      inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
-        origin: written.id,
-        copy: inference_diagnostics.ModifyingFunctionCopy.ComputedCopy,
-      ),
-    )
+type GenericParamSearch(target: names.GenericParameter, has_reference: Bool)
+
+impl types.TypeVisitor for GenericParamSearch {
+  fn visit_type(mut self, type_value: types.Type) -> types.Descent {
+    if type_value is GenericParameter(parameter) && parameter == self.target {
+      self.has_reference = true
+    }
+    if self.has_reference { types.Descent.SkipParts } else { types.Descent.VisitParts }
+  }
+
+  fn visit_value(mut self, value: types.Value) {
+    if value is ValueParameter(parameter) && parameter == self.target {
+      self.has_reference = true
+    }
+  }
+
+  fn visit_capability(mut self, capability: types.Capability) {
+    if capability is CapabilityParameter(parameter) && parameter == self.target {
+      self.has_reference = true
+    }
   }
 }
 
-fn check_function_value_call(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  callee: syntax.Node[syntax.Expression],
-  arguments: List[syntax.Argument],
-) -> Result[types.Type, Stopped]
+fn type_references_generic(type_value: types.Type, target: names.GenericParameter) -> Bool {
+  var search = GenericParamSearch(target, has_reference: false)
+  types.walk_type(mut search, type_value)
+  search.has_reference
+}
+
+fn has_undetermined_trait_input(
+  table: interface.InterfaceTable,
+  trait_definition: names.DefinitionId,
+  method_signature: types.Signature,
+) -> Bool {
+  let Some(trait_interface) = interface.find_trait_interface(table, trait_definition) else {
+    return false
+  }
+  for generic in trait_interface.trait_generics {
+    if !generic.is_output {
+      var used_in_sig = type_references_generic(method_signature.output, generic.generic)
+      for param in method_signature.parameters {
+        if type_references_generic(param.type, generic.generic) {
+          used_in_sig = true
+        }
+      }
+      if !used_in_sig {
+        return true
+      }
+    }
+  }
+  false
+}
+
+internal fn check_method_call(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  call_id: source.NodeId,
+  receiver_syntax: syntax.Node[syntax.Expression],
+  method_name: syntax.Node[syntax.Name],
+  explicit_type_args: Option[List[syntax.BracketItem]],
+  written_arguments: List[syntax.Argument],
+) -> core.Expression
   uses Panic, RunForever
 {
-  let callee_type = read_checked_head(mut state, program, env, value: callee)?
-  match callee_type {
-    Function(function_type) => {
-      if function_type.may_modify_captures {
-        check_modifying_function_use(state.context, mut state.solver.diagnostics, state.lexical, written: callee)
+  let origin = core.Origin.Written(node_id: call_id)
+  let in_spec = state.context.is_specification()
+  if method_name.syntax.text == "ensures" {
+    return check_callback_ensures(program, env, mut store, mut tables, mut queue, mut state, call_id, receiver_syntax, method_name, written_arguments)
+  }
+  let (written_mode, inner_receiver) = strip_mode_expression(env.resolved, receiver_syntax)
+  let checked_receiver = if written_mode is Some((Mut, mode_id)) {
+    if !is_syntax_place(program, env, inner_receiver) {
+      mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAPlace(origin: mode_id))
+      return make_hole_expression(mut tables, origin)
+    }
+    check_mutable_place_expression(
+      program,
+      env,
+      mut store,
+      mut tables,
+      mut queue,
+      mut state,
+      written: inner_receiver,
+      mutation: inference_diagnostics.Mutation.PassedMut,
+    )
+  } else {
+    check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner_receiver, expected: None)
+  }
+  let settled_receiver = resolve_type_for_member_lookup(
+    mut store,
+    program.interface_table,
+    env.lookup,
+    env.bounds,
+    mut tables,
+    mut queue,
+    checked_receiver.expression_type,
+  )
+  let resolved_receiver = zonk_type(store, program.interface_table, env.bounds, settled_receiver)
+  if resolved_receiver is Hole | Never {
+    for arg in written_arguments {
+      let checked_arg = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: arg.value, expected: Some(types.Type.Hole))
+      mut store.suppress_unsolved_in_type(checked_arg.expression_type)
+    }
+    return make_hole_expression(mut tables, origin)
+  }
+  let method_text = method_name.syntax.text
+  let hidden_inherent: Option[MethodCandidate] = match find_inherent_method(program, resolved_receiver, method_text) {
+    Some((method_id, owner_type, is_widened)) => {
+      let decl = program.declaration_table.read_declaration(method_id)
+      if names.find_hidden_visibility(from: env.declaration.module_path, module_path: decl.module_path, visibility: decl.visibility) is None {
+        None
+      } else {
+        Some(MethodCandidate.Inherent(definition: method_id, receiver_type: own owner_type, is_widened))
       }
-      if function_type.parameters.length() != arguments.length() {
-        return Err(
-          fail_arity(
-            mut state.solver.diagnostics,
-            has_receiver: false,
-            value: value,
-            parameter_count: function_type.parameters.length(),
-            argument_count: arguments.length(),
+    }
+    None => None
+  }
+  let candidate: Option[MethodCandidate] = match find_inherent_method(program, resolved_receiver, method_text) {
+    Some((method_id, owner_type, is_widened)) if hidden_inherent is None =>
+      Some(MethodCandidate.Inherent(definition: method_id, receiver_type: own owner_type, is_widened))
+    _ => {
+      let before_numeric_diags = tables.diagnostics.length()
+      let numeric_candidate = find_numeric_var_method_candidate(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        call_id,
+        receiver_var: resolved_receiver,
+        method_text,
+        in_spec,
+      )
+      if numeric_candidate is None && tables.diagnostics.length() > before_numeric_diags {
+        return make_hole_expression(mut tables, origin)
+      }
+      match own numeric_candidate {
+        Some(cand) => Some(own cand)
+        None => {
+          let trait_lookup = lookup_trait_methods(
+            program,
+            env,
+            mut tables,
+            receiver_type: resolved_receiver,
+            name: method_text,
+            wants_receiver: true,
+          )
+          let trait_candidates = own trait_lookup.candidates
+          if trait_candidates.length() == 1 {
+            if trait_candidates[0] is TraitMethod(trait_reference, method: method_id, ..)
+              && !(types.strip_wrappers(resolved_receiver) is GenericParameter(_))
+              && has_undetermined_trait_input(
+                program.interface_table,
+                trait_reference.trait_definition,
+                interface.read_signature(program.interface_table, method_id),
+              )
+            {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.Undetermined(
+                  origin: method_name.id,
+                  undetermined: inference_diagnostics.Undetermined.BindingType,
+                ),
+              )
+              None
+            } else {
+              Some(trait_candidates[0].copy())
+            }
+          } else if trait_candidates.length() > 1 {
+            let first_trait_def: Option[names.DefinitionId] = match trait_candidates[0] {
+              TraitMethod(trait_reference, ..) => Some(trait_reference.trait_definition)
+              _ => None
+            }
+            let all_same_trait = match first_trait_def {
+              Some(def) => trait_candidates.all(fn(cand) {
+                match cand {
+                  TraitMethod(trait_reference, ..) => trait_reference.trait_definition == def
+                  _ => false
+                }
+              })
+              None => false
+            }
+            if all_same_trait {
+              let can_infer_from_call = match trait_candidates[0] {
+                TraitMethod(trait_reference, method: method_id, ..) => !has_undetermined_trait_input(
+                  program.interface_table,
+                  trait_reference.trait_definition,
+                  interface.read_signature(program.interface_table, method_id),
+                )
+                _ => false
+              }
+              if can_infer_from_call && trait_candidates[0] is TraitMethod(trait_reference, method: method_id, self_type) {
+                let trait_interface = interface.read_trait_interface(program.interface_table, trait_reference.trait_definition)
+                let (_, fresh_trait_args) = instantiate_generics(
+                  mut store,
+                  mut queue,
+                  generics: trait_interface.trait_generics,
+                  explicit_arguments: None,
+                  origin: call_id,
+                  of_type: None,
+                  in_specification: in_spec,
+                )
+                let fresh_ref = types.make_trait_reference(trait_reference.trait_definition, own fresh_trait_args)
+                mut queue.push_bound(
+                  origin: call_id,
+                  subject: self_type,
+                  bound: fresh_ref,
+                  of_type: None,
+                  in_specification: in_spec,
+                )
+                Some(MethodCandidate.TraitMethod(trait_reference: own fresh_ref, method: method_id, self_type: self_type.copy()))
+              } else {
+                mut tables.report(
+                  inference_diagnostics.InferenceDiagnostic.Undetermined(
+                    origin: method_name.id,
+                    undetermined: inference_diagnostics.Undetermined.BindingType,
+                  ),
+                )
+                None
+              }
+            } else {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.AmbiguousMethodCall(
+                  origin: method_name.id,
+                  type_value: resolved_receiver.copy(),
+                  name: method_text.copy(),
+                ),
+              )
+              None
+            }
+          } else if trait_lookup.unsatisfied.length() == 1 {
+            let (unsat_ref, unsat_method, unsat_self) = trait_lookup.unsatisfied[0].copy()
+            mut queue.push(
+              TraitObligation(
+                origin: method_name.id,
+                subject: unsat_self.copy(),
+                bound: unsat_ref.copy(),
+                kind: ObligationKind.General,
+                in_specification: in_spec,
+              ),
+            )
+            Some(MethodCandidate.TraitMethod(trait_reference: own unsat_ref, method: unsat_method, self_type: own unsat_self))
+          } else if trait_lookup.hidden is Some((hidden_method, hidden_vis)) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.HiddenMember(
+                origin: method_name.id,
+                hidden: hidden_method,
+                visibility: hidden_vis,
+              ),
+            )
+            None
+          } else if trait_lookup.static_mismatch is Some(_) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.WrongReceiver(
+                origin: method_name.id,
+                name: method_text.copy(),
+                wanted: match written_mode {
+                  Some((mode, _)) => convert_syntax_mode(mode)
+                  None => language.Mode.Read
+                },
+                expected: None,
+              ),
+            )
+            None
+          } else if own hidden_inherent is Some(hidden) {
+            Some(own hidden)
+          } else {
+            let list_hint = match types.strip_wrappers(resolved_receiver) {
+              Array(element, ..) => {
+                let list_id = names.make_well_known_id(well_known.Item.List)
+                if program.member_table.find_method(list_id, method_text) is Some(_) {
+                  Some(types.make_declared(list_id, [element.copy()]))
+                } else {
+                  None
+                }
+              }
+              _ => None
+            }
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NoMethod(
+                origin: method_name.id,
+                owner: inference_diagnostics.MethodOwner.TypeOwner(type_value: resolved_receiver.copy(), list_type: own list_hint),
+                name: method_text.copy(),
+              ),
+            )
+            None
+          }
+        }
+      }
+    }
+  }
+  let Some(chosen) = own candidate else {
+    for arg in written_arguments {
+      let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: arg.value, expected: None)
+    }
+    return make_hole_expression(mut tables, origin)
+  }
+  match own chosen {
+    CopyMethod(self_type) => {
+      if !written_arguments.is_empty() {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ArgumentCount(
+            origin: call_id,
+            has_receiver: true,
+            expected: 0,
+            supplied: written_arguments.length(),
           ),
         )
       }
-      for argument in arguments {
-        if argument.label is Some(label) {
-          return Err(
-            fail(
-              mut state.solver.diagnostics,
-              inference_diagnostics.InferenceDiagnostic.LabelInIndirectCall(label: label.id),
-            ),
+      if written_mode is Some((mode, mode_id)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.WrongReceiver(
+            origin: mode_id,
+            name: "copy",
+            wanted: convert_syntax_mode(mode),
+            expected: Some(language.Mode.Read),
+          ),
+        )
+      }
+      let result_type = interface.find_owned_of_view(program.interface_table, self_type)
+      let preserves_views = !types.contains_unsolved(result_type)
+        && interface.may_be_view(program.interface_table, env.bounds, result_type)
+      mut tables.record_type(call_id, result_type)
+      mut tables.record_callee(call_id, names.make_well_known_method_id(well_known.Method.CopyableCopy))
+      make_expression(
+        mut tables,
+        origin,
+        expression_type: own result_type,
+        kind: core.ExpressionKind.Copy(
+          operand: expression_to_operand(own checked_receiver, mode: language.Mode.Read),
+          preserves_views,
+        ),
+      )
+    }
+    Inherent(definition: method_id, receiver_type, is_widened) => {
+      let _ = check_member_visibility(program, env, mut tables, origin: method_name.id, member_id: method_id)
+      let signature = interface.read_signature(program.interface_table, method_id).copy()
+      let Some(rec_param) = signature.receiver else {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.WrongReceiver(
+            origin: method_name.id,
+            name: method_text.copy(),
+            wanted: match written_mode {
+              Some((mode, _)) => convert_syntax_mode(mode)
+              None => language.Mode.Read
+            },
+            expected: None,
+          ),
+        )
+        return make_hole_expression(mut tables, origin)
+      }
+      let (checked_rec_arg, rec_sub) = check_receiver_for_method(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        receiver_syntax,
+        inner_receiver,
+        written_mode,
+        own checked_receiver,
+        resolved_receiver,
+        method_text,
+        expected_mode: rec_param.mode,
+        expected_self_type: rec_param.type,
+        target_receiver_type: receiver_type,
+        is_widened,
+        signature_generics: signature.generics,
+      )
+      check_direct_signature_call(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        call_id,
+        target_kind: DirectCallKind.FunctionCall(callee: method_id),
+        signature,
+        explicit_type_args,
+        written_arguments,
+        receiver_arg: Some((own checked_rec_arg, own receiver_type, own rec_sub)),
+      )
+    }
+    TraitMethod(trait_reference, method: method_id, self_type) => {
+      let signature = interface.read_signature(program.interface_table, method_id).copy()
+      let expected_mode = match signature.receiver {
+        Some(rec_param) => rec_param.mode
+        None => language.Mode.Read
+      }
+      if expected_mode is Own && resolved_receiver is View(_) && !(self_type is View(_)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ViewReceiver(
+            origin: receiver_syntax.id,
+            name: method_text.copy(),
+            receiver: language.Mode.Own,
+          ),
+        )
+        for arg in written_arguments {
+          let checked_arg = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: arg.value, expected: Some(types.Type.Hole))
+          mut store.suppress_unsolved_in_type(checked_arg.expression_type)
+        }
+        return make_hole_expression(mut tables, origin)
+      }
+      let trait_interface = interface.read_trait_interface(program.interface_table, trait_reference.trait_definition)
+      let trait_sub = types.make_trait_substitution(trait_interface.trait_generics, self_type, trait_reference)
+      let (checked_rec_arg, _) = check_receiver_for_method(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        receiver_syntax,
+        inner_receiver,
+        written_mode,
+        own checked_receiver,
+        resolved_receiver,
+        method_text,
+        expected_mode,
+        expected_self_type: match signature.receiver {
+          Some(rec) => rec.type.copy()
+          None => self_type.copy()
+        },
+        target_receiver_type: self_type,
+        is_widened: types.strip_wrappers(resolved_receiver) != types.strip_wrappers(self_type),
+        signature_generics: [],
+      )
+      let evidence = resolve_evidence_for_call(
+        program.interface_table,
+        env.lookup,
+        env.bounds,
+        mut tables.evidence_inputs,
+        self_type,
+        trait_reference,
+      )
+      check_direct_signature_call(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        call_id,
+        target_kind: DirectCallKind.TraitCall(trait_reference: own trait_reference, method: method_id, self_type: self_type.copy(), own evidence),
+        signature,
+        explicit_type_args,
+        written_arguments,
+        receiver_arg: Some((own checked_rec_arg, own self_type, own trait_sub)),
+      )
+    }
+  }
+}
+
+fn check_receiver_for_method(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  receiver_syntax: syntax.Node[syntax.Expression],
+  inner_receiver: syntax.Node[syntax.Expression],
+  written_mode: Option[(syntax.Mode, source.NodeId)],
+  checked_receiver: own core.Expression,
+  resolved_receiver: types.Type,
+  method_name: String,
+  expected_mode: language.Mode,
+  expected_self_type: types.Type,
+  target_receiver_type: types.Type,
+  is_widened: Bool,
+  signature_generics: List[types.Generic],
+) -> (core.Argument, types.Substitution)
+  uses Panic, RunForever
+{
+  let is_viewed_receiver = resolved_receiver is View(_)
+  let receiver_expr = match expected_mode {
+    Read => {
+      if written_mode is Some((mode, mode_id)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.WrongReceiver(
+            origin: mode_id,
+            name: method_name.copy(),
+            wanted: convert_syntax_mode(mode),
+            expected: Some(language.Mode.Read),
+          ),
+        )
+      }
+      let derefed_receiver = if resolved_receiver is Mut(mut_inner) {
+        let rec_origin = checked_receiver.origin
+        let deref_place = core.project_place(
+          unwrap_place_for_use(mut tables, own checked_receiver),
+          core.PlaceProjection.Deref(value_type: mut_inner.copy(), origin: rec_origin),
+        )
+        make_expression(mut tables, rec_origin, expression_type: mut_inner.copy(), kind: core.ExpressionKind.Use(own deref_place))
+      } else {
+        own checked_receiver
+      }
+      if is_widened {
+        let rec_origin = derefed_receiver.origin
+        if types.strip_wrappers(resolved_receiver) is Array(..)
+          && types.is_well_known(well_known.Item.List, target_receiver_type)
+        {
+          slice_array_to_list_expression(mut tables, own derefed_receiver, list_type: target_receiver_type, as_view: false)
+        } else {
+          let widened_type = if is_viewed_receiver { types.make_view(target_receiver_type) } else { target_receiver_type.copy() }
+          make_widen_expression(program.interface_table, mut tables, origin: rec_origin, target_type: widened_type, expr: own derefed_receiver)
+        }
+      } else {
+        match own derefed_receiver.kind {
+          Literal(literal) => {
+            let lit_origin = derefed_receiver.origin
+            let lit_type = derefed_receiver.expression_type.copy()
+            let lit_place = core.Place(
+              root: core.PlaceRoot.Literal(value: own literal, value_type: lit_type.copy(), origin: lit_origin),
+              projections: [],
+            )
+            make_expression(mut tables, origin: lit_origin, expression_type: own lit_type, kind: core.ExpressionKind.Use(own lit_place))
+          }
+          other => core.Expression(
+            id: derefed_receiver.id,
+            origin: derefed_receiver.origin,
+            expression_type: own derefed_receiver.expression_type,
+            kind: own other,
           )
         }
       }
-      var checked: List[CallArgument] = List.with_capacity(arguments.length())
-      for index in 0..arguments.length() {
-        let argument = arguments[index]
-        let input = function_type.parameters[index]
-        check_passed(
-          mut state,
-          program,
-          env,
-          argument.value,
-          recipient: inference_diagnostics.Recipient.FunctionValue,
-          mode: input.mode,
-          expected_type: input.type,
-        )?
-        check_when_final(
-          state.solver.unifier.mode,
-          mut state.solver.final_type_checks,
-          FinalCheckKind.CheckMutParameterType(
-            origin: argument.value.id,
-            value_type: input.type.copy(),
+    }
+    Mut => {
+      let is_array_to_list_mut = is_widened
+        && types.strip_wrappers(resolved_receiver) is Array(..)
+        && types.is_well_known(well_known.Item.List, target_receiver_type)
+      if is_widened && !is_array_to_list_mut {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.NotAssignablePlace(origin: receiver_syntax.id),
+        )
+      }
+      if is_viewed_receiver && !(target_receiver_type is View(_)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ViewReceiver(
+            origin: receiver_syntax.id,
+            name: method_name.copy(),
+            receiver: language.Mode.Mut,
           ),
         )
-        mut checked.push(CallArgument(expression: argument.value.id, mode: input.mode))
       }
-      let result_type = resolve_type(state.solver.unifier, function_type.return_type)
-      record_node(
-        mut state.tables.nodes,
-        value.id,
-        CheckedKind.Apply(
-          syntax: CallSyntax.Explicit,
-          call: Call(
-            callee: Callee.Indirect(expression: callee.id),
-            arguments: own checked,
-            callee_result: result_type.copy(),
+      if resolved_receiver is Mut(_) {
+        let rec_origin = checked_receiver.origin
+        let deref_place = core.project_place(
+          unwrap_place_for_use(mut tables, own checked_receiver),
+          core.PlaceProjection.Deref(value_type: types.strip_mut(resolved_receiver).copy(), origin: rec_origin),
+        )
+        make_expression(mut tables, rec_origin, expression_type: types.strip_mut(resolved_receiver).copy(), kind: core.ExpressionKind.Use(own deref_place))
+      } else {
+        match written_mode {
+          Some((Mut, mode_id)) => {
+            mut tables.record_mode_keyword(expression_id: inner_receiver.id, keyword_id: mode_id)
+          }
+          Some((Own, mode_id)) => {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.WrongReceiver(
+                origin: mode_id,
+                name: method_name.copy(),
+                wanted: language.Mode.Own,
+                expected: Some(language.Mode.Mut),
+              ),
+            )
+          }
+          None => {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.MissingReceiverMode(
+                receiver: inner_receiver.id,
+                name: method_name.copy(),
+              ),
+            )
+          }
+        }
+        let raw_checked_mut = check_mutable_place_expression(
+          program,
+          env,
+          mut store,
+          mut tables,
+          mut queue,
+          mut state,
+          written: inner_receiver,
+          mutation: inference_diagnostics.Mutation.PassedMut,
+        )
+        let checked_mut = unwrap_refined_place_expression(own raw_checked_mut)
+        if is_array_to_list_mut {
+          slice_array_to_list_expression(mut tables, own checked_mut, list_type: target_receiver_type, as_view: false)
+        } else {
+          own checked_mut
+        }
+      }
+    }
+    Own => {
+      if is_viewed_receiver && !(target_receiver_type is View(_)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.ViewReceiver(
+            origin: receiver_syntax.id,
+            name: method_name.copy(),
+            receiver: language.Mode.Own,
           ),
-        ),
-      )
-      Ok(own result_type)
+        )
+      }
+      match written_mode {
+        Some((Mut, mode_id)) => {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.WrongReceiver(
+              origin: mode_id,
+              name: method_name.copy(),
+              wanted: language.Mode.Mut,
+              expected: Some(language.Mode.Own),
+            ),
+          )
+        }
+        Some((Own, mode_id)) => {
+          if !is_syntax_place(program, env, inner_receiver) {
+            mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAPlace(origin: mode_id))
+          } else {
+            mut tables.record_mode_keyword(expression_id: inner_receiver.id, keyword_id: mode_id)
+            if !env.declaration.is_derived
+              && !types.type_exists(fn(candidate) { candidate is GenericParameter(_) }, expected_self_type)
+              && is_plain_or_copyable_skip_own(program.interface_table, env.bounds, resolved_receiver)
+            {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.RedundantOwn(origin: mode_id, type_value: resolved_receiver.copy()),
+              )
+            }
+          }
+        }
+        None => {
+          if is_syntax_place(program, env, inner_receiver) {
+            mut tables.record_place_without_keyword(node_id: inner_receiver.id, mode: language.Mode.Own)
+          }
+        }
+      }
+      if is_widened {
+        let rec_origin = checked_receiver.origin
+        make_widen_expression(program.interface_table, mut tables, origin: rec_origin, target_type: target_receiver_type, expr: own checked_receiver)
+      } else {
+        own checked_receiver
+      }
     }
-    Hole => {
-      var operands = arguments.map(fn(argument) { argument.value.id })
-      mut operands.insert_at(0, callee.id)
-      record_node(mut state.tables.nodes, value.id, CheckedKind.Recovery(operands: own operands))
-      check_expressions_alone(mut state, program, env, arguments.map(fn(argument) { argument.value.copy() }))
+  }
+  let owner_sub = if !signature_generics.is_empty() {
+    match interface.match_type(
+      signature_generics,
+      types.Substitution.default(),
+      pattern: expected_self_type,
+      type_value: target_receiver_type,
+    ) {
+      Some(matched_sub) => own matched_sub
+      None => types.Substitution.default()
     }
-    _ => Err(
-      fail(
-        mut state.solver.diagnostics,
-        inference_diagnostics.InferenceDiagnostic.NotCallable(
-          origin: callee.id,
-          callee: describe_type(state.solver.unifier, program.interfaces, callee_type),
-        ),
+  } else {
+    types.Substitution.default()
+  }
+  (
+    core.Argument(mode: expected_mode, value: expression_to_operand(own receiver_expr, mode: expected_mode)),
+    own owner_sub,
+  )
+}
+
+fn check_callback_ensures(
+  program: ProgramView,
+  env: DefinitionEnv,
+  store: mut TypeStore,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  state: mut BodyState,
+  call_id: source.NodeId,
+  receiver_syntax: syntax.Node[syntax.Expression],
+  method_name: syntax.Node[syntax.Name],
+  written_arguments: List[syntax.Argument],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: call_id)
+  if !state.context.is_specification() {
+    let name_text = match receiver_syntax.syntax {
+      ValueName(name) => name.syntax.text.copy()
+      _ => "callback".copy()
+    }
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.CallbackEnsuresInCode(origin: call_id, name: own name_text),
+    )
+    return make_expression(mut tables, origin, expression_type: types.bool_type(), kind: core.ExpressionKind.Boolean(value: true))
+  }
+  let checked_base = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: receiver_syntax, expected: None)
+  let base_type = types.strip_view(mut store.resolve_type_shallow(checked_base.expression_type))
+  let Function(function_type) = base_type else {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.EnsuresWithoutFunction(
+        origin: method_name.id,
+        base: store.show_type(base_type),
+      ),
+    )
+    return make_expression(mut tables, origin, expression_type: types.bool_type(), kind: core.ExpressionKind.Boolean(value: true))
+  }
+  let param_name = match receiver_syntax.syntax {
+    ValueName(name) => {
+      if env.resolved.find_target(name) is Some(Local(local_id)) && state.find_local(local_id) is Some(binding) && !binding.is_parameter {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.EnsuresOfNonParameter(origin: name.id, name: name.syntax.text.copy()),
+        )
+      }
+      name.syntax.text.copy()
+    }
+    _ => "callback".copy()
+  }
+  var expected_arg_types: List[types.Type] = []
+  var input_modes: List[language.Mode] = []
+  for param in function_type.parameters {
+    mut input_modes.push(param.mode)
+    mut expected_arg_types.push(param.type.copy())
+    if param.mode is Mut {
+      mut expected_arg_types.push(param.type.copy())
+    }
+  }
+  let has_result = !(function_type.return_type is Primitive(Unit))
+  if has_result {
+    mut expected_arg_types.push(function_type.return_type.copy())
+  }
+  if written_arguments.length() != expected_arg_types.length() {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.CallbackEnsuresArity(
+        origin: call_id,
+        name: param_name.copy(),
+        inputs: own input_modes,
+        has_result,
+        supplied: written_arguments.length(),
       ),
     )
   }
-}
-
-fn check_proof_field(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  name: String,
-  expected: types.Type,
-) -> Result[Unit, Stopped]
-  uses Panic, RunForever
-{
-  in_specification_scope(
-    mut state,
-    program.interfaces,
-    env,
-    core.Origin.Written(node_id: value.id),
-    fn(inner_state, proof_env) {
-      check_field_value(mut inner_state, program, proof_env, value, name, language.Mode.Read, expected)
-    },
-  )
-}
-
-fn check_field_value(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  name: String,
-  mode: language.Mode,
-  expected: types.Type,
-) -> Result[Unit, Stopped]
-  uses Panic, RunForever
-{
-  check_passed(
-    mut state,
-    program,
-    env,
-    value,
-    inference_diagnostics.Recipient.NamedField(name: name.copy()),
-    mode,
-    expected,
-  )
-}
-
-fn check_argument(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  name: String,
-  mode: language.Mode,
-  expected: types.Type,
-) -> Result[Unit, Stopped]
-  uses Panic, RunForever
-{
-  check_passed(
-    mut state,
-    program,
-    env,
-    value,
-    inference_diagnostics.Recipient.NamedParameter(name: name.copy()),
-    mode,
-    expected,
-  )
-}
-
-fn satisfies_type_bounds(
-  lookup: interface.LookupScope,
-  unifier: Unifier,
-  interface_table: interface.InterfaceTable,
-  definition: names.DefinitionId,
-  arguments: List[types.Argument],
-) -> Bool
-  uses Panic, RunForever
-{
-  let generics = read_type_generics(interface_table, definition)
-  let substitution = types.make_substitution(generics, arguments)
-  let required = interface.list_required_bounds_of_parameters(generics, substitution)
-  required.all(fn(item) {
-    check_evidence(interface.EvidenceScope.Scoped(lookup), unifier, interface_table, value_type: item.condition.subject, trait_reference: item.condition.bound, checks_conditions: true) is Some(_)
-  })
-}
-
-fn view_type_part(
-  lookup: interface.LookupScope,
-  unifier: Unifier,
-  interface_table: interface.InterfaceTable,
-  inner: types.Type,
-) -> types.Type
-  uses Panic, RunForever
-{
-  let inner_viewed = view_parts(lookup, unifier, interface_table, value_type: inner)
-  if interface.is_header(interface_table, inner_viewed) {
-    types.make_view(inner_viewed)
-  } else {
-    own inner_viewed
-  }
-}
-
-fn view_type_arguments(
-  lookup: interface.LookupScope,
-  unifier: Unifier,
-  interface_table: interface.InterfaceTable,
-  definition: names.DefinitionId,
-  arguments: List[types.Argument],
-) -> List[types.Argument]
-  uses Panic, RunForever
-{
-  var updated: List[types.Argument] = arguments.copy()
-  let argument_count = updated.length()
-  for index in 0..argument_count {
-    let original = updated[index].copy()
-    let viewed = match original {
-      Type(inner) => types.Argument.Type(value: view_type_part(lookup, unifier, interface_table, inner))
-      Value(_) | Capability(_) => original.copy()
-    }
-    if viewed != original {
-      var candidate = updated.copy()
-      candidate[index] = viewed.copy()
-      if satisfies_type_bounds(lookup, unifier, interface_table, definition, arguments: candidate) {
-        updated = own candidate
-      }
-    }
-  }
-  updated
-}
-
-fn view_parts(
-  lookup: interface.LookupScope,
-  unifier: Unifier,
-  interface_table: interface.InterfaceTable,
-  value_type: types.Type,
-) -> types.Type
-  uses Panic, RunForever
-{
-  let normalized = normalize_type(unifier, interface_table, value_type)
-  match normalized {
-    Declared(definition, arguments) => types.Type.Declared(
-      definition,
-      arguments: view_type_arguments(lookup, unifier, interface_table, definition, arguments),
-    )
-    VariantUnion(definition, arguments, variants) => types.Type.VariantUnion(
-      definition,
-      arguments: view_type_arguments(lookup, unifier, interface_table, definition, arguments),
-      variants: variants.copy(),
-    )
-    Array(element, count) => types.Type.Array(
-      element: view_type_part(lookup, unifier, interface_table, element),
-      count: count.copy(),
-    )
-    Storage(element) => types.Type.Storage(element: view_type_part(lookup, unifier, interface_table, element))
-    Shared(element) => {
-      let viewed = view_type_part(lookup, unifier, interface_table, element)
-      if viewed != element
-        && satisfies_type_bounds(
-          lookup,
-          unifier,
-          interface_table,
-          definition: names.make_builtin_type_id(language.BuiltinType.Shared),
-          arguments: [types.Argument.Type(value: viewed.copy())],
-        )
-      {
-        types.Type.Shared(element: own viewed)
-      } else {
-        own normalized
-      }
-    }
-    AnonymousTuple(elements) => {
-      var viewed_elements: List[types.Type] = List.with_capacity(elements.length())
-      for element in elements {
-        mut viewed_elements.push(view_type_part(lookup, unifier, interface_table, element))
-      }
-      types.Type.AnonymousTuple(elements: own viewed_elements)
-    }
-    _ => own normalized
-  }
-}
-
-type TailSummary(has_construction: Bool, all_construction_or_variant: Bool)
-
-fn join_tail_summaries(left: TailSummary, right: TailSummary) -> TailSummary
-  cost time O(1)
-{
-  TailSummary(
-    has_construction: left.has_construction || right.has_construction,
-    all_construction_or_variant: left.all_construction_or_variant && right.all_construction_or_variant,
-  )
-}
-
-fn summarize_tail_expressions(written: syntax.Node[syntax.Expression]) -> TailSummary {
-  match written.syntax {
-    Parenthesized(inner) => summarize_tail_expressions(inner)
-    Block(body) => summarize_block_tail_expressions(body)
-    If(then_block, else_block: Some(else_block), ..) =>
-      join_tail_summaries(summarize_block_tail_expressions(then_block), summarize_block_tail_expressions(else_block))
-    Match(arms, ..) => {
-      var summary = TailSummary(has_construction: false, all_construction_or_variant: true)
-      for arm in arms {
-        if arm.syntax.body.syntax is Expression(expr) {
-          summary = join_tail_summaries(summary, summarize_tail_expressions(expr))
-        }
-      }
-      summary
-    }
-    _ => if is_value_construction(written) {
-      TailSummary(has_construction: true, all_construction_or_variant: true)
-    } else {
-      TailSummary(
-        has_construction: false,
-        all_construction_or_variant: is_diverging_tail(written) || is_dataless_variant(written),
+  var args: List[core.Expression] = [own checked_base]
+  for index, arg in written_arguments.enumerate() {
+    if arg.label is Some(label) {
+      mut tables.report(
+        inference_diagnostics.InferenceDiagnostic.CallbackEnsuresLabel(origin: label.id, name: param_name.copy()),
       )
     }
-  }
-}
-
-fn summarize_block_tail_expressions(body: syntax.Node[syntax.Block]) -> TailSummary {
-  match body.syntax.statements.last() {
-    Some(last) if last.syntax is Expression(expr) => summarize_tail_expressions(expr)
-    _ => TailSummary(has_construction: false, all_construction_or_variant: true)
-  }
-}
-
-fn is_branching_expression(written: syntax.Node[syntax.Expression]) -> Bool {
-  match written.syntax {
-    If(..) | Match(..) | Block(_) => true
-    Parenthesized(inner) => is_branching_expression(inner)
-    _ => false
-  }
-}
-
-fn is_value_construction(written: syntax.Node[syntax.Expression]) -> Bool
-  cost time O(1)
-{
-  match written.syntax {
-    List(_) | Map(_) | Tuple(_) => true
-    Call(callee, ..) => callee.syntax is TypeName(_) | TypeItemReference(..) | TypeMember(..)
-    _ => false
-  }
-}
-
-fn is_dataless_variant(written: syntax.Node[syntax.Expression]) -> Bool
-  cost time O(1)
-{
-  written.syntax is TypeName(_) | TypeItemReference(..) | TypeMember(..)
-}
-
-fn is_diverging_tail(written: syntax.Node[syntax.Expression]) -> Bool
-  cost time O(1)
-{
-  written.syntax is Return(_) | Break | Continue | Unreachable | Todo
-}
-
-fn check_passed(
-  state: mut InferenceState,
-  program: ProgramTables,
-  env: Env,
-  value: syntax.Node[syntax.Expression],
-  recipient: inference_diagnostics.Recipient,
-  mode: language.Mode,
-  expected_type: types.Type,
-) -> Result[Unit, Stopped]
-  uses Panic, RunForever
-{
-  let accepts_mut_value = mode is Own
-    && match read_head(mut state.solver, program.interfaces, expected_type) {
-      Variable(_) => true
-      head => types.is_mut(head)
+    let expected_opt = if index < expected_arg_types.length() { Some(expected_arg_types[index].copy()) } else { None }
+    let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: arg.value, expected: expected_opt)
+    let coerced = match expected_arg_types.get(index) {
+      Some(expected_ty) => coerce_for_read_parameter(mut store, program.interface_table, env.bounds, mut tables, own checked, parameter_type: expected_ty, in_specification: true)
+      None => own checked
     }
-  let inner: view syntax.Node[syntax.Expression] = match value.syntax {
-    Mode(mode: Mut, ..) if accepts_mut_value => value
-    Mode(inner: operand, ..) if find_keyword_operation(operand) is None => operand
-    _ => value
+    mut args.push(own coerced)
   }
-  let expected = match mode {
-    Read => {
-      let head = read_head(mut state.solver, program.interfaces, expected_type)
-      let (has_construction, all_construction_or_variant) = summarize_tail_expressions(inner)
-      if interface.is_header(program.interfaces, normalize_type(state.solver.unifier, program.interfaces, head)) {
-        if is_branching_expression(inner) {
-          let viewed = if has_construction {
-            view_parts(state.solver.lookup, state.solver.unifier, program.interfaces, expected_type)
-          } else {
-            expected_type.copy()
-          }
-          types.make_view(viewed)
-        } else if has_construction {
-          view_parts(state.solver.lookup, state.solver.unifier, program.interfaces, expected_type)
-        } else {
-          expected_type.copy()
-        }
-      } else if has_construction && all_construction_or_variant {
-        view_parts(state.solver.lookup, state.solver.unifier, program.interfaces, expected_type)
-      } else {
-        expected_type.copy()
-      }
-    }
-    Mut | Own => expected_type.copy()
-  }
-  let checked = check_expression(mut state, program, env, inner, Some(own expected))?
-  let actual = if mode is Mut {
-    read_mutated_type(
-      state.tables,
-      state.solver.unifier,
-      program.interfaces,
-      value: inner,
-      value_type: checked,
-    )
-  } else {
-    own checked
-  }
-  if inner.id != value.id {
-    record_node(mut state.tables.nodes, value.id, CheckedKind.Wrapper(inner: inner.id, borrows_mut: false))
-    record_expression_type(mut state.tables.types, mut state.lexical.scopes, value, actual)
-    check_keyword_operand(
-      state.context,
-      state.tables,
-      state.lexical,
-      mut state.solver,
-      mut state.modes,
-      env,
-      keyword: value,
-      mutates: false,
-      operand: inner,
-    )
-  }
-  if types.may_modify_captures(normalize_type(state.solver.unifier, program.interfaces, actual)) {
-    check_modifying_function_use(state.context, mut state.solver.diagnostics, state.lexical, written: inner)
-  }
-  if mode is Own {
-    infer_view_of_borrowed_place(
-      state.context.resolved,
-      state.tables,
-      mut state.solver,
-      program.interfaces,
-      env,
-      value,
-      actual,
-      expected_type,
-    )
-  }
-  coerce_expression(
-    mut state.tables.nodes,
-    mut state.solver,
-    program.interfaces,
-    env,
-    value,
-    actual,
-    expected_type,
-    Some(mode),
+  mut tables.record_type(call_id, types.bool_type())
+  make_expression(
+    mut tables,
+    origin,
+    expression_type: types.bool_type(),
+    kind: core.ExpressionKind.SpecificationFunction(
+      function: core.SpecificationFunction.CallbackEnsures,
+      arguments: own args,
+    ),
   )
-  let normalized_type = normalize_type(state.solver.unifier, program.interfaces, value_type: actual)
-  check_mode(
-    state.context,
-    state.tables,
-    state.lexical,
-    mut state.solver,
-    mut state.modes,
-    env,
-    value,
-    recipient,
-    mode,
-    normalized_type,
-  )
-  Ok(Unit)
 }
