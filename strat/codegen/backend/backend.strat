@@ -11,6 +11,8 @@ use codegen.profile
 use codegen.startup
 use evaluator
 use mir.mir
+use standard.binary
+use standard.cryptography
 use standard.files
 use standard.processes
 use standard.tasks
@@ -60,11 +62,24 @@ type LinkedItem =
   | Unfinished(constant: names.DefinitionId, stop: evaluator.Stop)
   | Stopped(constant: names.DefinitionId, stop: evaluator.Stop)
 
-public type CompiledUnit(item: lowered.Item, fragment: emit_c.Fragment)
+type CompiledUnit(item: lowered.Item, fragment: emit_c.Fragment)
+
+public type LoweredArtifact(
+  owner: names.DefinitionId,
+  item_hash: List[UInt8],
+  payload: List[UInt8],
+  site_definitions: List[names.DefinitionId],
+  interface_dependencies: Set[names.DefinitionId],
+)
+
+type SortedClosureUnit(
+  symbol: String,
+  fragment: view emit_c.Fragment,
+)
 
 type PendingTest(index: UInt64, test: names.DefinitionId)
 
-public type Backend(
+public opaque type Backend(
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   programs_directory: files.Path,
@@ -73,8 +88,10 @@ public type Backend(
   lowering_context: lowering.LoweringContext,
   constants: view Map[names.DefinitionId, evaluator.Evaluation],
   layout_cache: memory_layout.LayoutCache,
+  wrappers: Option[optimization.Wrappers],
   lowered_items: Map[lowered.Item, emit_c.Fragment],
   preloaded_items: Map[lowered.Item, emit_c.Fragment],
+  loaded_items: Set[lowered.Item],
   reused_count: UInt64,
 )
   invariant reused_count <= lowered_items.length()
@@ -107,8 +124,10 @@ public fn Backend.create(
     lowering_context: own lowering_context,
     constants,
     layout_cache: memory_layout.LayoutCache.create(),
+    wrappers: None,
     lowered_items: Map.with_capacity(64),
     preloaded_items: Map.with_capacity(64),
+    loaded_items: Set.with_capacity(64),
     reused_count: 0,
   )
 }
@@ -152,18 +171,90 @@ public fn Backend.make_program_path(mut self) -> files.Path
   self.programs_directory.join("program-${process_identifier}-${sequence}")
 }
 
-public fn Backend.summarize_wrappers(self, report_progress: (fn(Progress) uses generic Granted)) -> optimization.Wrappers
+fn sha256_bytes(bytes: List[UInt8]) -> List[UInt8] {
+  let digest = cryptography.sha256(bytes)
+  digest[..].copy()
+}
+
+fn write_length_prefixed_bytes(encoder: mut binary.Encoder, bytes: List[UInt8]) {
+  mut encoder.variable_uint64(bytes.length())
+  mut encoder.bytes(bytes)
+}
+
+fn collect_fragment_site_definitions(fragment: emit_c.Fragment) -> List[names.DefinitionId] {
+  var definitions: List[names.DefinitionId] = []
+  for site in fragment.all_sites() {
+    mut definitions.push(site.definition)
+    mut definitions.push(site.source_definition)
+  }
+  definitions.sorted_unique()
+}
+
+fn compute_test_closure_hash(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  compiler_fingerprint: List[UInt8],
+  time_limit_ms: UInt64,
+  units: List[CompiledUnit],
+) -> List[UInt8]
+  uses Panic
+{
+  var sorted_units = units.map(fn(unit) {
+    SortedClosureUnit(symbol: emit_c.make_symbol(declaration_table, unit.item), fragment: unit.fragment)
+  })
+  mut sorted_units.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
+
+  var encoder = binary.Encoder.new()
+  write_length_prefixed_bytes(mut encoder, compiler_fingerprint)
+  mut encoder.uint64(time_limit_ms, order: binary.ByteOrder.LittleEndian)
+  mut encoder.variable_uint64(sorted_units.length())
+  for entry in sorted_units {
+    entry.symbol.encode_binary(mut encoder)
+    let encoded_fragment = binary.encode(entry.fragment)
+    write_length_prefixed_bytes(mut encoder, sha256_bytes(encoded_fragment))
+    let sites = entry.fragment.all_sites()
+    mut encoder.variable_uint64(sites.length())
+    for site in sites {
+      if declaration_table.is_declared(site.source_definition) {
+        let position = lowered.resolve_position(declaration_table, file_table, site)
+        position.file.encode_binary(mut encoder)
+        mut encoder.uint64(position.line, order: binary.ByteOrder.LittleEndian)
+        mut encoder.uint64(position.column, order: binary.ByteOrder.LittleEndian)
+      }
+    }
+  }
+  sha256_bytes(own encoder.finish())
+}
+
+public fn Backend.build_profile(self) -> profile.Profile
+  cost time O(1)
+{
+  self.build_profile
+}
+
+public fn Backend.target_fingerprint(self) -> List[UInt8] {
+  self.compiler.target_fingerprint()
+}
+
+public fn Backend.loaded_count(self) -> UInt64
+  cost time O(1)
+{
+  self.loaded_items.length()
+}
+
+fn Backend.ensure_wrappers(mut self, report_progress: (fn(Progress) uses generic Granted))
   uses generic Granted
 {
-  report_progress(Progress.Generating(Phase.Summarizing))
-  let wrappers = optimization.summarize(self.lowering_context.mir_table.body_parts)
-  report_progress(Progress.Generating(Phase.Lowering))
-  own wrappers
+  if self.wrappers is None {
+    report_progress(Progress.Generating(Phase.Summarizing))
+    let wrappers = optimization.summarize(self.lowering_context.mir_table.body_parts)
+    report_progress(Progress.Generating(Phase.Lowering))
+    self.wrappers = Some(own wrappers)
+  }
 }
 
 fn Backend.ensure_lowered(
   mut self,
-  wrappers: optimization.Wrappers,
   item: lowered.Item,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> LinkedItem
@@ -179,7 +270,7 @@ fn Backend.ensure_lowered(
   }
   let context = self.lowering_context
   var layout_env = memory_layout.LayoutEnvironment.from_cache(
-    self.compiler.system,
+    self.compiler.system(),
     own self.layout_cache,
     compute_shape: fn(shape_type) {
       monomorphic.compute_shape(context.interface_table, shape_type)
@@ -197,7 +288,10 @@ fn Backend.ensure_lowered(
     Err(failure) => own failure
     Ok(definition) => {
       report_progress(Progress.Generating(Phase.Optimizing))
-      let optimized = optimization.optimize(mut layout_env, own definition, wrappers)
+      let optimized = match self.wrappers {
+        Some(wrappers) => optimization.optimize(mut layout_env, own definition, wrappers)
+        None => optimization.optimize(mut layout_env, own definition, optimization.Wrappers.default())
+      }
       report_progress(Progress.Generating(Phase.Emitting))
       let fragment = emit_c.render_definition(context.declaration_table, mut layout_env, optimized)
       report_progress(Progress.Generating(Phase.Lowering))
@@ -211,7 +305,6 @@ fn Backend.ensure_lowered(
 
 fn Backend.collect_linked(
   mut self,
-  wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> List[LinkedItem]
@@ -226,7 +319,7 @@ fn Backend.collect_linked(
     let index = head
     head += 1
     if mut visited.insert_new(queue[index].copy()) {
-      let entry = mut self.ensure_lowered(wrappers, queue[index], report_progress)
+      let entry = mut self.ensure_lowered(queue[index], report_progress)
       if entry is Ready(item) {
         mut queue.append_items(self.lowered_items[item].references())
       }
@@ -332,13 +425,12 @@ fn read_test_report(
 
 fn Backend.resolve_linked_units(
   mut self,
-  wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[List[CompiledUnit], diagnostics.Failure]
   uses Panic, RunForever, generic Granted
 {
-  let linked = mut self.collect_linked(wrappers, roots, report_progress)
+  let linked = mut self.collect_linked(roots, report_progress)
   var units: List[CompiledUnit] = List.with_capacity(linked.length())
   for entry in own linked {
     match own entry {
@@ -435,7 +527,7 @@ fn Backend.render_unit_batches(
     {
       concurrent for _ in worker_slots {
         var local_layout_env = memory_layout.LayoutEnvironment.create(
-          compiler.system,
+          compiler.system(),
           compute_shape: fn(shape_type) {
             monomorphic.compute_shape(interface_table, shape_type)
           },
@@ -512,7 +604,6 @@ fn Backend.render_unit_batches(
 
 fn Backend.build_executable_from_roots(
   mut self,
-  wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
   start: Start,
   output: files.Path,
@@ -527,7 +618,7 @@ fn Backend.build_executable_from_roots(
   var entry_points = roots.copy()
   mut entry_points.push(scheduler.copy())
   mut entry_points.push(seed_initializer.copy())
-  let units = mut self.resolve_linked_units(wrappers, entry_points, report_progress)?
+  let units = mut self.resolve_linked_units(entry_points, report_progress)?
   report_progress(Progress.Generating(Phase.Emitting))
   let startup_source = render_start(
     start,
@@ -585,7 +676,7 @@ fn Backend.build_executable_from_roots(
     compile_jobs,
     render_shared_header: fn() {
       var types_layout_env = memory_layout.LayoutEnvironment.create(
-        compiler.system,
+        compiler.system(),
         compute_shape: fn(shape_type) {
           monomorphic.compute_shape(interface_table, shape_type)
         },
@@ -638,7 +729,6 @@ fn Backend.build_executable_from_roots(
 
 fn Backend.build_test_program(
   mut self,
-  wrappers: optimization.Wrappers,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
   output: files.Path,
@@ -700,7 +790,6 @@ fn Backend.build_test_program(
     groups: own groups,
   )
   mut self.build_executable_from_roots(
-    wrappers,
     all_roots,
     start,
     output,
@@ -718,11 +807,11 @@ public fn Backend.build_program(
 ) -> Result[Unit, diagnostics.Failure]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let wrappers = self.summarize_wrappers(report_progress)
+  mut self.ensure_wrappers(report_progress)
   let root = lowering.make_root(self.lowering_context.declaration_table, main)
   let build_profile = self.build_profile
   let dsym_bundle = if build_profile is Release
-    && self.compiler.system.os is Macos
+    && self.compiler.system().os is Macos
     && is_kept
   {
     Some(files.Path.new("${path_string(output)}.dSYM"))
@@ -731,7 +820,6 @@ public fn Backend.build_program(
   }
   let start = Start.ProgramStart(entry: emit_c.make_symbol(self.lowering_context.declaration_table, root))
   mut self.build_executable_from_roots(
-    wrappers,
     [own root],
     start,
     output,
@@ -751,12 +839,14 @@ fn Backend.make_incomplete_record(self, failure: diagnostics.Failure) -> TestRec
   )
 }
 
-public fn Backend.insert_preloaded(
-  mut self,
-  item: own lowered.Item,
-  fragment: own emit_c.Fragment,
-) {
+public fn Backend.preload_artifact(mut self, payload: List[UInt8]) -> Bool {
+  let Ok(fragment) = binary.decode[emit_c.Fragment](payload) else {
+    return false
+  }
+  let item = fragment.item().copy()
+  mut self.loaded_items.insert(item.copy())
   mut self.preloaded_items.insert(own item, own fragment)
+  true
 }
 
 public fn Backend.lowering_progress(self) -> Progress
@@ -765,15 +855,34 @@ public fn Backend.lowering_progress(self) -> Progress
   Progress.Lowered(lowered: self.lowered_items.length() - self.reused_count, reused: self.reused_count)
 }
 
-public fn Backend.lowered_entries(self) -> view Map[lowered.Item, emit_c.Fragment]
-  cost time O(1)
-{
-  self.lowered_items
+public fn Backend.export_new_artifacts(self) -> List[LoweredArtifact] {
+  var artifacts: List[LoweredArtifact] = []
+  for entry in self.lowered_items {
+    if self.loaded_items.contains(entry.key) {
+      continue
+    }
+    if entry.key is Constant(..) {
+      continue
+    }
+    let Some(owner) = lowered.find_definition(entry.key) else {
+      continue
+    }
+    let fragment = entry.value
+    mut artifacts.push(
+      LoweredArtifact(
+        owner,
+        item_hash: sha256_bytes(binary.encode(entry.key)),
+        payload: binary.encode(fragment),
+        site_definitions: collect_fragment_site_definitions(fragment),
+        interface_dependencies: fragment.interface_dependencies(),
+      ),
+    )
+  }
+  artifacts
 }
 
-public fn Backend.collect_test_closure(
+fn Backend.collect_test_closure(
   mut self,
-  wrappers: optimization.Wrappers,
   test_definition: names.DefinitionId,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[Option[List[CompiledUnit]], diagnostics.Failure]
@@ -796,7 +905,7 @@ public fn Backend.collect_test_closure(
     mut closure_roots.push(own group_root)
     mut closure_roots.push(lowering.test_group_runner_item())
   }
-  let linked = mut self.collect_linked(wrappers, closure_roots, report_progress)
+  let linked = mut self.collect_linked(closure_roots, report_progress)
   var units: List[CompiledUnit] = List.with_capacity(linked.length())
   for entry in own linked {
     match own entry {
@@ -812,6 +921,35 @@ public fn Backend.collect_test_closure(
   Ok(Some(own units))
 }
 
+public fn Backend.hash_test_closure(
+  mut self,
+  test_definition: names.DefinitionId,
+  time_limit_ms: UInt64,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[Option[List[UInt8]], diagnostics.Failure]
+  uses Panic, RunForever, generic Granted
+{
+  mut self.ensure_wrappers(report_progress)
+  let Some(units) = mut self.collect_test_closure(test_definition, report_progress)? else {
+    return Ok(None)
+  }
+  if units.any(fn(unit) { unit.fragment.reads_seed() }) {
+    return Ok(None)
+  }
+  let compiler_fingerprint = self.compiler.build_fingerprint(self.build_profile)
+  Ok(
+    Some(
+      compute_test_closure_hash(
+        self.file_table,
+        self.lowering_context.declaration_table,
+        compiler_fingerprint,
+        time_limit_ms,
+        units,
+      ),
+    ),
+  )
+}
+
 public fn Backend.build_tests_binary(
   mut self,
   time_limit_ms: UInt64,
@@ -821,9 +959,8 @@ public fn Backend.build_tests_binary(
 ) -> Result[Unit, diagnostics.Failure]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let wrappers = self.summarize_wrappers(report_progress)
+  mut self.ensure_wrappers(report_progress)
   mut self.build_test_program(
-    wrappers,
     time_limit_ms,
     tests: tests,
     output: output,
@@ -900,7 +1037,6 @@ public fn run_prebuilt_tests(
 
 public fn Backend.run_tests(
   mut self,
-  wrappers: optimization.Wrappers,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
@@ -911,6 +1047,7 @@ public fn Backend.run_tests(
     Err(_) => true
   }
 {
+  mut self.ensure_wrappers(report_progress)
   report_progress(Progress.Generating(Phase.Lowering))
   var pending: List[PendingTest] = List.with_capacity(tests.length())
   for index, test_definition in tests.enumerate() {
@@ -919,7 +1056,7 @@ public fn Backend.run_tests(
   var records: Map[UInt64, TestRecord] = Map.with_capacity(pending.length())
   var runnable: List[PendingTest] = []
   for entry in own pending {
-    let linked = mut self.collect_linked(wrappers, [lowering.make_test_root(entry.test)], report_progress)
+    let linked = mut self.collect_linked([lowering.make_test_root(entry.test)], report_progress)
     var incomplete: Option[diagnostics.Failure] = None
     for linked_entry in own linked {
       match own linked_entry {
@@ -939,7 +1076,6 @@ public fn Backend.run_tests(
     let runnable_tests = runnable.map(fn(entry) { entry.test })
     let program_path = mut self.make_program_path()
     mut self.build_test_program(
-      wrappers,
       time_limit_ms,
       tests: runnable_tests,
       output: program_path,
@@ -979,8 +1115,8 @@ fn Backend.trace_item(
   uses Panic, RunForever, generic Granted
 {
   var unfinished: Map[lowered.Item, lowered.Links] = [:]
-  let wrappers = self.summarize_wrappers(report_progress)
-  let linked = mut self.collect_linked(wrappers, [root_item.copy()], report_progress)
+  mut self.ensure_wrappers(report_progress)
+  let linked = mut self.collect_linked([root_item.copy()], report_progress)
   for entry in linked {
     if entry is Unfinished(constant, stop) {
       let site = match stop {

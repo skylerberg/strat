@@ -1,7 +1,4 @@
 use codegen.backend
-use codegen.c_compiler
-use codegen.emit_c
-use codegen.lowered
 use codegen.lowering
 use codegen.profile
 use database
@@ -12,7 +9,6 @@ use standard.binary
 use standard.graph
 use standard.sqlite
 use standard_library.libc
-use support.x86_64_level
 use type_checker.callee
 use type_checker.interface
 use type_checker.names
@@ -33,21 +29,6 @@ public type DatabaseTestsOutcome =
   | RanTestsInDatabase(records: List[backend.TestRecord], stats: CodegenDatabaseStats)
   | TestBackendFailed(message: String)
   | TestStoreError(error: sqlite.Error)
-
-type LoweredTargetFingerprint(
-  system: libc.System,
-  x86_64: x86_64_level.Level,
-)
-  derives Equal, binary.Encodable, binary.Decodable
-
-type CompilerFingerprint(
-  identity: String,
-  system: libc.System,
-  x86_64: x86_64_level.Level,
-  added_flags: List[String],
-  build_profile: profile.Profile,
-)
-  derives Equal, binary.Encodable, binary.Decodable
 
 type DefinitionSourceStamp(
   definition_id: names.DefinitionId,
@@ -76,7 +57,6 @@ public opaque type LoadedLoweredState(
   target_fingerprint: List[UInt8],
   interface_hashes: Map[names.DefinitionId, List[UInt8]],
   source_text_hashes: Map[names.DefinitionId, List[UInt8]],
-  loaded_items: Set[lowered.Item],
   digests_by_owner: Map[names.DefinitionId, List[ItemDigest]],
 )
 
@@ -90,11 +70,6 @@ type TestResultSlot =
   | Cached(record: backend.TestRecord)
   | Pending(run_index: UInt64)
 
-type SortedClosureUnit(
-  symbol: String,
-  fragment: view emit_c.Fragment,
-)
-
 fn to_database_profile(build_profile: profile.Profile) -> database.Profile
   cost time O(1)
 {
@@ -102,28 +77,6 @@ fn to_database_profile(build_profile: profile.Profile) -> database.Profile
     Development => database.Profile.Development
     Release => database.Profile.Release
   }
-}
-
-fn make_target_fingerprint(compiler: c_compiler.Compiler) -> LoweredTargetFingerprint
-  cost time O(1)
-{
-  LoweredTargetFingerprint(
-    system: compiler.system,
-    x86_64: compiler.x86_64_level,
-  )
-}
-
-fn make_compiler_fingerprint(
-  compiler: c_compiler.Compiler,
-  build_profile: profile.Profile,
-) -> CompilerFingerprint {
-  CompilerFingerprint(
-    identity: compiler.identity.copy(),
-    system: compiler.system,
-    x86_64: compiler.x86_64_level,
-    added_flags: compiler.added_flags.copy(),
-    build_profile,
-  )
 }
 
 fn validate_site_source_stamps(
@@ -156,15 +109,6 @@ fn compute_dependencies_interface_hash(
     write_length_prefixed_bytes(mut encoder, interface_hash)
   }
   Some(sha256_bytes(own encoder.finish()))
-}
-
-fn collect_fragment_site_definitions(fragment: emit_c.Fragment) -> List[names.DefinitionId] {
-  var definitions: List[names.DefinitionId] = []
-  for site in fragment.all_sites() {
-    mut definitions.push(site.definition)
-    mut definitions.push(site.source_definition)
-  }
-  definitions.sorted_unique()
 }
 
 fn collect_type_definitions(type_value: types.Type, targets: mut Set[names.DefinitionId])
@@ -448,8 +392,8 @@ public fn prepare_backend(
   uses RunForever, generic Granted
 {
   report_progress(Progress.Activity(text: "loading lowered code"))
-  let database_profile = to_database_profile(code_backend.build_profile)
-  let target_fingerprint = binary.encode(make_target_fingerprint(code_backend.compiler))
+  let database_profile = to_database_profile(code_backend.build_profile())
+  let target_fingerprint = code_backend.target_fingerprint()
 
   var interface_hashes: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(256)
   var source_text_hashes: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(256)
@@ -460,7 +404,6 @@ public fn prepare_backend(
     mut source_text_hashes.insert(stamp.definition_id, value: own stamp.text_hash)
   }
 
-  var loaded_items: Set[lowered.Item] = Set.with_capacity(256)
   var digests_by_owner: Map[names.DefinitionId, List[ItemDigest]] = Map.with_capacity(64)
 
   let items = mut store.list_clean_lowered_items(
@@ -475,9 +418,7 @@ public fn prepare_backend(
   )?
   for pair in own items {
     let (definition_id, item) = own pair
-    if binary.decode[emit_c.Fragment](item.payload) is Ok(fragment) {
-      mut loaded_items.insert(fragment.item().copy())
-      mut code_backend.insert_preloaded(fragment.item().copy(), own fragment)
+    if mut code_backend.preload_artifact(item.payload) {
       mut digests_by_owner.get_or_insert(definition_id, default: []).push(
         ItemDigest(item_hash: own item.item_hash, metadata_hash: sha256_bytes(item.metadata)),
       )
@@ -491,7 +432,6 @@ public fn prepare_backend(
       own target_fingerprint,
       own interface_hashes,
       own source_text_hashes,
-      own loaded_items,
       own digests_by_owner,
     ),
   )
@@ -511,36 +451,24 @@ public fn persist_backend_lowered(
   uses RunForever, generic Granted
 {
   report_progress(Progress.Activity(text: "storing lowered code"))
-  let lowered_loaded = loaded_state.loaded_items.length()
+  let lowered_loaded = code_backend.loaded_count()
   var lowered_computed: UInt64 = 0
   var type_field_graph: Option[graph.Graph[names.DefinitionId]] = None
   let impls_by_type = impl_table.index_impls_by_type()
   var new_entries_by_owner: Map[database.PackageDeclaration, List[database.LoweredItem]] = Map.with_capacity(64)
 
-  for entry in code_backend.lowered_entries()
+  for artifact in code_backend.export_new_artifacts()
     invariant lowered_computed <= visited.length()
   {
-    if loaded_state.loaded_items.contains(entry.key) {
-      continue
-    }
-    if entry.key is Constant(..) {
-      continue
-    }
-    let fragment = entry.value
-    let Some(owner_id) = lowered.find_definition(entry.key) else {
-      continue
-    }
+    let owner_id = artifact.owner
     let Some(owner_package_id) = session.find_declaration_package_id(declaration_table, owner_id) else {
       continue
     }
     lowered_computed += 1
 
-    let encoded_item = binary.encode(entry.key)
-    let encoded_entry = binary.encode(fragment)
-    let site_definitions = collect_fragment_site_definitions(fragment)
-    var site_source_stamps: List[DefinitionSourceStamp] = List.with_capacity(site_definitions.length())
+    var site_source_stamps: List[DefinitionSourceStamp] = List.with_capacity(artifact.site_definitions.length())
     var all_stamps_available = true
-    for site_def in site_definitions {
+    for site_def in artifact.site_definitions {
       let Some(text_hash) = loaded_state.source_text_hashes.get(site_def) else {
         all_stamps_available = false
         break
@@ -557,9 +485,9 @@ public fn persist_backend_lowered(
     }
     mut site_source_stamps.sort_by_key_stable(fn(stamp) { stamp.definition_id })
 
-    var seed_definitions = fragment.interface_dependencies()
+    var seed_definitions = own artifact.interface_dependencies
     mut seed_definitions.insert(owner_id)
-    for site in site_definitions {
+    for site in artifact.site_definitions {
       mut seed_definitions.insert(site)
     }
     collect_owner_direct_type_definitions(interface_table, mir_table, owner_id, mut seed_definitions)
@@ -586,7 +514,7 @@ public fn persist_backend_lowered(
     }
 
     let metadata = LoweredMetadata(
-      payload_hash: sha256_bytes(encoded_entry),
+      payload_hash: sha256_bytes(artifact.payload),
       own site_source_stamps,
       own dependency_definitions,
       own dependencies_interface_hash,
@@ -595,9 +523,9 @@ public fn persist_backend_lowered(
       database.PackageDeclaration(package_id: owner_package_id, definition_id: owner_id),
       default: [],
     ).push(database.LoweredItem(
-        item_hash: sha256_bytes(encoded_item),
+        item_hash: own artifact.item_hash,
         metadata: binary.encode(metadata),
-        payload: own encoded_entry,
+        payload: own artifact.payload,
       ))
   }
 
@@ -692,48 +620,10 @@ fn is_storable_test_outcome(outcome: backend.TestOutcome) -> Bool
   }
 }
 
-fn compute_test_closure_hash(
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  compiler_fingerprint: CompilerFingerprint,
-  time_limit_ms: UInt64,
-  units: List[backend.CompiledUnit],
-) -> List[UInt8]
-  uses Panic
-{
-  let encoded_compiler = binary.encode(compiler_fingerprint)
-  var sorted_units = units.map(fn(unit) {
-    SortedClosureUnit(symbol: emit_c.make_symbol(declaration_table, unit.item), fragment: unit.fragment)
-  })
-  mut sorted_units.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
-
-  var encoder = binary.Encoder.new()
-  write_length_prefixed_bytes(mut encoder, encoded_compiler)
-  mut encoder.uint64(time_limit_ms, order: binary.ByteOrder.LittleEndian)
-  mut encoder.variable_uint64(sorted_units.length())
-  for entry in sorted_units {
-    entry.symbol.encode_binary(mut encoder)
-    let encoded_fragment = binary.encode(entry.fragment)
-    write_length_prefixed_bytes(mut encoder, sha256_bytes(encoded_fragment))
-    let sites = entry.fragment.all_sites()
-    mut encoder.variable_uint64(sites.length())
-    for site in sites {
-      if declaration_table.is_declared(site.source_definition) {
-        let position = lowered.resolve_position(declaration_table, file_table, site)
-        position.file.encode_binary(mut encoder)
-        mut encoder.uint64(position.line, order: binary.ByteOrder.LittleEndian)
-        mut encoder.uint64(position.column, order: binary.ByteOrder.LittleEndian)
-      }
-    }
-  }
-  sha256_bytes(own encoder.finish())
-}
-
 public fn run_tests(
   store: mut database.Store,
   session: DatabaseSession,
   interface_table: interface.InterfaceTable,
-  file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   impl_table: names.ImplTable,
   mir_table: mir.MirTable,
@@ -745,7 +635,7 @@ public fn run_tests(
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   var local_backend = own code_backend
-  let database_profile = to_database_profile(local_backend.build_profile)
+  let database_profile = to_database_profile(local_backend.build_profile())
   let loaded_state = match prepare_backend(mut store, session, mut local_backend, report_progress) {
     Ok(state) => own state
     Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
@@ -762,52 +652,40 @@ public fn run_tests(
   }
   report_progress(Progress.StageEnded)
 
-  let compiler_fingerprint = make_compiler_fingerprint(local_backend.compiler, build_profile: local_backend.build_profile)
   var result_slots: List[TestResultSlot] = List.with_capacity(tests.length())
   var pending_runs: List[PendingTestRun] = []
   var tests_loaded: UInt64 = 0
 
-  let wrappers = local_backend.summarize_wrappers(fn(progress) { report_progress(Progress.Building(progress: progress)) })
   for test_id in tests {
     let test_package_id = session.find_declaration_package_id(declaration_table, test_id)
     if is_deterministic_test(interface_table, declaration_table, test_id) && test_package_id is Some(package_id) {
-      let closure_units = match mut local_backend.collect_test_closure(
-        wrappers,
+      let maybe_hash = match mut local_backend.hash_test_closure(
         test_id,
+        time_limit_ms,
         report_progress: fn(progress) { report_progress(Progress.Building(progress: progress)) },
       ) {
-        Ok(units) => own units
+        Ok(hash) => own hash
         Err(failure) => return DatabaseTestsOutcome.TestBackendFailed(message: local_backend.describe_failure(failure))
       }
-      if own closure_units is Some(units) {
-        let uses_seed = units.any(fn(unit) { unit.fragment.reads_seed() })
-        if !uses_seed {
-          let closure_hash = compute_test_closure_hash(
-            file_table,
-            declaration_table,
-            compiler_fingerprint,
-            time_limit_ms,
-            units,
-          )
-          if stored_test_results.get(test_id) is Some(result_blob) {
-            if binary.decode[StoredTestResult](result_blob) is Ok(stored_result) {
-              if stored_result.closure_hash == closure_hash {
-                mut result_slots.push(TestResultSlot.Cached(record: own stored_result.record with (cached: true)))
-                tests_loaded += 1
-                continue
-              }
+      if own maybe_hash is Some(closure_hash) {
+        if stored_test_results.get(test_id) is Some(result_blob) {
+          if binary.decode[StoredTestResult](result_blob) is Ok(stored_result) {
+            if stored_result.closure_hash == closure_hash {
+              mut result_slots.push(TestResultSlot.Cached(record: own stored_result.record with (cached: true)))
+              tests_loaded += 1
+              continue
             }
           }
-          mut result_slots.push(TestResultSlot.Pending(run_index: pending_runs.length()))
-          mut pending_runs.push(
-            PendingTestRun(
-              test_id,
-              package_id: Some(package_id),
-              closure_hash: Some(own closure_hash),
-            ),
-          )
-          continue
         }
+        mut result_slots.push(TestResultSlot.Pending(run_index: pending_runs.length()))
+        mut pending_runs.push(
+          PendingTestRun(
+            test_id,
+            package_id: Some(package_id),
+            closure_hash: Some(own closure_hash),
+          ),
+        )
+        continue
       }
     }
     mut result_slots.push(TestResultSlot.Pending(run_index: pending_runs.length()))
@@ -827,7 +705,6 @@ public fn run_tests(
   if !pending_runs.is_empty() {
     let pending_test_ids = pending_runs.map(fn(run) { run.test_id })
     fresh_records = match mut local_backend.run_tests(
-      wrappers,
       time_limit_ms,
       pending_test_ids,
       report_progress: fn(progress) {
