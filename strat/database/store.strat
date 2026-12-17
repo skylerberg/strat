@@ -522,9 +522,9 @@ type Computation =
 
 fn invalidate_sql(computation: Computation, condition: String) -> String {
   let assignments = match computation {
-    Resolve => "needs_resolution = 1, needs_interface = 1, needs_body = 1, may_change_run_sites = 1"
-    Interface => "needs_interface = 1, needs_body = 1, may_change_run_sites = 1"
-    Infer => "needs_body = 1, may_change_run_sites = 1"
+    Resolve => "needs_resolution = 1, needs_interface = 1, body_status = max(body_status, ${stale_body}), may_change_run_sites = 1"
+    Interface => "needs_interface = 1, body_status = max(body_status, ${stale_body}), may_change_run_sites = 1"
+    Infer => "body_status = max(body_status, ${stale_body}), may_change_run_sites = 1"
     Prove => "needs_proof = 1"
   }
   "UPDATE declaration SET ${assignments} WHERE ${condition}"
@@ -1193,10 +1193,7 @@ let pending_proofs_sql: String =
       SELECT declaration.package_id, declaration.def_id
       FROM declaration
       JOIN dependency_package ON declaration.package_id = dependency_package.id
-      JOIN declaration_mir
-        ON declaration_mir.package_id = declaration.package_id
-        AND declaration_mir.def_id = declaration.def_id
-      WHERE declaration.needs_body = 1
+      WHERE declaration.body_status = ${stale_body}
     ),
     stale_run_sites_declaration(package_id, def_id) AS (
       SELECT declaration.package_id, declaration.def_id
@@ -1221,7 +1218,7 @@ let pending_proofs_sql: String =
   SELECT declaration.package_id, declaration.def_id
   FROM requested
   CROSS JOIN declaration ON declaration.package_id = requested.id
-  WHERE declaration.needs_body = 1
+  WHERE declaration.body_status = ${stale_body} OR declaration.body_status = ${unbuilt_body}
   UNION
   SELECT package_id, def_id FROM dependent_of_stale WHERE package_id IN (SELECT id FROM requested)
   """
@@ -1511,13 +1508,16 @@ fn read_core_record(row: sqlite.Row) -> Result[CoreRecord, sqlite.Error] {
   Ok(CoreRecord(definition_id, own core_body, own contract, own ownership_facts))
 }
 
-fn read_instantiations(row: sqlite.Row) -> Result[(names.DefinitionId, List[instantiation.Edge]), sqlite.Error] {
+type PendingBody(definition_id: names.DefinitionId, checked: Bool, previous: List[instantiation.Edge])
+
+fn read_pending_body(row: sqlite.Row) -> Result[PendingBody, sqlite.Error] {
   let definition_id = row_definition_id(row, column: 0)?
-  let Some(blob) = row_optional_blob(row, column: 1)? else {
-    return Ok((definition_id, []))
+  let checked = row_int64(row, column: 1)? != 0
+  let previous = match row_optional_blob(row, column: 2)? {
+    Some(blob) => decode_instantiations(definition_id, blob)?
+    None => []
   }
-  let edges = decode_instantiations(definition_id, blob)?
-  Ok((definition_id, own edges))
+  Ok(PendingBody(definition_id, checked, own previous))
 }
 
 fn decode_instantiations(
@@ -1530,17 +1530,22 @@ fn decode_instantiations(
   }
 }
 
-public fn Store.load_unchecked_definitions(
+public type PendingBodies(
+  checked: List[names.DefinitionId],
+  external: Set[names.DefinitionId],
+  previous: Map[names.DefinitionId, List[instantiation.Edge]],
+)
+
+public fn Store.pending_bodies(
   mut self,
   package_ids: List[UInt64],
+  checked_packages: List[UInt64],
+  implicit_roots: List[names.DefinitionId],
   requires_core: Bool,
-) -> Result[Map[names.DefinitionId, List[instantiation.Edge]], sqlite.Error]
+) -> Result[PendingBodies, sqlite.Error]
   uses RunForever
 {
-  if package_ids.is_empty() {
-    return Ok([:])
-  }
-  provide mut self.database { load_unchecked(package_ids, requires_core) }
+  provide mut self.database { load_unchecked(package_ids, checked_packages, implicit_roots, requires_core) }
 }
 
 let unchecked_sql: String =
@@ -1548,47 +1553,75 @@ let unchecked_sql: String =
   WITH RECURSIVE active(id) AS MATERIALIZED (
     SELECT DISTINCT c0 FROM strat_rows(?1)
   ),
+  checked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?3)),
   affected(package_id, def_id) AS (
     SELECT package_id, def_id FROM declaration
-    WHERE package_id IN active AND needs_body = 1
+    WHERE package_id IN active AND body_status = ${stale_body}
     UNION
     SELECT edge.dependent_package_id, edge.dependent_def_id
     FROM affected
     CROSS JOIN declaration_dependency edge ON edge.target_def_id = affected.def_id
     WHERE edge.dependent_package_id IN active AND edge.input_kind = ${DependencyKind.Evaluation.code()}
   ),
-  pending(package_id, def_id) AS (
+  pending(package_id, def_id) AS MATERIALIZED (
     SELECT package_id, def_id FROM affected
+    UNION
+    SELECT package_id, def_id FROM declaration
+    WHERE package_id IN checked AND body_status = ${unbuilt_body}
     UNION
     SELECT package_id, def_id FROM declaration_mir INDEXED BY index_unchecked_mir
     WHERE package_id IN active AND (is_checked = 0 OR mir IS NULL)
     UNION
     SELECT package_id, def_id FROM declaration_mir INDEXED BY index_missing_core
     WHERE ?2 = 1 AND package_id IN active AND (core_body IS NULL OR contract IS NULL)
+  ),
+  external(id) AS MATERIALIZED (SELECT id FROM active EXCEPT SELECT id FROM checked),
+  dependencies(id) AS (
+    SELECT id FROM external
+    WHERE EXISTS (SELECT 1 FROM pending) OR EXISTS (
+      SELECT 1 FROM declaration
+      WHERE package_id IN external AND body_status = ${unbuilt_body} AND def_id IN (SELECT c0 FROM strat_rows(?4))
+    )
   )
-  SELECT pending.def_id, CASE WHEN stored.is_checked = 1 THEN stored.instantiations END
+  SELECT pending.def_id, pending.package_id IN checked, CASE WHEN stored.is_checked = 1 THEN stored.instantiations END
   FROM pending
   LEFT JOIN declaration_mir stored USING (package_id, def_id)
+  UNION ALL
+  SELECT def_id, 0, NULL FROM declaration
+  WHERE package_id IN dependencies AND body_status = ${unbuilt_body}
   """
 
 fn load_unchecked(
   package_ids: List[UInt64],
+  checked_packages: List[UInt64],
+  implicit_roots: List[names.DefinitionId],
   requires_core: Bool,
-) -> Result[Map[names.DefinitionId, List[instantiation.Edge]], sqlite.Error]
+) -> Result[PendingBodies, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
 {
   let requires_core_flag: Int64 = if requires_core { 1 } else { 0 }
   let rows = Sql.unchecked(
     sql: unchecked_sql,
-    arguments: [package_ids_value(package_ids), sqlite.Value.Integer(value: requires_core_flag)],
+    arguments: [
+      package_ids_value(package_ids), sqlite.Value.Integer(value: requires_core_flag),
+      package_ids_value(checked_packages), definition_ids_value(implicit_roots),
+    ],
   )?
-  var previous: Map[names.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(rows.length())
+  var checked: List[names.DefinitionId] = []
+  var external: Set[names.DefinitionId] = []
+  var previous: Map[names.DefinitionId, List[instantiation.Edge]] = [:]
   for row in own rows {
-    let definition_id, edges = own row
-    mut previous.insert(definition_id, own edges)
+    if row.checked {
+      mut checked.push(row.definition_id)
+    } else {
+      mut external.insert(row.definition_id)
+    }
+    if !row.previous.is_empty() {
+      mut previous.insert(row.definition_id, own row.previous)
+    }
   }
-  Ok(own previous)
+  Ok(PendingBodies(own checked, own external, own previous))
 }
 
 type PackageInstantiations(
@@ -1758,7 +1791,7 @@ let resolved_sql: String = selected_blobs_sql("declaration_resolved", ["resolved
 let evaluations_sql: String = selected_blobs_sql(
   "declaration_mir",
   ["evaluations"],
-  condition: "AND d.needs_body = 0 AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
+  condition: "AND d.body_status = 0 AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
 )
 let interfaces_sql: String = selected_blobs_sql(
   "declaration_interface",
@@ -1768,11 +1801,11 @@ let interfaces_sql: String = selected_blobs_sql(
     AND EXISTS (SELECT 1 FROM declaration_resolved r WHERE r.package_id = d.package_id AND r.def_id = d.def_id)
     """,
 )
-let mir_sql: String = selected_blobs_sql("declaration_mir", ["mir"], condition: "AND d.needs_body = 0 AND stored.mir IS NOT NULL")
+let mir_sql: String = selected_blobs_sql("declaration_mir", ["mir"], condition: "AND d.body_status = 0 AND stored.mir IS NOT NULL")
 let core_sql: String = selected_blobs_sql(
   "declaration_mir",
   ["core_body", "contract", "ownership_facts"],
-  condition: "AND d.needs_body = 0 AND (stored.core_body IS NOT NULL OR stored.contract IS NOT NULL OR stored.ownership_facts IS NOT NULL)",
+  condition: "AND d.body_status = 0 AND (stored.core_body IS NOT NULL OR stored.contract IS NOT NULL OR stored.ownership_facts IS NOT NULL)",
 )
 
 public fn Store.list_clean_mir_for_ids(
@@ -1974,7 +2007,7 @@ fn load_items(
     JOIN declaration d USING (package_id, def_id)
     JOIN lowered_item i USING (package_id, def_id, profile)
     WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1)) AND pa.profile = ?2 AND pa.lowered = ?3
-      AND d.needs_body = 0
+      AND d.body_status = 0
     """,
     [package_ids_value(package_ids), sqlite.Value.Integer(value: profile.code()), sqlite.Value.Blob(value: target.copy())],
     accepts,
@@ -2009,7 +2042,7 @@ fn load_test_results(package_ids: List[UInt64], profile: Profile) -> Result[List
     JOIN declaration d USING (package_id, def_id)
     WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1))
       AND pa.profile = ?2 AND pa.test_result IS NOT NULL
-      AND d.needs_body = 0
+      AND d.body_status = 0
     ORDER BY pa.def_id ASC
     """,
     [package_ids_value(package_ids), sqlite.Value.Integer(value: profile.code())],
