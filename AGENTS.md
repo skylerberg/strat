@@ -108,13 +108,14 @@ the tools.
 - **A check crashes with the expected and the actual value.** A failed
   `assert` reports only its line. `support.testing` holds the checks that
   every stage's tests share: `expect_strings`, `expect_codes`,
-  `expect_diagnostic`, `expect_start`, `expect_start_at_occurrence`, and
-  `expect_message`. `expect_diagnostic` checks that a stage reported one
-  diagnostic, with the expected code and a clean headline, and returns the
-  diagnostic. `expect_start` checks that the diagnostic starts at the first
-  occurrence of a source text, and `expect_start_at_occurrence` checks a
-  later occurrence. `expect_message` checks the words of its message. A
-  test that calls them declares `uses Panic`.
+  `expect_diagnostic`, `expect_start`, and `expect_start_at_occurrence`.
+  `expect_diagnostic` checks that a stage reported one diagnostic, with the
+  expected code and a clean headline, and returns the diagnostic.
+  `expect_start` checks that a lexer or parser diagnostic starts at the
+  first occurrence of a source text, and `expect_start_at_occurrence`
+  checks a later occurrence. Do not assert diagnostic message wording in
+  compiler-pass tests; assert `diagnostic.Code`. A test that calls these
+  checks declares `uses Panic`.
 - **A dependency or a grant that only tests need is in
   `[test-dependencies]`.** A grant in `[dependencies]` covers the
   package's code as well as its tests, so a grant there that only a test
