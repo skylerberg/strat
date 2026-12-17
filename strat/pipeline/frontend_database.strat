@@ -566,7 +566,7 @@ fn build_package_file_inputs(
       } else {
         imports.hash_text(source_bytes[span.start..span.stop], file.namespace.imports, trait_modules, before: None)
       }
-      let interface_text_hash = match find_body_outside_interface(declaration, definition) {
+      let interface_text_hash = match resolve.find_body_outside_interface(declaration, definition) {
         Some(body) => {
           let body_start = locations.locate(body.id).start
           let relative_start = locations.list_relative_spans()[body.id.number()].start
@@ -1882,30 +1882,12 @@ fn load_resolutions(
   }
   let resolved_blobs = mut store.list_clean_resolved_for_ids(session.active_package_ids, missing_ids)?
   for entry in resolved_blobs {
-    let Ok((resolved, holes)) = binary.decode[(resolve.Resolved, List[resolve.Hole])](entry.blob) else {
+    let Ok(definition) = binary.decode[resolve.ResolvedDefinition](entry.blob) else {
       return Err(database.corrupt_row_error("Invalid resolution for ${entry.definition_id}"))
     }
-    mut resolutions.insert(entry.definition_id, resolve.ResolvedDefinition(own resolved, own holes, absent_names: [], member_names: []))
+    mut resolutions.insert(entry.definition_id, own definition)
   }
   Ok(Unit)
-}
-
-fn find_body_outside_interface(
-  declaration: names.Declaration,
-  definition: syntax.Node[syntax.Definition],
-) -> Option[view syntax.Node[syntax.Block]]
-  views definition
-  cost time O(1)
-{
-  if declaration.is_derived {
-    return None
-  }
-  match definition.syntax {
-    Function(definition: written, ..) if !written.signature.is_transparent => Some(written.body)
-    Theorem(body, ..) => Some(body)
-    TestProvide(body, ..) => Some(body)
-    _ => None
-  }
 }
 
 fn compute_interface_hash(stored_interface: StoredInterfaceView) -> List[UInt8] {
@@ -1918,81 +1900,6 @@ fn compute_interface_hash(stored_interface: StoredInterfaceView) -> List[UInt8] 
     merged_signature: stored_interface.merged_signature,
   )
   sha256_bytes(binary.encode(fingerprint))
-}
-
-fn binding_target(target: resolve.Target) -> Option[names.DefinitionId] {
-  match target {
-    Definition(definition, ..) | Variant(type_definition: definition, ..) => Some(definition)
-    TypeParameter(parameter) | CapabilityParameter(parameter) | ValueParameter(parameter) => Some(parameter.owner)
-    Binding | Local(_) | LawParameter(_) | Module(_) | Field(_) | ResultValue | Old | Identical
-    | Visited | Final | SpecificationFunction(_) => None
-  }
-}
-
-fn persist_resolutions(
-  store: mut database.Store,
-  file_table: names.FileTable,
-  session: DatabaseSession,
-  declaration_table: names.DeclarationTable,
-  resolutions: resolve.ResolutionTable,
-  dirty_interfaces: Set[names.DefinitionId],
-  definition_ids: List[names.DefinitionId],
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  var resolved_writes: List[database.ResolvedWrite] = List.with_capacity(definition_ids.length())
-  for definition_id in definition_ids {
-    let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
-      Panic.crash("Frontend database: ${definition_id} has no package in the code database")
-    }
-    let resolved_definition = resolutions.read(definition_id)
-    let declaration = declaration_table.read_declaration(definition_id)
-    let spans = file_table.read_positions(definition_id).list_relative_spans()
-    let body = find_body_outside_interface(declaration, file_table.read_definition(definition_id))
-    var header_bindings: Set[names.DefinitionId] = []
-    var body_bindings: Set[names.DefinitionId] = []
-    var absent_names: List[names.DefinitionId] = []
-    for index, binding in resolved_definition.resolved.names.enumerate() {
-      if binding is Some(target) && binding_target(target) is Some(id) && id != definition_id
-        && (declaration_table.is_declared(id) || names.find_builtin_type(id) is Some(_))
-      {
-        if body is Some(block) && spans[index].start >= spans[block.id.number()].start {
-          mut body_bindings.insert(id)
-        } else {
-          mut header_bindings.insert(id)
-        }
-      }
-    }
-    for hole in resolved_definition.holes {
-      for value in hole.values {
-        if value.binding is ValueGeneric(parameter) && parameter.owner != definition_id {
-          mut body_bindings.insert(parameter.owner)
-        }
-      }
-    }
-    mut body_bindings.remove_all(header_bindings)
-    for name in resolved_definition.absent_names {
-      let target_id = names.make_definition_id(path.ItemPath.Top(module_path: declaration.module_path.copy(), name: name.copy()))
-      mut absent_names.push(target_id)
-    }
-    mut resolved_writes.push(
-      database.ResolvedWrite(
-        package_id,
-        definition_id,
-        resolved: binary.encode((resolved_definition.resolved, resolved_definition.holes)),
-        reuses_interface: !dirty_interfaces.contains(definition_id),
-        header_bindings: header_bindings.map(fn(id) { id }),
-        body_bindings: body_bindings.map(fn(id) { id }),
-        own absent_names,
-        member_names: resolved_definition.member_names.copy(),
-        member_name: match declaration.item_path {
-          Method(name, ..) | MemberConstant(name, ..) => Some(names.make_member_name_id(name))
-          _ => None
-        },
-      ),
-    )
-  }
-  mut store.write_resolved(resolved_writes)
 }
 
 fn encode_interfaces(
@@ -2097,21 +2004,40 @@ fn resolve_and_persist_definitions(
   load_resolutions(mut store, session, definition_ids, resolutions: mut resolutions)?
   let unresolved_ids = definition_ids.filter(fn(definition_id) { !resolutions.contains(definition_id) })
   let resolution_stored_count = definition_count - unresolved_ids.length()
-  let is_resolved = resolve_definitions_into(
-    mut resolutions,
-    symbol_table,
-    package_graph,
-    file_table,
-    declaration_table,
-    definition_ids: unresolved_ids,
-    reported: mut reported,
-    stored_count: resolution_stored_count,
-    report_progress: report_progress,
+  let inputs, failures = resolve.resolve_into(
+    mut resolutions, symbol_table, package_graph, file_table, declaration_table, unresolved_ids,
+    report_progress: fn(activity, completed, total) {
+      report_progress(Progress.Step(activity: activity.copy(), completed, total, stored: Some(resolution_stored_count)))
+    },
   )
-  let resolved_ids = unresolved_ids.filter(fn(definition_id) { resolutions.contains(definition_id) })
-  if !resolved_ids.is_empty() {
+  for failure in failures {
+    for item in failure.diagnostics {
+      report_description(
+        mut reported, file_table, declaration_table, failure.definition_id,
+        front_diagnostics.describe_resolve(declaration_table, item), pass: Pass.Resolution,
+      )
+    }
+  }
+  let is_resolved = failures.is_empty() && reported.is_empty()
+  if !is_resolved {
+    report_progress(Progress.StageEnded)
+  }
+  if !inputs.is_empty() {
     report_progress(Progress.Activity(text: "storing resolutions"))
-    persist_resolutions(mut store, file_table, session, declaration_table, resolutions, dirty_interfaces, definition_ids: resolved_ids)?
+    var writes: List[database.ResolvedWrite] = List.with_capacity(inputs.length())
+    for entry in own inputs {
+      let definition_id = entry.definition_id
+      let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
+        Panic.crash("Frontend database: ${definition_id} has no package in the code database")
+      }
+      mut writes.push(database.ResolvedWrite(
+        package_id, definition_id, resolved: binary.encode(resolutions.read(definition_id)),
+        header_bindings: own entry.header_bindings, body_bindings: own entry.body_bindings,
+        absent_names: own entry.absent_names, member_names: own entry.member_names,
+        member_name: entry.member_name, reuses_interface: !dirty_interfaces.contains(definition_id),
+      ))
+    }
+    mut store.write_resolved(writes)?
   }
   Ok(ResolveOutcome(computed_count: unresolved_ids.length(), is_resolved))
 }

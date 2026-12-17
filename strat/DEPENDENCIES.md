@@ -20,6 +20,9 @@ cannot introduce a dependency.
 | Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
 | Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
+| Resolution | Member names | A member lookup and its candidate declarations share a name key. |
+| Interfaces | Supertraits | Evidence for a trait requires evidence on the same subject. |
+| Interfaces | Parameter bounds | A generic parameter imposes a trait requirement on its argument. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
 | Interfaces | Provided members | A visible implementation can change method selection for this receiver and name. |
 | Inference and lowering | References | The typed definition and MIR local types refer to these declarations. |
@@ -37,7 +40,7 @@ cannot introduce a dependency.
 | Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. |
 | Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites and the types of its owner. |
 
-The pipeline computes bindings from resolved targets and source positions.
+Resolution classifies bindings by their source positions.
 The type walk visits trait references and capability conditions as well as
 ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. Inference supplies the resulting
@@ -87,11 +90,19 @@ Evaluation follows constant initializers. Runtime selection follows the
 functions in constant values. Dictionary selection can include unused
 methods of a satisfied bound.
 
-Proof preparation reads graph metadata for active packages. It selects
-Core inputs in memory before reading their payloads in one batch.
-Run sites approximate changes to call topology. Package linking still
-issues queries per package. Local SQL cost bounds therefore do not
-establish a bound for a whole command.
+A single statement selects pending bodies, their declaration inputs and
+previous instantiation edges. Only a nonempty set of required bodies
+activates implicit standard library inputs. The database matches member
+names to declarations and restricts implementations to candidate subjects.
+A supertrait keeps the implementation receiver. A parameter bound can
+require a different receiver. Selection currently approximates that
+argument with the direct input set. Inference checks the substitution
+and visibility of each candidate.
+
+Proof selection starts at pending roots and follows logical inputs.
+It returns the outgoing relations of reached definitions. Package linking
+batches work across packages. Forking copies each table in the schema
+in a fixed number of statements independent of the number of packages.
 
 ## Acceptance criteria
 
