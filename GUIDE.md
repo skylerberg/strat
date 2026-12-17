@@ -1666,7 +1666,7 @@ test "traits and conditional impl" {
 }
 ```
 
-### Standard traits, `derives`, operators, and associated types
+### Standard traits, `derives`, operators, and output parameters
 
 | Trait | Provides | Implementation |
 |---|---|---|
@@ -1678,8 +1678,8 @@ test "traits and conditional impl" {
 | `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
-| `From[Source]`, `TryFrom[Source]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
-| `core.Add[R]`, `core.Subtract[R]`, `core.Multiply[R]`, `core.Divide[R]`, `core.Remainder[R]`, `core.Negate` | Arithmetic operators (`core.Add` uses `Panic unless add_is_defined`) | Manual |
+| `From[Source]`, `TryFrom[Source, out Error]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
+| `core.Add[R, out Output]`, `core.Subtract[R, out Output]`, `core.Multiply[R, out Output]`, `core.Divide[R, out Output]`, `core.Remainder[R, out Output]`, `core.Negate[out Output]` | Arithmetic operators (`core.Add` uses `Panic unless add_is_defined`) | Manual |
 | `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` ([Chapter 11](#11-advanced-features)) | Manual |
 
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
@@ -1719,9 +1719,10 @@ sum's invariant uses `match self` over variant patterns (including guards and
 multiple arms per variant). Any other use of `self`, or a decoder that checks
 more than the invariants state, requires an explicit `impl`.
 
-Associated types (`type Output`, `type Key`) are chosen by each `impl`,
-referenced in generic code as `Collection.Key`, and constrained in bounds as
-`core.Cursor[Element = Int64]`.
+Output parameters on a trait (`out Output`, `out Key`, `out capability Uses = {}`)
+are chosen by each `impl`, constrained in bounds directly (`core.Cursor[Int64]`),
+bound inline (`core.Cursor[out Element, out Uses]`), or ignored with `_`
+(`text.Parse[_]`).
 
 ```strat
 use standard.core
@@ -1735,9 +1736,7 @@ type Account(owner: String, balance: Int64)
 type Cents(amount: Int64)
   derives Equal, Hash, Ordered
 
-impl core.Add[Cents] for Cents {
-  type Output = Cents
-
+impl core.Add[Cents, Cents] for Cents {
   fn add_is_defined(self, right: Cents) -> Bool
     ensures result == (Int64.minimum <= self.amount + right.amount && self.amount + right.amount <= Int64.maximum)
     cost time O(1)
@@ -2117,9 +2116,7 @@ use standard.core
 type BoundedCounter(value: UInt64, limit: UInt64)
   invariant self.value <= self.limit
 
-impl core.Model for BoundedCounter {
-  type Value = Integer
-
+impl core.Model[Integer] for BoundedCounter {
   proof fn model(self) -> Integer
     ensures result == self.value
   {
@@ -2398,14 +2395,13 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 
 ### Cursors
 
-A *cursor* yields owned values one at a time via `core.Cursor` (`type Element`,
-associated capability set `capability Uses`, `fn next(mut self) ->
-Option[Self.Element] uses Self.Uses`). Implementing `core.FiniteCursor`
-(`remaining()`) proves that `for` loops and provided terminal methods terminate without
-`RunForever`.
+A *cursor* yields owned values one at a time via `core.Cursor[out Element,
+out capability Uses = {}]` (`fn next(mut self) -> Option[Element] uses Uses`).
+Implementing `core.FiniteCursor[Element, Uses]` (`remaining()`) proves that
+`for` loops and provided terminal methods terminate without `RunForever`.
 
 - Provided methods: `to_list`, `count`, `last`, `fold`, `find` (declare
-  `uses Self.Uses, RunForever unless Self: core.FiniteCursor`) and chainable
+  `uses Uses, RunForever unless Self: core.FiniteCursor[Element, Uses]`) and chainable
   adapters `skip`, `take`, `step_by`, `chain`, `zip`, `enumerate`, `peekable`.
   `take` is always a `core.FiniteCursor`; `skip`, `step_by`, `enumerate`, and `zip`
   preserve finiteness (`zip` from its first cursor); `chain` and `peekable`
@@ -2418,9 +2414,7 @@ use standard.core
 
 type Countdown(left: UInt64)
 
-impl core.Cursor for Countdown {
-  type Element = UInt64
-
+impl core.Cursor[UInt64] for Countdown {
   fn next(mut self) -> Option[UInt64]
     ensures (result is Some(_)) ==> self.left < old(self.left)
   {
@@ -2432,7 +2426,7 @@ impl core.Cursor for Countdown {
   }
 }
 
-impl core.FiniteCursor for Countdown {
+impl core.FiniteCursor[UInt64] for Countdown {
   fn remaining(self) -> UInt64
     ensures result == self.left
   {
@@ -2467,10 +2461,7 @@ use standard.core
 
 type Board(cells: List[Bool])
 
-impl core.Index for Board {
-  type Key = UInt64
-  type Output = Bool
-
+impl core.Index[UInt64, Bool] for Board {
   fn contains_key(self, key: UInt64) -> Bool
     ensures result == (key < self.cells.length())
     cost time O(1)
@@ -2485,9 +2476,7 @@ impl core.Index for Board {
   }
 }
 
-impl core.Iterable for Board {
-  type Element = Bool
-
+impl core.Iterable[Bool] for Board {
   fn count(self) -> UInt64
     ensures result == self.cells.length()
   {
@@ -2548,8 +2537,8 @@ compile time and constructs a `Tag` value (and can be used in constants).
 Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
 `time.Layout`, `Character`, and `UInt8`. Define custom tags by implementing
-`text.FromTemplate` (`is_valid_template`, `type Interpolation`,
-`from_template`; see `strat-show text.FromTemplate`).
+`text.FromTemplate[out Interpolation]` (`is_valid_template`, `from_template`;
+see `strat-show text.FromTemplate`).
 
 ```strat
 use standard.html
