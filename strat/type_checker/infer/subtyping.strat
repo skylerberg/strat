@@ -479,7 +479,16 @@ fn check_function_subtyping(
     all_ok = false
   }
   if actual.may_modify_captures && !expected.may_modify_captures {
-    mut tables.report(inference_diagnostics.InferenceDiagnostic.MisplacedModifyingLambda(origin))
+    report_mismatch(
+      store,
+      table,
+      bounds,
+      mut tables.diagnostics,
+      origin,
+      context: UnifyContext.Standard,
+      expected: types.Type.Function(expected.copy()),
+      actual: types.Type.Function(actual.copy()),
+    )
     all_ok = false
   }
   let resolved_expected = store.resolve_capability_set_readonly(expected.uses)
@@ -604,6 +613,59 @@ fn erase_header_views(table: interface.InterfaceTable, value_type: types.Type) -
   }
 }
 
+internal fn slice_array_to_list_place(
+  tables: mut CheckTables,
+  base: own core.Place,
+  list_type: types.Type,
+  origin: core.Origin,
+) -> core.Place
+  uses Panic
+{
+  let zero_start = make_expression(
+    mut tables,
+    origin,
+    expression_type: types.make_primitive(language.Primitive.UInt64),
+    kind: core.ExpressionKind.Integer(value: math.BigInteger.zero()),
+  )
+  let range_proj = core.PlaceProjection.Range(
+    id: mut tables.allocate_id(),
+    start: own zero_start,
+    stop: None,
+    value_type: list_type.copy(),
+    origin,
+  )
+  core.project_place(own base, own range_proj)
+}
+
+internal fn slice_array_to_list_expression(
+  tables: mut CheckTables,
+  expr: own core.Expression,
+  list_type: types.Type,
+  as_view: Bool,
+) -> core.Expression
+  uses Panic
+{
+  let origin = expr.origin
+  let base_place = unwrap_place_for_use(mut tables, own expr)
+  let projected = slice_array_to_list_place(mut tables, own base_place, list_type, origin)
+  let use_expr = make_expression(
+    mut tables,
+    origin,
+    expression_type: list_type.copy(),
+    kind: core.ExpressionKind.Use(own projected),
+  )
+  if as_view {
+    make_expression(
+      mut tables,
+      origin,
+      expression_type: types.make_view(list_type),
+      kind: core.ExpressionKind.Convert(conversion: core.Conversion.ToView, value: own use_expr),
+    )
+  } else {
+    own use_expr
+  }
+}
+
 fn find_owned_for_read(table: interface.InterfaceTable, value_type: types.Type) -> types.Type {
   interface.find_owned_of_view(table, erase_header_views(table, value_type))
 }
@@ -624,7 +686,15 @@ internal fn coerce_expression(
   let node_id = origin.node()
   let target = mut store.resolve_type_shallow(expected)
   let actual = mut store.resolve_type_shallow(expr.expression_type)
-  if target == actual || target is Hole | Never || actual is Hole | Never {
+  if target == actual || target is Never || actual is Never {
+    return own expr
+  }
+  if target is Hole {
+    mut store.poison_unsolved_in_type(actual)
+    return own expr
+  }
+  if actual is Hole {
+    mut store.poison_unsolved_in_type(target)
     return own expr
   }
   if target is Integer && in_specification && actual is Variable(id) && id < store.type_slots.length() {
@@ -687,6 +757,16 @@ internal fn coerce_expression(
       expression_type: target.copy(),
       kind: core.ExpressionKind.Convert(conversion: core.Conversion.FromInteger, value: own expr),
     )
+  }
+  if target is View(target_inner)
+    && target_inner is Declared(definition: list_def, arguments: list_args)
+    && names.is_well_known(well_known.Item.List, list_def)
+    && list_args.length() == 1
+    && list_args[0] is Type(list_elem)
+    && types.strip_wrappers(actual) is Array(element: array_elem, ..)
+    && try_unify_silent(mut store, table, bounds, origin: node_id, expected: list_elem, actual: array_elem, in_specification)
+  {
+    return slice_array_to_list_expression(mut tables, own expr, list_type: target_inner, as_view: true)
   }
   if target is View(target_inner) && !(actual is View(_)) {
     if !(actual is Variable(_)) && try_unify_silent(mut store, table, bounds, origin: node_id, expected: target_inner, actual, in_specification) {
@@ -846,28 +926,7 @@ internal fn coerce_for_read_parameter(
     && stripped_actual is Array(element: array_elem, ..)
     && try_unify_silent(mut store, table, bounds, origin: node_id, expected: list_elem, actual: array_elem, in_specification)
   {
-    let slice_type = types.make_view(stripped_target)
-    let base_place = unwrap_place_for_use(mut tables, own expr)
-    let zero_start = make_expression(
-      mut tables,
-      origin: expr_origin,
-      expression_type: types.make_primitive(language.Primitive.UInt64),
-      kind: core.ExpressionKind.Integer(value: math.BigInteger.zero()),
-    )
-    let range_proj = core.PlaceProjection.Range(
-      id: mut tables.allocate_id(),
-      start: own zero_start,
-      stop: None,
-      value_type: slice_type.copy(),
-      origin: expr_origin,
-    )
-    let projected = core.project_place(own base_place, own range_proj)
-    return make_expression(
-      mut tables,
-      origin: expr_origin,
-      expression_type: own slice_type,
-      kind: core.ExpressionKind.Use(own projected),
-    )
+    return slice_array_to_list_expression(mut tables, own expr, list_type: stripped_target, as_view: target is View(_))
   }
   if !(target is View(_)) && !(actual is View(_)) {
     let zonked_actual = zonk_type(store, table, bounds, actual)
@@ -899,6 +958,55 @@ internal fn is_plain_or_copyable_skip_own(
     return false
   }
   interface.is_plain(table, bounds, value_type) && !interface.holds_array(table, value_type)
+}
+
+fn has_diagnosed_modified_capture(state: BodyState, place: core.Place) -> Bool {
+  let (local, binding_depth) = match place.root {
+    Local(local: SelfLocal, ..) => match state.self_binding {
+      Some(binding) => (core.Local.SelfLocal, binding.lambda_depth)
+      None => return false
+    }
+    Local(local: Declared(origin: decl_id, ..), ..) => match state.find_local(decl_id) {
+      Some(binding) => (binding.local.copy(), binding.lambda_depth)
+      None => return false
+    }
+    _ => return false
+  }
+  if binding_depth >= state.lambdas.length() {
+    return false
+  }
+  for frame_index in binding_depth..state.lambdas.length() {
+    if state.lambdas[frame_index].explicit_modifies.get(local) is Some(false) {
+      return true
+    }
+  }
+  false
+}
+
+fn check_captured_mutation(
+  state: mut BodyState,
+  tables: mut CheckTables,
+  local: core.Local,
+  value_type: types.Type,
+  binding_depth: UInt64,
+  is_proof: Bool,
+  origin: source.NodeId,
+  mutation: inference_diagnostics.Mutation,
+  name: String,
+) -> Bool
+  uses Panic
+{
+  if binding_depth >= state.lambdas.length() {
+    return true
+  }
+  for frame_index in binding_depth..state.lambdas.length() {
+    if !state.lambdas[frame_index].allows_modifying(local) {
+      mut tables.report(inference_diagnostics.InferenceDiagnostic.CapturedMutation(origin, mutation, name: name.copy()))
+      return false
+    }
+  }
+  mut state.record_capture(local, value_type, binding_depth, is_modified: true, is_proof)
+  true
 }
 
 internal fn check_place_mutable(
@@ -939,6 +1047,9 @@ internal fn check_place_mutable(
       return false
     }
   }
+  if has_diagnosed_modified_capture(state, place) {
+    return false
+  }
   let root_type = mut store.resolve_type_shallow(place.root.value_type().copy())
   if root_type is View(_) && !root_is_direct_slot {
     let view_origin = match place.root {
@@ -970,22 +1081,9 @@ internal fn check_place_mutable(
           mut tables.report(inference_diagnostics.InferenceDiagnostic.ReadOnlyMutation(origin, mutation, name: "self"))
           return false
         }
-        if binding.lambda_depth < state.lambda_depth() {
-          var allowed = true
-          for frame_index in binding.lambda_depth..state.lambda_depth() {
-            if !state.lambdas[frame_index].explicit_modifies.contains(core.Local.SelfLocal) {
-              allowed = false
-              break
-            }
-          }
-          if !allowed {
-            mut tables.report(inference_diagnostics.InferenceDiagnostic.CapturedMutation(origin, mutation, name: "self"))
-            return false
-          }
-          let self_val_type = binding.value_type.copy()
-          let self_depth = binding.lambda_depth
-          mut state.record_capture(core.Local.SelfLocal, self_val_type, self_depth, is_modified: true, is_proof: false)
-        }
+        let self_val_type = binding.value_type.copy()
+        let self_depth = binding.lambda_depth
+        return check_captured_mutation(mut state, mut tables, core.Local.SelfLocal, self_val_type, self_depth, is_proof: false, origin, mutation, name: "self")
       }
       true
     }
@@ -1000,24 +1098,11 @@ internal fn check_place_mutable(
           mut tables.report(inference_diagnostics.InferenceDiagnostic.ReadOnlyMutation(origin, mutation, name: name.copy()))
           return false
         }
-        if binding.lambda_depth < state.lambda_depth() {
-          var allowed = true
-          for frame_index in binding.lambda_depth..state.lambda_depth() {
-            if !state.lambdas[frame_index].explicit_modifies.contains(binding.local) {
-              allowed = false
-              break
-            }
-          }
-          if !allowed {
-            mut tables.report(inference_diagnostics.InferenceDiagnostic.CapturedMutation(origin, mutation, name: name.copy()))
-            return false
-          }
-          let local_copy = binding.local.copy()
-          let local_type = binding.value_type.copy()
-          let local_depth = binding.lambda_depth
-          let local_is_proof = binding.is_proof
-          mut state.record_capture(local_copy, local_type, local_depth, is_modified: true, is_proof: local_is_proof)
-        }
+        let local_copy = binding.local.copy()
+        let local_type = binding.value_type.copy()
+        let local_depth = binding.lambda_depth
+        let local_is_proof = binding.is_proof
+        return check_captured_mutation(mut state, mut tables, local_copy, local_type, local_depth, is_proof: local_is_proof, origin, mutation, name)
       }
       true
     }

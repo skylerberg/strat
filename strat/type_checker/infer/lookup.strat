@@ -475,8 +475,15 @@ internal fn lookup_field_on_type(
       }
     }
   }
-  if find_inherent_method(program, resolved, field_name) is Some(_)
-    || !find_visible_trait_methods(program, env, mut tables, receiver_type: resolved, name: field_name, wants_receiver: true).is_empty()
+  let has_visible_inherent = match find_inherent_method(program, resolved, field_name) {
+    Some((method_id, _, _)) => {
+      let decl = program.declaration_table.read_declaration(method_id)
+      names.find_hidden_visibility(from: env.declaration.module_path, module_path: decl.module_path, visibility: decl.visibility) is None
+    }
+    None => false
+  }
+  if has_visible_inherent
+    || !lookup_trait_methods(program, env, mut tables, receiver_type: resolved, name: field_name, wants_receiver: true).candidates.is_empty()
   {
     mut tables.report(inference_diagnostics.InferenceDiagnostic.MethodAsField(origin, name: field_name.copy()))
   } else {
@@ -491,35 +498,36 @@ internal fn lookup_field_on_type(
   None
 }
 
-internal fn find_visible_trait_methods(
+internal type TraitMethodLookup(
+  candidates: List[MethodCandidate],
+  unsatisfied: List[(types.TraitReference, names.DefinitionId, types.Type)],
+  hidden: Option[(names.DefinitionId, language.HiddenVisibility)],
+  static_mismatch: Option[names.DefinitionId],
+)
+
+internal fn lookup_trait_methods(
   program: ProgramView,
   env: DefinitionEnv,
   tables: mut CheckTables,
   receiver_type: types.Type,
   name: String,
   wants_receiver: Bool,
-) -> List[MethodCandidate]
+) -> TraitMethodLookup
   uses Panic, RunForever
 {
   var candidates: List[MethodCandidate] = []
+  var unsatisfied: List[(types.TraitReference, names.DefinitionId, types.Type)] = []
+  var hidden: Option[(names.DefinitionId, language.HiddenVisibility)] = None
+  var static_mismatch: Option[names.DefinitionId] = None
   var seen_traits: Set[names.DefinitionId] = Set.with_capacity(4)
   let table = program.interface_table
   let stripped = types.strip_mut(receiver_type)
   if wants_receiver && name == "copy" {
     let copyable_id = names.make_well_known_id(well_known.Item.Copyable)
     let copy_ref = types.make_trait_reference(copyable_id, arguments: [])
-    if interface.find_evidence_in_scope(
-      scope: interface.EvidenceScope.Scoped(env.lookup),
-      evidence_inputs: mut tables.evidence_inputs,
-      table,
-      env.bounds,
-      type_value: types.strip_view(stripped),
-      wanted: copy_ref,
-      checks_conditions: true,
-      excluded_impl: None,
-    ) is Some(_) {
+    if has_scoped_evidence(program, env, type_value: types.strip_view(stripped), wanted: copy_ref) {
       mut candidates.push(MethodCandidate.CopyMethod(self_type: types.strip_view(stripped).copy()))
-      return candidates
+      return TraitMethodLookup(own candidates, own unsatisfied, hidden, static_mismatch)
     }
   }
   let base_subject = types.strip_view(stripped)
@@ -527,9 +535,13 @@ internal fn find_visible_trait_methods(
     var seen_bound_refs: List[types.TraitReference] = []
     for bound_method in interface.list_bound_methods(table, env.bounds, self_type: base_subject, name) {
       let sig = interface.read_method_signature(table, bound_method.method)
-      if wants_receiver == (sig.receiver is Some(_))
-        && !seen_bound_refs.contains(bound_method.trait_reference)
-      {
+      if wants_receiver != (sig.receiver is Some(_)) {
+        if static_mismatch is None {
+          static_mismatch = Some(bound_method.method)
+        }
+        continue
+      }
+      if !seen_bound_refs.contains(bound_method.trait_reference) {
         mut seen_bound_refs.push(bound_method.trait_reference.copy())
         mut candidates.push(
           MethodCandidate.TraitMethod(
@@ -540,13 +552,10 @@ internal fn find_visible_trait_methods(
         )
       }
     }
-    return candidates
+    return TraitMethodLookup(own candidates, own unsatisfied, hidden, static_mismatch)
   }
   let declared_list = table.list_trait_methods_named(name).copy()
   for entry in declared_list {
-    if wants_receiver != (entry.method_info.method_receiver is Some(_)) {
-      continue
-    }
     if seen_traits.contains(entry.trait_definition) {
       continue
     }
@@ -556,10 +565,24 @@ internal fn find_visible_trait_methods(
       subject: stripped,
       trait_definition: entry.trait_definition,
     )
+    let open_ref = interface.make_open_trait_reference(table, entry.trait_definition)
+    if visibility is Some(HiddenTrait(hidden_vis)) {
+      if hidden is None
+        && interface.find_evidence(table, env.bounds, type_value: types.strip_view(stripped), wanted: open_ref) is Some(_)
+      {
+        hidden = Some((entry.method_info.method_definition, hidden_vis))
+      }
+      continue
+    }
     if !(visibility is Some(VisibleTrait | ImportedTrait(_))) {
       continue
     }
-    let open_ref = interface.make_open_trait_reference(table, entry.trait_definition)
+    if wants_receiver != (entry.method_info.method_receiver is Some(_)) {
+      if static_mismatch is None && has_scoped_evidence(program, env, type_value: types.strip_view(stripped), wanted: open_ref) {
+        static_mismatch = Some(entry.method_info.method_definition)
+      }
+      continue
+    }
     if program.member_table.find_owner(env.declaration.id) is Some(enclosing_owner)
       && interface.find_impl_interface(table, enclosing_owner) is Some(impl_iface)
       && impl_iface.trait.trait_definition == entry.trait_definition
@@ -612,34 +635,27 @@ internal fn find_visible_trait_methods(
         }
       }
       _ => {
-        if stripped is View(inner) {
-          var inner_inputs = interface.EvidenceInputs.default()
-          if interface.find_evidence_in_scope(
-            scope: interface.EvidenceScope.Scoped(env.lookup),
-            evidence_inputs: mut inner_inputs,
-            table,
-            env.bounds,
-            type_value: inner,
-            wanted: open_ref,
-            checks_conditions: true,
-            excluded_impl: None,
-          ) is Some(Evidence(evidence)) {
-            let resolved_ref = interface.resolve_trait_from_evidence(table, env.bounds, inner, open_ref, evidence)
-            if mut seen_traits.insert_new(entry.trait_definition) {
-              mut candidates.push(
-                MethodCandidate.TraitMethod(
-                  trait_reference: own resolved_ref,
-                  method: entry.method_info.method_definition,
-                  self_type: inner.copy(),
-                ),
-              )
-            }
+        if stripped is View(inner)
+          && find_scoped_evidence(program, env, mut tables, type_value: inner, wanted: open_ref, checks_conditions: true) is Some(evidence)
+        {
+          let resolved_ref = interface.resolve_trait_from_evidence(table, env.bounds, inner, open_ref, evidence)
+          if mut seen_traits.insert_new(entry.trait_definition) {
+            mut candidates.push(
+              MethodCandidate.TraitMethod(
+                trait_reference: own resolved_ref,
+                method: entry.method_info.method_definition,
+                self_type: inner.copy(),
+              ),
+            )
           }
+        } else if find_scoped_evidence(program, env, mut tables, type_value: types.strip_view(stripped), wanted: open_ref, checks_conditions: false) is Some(evidence) {
+          let resolved_ref = interface.resolve_trait_from_evidence(table, env.bounds, types.strip_view(stripped), open_ref, evidence)
+          mut unsatisfied.push((own resolved_ref, entry.method_info.method_definition, types.strip_view(stripped).copy()))
         }
       }
     }
   }
-  if candidates.is_empty() {
+  if candidates.is_empty() && unsatisfied.is_empty() && hidden is None && static_mismatch is None {
     if find_variant_of_sum(table, base_subject) is Some((parent, parent_args, _, _)) {
       let parent_sum = types.Type.Declared(definition: parent, arguments: own parent_args)
       let widened_receiver = if stripped is View(_) {
@@ -647,10 +663,23 @@ internal fn find_visible_trait_methods(
       } else {
         own parent_sum
       }
-      return find_visible_trait_methods(program, env, mut tables, receiver_type: widened_receiver, name, wants_receiver)
+      return lookup_trait_methods(program, env, mut tables, receiver_type: widened_receiver, name, wants_receiver)
     }
   }
-  candidates
+  TraitMethodLookup(own candidates, own unsatisfied, hidden, static_mismatch)
+}
+
+internal fn find_visible_trait_methods(
+  program: ProgramView,
+  env: DefinitionEnv,
+  tables: mut CheckTables,
+  receiver_type: types.Type,
+  name: String,
+  wants_receiver: Bool,
+) -> List[MethodCandidate]
+  uses Panic, RunForever
+{
+  lookup_trait_methods(program, env, mut tables, receiver_type, name, wants_receiver).candidates
 }
 
 internal fn is_syntax_place(expression: syntax.Node[syntax.Expression]) -> Bool {
