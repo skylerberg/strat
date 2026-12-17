@@ -5,6 +5,7 @@ use support.language
 use support.source
 use syntax
 use type_checker.core
+use type_checker.elaborator
 use type_checker.inference_diagnostics
 use type_checker.interface
 use type_checker.intrinsic_signatures
@@ -73,6 +74,7 @@ internal fn unwrap_place_for_use(
 internal fn promote_var_for_view(
   program: ProgramView,
   env: DefinitionEnv,
+  inputs: mut interface.EvidenceInputs,
   store: mut TypeStore,
   queue: ObligationQueue,
   state: BodyState,
@@ -141,7 +143,7 @@ internal fn promote_var_for_view(
       && subj_id < store.type_slots.length()
       && store.find_type_root_readonly(subj_id) == var_root
     {
-      if !has_scoped_evidence(program, env, type_value: viewed_actual, wanted: obligation.bound) {
+      if !(scoped_solution(program, env, mut inputs, type_value: viewed_actual, wanted: obligation.bound, checks_conditions: true) is Some(Evidence(_) | BuiltIn)) {
         view_ok = false
         break
       }
@@ -428,6 +430,7 @@ internal fn check_value_for_mode(
       promote_var_for_view(
         program,
         env,
+        mut tables.evidence_inputs,
         mut store,
         queue,
         state,
@@ -878,15 +881,12 @@ internal fn check_direct_signature_call(
     }
   }
   let explicit_args = match explicit_type_args {
-    Some(items) => elaborate_bracket_arguments(
-      program,
-      env,
-      mut tables,
+    Some(items) => argument_scope(program, env).elaborate_arguments(
+      mut tables.diagnostics,
       origin: call_id,
       generics: method_generics,
       items,
-      type_definition: None,
-      trait_reference: None,
+      owner: elaborator.GenericOwner.Function,
     )
     None => None
   }
@@ -1113,15 +1113,12 @@ internal fn check_record_construction(
     return make_hole_expression(mut tables, origin)
   }
   let explicit_args = match explicit_type_args {
-    Some(items) => elaborate_bracket_arguments(
-      program,
-      env,
-      mut tables,
+    Some(items) => argument_scope(program, env).elaborate_arguments(
+      mut tables.diagnostics,
       origin: origin_id,
       generics: type_interface.type_generics,
       items,
-      type_definition: Some(type_definition),
-      trait_reference: None,
+      owner: elaborator.GenericOwner.Type(type_definition),
     )
     None => None
   }
@@ -1228,15 +1225,12 @@ internal fn check_variant_construction(
     return make_hole_expression(mut tables, origin)
   }
   let explicit_args = match explicit_type_args {
-    Some(items) => elaborate_bracket_arguments(
-      program,
-      env,
-      mut tables,
+    Some(items) => argument_scope(program, env).elaborate_arguments(
+      mut tables.diagnostics,
       origin: origin_id,
       generics: type_interface.type_generics,
       items,
-      type_definition: Some(sum_definition),
-      trait_reference: None,
+      owner: elaborator.GenericOwner.Type(sum_definition),
     )
     None => None
   }
@@ -1688,6 +1682,7 @@ fn check_field_argument_value(
       promote_var_for_view(
         program,
         env,
+        mut tables.evidence_inputs,
         mut store,
         queue,
         state,
@@ -1727,6 +1722,7 @@ fn check_field_argument_value(
       promote_var_for_view(
         program,
         env,
+        mut tables.evidence_inputs,
         mut store,
         queue,
         state,
@@ -1771,22 +1767,7 @@ fn list_numeric_var_candidates(
     return None
   }
   match store.type_slots[root].state {
-    Integer(signed_only, unsigned_only, ..) => {
-      var list: List[types.Type] = []
-      if !unsigned_only {
-        mut list.push(types.make_primitive(language.Primitive.Int64))
-        mut list.push(types.make_primitive(language.Primitive.Int32))
-        mut list.push(types.make_primitive(language.Primitive.Int16))
-        mut list.push(types.make_primitive(language.Primitive.Int8))
-      }
-      if !signed_only {
-        mut list.push(types.make_primitive(language.Primitive.UInt64))
-        mut list.push(types.make_primitive(language.Primitive.UInt32))
-        mut list.push(types.make_primitive(language.Primitive.UInt16))
-        mut list.push(types.make_primitive(language.Primitive.UInt8))
-      }
-      Some(own list)
-    }
+    Integer(signed_only, unsigned_only, ..) => Some(integer_candidates(signed_only, unsigned_only))
     Float(_) => Some([
       types.make_primitive(language.Primitive.Float64),
       types.make_primitive(language.Primitive.Float32),
@@ -1813,37 +1794,31 @@ fn find_numeric_var_method_candidate(
     return None
   }
   let table = program.interface_table
-  let declared_list = table.list_trait_methods_named(method_text).copy()
-  var matching_entries: List[(names.DefinitionId, names.DefinitionId, List[types.Type])] = []
-  var seen_traits: Set[names.DefinitionId] = Set.with_capacity(4)
-  for entry in declared_list {
-    if !(entry.method_info.method_receiver is Some(_)) {
-      continue
-    }
-    if seen_traits.contains(entry.trait_definition) {
-      continue
-    }
-    let open_ref = interface.make_open_trait_reference(table, entry.trait_definition)
-    var impl_types: List[types.Type] = []
-    for candidate_type in numeric_types {
-      let visibility = env.lookup.find_method_trait_visibility(
-        table,
-        env.bounds,
-        subject: candidate_type,
-        trait_definition: entry.trait_definition,
-      )
-      if !(visibility is Some(VisibleTrait | ImportedTrait(_))) {
+  var receivers: List[(types.Type, types.TraitReference)] = []
+  var matches_default = false
+  var selected: Option[(names.DefinitionId, names.DefinitionId)] = None
+  for candidate_type in numeric_types {
+    var inputs = interface.EvidenceInputs.default()
+    let lookup = lookup_trait_methods(program, env, mut inputs, receiver_type: candidate_type, name: method_text, wants_receiver: true)
+    mut tables.evidence_inputs.include_lookups(inputs)
+    for candidate in lookup.candidates {
+      let TraitMethod(trait_reference: reference, method, ..) = candidate else {
         continue
       }
-      if has_scoped_evidence(program, env, type_value: candidate_type, wanted: open_ref) {
-        mut impl_types.push(candidate_type.copy())
+      if selected is Some((trait_id, _)) && trait_id != reference.trait_definition {
+        if matches_default && candidate_type != numeric_types[0] {
+          continue
+        }
+        return None
       }
-    }
-    if !impl_types.is_empty() && mut seen_traits.insert_new(entry.trait_definition) {
-      mut matching_entries.push((entry.trait_definition, entry.method_info.method_definition, own impl_types))
+      if selected is None {
+        selected = Some((reference.trait_definition, method))
+        matches_default = candidate_type == numeric_types[0]
+      }
+      mut receivers.push((candidate_type.copy(), reference.copy()))
     }
   }
-  if matching_entries.is_empty() {
+  let Some((trait_def, method_def)) = selected else {
     let default_type = numeric_types[0]
     if find_inherent_method(program, default_type, method_text) is Some((method_id, owner_type, is_widened)) {
       if in_spec && types.strip_wrappers(mut store.resolve_type_shallow(receiver_var)) is Variable(root)
@@ -1873,35 +1848,8 @@ fn find_numeric_var_method_candidate(
     }
     return None
   }
-  let chosen_entry = if matching_entries.length() == 1 {
-    matching_entries[0].copy()
-  } else {
-    let default_type = numeric_types[0]
-    let default_matches = matching_entries.filter(fn((_, _, types_list)) {
-      types_list.contains(default_type)
-    })
-    if default_matches.length() == 1 {
-      default_matches[0].copy()
-    } else {
-      return None
-    }
-  }
-  let (trait_def, method_def, impl_types) = own chosen_entry
-  var all_signed = true
-  var all_unsigned = true
-  for impl_ty in impl_types {
-    if types.find_integer_bits(impl_ty) is Some(bits) {
-      if bits.is_signed {
-        all_unsigned = false
-      } else {
-        all_signed = false
-      }
-    } else {
-      all_signed = false
-      all_unsigned = false
-    }
-  }
-  if impl_types.length() == 1 {
+  if receivers.length() == 1 {
+    let (first_receiver, _) = receivers[0]
     let _ = unify_types(
       mut store,
       table,
@@ -1909,14 +1857,14 @@ fn find_numeric_var_method_candidate(
       mut tables.diagnostics,
       origin: call_id,
       context: UnifyContext.Standard,
-      expected: impl_types[0],
+      expected: first_receiver,
       actual: receiver_var,
       in_specification: in_spec,
     )
   } else {
-    if all_signed && !all_unsigned {
+    if receivers.all(fn((receiver, _)) { types.find_integer_bits(receiver) is Some(bits) && bits.is_signed }) {
       let _ = mut store.mark_signed_only(receiver_var, in_specification: in_spec)
-    } else if all_unsigned && !all_signed {
+    } else if receivers.all(fn((receiver, _)) { types.find_integer_bits(receiver) is Some(bits) && !bits.is_signed }) {
       mut store.mark_unsigned_only(receiver_var)
     }
   }
@@ -1930,29 +1878,12 @@ fn find_numeric_var_method_candidate(
     of_type: None,
     in_specification: in_spec,
   )
-  let open_trait_ref = interface.make_open_trait_reference(table, trait_def)
   var trait_args = own raw_trait_args
   for arg_index in 0..trait_interface.trait_generics.length() {
     if arg_index < trait_args.length() && trait_interface.trait_generics[arg_index].is_output {
-      var all_output_self = !impl_types.is_empty()
-      for impl_ty in impl_types {
-        match find_scoped_evidence(program, env, mut tables, type_value: impl_ty, wanted: open_trait_ref, checks_conditions: true) {
-          Some(ev) => {
-            let resolved_impl_trait = interface.resolve_trait_from_evidence(table, env.bounds, impl_ty, open_trait_ref, ev)
-            if !(arg_index < resolved_impl_trait.trait_arguments.length()
-              && resolved_impl_trait.trait_arguments[arg_index] is Type(out_ty)
-              && out_ty == impl_ty)
-            {
-              all_output_self = false
-              break
-            }
-          }
-          None => {
-            all_output_self = false
-            break
-          }
-        }
-      }
+      let all_output_self = receivers.all(fn((receiver, reference)) {
+        reference.trait_arguments.get(arg_index) is Some(Type(output)) && output == receiver
+      })
       if all_output_self {
         let _ = unify_arguments(
           mut store,
@@ -2090,18 +2021,19 @@ internal fn check_method_call(
     return make_hole_expression(mut tables, origin)
   }
   let method_text = method_name.syntax.text
-  let hidden_inherent: Option[MethodCandidate] = match find_inherent_method(program, resolved_receiver, method_text) {
+  let inherent = find_inherent_method(program, resolved_receiver, method_text)
+  let hidden_inherent: Option[MethodCandidate] = match inherent {
     Some((method_id, owner_type, is_widened)) => {
       let decl = program.declaration_table.read_declaration(method_id)
       if names.find_hidden_visibility(from: env.declaration.module_path, module_path: decl.module_path, visibility: decl.visibility) is None {
         None
       } else {
-        Some(MethodCandidate.Inherent(definition: method_id, receiver_type: own owner_type, is_widened))
+        Some(MethodCandidate.Inherent(definition: method_id, receiver_type: owner_type.copy(), is_widened))
       }
     }
     None => None
   }
-  let candidate: Option[MethodCandidate] = match find_inherent_method(program, resolved_receiver, method_text) {
+  let candidate: Option[MethodCandidate] = match own inherent {
     Some((method_id, owner_type, is_widened)) if hidden_inherent is None =>
       Some(MethodCandidate.Inherent(definition: method_id, receiver_type: own owner_type, is_widened))
     _ => {
@@ -2126,7 +2058,7 @@ internal fn check_method_call(
           let trait_lookup = lookup_trait_methods(
             program,
             env,
-            mut tables,
+            mut tables.evidence_inputs,
             receiver_type: resolved_receiver,
             name: method_text,
             wants_receiver: true,

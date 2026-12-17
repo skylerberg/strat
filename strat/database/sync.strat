@@ -1,5 +1,6 @@
 use standard.sqlite
 use support.language
+use support.path
 use type_checker.names
 
 public type ImplLink(
@@ -38,7 +39,9 @@ public type FileInput(
 )
   derives Equal
 
-public type FileChanges(files: List[FileInput], retained_files: List[names.FileId], removed_imports: List[names.DefinitionId])
+public type ImportChange(file_id: names.FileId, module: path.ModulePath, added: Bool)
+
+public type FileChanges(files: List[FileInput], retained_files: List[names.FileId], import_changes: List[ImportChange])
 
 public type PackageUpdate(
   package_id: UInt64,
@@ -152,17 +155,24 @@ fn stage_changes(keys: List[PackageDeclaration]) -> Result[Unit, sqlite.Error]
 
 fn remove_declarations(removed: List[PackageDeclaration]) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 7
+  cost calls(Sql) <= 6
 {
   stage_changes(removed)?
   let contained = "(package_id, container_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)"
-  invalidate(contained, Computation.Resolve, clears_proof: true)?
-  let _ = Sql.execute("UPDATE declaration SET container_id = NULL WHERE ${contained}", [])?
+  let _ = Sql.execute(
+    "DELETE FROM declaration_proof WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM declaration WHERE ${contained})", [],
+  )?
+  let _ = Sql.execute(
+    """
+    UPDATE declaration SET container_id = NULL, needs_resolution = 1, needs_interface = 1,
+      body_status = max(body_status, ${stale_body}), may_change_run_sites = 1 WHERE ${contained}
+    """, [],
+  )?
   let _ = Sql.execute(
     """
     WITH RECURSIVE ${changed_package_ctes_sql}
     DELETE FROM declaration_dependency
-    WHERE (target_def_id, dependent_package_id) IN (
+    WHERE input_kind NOT IN (${dependency_codes(lookup_edges)}) AND (target_def_id, dependent_package_id) IN (
       SELECT changed.def_id, pd.package_id
       FROM temp.changed_declaration changed
       JOIN package_dependent pd ON pd.source_package_id = changed.package_id
@@ -178,50 +188,31 @@ fn remove_declarations(removed: List[PackageDeclaration]) -> Result[Unit, sqlite
   Ok(Unit)
 }
 
-fn lookup_dependents_condition(kinds: List[DependencyKind]) -> String {
+let changed_lookup_users_sql: String =
   """
-  (package_id, def_id) IN (
-    ${changed_local_dependents_sql}
-    SELECT edge.dependent_package_id, edge.dependent_def_id
-    FROM temp.changed_declaration changed
-    CROSS JOIN local_dependents ld ON ld.source = changed.package_id
-    CROSS JOIN declaration_dependency edge ON edge.target_def_id = changed.def_id AND edge.dependent_package_id = ld.id
-    WHERE edge.input_kind IN (${dependency_codes(kinds)})
+  WITH keys(package_id, target_id) AS (
+    SELECT c0, c1 FROM strat_rows(?1)
+    UNION
+    SELECT pd.package_id, c1 FROM strat_rows(?1)
+    CROSS JOIN package_dependency pd ON pd.dependency_id = c0
+    CROSS JOIN package p ON p.id = pd.package_id
+    WHERE c2 AND p.workspace_root IS NOT NULL
   )
+  INSERT INTO temp.affected_declaration (package_id, def_id, needs_resolution, needs_interface, clears_proof)
+  SELECT edge.dependent_package_id, edge.dependent_def_id,
+    MAX(edge.input_kind = ${DependencyKind.Lookup.code()}),
+    MAX(edge.input_kind = ${DependencyKind.SignatureLookup.code()}),
+    MAX(edge.input_kind = ${DependencyKind.BodyLookup.code()})
+  FROM keys CROSS JOIN declaration_dependency edge
+    ON edge.target_def_id = keys.target_id AND edge.dependent_package_id = keys.package_id
+  WHERE edge.input_kind IN (${dependency_codes([DependencyKind.Lookup, DependencyKind.SignatureLookup, DependencyKind.BodyLookup])})
+  GROUP BY edge.dependent_package_id, edge.dependent_def_id
   """
-}
 
-fn invalidate_lookups(
-  lookups: List[PackageDeclaration],
-  changed_lookups: List[PackageDeclaration],
-) -> Result[Unit, sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 10
-{
-  if !lookups.is_empty() {
-    stage_changes(lookups)?
-    invalidate(
-      """
-      (package_id, def_id) IN (
-        SELECT changed.package_id, edge.dependent_def_id
-        FROM temp.changed_declaration changed
-        CROSS JOIN declaration_dependency edge
-          ON edge.target_def_id = changed.def_id AND edge.dependent_package_id = changed.package_id
-        WHERE edge.input_kind = ${DependencyKind.Lookup.code()}
-      )
-      """,
-      Computation.Resolve,
-      clears_proof: false,
-    )?
-    let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
-  }
-  if !changed_lookups.is_empty() {
-    stage_changes(changed_lookups)?
-    invalidate(lookup_dependents_condition([DependencyKind.MemberLookup, DependencyKind.SignatureImport]), Computation.Interface, clears_proof: false)?
-    invalidate(lookup_dependents_condition([DependencyKind.Dispatch, DependencyKind.BodyImport]), Computation.Infer, clears_proof: true)?
-    let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
-  }
-  Ok(Unit)
+fn add_lookup(keys: mut sqlite.Rows, package_id: UInt64, target: names.DefinitionId, exported: Bool) {
+  add_key(mut keys, package_id, target)
+  mut keys.integer(if exported { 1 } else { 0 })
+  mut keys.end_row()
 }
 
 fn add_file(
@@ -271,6 +262,59 @@ fn retain_files(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
     "${batch_sql(columns: [])} INSERT OR IGNORE INTO temp.retained_file SELECT package_id, def_id FROM batch",
     arguments,
   )?
+  Ok(Unit)
+}
+
+fn add_scope(scopes: mut sqlite.Rows, package_id: UInt64, file_id: names.FileId, module: String) {
+  add_identifier(mut scopes, package_id, file_id.high, file_id.low)
+  mut scopes.blob(module.bytes())
+  mut scopes.end_row()
+}
+
+let insert_scopes_sql: String =
+  """
+  INSERT INTO file_scope (package_id, file_id, module)
+  SELECT c0, c1, CAST(c2 AS TEXT) FROM strat_rows(?1)
+  """
+
+let added_import_users_sql: String =
+  """
+  WITH added(package_id, file_id, module) AS (
+    SELECT c0, c1, CAST(c2 AS TEXT) FROM strat_rows(?1)
+  ), visible(package_id, source) AS (
+    SELECT DISTINCT package_id, package_id FROM added
+    UNION
+    SELECT pd.package_id, pd.dependency_id FROM (SELECT DISTINCT package_id FROM added) a
+    CROSS JOIN package_dependency pd USING (package_id)
+  )
+  INSERT OR IGNORE INTO temp.affected_declaration (package_id, def_id)
+  SELECT owner.package_id, owner.def_id
+  FROM (SELECT DISTINCT package_id, file_id FROM added) a CROSS JOIN declaration owner USING (package_id, file_id)
+  CROSS JOIN declaration_dependency consumer
+    ON consumer.dependent_package_id = owner.package_id AND consumer.dependent_def_id = owner.def_id
+  CROSS JOIN visible v ON v.package_id = owner.package_id
+  CROSS JOIN declaration_dependency provider
+    ON provider.dependent_package_id = v.source AND provider.target_def_id = consumer.target_def_id
+  CROSS JOIN declaration d ON d.package_id = v.source AND d.def_id = provider.dependent_def_id
+  WHERE consumer.input_kind = ${DependencyKind.BodyLookup.code()}
+    AND provider.input_kind = ${DependencyKind.ScopedProvider.code()} AND (a.package_id, a.file_id, d.module) IN added
+  """
+
+fn persist_imports(added: own sqlite.Rows, removed: own sqlite.Rows) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 6
+{
+  if !removed.is_empty() {
+    let _ = Sql.execute(
+      "DELETE FROM file_scope WHERE (package_id, file_id, module) IN (SELECT c0, c1, CAST(c2 AS TEXT) FROM strat_rows(?1))",
+      [own removed.argument()],
+    )?
+  }
+  if !added.is_empty() {
+    let modules = [own added.argument()]
+    invalidate_users(added_import_users_sql, modules)?
+    let _ = Sql.execute(insert_scopes_sql, modules)?
+  }
   Ok(Unit)
 }
 
@@ -378,13 +422,14 @@ fn publish_packages(updates: List[PackageUpdate]) -> Result[Unit, sqlite.Error]
 }
 
 type FileDelta(
+  added_imports: sqlite.Rows,
+  removed_imports: sqlite.Rows,
   files: sqlite.Rows,
   declarations: sqlite.Rows,
   syntax: sqlite.Rows,
   invalidated: List[PackageDeclaration],
   removed: List[PackageDeclaration],
-  lookups: List[PackageDeclaration],
-  changed_lookups: List[PackageDeclaration],
+  lookups: sqlite.Rows,
 )
 
 fn diff_files(updates: List[PackageUpdate], rows: own List[ExistingDeclarationRow]) -> FileDelta {
@@ -393,17 +438,23 @@ fn diff_files(updates: List[PackageUpdate], rows: own List[ExistingDeclarationRo
     let key = row.key
     mut existing.insert(key, own row)
   }
+  var added_imports = sqlite.Rows.new()
+  var removed_imports = sqlite.Rows.new()
   var files = sqlite.Rows.new()
   var declarations = sqlite.Rows.new()
   var syntax = sqlite.Rows.new()
   var invalidated: List[PackageDeclaration] = []
-  var changed_lookups: List[PackageDeclaration] = []
-  var lookups: List[PackageDeclaration] = []
+  var lookups = sqlite.Rows.new()
   for update in updates {
     let Some(input) = update.changes else { continue }
     let package_id = update.package_id
-    for id in input.removed_imports {
-      mut changed_lookups.push(PackageDeclaration(package_id, definition_id: id))
+    for change in input.import_changes {
+      if change.added {
+        add_scope(mut added_imports, package_id, change.file_id, "${change.module}")
+      } else {
+        add_scope(mut removed_imports, package_id, change.file_id, "${change.module}")
+        add_lookup(mut lookups, package_id, names.make_import_id(change.file_id, change.module), exported: false)
+      }
     }
     for file in input.files {
       add_file(mut files, package_id, file.file_id, file.module, file.path, file.source_hash, file.source, file.imports, file.syntax)
@@ -422,7 +473,7 @@ fn diff_files(updates: List[PackageUpdate], rows: own List[ExistingDeclarationRo
           }
           let links_changed = !stored.has_links_of(declaration)
           if declaration.owner is Some(_) && (visibility_changed || links_changed) {
-            mut changed_lookups.push(key)
+            add_lookup(mut lookups, package_id, id, exported: true)
           }
           let keeps_interface = !moved && !visibility_changed && !links_changed
             && stored.container_id == declaration.container && stored.kind == declaration.kind
@@ -433,11 +484,8 @@ fn diff_files(updates: List[PackageUpdate], rows: own List[ExistingDeclarationRo
           }
         } else {
           add_declaration(mut declarations, package_id, file.file_id, declaration, keeps_interface: false)
-          if declaration.kind is Function | Type | Trait | Capability | Constant | Theorem {
-            mut lookups.push(key)
-          }
-          if declaration.owner is Some(_) {
-            mut changed_lookups.push(key)
+          if declaration.owner is Some(_) || declaration.kind is Function | Type | Trait | Capability | Constant | Theorem {
+            add_lookup(mut lookups, package_id, id, exported: declaration.owner is Some(_))
           }
         }
       }
@@ -448,12 +496,12 @@ fn diff_files(updates: List[PackageUpdate], rows: own List[ExistingDeclarationRo
     mut removed.push(key)
     mut invalidated.push(key)
   }
-  FileDelta(own files, own declarations, own syntax, own invalidated, own removed, own lookups, own changed_lookups)
+  FileDelta(own added_imports, own removed_imports, own files, own declarations, own syntax, own invalidated, own removed, own lookups)
 }
 
 fn sync_files_in_transaction(updates: List[PackageUpdate]) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 32
+  cost calls(Sql) <= 33
 {
   var package_ids: List[UInt64] = []
   var retained = sqlite.Rows.new()
@@ -482,14 +530,17 @@ fn sync_files_in_transaction(updates: List[PackageUpdate]) -> Result[Unit, sqlit
   let delta = diff_files(updates, own rows)
   if !delta.invalidated.is_empty() {
     stage_changes(delta.invalidated)?
-    invalidate(dependents_of_declaration_condition, Computation.Resolve, clears_proof: true)?
+    invalidate_users(removed_declaration_users_sql, [definition_ids_value([])])?
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
   if !delta.removed.is_empty() {
     remove_declarations(delta.removed)?
   }
-  invalidate_lookups(delta.lookups, delta.changed_lookups)?
+  if !delta.lookups.is_empty() {
+    invalidate_users(changed_lookup_users_sql, [own delta.lookups.argument()])?
+  }
   persist_files(packages, own delta.files)?
+  persist_imports(own delta.added_imports, own delta.removed_imports)?
   persist_declarations(own delta.declarations, own delta.syntax)?
   publish_packages(updates)
 }
