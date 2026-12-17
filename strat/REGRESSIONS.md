@@ -55,14 +55,6 @@ A `for` loop over an untyped literal range local (`let range = 0..3; for index i
 
 - `stage0/test/infer_tests.ml:301`
 
-### Associated-type bound laws in generic callers
-
-In `edges_through_an_associated_type_bound`, stage1 now reports both `prover.circular_proof` and `prover.termination` through the associated-type bound `Holds.Inner: Size`.
-However, stage1 also rejects the valid generic function `measure[Item: Holds]` with `prover.ensures` (`result >= 1`, solver incomplete).
-`measure` fails even without the circular `Leaf` impl because the prover does not discharge `Size.at_least_one` for `Item.Inner`.
-
-- `stage0/test/prover_tests.ml:396`
-
 ## Pass architecture and missing infrastructure
 
 ### Whole-package frontend error barriers
