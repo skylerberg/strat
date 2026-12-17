@@ -10,7 +10,6 @@ use codegen.startup
 use evaluator
 use mir.mir
 use standard.files
-use standard.processes
 use standard.tasks
 use standard_library.libc
 use support.language
@@ -55,8 +54,6 @@ public type Unshippable(
 
 public type ProgramTrace(reached_definitions: List[names.DefinitionId], unshippable: List[Unshippable])
 
-let report_chunk_size: UInt64 = 65536
-
 type LinkedItem =
   | Ready(item: lowered.Item)
   | Unfinished(constant: names.DefinitionId, stop: evaluator.Stop)
@@ -66,12 +63,8 @@ public type CompiledUnit(item: lowered.Item, fragment: emit_c.Fragment)
 
 type PendingTest(index: UInt64, test: names.DefinitionId)
 
-public type Backend(
-  compiler: c_compiler.Compiler,
-  build_profile: profile.Profile,
-  programs_directory: files.Path,
-  next_program_id: UInt64,
-  file_table: view names.FileTable,
+public type Lowerer(
+  system: libc.System,
   lowering_context: lowering.LoweringContext,
   constants: view Map[names.DefinitionId, evaluator.Evaluation],
   layout_cache: memory_layout.LayoutCache,
@@ -81,18 +74,15 @@ public type Backend(
 )
   invariant reused_count <= lowered_items.length()
 
-public fn Backend.create(
+public fn Lowerer.create(
+  system: libc.System,
   interface_table: view interface.InterfaceTable,
-  file_table: view names.FileTable,
   declaration_table: view names.DeclarationTable,
   member_table: view names.MemberTable,
   impl_table: view names.ImplTable,
   mir_table: view mir.MirTable,
-  compiler: c_compiler.Compiler,
-  build_profile: profile.Profile,
-  programs_directory: files.Path,
   constants: view Map[names.DefinitionId, evaluator.Evaluation],
-) -> Backend {
+) -> Lowerer {
   let lowering_context = lowering.make_lowering_context(
     interface_table,
     declaration_table,
@@ -100,12 +90,8 @@ public fn Backend.create(
     impl_table,
     mir_table,
   )
-  Backend(
-    compiler: compiler.copy(),
-    build_profile: build_profile,
-    programs_directory: programs_directory.copy(),
-    next_program_id: 0,
-    file_table,
+  Lowerer(
+    system,
     lowering_context: own lowering_context,
     constants,
     layout_cache: memory_layout.LayoutCache.create(),
@@ -119,26 +105,6 @@ fn path_string(file_path: files.Path) -> String {
   match file_path.text() {
     Some(text) => text.copy()
     None => ""
-  }
-}
-
-fn describe_signal(signal: processes.Signal) -> String {
-  match signal {
-    HangUp => "SIGHUP".copy()
-    Interrupt => "SIGINT".copy()
-    Quit => "SIGQUIT".copy()
-    Kill => "SIGKILL".copy()
-    User1 => "SIGUSR1".copy()
-    User2 => "SIGUSR2".copy()
-    Terminate => "SIGTERM".copy()
-    Other(number) => "${number}"
-  }
-}
-
-fn describe_exit_status(status: processes.ExitStatus, errors: String) -> String {
-  match status {
-    Exited(code) => "test runner exited with status ${code} before finishing:\n${errors}"
-    Signaled(signal) => "test runner terminated by signal ${describe_signal(signal)} before finishing:\n${errors}"
   }
 }
 
@@ -161,16 +127,7 @@ fn same_unshippable_location(left: Unshippable, right: Unshippable) -> Bool {
   left.file == right.file && left.line == right.line && left.column == right.column
 }
 
-public fn Backend.make_program_path(mut self) -> files.Path
-  uses Panic, Environment
-{
-  let sequence = self.next_program_id
-  self.next_program_id += 1
-  let process_identifier = Environment.platform().process_identifier
-  self.programs_directory.join("program-${process_identifier}-${sequence}")
-}
-
-public fn Backend.summarize_wrappers(self, report_progress: (fn(Progress) uses generic Granted)) -> optimization.Wrappers
+public fn Lowerer.summarize_wrappers(self, report_progress: (fn(Progress) uses generic Granted)) -> optimization.Wrappers
   uses generic Granted
 {
   report_progress(Progress.Generating(Phase.Summarizing))
@@ -179,7 +136,7 @@ public fn Backend.summarize_wrappers(self, report_progress: (fn(Progress) uses g
   own wrappers
 }
 
-fn Backend.ensure_lowered(
+fn Lowerer.ensure_lowered(
   mut self,
   wrappers: optimization.Wrappers,
   item: lowered.Item,
@@ -197,7 +154,7 @@ fn Backend.ensure_lowered(
   }
   let context = self.lowering_context
   var layout_env = memory_layout.LayoutEnvironment.from_cache(
-    self.compiler.system,
+    self.system,
     own self.layout_cache,
     compute_shape: fn(shape_type) {
       monomorphic.compute_shape(context.interface_table, shape_type)
@@ -227,7 +184,7 @@ fn Backend.ensure_lowered(
   own linked
 }
 
-fn Backend.collect_linked(
+fn Lowerer.collect_linked(
   mut self,
   wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
@@ -254,94 +211,7 @@ fn Backend.collect_linked(
   linked
 }
 
-fn run_test_program(
-  program_path: files.Path,
-  test_count: UInt64,
-  report_ended: (fn(UInt64) -> Unit uses generic Granted),
-  arguments: List[String],
-) -> Result[List[TestRecord], String]
-  ensures match result {
-    Ok(records) => records.length() == test_count
-    Err(_) => true
-  }
-  uses Handles, Processes, RunForever, Tasks, generic Granted
-{
-  let command = processes.Command.new(path_string(program_path))
-    .arguments(arguments)
-    .input(processes.Redirect.Discard)
-    .output(processes.Redirect.Pipe)
-    .error_output(processes.Redirect.Pipe)
-  read_test_report(command, test_count, report_ended)
-}
-
-fn read_test_report(
-  command: processes.Command,
-  test_count: UInt64,
-  report_ended: (fn(UInt64) -> Unit uses generic Granted),
-) -> Result[List[TestRecord], String]
-  ensures match result {
-    Ok(records) => records.length() == test_count
-    Err(_) => true
-  }
-  uses Handles, Processes, RunForever, Tasks, generic Granted
-{
-  var child = match Processes.spawn(command) {
-    Ok(spawned) => own spawned
-    Err(error) => return Err("test runner failed to start:\n${error}")
-  }
-  var reader = ReportReader.create(test_count)
-  var unreadable_reason: Option[String] = None
-  var error_output: List[UInt8] = []
-  let report_pipe = mut child.take_output()
-  let error_pipe = mut child.take_error_output()
-  concurrent {
-    if own report_pipe is Some(pipe) {
-      var report = own pipe
-      var chunk: List[UInt8] = List.with_capacity(report_chunk_size)
-      while true
-        invariant reader.records.length() == test_count
-      {
-        mut chunk.clear()
-        match mut report.read(mut chunk, limit: report_chunk_size) {
-          Ok(0) => break
-          Ok(_) => if unreadable_reason is None {
-            match mut reader.feed_bytes(chunk) {
-              Ok(_) => report_ended(reader.ended_count)
-              Err(message) => unreadable_reason = Some(own message)
-            }
-          }
-          Err(error) => {
-            unreadable_reason = Some("${error}")
-            break
-          }
-        }
-      }
-    }
-    if own error_pipe is Some(pipe) {
-      var error_stream = own pipe
-      let _ = mut error_stream.read_to_end(mut error_output)
-    }
-  }
-  let status = mut child.wait()
-  if own unreadable_reason is Some(message) {
-    return Err("failed to read test report: ${message}")
-  }
-  if reader.has_pending_bytes() {
-    return Err("failed to read test report: it ends partway through a record")
-  }
-  match (own reader).finish() {
-    Some(records) => Ok(own records)
-    None => {
-      let errors = String.from_utf8_lossy(error_output)
-      match status {
-        Ok(exit_status) => Err(describe_exit_status(exit_status, errors))
-        Err(error) => Err("test runner stopped reporting before finishing, and its exit status cannot be read: ${error}\n${errors}")
-      }
-    }
-  }
-}
-
-fn Backend.resolve_linked_units(
+fn Lowerer.resolve_linked_units(
   mut self,
   wrappers: optimization.Wrappers,
   roots: List[lowered.Item],
@@ -412,8 +282,12 @@ fn unit_batch_group(declaration_table: names.DeclarationTable, item: lowered.Ite
   }
 }
 
-fn Backend.render_unit_batches(
-  self,
+fn render_unit_batches(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  file_table: names.FileTable,
+  system: libc.System,
+  build_profile: profile.Profile,
   site_table: emit_c.SiteTable,
   plan: BatchPlan,
 ) -> List[c_compiler.CompileJob]
@@ -423,16 +297,11 @@ fn Backend.render_unit_batches(
   if total_batches == 0 {
     return []
   }
-  let build_profile = self.build_profile
   let preamble_digest = if total_batches > 1 {
     Some(c_compiler.hash_text(emit_c.render_types_preamble(build_profile)))
   } else {
     None
   }
-  let compiler = self.compiler
-  let interface_table = self.lowering_context.interface_table
-  let declaration_table = self.lowering_context.declaration_table
-  let file_table = self.file_table
   let worker_count = Environment.platform().processor_count.max(1).min(total_batches)
   let next_batch: tasks.Cell[UInt64] = tasks.Cell.new(0)
   let channel_depth_per_worker: UInt64 = 2
@@ -446,7 +315,7 @@ fn Backend.render_unit_batches(
     {
       concurrent for _ in worker_slots {
         var local_layout_env = memory_layout.LayoutEnvironment.create(
-          compiler.system,
+          system,
           compute_shape: fn(shape_type) {
             monomorphic.compute_shape(interface_table, shape_type)
           },
@@ -521,9 +390,12 @@ fn Backend.render_unit_batches(
   jobs
 }
 
-fn Backend.build_executable_from_roots(
-  mut self,
+fn build_executable_from_roots(
+  lowerer: mut Lowerer,
   wrappers: optimization.Wrappers,
+  file_table: names.FileTable,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
   roots: List[lowered.Item],
   start: Start,
   output: files.Path,
@@ -532,23 +404,20 @@ fn Backend.build_executable_from_roots(
 ) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let build_profile = self.build_profile
   let seed_initializer = lowering.seed_initializer_item()
   let scheduler = lowering.scheduler_item()
   var entry_points = roots.copy()
   mut entry_points.push(scheduler.copy())
   mut entry_points.push(seed_initializer.copy())
-  let units = mut self.resolve_linked_units(wrappers, entry_points, report_progress)?
+  let units = mut lowerer.resolve_linked_units(wrappers, entry_points, report_progress)?
   report_progress(Progress.Generating(Phase.Emitting))
+  let interface_table = lowerer.lowering_context.interface_table
+  let declaration_table = lowerer.lowering_context.declaration_table
   let startup_source = render_start(
     start,
-    seed_initializer: emit_c.make_symbol(self.lowering_context.declaration_table, seed_initializer),
+    seed_initializer: emit_c.make_symbol(declaration_table, seed_initializer),
   )
-  let plan = plan_batches(self.lowering_context.declaration_table, own units, entry_points, build_profile)
-  let compiler = self.compiler
-  let interface_table = self.lowering_context.interface_table
-  let declaration_table = self.lowering_context.declaration_table
-  let file_table = self.file_table
+  let plan = plan_batches(declaration_table, own units, entry_points, build_profile)
 
   let site_table = emit_c.index_sites(declaration_table, build_profile, plan.fragments)
   let sites_source = emit_c.render_sites_file(
@@ -558,7 +427,15 @@ fn Backend.build_executable_from_roots(
     },
   )
 
-  let batch_jobs = self.render_unit_batches(site_table, plan)
+  let batch_jobs = render_unit_batches(
+    interface_table,
+    declaration_table,
+    file_table,
+    compiler.system,
+    build_profile,
+    site_table,
+    plan,
+  )
 
   var compile_jobs: List[c_compiler.CompileJob] = List.with_capacity(batch_jobs.length() + 4)
   mut compile_jobs.push(
@@ -628,9 +505,9 @@ fn Backend.build_executable_from_roots(
   }
   report_progress(Progress.Linking(objects: object_paths.length()))
   match dsym_bundle {
-    None => c_compiler.link_objects(self.compiler, build_profile, object_paths, output, libraries: libraries)
+    None => c_compiler.link_objects(compiler, build_profile, object_paths, output, libraries: libraries)
     Some(bundle) => c_compiler.link_with_dsym_bundle(
-      self.compiler,
+      compiler,
       build_profile,
       object_paths,
       output,
@@ -640,9 +517,12 @@ fn Backend.build_executable_from_roots(
   }
 }
 
-fn Backend.build_test_program(
-  mut self,
+fn build_test_program(
+  lowerer: mut Lowerer,
   wrappers: optimization.Wrappers,
+  file_table: names.FileTable,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
   output: files.Path,
@@ -656,12 +536,14 @@ fn Backend.build_test_program(
   var entries: List[startup.TestEntry] = List.with_capacity(tests.length())
   var group_ids: Map[List[names.DefinitionId], UInt64] = Map.with_capacity(4)
   var group_entries: List[String] = []
+  let interface_table = lowerer.lowering_context.interface_table
+  let declaration_table = lowerer.lowering_context.declaration_table
   for test_definition in tests {
     let root = lowering.make_test_root(test_definition)
     mut all_roots.push(root.copy())
     let providers = interface.list_test_providers(
-      self.lowering_context.interface_table,
-      self.lowering_context.declaration_table,
+      interface_table,
+      declaration_table,
       test_definition,
     )
     let group_id = if providers.is_empty() {
@@ -672,7 +554,7 @@ fn Backend.build_test_program(
         None => {
           let group_root = lowering.make_test_group_root(providers)
           mut all_roots.push(group_root.copy())
-          mut group_entries.push(emit_c.make_symbol(self.lowering_context.declaration_table, group_root))
+          mut group_entries.push(emit_c.make_symbol(declaration_table, group_root))
           let assigned = group_entries.length()
           mut group_ids.insert(own providers, value: assigned)
           assigned
@@ -680,8 +562,8 @@ fn Backend.build_test_program(
       }
     }
     mut entries.push(startup.TestEntry(
-      symbol: emit_c.make_symbol(self.lowering_context.declaration_table, root),
-      name: self.lowering_context.declaration_table.show(test_definition),
+      symbol: emit_c.make_symbol(declaration_table, root),
+      name: declaration_table.show(test_definition),
       group: group_id,
     ))
   }
@@ -693,18 +575,22 @@ fn Backend.build_test_program(
     Some(
       startup.TestGroups(
         entries: own group_entries,
-        runner: emit_c.make_symbol(self.lowering_context.declaration_table, group_runner_item),
+        runner: emit_c.make_symbol(declaration_table, group_runner_item),
       ),
     )
   }
   let start = Start.TestsStart(
     time_limit_ms: time_limit_ms,
-    runner: emit_c.make_symbol(self.lowering_context.declaration_table, runner_item),
+    runner: emit_c.make_symbol(declaration_table, runner_item),
     tests: own entries,
     groups: own groups,
   )
-  mut self.build_executable_from_roots(
+  build_executable_from_roots(
+    mut lowerer,
     wrappers,
+    file_table,
+    compiler,
+    build_profile,
     all_roots,
     start,
     output,
@@ -713,8 +599,11 @@ fn Backend.build_test_program(
   )
 }
 
-public fn Backend.build_program(
-  mut self,
+public fn build_program(
+  lowerer: mut Lowerer,
+  file_table: names.FileTable,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
   main: names.DefinitionId,
   output: files.Path,
   is_kept: Bool,
@@ -722,20 +611,23 @@ public fn Backend.build_program(
 ) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let wrappers = self.summarize_wrappers(report_progress)
-  let root = lowering.make_root(self.lowering_context.declaration_table, main)
-  let build_profile = self.build_profile
+  let wrappers = lowerer.summarize_wrappers(report_progress)
+  let root = lowering.make_root(lowerer.lowering_context.declaration_table, main)
   let dsym_bundle = if build_profile is Release
-    && self.compiler.system.os is Macos
+    && compiler.system.os is Macos
     && is_kept
   {
     Some(files.Path.new("${path_string(output)}.dSYM"))
   } else {
     None
   }
-  let start = Start.ProgramStart(entry: emit_c.make_symbol(self.lowering_context.declaration_table, root))
-  mut self.build_executable_from_roots(
+  let start = Start.ProgramStart(entry: emit_c.make_symbol(lowerer.lowering_context.declaration_table, root))
+  build_executable_from_roots(
+    mut lowerer,
     wrappers,
+    file_table,
+    compiler,
+    build_profile,
     [own root],
     start,
     output,
@@ -755,7 +647,7 @@ fn make_incomplete_record(message: own String) -> TestRecord {
   )
 }
 
-public fn Backend.insert_preloaded(
+public fn Lowerer.insert_preloaded(
   mut self,
   item: own lowered.Item,
   fragment: own emit_c.Fragment,
@@ -763,19 +655,19 @@ public fn Backend.insert_preloaded(
   mut self.preloaded_items.insert(own item, own fragment)
 }
 
-public fn Backend.lowering_progress(self) -> Progress
+public fn Lowerer.lowering_progress(self) -> Progress
   cost time O(1)
 {
   Progress.Lowered(lowered: self.lowered_items.length() - self.reused_count, reused: self.reused_count)
 }
 
-public fn Backend.lowered_entries(self) -> view Map[lowered.Item, emit_c.Fragment]
+public fn Lowerer.lowered_entries(self) -> view Map[lowered.Item, emit_c.Fragment]
   cost time O(1)
 {
   self.lowered_items
 }
 
-public fn Backend.collect_test_closure(
+public fn Lowerer.collect_test_closure(
   mut self,
   wrappers: optimization.Wrappers,
   test_definition: names.DefinitionId,
@@ -817,8 +709,11 @@ public fn Backend.collect_test_closure(
   Ok(Some(own units))
 }
 
-public fn Backend.build_tests_binary(
-  mut self,
+public fn build_tests_binary(
+  lowerer: mut Lowerer,
+  file_table: names.FileTable,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
   output: files.Path,
@@ -826,9 +721,13 @@ public fn Backend.build_tests_binary(
 ) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let wrappers = self.summarize_wrappers(report_progress)
-  mut self.build_test_program(
+  let wrappers = lowerer.summarize_wrappers(report_progress)
+  build_test_program(
+    mut lowerer,
     wrappers,
+    file_table,
+    compiler,
+    build_profile,
     time_limit_ms,
     tests: tests,
     output: output,
@@ -836,70 +735,15 @@ public fn Backend.build_tests_binary(
   )
 }
 
-fn listed_tests(output: String, share: Option[(UInt64, UInt64)]) -> List[String] {
-  let legacy = output.ends_with("\n")
-  let separator = if legacy { "\n" } else { "\u{0}" }
-  var names: List[String] = []
-  for position, name in output.split(separator).enumerate() {
-    if legacy && share is Some((index, count)) && count > 0 && position % count != index {
-      continue
-    }
-    if !name.is_empty() {
-      mut names.push(name.copy())
-    }
-  }
-  names
-}
-
-public fn run_prebuilt_tests(
-  program_path: files.Path,
-  report_progress: (fn(Progress) -> Unit uses generic Granted),
-  share: Option[(UInt64, UInt64)],
-) -> Result[List[(String, TestRecord)], String]
-  uses Handles, Processes, RunForever, Tasks, generic Granted
-{
-  let run_arguments = match share {
-    Some((index, count)) => ["--share", "${index}/${count}"]
-    None => []
-  }
-  let list_command = processes.Command.new(path_string(program_path))
-    .argument("--list-tests")
-    .argument("--null")
-    .arguments(run_arguments)
-    .input(processes.Redirect.Discard)
-    .output(processes.Redirect.Capture)
-    .error_output(processes.Redirect.Capture)
-  let list_output = match Processes.run(list_command) {
-    Ok(output) => own output
-    Err(error) => return Err("test runner failed to start:\n${error}")
-  }
-  if !list_output.status.is_success() {
-    return Err(describe_exit_status(list_output.status, String.from_utf8_lossy(list_output.error_output)))
-  }
-  let selected_names = listed_tests(String.from_utf8_lossy(list_output.output), share)
-  if selected_names.is_empty() {
-    return Ok([])
-  }
-  let total = selected_names.length()
-  report_progress(Progress.Running(ended: 0, total))
-  let records = run_test_program(
-    program_path,
-    total,
-    report_ended: fn(ended) { report_progress(Progress.Running(ended, total)) },
-    arguments: run_arguments,
-  )?
-  var results: List[(String, TestRecord)] = List.with_capacity(total)
-  for name, record in selected_names.zip(records) {
-    mut results.push((name.copy(), record.copy()))
-  }
-  Ok(own results)
-}
-
-public fn Backend.run_tests(
-  mut self,
+public fn run_tests(
+  lowerer: mut Lowerer,
   wrappers: optimization.Wrappers,
+  file_table: names.FileTable,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
+  program_path: files.Path,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[List[TestRecord], String]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
@@ -916,16 +760,16 @@ public fn Backend.run_tests(
   var records: Map[UInt64, TestRecord] = Map.with_capacity(pending.length())
   var runnable: List[PendingTest] = []
   for entry in own pending {
-    let linked = mut self.collect_linked(wrappers, [lowering.make_test_root(entry.test)], report_progress)
+    let linked = mut lowerer.collect_linked(wrappers, [lowering.make_test_root(entry.test)], report_progress)
     var incomplete: Option[String] = None
     for linked_entry in own linked {
       match own linked_entry {
         Ready(..) => {}
         Unfinished(constant, stop) => if incomplete is None {
-          incomplete = Some(describe_evaluation_stop(self.lowering_context.declaration_table, constant, stop))
+          incomplete = Some(describe_evaluation_stop(lowerer.lowering_context.declaration_table, constant, stop))
         }
         Stopped(constant, stop) =>
-          return Err(describe_evaluation_stop(self.lowering_context.declaration_table, constant, stop))
+          return Err(describe_evaluation_stop(lowerer.lowering_context.declaration_table, constant, stop))
       }
     }
     match own incomplete {
@@ -935,9 +779,12 @@ public fn Backend.run_tests(
   }
   if !runnable.is_empty() {
     let runnable_tests = runnable.map(fn(entry) { entry.test })
-    let program_path = mut self.make_program_path()
-    mut self.build_test_program(
+    build_test_program(
+      mut lowerer,
       wrappers,
+      file_table,
+      compiler,
+      build_profile,
       time_limit_ms,
       tests: runnable_tests,
       output: program_path,
@@ -957,7 +804,7 @@ public fn Backend.run_tests(
       mut records.insert(entry.index, record.copy())
     }
   } else {
-    report_progress(self.lowering_progress())
+    report_progress(lowerer.lowering_progress())
     report_progress(Progress.Running(ended: 0, total: 0))
   }
   var results: List[TestRecord] = List.with_capacity(tests.length())
@@ -969,7 +816,7 @@ public fn Backend.run_tests(
   Ok(own results)
 }
 
-fn Backend.trace_item(
+fn Lowerer.trace_item(
   mut self,
   root_item: lowered.Item,
   report_progress: (fn(Progress) uses generic Granted),
@@ -1037,8 +884,9 @@ fn find_reached_definition(
   }
 }
 
-public fn Backend.trace_program(
+public fn Lowerer.trace_program(
   mut self,
+  file_table: names.FileTable,
   main: names.DefinitionId,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> ProgramTrace
@@ -1057,7 +905,7 @@ public fn Backend.trace_program(
     for unfinished_site in entry.unfinished {
       let position = lowered.resolve_position(
         self.lowering_context.declaration_table,
-        self.file_table,
+        file_table,
         unfinished_site.site,
       )
       var unfinished_way = way.copy()
