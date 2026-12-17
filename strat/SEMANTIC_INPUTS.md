@@ -262,30 +262,224 @@ rows. Equality of the body payload and equality of its outgoing relation
 are different tests. Account for the comparison itself, including any old
 rows read. Zero writes does not imply zero comparison work.
 
-## What remains to establish
+## Function values in constants
 
-The source audit covers all four constructor families above. It does not
-establish a closed input set for every fresh definition. Two cases determine
-whether the proposed pass boundaries suffice.
+**Select evaluation inputs before evaluation and runtime inputs after it.**
+The two selections have different roots and follow different relationships.
+Predicting the value of an initializer before running it is unnecessary.
 
-1. **An inferred receiver can expose another signature.** Start with a cold
-   body containing a chain of methods with inferred intermediate types.
-   Show how the selected inputs contain every applicable candidate, including
-   forwarding and conditional bounds. Bound the intermediate candidates
-   without multiplying every same-named method by every reachable type.
-   Replaying the solver during selection would compute the same facts twice.
-2. **A computed constant can expose another function.** Start with no prior
-   evaluation result. Trace the possible function values from their producers
-   through construction, calls, storage and projections. Determine whether
-   the executable inputs already cover them and how large the conservative
-   set can become. An edge from yesterday's evaluation cannot establish
-   completeness for a changed initializer.
+### Where a function can come from
 
-Both cases distinguish predicting a winner from bounding a sufficient set
-of inputs. Neither proves a language restriction necessary. If the only
-available choices require an unbounded sequence of database calls, unrelated
-program data or a second implementation of inference or evaluation, pause
-before changing the language or relaxing the selection criteria.
+[eval_rvalue](evaluator/evaluator.strat) creates a named function value
+from `FunctionValue(function, instantiation)`. It normalizes the arguments
+in the current frame. [from_constant_value](evaluator/value.strat) restores
+a named function from an already evaluated value. These are the two
+constructors of `RuntimeValue.Function` in the evaluator.
+
+Calls, returns, conditionals, local assignments, aggregate construction,
+storage and projection can transport or select those values. A lambda can
+run during evaluation and return a named function. Its body belongs to
+the enclosing MIR graph. `to_constant_value` rejects a surviving lambda
+or reference and recursively converts fields, array elements and storage
+elements. Thus every named function in a successful result originated at
+a reachable MIR function operand or in a supplied constant. This argument
+establishes provenance of the **definition ID**. It does not establish
+that every specialization has the same dictionary.
+
+For example, let an initializer choose between two functions, put the
+winner in a record and return the record. Another initializer extracts
+the field and invokes it. Both definitions occur in the first initializer's
+possible inputs. The record supplies exactly one function to the second.
+An indirect invocation consumes that function. It does not make every
+function of the same signature a possible target.
+
+### Two selections and one publication boundary
+
+| Stage | Roots | Successors |
+|---|---|---|
+| Prepare evaluation | Selected initializers, evaluated assertion sites and required pattern constants | Follow direct MIR calls, function operands, dictionaries, provided methods and constant reads. Include the selected assertion graphs. At a valid stored constant, supply its value and its callable targets. At a pending constant, follow its initializer. |
+| Evaluate | The prepared set | Run with closed inputs. At value formation retain the normalized function instances contained in the result. Publish the value and its direct runtime dependencies together. A scalar replacement removes any previous function edges. |
+| Prepare execution | Entry points and selected tests | Follow runtime calls and function operands. At a constant, follow only the callable targets of the current value. A reached function can read another constant in the same traversal. |
+
+[collect_graph_references](mir/callee/callee.strat) already covers function
+operands, calls, providers, pull iteration and constant reads. Move this
+responsibility to the producer of each MIR graph. Preserve the identity
+of an assertion separately from the enclosing executable body. Use the
+fresh graph's outgoing rows in place of the old rows, including when the
+fresh set is empty.
+
+[Static lowering](codegen/lowering/statics.strat) constructs an adapter
+from the definition, ground arguments and function type.
+[build_adapter](codegen/lowering/generated.strat) needs the instantiated
+signature. For a generic function passed through a generic caller,
+[list_methods_of_satisfied_bound](type_checker/callee/callee.strat) can
+return no methods for an abstract parameter. The supplying call must
+carry the concrete evidence. Preserve the binding from the formal bound
+to the supplied dictionary through function formation. Include inherited
+body origins and the premises of conditional implementations. Two uses
+of the same function ID can require different methods. Deduplicate body
+IDs only after accounting for the distinct instances. The current
+`ConstantValue.Function` stores arguments, so reusing a bare ID as the
+complete input to adapter selection would lose information.
+
+[The evaluation pass](pipeline/evaluation_pass.strat) schedules fresh
+initializers before [MIR publication](pipeline/mir_database.strat).
+The [draft runtime selection](https://github.com/skylerberg/strat/blob/c7e98e8e54209e8211d72af4fa8043b3b012fc53/strat/database/selection.strat)
+already distinguishes initializer edges from result edges. Its runtime
+selection precedes a possible reevaluation in
+[load_run_closure](https://github.com/skylerberg/strat/blob/c7e98e8e54209e8211d72af4fa8043b3b012fc53/strat/pipeline/codegen_database.strat).
+That order is safe only if the selected targets remain valid.
+
+[The driver](driver/main.strat) and [C compiler detection](codegen/c_compiler/c_compiler.strat)
+both use `host_system` today. The evaluator can branch on OS and
+architecture. `Evaluations.load` rejects a different system after decoding
+the blob. [Archives](database/archive.strat) carry that blob. Validate
+the system and evaluation status before trusting the associated rows,
+including on import. Schedule missing or incompatible results with the
+other pending initializers. An unfinished or stopped evaluation supplies
+a diagnostic outcome and no successful value. Never pair a refreshed
+value with an older target selection.
+
+### Bounds and an avoidable quadratic cost
+
+For each selection, key the frontier by active package and definition
+plus any role that changes the outgoing edges. For each reached key,
+enumerate its direct rows once. The number of successor rows before
+deduplication is the sum of those outdegrees. Count dictionary arguments
+and the methods they supply separately. A fixed sequence of root selection,
+recursive reachability and payload reads suffices independent of chain
+depth when the direct relationships above are complete. Visiting a
+result costs its encoded structure plus its function arguments and
+evidence. The same function can occur in every array slot. Collect targets
+during value conversion to avoid another walk of the result.
+
+`Evaluator.evaluate_constant_internal` also exposes a separate problem.
+For a fresh nested constant it merges the child's dependency set into the
+parent's. A cache hit copies the recorded dependencies too.
+`preload_constant` gives a restored child an empty dependency set.
+For a chain of n fresh constants, each reading just the next, the owners
+can accumulate n(n − 1)/2 non-self pairs. Restoring the children changes
+which pairs a parent records.
+
+[load_unchecked](database/store.strat) already follows evaluation edges
+recursively in reverse. Make each separately published constant own its
+initializer dependencies. Its parent records the constant read, plus the
+code the parent itself executes, including indirect calls. A chain then
+requires n − 1 constant-read edges. This requires publishing every nested
+owner or using its valid stored result. Dropping transitive rows while
+leaving an intermediate owner unpublished would break invalidation.
+
+## Inferred receivers
+
+**Chain length is not the deciding property.** The decisive question is
+whether a call's lookup key can be derived from already selected inputs
+without choosing a solution to a type constraint.
+
+### A chain with a single path
+
+Consider this expression using [the time library](../standard/time/time.strat)
+`zone.offset(instant).total_seconds()`. With `zone` declared as
+`TimeZone`, the first inherent method returns `Duration`. The next
+receiver key is therefore `Duration`. No argument inference determines
+either key.
+
+Resolution owns the binding and the ordered member sites. The interface
+owns the declared result of each method. For an accessible inherent method
+with a fixed nominal result, selection can follow the existing result
+reference directly to the next site. A `Self` result preserves the receiver.
+A projection of an already known type argument requires the binding of
+that argument. Keep these relationships at their producers. A separate
+table of transitive method chains would duplicate them.
+
+In the fixed nominal case, a chain of d sites with a unique visible
+inherent method at each site requires d keyed member lookups inside one
+recursive selection. The frontier holds one receiver per site. Include
+scope and access mode wherever they affect lookup. A missing or hidden
+inherent method still requires the ordinary trait and forwarding rules.
+A lookup failure must retain the keys whose changes can make it succeed.
+
+### When the next key is an inference result
+
+The [inference probes](probes/inference.tests.strat) exercise three
+distinct sources of information.
+
+| Probe | Known before solving | Information needed to proceed |
+|---|---|---|
+| `traits: literal receiver defaults to Int64 to match impl for record argument` | `apply(2, right: span)` names a generic function. Its signature supplies `Scale[Right, out Output]`. | Numeric defaulting fixes the left type. The right argument supplies `Span`. Matching the implementation gives the result `Span`. |
+| `traits: bound selects impl matching subject and target type arguments` | `convert(pair)` binds a function and a `Pair[Int64, Bool]`. The subject has implementations of `Into2` for both `Option[First]` and `List[Second]`. | The enclosing return type `List[Bool]` determines the target argument. This information flows from the caller into the obligation. |
+| `output parameters: bound on output parameter of unknown type defers inference` | `show(first_item(make()))` binds every callee. | The producer's subject remains unknown. The probe requires `CannotInfer`. Enumerating the presently available implementations and choosing a unique one would change the diagnostic. |
+
+Even a known left operand and a fixed trait do not determine a result.
+[Instant subtraction](../standard/time/time.strat) has these two cases.
+
+| Left | Right | Result | Example subsequent member |
+|---|---|---|---|
+| `Instant` | `Duration` | `Instant` | `unix_seconds` |
+| `Instant` | `Instant` | `Duration` | `total_seconds` |
+
+The right operand can itself be the result of another call.
+[select_impl](type_checker/infer/solver.strat) matches input arguments,
+checks scope, introduces variables for unbound parameters and substitutes
+the chosen trait reference. [read_head](type_checker/infer/solver.strat)
+can force this work for the next receiver. A qualified call can identify
+the trait slot while leaving every one of these decisions outstanding.
+The same problem occurs with no dot syntax at all.
+
+### A bound that fails before any payload is loaded
+
+Consider a family of implementations of a trait with one input argument
+and one output parameter, as in `Scale`. Give each receiver two disjoint
+input types. Each choice returns a distinct receiver for the next level.
+Use the same operation at every level. The implementation tree has depth
+d. Supply one argument at each site so the actual program takes one path.
+
+* Following only the receiver and trait visits 2, 4, …, 2ᵈ candidate
+  implementations. That is 2ᵈ⁺¹ − 2 rows for d actual choices.
+  The work is linear in the whole tree and exponential in the chain
+  length. Every result is distinct, so deduplication saves nothing.
+* With known input types, the full key selects one branch at each level
+  in this family. If the input itself has multiple possible types,
+  joining receiver alternatives to input alternatives can examine their
+  product at that site. A bound on the number of winners hides that cost.
+* In the general case a full key can still admit generic patterns and
+  conditional premises. Count the indexed patterns inspected and the
+  premises instantiated for each attempted match. Proving coherence of
+  successful matches does not bound the number of rejected candidates.
+
+This is a counterexample to expanding receiver and trait buckets. It is
+not a lower bound for every selection algorithm. Explicitly typed
+arguments make the example easy for a selector that uses them. The hard
+boundary arises when those arguments themselves depend on solving goals.
+
+### Decision for the rewrite
+
+Retain the ordinary syntax for chains whose keys follow from bindings,
+declared results and known substitutions. For the remaining sites, the
+following choices have different consequences.
+
+| Choice | Consequence |
+|---|---|
+| Load all candidates compatible with the partial key | The tree above violates closure-proportional loading. |
+| Compute the missing substitutions in a database selector and repeat inference in the frontend | Two implementations must agree on defaulting, visibility, forwarding, conditional evidence and diagnostics. |
+| Let the solver fetch each newly determined key | The number of database calls can grow with the chain. Hiding the reads in a callback leaves the same dependency on depth. |
+| Require sufficient explicit type information at unresolved selection sites | A language rule can make the key available before solving. It must cover generic calls, operators and implicit obligations too. |
+
+The smallest language change worth evaluating is a requirement on
+**inputs to lookup**, independent of the spelling of a call. For example,
+an annotation on the right operand can disambiguate subtraction. An
+explicit target argument can identify the `Into2` obligation. An annotation
+on the final result alone need not identify every intermediate obligation.
+An implementation with conditional premises can still require further
+substitutions. The rule would need to specify which projections and
+substitutions are permitted before inference and show that every premise
+is selectable under the same rule.
+
+This investigation identifies a conflict for the first three strategies.
+It does not establish that the fourth is necessary or sufficient. Resolve
+that language and pass-boundary decision before implementing a broader
+selection or restricting valid programs.
+
+## Acceptance criteria
 
 For each proposed replacement, review the whole path from producer to
 consumer. An unchanged check must materialize no declaration or dependency
