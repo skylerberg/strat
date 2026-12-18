@@ -83,8 +83,9 @@ fn main(arguments: List[String]) -> ExitCode
 }
 ```
 
-- `fn main` receives command-line arguments (starting with the program name) and
-  returns an `ExitCode`.
+- `fn main` may take no parameters or a `List[String]` of command-line
+  arguments (starting with the program name), and returns either `Unit`
+  (exiting with status `0`) or an `ExitCode`.
 - `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
 - The final expression of a block is its return value. Strat has no semicolons.
