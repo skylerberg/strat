@@ -1,0 +1,374 @@
+use standard_library.well_known
+use support.language
+use support.source
+use type_checker.core
+use type_checker.core_walk
+use type_checker.elaborator
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type TargetBindings(origin: core.Origin, in_specification: Bool, binds_stable_reads: Bool, statements: List[core.Statement])
+
+fn is_stable_place(place: core.Place) -> Bool {
+  place.root is Local(..) | Constant(..) | Literal(..) && place.projections.all(fn(projection) { projection is Field(..) | Deref(..) })
+}
+
+fn is_stable_read(expression: core.Expression) -> Bool {
+  match expression.kind {
+    Integer(_) | Boolean(_) | Literal(_) => true
+    Use(place) => is_stable_place(place)
+    _ => false
+  }
+}
+
+fn operands_mutate(place: core.Place) -> Bool {
+  let root_mutates = match place.root {
+    Temporary(expression) => match expression.kind {
+      Call(callee, arguments, ..) if is_index_access(callee) => arguments.any(fn(argument) {
+        match argument.value {
+          Place(operand_place) => operands_mutate(operand_place)
+          Value(operand) => argument.mode is Read && core_walk.expression_has_mutation(operand)
+        }
+      })
+      Convert(value, ..) if value.kind is Use(original) => operands_mutate(original)
+      _ => false
+    }
+    Local(..) | Constant(..) | Literal(..) => false
+  }
+  root_mutates || place.projections.any(fn(projection) {
+    match projection {
+      Element(index, ..) => core_walk.expression_has_mutation(index)
+      Range(start, stop: Some(stop), ..) => core_walk.expression_has_mutation(start) || core_walk.expression_has_mutation(stop)
+      Range(start, stop: None, ..) => core_walk.expression_has_mutation(start)
+      Field(..) | Deref(..) => false
+    }
+  })
+}
+
+fn TargetBindings.create(statement_id: source.NodeId, in_specification: Bool, place: core.Place, value: core.Expression) -> TargetBindings {
+  TargetBindings(
+    origin: core.Origin.Desugared(construct: statement_id, desugaring: core.Desugaring.Rewrite),
+    in_specification,
+    binds_stable_reads: operands_mutate(place) || core_walk.expression_has_mutation(value),
+    statements: [],
+  )
+}
+
+fn is_index_access(callee: core.Callee) -> Bool {
+  callee.target is TraitMethod(method, ..) && method == names.make_well_known_method_id(well_known.Method.IndexMutAtMut)
+}
+
+fn TargetBindings.bind(
+  mut self,
+  tables: mut CheckTables,
+  value: own core.Operand,
+  value_type: types.Type,
+  mode: language.Mode,
+) -> core.Local
+  uses Panic
+{
+  let local = mut tables.allocate_synthetic_local()
+  mut self.statements.push(
+    core.Statement(
+      id: mut tables.allocate_id(),
+      origin: self.origin,
+      kind: core.StatementKind.Let(
+        pattern: core.Pattern(
+          origin: self.origin,
+          pattern_type: value_type.copy(),
+          kind: core.PatternKind.Bind(local: local.copy(), is_var: false, mode, is_proof: self.in_specification),
+        ),
+        value: own value,
+        else_branch: None,
+        is_proof: false,
+      ),
+    ),
+  )
+  local
+}
+
+fn TargetBindings.bind_index(mut self, tables: mut CheckTables, index: core.Expression) -> core.Expression
+  uses Panic
+{
+  if index.kind is Integer(_) | Boolean(_) | Literal(_) || (!self.binds_stable_reads && is_stable_read(index)) {
+    return index.copy()
+  }
+  let local = mut self.bind(mut tables, value: core.Operand.Value(index.copy()), value_type: index.expression_type, mode: language.Mode.Own)
+  make_expression(
+    mut tables,
+    index.origin,
+    expression_type: index.expression_type.copy(),
+    kind: core.ExpressionKind.Use(core.Place.local(local: own local, value_type: index.expression_type.copy(), origin: index.origin)),
+  )
+}
+
+fn TargetBindings.bind_key(
+  mut self,
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  key: core.Operand,
+) -> core.Operand
+  uses Panic
+{
+  let key_type = key.value_type()
+  let key_origin = key.origin()
+  let (value, mode) = match key {
+    Place(place) if place.projections.is_empty() && place.root is Literal(..) => return key.copy()
+    Place(place) if !self.binds_stable_reads && is_stable_place(place) => return key.copy()
+    Value(expression) if !self.binds_stable_reads && is_stable_read(expression) => return key.copy()
+    Place(place) if !types.contains_unsolved(key_type) && interface.is_plain(program.interface_table, env.bounds, key_type) => (
+      core.Operand.Value(
+        make_expression(mut tables, key_origin, expression_type: key_type.copy(), kind: core.ExpressionKind.Use(place.copy())),
+      ),
+      language.Mode.Own,
+    )
+    Place(place) => (core.Operand.Place(place.copy()), language.Mode.Read)
+    Value(expression) => (core.Operand.Value(expression.copy()), language.Mode.Own)
+  }
+  let local = mut self.bind(mut tables, own value, value_type: key_type, mode)
+  core.Operand.Place(core.Place.local(local: own local, value_type: key_type.copy(), origin: key_origin))
+}
+
+fn TargetBindings.bind_receiver(
+  mut self,
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  receiver: core.Operand,
+) -> core.Operand
+  uses Panic
+{
+  match receiver {
+    Place(place) => core.Operand.Place(mut self.bind_place(program, env, mut tables, place))
+    Value(expression) if expression.expression_type is Mut(_) => {
+      let local = mut self.bind(
+        mut tables,
+        value: core.Operand.Value(expression.copy()),
+        value_type: expression.expression_type,
+        mode: language.Mode.Own,
+      )
+      core.Operand.Place(core.Place.local(local: own local, value_type: expression.expression_type.copy(), origin: expression.origin))
+    }
+    Value(_) => receiver.copy()
+  }
+}
+
+fn TargetBindings.bind_root(
+  mut self,
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  root: core.PlaceRoot,
+) -> core.PlaceRoot
+  uses Panic
+{
+  let Temporary(expression) = root else { return root.copy() }
+  match expression.kind {
+    Call(callee, arguments, viewed_arguments) if is_index_access(callee) => {
+      var bound: List[core.Argument] = List.with_capacity(arguments.length())
+      for position, argument in arguments.enumerate() {
+        let value = if position == 0 {
+          mut self.bind_receiver(program, env, mut tables, argument.value)
+        } else {
+          mut self.bind_key(program, env, mut tables, argument.value)
+        }
+        mut bound.push(core.Argument(mode: argument.mode, value: own value))
+      }
+      core.PlaceRoot.Temporary(
+        core.Expression(
+          id: expression.id,
+          origin: expression.origin,
+          expression_type: expression.expression_type.copy(),
+          kind: core.ExpressionKind.Call(callee: callee.copy(), arguments: own bound, viewed_arguments: viewed_arguments.copy()),
+        ),
+      )
+    }
+    Convert(conversion, value) if value.kind is Use(original) => core.PlaceRoot.Temporary(
+      core.Expression(
+        id: expression.id,
+        origin: expression.origin,
+        expression_type: expression.expression_type.copy(),
+        kind: core.ExpressionKind.Convert(
+          conversion: conversion.copy(),
+          value: core.Expression(
+            id: value.id,
+            origin: value.origin,
+            expression_type: value.expression_type.copy(),
+            kind: core.ExpressionKind.Use(mut self.bind_place(program, env, mut tables, original)),
+          ),
+        ),
+      ),
+    )
+    _ if expression.expression_type is Mut(_) => {
+      let local = mut self.bind(
+        mut tables,
+        value: core.Operand.Value(expression.copy()),
+        value_type: expression.expression_type,
+        mode: language.Mode.Own,
+      )
+      core.PlaceRoot.Local(local: own local, value_type: expression.expression_type.copy(), origin: expression.origin)
+    }
+    _ => root.copy()
+  }
+}
+
+fn TargetBindings.bind_place(
+  mut self,
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  place: core.Place,
+) -> core.Place
+  uses Panic
+{
+  let root = mut self.bind_root(program, env, mut tables, place.root)
+  var projections: List[core.PlaceProjection] = List.with_capacity(place.projections.length())
+  for projection in place.projections {
+    let bound = match projection {
+      Element(id, index, value_type, origin) =>
+        core.PlaceProjection.Element(id, index: mut self.bind_index(mut tables, index), value_type: value_type.copy(), origin)
+      Range(id, start, stop, value_type, origin) => {
+        let bound_start = mut self.bind_index(mut tables, start)
+        let bound_stop = match stop {
+          Some(stop_index) => Some(mut self.bind_index(mut tables, stop_index))
+          None => None
+        }
+        core.PlaceProjection.Range(id, start: own bound_start, stop: own bound_stop, value_type: value_type.copy(), origin)
+      }
+      Field(..) | Deref(..) => projection.copy()
+    }
+    mut projections.push(own bound)
+  }
+  core.Place(root: own root, projections: own projections)
+}
+
+fn TargetBindings.enclose(
+  self,
+  tables: mut CheckTables,
+  origin: core.Origin,
+  assignment: own core.StatementKind,
+) -> core.StatementKind
+  uses Panic
+{
+  if self.statements.is_empty() {
+    return own assignment
+  }
+  var statements = self.statements.copy()
+  mut statements.push(core.Statement(id: mut tables.allocate_id(), origin, kind: own assignment))
+  core.StatementKind.Evaluate(
+    expression: make_expression(
+      mut tables,
+      origin,
+      expression_type: types.unit_type(),
+      kind: core.ExpressionKind.Block(block: core.Block(statements: own statements, value: None)),
+    ),
+  )
+}
+
+fn copy_bound_index(tables: mut CheckTables, index: core.Expression) -> core.Expression
+  uses Panic
+{
+  make_expression(mut tables, index.origin, expression_type: index.expression_type.copy(), kind: index.kind.copy())
+}
+
+fn copy_bound_projection(tables: mut CheckTables, projection: core.PlaceProjection) -> core.PlaceProjection
+  uses Panic
+{
+  match projection {
+    Element(index, value_type, origin, ..) => core.PlaceProjection.Element(
+      id: mut tables.allocate_id(),
+      index: copy_bound_index(mut tables, index),
+      value_type: value_type.copy(),
+      origin,
+    )
+    Range(start, stop, value_type, origin, ..) => {
+      let copied_start = copy_bound_index(mut tables, start)
+      let copied_stop = match stop {
+        Some(stop_index) => Some(copy_bound_index(mut tables, stop_index))
+        None => None
+      }
+      core.PlaceProjection.Range(id: mut tables.allocate_id(), start: own copied_start, stop: own copied_stop, value_type: value_type.copy(), origin)
+    }
+    Field(..) | Deref(..) => projection.copy()
+  }
+}
+
+fn read_bound_place(
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  origin_id: source.NodeId,
+  in_specification: Bool,
+  place: core.Place,
+) -> core.Place
+  uses Panic, RunForever
+{
+  var projections: List[core.PlaceProjection] = List.with_capacity(place.projections.length())
+  let root = match place.root {
+    Temporary(expression) if expression.kind is Call(callee, arguments, ..) && is_index_access(callee)
+      && callee.target is TraitMethod(self_type, ..) && place.projections.first() is Some(Deref(..)) => {
+      let Some((index_trait, evidence)) = find_index_trait(program, env, mut tables, mut queue, self_type, origin_id, in_specification) else {
+        Panic.crash("compiler bug in inference: an IndexMut implementation without an Index implementation")
+      }
+      let base = match arguments[0].value {
+        Place(receiver) => core.Operand.Place(read_bound_place(program, env, mut tables, mut queue, origin_id, in_specification, receiver))
+        Value(_) => arguments[0].value.copy()
+      }
+      let read = make_index_read(
+        program, env, mut tables, expression.origin, self_type, own index_trait, own evidence,
+        own base, key: arguments[1].value.copy(),
+      )
+      for position, projection in place.projections.enumerate() {
+        if position > 0 {
+          mut projections.push(copy_bound_projection(mut tables, projection))
+        }
+      }
+      core.PlaceRoot.Temporary(own read)
+    }
+    Temporary(expression) if expression.kind is Convert(conversion, value) && value.kind is Use(original) => {
+      for projection in place.projections {
+        mut projections.push(copy_bound_projection(mut tables, projection))
+      }
+      let read_original = read_bound_place(program, env, mut tables, mut queue, origin_id, in_specification, original)
+      let read_value = make_expression(mut tables, value.origin, expression_type: value.expression_type.copy(), kind: core.ExpressionKind.Use(own read_original))
+      core.PlaceRoot.Temporary(
+        make_expression(
+          mut tables,
+          expression.origin,
+          expression_type: expression.expression_type.copy(),
+          kind: core.ExpressionKind.Convert(conversion: conversion.copy(), value: own read_value),
+        ),
+      )
+    }
+    Local(..) | Constant(..) | Literal(..) | Temporary(_) => {
+      for projection in place.projections {
+        mut projections.push(copy_bound_projection(mut tables, projection))
+      }
+      place.root.copy()
+    }
+  }
+  core.Place(root: own root, projections: own projections)
+}
+
+fn read_bound_target(
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  queue: mut ObligationQueue,
+  origin_id: source.NodeId,
+  in_specification: Bool,
+  place: core.Place,
+  value_type: types.Type,
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: origin_id)
+  let read = read_bound_place(program, env, mut tables, mut queue, origin_id, in_specification, place)
+  if read.projections.is_empty() && read.root is Temporary(expression) && expression.kind is Call(..) {
+    return expression.copy()
+  }
+  make_expression(mut tables, origin, expression_type: value_type.copy(), kind: core.ExpressionKind.Use(own read))
+}

@@ -287,6 +287,13 @@ test "caller with Panic" uses Panic {
   left to right. A label on an argument is optional and must name the
   parameter at its position, as in `resize(image, width: 800, 600)`. Calls
   through function values do not take argument labels.
+- An assignment evaluates the index expressions of its target, then its value,
+  and then indexes the collection to store the value. The store checks a
+  built-in index against the collection as the value left it, and calls
+  `at_mut` for a custom one.
+- A compound assignment `x op= e` means `x = x op e`, with the index
+  expressions of `x` evaluated once. It reads `x`, through `at` for a custom
+  index, before it evaluates `e`, so `x += f(mut x)` adds the old `x`.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
@@ -356,7 +363,8 @@ stored references, and no lifetime annotations.
 ### Copying and moving
 
 The compiler classifies every type from its fields (opaque types declare
-`derives Plain` or `derives Copyable` explicitly):
+`derives Plain` or `derives Copyable` explicitly, and non-opaque types may
+write either as a checked assertion):
 
 - **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
   `Character`, and records/sum types/arrays built solely from `Plain` types).
@@ -1640,8 +1648,8 @@ test "generics" {
 - **Method lookup:** dot calls search the type's own methods, traits
   implemented in the target type's own module, prelude traits, traits in the
   current module, and traits in modules imported with `use` (along with their
-  supertraits). Disambiguate colliding names with the trait
-  (`Ordered.compare(first, second)`).
+  supertraits). Disambiguate colliding names with the type
+  (`Point.equal(first, second)`) or trait (`Ordered.compare(first, second)`).
 - **Generic evidence.** A generic application uses the same trait scope as
   a dot call. A type parameter can also supply evidence through its declared
   bounds. When an implementation requires further bounds, the compiler

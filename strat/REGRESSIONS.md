@@ -134,7 +134,6 @@ Stage1 returns `Err(Stopped)` or exits before `final_type_checks` on the first e
 
 | Missing secondary diagnostic | First error that stops checking | Stage0 tests |
 |---|---|---|
-| `types.redundant_mode` on `own` applied to `view String` | `types.mismatch` before `final_type_checks` | `infer_tests.ml:830` |
 | Additional `types.missing_label` diagnostics | First unlabeled argument in `match_fields` | `infer_tests.ml:1574`, `1579` |
 | Second `types.out_of_order` on swapped tuple pattern fields | First out-of-order field in `check_tuple_fields` | `infer_tests.ml:1595` |
 | `types.string_addition` in an extra argument | `types.arity` before checking argument expressions | `infer_tests.ml:957` |
