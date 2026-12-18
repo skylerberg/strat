@@ -287,6 +287,13 @@ test "caller with Panic" uses Panic {
   left to right. A label on an argument is optional and must name the
   parameter at its position, as in `resize(image, width: 800, 600)`. Calls
   through function values do not take argument labels.
+- An assignment evaluates the index expressions of its target, then its value,
+  and then indexes the collection to store the value. The store checks a
+  built-in index against the collection as the value left it, and calls
+  `at_mut` for a custom one.
+- A compound assignment `x op= e` means `x = x op e`, with the index
+  expressions of `x` evaluated once. It reads `x`, through `at` for a custom
+  index, before it evaluates `e`, so `x += f(mut x)` adds the old `x`.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
