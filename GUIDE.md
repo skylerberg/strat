@@ -2538,15 +2538,24 @@ test "custom Index and Iterable" {
 }
 ```
 
-### Returning mutable borrows
+### Returning mutable borrows and borrow types
 
-Write `-> mut T` (or a finite wrapper such as `-> Option[mut T]` or
-`-> (mut A, mut B)`) to return exclusive mutable access to a place inside one
-or more `mut` parameters. Callers can mutate the result directly or bind it
-with `let`. In `ensures`, `result` denotes the initial value of the borrowed
-place, `final(result)` (or `final(v)` for a destructured binding `v: mut T`)
-denotes its value when the borrow ends, and `self` denotes the post-borrow-end
-state.
+Write `-> mut T` (or a borrow-carrying wrapper such as `-> Option[mut T]`,
+`-> Result[mut T, Error]`, `-> (mut A, mut B)`, or a `borrow type`) to return
+exclusive mutable access to a place inside one or more `mut` parameters.
+
+Types that directly hold `mut` fields or variants are declared `borrow type`,
+generic type parameters that accept borrow types are marked `borrow?`, and
+traits that borrow types may implement are declared `borrow? trait`. Ordinary
+types and ordinary generic parameters never hold `mut`. Borrow types are
+affine: functions and methods may accept them by read-only view (`self`) or by
+move (`own self`), and callers may bind them with `let` or destructure them,
+but they cannot be bound to `var`, passed to `mut` parameters, wrapped in
+`view`, or stored in collections.
+
+In `ensures`, `result` denotes the initial value of the borrowed place,
+`final(result)` (or `final(v)` for a destructured binding `v: mut T`) denotes
+its value when the borrow ends, and `self` denotes the post-borrow-end state.
 
 ```strat
 type Item(name: String, count: UInt64)
@@ -2622,6 +2631,7 @@ Contextual keywords (ordinary identifiers elsewhere):
 | `by bit_vector`, `by evaluation` | Proof strategy after `assert` |
 | `generic` | Capability parameter prefix in `uses` |
 | `tuple` | Before `type`, to declare a tuple type |
+| `borrow` | Before `type` for a borrow type, or `borrow?` on a type parameter or before `trait` |
 
 ## Appendix B: Operators
 
