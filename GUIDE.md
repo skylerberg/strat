@@ -2278,11 +2278,12 @@ test "cost bounds" uses Panic {
 - **`proof { ... }`**: erased block inside a function containing theorem calls,
   statically proven `assert`s, and mutations to `proof` bindings and `proof`
   fields.
-- **`proof let` / `proof var`**: erased local bindings inside a function body
-  whose initializer runs in specification context (may hold proof-only types
-  such as `Integer` or `Sequence[T]`, cannot use capabilities, and never moves
-  runtime values). Subsequent `proof` blocks and loop invariants in the same
-  scope can read them. Runtime code cannot.
+- **`proof let` / `proof var`**: erased bindings whose initializer runs in
+  specification context (may hold proof-only types such as `Integer` or
+  `Sequence[T]`, cannot use capabilities, and never moves runtime values).
+  Top-level `proof let` defines a specification constant; local `proof let` and
+  `proof var` are readable by subsequent `proof` blocks and loop invariants in
+  the same scope. Runtime code cannot read them.
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
