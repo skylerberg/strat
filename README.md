@@ -98,7 +98,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 |---|---|
 | `strat/` | The compiler, one package per directory |
 | `standard/` | The standard library |
-| `probes/` | Whole-program tests of the compiler |
+| `integration-tests/` | Whole-program compiler integration tests and their runner (`integration-tests/runner/`) |
 | `smoketest/` | A program that CI tests and runs with each compiler that it builds |
 | `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
 | `tools/strat-doc/` | Generates documentation for a project |
