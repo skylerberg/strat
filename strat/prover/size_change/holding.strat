@@ -399,18 +399,25 @@ internal fn holds_itself(interface_table: interface.InterfaceTable, type_value: 
   }
 }
 
+fn list_declared_parameters(
+  receiver: Option[types.FunctionParameter],
+  parameters: List[types.ParameterInfo],
+) -> List[types.FunctionParameter] {
+  var declared: List[types.FunctionParameter] = List.with_capacity(parameters.length() + 1)
+  if receiver is Some(input) {
+    mut declared.push(input.copy())
+  }
+  for parameter in parameters {
+    mut declared.push(types.FunctionParameter(mode: parameter.mode, type: parameter.type.copy()))
+  }
+  declared
+}
+
 fn list_declared_types(
   receiver: Option[types.FunctionParameter],
   parameters: List[types.ParameterInfo],
 ) -> List[types.Type] {
-  var declared: List[types.Type] = List.with_capacity(parameters.length() + 1)
-  if receiver is Some(input) {
-    mut declared.push(input.type.copy())
-  }
-  for parameter in parameters {
-    mut declared.push(parameter.type.copy())
-  }
-  declared
+  list_declared_parameters(receiver, parameters).map(fn(input) { input.type.copy() })
 }
 
 fn list_parameter_positions(
@@ -530,54 +537,152 @@ fn returns_one_of_its_arguments(
   })
 }
 
-fn check_trait_method_makes_values(
+type ProductionKind = AnyValue | ViewValue
+
+fn is_viewed_position(views: Option[List[types.Viewed]], position: UInt64) -> Bool {
+  match views {
+    None => true
+    Some(viewed_parts) => viewed_parts.any(fn(part) { part.position == position })
+  }
+}
+
+fn check_trait_method_produces(
   interface_table: interface.InterfaceTable,
   core_table: core.CoreTable,
-  trait_definition: names.DefinitionId,
+  production: ProductionKind,
+  parameter: names.GenericParameter,
+  trait_substitution: types.Substitution,
   declared: types.TraitMethod,
 ) -> Option[names.DefinitionId]
   uses Panic
 {
   let declaration = declared.method_definition
-  let self_parameter = types.make_self_parameter(trait_definition)
   let signature = interface.read_signature(interface_table, definition: declaration)
-  let writes_self = signature.parameters.any(fn(parameter_info) {
-    parameter_info.mode is Mut && mentions(parameter: self_parameter, type_value: parameter_info.type)
+  let inputs = list_declared_parameters(signature.receiver, signature.parameters).map(fn(input) {
+    types.FunctionParameter(mode: input.mode, type: types.substitute(trait_substitution, input.type))
   })
-    || (signature.receiver is Some(receiver)
-      && receiver.mode is Mut
-      && mentions(parameter: self_parameter, type_value: receiver.type))
-  if writes_self {
+  if inputs.any(fn(input) { input.mode is Mut && mentions(parameter, type_value: input.type) }) {
     return Some(declaration)
   }
-  let self_positions = list_parameter_positions(self_parameter, signature)
-  let result_type = signature.output
-  let produces_new_value = mentions(parameter: self_parameter, type_value: result_type)
-    && !(types.strip_view(result_type) == types.Type.GenericParameter(parameter: self_parameter)
-      && returns_one_of_its_arguments(core_table, declaration, self_positions))
-  if produces_new_value {
+  let method_bounds = interface_table.effective_bounds(declaration)
+  if production is ViewValue {
+    let passes_to_function = inputs.any(fn(input) {
+      mentions(parameter, type_value: input.type)
+        && interface.holds_function(interface_table, method_bounds, input.type)
+    })
+    let constrains_method_generic = signature.generics.any(fn(generic) {
+      match generic.kind {
+        TypeGeneric(bounds) => bounds.any(fn(bound) {
+          types.substitute_trait(trait_substitution, bound).trait_arguments.any(fn(argument) {
+            mentions_argument(parameter, argument)
+          })
+        })
+        ValueGeneric | CapabilityGeneric(_) => false
+      }
+    })
+    if passes_to_function || constrains_method_generic {
+      return Some(declaration)
+    }
+  }
+  let result_type = types.substitute(trait_substitution, signature.output)
+  if !mentions(parameter, type_value: result_type) {
+    return None
+  }
+  var parameter_positions: List[UInt64] = []
+  for position, input in inputs.enumerate() {
+    if types.strip_view(input.type) == types.Type.GenericParameter(parameter) {
+      mut parameter_positions.push(position)
+    }
+  }
+  if types.strip_view(result_type) == types.Type.GenericParameter(parameter)
+    && returns_one_of_its_arguments(core_table, declaration, self_positions: parameter_positions)
+  {
+    return None
+  }
+  let produces_requested = match production {
+    AnyValue => true
+    ViewValue => interface.is_view(interface_table, method_bounds, result_type)
+      || interface.holds_mut(interface_table, method_bounds, result_type)
+  }
+  if produces_requested {
     Some(declaration)
   } else {
     None
   }
 }
 
-fn check_bound_makes_values(
+fn check_bound_produces(
   interface_table: interface.InterfaceTable,
   core_table: core.CoreTable,
+  production: ProductionKind,
   parameter: names.GenericParameter,
   bound: types.TraitReference,
 ) -> Option[names.DefinitionId]
   uses Panic
 {
-  for reference in interface.list_bound_closure(interface_table, types.Type.GenericParameter(parameter), bound) {
+  let subject = types.Type.GenericParameter(parameter)
+  for reference in interface.list_bound_closure(interface_table, subject, bound) {
     let trait_interface = interface.read_trait_interface(interface_table, reference.trait_definition)
+    let trait_substitution = types.make_trait_substitution(
+      trait_interface.trait_generics,
+      self_type: subject,
+      trait_reference: reference,
+    )
     for method in trait_interface.methods {
-      if check_trait_method_makes_values(
-        interface_table, core_table,
-        reference.trait_definition, method,
+      if check_trait_method_produces(
+        interface_table, core_table, production,
+        parameter, trait_substitution, method,
       ) is Some(maker) {
         return Some(maker)
+      }
+    }
+  }
+  None
+}
+
+fn find_maker(
+  interface_table: interface.InterfaceTable,
+  core_table: core.CoreTable,
+  production: ProductionKind,
+  generics: List[types.Generic],
+  parameter: names.GenericParameter,
+) -> Option[names.DefinitionId]
+  uses Panic
+{
+  if types.is_self_parameter(parameter) {
+    let trait_interface = interface.read_trait_interface(interface_table, parameter.owner)
+    let self_trait = types.make_trait_reference(
+      parameter.owner,
+      arguments: types.list_generic_arguments(trait_interface.trait_generics),
+    )
+    if check_bound_produces(
+      interface_table, core_table, production,
+      parameter, bound: self_trait,
+    ) is Some(maker) {
+      return Some(maker)
+    }
+  }
+  for generic in generics {
+    if generic.kind is TypeGeneric(bounds) {
+      if generic.generic == parameter {
+        for bound in bounds {
+          if check_bound_produces(
+            interface_table, core_table, production,
+            parameter, bound,
+          ) is Some(maker) {
+            return Some(maker)
+          }
+        }
+      } else {
+        for bound in bounds {
+          let mentions_parameter = match production {
+            AnyValue => mentions_input_trait_arguments(interface_table, parameter: parameter, trait_reference: bound)
+            ViewValue => bound.trait_arguments.any(fn(argument) { mentions_argument(parameter, argument) })
+          }
+          if mentions_parameter {
+            return Some(bound.trait_definition)
+          }
+        }
       }
     }
   }
@@ -592,37 +697,19 @@ internal fn find_value_maker(
 ) -> Option[names.DefinitionId]
   uses Panic
 {
-  if types.is_self_parameter(parameter) {
-    let trait_interface = interface.read_trait_interface(interface_table, parameter.owner)
-    let self_trait = types.make_trait_reference(
-      parameter.owner,
-      arguments: types.list_generic_arguments(trait_interface.trait_generics),
-    )
-    if check_bound_makes_values(
-      interface_table, core_table,
-      parameter, bound: self_trait,
-    ) is Some(maker) {
-      return Some(maker)
-    }
-  }
-  for generic in generics {
-    if generic.kind is TypeGeneric(bounds) {
-      if generic.generic == parameter {
-        for bound in bounds {
-          if check_bound_makes_values(
-            interface_table, core_table,
-            parameter, bound,
-          ) is Some(maker) {
-            return Some(maker)
-          }
-        }
-      } else {
-        for bound in bounds {
-          if mentions_input_trait_arguments(interface_table, parameter: parameter, trait_reference: bound) {
-            return Some(bound.trait_definition)
-          }
-        }
-      }
+  find_maker(interface_table, core_table, ProductionKind.AnyValue, generics, parameter)
+}
+
+fn find_out_of_reach_input(
+  interface_table: interface.InterfaceTable,
+  signature: types.Signature,
+  parameter: names.GenericParameter,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  for declared_type in list_declared_types(signature.receiver, signature.parameters) {
+    if classify(interface_table, parameter, visiting: [], type_value: declared_type) is OutOfReach(type_value) {
+      return Some(own type_value)
     }
   }
   None
@@ -643,15 +730,13 @@ fn find_incomparable(
   ) is Some(maker) {
     return Some(verification.Incomparable.MakesValues(parameter: declaration_table.show_generic_parameter(parameter), maker))
   }
-  for declared_type in list_declared_types(signature.receiver, signature.parameters) {
-    if classify(interface_table, parameter, visiting: [], type_value: declared_type) is OutOfReach(type_value) {
-      return Some(
-        verification.Incomparable.HoldsOutOfReach(
-          parameter: declaration_table.show_generic_parameter(parameter),
-          type_value: own type_value,
-        ),
-      )
-    }
+  if find_out_of_reach_input(interface_table, signature, parameter) is Some(type_value) {
+    return Some(
+      verification.Incomparable.HoldsOutOfReach(
+        parameter: declaration_table.show_generic_parameter(parameter),
+        type_value: own type_value,
+      ),
+    )
   }
   None
 }
@@ -693,22 +778,41 @@ public type ParametricReturnBound(
   inputs: List[ParametricInput],
 )
 
+fn is_parametric_target(
+  parameter: names.GenericParameter,
+  type_value: types.Type,
+  view_only: Bool,
+  outer_is_view: Bool,
+) -> Bool {
+  if types.strip_view(type_value) != types.Type.GenericParameter(parameter) {
+    return false
+  }
+  !view_only || outer_is_view || type_value is View(_)
+}
+
 fn list_parametric_output_paths(
   interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
   parameter: names.GenericParameter,
   output_type: types.Type,
+  view_only: Bool,
 ) -> List[ParametricOutputPath]
   uses Panic
 {
   let stripped = types.strip_view(output_type)
   if stripped == types.Type.GenericParameter(parameter) {
-    return [ParametricOutputPath.Direct]
+    return if is_parametric_target(parameter, type_value: output_type, view_only, outer_is_view: false) {
+      [ParametricOutputPath.Direct]
+    } else {
+      []
+    }
   }
+  let outer_is_view = view_only && output_type is View(_) && !interface.is_plain(interface_table, bounds, stripped)
   match stripped {
     AnonymousTuple(elements) => {
       var paths: List[ParametricOutputPath] = []
       for index, element in elements.enumerate() {
-        if types.strip_view(element) == types.Type.GenericParameter(parameter) {
+        if is_parametric_target(parameter, type_value: element, view_only, outer_is_view) {
           mut paths.push(ParametricOutputPath.RecordField(field: types.FieldIndex(index)))
         }
       }
@@ -726,13 +830,13 @@ fn list_parametric_output_paths(
       match type_interface.shape {
         Record(fields, ..) => {
           for index, field in fields.enumerate() {
-            if types.strip_view(types.substitute(substitution, field.type)) == types.Type.GenericParameter(parameter) {
+            if is_parametric_target(parameter, type_value: types.substitute(substitution, field.type), view_only, outer_is_view) {
               mut paths.push(ParametricOutputPath.RecordField(field: types.FieldIndex(index)))
             }
           }
         }
         Refinement(base) => {
-          if types.strip_view(types.substitute(substitution, base)) == types.Type.GenericParameter(parameter) {
+          if is_parametric_target(parameter, type_value: types.substitute(substitution, base), view_only, outer_is_view) {
             mut paths.push(ParametricOutputPath.RecordField(field: types.FieldIndex(0)))
           }
         }
@@ -740,7 +844,7 @@ fn list_parametric_output_paths(
           for variant_index, variant in variants.enumerate() {
             if variant.fields is Some(fields) {
               for field_index, field in fields.enumerate() {
-                if types.strip_view(types.substitute(substitution, field.type)) == types.Type.GenericParameter(parameter) {
+                if is_parametric_target(parameter, type_value: types.substitute(substitution, field.type), view_only, outer_is_view) {
                   mut paths.push(
                     ParametricOutputPath.VariantField(
                       variant: types.VariantIndex(variant_index),
@@ -762,7 +866,6 @@ fn list_parametric_output_paths(
 
 public fn list_parametric_return_bounds(
   interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
   core_table: core.CoreTable,
   callee: names.DefinitionId,
 ) -> List[ParametricReturnBound]
@@ -774,7 +877,8 @@ public fn list_parametric_return_bounds(
   if signature.generics.is_empty() {
     return []
   }
-  let declared = list_declared_types(signature.receiver, signature.parameters)
+  let declared = list_declared_parameters(signature.receiver, signature.parameters)
+  var closed_bounds: Option[interface.Bounds] = None
   var bounds: List[ParametricReturnBound] = []
   for generic in signature.generics {
     let TypeGeneric(_) = generic.kind else {
@@ -784,12 +888,38 @@ public fn list_parametric_return_bounds(
     if !mentions(parameter, type_value: signature.output) {
       continue
     }
-    if find_incomparable(interface_table, declaration_table, core_table, signature, parameter) is Some(_) {
+    if find_out_of_reach_input(interface_table, signature, parameter) is Some(_) {
       continue
     }
+    let view_only = if find_value_maker(interface_table, core_table, signature.generics, parameter) is None {
+      false
+    } else {
+      if signature.is_proof_only {
+        continue
+      }
+      if closed_bounds is None {
+        closed_bounds = Some(interface.Bounds.close(interface_table, signature.generics))
+      }
+      let Some(callee_bounds) = closed_bounds else {
+        continue
+      }
+      if interface.is_plain(interface_table, callee_bounds, types.Type.GenericParameter(parameter))
+        || find_maker(interface_table, core_table, ProductionKind.ViewValue, signature.generics, parameter) is Some(_)
+        || declared.enumerate().any(fn(entry) {
+          is_viewed_position(signature.views, position: entry.index)
+            && (entry.element.mode is Mut || interface.holds_mut(interface_table, callee_bounds, entry.element.type))
+        })
+      {
+        continue
+      }
+      true
+    }
     var inputs: List[ParametricInput] = []
-    for position, input_type in declared.enumerate() {
-      match classify(interface_table, parameter, visiting: [], type_value: input_type) {
+    for position, input in declared.enumerate() {
+      if view_only && !is_viewed_position(signature.views, position) {
+        continue
+      }
+      match classify(interface_table, parameter, visiting: [], type_value: input.type) {
         Whole => mut inputs.push(ParametricInput(position, is_strict: false))
         Within => mut inputs.push(ParametricInput(position, is_strict: true))
         Absent | Consumed | OutOfReach(_) => {}
@@ -798,7 +928,11 @@ public fn list_parametric_return_bounds(
     if inputs.is_empty() {
       continue
     }
-    for output_path in list_parametric_output_paths(interface_table, parameter, output_type: signature.output) {
+    let output_bounds = match closed_bounds {
+      Some(callee_bounds) => callee_bounds.copy()
+      None => interface.Bounds.none()
+    }
+    for output_path in list_parametric_output_paths(interface_table, output_bounds, parameter, output_type: signature.output, view_only) {
       mut bounds.push(ParametricReturnBound(parameter, output_path: output_path, inputs: inputs.copy()))
     }
   }
