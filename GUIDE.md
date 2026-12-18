@@ -2031,6 +2031,10 @@ enclosing function declares with `uses` or a `provide` around them gives, as
 (`error[ownership.data_race]` if one branch mutates a place another branch
 reads or mutates).
 
+A cursor in a `concurrent for` loop may yield shared views. Successive calls
+to `next` may borrow the same place, so the loop rejects elements that
+contain a mutable borrow, including `Option[mut T]`.
+
 Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
 finish before leaving. Blocking capability calls in a cancelled task return
