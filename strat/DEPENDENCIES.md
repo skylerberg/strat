@@ -3,11 +3,15 @@
 Each compiler pass defines its input relations. A row identifies the
 package and definition that consume an input, the input role and the
 target definition or lookup key. The database resolves package versions
-through the active package graph. The primary key groups rows by consumer.
-The reverse index finds consumers of a changed target.
+through the active package graph.
 
-The database stores the union of these relations in
-`declaration_dependency`. Only the database assigns integer tags.
+Each declaration references its set of inputs in `dependency_edge`.
+A package fork shares each set until either declaration changes its inputs.
+The `declaration_dependency` view looks up inputs by consumer. The
+`reverse_dependency` view looks up consumers by target and restricts
+them to the selected packages.
+
+Only the database assigns integer tags.
 The write types in [store.strat](database/store.strat) restrict which
 relations each producer can publish. The binary codec encodes values.
 Changing the order of fields or adding a source location to a payload
