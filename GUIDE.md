@@ -546,8 +546,9 @@ constant such as `Config.quiet` names one value of its type. The trait
 hand. `with` adjusts that value: `Config.default() with (verbose: true)`.
 
 A *tuple type* (`tuple type`) fixes the order of its fields. It constructs
-like a call: it takes every field in declaration order, and a label is
-optional and must name the field at its position. It destructures positionally
+positionally like a call (an optional label on a positional argument must name
+the field at that position) or with every field labeled in any order,
+evaluating arguments in source order. It destructures positionally
 without parentheses after `let`, `var`, or `for`. A binding named after
 another field at the wrong position (`let end, start = span`) is a compile
 error. Map entries, `enumerate`, and `zip` yield tuple types.
