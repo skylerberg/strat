@@ -83,8 +83,9 @@ fn main(arguments: List[String]) -> ExitCode
 }
 ```
 
-- `fn main` receives command-line arguments (starting with the program name) and
-  returns an `ExitCode`.
+- `fn main` may take no parameters or a `List[String]` of command-line
+  arguments (starting with the program name), and returns either `Unit`
+  (exiting with status `0`) or an `ExitCode`.
 - `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
 - The final expression of a block is its return value. Strat has no semicolons.
@@ -356,7 +357,8 @@ stored references, and no lifetime annotations.
 ### Copying and moving
 
 The compiler classifies every type from its fields (opaque types declare
-`derives Plain` or `derives Copyable` explicitly):
+`derives Plain` or `derives Copyable` explicitly, and non-opaque types may
+write either as a checked assertion):
 
 - **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
   `Character`, and records/sum types/arrays built solely from `Plain` types).
@@ -1036,8 +1038,9 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   files' `use` lines.
 - `assert condition` fails the test when false (only valid in tests and proofs);
   subsequent lines in the test may rely on the asserted fact.
-- **Deterministic caching:** A test whose `uses` names at most `Panic` and
-  `RunForever` receives no real OS capabilities and is cached until code it
+- **Deterministic caching:** A test whose `uses` names at most `Panic`,
+  `RunForever`, and capabilities supplied by pure `test provide` declarations
+  in its module receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
 - **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`.
