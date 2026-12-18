@@ -1036,8 +1036,9 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   files' `use` lines.
 - `assert condition` fails the test when false (only valid in tests and proofs);
   subsequent lines in the test may rely on the asserted fact.
-- **Deterministic caching:** A test whose `uses` names at most `Panic` and
-  `RunForever` receives no real OS capabilities and is cached until code it
+- **Deterministic caching:** A test whose `uses` names at most `Panic`,
+  `RunForever`, and capabilities supplied by pure `test provide` declarations
+  in its module receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
 - **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`.
