@@ -369,16 +369,19 @@ write either as a checked assertion):
 
 - **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
   `Character`, and records/sum types/arrays built solely from `Plain` types).
-  Copied implicitly on assignment or pass.
+  An owned argument or assignment copies a `Plain` value implicitly.
 - **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
   containing them). Copied only where `.copy()` is written.
 - **Non-`Copyable`**: unique resources such as open file handles.
 
-Moving transfers ownership of a non-`Plain` place with `own`. An owned value is
-required wherever a value is stored: in a `var`, `own` parameter, record field,
-collection element, or return value. A *place* (variable, field, or element)
-there needs `own` or `.copy()`; a *temporary* (literal or call result) needs
-neither.
+Storing a value in a `var`, an `own` parameter, a record field, a collection
+element, or a return value requires ownership. A temporary such as a literal
+or call result already provides an owned value.
+
+For a place such as a variable, field, or element, the type determines whether
+the original remains usable. For a `Plain` place, `own` is optional and the
+original remains usable either way. For a non-`Plain` place, `own` moves the
+value. Use `.copy()` to keep the original if the type implements `Copyable`.
 
 ```strat
 fn collect_names(first: own String, second: own String) -> List[String] {
@@ -2030,6 +2033,10 @@ enclosing function declares with `uses` or a `provide` around them gives, as
 [Chapter 2](#2-ownership-and-views), preventing data races
 (`error[ownership.data_race]` if one branch mutates a place another branch
 reads or mutates).
+
+A cursor in a `concurrent for` loop may yield shared views. Successive calls
+to `next` may borrow the same place, so the loop rejects elements that
+contain a mutable borrow, including `Option[mut T]`.
 
 Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
