@@ -972,47 +972,596 @@ fn effective_function_uses(
   signature.uses.copy()
 }
 
-fn retain_checks_matching(
-  commands: List[ir.Command],
-  keep: (fn(verification.Obligation) -> Bool uses generic Granted),
-  keeps_comparisons: Bool,
-) -> List[ir.Command]
-  uses generic Granted
+fn check_and_assume_preconditions(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  body_spec: BodySpec,
+  base_scope: TypeScope,
+  preconditions: List[core.Conditional[core.Condition]],
+  assumes_base_only: Bool,
+)
+  uses Panic, RunForever
 {
-  var retained: List[ir.Command] = List.with_capacity(commands.length())
-  for command in commands {
-    match command {
-      Assert(check) => {
-        if keep(check.obligation) {
-          mut retained.push(ir.Command.Assert(check: check.copy()))
-        } else if !(check.kind is Unreachable) && check.goal != logic.true_term() {
-          mut retained.push(ir.Command.Assume(term: check.goal))
+  let scope = body_spec.scope
+  for requirement in preconditions {
+    if !exclusions_hold(scope, requirement.exclusions) {
+      continue
+    }
+    let todo_origins = list_expression_todo_origins(requirement.clause.value)
+    if !todo_origins.is_empty() {
+      for origin in todo_origins {
+        mut path.record_hole(ir.Hole(definition_id: scope.source, origin))
+      }
+    } else if assumes_base_only && (requirement.exclusions.is_empty() || exclusions_hold(base_scope, requirement.exclusions)) {
+      let term = match path.view_valuation() {
+        Some(current) => denote_spec_expr(mut symbols, mut axioms, model, env: spec_env(body_spec, current), expression: requirement.clause.value).emit(mut symbols, mut path)
+        None => logic.true_term()
+      }
+      mut path.assume(term)
+    } else {
+      check_and_assume_spec_expr(mut symbols, mut axioms, mut path, model, body_spec, expression: requirement.clause.value)
+    }
+  }
+}
+
+fn verify_callback_contracts_definedness(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  body_spec: BodySpec,
+  parameters: List[core.Parameter],
+)
+  uses Panic, RunForever
+{
+  let scope = body_spec.scope
+  for parameter in parameters {
+    let Some(callback) = resolve_callback_spec(parameter) else {
+      continue
+    }
+    if callback.preconditions.is_empty() && callback.postconditions.is_empty() {
+      continue
+    }
+    let Function(function_type) = types.substitute_erased(scope.substitution, parameter.type) else {
+      continue
+    }
+    let Some(forked_scratch) = path.fork_keeping_all_checks() else {
+      return
+    }
+    var scratch_path = own forked_scratch
+    let base_valuation = read_path_valuation(scratch_path)
+    let input_specs = specs_from_body_parameters(scope, callback.parameters)
+    let (callback_entry, entry_terms) = bind_path_params(
+      mut symbols,
+      mut axioms,
+      mut scratch_path,
+      model,
+      scope,
+      base: base_valuation,
+      specs: input_specs,
+    )
+    mut scratch_path.set_valuation(callback_entry.copy())
+    let callback_spec = body_spec.with_no_return() with (entry: callback_entry)
+    for precondition in callback.preconditions {
+      let todo_origins = list_expression_todo_origins(precondition)
+      if !todo_origins.is_empty() {
+        for origin in todo_origins {
+          mut scratch_path.record_hole(ir.Hole(definition_id: scope.source, origin))
+        }
+      } else {
+        check_and_assume_spec_expr(mut symbols, mut axioms, mut scratch_path, model, body_spec: callback_spec, expression: precondition)
+      }
+    }
+    if !callback.postconditions.is_empty() {
+      let exit_terms = havoc_mut_parameters(
+        mut symbols,
+        mut axioms,
+        mut scratch_path,
+        model,
+        scope,
+        entry_terms,
+        is_mut_at: fn(position) {
+          position < function_type.parameters.length() && function_type.parameters[position].mode is Mut
+        },
+        modifies: Some(function_type.modifies.copy()),
+      )
+      let post_valuation = bind_matching_body_locals(read_path_valuation(scratch_path), callback.parameters, exit_terms)
+      mut scratch_path.set_valuation(own post_valuation)
+      let result_type = types.substitute_erased(scope.substitution, function_type.return_type)
+      let result_term = arrive_valid(
+        mut symbols,
+        mut axioms,
+        mut scratch_path,
+        model,
+        scope,
+        label: "callback.result",
+        value_type: result_type,
+      )
+      mut scratch_path.set_result(Some(encoding.TypedTerm(value_type: own result_type, term: result_term)))
+      for postcondition in callback.postconditions {
+        let todo_origins = list_expression_todo_origins(postcondition)
+        if !todo_origins.is_empty() {
+          for origin in todo_origins {
+            mut scratch_path.record_hole(ir.Hole(definition_id: scope.source, origin))
+          }
+        } else {
+          check_and_assume_spec_expr(mut symbols, mut axioms, mut scratch_path, model, body_spec: callback_spec, expression: postcondition)
         }
       }
-      Branch(condition, then_branch, else_branch) => {
-        mut retained.push(
-          ir.Command.Branch(
-            condition,
-            then_branch: retain_checks_matching(then_branch, keep, keeps_comparisons),
-            else_branch: retain_checks_matching(else_branch, keep, keeps_comparisons),
-          ),
-        )
-      }
-      Scope(body) => {
-        mut retained.push(ir.Command.Scope(body: retain_checks_matching(body, keep, keeps_comparisons)))
-      }
-      CatchBreak(body) => {
-        mut retained.push(ir.Command.CatchBreak(body: retain_checks_matching(body, keep, keeps_comparisons)))
-      }
-      Compare(..) => if keeps_comparisons {
-        mut retained.push(command.copy())
-      }
-      Assume(_) | Define(..) | RecordHole(_) | Unsupported(_) | Break | Stop => {
-        mut retained.push(command.copy())
+    }
+    append_checked_commands(target: mut path, commands: scratch_path.commands)
+  }
+}
+
+fn find_restated_original(
+  model: ProgramModel,
+  definition_id: names.DefinitionId,
+  scope: TypeScope,
+) -> Option[(names.DefinitionId, TypeScope)]
+  uses Panic
+{
+  let member = model.member_table.find_method_member(model.declaration_table, definition_id)?
+  let trait_interface = interface.find_trait_interface(model.interface_table, member.owner)?
+  let restated = trait_interface.restated.find(fn(entry) { entry.restated_name == member.name })?
+  let self_type = types.Type.GenericParameter(types.make_self_parameter(member.owner))
+  let open_trait = interface.make_open_trait_reference(model.interface_table, member.owner)
+  let declared_trait = interface.find_trait_restated_by(model.interface_table, self_type, open_trait, restated)?
+  let declared_trait_interface = interface.read_trait_interface(model.interface_table, declared_trait.trait_definition)
+  let trait_sub = types.make_trait_substitution(declared_trait_interface.trait_generics, self_type, declared_trait)
+  let method_sub = bind_method_parameters(
+    model.interface_table,
+    declared: restated.declared_method,
+    written: definition_id,
+    substitution: trait_sub,
+  )
+  let combined_sub = types.compose_substitutions(outer: scope.substitution, inner: method_sub)
+  Some((
+    restated.declared_method,
+    TypeScope(
+      home: scope.home,
+      source: restated.declared_method,
+      substitution: own combined_sub,
+      bounds: scope.bounds.copy(),
+      exclusions: scope.exclusions.copy(),
+    ),
+  ))
+}
+
+fn finish_slice_task(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  saved_scope: own DeclarationScope,
+  model: ProgramModel,
+  graph: reachable.DependencyGraph,
+  proven_law: Option[ProvenLawContext],
+  recursion_guard: Option[RecursionGuard],
+  instance: own verification.Instance,
+  path_commands: own List[ir.Command],
+) -> Option[ir.Task]
+  uses Panic, RunForever
+{
+  if !commands_have_outcome(path_commands, include_immediate: false) {
+    let _ = mut symbols.swap_declarations(own saved_scope)
+    return make_immediate_task(path_commands)
+  }
+  let slice_preamble = drain_axiom_queue(
+    mut symbols,
+    mut axioms,
+    model,
+    graph,
+    proven_law,
+    recursion_guard,
+    task_commands: path_commands,
+    extra_tasks: [],
+  )
+  let slice_scope = mut symbols.swap_declarations(own saved_scope)
+  var commands = own slice_preamble
+  mut commands.append(own path_commands)
+  Some(
+    ir.Task(
+      own instance,
+      declarations: own slice_scope.declarations,
+      commands: own commands,
+    ),
+  )
+}
+
+fn verify_contract_only_slice(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  graph: reachable.DependencyGraph,
+  definition_id: names.DefinitionId,
+  signature: types.Signature,
+  function_contract: core.FunctionContract,
+  instance: IntegerInstance,
+  slice_exclusions: List[types.CapabilityExclusion],
+) -> Option[ir.Task]
+  uses Panic, RunForever
+{
+  let is_when_slice = !slice_exclusions.is_empty()
+  let base_bounds = model.interface_table.effective_bounds(definition_id).copy()
+  let substitution = types.compose_substitutions(
+    outer: instance.substitution,
+    inner: model.interface_table.body_substitution(definition_id),
+  )
+  let base_scope = TypeScope(
+    home: definition_id,
+    source: definition_id,
+    substitution: substitution.copy(),
+    bounds: base_bounds.copy(),
+    exclusions: [],
+  )
+  let scope = TypeScope(
+    home: definition_id,
+    source: definition_id,
+    substitution: own substitution,
+    bounds: own base_bounds,
+    exclusions: slice_exclusions.copy(),
+  )
+  var slice_axioms = AxiomQueue.create()
+  let saved_scope = mut symbols.swap_declarations(DeclarationScope.empty())
+  var path = Path.create(Store.empty(), tracks_costs: false)
+  let param_specs = specs_from_contract_parameters(scope, function_contract.parameters)
+  let (entry_valuation, entry_terms) = bind_path_params(
+    mut symbols,
+    mut slice_axioms,
+    mut path,
+    model,
+    scope,
+    base: Valuation.empty(),
+    specs: param_specs,
+  )
+  mut path.set_valuation(entry_valuation.copy())
+  for entry_term in entry_terms {
+    assume_function_type_costs(mut symbols, mut path, value_type: entry_term.value_type, fn_term: entry_term.term)
+  }
+  let body_parameters = function_contract.parameters.map(fn(parameter) {
+    core.BodyParameter(local: parameter.local.copy(), mode: parameter.mode, type: parameter.type.copy())
+  })
+  let body_tables = BodyTables(
+    callbacks: build_callback_map(scope, entry_valuation, inherited: None, body_parameters, contract_opt: Some(function_contract)),
+    effects: BodyEffects.default(),
+    disjoint_pairs: [],
+  )
+  let entry_spec = simple_body_spec(
+    scope,
+    entry: entry_valuation,
+    ghosts: empty_ghost_scope(),
+    recursion: RecursionSpec.without_sizes(home: definition_id),
+    tables: body_tables,
+    ghost_program: no_ghost_program,
+  )
+  enqueue_bound_trait_laws(mut slice_axioms, model, scope)
+  let restated_original = find_restated_original(model, definition_id, scope)
+  if restated_original is Some((original_id, original_scope))
+    && model.core_table.find_function_contract(original_id) is Some(original_fc)
+  {
+    let original_entry = bind_matching_contract_locals(Valuation.empty(), original_fc.parameters, entry_terms)
+    let original_env = SpecEnv.at(scope: original_scope, valuation: original_entry)
+    for precondition in original_fc.contract.preconditions {
+      if exclusions_hold(original_scope, precondition.exclusions) {
+        let term = denote_spec_expr(mut symbols, mut slice_axioms, model, env: original_env, expression: precondition.clause.value).emit(mut symbols, mut path)
+        mut path.assume(term)
       }
     }
   }
-  retained
+  let contract = function_contract.contract
+  check_and_assume_preconditions(
+    mut symbols,
+    mut slice_axioms,
+    mut path,
+    model,
+    body_spec: entry_spec,
+    base_scope,
+    preconditions: contract.preconditions,
+    assumes_base_only: is_when_slice,
+  )
+  if !is_when_slice {
+    verify_callback_contracts_definedness(
+      mut symbols,
+      mut slice_axioms,
+      mut path,
+      model,
+      body_spec: entry_spec,
+      parameters: function_contract.parameters,
+    )
+    for conditional_use in contract.conditional_uses {
+      if path.fork_keeping_all_checks() is Some(forked_unless) {
+        var unless_path = own forked_unless
+        for unless_expr in conditional_use.unless {
+          let todo_origins = list_expression_todo_origins(unless_expr)
+          if !todo_origins.is_empty() {
+            for origin in todo_origins {
+              mut unless_path.record_hole(ir.Hole(definition_id, origin))
+            }
+          } else {
+            check_and_assume_spec_expr(mut symbols, mut slice_axioms, mut unless_path, model, body_spec: entry_spec, expression: unless_expr)
+          }
+        }
+        append_checked_commands(target: mut path, commands: unless_path.commands)
+      }
+    }
+  }
+  for measure in contract.decreases {
+    let checks_measure = if is_when_slice {
+      is_newly_activated_clause(scope, measure.exclusions)
+    } else {
+      exclusions_hold(scope, measure.exclusions)
+    }
+    if checks_measure {
+      verify_spec_expr_checks(mut symbols, mut slice_axioms, mut path, model, body_spec: entry_spec, expression: measure.clause)
+    }
+  }
+  let has_post_to_check = contract.postconditions.any(fn(post) {
+    contract.transparent_body != Some(post.clause.origin)
+      && exclusions_hold(scope, post.exclusions)
+      && (!is_when_slice || is_newly_activated_clause(scope, post.exclusions))
+  })
+  let has_cost_to_check = contract.costs.any(fn(cost_entry) {
+    exclusions_hold(scope, cost_entry.exclusions)
+      && (!is_when_slice || is_newly_activated_clause(scope, cost_entry.exclusions))
+  })
+  if has_post_to_check || has_cost_to_check {
+    let exit_terms = havoc_mut_parameters(
+      mut symbols,
+      mut slice_axioms,
+      mut path,
+      model,
+      scope,
+      entry_terms,
+      is_mut_at: fn(position) {
+        position < body_parameters.length() && body_parameters[position].mode is Mut
+      },
+      modifies: Some(signature.modifies.copy()),
+    )
+    let post_valuation = bind_matching_body_locals(read_path_valuation(path), body_parameters, exit_terms)
+    mut path.set_valuation(own post_valuation)
+    let result_type = types.substitute_erased(scope.substitution, signature.output)
+    let result_term = arrive_valid(
+      mut symbols,
+      mut slice_axioms,
+      mut path,
+      model,
+      scope,
+      label: "contract.result",
+      value_type: result_type,
+    )
+    let result_typed = encoding.TypedTerm(value_type: own result_type, term: result_term)
+    mut path.set_result(Some(result_typed.copy()))
+    if restated_original is Some((original_id, original_scope))
+      && model.core_table.find_function_contract(original_id) is Some(original_fc)
+    {
+      let original_entry = bind_matching_contract_locals(Valuation.empty(), original_fc.parameters, entry_terms)
+      var original_current = bind_matching_contract_locals(Valuation.empty(), original_fc.parameters, exit_terms)
+      mut original_current.set_result(Some(result_typed.copy()))
+      let original_env = SpecEnv(scope: original_scope, entry: original_entry, current: original_current, ghosts: empty_ghost_scope())
+      for postcondition in original_fc.contract.postconditions {
+        if original_fc.contract.transparent_body != Some(postcondition.clause.origin)
+          && exclusions_hold(original_scope, postcondition.exclusions)
+        {
+          let term = denote_spec_expr(mut symbols, mut slice_axioms, model, env: original_env, expression: postcondition.clause).emit(mut symbols, mut path)
+          mut path.assume(term)
+        }
+      }
+    }
+    for postcondition in contract.postconditions {
+      if contract.transparent_body == Some(postcondition.clause.origin)
+        || !exclusions_hold(scope, postcondition.exclusions)
+      {
+        continue
+      }
+      let todo_origins = list_expression_todo_origins(postcondition.clause)
+      if !todo_origins.is_empty() {
+        for origin in todo_origins {
+          mut path.record_hole(ir.Hole(definition_id, origin))
+        }
+      } else if is_when_slice && (postcondition.exclusions.is_empty() || exclusions_hold(base_scope, postcondition.exclusions)) {
+        let term = match path.view_valuation() {
+          Some(current) => denote_spec_expr(mut symbols, mut slice_axioms, model, env: spec_env(entry_spec, current), expression: postcondition.clause).emit(mut symbols, mut path)
+          None => logic.true_term()
+        }
+        mut path.assume(term)
+      } else {
+        check_and_assume_spec_expr(mut symbols, mut slice_axioms, mut path, model, body_spec: entry_spec, expression: postcondition.clause)
+      }
+    }
+    for cost_entry in contract.costs {
+      let checks_cost = if is_when_slice {
+        is_newly_activated_clause(scope, cost_entry.exclusions)
+      } else {
+        exclusions_hold(scope, cost_entry.exclusions)
+      }
+      if checks_cost {
+        verify_spec_expr_checks(mut symbols, mut slice_axioms, mut path, model, body_spec: entry_spec, expression: cost_entry.clause.bound.expression())
+      }
+    }
+  }
+  finish_slice_task(
+    mut symbols,
+    mut slice_axioms,
+    own saved_scope,
+    model,
+    graph,
+    proven_law: None,
+    recursion_guard: None,
+    instance: verification.Instance(
+      builtins: instance.builtins.copy(),
+      exclusions: slice_exclusions.copy(),
+      added_bounds: [],
+    ),
+    path_commands: own path.commands,
+  )
+}
+
+fn verify_contract_only_definition(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  graph: reachable.DependencyGraph,
+  definition_id: names.DefinitionId,
+  signature: types.Signature,
+) -> List[ir.Task]
+  uses Panic, RunForever
+{
+  let Some(function_contract) = model.core_table.find_function_contract(definition_id) else {
+    return []
+  }
+  let contract = function_contract.contract
+  let has_callback_contracts = function_contract.parameters.any(fn(parameter) { parameter.callback_contract is Some(_) })
+  if contract.preconditions.is_empty()
+    && contract.postconditions.is_empty()
+    && contract.decreases.is_empty()
+    && contract.costs.is_empty()
+    && contract.conditional_uses.is_empty()
+    && !has_callback_contracts
+  {
+    return []
+  }
+  var tasks: List[ir.Task] = []
+  for instance in list_integer_instances(model.interface_table, model.declaration_table, model.member_table, definition_id, signature) {
+    let slice_substitution = types.compose_substitutions(
+      outer: instance.substitution,
+      inner: model.interface_table.body_substitution(definition_id),
+    )
+    var seen_exclusions: Set[List[types.CapabilityExclusion]] = Set.with_capacity(4)
+    var collected_exclusions: List[List[types.CapabilityExclusion]] = []
+    record_contract_exclusions(slice_substitution, contract, seen: mut seen_exclusions, collected: mut collected_exclusions)
+    if verify_contract_only_slice(
+      mut symbols,
+      model,
+      graph,
+      definition_id,
+      signature,
+      function_contract,
+      instance,
+      slice_exclusions: [],
+    ) is Some(unconditional_task) {
+      mut tasks.push(own unconditional_task)
+    }
+    for exclusions in collected_exclusions {
+      if verify_contract_only_slice(
+        mut symbols,
+        model,
+        graph,
+        definition_id,
+        signature,
+        function_contract,
+        instance,
+        slice_exclusions: exclusions,
+      ) is Some(conditional_task) {
+        mut tasks.push(own conditional_task)
+      }
+    }
+  }
+  tasks
+}
+
+fn verify_trait_laws(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  graph: reachable.DependencyGraph,
+  definition_id: names.DefinitionId,
+) -> List[ir.Task]
+  uses Panic, RunForever
+{
+  let Some(laws) = model.core_table.find_trait_laws(definition_id) else {
+    return []
+  }
+  if laws.is_empty() {
+    return []
+  }
+  let bounds = model.interface_table.effective_bounds(definition_id).copy()
+  let self_type = types.Type.GenericParameter(types.make_self_parameter(definition_id))
+  let open_trait = interface.make_open_trait_reference(model.interface_table, definition_id)
+  let proven_law = ProvenLawContext(
+    impl_definition: None,
+    trait_reference: own open_trait,
+    for_type: own self_type,
+    induction_bound: None,
+    inductive_heads: [],
+    law_mentions_equal: false,
+  )
+  let law_scope = TypeScope(
+    home: definition_id,
+    source: definition_id,
+    substitution: types.Substitution.default(),
+    bounds: own bounds,
+    exclusions: [],
+  )
+  var tasks: List[ir.Task] = []
+  for law in laws {
+    var local_axioms = AxiomQueue.create()
+    let saved_scope = mut symbols.swap_declarations(DeclarationScope.empty())
+    var path = Path.create(Store.empty(), tracks_costs: false)
+    let param_specs = specs_from_law_parameters(law_scope, law.parameters)
+    let (law_valuation, _) = bind_path_params(
+      mut symbols,
+      mut local_axioms,
+      mut path,
+      model,
+      scope: law_scope,
+      base: Valuation.empty(),
+      specs: param_specs,
+    )
+    mut path.set_valuation(law_valuation.copy())
+    enqueue_bound_trait_laws(mut local_axioms, model, scope: law_scope)
+    let law_spec = simple_body_spec(
+      scope: law_scope,
+      entry: law_valuation,
+      ghosts: empty_ghost_scope(),
+      recursion: RecursionSpec.without_sizes(home: definition_id),
+      tables: BodyTables(callbacks: [:], effects: BodyEffects.default(), disjoint_pairs: []),
+      ghost_program: no_ghost_program,
+    ).as_erased()
+    for precondition in law.preconditions {
+      let todo_origins = list_expression_todo_origins(precondition)
+      if !todo_origins.is_empty() {
+        for origin in todo_origins {
+          mut path.record_hole(ir.Hole(definition_id, origin))
+        }
+      } else {
+        check_and_assume_spec_expr(mut symbols, mut local_axioms, mut path, model, body_spec: law_spec, expression: precondition)
+      }
+    }
+    verify_callback_contracts_definedness(
+      mut symbols,
+      mut local_axioms,
+      mut path,
+      model,
+      body_spec: law_spec,
+      parameters: law.parameters,
+    )
+    if list_block_todo_origins(law.body).is_empty() {
+      var lexical = LexicalScope.empty()
+      let _ = verify_block(
+        mut symbols,
+        mut local_axioms,
+        mut path,
+        mut lexical,
+        model,
+        allowed: AllowedCapabilities.none(),
+        body_spec: law_spec,
+        active_loop: None,
+        block: law.body,
+        borrows: [],
+      )
+    }
+    if finish_slice_task(
+      mut symbols,
+      mut local_axioms,
+      own saved_scope,
+      model,
+      graph,
+      proven_law: Some(proven_law.copy()),
+      recursion_guard: None,
+      instance: verification.Instance(builtins: [], exclusions: [], added_bounds: []),
+      path_commands: own path.commands,
+    ) is Some(law_task) {
+      mut tasks.push(own law_task)
+    }
+  }
+  tasks
 }
 
 fn list_entry_parameter_terms(
@@ -1140,6 +1689,9 @@ fn verify_function_slice(
   let saved_scope = mut symbols.swap_declarations(DeclarationScope.empty())
   var lexical = LexicalScope.empty()
   var path = Path.create(Store.empty(), tracks_costs: false)
+  if source_id != definition_id {
+    path.check_filter = CheckFilter.ComparisonsOnly
+  }
   bind_body_parameters(mut symbols, mut slice_axioms, model, scope, parameters: body_parameters, body_origin: body_origin, lexical: mut lexical, path: mut path)
   let entry_valuation = read_path_valuation(path)
   let ghost_program = find_ghost_program(model, definition_id, source_id)
@@ -1182,20 +1734,25 @@ fn verify_function_slice(
     if inherited is Some(parent) {
       assume_inherited_trait_preconditions(mut symbols, mut slice_axioms, model, parent, ghosts, mut path)
     }
-    for requirement in fc.contract.preconditions {
-      if exclusions_hold(scope, requirement.exclusions) {
-        let todo_origins = list_expression_todo_origins(requirement.clause.value)
-        if !todo_origins.is_empty() {
-          for origin in todo_origins {
-            mut path.record_hole(ir.Hole(definition_id: source_id, origin))
-          }
-        } else if is_when_slice && (requirement.exclusions.is_empty() || exclusions_hold(base_scope, requirement.exclusions)) {
-          let term = denote_spec_expr(mut symbols, mut slice_axioms, model, env: entry_spec_env, expression: requirement.clause.value).emit(mut symbols, mut path)
-          mut path.assume(term)
-        } else {
-          check_and_assume_spec_expr(mut symbols, mut slice_axioms, mut path, model, body_spec: entry_spec, expression: requirement.clause.value)
-        }
-      }
+    check_and_assume_preconditions(
+      mut symbols,
+      mut slice_axioms,
+      mut path,
+      model,
+      body_spec: entry_spec,
+      base_scope,
+      preconditions: fc.contract.preconditions,
+      assumes_base_only: is_when_slice || slice is Unless(_) || source_id != definition_id,
+    )
+    if !is_when_slice && !(slice is Unless(_)) && source_id == definition_id {
+      verify_callback_contracts_definedness(
+        mut symbols,
+        mut slice_axioms,
+        mut path,
+        model,
+        body_spec: entry_spec,
+        parameters: fc.parameters,
+      )
     }
   }
   if slice is Unless(entry) {
@@ -1204,7 +1761,7 @@ fn verify_function_slice(
     }
   }
   enqueue_bound_trait_laws(mut slice_axioms, model, scope)
-  let returns = if source_id == definition_id {
+  let returns = if source_id == definition_id && !(slice is Unless(_)) {
     var mut_params: List[core.Local] = []
     var active_postconditions: List[core.Expression] = []
     var active_costs: List[core.Cost] = []
@@ -1350,66 +1907,32 @@ fn verify_function_slice(
     tables: body_tables,
     ghost_program: ghost_program,
   ) with (erasure: if signature.is_proof_only { Erasure.Erased(tracks_potential: false) } else { Erasure.Runtime }, is_when_slice)
-  let commands_before_body = path.commands.length()
+  if source_id != definition_id {
+    path.check_filter = CheckFilter.ComparisonsOnly
+  } else if slice is Unless(_) && excluded is Some(excluded_cap) {
+    path.check_filter = CheckFilter.ExcludedCapability(capability: excluded_cap.copy())
+  } else if is_when_slice {
+    path.check_filter = CheckFilter.WhenSlice(newly_ruled_out: own newly_ruled_out, keeps_comparisons: compares_sizes)
+  }
   verify_body_block(
     mut symbols, mut slice_axioms, mut path, mut lexical,
     model, allowed, body_spec, block: body, end_origin: body.end_origin(body_origin),
   )
-  if source_id != definition_id {
-    path.commands = retain_checks_matching(
-      path.commands,
-      keep: fn(_) { false },
-      keeps_comparisons: true,
-    )
-  } else if slice is Unless(_) && excluded is Some(excluded_cap) && commands_before_body <= path.commands.length() {
-    var filtered = path.commands[..commands_before_body].copy()
-    mut filtered.append(
-      retain_checks_matching(
-        path.commands[commands_before_body..],
-        keep: fn(obligation) { obligation.requires_capability(excluded_cap) },
-        keeps_comparisons: false,
-      ),
-    )
-    path.commands = own filtered
-  } else if is_when_slice && commands_before_body <= path.commands.length() {
-    var filtered = path.commands[..commands_before_body].copy()
-    mut filtered.append(
-      retain_checks_matching(
-        path.commands[commands_before_body..],
-        keep: fn(obligation) { obligation.for_when_slice(newly_ruled_out) },
-        keeps_comparisons: compares_sizes,
-      ),
-    )
-    path.commands = own filtered
-  }
-  if !commands_have_outcome(path.commands, include_immediate: false) {
-    let _ = mut symbols.swap_declarations(own saved_scope)
-    return make_immediate_task(path.commands)
-  }
   let recursion_guard = build_slice_recursion_guard(mut symbols.arena, model, definition_id, parameter_terms: entry_parameter_terms)
-  let slice_preamble = drain_axiom_queue(
+  finish_slice_task(
     mut symbols,
     mut slice_axioms,
+    own saved_scope,
     model,
     graph,
     proven_law: None,
-    recursion_guard: recursion_guard,
-    task_commands: path.commands,
-    extra_tasks: [],
-  )
-  let slice_scope = mut symbols.swap_declarations(own saved_scope)
-  var commands = own slice_preamble
-  mut commands.append(own path.commands)
-  Some(
-    ir.Task(
-      instance: verification.Instance(
-        builtins: instance.builtins.copy(),
-        exclusions: slice_exclusions.copy(),
-        added_bounds: slice_added_bounds.copy(),
-      ),
-      declarations: own slice_scope.declarations,
-      commands: own commands,
+    recursion_guard,
+    instance: verification.Instance(
+      builtins: instance.builtins.copy(),
+      exclusions: slice_exclusions.copy(),
+      added_bounds: slice_added_bounds.copy(),
     ),
+    path_commands: own path.commands,
   )
 }
 
@@ -1430,6 +1953,9 @@ fn verify_function_definition(
   let source_id = model.form_source(definition_id)
   let part = model.core_table.find_body_part(source_id)
   let Some(Function(parameters: body_parameters, body, origin: body_origin)) = part else {
+    if source_id == definition_id {
+      return verify_contract_only_definition(mut symbols, model, graph, definition_id, signature)
+    }
     return tasks
   }
   let executable = mir_table.find_body(source_id)
@@ -1929,7 +2455,7 @@ public fn lower_unit(
     Some(_) => None
     None => interface.find_signature(interface_table, definition_id)
   }
-  if item_interface is Some(TraitInterface(_)) || (item_interface is None && signature_opt is None) {
+  if item_interface is None && signature_opt is None {
     return ir.ProofUnit.empty(arena: logic.Arena.create())
   }
   var symbols = SymbolTable.create()
@@ -1964,7 +2490,9 @@ public fn lower_unit(
       mut tasks.append(verify_type_clauses(mut symbols, mut axioms, model, definition_id, type_interface))
     Some(ConstantInterface(_)) =>
       mut tasks.append(verify_constant_initializer(mut symbols, mut axioms, model, mir_table, ownership_facts, definition_id))
-    Some(TraitInterface(_) | LawProofInterface(..)) =>
+    Some(TraitInterface(_)) =>
+      mut tasks.append(verify_trait_laws(mut symbols, model, graph, definition_id))
+    Some(LawProofInterface(..)) =>
       return ir.ProofUnit.empty(arena: logic.Arena.create())
     _ => if signature_opt is Some(signature) {
       mut tasks.append(verify_function_definition(
