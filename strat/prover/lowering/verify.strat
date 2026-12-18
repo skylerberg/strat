@@ -727,11 +727,9 @@ fn check_return_obligations(
           mut path.assume(equality)
         }
       }
-      mut path.record_exit(mut symbols, is_continue: false)
-      return
     }
   }
-  mut path.stop()
+  mut path.record_exit(mut symbols, is_continue: false)
 }
 
 fn verify_body_block(
@@ -1196,7 +1194,7 @@ fn verify_bitvector_assertion(
   }
 }
 
-type ReturnFinder(may_return: Bool)
+type ReturnFinder(include_loop_exits: Bool, has_exit: Bool)
 
 impl core_walk.Visitor for ReturnFinder {
   fn reach(self) -> core_walk.Reach {
@@ -1204,22 +1202,24 @@ impl core_walk.Visitor for ReturnFinder {
   }
 
   fn visit_expression(mut self, expression: core.Expression) {
-    if expression.kind is Return(_) {
-      self.may_return = true
+    if expression.kind is Return(_)
+      || (self.include_loop_exits && expression.kind is Break | Continue)
+    {
+      self.has_exit = true
     }
   }
 }
 
 fn block_may_return(block: core.Block) -> Bool {
-  var finder = ReturnFinder(may_return: false)
+  var finder = ReturnFinder(include_loop_exits: false, has_exit: false)
   core_walk.walk_block(mut finder, block)
-  finder.may_return
+  finder.has_exit
 }
 
-fn statement_may_return(statement: core.Statement) -> Bool {
-  var finder = ReturnFinder(may_return: false)
+fn statement_may_exit(statement: core.Statement) -> Bool {
+  var finder = ReturnFinder(include_loop_exits: true, has_exit: false)
   core_walk.walk_statement(mut finder, statement)
-  finder.may_return
+  finder.has_exit
 }
 
 type PotentialSpend(may_allocate: Bool, may_spend_any: Bool)
@@ -1261,9 +1261,28 @@ fn PotentialSpend.of_statement(statement: core.Statement) -> PotentialSpend {
   spend
 }
 
+fn PotentialSpend.charge_unbounded(self, symbols: mut SymbolTable, path: mut Path, body_spec: BodySpec)
+  uses Panic
+{
+  if self.may_allocate {
+    charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Allocations), amount: None)
+    charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.AllocatedBytes), amount: None)
+  }
+  if self.may_spend_any {
+    charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: None)
+    for cost_clause in body_spec.returns.return_costs() {
+      let already_charged = cost_clause.resource is Metric(metric: Time)
+        || (self.may_allocate && cost_clause.resource is Metric(metric: Allocations | AllocatedBytes))
+      if !already_charged {
+        charge_resource(mut symbols, mut path, resource: cost_clause.resource, amount: None)
+      }
+    }
+  }
+}
+
 fn charge_sibling_spend(
-  symbols: mut SymbolTable, target_path: mut Path, body_spec: BodySpec, pre_ledger: CostLedger,
-  sibling_dry_ledgers: List[Option[CostLedger]], branches: List[core.Statement], self_index: UInt64,
+  symbols: mut SymbolTable, target_path: mut Path, body_spec: BodySpec,
+  sibling_dry_costs: List[Option[Map[core.Resource, UniformCost]]], branches: List[core.Statement], self_index: UInt64,
 )
   uses Panic
 {
@@ -1271,32 +1290,13 @@ fn charge_sibling_spend(
     if other_index == self_index {
       continue
     }
-    match sibling_dry_ledgers[other_index] {
-      Some(dry_ledger) => {
-        for resource, cost_entry in dry_ledger.entries {
-          let spent_amount = cost_entry.exact
-          let pre_amount = pre_ledger.read(resource)
-          if spent_amount != pre_amount {
-            if pre_amount == logic.zero_term() && symbols.arena.read_term(spent_amount) is Integer(_) {
-              charge_resource(mut symbols, mut target_path, resource, amount: Some(spent_amount))
-            } else {
-              charge_resource(mut symbols, mut target_path, resource, amount: None)
-            }
-          }
+    match sibling_dry_costs[other_index] {
+      Some(dry_costs) => {
+        for resource, cost in dry_costs {
+          UniformCost(exact: None, upper: cost.upper, units: cost.units).charge(mut symbols, mut target_path, resource)
         }
       }
-      None => {
-        let spend = PotentialSpend.of_statement(branches[other_index])
-        if spend.may_allocate {
-          charge_resource(mut symbols, mut target_path, resource: core.Resource.Metric(metric: language.Metric.Allocations), amount: None)
-          charge_resource(mut symbols, mut target_path, resource: core.Resource.Metric(metric: language.Metric.AllocatedBytes), amount: None)
-        }
-        if spend.may_spend_any {
-          for cost in body_spec.returns.return_costs() {
-            charge_resource(mut symbols, mut target_path, resource: cost.resource, amount: None)
-          }
-        }
-      }
+      None => PotentialSpend.of_statement(branches[other_index]).charge_unbounded(mut symbols, path: mut target_path, body_spec)
     }
   }
 }
@@ -1338,6 +1338,7 @@ fn verify_fork_branch(
   uses Panic, RunForever
 {
   let saved_depth = lexical.depth()
+  charge_atomic_operation(mut symbols, mut path)
   verify_statement(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, statement: branch)
   exit_scope(mut symbols, mut axioms, mut path, mut lexical, to_depth: saved_depth, model: model, scope: body_spec.scope, allowed: allowed)
 }
@@ -1359,22 +1360,23 @@ fn verify_fork(
     return
   }
   var branch_changed_places: List[List[ChangedPlace]] = List.with_capacity(branches.length())
-  var branch_may_returns: List[Bool] = List.with_capacity(branches.length())
-  var any_branch_may_return = false
+  var branch_may_exits: List[Bool] = List.with_capacity(branches.length())
+  var any_branch_may_exit = false
   for branch_index in 0..branches.length() {
     let branch = branches[branch_index]
     let task = mir.Task.Branch(branch: mir.BranchId(fork, index: branch_index))
     let writes = body_spec.writes_for(task, branch)
     mut branch_changed_places.push(writes.evaluate(mut symbols.arena, pre_store.valuation))
-    let may_ret = statement_may_return(branch)
-    mut branch_may_returns.push(may_ret)
-    if may_ret {
-      any_branch_may_return = true
+    let may_exit = statement_may_exit(branch)
+    mut branch_may_exits.push(may_exit)
+    if may_exit {
+      any_branch_may_exit = true
     }
   }
-  var sibling_dry_ledgers: List[Option[CostLedger]] = List.with_capacity(branches.length())
-  if any_branch_may_return {
+  var sibling_dry_costs: List[Option[Map[core.Resource, UniformCost]]] = List.with_capacity(branches.length())
+  if any_branch_may_exit {
     for dry_index in 0..branches.length() {
+      let symbols_before_dry = symbols.arena.symbol_count()
       var dry_path = Path.create(pre_store.copy(), tracks_costs: path.tracks_costs)
       for other_index in 0..branches.length() {
         if other_index != dry_index {
@@ -1385,8 +1387,21 @@ fn verify_fork(
       }
       var dry_lexical = LexicalScope(bindings: lexical.bindings.copy())
       verify_fork_branch(mut symbols, mut axioms, mut dry_path, mut dry_lexical, model, allowed, body_spec, active_loop, branch: branches[dry_index])
-      let dry_ledger = dry_path.copy_ledger()
-      mut sibling_dry_ledgers.push(own dry_ledger)
+      var dry_ledger = combine_exit_costs(mut symbols, condition: None, first: dry_path.copy_ledger(), second: own dry_path.exits.returns)
+      if dry_path.breaks is Some(break_exit) {
+        dry_ledger = combine_exit_costs(mut symbols, condition: None, first: own dry_ledger, second: Some(break_exit.store.ledger.copy()))
+      }
+      let dry_costs = match own dry_ledger {
+        Some(ledger) => Some(uniform_costs(
+          mut symbols.arena,
+          after: ledger,
+          before: pre_store.ledger,
+          max_symbol_count: symbols_before_dry,
+          bound: UniformBound.Unbounded,
+        ))
+        None => None
+      }
+      mut sibling_dry_costs.push(own dry_costs)
     }
   }
   var accumulated_noted = pre_store.noted_places.copy()
@@ -1400,8 +1415,8 @@ fn verify_fork(
     var branch_start = pre_store.copy()
     branch_start.noted_places = accumulated_noted.copy()
     var branch_path = Path.create(own branch_start, tracks_costs: path.tracks_costs)
-    if branch_may_returns[branch_index] {
-      charge_sibling_spend(mut symbols, target_path: mut branch_path, body_spec: body_spec, pre_ledger: pre_store.ledger, sibling_dry_ledgers: sibling_dry_ledgers, branches: branches, self_index: branch_index)
+    if branch_may_exits[branch_index] {
+      charge_sibling_spend(mut symbols, target_path: mut branch_path, body_spec: body_spec, sibling_dry_costs: sibling_dry_costs, branches: branches, self_index: branch_index)
     }
     let base_ledger = match branch_path.view_store() {
       Some(base_store) => base_store.ledger.copy()
@@ -1471,10 +1486,11 @@ fn verify_fork(
         }
       }
     }
-    for resource, cost_entry in branch_post_ledgers[branch_index].entries {
-      let delta = logic.subtract(mut symbols.arena, left: cost_entry.exact, right: branch_base_ledgers[branch_index].read(resource))
-      mut merged_ledger.add(mut symbols.arena, resource, delta)
-    }
+    mut merged_ledger.add_delta(
+      mut symbols.arena,
+      after: branch_post_ledgers[branch_index],
+      before: branch_base_ledgers[branch_index],
+    )
   }
   mut path.set_valuation(own merged_valuation)
   for index, post in branch_valuations.enumerate() {
@@ -1483,7 +1499,6 @@ fn verify_fork(
     }
   }
   mut path.set_ledger(own merged_ledger)
-  charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: None)
   for noted_key, noted_val in accumulated_noted {
     mut path.note_place(noted_key.copy(), noted: noted_val.copy())
   }
