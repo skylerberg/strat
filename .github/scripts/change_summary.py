@@ -66,7 +66,7 @@ def run(command: list[str]) -> str:
 
 
 def is_test_code(path: str) -> bool:
-    return path.startswith("probes/") or path.endswith(".tests.strat")
+    return path.startswith("integration-tests/") or path.endswith(".tests.strat")
 
 
 def find_part(path: str) -> str:
@@ -74,7 +74,7 @@ def find_part(path: str) -> str:
         return "Documents"
     if path.startswith("standard/"):
         return "Standard library tests" if is_test_code(path) else "Standard library source"
-    if path.startswith("probes/"):
+    if path.startswith("integration-tests/"):
         return "Compiler tests"
     if path.startswith("strat/"):
         return "Compiler tests" if is_test_code(path) else "Compiler source"
@@ -116,6 +116,8 @@ def list_files_named(revision: str, file_name: str) -> list[str]:
 def read_packages(revision: str) -> dict[str, Package]:
     packages = {}
     for path in list_files_named(revision, "strat.toml"):
+        if path.startswith("integration-tests/"):
+            continue
         manifest = tomllib.loads(run(["git", "show", f"{revision}:{path}"]))
         if "package" not in manifest:
             continue

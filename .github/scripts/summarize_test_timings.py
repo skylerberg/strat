@@ -11,6 +11,8 @@ def module_of(test_name: str) -> str:
     prefix, separator, _ = test_name.partition('."')
     if separator:
         return prefix
+    if "/" in test_name:
+        return test_name.rsplit("/", 1)[0]
     parts = test_name.rsplit(".", 1)
     return parts[0] if len(parts) == 2 else test_name
 
