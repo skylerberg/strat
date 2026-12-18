@@ -1593,8 +1593,9 @@ Type parameters go in brackets with optional trait bounds (`[Element: Ordered + 
 The compiler infers type arguments at call sites or accepts explicit brackets
 (`List[String].with_capacity(8)`). Generic code is monomorphized per
 instantiation. Lowercase parameters (`[count: UInt64]`) are compile-time
-`UInt64` value parameters usable in both bodies and contracts. Generic types
-attach conditional method bounds directly on methods (`Pair[Value: Ordered].larger`):
+`UInt64` value parameters usable in both bodies and contracts. Methods and
+`impl`s on a generic type imply the type's declared bounds on matching type
+parameters, and may attach extra conditional bounds (`Pair[Value: Ordered].larger`):
 
 ```strat
 fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
