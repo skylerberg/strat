@@ -51,6 +51,22 @@ the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
 CI builds the compiler the same way, from the latest release.
 
+## Cutting a release
+
+Pushing a `v*` tag triggers the Release workflow to build both `linux-x86_64`
+and `macos-arm64` archives and publish the GitHub release. When GitHub cannot
+supply macOS runners, run `release.sh` on an Apple Silicon Mac:
+
+```sh
+./release.sh v0.0.49
+```
+
+`release.sh` builds and packages `macos-arm64` locally via
+`tools/release/package.sh`, retrieves `linux-x86_64` from the Release workflow
+(dispatching it with `skip_macos=true` for a new tag or reusing and cancelling
+an existing run for an already-pushed tag), publishes the release via
+`tools/release/publish.sh`, and installs it with `install.sh`.
+
 ## The site
 
 `site/build.sh` builds the site of [strat-lang.com](https://strat-lang.com)
@@ -90,7 +106,9 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-proofs/` | Inspects the work of the prover |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
+| `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `site/` | The pages of strat-lang.com and the script that builds them |
 | `install.sh` | Installs a release |
+| `release.sh` | Cuts a release using a local `macos-arm64` build and CI's `linux-x86_64` build |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |

@@ -1,0 +1,388 @@
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use standard.collections
+
+type Step(mentioned: List[UInt64], written: Option[UInt64])
+
+type Reach =
+  | Unreached
+  | Into
+  | Through
+
+fn collect_destination(place: lowered.Place, read: mut List[UInt64], addressed: mut List[UInt64]) -> Option[UInt64] {
+  if place.projections.is_empty() && place.root is Local(local) {
+    return Some(local)
+  }
+  lowered.collect_place(place, is_addressed: false, read: mut read, addressed: mut addressed)
+  None
+}
+
+fn list_destination_roots(place: lowered.Place) -> List[UInt64]
+  cost time O(1)
+{
+  match place.root {
+    Local(local) => [local]
+    Static(..) => []
+  }
+}
+
+fn find_reach(layout_env: mut memory_layout.LayoutEnvironment, lowered_type: lowered.Type, is_writable: Bool) -> Reach
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Value(type_value) =>
+      if mut layout_env.contains_view(type_value, mutable_only: !is_writable) {
+        if is_writable { Reach.Into } else { Reach.Through }
+      } else {
+        Reach.Unreached
+      }
+    Pointer(target, is_writable: is_target_writable) =>
+      if is_writable {
+        Reach.Into
+      } else {
+        match find_reach(mut layout_env, target, is_writable: is_target_writable) {
+          Unreached => Reach.Unreached
+          Into | Through => Reach.Through
+        }
+      }
+    Raw(scalar) => match scalar {
+      Pointer(pointee: Data(target)) | NullablePointer(pointee: Data(target)) => find_reach(
+        mut layout_env,
+        lowered.Type.Pointer(target: lowered.Type.Value(type: target.copy()), is_writable: true),
+        is_writable: is_writable,
+      )
+      Pointer(pointee: Block(..) | Opaque) | NullablePointer(pointee: Block(..) | Opaque) =>
+        if is_writable { Reach.Into } else { Reach.Through }
+      Pointer(pointee: Code(_)) | NullablePointer(pointee: Code(_)) | Integer(_) | Float32 | Float64 | Bool | Character =>
+        Reach.Unreached
+    }
+    Environment(_) | Evidence(_) | Capabilities(_) | Trace => Reach.Unreached
+  }
+}
+
+fn holds_writable_pointer(layout_env: mut memory_layout.LayoutEnvironment, lowered_type: lowered.Type) -> Bool
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Value(type_value) => mut layout_env.contains_view(type_value, mutable_only: true)
+    Pointer(is_writable, ..) => is_writable
+    Raw(scalar) => match scalar {
+      Pointer(pointee: Data(_) | Block(..) | Opaque) | NullablePointer(pointee: Data(_) | Block(..) | Opaque) => true
+      Pointer(pointee: Code(_)) | NullablePointer(pointee: Code(_)) | Integer(_) | Float32 | Float64 | Bool | Character =>
+        false
+    }
+    Environment(_) | Evidence(_) | Capabilities(_) | Trace => false
+  }
+}
+
+fn may_hold_pointer(layout_env: mut memory_layout.LayoutEnvironment, lowered_type: lowered.Type) -> Bool
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Value(type_value) => mut layout_env.contains_view(type_value, mutable_only: false)
+    Pointer(..) | Raw(_) | Environment(_) | Evidence(_) | Capabilities(_) | Trace => true
+  }
+}
+
+fn find_pointee_type(pointer_type: lowered.Type) -> Option[lowered.Type] {
+  match pointer_type {
+    Pointer(target, ..) => Some(target.copy())
+    Value(type_value) => match ground.find_mut(type_value) {
+      Some(inner) => Some(lowered.Type.Value(type: inner.copy()))
+      None => ground.find_viewed(type_value).map(fn(inner) { lowered.Type.Value(type: inner.copy()) })
+    }
+    Raw(scalar: Pointer(pointee: Data(target)) | NullablePointer(pointee: Data(target))) =>
+      Some(lowered.Type.Value(type: target.copy()))
+    Raw(_) | Environment(_) | Evidence(_) | Capabilities(_) | Trace => None
+  }
+}
+
+fn find_dereferenced_type(locals: List[lowered.Local], local: UInt64, projections: List[lowered.Projection]) -> Option[lowered.Type]
+  uses Panic
+{
+  var place_type = locals[local].type.copy()
+  for projection in projections {
+    if projection is Deref {
+      let Some(pointee_type) = find_pointee_type(place_type) else {
+        return None
+      }
+      place_type = own pointee_type
+    }
+  }
+  Some(own place_type)
+}
+
+fn find_place_reach(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[lowered.Local],
+  place: lowered.Place,
+  is_writable: Bool,
+) -> Reach
+  uses Panic, RunForever
+{
+  let Local(local) = place.root else {
+    return Reach.Unreached
+  }
+  let Some(place_type) = find_dereferenced_type(locals, local, place.projections) else {
+    return Reach.Through
+  }
+  match find_reach(mut layout_env, place_type, is_writable: is_writable) {
+    Into => if lowered.has_deref_from(place.projections, start: 0) {
+      Reach.Through
+    } else {
+      Reach.Into
+    }
+    Unreached => Reach.Unreached
+    Through => Reach.Through
+  }
+}
+
+fn find_result_reach(layout_env: mut memory_layout.LayoutEnvironment, locals: List[lowered.Local], place: lowered.Place) -> Reach
+  uses Panic, RunForever
+{
+  let Local(local) = place.root else {
+    return Reach.Unreached
+  }
+  let Some(place_type) = find_dereferenced_type(locals, local, place.projections) else {
+    return Reach.Through
+  }
+  if !may_hold_pointer(mut layout_env, place_type) {
+    Reach.Unreached
+  } else if lowered.has_deref_from(place.projections, start: 0) {
+    Reach.Through
+  } else {
+    Reach.Into
+  }
+}
+
+fn add_reached_roots(reach: Reach, place: lowered.Place, receivers: mut List[UInt64], written_through: mut List[UInt64]) {
+  match reach {
+    Unreached => {}
+    Into => mut receivers.append_items(list_destination_roots(place))
+    Through => mut written_through.append_items(list_destination_roots(place))
+  }
+}
+
+fn add_passed_roots(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[lowered.Local],
+  operand: lowered.Operand,
+  receivers: mut List[UInt64],
+  written_through: mut List[UInt64],
+)
+  uses Panic, RunForever
+{
+  match operand {
+    Address(place, is_writable) =>
+      add_reached_roots(find_place_reach(mut layout_env, locals, place, is_writable: is_writable), place, mut receivers, mut written_through)
+    Copy(place) | MovedAddress(place) =>
+      add_reached_roots(find_place_reach(mut layout_env, locals, place, is_writable: false), place, mut receivers, mut written_through)
+    Constant(_) => {}
+  }
+}
+
+fn describe_statement(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[lowered.Local],
+  statement: lowered.Statement,
+  steps: mut List[Step],
+  flows: mut List[Flow],
+)
+  uses Panic, RunForever
+{
+  var read: List[UInt64] = []
+  var addressed: List[UInt64] = []
+  var written: Option[UInt64] = None
+  var receivers: List[UInt64] = []
+  var written_through: List[UInt64] = []
+  match statement {
+    Assign(place, rvalue) => {
+      lowered.collect_rvalue(rvalue, mut read, mut addressed)
+      receivers = list_destination_roots(place)
+      if place.root is Local(dest_local)
+        && find_dereferenced_type(locals, dest_local, place.projections) is Some(dest_type)
+        && holds_writable_pointer(mut layout_env, dest_type)
+      {
+        mut addressed.append_items(read)
+      }
+      written = collect_destination(place, mut read, mut addressed)
+    }
+    Call(target, arguments, result) => {
+      let is_runtime_call = target is Intrinsic(_) | Foreign(_)
+      match target {
+        Direct(..) | Intrinsic(_) | Foreign(_) => {}
+        Indirect(code, environment, ..) => {
+          lowered.collect_operand(code, mut read, mut addressed)
+          lowered.collect_operand(environment, mut read, mut addressed)
+          add_passed_roots(mut layout_env, locals, code, mut receivers, mut written_through)
+          add_passed_roots(mut layout_env, locals, environment, mut receivers, mut written_through)
+        }
+        EvidenceCall(evidence, ..) => {
+          lowered.collect_operand(evidence, mut read, mut addressed)
+          add_passed_roots(mut layout_env, locals, evidence, mut receivers, mut written_through)
+        }
+      }
+      for argument in arguments {
+        lowered.collect_operand(argument, mut read, mut addressed)
+        if !is_runtime_call {
+          add_passed_roots(mut layout_env, locals, argument, mut receivers, mut written_through)
+        }
+      }
+      if is_runtime_call {
+        receivers = read.copy()
+        mut receivers.append_items(addressed)
+      }
+      match result {
+        Discarded => {}
+        Returned(place) | Written(place) => {
+          if is_runtime_call {
+            mut receivers.append_items(list_destination_roots(place))
+          } else {
+            add_reached_roots(find_result_reach(mut layout_env, locals, place), place, mut receivers, mut written_through)
+          }
+          written = collect_destination(place, mut read, mut addressed)
+        }
+      }
+    }
+    CheckObligation(violation, trace, ..) => {
+      lowered.collect_operand(violation.left, mut read, mut addressed)
+      lowered.collect_operand(violation.right, mut read, mut addressed)
+      lowered.collect_optional_operand(trace, mut read, mut addressed)
+    }
+    FreeBlock(place, ..) => lowered.collect_place(place, is_addressed: false, read: mut read, addressed: mut addressed)
+    Echo(text, length, ..) => {
+      lowered.collect_operand(text, mut read, mut addressed)
+      lowered.collect_operand(length, mut read, mut addressed)
+    }
+  }
+  var mentioned = addressed.copy()
+  mut mentioned.append_items(read)
+  if !receivers.is_empty() || !written_through.is_empty() {
+    mut flows.push(Flow(addressed: own addressed, read: own read, receivers: own receivers, written_through: own written_through))
+  }
+  mut steps.push(Step(mentioned: own mentioned, written: written))
+}
+
+fn describe_terminator(terminator: lowered.Terminator, steps: mut List[Step]) {
+  var read: List[UInt64] = []
+  var addressed: List[UInt64] = []
+  lowered.collect_terminator(terminator, mut read, mut addressed)
+  mut read.append_items(addressed)
+  mut steps.push(Step(mentioned: own read, written: None))
+}
+
+fn allocate_locals(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[lowered.Local],
+  blocks: List[lowered.Block],
+  candidates: own List[Bool],
+) -> List[UInt64]
+  uses Panic, RunForever
+{
+  var flows: List[Flow] = []
+  var steps: List[Step] = []
+  var bounds: List[BlockBounds] = List.with_capacity(blocks.length())
+  var predecessors: List[List[UInt64]] = List.generate(blocks.length(), make: fn(_) { [] })
+  for block, body in blocks.enumerate() {
+    let first = steps.length()
+    for located in body.statements {
+      describe_statement(mut layout_env, locals, located.statement, mut steps, mut flows)
+    }
+    mut bounds.push(BlockBounds(first, last: steps.length()))
+    describe_terminator(body.terminator.terminator, mut steps)
+    for target in lowered.list_successors(body.terminator.terminator) {
+      if target < blocks.length() {
+        mut predecessors[target].push(block)
+      }
+    }
+  }
+  var eligible = own candidates
+  let pointees = find_pointees(flows, locals.length())
+  if pointees is None {
+    for flow in flows {
+      for local in flow.addressed {
+        eligible[local] = false
+      }
+    }
+  }
+  var lifetimes: List[Option[Lifetime]] = List.generate(locals.length(), make: fn(_) { None })
+  for block, span in bounds.enumerate() {
+    for position in span.first..(span.last + 1) {
+      let step = steps[position]
+      for local in step.mentioned {
+        if eligible[local] {
+          record_access(mut lifetimes[local], block, position, write: false)
+        }
+        if pointees is Some(reached) {
+          for pointee in reached[local] {
+            if eligible[pointee] {
+              record_access(mut lifetimes[pointee], block, position, write: false)
+            }
+          }
+        }
+      }
+      if step.written is Some(local) && eligible[local] {
+        record_access(mut lifetimes[local], block, position, write: true)
+      }
+    }
+  }
+  var groups: collections.Interner[lowered.Type] = collections.Interner.with_capacity(8)
+  var intervals: List[LiveRange] = []
+  var marked: List[Option[UInt64]] = List.filled(None, count: blocks.length())
+  for local in 0..lifetimes.length() {
+    match mut lifetimes[local] {
+      Some(lifetime) => {
+        extend_lifetime(mut lifetime, local, bounds, predecessors, mut marked)
+        let group = mut groups.intern(locals[local].type.copy())
+        mut intervals.push(LiveRange(local, start: lifetime.start, end: lifetime.end, group))
+      }
+      None => {}
+    }
+  }
+  allocate_intervals(intervals, positions: steps.length(), locals: locals.length(), groups: groups.length())
+}
+
+fn slot_candidates(function: lowered.Function) -> List[Bool]
+  uses Panic
+{
+  var candidates = function.locals.map(fn(info) {
+    (info.type is Value(_) | Pointer(..) | Raw(_)) && !(info.kind is Flag)
+  })
+  for parameter in function.prototype.parameters {
+    candidates[parameter] = false
+  }
+  for block in function.blocks {
+    for located in block.statements {
+      if located.statement is Assign(place: destination, rvalue: Use(operand: Address(place: addressed, ..)))
+        && destination.root is Local(holder)
+        && addressed.root is Local(local)
+        && function.read_local(holder).type is Environment(_)
+      {
+        candidates[local] = false
+      }
+    }
+  }
+  candidates
+}
+
+internal fn coalesce_locals(layout_env: mut memory_layout.LayoutEnvironment, function: own lowered.Function) -> lowered.Function
+  uses Panic, RunForever
+{
+  let candidates = slot_candidates(function)
+  let slots = allocate_locals(mut layout_env, function.locals, function.blocks, own candidates)
+  if (0..slots.length()).all(fn(local) { slots[local] == local }) {
+    return own function
+  }
+  var numbers: List[UInt64] = List.with_capacity(slots.length())
+  var retained: List[lowered.Local] = []
+  for local, slot in slots.enumerate() {
+    mut numbers.push(retained.length())
+    if slot == local {
+      mut retained.push(function.locals[local].copy())
+    }
+  }
+  lowered.substitute_locals(function, own retained, replace: fn(local) {
+    numbers[slots[local]]
+  })
+}

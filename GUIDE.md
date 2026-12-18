@@ -132,11 +132,15 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   holes.
 
 A top-level `let` declares a compile-time constant with an explicit type.
+The compiler evaluates the initializer and emits the value as static data.
+No constant initializer runs at program startup.
+
 Initializers can use control flow, local bindings and lambdas. They must
-terminate without capabilities. The resulting value cannot contain a
-function, a handle or shared mutable state. A constant cannot depend on
-itself. `strat check` evaluates constants for proofs. A value that depends
-on the runtime hash seed is initialized at program startup.
+terminate without capabilities and finish within the evaluation step limit.
+A constant can contain a named function. It cannot contain a lambda, a
+handle or shared mutable state. A constant cannot depend on itself or on
+the runtime hash seed. Use a sorted collection for a constant lookup table
+or build a hash table explicitly at runtime.
 
 Array lengths and other type-level counts are needed before function bodies
 are checked. They can use `UInt64` constants computed from integer literals,
@@ -179,7 +183,7 @@ an annotation when needed (`let small: UInt8 = 3`).
 | `Bool` | `true` or `false`; no implicit truthiness |
 | `Character` | Unicode scalar value; tagged literal `Character"é"` |
 | `String` | UTF-8 text; `"${expr}"` interpolation; no `+` operator ([Chapter 6](#strings)) |
-| `Unit` | Single value `Unit`; default return type when `->` is omitted |
+| `Unit` | Single value `Unit`; the return type when `->` is omitted |
 | `Never` | Uninhabited type of diverging expressions (`return`, `break`, `continue`) |
 | `Array[Element, count]` | Fixed-size inline array; literal `[a, b, c]` when an array type is expected |
 
@@ -261,19 +265,24 @@ test "caller with Panic" uses Panic {
 }
 ```
 
-- **Prefer `requires`**, `if` guards, `checked_*`, or `saturating_*` over
-  `Panic`. Use `uses Panic unless` only when a function must serve both callers
-  that prove the bound and callers that accept a crash; plain `uses Panic`
-  propagates to every caller and disables the proofs of that function's failing
-  operations.
+- **State what an overflow means; never clamp it away to satisfy the prover.**
+  Use `requires` when the caller must guarantee the bound. Use `checked_*` or
+  an `if` guard when the failure is part of the result. Use
+  `uses Panic unless <bound>` when a crash is the right outcome: callers that
+  prove the bound need no `Panic`. Plain `uses Panic` propagates to every
+  caller and disables the proofs of that function's failing operations.
+- **Use `saturating_*` and `wrapping_*` only when the clamped or modular value
+  is the intended result**, as in `add_clamped`, or as the specification of a
+  hash or a codec requires.
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
 
 ### Functions and control flow
 
-- Arguments are passed positionally, then by parameter label in any order,
-  evaluated left to right. Parameters may declare defaults; a label skips
-  earlier defaulted parameters (`connect(host, secure: false)`).
+- A call supplies every argument in parameter order. Arguments evaluate from
+  left to right. A label on an argument is optional and must name the
+  parameter at its position, as in `resize(image, width: 800, 600)`. Calls
+  through function values do not take argument labels.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
@@ -285,7 +294,7 @@ test "caller with Panic" uses Panic {
 - `match` must be exhaustive (`_` is the wildcard).
 
 ```strat
-fn greeting(name: String, punctuation: String = "!") -> String {
+fn greeting(name: String, punctuation: String) -> String {
   "Hello, ${name}${punctuation}"
 }
 
@@ -299,7 +308,7 @@ fn describe_count(count: UInt64) -> String {
 }
 
 test "functions and control flow" {
-  assert greeting("Ada") == "Hello, Ada!"
+  assert greeting("Ada", "!") == "Hello, Ada!"
   assert greeting("Ada", punctuation: "?") == "Hello, Ada?"
   assert describe_count(5) == "a few"
   var count = 0
@@ -315,6 +324,16 @@ test "functions and control flow" {
   }
   assert seen == [1, 3, 4]
 }
+```
+
+A label that names the parameter at another position is an error:
+
+```text
+main.strat:6:12: error[types.argument_label_mismatch]: expected argument for parameter `name`, found label `punctuation`
+  |   greeting(punctuation: "!", name: "Ada")
+  |            ^^^^^^^^^^^
+
+1 error
 ```
 
 ### Comments
@@ -512,33 +531,49 @@ test "moving out of places and scrutinees" {
 
 ### Records and tuple types
 
-A *record* has unordered named fields. Construct it with field labels in any
-order (or bare variable shorthand `Rectangle(width, height)`), update fields
-non-destructively with `with`, attach field defaults or type constants, and
-destructure by name with `let (x, y) = point`. A single-field record accepts a
-positional argument (`UserId(7)`) and creates a distinct newtype.
+A *record* has named fields. A construction supplies every field exactly once,
+labeled, in any order. It evaluates the field values in source order. A bare
+variable named after a field is shorthand for `name: name`, as in
+`Rectangle(width, height)`. A record with one field is a newtype: its
+construction may leave the value unlabeled, as in `UserId(7)`. `with` updates
+fields non-destructively. `let (x, y) = point` destructures by name. A type
+constant such as `Config.quiet` names one value of its type. The trait
+`Default` gives a type a default value, `T.default()`, derived or written by
+hand. `with` adjusts that value: `Config.default() with (verbose: true)`.
 
-A *tuple type* (`tuple type`) fixes field order, supports positional-then-labeled
-construction, and destructures positionally without parentheses after `let`,
-`var`, or `for`. Using another field's name in the wrong position
-(`let end, start = span`) is a compile error. Map entries, `enumerate`, and
-`zip` yield tuple types.
+A *tuple type* (`tuple type`) fixes the order of its fields. It constructs
+like a call: it takes every field in declaration order, and a label is
+optional and must name the field at its position. It destructures positionally
+without parentheses after `let`, `var`, or `for`. A binding named after
+another field at the wrong position (`let end, start = span`) is a compile
+error. Map entries, `enumerate`, and `zip` yield tuple types.
 
 ### Type invariants
 
-An `invariant` on a type is proven at every construction and `with` update,
-assumed on every received value, and carries zero run-time cost. Combined with
-`public opaque` ([Chapter 6](#visibility)), invariants make invalid states
-unrepresentable:
+The compiler proves a type's `invariant` at construction and after each
+assignment. A later assignment cannot repair a violation. To change related
+fields together, use a single `with` update. The compiler checks the resulting
+value once. A call that takes several `mut` arguments also commits all its
+outputs together. When a mutable borrow ends, the enclosing value must
+satisfy its invariant.
+
+The compiler assumes the invariant on every received value. These proofs
+have no run-time cost.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
-type Config(retries: UInt64 = 3, verbose: Bool = false)
+type Config(retries: UInt64, verbose: Bool)
   derives Equal
 
-let Config.quiet: Config = Config(retries: 0)
+impl Default for Config {
+  fn default() -> Config {
+    Config(retries: 3, verbose: false)
+  }
+}
+
+let Config.quiet: Config = Config(retries: 0, verbose: false)
 
 type UserId(number: UInt64)
   derives Equal
@@ -564,8 +599,9 @@ fn width(span: Span) -> UInt64 {
 
 test "records, tuple types, and invariants" {
   let frame = Rectangle(width: 30, height: 50)
-  assert (frame with (width: 60)) == Rectangle(width: 60, height: 50)
-  assert Config.quiet == Config(retries: 0, verbose: false)
+  assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
+  assert (Config.default() with (verbose: true)) == Config(retries: 3, verbose: true)
+  assert Config.quiet.retries == 0
   assert UserId(7) == UserId(number: 7)
   assert width(Span(2, 7)) == 5
   assert Percent.new(30).map(fn(p) { p.complement().value }) == Some(70)
@@ -607,12 +643,110 @@ test "methods" {
 }
 ```
 
+### Named refinements
+
+A declaration of the form `type T: U` gives a name to values of `U` that
+satisfy the invariants of `T`. The two types share a runtime representation.
+A refinement can build on another refinement. It inherits all the invariants
+of its base. A declaration without a new invariant can name a variant union.
+
+```text
+type Positive: Int64
+  invariant self > 0
+
+type NonEmpty[T]: List[T]
+  invariant !self.is_empty()
+
+fn first(items: NonEmpty[Int64]) -> Int64 { items[0] }
+
+fn first_or_zero(items: List[Int64]) -> Int64 {
+  if items.is_empty() { return 0 }
+  first(items)
+}
+```
+
+The call to `first` requires proof that `items` is nonempty. The early
+return establishes that fact. Inside `first`, the invariant proves the
+index is in bounds. An annotated binding or a return type can require
+the same proof. A failed invariant is an error even with `uses Panic`.
+
+A refined value can widen to its base. A `mut` argument requires the
+exact type. To update a refinement, assign a replacement that satisfies
+its invariants. The compiler rejects writes through a widened receiver.
+
 ### Sum types, recursive types, `Option`, and `Result`
 
 Sum types list variants separated by `|`. Variants are qualified in expressions
 (`Message.Move`) and unqualified in patterns (`Move(x, y)`), where fields match
 by name (`Move(x: column, ..)` renames `x`). Mark recursive variants `indirect`
 to heap-allocate their fields.
+
+Each variant declares a distinct type. `Message.Move` has the fields of
+`Move` and belongs only to `Message`. The variant inherits the visibility
+and generic parameters of the sum. Write `Option.Some[Int64]` for the
+`Some` variant of `Option[Int64]`.
+
+A parameter, return type, or annotation can select the variant type at
+construction. Without that context a constructor infers the sum. A variant
+has the same representation as its sum, including the tag. Passing a variant
+as its sum requires no conversion at runtime. A `mut` parameter requires
+the exact type, since the callee could assign another variant.
+
+A variant union such as `Message.Move | Message.Stop` accepts either
+variant. All members must belong to the same sum with the same type
+arguments. Order and repeated members do not affect the type. A match on
+a union needs to cover only its members. The union shares the sum's layout.
+
+A variant union uses its sum's impl of a trait, as long as no method of
+that impl takes a `mut Self` or returns `Self`. So a union can be compared,
+ordered, hashed, used as a map key, and encoded whenever its sum can. A
+derived `binary.Decodable` or `Deserialize` decodes a union field as its sum
+and rejects any other variant.
+
+An immutable local or read parameter can expose variant fields and methods
+after an `is` test. The other branch excludes the variant when the pattern
+matches every payload of that variant. If one branch returns, the other
+branch's refinement continues after the conditional. An assertion or an
+unconditional `requires` clause can establish the same fact.
+
+At an argument, return, or annotated binding, the expected type can narrow
+a sum to a variant or union. The prover checks membership using the facts
+available at that point, including postconditions. The compiler emits no
+runtime tag check for this conversion. A failed proof reports
+`prover.variant_not_proven` even in a function that uses `Panic`.
+
+```text
+type Message = Move(x: Int64) | Stop | Pause
+
+fn coordinate(move: Message.Move) -> Int64 { move.x }
+
+fn read(message: Message.Move | Message.Stop) -> Int64 {
+  if message is Stop { return 0 }
+  coordinate(message)
+}
+```
+
+In a match arm, `Move as movement` binds the whole variant. A read match
+can borrow the variant even when its fields own storage. Use `match own`
+to move a non-`Plain` payload out of a place. A variant can declare methods,
+implement traits, and enclose its field invariants in braces.
+
+```text
+type Message =
+  | Move(x: Int64, y: Int64)
+  | Stop
+
+fn Message.Move.at_origin(self) -> Bool {
+  self.x == 0 && self.y == 0
+}
+
+fn should_stop(message: Message) -> Bool {
+  match message {
+    Move as movement => movement.at_origin()
+    Stop => true
+  }
+}
+```
 
 Strat has no null. The prelude defines `Option[Value]` (`Some(value)` / `None`)
 and `Result[Value, Error]` (`Ok(value)` / `Err(error)`), whose variants are
@@ -812,15 +946,16 @@ A loop terminates when its measure strictly decreases on each iteration:
 | Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
-| `for` loop over a `core.FiniteCursor` | `remaining()` |
+| `for` loop over a finite `core.Cursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
 | Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
-| Generic loop with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
+| Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
 
 The prover checks recursion by size-change termination. At each recursive
 call it compares the callee's sizes with the caller's sizes on entry.
 Every cycle must strictly decrease some size without letting it grow on
-the rest of the cycle.
+the rest of the cycle. A call in a `proof` block or in the condition of an
+`assert` is a recursive call like a call that runs.
 
 Each function chooses its sizes independently, even in mutual recursion.
 If any `decreases` clauses apply, their measures are the function's only
@@ -829,7 +964,7 @@ sizes. Otherwise the prover infers sizes from the parameters.
 | Function | Sizes | Example |
 |---|---|---|
 | With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
-| With `decreases m when C` and `RunForever unless C` | The measure when `C` holds | `decreases source.remaining() when Source: core.FiniteCursor` |
+| With `decreases m unless RunForever in E` | The measure when `E` excludes `RunForever` | `decreases source.remaining() unless RunForever in Exhaust` |
 | Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
 | Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
 
@@ -860,21 +995,24 @@ fn first_power_of_two_above(limit: UInt64) -> UInt64
   power
 }
 
-fn sum_popped(items: own List[UInt64]) -> UInt64 {
+fn count_popped(items: own List[UInt64]) -> UInt64
+  ensures result == old(items.length())
+{
   var remaining = own items
-  var total: UInt64 = 0
-  while mut remaining.pop() is Some(value)
+  var count: UInt64 = 0
+  while mut remaining.try_pop() is Some(_)
+    invariant count + remaining.length() == old(items.length())
     decreases remaining.length()
   {
-    total = total.saturating_add(value)
+    count += 1
   }
-  total
+  count
 }
 
 test "termination" {
   assert gcd(12, 18) == 6
   assert first_power_of_two_above(5) == 8
-  assert sum_popped([2, 3, 5]) == 10
+  assert count_popped([2, 3, 5]) == 3
 }
 ```
 
@@ -1089,7 +1227,7 @@ fn stamp(message: String) -> String
 
 test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
-  var screen = console.CapturedConsole.new()
+  var screen = console.CapturedConsole.new(input: [])
   let size = provide mut disk, mut screen {
     archive("notes.txt")
   }
@@ -1112,17 +1250,17 @@ fails):
 use standard.files
 
 fn count_lines(name: String) -> Result[UInt64, SystemError]
-  uses FileRead, Handles, RunForever
+  uses FileRead, Handles, Panic, RunForever
 {
   var reader = FileRead.open(files.Path.new(name))?
   var count: UInt64 = 0
   while mut reader.read_line()? is Some(_) {
-    count = count.saturating_add(1)
+    count += 1
   }
   Ok(count)
 }
 
-test "file handle" uses RunForever {
+test "file handle" uses Panic, RunForever {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
   let counted = provide mut disk {
     count_lines("a.txt")
@@ -1138,8 +1276,8 @@ LoadedDie`) or a user-defined `capability`. Capability declarations omit bodies
 and `self`; implementations add `self` or `mut self`. Inside an implementation
 that declares `uses Cap`, calling `Cap.method(...)` delegates to the next outer
 provider (narrowing, like `files.FilesWithin`). Capability methods return once
-and cannot retain views. Only standard capabilities have runtime defaults;
-custom capabilities are provided in `main` or tests.
+and cannot retain views. `main` receives runtime implementations of standard
+capabilities only. A custom capability is provided in `main` or in a test.
 
 ```strat
 capability Inventory {
@@ -1320,7 +1458,7 @@ test "lists" {
   var numbers = [5, 3, 8]
   mut numbers.push(1)
   mut numbers.insert_at(0, item: 9)
-  assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == Some(1)
+  assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
   assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
   assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
   assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
@@ -1392,12 +1530,12 @@ loop that grows a map or set, state the loop's cost in terms of
 ```strat
 use standard.collections
 
-fn count_words(text: String) -> Map[String, UInt64] {
+fn count_words(text: String) -> Map[String, UInt64]
+  uses Panic
+{
   var counts: Map[String, UInt64] = [:]
   for word in text.split_whitespace() {
-    mut counts.update(word.copy(), default: 0, change: fn(count) {
-      count = count.saturating_add(1)
-    })
+    mut counts.update(word.copy(), default: 0, change: fn(count) { count += 1 })
   }
   counts
 }
@@ -1428,7 +1566,7 @@ fn occurrences(items: List[Int64]) -> Map[Int64, UInt64]
   counts
 }
 
-test "maps, sets, and deque" {
+test "maps, sets, and deque" uses Panic {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
   assert occurrences([3, -1, 3]).get(3) == Some(2)
@@ -1490,8 +1628,7 @@ test "generics" {
 ### Traits, `impl`, and coherence
 
 - A `trait` declares required methods and optional *provided* methods (with
-  bodies that an `impl` may override). Only non-overridable provided methods
-  may declare default parameter values.
+  bodies that an `impl` may override).
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
 - **Orphan / coherence rules:** an `impl` must live in the module of the
@@ -1501,6 +1638,14 @@ test "generics" {
   current module, and traits in modules imported with `use` (along with their
   supertraits). Disambiguate colliding names with the trait
   (`Ordered.compare(first, second)`).
+- **Generic evidence.** A generic application uses the same trait scope as
+  a dot call. A type parameter can also supply evidence through its declared
+  bounds. When an implementation requires further bounds, the compiler
+  checks them in the scope of the application. For example, if an
+  implementation of `Ready` for `Box[T]` requires `T: Tagged`, the caller
+  must have evidence for `Tagged` on the element type. Importing the module
+  of `Tagged` only in the file that declares the implementation does not
+  bring the trait into scope at the call.
 
 ```strat
 trait Summary {
@@ -1537,7 +1682,7 @@ test "traits and conditional impl" {
 }
 ```
 
-### Standard traits, `derives`, operators, and associated types
+### Standard traits, `derives`, operators, and output parameters
 
 | Trait | Provides | Implementation |
 |---|---|---|
@@ -1549,13 +1694,24 @@ test "traits and conditional impl" {
 | `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
-| `From[Source]`, `TryFrom[Source]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
-| `core.Add[R]`, `core.Subtract[R]`, `core.Multiply[R]`, `core.Divide[R]`, `core.Remainder[R]`, `core.Negate` | Arithmetic operators (`core.Add` uses `Panic unless add_is_defined`) | Manual |
+| `From[Source]`, `TryFrom[Source, out Error]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
+| `core.Add[R, out Output]`, `core.Subtract[R, out Output]`, `core.Multiply[R, out Output]`, `core.Divide[R, out Output]`, `core.Remainder[R, out Output]`, `core.Negate[out Output]` | Arithmetic operators (`core.Add` uses `Panic unless add_is_defined`) | Manual |
 | `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` ([Chapter 11](#11-advanced-features)) | Manual |
 
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
 manually implemented). `derives` requires every field's type to implement the
 trait.
+
+A derived `Default` gives every field `Default.default()`. A type implements
+`Default` by hand when its default value differs from the default values of
+its fields, as `Config` does in [Chapter 3](#records-and-tuple-types). A
+caller adjusts the default value with `with`, as in
+`Config.default() with (retries: 5)`.
+
+A derived `serialization.Deserialize` reads every field. A missing key of an
+`Option` field reads as `None`, and a missing key of any other field is an
+error. `Default`, `binary.Decodable`, and `Deserialize` construct a value, so
+a type with a `proof` field cannot derive them.
 
 `standard.binary` encodes a record by concatenating its fields in declaration
 order. A sum starts with the zero-based index of its variant. The encoder
@@ -1579,9 +1735,10 @@ sum's invariant uses `match self` over variant patterns (including guards and
 multiple arms per variant). Any other use of `self`, or a decoder that checks
 more than the invariants state, requires an explicit `impl`.
 
-Associated types (`type Output`, `type Key`) are chosen by each `impl`,
-referenced in generic code as `Collection.Key`, and constrained in bounds as
-`core.Cursor[Element = Int64]`.
+Output parameters on a trait (`out Output`, `out Key`, `out capability Uses = {}`)
+are chosen by each `impl`, constrained in bounds directly (`core.Cursor[Int64]`),
+bound inline (`core.Cursor[out Element, out Uses]`), or ignored with `_`
+(`text.Parse[_]`).
 
 ```strat
 use standard.core
@@ -1595,9 +1752,7 @@ type Account(owner: String, balance: Int64)
 type Cents(amount: Int64)
   derives Equal, Hash, Ordered
 
-impl core.Add[Cents] for Cents {
-  type Output = Cents
-
+impl core.Add[Cents, Cents] for Cents {
   fn add_is_defined(self, right: Cents) -> Bool
     ensures result == (Int64.minimum <= self.amount + right.amount && self.amount + right.amount <= Int64.maximum)
     cost time O(1)
@@ -1839,7 +1994,7 @@ fn parity_check() -> fn(Int64) -> Bool {
 }
 
 test "lambdas, capability parameters, and callback contracts" {
-  var screen = console.CapturedConsole.new()
+  var screen = console.CapturedConsole.new(input: [])
   provide mut screen {
     visit_all(["a", "b"], visit: fn(name) { Console.print_line(name) })
   }
@@ -1896,7 +2051,7 @@ fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
 fn produce_and_consume() -> List[Int64]
   uses Tasks, RunForever
 {
-  let channel: tasks.Channel[Int64] = tasks.Channel.new()
+  let channel: tasks.Channel[Int64] = tasks.Channel.new(capacity: 0)
   concurrent {
     {
       for number in 1..=3 {
@@ -1977,9 +2132,7 @@ use standard.core
 type BoundedCounter(value: UInt64, limit: UInt64)
   invariant self.value <= self.limit
 
-impl core.Model for BoundedCounter {
-  type Value = Integer
-
+impl core.Model[Integer] for BoundedCounter {
   proof fn model(self) -> Integer
     ensures result == self.value
   {
@@ -2027,6 +2180,12 @@ clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
 `potential(value)`, and `time(callback)`.
+
+`O(log(n))` is not `O(1)`. The prover does not bound `log(n)` by the width of
+the type of `n`, so a binary search of a list does not prove `cost time O(1)`.
+When the width is the intended constant, as for the digits of a machine
+integer, state it in a `proof` block:
+`assert log(value) <= log(18446744073709551615)`.
 
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
@@ -2085,20 +2244,19 @@ fn Reader.skip_digits(mut self)
 }
 
 fn count_cells(rows: List[List[Int64]]) -> UInt64
+  uses Panic
   cost time O(rows.length() + rows.model().sum(fn(cells) { cells.length() }))
 {
   var count: UInt64 = 0
   for row in rows
     cost time O(visited.length() + visited.sum(fn(cells) { cells.length() }))
   {
-    for _ in row {
-      count = count.saturating_add(1)
-    }
+    count += row.length()
   }
   count
 }
 
-test "cost bounds" {
+test "cost bounds" uses Panic {
   assert halvings(0) == 0 && halvings(12) == 4
   assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
   var reader = Reader(text: "12ab", position: 0)
@@ -2122,7 +2280,7 @@ test "cost bounds" {
   runtime values). Subsequent `proof` blocks and loop invariants in the same
   scope can read them. Runtime code cannot.
 - **`proof` fields**: erased fields on records and sum-type variants (for
-  example `type Counter(value: Int64, proof steps: Integer = 0)`). They occupy
+  example `type Counter(value: Int64, proof steps: Integer)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
   `Ordered`, `Serialize`, and `Encodable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
@@ -2134,7 +2292,7 @@ test "cost bounds" {
   functions).
 
 ```strat
-type TrackedCount(value: UInt64, proof steps: Integer = 0)
+type TrackedCount(value: UInt64, proof steps: Integer)
   invariant steps == value
   derives Equal, Hash
 
@@ -2149,9 +2307,8 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
     invariant count.steps == start + added
     decreases limit - count.value
   {
-    count.value += 1
+    count = TrackedCount(value: count.value + 1, steps: count.steps + 1)
     proof {
-      count.steps += 1
       added += 1
     }
   }
@@ -2196,9 +2353,10 @@ fn count_bits(nibble: UInt64) -> UInt64 {
   var value = nibble
   var bits: UInt64 = 0
   while value > 0
+    invariant bits + value <= nibble
     decreases value
   {
-    bits = bits.saturating_add(value & 1)
+    bits += low_bit(value)
     value = value >> 1
   }
   bits
@@ -2249,7 +2407,7 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 
 | Diagnostic | Remedy |
 |---|---|
-| `"may not hold"` / `"may overflow"` (no solver limit) | Missing fact: add `requires`, an `if`, checked/saturating arithmetic, a callee `ensures`, or a loop `invariant` |
+| `"may not hold"` / `"may overflow"` (no solver limit) | Missing fact: add `requires`, an `if`, `checked_*` arithmetic, a callee `ensures`, a loop `invariant`, or `uses Panic unless` the bound |
 | `"This fails every time the code reaches it"` | Path assumptions refute the goal; fix the code or prove the path unreachable |
 | `"The solver reached its step limit"` | Split reasoning with intermediate `assert`s in a `proof` block or a `theorem` |
 | `ensures` fails at a `return` / `requires` fails at a call | Inspect the note pointing to the failing clause and strengthen the missing path fact |
@@ -2259,18 +2417,19 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 
 ### Cursors
 
-A *cursor* yields owned values one at a time via `core.Cursor` (`type Element`,
-associated capability set `capability Uses`, `fn next(mut self) ->
-Option[Self.Element] uses Self.Uses`). Implementing `core.FiniteCursor`
-(`remaining()`) proves that `for` loops and provided terminal methods terminate without
-`RunForever`.
+A *cursor* yields owned values one at a time via `core.Cursor[out Element,
+out capability Uses = {}, out capability Exhaust = {}]` (`fn next(mut self) ->
+Option[Element] uses Uses`). By default `Exhaust` is `{}`, so the cursor is
+finite and implements `proof fn remaining(self) -> Integer` so `for` loops and
+terminal methods terminate without `RunForever`. An unbounded cursor sets
+`Exhaust = {RunForever}` and inherits the default `remaining()`.
 
-- Provided methods: `to_list`, `count`, `last`, `fold`, `find` (declare
-  `uses Self.Uses, RunForever unless Self: core.FiniteCursor`) and chainable
-  adapters `skip`, `take`, `step_by`, `chain`, `zip`, `enumerate`, `peekable`.
-  `take` is always a `core.FiniteCursor`; `skip`, `step_by`, `enumerate`, and `zip`
-  preserve finiteness (`zip` from its first cursor); `chain` and `peekable`
-  yield plain `core.Cursor`.
+- Provided methods: `to_list`, `count`, `last`, `fold`, `find`, `any`, `all`
+  (declare `uses Uses, Exhaust`) and chainable adapters `skip`, `take`,
+  `step_by`, `chain`, `zip`, `enumerate`, `peekable`. `take` always sets
+  `Exhaust = {}`; `skip`, `step_by`, `enumerate`, and `peekable` forward
+  `Exhaust`; `zip` forwards its first cursor's `Exhaust`; `chain` combines both
+  cursors' `Exhaust`.
 - `core.IntoCursor` (`items.cursor()`) yields an owning finite cursor used by
   `for item in own items`.
 
@@ -2279,8 +2438,12 @@ use standard.core
 
 type Countdown(left: UInt64)
 
-impl core.Cursor for Countdown {
-  type Element = UInt64
+impl core.Cursor[UInt64] for Countdown {
+  proof fn remaining(self) -> Integer
+    ensures result == self.left
+  {
+    self.left
+  }
 
   fn next(mut self) -> Option[UInt64]
     ensures (result is Some(_)) ==> self.left < old(self.left)
@@ -2290,14 +2453,6 @@ impl core.Cursor for Countdown {
     }
     self.left -= 1
     Some(self.left)
-  }
-}
-
-impl core.FiniteCursor for Countdown {
-  fn remaining(self) -> UInt64
-    ensures result == self.left
-  {
-    self.left
   }
 }
 
@@ -2328,10 +2483,7 @@ use standard.core
 
 type Board(cells: List[Bool])
 
-impl core.Index for Board {
-  type Key = UInt64
-  type Output = Bool
-
+impl core.Index[UInt64, Bool] for Board {
   fn contains_key(self, key: UInt64) -> Bool
     ensures result == (key < self.cells.length())
     cost time O(1)
@@ -2346,9 +2498,7 @@ impl core.Index for Board {
   }
 }
 
-impl core.Iterable for Board {
-  type Element = Bool
-
+impl core.Iterable[Bool] for Board {
   fn count(self) -> UInt64
     ensures result == self.cells.length()
   {
@@ -2409,8 +2559,8 @@ compile time and constructs a `Tag` value (and can be used in constants).
 Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
 `time.Layout`, `Character`, and `UInt8`. Define custom tags by implementing
-`text.FromTemplate` (`is_valid_template`, `type Interpolation`,
-`from_template`; see `strat-show text.FromTemplate`).
+`text.FromTemplate[out Interpolation]` (`is_valid_template`, `from_template`;
+see `strat-show text.FromTemplate`).
 
 ```strat
 use standard.html
@@ -2530,7 +2680,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `collections` | `Deque`, `Heap`, `SortedMap`, `SortedSet`, `BitSet`, `LruCache` |
 | `compression` | Data compression/decompression |
 | `console` | `CapturedConsole`, terminal styles, secret input |
-| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `FiniteCursor`, `IntoCursor`, `Model`, and the arithmetic traits |
+| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `IntoCursor`, `Model`, and the arithmetic traits |
 | `cron` | Cron schedule parsing and execution |
 | `cryptography` | Hashing, MACs, ciphers, signatures, key agreement |
 | `csv` | CSV reader/writer |

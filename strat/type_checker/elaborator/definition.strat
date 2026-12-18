@@ -1,0 +1,286 @@
+use support.language
+use support.source
+use syntax
+use syntax.walk
+use type_checker.interface
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+public opaque type Definition(scope: Scope, kind: DefinitionKind)
+
+public type Preparation(
+  definition: Definition,
+  evidence: interface.EvidenceInputs,
+  diagnostics: List[interface_diagnostics.InterfaceDiagnostic],
+)
+
+internal type Scope(
+  declaration: view names.Declaration,
+  lookup: view interface.LookupScope,
+  bounds: view interface.Bounds,
+  self_type: Option[types.Type],
+  resolved: view resolve.Resolved,
+  body: Body,
+  source: DefinitionSource,
+  is_proof_definition: Bool,
+  enclosing_uses: types.CapabilitySet,
+)
+
+internal type DefinitionSource(
+  origin: source.NodeId,
+  file: view source.Source,
+  positions: view source.Positions,
+)
+
+internal type DefinitionKind =
+  | Callable(signature: Signature, body: Option[view syntax.Node[syntax.Block]], is_transparent: Bool)
+  | Constant(type: view types.Type, value: view syntax.Node[syntax.Expression])
+  | Type(type_interface: view types.TypeInterface, clauses: view List[syntax.Node[syntax.TypeClause]])
+  | Trait(laws: List[Law])
+  | LawProof(parameters: List[types.LawParameter], body: view syntax.Node[syntax.Block])
+  | Test(body: view syntax.Node[syntax.Block])
+  | TestProvide(runner: ParameterBinding, body: view syntax.Node[syntax.Block])
+  | Empty
+
+internal type Signature(
+  receiver: Option[types.FunctionParameter],
+  parameters: List[Parameter],
+  output: view types.Type,
+  clauses: List[Clause],
+)
+
+internal type Parameter(binding: ParameterBinding, contract: Option[CallbackContract])
+
+internal type CallbackContract(
+  parameters: List[Option[ParameterBinding]],
+  output: types.Type,
+  conditions: List[Condition],
+)
+
+internal type ParameterBinding(origin: source.NodeId, name: view String, mode: language.Mode, type: types.Type)
+
+internal type Condition =
+  | Requires(value: view syntax.Node[syntax.Expression])
+  | Ensures(value: view syntax.Node[syntax.Expression])
+
+internal type Clause =
+  | ConditionalUse(capability: view types.Capability, conditions: view List[syntax.Node[syntax.Expression]])
+  | Requires(value: view syntax.Node[syntax.Expression], exclusions: List[types.CapabilityExclusion])
+  | Ensures(value: view syntax.Node[syntax.Expression], exclusions: List[types.CapabilityExclusion])
+  | Decreases(measures: view List[syntax.Node[syntax.Expression]], exclusions: List[types.CapabilityExclusion])
+  | Cost(origin: source.NodeId, cost: view syntax.CostClause, exclusions: List[types.CapabilityExclusion], operands: List[ElaboratedCostOperand])
+
+internal type Law(
+  origin: source.NodeId,
+  name: view String,
+  parameters: List[ParameterBinding],
+  preconditions: view List[syntax.Node[syntax.Expression]],
+  body: view syntax.Node[syntax.Block],
+)
+
+internal fn Definition.parts(own self) -> (Scope, DefinitionKind) {
+  (own self.scope, own self.kind)
+}
+
+internal fn Scope.is_test(self) -> Bool {
+  self.declaration.kind is Test | TestProvide
+}
+
+fn callback_contract(
+  written: syntax.Node[syntax.Parameter],
+  parameter_type: types.Type,
+) -> CallbackContract
+  uses Panic
+  views written
+{
+  let NamedParameter(type: (syntax: FunctionType(callback), ..), ..) = written.syntax else { Panic.crash("expected a callback parameter") }
+  var conditions: List[Condition] = []
+  for clause in callback.clauses {
+    match clause.syntax {
+      Requires(value, ..) => mut conditions.push(Condition.Requires(value))
+      Ensures(value, ..) => mut conditions.push(Condition.Ensures(value))
+      _ => {}
+    }
+  }
+  let stripped = types.strip_view(parameter_type)
+  let Function(signature) = stripped else {
+    Panic.crash("a callback contract requires a function type")
+  }
+  var parameters: List[Option[ParameterBinding]] = []
+  for index, parameter in callback.parameters.enumerate() {
+    let info = signature.parameters[index]
+    let binding = match parameter.name {
+      Some(name) => Some(ParameterBinding(origin: name.id, name: name.syntax.text, mode: info.mode, type: info.type.copy()))
+      None => None
+    }
+    mut parameters.push(own binding)
+  }
+  CallbackContract(own parameters, output: signature.return_type.copy(), own conditions)
+}
+
+fn elaborate_body_signature(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  id: names.DefinitionId,
+  parameters: List[syntax.Node[syntax.Parameter]],
+  clauses: List[syntax.Node[syntax.Clause]],
+  visitor: mut BodyElaborator,
+) -> Signature
+  uses Panic, RunForever
+  views table, parameters, clauses
+{
+  let signature = interface.read_signature(table, id)
+  let receiver = match signature.receiver {
+    Some(info) => Some(types.FunctionParameter(mode: info.mode, type: interface.normalize(table, bounds, info.type)))
+    None => None
+  }
+  let declared = table.read_elaborated(id)
+  let Signature(parameters: sources, ..) = declared.source else { Panic.crash("expected a signature source") }
+  var bindings: List[Parameter] = []
+  for parameter, site in signature.parameters.zip(sources) {
+    let binding = ParameterBinding(
+      origin: site.name,
+      name: parameter.name,
+      mode: parameter.mode,
+      type: interface.normalize(table, bounds, parameter.type),
+    )
+    let contract = match site.callback_index {
+      Some(index) => Some(callback_contract(parameters[index], binding.type))
+      None => None
+    }
+    mut bindings.push(Parameter(own binding, own contract))
+  }
+  let contract = mut visitor.elaborate_contract(clauses, declared.written_capabilities)
+  Signature(own receiver, parameters: own bindings, output: signature.output, clauses: own contract)
+}
+
+fn elaborate_laws(members: List[syntax.Node[syntax.TraitMember]], laws: List[types.TraitLaw]) -> List[Law]
+  uses Panic
+  views members, laws
+{
+  var prepared: List[Law] = []
+  for member in members {
+    if member.syntax is Law(name, parameters, requires: preconditions, body) {
+      let law = laws[prepared.length()]
+      var bindings: List[ParameterBinding] = []
+      for parameter, info in parameters.zip(law.parameters) {
+        let NamedParameter(name: binder, mode, ..) = parameter.syntax else {
+          Panic.crash("a law requires named parameters")
+        }
+        mut bindings.push(ParameterBinding(origin: binder.id, name: binder.syntax.text, mode: interface.elaborate_mode(mode), type: info.type.copy()))
+      }
+      mut prepared.push(Law(origin: member.id, name: name.syntax.text, parameters: own bindings, preconditions, body))
+    }
+  }
+  own prepared
+}
+
+fn elaborate_definition_kind(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  id: names.DefinitionId,
+  written: syntax.Definition,
+  visitor: mut BodyElaborator,
+) -> DefinitionKind
+  uses Panic, RunForever
+  views table, written
+{
+  match written {
+    Function(definition: (signature, ..), ..) | MethodDeclaration(signature) => {
+      let block: Option[view syntax.Node[syntax.Block]] = match written {
+        Function(definition, ..) => Some(definition.body)
+        _ => None
+      }
+      DefinitionKind.Callable(
+        signature: elaborate_body_signature(table, bounds, id, signature.parameters, signature.clauses, mut visitor),
+        body: block,
+        is_transparent: signature.is_transparent,
+      )
+    }
+    Theorem(parameters, clauses, body, ..) => DefinitionKind.Callable(
+      signature: elaborate_body_signature(table, bounds, id, parameters, clauses, mut visitor),
+      body: Some(body),
+      is_transparent: false,
+    )
+    TypeDefinition(clauses, ..) => DefinitionKind.Type(type_interface: interface.read_type_interface(table, id), clauses)
+    Trait(members, ..) => DefinitionKind.Trait(laws: elaborate_laws(members, interface.read_trait_interface(table, id).laws))
+    LawProof(body, ..) => {
+      let LawProofInterface(trait: reference, law: name, for_type, ..) = table.read_interface(id) else {
+        Panic.crash("missing law proof interface")
+      }
+      let trait_interface = interface.read_trait_interface(table, reference.trait_definition)
+      let substitution = types.make_trait_substitution(trait_interface.trait_generics, for_type, reference)
+      for law in trait_interface.laws {
+        if law.name == name {
+          let parameters = law.parameters.map(fn(parameter) {
+            types.LawParameter(
+              name: parameter.name.copy(),
+              type: interface.normalize(table, bounds, types.substitute(substitution, parameter.type)),
+            )
+          })
+          return DefinitionKind.LawProof(own parameters, body)
+        }
+      }
+      Panic.crash("missing declared law")
+    }
+    Constant(value, ..) => DefinitionKind.Constant(type: interface.find_constant_type(table, id).expect("missing constant type"), value)
+    Test(body, ..) => DefinitionKind.Test(body)
+    TestProvide(runner, body, ..) => {
+      let parameter = interface.read_signature(table, id).parameters[0]
+      DefinitionKind.TestProvide(runner: ParameterBinding(origin: runner.id, name: runner.syntax.text, mode: parameter.mode, type: parameter.type.copy()), body)
+    }
+    Impl(..) | CapabilityImpl(..) | Capability(..) => DefinitionKind.Empty
+  }
+}
+
+public fn prepare(
+  table: interface.InterfaceTable,
+  files: names.FileTable,
+  declarations: names.DeclarationTable,
+  members: names.MemberTable,
+  resolutions: resolve.ResolutionTable,
+  declaration: names.Declaration,
+  lookup: interface.LookupScope,
+) -> Result[Preparation, List[interface_diagnostics.InterfaceDiagnostic]]
+  uses Panic, RunForever
+  views table, files, resolutions, declaration, lookup
+{
+  let id = declaration.id
+  let written = files.read_definition(id)
+  let resolved = resolutions.read_resolved(id)
+  let scope = table.read_scope(id)
+  let bounds = table.effective_bounds(id)
+  var visitor = BodyElaborator(
+    table,
+    declaration_table: declarations,
+    resolved,
+    scope: TypeScope(owner: id, self_type: scope.self_type.copy()),
+    output: empty_output(),
+    body: Body(written_types: [:], loop_clauses: [:]),
+  )
+  let kind = elaborate_definition_kind(table, bounds, id, written.syntax, mut visitor)
+  walk.walk_definition(mut visitor, written)
+  if !visitor.output.diagnostics.is_empty() {
+    return Err(own visitor.output.diagnostics)
+  }
+  var evidence = interface.EvidenceInputs.default()
+  let diagnostics = interface.check_body_applications(
+    lookup, mut evidence, table, declarations, members, declaration, bounds, applications: visitor.output.applications,
+  )
+  let enclosing_uses = match interface.find_signature(table, id) {
+    Some(signature) => signature.uses.copy()
+    None => types.no_capabilities()
+  }
+  let definition = Definition(
+    scope: Scope(
+      declaration, lookup, bounds, self_type: scope.self_type.copy(), resolved, body: own visitor.body,
+      source: DefinitionSource(origin: written.id, file: files.read_file(declaration.file).file_source, positions: files.read_positions(id)),
+      is_proof_definition: interface.is_specification(table.read_interface(id)),
+      own enclosing_uses,
+    ),
+    own kind,
+  )
+  Ok(Preparation(own definition, own evidence, own diagnostics))
+}

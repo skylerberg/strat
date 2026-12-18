@@ -23,13 +23,14 @@ them needs a case to erase one.
 
 ```text
 public type GhostProgram(
-  ghosts: List[GhostDeclaration] = [],
-  ghost_functions: List[GhostFunction] = [],
-  at_body_start: List[GhostAction] = [],
-  at_body_end: List[GhostAction] = [],
-  actions: Map[mir.ProgramPoint, List[GhostAction]] = [:],
-  loop_invariants: Map[UInt64, List[GhostInvariant]] = [:],
+  ghosts: List[GhostDeclaration],
+  ghost_functions: List[GhostFunction],
+  at_body_start: List[GhostAction],
+  at_body_end: List[GhostAction],
+  actions: Map[mir.ProgramPoint, List[GhostAction]],
+  loop_invariants: Map[UInt64, List[GhostInvariant]],
 )
+  derives Default
 ```
 
 | Field or program point | Where the prover runs it |
@@ -129,7 +130,7 @@ description by `check`.
 
 ## Tests
 
-There is no producer yet, so the probes in `probes/ghost.tests.strat`
+There is no producer yet, so the tests in `pipeline/ghost_state.tests.strat`
 build a `GhostProgram` from the checked core body, keyed by the ids of its
 statements and expressions, and pass it to `pipeline.prove_prepared`.
 

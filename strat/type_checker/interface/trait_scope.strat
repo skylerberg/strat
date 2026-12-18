@@ -1,0 +1,336 @@
+use support.language
+use support.path
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+public type LookupScope(
+  module_path: path.ModulePath,
+  visible_packages: Set[path.Package],
+  imported_modules: Set[path.ModulePath],
+)
+
+internal type TraitVisibility =
+  | VisibleTrait
+  | ImportedTrait(module_path: path.ModulePath)
+  | HiddenTrait(visibility: language.HiddenVisibility)
+
+public fn LookupScope.of_file(
+  package_graph: names.PackageGraph,
+  file: names.ProgramFile,
+  include_tests: Bool,
+) -> LookupScope
+{
+  let module_path = file.file_path.module_path
+  let packages = names.list_visible_packages(package_graph, module_path.package)
+  var visible_packages: Set[path.Package] = Set.with_capacity(packages.length())
+  for package in own packages {
+    if include_tests || !package_graph.is_test_dependency(module_path.package, package) {
+      mut visible_packages.insert(own package)
+    }
+  }
+  var imported_modules: Set[path.ModulePath] = Set.with_capacity(file.imports.length())
+  for import_entry in file.imports {
+    if visible_packages.contains(import_entry.module_path.package) {
+      mut imported_modules.insert(import_entry.module_path.copy())
+    }
+  }
+  LookupScope(
+    module_path: module_path.copy(),
+    own visible_packages,
+    own imported_modules,
+  )
+}
+
+fn classify_trait_visibility(module_path: path.ModulePath, trait_scope: TraitScope) -> TraitVisibility {
+  match names.find_hidden_visibility(module_path, trait_scope.module_path, trait_scope.visibility) {
+    None => TraitVisibility.VisibleTrait
+    Some(hidden) => TraitVisibility.HiddenTrait(visibility: hidden)
+  }
+}
+
+fn LookupScope.direct_impl_visibility(
+  self,
+  table: InterfaceTable,
+  impl_definition: names.DefinitionId,
+  trait_definition: names.DefinitionId,
+) -> Option[TraitVisibility]
+{
+  if resolve.is_prelude_trait(trait_definition) {
+    return Some(TraitVisibility.VisibleTrait)
+  }
+  let Some(trait_scope) = table.find_trait_scope(trait_definition) else {
+    return None
+  }
+  if !trait_scope.is_duplicate && trait_scope.module_path == self.module_path {
+    return Some(TraitVisibility.VisibleTrait)
+  }
+  if find_impl_interface(table, impl_definition) is Some(impl_interface) && impl_interface.is_home {
+    return Some(classify_trait_visibility(self.module_path, trait_scope))
+  }
+  if trait_scope.is_duplicate || !self.imported_modules.contains(trait_scope.module_path) {
+    return None
+  }
+  match classify_trait_visibility(self.module_path, trait_scope) {
+    VisibleTrait => Some(TraitVisibility.ImportedTrait(module_path: trait_scope.module_path.copy()))
+    hidden => Some(own hidden)
+  }
+}
+
+fn LookupScope.direct_trait_visibility(
+  self,
+  table: InterfaceTable,
+  receiver_head: Option[names.DefinitionId],
+  trait_definition: names.DefinitionId,
+) -> Option[TraitVisibility]
+{
+  if resolve.is_prelude_trait(trait_definition) {
+    return Some(TraitVisibility.VisibleTrait)
+  }
+  let Some(trait_scope) = table.find_trait_scope(trait_definition) else {
+    return None
+  }
+  if !trait_scope.is_duplicate && trait_scope.module_path == self.module_path {
+    return Some(TraitVisibility.VisibleTrait)
+  }
+  if receiver_head is Some(type_definition)
+    && table.list_impls_of_trait(type_definition, trait_definition).any(fn(indexed) {
+      self.visible_packages.contains(indexed.package)
+        && find_impl_interface(table, indexed.impl_definition) is Some(impl_interface)
+        && impl_interface.is_home
+    })
+  {
+    return Some(classify_trait_visibility(self.module_path, trait_scope))
+  }
+  if trait_scope.is_duplicate || !self.imported_modules.contains(trait_scope.module_path) {
+    return None
+  }
+  match classify_trait_visibility(self.module_path, trait_scope) {
+    VisibleTrait => Some(TraitVisibility.ImportedTrait(module_path: trait_scope.module_path.copy()))
+    hidden => Some(own hidden)
+  }
+}
+
+
+public type EvidenceInputs(
+  imports: Set[path.ModulePath],
+  implementations: Set[names.DefinitionId],
+  lookups: Set[names.DefinitionId],
+)
+  derives Default
+
+internal fn EvidenceInputs.include_lookups(mut self, inputs: EvidenceInputs) {
+  for key in inputs.lookups {
+    mut self.lookups.insert(key)
+  }
+}
+
+public fn EvidenceInputs.include(mut self, inputs: own EvidenceInputs) {
+  mut self.include_lookups(inputs)
+  for module in own inputs.imports {
+    mut self.imports.insert(own module)
+  }
+  for id in own inputs.implementations {
+    mut self.implementations.insert(id)
+  }
+}
+
+fn LookupScope.subtrait_reaches(
+  self,
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  trait_definition: names.DefinitionId,
+  evidence_inputs: mut EvidenceInputs,
+  excluded_impl: Option[names.DefinitionId],
+  in_progress_forwards: List[names.DefinitionId],
+) -> Option[TraitVisibility]
+  uses Panic, RunForever
+{
+  let Some(trait_scope) = table.find_trait_scope(trait_definition) else {
+    return None
+  }
+  for subtrait in table.list_subtraits(trait_definition) {
+    let subtrait_reference = make_open_trait_reference(table, subtrait)
+    var candidate_inputs = EvidenceInputs.default()
+    if find_evidence_tracking_forwards(
+      table,
+      bounds,
+      type_value: subject,
+      scope_subject: subject,
+      wanted: subtrait_reference,
+      checks_conditions: true,
+      scope: EvidenceScope.DirectScoped(lookup: self),
+      evidence_inputs: mut candidate_inputs,
+      excluded_impl,
+      in_progress_forwards: in_progress_forwards,
+    ) is Some(_) {
+      mut evidence_inputs.include(own candidate_inputs)
+      return Some(classify_trait_visibility(self.module_path, trait_scope))
+    }
+    mut evidence_inputs.include_lookups(candidate_inputs)
+  }
+  None
+}
+
+internal fn LookupScope.accepts_impl(
+  self,
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  impl_definition: names.DefinitionId,
+  trait_definition: names.DefinitionId,
+  allows_subtrait_visibility: Bool,
+  evidence_inputs: mut EvidenceInputs,
+  excluded_impl: Option[names.DefinitionId],
+  in_progress_forwards: List[names.DefinitionId],
+) -> Bool
+  uses Panic, RunForever
+{
+  match self.direct_impl_visibility(table, impl_definition, trait_definition) {
+    Some(VisibleTrait) => true
+    Some(ImportedTrait(module_path)) => {
+      mut evidence_inputs.imports.insert(own module_path)
+      true
+    }
+    Some(HiddenTrait(_)) => false
+    None => if allows_subtrait_visibility {
+      self.subtrait_reaches(table, bounds, subject, trait_definition, mut evidence_inputs, excluded_impl, in_progress_forwards) is Some(VisibleTrait)
+    } else {
+      false
+    }
+  }
+}
+
+internal fn LookupScope.find_method_trait_visibility(
+  self,
+  inputs: mut EvidenceInputs,
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  trait_definition: names.DefinitionId,
+) -> Option[TraitVisibility]
+  uses Panic, RunForever
+{
+  let head = find_head(types.strip_view(subject))
+  if self.direct_trait_visibility(table, head, trait_definition) is Some(direct) {
+    return Some(own direct)
+  }
+  var ignored_inputs = EvidenceInputs.default()
+  let visibility = self.subtrait_reaches(table, bounds, subject, trait_definition, mut ignored_inputs, excluded_impl: None, in_progress_forwards: [])
+  mut inputs.include_lookups(ignored_inputs)
+  own visibility
+}
+
+fn LookupScope.find_unimported_in_evidence(
+  self,
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  wanted: types.TraitReference,
+  evidence: types.Evidence,
+  excluded_impl: Option[names.DefinitionId],
+) -> Option[path.ModulePath]
+  uses Panic, RunForever
+{
+  match evidence {
+    Impl(impl: impl_definition, substitution) | Forwarded(impl: impl_definition, substitution) => {
+      var ignored_inputs = EvidenceInputs.default()
+      if !self.accepts_impl(
+        table,
+        bounds,
+        subject,
+        impl_definition,
+        wanted.trait_definition,
+        allows_subtrait_visibility: true,
+        evidence_inputs: mut ignored_inputs,
+        excluded_impl,
+        in_progress_forwards: [],
+      ) {
+        if table.find_trait_scope(wanted.trait_definition) is Some(trait_scope)
+          && !trait_scope.is_duplicate
+          && self.visible_packages.contains(trait_scope.module_path.package)
+          && names.find_hidden_visibility(self.module_path, trait_scope.module_path, trait_scope.visibility) is None
+        {
+          return Some(trait_scope.module_path.copy())
+        }
+        return None
+      }
+      if find_impl_interface(table, impl_definition) is Some(impl_interface) {
+        for required in list_required_bounds_of_parameters(impl_interface.impl_generics, substitution) {
+          var nested_inputs = EvidenceInputs.default()
+          if find_evidence_in_scope(
+            scope: EvidenceScope.Scoped(lookup: self),
+            evidence_inputs: mut nested_inputs,
+            table,
+            bounds,
+            type_value: required.condition.subject,
+            wanted: required.condition.bound,
+            checks_conditions: true,
+            excluded_impl,
+          ) is None {
+            return self.find_missing_trait_import_excluding(table, bounds, required.condition.subject, required.condition.bound, excluded_impl)
+          }
+        }
+      }
+      None
+    }
+    DerivedForTuple(elements, ..) => {
+      for element in elements {
+        var element_inputs = EvidenceInputs.default()
+        if find_evidence_in_scope(
+          scope: EvidenceScope.Scoped(lookup: self),
+          evidence_inputs: mut element_inputs,
+          table,
+          bounds,
+          type_value: element,
+          wanted,
+          checks_conditions: true,
+          excluded_impl,
+        ) is None {
+          return self.find_missing_trait_import_excluding(table, bounds, element, wanted, excluded_impl)
+        }
+      }
+      None
+    }
+    Bound => None
+  }
+}
+
+internal fn LookupScope.find_missing_trait_import(
+  self,
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  wanted: types.TraitReference,
+) -> Option[path.ModulePath]
+  uses Panic, RunForever
+{
+  self.find_missing_trait_import_excluding(table, bounds, subject, wanted, excluded_impl: None)
+}
+
+internal fn LookupScope.find_missing_trait_import_excluding(
+  self,
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  wanted: types.TraitReference,
+  excluded_impl: Option[names.DefinitionId],
+) -> Option[path.ModulePath]
+  uses Panic, RunForever
+{
+  var ignored_inputs = EvidenceInputs.default()
+  match find_evidence_in_scope(
+    scope: EvidenceScope.InPackages(packages: self.visible_packages),
+    evidence_inputs: mut ignored_inputs,
+    table,
+    bounds,
+    type_value: subject,
+    wanted,
+    checks_conditions: true,
+    excluded_impl: None,
+  ) {
+    Some(Evidence(evidence)) => self.find_unimported_in_evidence(table, bounds, subject, wanted, evidence, excluded_impl)
+    _ => None
+  }
+}

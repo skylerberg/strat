@@ -1,0 +1,209 @@
+use standard.capabilities
+use standard.intrinsic
+
+let running: UInt64 = 0
+let parking: UInt64 = 1
+let parked_state: UInt64 = 2
+
+fn load(address: UInt64) -> UInt64
+  uses capabilities.System
+{
+  intrinsic.runtime_atomic_load(address)
+}
+
+fn store(address: UInt64, value: UInt64)
+  uses capabilities.System
+{
+  let _ = intrinsic.runtime_atomic_exchange(address, desired: value)
+}
+
+fn acquire(mutex: UInt64)
+  uses capabilities.System
+{
+  if intrinsic.runtime_pthread_mutex_lock(mutex) != 0 { intrinsic.crash("cannot lock scheduler mutex") }
+}
+
+fn release(mutex: UInt64)
+  uses capabilities.System
+{
+  if intrinsic.runtime_pthread_mutex_unlock(mutex) != 0 { intrinsic.crash("cannot unlock scheduler mutex") }
+}
+
+fn signal_worker(condition: UInt64)
+  uses capabilities.System
+{
+  if intrinsic.runtime_pthread_cond_signal(condition) != 0 { intrinsic.crash("cannot signal scheduler condition") }
+}
+
+fn sleep_until_signalled(condition: UInt64, mutex: UInt64)
+  uses capabilities.System
+{
+  if intrinsic.runtime_pthread_cond_wait(condition, mutex: mutex) != 0 { intrinsic.crash("cannot wait on scheduler condition") }
+}
+
+fn increment(address: UInt64)
+  uses capabilities.System
+{
+  let count = load(address)
+  if count == 18446744073709551615 { intrinsic.crash("worker count overflow") }
+  store(address, count + 1)
+}
+
+fn decrement(address: UInt64)
+  uses capabilities.System
+{
+  let count = load(address)
+  if count == 0 { intrinsic.crash("worker count underflow") }
+  store(address, count - 1)
+}
+
+internal fn start_pool()
+  uses capabilities.System
+{
+  let requested = intrinsic.runtime_worker_limit()
+  let mutex = intrinsic.runtime_pool_lock()
+  acquire(mutex)
+  for index in 1..256 {
+    if index >= requested || intrinsic.runtime_start_worker() == 0 { break }
+    increment(intrinsic.runtime_pool_workers())
+    increment(intrinsic.runtime_active())
+    increment(intrinsic.runtime_threads())
+  }
+  release(mutex)
+}
+
+fn parallelism() -> UInt64
+  uses capabilities.System
+{
+  let workers = load(intrinsic.runtime_pool_workers())
+  let blocked = load(intrinsic.runtime_blocked())
+  if workers > 256 || blocked > 512 { intrinsic.crash("invalid worker counts") }
+  workers + blocked
+}
+
+fn supply_worker()
+  uses capabilities.System
+{
+  let active = load(intrinsic.runtime_active())
+  if load(intrinsic.runtime_first()) == 0 || active >= parallelism() { return }
+  let threads = load(intrinsic.runtime_threads())
+  let workers = load(intrinsic.runtime_pool_workers())
+  if workers > 256 { intrinsic.crash("invalid worker limit") }
+  if active < threads {
+    signal_worker(intrinsic.runtime_pool_wake())
+  } else if threads < workers + 256 {
+    if intrinsic.runtime_start_worker() != 0 {
+      increment(intrinsic.runtime_threads())
+      increment(intrinsic.runtime_active())
+    } else if threads == 1 {
+      intrinsic.crash("cannot start a spare worker")
+    }
+  }
+}
+
+fn enqueue(task: UInt64)
+  uses capabilities.System
+{
+  let mutex = intrinsic.runtime_pool_lock()
+  acquire(mutex)
+  store(intrinsic.runtime_task_next(task), 0)
+  let last = load(intrinsic.runtime_last())
+  if last == 0 {
+    store(intrinsic.runtime_first(), task)
+  } else {
+    store(intrinsic.runtime_task_next(last), task)
+  }
+  store(intrinsic.runtime_last(), task)
+  store(intrinsic.runtime_runnable(), 1)
+  supply_worker()
+  release(mutex)
+  rouse_monitor()
+}
+
+fn take_task() -> UInt64
+  uses capabilities.System
+{
+  if load(intrinsic.runtime_runnable()) == 0 { return 0 }
+  let mutex = intrinsic.runtime_pool_lock()
+  acquire(mutex)
+  var task: UInt64 = 0
+  if load(intrinsic.runtime_active()) <= parallelism() {
+    task = load(intrinsic.runtime_first())
+    if task != 0 {
+      let next = load(intrinsic.runtime_task_next(task))
+      store(intrinsic.runtime_first(), next)
+      if next == 0 {
+        store(intrinsic.runtime_last(), 0)
+        store(intrinsic.runtime_runnable(), 0)
+      }
+      supply_worker()
+    }
+  }
+  release(mutex)
+  task
+}
+
+fn wait_for_work(done: UInt64)
+  uses capabilities.System, RunForever
+{
+  let mutex = intrinsic.runtime_pool_lock()
+  acquire(mutex)
+  decrement(intrinsic.runtime_active())
+  while (done == 0 || load(done) == 0)
+    && (load(intrinsic.runtime_first()) == 0 || load(intrinsic.runtime_active()) >= parallelism()) {
+    sleep_until_signalled(intrinsic.runtime_pool_wake(), mutex)
+  }
+  increment(intrinsic.runtime_active())
+  release(mutex)
+}
+
+fn park(task: UInt64, mutex: UInt64)
+  uses capabilities.System
+{
+  store(intrinsic.runtime_task_state(task), parking)
+  release(mutex)
+  intrinsic.runtime_switch_task(task)
+}
+
+fn ready_task(task: UInt64)
+  uses capabilities.System
+{
+  let state = intrinsic.runtime_task_state(task)
+  if intrinsic.runtime_atomic_compare_exchange(state, expected: parking, desired: running) == 0 {
+    store(state, running)
+    enqueue(task)
+  }
+}
+
+fn resume(task: UInt64)
+  uses capabilities.System
+{
+  if intrinsic.runtime_resume_task(task) == 0 { return }
+  let state = intrinsic.runtime_task_state(task)
+  if intrinsic.runtime_atomic_compare_exchange(state, expected: parking, desired: parked_state) == 0 {
+    enqueue(task)
+  }
+}
+
+internal fn run_scheduler(done: UInt64, initial: UInt64)
+  uses capabilities.System, RunForever
+{
+  if initial != 0 {
+    intrinsic.runtime_install_hooks()
+    resume(initial)
+  }
+  var idle: UInt64 = 0
+  while done == 0 || load(done) == 0 {
+    let task = take_task()
+    if task != 0 {
+      resume(task)
+      idle = 0
+    } else if idle < 39 {
+      let _ = intrinsic.runtime_worker_pause(if idle < 31 { 0 } else { 1 })
+      idle += 1
+    } else {
+      wait_for_work(done)
+      idle = 0
+    }
+  }
+}

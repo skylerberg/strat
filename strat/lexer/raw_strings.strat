@@ -2,13 +2,17 @@ use support.diagnostic
 use support.source
 use token
 
-fn scan_raw_dollars(scanner: mut Scanner, builder: mut Builder, dollars: UInt64, nesting: UInt64) -> Option[InterpolationRequest]
+fn scan_raw_dollars(scanner: mut Scanner, builder: mut Builder, dollars: UInt64) -> Option[UInt64]
   modifies scanner.position, builder.buffer
   requires scanner.is_at(scanner.position, byte: UInt8"$")
-  ensures result is Some(request) ==> StringProgress.Interpolates(request).fits(scanner.source.text, scanner.position, text_start: 0)
+  ensures result is Some(delimiter_length) ==> 2 <= delimiter_length
+    && delimiter_length <= scanner.length - scanner.position
+    && scanner.is_at(scanner.position, byte: UInt8"$")
+    && scanner.is_at(scanner.position + delimiter_length - 1, byte: UInt8"{")
   ensures result is None ==> old(scanner.position) < scanner.position
   ensures old(scanner.position) <= scanner.position
-  cost time O(scanner.position - old(scanner.position) + (if result is Some(request) { request.delimiter_length } else { 0 }))
+  ensures builder.buffer.length() == old(builder.buffer.length()) + (scanner.position - old(scanner.position))
+  cost time O(scanner.position - old(scanner.position) + (if result is Some(length) { length } else { 0 }))
 {
   let start = scanner.position
   let run = scanner.run_length(start, byte: UInt8"$")
@@ -17,7 +21,7 @@ fn scan_raw_dollars(scanner: mut Scanner, builder: mut Builder, dollars: UInt64,
     let literal_stop = start + run - needed
     mut builder.buffer.push(scanner.text(start, literal_stop))
     scanner.position = literal_stop
-    return Some(InterpolationRequest(nesting, delimiter_length: needed + 1))
+    return Some(needed + 1)
   }
   mut builder.buffer.push(scanner.text(start, stop: start + run))
   scanner.position = start + run
@@ -36,13 +40,14 @@ fn report_too_many_quotes(scanner: mut Scanner, start: UInt64, run: UInt64, quot
   }
   mut scanner.report(
     code: diagnostic.LexerCode.RawStringQuotes,
-    span: source.make_span(start, stop: start + run),
+    span: source.Span(start, stop: start + run),
     message: "${run} consecutive `\"` exceed the ${quotes}-quote delimiter; ${advice}",
   )
 }
 
 fn report_unterminated_one_line_raw(scanner: mut Scanner, span: source.Span, quotes: UInt64)
   modifies scanner.diagnostics
+  requires span.start <= scanner.length
   cost time O(quotes)
 {
   let delimiter = "\"".repeated(quotes)
@@ -53,28 +58,51 @@ fn report_unterminated_one_line_raw(scanner: mut Scanner, span: source.Span, quo
   )
 }
 
-fn continue_one_line_raw(
+fn scan_one_line_raw(
   scanner: mut Scanner,
-  builder: mut Builder,
+  tag: own Option[token.Tag],
+  form: token.Form,
+  nesting: UInt64,
+  token_start: UInt64,
   literal_start: UInt64,
   quotes: UInt64,
   dollars: UInt64,
-  nesting: UInt64,
-) -> StringProgress
-  modifies scanner.diagnostics, scanner.position, builder.buffer
-  requires literal_start < builder.text_start && builder.text_start <= scanner.position
-  ensures result.fits(scanner.source.text, scanner.position, builder.text_start)
+  content_start: UInt64,
+) -> Lexeme
+  modifies scanner.diagnostics, scanner.position, scanner.unterminated_at_end,
+    scanner.hash_lookahead, scanner.dollar_lookahead, scanner.single_quote_lookahead,
+    scanner.backtick_lookahead, scanner.hex_float_lookahead
+  requires 1 <= quotes
+  requires token_start <= literal_start && literal_start < content_start
+  requires content_start <= scanner.position && scanner.is_boundary(content_start)
+  requires forall i in content_start..scanner.position => is_space(scanner.source.text.model()[i])
+  requires !scanner.unterminated_at_end
   ensures old(scanner.position) <= scanner.position
+  ensures result.scanned.kind is String
+  ensures result.scanned.span.start == token_start && result.scanned.span.stop == scanner.position
+  ensures scanner.escaped_quote_boundary_clear()
+  ensures !scanner.unterminated_at_end
+  decreases scanner.count_remaining(scanner.position), 8
+  cost amortized time O(8 * (scanner.position - old(scanner.position)) + (old(scanner.position) - content_start) + quotes + 1)
 {
+  let loop_start = scanner.position
+  var builder = Builder.create(content_start)
+  if loop_start > content_start {
+    mut builder.buffer.push(scanner.text(content_start, stop: loop_start))
+  }
   while true
-    invariant old(scanner.position) <= scanner.position
+    invariant loop_start <= scanner.position
+    invariant builder.text_start <= scanner.position
+    invariant !scanner.unterminated_at_end
     decreases scanner.count_remaining(scanner.position)
+    cost amortized time O(8 * (scanner.position - loop_start))
   {
-    mut scanner.copy_plain(mut builder.buffer, special: Special.RawSpecial)
+    mut scanner.copy_plain(mut builder.buffer, special: Special.RawSpecial, limit: scanner.length)
     let position = scanner.position
     if scanner.is_end_of_line(position) {
-      report_unterminated_one_line_raw(mut scanner, source.make_span(literal_start, stop: position), quotes)
-      return StringProgress.Ended(ending: Ending.Unterminated, stop: position)
+      report_unterminated_one_line_raw(mut scanner, source.Span(start: literal_start, stop: position), quotes)
+      let literal = make_literal(own tag, form, own builder, stop: position)
+      return lexed_string(token_start, stop: scanner.position, own literal, ending: Ending.Unterminated)
     }
     if scanner.is_at(position, byte: UInt8"\"") {
       let run = scanner.run_length(position, byte: UInt8"\"")
@@ -83,18 +111,25 @@ fn continue_one_line_raw(
         if run > quotes {
           report_too_many_quotes(mut scanner, start: position, run: run, quotes: quotes, is_multi_line: false)
         }
-        return StringProgress.Ended(ending: Ending.Closed, stop: position)
+        let literal = make_literal(own tag, form, own builder, stop: position)
+        return lexed_string(token_start, stop: scanner.position, own literal, ending: Ending.Closed)
       }
       mut builder.buffer.push(scanner.text(position, stop: position + run))
       continue
     }
     if scanner.is_at(position, byte: UInt8"$") {
-      if scan_raw_dollars(mut scanner, mut builder, dollars, nesting) is Some(request) {
-        return StringProgress.Interpolates(request)
+      if scan_raw_dollars(mut scanner, mut builder, dollars) is Some(delimiter_length) {
+        let interpolated = scan_interpolation(mut scanner, nesting, delimiter_length)
+        let ending = interpolated.ending
+        mut builder.add_interpolation(own interpolated.interpolation)
+        if ending is Unterminated {
+          let literal = make_literal(own tag, form, own builder, stop: scanner.position)
+          return lexed_string(token_start, stop: scanner.position, own literal, ending: Ending.Unterminated)
+        }
       }
       continue
     }
-    mut scanner.read_character(mut builder.buffer, context: Context.RawString)
+    mut scanner.read_character(mut builder.buffer, context: Context.RawString, limit: scanner.length)
   }
 }
 
@@ -102,6 +137,17 @@ type Closing =
   | OwnLine(indentation: String, delimiter_start: UInt64)
   | AfterText(span: source.Span)
   | UnterminatedAt(position: UInt64)
+  invariant match self {
+    OwnLine(indentation, ..) => forall i in 0..indentation.length() => is_space(indentation.model()[i])
+    _ => true
+  }
+
+transparent proof fn Closing.indentation_length(self) -> UInt64 {
+  match self {
+    OwnLine(indentation, ..) => indentation.length()
+    AfterText(_) | UnterminatedAt(_) => 0
+  }
+}
 
 fn Closing.delimiter_start(self) -> UInt64
   ensures result == match self {
@@ -118,123 +164,305 @@ fn Closing.delimiter_start(self) -> UInt64
   }
 }
 
-fn finish_multi_line_raw(scanner: mut Scanner, tag: own Option[token.Tag], form: token.Form, text: own MultiLineRawText) -> token.StringLiteral
-  modifies scanner.diagnostics, scanner.unterminated_at_end
-  requires text.literal_start <= scanner.position && text.delimiter_stop <= scanner.position
-  requires !text.lines.is_empty() ==> text.lines[text.lines.length() - 1].stop <= scanner.position
+type RawLines(items: List[Finished], proof raw_bytes: Integer)
+  invariant 0 <= raw_bytes
+  invariant items.model().sum(fn(line) { line.work() }) <= 3 * raw_bytes + 1
+  cost potential 32 * raw_bytes
+
+fn RawLines.create() -> RawLines
+  ensures result.items.is_empty() && result.raw_bytes == 0
+  cost time O(1)
 {
-  match own text.closing {
-    Some(closing) => return build_multi_line(mut scanner, own tag, form, text.delimiter_stop, own text.lines, own closing)
-    None => {}
-  }
-  scanner.unterminated_at_end = true
-  let delimiter = "\"".repeated(text.quotes)
-  var notes: List[diagnostic.DiagnosticNote[source.Span]] = []
-  if guess_raw_string_end(scanner, text.literal_start) is Some(line_start) {
-    mut notes.push(
-      diagnostic.DiagnosticNote(
-        span: source.make_zero_width(line_start),
-        message: "raw string may end with `${delimiter}` before this line",
-      ),
-    )
-  }
-  if text.quotes == empty_raw_string_quotes && text.dollars == 0 {
-    mut notes.push(
-      diagnostic.DiagnosticNote(span: source.make_span(text.delimiter_stop - text.quotes, text.delimiter_stop), message: "for an empty string, write `\"\"`"),
-    )
-  }
-  mut scanner.report(
-    code: diagnostic.LexerCode.UnterminatedString,
-    span: source.make_span(text.literal_start, text.delimiter_stop),
-    message: "unterminated multi-line raw string; close with `${delimiter}` on its own line",
-    notes: own notes,
-  )
-  let position = scanner.position
-  build_multi_line(mut scanner, own tag, form, text.delimiter_stop, own text.lines, Closing.UnterminatedAt(position))
+  RawLines(items: [], raw_bytes: 0)
 }
 
-fn continue_multi_line_raw(scanner: mut Scanner, builder: mut Builder, text: mut MultiLineRawText) -> StringProgress
-  modifies scanner.diagnostics, scanner.position, text.lines, text.is_at_line_start, text.closing
-  requires text.literal_start < builder.start && text.delimiter_stop <= builder.start && builder.text_start <= scanner.position
-  requires text.closing is None
-  requires !text.lines.is_empty() ==> text.lines[text.lines.length() - 1].stop <= builder.start
-  ensures result.fits(scanner.source.text, scanner.position, builder.text_start)
-  ensures result is Interpolates(_) ==> text.closing is None
-  ensures text.literal_start < builder.start && text.delimiter_stop <= builder.start && builder.text_start <= scanner.position
-  ensures !text.lines.is_empty() ==> text.lines[text.lines.length() - 1].stop <= builder.start
-  ensures old(scanner.position) <= scanner.position
+fn finish_multi_line_raw(
+  scanner: mut Scanner,
+  tag: own Option[token.Tag],
+  form: token.Form,
+  token_start: UInt64,
+  literal_start: UInt64,
+  quotes: UInt64,
+  dollars: UInt64,
+  delimiter_stop: UInt64,
+  lines: own RawLines,
+  closing: own Option[Closing],
+) -> Lexeme
+  modifies scanner.diagnostics, scanner.unterminated_at_end
+  requires 1 <= quotes && quotes <= delimiter_stop && token_start <= literal_start && literal_start <= delimiter_stop - quotes
+  requires delimiter_stop <= scanner.position && !scanner.unterminated_at_end
+  requires forall i in 0..lines.items.length() => delimiter_stop <= lines.items[i].start
+  requires forall i in 0..lines.items.length() => i + 1 < lines.items.length() ==> lines.items[i].stop <= lines.items[i + 1].start
+  requires forall i in 0..lines.items.length() => lines.items[i].first.span.stop < scanner.length ==> !is_space(scanner.source.text.byte(lines.items[i].first.span.stop))
+  requires closing is None ==> scanner.position == scanner.length
+    && (forall i in 0..lines.items.length() => lines.items[i].stop <= scanner.position)
+  requires closing is Some(end) ==> delimiter_stop <= end.delimiter_start() && end.delimiter_start() <= scanner.position
+    && end.indentation_length() <= lines.raw_bytes
+    && (forall i in 0..lines.items.length() => lines.items[i].stop <= end.delimiter_start())
+  ensures result.scanned.kind is String
+  ensures result.scanned.span.start == token_start && result.scanned.span.stop == scanner.position
+  cost amortized time O(quotes + 1)
 {
+  match own closing {
+    Some(end) => {
+      let literal = build_multi_line(mut scanner, own tag, form, delimiter_stop, own lines.items, own end)
+      lexed_string(token_start, stop: scanner.position, own literal, ending: Ending.Closed)
+    }
+    None => {
+      scanner.unterminated_at_end = true
+      let delimiter = "\"".repeated(quotes)
+      var notes: List[diagnostic.DiagnosticNote[source.Span]] = []
+      if guess_raw_string_end(scanner, literal_start) is Some(line_start) {
+        mut notes.push(
+          diagnostic.DiagnosticNote(
+            span: source.make_zero_width(line_start),
+            message: "raw string may end with `${delimiter}` before this line",
+          ),
+        )
+      }
+      if quotes == empty_raw_string_quotes && dollars == 0 {
+        mut notes.push(
+          diagnostic.DiagnosticNote(span: source.Span(start: delimiter_stop - quotes, stop: delimiter_stop), message: "for an empty string, write `\"\"`"),
+        )
+      }
+      mut scanner.diagnostics.push(
+        diagnostic.Diagnostic(
+          code: diagnostic.Code.Lexer(diagnostic.LexerCode.UnterminatedString),
+          message: "unterminated multi-line raw string; close with `${delimiter}` on its own line",
+          span: source.Span(start: literal_start, stop: delimiter_stop),
+          notes: own notes,
+        ),
+      )
+      let position = scanner.position
+      let literal = build_multi_line(mut scanner, own tag, form, delimiter_stop, own lines.items, Closing.UnterminatedAt(position))
+      lexed_string(token_start, stop: scanner.position, own literal, ending: Ending.Unterminated)
+    }
+  }
+}
+
+fn scan_multi_line_body(
+  scanner: mut Scanner,
+  lines: mut RawLines,
+  quotes: UInt64,
+  dollars: UInt64,
+  delimiter_stop: UInt64,
+) -> Option[Closing]
+  modifies scanner.diagnostics, scanner.position, scanner.unterminated_at_end,
+    scanner.hash_lookahead, scanner.dollar_lookahead, scanner.single_quote_lookahead,
+    scanner.backtick_lookahead, scanner.hex_float_lookahead
+  requires 1 <= quotes && delimiter_stop <= scanner.position && !scanner.unterminated_at_end
+  requires lines.items.is_empty() && lines.raw_bytes == 0
+  ensures old(scanner.position) <= scanner.position && !scanner.unterminated_at_end
+  ensures scanner.escaped_quote_boundary_clear()
+  ensures forall i in 0..lines.items.length() => delimiter_stop <= lines.items[i].start
+  ensures forall i in 0..lines.items.length() => i + 1 < lines.items.length() ==> lines.items[i].stop <= lines.items[i + 1].start
+  ensures forall i in 0..lines.items.length() => lines.items[i].first.span.stop < scanner.length ==> !is_space(scanner.source.text.byte(lines.items[i].first.span.stop))
+  ensures result is None ==> scanner.position == scanner.length
+    && (forall i in 0..lines.items.length() => lines.items[i].stop <= scanner.position)
+  ensures result is Some(end) ==> delimiter_stop <= end.delimiter_start() && end.delimiter_start() <= scanner.position
+    && end.indentation_length() <= lines.raw_bytes
+    && (forall i in 0..lines.items.length() => lines.items[i].stop <= end.delimiter_start())
+  decreases scanner.count_remaining(scanner.position), 8
+  cost amortized time O(8 * (scanner.position - old(scanner.position)) + 1)
+{
+  let body_start = scanner.position
+  var builder = Builder.create(body_start)
+  var is_at_line_start = true
+  proof var line_raw_bytes: Integer = 0
   while true
-    invariant old(scanner.position) <= scanner.position
-    invariant text.closing is None
-    invariant text.literal_start < builder.start && text.delimiter_stop <= builder.start && builder.text_start <= scanner.position
-    invariant !text.lines.is_empty() ==> text.lines[text.lines.length() - 1].stop <= builder.start
+    invariant body_start <= scanner.position
+    invariant !scanner.unterminated_at_end
+    invariant delimiter_stop <= builder.start && builder.text_start <= scanner.position
+    invariant body_start <= builder.start
+    invariant 0 <= line_raw_bytes && line_raw_bytes <= lines.raw_bytes
+    invariant forall i in 0..lines.items.length() => delimiter_stop <= lines.items[i].start
+    invariant forall i in 0..lines.items.length() => i + 1 < lines.items.length() ==> lines.items[i].stop <= lines.items[i + 1].start
+    invariant forall i in 0..lines.items.length() => lines.items[i].stop <= builder.start
+    invariant forall i in 0..lines.items.length() => lines.items[i].first.span.stop < scanner.length ==> !is_space(scanner.source.text.byte(lines.items[i].first.span.stop))
+    invariant match builder.parts {
+      Some(parts) => parts.first.span.stop < scanner.length ==> !is_space(scanner.source.text.byte(parts.first.span.stop))
+      None => true
+    }
+    invariant builder.buffer.length() <= scanner.position - builder.text_start
+    invariant is_at_line_start ==> lines.items.model().sum(fn(line) { line.work() }) <= 3 * lines.raw_bytes && line_raw_bytes == 0
+    invariant !is_at_line_start ==>
+      lines.items.model().sum(fn(line) { line.work() }) <= 3 * (lines.raw_bytes - line_raw_bytes)
+        && builder.parts_work() + builder.buffer.length() <= line_raw_bytes
+        && (match builder.parts {
+          Some(_) => builder.first_span_length() <= line_raw_bytes
+          None => scanner.position - builder.start <= line_raw_bytes
+        })
     decreases scanner.count_remaining(scanner.position)
+    cost amortized time O(8 * (scanner.position - body_start))
   {
-    if text.is_at_line_start {
+    if is_at_line_start {
       let line_start = scanner.position
       if line_start >= scanner.length {
-        return StringProgress.Ended(ending: Ending.Closed, stop: line_start)
+        return None
       }
       let first = scanner.skip_spaces(line_start)
       let run = scanner.run_length(first, byte: UInt8"\"")
-      if run >= text.quotes {
-        if run > text.quotes {
-          report_too_many_quotes(mut scanner, start: first, run: run, quotes: text.quotes, is_multi_line: true)
+      if run >= quotes {
+        if run > quotes {
+          report_too_many_quotes(mut scanner, start: first, run: run, quotes: quotes, is_multi_line: true)
         }
         scanner.position = first + run
-        text.closing = Some(Closing.OwnLine(indentation: scanner.text(line_start, stop: first).copy(), delimiter_start: first))
-        return StringProgress.Ended(ending: Ending.Closed, stop: first)
+        proof {
+          lines.raw_bytes = lines.raw_bytes + (scanner.position - line_start)
+        }
+        let indent = scanner.text(line_start, stop: first).copy()
+        return Some(Closing.OwnLine(indentation: own indent, delimiter_start: first))
       }
       builder = Builder.create(line_start)
-      text.is_at_line_start = false
+      if first + run > line_start {
+        mut builder.buffer.push(scanner.text(line_start, stop: first + run))
+        scanner.position = first + run
+        proof {
+          lines.raw_bytes = lines.raw_bytes + (scanner.position - line_start)
+          line_raw_bytes = scanner.position - line_start
+        }
+      }
+      is_at_line_start = false
     }
-    mut scanner.copy_plain(mut builder.buffer, special: Special.RawSpecial)
+    let before_plain = scanner.position
+    mut scanner.copy_plain(mut builder.buffer, special: Special.RawSpecial, limit: scanner.length)
     let position = scanner.position
+    proof {
+      lines.raw_bytes = lines.raw_bytes + (position - before_plain)
+      line_raw_bytes = line_raw_bytes + (position - before_plain)
+    }
     if scanner.is_end_of_line(position) {
-      mut text.lines.push(mut builder.finish_line(stop: position))
+      mut lines.items.push(mut builder.finish_line(stop: position))
       if scanner.is_at_end(position) {
-        return StringProgress.Ended(ending: Ending.Closed, stop: position)
+        return None
       }
       let _ = mut scanner.consume_line_break()
-      text.is_at_line_start = true
+      proof {
+        lines.raw_bytes = lines.raw_bytes + (scanner.position - position)
+        line_raw_bytes = 0
+      }
+      is_at_line_start = true
       continue
     }
     if scanner.is_at(position, byte: UInt8"\"") {
       let run = scanner.run_length(position, byte: UInt8"\"")
       scanner.position = position + run
-      if run == text.quotes {
-        mut text.lines.push(mut builder.finish_line(stop: position))
-        text.closing = Some(Closing.AfterText(span: source.make_span(position, stop: position + run)))
-        return StringProgress.Ended(ending: Ending.Closed, stop: position)
+      proof {
+        lines.raw_bytes = lines.raw_bytes + run
       }
-      if run > text.quotes {
-        report_too_many_quotes(mut scanner, start: position, run: run, quotes: text.quotes, is_multi_line: true)
+      if run == quotes {
+        mut lines.items.push(mut builder.finish_line(stop: position))
+        return Some(Closing.AfterText(span: source.Span(start: position, stop: position + run)))
+      }
+      proof {
+        line_raw_bytes = line_raw_bytes + run
+      }
+      if run > quotes {
+        report_too_many_quotes(mut scanner, start: position, run: run, quotes: quotes, is_multi_line: true)
       }
       mut builder.buffer.push(scanner.text(position, stop: position + run))
       continue
     }
     if scanner.is_at(position, byte: UInt8"$") {
-      if scan_raw_dollars(mut scanner, mut builder, text.dollars, nesting: 0) is Some(request) {
-        return StringProgress.Interpolates(request)
+      if scan_raw_dollars(mut scanner, mut builder, dollars) is Some(delimiter_length) {
+        let dollar_bytes = scanner.position - position
+        let interpolated = scan_interpolation(mut scanner, nesting: 0, delimiter_length)
+        mut builder.add_interpolation(own interpolated.interpolation)
+        proof {
+          lines.raw_bytes = lines.raw_bytes + dollar_bytes + 1
+          line_raw_bytes = line_raw_bytes + dollar_bytes + 1
+        }
+      } else {
+        proof {
+          lines.raw_bytes = lines.raw_bytes + (scanner.position - position)
+          line_raw_bytes = line_raw_bytes + (scanner.position - position)
+        }
       }
       continue
     }
-    mut scanner.read_character(mut builder.buffer, context: Context.RawString)
+    mut scanner.read_character(mut builder.buffer, context: Context.RawString, limit: scanner.length)
+    proof {
+      lines.raw_bytes = lines.raw_bytes + (scanner.position - position)
+      line_raw_bytes = line_raw_bytes + (scanner.position - position)
+    }
+  }
+}
+
+fn scan_multi_line_raw(
+  scanner: mut Scanner,
+  tag: own Option[token.Tag],
+  form: token.Form,
+  token_start: UInt64,
+  literal_start: UInt64,
+  quotes: UInt64,
+  dollars: UInt64,
+  delimiter_stop: UInt64,
+) -> Lexeme
+  modifies scanner.diagnostics, scanner.position, scanner.unterminated_at_end,
+    scanner.hash_lookahead, scanner.dollar_lookahead, scanner.single_quote_lookahead,
+    scanner.backtick_lookahead, scanner.hex_float_lookahead
+  requires 1 <= quotes && quotes <= delimiter_stop && token_start <= literal_start && literal_start <= delimiter_stop - quotes
+  requires delimiter_stop <= scanner.position
+  requires !scanner.unterminated_at_end
+  ensures old(scanner.position) <= scanner.position
+  ensures result.scanned.kind is String
+  ensures result.scanned.span.start == token_start && result.scanned.span.stop == scanner.position
+  ensures scanner.escaped_quote_boundary_clear()
+  decreases scanner.count_remaining(scanner.position), 9
+  cost amortized time O(8 * (scanner.position - old(scanner.position)) + quotes + 2)
+{
+  var lines = RawLines.create()
+  let closing = scan_multi_line_body(mut scanner, mut lines, quotes, dollars, delimiter_stop)
+  finish_multi_line_raw(
+    mut scanner,
+    own tag,
+    form,
+    token_start,
+    literal_start,
+    quotes,
+    dollars,
+    delimiter_stop,
+    own lines,
+    own closing,
+  )
+}
+
+theorem sum_first_value_within_work(lines: Sequence[Finished])
+  ensures lines.length() + lines.sum(fn(line) { line.first.value.length() }) <= lines.sum(fn(line) { line.work() })
+  decreases lines.length()
+{
+  if lines.length() > 0 {
+    let prefix = lines[..lines.length() - 1]
+    sum_first_value_within_work(prefix)
+    assert identical(lines, prefix.append(lines[lines.length() - 1]))
   }
 }
 
 fn find_leading_whitespace(line: Finished) -> Option[view String]
+  ensures result is Some(prefix) ==> prefix.length() <= line.first.value.length()
+    && (forall i in 0..prefix.length() => is_space(prefix.model()[i]))
   cost time O(line.first.value.length())
 {
   let value = line.first.value
   let stop = skip_spaces(value, from: 0)
-  if stop == value.length() && line.rest.is_empty() { None } else { Some(value.substring(0, to: stop)) }
+  if stop == value.length() && line.rest.is_empty() {
+    None
+  } else {
+    Some(value.substring(0, to: stop))
+  }
 }
 
-fn compute_common_indentation(lines: List[Finished]) -> String {
+fn compute_common_indentation(lines: List[Finished]) -> String
+  ensures result.length() <= lines.model().sum(fn(line) { line.first.value.length() })
+  ensures forall i in 0..result.length() => is_space(result.model()[i])
+  cost time O(lines.length() + lines.model().sum(fn(line) { line.first.value.length() }))
+{
   var common: Option[view String] = None
-  for line in lines {
+  for line in lines
+    invariant common is Some(so_far) ==> so_far.length() <= visited.sum(fn(item) { item.first.value.length() })
+      && (forall i in 0..so_far.length() => is_space(so_far.model()[i]))
+    cost time O(visited.length() + visited.sum(fn(item) { item.first.value.length() }))
+  {
     if find_leading_whitespace(line) is Some(prefix) {
       common = match common {
         None => Some(prefix)
@@ -243,13 +471,10 @@ fn compute_common_indentation(lines: List[Finished]) -> String {
           var index: UInt64 = 0
           while index < limit && so_far.byte(index) == prefix.byte(index)
             invariant index <= limit
+            invariant so_far.is_boundary(index)
+            cost time O(index)
           {
             index += 1
-          }
-          while index > 0 && !so_far.is_boundary(index)
-            invariant index <= limit
-          {
-            index -= 1
           }
           Some(so_far.substring(0, to: index))
         }
@@ -264,29 +489,46 @@ fn compute_common_indentation(lines: List[Finished]) -> String {
 
 fn guess_raw_string_end(scanner: Scanner, literal_start: UInt64) -> Option[UInt64]
   requires literal_start <= scanner.length
+  cost time O(scanner.length)
 {
-  let line_end = scanner.compute_end_of_line(literal_start)
+  let first_line_end = scanner.compute_end_of_line(literal_start)
   let opener_line = scanner.source.compute_line_start(literal_start)
   let opener_indentation = scanner.skip_spaces(opener_line) - opener_line
-  var position = line_end
+  var position = first_line_end
+  var guessed: Option[UInt64] = None
+  proof var scanned_stop = first_line_end
   while position < scanner.length
+    invariant literal_start <= position && position <= scanner.length
+    invariant scanned_stop == position
     invariant scanner.is_end_of_line(position)
+    cost time O(scanned_stop - literal_start)
   {
     let line_start = position + scanner.measure_line_break(position)
     if line_start >= scanner.length {
-      return None
+      proof {
+        scanned_stop = scanner.length
+      }
+      break
     }
     let first = scanner.skip_spaces(line_start)
     let is_blank = scanner.is_end_of_line(first)
     if (!is_blank && first - line_start < opener_indentation) || starts_definition(scanner.source, line_start) {
-      return Some(line_start)
+      proof {
+        scanned_stop = line_end(scanner.source.text, line_start)
+      }
+      guessed = Some(line_start)
+      break
     }
     position = scanner.compute_end_of_line(line_start)
+    proof {
+      scanned_stop = position
+    }
   }
-  None
+  guessed
 }
 
 fn describe_whitespace(whitespace: String) -> String
+  requires forall i in 0..whitespace.length() => is_space(whitespace.model()[i])
   ensures result.length() <= 180
   cost time O(whitespace.length())
 {
@@ -327,9 +569,15 @@ fn build_multi_line(
   modifies scanner.diagnostics
   requires forall i in 0..lines.length() => delimiter_stop <= lines[i].start
   requires forall i in 0..lines.length() => i + 1 < lines.length() ==> lines[i].stop <= lines[i + 1].start
-  requires delimiter_stop <= closing.delimiter_start()
+  requires forall i in 0..lines.length() => lines[i].stop <= closing.delimiter_start()
+  requires forall i in 0..lines.length() => lines[i].first.span.stop < scanner.length ==> !is_space(scanner.source.text.byte(lines[i].first.span.stop))
+  requires delimiter_stop <= closing.delimiter_start() && closing.delimiter_start() <= scanner.length
   requires !lines.is_empty() ==> lines[lines.length() - 1].stop <= closing.delimiter_start()
+  cost time O(lines.model().sum(fn(line) { line.work() }) + closing.indentation_length())
 {
+  proof {
+    sum_first_value_within_work(lines.model())
+  }
   var indentation = ""
   let delimiter_start = closing.delimiter_start()
   match own closing {
@@ -355,6 +603,7 @@ fn build_multi_line(
     invariant is_first == (visited.length() == 0)
     invariant visited.length() == 0 ==> joined.text_start == delimiter_stop
     invariant visited.length() > 0 ==> joined.text_start <= visited[visited.length() - 1].stop
+    cost time O(visited.sum(fn(item) { item.work() }))
   {
     if !is_first {
       mut joined.buffer.push_byte(UInt8"\n")
@@ -367,18 +616,17 @@ fn build_multi_line(
       var at: UInt64 = 0
       while at < value.length() && at < indentation.length() && value.byte(at) == indentation.byte(at)
         invariant at <= value.length()
+        invariant value.is_boundary(at)
+        cost time O(at)
       {
         at += 1
       }
-      while at > 0 && !value.is_boundary(at)
-        invariant at <= value.length()
-      {
-        at -= 1
-      }
       var common_length: UInt64 = 0
       while common_length < indentation.length() && scanner.is_at(line.start + common_length, byte: indentation.byte(common_length))
+        invariant common_length <= line.first.span.stop - line.start
         invariant common_length == 0 || line.start + common_length <= scanner.length
         decreases indentation.length() - common_length
+        cost time O(common_length)
       {
         common_length += 1
       }
@@ -386,7 +634,7 @@ fn build_multi_line(
       let source_stop = if source_at < scanner.length { source_at + 1 } else { source_at }
       mut scanner.report(
         code: diagnostic.LexerCode.RawStringIndentation,
-        span: source.make_span(source_at, source_stop),
+        span: source.Span(start: source_at, stop: source_stop),
         message: "raw string line indentation mismatch; expected ${expected_indentation}, found ${describe_whitespace(line_whitespace)}",
       )
       mut joined.buffer.push(value.substring(at, to: value.length()))
@@ -394,6 +642,7 @@ fn build_multi_line(
     for segment in own line.rest
       invariant visited.length() == 0 ==> joined.text_start <= line.start
       invariant visited.length() > 0 ==> joined.text_start == visited[visited.length() - 1].interpolation.span.stop
+      cost time O(visited.length() + visited.sum(fn(item) { item.text.value.length() }))
     {
       mut joined.add_interpolation(own segment.interpolation)
       mut joined.buffer.push(segment.text.value)

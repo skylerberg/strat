@@ -58,24 +58,18 @@ fn elaborate_callable_clauses(
   resolved: resolve.Resolved,
   scope: TypeScope,
   output: mut ElaborationOutput,
-  clause_parameters: List[ClauseParameter],
+  parameters: List[types.FunctionParameter],
   clauses: List[syntax.Node[syntax.Clause]],
-  is_in_capability: Bool = false,
 ) -> Result[CallableClauses, Stopped]
-  uses Panic, RunForever
+  uses Panic
 {
   let used_capabilities = elaborate_uses(
-    table,
-    declaration_table,
     resolved,
-    scope,
     mut output,
     clauses,
-    is_in_capability,
   )?
   report_time_of_run_forever(mut output.diagnostics, used_capabilities, clauses)
-  let modifies = elaborate_modifies(table, resolved, mut output, clause_parameters, clauses)
-  let viewed_parts = elaborate_views(table, resolved, mut output, clause_parameters, clauses)
+  let modifies, viewed_parts = elaborate_parts(table, declaration_table, scope.owner, resolved, mut output.diagnostics, parameters, clauses)
   Ok(CallableClauses(uses: own used_capabilities, modifies: own modifies, views: own viewed_parts))
 }
 
@@ -86,21 +80,20 @@ fn elaborate_function_type(
   scope: TypeScope,
   output: mut ElaborationOutput,
   written: syntax.FunctionType,
-  allow_modify_captures: Bool = false,
+  allow_modify_captures: Bool,
 ) -> Result[types.FunctionType, Stopped]
-  uses Panic, RunForever
+  uses Panic
 {
+  for clause in written.clauses {
+    if !clause.syntax.exclusions().is_empty() {
+      let _ = elaborate_exclusions(resolved, mut output, clause.syntax.exclusions())?
+    }
+  }
   var parameters: List[types.FunctionParameter] = List.with_capacity(written.parameters.length())
-  var clause_parameters: List[ClauseParameter] = List.with_capacity(written.parameters.length())
   for parameter in written.parameters {
     let mode = interface.elaborate_mode(parameter.mode)
     let parameter_type = elaborate_type(table, declaration_table, resolved, scope, mut output, parameter.type)?
-    mut parameters.push(types.FunctionParameter(mode, type: parameter_type.copy()))
-    let name = match parameter.name {
-      Some(param_name) => Some(param_name.syntax.text.copy())
-      None => None
-    }
-    mut clause_parameters.push(ClauseParameter(own name, mode, parameter_type: own parameter_type))
+    mut parameters.push(types.FunctionParameter(mode, type: own parameter_type))
   }
   let return_type = match written.return_type {
     Some(output_type) => elaborate_type(table, declaration_table, resolved, scope, mut output, output_type)?
@@ -112,7 +105,7 @@ fn elaborate_function_type(
     resolved,
     scope,
     mut output,
-    clause_parameters,
+    parameters,
     written.clauses,
   )?
   var modified_parts = own callable.modifies
@@ -140,25 +133,29 @@ fn elaborate_generics(
   table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   resolved: resolve.Resolved,
-  scope: mut TypeScope,
+  scope: TypeScope,
   output: mut ElaborationOutput,
-  owner: names.DefinitionId,
   written: List[syntax.Node[syntax.GenericParameter]],
-  start_index: UInt64 = 0,
 ) -> Result[List[types.Generic], Stopped]
-  uses Panic, RunForever
+  uses Panic
 {
   var generics: List[types.Generic] = List.with_capacity(written.length())
-  var parameter_index = start_index
   for generic in written {
-    let parameter = names.GenericParameter(owner, slot: names.GenericParameterSlot.Generic(index: parameter_index))
+    let Some(TypeParameter(parameter) | ValueParameter(parameter) | CapabilityParameter(parameter)) = resolved.names[generic.id.number()] else {
+      Panic.crash("expected a resolved generic declaration")
+    }
     match generic.syntax {
-      TypeParameter(bounds, ..) => {
+      TypeParameter(is_output, bounds, ..) => {
         let elaborated_bounds = elaborate_trait_bounds(table, declaration_table, resolved, scope, mut output, bounds)?
-        mut scope.bounds.insert(parameter, elaborated_bounds.copy())
-        mut generics.push(types.Generic(generic: parameter, kind: types.GenericKind.TypeGeneric(bounds: own elaborated_bounds)))
+        mut generics.push(
+          types.Generic(
+            generic: parameter,
+            kind: types.GenericKind.TypeGeneric(bounds: own elaborated_bounds),
+            is_output,
+          ),
+        )
       }
-      ValueParameter(name, type) => {
+      ValueParameter(name, is_output, type) => {
         let type_value = elaborate_type(table, declaration_table, resolved, scope, mut output, type)?
         if !(type_value is Primitive(UInt64)) {
           return Err(
@@ -172,21 +169,68 @@ fn elaborate_generics(
             ),
           )
         }
-        mut generics.push(types.Generic(generic: parameter, kind: types.GenericKind.ValueGeneric))
+        mut generics.push(types.Generic(generic: parameter, kind: types.GenericKind.ValueGeneric, is_output))
       }
+      CapabilityParameter(is_output, default_empty, ..) =>
+        mut generics.push(
+          types.Generic(
+            generic: parameter,
+            kind: types.GenericKind.CapabilityGeneric(default_empty),
+            is_output,
+          ),
+        )
     }
-    parameter_index += 1
+  }
+  for binder in names.list_output_binders(written) {
+    let parameter, kind = match resolved.names[binder.origin.number()] {
+      Some(TypeParameter(parameter)) => (
+        parameter,
+        types.GenericKind.TypeGeneric(bounds: elaborate_trait_bounds(table, declaration_table, resolved, scope, mut output, binder.bounds)?),
+      )
+      Some(ValueParameter(parameter)) => (parameter, types.GenericKind.ValueGeneric)
+      Some(CapabilityParameter(parameter)) => (parameter, types.GenericKind.CapabilityGeneric(default_empty: false))
+      _ => Panic.crash("expected a resolved output binder")
+    }
+    mut generics.push(types.Generic(generic: parameter, own kind, is_output: true))
   }
   Ok(own generics)
+}
+
+fn variant_fact(
+  resolved: resolve.Resolved,
+  parameters: List[types.ParameterInfo],
+  clauses: List[syntax.Node[syntax.Clause]],
+) -> Option[types.VariantFact] {
+  for clause in clauses {
+    if clause.syntax is Ensures(value, exclusions) && exclusions.is_empty() {
+      match value.syntax {
+        Is(value: subject, pattern) if subject.syntax is ValueName(result_name)
+          && resolved.find_target(result_name) is Some(ResultValue)
+          && pattern.syntax is Variant(name, ..) =>
+            return Some(types.VariantFact.ResultVariant(name.syntax.text.copy()))
+        Binary(operator: Comparison(Equal), left, right) if left.syntax is ValueName(result_name)
+          && resolved.find_target(result_name) is Some(ResultValue) => {
+          let test: view syntax.Node[syntax.Expression] = if right.syntax is Parenthesized(inner) { inner } else { right }
+          if test.syntax is Is(value: subject, pattern) && subject.syntax is ValueName(parameter)
+            && pattern.syntax is Variant(name, ..)
+            && parameters.find_index(fn(entry) { entry.name == parameter.syntax.text }) is Some(index)
+          {
+            return Some(types.VariantFact.Predicate(parameter: index, name: name.syntax.text.copy()))
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  None
 }
 
 fn elaborate_signature_parts(
   table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   resolved: resolve.Resolved,
-  scope: mut TypeScope,
+  scope: TypeScope,
   output: mut ElaborationOutput,
-  owner: names.DefinitionId,
   head: List[types.Generic],
   self_type: Option[types.Type],
   self_head_origin: Option[source.NodeId],
@@ -195,19 +239,16 @@ fn elaborate_signature_parts(
   written_parameters: List[syntax.Node[syntax.Parameter]],
   written_output: Option[syntax.Node[syntax.TypeExpression]],
   written_clauses: List[syntax.Node[syntax.Clause]],
-  is_in_capability: Bool = false,
-) -> Result[types.Signature, Stopped]
-  uses Panic, RunForever
+) -> Result[(types.Signature, interface.DeclarationSource), Stopped]
+  uses Panic
 {
   let own_generics = elaborate_generics(
     table,
     declaration_table,
     resolved,
-    mut scope,
+    scope,
     mut output,
-    owner,
     written_generics,
-    start_index: head.length(),
   )?
   var generics = head.copy()
   mut generics.append(own own_generics)
@@ -226,8 +267,9 @@ fn elaborate_signature_parts(
     None
   }
   var parameters: List[types.ParameterInfo] = []
-  for parameter in written_parameters {
-    if parameter.syntax is NamedParameter(name, mode, type, default) {
+  var sources: List[interface.ParameterSource] = []
+  for index, parameter in written_parameters.enumerate() {
+    if parameter.syntax is NamedParameter(name, mode, type) {
       let raw_type = match type.syntax {
         FunctionType(function_type) if function_type.may_modify_captures => types.Type.Function(
           elaborate_function_type(
@@ -243,12 +285,16 @@ fn elaborate_signature_parts(
         _ => elaborate_type(table, declaration_table, resolved, scope, mut output, type)?
       }
       let parameter_type = check_signature_type(mut output.diagnostics, is_proof_fn, origin: type.id, value_type: own raw_type)?
+      let callback_index = match type.syntax {
+        FunctionType(function) if function.clauses.any(fn(clause) { clause.syntax is Requires(..) | Ensures(..) }) => Some(index)
+        _ => None
+      }
+      mut sources.push(interface.ParameterSource(name: name.id, annotation: type.id, callback_index))
       mut parameters.push(
         types.ParameterInfo(
           name: name.syntax.text.copy(),
           mode: interface.elaborate_mode(mode),
           type: own parameter_type,
-          has_default: default is Some(_),
         ),
       )
     }
@@ -260,67 +306,59 @@ fn elaborate_signature_parts(
       check_signature_type(mut output.diagnostics, is_proof_fn, origin: annotation.id, value_type: own raw_type)?
     }
   }
-  var clause_parameters: List[ClauseParameter] = List.with_capacity(parameters.length() + 1)
-  if receiver is Some(input) {
-    mut clause_parameters.push(ClauseParameter(name: Some("self"), mode: input.mode, parameter_type: input.type.copy()))
-  }
-  for parameter in parameters {
-    mut clause_parameters.push(
-      ClauseParameter(name: Some(parameter.name.copy()), mode: parameter.mode, parameter_type: parameter.type.copy()),
-    )
-  }
   let callable = elaborate_callable_clauses(
     table,
     declaration_table,
     resolved,
     scope,
     mut output,
-    clause_parameters,
+    types.function_parameters(receiver, parameters),
     written_clauses,
-    is_in_capability,
   )?
   report_time_of_parameters_that_run_forever(mut output.diagnostics, resolved, parameters, written_clauses)
-  var capability_parameters: List[names.GenericParameter] = []
-  var capability_seen: Set[names.GenericParameter] = Set.with_capacity(8)
-  for target_entry in resolved.names {
-    if target_entry is Some(CapabilityParameter(parameter)) && parameter.owner == owner {
-      if mut capability_seen.insert_new(parameter) {
-        mut capability_parameters.push(parameter)
+  if declaration_table.capability_parameters.get(scope.owner) is Some(binders) {
+    for binder in binders {
+      let Some(CapabilityParameter(parameter)) = resolved.find_target(binder.name) else {
+        Panic.crash("expected a resolved capability binder")
       }
+      mut generics.push(types.Generic(
+        generic: parameter, kind: types.GenericKind.CapabilityGeneric(default_empty: false), is_output: true,
+      ))
     }
   }
-  mut capability_parameters.sort()
-  let capture_free_parameters = types.list_capture_free_parameters(parameters)
-  Ok(
-    types.Signature(
-      generics: own generics,
-      capability_parameters: own capability_parameters,
-      receiver: own receiver,
-      parameters: own parameters,
-      output: own output_type,
-      uses: own callable.uses,
-      costs: list_constant_costs(written_clauses),
-      modifies: own callable.modifies,
-      views: own callable.views,
-      is_proof_only: is_proof_fn,
-      capture_free_parameters: own capture_free_parameters,
-    ),
+  let signature = types.Signature(
+    generics: own generics,
+    receiver: own receiver,
+    variant_fact: variant_fact(resolved, parameters, written_clauses),
+    parameters: own parameters,
+    output: own output_type,
+    uses: own callable.uses,
+    costs: list_constant_costs(written_clauses),
+    modifies: own callable.modifies,
+    views: own callable.views,
+    is_proof_only: is_proof_fn,
   )
+  let source = interface.DeclarationSource.Signature(
+    parameters: own sources,
+    output: match written_output {
+      Some(annotation) => Some(annotation.id)
+      None => None
+    },
+  )
+  Ok((own signature, own source))
 }
 
 fn elaborate_signature(
   table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   resolved: resolve.Resolved,
-  scope: mut TypeScope,
+  scope: TypeScope,
   output: mut ElaborationOutput,
-  owner: names.DefinitionId,
   head: List[types.Generic],
   self_type: Option[types.Type],
   written: syntax.Signature,
-  is_in_capability: Bool = false,
-) -> Result[types.Signature, Stopped]
-  uses Panic, RunForever
+) -> Result[(types.Signature, interface.DeclarationSource), Stopped]
+  uses Panic
 {
   let self_head_origin = match written.name {
     MemberName(head: type_head, ..) => Some(type_head.id)
@@ -330,9 +368,8 @@ fn elaborate_signature(
     table,
     declaration_table,
     resolved,
-    mut scope,
+    scope,
     mut output,
-    owner,
     head,
     self_type,
     self_head_origin,
@@ -341,7 +378,6 @@ fn elaborate_signature(
     written.parameters,
     written.output,
     written.clauses,
-    is_in_capability,
   )
 }
 
@@ -349,17 +385,17 @@ fn elaborate_type_head(
   table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   resolved: resolve.Resolved,
-  scope: mut TypeScope,
+  scope: TypeScope,
   output: mut ElaborationOutput,
-  owner: names.DefinitionId,
   head: syntax.Node[syntax.TypeHead],
 ) -> Result[TypeHeadElaboration, Stopped]
-  uses Panic, RunForever
+  uses Panic
 {
-  let generics = elaborate_generics(table, declaration_table, resolved, mut scope, mut output, owner, head.syntax.generics)?
+  let generics = elaborate_generics(table, declaration_table, resolved, scope, mut output, head.syntax.generics)?
   match resolved.find_target(head.syntax.path.last()) {
     Some(Definition(kind: Type, definition)) => {
-      if names.find_generics(declaration_table, definition) is Some(expected) && expected.length() != generics.length() {
+      let expected = declaration_table.list_generics(definition)
+      if expected.length() != head.syntax.generics.length() {
         return Err(
           fail(
             mut output.diagnostics,
@@ -367,25 +403,12 @@ fn elaborate_type_head(
               origin: head.id,
               written: names.cover_path(head.syntax.path),
               expected: expected.length(),
-              supplied: generics.length(),
+              supplied: head.syntax.generics.length(),
             ),
           ),
         )
       }
-      let for_type = match names.find_builtin_type(definition) {
-        Some(Never) => types.Type.Never
-        Some(Integer) => types.Type.Integer
-        builtin_option => {
-          let built = match builtin_option {
-            Some(builtin) => types.make_builtin_type(builtin, types.list_generic_arguments(generics))
-            None => types.Type.Declared(definition, arguments: types.list_generic_arguments(generics))
-          }
-          mut output.applications.push(
-            interface.ApplicationEntry(node_id: head.id, application: types.Application.TypeApplication(value: built.copy())),
-          )
-          own built
-        }
-      }
+      let for_type = record_type_application(mut output, head.id, definition, types.list_explicit_generic_arguments(generics))
       Ok(TypeHeadElaboration(generics: own generics, for_type: own for_type))
     }
     Some(Definition(kind, ..)) if kind is Trait | Capability => Err(
@@ -409,13 +432,14 @@ fn elaborate_fields(
   scope: TypeScope,
   output: mut ElaborationOutput,
   written: List[syntax.Node[syntax.Field]],
+  is_variant_record: Bool,
 ) -> Result[List[types.Field], Stopped]
-  uses Panic, RunForever
+  uses Panic
 {
   var fields: List[types.Field] = List.with_capacity(written.length())
   for field in written {
     let raw_type = elaborate_type(table, declaration_table, resolved, scope, mut output, field.syntax.type)?
-    let field_type = if field.syntax.is_proof {
+    let field_type = if field.syntax.is_proof || is_variant_record || (output.callbacks is Some(_) && types.contains_unsolved(raw_type)) {
       own raw_type
     } else {
       reject_proof_only_type(
@@ -429,7 +453,6 @@ fn elaborate_fields(
       types.Field(
         field_name: field.syntax.name.syntax.text.copy(),
         type: own field_type,
-        field_has_default: field.syntax.default is Some(_),
         is_proof: field.syntax.is_proof,
       ),
     )

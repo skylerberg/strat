@@ -1,5 +1,6 @@
 use codegen.backend
-use codegen.profile
+use codegen.c_compiler
+use support.profile
 use database
 use mir.mir
 use packages.project_diagnostics
@@ -7,30 +8,37 @@ use pipeline
 use standard.files
 use standard.json
 use standard.processes
+use standard.sqlite
 use support.path
 use support.x86_64_level
 use type_checker.interface
 use type_checker.names
 
-fn describe_refusal(declaration_table: names.DeclarationTable, refusal: pipeline.Refusal) -> String
-  uses Panic
-{
+fn describe_refusal(declaration_table: names.DeclarationTable, refusal: pipeline.Refusal) -> String {
   project_diagnostics.describe(
     project_diagnostics.Problem.Unshippable(
       unshippable: refusal.unshippable,
       location: refusal.location.copy(),
-      way: refusal.way.map(fn(definition) { declaration_table.read_path(definition) }),
+      way: refusal.way.map(fn(definition) { declaration_table.show(definition) }),
     ),
   )
 }
 
-fn report_database_error(message: String) -> ExitCode
+fn report_database_error(error: sqlite.Error) -> ExitCode
   uses Console, StatusLine
 {
   StatusLine.abandon_stage()
   StatusLine.end_table()
-  Console.print_error("error: code database error: ${message}\n")
+  Console.print_error("error: code database error: ${error}\n")
   exit_cannot_run
+}
+
+fn prepare_temporary_program_path(project_root: files.Path, prefix: String) -> Result[files.Path, String]
+  uses Environment, FileRead, FileWrite
+{
+  let programs_dir = project_root.join("_build").join("driver").join("programs")
+  files.create_directories(programs_dir).map_error(fn(error) { "could not create programs directory: ${error}" })?
+  Ok(programs_dir.join("${prefix}-${Environment.platform().process_identifier}"))
 }
 
 fn build_main(
@@ -41,7 +49,6 @@ fn build_main(
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
-  default_table: mut names.DefaultTable,
   impl_table: mut names.ImplTable,
   mir_table: own mir.MirTable,
   evaluations: own pipeline.Evaluations,
@@ -55,8 +62,8 @@ fn build_main(
 ) -> Result[files.Path, ExitCode]
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
 {
-  let setup = match pipeline.prepare_backend_setup(project_root, x86_64, touch_time: Some(Clock.now())) {
-    Ok(prepared) => own prepared
+  let compiler = match c_compiler.find(project_root, x86_64, touch_time: Some(Clock.now())) {
+    Ok(resolved) => own resolved
     Err(message) => {
       StatusLine.end_table()
       Console.print_error("error: ${message}\n")
@@ -71,44 +78,47 @@ fn build_main(
     mut file_table,
     mut declaration_table,
     mut member_table,
-    mut default_table,
     mut impl_table,
     mut run_mir_table,
     mut run_evaluations,
+    compiler.system,
     mut store,
     session,
     [main],
     includes_tests: false,
   ) {
     Ok(_) => {}
-    Err(error) => return Err(report_database_error("${error}"))
+    Err(error) => return Err(report_database_error(error))
   }
-  var code_backend = backend.Backend.create(
+  let constants = own run_evaluations.into_constants()
+  var lowerer = backend.Lowerer.create(
+    compiler.system,
     interface_table,
-    file_table,
     declaration_table,
     member_table,
-    default_table,
     impl_table,
     run_mir_table,
-    setup.compiler,
-    build_profile,
-    setup.programs_dir,
-    constants: own run_evaluations.into_constants(setup.compiler.system),
+    constants: constants,
   )
-  let loaded_lowered = match pipeline.prepare_backend(
+  let loaded_lowered = match pipeline.prepare_lowerer(
     mut store,
     session,
-    mut code_backend,
+    mut lowerer,
     build_profile,
-    setup.compiler,
+    compiler.x86_64_level,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
   ) {
     Ok(state) => own state
-    Err(error) => return Err(report_database_error("${error}"))
+    Err(error) => return Err(report_database_error(error))
   }
   if build_profile is Release {
-    let refusals = pipeline.list_refusals(mut code_backend, file_table, main, proof_graph)
+    let refusals = pipeline.list_refusals(
+      mut lowerer,
+      file_table,
+      main,
+      proof_graph,
+      report_progress: fn(progress) { show_backend_progress(progress) },
+    )
     if !refusals.is_empty() {
       StatusLine.end_table()
       for refusal in refusals {
@@ -119,9 +129,20 @@ fn build_main(
   }
   let program_path = match output_path {
     Some(requested_path) => requested_path.copy()
-    None => mut code_backend.make_program_path()
+    None => match prepare_temporary_program_path(project_root, prefix: "program") {
+      Ok(temporary_path) => own temporary_path
+      Err(message) => {
+        StatusLine.end_table()
+        Console.print_error("error: ${message}\n")
+        return Err(exit_cannot_run)
+      }
+    }
   }
-  let built = mut code_backend.build_program(
+  let built = backend.build_program(
+    mut lowerer,
+    file_table,
+    compiler,
+    build_profile,
     main,
     program_path,
     is_kept,
@@ -129,26 +150,26 @@ fn build_main(
   )
   match built {
     Ok(_) => {
-      match pipeline.persist_backend_lowered(
+      match pipeline.persist_lowered(
         mut store,
         session,
         interface_table,
         declaration_table,
-        default_table,
+        impl_table,
         run_mir_table,
-        code_backend,
+        lowerer,
         loaded_lowered,
         report_progress: fn(progress) { show_pipeline_progress(progress) },
       ) {
         Ok(_) => {}
-        Err(error) => return Err(report_database_error("${error}"))
+        Err(error) => return Err(report_database_error(error))
       }
       Ok(own program_path)
     }
-    Err(failure) => {
+    Err(message) => {
       StatusLine.abandon_stage()
       StatusLine.end_table()
-      Console.print_error("error: ${code_backend.describe_failure(failure)}\n")
+      Console.print_error("error: ${message}\n")
       Err(ExitCode.failure)
     }
   }
@@ -210,7 +231,6 @@ fn run_install_command(
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
-  default_table: mut names.DefaultTable,
   impl_table: mut names.ImplTable,
   mir_table: own mir.MirTable,
   evaluations: own pipeline.Evaluations,
@@ -239,7 +259,6 @@ fn run_install_command(
     mut file_table,
     mut declaration_table,
     mut member_table,
-    mut default_table,
     mut impl_table,
     own mir_table,
     own evaluations,
@@ -271,7 +290,9 @@ fn run_install_command(
   ExitCode.success
 }
 
-fn convert_exit_status(status: processes.ExitStatus) -> ExitCode {
+fn convert_exit_status(status: processes.ExitStatus) -> ExitCode
+  cost time O(1)
+{
   match status {
     Exited(code) => ExitCode(code)
     Signaled(_) => ExitCode.failure
@@ -409,7 +430,7 @@ fn run_prebuilt_tests_command(
   share: Option[Share],
   is_json: Bool,
 ) -> ExitCode
-  uses Console, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
+  uses Console, Handles, Panic, Processes, RunForever, StatusLine, Tasks
 {
   let results = match backend.run_prebuilt_tests(
     binary_path,
@@ -420,9 +441,10 @@ fn run_prebuilt_tests_command(
       StatusLine.end_table()
       own records
     }
-    Err(failure) => {
+    Err(message) => {
+      StatusLine.abandon_stage()
       StatusLine.end_table()
-      Console.print_error("error: ${failure.describe_standalone()}\n")
+      Console.print_error("error: ${message}\n")
       return ExitCode.failure
     }
   }
@@ -438,7 +460,6 @@ fn build_tests_command(
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
-  default_table: mut names.DefaultTable,
   impl_table: mut names.ImplTable,
   mir_table: own mir.MirTable,
   evaluations: own pipeline.Evaluations,
@@ -446,12 +467,12 @@ fn build_tests_command(
   session: pipeline.DatabaseSession,
   tests: List[names.DefinitionId],
   output_path: files.Path,
-  build_profile: profile.Profile = profile.Profile.Development,
+  build_profile: profile.Profile,
 ) -> ExitCode
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
 {
-  let setup = match pipeline.prepare_backend_setup(project_root, x86_64, touch_time: Some(Clock.now())) {
-    Ok(prepared) => own prepared
+  let compiler = match c_compiler.find(project_root, x86_64, touch_time: Some(Clock.now())) {
+    Ok(resolved) => own resolved
     Err(message) => {
       StatusLine.end_table()
       Console.print_error("error: ${message}\n")
@@ -466,40 +487,38 @@ fn build_tests_command(
     mut file_table,
     mut declaration_table,
     mut member_table,
-    mut default_table,
     mut impl_table,
     mut run_mir_table,
     mut run_evaluations,
+    compiler.system,
     mut store,
     session,
     tests,
+    includes_tests: true,
   ) {
     Ok(_) => {}
-    Err(error) => return report_database_error("${error}")
+    Err(error) => return report_database_error(error)
   }
-  var code_backend = backend.Backend.create(
+  let constants = own run_evaluations.into_constants()
+  var lowerer = backend.Lowerer.create(
+    compiler.system,
     interface_table,
-    file_table,
     declaration_table,
     member_table,
-    default_table,
     impl_table,
     run_mir_table,
-    setup.compiler,
-    build_profile,
-    programs_directory: setup.programs_dir,
-    constants: own run_evaluations.into_constants(setup.compiler.system),
+    constants: constants,
   )
-  let loaded_state = match pipeline.prepare_backend(
+  let loaded_state = match pipeline.prepare_lowerer(
     mut store,
     session,
-    mut code_backend,
-    build_profile: build_profile,
-    compiler: setup.compiler,
+    mut lowerer,
+    build_profile,
+    compiler.x86_64_level,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
   ) {
     Ok(state) => own state
-    Err(error) => return report_database_error("${error}")
+    Err(error) => return report_database_error(error)
   }
   if output_path.parent() is Some(parent_directory) {
     if files.create_directories(parent_directory) is Err(error) {
@@ -508,28 +527,32 @@ fn build_tests_command(
       return exit_cannot_run
     }
   }
-  match mut code_backend.build_tests_binary(
+  match backend.build_tests_binary(
+    mut lowerer,
+    file_table,
+    compiler,
+    build_profile,
     time_limit_ms,
     tests,
     output: output_path,
     report_progress: fn(progress) { show_backend_progress(progress) },
   ) {
     Ok(_) => {}
-    Err(failure) => {
+    Err(message) => {
       StatusLine.abandon_stage()
       StatusLine.end_table()
-      Console.print_error("error: ${code_backend.describe_failure(failure)}\n")
+      Console.print_error("error: ${message}\n")
       return ExitCode.failure
     }
   }
-  match pipeline.persist_backend_lowered(
+  match pipeline.persist_lowered(
     mut store,
     session,
     interface_table,
     declaration_table,
-    default_table,
+    impl_table,
     run_mir_table,
-    code_backend,
+    lowerer,
     loaded_state,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
   ) {
@@ -537,7 +560,7 @@ fn build_tests_command(
       StatusLine.end_table()
       ExitCode.success
     }
-    Err(error) => report_database_error("${error}")
+    Err(error) => report_database_error(error)
   }
 }
 
@@ -550,15 +573,14 @@ fn run_tests_command(
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
-  default_table: mut names.DefaultTable,
   impl_table: mut names.ImplTable,
   mir_table: own mir.MirTable,
   evaluations: own pipeline.Evaluations,
   store: mut database.Store,
   session: pipeline.DatabaseSession,
   tests: List[names.DefinitionId],
-  build_profile: profile.Profile = profile.Profile.Development,
-  is_json: Bool = false,
+  build_profile: profile.Profile,
+  is_json: Bool,
 ) -> ExitCode
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
 {
@@ -566,8 +588,16 @@ fn run_tests_command(
     StatusLine.end_table()
     return report_test_records([], is_json)
   }
-  let setup = match pipeline.prepare_backend_setup(project_root, x86_64, touch_time: Some(Clock.now())) {
-    Ok(prepared) => own prepared
+  let compiler = match c_compiler.find(project_root, x86_64, touch_time: Some(Clock.now())) {
+    Ok(resolved) => own resolved
+    Err(message) => {
+      StatusLine.end_table()
+      Console.print_error("error: ${message}\n")
+      return exit_cannot_run
+    }
+  }
+  let program_path = match prepare_temporary_program_path(project_root, prefix: "tests") {
+    Ok(temporary_path) => own temporary_path
     Err(message) => {
       StatusLine.end_table()
       Console.print_error("error: ${message}\n")
@@ -582,29 +612,27 @@ fn run_tests_command(
     mut file_table,
     mut declaration_table,
     mut member_table,
-    mut default_table,
     mut impl_table,
     mut run_mir_table,
     mut run_evaluations,
+    compiler.system,
     mut store,
     session,
     tests,
+    includes_tests: true,
   ) {
     Ok(_) => {}
-    Err(error) => return report_database_error("${error}")
+    Err(error) => return report_database_error(error)
   }
-  let code_backend = backend.Backend.create(
+  let constants = own run_evaluations.into_constants()
+  let lowerer = backend.Lowerer.create(
+    compiler.system,
     interface_table,
-    file_table,
     declaration_table,
     member_table,
-    default_table,
     impl_table,
     run_mir_table,
-    setup.compiler,
-    build_profile,
-    programs_directory: setup.programs_dir,
-    constants: own run_evaluations.into_constants(setup.compiler.system),
+    constants: constants,
   )
   let records = match pipeline.run_tests(
     mut store,
@@ -612,14 +640,16 @@ fn run_tests_command(
     interface_table,
     file_table,
     declaration_table,
-    default_table,
+    impl_table,
     run_mir_table,
-    own code_backend,
-    setup.compiler,
+    own lowerer,
+    compiler,
+    build_profile,
+    program_path,
     time_limit_ms,
     tests,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
-    build_profile: build_profile,
+    report_building: fn(progress) { show_backend_progress(progress) },
   ) {
     RanTestsInDatabase(records, ..) => {
       StatusLine.end_table()
@@ -631,7 +661,7 @@ fn run_tests_command(
       Console.print_error("error: ${message}\n")
       return ExitCode.failure
     }
-    TestStoreError(error) => return report_database_error("${error}")
+    TestStoreError(error) => return report_database_error(error)
   }
   var labeled: List[(String, backend.TestRecord)] = List.with_capacity(records.length())
   for index in 0..records.length() {

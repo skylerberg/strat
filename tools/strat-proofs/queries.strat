@@ -45,6 +45,7 @@ type QueryKind =
       file: String,
       line: UInt64,
       column: UInt64,
+      splits_on_failure: Bool,
     )
   | ComparisonQuery(
       callee: String,
@@ -87,7 +88,6 @@ type QueryReport(
   solve_result: Option[SolveResult],
   smt_text: Option[String],
   dump_path: Option[String],
-  split_on_failure: Bool = false,
 )
   derives Equal
 
@@ -109,7 +109,7 @@ type DefinitionQueryReport(
   render_microseconds: UInt64,
   solve_microseconds: UInt64,
   queries: List[QueryReport],
-  derivations: List[DerivationStep] = [],
+  derivations: List[DerivationStep],
 )
   derives Equal
 
@@ -272,17 +272,12 @@ fn locate_obligation_kind(
 ) -> QueryKind
   uses Panic
 {
-  let prover_diagnostic = diagnostics.ProverDiagnostic.Proves(
-    location: obligation.location,
-    instance: obligation.instance.copy(),
-    obligation: obligation.obligation.copy(),
-  )
-  let description = diagnostics.describe(declaration_table, definition_id, prover_diagnostic)
+  let description = diagnostics.describe_site(declaration_table, definition_id, obligation.site)
   let rendered = pipeline.render_description(file_table, declaration_table, definition_id, description)
   let program_file = file_table.read_file_of(declaration_table, definition_id)
   let position = program_file.file_source.compute_line_column(rendered.span.start)
-  let code = diagnostics.find_code(obligation.obligation)
-  let obligation_name = diagnostics.name_obligation(obligation.obligation).copy()
+  let code = diagnostics.find_code(obligation.site.obligation)
+  let obligation_name = diagnostics.name_obligation(obligation.site.obligation).copy()
   if is_refutation {
     QueryKind.RefutationQuery(
       code,
@@ -300,6 +295,7 @@ fn locate_obligation_kind(
       file: program_file.file_source.path.copy(),
       line: position.line,
       column: position.column,
+      splits_on_failure: obligation.on_failure is SplitLaw(_),
     )
   }
 }
@@ -326,7 +322,7 @@ fn locate_comparison_kind(
 
 fn describe_query_kind_header(kind: QueryKind) -> String {
   match kind {
-    ObligationQuery(code, obligation_name, description, file, line, column) =>
+    ObligationQuery(code, obligation_name, description, file, line, column, ..) =>
       "; kind: obligation (${code.name()}/${obligation_name})\n; location: ${file}:${line}:${column}\n; description: ${description}\n"
     ComparisonQuery(callee, arc, file, line, column) =>
       "; kind: comparison (${callee}: ${arc})\n; location: ${file}:${line}:${column}\n"
@@ -397,12 +393,16 @@ fn build_prepared_entry(
   query_index: UInt64,
   kind: own QueryKind,
   query: logic.Query,
-  reduced_budget: Bool,
   seen_in_definition: mut Set[solver.InputHash],
   capture_smt: Bool,
 ) -> PreparedEntry
   uses Clock, Panic, RunForever
 {
+  let reduced_budget = match kind {
+    ObligationQuery(splits_on_failure, ..) => splits_on_failure
+    ComparisonQuery(..) => false
+    RefutationQuery(..) => true
+  }
   let started = Clock.monotonic()
   let rendered = logic.render_query(arena, query)
   let prepared = solver.prepare_rendered_query(text: rendered.text, reduced_budget: reduced_budget)
@@ -415,7 +415,6 @@ fn build_prepared_entry(
   } else {
     None
   }
-  let split_on_failure = reduced_budget && kind is ObligationQuery(..)
   let report = QueryReport(
     index: query_index,
     kind: own kind,
@@ -432,19 +431,21 @@ fn build_prepared_entry(
     solve_result: None,
     smt_text: own smt_text,
     dump_path: None,
-    split_on_failure: split_on_failure,
   )
   PreparedEntry(own report, own prepared)
 }
 
+type SolvedBatch(microseconds: UInt64, results: List[SolveResult])
+
 fn solve_prepared_entries(
   entries: mut List[PreparedEntry],
   timed_solver: TimedSolver,
-) -> Result[UInt64, String]
+) -> Result[SolvedBatch, String]
   uses Clock, Processes, Handles, Panic, RunForever, Tasks
+  ensures !(result is Ok(batch) && batch.results.length() != entries.length())
 {
   if entries.is_empty() {
-    return Ok(0)
+    return Ok(SolvedBatch(microseconds: 0, results: []))
   }
   var requests: List[solver.PreparedRequest] = List.with_capacity(entries.length())
   for entry in entries {
@@ -459,7 +460,10 @@ fn solve_prepared_entries(
     Panic.crash("strat-proofs: ${solved.length()} solver answers for ${entries.length()} queries")
   }
   var seen_solved: Set[solver.InputHash] = Set.with_capacity(entries.length())
-  for index in 0..entries.length() {
+  var results: List[SolveResult] = List.with_capacity(entries.length())
+  for index in 0..entries.length()
+    invariant results.length() == index
+  {
     let entry_hash = entries[index].prepared.input_hash
     let was_cached_in_definition = !mut seen_solved.insert_new(entry_hash)
     let rlimit = match solved[index].runs.first() {
@@ -471,16 +475,16 @@ fn solve_prepared_entries(
     } else {
       timed_solver.duration_of(entry_hash)
     }
-    entries[index].report.solve_result = Some(
-      SolveResult(
-        answer: solved[index].answer.copy(),
-        rlimit,
-        microseconds: query_microseconds,
-        was_cached_in_definition,
-      ),
+    let solve_result = SolveResult(
+      answer: solved[index].answer.copy(),
+      rlimit,
+      microseconds: query_microseconds,
+      was_cached_in_definition,
     )
+    entries[index].report.solve_result = Some(solve_result.copy())
+    mut results.push(own solve_result)
   }
-  Ok(solve_microseconds)
+  Ok(SolvedBatch(microseconds: solve_microseconds, results: own results))
 }
 
 fn inspect_single_definition(
@@ -515,6 +519,7 @@ fn inspect_single_definition(
     render_microseconds: 0,
     solve_microseconds: 0,
     queries: [],
+    derivations: [],
   )
   var seen: Set[solver.InputHash] = Set.with_capacity(0)
   let split_laws = inspect_queries(
@@ -548,13 +553,15 @@ fn inspect_queries(
   report.lower_microseconds += elapsed_microseconds(lower_started, Clock.monotonic())
   report.tasks += unit.tasks.length()
   let prove_started = Clock.monotonic()
-  let definition_proof = core.prove(own unit, record_derivations: show_derivations)
+  let (definition_proof, derivations) = if show_derivations {
+    core.prove_with_derivations(own unit)
+  } else {
+    (core.prove(own unit), [])
+  }
   report.prove_microseconds += elapsed_microseconds(prove_started, Clock.monotonic())
   let outcome = definition_proof.outcome
   let arena = definition_proof.arena
-  for derivation in definition_proof.derivations {
-    collect_derivation(arena, declaration_table, derivation, 0, mut report.derivations)
-  }
+  mut report.derivations.append(list_derivation_steps(arena, declaration_table, derivations))
   report.obligations += outcome.obligations.length()
   report.comparisons += outcome.comparisons.length()
   report.holes += outcome.holes.length()
@@ -570,7 +577,6 @@ fn inspect_queries(
       query_index: next_query_index,
       kind: own kind,
       query: obligation.query,
-      reduced_budget: obligation.split_on_failure,
       seen_in_definition: mut seen_in_definition,
       capture_smt: capture_smt,
     )
@@ -587,7 +593,6 @@ fn inspect_queries(
       query_index: next_query_index,
       kind: own kind,
       query: comparison_query.query,
-      reduced_budget: false,
       seen_in_definition: mut seen_in_definition,
       capture_smt: capture_smt,
     )
@@ -596,14 +601,12 @@ fn inspect_queries(
   }
   var refutation_entries: List[PreparedEntry] = []
   if maybe_solver is Some(timed_solver) {
-    report.solve_microseconds += solve_prepared_entries(mut obligation_entries, timed_solver)?
-    for obligation, entry in outcome.obligations.zip(obligation_entries) {
-      let Some(result) = entry.report.solve_result else {
-        Panic.crash("strat-proofs: missing obligation answer")
-      }
+    let solved_obligations = solve_prepared_entries(mut obligation_entries, timed_solver)?
+    report.solve_microseconds += solved_obligations.microseconds
+    for obligation, result in outcome.obligations.zip(solved_obligations.results) {
       if obligation.law_to_split(result.answer) is Some(law_name) {
         mut split_laws.push(own law_name)
-      } else if !(result.answer is Proven) && obligation.refutation is Some(refutation_term) {
+      } else if !(result.answer is Proven) && obligation.on_failure is Refute(refutation: refutation_term) {
         let kind = locate_obligation_kind(file_table, declaration_table, definition_id, obligation, is_refutation: true)
         let refutation_query = logic.Query(
           declarations: obligation.query.declarations.copy(),
@@ -617,7 +620,6 @@ fn inspect_queries(
           query_index: next_query_index,
           kind: own kind,
           query: refutation_query,
-          reduced_budget: true,
           seen_in_definition: mut seen_in_definition,
           capture_smt: capture_smt,
         )
@@ -625,8 +627,10 @@ fn inspect_queries(
         next_query_index += 1
       }
     }
-    report.solve_microseconds += solve_prepared_entries(mut refutation_entries, timed_solver)?
-    report.solve_microseconds += solve_prepared_entries(mut comparison_entries, timed_solver)?
+    let solved_refutations = solve_prepared_entries(mut refutation_entries, timed_solver)?
+    report.solve_microseconds += solved_refutations.microseconds
+    let solved_comparisons = solve_prepared_entries(mut comparison_entries, timed_solver)?
+    report.solve_microseconds += solved_comparisons.microseconds
   }
   mut obligation_entries.append(own refutation_entries)
   mut obligation_entries.append(own comparison_entries)
@@ -826,7 +830,7 @@ fn format_queries_text(report: QueriesReport, is_summary: Bool) -> String
     append_derivations_text(def_report.derivations, mut output)
     for query in def_report.queries {
       let kind_label, location_label, summary_text = match query.kind {
-        ObligationQuery(code, obligation_name, description, file, line, column) => (
+        ObligationQuery(code, obligation_name, description, file, line, column, ..) => (
           "${code.name()}/${obligation_name}",
           "${file}:${line}:${column}",
           description.copy(),
@@ -845,7 +849,7 @@ fn format_queries_text(report: QueriesReport, is_summary: Bool) -> String
       mut output.push(
         "  [${query.index}] ${kind_label}  ${location_label}  decls=${query.declarations} facts=${query.facts} (quant=${query.quantified_facts}) bytes=${query.smt_bytes} hash=${shorten_hash(query.input_hash)}",
       )
-      if query.split_on_failure {
+      if query.kind is ObligationQuery(splits_on_failure: true, ..) {
         mut output.push(" general")
       }
       if query.is_duplicate_in_definition {
@@ -883,7 +887,7 @@ fn format_queries_text(report: QueriesReport, is_summary: Bool) -> String
 
 fn append_query_kind_json(kind: QueryKind, output: mut String) {
   match kind {
-    ObligationQuery(code, obligation_name, description, file, line, column) => {
+    ObligationQuery(code, obligation_name, description, file, line, column, ..) => {
       mut output.push(
         "\"category\":\"obligation\",\"code\":${json.quote(code.name())},\"obligation\":${json.quote(obligation_name)},\"description\":${json.quote(description)},\"file\":${json.quote(file)},\"line\":${line},\"column\":${column}",
       )
@@ -946,7 +950,7 @@ fn format_queries_json(report: QueriesReport) -> String {
       mut output.push("{")
       mut output.push("\"index\":${query.index},")
       append_query_kind_json(query.kind, mut output)
-      if query.split_on_failure {
+      if query.kind is ObligationQuery(splits_on_failure: true, ..) {
         mut output.push(",\"split_on_failure\":true")
       }
       mut output.push(",\"declarations\":${query.declarations}")

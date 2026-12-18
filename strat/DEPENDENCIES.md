@@ -1,0 +1,86 @@
+# Compiler dependencies
+
+Each compiler pass defines its input relations. A row identifies the
+package and definition that consume an input, the input role and the
+target definition or lookup key. The database resolves package versions
+through the active package graph. The primary key groups rows by consumer.
+The reverse index finds consumers of a changed target.
+
+The database stores the union of these relations in
+`declaration_dependency`. Only the database assigns integer tags.
+The write types in [store.strat](database/store.strat) restrict which
+relations each producer can publish. The binary codec encodes values.
+Changing the order of fields or adding a source location to a payload
+cannot introduce a dependency.
+
+## Producers
+
+| Producer | Published relation | Meaning |
+|---|---|---|
+| Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
+| Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
+| Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
+| Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
+| Interfaces | Provided members | A visible implementation can change method selection for this receiver and name. |
+| Inference and lowering | References | The typed definition and MIR local types refer to these declarations. |
+| Inference | Method lookups | A trait method call depends on lookup for this receiver and method name. |
+| Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
+| Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
+| Proof | Contracts | The proof relies on these specifications. |
+| Proof | Bodies | The proof needs bodies such as constants, recursive peers and members of an implementation. |
+| Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. |
+| Proof | Cost roots | A change to a reachable cost input can change the bound. |
+| Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. |
+| Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites and the types of its owner. |
+
+The pipeline computes bindings from resolved targets and source positions.
+The type walk visits trait references and capability conditions as well as
+ordinary type arguments. The body walk follows calls, evidence,
+substitutions, patterns and places. Inference supplies the resulting
+references to the scheduler and passes them to lowering for publication.
+The evaluator receives the pattern constants from the same walk.
+Code generation supplies the inputs of each emitted fragment separately.
+
+## Propagation
+
+A source change schedules resolution. A body edit can retain a stored
+interface. An interface component propagates changed interface hashes to
+the next components. Signature checking runs once over the selected
+definitions. Separate pending sets retain unfinished resolution,
+interface, body and proof work across commands.
+
+The interface hash covers the elaborated signature. MIR publication compares
+the encoded typed contract and the body hash independently. The contract
+includes the defining equation of a transparent proof function. Proofs
+that rely on a specification wait for its typed contract. A contract edit
+invalidates those proofs without scheduling inference in callers. Proofs
+that rely on a whole definition depend on both its contract and its body.
+
+The reverse reference closure carries body and cost changes separately. A function with a declared
+allocation bound can return a different integer without affecting the cost
+of a call. A changed contract or changed run sites can affect that cost.
+The prover can infer allocations from implementations of `Default`,
+`Equal`, `Hash` and `Ordered`. A changed implementation body therefore
+affects those costs even when the signature stays equal. Missing run
+information requires conservative invalidation. Evaluation still depends
+on the executable body in all these cases.
+
+A change can affect several paths through a recursive group. The recursive
+query visits each package and definition at most once per change kind
+(body, cost, or both). The database groups consumers by declaration.
+Only body changes invalidate lowered artifacts, including when a proof
+also depends on a changed contract.
+
+## Boundaries
+
+The scheduler uses forward requirements to prepare inputs. Reverse
+invalidation uses the previous program's relations. An evaluation can
+require both branches to be available even though only one branch ran.
+A new call requires its current callee even when the previous definition
+had no such edge.
+
+Run sites approximate
+changes to call topology. Proof preparation and MIR loading still expand
+frontiers with database access. Package linking still issues queries per
+package. Local SQL cost bounds therefore do not establish a bound for a
+whole command. Publication currently uses individual batch transactions.

@@ -107,10 +107,15 @@ the tools.
   fails to compile instead of failing when it runs.
 - **A check crashes with the expected and the actual value.** A failed
   `assert` reports only its line. `support.testing` holds the checks that
-  every stage's tests share: `expect_strings`, `expect_codes`, and
-  `expect_diagnostic`, which checks a diagnostic's code, its message, and
-  the occurrence of the source text where it starts. A test that calls
-  them declares `uses Panic`.
+  every stage's tests share: `expect_strings`, `expect_codes`,
+  `expect_diagnostic`, `expect_start`, and `expect_start_at_occurrence`.
+  `expect_diagnostic` checks that a stage reported one diagnostic, with the
+  expected code and a clean headline, and returns the diagnostic.
+  `expect_start` checks that a lexer or parser diagnostic starts at the
+  first occurrence of a source text, and `expect_start_at_occurrence`
+  checks a later occurrence. Do not assert diagnostic message wording in
+  compiler-pass tests; assert `diagnostic.Code`. A test that calls these
+  checks declares `uses Panic`.
 - **A dependency or a grant that only tests need is in
   `[test-dependencies]`.** A grant in `[dependencies]` covers the
   package's code as well as its tests, so a grant there that only a test
@@ -123,6 +128,14 @@ the tools.
   inference. These tests load the standard library from disk, which needs
   `FileRead` and `Environment` granted to `packages`, and `probes` keeps
   that grant out of every other package.
+- **A probe asserts the behavior of a Strat program.** It checks the codes
+  of the program's diagnostics, the type of an expression, or the output of
+  a run, so it holds across every refactoring that preserves the language.
+  A test that reads core, MIR, the call graph, a solver query, or emitted C
+  is a unit test of the package that owns the structure. If it needs a
+  whole program, it is a test of `pipeline`, where
+  `check_and_lower_target` and `prepare_app_proof` check source text
+  against a stub of the standard library.
 - **A probe adds no file to the `standard` package.** A probe is a
   program in a package of its own that depends on the prebuilt standard
   library. A rule that only code in `standard` can reach, such as the
@@ -163,6 +176,12 @@ the standard library, the compiler, the probes, and the tools. It checks,
 proves, and tests each `strat` block of the Markdown documents at the root of
 the repository and in `site/` as a package of its own. Do not repeat it on the development
 machine, which every session shares.
+
+Every build of the compiler proves it. The latest release proves the compiler
+against the release's standard library, and the compiler that the release
+builds proves it again against the checkout's. A proof in `strat/` therefore
+holds under both provers and both libraries: it may rely on a fact of the
+standard library only once a release states that fact.
 
 Before you push, run only these, from the root of the repository, with the
 installed release of `strat`. `strat` uses the standard library installed
@@ -310,6 +329,20 @@ returning 0 as a sentinel value to avoid a crash is strictly forbidden. Using
 saturating math to avoid an overflow is similarly forbidden. Any technique that
 degrades the semantic meaning for the program to satisfy a constraint is the
 wrong approach.
+
+State the failure instead:
+
+- `requires`, when the caller must guarantee the bound.
+- `checked_*` or an `if` guard, when the failure is part of the result.
+- `uses Panic unless <bound>`, when a crash is the right outcome. Callers that
+  prove the bound need no `Panic`.
+
+Saturating or wrapping arithmetic is right only where the specification that
+the code implements defines it, such as a hash function or a checksum.
+
+A loop to a fixpoint runs until nothing changes, not for a guessed number of
+rounds. When the checker cannot prove that it terminates, declare
+`RunForever`.
 
 ## Compiler layering
 

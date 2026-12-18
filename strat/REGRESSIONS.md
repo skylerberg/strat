@@ -27,14 +27,6 @@ It also rejects valid `cost allocations == 1` bounds on string literals, templat
 
 - `stage0/test/prover_tests.ml:1688`, `1690`, `1819`, `5652`
 
-### Writes through temporary `mut`-returning calls
-
-Assigning through a temporary mutable borrow returned by a call (such as `mut cell.part() = 7` or `mut holder.slot() = Positive(value: 9)`) lowers to a `core.Place` whose root is `PlaceRoot.Temporary(Call(..))`.
-`write_evaluated_place` in `strat/prover/lowering/places.strat` returns early whenever `place.root` is not `Local`, silently dropping the write.
-Dropping the write skips both `final(result)` prophecy resolution (causing valid callers to fail postconditions) and type-invariant checks on the written value.
-
-- `stage0/test/prover_tests.ml:1324`, `1342`, `1345`, `1371`
-
 ### Renamed or swapped capability parameters in impl methods
 
 `make_expected_signature` in `strat/type_checker/interface/impls.strat` calls `rename_as_written` on capability parameters by positional index instead of requiring their names to match the trait declaration.
@@ -62,14 +54,6 @@ A `for` loop over an untyped literal range local (`let range = 0..3; for index i
 `list_possible_members` in `strat/type_checker/infer/unify.strat` does not unwrap `View`, so `check_literal_operands` in `strat/type_checker/infer/operators.strat` fails to unify `UInt8` with `?1` and `?1` later defaults to `Int64`.
 
 - `stage0/test/infer_tests.ml:301`
-
-### Associated-type bound laws in generic callers
-
-In `edges_through_an_associated_type_bound`, stage1 now reports both `prover.circular_proof` and `prover.termination` through the associated-type bound `Holds.Inner: Size`.
-However, stage1 also rejects the valid generic function `measure[Item: Holds]` with `prover.ensures` (`result >= 1`, solver incomplete).
-`measure` fails even without the circular `Leaf` impl because the prover does not discharge `Size.at_least_one` for `Item.Inner`.
-
-- `stage0/test/prover_tests.ml:396`
 
 ## Pass architecture and missing infrastructure
 
@@ -151,9 +135,9 @@ Stage1 returns `Err(Stopped)` or exits before `final_type_checks` on the first e
 | Missing secondary diagnostic | First error that stops checking | Stage0 tests |
 |---|---|---|
 | `types.redundant_mode` on `own` applied to `view String` | `types.mismatch` before `final_type_checks` | `infer_tests.ml:830` |
-| Additional `types.missing_label` diagnostics | First unlabeled argument in `list_argument_indexes` | `infer_tests.ml:1574`, `1579` |
-| Second `types.out_of_order` on swapped tuple fields | First out-of-order argument in `list_argument_indexes` | `infer_tests.ml:1595` |
-| `types.string_addition` in an extra argument | `types.positional_after_labeled` before checking argument expressions | `infer_tests.ml:957` |
+| Additional `types.missing_label` diagnostics | First unlabeled argument in `match_fields` | `infer_tests.ml:1574`, `1579` |
+| Second `types.out_of_order` on swapped tuple pattern fields | First out-of-order field in `check_tuple_fields` | `infer_tests.ml:1595` |
+| `types.string_addition` in an extra argument | `types.arity` before checking argument expressions | `infer_tests.ml:957` |
 | `types.unsatisfied_bound` on `core.Add[String].add(1, 2)` | `types.mismatch` on argument `2` against `String` before solving `Add[String]` | `infer_tests.ml:2285` |
 
 ### Suppressed `copy()` advice for copyable views
@@ -172,9 +156,9 @@ That inverted guard suppresses the `copy()` advice in `strat/type_checker/infere
 
 ### Prover diagnostic notes, cross-file clauses, and withheld callees
 
-Three diagnostic fields are partially wired but dropped before rendering in `strat/prover/diagnostics/describe.strat`:
+Three parts of a prover diagnostic are missing from what `strat/prover/diagnostics/describe.strat` renders:
 
-- `describe.strat` discards `cited` and always emits `notes: []`; `verify_bitvector_assertion` in `strat/prover/lowering/verify.strat` also omits `cited` for assertions inside law proofs.
+- `describe.strat` gives a prover diagnostic no note. A call's `requires` that may not hold has no note at the clause, and a failing bit-vector assertion in a law's proof has no note at the assertion in its impl's diagnostic.
 - `describe.strat` does not receive `FileTable`, so it cannot format the file path and line number of a callee's clause in another file.
 - `lower.strat` hardcodes `withheld: [:]`, so `describe_withheld` never names a non-returning callee whose contract was withheld from a specification.
 

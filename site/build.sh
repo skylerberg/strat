@@ -25,7 +25,7 @@ mkdir -p "$output"
 
 render "$site/index.md" index.html \
   --from gfm+fenced_divs+attributes \
-  --metadata pagetitle="Strat: verify the signature, trust the code" \
+  --metadata pagetitle="The Strat Programming Language" \
   --variable url="$origin/" \
   --variable description="Strat is a statically verified, native programming language with no garbage collector and no lifetime annotations. Its compiler proves contracts, invariants, effects, and cost bounds against each signature in isolation."
 render "$root/GUIDE.md" guide.html \

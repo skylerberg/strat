@@ -1,8 +1,8 @@
 use prover.call_edges
-use prover.diagnostics
 use prover.encoding
 use prover.ir
 use prover.logic
+use prover.verification
 use standard.math
 use standard_library.intrinsic
 use standard_library.libc
@@ -15,14 +15,21 @@ use type_checker.names
 use type_checker.types
 
 type EvaluatedArguments(
+  arguments: view List[core.Argument],
   param_typed: List[encoding.TypedTerm],
-  param_types: List[types.Type],
-  param_terms: List[logic.Term],
   places: List[Option[EvaluatedPlace]],
+  tracked: List[core.Local],
 )
-  invariant self.places.length() == self.param_typed.length()
-  invariant self.param_typed.length() == self.param_terms.length()
-  invariant self.param_types.length() == self.param_terms.length()
+  invariant self.param_typed.length() == self.arguments.length()
+  invariant self.places.length() == self.arguments.length()
+
+fn EvaluatedArguments.list_types(self) -> List[types.Type] {
+  self.param_typed.map(fn(value) { value.value_type.copy() })
+}
+
+fn EvaluatedArguments.list_terms(self) -> List[logic.Term] {
+  self.param_typed.map(fn(value) { value.term })
+}
 
 fn make_clause_scope(
   scope: TypeScope,
@@ -34,7 +41,24 @@ fn make_clause_scope(
     source: clause_source,
     substitution: clause_substitution.copy(),
     bounds: scope.bounds.copy(),
+    exclusions: scope.exclusions.copy(),
   )
+}
+
+fn arrive_valid_variable(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  scope: TypeScope,
+  label: String,
+  value_type: types.Type,
+) -> (logic.BoundVariable, logic.Term)
+  uses Panic, RunForever
+{
+  let (variable, term) = mut path.arrive_variable(mut symbols, label, value_type)
+  assume_valid(mut symbols, mut axioms, mut path, model, scope, value_type, term)
+  (variable, term)
 }
 
 fn arrive_valid(
@@ -48,8 +72,7 @@ fn arrive_valid(
 ) -> logic.Term
   uses Panic, RunForever
 {
-  let term = mut path.arrive(mut symbols, label, value_type)
-  assume_valid(mut symbols, mut axioms, mut path, model, scope, value_type, term)
+  let (_, term) = arrive_valid_variable(mut symbols, mut axioms, mut path, model, scope, label, value_type)
   term
 }
 
@@ -64,7 +87,7 @@ fn unwrap_converted_expr(expr: view core.Expression) -> view core.Expression
 type ExpectedCallback(
   callback: CallbackSpec,
   scope: TypeScope,
-  callee_parameters: List[core.ContractParameter],
+  callee_parameters: List[core.Parameter],
 )
 
 type ModifiedCapture(
@@ -87,30 +110,41 @@ fn assume_capture_effects(
     mut groups.get_or_insert(writer.positions.copy(), default: []).push(local.copy())
   }
   for positions, locals in groups {
-    let Some(store) = path.view_store() else { return }
-    var unchanged = logic.true_term()
-    for local in locals {
-      let Some(after) = store.read_local(local) else { return }
-      let Some(writer) = writers.get(local) else { return }
-      let preserved = logic.equal(mut arena, left: after.term, right: writer.before)
-      unchanged = logic.and(mut arena, left: unchanged, right: preserved)
+    if capture_group_outcome(mut arena, path, writers, effects, positions, locals) is Some(outcome) {
+      mut path.assume(outcome)
     }
-    var alternatives = [unchanged]
-    for position in positions {
-      let Some(effect) = effects.get(position) else { return }
-      var last = effect.invocation.copy()
-      for capture in effect.captures {
-        if !locals.contains(capture.local) {
-          continue
-        }
-        let Some(after) = store.read_local(capture.local) else { return }
-        let output = mut arena.symbol_term(capture.output.symbol)
-        mut last.facts.push(logic.equal(mut arena, left: after.term, right: output))
-      }
-      mut alternatives.push(last.close(mut arena).term)
-    }
-    mut path.assume(logic.disjunction(mut arena, alternatives))
   }
+}
+
+fn capture_group_outcome(
+  arena: mut logic.Arena, path: Path, writers: Map[core.Local, CaptureWriters], effects: Map[UInt64, CaptureEffect],
+  positions: List[UInt64], locals: List[core.Local],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let store = path.view_store()?
+  var unchanged = logic.true_term()
+  for local in locals {
+    let after = store.read_local(local)?
+    let writer = writers.get(local)?
+    let preserved = logic.equal(mut arena, left: after.term, right: writer.before)
+    unchanged = logic.and(mut arena, left: unchanged, right: preserved)
+  }
+  var alternatives = [unchanged]
+  for position in positions {
+    let effect = effects.get(position)?
+    var last = effect.invocation.copy()
+    for capture in effect.captures {
+      if !locals.contains(capture.local) {
+        continue
+      }
+      let after = store.read_local(capture.local)?
+      let output = mut arena.symbol_term(capture.output.symbol)
+      mut last.facts.push(logic.equal(mut arena, left: after.term, right: output))
+    }
+    mut alternatives.push(last.close(mut arena).term)
+  }
+  Some(logic.disjunction(mut arena, alternatives))
 }
 
 type BoundTransition(
@@ -214,7 +248,7 @@ fn collect_transition_facts(
         return logic.false_term()
       }
       Stop => return logic.false_term()
-      Assert(_) | Compare(..) | IsolatedAssert(..) | RecordHole(_) | Fail(_) | Scope(_) => {}
+      Assert(_) | Compare(..) | IsolatedAssert(..) | RecordHole(_) | Unsupported(_) | Scope(_) => {}
     }
   }
   current
@@ -261,7 +295,7 @@ fn BoundTransition.assume_summary(
       mut connected_facts.push(fact)
       for symbol in fact_constants[index] {
         if symbol.index >= symbols_before_lambda && mut mapped_symbols.insert_new(symbol)
-          && symbols.declared.get(symbol) is Some(signature) && signature.inputs.is_empty()
+          && symbols.scope.declared.get(symbol) is Some(signature) && signature.inputs.is_empty()
         {
           mut existential_vars.push(logic.BoundVariable(symbol, sort: signature.output))
         }
@@ -282,19 +316,6 @@ fn BoundTransition.assume_summary(
   Some(CaptureEffect(captures: captures.copy(), own invocation))
 }
 
-fn split_conjunction_atoms(arena: logic.Arena, term: logic.Term, atoms: mut List[logic.Term])
-  uses Panic, RunForever
-{
-  match arena.read_term(term) {
-    Operation(operator: And, arguments) => {
-      for argument in arguments {
-        split_conjunction_atoms(arena, argument, mut atoms)
-      }
-    }
-    _ => mut atoms.push(term)
-  }
-}
-
 fn collect_lambda_cost_facts(
   arena: mut logic.Arena,
   commands: List[ir.Command],
@@ -302,11 +323,11 @@ fn collect_lambda_cost_facts(
   atoms: mut List[logic.Term],
   named_defs: mut List[logic.SubstitutionEntry],
 )
-  uses Panic, RunForever
+  uses Panic
 {
   for command in commands {
     match command {
-      Assume(term) => split_conjunction_atoms(arena, term, mut atoms)
+      Assume(term) => logic.collect_conjuncts(arena, term, mut atoms)
       Define(defined, value) => {
         if arena.read_term(defined) is Symbol(symbol)
           && symbol.index >= max_symbol_count
@@ -336,9 +357,9 @@ fn try_upper_bound_atom(
   if upper_bounds.get(atom) is Some(direct) {
     return Some(direct)
   }
-  if arena.read_term(atom).copy() is Operation(operator: Ite, arguments) && arguments.length() == 3 {
-    let then_upper = try_upper_bound_term(mut arena, upper_bounds, nonneg_terms, max_symbol_count, arguments[1])?
-    let else_upper = try_upper_bound_term(mut arena, upper_bounds, nonneg_terms, max_symbol_count, arguments[2])?
+  if arena.read_term(atom).copy() is Ternary(operator: Ite, second: positive, third: negative, ..) {
+    let then_upper = try_upper_bound_term(mut arena, upper_bounds, nonneg_terms, max_symbol_count, positive)?
+    let else_upper = try_upper_bound_term(mut arena, upper_bounds, nonneg_terms, max_symbol_count, negative)?
     return match arena.read_term(then_upper).copy(), arena.read_term(else_upper).copy() {
       Integer(left), Integer(right) => Some(mut arena.integer(if left >= right { own left } else { own right }))
       _, _ => if then_upper == else_upper {
@@ -450,52 +471,29 @@ fn bound_lambda_cost_delta(
   }
   var upper_bounds: Map[logic.Term, logic.Term] = [:]
   var nonneg_terms: Set[logic.Term] = Set.with_capacity(8)
-  for _ in 0..4 {
+  var is_growing = true
+  while is_growing {
     let previous_count = upper_bounds.length() + nonneg_terms.length()
     for atom in atoms {
-      match arena.read_term(atom).copy() {
-        Operation(operator: LessEqual, arguments) if arguments.length() == 2 => {
-          if arena.read_term(arguments[0]).copy() is Integer(low) && low.sign() >= 0 {
-            let _ = mut nonneg_terms.insert_new(arguments[1])
-          }
-          record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: arguments[0], candidate_rhs: arguments[1])
+      let node = arena.read_term(atom)
+      if node is Binary(operator: Equal, left, right) {
+        if arena.read_term(left) is Integer(value) && value.sign() >= 0 {
+          let _ = mut nonneg_terms.insert_new(right)
         }
-        Operation(operator: Less, arguments) if arguments.length() == 2 => {
-          if arena.read_term(arguments[0]).copy() is Integer(low) && low >= math.BigInteger.from(-1) {
-            let _ = mut nonneg_terms.insert_new(arguments[1])
-          }
-          let tight_rhs = logic.subtract(mut arena, left: arguments[1], right: logic.one_term())
-          record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: arguments[0], candidate_rhs: tight_rhs)
+        if arena.read_term(right) is Integer(value) && value.sign() >= 0 {
+          let _ = mut nonneg_terms.insert_new(left)
         }
-        Operation(operator: GreaterEqual, arguments) if arguments.length() == 2 => {
-          if arena.read_term(arguments[1]).copy() is Integer(low) && low.sign() >= 0 {
-            let _ = mut nonneg_terms.insert_new(arguments[0])
-          }
-          record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: arguments[1], candidate_rhs: arguments[0])
+        record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: left, candidate_rhs: right)
+        record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: right, candidate_rhs: left)
+      } else if logic.ordered_operands(node) is Some((lower, upper, strict)) {
+        if arena.read_term(lower) is Integer(low) && (low.sign() >= 0 || (strict && low == math.BigInteger.from(-1))) {
+          let _ = mut nonneg_terms.insert_new(upper)
         }
-        Operation(operator: Greater, arguments) if arguments.length() == 2 => {
-          if arena.read_term(arguments[1]).copy() is Integer(low) && low >= math.BigInteger.from(-1) {
-            let _ = mut nonneg_terms.insert_new(arguments[0])
-          }
-          let tight_rhs = logic.subtract(mut arena, left: arguments[0], right: logic.one_term())
-          record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: arguments[1], candidate_rhs: tight_rhs)
-        }
-        Operation(operator: Equal, arguments) if arguments.length() == 2 => {
-          if arena.read_term(arguments[0]).copy() is Integer(value) && value.sign() >= 0 {
-            let _ = mut nonneg_terms.insert_new(arguments[1])
-          }
-          if arena.read_term(arguments[1]).copy() is Integer(value) && value.sign() >= 0 {
-            let _ = mut nonneg_terms.insert_new(arguments[0])
-          }
-          record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: arguments[0], candidate_rhs: arguments[1])
-          record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: arguments[1], candidate_rhs: arguments[0])
-        }
-        _ => {}
+        let bound = if strict { logic.subtract(mut arena, upper, logic.one_term()) } else { upper }
+        record_upper_bound(mut arena, mut upper_bounds, nonneg_terms, max_symbol_count, target: lower, candidate_rhs: bound)
       }
     }
-    if upper_bounds.length() + nonneg_terms.length() == previous_count {
-      break
-    }
+    is_growing = upper_bounds.length() + nonneg_terms.length() != previous_count
   }
   try_upper_bound_term(mut arena, upper_bounds, nonneg_terms, max_symbol_count, expanded_delta)
 }
@@ -503,19 +501,52 @@ fn bound_lambda_cost_delta(
 fn collect_literal_symbols(arena: logic.Arena, term: logic.Term, seen: mut Set[logic.Symbol], literals: mut List[logic.Symbol])
   uses Panic, RunForever
 {
-  match arena.read_term(term) {
+  let node = arena.read_term(term)
+  match node {
     Symbol(symbol) => if arena.read_symbol(symbol) is Literal(..) && mut seen.insert_new(symbol) {
       mut literals.push(symbol)
     }
-    Apply(arguments, ..) | Operation(arguments, ..) => {
-      for argument in arguments {
+    Apply(..) | Is(..) | Unary(..) | Binary(..) | Ternary(..) => {
+      for argument in logic.Operands(node) {
         collect_literal_symbols(arena, argument, mut seen, mut literals)
       }
     }
-    Is(argument, ..) => collect_literal_symbols(arena, argument, mut seen, mut literals)
     Forall(body, ..) | Exists(body, ..) => collect_literal_symbols(arena, body, mut seen, mut literals)
     Integer(_) | Boolean(_) | Bits(..) => {}
   }
+}
+
+fn bind_lambda_transition(
+  symbols: mut SymbolTable, path: mut Path, function_type: types.FunctionType, callee: logic.Term,
+  param_typed: List[encoding.TypedTerm], variables: List[logic.BoundVariable], entry_commands: List[ir.Command],
+) -> Option[BoundTransition]
+  uses Panic, RunForever
+{
+  if is_pure_function_value(function_type) && types.list_uses(function_type.uses).is_empty()
+    && types.erase_views(function_type.return_type) != types.unit_type()
+  {
+    let inputs = param_typed.map(fn(input) { input.term })
+    let applied = apply_function_value(mut symbols.arena, function_type, callee, inputs)
+    let result_value = encoding.TypedTerm(value_type: function_type.return_type.copy(), term: applied)
+    let application = CallTransition(inputs: param_typed, outputs: param_typed, returned: Some(own result_value))
+    if application.callback_relation(mut symbols.arena, function_type, callee) is Some(relation) {
+      var premises: List[logic.Term] = []
+      var breaks = logic.false_term()
+      let _ = collect_transition_facts(mut symbols.arena, entry_commands, logic.true_term(), mut breaks, mut premises)
+      let domain = logic.conjunction(mut symbols.arena, premises)
+      let body = logic.implies(mut symbols.arena, premise: domain, conclusion: relation)
+      mut path.assume(logic.make_forall(mut symbols.arena, variables: variables.copy(), body: body, trigger: [applied]))
+    }
+  }
+  let bound = bind_transition(mut symbols, function_type, callee, param_typed, variables.copy(), function_type.return_type)
+  if bound is Some(summary) {
+    for index, variable in summary.variables.enumerate() {
+      if index >= param_typed.length() {
+        mut symbols.declare_constant(variable.symbol, variable.sort)
+      }
+    }
+  }
+  bound
 }
 
 fn verify_lambda_body(
@@ -524,16 +555,12 @@ fn verify_lambda_body(
   path: mut Path,
   model: ProgramModel,
   body_spec: BodySpec,
+  closure: encoding.TypedTerm,
   lambda_origin: core.Origin,
   lambda_parameters: List[core.Pattern],
   lambda_captures: List[core.Capture],
   lambda_body: core.Block,
-  expected_callback: Option[CallbackSpec],
-  callback_scope: TypeScope,
-  lambda_type: Option[types.FunctionType] = None,
-  expected_base_valuation: Valuation = Valuation.empty(),
-  lambda_term: Option[logic.Term] = None,
-  lambda_value_type: Option[types.Type] = None,
+  expected: Option[BoundCallback],
 ) -> Option[CaptureEffect]
   uses Panic, RunForever
 {
@@ -543,14 +570,14 @@ fn verify_lambda_body(
   let symbols_before_lambda = symbols.arena.symbol_count()
   let Some(forked_branch) = path.fork_branch() else { return None }
   var branch_path = own forked_branch
-  let lambda_allowed = match lambda_type {
-    Some(ft) => AllowedCapabilities.from_uses(ft.uses)
-    None => AllowedCapabilities.none()
+  let Function(function_type) = types.erase_views(closure.value_type) else {
+    Panic.crash("Prover: expected a function type for a lambda")
   }
+  let lambda_allowed = AllowedCapabilities.from_uses(function_type.uses)
   var modified_captures: List[ModifiedCapture] = []
   for capture in lambda_captures {
     if capture.is_modified {
-      let capture_type = substitute_type(body_spec.scope, model.interface_table, capture.value_type)
+      let capture_type = types.substitute_erased(body_spec.scope.substitution, capture.value_type)
       let sort = encoding.sort_of(mut symbols.arena, capture_type)
       let symbol = mut symbols.make_fresh_symbol("lambda.capture.post")
       mut symbols.declare_constant(symbol, sort)
@@ -566,132 +593,101 @@ fn verify_lambda_body(
     }
   }
   var param_typed: List[encoding.TypedTerm] = List.with_capacity(lambda_parameters.length())
+  var param_variables: List[logic.BoundVariable] = List.with_capacity(lambda_parameters.length())
   var arguments: List[BoundPattern] = []
   for parameter in lambda_parameters {
-    let param_type = substitute_type(body_spec.scope, model.interface_table, parameter.pattern_type)
+    let param_type = types.substitute_erased(body_spec.scope.substitution, parameter.pattern_type)
     let param_name = match parameter.kind {
       Bind(local, ..) => local.name().unwrap_or("param")
       _ => "param".copy()
     }
-    let param_term = arrive_valid(
+    let (param_variable, param_term) = arrive_valid_variable(
       mut symbols, mut axioms, mut branch_path, model,
       scope: body_spec.scope, label: "lambda.${param_name}", value_type: param_type,
     )
     let typed = encoding.TypedTerm(value_type: param_type.copy(), term: param_term)
     let bindings = match_pattern_on_path(mut symbols, mut axioms, mut branch_path, model, body_spec, scrutinee: typed, pattern: parameter)
-    mut arguments.push(BoundPattern(input: typed.copy(), bindings: own bindings))
+    mut arguments.push(own bindings)
     mut param_typed.push(own typed)
+    mut param_variables.push(param_variable)
   }
   var promise: Option[CallbackClauses] = None
-  if expected_callback is Some(callback) {
-    let bound = callback.bind(callback_scope, expected_base_valuation)
-    let pre_env = bound.pre.at_entry(param_typed)
+  if expected is Some(bound) {
+    let pre_env = bound.pre.at_entry(param_typed).env()
     assume_closed_clauses(mut branch_path, denote_spec_clauses(mut symbols, mut axioms, model, pre_env, bound.pre.expressions))
     if !bound.post.expressions.is_empty() {
-      promise = Some(own bound.post)
+      promise = Some(bound.post.copy())
     }
   }
-  let Some(viewed_store) = branch_path.view_store() else { return None }
-  let lambda_entry = viewed_store.valuation.copy()
-  let entry_ledger = viewed_store.ledger.copy()
-  branch_path.tracks_costs = branch_path.tracks_costs
-    || (match lambda_type {
-      Some(ft) => !ft.costs.is_empty()
-      None => false
-    })
-    || block_has_loop_costs(lambda_body)
+  let Some(lambda_entry) = branch_path.copy_valuation() else { return None }
+  if mut branch_path.state is Live(store) {
+    store.ledger = CostLedger.empty()
+  }
+  branch_path.tracks_costs = branch_path.tracks_costs || !function_type.costs.is_empty() || block_has_loop_costs(lambda_body)
+  let callback_substitution = match expected {
+    Some(bound) => bound.pre.scope.substitution.copy()
+    None => body_spec.scope.substitution.copy()
+  }
   let inner_scope = TypeScope(
     home: body_spec.scope.home,
     source: body_spec.scope.source,
-    substitution: types.combine_substitutions(body_spec.scope.substitution, right: callback_scope.substitution),
+    substitution: types.combine_substitutions(body_spec.scope.substitution, right: callback_substitution),
     bounds: body_spec.scope.bounds.copy(),
+    exclusions: body_spec.scope.exclusions.copy(),
   )
-  let transition = if lambda_type is Some(ft) && lambda_term is Some(callee) {
-    var variables: List[logic.BoundVariable] = []
-    for input in param_typed {
-      let Symbol(symbol) = symbols.arena.read_term(input.term) else {
-        Panic.crash("Prover: expected a fresh lambda parameter")
-      }
-      let sort = encoding.sort_of(mut symbols.arena, input.value_type)
-      mut variables.push(logic.BoundVariable(symbol, sort))
-    }
-    let bound = bind_transition(mut symbols, ft, callee, param_typed, own variables, ft.return_type)
-    if bound is Some(summary) {
-      for index, variable in summary.variables.enumerate() {
-        if index >= param_typed.length() {
-          mut symbols.declare_constant(variable.symbol, variable.sort)
-        }
-      }
-    }
-    bound
-  } else {
-    None
-  }
-  let inner_spec = BodySpec(
-    scope: own inner_scope,
-    entry: own lambda_entry,
-    ghosts: body_spec.ghosts.copy(),
-    ghost_program: GhostProgram.default(),
+  let transition = bind_lambda_transition(mut symbols, mut path, function_type, closure.term, param_typed, param_variables, branch_path.commands)
+  let inner_spec = BodySpec.create(
+    scope: inner_scope,
+    entry: lambda_entry,
+    ghosts: body_spec.ghosts,
     returns: ReturnTarget.LambdaReturn(
       own arguments,
       own transition,
-      entry_ledger: entry_ledger.copy(),
       own promise,
-      function_type: lambda_type.copy(),
+      function_type: own function_type,
       modified_captures: own modified_captures,
     ),
-    recursion: body_spec.recursion.copy(),
-    tables: body_spec.tables.copy(),
+    recursion: body_spec.recursion,
+    tables: body_spec.tables,
+    ghost_program: no_ghost_program,
   )
   var inner_lexical = LexicalScope.empty()
   let commands_before_body = branch_path.commands.length()
   let result_value = verify_block(
     mut symbols, mut axioms, mut branch_path, mut inner_lexical,
     model, allowed: lambda_allowed, body_spec: inner_spec, active_loop: None, block: lambda_body,
+    borrows: [],
   )
-  let commands_after_body = branch_path.commands.length()
-  let lambda_has_recursive = block_has_recursive_call(model, body_spec.scope, block: lambda_body)
-  var lambda_metric_uppers: List[(language.Metric, logic.Term)] = []
-  if !lambda_has_recursive && !block_may_return(lambda_body) && branch_path.view_store() is Some(branch_store) {
-    for metric in language.Metric.all() {
-      let resource = core.Resource.Metric(metric)
-      let after_opt = if metric is Time {
-        branch_store.ledger.read_unit_upper(resource)
-      } else {
-        branch_store.ledger.read_upper(resource)
-      }
-      let before_opt = if metric is Time {
-        entry_ledger.read_unit_upper(resource)
-      } else {
-        entry_ledger.read_upper(resource)
-      }
-      match after_opt, before_opt {
-        Some(after_upper), Some(before_upper) => {
-          let delta = logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: after_upper, right: before_upper))
-          let body_slice = if commands_before_body <= commands_after_body && commands_after_body <= branch_path.commands.length() {
-            branch_path.commands[commands_before_body..commands_after_body].copy()
-          } else {
-            []
-          }
-          if bound_lambda_cost_delta(mut symbols.arena, commands: body_slice, max_symbol_count: symbols_before_lambda, delta: delta) is Some(bounded) {
-            mut lambda_metric_uppers.push((metric, bounded))
-          }
-        }
-        _, _ => {}
-      }
-    }
-  }
   if branch_path.is_live() {
     check_return_obligations(
       mut symbols, mut axioms, mut branch_path, mut inner_lexical,
       model, allowed: lambda_allowed, body_spec: inner_spec,
       return_value: result_value, return_origin: lambda_body.end_origin(lambda_origin),
+      active_loop: None,
     )
   }
   append_checked_commands(target: mut path, commands: branch_path.commands)
-  if lambda_term is Some(fn_term) && lambda_value_type is Some(fn_type) {
-    for entry in lambda_metric_uppers {
-      let (metric, upper) = entry
+  if commands_before_body > branch_path.commands.length() { return None }
+  let commands = branch_path.commands[commands_before_body..].copy()
+  if path.tracks_costs && branch_path.exits.returns is Some(ledger) {
+    let recursive = block_has_recursive_call(model, body_spec.scope, lambda_body)
+    let costs = uniform_costs(
+      mut symbols.arena, ledger, CostLedger.empty(), symbols_before_lambda,
+      bound: if block_may_return(lambda_body) { UniformBound.Unbounded } else { UniformBound.LambdaBody(commands: commands.copy()) },
+    )
+    if mut path.state is Live(store) {
+      var calls: Map[core.Local, UniformCost] = [:]
+      for resource, cost in costs {
+        if resource is Calls(FunctionParameter(local)) && store.read_local(local) is Some(_) {
+          mut calls.insert(local.copy(), value: cost)
+        }
+      }
+      mut store.defined_terms.insert(closure.term, value: LocalDefinition.Closure(own calls))
+    }
+    for metric in language.Metric.all() {
+      if recursive { break }
+      let cost = costs.get(core.Resource.Metric(metric)).unwrap_or(UniformCost.exactly(logic.zero_term()))
+      let Some(upper) = (if metric is Time { cost.units } else { cost.upper }) else { continue }
       var seen_literals: Set[logic.Symbol] = Set.with_capacity(4)
       var literal_symbols: List[logic.Symbol] = []
       collect_literal_symbols(symbols.arena, upper, mut seen_literals, mut literal_symbols)
@@ -709,54 +705,96 @@ fn verify_lambda_body(
           }
         }
       }
-      assume_callback_cost_upper(mut symbols, mut path, metric, fn_type, fn_term, upper_bound: upper)
-    }
-    if inner_spec.returns is LambdaReturn(transition: Some(summary), modified_captures: captures, ..)
-      && commands_before_body <= branch_path.commands.length()
-    {
-      return summary.assume_summary(
-        mut symbols, mut path, branch_path.commands[commands_before_body..].copy(), symbols_before_lambda, captures,
-      )
+      assume_callback_cost_upper(mut symbols, mut path, metric, closure.value_type, closure.term, upper_bound: upper)
     }
   }
+  if inner_spec.returns is LambdaReturn(transition: Some(summary), modified_captures: captures, ..)
+  {
+    return summary.assume_summary(mut symbols, mut path, commands, symbols_before_lambda, captures)
+  }
   None
+}
+
+fn verify_call_argument(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], expr: core.Expression,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return None
+  }
+  let result_type = types.substitute_erased(body_spec.scope.substitution, expr.expression_type)
+  match expr.kind {
+    Echo(inner) => verify_call_argument(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: inner)
+    FunctionValue(function, instantiation) => {
+      let (fn_term, _) = evaluate_function_value(mut symbols, mut axioms, mut path, model, body_spec, function, instantiation, result_type)
+      Some(encoding.TypedTerm(value_type: own result_type, term: fn_term))
+    }
+    Lambda(..) => evaluate_lambda(mut symbols, mut axioms, mut path, model, body_spec, expr)
+    Convert(conversion, value) if conversion is Widen => {
+      let val_typed = verify_call_argument(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value)?
+      if value.kind is FunctionValue(function: fn_id, ..) {
+        let expected_callback = make_empty_callback_for_type(model, body_spec.scope, expr_type: result_type)
+        let supplied_sub = find_function_value_substitution(model, body_spec.scope, fn_id, expr: value)
+        let fn_ret_type = match types.erase_views(result_type) {
+          Function(ft) => ft.return_type.copy()
+          _ => types.unit_type()
+        }
+        check_callback_contract_implication(
+          mut symbols, mut axioms, mut path, model, allowed: allowed,
+          expected: expected_callback, expected_return_type: fn_ret_type,
+          supplied: SuppliedCallbackContract.NamedFunction(
+            function: fn_id,
+            substitution: own supplied_sub,
+            caller_scope: body_spec.scope.copy(),
+            recursion: body_spec.recursion.copy(),
+            origin: expr.origin,
+          ),
+          use_kind: verification.FunctionUse.UsedAsValue(type_value: result_type.copy()),
+          call_location: locate(body_spec.scope.source, expr.origin),
+        )
+      }
+      convert_value(mut symbols, mut axioms, mut path, model, allowed, body_spec, expr.origin, conversion, val_typed, own result_type)
+    }
+    _ => verify_expr(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, expr)
+  }
 }
 
 fn evaluate_call_arguments(
   symbols: mut SymbolTable, axioms: mut AxiomQueue,
   path: mut Path, lexical: mut LexicalScope, model: ProgramModel,
   allowed: AllowedCapabilities, body_spec: BodySpec, active_loop: Option[ActiveLoop],
-  call: core.Call,
+  arguments: List[core.Argument],
 ) -> Option[EvaluatedArguments]
   uses Panic, RunForever
+  views arguments
 {
-  let total_count = call.arguments.length()
-  var slots: List[Option[encoding.TypedTerm]] = List.filled(None, count: total_count)
-  var places: List[Option[EvaluatedPlace]] = List.filled(None, count: total_count)
-  for index in 0..call.evaluation_order.length() {
-    let position = call.evaluation_order[index]
-    let argument = call.arguments[position]
-    let target = if argument.mode is Mut { call_edges.find_operand_place(argument.value) } else { None }
-    let (typed, evaluated_place) = evaluate_operand(
-      mut symbols, mut axioms, mut path, mut lexical,
-      model, allowed, body_spec, active_loop, operand: argument.value, target: target, is_call_argument: true,
-    )?
-    slots[position] = Some(own typed)
-    places[position] = own evaluated_place
-  }
+  let total_count = arguments.length()
   var param_typed: List[encoding.TypedTerm] = List.with_capacity(total_count)
-  var param_types: List[types.Type] = List.with_capacity(total_count)
-  var param_terms: List[logic.Term] = List.with_capacity(total_count)
-  for index in 0..total_count
-    invariant param_typed.length() == index
-    invariant param_typed.length() == param_terms.length()
-    invariant param_types.length() == param_terms.length()
+  var places: List[Option[EvaluatedPlace]] = List.with_capacity(total_count)
+  for argument in arguments
+    invariant param_typed.length() == visited.length()
+    invariant places.length() == visited.length()
   {
-    let Some(typed) = slots[index].copy() else {
-      Panic.crash("Prover: missing evaluated call argument")
+    let (typed, evaluated_place) = match argument.value {
+      Value(expression) if !(expression.kind is Use(_)) => {
+        let value = verify_call_argument(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: expression)?
+        if !path.is_live() {
+          return None
+        }
+        (own value, None)
+      }
+      _ => evaluate_operand(mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, operand: argument.value)?
     }
-    var refreshed = own typed
-    if call.arguments[index].mode is Mut
+    mut param_typed.push(own typed)
+    mut places.push(own evaluated_place)
+  }
+  for index in 0..total_count
+    invariant param_typed.length() == total_count
+  {
+    if arguments[index].mode is Mut
       && places[index] is Some(eval_place)
       && eval_place.root is Local(local, ..)
     {
@@ -765,27 +803,24 @@ fn evaluate_call_arguments(
         for projection in eval_place.projections {
           current = read_projection(mut symbols, base: current, projection: projection)
         }
-        refreshed = own current
+        param_typed[index] = own current
       }
     }
-    let named_term = name_call_term(mut symbols, mut path, value_type: refreshed.value_type, term: refreshed.term)
-    let named_arg = encoding.TypedTerm(value_type: refreshed.value_type.copy(), term: named_term)
-    mut param_typed.push(named_arg.copy())
-    mut param_types.push(named_arg.value_type.copy())
-    mut param_terms.push(named_arg.term)
+    let named_term = name_call_term(
+      mut symbols, mut path, value_type: param_typed[index].value_type, term: param_typed[index].term,
+    )
+    param_typed[index].term = named_term
   }
-  Some(EvaluatedArguments(param_typed: own param_typed, param_types: own param_types, param_terms: own param_terms, places: own places))
+  Some(EvaluatedArguments(arguments, param_typed: own param_typed, places: own places, tracked: tracked_amortized_locals(body_spec, active_loop)))
 }
 
-fn find_caller_unless_quotes(model: ProgramModel, scope: TypeScope, capability: types.Capability) -> List[diagnostics.Quoted]
+fn find_caller_unless_quotes(model: ProgramModel, scope: TypeScope, capability: types.Capability) -> List[verification.Quoted]
   uses Panic, RunForever
 {
   let Some(contract) = lookup_contract(model, scope.source) else { return [] }
-  var quotes: List[diagnostics.Quoted] = []
+  var quotes: List[verification.Quoted] = []
   for conditional in contract.contract.conditional_uses {
-    let resolved_set = normalize_capabilities_in_scope(
-      model.interface_table,
-      scope.bounds,
+    let resolved_set = types.substitute_capabilities(
       scope.substitution,
       types.make_capability_set([conditional.capability.copy()]),
     )
@@ -802,7 +837,7 @@ fn check_call_uses(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, scope: TypeScope, allowed: AllowedCapabilities,
   clauses: List[(names.DefinitionId, types.Substitution)], param_typed: List[encoding.TypedTerm],
-  uses_set: types.CapabilitySet, call_location: diagnostics.Location, call_diag: diagnostics.Call,
+  uses_set: types.CapabilitySet, call_location: verification.Location, call_site: verification.Call,
 )
   uses Panic, RunForever
 {
@@ -810,28 +845,19 @@ fn check_call_uses(
     if allowed.permits(use_item.base) {
       continue
     }
-    if use_item.condition is UnlessBounds(unless_bounds)
-      && interface.decide_condition(model.interface_table, scope.bounds, condition: unless_bounds) is Some(remaining)
-      && remaining.is_empty()
-    {
-      continue
-    }
     var unless_checks: List[(names.DefinitionId, core.Origin, logic.Term)] = []
     for entry in clauses {
       let (clause_source, clause_sub) = entry
-      let Some(part) = model.core_table.find_contract_part(clause_source) else { continue }
-      let Some(function_contract) = part.function_contract else { continue }
+      let Some(function_contract) = model.core_table.find_function_contract(clause_source) else { continue }
       let call_scope = make_clause_scope(scope, clause_source, clause_sub)
       for conditional in function_contract.contract.conditional_uses {
-        let resolved_cap = normalize_capabilities_in_scope(
-          model.interface_table,
-          scope.bounds,
+        let resolved_cap = types.substitute_capabilities(
           clause_sub,
           types.make_capability_set([conditional.capability.copy()]),
         )
         if types.list_uses(resolved_cap).any(fn(item) { item.base == use_item.base }) {
           let call_val = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, param_typed)
-          let call_env = SpecEnv.at(scope: call_scope, valuation: call_val, ghosts: empty_ghost_scope())
+          let call_env = SpecEnv.at(scope: call_scope, valuation: call_val)
           for denoted in denote_spec_expressions(mut symbols, mut axioms, model, call_env, conditional.unless) {
             let (origin, formula) = denoted
             mut unless_checks.push((clause_source, origin, formula.emit(mut symbols, mut path)))
@@ -850,13 +876,13 @@ fn check_call_uses(
           allowed,
           check: ir.Check(
             location: call_location,
-            obligation: diagnostics.Obligation.PreconditionMayUse(
+            obligation: verification.Obligation.PreconditionMayUse(
               capability_value: use_item.base.copy(),
               clause: clause,
-              call: call_diag,
+              call: call_site,
             ),
             goal: goal,
-            cited: Some(clause),
+            kind: ir.CheckKind.Refutable,
           ),
         )
       }
@@ -865,9 +891,7 @@ fn check_call_uses(
       let caller_conditionally_uses = !caller_unless.is_empty()
         || match interface.find_signature(model.interface_table, scope.home) {
           Some(caller_sig) => {
-            let caller_uses = normalize_capabilities_in_scope(
-              model.interface_table,
-              scope.bounds,
+            let caller_uses = types.substitute_capabilities(
               scope.substitution,
               effective_function_uses(model.declaration_table, model.interface_table, definition_id: scope.home, signature: caller_sig),
             )
@@ -882,12 +906,13 @@ fn check_call_uses(
           allowed,
           check: ir.Check(
             location: call_location,
-            obligation: diagnostics.Obligation.UsesWhereRuledOut(
+            obligation: verification.Obligation.UsesWhereRuledOut(
               capability_value: use_item.base.copy(),
-              call: call_diag,
+              call: call_site,
               condition: own caller_unless,
             ),
             goal: logic.false_term(),
+            kind: ir.CheckKind.Refutable,
           ),
         )
       }
@@ -899,38 +924,38 @@ fn check_direct_preconditions(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, scope: TypeScope, allowed: AllowedCapabilities,
   clauses: List[(names.DefinitionId, types.Substitution)], param_typed: List[encoding.TypedTerm],
-  call_location: diagnostics.Location, call_diag: diagnostics.Call, is_when_slice: Bool = false,
+  call_location: verification.Location, call_site: verification.Call, is_when_slice: Bool,
 )
   uses Panic, RunForever
 {
   for entry in clauses {
     let (clause_source, clause_sub) = entry
-    let Some(part) = model.core_table.find_contract_part(clause_source) else { continue }
-    let Some(function_contract) = part.function_contract else { continue }
+    let Some(function_contract) = model.core_table.find_function_contract(clause_source) else { continue }
     let contract = function_contract.contract
     if contract.preconditions.is_empty() {
       continue
     }
     let call_scope = make_clause_scope(scope, clause_source, clause_sub)
     let call_val = bind_matching_contract_locals(Valuation.empty(), function_contract.parameters, param_typed)
-    let call_env = SpecEnv.at(scope: call_scope, valuation: call_val, ghosts: empty_ghost_scope())
+    let call_env = SpecEnv.at(scope: call_scope, valuation: call_val)
     var active_preconditions: List[core.Expression] = []
     for req in contract.preconditions {
       if is_when_slice {
-        if req.when.is_empty() {
+        if req.exclusions.is_empty() {
           continue
         }
         let base_call_scope = TypeScope(
           home: scope.home,
           source: clause_source,
           substitution: clause_sub.copy(),
-          bounds: callee_bounds_of(model.interface_table, scope.home),
+          bounds: model.interface_table.effective_bounds(scope.home).copy(),
+          exclusions: [],
         )
-        if formula_when_holds(base_call_scope, model.interface_table, req.when) {
+        if exclusions_hold(base_call_scope, req.exclusions) {
           continue
         }
       }
-      if !formula_when_holds(call_scope, model.interface_table, req.when) {
+      if !exclusions_hold(call_scope, req.exclusions) {
         continue
       }
       let todo_origins = list_expression_todo_origins(req.clause.value)
@@ -949,8 +974,9 @@ fn check_direct_preconditions(
         allowed,
         check: ir.Check(
           location: call_location,
-          obligation: diagnostics.Obligation.PreconditionMayFail(clause: quote(clause_source, origin), call: call_diag),
+          obligation: verification.Obligation.PreconditionMayFail(clause: quote(clause_source, origin), call: call_site),
           goal: goal,
+          kind: ir.CheckKind.Refutable,
         ),
       )
     }
@@ -966,8 +992,7 @@ fn find_expected_callback_entry(
 {
   for entry in clauses {
     let (clause_source, clause_sub) = entry
-    let Some(part) = core_table.find_contract_part(clause_source) else { continue }
-    let Some(function_contract) = part.function_contract else { continue }
+    let Some(function_contract) = core_table.find_function_contract(clause_source) else { continue }
     let offset = contract_parameter_alignment_offset(function_contract.parameters, arg_count)
     if position >= offset && position - offset < function_contract.parameters.length() {
       if resolve_callback_spec(function_contract.parameters[position - offset]) is Some(callback) {
@@ -982,25 +1007,25 @@ fn find_expected_callback_entry(
   None
 }
 
-fn make_empty_callback_for_type(model: ProgramModel, scope: TypeScope, expr_type: types.Type) -> CallbackSpec
+fn make_empty_callback_for_type(model: ProgramModel, scope: TypeScope, expr_type: types.Type) -> BoundCallback
   uses Panic, RunForever
 {
   var params: List[core.BodyParameter] = []
-  if substitute_type(scope, model.interface_table, expr_type) is Function(fn_type) {
+  if types.substitute_erased(scope.substitution, expr_type) is Function(fn_type) {
     for index, param in fn_type.parameters.enumerate() {
       mut params.push(core.BodyParameter(local: core.Local.Synthetic(id: index), mode: param.mode, type: param.type.copy()))
     }
   }
-  CallbackSpec(parameters: own params, preconditions: [], postconditions: [])
+  CallbackSpec(parameters: own params, preconditions: [], postconditions: []).bind(scope, base: Valuation.empty())
 }
 
 fn find_function_value_substitution(model: ProgramModel, scope: TypeScope, fn_id: names.DefinitionId, expr: core.Expression) -> types.Substitution
   uses Panic, RunForever
 {
   let inner = unwrap_converted_expr(expr)
-  if inner.kind is FunctionValue(instantiation, ..) && interface.find_signature(model.interface_table, fn_id) is Some(_) {
-    let substituted_inst = substitute_instantiation_in_scope(scope, model.interface_table, instantiation)
-    bind_callee_substitution(model.interface_table, callee: fn_id, instantiation: substituted_inst)
+  if inner.kind is FunctionValue(instantiation, ..) && interface.find_signature(model.interface_table, fn_id) is Some(signature) {
+    let substituted_inst = types.substitute_arguments_erased(scope.substitution, instantiation)
+    types.make_substitution(signature.generics, substituted_inst)
   } else {
     types.Substitution.default()
   }
@@ -1057,22 +1082,24 @@ fn check_call_function_arguments(
   symbols: mut SymbolTable, axioms: mut AxiomQueue,
   path: mut Path, model: ProgramModel, allowed: AllowedCapabilities,
   body_spec: BodySpec, clauses: List[(names.DefinitionId, types.Substitution)],
-  call_origin: core.Origin, call: core.Call, param_typed: List[encoding.TypedTerm], call_location: diagnostics.Location,
+  call_origin: core.Origin, evaluated: EvaluatedArguments, call_location: verification.Location,
 ) -> Map[UInt64, CaptureEffect]
   uses Panic, RunForever
 {
   var effects: Map[UInt64, CaptureEffect] = Map.with_capacity(0)
-  for position, argument in call.arguments.enumerate() {
-    let (expected_callback_opt, callback_scope, callee_val) = match find_expected_callback_entry(model.core_table, body_spec.scope, clauses, position, arg_count: param_typed.length()) {
-      Some(expected) => (
-        Some(expected.callback.copy()),
-        expected.scope.copy(),
-        bind_matching_contract_locals(Valuation.empty(), expected.callee_parameters, param_typed),
+  for position, argument in evaluated.arguments.enumerate() {
+    let value = evaluated.param_typed[position]
+    let expected: Option[BoundCallback] = match find_expected_callback_entry(model.core_table, body_spec.scope, clauses, position, arg_count: evaluated.param_typed.length()) {
+      Some(entry) => Some(
+        entry.callback.bind(
+          entry.scope,
+          base: bind_matching_contract_locals(Valuation.empty(), entry.callee_parameters, evaluated.param_typed),
+        ),
       )
-      None => (None, body_spec.scope.copy(), Valuation.empty())
+      None => None
     }
     let arg_value_type = argument.value.value_type().copy()
-    let (arg_return_type, arg_modifies) = match substitute_type(body_spec.scope, model.interface_table, arg_value_type) {
+    let (arg_return_type, arg_modifies) = match types.substitute_erased(body_spec.scope.substitution, arg_value_type) {
       Function(ft) => (ft.return_type.copy(), Some(ft.modifies.copy()))
       _ => (types.unit_type(), None)
     }
@@ -1087,41 +1114,35 @@ fn check_call_function_arguments(
           for capture in captures {
             if capture.is_modified {
               if saved_valuation.read_local(capture.local) is Some(bound) {
-                let capture_type = substitute_type(body_spec.scope, model.interface_table, capture.value_type)
+                let capture_type = types.substitute_erased(body_spec.scope.substitution, capture.value_type)
                 check_valid(
                   mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed,
                   origin: call_origin, value_type: capture_type, term: bound.term,
-                  moment: diagnostics.InvariantMoment.WhenPassed(call: diagnostics.Call(at: call_location, callee: None)),
+                  moment: verification.InvariantMoment.WhenPassed(call: verification.Call(at: call_location, callee: None)),
                 )
               }
             }
           }
         }
-        let resolved_lambda_type = substitute_type(body_spec.scope, model.interface_table, lambda_expr.expression_type)
-        let lambda_ft = match resolved_lambda_type {
-          Function(ft) => Some(ft.copy())
-          _ => None
-        }
-        let arg_term_opt = if position < param_typed.length() { Some(param_typed[position].term) } else { None }
+        let resolved_lambda_type = types.substitute_erased(body_spec.scope.substitution, lambda_expr.expression_type)
+        let closure = encoding.TypedTerm(value_type: own resolved_lambda_type, term: value.term)
         if verify_lambda_body(
-          mut symbols, mut axioms, mut path, model,
-          body_spec, lambda_origin: lambda_expr.origin, lambda_parameters: parameters, lambda_captures: captures, lambda_body: body,
-          expected_callback: expected_callback_opt, callback_scope: callback_scope,
-          lambda_type: lambda_ft, expected_base_valuation: callee_val,
-          lambda_term: arg_term_opt, lambda_value_type: Some(own resolved_lambda_type),
+          mut symbols, mut axioms, mut path, model, body_spec, closure,
+          lambda_origin: lambda_expr.origin, lambda_parameters: parameters, lambda_captures: captures, lambda_body: body,
+          expected: expected,
         ) is Some(effect) {
           mut effects.insert(position, value: own effect)
         }
       }
       Some(fn_expr) if fn_expr.kind is FunctionValue(function: fn_id, ..) => {
-        let expected_cb = match expected_callback_opt {
-          Some(cb) => cb.copy()
+        let expected_callback = match expected {
+          Some(bound) => bound.copy()
           None => make_empty_callback_for_type(model, body_spec.scope, expr_type: arg_value_type)
         }
         let supplied_sub = find_function_value_substitution(model, body_spec.scope, fn_id, fn_expr)
         check_callback_contract_implication(
           mut symbols, mut axioms, mut path, model, allowed: allowed,
-          expected_scope: callback_scope, expected_callback: expected_cb, expected_return_type: arg_return_type,
+          expected: expected_callback, expected_return_type: arg_return_type,
           supplied: SuppliedCallbackContract.NamedFunction(
             function: fn_id,
             substitution: supplied_sub.copy(),
@@ -1129,49 +1150,46 @@ fn check_call_function_arguments(
             recursion: body_spec.recursion.copy(),
             origin: fn_expr.origin,
           ),
-          use_kind: diagnostics.FunctionUse.PassedForParameter,
+          use_kind: verification.FunctionUse.PassedForParameter,
           call_location: locate(body_spec.scope.source, fn_expr.origin),
-          expected_base_valuation: callee_val,
         )
-        if position < param_typed.length() {
-          assume_named_function_costs(
-            mut symbols, mut path, model, scope: body_spec.scope,
-            function: fn_id, substitution: supplied_sub,
-            fn_type: param_typed[position].value_type, fn_term: param_typed[position].term,
-          )
-        }
+        assume_named_function_costs(
+          mut symbols, mut path, model, scope: body_spec.scope,
+          function: fn_id, substitution: supplied_sub,
+          fn_type: value.value_type, fn_term: value.term,
+        )
       }
       _ => {
-        let arg_term = if position < param_typed.length() { Some(param_typed[position].term) } else { None }
+        let arg_term = Some(value.term)
         if find_callback_for_operand(path, body_spec.tables.callbacks, operand: argument.value, evaluated_term: arg_term) is Some((cb_local, supplied_cb)) {
-          let expected_cb = match expected_callback_opt {
-            Some(cb) => cb.copy()
-            None => CallbackSpec(parameters: supplied_cb.pre.parameters.copy(), preconditions: [], postconditions: [])
+          let expected_callback = match expected {
+            Some(bound) => bound.copy()
+            None => CallbackSpec(parameters: supplied_cb.pre.parameters.copy(), preconditions: [], postconditions: []).bind(
+              body_spec.scope,
+              base: Valuation.empty(),
+            )
           }
           let cb_name = cb_local.name().unwrap_or("callback")
           check_callback_contract_implication(
             mut symbols, mut axioms, mut path, model, allowed,
-            expected_scope: callback_scope, expected_callback: expected_cb, expected_return_type: arg_return_type,
+            expected: expected_callback, expected_return_type: arg_return_type,
             supplied: SuppliedCallbackContract.CallbackParam(
               callback: own supplied_cb,
               name: own cb_name,
+              modifies: own arg_modifies,
             ),
-            use_kind: diagnostics.FunctionUse.PassedForParameter, call_location: call_location,
-            expected_base_valuation: callee_val,
-            supplied_modifies: arg_modifies,
+            use_kind: verification.FunctionUse.PassedForParameter, call_location: call_location,
           )
-        } else if expected_callback_opt is Some(expected_cb) {
-          let arg_fn_type = match substitute_type(body_spec.scope, model.interface_table, arg_value_type) {
+        } else if expected is Some(expected_callback) {
+          let arg_fn_type = match types.substitute_erased(body_spec.scope.substitution, arg_value_type) {
             Function(ft) => Some(own ft)
             _ => None
           }
           check_callback_contract_implication(
             mut symbols, mut axioms, mut path, model, allowed,
-            expected_scope: callback_scope, expected_callback: expected_cb, expected_return_type: arg_return_type,
+            expected: expected_callback, expected_return_type: arg_return_type,
             supplied: SuppliedCallbackContract.UnpromisedExpr(function_type: own arg_fn_type, fn_term: arg_term),
-            use_kind: diagnostics.FunctionUse.PassedForParameter, call_location: call_location,
-            expected_base_valuation: callee_val,
-            supplied_modifies: arg_modifies,
+            use_kind: verification.FunctionUse.PassedForParameter, call_location: call_location,
           )
         }
       }
@@ -1194,7 +1212,7 @@ fn havoc_mut_field_parts(
         return None
       }
       let fresh_collection = arrive_valid(mut symbols, mut axioms, mut path, model, scope, label: "call.changed", value_type: value_type)
-      assume_length_preserved(mut symbols.arena, mut path, model.interface_table, value_type, before: current, after: fresh_collection)
+      assume_length_preserved(mut symbols.arena, mut path, value_type, before: current, after: fresh_collection)
       current = fresh_collection
       continue
     }
@@ -1207,7 +1225,7 @@ fn havoc_mut_field_parts(
     let target_term = encoding.select_field_path(mut symbols.arena, whole: current, steps: resolved_path.steps)
     let fresh_part = arrive_valid(mut symbols, mut axioms, mut path, model, scope, label: "call.changed", value_type: resolved_path.leaf_type)
     if part.is_elements {
-      assume_length_preserved(mut symbols.arena, mut path, model.interface_table, resolved_path.leaf_type, before: target_term, after: fresh_part)
+      assume_length_preserved(mut symbols.arena, mut path, resolved_path.leaf_type, before: target_term, after: fresh_part)
     }
     current = encoding.replace_field_path(mut symbols.arena, whole: current, steps: resolved_path.steps, new_value: fresh_part)
   }
@@ -1216,16 +1234,16 @@ fn havoc_mut_field_parts(
   Some(current)
 }
 
-fn call_writes(call: core.Call, argument_types: List[types.Type]) -> Bool {
-  call.arguments.any(fn(arg) { arg.mode is Mut }) || argument_types.any(fn(value_type) {
-    types.erase_views(value_type) is Function(ft) && ft.may_modify_captures
+fn call_writes(arguments: List[core.Argument], operands: List[encoding.TypedTerm]) -> Bool {
+  arguments.any(fn(arg) { arg.mode is Mut }) || operands.any(fn(operand) {
+    types.erase_views(operand.value_type) is Function(ft) && ft.may_modify_captures
   })
 }
 
 fn prepare_call_mut_outputs(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, scope: TypeScope,
-  call: core.Call, evaluated: EvaluatedArguments, modifies_opt: Option[List[types.Modified]],
+  evaluated: EvaluatedArguments, modifies_opt: Option[List[types.Modified]],
 ) -> List[encoding.TypedTerm]
   uses Panic, RunForever
   ensures result.length() == evaluated.param_typed.length()
@@ -1233,7 +1251,7 @@ fn prepare_call_mut_outputs(
   havoc_mut_parameters(
     mut symbols, mut axioms, mut path, model, scope,
     entry_terms: evaluated.param_typed,
-    is_mut_at: fn(position) { position < call.arguments.length() && call.arguments[position].mode is Mut },
+    is_mut_at: fn(position) { position < evaluated.arguments.length() && evaluated.arguments[position].mode is Mut },
     modifies: modifies_opt,
   )
 }
@@ -1241,37 +1259,45 @@ fn prepare_call_mut_outputs(
 fn commit_call_mut_outputs(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, scope: TypeScope, allowed: AllowedCapabilities,
-  call: core.Call, places: List[Option[EvaluatedPlace]], transition: CallTransition,
-  effects: Map[UInt64, CaptureEffect] = [:],
+  evaluated: EvaluatedArguments, transition: CallTransition,
+  effects: Map[UInt64, CaptureEffect],
 )
   uses Panic, RunForever
-  requires places.length() == transition.inputs.length()
+  requires evaluated.places.length() == transition.inputs.length()
 {
   var writers: Map[core.Local, CaptureWriters] = [:]
-  for index, arg in call.arguments.enumerate() {
-    if arg.mode is Mut && index < places.length() && places[index] is Some(place)
+  for index, arg in evaluated.arguments.enumerate() {
+    if arg.mode is Mut && index < evaluated.places.length() && evaluated.places[index] is Some(place)
       && transition.inputs[index].term != transition.outputs[index].term
     {
       write_evaluated_place(
         mut symbols, mut axioms, mut path, model, scope, allowed,
         place, new_value: transition.outputs[index].term,
+        tracked: Some(logic.boolean(place.root is Local(local, ..) && evaluated.tracked.contains(local))),
+        write: PlaceWrite.Update,
       )
     }
     for capture in core_walk.Reach.Executed.list_modified_captures(arg.value) {
-      if capture.root is Local(local, ..) {
-        if mut writers.get_mut(local) is Some(writer) {
-          mut writer.positions.push(index)
-          continue
-        }
-        if path.view_store() is Some(store) && store.read_local(local) is Some(before) {
-          mut writers.insert(local.copy(), value: CaptureWriters(before: before.term, positions: [index]))
-        }
+      let Some(place) = changed_place(scope, capture) else { continue }
+      if mut writers.get_mut(place.local) is Some(writer) {
+        mut writer.positions.push(index)
+        continue
       }
-      apply_region_write(mut symbols, mut axioms, mut path, model, scope, allowed, place: changed_place(scope, model.interface_table, capture))
+      if path.view_store() is Some(store) && store.read_local(place.local) is Some(before) {
+        mut writers.insert(place.local.copy(), value: CaptureWriters(before: before.term, positions: [index]))
+      }
+      apply_region_write(mut symbols, mut axioms, mut path, model, scope, allowed, place, source: RegionSource.Havoc(assumes_root_valid: true))
     }
   }
   if !effects.is_empty() {
     assume_capture_effects(mut symbols.arena, mut path, writers, effects)
+  }
+  for index, arg in evaluated.arguments.enumerate() {
+    if arg.mode is Mut && index < evaluated.places.length() && evaluated.places[index] is Some(place)
+      && transition.inputs[index].term != transition.outputs[index].term
+    {
+      check_mutated_place(mut symbols, mut axioms, mut path, model, scope, allowed, place, arg.value.origin(), include_target: false)
+    }
   }
 }
 
@@ -1285,8 +1311,7 @@ fn assume_call_postconditions(
 {
   for entry in clauses {
     let (clause_source, clause_sub) = entry
-    let Some(part) = model.core_table.find_contract_part(clause_source) else { continue }
-    let Some(function_contract) = part.function_contract else { continue }
+    let Some(function_contract) = model.core_table.find_function_contract(clause_source) else { continue }
     let active_posts = visible_postconditions(model, scope.home, clause_source, function_contract.contract)
     if active_posts.is_empty() {
       continue
@@ -1296,7 +1321,7 @@ fn assume_call_postconditions(
       clause_source,
       clause_sub,
       function_contract.parameters,
-    )
+    ).env()
     assume_closed_clauses(mut path, denote_active_clauses(mut symbols, mut axioms, model, post_env, active_posts))
   }
 }
@@ -1329,7 +1354,7 @@ fn is_pure_function_value(function_type: types.FunctionType) -> Bool {
 fn check_call_arguments_valid(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, scope: TypeScope, allowed: AllowedCapabilities,
-  origin: core.Origin, param_typed: List[encoding.TypedTerm], call_diag: diagnostics.Call,
+  origin: core.Origin, param_typed: List[encoding.TypedTerm], call_site: verification.Call,
 )
   uses Panic, RunForever
 {
@@ -1337,33 +1362,19 @@ fn check_call_arguments_valid(
     check_valid(
       mut symbols, mut axioms, mut path, model, scope: scope, allowed: allowed,
       origin: origin, value_type: arg_typed.value_type, term: arg_typed.term,
-      moment: diagnostics.InvariantMoment.WhenPassed(call: call_diag),
+      moment: verification.InvariantMoment.WhenPassed(call: call_site),
     )
   }
-}
-
-fn collect_captured_function_locals(call: core.Call) -> List[core.Local] {
-  var captured: List[core.Local] = []
-  for argument in call.arguments {
-    if argument.value is Value(expr) && unwrap_converted_expr(expr).kind is Lambda(captures, ..) {
-      for capture in captures {
-        if types.erase_views(capture.value_type) is Function(_) && !captured.contains(capture.local) {
-          mut captured.push(capture.local.copy())
-        }
-      }
-    }
-  }
-  captured
 }
 
 fn call_passes_recursive_lambda(
   model: ProgramModel,
   body_spec: BodySpec,
-  call: core.Call,
+  arguments: List[core.Argument],
 ) -> Bool
   uses Panic, RunForever
 {
-  call.arguments.any(fn(argument) {
+  arguments.any(fn(argument) {
     argument.value is Value(expr)
       && match unwrap_converted_expr(expr).kind {
         Lambda(body, ..) => block_has_recursive_call(model, body_spec.scope, block: body)
@@ -1375,58 +1386,43 @@ fn call_passes_recursive_lambda(
 fn verify_direct_call(
   symbols: mut SymbolTable, axioms: mut AxiomQueue,
   path: mut Path, lexical: LexicalScope, model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, active_loop: Option[ActiveLoop], call_origin: core.Origin, call: core.Call, evaluated: EvaluatedArguments, resolved: ResolvedCall, resolved_result_type: types.Type,
+  body_spec: BodySpec, call_origin: core.Origin, evaluated: EvaluatedArguments, resolved: ResolvedCall, resolved_result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
   let call_location = locate(body_spec.scope.source, call_origin)
-  let call_diag = diagnostics.Call(at: call_location, callee: Some(resolved.callee))
-  check_call_arguments_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, origin: call_origin, param_typed: evaluated.param_typed, call_diag: call_diag)
-  check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, uses_set: resolved.uses, call_location: call_location, call_diag: call_diag)
-  check_direct_preconditions(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_diag: call_diag, is_when_slice: body_spec.is_when_slice)
+  let call_site = verification.Call(at: call_location, callee: Some(resolved.callee))
+  check_call_arguments_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, origin: call_origin, param_typed: evaluated.param_typed, call_site: call_site)
+  check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, uses_set: resolved.uses, call_location: call_location, call_site: call_site)
+  check_direct_preconditions(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_site: call_site, is_when_slice: body_spec.is_when_slice)
   compare_recursive_sizes(
     mut symbols, mut axioms, mut path, model,
     caller_scope: body_spec.scope, recursion: body_spec.recursion,
     origin: call_origin, callee: resolved.callee, clauses: resolved.clauses, parameter_terms: evaluated.param_typed,
   )
-  let effects = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: resolved.clauses, call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
+  let effects = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: resolved.clauses, call_origin: call_origin, evaluated: evaluated, call_location: call_location)
   let modifies_opt = interface.find_signature(model.interface_table, resolved.callee).map(fn(sig) { sig.modifies.copy() })
-  let post_param_typed = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, call: call, evaluated: evaluated, modifies_opt: modifies_opt)
-  let is_pure = !call_writes(call, evaluated.param_types) && !has_effectful_capability(resolved.uses)
-  let model_result_term = if resolved.trait_method is Some((method_id, _))
-    && names.is_well_known_method(well_known.Method.ModelModel, method_id)
-    && evaluated.param_terms.length() == 1
-    && evaluated.param_types.length() == 1
-  {
-    match resolve_collection_model(mut symbols, mut axioms, model, scope: body_spec.scope, value_type: evaluated.param_types[0], value: evaluated.param_terms[0]) {
-      Some((_, model_term)) => Some(model_term)
-      None => None
-    }
-  } else {
-    None
-  }
+  let post_param_typed = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, evaluated: evaluated, modifies_opt: modifies_opt)
+  let argument_types = evaluated.list_types()
+  let is_pure = !call_writes(evaluated.arguments, evaluated.param_typed) && !has_effectful_capability(resolved.uses)
   let is_structural_equal_call = resolved.trait_method is Some((method_id, _))
     && names.is_well_known_method(well_known.Method.EqualEqual, method_id)
-    && evaluated.param_terms.length() == 2
-    && interface.is_structural_equal(model.interface_table, types.erase_views(evaluated.param_types[0]))
+    && evaluated.param_typed.length() == 2
+    && interface.is_structural_equal(model.interface_table, types.erase_views(evaluated.param_typed[0].value_type))
   let is_theorem_or_unit = types.erase_views(resolved_result_type) == types.unit_type()
     || model.declaration_table.find_kind(resolved.callee) is Some(Theorem)
   let has_conditional_uses = resolved.clauses.any(fn(entry) {
     let (clause_source, _) = entry
     match model.core_table.find_contract_part(clause_source) {
-      Some(part) => match part.function_contract {
-        Some(function_contract) => !function_contract.contract.conditional_uses.is_empty()
-        None => false
-      }
-      None => false
+      Some(Function(function_contract)) => !function_contract.contract.conditional_uses.is_empty()
+      _ => false
     }
   })
-  let involves_float = call_involves_float(evaluated.param_types, resolved_result_type)
+  let involves_float = call_involves_float(argument_types, resolved_result_type)
   let has_callee_axiom = is_pure
     && !involves_float
     && !is_theorem_or_unit
     && !has_conditional_uses
-    && model_result_term is None
     && !is_structural_equal_call
     && may_emit_callee_axiom(
       model.declaration_table,
@@ -1437,7 +1433,7 @@ fn verify_direct_call(
     )
   for entry in resolved.clauses {
     let (clause_source, _) = entry
-    if model.core_table.find_contract_part(clause_source) is Some(part) && part.function_contract is Some(function_contract) {
+    if model.core_table.find_contract_part(clause_source) is Some(Function(function_contract)) {
       for post in function_contract.contract.postconditions {
         for todo_origin in list_expression_todo_origins(post.clause) {
           mut path.record_hole(ir.Hole(definition_id: clause_source, origin: todo_origin))
@@ -1445,18 +1441,16 @@ fn verify_direct_call(
       }
     }
   }
-  let result_term = if model_result_term is Some(model_term) {
-    model_term
-  } else if is_structural_equal_call && evaluated.param_terms.length() == 2 {
-    logic.equal(mut symbols.arena, left: evaluated.param_terms[0], right: evaluated.param_terms[1])
+  let result_term = if is_structural_equal_call && evaluated.param_typed.length() == 2 {
+    logic.equal(mut symbols.arena, left: evaluated.param_typed[0].term, right: evaluated.param_typed[1].term)
   } else if is_theorem_or_unit {
     mut symbols.arena.symbol_term(logic.unit_symbol())
   } else if is_pure {
     let symbol = resolve_pure_call_symbol(
       mut symbols, mut axioms, model, scope: body_spec.scope, resolved: resolved,
-      arg_types: evaluated.param_types, result_type: resolved_result_type, enqueue_axiom: !involves_float,
+      arg_types: argument_types, result_type: resolved_result_type, enqueue_axiom: !involves_float,
     )
-    let applied = mut symbols.arena.apply(symbol, arguments: evaluated.param_terms.copy())
+    let applied = mut symbols.arena.apply(symbol, arguments: evaluated.list_terms())
     mut path.assume(encoding.make_in_range(mut symbols.arena, value_type: resolved_result_type, term: applied))
     assume_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, value_type: resolved_result_type, term: applied)
     applied
@@ -1465,7 +1459,7 @@ fn verify_direct_call(
   }
   let returned = encoding.TypedTerm(value_type: resolved_result_type.copy(), term: result_term)
   let transition = CallTransition(inputs: evaluated.param_typed, outputs: post_param_typed, returned: Some(own returned))
-  let skip_aborting_postconditions = body_spec.is_erased
+  let skip_aborting_postconditions = body_spec.erasure is Erased(..)
     && is_definition_aborting(model.recursion, definition_id: resolved.callee)
   let should_assume_postconditions = (!has_callee_axiom || (body_spec.returns is LambdaReturn(..) && path.tracks_costs))
     && !skip_aborting_postconditions
@@ -1475,82 +1469,20 @@ fn verify_direct_call(
       clauses: resolved.clauses, transition: transition,
     )
   }
-  if path.tracks_costs {
-    for index, arg in call.arguments.enumerate() {
-      if arg.mode is Mut && index < evaluated.places.length() {
-        if evaluated.places[index] is Some(place) {
-          if place.root is Local(local, ..) {
-            settle_dirty_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, local: local)
-          }
-          let borrowed = resolve_borrowed_place(model, scope: body_spec.scope, lexical: lexical, place: place)
-          if borrowed.root is Local(local: borrowed_local, ..) {
-            settle_dirty_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, local: borrowed_local)
-          }
-        }
-      } else if arg.mode is Own {
-        if call_edges.find_operand_place(arg.value) is Some(place) && place.root is Local(local, ..) {
-          settle_dirty_potential(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, local: local)
-        }
-      }
-    }
-  }
-  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, places: evaluated.places, transition: transition, effects: effects)
-  var amortized_mut_indices: List[UInt64] = []
-  var amortized_own_indices: List[UInt64] = []
-  let tracked_mut_locals = tracked_amortized_locals(body_spec, active_loop)
-  let caller_is_amortized = body_spec.returns.return_costs().any(fn(cost) { cost.clause.is_amortized })
-  if !tracked_mut_locals.is_empty() || caller_is_amortized {
-    let caller_own_params = body_spec.returns.own_params()
-    for index, arg in call.arguments.enumerate() {
-      if arg.mode is Mut && index < evaluated.places.length() {
-        if evaluated.places[index] is Some(place) {
-          let resolved_place = resolve_borrowed_place(model, scope: body_spec.scope, lexical: lexical, place: place)
-          if resolved_place.root is Local(local, value_type: root_type, ..)
-            && tracked_mut_locals.contains(local)
-            && callee_tracks_param_potential(model, resolved.callee, index)
-          {
-            if resolved_place.projections.is_empty()
-              || potential_composes_fields(
-                model,
-                scope: body_spec.scope,
-                root_type: substitute_type(body_spec.scope, model.interface_table, root_type),
-                projections: resolved_place.projections,
-              )
-            {
-              mut amortized_mut_indices.push(index)
-            }
-          }
-        }
-      } else if caller_is_amortized && arg.mode is Own {
-        if call_edges.find_operand_place(arg.value) is Some(place)
-          && place.root is Local(local, value_type: root_type, ..)
-          && caller_own_params.contains(local)
-          && callee_tracks_param_potential(model, resolved.callee, index)
-        {
-          if place.projections.is_empty()
-            || potential_composes_core_fields(
-              model,
-              scope: body_spec.scope,
-              root_type: substitute_type(body_spec.scope, model.interface_table, root_type),
-              projections: place.projections,
-            )
-          {
-            mut amortized_own_indices.push(index)
-          }
-        }
-      }
-    }
-  }
-  let passes_recursive_lambda = call_passes_recursive_lambda(model, body_spec, call)
-  let captured_fn_locals = collect_captured_function_locals(call)
+  let change = transition.potential_change(
+    mut symbols, mut axioms, mut path, model, body_spec.scope, resolved.callee, evaluated, lexical,
+    amortized: body_spec.returns.is_amortized(),
+  )
+  commit_call_mut_outputs(
+    mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, evaluated, transition, effects,
+  )
+  let passes_recursive_lambda = call_passes_recursive_lambda(model, body_spec, evaluated.arguments)
   charge_direct_call(
     mut symbols, mut axioms, mut path, model, scope: body_spec.scope,
     providers: body_spec.providers, resolved: resolved,
     transition: transition,
-    amortized_mut_indices: amortized_mut_indices,
-    amortized_own_indices: amortized_own_indices,
+    potential_change: change,
     passes_recursive_lambda: passes_recursive_lambda,
-    captured_function_locals: captured_fn_locals,
   )
   finish_call_result(mut path, resolved_result_type, result_term)
 }
@@ -1602,37 +1534,26 @@ fn verify_indirect_call(
   symbols: mut SymbolTable, axioms: mut AxiomQueue,
   path: mut Path, lexical: mut LexicalScope, model: ProgramModel,
   allowed: AllowedCapabilities, body_spec: BodySpec, active_loop: Option[ActiveLoop],
-  call_origin: core.Origin, call: core.Call, evaluated: EvaluatedArguments, callee_operand: core.Operand, resolved_result_type: types.Type,
+  call_origin: core.Origin, evaluated: EvaluatedArguments, callee_operand: core.Operand, capabilities: types.CapabilitySet, resolved_result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
-  let Some(callee_typed) = verify_operand(
-    mut symbols, mut axioms, mut path, mut lexical,
-    model, allowed, body_spec, active_loop, operand: callee_operand,
-  ) else {
-    return None
-  }
-  if !path.is_live() {
-    return None
-  }
+  let (callee_typed, _) = evaluate_operand(
+    mut symbols, mut axioms, mut path, mut lexical, model, allowed, body_spec, active_loop, callee_operand,
+  )?
   let call_location = locate(body_spec.scope.source, call_origin)
-  let call_diag = diagnostics.Call(at: call_location, callee: None)
-  check_call_arguments_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, origin: call_origin, param_typed: evaluated.param_typed, call_diag: call_diag)
-  let substituted_uses = normalize_capabilities_in_scope(
-    model.interface_table,
-    body_spec.scope.bounds,
-    body_spec.scope.substitution,
-    call.callee.uses,
-  )
-  check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: [], param_typed: evaluated.param_typed, uses_set: substituted_uses, call_location: call_location, call_diag: call_diag)
-  let effects = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
+  let call_site = verification.Call(at: call_location, callee: None)
+  check_call_arguments_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, origin: call_origin, param_typed: evaluated.param_typed, call_site: call_site)
+  let substituted_uses = types.substitute_capabilities(body_spec.scope.substitution, capabilities)
+  check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: [], param_typed: evaluated.param_typed, uses_set: substituted_uses, call_location: call_location, call_site: call_site)
+  let effects = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, evaluated: evaluated, call_location: call_location)
   let fn_type_opt = match types.erase_views(callee_typed.value_type) {
     Function(function_type) => Some(own function_type)
     _ => None
   }
   let cb_opt = find_callback_for_operand(path, body_spec.tables.callbacks, operand: callee_operand, evaluated_term: Some(callee_typed.term))
   if cb_opt is Some((_, cb)) {
-    let pre_env = cb.pre.at_entry(evaluated.param_typed)
+    let pre_env = cb.pre.at_entry(evaluated.param_typed).env()
     for clause in denote_spec_expressions(mut symbols, mut axioms, model, pre_env, cb.pre.expressions) {
       let (origin, formula) = clause
       let goal = formula.emit(mut symbols, mut path)
@@ -1640,8 +1561,9 @@ fn verify_indirect_call(
         allowed,
         check: ir.Check(
           location: call_location,
-          obligation: diagnostics.Obligation.PreconditionMayFail(clause: quote(cb.pre.scope.source, origin), call: call_diag),
+          obligation: verification.Obligation.PreconditionMayFail(clause: quote(cb.pre.scope.source, origin), call: call_site),
           goal: goal,
+          kind: ir.CheckKind.Refutable,
         ),
       )
     }
@@ -1650,20 +1572,20 @@ fn verify_indirect_call(
     Some(ft) => Some(ft.modifies.copy())
     None => None
   }
-  let post_param_typed = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, call: call, evaluated: evaluated, modifies_opt: modifies_opt)
+  let post_param_typed = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, evaluated: evaluated, modifies_opt: modifies_opt)
   let result_term = if fn_type_opt is Some(ft)
     && is_pure_function_value(ft)
-    && !call_writes(call, evaluated.param_types)
-    && evaluated.param_terms.length() == ft.parameters.length()
+    && !call_writes(evaluated.arguments, evaluated.param_typed)
+    && evaluated.param_typed.length() == ft.parameters.length()
   {
-    let applied = apply_function_value(mut symbols.arena, function_type: ft, callee: callee_typed.term, arguments: evaluated.param_terms)
+    let applied = apply_function_value(mut symbols.arena, function_type: ft, callee: callee_typed.term, arguments: evaluated.list_terms())
     mut path.assume(encoding.make_in_range(mut symbols.arena, value_type: resolved_result_type, term: applied))
     assume_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, value_type: resolved_result_type, term: applied)
     applied
   } else {
     arrive_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, label: "indirect.result", value_type: resolved_result_type)
   }
-  let skip_aborting_callback = body_spec.is_erased
+  let skip_aborting_callback = body_spec.erasure is Erased(..)
     && match fn_type_opt {
       Some(ft) => !types.never_allocates(ft)
       None => true
@@ -1676,17 +1598,16 @@ fn verify_indirect_call(
     }
   }
   if !skip_aborting_callback && cb_opt is Some((_, cb)) {
-    let post_env = cb.post.at_return(transition)
+    let post_env = cb.post.at_return(transition).env()
     assume_closed_clauses(mut path, denote_spec_clauses(mut symbols, mut axioms, model, post_env, cb.post.expressions))
   }
-  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, places: evaluated.places, transition: transition, effects: effects)
+  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, evaluated: evaluated, transition: transition, effects: effects)
   if fn_type_opt is Some(function_type) {
-    let passes_recursive_lambda = call_passes_recursive_lambda(model, body_spec, call)
-    let captured_fn_locals = collect_captured_function_locals(call)
+    let passes_recursive_lambda = call_passes_recursive_lambda(model, body_spec, evaluated.arguments)
     charge_indirect_call(
-      mut symbols, mut path, providers: body_spec.providers, function_type: function_type,
+      mut symbols, mut path, model, providers: body_spec.providers, function_type: function_type,
       callee_term: callee_typed.term, passes_recursive_lambda: passes_recursive_lambda,
-      captured_function_locals: captured_fn_locals,
+      arguments: transition.inputs,
     )
   }
   finish_call_result(mut path, resolved_result_type, result_term)
@@ -1701,7 +1622,7 @@ fn storage_capacity_term(arena: mut logic.Arena, storage_type: types.Type, stora
 fn try_verify_contracted_intrinsic(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, call_origin: core.Origin, call: core.Call, evaluated: EvaluatedArguments,
+  body_spec: BodySpec, call_origin: core.Origin, evaluated: EvaluatedArguments,
   operation: intrinsic.Operation, type_arguments: List[types.Argument],
   resolved_result_type: types.Type, charge_cost: Bool,
 ) -> Option[encoding.TypedTerm]
@@ -1711,31 +1632,30 @@ fn try_verify_contracted_intrinsic(
     return None
   }
   let Some(contract_id) = model.declaration_table.find_intrinsic_contract(operation) else { return None }
-  let substituted_args = type_arguments.map(fn(arg) { substitute_argument_in_scope(body_spec.scope, model.interface_table, arg) })
+  let substituted_args = types.substitute_arguments_erased(body_spec.scope.substitution, type_arguments)
   let Some(signature) = interface.find_signature(model.interface_table, contract_id) else { return None }
   if signature.generics.length() != substituted_args.length() {
     return None
   }
-  let sub = bind_callee_substitution(
-    model.interface_table, callee: contract_id,
-    instantiation: types.Instantiation(type_arguments: own substituted_args, capability_arguments: []),
-  )
+  let sub = types.make_substitution(signature.generics, substituted_args)
   let clauses = collect_clauses(model.declaration_table, model.interface_table, model.member_table, body_spec.scope.bounds, entries: [(contract_id, sub.copy())])
   let resolved = ResolvedCall(callee: contract_id, substitution: own sub, clauses: own clauses, uses: types.no_capabilities(), trait_method: None, impl_definition: None)
   let call_location = locate(body_spec.scope.source, call_origin)
-  let call_diag = diagnostics.Call(at: call_location, callee: Some(contract_id))
-  check_direct_preconditions(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_diag: call_diag, is_when_slice: body_spec.is_when_slice)
-  let post_param_typed = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, call: call, evaluated: evaluated, modifies_opt: Some(signature.modifies.copy()))
+  let call_site = verification.Call(at: call_location, callee: Some(contract_id))
+  check_direct_preconditions(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_site: call_site, is_when_slice: body_spec.is_when_slice)
+  let post_param_typed = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, evaluated: evaluated, modifies_opt: Some(signature.modifies.copy()))
   let result_term = arrive_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, label: "intrinsic.result", value_type: resolved_result_type)
   let returned = encoding.TypedTerm(value_type: resolved_result_type.copy(), term: result_term)
   let transition = CallTransition(inputs: evaluated.param_typed, outputs: post_param_typed, returned: Some(own returned))
   assume_call_postconditions(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, clauses: resolved.clauses, transition: transition)
-  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, places: evaluated.places, transition: transition)
+  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, evaluated: evaluated, transition: transition, effects: [:])
   if charge_cost {
     charge_direct_call(
       mut symbols, mut axioms, mut path, model, scope: body_spec.scope,
       providers: body_spec.providers, resolved: resolved,
       transition: transition,
+      potential_change: logic.zero_term(),
+      passes_recursive_lambda: false,
     )
   }
   finish_call_result(mut path, resolved_result_type, result_term)
@@ -1757,7 +1677,7 @@ fn find_scalar_bytes(value_type: types.Type) -> Option[UInt64] {
 fn verify_buffer_intrinsic(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, call_origin: core.Origin, call: core.Call, evaluated: EvaluatedArguments,
+  body_spec: BodySpec, call_origin: core.Origin, evaluated: EvaluatedArguments,
   buf_op: intrinsic.Buffer, type_arguments: List[types.Argument], resolved_result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -1766,65 +1686,66 @@ fn verify_buffer_intrinsic(
   let operation = intrinsic.Operation.Buffer(buffer: buf_op)
   let call_location = locate(scope.source, call_origin)
   match buf_op {
-    StorageLength if evaluated.param_terms.length() == 1 => {
+    StorageLength if evaluated.param_typed.length() == 1 => {
       charge_atomic_operation(mut symbols, mut path)
-      let term = match eval_pure_intrinsic(mut symbols, operation, arg_types: evaluated.param_types, arg_terms: evaluated.param_terms, result_type: resolved_result_type) {
+      let term = match eval_pure_intrinsic(mut symbols, operation, operands: evaluated.param_typed, result_type: resolved_result_type) {
         Some(length_term) => length_term
         None => mut path.arrive(mut symbols, label: "storage.length", value_type: resolved_result_type)
       }
       mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: term))
       finish_call_result(mut path, resolved_result_type, term)
     }
-    StorageCapacity if evaluated.param_terms.length() == 1 => {
+    StorageCapacity if evaluated.param_typed.length() == 1 => {
       charge_atomic_operation(mut symbols, mut path)
-      let cap_term = match eval_pure_intrinsic(mut symbols, operation, arg_types: evaluated.param_types, arg_terms: evaluated.param_terms, result_type: resolved_result_type) {
+      let cap_term = match eval_pure_intrinsic(mut symbols, operation, operands: evaluated.param_typed, result_type: resolved_result_type) {
         Some(capacity_term) => capacity_term
-        None => storage_capacity_term(mut symbols.arena, evaluated.param_types[0], evaluated.param_terms[0])
+        None => storage_capacity_term(mut symbols.arena, evaluated.param_typed[0].value_type, evaluated.param_typed[0].term)
       }
       mut path.assume(encoding.make_in_range(mut symbols.arena, value_type: resolved_result_type, term: cap_term))
-      if SequenceModel.of_builtin(evaluated.param_types[0]) is Some(seq) {
-        mut path.assume(logic.less_equal(mut symbols.arena, left: seq.length_term(mut symbols.arena, evaluated.param_terms[0]), right: cap_term))
+      if SequenceModel.of_builtin(evaluated.param_typed[0].value_type) is Some(seq) {
+        mut path.assume(logic.less_equal(mut symbols.arena, left: seq.length_term(mut symbols.arena, evaluated.param_typed[0].term), right: cap_term))
       }
       finish_call_result(mut path, resolved_result_type, cap_term)
     }
-    StorageModel | ArrayModel if evaluated.param_terms.length() == 1 => {
-      let term = match eval_pure_intrinsic(mut symbols, operation, arg_types: evaluated.param_types, arg_terms: evaluated.param_terms, result_type: resolved_result_type) {
+    StorageModel | ArrayModel | ListModel | StringModel | LiteralModel if evaluated.param_typed.length() == 1 => {
+      let term = match eval_pure_intrinsic(mut symbols, operation, operands: evaluated.param_typed, result_type: resolved_result_type) {
         Some(model_term) => model_term
         None => mut path.arrive(mut symbols, label: "storage.model", value_type: resolved_result_type)
       }
       finish_call_result(mut path, resolved_result_type, term)
     }
-    StorageAt if evaluated.param_terms.length() == 2 => {
+    StorageAt if evaluated.param_typed.length() == 2 => {
       charge_atomic_operation(mut symbols, mut path)
-      let term = match SequenceModel.of_builtin(evaluated.param_types[0]) {
+      let term = match SequenceModel.of_builtin(evaluated.param_typed[0].value_type) {
         Some(seq) => {
-          let len_term = seq.length_term(mut symbols.arena, evaluated.param_terms[0])
-          let index_term = evaluated.param_terms[1]
+          let len_term = seq.length_term(mut symbols.arena, evaluated.param_typed[0].term)
+          let index_term = evaluated.param_typed[1].term
           let in_bounds = logic.and(mut symbols.arena, left: logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: index_term), right: logic.less(mut symbols.arena, left: index_term, right: len_term))
           mut path.assert_check(
             allowed,
             ir.Check(
               location: call_location,
-              obligation: diagnostics.Obligation.IntrinsicRequirement(
+              obligation: verification.Obligation.IntrinsicRequirement(
                 at: quote(scope.source, call_origin),
-                requirement: diagnostics.Requirement.ElementAtIndex,
+                requirement: verification.Requirement.ElementAtIndex,
               ),
               goal: in_bounds,
+              kind: ir.CheckKind.Refutable,
             ),
           )
-          seq.element_at(mut symbols, evaluated.param_terms[0], index: index_term)
+          seq.element_at(mut symbols, evaluated.param_typed[0].term, index: index_term)
         }
         None => mut path.arrive(mut symbols, label: "storage.at", value_type: resolved_result_type)
       }
       assume_valid(mut symbols, mut axioms, mut path, model, scope, value_type: resolved_result_type, term: term)
       finish_call_result(mut path, resolved_result_type, term)
     }
-    StorageAddress if evaluated.param_terms.length() == 1 => {
+    StorageAddress if evaluated.param_typed.length() == 1 => {
       charge_atomic_operation(mut symbols, mut path)
       let address = mut path.arrive(mut symbols, label: "storage.address", value_type: resolved_result_type)
-      if SequenceModel.of_builtin(evaluated.param_types[0]) is Some(seq) {
+      if SequenceModel.of_builtin(evaluated.param_typed[0].value_type) is Some(seq) {
         if find_scalar_bytes(seq.element_type) is Some(bytes) {
-          let length = seq.length_term(mut symbols.arena, evaluated.param_terms[0])
+          let length = seq.length_term(mut symbols.arena, evaluated.param_typed[0].term)
           let bytes_term = mut symbols.arena.integer(math.BigInteger.from(bytes))
           let total_bytes = logic.multiply(mut symbols.arena, left: bytes_term, right: length)
           let end_address = logic.add(mut symbols.arena, left: address, right: total_bytes)
@@ -1841,34 +1762,35 @@ fn verify_buffer_intrinsic(
       }
       finish_call_result(mut path, resolved_result_type, address)
     }
-    StorageAs if evaluated.param_terms.length() == 1 => {
+    StorageAs if evaluated.param_typed.length() == 1 => {
       charge_atomic_operation(mut symbols, mut path)
       let term = arrive_valid(mut symbols, mut axioms, mut path, model, scope, label: "storage.as", value_type: resolved_result_type)
-      if SequenceModel.of_builtin(evaluated.param_types[0]) is Some(src_seq) {
-        let src_model = src_seq.model_term(mut symbols.arena, evaluated.param_terms[0])
-        if resolve_collection_model(mut symbols, mut axioms, model, scope, value_type: resolved_result_type, value: term) is Some((_, dst_model)) {
+      if SequenceModel.of_builtin(evaluated.param_typed[0].value_type) is Some(src_seq) {
+        let src_model = src_seq.model_term(mut symbols.arena, evaluated.param_typed[0].term)
+        if SequenceModel.of_builtin(resolved_result_type) is Some(dst_seq) {
+          let dst_model = dst_seq.declare_model_term(mut symbols, term)
           mut path.assume(logic.equal(mut symbols.arena, left: dst_model, right: src_model))
         }
       }
       finish_call_result(mut path, resolved_result_type, term)
     }
-    StorageWithCapacity | StorageFromArray if evaluated.param_terms.length() == 1 => {
+    StorageWithCapacity | StorageFromArray if evaluated.param_typed.length() == 1 => {
       charge_atomic_operation(mut symbols, mut path)
       let elem_type = match encoding.find_storage_element(types.erase_views(resolved_result_type)) {
         Some(elem) => elem.copy()
         None => types.unit_type()
       }
       let count_term = if buf_op is StorageWithCapacity {
-        evaluated.param_terms[0]
-      } else if types.erase_views(evaluated.param_types[0]) is Array(count: Known(known_count), ..) {
+        evaluated.param_typed[0].term
+      } else if types.erase_views(evaluated.param_typed[0].value_type) is Array(count: Known(known_count), ..) {
         mut symbols.arena.integer(known_count.copy())
-      } else if SequenceModel.of_builtin(evaluated.param_types[0]) is Some(arr_seq) {
-        arr_seq.length_term(mut symbols.arena, evaluated.param_terms[0])
+      } else if SequenceModel.of_builtin(evaluated.param_typed[0].value_type) is Some(arr_seq) {
+        arr_seq.length_term(mut symbols.arena, evaluated.param_typed[0].term)
       } else {
         logic.zero_term()
       }
       charge_buffer_allocation(mut symbols, mut path, element_type: elem_type, count: count_term)
-      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: false) is Some(contracted) {
+      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, evaluated, operation, type_arguments, resolved_result_type, charge_cost: false) is Some(contracted) {
         return Some(own contracted)
       }
       let term = arrive_valid(mut symbols, mut axioms, mut path, model, scope, label: "storage.alloc", value_type: resolved_result_type)
@@ -1881,7 +1803,7 @@ fn verify_buffer_intrinsic(
       finish_call_result(mut path, resolved_result_type, term)
     }
     _ => {
-      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
+      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
         return Some(own contracted)
       }
       if buf_op is StorageEmpty {
@@ -1892,8 +1814,17 @@ fn verify_buffer_intrinsic(
         }
         return finish_call_result(mut path, resolved_result_type, term)
       }
-      if call.arguments.any(fn(arg) { arg.mode is Mut }) {
-        mut path.reject(allowed, location: call_location, obligation: diagnostics.Obligation.IntrinsicRequirement(at: quote(scope.source, call_origin), requirement: diagnostics.Requirement.ElementsMutated))
+      if evaluated.arguments.any(fn(arg) { arg.mode is Mut }) {
+        mut path.assert_check(allowed, check: ir.Check(
+          location: call_location,
+          obligation: verification.Obligation.IntrinsicRequirement(
+            at: quote(scope.source, call_origin),
+            requirement: verification.Requirement.ElementsMutated,
+          ),
+          goal: logic.false_term(),
+          kind: ir.CheckKind.Unreachable,
+        ))
+        mut path.stop()
         return None
       }
       let time_amount = if intrinsic.classify_cost(operation).time is ConstantTime { Some(logic.one_term()) } else { None }
@@ -1944,37 +1875,37 @@ fn compute_libc_extent(
 fn verify_libc_intrinsic(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, call_origin: core.Origin, call: core.Call, evaluated: EvaluatedArguments,
+  body_spec: BodySpec, call_origin: core.Origin, evaluated: EvaluatedArguments,
   function_value: libc.Function, resolved_result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
   let signature = libc.make_signature(function_value)
-  var arguments: List[LibcArgumentEntry] = []
+  var parameters: List[LibcArgumentEntry] = []
   for parameter in signature.parameters {
     match parameter.passes {
       Value(_) | Elements(..) | Room(..) | ElementsToChange(..) =>
-        mut arguments.push(LibcArgumentEntry(name: parameter.name.copy(), passes: Some(parameter.passes.copy())))
+        mut parameters.push(LibcArgumentEntry(name: parameter.name.copy(), passes: Some(parameter.passes.copy())))
       Written(names, ..) => {
         for written_name in names {
-          mut arguments.push(LibcArgumentEntry(name: written_name.copy(), passes: None))
+          mut parameters.push(LibcArgumentEntry(name: written_name.copy(), passes: None))
         }
       }
-      Always(_) | Fixed(_) | Callback(_) => {}
+      Always(_) | Fixed(_) => {}
     }
   }
   let post_params = prepare_call_mut_outputs(
-    mut symbols, mut axioms, mut path, model, 
-    scope: body_spec.scope, call: call, evaluated: evaluated, modifies_opt: None,
+    mut symbols, mut axioms, mut path, model,
+    scope: body_spec.scope, evaluated: evaluated, modifies_opt: None,
   )
   let call_location = locate(body_spec.scope.source, call_origin)
-  let operands = evaluated.param_terms
-  for position in 0..arguments.length() {
+  let operands = evaluated.list_terms()
+  for position in 0..parameters.length() {
     if position >= operands.length() {
       break
     }
     let operand = operands[position]
-    match arguments[position].passes {
+    match parameters[position].passes {
       Some(Room(scalar, extent)) => {
         if position < post_params.length() {
           let after = post_params[position].term
@@ -1982,24 +1913,25 @@ fn verify_libc_intrinsic(
           let seq = SequenceModel.of_storage(element)
           let before_model = seq.model_term(mut symbols.arena, operand)
           let after_model = seq.model_term(mut symbols.arena, after)
-          let before_len = sequence_length_term(mut symbols.arena, element, seq_term: before_model)
-          let after_len = sequence_length_term(mut symbols.arena, element, seq_term: after_model)
+          let before_len = encoding.sequence_length_term(mut symbols.arena, element, seq_term: before_model)
+          let after_len = encoding.sequence_length_term(mut symbols.arena, element, seq_term: after_model)
           let before_cap = storage_capacity_term(mut symbols.arena, seq.collection_type, operand)
           let after_cap = storage_capacity_term(mut symbols.arena, seq.collection_type, after)
           mut path.assume(logic.equal(mut symbols.arena, left: after_len, right: before_len))
           mut path.assume(logic.equal(mut symbols.arena, left: after_cap, right: before_cap))
           mut path.assume(logic.equal(mut symbols.arena, left: after_model, right: before_model))
-          if compute_libc_extent(mut symbols.arena, extent, arguments, operands) is Some(counted) {
+          if compute_libc_extent(mut symbols.arena, extent, parameters, operands) is Some(counted) {
             let needed = logic.add(mut symbols.arena, left: before_len, right: counted)
             mut path.assert_check(
               allowed,
               check: ir.Check(
                 location: call_location,
-                obligation: diagnostics.Obligation.IntrinsicRequirement(
+                obligation: verification.Obligation.IntrinsicRequirement(
                   at: quote(body_spec.scope.source, call_origin),
-                  requirement: diagnostics.Requirement.RoomWritten,
+                  requirement: verification.Requirement.RoomWritten,
                 ),
                 goal: logic.less_equal(mut symbols.arena, left: needed, right: before_cap),
+                kind: ir.CheckKind.Refutable,
               ),
             )
           }
@@ -2016,16 +1948,17 @@ fn verify_libc_intrinsic(
           let after_cap = storage_capacity_term(mut symbols.arena, seq.collection_type, after)
           mut path.assume(logic.equal(mut symbols.arena, left: after_len, right: before_len))
           mut path.assume(logic.equal(mut symbols.arena, left: after_cap, right: before_cap))
-          if compute_libc_extent(mut symbols.arena, extent, arguments, operands) is Some(counted) {
+          if compute_libc_extent(mut symbols.arena, extent, parameters, operands) is Some(counted) {
             mut path.assert_check(
               allowed,
               check: ir.Check(
                 location: call_location,
-                obligation: diagnostics.Obligation.IntrinsicRequirement(
+                obligation: verification.Obligation.IntrinsicRequirement(
                   at: quote(body_spec.scope.source, call_origin),
-                  requirement: diagnostics.Requirement.ElementsMutated,
+                  requirement: verification.Requirement.ElementsMutated,
                 ),
                 goal: logic.less_equal(mut symbols.arena, left: counted, right: before_len),
+                kind: ir.CheckKind.Refutable,
               ),
             )
           }
@@ -2035,18 +1968,19 @@ fn verify_libc_intrinsic(
         let element = types.make_primitive(intrinsic.convert_libc_scalar(scalar))
         let seq = SequenceModel.of_storage(element)
         let elements_model = seq.model_term(mut symbols.arena, operand)
-        let elements_len = sequence_length_term(mut symbols.arena, element, seq_term: elements_model)
-        match compute_libc_extent(mut symbols.arena, extent, arguments, operands) {
+        let elements_len = encoding.sequence_length_term(mut symbols.arena, element, seq_term: elements_model)
+        match compute_libc_extent(mut symbols.arena, extent, parameters, operands) {
           Some(counted) => {
             mut path.assert_check(
               allowed,
               check: ir.Check(
                 location: call_location,
-                obligation: diagnostics.Obligation.IntrinsicRequirement(
+                obligation: verification.Obligation.IntrinsicRequirement(
                   at: quote(body_spec.scope.source, call_origin),
-                  requirement: diagnostics.Requirement.ElementsRead,
+                  requirement: verification.Requirement.ElementsRead,
                 ),
                 goal: logic.less_equal(mut symbols.arena, left: counted, right: elements_len),
+                kind: ir.CheckKind.Refutable,
               ),
             )
           }
@@ -2062,11 +1996,12 @@ fn verify_libc_intrinsic(
               allowed,
               check: ir.Check(
                 location: call_location,
-                obligation: diagnostics.Obligation.IntrinsicRequirement(
+                obligation: verification.Obligation.IntrinsicRequirement(
                   at: quote(body_spec.scope.source, call_origin),
-                  requirement: diagnostics.Requirement.EndsWithZero,
+                  requirement: verification.Requirement.EndsWithZero,
                 ),
                 goal: zero_goal,
+                kind: ir.CheckKind.Refutable,
               ),
             )
           }
@@ -2075,10 +2010,10 @@ fn verify_libc_intrinsic(
       _ => {}
     }
   }
-  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, places: evaluated.places, transition: CallTransition(inputs: evaluated.param_typed, outputs: post_params, returned: None))
+  commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, evaluated: evaluated, transition: CallTransition(inputs: evaluated.param_typed, outputs: post_params, returned: None), effects: [:])
   let arrived = arrive_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, label: "libc.result", value_type: resolved_result_type)
-  if signature.at_most is Some(at_most_name) {
-    if find_libc_value(at_most_name, arguments, operands) is Some(bound) {
+  if signature.result is Count(at_most: at_most_name, ..) {
+    if find_libc_value(at_most_name, parameters, operands) is Some(bound) {
       mut path.assume(
         logic.implies(
           mut symbols.arena,
@@ -2094,7 +2029,7 @@ fn verify_libc_intrinsic(
 fn verify_runtime_intrinsic(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
   model: ProgramModel, allowed: AllowedCapabilities,
-  body_spec: BodySpec, call_origin: core.Origin, call: core.Call, evaluated: EvaluatedArguments,
+  body_spec: BodySpec, call_origin: core.Origin, evaluated: EvaluatedArguments,
   runtime_op: intrinsic.Runtime, type_arguments: List[types.Argument], resolved_result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -2109,16 +2044,16 @@ fn verify_runtime_intrinsic(
     Libc(function_value) => {
       let time_amount = if intrinsic_cost.time is ConstantTime { Some(logic.one_term()) } else { None }
       charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: time_amount)
-      verify_libc_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, call, evaluated, function_value, resolved_result_type)
+      verify_libc_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, evaluated, function_value, resolved_result_type)
     }
     EnvironmentEntry => {
       let time_amount = if intrinsic_cost.time is ConstantTime { Some(logic.one_term()) } else { None }
       charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: time_amount)
       let arrived = arrive_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, label: "env.entry", value_type: resolved_result_type)
       let byte = types.make_primitive(language.Primitive.UInt8)
-      if find_sequence_model(model.interface_table, resolved_result_type) is Some(env_seq) {
+      if SequenceModel.of_builtin(resolved_result_type) is Some(env_seq) {
         let env_model = env_seq.model_term(mut symbols.arena, arrived)
-        let env_len = sequence_length_term(mut symbols.arena, byte, seq_term: env_model)
+        let env_len = encoding.sequence_length_term(mut symbols.arena, byte, seq_term: env_model)
         let idx_sym = mut symbols.make_fresh_symbol("env.index")
         let idx_term = mut symbols.arena.symbol_term(idx_sym)
         let at_term = sequence_get_term(mut symbols, byte, seq_term: env_model, index_term: idx_term)
@@ -2141,7 +2076,7 @@ fn verify_runtime_intrinsic(
     }
     SystemIsOs(_) | SystemIsArchitecture(_) | LibcNumber(_) | HandleFrom | HandleDescriptor => {
       charge_atomic_operation(mut symbols, mut path)
-      let term = match eval_pure_intrinsic(mut symbols, operation, arg_types: evaluated.param_types, arg_terms: evaluated.param_terms, result_type: resolved_result_type) {
+      let term = match eval_pure_intrinsic(mut symbols, operation, operands: evaluated.param_typed, result_type: resolved_result_type) {
         Some(evaluated_term) => evaluated_term
         None => arrive_valid(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, label: "runtime.result", value_type: resolved_result_type)
       }
@@ -2151,11 +2086,11 @@ fn verify_runtime_intrinsic(
       finish_call_result(mut path, resolved_result_type, term)
     }
     _ => {
-      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
+      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
         return Some(own contracted)
       }
-      let post_params = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, call: call, evaluated: evaluated, modifies_opt: None)
-      commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, call: call, places: evaluated.places, transition: CallTransition(inputs: evaluated.param_typed, outputs: post_params, returned: None))
+      let post_params = prepare_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, evaluated: evaluated, modifies_opt: None)
+      commit_call_mut_outputs(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, evaluated: evaluated, transition: CallTransition(inputs: evaluated.param_typed, outputs: post_params, returned: None), effects: [:])
       let time_amount = if intrinsic_cost.time is ConstantTime { Some(logic.one_term()) } else { None }
       charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: time_amount)
       if !(intrinsic_cost.allocations is NoAllocations) {
@@ -2172,7 +2107,7 @@ fn verify_call(
   symbols: mut SymbolTable, axioms: mut AxiomQueue,
   path: mut Path, lexical: mut LexicalScope, model: ProgramModel,
   allowed: AllowedCapabilities, body_spec: BodySpec, active_loop: Option[ActiveLoop],
-  call_origin: core.Origin, call: core.Call, result_type: types.Type,
+  call_origin: core.Origin, callee: core.Callee, arguments: List[core.Argument], result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
@@ -2181,49 +2116,29 @@ fn verify_call(
   }
   let Some(evaluated) = evaluate_call_arguments(
     mut symbols, mut axioms, mut path, mut lexical,
-    model, allowed, body_spec, active_loop, call,
+    model, allowed, body_spec, active_loop, arguments,
   ) else {
     return None
   }
-  let resolved_result_type = substitute_type(body_spec.scope, model.interface_table, result_type)
-  match call.callee.target {
+  let resolved_result_type = types.substitute_erased(body_spec.scope.substitution, result_type)
+  match callee.target {
     Function(..) | TraitMethod(..) | CapabilityMethod(..) => {
-      let Some(resolved) = resolve_call(model.declaration_table, model.interface_table, model.member_table, body_spec.scope, call.callee) else { return None }
-      verify_direct_call(mut symbols, mut axioms, mut path, lexical, model, allowed, body_spec, active_loop, call_origin, call, evaluated, resolved, resolved_result_type)
+      let Some(resolved) = resolve_call(model.declaration_table, model.interface_table, model.member_table, body_spec.scope, callee) else { return None }
+      verify_direct_call(mut symbols, mut axioms, mut path, lexical, model, allowed, body_spec, call_origin, evaluated, resolved, resolved_result_type)
     }
     Indirect(callee_operand) => verify_indirect_call(
       mut symbols, mut axioms, mut path, mut lexical,
-      model, allowed, body_spec, active_loop, call_origin, call, evaluated, callee_operand, resolved_result_type,
+      model, allowed, body_spec, active_loop, call_origin, evaluated, callee_operand, callee.uses, resolved_result_type,
     )
     Intrinsic(operation, type_arguments) => {
       let call_location = locate(body_spec.scope.source, call_origin)
-      let call_diag = diagnostics.Call(at: call_location, callee: None)
-      let substituted_uses = normalize_capabilities_in_scope(
-        model.interface_table,
-        body_spec.scope.bounds,
-        body_spec.scope.substitution,
-        call.callee.uses,
-      )
-      check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: [], param_typed: evaluated.param_typed, uses_set: substituted_uses, call_location: call_location, call_diag: call_diag)
-      let _ = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, call: call, param_typed: evaluated.param_typed, call_location: call_location)
+      let call_site = verification.Call(at: call_location, callee: None)
+      let substituted_uses = types.substitute_capabilities(body_spec.scope.substitution, callee.uses)
+      check_call_uses(mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: [], param_typed: evaluated.param_typed, uses_set: substituted_uses, call_location: call_location, call_site: call_site)
+      let _ = check_call_function_arguments(mut symbols, mut axioms, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, evaluated: evaluated, call_location: call_location)
       match operation {
-        Scalar(scalar_op) => {
-          let explicit_types: List[types.Type] = type_arguments.filter_map(fn(type_argument) {
-            if type_argument is Type(raw_type) {
-              Some(substitute_type(body_spec.scope, model.interface_table, raw_type))
-            } else {
-              None
-            }
-          })
-          let op_types = if explicit_types.is_empty() { evaluated.param_types.copy() } else { own explicit_types }
-          let term = verify_scalar_intrinsic(
-            mut symbols, mut path, scope: body_spec.scope, allowed: allowed, origin: call_origin, operation: scalar_op,
-            arg_types: op_types, args: evaluated.param_terms, result_type: resolved_result_type,
-          )
-          finish_call_result(mut path, resolved_result_type, term)
-        }
-        Buffer(buf_op) => verify_buffer_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, call, evaluated, buf_op, type_arguments, resolved_result_type)
-        Runtime(runtime_op) => verify_runtime_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, call, evaluated, runtime_op, type_arguments, resolved_result_type)
+        Buffer(buf_op) => verify_buffer_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, evaluated, buf_op, type_arguments, resolved_result_type)
+        Runtime(runtime_op) => verify_runtime_intrinsic(mut symbols, mut axioms, mut path, model, allowed, body_spec, call_origin, evaluated, runtime_op, type_arguments, resolved_result_type)
       }
     }
   }
