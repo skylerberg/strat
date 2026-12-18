@@ -2,12 +2,6 @@ use support.diagnostic
 use support.source
 use token
 
-type LayoutInput =
-  | Next(lexeme: Lexeme)
-  | Finish(position: UInt64, first_line_break: Option[source.Span], ends_unterminated: Bool)
-
-type LayoutMode = FileMode(recovery: Bool) | InterpolationMode
-
 type Opener(
   bracket: token.Bracket,
   span: source.Span,
@@ -57,6 +51,7 @@ type Run(
 
 fn Run.create() -> Run
   ensures result.max_opener_start == 0
+  ensures result.stack.is_empty() && result.trees.is_empty()
   cost time O(1)
 {
   Run(trees: [], stack: [], previous: None, open_at_end: false, max_opener_start: 0)
@@ -222,10 +217,10 @@ fn follows_line_break(text: String, offset: UInt64) -> Bool
 }
 
 fn token_starts_definition(source: source.Source, kind: token.Kind, offset: UInt64) -> Bool
-  requires offset <= source.text.length()
+  requires offset <= source.text.length() && follows_line_break(source.text, offset)
   cost time O(line_end(source.text, offset) - offset)
 {
-  follows_line_break(source.text, offset) && match kind {
+  match kind {
     Keyword(keyword) => is_definition_keyword(keyword)
     Lower => starts_contextual_definition(source, offset)
     _ => false
@@ -336,6 +331,7 @@ fn Run.close_open_brackets(mut self, position: UInt64)
 fn Run.close_all(mut self, scanner: mut Scanner, position: UInt64, reason: String)
   modifies scanner.diagnostics
   requires self.max_opener_start <= scanner.length
+  ensures self.stack.is_empty()
   ensures self.max_opener_start == old(self.max_opener_start)
   cost amortized time O(reason.length())
 {
@@ -422,297 +418,137 @@ fn Run.close_bracket(mut self, scanner: mut Scanner, span: source.Span, bracket:
   mut self.close_innermost(closer: span)
 }
 
-fn Run.finish(
-  mut self,
-  scanner: mut Scanner,
-  mode: LayoutMode,
-  position: UInt64,
-  first_line_break: Option[source.Span],
-  ends_unterminated: Bool,
-)
+fn Run.push_lexeme(mut self, scanner: mut Scanner, lexeme: own Lexeme, line_break_before: Bool)
   modifies scanner.diagnostics
-  requires self.max_opener_start <= scanner.length
-  ensures self.max_opener_start == old(self.max_opener_start)
+  requires self.max_opener_start <= scanner.length && lexeme.scanned.fits_length(scanner.length)
+  ensures self.max_opener_start <= scanner.length
   cost amortized time O(1)
 {
+  let kind = lexeme.scanned.kind
+  let span = lexeme.scanned.span
+  match kind {
+    Punctuation(Open(bracket)) => mut self.open_bracket(bracket, span, line_break_before)
+    Punctuation(Close(bracket)) => mut self.close_bracket(mut scanner, span, bracket)
+    _ => mut self.emit(token.Leaf(token: token.Token(kind, span, line_break_before), value: own lexeme.value))
+  }
+}
+
+transparent proof fn lookahead_stop(lookahead: Option[source.Span]) -> UInt64 {
+  match lookahead {
+    Some(span) => span.stop
+    None => 0
+  }
+}
+
+fn Run.lay_out_file(mut self, scanner: mut Scanner, items: own ScannedItems, recovery: Bool) -> LexedRun
+  modifies scanner.diagnostics
+  requires self.max_opener_start <= scanner.length && self.stack.is_empty() && self.trees.is_empty()
+  requires forall i in 0..items.items.length() => items.items[i].fits_length(scanner.length)
+  requires forall i in 0..items.items.length() => i + 1 < items.items.length() ==> items.items[i].span().stop <= items.items[i + 1].span().start
+  cost amortized time O(scanner.length)
+{
+  var first_line_break: Option[source.Span] = None
+  proof var lookahead: Option[source.Span] = None
+  for item in own items.items
+    invariant self.max_opener_start <= scanner.length
+    invariant lookahead is Some(span) ==> span.stop <= scanner.length
+      && (forall k in span.start..span.stop => !is_line_break(scanner.source.text.byte(k)))
+      && visited.length() > 0 && span.start <= visited[visited.length() - 1].span().start
+    cost amortized time O(visited.length() + lookahead_stop(lookahead))
+  {
+    match own item {
+      LineEnd(line_break) => if first_line_break.is_none() {
+        first_line_break = Some(line_break)
+      }
+      Lexed(lexeme) => {
+        let kind = lexeme.scanned.kind
+        let span = lexeme.scanned.span
+        let line_break = first_line_break
+        first_line_break = None
+        if recovery && !self.stack.is_empty() && follows_line_break(scanner.source.text, offset: span.start) {
+          proof {
+            if lookahead is Some(previous) && span.start - 1 < previous.stop {
+              assert !is_line_break(scanner.source.text.byte(span.start - 1))
+            }
+          }
+          let starts_def = token_starts_definition(scanner.source, kind, offset: span.start)
+          proof {
+            lookahead = Some(source.Span(start: span.start, stop: line_end(scanner.source.text, span.start)))
+          }
+          if starts_def {
+            mut self.close_all(
+              mut scanner,
+              compute_closer_position(line_break, span.start),
+              reason: "before next definition",
+            )
+          }
+        }
+        let ignores_line_breaks = match self.stack.last() {
+          Some(opener) => !(opener.bracket is Curly)
+          None => false
+        }
+        if line_break is Some(break_span) && self.previous is Some(previous_kind) && !ignores_line_breaks
+          && can_end(previous_kind) && can_begin(scanner.source, kind, span)
+        {
+          mut self.emit_newline(break_span)
+        }
+        mut self.push_lexeme(mut scanner, own lexeme, line_break_before: line_break.is_some())
+      }
+    }
+  }
   if !self.stack.is_empty() {
     self.open_at_end = true
   }
-  match mode {
-    FileMode(_) => if ends_unterminated {
-      mut self.close_open_brackets(compute_closer_position(first_line_break, position))
-    } else {
-      mut self.close_all(mut scanner, compute_closer_position(first_line_break, position), reason: "at end of file")
-    }
-    InterpolationMode => if ends_unterminated {
-      mut self.close_open_brackets(position)
-    } else {
-      mut self.close_all(mut scanner, position, reason: "at end of interpolation")
-    }
-  }
-  if mode is FileMode(_) && self.previous is Some(previous_kind) && can_end(previous_kind) {
-    mut self.emit_newline(first_line_break.unwrap_or(source.make_zero_width(position)))
-  }
-}
-
-type CodeLayout(run: Run, pending: PendingStack, interpolation: InterpolationState)
-  cost potential potential(run) + potential(pending)
-
-fn make_code_layout(interpolation: InterpolationState) -> CodeLayout
-  ensures identical(result.interpolation, interpolation)
-  ensures result.pending.items.length() == 0
-  ensures result.run.max_opener_start == 0
-  cost time O(1)
-{
-  CodeLayout(run: Run.create(), pending: PendingStack.create(), interpolation)
-}
-
-fn lay_out(scanner: mut Scanner, run: mut Run, mode: LayoutMode, input: own LayoutInput) -> Bool
-  modifies scanner.diagnostics, scanner.definition_lookahead
-  requires run.max_opener_start <= scanner.length
-  requires input is Next(lexeme) ==> lexeme.scanned.fits_length(scanner.length)
-  requires mode is FileMode(recovery: true) && input is Next(lexeme) ==> scanner.after_definition_lookahead(lexeme.scanned.span.start)
-  ensures run.max_opener_start <= scanner.length
-  ensures input is Finish(..) ==> result
-  ensures input is Next(_) ==> !result
-  ensures !(mode is FileMode(recovery: true)) || !(input is Next(_)) ==>
-    identical(scanner.definition_lookahead, old(scanner.definition_lookahead))
-  ensures mode is FileMode(recovery: true) && input is Next(lexeme) && scanner.definition_lookahead is Some(lookahead) ==>
-    lookahead.start <= lexeme.scanned.span.start
-  cost amortized time O(1)
-{
-  match own input {
-    Finish(position, first_line_break, ends_unterminated) => {
-      mut run.finish(mut scanner, mode, position, first_line_break, ends_unterminated)
-      true
-    }
-    Next(lexeme) => {
-      let kind = lexeme.scanned.kind
-      let span = lexeme.scanned.span
-      let first_line_break = lexeme.scanned.first_line_break
-      if mode is FileMode(recovery: true) && !run.stack.is_empty() && follows_line_break(scanner.source.text, offset: span.start) {
-        proof {
-          if scanner.definition_lookahead is Some(lookahead) && span.start - 1 < lookahead.stop {
-            assert !is_line_break(scanner.source.text.byte(span.start - 1))
-          }
-        }
-        let starts_def = token_starts_definition(scanner.source, kind, offset: span.start)
-        proof {
-          scanner.definition_lookahead = Some(source.Span(start: span.start, stop: line_end(scanner.source.text, span.start)))
-        }
-        if starts_def {
-          mut run.close_all(
-            mut scanner,
-            compute_closer_position(first_line_break, span.start),
-            reason: "before next definition",
-          )
-        }
-      }
-      let ignores_line_breaks = match run.stack.last() {
-        Some(opener) => !(opener.bracket is Curly)
-        None => false
-      }
-      if first_line_break is Some(line_break) && run.previous is Some(previous_kind) && !ignores_line_breaks
-        && can_end(previous_kind) && can_begin(scanner.source, kind, span)
-      {
-        mut run.emit_newline(line_break)
-      }
-      let line_break_before = first_line_break.is_some()
-      match kind {
-        Punctuation(Open(bracket)) => mut run.open_bracket(bracket, span, line_break_before)
-        Punctuation(Close(bracket)) => mut run.close_bracket(mut scanner, span, bracket)
-        _ => mut run.emit(token.Leaf(token: token.Token(kind, span, line_break_before), value: own lexeme.value))
-      }
-      false
-    }
-  }
-}
-
-fn accept_item(scanner: mut Scanner, layout: mut CodeLayout, mode: LayoutMode, item: own Item) -> Bool
-  modifies scanner.diagnostics, scanner.first_line_break, scanner.definition_lookahead
-  requires layout.run.max_opener_start <= scanner.length
-  requires item.fits_length(scanner.length)
-  requires mode is FileMode(recovery: true) && item is Lexed(lexeme) ==> scanner.after_definition_lookahead(lexeme.scanned.span.start)
-  ensures layout.run.max_opener_start <= scanner.length
-  ensures layout.pending.items.length() == old(layout.pending.items.length())
-  ensures item is End ==> result
-  ensures item is LineEnd(..) && mode is InterpolationMode ==> result
-  ensures mode is InterpolationMode && !item.can_finish_interpolation() ==>
-    !result && identical(layout.interpolation.end, old(layout.interpolation.end))
-  ensures !(mode is FileMode(recovery: true)) || !(item is Lexed(_)) ==>
-    identical(scanner.definition_lookahead, old(scanner.definition_lookahead))
-  ensures mode is FileMode(recovery: true) && item is Lexed(lexeme) && scanner.definition_lookahead is Some(lookahead) ==>
-    lookahead.start <= lexeme.scanned.span.start
-  cost amortized time O(1)
-{
-  let input = match mode {
-    FileMode(_) => match own item {
-      LineEnd(line_break) => {
-        mut scanner.note_line_break(line_break)
-        return false
-      }
-      End => LayoutInput.Finish(
-        position: scanner.length,
-        first_line_break: scanner.first_line_break,
-        ends_unterminated: scanner.unterminated_at_end,
-      )
-      Lexed(lexeme) => LayoutInput.Next(own lexeme)
-    }
-    InterpolationMode => read_interpolation_item(
-      mut layout.interpolation,
-      has_open_curly: layout.run.has_open(token.Bracket.Curly),
-      item: own item,
-      position: scanner.position,
-    )
-  }
-  lay_out(mut scanner, mut layout.run, mode, own input)
-}
-
-fn deliver(scanner: mut Scanner, layout: mut CodeLayout, mode: LayoutMode, item: own Item) -> Bool
-  modifies scanner.diagnostics, scanner.first_line_break, scanner.previous, scanner.held,
-    scanner.definition_lookahead
-  requires layout.run.max_opener_start <= scanner.length
-  requires item.fits_length(scanner.length)
-  requires item.max_stop(scanner.position) <= scanner.position
-  requires !layout.pending.items.is_empty() ==> scanner.held.is_empty()
-  requires forall i in 0..layout.pending.items.length() => layout.pending.items[i].fits_length(scanner.length)
-  requires forall i in 0..layout.pending.items.length() => i + 1 < layout.pending.items.length() ==>
-    layout.pending.items[i].max_stop() <= layout.pending.items[i + 1].min_start()
-  requires !layout.pending.items.is_empty() ==> layout.pending.items[layout.pending.items.length() - 1].max_stop() <= item.min_start(scanner.position)
-  requires forall i in 0..scanner.held.length() => item.max_stop(scanner.position) <= scanner.held[i].min_start(scanner.position)
-  requires forall i in 0..scanner.held.length() => scanner.held[i].max_stop(scanner.position) <= scanner.position
-  requires forall i in 0..scanner.held.length() => forall j in (i + 1)..scanner.held.length() =>
-    scanner.held[j].max_stop(scanner.position) <= scanner.held[i].min_start(scanner.position)
-  requires forall i in 1..scanner.held.length() => !scanner.held[i].can_finish_interpolation()
-  requires !scanner.held.is_empty() ==> !item.can_finish_interpolation()
-  requires mode is FileMode(recovery: true) ==> (
-    scanner.after_definition_lookahead(scanner.position)
-      && scanner.after_definition_lookahead(item.min_start(scanner.position))
-      && (forall i in 0..layout.pending.items.length() => scanner.after_definition_lookahead(layout.pending.items[i].min_start()))
-  )
-  ensures layout.run.max_opener_start <= scanner.length
-  ensures !layout.pending.items.is_empty() ==> scanner.held.is_empty()
-  ensures forall i in 0..layout.pending.items.length() => layout.pending.items[i].fits_length(scanner.length)
-  ensures forall i in 0..layout.pending.items.length() => i + 1 < layout.pending.items.length() ==>
-    layout.pending.items[i].max_stop() <= layout.pending.items[i + 1].min_start()
-  ensures !layout.pending.items.is_empty() ==> layout.pending.items[layout.pending.items.length() - 1].max_stop() <= scanner.position
-  ensures forall i in 0..scanner.held.length() => scanner.held[i].max_stop(scanner.position) <= scanner.position
-  ensures forall i in 0..scanner.held.length() => forall j in (i + 1)..scanner.held.length() =>
-    scanner.held[j].max_stop(scanner.position) <= scanner.held[i].min_start(scanner.position)
-  ensures forall i in 1..scanner.held.length() => !scanner.held[i].can_finish_interpolation()
-  ensures !(mode is FileMode(recovery: true)) ==>
-    identical(scanner.definition_lookahead, old(scanner.definition_lookahead))
-  ensures mode is FileMode(recovery: true) ==> (
-    scanner.after_definition_lookahead(scanner.position)
-      && (forall i in 0..layout.pending.items.length() => scanner.after_definition_lookahead(layout.pending.items[i].min_start()))
-      && (forall i in 0..scanner.held.length() => scanner.after_definition_lookahead(scanner.held[i].min_start(scanner.position)))
-  )
-  ensures mode is InterpolationMode && !scanner.held.is_empty() ==>
-    !result && identical(layout.interpolation.end, old(layout.interpolation.end))
-  ensures old(layout.pending.items.length()) == 0 ==>
-    layout.pending.items.length() == 0 && scanner.held.length() == old(scanner.held.length())
-      && (forall i in 0..scanner.held.length() => identical(scanner.held[i], old(scanner.held[i])))
-  ensures !(item is Lexed(_)) && 0 < old(layout.pending.items.length()) ==>
-    pending_termination_weight * layout.pending.items.length() + scanner.held.length()
-      < pending_termination_weight * old(layout.pending.items.length()) + old(scanner.held.length())
-  ensures old(layout.pending.items.length()) == 0 && item is End ==> result
-  ensures old(layout.pending.items.length()) == 0 && item is LineEnd(..) && mode is InterpolationMode ==> result
-  cost amortized time O(1)
-{
-  let settled = if layout.pending.is_empty() {
-    own item
+  let closer_position = compute_closer_position(first_line_break, scanner.length)
+  if scanner.unterminated_at_end {
+    mut self.close_open_brackets(closer_position)
   } else {
-    match settle(mut scanner, mut layout.pending, own item) {
-      Some(resolved) => own resolved
-      None => return false
-    }
+    mut self.close_all(mut scanner, closer_position, reason: "at end of file")
   }
-  if settled.scanned() is Some(scanned) {
-    scanner.previous = Some(scanned)
+  if self.previous is Some(previous_kind) && can_end(previous_kind) {
+    mut self.emit_newline(first_line_break.unwrap_or(source.make_zero_width(scanner.length)))
   }
-  accept_item(mut scanner, mut layout, mode, own settled)
+  let trees = own self.trees
+  self.trees = []
+  LexedRun(own trees, open_at_end: self.open_at_end)
 }
 
-fn lay_out_code(scanner: mut Scanner, layout: mut CodeLayout, mode: LayoutMode, nesting: UInt64)
-  modifies scanner.diagnostics, scanner.position, scanner.first_line_break, scanner.unterminated_at_end,
-    scanner.previous, scanner.held, scanner.semicolons, scanner.hash_lookahead, scanner.dollar_lookahead,
-    scanner.single_quote_lookahead, scanner.backtick_lookahead, scanner.hex_float_lookahead,
-    scanner.definition_lookahead
-  requires layout.run.max_opener_start <= scanner.length
-  requires scanner.escaped_quote_boundary_clear()
-  requires layout.pending.items.is_empty()
-  requires scanner.held.is_empty()
-  requires mode is FileMode(recovery: true) ==> scanner.definition_lookahead is None
-  ensures old(scanner.position) <= scanner.position
-  ensures !old(scanner.unterminated_at_end) && mode is InterpolationMode && nesting > 0 ==> !scanner.unterminated_at_end
-  ensures scanner.escaped_quote_boundary_clear()
-  ensures mode is InterpolationMode ==>
-    identical(scanner.definition_lookahead, old(scanner.definition_lookahead))
-      && scanner.held.is_empty()
-  decreases scanner.count_remaining(scanner.position)
-  cost amortized time O(scanner.position - old(scanner.position))
+fn lay_out_file(scanner: mut Scanner, items: own ScannedItems, recovery: Bool) -> LexedRun
+  modifies scanner.diagnostics
+  requires forall i in 0..items.items.length() => items.items[i].fits_length(scanner.length)
+  requires forall i in 0..items.items.length() => i + 1 < items.items.length() ==> items.items[i].span().stop <= items.items[i + 1].span().start
+  cost amortized time O(scanner.length)
 {
-  while true
-    invariant old(scanner.position) <= scanner.position
-    invariant scanner.escaped_quote_boundary_clear()
-    invariant !old(scanner.unterminated_at_end) && mode is InterpolationMode && nesting > 0 ==> !scanner.unterminated_at_end
-    invariant layout.run.max_opener_start <= scanner.length
-    invariant !layout.pending.items.is_empty() ==> scanner.held.is_empty()
-    invariant forall i in 0..layout.pending.items.length() => layout.pending.items[i].fits_length(scanner.length)
-    invariant forall i in 0..layout.pending.items.length() => i + 1 < layout.pending.items.length() ==>
-      layout.pending.items[i].max_stop() <= layout.pending.items[i + 1].min_start()
-    invariant !layout.pending.items.is_empty() ==> layout.pending.items[layout.pending.items.length() - 1].max_stop() <= scanner.position
-    invariant forall i in 0..scanner.held.length() => scanner.held[i].max_stop(scanner.position) <= scanner.position
-    invariant forall i in 0..scanner.held.length() => forall j in (i + 1)..scanner.held.length() =>
-      scanner.held[j].max_stop(scanner.position) <= scanner.held[i].min_start(scanner.position)
-    invariant forall i in 1..scanner.held.length() => !scanner.held[i].can_finish_interpolation()
-    invariant mode is InterpolationMode && layout.interpolation.end is Some(_) ==> scanner.held.is_empty()
-    invariant mode is InterpolationMode ==>
-      identical(scanner.definition_lookahead, old(scanner.definition_lookahead))
-    invariant mode is FileMode(recovery: true) ==> (
-      scanner.after_definition_lookahead(scanner.position)
-        && (forall i in 0..layout.pending.items.length() => scanner.after_definition_lookahead(layout.pending.items[i].min_start()))
-        && (forall i in 0..scanner.held.length() => scanner.after_definition_lookahead(scanner.held[i].min_start(scanner.position)))
-    )
-    decreases scanner.count_remaining(scanner.position), pending_termination_weight * layout.pending.items.length() + scanner.held.length()
-    cost amortized time O(scanner.position - old(scanner.position))
+  var run = Run.create()
+  mut run.lay_out_file(mut scanner, own items, recovery)
+}
+
+fn Run.lay_out_interpolation(
+  mut self,
+  scanner: mut Scanner,
+  items: own ScannedItems,
+  close_position: UInt64,
+  ends_unterminated: Bool,
+) -> List[token.TokenTree]
+  modifies scanner.diagnostics
+  requires self.max_opener_start <= scanner.length && self.stack.is_empty() && self.trees.is_empty()
+  requires forall i in 0..items.items.length() => items.items[i].fits_length(scanner.length)
+  cost amortized time O(1)
+{
+  for item in own items.items
+    invariant self.max_opener_start <= scanner.length
+    cost amortized time O(visited.length())
   {
-    if layout.pending.is_empty() {
-      if mode is InterpolationMode && layout.interpolation.end is Some(_) {
-        let _ = lay_out(mut scanner, mut layout.run, mode, finish_input(scanner.position, layout.interpolation.ending()))
-        return
-      }
-      if mut scanner.held.try_pop() is Some(held) {
-        if deliver(mut scanner, mut layout, mode, item: own held) {
-          return
-        }
-        continue
-      }
-    }
-    match scan_item(mut scanner, inline: mode is InterpolationMode, nesting: nesting) {
-      Ready(item) => if deliver(mut scanner, mut layout, mode, own item) {
-        return
-      }
-      Awaiting(pending) => mut layout.pending.push(own pending)
-      Opened(string, request) => {
-        if deliver(mut scanner, mut layout, mode, complete_string(mut scanner, own string, request)) {
-          return
-        }
-      }
+    if own item is Lexed(lexeme) {
+      mut self.push_lexeme(mut scanner, own lexeme, line_break_before: false)
     }
   }
-}
-
-fn lex_file(scanner: mut Scanner, recovery: Bool) -> LexedRun
-  modifies scanner.diagnostics, scanner.position, scanner.first_line_break, scanner.unterminated_at_end,
-    scanner.previous, scanner.held, scanner.semicolons, scanner.hash_lookahead, scanner.dollar_lookahead,
-    scanner.single_quote_lookahead, scanner.backtick_lookahead, scanner.hex_float_lookahead,
-    scanner.definition_lookahead
-  requires scanner.escaped_quote_boundary_clear() && scanner.held.is_empty() && scanner.definition_lookahead is None
-  ensures old(scanner.position) <= scanner.position
-  cost amortized time O(scanner.position - old(scanner.position))
-{
-  var layout = make_code_layout(InterpolationState(end: None, has_tokens: false))
-  lay_out_code(mut scanner, mut layout, LayoutMode.FileMode(recovery), nesting: 0)
-  LexedRun(trees: own layout.run.trees, open_at_end: layout.run.open_at_end)
+  if ends_unterminated {
+    mut self.close_open_brackets(close_position)
+  } else {
+    mut self.close_all(mut scanner, close_position, reason: "at end of interpolation")
+  }
+  let trees = own self.trees
+  self.trees = []
+  trees
 }
