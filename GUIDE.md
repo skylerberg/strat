@@ -283,6 +283,11 @@ test "caller with Panic" uses Panic {
   left to right. A label on an argument is optional and must name the
   parameter at its position, as in `resize(image, width: 800, 600)`. Calls
   through function values do not take argument labels.
+- An assignment evaluates the index expressions of its target before its
+  value. The store checks each index against the collection as the value left
+  it.
+- A compound assignment reads its target before it evaluates its right side,
+  so `x += f(mut x)` means `x = x + f(mut x)`.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - There is no overloading; definition order in a file does not

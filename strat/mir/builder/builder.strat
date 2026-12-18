@@ -30,9 +30,11 @@ type MatchBinding = AsWritten | OwningParts | DeferredOwned(alternative: Option[
 
 type Refutation = Irrefutable | FailsTo(block: UInt64)
 
+type CompoundTarget(place: mir.Place, current: core.Local)
+
 type LoweringTargets(
   extension_scope: Option[UInt64],
-  compound_target: Option[mir.Place],
+  compound_target: Option[CompoundTarget],
 )
 
 fn LoweringTargets.none() -> LoweringTargets
@@ -168,16 +170,6 @@ fn read_through_view(place: own mir.Place, held_type: types.Type, read_type: typ
     project_place(own place, mir.Projection.DerefView)
   } else {
     own place
-  }
-}
-
-fn runs_code(place: core.Place) -> Bool
-  cost time O(place.projections.length())
-{
-  match place.root {
-    Temporary(_) => true
-    Local(..) | Constant(..) | Literal(..) =>
-      place.projections.any(fn(projection) { !(projection is Field(..)) })
   }
 }
 
@@ -575,6 +567,26 @@ fn lower_operand(
   }
 }
 
+fn start_index_loans(cfg: mut Cfg, scopes: mut Scopes, place: mir.Place, origin: core.Origin) -> List[UInt64]
+  uses Panic
+{
+  var loans: List[UInt64] = []
+  for projection in place.projections {
+    let indices = match projection {
+      Element(index, ..) => [index.copy()]
+      Range(start, stop: Some(stop), ..) => [start.copy(), stop.copy()]
+      Range(start, stop: None, ..) => [start.copy()]
+      Field(_) | TupleElement(_) | VariantField(..) | DerefMut | DerefView => []
+    }
+    for index in indices {
+      if !(index is Immediate(..) | Take(..)) {
+        mut loans.push(start_loan(mut cfg, mut scopes, index, mode: language.Mode.Read, duration: mir.LoanDuration.OperandEvaluation, origin: origin))
+      }
+    }
+  }
+  loans
+}
+
 fn lower_held_expression(
   emitter: mut GraphEmitter,
   lambdas: mut List[mir.LambdaBody],
@@ -603,6 +615,7 @@ fn lower_place(
     return None
   }
   var place = match written.root {
+    Local(local, ..) if targets.compound_target is Some(compound) && compound.current == local => compound.place.copy()
     Local(local, ..) => make_local_place(emitter.scopes.read_source(local))
     Constant(constant, ..) => make_constant_place(constant)
     Literal(value, value_type, ..) => make_literal_place(value, value_type)
@@ -2394,17 +2407,6 @@ fn lower_expression(
       }
       None => None
     }
-    CurrentTarget => match targets.compound_target {
-      Some(target) => Some(
-        mir.Operand.Take(
-          place: target.copy(),
-          operand_type: node.expression_type.copy(),
-          origin: origin,
-        ),
-      )
-      None =>
-        Panic.crash("compiler bug in MIR: the old value of a target outside a compound assignment")
-    }
     Quantified(quantifier, binder, body) =>
       lower_quantifier_loop(mut emitter, mut lambdas, node, quantifier, binder, body)
     MapLiteral(..) | Result | Visited | Final(..) | Old(..) | Identical(..)
@@ -2701,87 +2703,31 @@ fn lower_statement(
     Evaluate(value) => {
       let _ = lower_expression(mut emitter, mut lambdas, value, LoweringTargets.none())
     }
-    Assign(target, value: written) => match lower_expression(mut emitter, mut lambdas, written, LoweringTargets.none()) {
-      Some(value) => {
-        let held_value = if runs_code(target) {
-          hold_operand(mut emitter.cfg, mut emitter.scopes, value, written.expression_type, origin)
-        } else {
-          own value
-        }
-        var loans: List[UInt64] = []
-        if !(held_value is Immediate(..)) {
-          let loan = start_loan(
-            mut emitter.cfg,
-            mut emitter.scopes,
-            held_value,
-            mode: language.Mode.Read,
-            duration: mir.LoanDuration.OperandEvaluation,
-            origin: origin,
-          )
-          mut loans.push(loan)
-        }
-        let target_place = lower_place(mut emitter, mut lambdas, target, LoweringTargets.none())
-        end_loans(mut emitter.cfg, mut emitter.scopes, loans, origin)
-        if own target_place is Some(place) {
-          mut emitter.cfg.assign(place, mir.Rvalue.Operand(value: own held_value), origin)
+    Assign(target, value: written) => {
+      if lower_place(mut emitter, mut lambdas, target, LoweringTargets.none()) is Some(place) {
+        let index_loans = start_index_loans(mut emitter.cfg, mut emitter.scopes, place, origin)
+        let lowered_value = lower_expression(mut emitter, mut lambdas, written, LoweringTargets.none())
+        end_loans(mut emitter.cfg, mut emitter.scopes, index_loans, origin)
+        if own lowered_value is Some(value) {
+          mut emitter.cfg.assign(place, mir.Rvalue.Operand(value: own value), origin)
         }
       }
-      None => {}
     }
-    CompoundAssign(target, operand: right, bound, value) => {
-      let mode = match right {
-        Place(_) => language.Mode.Read
-        Value(_) => language.Mode.Own
-      }
-      if lower_operand(mut emitter, mut lambdas, mode, right, LoweringTargets.none()) is Some(right_value) {
-        let right_type = right.value_type().copy()
-        let local = mut emitter.cfg.allocate_local(
-          mir.LocalKind.Source(
-            local: bound.copy(),
-            mode: mode,
-            is_var: false,
-            is_binding: false,
+    CompoundAssign(target, current, value) => {
+      if lower_place(mut emitter, mut lambdas, target, LoweringTargets.none()) is Some(place) {
+        let index_loans = start_index_loans(mut emitter.cfg, mut emitter.scopes, place, origin)
+        let updated = lower_expression(
+          mut emitter,
+          mut lambdas,
+          value,
+          LoweringTargets(
+            extension_scope: None,
+            compound_target: Some(CompoundTarget(place: place.copy(), current: current.copy())),
           ),
-          right_type,
-          right.origin(),
         )
-        mut emitter.scopes.add_source(bound, local)
-        mut emitter.scopes.add_temporary(local)
-        mut emitter.cfg.emit_basic(mir.Basic.Live(local: local), origin)
-        let bound_value = match right_value {
-          Borrow(..) => mir.Operand.Borrow(
-            place: make_local_place(local),
-            operand_type: own right_type,
-            mode: language.Mode.Read,
-            origin: origin,
-          )
-          _ => make_use(local, right_type, origin)
-        }
-        mut emitter.cfg.assign(
-          make_local_place(local),
-          mir.Rvalue.Operand(value: own right_value),
-          origin,
-        )
-        let loan = start_loan(
-          mut emitter.cfg,
-          mut emitter.scopes,
-          bound_value,
-          mode: language.Mode.Read,
-          duration: mir.LoanDuration.OperandEvaluation,
-          origin: origin,
-        )
-        let target_place = lower_place(mut emitter, mut lambdas, target, LoweringTargets.none())
-        end_loans(mut emitter.cfg, mut emitter.scopes, [loan], origin)
-        if own target_place is Some(place) {
-          let updated = lower_expression(
-            mut emitter,
-            mut lambdas,
-            value,
-            LoweringTargets(extension_scope: None, compound_target: Some(place.copy())),
-          )
-          if own updated is Some(updated) {
-            mut emitter.cfg.assign(place, mir.Rvalue.Operand(value: own updated), origin)
-          }
+        end_loans(mut emitter.cfg, mut emitter.scopes, index_loans, origin)
+        if own updated is Some(updated) {
+          mut emitter.cfg.assign(place, mir.Rvalue.Operand(value: own updated), origin)
         }
       }
     }
