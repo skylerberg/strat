@@ -746,10 +746,46 @@ fn assume_field_parts_validity(
   }
 }
 
+fn list_model_inductive_invariant_heads(
+  model: ProgramModel,
+  definition_id: names.DefinitionId,
+) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  list_inductive_invariant_heads(
+    model.interface_table, model.declaration_table, model.member_table, model.core_table, model.recursion, definition_id,
+  )
+}
+
+fn build_invariant_guard(
+  arena: mut logic.Arena,
+  model: ProgramModel,
+  definition_id: names.DefinitionId,
+  bound_terms: List[encoding.TypedTerm],
+  subject_type: Option[types.Type],
+) -> Option[InvariantGuard]
+  uses Panic, RunForever
+{
+  let inductive_heads = list_model_inductive_invariant_heads(model, definition_id)
+  if inductive_heads.is_empty() {
+    return None
+  }
+  let bound = match subject_type {
+    Some(value_type) => rank_term(mut arena, value_type, bound_terms.first()?.term)
+    None => find_law_induction_bound(mut arena, model.interface_table, inductive_heads, param_terms: bound_terms)?
+  }
+  let proof_group = model.recursion.proof_groups.get(definition_id)?
+  var members: Set[names.DefinitionId] = Set.with_capacity(proof_group.length())
+  for member in proof_group {
+    mut members.insert(member)
+  }
+  Some(InvariantGuard(inductive_heads: own inductive_heads, proof_group: own members, bound, subject_type: subject_type.copy()))
+}
+
 fn verify_type_clauses(
   symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
   model: ProgramModel,
+  graph: reachable.DependencyGraph,
   definition_id: names.DefinitionId,
   type_interface: types.TypeInterface,
 ) -> List[ir.Task]
@@ -766,24 +802,33 @@ fn verify_type_clauses(
     exclusions: [],
   )
   let value_type = types.Type.Declared(definition: definition_id, arguments: types.list_generic_arguments(type_interface.type_generics))
+  var local_axioms = AxiomQueue.create()
+  let saved_scope = mut symbols.swap_declarations(DeclarationScope.empty())
   var path = Path.create(Store.empty(), tracks_costs: false)
   let value_term = mut path.arrive(mut symbols, label: "value", value_type: value_type)
   mut path.bind_local(core.Local.SelfLocal, value_type: value_type.copy(), term: value_term)
+  let invariant_guard = build_invariant_guard(
+    mut symbols.arena,
+    model,
+    definition_id,
+    bound_terms: [encoding.TypedTerm(value_type: value_type.copy(), term: value_term)],
+    subject_type: Some(value_type.copy()),
+  )
   let body_spec = simple_body_spec(
     scope,
     entry: read_path_valuation(path),
     ghosts: empty_ghost_scope(),
-    recursion: RecursionSpec.without_sizes(home: scope.home),
+    recursion: RecursionSpec(home: scope.home, entry_sizes: [], invariant_guard: invariant_guard.copy()),
     tables: BodyTables(callbacks: [:], effects: BodyEffects.default(), disjoint_pairs: []),
     ghost_program: no_ghost_program,
   )
-  assume_field_parts_validity(mut symbols, mut axioms, model, scope, value_type, term: value_term, path: mut path)
-  enqueue_bound_trait_laws(mut axioms, model, scope)
+  assume_field_parts_validity(mut symbols, mut local_axioms, model, scope, value_type, term: value_term, path: mut path)
+  enqueue_bound_trait_laws(mut local_axioms, model, scope)
   for invariant_entry in clauses.invariants {
-    check_and_assume_spec_expr(mut symbols, mut axioms, mut path, model, body_spec, expression: invariant_entry.value)
+    check_and_assume_spec_expr(mut symbols, mut local_axioms, mut path, model, body_spec, expression: invariant_entry.value)
   }
   if clauses.potential is Some(potential_expr) {
-    let potential_term = check_and_denote_spec_expr(mut symbols, mut axioms, mut path, model, body_spec, expression: potential_expr)
+    let potential_term = check_and_denote_spec_expr(mut symbols, mut local_axioms, mut path, model, body_spec, expression: potential_expr)
     mut path.assert_check(
       AllowedCapabilities.none(),
       check: ir.Check(
@@ -794,9 +839,34 @@ fn verify_type_clauses(
       ),
     )
   }
-  var tasks: List[ir.Task] = []
-  push_non_empty_task(mut tasks, commands: own path.commands)
-  tasks
+  if !commands_have_outcome(path.commands, include_immediate: false) {
+    let _ = mut symbols.swap_declarations(own saved_scope)
+    return match make_immediate_task(path.commands) {
+      Some(task) => [own task]
+      None => []
+    }
+  }
+  let type_preamble = drain_axiom_queue(
+    mut symbols,
+    mut local_axioms,
+    model,
+    graph,
+    proven_law: None,
+    recursion_guard: None,
+    invariant_guard,
+    task_commands: path.commands,
+    extra_tasks: [],
+  )
+  let type_scope = mut symbols.swap_declarations(own saved_scope)
+  var commands = own type_preamble
+  mut commands.append(own path.commands)
+  [
+    ir.Task(
+      instance: verification.Instance(builtins: [], exclusions: [], added_bounds: []),
+      declarations: own type_scope.declarations,
+      commands: own commands,
+    ),
+  ]
 }
 
 fn verify_constant_initializer(
@@ -1165,7 +1235,10 @@ fn verify_function_slice(
   } else {
     []
   }
-  let entry_recursion = RecursionSpec(home: definition_id, entry_sizes: own entry_sizes)
+  let invariant_guard = build_invariant_guard(
+    mut symbols.arena, model, definition_id, bound_terms: entry_parameter_terms, subject_type: None,
+  )
+  let entry_recursion = RecursionSpec(home: definition_id, entry_sizes: own entry_sizes, invariant_guard: invariant_guard.copy())
   let entry_spec = BodySpec.create(
     scope,
     entry: entry_valuation,
@@ -1380,6 +1453,7 @@ fn verify_function_slice(
     graph,
     proven_law: None,
     recursion_guard: recursion_guard,
+    invariant_guard,
     task_commands: path.commands,
     extra_tasks: [],
   )
@@ -1513,7 +1587,7 @@ fn list_sequence_range_axioms(
       result_type: own sequence_type,
     ),
   )
-  let commands = drain_axiom_queue(mut symbols, mut local_axioms, model, graph, proven_law: None, recursion_guard: None, task_commands: [], extra_tasks: [])
+  let commands = drain_axiom_queue(mut symbols, mut local_axioms, model, graph, proven_law: None, recursion_guard: None, invariant_guard: None, task_commands: [], extra_tasks: [])
   var terms: List[logic.Term] = []
   for command in own commands {
     if command is Assume(term) {
@@ -1832,7 +1906,7 @@ fn finish_unit(
   uses Panic, RunForever
 {
   var symbols = own owned_symbols
-  var preamble = drain_axiom_queue(mut symbols, mut axioms, model, graph, proven_law: None, recursion_guard: None, task_commands: [], extra_tasks: tasks)
+  var preamble = drain_axiom_queue(mut symbols, mut axioms, model, graph, proven_law: None, recursion_guard: None, invariant_guard: None, task_commands: [], extra_tasks: tasks)
 
   var hidden_types: List[logic.TypeId] = []
   var datatypes: Map[logic.TypeId, List[logic.Constructor]] = [:]
@@ -1955,7 +2029,7 @@ public fn lower_unit(
         ),
       )
     TypeInterface(type_interface) =>
-      mut tasks.append(verify_type_clauses(mut symbols, mut axioms, model, definition_id, type_interface))
+      mut tasks.append(verify_type_clauses(mut symbols, model, graph, definition_id, type_interface))
     ConstantInterface(_) =>
       mut tasks.append(verify_constant_initializer(mut symbols, mut axioms, model, mir_table, ownership_facts, definition_id))
     FunctionInterface(signature)
