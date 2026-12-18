@@ -1,8 +1,19 @@
 use standard_library.well_known
+use support.language
 use support.source
 use syntax
 
-type PatternRow(patterns: List[syntax.Node[syntax.Pattern]])
+type DecodedTarget =
+  | DecodedRecord
+  | DecodedVariant(variant_name: String)
+
+type DecodedSelf =
+  | Absent
+  | Present(target: DecodedTarget, field_names: List[String], self_aliases: List[String])
+
+type AliasDelta(added: List[String], shadowed: List[String])
+
+type ProjectedRow(patterns: List[syntax.Node[syntax.Pattern]], self_alias: Option[String])
   invariant !patterns.is_empty()
 
 fn list_runtime_field_names(fields: List[FieldInfo]) -> List[String] {
@@ -21,12 +32,130 @@ fn record_untranslatable(untranslatable: mut Option[source.NodeId], origin: sour
   }
 }
 
+fn empty_alias_delta() -> AliasDelta
+  cost time O(1)
+{
+  AliasDelta(added: [], shadowed: [])
+}
+
+fn overlay_aliases(base: List[String], delta: AliasDelta) -> List[String] {
+  if base.is_empty() && delta.added.is_empty() {
+    return []
+  }
+  var updated: List[String] = []
+  for alias in base {
+    if !delta.shadowed.contains(alias) && !delta.added.contains(alias) {
+      mut updated.push(alias.copy())
+    }
+  }
+  for alias in delta.added {
+    if !updated.contains(alias) {
+      mut updated.push(alias.copy())
+    }
+  }
+  own updated
+}
+
+fn merge_alias_deltas(first: AliasDelta, second: AliasDelta) -> AliasDelta {
+  let added = overlay_aliases(first.added, second)
+  var shadowed = first.shadowed.copy()
+  for name in second.shadowed {
+    if !shadowed.contains(name) {
+      mut shadowed.push(name.copy())
+    }
+  }
+  AliasDelta(own added, own shadowed)
+}
+
+fn apply_alias_delta(decoded: DecodedSelf, delta: AliasDelta) -> DecodedSelf {
+  match decoded {
+    Absent => DecodedSelf.Absent
+    Present(target, field_names, self_aliases) => {
+      if self_aliases.is_empty() && delta.added.is_empty() {
+        return decoded.copy()
+      }
+      DecodedSelf.Present(
+        target: target.copy(),
+        field_names: field_names.copy(),
+        self_aliases: overlay_aliases(self_aliases, delta),
+      )
+    }
+  }
+}
+
+fn collect_pattern_binding_names(pattern: syntax.Node[syntax.Pattern], names: mut List[String]) {
+  match pattern.syntax {
+    Binding(name) => if !names.contains(name.syntax.text) {
+      mut names.push(name.syntax.text.copy())
+    }
+    Variant(fields: Some(field_list), ..) | Record(fields: field_list) => for field in field_list {
+      if field.syntax is NamedField(pattern: inner, ..) | Field(inner) {
+        collect_pattern_binding_names(inner, mut names)
+      }
+    }
+    Tuple(patterns) | Alternatives(alternatives: patterns) => for inner in patterns {
+      collect_pattern_binding_names(inner, mut names)
+    }
+    Wildcard | QualifiedConstant(_) | Literal(_) | PatternRange(..) | Variant(fields: None, ..) => {}
+  }
+}
+
+fn shadow_aliases_by_names(decoded: DecodedSelf, names: List[String]) -> DecodedSelf {
+  let Present(self_aliases, ..) = decoded else {
+    return decoded.copy()
+  }
+  if self_aliases.is_empty() || names.is_empty() {
+    return decoded.copy()
+  }
+  apply_alias_delta(decoded, AliasDelta(added: [], shadowed: names.copy()))
+}
+
+fn shadow_aliases_by_pattern(decoded: DecodedSelf, pattern: syntax.Node[syntax.Pattern]) -> DecodedSelf {
+  let Present(self_aliases, ..) = decoded else {
+    return decoded.copy()
+  }
+  if self_aliases.is_empty() {
+    return decoded.copy()
+  }
+  var bound: List[String] = []
+  collect_pattern_binding_names(pattern, mut bound)
+  shadow_aliases_by_names(decoded, bound)
+}
+
+fn shadow_aliases_by_patterns(decoded: DecodedSelf, patterns: List[syntax.Node[syntax.Pattern]]) -> DecodedSelf {
+  let Present(self_aliases, ..) = decoded else {
+    return decoded.copy()
+  }
+  if self_aliases.is_empty() {
+    return decoded.copy()
+  }
+  var bound: List[String] = []
+  for pattern in patterns {
+    collect_pattern_binding_names(pattern, mut bound)
+  }
+  shadow_aliases_by_names(decoded, bound)
+}
+
+fn is_self_alias_name(decoded: DecodedSelf, name: String) -> Bool {
+  decoded is Present(self_aliases, ..) && self_aliases.contains(name)
+}
+
+fn is_self_expression(expression: syntax.Node[syntax.Expression], decoded: DecodedSelf) -> Bool {
+  match expression.syntax {
+    Parenthesized(inner) => is_self_expression(inner, decoded)
+    SelfValue => !(decoded is Absent)
+    ValueName(name) => is_self_alias_name(decoded, name.syntax.text)
+    _ => false
+  }
+}
+
 fn wildcard_row(
   count: UInt64,
+  self_alias: Option[String],
   origin: source.NodeId,
   original: Option[view source.Positions],
   writer: mut Writer,
-) -> PatternRow
+) -> ProjectedRow
 {
   var patterns: List[syntax.Node[syntax.Pattern]] = [
     syntax.Node(syntax: syntax.Pattern.Wildcard, id: clone_id(original, origin, mut writer)),
@@ -36,7 +165,7 @@ fn wildcard_row(
   {
     mut patterns.push(syntax.Node(syntax: syntax.Pattern.Wildcard, id: clone_id(original, origin, mut writer)))
   }
-  PatternRow(own patterns)
+  ProjectedRow(own patterns, self_alias: self_alias.copy())
 }
 
 fn claim_field(
@@ -58,7 +187,7 @@ fn claim_field(
   }
 }
 
-fn project_variant_fields(
+fn project_field_list(
   pattern: syntax.Node[syntax.Pattern],
   fields: List[syntax.Node[syntax.PatternField]],
   names: List[String],
@@ -66,7 +195,7 @@ fn project_variant_fields(
   original: Option[view source.Positions],
   untranslatable: mut Option[source.NodeId],
   writer: mut Writer,
-) -> Option[PatternRow]
+) -> Option[ProjectedRow]
 {
   if names.is_empty() {
     for field in fields {
@@ -75,7 +204,7 @@ fn project_variant_fields(
         return None
       }
     }
-    return Some(wildcard_row(1, pattern.id, original, mut writer))
+    return Some(wildcard_row(1, None, pattern.id, original, mut writer))
   }
   var columns: List[Option[syntax.Node[syntax.Pattern]]] = List.filled(None, count: names.length())
   var position: UInt64 = 0
@@ -109,47 +238,54 @@ fn project_variant_fields(
       None => mut row.push(syntax.Node(syntax: syntax.Pattern.Wildcard, id: clone_id(original, pattern.id, mut writer)))
     }
   }
-  Some(PatternRow(own row))
+  Some(ProjectedRow(patterns: own row, self_alias: None))
 }
 
 fn project_pattern(
   pattern: syntax.Node[syntax.Pattern],
-  variant_name: String,
+  target: DecodedTarget,
   names: List[String],
   decoded: DecodedSelf,
   original: Option[view source.Positions],
   untranslatable: mut Option[source.NodeId],
   writer: mut Writer,
-) -> List[PatternRow]
+) -> List[ProjectedRow]
 {
   match pattern.syntax {
-    Wildcard => [wildcard_row(names.length(), pattern.id, original, mut writer)]
+    Wildcard => [wildcard_row(names.length(), None, pattern.id, original, mut writer)]
+    Binding(name) => [wildcard_row(names.length(), Some(name.syntax.text.copy()), pattern.id, original, mut writer)]
     Alternatives(alternatives) => {
-      var rows: List[PatternRow] = []
+      var rows: List[ProjectedRow] = []
       for alternative in alternatives {
-        mut rows.append(
-          project_pattern(alternative, variant_name, names, decoded, original, mut untranslatable, mut writer),
-        )
+        mut rows.append(project_pattern(alternative, target, names, decoded, original, mut untranslatable, mut writer))
       }
       own rows
     }
-    Variant(name, fields) if name.syntax.text == variant_name => match fields {
-      None => [wildcard_row(names.length(), pattern.id, original, mut writer)]
-      Some(written) => match project_variant_fields(
-        pattern,
-        written,
-        names,
-        decoded,
-        original,
-        mut untranslatable,
-        mut writer,
-      ) {
+    Variant(name, fields) => match target {
+      DecodedVariant(variant_name) if name.syntax.text == variant_name => match fields {
+        None => [wildcard_row(names.length(), None, pattern.id, original, mut writer)]
+        Some(written) => match project_field_list(pattern, written, names, decoded, original, mut untranslatable, mut writer) {
+          Some(row) => [own row]
+          None => []
+        }
+      }
+      DecodedVariant(_) => []
+      DecodedRecord => {
+        record_untranslatable(mut untranslatable, pattern.id)
+        []
+      }
+    }
+    Record(fields) => match target {
+      DecodedRecord => match project_field_list(pattern, fields, names, decoded, original, mut untranslatable, mut writer) {
         Some(row) => [own row]
         None => []
       }
+      DecodedVariant(_) => {
+        record_untranslatable(mut untranslatable, pattern.id)
+        []
+      }
     }
-    Variant(..) => []
-    Binding(_) | QualifiedConstant(_) | Literal(_) | PatternRange(..) | Record(_) | Tuple(_) => {
+    QualifiedConstant(_) | Literal(_) | PatternRange(..) | Tuple(_) => {
       record_untranslatable(mut untranslatable, pattern.id)
       []
     }
@@ -181,17 +317,26 @@ fn is_irrefutable_row(patterns: List[syntax.Node[syntax.Pattern]]) -> Bool {
   patterns.all(fn(pattern) { pattern.syntax is Wildcard | Binding(_) })
 }
 
-fn is_trivially_true_arm(arm: syntax.Node[syntax.Arm]) -> Bool {
-  arm.syntax.head is Patterns(patterns, guard: None)
-    && is_irrefutable_row(patterns)
-    && arm.syntax.body.syntax is Expression(body)
-    && body.syntax is True
+fn is_all_wildcards(patterns: List[syntax.Node[syntax.Pattern]]) -> Bool {
+  patterns.all(fn(pattern) { pattern.syntax is Wildcard })
+}
+
+fn row_alias_delta(row: ProjectedRow) -> AliasDelta {
+  var shadowed: List[String] = []
+  for pattern in row.patterns {
+    collect_pattern_binding_names(pattern, mut shadowed)
+  }
+  let added: List[String] = match row.self_alias {
+    Some(alias) => [alias.copy()]
+    None => []
+  }
+  AliasDelta(own added, own shadowed)
 }
 
 fn project_self_match(
   self_value: source.NodeId,
   arms: List[syntax.Node[syntax.Arm]],
-  variant_name: String,
+  target: DecodedTarget,
   names: List[String],
   decoded: DecodedSelf,
   original: Option[view source.Positions],
@@ -214,18 +359,11 @@ fn project_self_match(
       record_untranslatable(mut untranslatable, arm.id)
       continue
     }
-    let rows = project_pattern(
-      patterns[0],
-      variant_name,
-      names,
-      decoded,
-      original,
-      mut untranslatable,
-      mut writer,
-    )
+    let rows = project_pattern(patterns[0], target, names, decoded, original, mut untranslatable, mut writer)
     for row in own rows {
       let is_irrefutable = guard is None && is_irrefutable_row(row.patterns)
-      mut projected_arms.push(clone_arm_with(arm, own row.patterns, guard, decoded, original, mut untranslatable, mut writer))
+      let arm_decoded = apply_alias_delta(decoded, row_alias_delta(row))
+      mut projected_arms.push(clone_arm_with(arm, own row.patterns, guard, arm_decoded, original, mut untranslatable, mut writer))
       if is_irrefutable {
         covered = true
         break
@@ -236,10 +374,276 @@ fn project_self_match(
     record_untranslatable(mut untranslatable, self_value)
     return syntax.Expression.False
   }
-  if projected_arms.length() == 1 && is_trivially_true_arm(projected_arms[0]) {
-    return syntax.Expression.True
+  if projected_arms.length() == 1
+    && projected_arms[0].syntax.head is Patterns(patterns, guard: None)
+    && is_all_wildcards(patterns)
+    && projected_arms[0].syntax.body.syntax is Expression(body_expression)
+  {
+    return body_expression.syntax.copy()
   }
   syntax.Expression.Match(own scrutinees, arms: own projected_arms)
+}
+
+fn build_row_is_expression(
+  row: ProjectedRow,
+  names: List[String],
+  origin: source.NodeId,
+  original: Option[view source.Positions],
+  writer: mut Writer,
+) -> syntax.Node[syntax.Expression]
+{
+  if names.is_empty() {
+    return syntax.Node(syntax: syntax.Expression.True, id: clone_id(original, origin, mut writer))
+  }
+  var conjunction: Option[syntax.Node[syntax.Expression]] = None
+  let limit = names.length().min(row.patterns.length())
+  for index in 0..limit {
+    let pattern = row.patterns[index]
+    if pattern.syntax is Wildcard {
+      continue
+    }
+    let field_name = syntax.Node(syntax: syntax.Name(text: field_local_name(names[index])), id: clone_id(original, origin, mut writer))
+    let field_expr = syntax.Node(syntax: syntax.Expression.ValueName(own field_name), id: clone_id(original, origin, mut writer))
+    let test_expr = syntax.Node(
+      syntax: syntax.Expression.Is(value: own field_expr, pattern: pattern.copy()),
+      id: clone_id(original, origin, mut writer),
+    )
+    conjunction = match own conjunction {
+      None => Some(own test_expr)
+      Some(existing) => Some(
+        syntax.Node(
+          syntax: syntax.Expression.Binary(
+            operator: syntax.Binary.Connective(language.Connective.And),
+            left: own existing,
+            right: own test_expr,
+          ),
+          id: clone_id(original, origin, mut writer),
+        ),
+      )
+    }
+  }
+  match own conjunction {
+    Some(expression) => own expression
+    None => syntax.Node(syntax: syntax.Expression.True, id: clone_id(original, origin, mut writer))
+  }
+}
+
+fn rows_bind_any_name(rows: List[ProjectedRow]) -> Bool {
+  var bound: List[String] = []
+  for row in rows {
+    for pattern in row.patterns {
+      collect_pattern_binding_names(pattern, mut bound)
+    }
+  }
+  !bound.is_empty()
+}
+
+fn project_self_is(
+  origin: source.NodeId,
+  pattern: syntax.Node[syntax.Pattern],
+  target: DecodedTarget,
+  names: List[String],
+  decoded: DecodedSelf,
+  original: Option[view source.Positions],
+  untranslatable: mut Option[source.NodeId],
+  writer: mut Writer,
+) -> (syntax.Node[syntax.Expression], AliasDelta)
+{
+  let rows = project_pattern(pattern, target, names, decoded, original, mut untranslatable, mut writer)
+  if rows.is_empty() {
+    return (syntax.Node(syntax: syntax.Expression.False, id: clone_id(original, origin, mut writer)), empty_alias_delta())
+  }
+  if rows.length() == 1 {
+    return (build_row_is_expression(rows[0], names, origin, original, mut writer), row_alias_delta(rows[0]))
+  }
+  if names.is_empty() {
+    return (syntax.Node(syntax: syntax.Expression.True, id: clone_id(original, origin, mut writer)), row_alias_delta(rows[0]))
+  }
+  if names.length() == 1 {
+    var alternatives: List[syntax.Node[syntax.Pattern]] = List.with_capacity(rows.length())
+    for row in rows
+      invariant alternatives.length() == visited.length()
+    {
+      mut alternatives.push(row.patterns[0].copy())
+    }
+    let field_name = syntax.Node(syntax: syntax.Name(text: field_local_name(names[0])), id: clone_id(original, origin, mut writer))
+    let field_expr = syntax.Node(syntax: syntax.Expression.ValueName(own field_name), id: clone_id(original, origin, mut writer))
+    let combined = syntax.Node(syntax: syntax.Pattern.Alternatives(own alternatives), id: clone_id(original, pattern.id, mut writer))
+    let test_expr = syntax.Node(syntax: syntax.Expression.Is(value: own field_expr, pattern: own combined), id: clone_id(original, origin, mut writer))
+    return (own test_expr, row_alias_delta(rows[0]))
+  }
+  if rows_bind_any_name(rows) {
+    record_untranslatable(mut untranslatable, pattern.id)
+    return (syntax.Node(syntax: syntax.Expression.False, id: clone_id(original, origin, mut writer)), empty_alias_delta())
+  }
+  var disjunction: Option[syntax.Node[syntax.Expression]] = None
+  for row in rows {
+    let row_expr = build_row_is_expression(row, names, origin, original, mut writer)
+    if row_expr.syntax is True {
+      return (own row_expr, empty_alias_delta())
+    }
+    disjunction = match own disjunction {
+      None => Some(own row_expr)
+      Some(existing) => Some(
+        syntax.Node(
+          syntax: syntax.Expression.Binary(operator: syntax.Binary.Connective(language.Connective.Or), left: own existing, right: own row_expr),
+          id: clone_id(original, origin, mut writer),
+        ),
+      )
+    }
+  }
+  match own disjunction {
+    Some(expression) => (own expression, empty_alias_delta())
+    None => (syntax.Node(syntax: syntax.Expression.False, id: clone_id(original, origin, mut writer)), empty_alias_delta())
+  }
+}
+
+fn clone_and_condition(
+  origin: source.NodeId,
+  left: syntax.Node[syntax.Expression],
+  right: syntax.Node[syntax.Expression],
+  decoded: DecodedSelf,
+  original: Option[view source.Positions],
+  untranslatable: mut Option[source.NodeId],
+  writer: mut Writer,
+) -> (syntax.Node[syntax.Expression], AliasDelta)
+{
+  let (cloned_left, left_delta) = clone_condition_expression(left, decoded, original, mut untranslatable, mut writer)
+  if cloned_left.syntax is False {
+    return (syntax.Node(syntax: syntax.Expression.False, id: clone_id(original, origin, mut writer)), empty_alias_delta())
+  }
+  let right_decoded = apply_alias_delta(decoded, left_delta)
+  let (cloned_right, right_delta) = clone_condition_expression(right, right_decoded, original, mut untranslatable, mut writer)
+  let combined = merge_alias_deltas(left_delta, right_delta)
+  if cloned_left.syntax is True {
+    return (own cloned_right, own combined)
+  }
+  if cloned_right.syntax is True {
+    return (own cloned_left, own combined)
+  }
+  (
+    syntax.Node(
+      syntax: syntax.Expression.Binary(
+        operator: syntax.Binary.Connective(language.Connective.And),
+        left: own cloned_left,
+        right: own cloned_right,
+      ),
+      id: clone_id(original, origin, mut writer),
+    ),
+    own combined,
+  )
+}
+
+fn clone_condition_expression(
+  expression: syntax.Node[syntax.Expression],
+  decoded: DecodedSelf,
+  original: Option[view source.Positions],
+  untranslatable: mut Option[source.NodeId],
+  writer: mut Writer,
+) -> (syntax.Node[syntax.Expression], AliasDelta)
+{
+  match expression.syntax {
+    Parenthesized(inner) => {
+      let (cloned_inner, delta) = clone_condition_expression(inner, decoded, original, mut untranslatable, mut writer)
+      if cloned_inner.syntax is True | False {
+        return (own cloned_inner, own delta)
+      }
+      (syntax.Node(syntax: syntax.Expression.Parenthesized(own cloned_inner), id: clone_id(original, expression.id, mut writer)), own delta)
+    }
+    Is(value, pattern) => match decoded {
+      Present(target, field_names, ..) if is_self_expression(value, decoded) =>
+        project_self_is(expression.id, pattern, target, field_names, decoded, original, mut untranslatable, mut writer)
+      _ => {
+        let cloned_value = clone_expression_with(value, decoded, original, mut untranslatable, mut writer)
+        let cloned_pattern = clone_pattern(pattern, decoded, original, mut untranslatable, mut writer)
+        var shadowed: List[String] = []
+        collect_pattern_binding_names(pattern, mut shadowed)
+        (
+          syntax.Node(syntax: syntax.Expression.Is(value: own cloned_value, pattern: own cloned_pattern), id: clone_id(original, expression.id, mut writer)),
+          AliasDelta(added: [], own shadowed),
+        )
+      }
+    }
+    Binary(operator: Connective(And), left, right) =>
+      clone_and_condition(expression.id, left, right, decoded, original, mut untranslatable, mut writer)
+    _ => (clone_expression_with(expression, decoded, original, mut untranslatable, mut writer), empty_alias_delta())
+  }
+}
+
+fn simplify_block_expression(block: own syntax.Node[syntax.Block]) -> syntax.Expression {
+  if block.syntax.statements.length() == 1 && block.syntax.statements[0].syntax is Expression(inner) {
+    inner.syntax.copy()
+  } else {
+    syntax.Expression.Block(own block)
+  }
+}
+
+fn clone_connective_expression(
+  origin: source.NodeId,
+  connective: language.Connective,
+  left: syntax.Node[syntax.Expression],
+  right: syntax.Node[syntax.Expression],
+  decoded: DecodedSelf,
+  original: Option[view source.Positions],
+  untranslatable: mut Option[source.NodeId],
+  writer: mut Writer,
+) -> syntax.Expression
+{
+  match connective {
+    And => {
+      let (folded, _) = clone_and_condition(origin, left, right, decoded, original, mut untranslatable, mut writer)
+      own folded.syntax
+    }
+    Or => {
+      let cloned_left = clone_expression_with(left, decoded, original, mut untranslatable, mut writer)
+      if cloned_left.syntax is True {
+        return syntax.Expression.True
+      }
+      let cloned_right = clone_expression_with(right, decoded, original, mut untranslatable, mut writer)
+      if cloned_left.syntax is False {
+        return cloned_right.syntax
+      }
+      if cloned_right.syntax is False {
+        return cloned_left.syntax
+      }
+      syntax.Expression.Binary(operator: syntax.Binary.Connective(language.Connective.Or), left: own cloned_left, right: own cloned_right)
+    }
+    Implies => {
+      let (cloned_left, left_delta) = clone_condition_expression(left, decoded, original, mut untranslatable, mut writer)
+      if cloned_left.syntax is False {
+        return syntax.Expression.True
+      }
+      let right_decoded = apply_alias_delta(decoded, left_delta)
+      let cloned_right = clone_expression_with(right, right_decoded, original, mut untranslatable, mut writer)
+      if cloned_left.syntax is True {
+        return cloned_right.syntax
+      }
+      syntax.Expression.Binary(operator: syntax.Binary.Connective(language.Connective.Implies), left: own cloned_left, right: own cloned_right)
+    }
+  }
+}
+
+fn clone_if_expression(
+  condition: syntax.Node[syntax.Expression],
+  then_block: syntax.Node[syntax.Block],
+  else_block: Option[syntax.Node[syntax.Block]],
+  decoded: DecodedSelf,
+  original: Option[view source.Positions],
+  untranslatable: mut Option[source.NodeId],
+  writer: mut Writer,
+) -> syntax.Expression
+{
+  let (cloned_condition, delta) = clone_condition_expression(condition, decoded, original, mut untranslatable, mut writer)
+  let then_decoded = apply_alias_delta(decoded, delta)
+  if cloned_condition.syntax is True {
+    return simplify_block_expression(clone_block(then_block, then_decoded, original, mut untranslatable, mut writer))
+  }
+  if cloned_condition.syntax is False && else_block is Some(alternative) {
+    return simplify_block_expression(clone_block(alternative, decoded, original, mut untranslatable, mut writer))
+  }
+  let cloned_then = clone_block(then_block, then_decoded, original, mut untranslatable, mut writer)
+  let cloned_else = clone_optional_block(else_block, decoded, original, mut untranslatable, mut writer)
+  syntax.Expression.If(condition: own cloned_condition, then_block: own cloned_then, else_block: own cloned_else)
 }
 
 fn extract_invariants(clauses: List[syntax.Node[syntax.TypeClause]]) -> List[syntax.Node[syntax.Expression]] {
@@ -264,7 +668,11 @@ fn find_untranslatable_invariant(
   match shape {
     NoBody => {}
     Record(fields) => {
-      let decoded = DecodedSelf.DecodedRecord(field_names: list_runtime_field_names(fields))
+      let decoded = DecodedSelf.Present(
+        target: DecodedTarget.DecodedRecord,
+        field_names: list_runtime_field_names(fields),
+        self_aliases: [],
+      )
       for invariant in invariants {
         let _ = clone_expression_with(invariant, decoded, None, mut untranslatable, mut writer)
       }
@@ -275,7 +683,11 @@ fn find_untranslatable_invariant(
           Some(entries) => list_runtime_field_names(entries)
           None => []
         }
-        let decoded = DecodedSelf.DecodedVariant(variant_name: variant.variant_name.copy(), own field_names)
+        let decoded = DecodedSelf.Present(
+          target: DecodedTarget.DecodedVariant(variant_name: variant.variant_name.copy()),
+          own field_names,
+          self_aliases: [],
+        )
         for invariant in invariants {
           let _ = clone_expression_with(invariant, decoded, None, mut untranslatable, mut writer)
         }
@@ -318,10 +730,11 @@ fn build_invariant_checks(
     Some(entries) => list_runtime_field_names(entries)
     None => []
   }
-  let decoded = match variant {
-    Some(variant_name) => DecodedSelf.DecodedVariant(variant_name: variant_name.copy(), field_names: field_names.copy())
-    None => DecodedSelf.DecodedRecord(field_names: field_names.copy())
+  let target = match variant {
+    Some(variant_name) => DecodedTarget.DecodedVariant(variant_name: variant_name.copy())
+    None => DecodedTarget.DecodedRecord
   }
+  let decoded = DecodedSelf.Present(own target, field_names: field_names.copy(), self_aliases: [])
   var statements: List[syntax.Node[syntax.Statement]] = []
   var untranslatable: Option[source.NodeId] = None
   for invariant in invariants {

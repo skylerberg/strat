@@ -46,11 +46,6 @@ internal fn variant_record(
   ))
 }
 
-type DecodedSelf =
-  | Absent
-  | DecodedRecord(field_names: List[String])
-  | DecodedVariant(variant_name: String, field_names: List[String])
-
 fn clone_name(
   written: syntax.Node[syntax.Name],
   original: Option[view source.Positions],
@@ -523,7 +518,9 @@ fn clone_lambda(
 ) -> syntax.Expression
 {
   var cloned_parameters: List[syntax.LambdaParameter] = List.with_capacity(parameters.length())
+  var body_decoded = decoded.copy()
   for parameter in parameters {
+    body_decoded = shadow_aliases_by_pattern(body_decoded, parameter.pattern)
     let pattern = clone_pattern(parameter.pattern, decoded, original, mut untranslatable, mut writer)
     let annotation = match parameter.annotation {
       Some(written) => {
@@ -546,14 +543,19 @@ fn clone_lambda(
         }
         syntax.ModifiedCapture.CaptureSelf
       }
-      CaptureName(name) => syntax.ModifiedCapture.CaptureName(clone_name(name, original, mut writer))
+      CaptureName(name) => {
+        if is_self_alias_name(decoded, name.syntax.text) {
+          record_untranslatable(mut untranslatable, modified.id)
+        }
+        syntax.ModifiedCapture.CaptureName(clone_name(name, original, mut writer))
+      }
     }
     mut cloned_captures.push(syntax.Node(syntax: own capture, id: clone_id(original, modified.id, mut writer)))
   }
   syntax.Expression.Lambda(
     parameters: own cloned_parameters,
     modified_captures: own cloned_captures,
-    body: clone_block(body, decoded, original, mut untranslatable, mut writer),
+    body: clone_block(body, body_decoded, original, mut untranslatable, mut writer),
   )
 }
 
@@ -582,13 +584,20 @@ fn clone_expression_with(
       syntax.Expression.SelfValue
     }
     SelfTypeValue => syntax.Expression.SelfTypeValue
-    ValueName(name) => syntax.Expression.ValueName(clone_name(name, original, mut writer))
+    ValueName(name) => {
+      if is_self_alias_name(decoded, name.syntax.text) {
+        record_untranslatable(mut untranslatable, expression.id)
+      }
+      syntax.Expression.ValueName(clone_name(name, original, mut writer))
+    }
     TypeName(name) => syntax.Expression.TypeName(clone_name(name, original, mut writer))
     ItemReference(name, target) =>
       syntax.Expression.ItemReference(name: clone_name(name, original, mut writer), target: target.copy())
     TypeItemReference(name, target, variant) =>
       syntax.Expression.TypeItemReference(name: clone_name(name, original, mut writer), target: target.copy(), variant: variant.copy())
-    Member(base, name) if base.syntax is SelfValue && decoded is DecodedRecord(field_names) && field_names.contains(name.syntax.text) =>
+    Member(base, name) if decoded is Present(target: DecodedRecord, field_names, ..)
+      && is_self_expression(base, decoded)
+      && field_names.contains(name.syntax.text) =>
       syntax.Expression.ValueName(
         syntax.Node(syntax: syntax.Name(text: field_local_name(name.syntax.text)), id: clone_id(original, name.id, mut writer)),
       )
@@ -637,21 +646,39 @@ fn clone_expression_with(
       }
       syntax.Expression.With(base: own cloned_base, updates: own cloned_updates)
     }
-    Prefix(operator, operand) =>
-      syntax.Expression.Prefix(operator, operand: clone_expression_with(operand, decoded, original, mut untranslatable, mut writer))
+    Prefix(operator, operand) => {
+      let cloned_operand = clone_expression_with(operand, decoded, original, mut untranslatable, mut writer)
+      if operator is Not && cloned_operand.syntax is True {
+        syntax.Expression.False
+      } else if operator is Not && cloned_operand.syntax is False {
+        syntax.Expression.True
+      } else {
+        syntax.Expression.Prefix(operator, operand: own cloned_operand)
+      }
+    }
     Mode(mode, inner) =>
       syntax.Expression.Mode(mode, inner: clone_expression_with(inner, decoded, original, mut untranslatable, mut writer))
-    Binary(operator, left, right) => {
-      let cloned_left = clone_expression_with(left, decoded, original, mut untranslatable, mut writer)
-      syntax.Expression.Binary(
-        operator,
-        left: own cloned_left,
-        right: clone_expression_with(right, decoded, original, mut untranslatable, mut writer),
-      )
+    Binary(operator, left, right) => match operator {
+      Connective(connective) =>
+        clone_connective_expression(expression.id, connective, left, right, decoded, original, mut untranslatable, mut writer)
+      _ => {
+        let cloned_left = clone_expression_with(left, decoded, original, mut untranslatable, mut writer)
+        syntax.Expression.Binary(
+          operator,
+          left: own cloned_left,
+          right: clone_expression_with(right, decoded, original, mut untranslatable, mut writer),
+        )
+      }
     }
-    Is(value, pattern) => {
-      let cloned_value = clone_expression_with(value, decoded, original, mut untranslatable, mut writer)
-      syntax.Expression.Is(value: own cloned_value, pattern: clone_pattern(pattern, decoded, original, mut untranslatable, mut writer))
+    Is(value, pattern) => match decoded {
+      Present(target, field_names, ..) if is_self_expression(value, decoded) => {
+        let (projected, _) = project_self_is(expression.id, pattern, target, field_names, decoded, original, mut untranslatable, mut writer)
+        own projected.syntax
+      }
+      _ => {
+        let cloned_value = clone_expression_with(value, decoded, original, mut untranslatable, mut writer)
+        syntax.Expression.Is(value: own cloned_value, pattern: clone_pattern(pattern, decoded, original, mut untranslatable, mut writer))
+      }
     }
     Range(start, stop, is_inclusive) => {
       let cloned_start = clone_optional_expression(start, decoded, original, mut untranslatable, mut writer)
@@ -662,32 +689,40 @@ fn clone_expression_with(
       )
     }
     Quantified(quantifier, binder, body) => {
-      let cloned_binder = match binder {
+      let (cloned_binder, body_decoded) = match binder {
         BinderIn(pattern, collection) => {
           let cloned_pattern = clone_pattern(pattern, decoded, original, mut untranslatable, mut writer)
-          syntax.Binder.BinderIn(
-            pattern: own cloned_pattern,
-            collection: clone_expression_with(collection, decoded, original, mut untranslatable, mut writer),
+          let cloned_collection = clone_expression_with(collection, decoded, original, mut untranslatable, mut writer)
+          (
+            syntax.Binder.BinderIn(pattern: own cloned_pattern, collection: own cloned_collection),
+            shadow_aliases_by_pattern(decoded, pattern),
           )
         }
         BinderType(name, domain) => {
           let cloned_name = clone_name(name, original, mut writer)
-          syntax.Binder.BinderType(
-            name: own cloned_name,
-            domain: clone_type_expression_with(domain, decoded, original, mut untranslatable, mut writer),
+          let cloned_domain = clone_type_expression_with(domain, decoded, original, mut untranslatable, mut writer)
+          (
+            syntax.Binder.BinderType(name: own cloned_name, domain: own cloned_domain),
+            shadow_aliases_by_names(decoded, [name.syntax.text.copy()]),
           )
         }
       }
       syntax.Expression.Quantified(
         quantifier,
         binder: own cloned_binder,
-        body: clone_expression_with(body, decoded, original, mut untranslatable, mut writer),
+        body: clone_expression_with(body, body_decoded, original, mut untranslatable, mut writer),
       )
     }
     Echo(inner) => syntax.Expression.Echo(clone_expression_with(inner, decoded, original, mut untranslatable, mut writer))
     Return(value) => syntax.Expression.Return(clone_optional_expression(value, decoded, original, mut untranslatable, mut writer))
-    Parenthesized(inner) =>
-      syntax.Expression.Parenthesized(clone_expression_with(inner, decoded, original, mut untranslatable, mut writer))
+    Parenthesized(inner) => {
+      let cloned_inner = clone_expression_with(inner, decoded, original, mut untranslatable, mut writer)
+      if cloned_inner.syntax is True | False {
+        own cloned_inner.syntax
+      } else {
+        syntax.Expression.Parenthesized(own cloned_inner)
+      }
+    }
     Tuple(items) => syntax.Expression.Tuple(items: clone_expressions(items, decoded, original, mut untranslatable, mut writer))
     List(items) => syntax.Expression.List(items: clone_expressions(items, decoded, original, mut untranslatable, mut writer))
     Map(entries) => {
@@ -702,24 +737,11 @@ fn clone_expression_with(
     }
     Lambda(parameters, modified_captures, body) =>
       clone_lambda(parameters, modified_captures, body, decoded, original, mut untranslatable, mut writer)
-    If(condition, then_block, else_block) => {
-      let cloned_condition = clone_expression_with(condition, decoded, original, mut untranslatable, mut writer)
-      let cloned_then = clone_block(then_block, decoded, original, mut untranslatable, mut writer)
-      let cloned_else = clone_optional_block(else_block, decoded, original, mut untranslatable, mut writer)
-      syntax.Expression.If(condition: own cloned_condition, then_block: own cloned_then, else_block: own cloned_else)
-    }
+    If(condition, then_block, else_block) =>
+      clone_if_expression(condition, then_block, else_block, decoded, original, mut untranslatable, mut writer)
     Match(scrutinees, arms) => match decoded {
-      DecodedVariant(variant_name, field_names) if scrutinees.length() == 1 && scrutinees[0].syntax is SelfValue =>
-        project_self_match(
-          scrutinees[0].id,
-          arms,
-          variant_name,
-          field_names,
-          decoded,
-          original,
-          mut untranslatable,
-          mut writer,
-        )
+      Present(target, field_names, ..) if scrutinees.length() == 1 && is_self_expression(scrutinees[0], decoded) =>
+        project_self_match(scrutinees[0].id, arms, target, field_names, decoded, original, mut untranslatable, mut writer)
       _ => {
         let cloned_scrutinees = clone_expressions(scrutinees, decoded, original, mut untranslatable, mut writer)
         var cloned_arms: List[syntax.Node[syntax.Arm]] = List.with_capacity(arms.length())
@@ -787,8 +809,12 @@ fn clone_block(
 ) -> syntax.Node[syntax.Block]
 {
   var statements: List[syntax.Node[syntax.Statement]] = List.with_capacity(block.syntax.statements.length())
+  var current = decoded.copy()
   for statement in block.syntax.statements {
-    mut statements.push(clone_statement(statement, decoded, original, mut untranslatable, mut writer))
+    mut statements.push(clone_statement(statement, current, original, mut untranslatable, mut writer))
+    if statement.syntax is Let(pattern, ..) {
+      current = shadow_aliases_by_pattern(current, pattern)
+    }
   }
   syntax.Node(syntax: syntax.Block(statements: own statements), id: clone_id(original, block.id, mut writer))
 }
@@ -843,14 +869,15 @@ fn clone_statement(
       let cloned_pattern = clone_pattern(pattern, decoded, original, mut untranslatable, mut writer)
       let cloned_annotation = clone_optional_type_expression(annotation, decoded, original, mut untranslatable, mut writer)
       let cloned_iterable = clone_expression_with(iterable, decoded, original, mut untranslatable, mut writer)
-      let cloned_clauses = clone_loop_clauses(clauses, decoded, original, mut untranslatable, mut writer)
+      let body_decoded = shadow_aliases_by_pattern(decoded, pattern)
+      let cloned_clauses = clone_loop_clauses(clauses, body_decoded, original, mut untranslatable, mut writer)
       syntax.Statement.For(
         mode,
         pattern: own cloned_pattern,
         annotation: own cloned_annotation,
         iterable: own cloned_iterable,
         clauses: own cloned_clauses,
-        body: clone_block(body, decoded, original, mut untranslatable, mut writer),
+        body: clone_block(body, body_decoded, original, mut untranslatable, mut writer),
       )
     }
     While(condition, clauses, body) => {
@@ -916,17 +943,22 @@ fn clone_arm(
   writer: mut Writer,
 ) -> syntax.Node[syntax.Arm]
 {
-  let head = match arm.syntax.head {
-    Patterns(patterns, guard) => syntax.ArmHead.Patterns(
-      patterns: clone_patterns(patterns, decoded, original, mut untranslatable, mut writer),
-      guard: clone_optional_expression(guard, decoded, original, mut untranslatable, mut writer),
-    )
-    VariantBinding(variant, binding) => syntax.ArmHead.VariantBinding(
-      variant: clone_name(variant, original, mut writer),
-      binding: clone_name(binding, original, mut writer),
+  let (head, arm_decoded) = match arm.syntax.head {
+    Patterns(patterns, guard) => {
+      let next_decoded = shadow_aliases_by_patterns(decoded, patterns)
+      let cloned_patterns = clone_patterns(patterns, decoded, original, mut untranslatable, mut writer)
+      let cloned_guard = clone_optional_expression(guard, next_decoded, original, mut untranslatable, mut writer)
+      (syntax.ArmHead.Patterns(patterns: own cloned_patterns, guard: own cloned_guard), own next_decoded)
+    }
+    VariantBinding(variant, binding) => (
+      syntax.ArmHead.VariantBinding(
+        variant: clone_name(variant, original, mut writer),
+        binding: clone_name(binding, original, mut writer),
+      ),
+      shadow_aliases_by_names(decoded, [binding.syntax.text.copy()]),
     )
   }
-  let body = clone_statement(arm.syntax.body, decoded, original, mut untranslatable, mut writer)
+  let body = clone_statement(arm.syntax.body, arm_decoded, original, mut untranslatable, mut writer)
   syntax.Node(
     syntax: syntax.Arm(head: own head, body: own body),
     id: clone_id(original, arm.id, mut writer),

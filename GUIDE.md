@@ -1735,9 +1735,10 @@ and fails with an error (`binary.DecodeError.InvalidValue` or a
 The check runs each invariant as code, so an invariant that calls a `proof fn`,
 quantifies over a type, or may overflow at runtime fails to check at the
 invariant. A record's invariant reads a field bare or as `self.field`, and a
-sum's invariant uses `match self` over variant patterns (including guards and
-multiple arms per variant). Any other use of `self`, or a decoder that checks
-more than the invariants state, requires an explicit `impl`.
+sum's invariant inspects `self` through `match self` or `self is` over variant
+patterns (including guards, multiple arms per variant, and wildcard or unused
+catch-all bindings). Any other use of `self`, or a decoder that checks more
+than the invariants state, requires an explicit `impl`.
 
 Output parameters on a trait (`out Output`, `out Key`, `out capability Uses = {}`)
 are chosen by each `impl`, constrained in bounds directly (`core.Cursor[Int64]`),
