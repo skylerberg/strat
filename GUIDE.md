@@ -102,6 +102,10 @@ fn main(arguments: List[String]) -> ExitCode
 | `strat build` | Build a release binary named after the package |
 | `strat-show PATH` | Print the signature of any package, module, type, or definition |
 
+A program of one file needs no manifest: `strat run hello.strat` checks,
+builds, and runs the file by itself, and `check`, `build`, `test`, and
+`install` take a file the same way.
+
 [Appendix C](#appendix-c-the-strat-command) lists all commands and flags.
 
 ### Diagnostics
@@ -2636,11 +2640,20 @@ From tightest to loosest binding:
 | Command | Effect |
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
-| `strat check` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
+| `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
-| `strat run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
-| `strat build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
-| `strat install [DIRECTORY]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
+| `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
+| `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
+
+- A `FILE` is a path ending in `.strat`, and the command takes the file as a
+  program by itself: a package whose one file is `FILE`, which depends on the
+  standard library only, with the default `[test]` and `[build]` settings. No
+  manifest is read. `build` and `install` name the program after the file.
+  `run` takes its first argument as `FILE` only before `--`. A `.strat` file
+  that `test` names is a program by itself unless it is in the project of the
+  directory that the command runs from, whose tests in that file it then
+  selects.
 
 - Every command accepts `-C DIRECTORY`, and every command but `new` accepts
   `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
