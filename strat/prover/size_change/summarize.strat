@@ -20,7 +20,13 @@ type RawArc(from: Source, into: UInt64, is_strict_arc: Bool)
 
 type OutcomePair(when_true: Option[State], when_false: Option[State])
 
-type State(bounds: Map[core.Local, List[Bound]])
+type FunctionAlias(function: names.DefinitionId, origin: core.Origin)
+  derives Equal
+
+type State(
+  bounds: Map[core.Local, List[Bound]],
+  aliases: Map[core.Local, FunctionAlias],
+)
 
 type SiteKey(origin: core.Origin, target: names.DefinitionId)
   derives Equal, Hash, Ordered
@@ -52,12 +58,13 @@ type SummaryWalker(
   recorded: Map[SiteKey, RecordedSite],
   site_keys: List[SiteKey],
   lambda_alternatives: Map[LambdaKey, List[List[Bound]]],
+  aliased_function_values: Set[SiteKey],
 )
 
 fn empty_state() -> State
   cost time O(1)
 {
-  State(bounds: Map.with_capacity(0))
+  State(bounds: Map.with_capacity(0), aliases: Map.with_capacity(0))
 }
 
 fn strengthen(bounds: List[Bound]) -> List[Bound] {
@@ -94,12 +101,47 @@ fn relate_place(state: State, place: core.Place) -> List[Bound] {
 
 fn assign_local(state: own State, local: core.Local, bounds: own List[Bound]) -> State {
   var updated_bounds = own state.bounds
+  var updated_aliases = own state.aliases
+  mut updated_aliases.remove(local)
   if bounds.is_empty() {
     mut updated_bounds.remove(local)
   } else {
     mut updated_bounds.insert(local.copy(), own bounds)
   }
-  State(bounds: own updated_bounds)
+  State(bounds: own updated_bounds, aliases: own updated_aliases)
+}
+
+fn bind_function_alias(state: own State, local: core.Local, alias: FunctionAlias) -> State {
+  var updated_bounds = own state.bounds
+  var updated_aliases = own state.aliases
+  mut updated_bounds.remove(local)
+  mut updated_aliases.insert(local.copy(), alias)
+  State(bounds: own updated_bounds, aliases: own updated_aliases)
+}
+
+fn find_local_alias(state: State, place: core.Place) -> Option[FunctionAlias] {
+  match place.root {
+    Local(local, ..) if place.projections.is_empty() => state.aliases.get(local).copy()
+    _ => None
+  }
+}
+
+fn find_alias_expr(state: State, expression: core.Expression, allow_function_value: Bool) -> Option[FunctionAlias] {
+  match expression.kind {
+    FunctionValue(function, ..) if allow_function_value =>
+      Some(FunctionAlias(function, origin: expression.origin))
+    Use(place) | Copy(operand: Place(place), ..) => find_local_alias(state, place)
+    Copy(operand: Value(value), ..) | Convert(conversion: Widen | ToView, value) | Echo(value) =>
+      find_alias_expr(state, value, allow_function_value)
+    _ => None
+  }
+}
+
+fn find_alias_operand(state: State, operand: core.Operand, allow_function_value: Bool) -> Option[FunctionAlias] {
+  match operand {
+    Place(place) => find_local_alias(state, place)
+    Value(expression) => find_alias_expr(state, expression, allow_function_value)
+  }
 }
 
 fn find_root_local(place: core.Place) -> Option[core.Local] {
@@ -148,17 +190,25 @@ fn join_states(left: own Option[State], right: own Option[State]) -> Option[Stat
           }
         }
       }
-      Some(State(bounds: own merged_bounds))
+      var merged_aliases: Map[core.Local, FunctionAlias] = Map.with_capacity(left_state.aliases.length())
+      for local, left_alias in left_state.aliases {
+        if right_state.aliases.get(local) is Some(right_alias) && left_alias == right_alias {
+          mut merged_aliases.insert(local.copy(), left_alias)
+        }
+      }
+      Some(State(bounds: own merged_bounds, aliases: own merged_aliases))
     }
   }
 }
 
 fn forget_locals(state: own State, locals: List[core.Local]) -> State {
   var updated_bounds = own state.bounds
+  var updated_aliases = own state.aliases
   for local in locals {
     mut updated_bounds.remove(local)
+    mut updated_aliases.remove(local)
   }
-  State(bounds: own updated_bounds)
+  State(bounds: own updated_bounds, aliases: own updated_aliases)
 }
 
 fn forget_place(state: own State, place: core.Place) -> State {
@@ -342,6 +392,14 @@ fn SummaryWalker.record_site(
       )
     }
   }
+}
+
+fn SummaryWalker.mark_alias_escaped(mut self, alias: FunctionAlias) {
+  mut self.record_unrelated_site(
+    alias.origin,
+    alias.function,
+    verification.Passage.FunctionValue(alias.function),
+  )
 }
 
 fn SummaryWalker.record_unrelated_site(
@@ -615,6 +673,19 @@ fn SummaryWalker.record_call(
   }
 }
 
+fn SummaryWalker.record_direct_call(
+  mut self,
+  origin: core.Origin,
+  target: names.DefinitionId,
+  arguments: List[List[Bound]],
+) {
+  var direct_arcs: List[RawArc] = []
+  for position, argument in arguments.enumerate() {
+    mut direct_arcs.append_items(make_raw_arcs(argument, into: position))
+  }
+  mut self.record_site(origin, target, passage: verification.Passage.DirectCall, raw_graphs: [own direct_arcs])
+}
+
 fn SummaryWalker.record_call_edges(
   mut self,
   origin: core.Origin,
@@ -627,11 +698,7 @@ fn SummaryWalker.record_call_edges(
     self.interface_table, self.declaration_table, self.member_table, self.instance, target_callee.target,
   )
   if resolution.dispatch.target() is Some(target) {
-    var direct_arcs: List[RawArc] = []
-    for position, argument in arguments.enumerate() {
-      mut direct_arcs.append_items(make_raw_arcs(argument, into: position))
-    }
-    mut self.record_site(origin, target, passage: verification.Passage.DirectCall, raw_graphs: [own direct_arcs])
+    mut self.record_direct_call(origin, target, arguments)
   }
   match self.resolve_call_signature(target_callee.target, resolution) {
     Some((signature, call_substitution)) => {
@@ -767,9 +834,13 @@ fn SummaryWalker.walk_place_expressions(
       current = own outcome.state
       root_bounds = own outcome.value
     }
-    Local(..) | Constant(..) | Literal(..) => if current is Some(state) {
+    Local(local, ..) => if current is Some(state) {
+      if state.aliases.get(local) is Some(alias) {
+        mut self.mark_alias_escaped(alias)
+      }
       root_bounds = relate_root(state, place.root)
     }
+    Constant(..) | Literal(..) => {}
   }
   for projection in place.projections {
     match projection {
@@ -796,8 +867,12 @@ fn SummaryWalker.walk_call_expr(
 ) -> BlockOutcome
   uses Panic, RunForever
 {
+  let aliased_target = match callee.target {
+    Indirect(target_operand) => find_alias_operand(initial_state, target_operand, allow_function_value: false)
+    _ => None
+  }
   var current: Option[State] = Some(own initial_state)
-  if callee.target is Indirect(target_operand) {
+  if aliased_target is None && callee.target is Indirect(target_operand) {
     mut self.step_operand(mut current, target_operand)
   }
   var arg_bounds: List[List[Bound]] = List.with_capacity(operands.length())
@@ -812,7 +887,10 @@ fn SummaryWalker.walk_call_expr(
   let Some(state) = own current else {
     return BlockOutcome(state: None, value: [])
   }
-  mut self.record_call(origin, callee, arg_bounds, operands)
+  match aliased_target {
+    Some(alias) => mut self.record_direct_call(origin, alias.function, arguments: arg_bounds)
+    None => mut self.record_call(origin, callee, arg_bounds, operands)
+  }
   var updated = own state
   for argument in operands {
     if argument.mode is Mut {
@@ -1080,12 +1158,22 @@ fn SummaryWalker.walk_block(
 ) -> BlockOutcome
   uses Panic, RunForever
 {
+  var dead_aliases: Map[core.Local, FunctionAlias] = Map.with_capacity(0)
   var current_state: Option[State] = Some(own initial_state)
   for statement in block.statements {
     match mut current_state.take() {
-      Some(state) => current_state = mut self.walk_statement(own state, statement)
+      Some(state) => {
+        let saved_aliases = if state.aliases.is_empty() { Map.with_capacity(0) } else { state.aliases.copy() }
+        current_state = mut self.walk_statement(own state, statement)
+        if current_state is None {
+          dead_aliases = own saved_aliases
+        }
+      }
       None => {
-        let _ = mut self.walk_statement(empty_state(), statement)
+        let dead_state = State(bounds: Map.with_capacity(0), aliases: dead_aliases.copy())
+        if mut self.walk_statement(own dead_state, statement) is Some(after_dead) {
+          dead_aliases = own after_dead.aliases
+        }
       }
     }
   }
@@ -1093,7 +1181,7 @@ fn SummaryWalker.walk_block(
     Some(state), Some(value_expr) => mut self.walk_expr(own state, value_expr)
     Some(state), None => BlockOutcome(state: Some(own state), value: [])
     None, Some(value_expr) => {
-      let _ = mut self.walk_expr(empty_state(), value_expr)
+      let _ = mut self.walk_expr(State(bounds: Map.with_capacity(0), aliases: own dead_aliases), value_expr)
       BlockOutcome(state: None, value: [])
     }
     None, None => BlockOutcome(state: None, value: [])
@@ -1181,6 +1269,9 @@ fn SummaryWalker.walk_lambda(
 {
   var start = empty_state()
   for capture in captures {
+    if state.aliases.get(capture.local) is Some(alias) {
+      mut self.mark_alias_escaped(alias)
+    }
     if !capture.is_modified && state.bounds.get(capture.local) is Some(existing) {
       start = assign_local(own start, capture.local, existing.copy())
     }
@@ -1241,7 +1332,16 @@ fn SummaryWalker.walk_statement(
   uses Panic, RunForever
 {
   match statement.kind {
-    Let(pattern, value, else_branch, ..) => {
+    Let(pattern, value, else_branch, is_proof) => {
+      if !is_proof
+        && else_branch is None
+        && pattern.kind is Bind(local, is_var: false, mode, is_proof: false)
+        && !(mode is Mut)
+        && find_alias_operand(state, value, allow_function_value: true) is Some(alias)
+      {
+        mut self.aliased_function_values.insert(SiteKey(origin: alias.origin, target: alias.function))
+        return Some(bind_function_alias(own state, local, alias))
+      }
       let val_outcome = mut self.walk_operand(own state, value)
       let after_val = val_outcome.state?
       if else_branch is Some(else_block) {
@@ -1310,6 +1410,7 @@ fn list_sites(
     recorded: Map.with_capacity(16),
     site_keys: [],
     lambda_alternatives: Map.with_capacity(4),
+    aliased_function_values: Set.with_capacity(0),
   )
   match body_part {
     Function(parameters, body, ..) => {
@@ -1346,7 +1447,9 @@ fn list_sites(
           }
         Passes(argument: FunctionValue(function), code: targets) =>
           for target in targets {
-            mut walker.record_unrelated_site(origin, target, verification.Passage.FunctionValue(function))
+            if !walker.aliased_function_values.contains(SiteKey(origin, target)) {
+              mut walker.record_unrelated_site(origin, target, verification.Passage.FunctionValue(function))
+            }
           }
         Passes(argument: Handler, code: targets) =>
           for target in targets {
