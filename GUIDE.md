@@ -2627,7 +2627,8 @@ From tightest to loosest binding:
   combine only with themselves; `&&`/`||` do not mix; comparisons, `is`,
   ranges, and `==>` do not chain. Parenthesize explicitly.
 - Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`,
-  `>>=`) are statements.
+  `>>=`) are statements. The right side may read the target but cannot mutate
+  or move it, so `x += f(mut x)` is an error: bind the call with `let` first.
 - Rejected sequences from other languages: `//`, `/*`, `#`, `;`, `'`, `` ` ``,
   `@`, `++`, `--`, `===`, `!==`.
 
