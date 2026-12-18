@@ -295,6 +295,9 @@ internal fn check_call_expression(
     }
     return make_hole_expression(mut tables, origin)
   }
+  if fn_type.may_modify_captures && (state.context.is_specification() || state.in_quantifier_body) {
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.ModifyingCallInSpecification(origin: call_id))
+  }
   let param_infos = fn_type.parameters.map(fn(param) {
     types.ParameterInfo(name: "", mode: param.mode, type: param.type.copy())
   })
@@ -391,7 +394,10 @@ fn check_type_static_call(
         origin_id: call_id,
         sum_definition: type_definition,
         variant_name: method_text,
-        explicit_type_args: owner_type_args,
+        explicit_type_args: match owner_type_args {
+          Some(items) => Some(items.copy())
+          None => method_type_args.copy()
+        },
         written_arguments: Some(arguments.copy()),
         expected_type: expected,
       )
@@ -806,6 +812,9 @@ fn check_old_call(
   uses Panic, RunForever
 {
   let origin = core.Origin.Written(node_id: call_id)
+  if !state.allows_old {
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.OldOutsideEntryState(origin: call_id))
+  }
   if arguments.length() != 1 {
     mut tables.report(inference_diagnostics.InferenceDiagnostic.OldArity(origin: call_id, supplied: arguments.length()))
     return make_hole_expression(mut tables, origin)
@@ -831,6 +840,9 @@ fn check_final_call(
   uses Panic, RunForever
 {
   let origin = core.Origin.Written(node_id: call_id)
+  if !state.allows_old {
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.OldOutsideEntryState(origin: call_id))
+  }
   if arguments.length() != 1 {
     mut tables.report(inference_diagnostics.InferenceDiagnostic.FinalMisused(origin: call_id))
     return make_hole_expression(mut tables, origin)
@@ -1094,7 +1106,7 @@ fn check_try_expression(
   uses Panic, RunForever
 {
   let origin = core.Origin.Written(node_id: origin_id)
-  if state.context.is_formula() {
+  if state.forbids_control_flow() {
     mut tables.report(
       inference_diagnostics.InferenceDiagnostic.RunsInFormula(
         origin: origin_id,
@@ -1392,27 +1404,42 @@ fn check_with_expression(
       let field_lookup = if !types.contains_unsolved(current_type) && !(current_type is Hole | Never | Variable(_)) {
         let stripped_curr = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(current_type))
         match stripped_curr {
-          Declared(definition, arguments) => match find_fields(program.interface_table, definition, arguments) {
-            Some(fields) => {
-              var matched_field: Option[ResolvedField] = None
-              for idx, field in fields.enumerate() {
-                if field.field_name == segment.syntax.text {
-                  matched_field = Some(ResolvedField(field: types.FieldIndex(idx), field_type: field.type.copy(), is_proof: field.is_proof, receiver_type: stripped_curr.copy()))
-                  break
+          Declared(definition, arguments) => {
+            if interface.find_type_interface(program.interface_table, definition) is Some(type_iface)
+              && type_iface.is_opaque
+              && program.declaration_table.locate_package(definition) != env.declaration.module_path.package
+            {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.OpaqueFieldRead(
+                  origin: segment.id,
+                  type_value: current_type.copy(),
+                ),
+              )
+              None
+            } else {
+              match find_fields(program.interface_table, definition, arguments) {
+                Some(fields) => {
+                  var matched_field: Option[ResolvedField] = None
+                  for idx, field in fields.enumerate() {
+                    if field.field_name == segment.syntax.text {
+                      matched_field = Some(ResolvedField(field: types.FieldIndex(idx), field_type: field.type.copy(), is_proof: field.is_proof, receiver_type: stripped_curr.copy()))
+                      break
+                    }
+                  }
+                  if matched_field is None {
+                    mut tables.report(
+                      inference_diagnostics.InferenceDiagnostic.UnknownFieldLabel(
+                        label: segment.id,
+                        written: segment.syntax.text.copy(),
+                        owner: inference_diagnostics.Owner.TypeNamed(type_value: stripped_curr.copy()),
+                      ),
+                    )
+                  }
+                  matched_field
                 }
+                None => lookup_field_on_type(program, env, mut store, mut tables, origin: segment.id, base_type: current_type, field_name: segment.syntax.text, in_specification: true)
               }
-              if matched_field is None {
-                mut tables.report(
-                  inference_diagnostics.InferenceDiagnostic.UnknownFieldLabel(
-                    label: segment.id,
-                    written: segment.syntax.text.copy(),
-                    owner: inference_diagnostics.Owner.TypeNamed(type_value: stripped_curr.copy()),
-                  ),
-                )
-              }
-              matched_field
             }
-            None => lookup_field_on_type(program, env, mut store, mut tables, origin: segment.id, base_type: current_type, field_name: segment.syntax.text, in_specification: true)
           }
           _ => lookup_field_on_type(program, env, mut store, mut tables, origin: segment.id, base_type: current_type, field_name: segment.syntax.text, in_specification: true)
         }
@@ -1799,6 +1826,31 @@ internal fn attach_mode_to_postfix(
   }
 }
 
+fn strip_operator_operand_mode(
+  resolved: resolve.Resolved,
+  tables: mut CheckTables,
+  written: syntax.Node[syntax.Expression],
+) -> syntax.Node[syntax.Expression]
+  uses RunForever
+{
+  var current = written.copy()
+  while current.syntax is Parenthesized(inner) {
+    current = inner.copy()
+  }
+  let (written_mode, inner) = strip_mode_expression(resolved, current)
+  if written_mode is Some((mode, mode_id)) {
+    mut tables.report(
+      inference_diagnostics.InferenceDiagnostic.RedundantModeOnExpression(
+        origin: mode_id,
+        keyword: convert_syntax_mode(mode),
+      ),
+    )
+    own inner
+  } else {
+    written.copy()
+  }
+}
+
 fn check_mode_expression(
   program: ProgramView,
   env: elaborator.Scope,
@@ -1857,8 +1909,8 @@ fn check_binary_expression(
   uses Panic, RunForever
 {
   let operator = binary.operator
-  let left_syntax = binary.left
-  let right_syntax = binary.right
+  let left_syntax = strip_operator_operand_mode(env.resolved, mut tables, binary.left)
+  let right_syntax = strip_operator_operand_mode(env.resolved, mut tables, binary.right)
   let origin = core.Origin.Written(node_id: origin_id)
   let in_spec = state.context.is_specification()
   match operator {
@@ -2479,6 +2531,20 @@ fn check_is_expression(
     None => if is_syntax_place(program, env, inner_val) { language.Mode.Read } else { language.Mode.Own }
   }
   let raw_checked_val = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner_val, expected: None)
+  if initial_pat_mode is Mut {
+    let checked_place = unwrap_place_for_use(mut tables, raw_checked_val.copy())
+    let _ = check_place_mutable(
+      program,
+      env,
+      mut store,
+      mut tables,
+      mut state,
+      place: checked_place,
+      origin: inner_val.id,
+      mutation: inference_diagnostics.Mutation.PassedMut,
+      is_proof_field_ok: false,
+    )
+  }
   let unrefined_val = unwrap_refined_place_expression(own raw_checked_val)
   let pat_mode = if written_mode is None && initial_pat_mode is Own && is_borrowed_place_expression(state, unrefined_val) {
     language.Mode.Read
@@ -2710,6 +2776,7 @@ fn check_quantified_expression(
           mode: language.Mode.Read,
           is_var: false,
           is_proof: false,
+          is_parameter: true,
           view_origin: None,
           lambda_depth: state.lambda_depth(),
           modifies_captures: false,
@@ -2741,13 +2808,32 @@ fn check_quantified_expression(
           mut state,
           written: pattern,
           expected_type: elem_type,
-          context: PatternContext(mode: language.Mode.Own, is_var: false, is_proof: false, is_parameter: false, view_origin: None, in_specification: in_spec),
+          context: PatternContext(mode: language.Mode.Own, is_var: false, is_proof: false, is_parameter: true, view_origin: None, in_specification: in_spec),
         )
         core.Binder.OverRange(pattern: own checked_pat, start: own final_start, stop: own final_stop, is_inclusive)
       } else {
-        let checked_coll = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: collection, expected: None)
+        let (coll_mode, inner_coll) = strip_mode_expression(env.resolved, collection)
+        let iter_mode = match coll_mode {
+          Some((Own, mode_id)) => {
+            if is_syntax_place(program, env, inner_coll) {
+              mut tables.record_mode_keyword(expression_id: inner_coll.id, keyword_id: mode_id)
+            }
+            language.Mode.Own
+          }
+          Some((Mut, mode_id)) => {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.RedundantModeOnExpression(
+                origin: mode_id,
+                keyword: language.Mode.Mut,
+              ),
+            )
+            language.Mode.Read
+          }
+          None => language.Mode.Read
+        }
+        let checked_coll = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner_coll, expected: None)
         let coll_type = zonk_type(store, program.interface_table, env.bounds, checked_coll.expression_type)
-        match build_elements_iteration(program, env, mut store, mut tables, mut queue, origin_id, collection_expr: own checked_coll, collection_type: coll_type, mode: language.Mode.Read, desugaring: core.Desugaring.Quantifier, is_quantifier: true) {
+        match build_elements_iteration(program, env, mut store, mut tables, mut queue, origin_id, collection_expr: own checked_coll, collection_type: coll_type, mode: iter_mode, desugaring: core.Desugaring.Quantifier, is_quantifier: true) {
           Some((elements, elem_type)) => {
             let checked_pat = check_pattern(
               program,
@@ -2758,7 +2844,7 @@ fn check_quantified_expression(
               mut state,
               written: pattern,
               expected_type: elem_type,
-              context: PatternContext(mode: language.Mode.Read, is_var: false, is_proof: false, is_parameter: false, view_origin: Some(collection.id), in_specification: in_spec),
+              context: PatternContext(mode: iter_mode, is_var: false, is_proof: false, is_parameter: true, view_origin: if iter_mode is Read { Some(inner_coll.id) } else { None }, in_specification: in_spec),
             )
             core.Binder.OverElements(pattern: own checked_pat, own elements)
           }
@@ -2925,10 +3011,14 @@ fn check_tuple_expression(
       None => None
     }
     let (item_mode, inner_item) = strip_mode_expression(env.resolved, item)
-    if item_mode is Some((Own, mode_id)) && is_syntax_place(program, env, inner_item) {
-      mut tables.record_mode_keyword(expression_id: inner_item.id, keyword_id: mode_id)
+    let checked = if item_mode is Some((Mut, _)) {
+      check_expression(program, env, mut store, mut tables, mut queue, mut state, written: item, expected: expected_item.copy())
+    } else {
+      if item_mode is Some((Own, mode_id)) && is_syntax_place(program, env, inner_item) {
+        mut tables.record_mode_keyword(expression_id: inner_item.id, keyword_id: mode_id)
+      }
+      check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner_item, expected: expected_item.copy())
     }
-    let checked = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: inner_item, expected: expected_item.copy())
     let final_item = match expected_item {
       Some(target) => {
         if item_mode is None && is_syntax_place(program, env, inner_item) && !in_spec && !(target is View(_)) {
@@ -3393,10 +3483,17 @@ fn check_lambda_expression(
     }
   }
   var explicit_modifies: Map[core.Local, Bool] = Map.with_capacity(modified_captures.length())
+  var seen_modifies: Set[core.Local] = Set.with_capacity(modified_captures.length())
   for capture in modified_captures {
     match capture.syntax {
       CaptureSelf => match state.self_binding {
         Some(binding) => {
+          if !mut seen_modifies.insert_new(core.Local.SelfLocal) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.RepeatedModifiedCapture(origin: capture.id, name: "self"),
+            )
+            continue
+          }
           let is_captured = binding.lambda_depth < state.lambda_depth()
           let modifiable = if is_captured {
             state.lambdas[state.lambda_depth() - 1].allows_modifying(core.Local.SelfLocal)
@@ -3423,6 +3520,15 @@ fn check_lambda_expression(
       }
       CaptureName(name) => {
         if env.resolved.find_target(name) is Some(Local(binding_id)) && state.find_local(binding_id) is Some(binding) {
+          if !mut seen_modifies.insert_new(binding.local.copy()) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.RepeatedModifiedCapture(
+                origin: capture.id,
+                name: binding.name.copy(),
+              ),
+            )
+            continue
+          }
           let is_captured = binding.lambda_depth < state.lambda_depth()
           let modifiable = if is_captured {
             state.lambdas[state.lambda_depth() - 1].allows_modifying(binding.local)
@@ -3454,6 +3560,14 @@ fn check_lambda_expression(
           } else {
             mut explicit_modifies.insert(binding.local.copy(), true)
           }
+        } else if env.resolved.find_target(name) is Some(_) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.UnmodifiableCapture(
+              origin: capture.id,
+              name: name.syntax.text.copy(),
+              is_captured: false,
+            ),
+          )
         }
       }
     }
@@ -4035,66 +4149,98 @@ fn check_match_expression(
         (own checked_pats, own checked_guard)
       }
       VariantBinding(variant, binding) => {
+        if scrutinees.length() != 1 {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.ArmPatternCount(
+              origin: arm.id,
+              supplied: 1,
+              expected: scrutinees.length(),
+            ),
+          )
+        }
         let scr_type = scrutinee_types[0].copy()
         let scr_mode = scrutinee_modes[0]
         let unwrapped = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(scr_type))
-        let pat = match unwrapped {
-          Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
-            var matched_var: Option[(UInt64, names.DefinitionId)] = None
-            if find_variants(program.interface_table, definition, arguments) is Some(variants) {
-              for idx, var_info in variants.enumerate() {
-                if var_info.variant_name == variant.syntax.text {
-                  matched_var = Some((idx, var_info.definition))
-                  break
+        let sum_target: Option[(names.DefinitionId, List[types.Argument], Option[List[names.DefinitionId]])] = match unwrapped {
+          Declared(definition, arguments) => match find_variant_of_sum(program.interface_table, unwrapped) {
+            Some((parent, parent_args, _, variant_def)) => Some((parent, own parent_args, Some([variant_def])))
+            None => Some((definition, arguments.copy(), None))
+          }
+          VariantUnion(definition, arguments, variants) => Some((definition, arguments.copy(), Some(variants.copy())))
+          _ => None
+        }
+        let pat = match own sum_target {
+          Some((definition, arguments, allowed_variants)) => {
+            let is_opaque_foreign = interface.find_type_interface(program.interface_table, definition) is Some(type_iface)
+              && type_iface.is_opaque
+              && program.declaration_table.locate_package(definition) != env.declaration.module_path.package
+            if is_opaque_foreign {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.OpaquePattern(origin: variant.id, type_value: unwrapped.copy()),
+              )
+              core.Pattern(origin: core.Origin.Written(node_id: variant.id), pattern_type: scr_type.copy(), kind: core.PatternKind.Wildcard)
+            } else {
+              var matched_var: Option[(UInt64, names.DefinitionId)] = None
+              if find_variants(program.interface_table, definition, arguments) is Some(variants) {
+                for idx, var_info in variants.enumerate() {
+                  if var_info.variant_name == variant.syntax.text {
+                    matched_var = Some((idx, var_info.definition))
+                    break
+                  }
+                }
+              }
+              let allowed_ok = match matched_var, allowed_variants {
+                Some((_, var_def)), Some(allowed) => allowed.contains(var_def)
+                _, _ => true
+              }
+              match own matched_var {
+                Some((var_idx, var_def)) if allowed_ok => {
+                  let binding_type = types.Type.Declared(definition: var_def, arguments: arguments.copy())
+                  let binding_mode = if scr_type is View(_) { language.Mode.Read } else { scr_mode }
+                  let local = core.Local.Declared(origin: binding.id, name: binding.syntax.text.copy())
+                  mut tables.record_local_type(binding.id, binding_type)
+                  mut state.insert_local(
+                    LocalBinding(
+                      local: local.copy(),
+                      name: binding.syntax.text.copy(),
+                      node_id: binding.id,
+                      value_type: binding_type.copy(),
+                      mode: binding_mode,
+                      is_var: false,
+                      is_proof: false,
+                      is_parameter: false,
+                      view_origin: if binding_mode is Read { Some(binding.id) } else { None },
+                      lambda_depth: state.lambda_depth(),
+                      modifies_captures: false,
+                    ),
+                  )
+                  core.Pattern(
+                    origin: core.Origin.Written(node_id: variant.id),
+                    pattern_type: scr_type.copy(),
+                    kind: core.PatternKind.VariantBinding(
+                      variant: types.VariantIndex(var_idx),
+                      own local,
+                      mode: binding_mode,
+                      is_proof: false,
+                      own binding_type,
+                      binding_origin: core.Origin.Written(node_id: binding.id),
+                    ),
+                  )
+                }
+                _ => {
+                  mut tables.report(
+                    inference_diagnostics.InferenceDiagnostic.UnknownVariant(
+                      origin: variant.id,
+                      type_value: unwrapped.copy(),
+                      variant: variant.syntax.text.copy(),
+                    ),
+                  )
+                  core.Pattern(origin: core.Origin.Written(node_id: variant.id), pattern_type: scr_type.copy(), kind: core.PatternKind.Wildcard)
                 }
               }
             }
-            match own matched_var {
-              Some((var_idx, var_def)) => {
-                let binding_type = types.Type.Declared(definition: var_def, arguments: arguments.copy())
-                let binding_mode = if scr_type is View(_) { language.Mode.Read } else { scr_mode }
-                let local = core.Local.Declared(origin: binding.id, name: binding.syntax.text.copy())
-                mut tables.record_local_type(binding.id, binding_type)
-                mut state.insert_local(
-                  LocalBinding(
-                    local: local.copy(),
-                    name: binding.syntax.text.copy(),
-                    node_id: binding.id,
-                    value_type: binding_type.copy(),
-                    mode: binding_mode,
-                    is_var: false,
-                    is_proof: false,
-                    view_origin: if binding_mode is Read { Some(binding.id) } else { None },
-                    lambda_depth: state.lambda_depth(),
-                    modifies_captures: false,
-                  ),
-                )
-                core.Pattern(
-                  origin: core.Origin.Written(node_id: variant.id),
-                  pattern_type: scr_type.copy(),
-                  kind: core.PatternKind.VariantBinding(
-                    variant: types.VariantIndex(var_idx),
-                    own local,
-                    mode: binding_mode,
-                    is_proof: false,
-                    own binding_type,
-                    binding_origin: core.Origin.Written(node_id: binding.id),
-                  ),
-                )
-              }
-              None => {
-                mut tables.report(
-                  inference_diagnostics.InferenceDiagnostic.UnknownVariant(
-                    origin: variant.id,
-                    type_value: unwrapped.copy(),
-                    variant: variant.syntax.text.copy(),
-                  ),
-                )
-                core.Pattern(origin: core.Origin.Written(node_id: variant.id), pattern_type: scr_type.copy(), kind: core.PatternKind.Wildcard)
-              }
-            }
           }
-          _ => core.Pattern(origin: core.Origin.Written(node_id: variant.id), pattern_type: scr_type.copy(), kind: core.PatternKind.Wildcard)
+          None => core.Pattern(origin: core.Origin.Written(node_id: variant.id), pattern_type: scr_type.copy(), kind: core.PatternKind.Wildcard)
         }
         ([own pat], None)
       }
