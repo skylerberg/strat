@@ -140,6 +140,11 @@ the tools.
   refusals is a unit test of the package that owns the structure (or of
   `pipeline`, where `refusals.tests.strat` and `runtime_behavior.tests.strat`
   check and run against a stub of the standard library).
+- **A defect without a fix is an integration test under
+  `integration-tests/known-defects/`.** The test states the behavior that the
+  compiler should have, at the path it will have in the suite. The runner
+  skips `known-defects/`, so CI does not run it. A fix moves the test to that
+  path under `integration-tests/`.
 - **An integration test adds no file to the `standard` package.** An
   integration test is a program in a package of its own that depends on the
   prebuilt standard library. A rule that only code in `standard` can reach,
