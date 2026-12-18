@@ -1366,7 +1366,7 @@ test "custom and narrowing capability" {
   `String`, `ExitCode`, core traits (`Equal`, `Ordered`, etc.), and
   standard capabilities are in scope everywhere and cannot be redefined.
   The traits that give a type syntax (`core.Index`, `core.Iterable`,
-  `core.Cursor`, `core.Add`, `list.FromElements`, `text.FromTemplate`, and
+  `core.Cursor`, `list.FromElements`, `text.FromTemplate`, and
   the rest), `core.Range`, and `files.Path` are written with their module.
 
 #### Visibility
@@ -1712,8 +1712,9 @@ test "traits and conditional impl" {
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
 | `From[Source]`, `TryFrom[Source, out Error]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
-| `core.Add[R, out Output]`, `core.Subtract[R, out Output]`, `core.Multiply[R, out Output]`, `core.Divide[R, out Output]`, `core.Remainder[R, out Output]`, `core.Negate[out Output]` | Arithmetic operators (`core.Add` uses `Panic unless add_is_defined`) | Manual |
 | `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` ([Chapter 11](#11-advanced-features)) | Manual |
+
+Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary `-`) are built-in operations on built-in numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`, `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`). User-defined types provide explicit methods such as `add` or `subtract`.
 
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
 manually implemented). `derives` requires every field's type to implement the
@@ -1758,7 +1759,6 @@ bound inline (`core.Cursor[out Element, out Uses]`), or ignored with `_`
 (`text.Parse[_]`).
 
 ```strat
-use standard.core
 use standard.json
 use standard.serialization
 
@@ -1769,28 +1769,19 @@ type Account(owner: String, balance: Int64)
 type Cents(amount: Int64)
   derives Equal, Hash, Ordered
 
-impl core.Add[Cents, Cents] for Cents {
-  fn add_is_defined(self, right: Cents) -> Bool
-    ensures result == (Int64.minimum <= self.amount + right.amount && self.amount + right.amount <= Int64.maximum)
-    cost time O(1)
-  {
-    self.amount.checked_add(right.amount).is_some()
-  }
-
-  fn add(self, right: Cents) -> Cents
-    uses Panic unless self.add_is_defined(right)
-  {
-    Cents(self.amount + right.amount)
-  }
+fn Cents.add(self, other: Cents) -> Cents
+  uses Panic unless Int64.minimum <= self.amount + other.amount && self.amount + other.amount <= Int64.maximum
+{
+  Cents(self.amount + other.amount)
 }
 
-test "deriving and custom operators" {
+test "deriving and comparisons" {
   let account = Account(owner: "Ada", balance: 10)
   let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
   assert decoded == Ok(own account)
   let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
-  assert Cents(250) + Cents(100) == Cents(350) && Cents(1) < Cents(2)
+  assert Cents(250).add(Cents(100)) == Cents(350) && Cents(1) < Cents(2)
 }
 ```
 
@@ -2711,7 +2702,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `collections` | `Deque`, `Heap`, `SortedMap`, `SortedSet`, `BitSet`, `LruCache` |
 | `compression` | Data compression/decompression |
 | `console` | `CapturedConsole`, terminal styles, secret input |
-| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `IntoCursor`, `Model`, and the arithmetic traits |
+| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `IntoCursor`, and `Model` |
 | `cron` | Cron schedule parsing and execution |
 | `cryptography` | Hashing, MACs, ciphers, signatures, key agreement |
 | `csv` | CSV reader/writer |
