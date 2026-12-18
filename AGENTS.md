@@ -121,44 +121,38 @@ the tools.
   package's code as well as its tests, so a grant there that only a test
   needs lets the package's code use the capability unchecked. The
   `unused-dependency` lint of `strat-lint` reports each one.
-- **A test of a whole program is in the `probes` package.** It builds the
-  probe's packages in memory, runs the pipeline on them, and selects the
-  diagnostics of the passes under test: `inference_passes` in
-  `inference.tests.strat` selects resolution, imports, interfaces, and
-  inference. These tests load the standard library from disk, which needs
-  `FileRead` and `Environment` granted to `packages`, and `probes` keeps
-  that grant out of every other package.
-- **A probe asserts the behavior of a Strat program.** It checks the codes
-  of the program's diagnostics, the type of an expression, or the output of
-  a run, so it holds across every refactoring that preserves the language.
-  A test that reads core, MIR, the call graph, a solver query, or emitted C
-  is a unit test of the package that owns the structure. If it needs a
-  whole program, it is a test of `pipeline`, where
-  `check_and_lower_target` and `prepare_app_proof` check source text
-  against a stub of the standard library.
-- **A probe adds no file to the `standard` package.** A probe is a
-  program in a package of its own that depends on the prebuilt standard
-  library. A rule that only code in `standard` can reach, such as the
-  obligation of a call of an intrinsic, is a unit test of the pass that
-  enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`. A file
-  added to `standard` makes the whole library the checked package, so the
-  probe declares the library and loads its MIR and prover trees again.
-- **A probe runs the pipeline once for each source.** Every run parses
-  and declares the standard library again (reusing its resolutions,
-  interfaces, and MIR from the shared probe database). A test that
-  asserts several facts about one source checks the source once with
-  `check_probe_text` and reads each fact from that frontend, as
-  `expect_checked_type` does. It does not bind a copy of the source for
-  each helper call.
+- **A test of a whole program is a file or project directory under `integration-tests/`.**
+  `integration-tests/runner/` discovers every `.strat` file (single-file test)
+  and every directory containing `strat.toml` (multi-file test) under
+  `integration-tests/`, always checks and proves it against the full standard
+  library, and compiles and runs every test under `integration-tests/codegen/`.
+  Expected diagnostic codes are encoded as dash-separated prefixes before the
+  `snake_case` test name (for example
+  `prover.termination-infinite_recursion.strat` or
+  `capabilities.not_granted-dependency_clock/`); no prefix expects zero
+  diagnostics. Keeping integration-test execution in `integration-tests/runner/`
+  keeps disk standard-library grants out of every compiler package.
+- **An integration test asserts the behavior of a Strat program.** It checks
+  either that a program passes (and runs, under `integration-tests/codegen/`)
+  or that it fails with specific diagnostic codes, so it holds across every
+  refactoring that preserves the language. A test that reads core, MIR, the
+  call graph, a solver query, emitted C, panic locations, backtraces, or build
+  refusals is a unit test of the package that owns the structure (or of
+  `pipeline`, where `refusals.tests.strat` and `runtime_behavior.tests.strat`
+  check and run against a stub of the standard library).
+- **An integration test adds no file to the `standard` package.** An
+  integration test is a program in a package of its own that depends on the
+  prebuilt standard library. A rule that only code in `standard` can reach,
+  such as the obligation of a call of an intrinsic, is a unit test of the pass
+  that enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`.
 - **A test of a stored result is a database test of `pipeline`.** Each
-  probe clears its worker's local workspace in the shared database before
-  checking, so a probe cannot compare two runs. A test of a result that is
+  integration test clears its worker's local workspace in the shared database
+  before checking, so it cannot compare two runs. A test of a result that is
   computed again after an edit is in the database tests of `pipeline`,
   such as `codegen_database.tests.strat`.
 - **A check of a package checks its dependencies' test files.**
   `strat check -C strat/driver` checks the tests of every
-  package that the driver reaches, but not those of `probes/`, which is a
-  separate project.
+  package that the driver reaches.
 - **A fix of a known regression adds its test.** `strat/REGRESSIONS.md`
   lists the claims of the retired OCaml compiler's tests that the compiler
   does not meet. A fix adds a test of the claim and removes its entry.
@@ -172,7 +166,7 @@ the tools.
 
 CI is the full gate. It builds the compiler with the latest release. With that
 compiler it proves the standard library and the compiler, and runs the tests of
-the standard library, the compiler, the probes, and the tools. It checks,
+the standard library, the compiler, the integration tests, and the tools. It checks,
 proves, and tests each `strat` block of the Markdown documents at the root of
 the repository and in `site/` as a package of its own. Do not repeat it on the development
 machine, which every session shares.
@@ -222,9 +216,10 @@ Then push. If CI reports a failure, fix it and push again.
   `text` block. A page of the site shows code that the compiler rejects in a
   ```` ``` {.strat .rejected} ```` block, which pandoc highlights and
   strat-doctest skips, beside the diagnostic that `strat check` reports.
-- Do not run the tests of `probes/` unless the user asks
-  for them, even for a change that edits them. At present they take too
-  long to run on the development machine.
+- Do not run the full `integration-tests/` suite on the development machine
+  unless the user asks for it; run only the specific test files or directories
+  a change touches with `integration-tests/runner/`, and let CI run the full
+  suite.
 - CI runs on Linux only. Run a changed sequence of system calls in a loop
   on the development machine as well.
 
