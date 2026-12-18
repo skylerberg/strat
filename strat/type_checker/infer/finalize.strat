@@ -34,6 +34,32 @@ fn wrap_to_view_if_needed(
   }
 }
 
+fn widen_branch_value_if_needed(
+  table: interface.InterfaceTable,
+  tables: mut CheckTables,
+  expression: mut core.Expression,
+  target_type: types.Type,
+)
+  uses Panic, RunForever
+{
+  let val_type = expression.expression_type
+  if val_type == target_type || val_type is Never | Hole | Variable(_) {
+    return
+  }
+  let stripped_val = types.strip_wrappers(val_type)
+  let stripped_target = types.strip_wrappers(target_type)
+  if stripped_val == stripped_target {
+    wrap_to_view_if_needed(mut tables, mut expression, expected_type: target_type)
+    return
+  }
+  let base_val = unwrap_to_non_refinement(table, stripped_val)
+  if base_val == stripped_target {
+    let origin = expression.origin
+    let original = expression.copy()
+    expression = make_widen_expression(table, mut tables, origin, target_type, expr: own original)
+  }
+}
+
 fn find_list_element_type(type_value: types.Type) -> Option[types.Type] {
   match types.strip_wrappers(type_value) {
     Declared(definition, arguments) if names.is_well_known(well_known.Item.List, definition) && arguments.length() == 1 =>
@@ -415,14 +441,25 @@ fn finalize_pattern(
         finalize_pattern(program, env, mut tables, mut item, in_specification, upgrade_plain_read)
       }
     }
-    Bind(is_var, mode, ..) if upgrade_plain_read
-      && !is_var
-      && mode is Read
-      && is_copied_read_binding(program.interface_table, env.bounds, pattern_type) => {
-      mode = language.Mode.Own
+    Bind(is_var, mode, ..) => {
+      if is_var
+        && !types.contains_unsolved(pattern_type)
+        && interface.holds_mut(program.interface_table, env.bounds, pattern_type)
+      {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.MutVar(origin: pattern.origin.node(), type_value: pattern_type.copy()),
+        )
+      }
+      if upgrade_plain_read
+        && !is_var
+        && mode is Read
+        && is_copied_read_binding(program.interface_table, env.bounds, pattern_type)
+      {
+        mode = language.Mode.Own
+      }
     }
     EqualTo(equal, ..) => finalize_callee(program, env, mut tables, mut equal, origin: pattern.origin.node(), in_specification)
-    Wildcard | Bind(..) | VariantBinding(..) | Literal(_) | Range(..) => {}
+    Wildcard | VariantBinding(..) | Literal(_) | Range(..) => {}
   }
 }
 
@@ -489,7 +526,14 @@ fn finalize_statement(
         finalize_block(program, env, mut tables, mut else_block, in_specification: let_spec)
       }
     }
-    Evaluate(expr) => finalize_expression(program, env, mut tables, mut expr, in_specification)
+    Evaluate(expr) => {
+      finalize_expression(program, env, mut tables, mut expr, in_specification)
+      if !(expr.expression_type is Primitive(Unit) | Never | Hole | Variable(_)) {
+        mut tables.report(
+          inference_diagnostics.InferenceDiagnostic.UnusedValue(origin: expr.origin.node(), type_value: expr.expression_type.copy()),
+        )
+      }
+    }
     Assign(target, value) => {
       finalize_place(program, env, mut tables, mut target, in_specification)
       finalize_expression(program, env, mut tables, mut value, in_specification)
@@ -582,24 +626,115 @@ fn finalize_expression_mode(
         preserves_views = interface.may_be_view(program.interface_table, env.bounds, expr_type)
       }
     }
-    Lambda(parameters, body, ..) => {
+    Lambda(parameters, captures, body) => {
       for param in mut parameters {
         finalize_pattern(program, env, mut tables, mut param, in_specification, upgrade_plain_read: false)
+      }
+      for capture in captures {
+        if capture.is_modified
+          && !types.may_modify_captures(capture.value_type)
+          && !types.contains_unsolved(capture.value_type)
+          && (interface.is_view(program.interface_table, env.bounds, capture.value_type)
+            || interface.holds_function(program.interface_table, env.bounds, capture.value_type))
+        {
+          let capture_name = capture.local.name().unwrap_or("capture")
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.ModifiedViewCapture(
+              origin: origin.node(),
+              name: own capture_name,
+              type_value: capture.value_type.copy(),
+            ),
+          )
+        }
       }
       finalize_block(program, env, mut tables, mut body, in_specification)
     }
     Construct(fields, ..) => {
       for field in mut fields {
         finalize_expression(program, env, mut tables, mut field.value, in_specification: in_specification || field.is_proof)
+        if !field.is_proof && !in_specification && types.may_modify_captures(field.value.expression_type) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
+              origin: field.value.origin.node(),
+              copy: inference_diagnostics.ModifyingFunctionCopy.ComputedCopy,
+            ),
+          )
+        }
       }
     }
-    Tuple(elements) | SpecificationFunction(arguments: elements, ..) => {
+    Tuple(elements) => {
+      for element in mut elements {
+        finalize_expression(program, env, mut tables, mut element, in_specification)
+        if !in_specification && types.may_modify_captures(element.expression_type) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
+              origin: element.origin.node(),
+              copy: inference_diagnostics.ModifyingFunctionCopy.ComputedCopy,
+            ),
+          )
+        }
+      }
+    }
+    SpecificationFunction(arguments: elements, ..) => {
       for element in mut elements {
         finalize_expression(program, env, mut tables, mut element, in_specification)
       }
     }
-    Operator(operator) => for operand in mut operator.scalar {
-      finalize_operand(program, env, mut tables, mut operand, in_specification)
+    Operator(operator) => {
+      for operand in mut operator.scalar {
+        finalize_operand(program, env, mut tables, mut operand, in_specification)
+      }
+      match operator.scalar {
+        Unary(operation: Complement, operand) => {
+          let op_type = types.strip_wrappers(operand.value_type().copy()).copy()
+          if !(op_type is Variable(_) | Hole | Never) && !is_integer_or_bounded_integer(env.bounds, op_type) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NotAnIntegerOperand(
+                origin: origin.node(),
+                operator: inference_diagnostics.IntegerOperator.Complement,
+                excluded: inference_diagnostics.Shown.Exactly(own op_type),
+              ),
+            )
+          }
+        }
+        Binary(operation: BitAnd | BitOr | BitXor, left, ..) => {
+          let op_type = types.strip_wrappers(left.value_type().copy()).copy()
+          if !(op_type is Variable(_) | Hole | Never) && !is_integer_or_bounded_integer(env.bounds, op_type) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NotAnIntegerOperand(
+                origin: origin.node(),
+                operator: inference_diagnostics.IntegerOperator.Bitwise,
+                excluded: inference_diagnostics.Shown.Exactly(own op_type),
+              ),
+            )
+          }
+        }
+        Binary(operation: ShiftLeft | ShiftRight, left, right) => {
+          let left_op = types.strip_wrappers(left.value_type().copy()).copy()
+          if !(left_op is Variable(_) | Hole | Never) && !is_integer_or_bounded_integer(env.bounds, left_op) {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NotAnIntegerOperand(
+                origin: origin.node(),
+                operator: inference_diagnostics.IntegerOperator.Shift,
+                excluded: inference_diagnostics.Shown.Exactly(own left_op),
+              ),
+            )
+          }
+          let right_op = types.strip_wrappers(right.value_type().copy()).copy()
+          if !(right_op is Variable(_) | Hole | Never)
+            && !(in_specification && right_op is Integer)
+            && !is_integer_or_bounded_integer(env.bounds, right_op)
+          {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.ShiftAmountNotUnsigned(
+                origin: right.origin().node(),
+                excluded: inference_diagnostics.Shown.Exactly(own right_op),
+              ),
+            )
+          }
+        }
+        _ => {}
+      }
     }
     Compare(comparison, left, right) => {
       finalize_expression(program, env, mut tables, mut left, in_specification)
@@ -609,6 +744,20 @@ fn finalize_expression_mode(
       let is_scalar = if is_equality { is_builtin_scalar_for_compare(operand_type) } else { is_builtin_scalar_for_order(operand_type) }
       if !is_scalar && !(operand_type is Hole | Never | Variable(_)) {
         if is_equality {
+          let equal_trait = names.make_well_known_id(well_known.Item.Equal)
+          let equal_ref = types.make_trait_reference(equal_trait, [])
+          if find_scoped_evidence(program, env, mut tables, type_value: operand_type, wanted: equal_ref, checks_conditions: true) is None {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NotImplemented(
+                origin: origin.node(),
+                subject: operand_type.copy(),
+                trait_reference: own equal_ref,
+                is_iteration: false,
+                impl_need: None,
+              ),
+            )
+            return
+          }
           let equal_callee = make_equal_callee(program, env, mut tables, operand_type)
           let equal_call = make_expression(
             mut tables,
@@ -632,6 +781,18 @@ fn finalize_expression_mode(
           let ordered_trait = names.make_well_known_id(well_known.Item.Ordered)
           let compare_method = names.make_well_known_method_id(well_known.Method.OrderedCompare)
           let trait_ref = types.make_trait_reference(ordered_trait, [])
+          if find_scoped_evidence(program, env, mut tables, type_value: operand_type, wanted: trait_ref, checks_conditions: true) is None {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.NotImplemented(
+                origin: origin.node(),
+                subject: operand_type.copy(),
+                trait_reference: own trait_ref,
+                is_iteration: false,
+                impl_need: None,
+              ),
+            )
+            return
+          }
           let evidence = resolve_evidence_for_call(program.interface_table, env.lookup, env.bounds, mut tables.evidence_inputs, operand_type, trait_ref)
           let uses = resolve_trait_method_uses(program.interface_table, program.member_table, operand_type, trait_ref, compare_method, instantiation: [], evidence)
           let ordering_type = types.make_declared(names.make_well_known_id(well_known.Item.Ordering), [])
@@ -706,6 +867,14 @@ fn finalize_expression_mode(
       }
       for element in mut elements {
         finalize_expression(program, env, mut tables, mut element, in_specification)
+        if !in_specification && types.may_modify_captures(element.expression_type) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
+              origin: element.origin.node(),
+              copy: inference_diagnostics.ModifyingFunctionCopy.ComputedCopy,
+            ),
+          )
+        }
         if expected_elem is Some(elem_ty) {
           wrap_to_view_if_needed(mut tables, mut element, expected_type: elem_ty)
         }
@@ -762,6 +931,14 @@ fn finalize_expression_mode(
       for entry in mut entries {
         finalize_expression(program, env, mut tables, mut entry.key, in_specification)
         finalize_expression(program, env, mut tables, mut entry.value, in_specification)
+        if !in_specification && types.may_modify_captures(entry.value.expression_type) {
+          mut tables.report(
+            inference_diagnostics.InferenceDiagnostic.CopiedModifyingFunction(
+              origin: entry.value.origin.node(),
+              copy: inference_diagnostics.ModifyingFunctionCopy.ComputedCopy,
+            ),
+          )
+        }
         if expected_kv is Some((k_ty, v_ty)) {
           wrap_to_view_if_needed(mut tables, mut entry.key, expected_type: k_ty)
           wrap_to_view_if_needed(mut tables, mut entry.value, expected_type: v_ty)
@@ -976,6 +1153,15 @@ fn finalize_expression_mode(
             expression.expression_type = own target
           }
         }
+        let branch_target = expression.expression_type.copy()
+        if !(branch_target is Never | Hole | Variable(_)) {
+          if mut then_branch.value is Some(then_val) {
+            widen_branch_value_if_needed(program.interface_table, mut tables, mut then_val, target_type: branch_target)
+          }
+          if mut else_block.value is Some(else_val) {
+            widen_branch_value_if_needed(program.interface_table, mut tables, mut else_val, target_type: branch_target)
+          }
+        }
       }
     }
     Match(scrutinees, arms) => {
@@ -1003,6 +1189,14 @@ fn finalize_expression_mode(
           }
         }
         expression.expression_type = own target
+      }
+      let match_target = expression.expression_type.copy()
+      if !(match_target is Never | Hole | Variable(_)) {
+        for arm in mut arms {
+          if mut arm.body.value is Some(val) {
+            widen_branch_value_if_needed(program.interface_table, mut tables, mut val, target_type: match_target)
+          }
+        }
       }
     }
     Block(block) => {

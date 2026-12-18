@@ -498,15 +498,20 @@ internal fn check_call_arguments(
     }
     return (own checked_arguments, true)
   }
-  var checked_arguments: List[core.Argument] = List.with_capacity(written_arguments.length())
+  var deferred_results: List[Option[core.Argument]] = List.filled(None, count: written_arguments.length())
+  var has_deferred_lambda = false
   for index, written_argument in written_arguments.enumerate() {
+    if written_argument.value.syntax is Lambda(..) {
+      has_deferred_lambda = true
+      continue
+    }
     let parameter = parameters[index]
     let recipient = if is_indirect {
       inference_diagnostics.Recipient.FunctionValue
     } else {
       inference_diagnostics.Recipient.NamedParameter(name: parameter.name.copy())
     }
-    mut checked_arguments.push(
+    deferred_results[index] = Some(
       check_value_for_mode(
         program,
         env,
@@ -520,6 +525,40 @@ internal fn check_call_arguments(
         recipient,
       ),
     )
+  }
+  if has_deferred_lambda {
+    for index, written_argument in written_arguments.enumerate() {
+      if deferred_results[index] is Some(_) {
+        continue
+      }
+      let parameter = parameters[index]
+      let recipient = if is_indirect {
+        inference_diagnostics.Recipient.FunctionValue
+      } else {
+        inference_diagnostics.Recipient.NamedParameter(name: parameter.name.copy())
+      }
+      let resolved_param_type = zonk_type(store, program.interface_table, env.bounds, parameter.type)
+      deferred_results[index] = Some(
+        check_value_for_mode(
+          program,
+          env,
+          mut store,
+          mut tables,
+          mut queue,
+          mut state,
+          written: written_argument.value,
+          expected_mode: parameter.mode,
+          expected_type: resolved_param_type,
+          recipient,
+        ),
+      )
+    }
+  }
+  var checked_arguments: List[core.Argument] = List.with_capacity(written_arguments.length())
+  for entry in own deferred_results {
+    if own entry is Some(arg) {
+      mut checked_arguments.push(own arg)
+    }
   }
   (own checked_arguments, false)
 }
@@ -1789,8 +1828,28 @@ fn find_numeric_var_method_candidate(
     }
   }
   let Some((trait_def, method_def)) = selected else {
-    let default_type = numeric_types[0]
-    if find_inherent_method(program, default_type, method_text) is Some((method_id, owner_type, is_widened)) {
+    var inherent_matches: List[(types.Type, names.DefinitionId, types.Type, Bool)] = []
+    for candidate_type in numeric_types {
+      if find_inherent_method(program, candidate_type, method_text) is Some((method_id, owner_type, is_widened)) {
+        mut inherent_matches.push((candidate_type.copy(), method_id, own owner_type, is_widened))
+      }
+    }
+    let chosen_inherent: Option[(types.Type, names.DefinitionId, types.Type, Bool)] = if inherent_matches.length() == 1 {
+      Some(inherent_matches[0].copy())
+    } else if inherent_matches.length() > 1 {
+      var default_match: Option[(types.Type, names.DefinitionId, types.Type, Bool)] = None
+      for candidate_entry in inherent_matches {
+        let (cand_type, _, _, _) = candidate_entry
+        if cand_type == numeric_types[0] {
+          default_match = Some(candidate_entry.copy())
+          break
+        }
+      }
+      own default_match
+    } else {
+      None
+    }
+    if own chosen_inherent is Some((chosen_type, method_id, owner_type, is_widened)) {
       if in_spec && types.strip_wrappers(mut store.resolve_type_shallow(receiver_var)) is Variable(root)
         && root < store.type_slots.length()
         && store.type_slots[root].meta.defined_in_runtime
@@ -1810,7 +1869,7 @@ fn find_numeric_var_method_candidate(
         mut tables.diagnostics,
         origin: call_id,
         context: UnifyContext.Standard,
-        expected: default_type,
+        expected: chosen_type,
         actual: receiver_var,
         in_specification: in_spec,
       )
@@ -1934,6 +1993,30 @@ fn has_undetermined_trait_input(
   false
 }
 
+type NumericVarCopyProber(store: view TypeStore)
+
+impl types.TypeFolder for NumericVarCopyProber {
+  fn rebuild_type(mut self, type_value: own types.Type) -> types.Type {
+    match type_value {
+      Variable(id) if id < self.store.type_slots.length() => {
+        let root = self.store.find_type_root_readonly(id)
+        match self.store.type_slots[root].state {
+          Integer(..) => types.make_primitive(language.Primitive.Int64)
+          Float(_) => types.make_primitive(language.Primitive.Float64)
+          Resolved(inner) => inner.copy()
+          General => own type_value
+        }
+      }
+      _ => own type_value
+    }
+  }
+}
+
+fn replace_numeric_vars_for_copy_probe(store: TypeStore, value_type: types.Type) -> types.Type {
+  var prober = NumericVarCopyProber(store)
+  types.fold_type(mut prober, value_type)
+}
+
 internal fn check_method_call(
   program: ProgramView,
   env: elaborator.Scope,
@@ -1987,6 +2070,18 @@ internal fn check_method_call(
     }
     return make_hole_expression(mut tables, origin)
   }
+  if types.strip_wrappers(resolved_receiver) is Variable(var_id)
+    && var_id < store.type_slots.length()
+    && store.type_slots[var_id].state is General
+  {
+    mut store.poison_unsolved_in_type(resolved_receiver)
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.TypesUndetermined(origin: receiver_syntax.id))
+    for arg in written_arguments {
+      let checked_arg = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: arg.value, expected: Some(types.Type.Hole))
+      mut store.suppress_unsolved_in_type(checked_arg.expression_type)
+    }
+    return make_hole_expression(mut tables, origin)
+  }
   let method_text = method_name.syntax.text
   let inherent = find_inherent_method(program, resolved_receiver, method_text)
   let hidden_inherent: Option[MethodCandidate] = match inherent {
@@ -2018,7 +2113,7 @@ internal fn check_method_call(
           name: method_text,
           wants_receiver: true,
         )
-        if trait_lookup.copy_method is Some(_) || !trait_lookup.candidates.is_empty() {
+        if trait_lookup.copy_method is Some(_) || !trait_lookup.candidates.is_empty() || !trait_lookup.ambiguous_traits.is_empty() {
           mut tables.report(
             inference_diagnostics.InferenceDiagnostic.AmbiguousMethodCall(
               origin: method_name.id,
@@ -2060,8 +2155,75 @@ internal fn check_method_call(
             wants_receiver: true,
           )
           let trait_candidates = own trait_lookup.candidates
+          let ambiguous_traits = own trait_lookup.ambiguous_traits
+          let copy_for_numeric: Option[MethodCandidate.CopyMethod] = if trait_lookup.copy_method is None
+            && method_text == "copy"
+            && types.contains_unsolved(resolved_receiver)
+          {
+            let probe_subject = replace_numeric_vars_for_copy_probe(store, types.strip_wrappers(resolved_receiver))
+            if !types.contains_unsolved(probe_subject) {
+              let copyable_id = names.make_well_known_id(well_known.Item.Copyable)
+              let copy_ref = types.make_trait_reference(copyable_id, arguments: [])
+              if scoped_solution(program, env, mut tables.evidence_inputs, type_value: probe_subject, wanted: copy_ref, checks_conditions: true) is Some(Evidence(_) | BuiltIn) {
+                Some(MethodCandidate.CopyMethod(self_type: types.strip_wrappers(resolved_receiver).copy()))
+              } else {
+                None
+              }
+            } else {
+              None
+            }
+          } else {
+            None
+          }
           if own trait_lookup.copy_method is Some(copy_method) {
             Some(own copy_method)
+          } else if own copy_for_numeric is Some(copy_method) {
+            Some(own copy_method)
+          } else if trait_candidates.is_empty() && ambiguous_traits.length() == 1 {
+            let (ambig_trait, ambig_method, ambig_self) = ambiguous_traits[0].copy()
+            let can_infer_from_call = !has_undetermined_trait_input(
+              program.interface_table,
+              ambig_trait,
+              interface.read_signature(program.interface_table, ambig_method),
+            )
+            if can_infer_from_call {
+              let trait_interface = interface.read_trait_interface(program.interface_table, ambig_trait)
+              let (_, fresh_trait_args) = instantiate_generics(
+                mut store,
+                mut queue,
+                generics: trait_interface.trait_generics,
+                explicit_arguments: None,
+                origin: call_id,
+                of_type: None,
+                in_specification: in_spec,
+              )
+              let fresh_ref = types.make_trait_reference(ambig_trait, own fresh_trait_args)
+              mut queue.push_bound(
+                origin: call_id,
+                subject: ambig_self,
+                bound: fresh_ref,
+                of_type: None,
+                in_specification: in_spec,
+              )
+              Some(MethodCandidate.TraitMethod(trait_reference: own fresh_ref, method: ambig_method, self_type: own ambig_self))
+            } else {
+              mut tables.report(
+                inference_diagnostics.InferenceDiagnostic.Undetermined(
+                  origin: method_name.id,
+                  undetermined: inference_diagnostics.Undetermined.BindingType,
+                ),
+              )
+              None
+            }
+          } else if trait_candidates.length() + ambiguous_traits.length() > 1 && !ambiguous_traits.is_empty() {
+            mut tables.report(
+              inference_diagnostics.InferenceDiagnostic.AmbiguousMethodCall(
+                origin: method_name.id,
+                type_value: resolved_receiver.copy(),
+                name: method_text.copy(),
+              ),
+            )
+            None
           } else if trait_candidates.length() == 1 {
             let only = trait_candidates[0]
             if !(types.strip_wrappers(resolved_receiver) is GenericParameter(_))
