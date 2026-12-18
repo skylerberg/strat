@@ -1,5 +1,4 @@
 use standard_library.well_known
-use support.path
 use support.source
 use syntax
 use type_checker.front_diagnostics
@@ -12,41 +11,147 @@ type Conformance(
   impl_bounds: Bounds,
 )
 
-fn sort_generics_bounds(generics: List[types.Generic]) -> List[types.Generic] {
-  types.map_bounds(
-    fn(bounds) {
-      var sorted = bounds.copy()
-      mut sorted.sort()
-      sorted
-    },
-    generics,
-  )
+fn function_subtypes(sub: types.FunctionType, super: types.FunctionType) -> Bool {
+  if sub.parameters.length() != super.parameters.length() {
+    return false
+  }
+  for sub_param, super_param in sub.parameters.zip(super.parameters) {
+    if sub_param.mode != super_param.mode || !type_subtypes(super_param.type, sub_param.type) {
+      return false
+    }
+  }
+  type_subtypes(sub.return_type, super.return_type)
+    && types.is_capability_subset(smaller: sub.uses, larger: super.uses)
+    && find_use_beyond_value_condition(allowed: super.uses, written: sub.uses) is None
+    && types.costs_imply(provided: sub.costs, required: super.costs)
+    && types.modifies_imply(provided: sub.modifies, required: super.modifies)
+    && types.views_imply(provided: sub.views, required: super.views)
+    && (!sub.may_modify_captures || super.may_modify_captures)
 }
 
-fn parameters_agree(
+fn type_subtypes(sub: types.Type, super: types.Type) -> Bool {
+  if sub == super {
+    return true
+  }
+  match sub, super {
+    Function(sub_fn), Function(super_fn) => function_subtypes(sub_fn, super_fn)
+    View(sub_inner), View(super_inner) => type_subtypes(sub_inner, super_inner)
+    AnonymousTuple(sub_elements), AnonymousTuple(super_elements) if sub_elements.length() == super_elements.length() =>
+      sub_elements.zip(super_elements).all(fn(pair) {
+        let sub_element, super_element = pair
+        type_subtypes(sub_element, super_element)
+      })
+    _, _ => false
+  }
+}
+
+fn bound_implied_by_generics(
+  table: InterfaceTable,
+  assumed_bounds: Bounds,
+  parameter: names.GenericParameter,
+  wanted: types.TraitReference,
+) -> Bool
+  uses Panic
+{
+  let subject = types.Type.GenericParameter(parameter)
+  if decide_property_trait(table, assumed_bounds, wanted.trait_definition, subject) is Some(Holds) {
+    return true
+  }
+  !list_matching_bounds(table, assumed_bounds, type_value: subject, wanted).is_empty()
+}
+
+fn generics_refine(
+  table: InterfaceTable,
+  enclosing_bounds: Bounds,
+  expected: List[types.Generic],
+  written: List[types.Generic],
+) -> Bool
+  uses Panic, RunForever
+{
+  if expected.length() != written.length() {
+    return false
+  }
+  var closed_bounds: Option[Bounds] = None
+  for expected_generic, written_generic in expected.zip(written) {
+    if expected_generic.generic != written_generic.generic
+      || expected_generic.is_output != written_generic.is_output
+    {
+      return false
+    }
+    match expected_generic.kind, written_generic.kind {
+      ValueGeneric, ValueGeneric => {}
+      CapabilityGeneric(left_default), CapabilityGeneric(right_default) if left_default == right_default => {}
+      TypeGeneric(expected_bounds), TypeGeneric(written_bounds) => {
+        if written_bounds.is_empty() || written_bounds.all(fn(bound) { expected_bounds.contains(bound) }) {
+          continue
+        }
+        let assumed = match closed_bounds {
+          Some(existing) => existing.copy()
+          None => {
+            let computed = Bounds.close(table, expected).with_fallback(enclosing_bounds)
+            closed_bounds = Some(computed.copy())
+            own computed
+          }
+        }
+        for written_bound in written_bounds {
+          if !expected_bounds.contains(written_bound)
+            && !bound_implied_by_generics(table, assumed, written_generic.generic, written_bound)
+          {
+            return false
+          }
+        }
+      }
+      _, _ => return false
+    }
+  }
+  true
+}
+
+fn parameters_refine(
   expected: List[types.ParameterInfo],
   written: List[types.ParameterInfo],
   match_names: Bool,
+  allow_contravariant_inputs: Bool,
 ) -> Bool {
   expected.length() == written.length()
     && expected.zip(written).all(fn(pair) {
       let expected_param, written_param = pair
       (!match_names || expected_param.name == written_param.name)
         && expected_param.mode == written_param.mode
-        && expected_param.type == written_param.type
+        && if allow_contravariant_inputs {
+          type_subtypes(expected_param.type, written_param.type)
+        } else {
+          expected_param.type == written_param.type
+        }
     })
 }
 
-fn signatures_agree(
+fn signature_refines(
+  table: InterfaceTable,
+  enclosing_bounds: Bounds,
   expected: types.Signature,
   written: types.Signature,
   match_parameter_names: Bool,
-) -> Bool {
-  sort_generics_bounds(expected.generics) == sort_generics_bounds(written.generics)
+  allow_contravariant_inputs: Bool,
+) -> Bool
+  uses Panic, RunForever
+{
+  let generics_ok = if allow_contravariant_inputs {
+    generics_refine(table, enclosing_bounds, expected.generics, written.generics)
+  } else {
+    generics_refine(table, enclosing_bounds, expected.generics, written.generics)
+      && generics_refine(table, enclosing_bounds, expected: written.generics, written: expected.generics)
+  }
+  generics_ok
     && expected.receiver == written.receiver
-    && parameters_agree(expected.parameters, written.parameters, match_names: match_parameter_names)
-    && expected.output == written.output
-    && expected.is_proof_only == written.is_proof_only
+    && parameters_refine(
+      expected.parameters,
+      written.parameters,
+      match_names: match_parameter_names,
+      allow_contravariant_inputs,
+    )
+    && type_subtypes(written.output, expected.output)
+    && (expected.is_proof_only || !written.is_proof_only)
 }
 
 fn find_use_beyond_value_condition(
@@ -148,66 +253,130 @@ fn collect_impl_grant_requirements(
   }
 }
 
-internal fn lookup_forwarded_method(
+fn check_restated_impl_clauses(
   table: InterfaceTable,
-  declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
-  module_path: path.ModulePath,
-  list_definition: names.DefinitionId,
-  name: String,
-) -> names.Lookup[names.DefinitionId] {
-  let method = member_table.lookup_method(declaration_table, module_path, list_definition, name)
-  if method is Visible(definition) {
-    if find_declared_signature(table, definition) is Some(signature)
-      && signature.receiver is Some(receiver)
-      && receiver.mode is Read | Mut
-    {
-      return method
-    }
-    return names.Lookup.Absent
-  }
-  method
-}
-
-fn check_method_names(
-  inputs: mut EvidenceInputs,
-  table: InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  module_path: path.ModulePath,
-  implementation: Implementation,
+  conformance: Conformance,
+  origin: source.NodeId,
+  impl_interface: types.ImplInterface,
+  restated: types.RestatedMethod,
   diagnostics: mut List[interface_diagnostics.InterfaceDiagnostic],
-) {
-  let for_type = implementation.impl_interface.for_type
-  let Some(owner) = find_head(for_type) else {
+)
+  uses Panic, RunForever
+{
+  let Some(declared) = find_trait_restated_by(table, impl_interface.for_type, impl_interface.trait, restated) else {
     return
   }
-  let list_type = types.find_list_of_array(for_type)
-  for method in implementation.trait_interface.methods {
-    let name = method.method_name
-    if declaration_table.find_path(owner) is Some(receiver) {
-      mut inputs.lookups.insert(method_lookup_id(receiver, name))
-      mut inputs.lookups.insert(names.make_definition_id(path.ItemPath.MemberConstant(owner: own receiver, name: name.copy())))
+  let Some(Evidence(evidence)) = find_evidence(table, conformance.impl_bounds, impl_interface.for_type, wanted: declared) else {
+    return
+  }
+  let Some(restated_method_id) = member_table.find_method(impl_interface.trait.trait_definition, restated.restated_name) else {
+    return
+  }
+  let restated_sig = specialize_method_signature(
+    table,
+    impl_interface,
+    conformance.implementation.substitution,
+    read_method_signature(table, restated_method_id),
+  )
+  let actual_sig = match locate_method(table, evidence, restated.declared_method) {
+    Some(MethodOfImpl(impl_definition: super_impl, substitution: super_sub)) => {
+      let super_method = member_table.read_method_of_impl(super_impl, restated.declared_method)
+      types.substitute_signature(super_sub, read_signature(table, super_method))
     }
-    let forwarded_from = if member_table.lookup_method(declaration_table, module_path, owner, name) is Visible(_)
-      || names.lookup_member(declaration_table, module_path, member_table.find_member_constant(owner, name)) is Visible(_)
-    {
-      None
-    } else if list_type is Some(Declared(definition: list_definition, ..))
-      && lookup_forwarded_method(table, declaration_table, member_table, module_path, list_definition, name) is Visible(_)
-    {
-      list_type.copy()
-    } else {
-      continue
+    _ => {
+      let declared_trait = read_trait_interface(table, declared.trait_definition)
+      let declared_sub = types.make_trait_substitution(declared_trait.trait_generics, impl_interface.for_type, declared)
+      types.substitute_signature(declared_sub, read_method_signature(table, restated.declared_method))
     }
+  }
+  if !restated_sig.is_proof_only && actual_sig.is_proof_only {
     mut diagnostics.push(
-      interface_diagnostics.InterfaceDiagnostic.MethodNameClash(
-        for_type: for_type.copy(),
-        method_name: name.copy(),
-        forwarded_from: own forwarded_from,
-        trait_reference: implementation.impl_interface.trait.copy(),
+      interface_diagnostics.InterfaceDiagnostic.ImplSignatureMismatch(
+        origin,
+        name: restated.restated_name.copy(),
+        signature: own restated_sig,
+        trait_definition: impl_interface.trait.trait_definition,
       ),
     )
+    return
+  }
+  if !types.is_capability_subset(smaller: actual_sig.uses, larger: restated_sig.uses) {
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.UsesBeyondTrait(
+        origin,
+        name: restated.restated_name.copy(),
+        trait_definition: impl_interface.trait.trait_definition,
+      ),
+    )
+    return
+  }
+  if find_use_beyond_value_condition(allowed: restated_sig.uses, written: actual_sig.uses) is Some(used_capability) {
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.UseBeyondCondition(
+        origin,
+        name: restated.restated_name.copy(),
+        trait_definition: impl_interface.trait.trait_definition,
+        used_capability: used_capability,
+      ),
+    )
+    return
+  }
+  if !restated_sig.modifies.is_empty() && !types.modifies_imply(provided: actual_sig.modifies, required: restated_sig.modifies) {
+    let violating = match types.find_part_outside(actual_sig.modifies, required: restated_sig.modifies) {
+      Some(part) => part.copy()
+      None => restated_sig.modifies[0].copy()
+    }
+    let parameter = types.read_parameter_at(restated_sig.receiver, restated_sig.parameters, violating.position)
+    let field_names = list_field_path_names(table, parameter.type, violating.field_path)
+    mut diagnostics.push(
+      interface_diagnostics.InterfaceDiagnostic.ImplModifies(
+        origin,
+        name: restated.restated_name.copy(),
+        shown: front_diagnostics.show_modified_part(
+          root: parameter.name,
+          fields: field_names,
+          is_elements: violating.is_elements,
+        ),
+        trait_definition: impl_interface.trait.trait_definition,
+      ),
+    )
+  }
+  if restated_sig.views is Some(allowed_views) {
+    match actual_sig.views {
+      Some(actual_views) =>
+        if types.find_view_outside(actual_views, allowed: allowed_views) is Some(part) {
+          let parameter = types.read_parameter_at(restated_sig.receiver, restated_sig.parameters, part.position)
+          let field_names = list_field_path_names(table, parameter.type, part.field_path)
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.ImplViews(
+              origin,
+              name: restated.restated_name.copy(),
+              shown: front_diagnostics.show_viewed_part(
+                root: parameter.name,
+                fields: field_names,
+                carried_only: part.carried_only,
+              ),
+              trait_definition: impl_interface.trait.trait_definition,
+            ),
+          )
+        }
+      None => {
+        let parameter = types.read_parameter_at(restated_sig.receiver, restated_sig.parameters, position: 0)
+        mut diagnostics.push(
+          interface_diagnostics.InterfaceDiagnostic.ImplViews(
+            origin,
+            name: restated.restated_name.copy(),
+            shown: front_diagnostics.show_viewed_part(
+              root: parameter.name,
+              fields: [],
+              carried_only: false,
+            ),
+            trait_definition: impl_interface.trait.trait_definition,
+          ),
+        )
+      }
+    }
   }
 }
 
@@ -215,10 +384,8 @@ fn check_impl(
   lookup: LookupScope,
   evidence_inputs: mut EvidenceInputs,
   table: InterfaceTable,
-  declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   bounds: Bounds,
-  module_path: path.ModulePath,
   impl_definition: names.DefinitionId,
   impl_interface: types.ImplInterface,
   trait_definition: syntax.Node[syntax.PathType],
@@ -250,9 +417,6 @@ fn check_impl(
     return
   }
   let trait_interface = conformance.implementation.trait_interface
-  if !trait_interface.is_capability {
-    check_method_names(mut evidence_inputs, table, declaration_table, member_table, module_path, conformance.implementation, mut diagnostics)
-  }
   let obligations = list_obligations(
     table,
     bounds,
@@ -317,21 +481,7 @@ fn check_impl(
     }
   }
   for restated in trait_interface.restated {
-    if find_trait_restated_by(table, impl_interface.for_type, impl_interface.trait, restated) is Some(declared) {
-      match find_evidence(table, conformance.impl_bounds, impl_interface.for_type, wanted: declared) {
-        Some(Evidence(Impl(impl: impl_definition, ..))) if declaration_table.read_declaration(impl_definition).module_path == module_path => {}
-        Some(_) => mut diagnostics.push(
-          interface_diagnostics.InterfaceDiagnostic.RestatedApartFromMethod(
-            origin,
-            trait_definition: impl_interface.trait.trait_definition,
-            declared: own declared,
-            name: restated.restated_name.copy(),
-            for_type: impl_interface.for_type.copy(),
-          ),
-        )
-        None => {}
-      }
-    }
+    check_restated_impl_clauses(table, member_table, conformance, origin, impl_interface, restated, mut diagnostics)
   }
 }
 
@@ -395,7 +545,14 @@ fn check_impl_method(
   let implemented = ImplementedMethod(implementation: implementation.copy(), declared: own declared)
   let expected = make_expected_signature(table, implemented, Some(written.copy()))
   let normalized_written = normalize_signature(table, bounds, written)
-  if !signatures_agree(expected, normalized_written, match_parameter_names: false) {
+  if !signature_refines(
+    table,
+    enclosing_bounds: bounds,
+    expected,
+    written: normalized_written,
+    match_parameter_names: false,
+    allow_contravariant_inputs: true,
+  ) {
     mut diagnostics.push(
       interface_diagnostics.InterfaceDiagnostic.ImplSignatureMismatch(
         origin: name.id,

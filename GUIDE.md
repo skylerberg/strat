@@ -1640,8 +1640,8 @@ test "generics" {
 - **Method lookup:** dot calls search the type's own methods, traits
   implemented in the target type's own module, prelude traits, traits in the
   current module, and traits in modules imported with `use` (along with their
-  supertraits). Disambiguate colliding names with the trait
-  (`Ordered.compare(first, second)`).
+  supertraits). Disambiguate colliding names with the type
+  (`Point.equal(first, second)`) or trait (`Ordered.compare(first, second)`).
 - **Generic evidence.** A generic application uses the same trait scope as
   a dot call. A type parameter can also supply evidence through its declared
   bounds. When an implementation requires further bounds, the compiler
@@ -2125,10 +2125,11 @@ Plain `fn` declarations, `let` constants, and `type` fields cannot mention
 proof-only types, and runtime code cannot call a `proof fn` or use one as a
 value (`error[types.proof_only]`).
 
-A `proof fn` may also be a method on a type, a trait, or an `impl`. A trait
-method and its `impl` method must agree on `proof fn`: `core.Model.model` and
-`Encode.encoding` are `proof fn` methods, so their implementations are declared
-with `proof fn`.
+A `proof fn` may also be a method on a type, a trait, or an `impl`. A pure
+runtime `fn` may implement a trait's `proof fn` when its signature uses no
+proof-only types; a `proof fn` cannot implement a runtime trait method.
+`core.Model.model` and `Encode.encoding` return proof-only types, so their
+implementations are declared with `proof fn`.
 
 ```strat
 use standard.core
