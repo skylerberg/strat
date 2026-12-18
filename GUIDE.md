@@ -557,9 +557,10 @@ hand. `with` adjusts that value: `Config.default() with (verbose: true)`.
 A *tuple type* (`tuple type`) fixes the order of its fields. It constructs
 like a call: it takes every field in declaration order, and a label is
 optional and must name the field at its position. It destructures positionally
-without parentheses after `let`, `var`, or `for`. A binding named after
-another field at the wrong position (`let end, start = span`) is a compile
-error. Map entries, `enumerate`, and `zip` yield tuple types.
+with or without parentheses, or by name when fields are labeled or `..` is
+present. A positional binding named after another field at the wrong position
+(`let end, start = span` or `let (end, start) = span`) is a compile error. Map
+entries, `enumerate`, and `zip` yield tuple types.
 
 ### Type invariants
 
@@ -801,7 +802,7 @@ test "sum types and Option" {
 | `400..=499` | Inclusive integer or character range |
 | `301 \| 302` | Either pattern (both branches must bind the same names) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
-| `(x, y)` / `low, high` | Record fields by name / tuple type fields by position |
+| `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
 | `pattern if cond` | Pattern when guard holds |
 
