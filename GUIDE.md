@@ -952,7 +952,7 @@ A loop terminates when its measure strictly decreases on each iteration:
 | `for` loop over a range or collection | Remaining elements |
 | `for` loop over a finite `core.Cursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
-| Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
+| Loop with `decreases m, n` | Non-negative integers or inductive values `m, n`, compared lexicographically |
 | Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
 
 The prover checks recursion by size-change termination. At each recursive
@@ -967,7 +967,7 @@ sizes. Otherwise the prover infers sizes from the parameters.
 
 | Function | Sizes | Example |
 |---|---|---|
-| With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
+| With `decreases m, n` | Each declared measure, a non-negative integer or inductive value | `decreases nesting_limit - depth` |
 | With `decreases m unless RunForever in E` | The measure when `E` excludes `RunForever` | `decreases source.remaining() unless RunForever in Exhaust` |
 | Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
 | Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
@@ -2278,11 +2278,12 @@ test "cost bounds" uses Panic {
 - **`proof { ... }`**: erased block inside a function containing theorem calls,
   statically proven `assert`s, and mutations to `proof` bindings and `proof`
   fields.
-- **`proof let` / `proof var`**: erased local bindings inside a function body
-  whose initializer runs in specification context (may hold proof-only types
-  such as `Integer` or `Sequence[T]`, cannot use capabilities, and never moves
-  runtime values). Subsequent `proof` blocks and loop invariants in the same
-  scope can read them. Runtime code cannot.
+- **`proof let` / `proof var`**: erased bindings whose initializer runs in
+  specification context (may hold proof-only types such as `Integer` or
+  `Sequence[T]`, cannot use capabilities, and never moves runtime values).
+  Top-level `proof let` defines a specification constant; local `proof let` and
+  `proof var` are readable by subsequent `proof` blocks and loop invariants in
+  the same scope. Runtime code cannot read them.
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
