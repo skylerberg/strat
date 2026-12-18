@@ -951,7 +951,7 @@ A loop terminates when its measure strictly decreases on each iteration:
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
 | `for` loop over a finite `core.Cursor` | `remaining()` |
-| `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
+| `while` loop starting with `<`, `<=`, `>`, `>=`, or `!=` | Distance between the two sides |
 | Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
 | Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
 
