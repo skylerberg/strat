@@ -4,6 +4,7 @@ use support.language
 use support.source
 use syntax
 use type_checker.core
+use type_checker.core_walk
 use type_checker.elaborator
 use type_checker.inference_diagnostics
 use type_checker.interface
@@ -235,54 +236,53 @@ internal fn check_arm_body(
   }
 }
 
-fn block_has_break(block: core.Block) -> Bool {
-  for stmt in block.statements {
-    if statement_has_break(stmt) {
-      return true
+type BreakDetector(has_break: Bool)
+
+impl core_walk.Visitor[{RunForever}] for BreakDetector {
+  fn visit_expression(mut self, expression: core.Expression)
+    uses RunForever
+  {
+    match expression.kind {
+      Break => self.has_break = true
+      Lambda(..) => {}
+      _ => core_walk.walk_expression_children(mut self, expression)
     }
   }
-  match block.value {
-    Some(expr) => expression_has_break(expr)
-    None => false
-  }
-}
 
-fn statement_has_break(stmt: core.Statement) -> Bool {
-  match stmt.kind {
-    Let(value, else_branch, ..) => {
-      let val_break = match value {
-        Value(expr) => expression_has_break(expr)
-        Place(_) => false
-      }
-      val_break || match else_branch {
-        Some(block) => block_has_break(block)
-        None => false
-      }
-    }
-    Evaluate(expr) | Assign(value: expr, ..) => expression_has_break(expr)
-    Concurrent(branches) => branches.any(fn(branch) { statement_has_break(branch) })
-    For(..) | While(..) | Proof(_) | Assert(..) => false
-  }
-}
-
-fn expression_has_break(expr: core.Expression) -> Bool {
-  match expr.kind {
-    Break => true
-    Block(block) => block_has_break(block)
-    If(condition, then_branch, else_branch) =>
-      expression_has_break(condition)
-        || block_has_break(then_branch)
-        || match else_branch {
-          Some(block) => block_has_break(block)
-          None => false
+  fn visit_statement(mut self, statement: core.Statement)
+    uses RunForever
+  {
+    match statement.kind {
+      For(iteration, ..) => match iteration {
+        IntegerRange(start, stop, ..) => {
+          core_walk.walk_expression_shallow(mut self, start)
+          core_walk.walk_expression_shallow(mut self, stop)
         }
-    Match(arms, ..) => arms.any(fn(arm) { block_has_break(arm.body) })
-    Provide(body, ..) => block_has_break(body)
-    _ => false
+        Elements(elements) => {
+          core_walk.walk_expression_shallow(mut self, elements.count)
+          core_walk.walk_operand_shallow(mut self, core.Operand.Place(elements.collection.copy()))
+        }
+        Cursor(cursor, ..) =>
+          core_walk.walk_operand_shallow(mut self, core.Operand.Place(cursor.copy()))
+      }
+      While(..) | Proof(_) | Assert(..) => {}
+      Let(..) | Evaluate(_) | Assign(..) | Concurrent(_) =>
+        core_walk.walk_statement_children(mut self, statement)
+    }
   }
 }
 
-fn block_diverges(block: core.Block) -> Bool {
+fn block_has_break(block: core.Block) -> Bool
+  uses RunForever
+{
+  var detector = BreakDetector(has_break: false)
+  core_walk.walk_block_shallow(mut detector, block)
+  detector.has_break
+}
+
+fn block_diverges(block: core.Block) -> Bool
+  uses RunForever
+{
   match block.value {
     Some(expr) => expr.expression_type is Never
     None => match block.statements.last() {
@@ -292,7 +292,9 @@ fn block_diverges(block: core.Block) -> Bool {
   }
 }
 
-fn statement_diverges(stmt: core.Statement) -> Bool {
+fn statement_diverges(stmt: core.Statement) -> Bool
+  uses RunForever
+{
   match stmt.kind {
     Evaluate(expr) => expr.expression_type is Never || (expr.kind is Block(block) && block_diverges(block))
     Let(value: Value(expr), ..) => expr.expression_type is Never
@@ -645,10 +647,10 @@ fn check_assignment_statement(
   let (written_mode, clean_target) = strip_mode_expression(env.resolved, target)
   if written_mode is Some((mode, mode_id)) {
     if !is_syntax_place(program, env, clean_target) {
-      mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAPlace(origin: mode_id))
+      let evidence = mut tables.report_witness(inference_diagnostics.InferenceDiagnostic.NotAPlace(origin: mode_id))
       let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: clean_target, expected: None)
       let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: value, expected: None)
-      return core.StatementKind.Evaluate(expression: make_hole_expression(mut tables, origin))
+      return core.StatementKind.Evaluate(expression: make_hole_expression(mut tables, origin, evidence))
     }
     mut tables.report(
       inference_diagnostics.InferenceDiagnostic.ModeOnAssignmentTarget(
@@ -667,10 +669,15 @@ fn check_assignment_statement(
   {
     let checked_base = check_mutable_place_expression(program, env, mut store, mut tables, mut queue, mut state, written: base, mutation: inference_diagnostics.Mutation.Assignment)
     let resolved_base = mut store.resolve_type_shallow(checked_base.expression_type)
+    if resolved_base is Never {
+      let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: index_expr, expected: None)
+      let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: value, expected: None)
+      return core.StatementKind.Evaluate(expression: own checked_base)
+    }
     if resolved_base is Hole {
       let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: index_expr, expected: None)
       let _ = check_expression(program, env, mut store, mut tables, mut queue, mut state, written: value, expected: None)
-      return core.StatementKind.Evaluate(expression: make_hole_expression(mut tables, origin))
+      return core.StatementKind.Evaluate(expression: make_hole_expression(mut tables, origin, DiagnosticIssued.from_hole(resolved_base)))
     }
     let base_type = unwrap_to_non_refinement(program.interface_table, types.strip_wrappers(resolved_base))
     if !types.is_well_known(well_known.Item.List, base_type) && !(base_type is Array(..) | Storage(_) | Hole | Never | Variable(_)) {
@@ -885,6 +892,36 @@ fn check_for_statement(
           type_value: store.show_type(iter_type),
         ),
       )
+    }
+    if unwrapped_iter is Never {
+      let never_elem_type = match annotation {
+        Some(type_expr) => env.body.annotation(type_expr).copy()
+        None => types.Type.Never
+      }
+      let _ = check_pattern(
+        program,
+        env,
+        mut store,
+        mut tables,
+        mut queue,
+        mut state,
+        written: pattern,
+        expected_type: never_elem_type,
+        context: PatternContext(
+          mode: language.Mode.Own,
+          is_var: false,
+          is_proof: false,
+          is_parameter: false,
+          view_origin: None,
+          in_specification: in_spec,
+        ),
+      )
+      mut state.clear_mutable_refinements()
+      mut state.loops.push(LoopFrame(visited_type: Some(types.Type.sequence(types.Type.Never)), is_concurrent: loop_mode is Concurrent))
+      let _ = check_loop_clauses(program, env, mut store, mut tables, mut queue, mut state, clauses)
+      let _, _ = check_block(program, env, mut store, mut tables, mut queue, mut state, block: body, expected: Some(types.unit_type()))
+      let _ = mut state.loops.pop()
+      return core.StatementKind.Evaluate(expression: own checked_iter)
     }
     let prefer_owned_cursor = written_mode is None && !is_syntax_place(program, env, inner_iterable) && !is_viewed_iter && !is_borrowed_place_expression(state, checked_iter)
     let try_owned_cursor = if prefer_owned_cursor {
@@ -1197,7 +1234,7 @@ fn check_while_statement(
   let clauses = while_statement.clauses
   let body = while_statement.body
   if state.context.is_specification() {
-    mut tables.report(
+    let evidence = mut tables.report_witness(
       inference_diagnostics.InferenceDiagnostic.RunsInFormula(
         origin: statement_id,
         construct: inference_diagnostics.FormulaConstruct.WhileStatement,
@@ -1205,7 +1242,7 @@ fn check_while_statement(
     )
     let _ = check_condition_expression(program, env, mut store, mut tables, mut queue, mut state, written: condition)
     let _ = check_block(program, env, mut store, mut tables, mut queue, mut state, block: body, expected: Some(types.unit_type()))
-    return core.StatementKind.Evaluate(expression: make_hole_expression(mut tables, core.Origin.Written(node_id: statement_id)))
+    return core.StatementKind.Evaluate(expression: make_hole_expression(mut tables, core.Origin.Written(node_id: statement_id), evidence))
   }
   mut state.clear_mutable_refinements()
   let cond_checkpoint = state.refinements.mark()
