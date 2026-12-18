@@ -2299,8 +2299,8 @@ test "cost bounds" uses Panic {
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
   `Ordered`, `Serialize`, and `Encodable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
-- **`assert cond by bit_vector`**: proves bitwise integer/boolean identities
-  with Z3's bit-vector theory (include any needed surrounding hypotheses).
+- **`assert cond by bit_vector`**: proves bitwise integer and boolean assertions
+  with Z3's bit-vector theory, using the assumptions from the surrounding path.
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
   expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
