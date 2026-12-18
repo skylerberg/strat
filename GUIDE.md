@@ -1592,9 +1592,12 @@ test "maps, sets, and deque" uses Panic {
 Type parameters go in brackets with optional trait bounds (`[Element: Ordered + Copyable]`).
 The compiler infers type arguments at call sites or accepts explicit brackets
 (`List[String].with_capacity(8)`). Generic code is monomorphized per
-instantiation. Lowercase parameters (`[count: UInt64]`) are compile-time
-`UInt64` value parameters usable in both bodies and contracts. Generic types
-attach conditional method bounds directly on methods (`Pair[Value: Ordered].larger`):
+instantiation. Lowercase parameters (`[count: UInt64]`, `[shift: Int64]`,
+`[enabled: Bool]`) are compile-time integer or `Bool` value parameters usable
+in both bodies and contracts. Methods and `impl`s on a generic type imply the
+type's declared bounds on matching type parameters, and may attach extra
+conditional bounds (`Pair[Value: Ordered].larger`) or specialize concrete
+type arguments (`impl Summary for Pair[Article]`):
 
 ```strat
 fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
