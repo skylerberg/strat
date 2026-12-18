@@ -66,7 +66,7 @@ def run(command: list[str]) -> str:
 
 
 def is_test_code(path: str) -> bool:
-    return path.startswith("strat/probes/") or path.endswith(".tests.strat")
+    return path.startswith("probes/") or path.endswith(".tests.strat")
 
 
 def find_part(path: str) -> str:
@@ -74,6 +74,8 @@ def find_part(path: str) -> str:
         return "Documents"
     if path.startswith("standard/"):
         return "Standard library tests" if is_test_code(path) else "Standard library source"
+    if path.startswith("probes/"):
+        return "Compiler tests"
     if path.startswith("strat/"):
         return "Compiler tests" if is_test_code(path) else "Compiler source"
     return "Other"
