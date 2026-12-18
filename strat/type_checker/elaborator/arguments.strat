@@ -1,0 +1,172 @@
+use support.number_literal
+use support.source
+use syntax
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+internal type GenericOwner =
+  | Function
+  | Type(definition: names.DefinitionId)
+  | Trait(definition: names.DefinitionId)
+
+internal type ArgumentScope(
+  table: view interface.InterfaceTable,
+  members: view names.MemberTable,
+  resolved: view resolve.Resolved,
+  self_type: view Option[types.Type],
+  body: view Body,
+)
+
+fn GenericOwner.arity_error(self, origin: source.NodeId, expected: UInt64, supplied: UInt64) -> inference_diagnostics.InferenceDiagnostic {
+  match self {
+    Function => inference_diagnostics.InferenceDiagnostic.TypeArgumentCount(origin, expected, supplied)
+    Type(definition) => inference_diagnostics.InferenceDiagnostic.TypeArity(origin, type_definition: definition, expected, supplied)
+    Trait(definition) => inference_diagnostics.InferenceDiagnostic.TraitArity(
+      origin,
+      trait_reference: types.make_trait_reference(definition, []),
+      expected,
+      supplied,
+    )
+  }
+}
+
+fn ArgumentScope.count(self, expression: syntax.Node[syntax.Expression]) -> Option[Result[types.Value, interface_diagnostics.CountError]]
+  uses Panic
+{
+  match expression.syntax {
+    Integer(written) => Some(Ok(types.Value.Known(number_literal.integer_value(written))))
+    Parenthesized(inner) => self.count(inner)
+    ValueName(name) | ItemReference(name, ..) => resolve_count(self.table, self.resolved, name)
+    Member(base, name) => {
+      let head = resolve.find_head(self.resolved, base)?
+      let Definition(kind: Type, definition) = head.target else { return None }
+      let constant = self.members.find_member_constant(owner: definition, name: name.syntax.text)?
+      Some(evaluate_count(self.table, constant))
+    }
+    _ => None
+  }
+}
+
+fn ArgumentScope.argument_type(
+  self,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  expression: syntax.Node[syntax.Expression],
+) -> Option[types.Type]
+  uses Panic
+{
+  match expression.syntax {
+    SelfTypeValue => self.self_type.copy()
+    Parenthesized(inner) => self.argument_type(mut diagnostics, inner)
+    Tuple(elements) => {
+      var elaborated: List[types.Type] = List.with_capacity(elements.length())
+      for element in elements {
+        mut elaborated.push(self.argument_type(mut diagnostics, element)?)
+      }
+      Some(types.Type.AnonymousTuple(elements: own elaborated))
+    }
+    TypeName(name) | TypeItemReference(name, ..) | ValueName(name) | ItemReference(name, ..)
+    | Member(name, ..) | TypeMember(name, ..) => match self.resolved.find_target(name) {
+      Some(TypeParameter(parameter)) => Some(types.Type.GenericParameter(parameter))
+      Some(Definition(kind: Type, definition)) => {
+        if names.find_builtin_type(definition) is Some(builtin) && !names.list_builtin_generics(builtin).is_empty() {
+          return None
+        }
+        Some(apply_type(definition, []))
+      }
+      _ => None
+    }
+    Bracket(base, items) => {
+      let head = resolve.find_head(self.resolved, base)?
+      let Definition(kind: Type, definition) = head.target else { return None }
+      let inputs = match names.find_builtin_type(definition) {
+        Some(builtin) => names.list_builtin_generics(builtin).map(fn(parameter) { parameter.kind })
+        None => input_kinds(interface.find_type_interface(self.table, definition)?.type_generics)
+      }
+      let arguments = self.elaborate_inputs(
+        mut diagnostics,
+        origin: expression.id,
+        inputs,
+        items,
+        owner: GenericOwner.Type(definition),
+      )?
+      Some(apply_type(definition, own arguments))
+    }
+    _ => None
+  }
+}
+
+fn input_kinds(generics: List[types.Generic]) -> List[names.GenericKind] {
+  generics.filter_map(fn(generic) {
+    if generic.is_output {
+      None
+    } else {
+      match generic.kind {
+        TypeGeneric(_) => Some(names.GenericKind.TypeKind)
+        ValueGeneric => Some(names.GenericKind.ValueKind)
+        CapabilityGeneric(_) => Some(names.GenericKind.CapabilityKind)
+      }
+    }
+  })
+}
+
+internal fn ArgumentScope.elaborate_arguments(
+  self,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  generics: List[types.Generic],
+  items: List[syntax.BracketItem],
+  owner: GenericOwner,
+) -> Option[List[types.Argument]]
+  uses Panic
+{
+  self.elaborate_inputs(mut diagnostics, origin, inputs: input_kinds(generics), items, owner)
+}
+
+fn ArgumentScope.elaborate_inputs(
+  self,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  inputs: List[names.GenericKind],
+  items: List[syntax.BracketItem],
+  owner: GenericOwner,
+) -> Option[List[types.Argument]]
+  uses Panic
+{
+  if items.length() != inputs.length() {
+    mut diagnostics.push(owner.arity_error(origin, expected: inputs.length(), supplied: items.length()))
+    return None
+  }
+  var arguments: List[types.Argument] = List.with_capacity(items.length())
+  for kind, item in inputs.zip(items) {
+    match kind, item {
+      TypeKind, ItemType(annotation) =>
+        mut arguments.push(types.Argument.Type(value: self.body.annotation(annotation).copy()))
+      TypeKind, Item(expression) => {
+        if self.argument_type(mut diagnostics, expression) is Some(argument) {
+          mut arguments.push(types.Argument.Type(value: own argument))
+        } else if self.count(expression) is Some(Ok(_)) {
+          mut diagnostics.push(inference_diagnostics.InferenceDiagnostic.ValueForTypeArgument(origin: expression.id))
+        } else {
+          mut diagnostics.push(inference_diagnostics.InferenceDiagnostic.NotATypeArgument(origin: expression.id))
+        }
+      }
+      ValueKind, Item(expression) => match self.count(expression) {
+        Some(Ok(value)) => mut arguments.push(types.Argument.Value(own value))
+        Some(Err(error)) => mut diagnostics.push(
+          inference_diagnostics.InferenceDiagnostic.Interface(
+            interface_diagnostic: interface_diagnostics.InterfaceDiagnostic.CountFailure(origin: expression.id, error),
+          ),
+        )
+        None => mut diagnostics.push(inference_diagnostics.InferenceDiagnostic.NotATypeArgument(origin: expression.id))
+      }
+      ValueKind, ItemType(annotation) =>
+        mut diagnostics.push(inference_diagnostics.InferenceDiagnostic.TypeForValueArgument(origin: annotation.id))
+      CapabilityKind | OutputBinderKind, _ => Panic.crash("an output parameter cannot take an explicit argument")
+    }
+  }
+  if arguments.length() == items.length() { Some(own arguments) } else { None }
+}
