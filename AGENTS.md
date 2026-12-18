@@ -157,8 +157,8 @@ the tools.
   such as `codegen_database.tests.strat`.
 - **A check of a package checks its dependencies' test files.**
   `strat check -C strat/driver` checks the tests of every
-  package that the driver reaches, but not those of `probes`, which no
-  package depends on.
+  package that the driver reaches, but not those of `probes/`, which is a
+  separate project.
 - **A fix of a known regression adds its test.** `strat/REGRESSIONS.md`
   lists the claims of the retired OCaml compiler's tests that the compiler
   does not meet. A fix adds a test of the claim and removes its entry.
@@ -196,7 +196,7 @@ standard library that CI gives it:
    the tests of those modules. The compiler proves the standard library only
    as a whole, so CI proves it.
 2. For a change under `strat/`, `strat test` of each package that the change
-   edits, other than `probes`, with the release's standard library:
+   edits, with the release's standard library:
    `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
    for a change in the lexer. `strat test` checks and proves the package,
    then builds and runs its tests.
@@ -222,7 +222,7 @@ Then push. If CI reports a failure, fix it and push again.
   `text` block. A page of the site shows code that the compiler rejects in a
   ```` ``` {.strat .rejected} ```` block, which pandoc highlights and
   strat-doctest skips, beside the diagnostic that `strat check` reports.
-- Do not run the tests of `strat/probes` unless the user asks
+- Do not run the tests of `probes/` unless the user asks
   for them, even for a change that edits them. At present they take too
   long to run on the development machine.
 - CI runs on Linux only. Run a changed sequence of system calls in a loop
