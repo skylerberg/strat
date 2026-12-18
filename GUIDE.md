@@ -1648,8 +1648,8 @@ test "generics" {
 - **Method lookup:** dot calls search the type's own methods, traits
   implemented in the target type's own module, prelude traits, traits in the
   current module, and traits in modules imported with `use` (along with their
-  supertraits). Disambiguate colliding names with the trait
-  (`Ordered.compare(first, second)`).
+  supertraits). Disambiguate colliding names with the type
+  (`Point.equal(first, second)`) or trait (`Ordered.compare(first, second)`).
 - **Generic evidence.** A generic application uses the same trait scope as
   a dot call. A type parameter can also supply evidence through its declared
   bounds. When an implementation requires further bounds, the compiler
