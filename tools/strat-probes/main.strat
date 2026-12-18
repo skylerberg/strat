@@ -1,0 +1,189 @@
+use standard.arguments
+use standard.environment
+use standard.files
+
+type CliOptions(
+  root: String,
+  share: Option[Share],
+  workers: Option[UInt64],
+  name_filter: Option[String],
+  time_limit_ms: UInt64,
+  is_json: Bool,
+  written_paths: List[String],
+)
+  derives Equal
+
+fn build_cli_parser() -> arguments.Parser {
+  arguments.Parser.new(
+    name: "strat-probes",
+    about: "Check, prove, and run Strat whole-program probes.",
+  )
+    .with_option(arguments.OptionSpec.new(name: "root", help: "Root directory of the probe suite (default: probes)."))
+    .with_option(arguments.OptionSpec.new(name: "share", help: "Run slice INDEX/TOTAL of selected probes."))
+    .with_option(arguments.OptionSpec.new(name: "workers", help: "Number of parallel worker tasks."))
+    .with_option(arguments.OptionSpec.new(name: "match", help: "Run only probes whose name contains this text."))
+    .with_option(arguments.OptionSpec.new(name: "time-limit", help: "Per-probe test execution limit in seconds (default: 600)."))
+    .flag(name: "json", help: "Write one JSON report to standard output.")
+    .rest(name: "paths", help: "Optional probe files or directories to run.")
+}
+
+fn read_optional_string(parsed: arguments.Parsed, name: String) -> Option[String] {
+  parsed.value(name).map(fn(value) { value.copy() })
+}
+
+fn parse_optional_positive_u64(parsed: arguments.Parsed, name: String) -> Result[Option[UInt64], String] {
+  match read_optional_string(parsed, name) {
+    None => Ok(None)
+    Some(text) => match UInt64.parse(text) {
+      Ok(value) if value > 0 => Ok(Some(value))
+      Ok(_) => Err("`--${name}` requires a positive integer")
+      Err(_) => Err("invalid `--${name}` value `${text}`; expected a positive integer")
+    }
+  }
+}
+
+fn parse_cli(cli_arguments: List[String]) -> Result[CliOptions, ExitCode]
+  uses Console
+{
+  let parser = build_cli_parser()
+  var user_arguments: List[String] = []
+  var index: UInt64 = 1
+  while index < cli_arguments.length()
+    invariant index >= 1
+    decreases cli_arguments.length() - index
+  {
+    mut user_arguments.push(cli_arguments[index].copy())
+    index += 1
+  }
+  let parsed = match parser.parse(user_arguments) {
+    Ok(value) => own value
+    Err(HelpRequested) => {
+      Console.print(parser.help())
+      return Err(ExitCode.success)
+    }
+    Err(error) => {
+      Console.print_error("error: ${error}\n")
+      Console.print_error("${parser.usage()}\n")
+      return Err(ExitCode(2))
+    }
+  }
+  let root = read_optional_string(parsed, name: "root").unwrap_or("probes".copy())
+  let share = match read_optional_string(parsed, name: "share") {
+    None => None
+    Some(written) => match parse_share(written) {
+      Ok(parsed_share) => Some(parsed_share)
+      Err(message) => {
+        Console.print_error("error: ${message}\n")
+        return Err(ExitCode(2))
+      }
+    }
+  }
+  let workers = match parse_optional_positive_u64(parsed, name: "workers") {
+    Ok(value) => value
+    Err(message) => {
+      Console.print_error("error: ${message}\n")
+      return Err(ExitCode(2))
+    }
+  }
+  let time_limit_seconds = match parse_optional_positive_u64(parsed, name: "time-limit") {
+    Ok(Some(value)) => value
+    Ok(None) => 600
+    Err(message) => {
+      Console.print_error("error: ${message}\n")
+      return Err(ExitCode(2))
+    }
+  }
+  let time_limit_ms = match time_limit_seconds.checked_multiply(1000) {
+    Some(milliseconds) => milliseconds
+    None => {
+      Console.print_error("error: `--time-limit` is too large\n")
+      return Err(ExitCode(2))
+    }
+  }
+  Ok(CliOptions(
+    own root,
+    share,
+    workers,
+    name_filter: read_optional_string(parsed, name: "match"),
+    time_limit_ms,
+    is_json: parsed.flag("json"),
+    written_paths: parsed.values("paths").copy(),
+  ))
+}
+
+fn place_path(working_directory: files.Path, written: String) -> files.Path {
+  let candidate = files.Path.new(written)
+  if candidate.is_absolute() {
+    candidate
+  } else {
+    working_directory.join(written)
+  }
+}
+
+fn report_results(results: List[ProbeResult], is_json: Bool) -> ExitCode
+  uses Console
+{
+  if is_json {
+    Console.print_line(render_results_json(results))
+    let has_failure = results.any(fn(result) { !(result.outcome is Passed) })
+    return if has_failure { ExitCode.failure } else { ExitCode.success }
+  }
+  var passed_count: UInt64 = 0
+  var failed_count: UInt64 = 0
+  for result in results
+    invariant passed_count <= visited.length()
+    invariant failed_count <= visited.length()
+  {
+    match result.outcome {
+      Passed => passed_count += 1
+      Failed(message) => {
+        failed_count += 1
+        Console.print_error("FAIL ${result.name}\n")
+        for line in message.lines() {
+          Console.print_error("  ${line}\n")
+        }
+      }
+    }
+  }
+  Console.print_line("${passed_count} passed, ${failed_count} failed")
+  if failed_count == 0 { ExitCode.success } else { ExitCode.failure }
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  let options = match parse_cli(arguments) {
+    Ok(parsed) => own parsed
+    Err(code) => return code
+  }
+  let working_directory = match Environment.current_directory() {
+    Ok(directory) => own directory
+    Err(error) => {
+      Console.print_error("error: could not determine working directory: ${error}\n")
+      return ExitCode(2)
+    }
+  }
+  let root = place_path(working_directory, options.root)
+  var selected_paths: List[files.Path] = []
+  for written in options.written_paths {
+    mut selected_paths.push(place_path(working_directory, written))
+  }
+  let discovered = match discover_probes(root, selected_paths) {
+    Ok(probes) => own probes
+    Err(errors) => {
+      for error in errors {
+        Console.print_error("error: ${error.path}: ${error.message}\n")
+      }
+      return ExitCode(2)
+    }
+  }
+  let selected = select_probes(discovered, options.name_filter, options.share)
+  let results = match run_all_probes(selected, options.workers, options.time_limit_ms) {
+    Ok(completed) => own completed
+    Err(message) => {
+      Console.print_error("error: ${message}\n")
+      return ExitCode(2)
+    }
+  }
+  report_results(results, options.is_json)
+}

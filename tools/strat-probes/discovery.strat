@@ -1,0 +1,318 @@
+use packages.project
+use standard.files
+use support.diagnostic
+
+type ProbeMode =
+  | Check
+  | Run
+  derives Equal
+
+type ProbeSource =
+  | SingleFile(path: files.Path)
+  | ProjectDirectory(directory: files.Path)
+  derives Equal
+
+type ProbeCase(
+  name: String,
+  mode: ProbeMode,
+  expected_codes: List[diagnostic.Code],
+  source: ProbeSource,
+)
+  derives Equal
+
+type DiscoveryError(path: files.Path, message: String)
+  derives Equal
+
+type Share(index: UInt64, total: UInt64)
+  derives Equal
+
+fn is_valid_test_name_character(character: Character) -> Bool {
+  (character >= Character"a" && character <= Character"z")
+    || (character >= Character"0" && character <= Character"9")
+    || character == Character"_"
+}
+
+fn is_valid_test_name(name: String) -> Bool {
+  if name.is_empty() {
+    return false
+  }
+  for character in name.characters() {
+    if !is_valid_test_name_character(character) {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_probe_stem(stem: String, mode: ProbeMode) -> Result[(String, List[diagnostic.Code]), String] {
+  if stem.is_empty() {
+    return Err("empty probe name".copy())
+  }
+  let segments = stem.split("-")
+  let last_index = segments.length() - 1
+  let test_name = segments[last_index].copy()
+  if !is_valid_test_name(test_name) {
+    return Err("invalid test name `${test_name}`; expected lowercase ASCII letters, digits, or underscores")
+  }
+  var expected_codes: List[diagnostic.Code] = []
+  var segment_index: UInt64 = 0
+  while segment_index < last_index
+    decreases last_index - segment_index
+  {
+    let segment = segments[segment_index]
+    let Some(code) = diagnostic.parse_code(segment) else {
+      return Err("unknown diagnostic code `${segment}` in probe prefix")
+    }
+    if expected_codes.contains(code) {
+      return Err("duplicate diagnostic code `${segment}` in probe prefix")
+    }
+    mut expected_codes.push(code)
+    segment_index += 1
+  }
+  if mode is Run && !expected_codes.is_empty() {
+    return Err("codegen probes must expect success without diagnostic code prefixes".copy())
+  }
+  Ok((own test_name, own expected_codes))
+}
+
+fn is_skipped_directory_name(name: String) -> Bool {
+  name.starts_with(".") || name == "_build"
+}
+
+fn mode_for_relative_path(relative_path: String) -> ProbeMode {
+  if relative_path == "codegen" || relative_path.starts_with("codegen/") {
+    ProbeMode.Run
+  } else {
+    ProbeMode.Check
+  }
+}
+
+fn join_relative_path(directory: String, entry_name: String) -> String {
+  if directory.is_empty() {
+    entry_name.copy()
+  } else {
+    "${directory}/${entry_name}"
+  }
+}
+
+fn resolve_real_path(file_path: files.Path) -> files.Path
+  uses FileRead
+{
+  FileRead.resolve(file_path).unwrap_or_else(fn(_) { file_path.normalized() })
+}
+
+fn relative_path_under(root: files.Path, target: files.Path) -> Option[String] {
+  let root_text = root.text()?
+  let target_text = target.text()?
+  if target_text == root_text {
+    return Some("".copy())
+  }
+  let prefix = if root_text.ends_with("/") { root_text.copy() } else { "${root_text}/" }
+  target_text.strip_prefix(prefix).map(fn(rest) { rest.copy() })
+}
+
+fn register_single_file_probe(
+  file_path: files.Path,
+  relative_path: String,
+  file_name: String,
+  probes: mut List[ProbeCase],
+  errors: mut List[DiscoveryError],
+) {
+  let Some(stem) = file_name.strip_suffix(".strat") else {
+    return
+  }
+  let mode = mode_for_relative_path(relative_path)
+  match parse_probe_stem(stem.copy(), mode) {
+    Ok((_, expected_codes)) => {
+      let probe_name = relative_path.strip_suffix(".strat").unwrap_or(relative_path).copy()
+      mut probes.push(ProbeCase(
+        name: own probe_name,
+        mode,
+        own expected_codes,
+        source: ProbeSource.SingleFile(path: file_path.copy()),
+      ))
+    }
+    Err(message) => mut errors.push(DiscoveryError(path: file_path.copy(), own message))
+  }
+}
+
+fn register_directory_probe(
+  directory_path: files.Path,
+  relative_path: String,
+  directory_name: String,
+  probes: mut List[ProbeCase],
+  errors: mut List[DiscoveryError],
+) {
+  let mode = mode_for_relative_path(relative_path)
+  match parse_probe_stem(directory_name, mode) {
+    Ok((_, expected_codes)) => mut probes.push(ProbeCase(
+      name: relative_path.copy(),
+      mode,
+      own expected_codes,
+      source: ProbeSource.ProjectDirectory(directory: directory_path.copy()),
+    ))
+    Err(message) => mut errors.push(DiscoveryError(path: directory_path.copy(), own message))
+  }
+}
+
+fn collect_probes_under(
+  root: files.Path,
+  start_relative: String,
+  probes: mut List[ProbeCase],
+  errors: mut List[DiscoveryError],
+)
+  uses FileRead, RunForever
+{
+  var pending: List[String] = [start_relative.copy()]
+  while mut pending.try_pop() is Some(relative_directory) {
+    let directory_path = if relative_directory.is_empty() {
+      root.copy()
+    } else {
+      root.join(relative_directory)
+    }
+    if !relative_directory.is_empty() && files.is_present(directory_path.join(project.manifest_file())) {
+      let directory_name = directory_path.file_name().unwrap_or(relative_directory).copy()
+      register_directory_probe(directory_path, relative_directory, directory_name, mut probes, mut errors)
+      continue
+    }
+    let entries = match FileRead.list(directory_path) {
+      Ok(listed) => own listed
+      Err(error) => {
+        mut errors.push(DiscoveryError(path: own directory_path, message: "could not list directory: ${error}"))
+        continue
+      }
+    }
+    var sorted_entries = own entries
+    mut sorted_entries.sort_by_stable(fn(left, right) { left.name.compare(right.name) })
+    var subdirectories: List[String] = []
+    for entry in sorted_entries {
+      let entry_relative = join_relative_path(relative_directory, entry.name)
+      let entry_path = directory_path.join(entry.name)
+      match entry.kind {
+        Directory => {
+          if is_skipped_directory_name(entry.name) {
+            continue
+          }
+          if files.is_present(entry_path.join(project.manifest_file())) {
+            register_directory_probe(entry_path, entry_relative, entry.name, mut probes, mut errors)
+          } else {
+            mut subdirectories.push(own entry_relative)
+          }
+        }
+        File => register_single_file_probe(entry_path, entry_relative, entry.name, mut probes, mut errors)
+        _ => {}
+      }
+    }
+    mut subdirectories.reverse()
+    mut pending.append(own subdirectories)
+  }
+}
+
+fn discover_probes(
+  root: files.Path,
+  selected_paths: List[files.Path],
+) -> Result[List[ProbeCase], List[DiscoveryError]]
+  uses FileRead, RunForever
+{
+  let resolved_root = resolve_real_path(root)
+  var probes: List[ProbeCase] = []
+  var errors: List[DiscoveryError] = []
+  if selected_paths.is_empty() {
+    collect_probes_under(resolved_root, start_relative: "".copy(), mut probes, mut errors)
+  } else {
+    for selected in selected_paths {
+      let resolved_target = resolve_real_path(selected)
+      let Some(relative) = relative_path_under(resolved_root, resolved_target) else {
+        mut errors.push(DiscoveryError(
+          path: selected.copy(),
+          message: "selected path is outside probe root ${resolved_root}",
+        ))
+        continue
+      }
+      match FileRead.metadata(resolved_target) {
+        Ok(metadata) => match metadata.kind {
+          File => {
+            let file_name = resolved_target.file_name().unwrap_or(relative).copy()
+            if !file_name.ends_with(".strat") {
+              mut errors.push(DiscoveryError(
+                path: selected.copy(),
+                message: "selected file does not end with .strat".copy(),
+              ))
+            } else {
+              register_single_file_probe(resolved_target, relative, file_name, mut probes, mut errors)
+            }
+          }
+          Directory => collect_probes_under(resolved_root, start_relative: relative, mut probes, mut errors)
+          _ => mut errors.push(DiscoveryError(path: selected.copy(), message: "unsupported file kind".copy()))
+        }
+        Err(error) => mut errors.push(DiscoveryError(path: selected.copy(), message: "could not inspect path: ${error}"))
+      }
+    }
+  }
+  if !errors.is_empty() {
+    return Err(own errors)
+  }
+  mut probes.sort_by_stable(fn(left, right) { left.name.compare(right.name) })
+  var deduplicated: List[ProbeCase] = List.with_capacity(probes.length())
+  for probe in own probes {
+    let is_duplicate = match deduplicated.last() {
+      Some(previous) => previous.name == probe.name
+      None => false
+    }
+    if !is_duplicate {
+      mut deduplicated.push(own probe)
+    }
+  }
+  Ok(own deduplicated)
+}
+
+fn parse_share(written: String) -> Result[Share, String] {
+  let Some(parts) = written.split_once("/") else {
+    return Err("invalid `--share` value `${written}`; expected INDEX/TOTAL")
+  }
+  let index = match UInt64.parse(parts.first) {
+    Ok(parsed) => parsed
+    Err(_) => return Err("invalid `--share` index `${parts.first}`")
+  }
+  let total = match UInt64.parse(parts.second) {
+    Ok(parsed) if parsed > 0 => parsed
+    _ => return Err("invalid `--share` total `${parts.second}`; expected a positive integer")
+  }
+  if index >= total {
+    return Err("`--share` index ${index} must be less than total ${total}")
+  }
+  Ok(Share(index, total))
+}
+
+fn select_probes(
+  probes: List[ProbeCase],
+  name_filter: Option[String],
+  share: Option[Share],
+) -> List[ProbeCase] {
+  var filtered: List[ProbeCase] = []
+  for probe in probes {
+    let matches_filter = match name_filter {
+      Some(substring) => probe.name.contains(substring)
+      None => true
+    }
+    if matches_filter {
+      mut filtered.push(probe.copy())
+    }
+  }
+  let Some(selected_share) = share else {
+    return filtered
+  }
+  var sharded: List[ProbeCase] = []
+  for index, probe in filtered.enumerate() {
+    if selected_share.total > 0 && index % selected_share.total == selected_share.index {
+      mut sharded.push(probe.copy())
+    }
+  }
+  sharded
+}
+
+fn unique_sorted_code_names(codes: List[diagnostic.Code]) -> List[String] {
+  var names: List[String] = codes.map(fn(code) { code.name() })
+  mut names.sort_unique()
+  names
+}
