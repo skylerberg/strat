@@ -490,9 +490,9 @@ with `let` (such as `let Some(entry) = mut map.get_mut(key) else { return }`)
 and keeps its borrowed arguments exclusively locked until its last use. It
 cannot be stored in `var`, in a collection, or in a `mut` parameter, and it
 cannot escape its owner (`error[ownership.borrow_escapes]`). Indexing a place
-(`names[0]`) yields a place, so `let first = names[0]` binds a view. A `let`
+(`names[0]`) yields a place, so `let first = names[0]` binds a view. A `let` or `var`
 viewing a temporary (`let middle = make_list()[1..4]`) extends the temporary's
-lifetime to the end of the block; `var` does not.
+lifetime to the end of the block.
 
 ### Moving out of places and `match own`
 
