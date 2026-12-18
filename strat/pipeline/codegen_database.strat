@@ -8,6 +8,7 @@ use evaluator
 use mir.mir
 use prover.ir
 use standard.binary
+use standard.files
 use standard.graph
 use standard.sqlite
 use standard_library.libc
@@ -102,13 +103,10 @@ fn list_codegen_standard_paths(includes_tests: Bool) -> List[path.ItemPath] {
   own item_paths
 }
 
-fn make_target_fingerprint(compiler: c_compiler.Compiler) -> LoweredTargetFingerprint
+fn make_target_fingerprint(system: libc.System, x86_64: x86_64_level.Level) -> LoweredTargetFingerprint
   cost time O(1)
 {
-  LoweredTargetFingerprint(
-    system: compiler.system,
-    x86_64: compiler.x86_64_level,
-  )
+  LoweredTargetFingerprint(system, x86_64)
 }
 
 fn make_compiler_fingerprint(
@@ -437,17 +435,19 @@ public fn load_run_closure(
   Ok(Unit)
 }
 
-public fn prepare_backend(
+public fn prepare_lowerer(
   store: mut database.Store,
   session: DatabaseSession,
-  code_backend: mut backend.Backend,
+  lowerer: mut backend.Lowerer,
+  build_profile: profile.Profile,
+  x86_64: x86_64_level.Level,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[LoadedLoweredState, sqlite.Error]
   uses RunForever, generic Granted
+  ensures lowerer.system == old(lowerer.system)
 {
   report_progress(Progress.Activity(text: "loading lowered code"))
-  let build_profile = code_backend.build_profile
-  let target_fingerprint = binary.encode(make_target_fingerprint(code_backend.compiler))
+  let target_fingerprint = binary.encode(make_target_fingerprint(lowerer.system, x86_64))
 
   var interface_hashes: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(256)
   var source_text_hashes: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(256)
@@ -471,11 +471,13 @@ public fn prepare_backend(
         && compute_dependencies_interface_hash(metadata.dependency_definitions, interface_hashes) == Some(own metadata.dependencies_interface_hash)
     },
   )?
-  for pair in own items {
+  for pair in own items
+    invariant lowerer.system == old(lowerer.system)
+  {
     let (definition_id, item) = own pair
     if binary.decode[emit_c.Fragment](item.payload) is Ok(fragment) {
       mut loaded_items.insert(fragment.item().copy())
-      mut code_backend.insert_preloaded(fragment.item().copy(), own fragment)
+      mut lowerer.insert_preloaded(fragment.item().copy(), own fragment)
       mut digests_by_owner.get_or_insert(definition_id, default: []).push(
         ItemDigest(item_hash: own item.item_hash, metadata_hash: sha256_bytes(item.metadata)),
       )
@@ -495,14 +497,14 @@ public fn prepare_backend(
   )
 }
 
-public fn persist_backend_lowered(
+public fn persist_lowered(
   store: mut database.Store,
   session: DatabaseSession,
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
   impl_table: names.ImplTable,
   mir_table: mir.MirTable,
-  code_backend: backend.Backend,
+  lowerer: backend.Lowerer,
   loaded_state: LoadedLoweredState,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[LoweredDatabaseStats, sqlite.Error]
@@ -515,7 +517,7 @@ public fn persist_backend_lowered(
   let impls_by_type = impl_table.index_impls_by_type()
   var new_entries_by_owner: Map[database.PackageDeclaration, List[database.LoweredItem]] = Map.with_capacity(64)
 
-  for entry in code_backend.lowered_entries()
+  for entry in lowerer.lowered_entries()
     invariant lowered_computed <= visited.length()
   {
     if loaded_state.loaded_items.contains(entry.key) {
@@ -735,17 +737,27 @@ public fn run_tests(
   declaration_table: names.DeclarationTable,
   impl_table: names.ImplTable,
   mir_table: mir.MirTable,
-  code_backend: own backend.Backend,
+  lowerer: own backend.Lowerer,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  program_path: files.Path,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
   report_progress: (fn(Progress) uses generic Granted),
   report_building: (fn(backend.Progress) uses generic Granted),
 ) -> DatabaseTestsOutcome
+  requires lowerer.system == compiler.system
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  var local_backend = own code_backend
-  let build_profile = local_backend.build_profile
-  let loaded_state = match prepare_backend(mut store, session, mut local_backend, report_progress) {
+  var local_lowerer = own lowerer
+  let loaded_state = match prepare_lowerer(
+    mut store,
+    session,
+    mut local_lowerer,
+    build_profile,
+    compiler.x86_64_level,
+    report_progress,
+  ) {
     Ok(state) => own state
     Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
   }
@@ -761,16 +773,18 @@ public fn run_tests(
   }
   report_progress(Progress.StageEnded)
 
-  let compiler_fingerprint = make_compiler_fingerprint(local_backend.compiler, build_profile: local_backend.build_profile)
+  let compiler_fingerprint = make_compiler_fingerprint(compiler, build_profile: build_profile)
   var result_slots: List[TestResultSlot] = List.with_capacity(tests.length())
   var pending_runs: List[PendingTestRun] = []
   var tests_loaded: UInt64 = 0
 
-  let wrappers = local_backend.summarize_wrappers(fn(progress) { report_building(progress) })
-  for test_id in tests {
+  let wrappers = local_lowerer.summarize_wrappers(fn(progress) { report_building(progress) })
+  for test_id in tests
+    invariant local_lowerer.system == compiler.system
+  {
     let test_package_id = session.find_declaration_package_id(declaration_table, test_id)
     if is_deterministic_test(interface_table, declaration_table, test_id) && test_package_id is Some(package_id) {
-      let closure_units = match mut local_backend.collect_test_closure(
+      let closure_units = match mut local_lowerer.collect_test_closure(
         wrappers,
         test_id,
         report_progress: fn(progress) { report_building(progress) },
@@ -825,10 +839,15 @@ public fn run_tests(
 
   if !pending_runs.is_empty() {
     let pending_test_ids = pending_runs.map(fn(run) { run.test_id })
-    fresh_records = match mut local_backend.run_tests(
+    fresh_records = match backend.run_tests(
+      mut local_lowerer,
       wrappers,
+      file_table,
+      compiler,
+      build_profile,
       time_limit_ms,
       pending_test_ids,
+      program_path,
       report_progress: fn(progress) {
         match progress {
           Running(ended, total) => report_progress(
@@ -859,19 +878,19 @@ public fn run_tests(
       }
     }
   } else {
-    report_building(local_backend.lowering_progress())
+    report_building(local_lowerer.lowering_progress())
     report_progress(Progress.Step(activity: "running tests", completed: 0, total: 0, stored: Some(tests_loaded)))
     report_progress(Progress.StageEnded)
   }
 
-  let lowered_stats = match persist_backend_lowered(
+  let lowered_stats = match persist_lowered(
     mut store,
     session,
     interface_table,
     declaration_table,
     impl_table,
     mir_table,
-    local_backend,
+    local_lowerer,
     loaded_state,
     report_progress: report_progress,
   ) {
