@@ -356,7 +356,8 @@ stored references, and no lifetime annotations.
 ### Copying and moving
 
 The compiler classifies every type from its fields (opaque types declare
-`derives Plain` or `derives Copyable` explicitly):
+`derives Plain` or `derives Copyable` explicitly, and non-opaque types may
+write either as a checked assertion):
 
 - **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
   `Character`, and records/sum types/arrays built solely from `Plain` types).
