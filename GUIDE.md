@@ -952,7 +952,7 @@ A loop terminates when its measure strictly decreases on each iteration:
 | `for` loop over a range or collection | Remaining elements |
 | `for` loop over a finite `core.Cursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
-| Loop with `decreases m, n` | Non-negative integers `m, n`, compared lexicographically |
+| Loop with `decreases m, n` | Non-negative integers or inductive values `m, n`, compared lexicographically |
 | Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
 
 The prover checks recursion by size-change termination. At each recursive
@@ -967,7 +967,7 @@ sizes. Otherwise the prover infers sizes from the parameters.
 
 | Function | Sizes | Example |
 |---|---|---|
-| With `decreases m, n` | Each declared measure, a non-negative integer | `decreases nesting_limit - depth` |
+| With `decreases m, n` | Each declared measure, a non-negative integer or inductive value | `decreases nesting_limit - depth` |
 | With `decreases m unless RunForever in E` | The measure when `E` excludes `RunForever` | `decreases source.remaining() unless RunForever in Exhaust` |
 | Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
 | Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
