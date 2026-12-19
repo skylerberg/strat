@@ -7,6 +7,7 @@ use type_checker.elaborator
 use type_checker.inference_diagnostics
 use type_checker.interface
 use type_checker.names
+use type_checker.resolve
 use type_checker.types
 
 fn is_callee_proof_only(interface_table: interface.InterfaceTable, callee: core.Callee) -> Bool {
@@ -159,15 +160,17 @@ fn parameter_binding(
 fn bind_parameter(
   tables: mut CheckTables,
   state: mut BodyState,
-  binding: elaborator.ParameterBinding,
+  origin: source.NodeId,
+  name: String,
+  mode: language.Mode,
+  type: types.Type,
   is_function_parameter: Bool,
 ) -> core.Local
   uses Panic
 {
-  let origin = binding.origin
-  let local = core.Local.Declared(origin, name: binding.name.copy())
-  mut tables.record_local_type(origin, binding.type)
-  mut state.insert_local(parameter_binding(local, origin, binding.mode, binding.type, is_function_parameter))
+  let local = core.Local.Declared(origin, name: name.copy())
+  mut tables.record_local_type(origin, type)
+  mut state.insert_local(parameter_binding(local, origin, mode, type, is_function_parameter))
   own local
 }
 
@@ -176,33 +179,39 @@ fn build_callback_contract(
   env: elaborator.Scope,
   tables: mut CheckTables,
   state: mut BodyState,
-  contract: elaborator.CallbackContract,
+  written: syntax.Node[syntax.Parameter],
+  parameter_type: types.Type,
 ) -> core.CallbackContract
   uses Panic, RunForever
 {
   let saved_context = state.context
+  let NamedParameter(type: (syntax: FunctionType(callback), ..), ..) = written.syntax else { Panic.crash("expected a callback parameter") }
+  let Function(signature) = types.strip_view(parameter_type) else { Panic.crash("a callback contract requires a function type") }
   let saved_result = state.result_type.copy()
   state.context = ContextMode.Specification(restriction: inference_diagnostics.Restriction.Specification)
-  state.result_type = Some(contract.output.copy())
+  state.result_type = Some(signature.return_type.copy())
   var parameters: List[core.Local] = []
-  for parameter in contract.parameters {
-    let local = match parameter {
-      Some(binding) => bind_parameter(mut tables, mut state, binding, is_function_parameter: false)
+  for index, parameter in callback.parameters.enumerate() {
+    let info = signature.parameters[index]
+    let local = match parameter.name {
+      Some(name) => bind_parameter(mut tables, mut state, name.id, name.syntax.text, info.mode, info.type, is_function_parameter: false)
       None => mut tables.allocate_synthetic_local()
     }
     mut parameters.push(own local)
   }
   var preconditions: List[core.Expression] = []
   var postconditions: List[core.Expression] = []
-  for condition in contract.conditions {
-    let value = match condition {
-      Requires(expression) | Ensures(expression) => expression
+  for condition in callback.clauses {
+    let value = match condition.syntax {
+      Requires(value, ..) | Ensures(value, ..) => value
+      _ => continue
     }
     let checked = check_expression(program, env, mut tables, mut state, written: value, expected: Some(types.bool_type()))
     let coerced = coerce_expression(program.interface_table, env.bounds, mut tables, own checked, expected: types.bool_type(), context: MismatchContext.Standard, in_specification: true)
-    match condition {
-      Requires(_) => mut preconditions.push(own coerced)
-      Ensures(_) => mut postconditions.push(own coerced)
+    if condition.syntax is Requires(..) {
+      mut preconditions.push(own coerced)
+    } else {
+      mut postconditions.push(own coerced)
     }
   }
   state.context = saved_context
@@ -215,25 +224,30 @@ fn check_function_parameters_and_contract(
   env: elaborator.Scope,
   tables: mut CheckTables,
   state: mut BodyState,
-  signature: elaborator.Signature,
+  signature: types.Signature,
+  parameters: List[syntax.Node[syntax.Parameter]],
+  clauses: List[syntax.Node[syntax.Clause]],
 ) -> (List[core.Parameter], core.Contract)
   uses Panic, RunForever
 {
   var core_parameters: List[core.Parameter] = []
+  let declared = program.interface_table.read_elaborated(env.declaration.id)
+  let Some(sources) = declared.source else { Panic.crash("expected a signature source") }
   if signature.receiver is Some(receiver) {
+    let receiver_type = interface.normalize(program.interface_table, env.bounds, receiver.type)
     state.self_binding = Some(parameter_binding(
-      core.Local.SelfLocal, env.source.origin, receiver.mode, receiver.type, is_function_parameter: true,
+      core.Local.SelfLocal, env.source.origin, receiver.mode, receiver_type, is_function_parameter: true,
     ))
-    mut core_parameters.push(core.Parameter(local: core.Local.SelfLocal, mode: receiver.mode, type: receiver.type.copy(), callback_contract: None, declared: None))
+    mut core_parameters.push(core.Parameter(local: core.Local.SelfLocal, mode: receiver.mode, type: own receiver_type, callback_contract: None, declared: None))
   }
-  for parameter in signature.parameters {
-    let binding = parameter.binding
-    let local = bind_parameter(mut tables, mut state, binding, is_function_parameter: true)
-    let callback_contract = match parameter.contract {
-      Some(contract) => Some(build_callback_contract(program, env, mut tables, mut state, contract))
+  for parameter, site in signature.parameters.zip(sources.parameters) {
+    let parameter_type = interface.normalize(program.interface_table, env.bounds, parameter.type)
+    let local = bind_parameter(mut tables, mut state, site.name, parameter.name, parameter.mode, parameter_type, is_function_parameter: true)
+    let callback_contract = match site.callback_index {
+      Some(index) => Some(build_callback_contract(program, env, mut tables, mut state, parameters[index], parameter_type))
       None => None
     }
-    mut core_parameters.push(core.Parameter(own local, mode: binding.mode, type: binding.type.copy(), own callback_contract, declared: None))
+    mut core_parameters.push(core.Parameter(own local, mode: parameter.mode, type: own parameter_type, own callback_contract, declared: None))
   }
   let saved_context = state.context
   state.context = ContextMode.Specification(restriction: inference_diagnostics.Restriction.Specification)
@@ -243,9 +257,13 @@ fn check_function_parameters_and_contract(
   var postconditions: List[core.Conditional[core.Expression]] = []
   var decreases_list: List[core.Conditional[core.Expression]] = []
   var costs_list: List[core.Conditional[core.Cost]] = []
-  for clause in signature.clauses {
-    match clause {
-      ConditionalUse(capability, conditions) => {
+  for clause in clauses {
+    let Some(exclusions) = elaborator.check_exclusions(env.resolved, mut tables.diagnostics, clause.syntax.exclusions()) else { continue }
+    match clause.syntax {
+      Uses(entries) => for entry in entries {
+        let conditions = entry.unless_values
+        if conditions.is_empty() { continue }
+        let capability = declared.written_capabilities[entry.capability.id]
         var unless_exprs: List[core.Expression] = List.with_capacity(conditions.length())
         for cond in conditions {
           let checked = check_expression(program, env, mut tables, mut state, written: cond, expected: Some(types.bool_type()))
@@ -255,7 +273,7 @@ fn check_function_parameters_and_contract(
         }
         mut conditional_uses.push(core.ConditionalUse(capability: capability.copy(), unless: own unless_exprs))
       }
-      Requires(value, exclusions) => {
+      Requires(value, ..) => {
         let coerced = if exclusions.is_empty() {
           check_condition_expression(program, env, mut tables, mut state, written: value)
         } else {
@@ -264,9 +282,9 @@ fn check_function_parameters_and_contract(
         }
         check_hidden_in_public_clause(program, env, mut tables, coerced)
         let is_exec = check_condition_executable(program.interface_table, coerced)
-        mut preconditions.push(core.Conditional(exclusions: exclusions.copy(), clause: core.Condition(value: own coerced, is_executable: is_exec)))
+        mut preconditions.push(core.Conditional(own exclusions, clause: core.Condition(value: own coerced, is_executable: is_exec)))
       }
-      Ensures(value, exclusions) => {
+      Ensures(value, ..) => {
         state.in_ensures = true
         state.allows_result = true
         state.allows_final = interface.holds_mut(program.interface_table, env.bounds, signature.output)
@@ -275,9 +293,9 @@ fn check_function_parameters_and_contract(
         state.in_ensures = false
         state.allows_result = false
         state.allows_final = false
-        mut postconditions.push(core.Conditional(exclusions: exclusions.copy(), clause: own coerced))
+        mut postconditions.push(core.Conditional(own exclusions, clause: own coerced))
       }
-      Decreases(measures, exclusions) => {
+      Decreases(measures, ..) => {
         for measure in measures {
           let checked = check_decreases_measure(
             program, env, mut tables, mut state, measure,
@@ -285,11 +303,12 @@ fn check_function_parameters_and_contract(
           mut decreases_list.push(core.Conditional(exclusions: exclusions.copy(), clause: own checked))
         }
       }
-      Cost(origin, cost, exclusions, operands) => {
+      Modifies(_) | Views(_) => {}
+      Cost(cost, ..) => {
         state.allows_result = true
-        let checked_cost = check_cost_clause(program, env, mut tables, mut state, clause_id: origin, cost_clause: cost, operands)
+        let checked_cost = check_cost_clause(program, env, mut tables, mut state, clause_id: clause.id, cost_clause: cost)
         state.allows_result = false
-        mut costs_list.push(core.Conditional(exclusions: exclusions.copy(), clause: own checked_cost))
+        mut costs_list.push(core.Conditional(own exclusions, clause: own checked_cost))
       }
     }
   }
@@ -359,17 +378,33 @@ public fn infer(
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   interface_table: interface.InterfaceTable,
-  definition: own elaborator.Definition,
+  files: names.FileTable,
+  resolved: resolve.Resolved,
+  declaration: names.Declaration,
+  lookup: interface.LookupScope,
 ) -> Result[Checked, List[inference_diagnostics.InferenceDiagnostic]]
   uses Panic, RunForever
 {
-  let env, kind = own definition.parts()
+  let id = declaration.id
+  let written = files.read_definition(id)
+  let elaborated = interface_table.read_elaborated(id)
+  let declared = elaborated.interface
+  let env = elaborator.Scope(
+    declaration, lookup, bounds: interface_table.effective_bounds(id),
+    self_type: elaborated.scope.self_type.copy(), resolved,
+    source: elaborator.DefinitionSource(origin: written.id, file: files.read_file(declaration.file).file_source, positions: files.read_positions(id)),
+    is_proof_definition: core.is_specification(declared),
+    enclosing_uses: match interface.find_signature(interface_table, id) {
+      Some(signature) => signature.uses.copy()
+      None => types.no_capabilities()
+    },
+  )
   let program = ProgramView(declaration_table, member_table, interface_table)
   var tables = CheckTables.create(env.source.positions.length())
-  let def_origin = core.Origin.Written(node_id: env.source.origin)
-  let expected_return = match kind {
-    Callable(signature, ..) => signature.output.copy()
-    Constant(type: target, ..) => target.copy()
+  let def_origin = core.Origin.Written(node_id: written.id)
+  let expected_return = match written.syntax {
+    Function(..) | MethodDeclaration(..) | Theorem(..) => interface.read_signature(interface_table, id).output.copy()
+    Constant(..) => interface.find_constant_type(interface_table, id).expect("missing constant type").copy()
     _ => types.unit_type()
   }
   let initial_context = if env.is_proof_definition {
@@ -378,12 +413,19 @@ public fn infer(
     ContextMode.Runtime
   }
   var state = BodyState.create(context: initial_context, return_type: expected_return)
-  let declared = interface_table.read_interface(env.declaration.id)
-  var implementation = match kind {
-    Callable(signature, body: written_body, ..) => {
+  var implementation = match written.syntax {
+    Function(definition: (signature: (parameters, clauses, ..), ..), ..)
+    | MethodDeclaration(signature: (parameters, clauses, ..), ..)
+    | Theorem(parameters, clauses, ..) => {
+      let signature = interface.read_signature(interface_table, id)
       let parameters, contract = check_function_parameters_and_contract(
-        program, env, mut tables, mut state, signature,
+        program, env, mut tables, mut state, signature, parameters, clauses,
       )
+      let written_body: Option[view syntax.Node[syntax.Block]] = match written.syntax {
+        Function(definition, ..) => Some(definition.body)
+        Theorem(body, ..) => Some(body)
+        _ => None
+      }
       let body = match written_body {
         Some(block) => {
           let checked, _ = check_block(
@@ -395,7 +437,8 @@ public fn infer(
       }
       core.DefinitionBody.Function(own parameters, own contract, own body)
     }
-    Type(type_interface, body, clauses) => {
+    TypeDefinition(body, clauses, ..) => {
+      let type_interface = interface.read_type_interface(interface_table, id)
       let self_ty = types.Type.Declared(definition: env.declaration.id, arguments: types.list_generic_arguments(type_interface.type_generics))
       state.self_binding = Some(parameter_binding(
         core.Local.SelfLocal, env.source.origin, language.Mode.Read, self_ty, is_function_parameter: false,
@@ -439,7 +482,8 @@ public fn infer(
       }
       core.DefinitionBody.Type(own invariants, own potential)
     }
-    Constant(type: target_type, value) => {
+    Constant(value, ..) => {
+      let target_type = interface.find_constant_type(interface_table, id).expect("missing constant type")
       let checked = check_expression(program, env, mut tables, mut state, written: value, expected: Some(target_type.copy()))
       let coerced = coerce_expression(interface_table, env.bounds, mut tables, own checked, expected: target_type, context: MismatchContext.Standard, in_specification: env.is_proof_definition)
       core.DefinitionBody.Constant(value: own coerced)
@@ -448,8 +492,9 @@ public fn infer(
       let checked_body, _ = check_block(program, env, mut tables, mut state, block: body, expected: Some(types.unit_type()))
       core.DefinitionBody.Test(body: own checked_body)
     }
-    TestProvide(runner, body) => {
-      let local = bind_parameter(mut tables, mut state, binding: runner, is_function_parameter: false)
+    TestProvide(runner: name, body, ..) => {
+      let runner = interface.read_signature(interface_table, id).parameters[0]
+      let local = bind_parameter(mut tables, mut state, name.id, name.syntax.text, runner.mode, runner.type, is_function_parameter: false)
       let test_params = [core.Parameter(own local, mode: runner.mode, type: runner.type.copy(), callback_contract: None, declared: None)]
       let checked_body, _ = check_block(program, env, mut tables, mut state, block: body, expected: Some(types.unit_type()))
       let empty_contract = core.Contract(
@@ -462,10 +507,11 @@ public fn infer(
       )
       core.DefinitionBody.Function(parameters: own test_params, contract: own empty_contract, body: Some(own checked_body))
     }
-    Empty => return Ok(own tables.publish(declared, def_origin, core.DefinitionBody.Empty))
+    CapabilityImpl(..) | Capability(..) => return Ok(own tables.publish(declared, def_origin, core.DefinitionBody.Empty))
   }
   finalize_definition(program, env, mut tables, mut implementation)
-  if kind is Callable(signature: sig, body: Some(body), is_transparent: true) {
+  if written.syntax is Function(definition: (signature: (is_transparent: true, ..), body), ..) {
+    let sig = interface.read_signature(interface_table, id)
     if mut implementation is Function(contract, body: Some(finalized_body), ..) {
       let transparent_origin = core.Origin.Desugared(construct: body.id, desugaring: core.Desugaring.Rewrite)
       let body_expr = make_expression(
