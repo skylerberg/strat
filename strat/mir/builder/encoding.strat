@@ -1,0 +1,151 @@
+use mir.mir
+use standard.math
+use support.language
+use support.source
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+fn codec_origin() -> core.Origin {
+  var positions = source.Positions.create(base: 0)
+  core.Origin.Written(node_id: mut positions.allocate(source.make_zero_width(0)))
+}
+
+let generated_origin: core.Origin = codec_origin()
+
+fn codec_parameter(cfg: mut Cfg, local: core.Local, mode: language.Mode, type_value: types.Type) -> UInt64 {
+  let kind = mir.LocalKind.Source(local: local.copy(), mode, is_var: false, is_binding: true)
+  mut cfg.allocate_local(kind, type_value, generated_origin)
+}
+
+fn codec_mut(local: UInt64, type_value: types.Type) -> mir.Argument {
+  let value = mir.Operand.Borrow(
+    place: make_local_place(local),
+    operand_type: type_value.copy(),
+    mode: language.Mode.Mut,
+    origin: generated_origin,
+  )
+  make_call_argument(language.Mode.Mut, own value, is_borrowed_capture: false)
+}
+
+fn codec_read(value: own mir.Operand) -> mir.Argument {
+  make_call_argument(language.Mode.Read, own value, is_borrowed_capture: false)
+}
+
+fn codec_index(index: UInt64) -> mir.Operand {
+  mir.Operand.Immediate(
+    value: mir.Constant.Integer(math.BigInteger.from(index)),
+    operand_type: types.make_primitive(language.Primitive.UInt64),
+  )
+}
+
+fn codec_name(name: String) -> mir.Operand {
+  read_literal(language.Literal.Text(name.copy()), types.string_type(), generated_origin)
+}
+
+fn codec_call(
+  cfg: mut Cfg,
+  binary: Bool,
+  name: String,
+  type_arguments: List[types.Type],
+  arguments: own List[mir.Argument],
+  destination: Option[mir.Place],
+) {
+  let origin = generated_origin
+  let callee = mir.Callee(
+    target: core.Target.Function(
+      callee: names.make_definition_id(interface.codec_path(binary, name)),
+      instantiation: type_arguments.map(fn(argument) { types.Argument.Type(argument.copy()) }),
+    ),
+    uses: types.no_capabilities(),
+  )
+  let call = mir.Call(own callee, own arguments, origin)
+  mut cfg.emit_basic(mir.Basic.Call(destination: destination.copy(), own call), origin)
+}
+
+fn encode_fields(
+  cfg: mut Cfg,
+  binary: Bool,
+  receiver: UInt64,
+  sink: UInt64,
+  sink_type: types.Type,
+  substitution: types.Substitution,
+  variant: Option[types.VariantIndex],
+  fields: List[types.Field],
+)
+  uses Panic, RunForever
+{
+  for index, field in fields.enumerate() {
+    if field.is_proof { continue }
+    let field_index = types.FieldIndex(index)
+    let projection = match variant {
+      Some(tag) => mir.Projection.VariantField(variant: tag, field: field_index)
+      None => mir.Projection.Field(field_index)
+    }
+    let held_type = types.substitute(substitution, field.type)
+    let value_type = types.strip_view(held_type)
+    let place = read_through_view(project_place(make_local_place(receiver), own projection), held_type, value_type)
+    let value = read_place(place, value_type, generated_origin)
+    codec_call(
+      mut cfg, binary, "write_field", [sink_type.copy(), value_type.copy()],
+      [codec_mut(sink, sink_type), codec_read(codec_name(field.field_name)), codec_read(own value)],
+      destination: None,
+    )
+  }
+  let finish = if variant is Some(_) { "finish_variant" } else { "finish_record" }
+  codec_call(mut cfg, binary, finish, [sink_type.copy()], [codec_mut(sink, sink_type)], destination: None)
+  mut cfg.close_current(mir.Terminator.Return(value: None), generated_origin)
+}
+
+public fn build_encoding(
+  table: interface.InterfaceTable,
+  subject: types.Type,
+  sink: types.Type,
+  binary: Bool,
+) -> mir.Graph
+  uses Panic, RunForever
+{
+  let Declared(definition, arguments) = subject else { Panic.crash("Expected a named record or sum") }
+  let declared = interface.read_type_interface(table, definition)
+  let substitution = types.make_substitution(declared.type_generics, arguments)
+  var cfg = Cfg.create()
+  let receiver = codec_parameter(mut cfg, core.Local.SelfLocal, language.Mode.Read, subject)
+  let output = codec_parameter(mut cfg, core.Local.Synthetic(id: 0), language.Mode.Mut, sink)
+  match declared.shape {
+    Record(fields, ..) => {
+      let count = fields.count_where(fn(field) { !field.is_proof })
+      codec_call(
+        mut cfg, binary, "write_record", [sink.copy()],
+        [codec_mut(output, sink), codec_read(codec_index(count))], destination: None,
+      )
+      encode_fields(mut cfg, binary, receiver, output, sink, substitution, None, fields)
+    }
+    Sum(variants) => {
+      for index, variant in variants.enumerate() {
+        let tag = types.VariantIndex(index)
+        let matched = mut cfg.allocate_block()
+        let next = mut cfg.allocate_block()
+        let test = mut cfg.allocate_local(mir.LocalKind.Temporary, types.bool_type(), generated_origin)
+        let holds = mut cfg.store_in_local(
+          test, mir.Rvalue.IsVariant(place: make_local_place(receiver), variant: tag), types.bool_type(), generated_origin,
+        )
+        mut cfg.branch_on(holds, yes: matched, no: next, origin: generated_origin)
+        mut cfg.start_block(matched)
+        let fields = variant.fields.copy().unwrap_or([])
+        let count = fields.count_where(fn(field) { !field.is_proof })
+        codec_call(
+          mut cfg, binary, "write_variant", [sink.copy()],
+          [codec_mut(output, sink), codec_read(codec_index(index)), codec_read(codec_name(variant.variant_name)), codec_read(codec_index(count))],
+          destination: None,
+        )
+        encode_fields(mut cfg, binary, receiver, output, sink, substitution, Some(tag), fields)
+        mut cfg.start_block(next)
+      }
+      mut cfg.close_current(mir.Terminator.Unreachable, generated_origin)
+    }
+    Refinement(_) | TodoType => Panic.crash("Expected a record or sum")
+  }
+  let root = own cfg.finish_body(parameters: [receiver, output])
+  mir.Graph(own root, lambdas: [])
+}
