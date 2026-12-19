@@ -1,9 +1,11 @@
+use type_checker.program
 use standard_library.libc
 use database
 use mir.builder
 use mir.callee
 use mir.mir
 use prover.call_edges
+use prover.ir
 use prover.lowering
 use standard.binary
 use standard.cryptography
@@ -14,7 +16,15 @@ use type_checker.names
 use type_checker.instantiation
 
 public type DatabaseMirOutcome =
-  | LoweredInDatabase(lowered: Lowered, core_table: core.CoreTable)
+  | LoweredInDatabase(
+      lowered: Lowered,
+      core_table: program.Program,
+      declaration_table: names.DeclarationTable,
+      member_table: names.MemberTable,
+      capability_providers: names.Providers,
+      interface_table: interface.InterfaceTable,
+    )
+  | ReuseDeclarations(lowered: Lowered, core_table: program.Program, interface_table: interface.InterfaceTable)
   | MirStoreError(error: sqlite.Error)
 
 type UncheckedDefinition(
@@ -25,15 +35,20 @@ type UncheckedDefinition(
 )
 
 public opaque type UncheckedDefinitions(
+  program: program.Program,
   definitions: List[UncheckedDefinition],
   stored_count: UInt64,
+  evaluations: List[ir.Evaluation],
   pattern_constants: Map[names.DefinitionId, Set[names.DefinitionId]],
 )
+
+fn UncheckedDefinitions.needs_evaluation(self) -> Bool {
+  !self.evaluations.is_empty() || !self.pattern_constants.is_empty()
+}
 
 fn load_reachable_interfaces(
   store: mut database.Store,
   session: DatabaseSession,
-  symbol_table: mut names.SymbolTable,
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
@@ -51,7 +66,6 @@ fn load_reachable_interfaces(
   let definitions = extend_declaration_closure_into_session(
     mut store,
     session,
-    mut symbol_table,
     mut file_table,
     mut declaration_table,
     mut member_table,
@@ -70,6 +84,92 @@ fn load_reachable_interfaces(
   )
 }
 
+type StoredBody(
+  part: StoredBodyPart,
+  origin: core.Origin,
+  places_without_keyword: List[core.PlaceWithoutKeyword],
+  mode_keywords: List[core.ModeKeyword],
+)
+  derives binary.Decodable
+
+type StoredBodyView(
+  part: core.BodyPart,
+  origin: core.Origin,
+  places_without_keyword: view List[core.PlaceWithoutKeyword],
+  mode_keywords: view List[core.ModeKeyword],
+)
+  derives binary.Encodable
+
+type StoredBodyPart =
+  | Function(parameters: List[core.Parameter], body: core.Block, origin: core.Origin)
+  | Initializer(value: core.Expression, origin: core.Origin)
+  | NoBody
+  derives binary.Decodable
+
+type StoredContract =
+  | Function(contract: core.FunctionContract)
+  | Type(clauses: core.TypeClauses)
+  | NoContract
+  derives binary.Decodable
+
+fn StoredBodyPart.borrow(self) -> core.BodyPart {
+  match self {
+    Function(parameters, body, origin) => core.BodyPart.Function(parameters, body, origin)
+    Initializer(value, origin) => core.BodyPart.Initializer(value, origin)
+    NoBody => core.BodyPart.NoBody
+  }
+}
+
+fn encode_body(definition: core.Definition) -> List[UInt8] {
+  let part = definition.body_part()
+  var inputs: List[core.Parameter] = []
+  let executable = if part is Function(parameters, body, origin)
+    && parameters.any(fn(parameter) { parameter.callback_contract is Some(_) })
+  {
+    for parameter in parameters {
+      mut inputs.push(core.Parameter(
+        local: parameter.local.copy(), mode: parameter.mode, type: parameter.type.copy(),
+        callback_contract: None, declared: parameter.declared.copy(),
+      ))
+    }
+    core.BodyPart.Function(parameters: inputs, body, origin)
+  } else { part }
+  binary.encode(StoredBodyView(
+    part: executable,
+    origin: definition.origin,
+    places_without_keyword: definition.places_without_keyword,
+    mode_keywords: definition.mode_keywords,
+  ))
+}
+
+fn restore_definition(
+  signature: core.Interface,
+  body: own StoredBody,
+  contract: own StoredContract,
+) -> Result[core.Definition, sqlite.Error]
+  uses Panic
+{
+  let kind = match own body.part, own contract {
+    Function(body: block, ..), Function(specification) =>
+      core.DefinitionBody.Function(parameters: own specification.parameters, contract: own specification.contract, body: Some(own block))
+    NoBody, Function(specification) =>
+      core.DefinitionBody.Function(parameters: own specification.parameters, contract: own specification.contract, body: None)
+    Function(body: block, ..), NoContract if signature is TestInterface(_) =>
+      core.DefinitionBody.Test(body: own block)
+    Initializer(value, ..), NoContract => core.DefinitionBody.Constant(value: own value)
+    NoBody, Type(clauses) => core.DefinitionBody.Type(invariants: own clauses.invariants, potential: own clauses.potential)
+    NoBody, NoContract if signature is TypeInterface(_) => core.DefinitionBody.Type(invariants: [], potential: None)
+    NoBody, NoContract => core.DefinitionBody.Empty
+    _, _ => return Err(database.corrupt_row_error("Incompatible Core body and contract"))
+  }
+  Ok(core.Definition(
+    kind: core.make_definition_kind(signature, own kind),
+    origin: body.origin,
+    places_without_keyword: own body.places_without_keyword,
+    mode_keywords: own body.mode_keywords,
+  ))
+}
+
 fn lower_stored_bodies(
   store: mut database.Store,
   session: DatabaseSession,
@@ -83,10 +183,10 @@ fn lower_stored_bodies(
     mir_table.find_body_part(definition_id) is None
   })
   for entry in mut store.list_clean_bodies_for_ids(session.active_package_ids, query_ids)? {
-    let Ok(body_part) = binary.decode[core.BodyPart](entry.blob) else {
+    let Ok(body_part) = binary.decode[StoredBody](entry.blob) else {
       return Err(database.corrupt_row_error("Invalid stored core body for ${entry.definition_id}"))
     }
-    let lowered = builder.make_body_part(body_part, interface_table.read_interface(entry.definition_id))
+    let lowered = builder.make_body_part(body_part.part.borrow(), interface_table.read_interface(entry.definition_id))
     mut mir_table.insert_body_part(entry.definition_id, own lowered)
   }
   Ok(Unit)
@@ -96,24 +196,29 @@ fn load_core_for_definitions(
   store: mut database.Store,
   session: DatabaseSession,
   definition_ids: List[names.DefinitionId],
-  core_table: mut core.CoreTable,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  core_table: mut program.Program,
   ownership_facts: mut Map[names.DefinitionId, mir.OwnershipFacts],
 ) -> Result[Unit, sqlite.Error]
-  uses RunForever
+  uses Panic, RunForever
 {
   let query_ids = definition_ids.filter(fn(definition_id) {
-    core_table.find_body_part(definition_id) is None || core_table.find_contract_part(definition_id) is None
+    core_table.find_definition(definition_id) is None
   })
   for record in mut store.list_clean_core_for_ids(session.active_package_ids, query_ids)? {
     let definition_id = record.definition_id
-    let Ok(body) = binary.decode[core.BodyPart](record.core_body) else {
+    let Ok(body) = binary.decode[StoredBody](record.core_body) else {
       return Err(database.corrupt_row_error("Invalid stored core body for ${definition_id}"))
     }
-    let Ok(contract) = binary.decode[core.ContractPart](record.contract) else {
+    let Ok(contract) = binary.decode[StoredContract](record.contract) else {
       return Err(database.corrupt_row_error("Invalid stored contract for ${definition_id}"))
     }
-    mut core_table.insert_body_part(definition_id, own body)
-    mut core_table.insert_contract_part(definition_id, own contract)
+    if !declaration_table.is_declared(definition_id) {
+      return Err(database.corrupt_row_error("Missing declaration for ${definition_id}"))
+    }
+    let definition = restore_definition(interface_table.read_interface(definition_id), own body, own contract)?
+    mut core_table.insert(declaration_table, definition_id, own definition)
     if record.ownership_facts is Some(facts_blob) {
       let Ok(facts) = binary.decode[mir.OwnershipFacts](facts_blob) else {
         return Err(database.corrupt_row_error("Invalid stored ownership facts for ${definition_id}"))
@@ -132,7 +237,7 @@ fn persist_core_entries(
   declaration_table: names.DeclarationTable,
   interface_table: interface.InterfaceTable,
   member_table: names.MemberTable,
-  core_table: core.CoreTable,
+  core_table: program.Program,
   definitions: own List[UncheckedDefinition],
   ownership_facts: Map[names.DefinitionId, mir.OwnershipFacts],
   failed: Set[names.DefinitionId],
@@ -164,12 +269,7 @@ fn persist_core_entries(
       None => mir.OwnershipFacts.default()
     }
     mut facts.disjoint_pairs.sort_unique()
-    let Some(body) = core_table.find_body_part(definition_id) else {
-      Panic.crash("Missing core body")
-    }
-    let Some(contract) = core_table.find_contract_part(definition_id) else {
-      Panic.crash("Missing core contract")
-    }
+    let definition = core_table.read_definition(definition_id)
     let ownership_facts_bytes = if !facts.is_empty() {
       Some(binary.encode(facts))
     } else {
@@ -188,13 +288,13 @@ fn persist_core_entries(
       database.CoreWrite(
         package_id,
         definition_id,
-        core_body: binary.encode(body),
-        contract: binary.encode(contract),
+        core_body: encode_body(definition),
+        contract: binary.encode(definition.contract_part()),
         ownership_facts: own ownership_facts_bytes,
         instantiations: own instantiations_bytes,
         evaluations: mut encoded_evaluations.take(definition_id),
-        run_sites_hash: Some(hash_run_sites(body)),
-        exports_body_cost: match declaration_table.read_declaration(definition_id).kind {
+        run_sites_hash: Some(hash_run_sites(definition.body_part())),
+        exports_body_cost: match core_table.read_declaration(definition_id).kind {
           Function => false
           Method => lowering.is_structural_method(interface_table, declaration_table, member_table, definition_id)
           _ => true
@@ -230,7 +330,8 @@ fn hash_run_sites(part: core.BodyPart) -> List[UInt8] {
 }
 
 public fn lower_and_check(
-  frontend: mut FrontendOutput,
+  file_table: mut names.FileTable,
+  can_publish: Bool,
   system: libc.System,
   unchecked_definitions: own UncheckedDefinitions,
   store: mut database.Store,
@@ -239,30 +340,29 @@ public fn lower_and_check(
 ) -> DatabaseMirOutcome
   uses Panic, RunForever, generic Granted
 {
+  let needs_evaluation = unchecked_definitions.needs_evaluation()
   let definitions = own unchecked_definitions.definitions
   let unchecked_ids = definitions.map(fn(entry) { entry.definition_id })
   let bodies_reused = unchecked_definitions.stored_count
   var mir_table = mir.MirTable.default()
-  var core_table = core.CoreTable.default()
+  let core_table = own unchecked_definitions.program
   var ownership_facts: Map[names.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(unchecked_ids.length())
 
+  var declaration_table, member_table, capability_providers, interface_table = core_table.index()
   if definitions.is_empty() {
     report_progress(Progress.Step(activity: "building MIR", completed: 0, total: 0, stored: Some(bodies_reused)))
     report_progress(Progress.StageEnded)
     report_progress(Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: Some(bodies_reused)))
     report_progress(Progress.StageEnded)
-    return DatabaseMirOutcome.LoweredInDatabase(
+    return DatabaseMirOutcome.ReuseDeclarations(
       lowered: Lowered(own mir_table, own ownership_facts, diagnostics: [], evaluations: Evaluations.empty(system)),
-      own core_table,
+      own core_table, own interface_table,
     )
   }
 
-  for definition_id in unchecked_ids {
-    mut core_table.insert_definition(definition_id, frontend.inferences.read_checked(definition_id).form)
-  }
   let lowered_parts = lower_graph_checked(
-    frontend.interface_table,
     core_table,
+    interface_table,
     unchecked_ids,
     stored_count: bodies_reused,
     report_progress: report_progress,
@@ -270,11 +370,11 @@ public fn lower_and_check(
   report_progress(Progress.StageEnded)
   var reported: List[Reported] = []
   var failed = run_ownership_pass_into(
-    frontend.interface_table,
-    frontend.file_table,
-    frontend.declaration_table,
-    frontend.member_table,
-    frontend.inferences,
+    interface_table,
+    file_table,
+    declaration_table,
+    member_table,
+    core_table,
     lowered_parts,
     mut ownership_facts,
     mut reported,
@@ -287,9 +387,10 @@ public fn lower_and_check(
   report_progress(Progress.StageEnded)
 
   var evaluations = Evaluations.empty(system)
-  let evaluation_dependencies = if frontend.diagnostics.is_empty() {
+  let evaluation_dependencies = if can_publish {
     match evaluate_and_check_patterns(
-      mut frontend, mut mir_table, core_table, unchecked_ids, own unchecked_definitions.pattern_constants,
+      mut file_table, mut declaration_table, mut member_table, mut capability_providers, mut interface_table,
+      mut mir_table, core_table, unchecked_ids, own unchecked_definitions.evaluations, own unchecked_definitions.pattern_constants,
       mut store, session, mut evaluations,
       mut reported, mut failed, report_progress,
     ) {
@@ -299,12 +400,12 @@ public fn lower_and_check(
   } else {
     [:]
   }
-  if frontend.diagnostics.is_empty() && persist_core_entries(
+  if can_publish && persist_core_entries(
     mut store,
     session,
-    frontend.declaration_table,
-    frontend.interface_table,
-    frontend.member_table,
+    declaration_table,
+    interface_table,
+    member_table,
     core_table,
     definitions: own definitions,
     ownership_facts: ownership_facts,
@@ -315,15 +416,18 @@ public fn lower_and_check(
   ) is Err(error) {
     return DatabaseMirOutcome.MirStoreError(own error)
   }
+  let lowered = Lowered(own mir_table, own ownership_facts, diagnostics: own reported, own evaluations)
+  if !needs_evaluation {
+    return DatabaseMirOutcome.ReuseDeclarations(own lowered, own core_table, own interface_table)
+  }
   DatabaseMirOutcome.LoweredInDatabase(
-    lowered: Lowered(own mir_table, own ownership_facts, diagnostics: own reported, own evaluations),
-    own core_table,
+    own lowered, own core_table,
+    own declaration_table, own member_table, own capability_providers, own interface_table,
   )
 }
 
 fn load_mir_closure(
   interface_table: mut interface.InterfaceTable,
-  symbol_table: mut names.SymbolTable,
   file_table: mut names.FileTable,
   declaration_table: mut names.DeclarationTable,
   member_table: mut names.MemberTable,
@@ -353,7 +457,6 @@ fn load_mir_closure(
       load_reachable_interfaces(
         mut store,
         session,
-        mut symbol_table,
         mut file_table,
         mut declaration_table,
         mut member_table,
