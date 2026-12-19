@@ -331,7 +331,7 @@ test "functions and control flow" {
   }
   assert count == 3
   var seen: List[UInt64] = []
-  for value in 1..=5 {
+  for value: UInt64 in 1..=5 {
     if value == 2 { continue }
     if value == 5 { break }
     mut seen.push(value)
@@ -2381,7 +2381,7 @@ fn count_bits(nibble: UInt64) -> UInt64 {
 
 fn build_nibble_bits() -> List[UInt64] {
   var table: List[UInt64] = []
-  for nibble in 0..16 {
+  for nibble: UInt64 in 0..16 {
     mut table.push(count_bits(nibble))
   }
   table
@@ -2395,7 +2395,7 @@ fn nibble_popcount(nibble: UInt64) -> UInt64
 {
   proof {
     assert nibble_bits.length() == 16 by evaluation
-    assert forall index in 0..16 => nibble_bits[index] <= 4 by evaluation
+    assert forall index in 0..nibble_bits.length() => nibble_bits[index] <= 4 by evaluation
   }
   nibble_bits[nibble]
 }
