@@ -1,107 +1,79 @@
 use mir.mir
 use mir.moves
 use ownership.diagnostics
-use ownership.facts
-use ownership.move_rules
 use ownership.place
 use ownership.state
 use type_checker.core
 use type_checker.interface
 
+type ReadKind = NoRead | PlaceOnly | ThroughViews
+
 type PlaceEffect(place: place.Place, origin: core.Origin)
 
-type ConcurrentTask =
-  | Branch
-  | Iteration(loop_block: UInt64, body_entry: UInt64, pattern_locals: Set[place.LocalId])
+type TaskRegion(region: mir.RegionId, start: UInt64, end: UInt64)
+
+type ConcurrentEffects(
+  regions: Map[UInt64, List[TaskRegion]],
+  effects: Map[mir.RegionId, BranchEffects],
+)
 
 type BranchEffects(
+  is_iteration: Bool,
+  pattern_locals: Set[place.LocalId],
+  iteration_locals: Set[place.LocalId],
   mutations: List[PlaceEffect],
   calls: List[PlaceEffect],
   reads: List[place.Place],
 )
 
-fn record_read_effect(
+fn BranchEffects.record_place(
+  mut self,
   scope: BodyScope,
   borrow_state: state.BorrowState,
-  iteration_pattern_locals: Set[place.LocalId],
-  reads: mut List[place.Place],
   target: place.Place,
+  write: Option[core.Origin],
+  read: ReadKind,
 ) {
-  mut reads.push(target.copy())
-  mut reads.append(borrow_state.list_mut_borrowed_places(target, excluded_locals: iteration_pattern_locals))
-  mut reads.append(
-    list_viewed_places(scope, borrow_state, [state.View.CopyOfViewIn(place: target.copy())]),
-  )
+  if self.is_iteration && write is None { return }
+  let borrowed = borrow_state.list_mut_borrowed_places(target, excluded_locals: self.pattern_locals)
+  if !(read is NoRead) && !self.is_iteration {
+    mut self.reads.push(target.copy())
+    mut self.reads.append_items(borrowed)
+    if read is ThroughViews {
+      for source in borrow_state.resolve_view(
+        state.View.CopyOfViewIn(place: target.copy()), aliases_root: fn(root) { scope.aliases_place(root) },
+      ) {
+        mut self.reads.push(source.place().copy())
+      }
+    }
+  }
+  if write is Some(origin) {
+    mut self.mutations.push(PlaceEffect(place: target.copy(), origin))
+    for part in own borrowed {
+      mut self.mutations.push(PlaceEffect(place: own part, origin))
+    }
+  }
 }
 
-fn record_access_effect(
-  definition: DefinitionContext,
-  scope: BodyScope,
-  type_facts: mut facts.TypeFacts,
-  interfaces: interface.InterfaceTable,
-  borrow_state: state.BorrowState,
-  iteration_pattern_locals: Set[place.LocalId],
-  reads: mut List[place.Place],
-  mutations: mut List[PlaceEffect],
-  calls: mut List[PlaceEffect],
-  access: Access,
-)
-  uses Panic, RunForever
-{
+fn BranchEffects.record(mut self, scope: BodyScope, borrow_state: state.BorrowState, access: Access, moves_value: Bool) {
   match access {
     Read(place: target, ..) =>
-      record_read_effect(scope, borrow_state, iteration_pattern_locals, mut reads, target)
+      mut self.record_place(scope, borrow_state, target, write: None, read: ReadKind.ThroughViews)
     Mutate(place: target, modified, origin) => {
-      record_read_effect(scope, borrow_state, iteration_pattern_locals, mut reads, target)
+      mut self.record_place(scope, borrow_state, target, write: None, read: ReadKind.ThroughViews)
       for part in modified {
-        mut reads.push(part.copy())
-        let borrowed_parts = borrow_state.list_mut_borrowed_places(
-          part,
-          excluded_locals: iteration_pattern_locals,
-        )
-        mut reads.append_items(borrowed_parts)
-        mut reads.append(
-          list_viewed_places(scope, borrow_state, [state.View.CopyOfViewIn(place: part.copy())]),
-        )
-        mut mutations.push(PlaceEffect(place: part.copy(), origin: origin))
-        for affected in own borrowed_parts {
-          mut mutations.push(PlaceEffect(place: own affected, origin: origin))
-        }
+        mut self.record_place(scope, borrow_state, part, write: Some(origin), read: ReadKind.ThroughViews)
       }
     }
     CallModifyingFunction(place: target, origin) => {
-      mut reads.push(target.copy())
-      mut calls.push(PlaceEffect(place: target.copy(), origin: origin))
+      if !self.is_iteration { mut self.reads.push(target.copy()) }
+      mut self.calls.push(PlaceEffect(place: target.copy(), origin))
     }
-    Assign(place: target, origin) => {
-      mut mutations.push(PlaceEffect(place: target.copy(), origin: origin))
-      for affected in borrow_state.list_mut_borrowed_places(
-        target,
-        excluded_locals: iteration_pattern_locals,
-      ) {
-        mut mutations.push(PlaceEffect(place: own affected, origin: origin))
-      }
-    }
-    Move as moved => {
-      let target = moved.place
-      let origin = moved.origin
-      mut reads.push(target.copy())
-      let borrowed_places = borrow_state.list_mut_borrowed_places(
-        target,
-        excluded_locals: iteration_pattern_locals,
-      )
-      mut reads.append_items(borrowed_places)
-      if move_rules.classify_move(
-        mut type_facts,
-        interfaces,
-        scope.build_move_query(definition, moved),
-      ) is Moves {
-        mut mutations.push(PlaceEffect(place: target.copy(), origin: origin))
-        for affected in own borrowed_places {
-          mut mutations.push(PlaceEffect(place: own affected, origin: origin))
-        }
-      }
-    }
+    Assign(place: target, origin) =>
+      mut self.record_place(scope, borrow_state, target, write: Some(origin), read: ReadKind.NoRead)
+    Move(place: target, origin, ..) => mut self.record_place(
+      scope, borrow_state, target, write: if moves_value { Some(origin) } else { None }, read: ReadKind.PlaceOnly,
+    )
     MoveOutOfBorrow(_) => {}
   }
 }
@@ -118,91 +90,87 @@ fn find_loop_body_start(basic: mir.BasicBlock) -> UInt64
   start
 }
 
-fn collect_blocks_effects(
-  definition: DefinitionContext,
+fn ConcurrentEffects.add_region(
+  mut self,
   scope: BodyScope,
-  body_kind: BodyKind,
-  type_facts: mut facts.TypeFacts,
-  tables: Tables,
-  moves_analysis: moves.Analysis,
   entries: List[Option[state.BorrowState]],
+  region: mir.RegionId,
   blocks: List[UInt64],
-  task: ConcurrentTask,
-) -> BranchEffects
-  uses Panic, RunForever
+  loop_block: Option[UInt64],
+)
+  uses Panic
 {
-  let iteration_pattern_locals: Set[place.LocalId] = match task {
-    Branch => Set.with_capacity(0)
-    Iteration(pattern_locals, ..) => pattern_locals.copy()
-  }
-  var mutations: List[PlaceEffect] = []
-  var calls: List[PlaceEffect] = []
-  var reads: List[place.Place] = []
+  var pattern_locals: Set[place.LocalId] = []
+  var iteration_locals: Set[place.LocalId] = []
   for block in blocks {
-    let Some(entry) = entries[block] else {
-      continue
-    }
-    var current = entry.copy()
     let basic = scope.body.blocks[block]
-    let effects = moves_analysis.effects_in(block)
-    let start_index = match task {
-      Iteration(body_entry, ..) if body_entry == block => find_loop_body_start(basic)
-      _ => 0
-    }
-    for index, statement in basic.statements.enumerate() {
-      transfer_statement(
-        definition.package,
-        mut type_facts,
-        tables,
-        scope,
-        mut current,
-        statement,
-        observe: fn(cache: mut facts.TypeFacts, before, event) modifies reads, mutations, calls {
-          if index >= start_index {
-            for access in event.list_accesses(
-              mut cache, tables.interfaces, scope, body_kind, moves_analysis, before,
-              statement.origin, effects.statement(index).operands,
-            ) {
-              record_access_effect(
-                definition, scope, mut cache, tables.interfaces, before, iteration_pattern_locals,
-                mut reads, mut mutations, mut calls, access,
-              )
-            }
+    let start = if loop_block is Some(_) && block == region.entry { find_loop_body_start(basic) } else { 0 }
+    let skip_end = loop_block is Some(header) && basic.terminator is IterationEnd(loop_id) && loop_id == header
+    let end = if skip_end { basic.statements.length() } else { basic.statements.length() + 1 }
+    let regions = mut self.regions.get_or_insert(block, default: [])
+    mut regions.push(TaskRegion(region, start, end))
+    if loop_block is None { continue }
+    for statement in basic.statements {
+      if statement.kind is Basic(Live(local)) {
+        let id = place.LocalId(index: local)
+        if scope.is_source(id) {
+          if block == region.entry {
+            mut pattern_locals.insert(id)
+            mut iteration_locals.insert(id)
+          } else if entries[block] is Some(_) {
+            mut iteration_locals.insert(id)
           }
-        },
-      )
-    }
-    let skip_terminator = match task {
-      Iteration(loop_block: iterated, ..) => basic.terminator is IterationEnd(loop_block) && loop_block == iterated
-      Branch => false
-    }
-    if !skip_terminator {
-      for access in list_terminator_accesses(
-        definition.package,
-        type_facts,
-        tables,
-        scope,
-        body_kind,
-        moves_analysis,
-        basic,
-        effects.terminator,
-      ) {
-        record_access_effect(
-          definition,
-          scope,
-          mut type_facts,
-          tables.interfaces,
-          current,
-          iteration_pattern_locals,
-          mut reads,
-          mut mutations,
-          mut calls,
-          access,
-        )
+        }
+      }
+      if moves.find_init(statement) is Some(target) && target.root is Local(local) {
+        let id = place.LocalId(index: local)
+        if scope.is_temporary(id) { mut iteration_locals.insert(id) }
       }
     }
   }
-  BranchEffects(mutations: own mutations, calls: own calls, reads: own reads)
+  mut self.effects.insert(region, BranchEffects(
+    is_iteration: loop_block is Some(_), own pattern_locals, own iteration_locals, mutations: [], calls: [], reads: [],
+  ))
+}
+
+fn ConcurrentEffects.prepare(scope: BodyScope, entries: List[Option[state.BorrowState]]) -> ConcurrentEffects
+  uses Panic, RunForever
+{
+  var task_effects = ConcurrentEffects(regions: [:], effects: [:])
+  if !has_concurrent_constructs(scope.body) { return task_effects }
+  let regions = scope.body.region_tree()
+  for block, basic in scope.body.blocks.enumerate() {
+    match basic.terminator {
+      Fork(branches, ..) => {
+        for branch in branches {
+          mut task_effects.add_region(scope, entries, branch, regions.list_blocks(branch), loop_block: None)
+        }
+      }
+      For(head) if head.loop.schedule is Concurrent =>
+        mut task_effects.add_region(scope, entries, head.body, regions.list_blocks(head.body), loop_block: Some(block))
+      _ => {}
+    }
+  }
+  own task_effects
+}
+
+fn ConcurrentEffects.record(
+  mut self,
+  scope: BodyScope,
+  point: ProgramPoint,
+  borrow_state: state.BorrowState,
+  access: Access,
+  moves_value: Bool,
+)
+  uses Panic
+{
+  if self.regions.is_empty() { return }
+  let Some(regions) = self.regions.get(point.block) else { return }
+  for region in regions {
+    if point.step >= region.start && point.step < region.end {
+      mut self.effects[region.region].record(scope, borrow_state, access, moves_value)
+    }
+  }
 }
 
 fn is_outside_iteration(
@@ -218,72 +186,48 @@ fn is_outside_iteration(
   }
 }
 
+fn BranchEffects.overlaps(self, output: mut CheckOutput, target: place.Place) -> Bool {
+  for read in self.reads {
+    if mut output.check_overlap(target, read) { return true }
+  }
+  for mutation in self.mutations {
+    if mut output.check_overlap(target, mutation.place) { return true }
+  }
+  false
+}
+
 fn check_concurrent_fork(
-  definition: DefinitionContext,
   scope: BodyScope,
-  body_kind: BodyKind,
-  type_facts: mut facts.TypeFacts,
   output: mut CheckOutput,
-  tables: Tables,
-  moves_analysis: moves.Analysis,
-  entries: List[Option[state.BorrowState]],
-  regions: mir.RegionTree,
-  branches: List[mir.RegionId],
+  interfaces: interface.InterfaceTable,
+  branch_effects: List[view BranchEffects],
 )
-  uses Panic, RunForever
+  uses Panic
 {
-  var branch_effects: List[BranchEffects] = []
-  for branch in branches {
-    mut branch_effects.push(
-      collect_blocks_effects(
-        definition,
-        scope,
-        body_kind,
-        mut type_facts,
-        tables,
-        moves_analysis,
-        entries,
-        blocks: regions.list_blocks(branch),
-        task: ConcurrentTask.Branch,
-      ),
-    )
-  }
-  var branch_used: List[List[place.Place]] = []
-  for effect in branch_effects {
-    var used = effect.reads.copy()
-    for mutation in effect.mutations {
-      mut used.push(mutation.place.copy())
-    }
-    mut branch_used.push(own used)
-  }
   for index, branch_effect in branch_effects.enumerate() {
     var reported_origins: Set[core.Origin] = Set.with_capacity(4)
     for is_call in [false, true] {
       let accesses = if is_call { branch_effect.calls } else { branch_effect.mutations }
-      for other, used in branch_used.enumerate() {
+      for other, peer in branch_effects.enumerate() {
         if other == index {
           continue
         }
         for access in accesses {
-          for used_place in used {
-            if !reported_origins.contains(access.origin)
-              && mut output.check_overlap(first: access.place, second: used_place)
-            {
-              mut reported_origins.insert(access.origin)
-              let formatted = scope.format_place(tables.interfaces, access.place)
-              let item = if is_call {
-                diagnostics.RaceDiagnostic.BranchCallRace(
-                  origin: access.origin.node(),
-                  function_place: own formatted,
-                )
-              } else {
-                diagnostics.RaceDiagnostic.BranchDataRace(
-                  origin: access.origin.node(),
-                  place: own formatted,
-                )
-              }
-              mut output.record_race(own item)
+          if !reported_origins.contains(access.origin) && peer.overlaps(mut output, access.place) {
+            mut reported_origins.insert(access.origin)
+            let formatted = scope.format_place(interfaces, access.place)
+            let item = if is_call {
+              diagnostics.RaceDiagnostic.BranchCallRace(
+                origin: access.origin.node(),
+                function_place: own formatted,
+              )
+            } else {
+              diagnostics.RaceDiagnostic.BranchDataRace(
+                origin: access.origin.node(),
+                place: own formatted,
+              )
             }
+            mut output.record_race(own item)
           }
         }
       }
@@ -294,8 +238,8 @@ fn check_concurrent_fork(
           mut output.record_race(
             diagnostics.RaceDiagnostic.ConcurrentModifyingCalls(
               origin: call.origin.node(),
-              function_place: scope.format_place(tables.interfaces, call.place),
-              other: scope.format_place(tables.interfaces, other_call.place),
+              function_place: scope.format_place(interfaces, call.place),
+              other: scope.format_place(interfaces, other_call.place),
             ),
           )
           break
@@ -306,61 +250,14 @@ fn check_concurrent_fork(
 }
 
 fn check_concurrent_loop(
-  definition: DefinitionContext,
   scope: BodyScope,
-  body_kind: BodyKind,
-  type_facts: mut facts.TypeFacts,
   output: mut CheckOutput,
-  tables: Tables,
-  moves_analysis: moves.Analysis,
-  entries: List[Option[state.BorrowState]],
-  loop_block: UInt64,
-  head: mir.LoopHead,
-  blocks: List[UInt64],
+  interfaces: interface.InterfaceTable,
+  effects: BranchEffects,
 )
-  uses Panic, RunForever
+  uses Panic
 {
-  var pattern_locals: Set[place.LocalId] = Set.with_capacity(4)
-  var iteration_locals: Set[place.LocalId] = Set.with_capacity(8)
-  for statement in scope.body.blocks[head.body.entry].statements {
-    if statement.kind is Basic(Live(local)) {
-      let id = place.LocalId(index: local)
-      if scope.is_source(id) {
-        mut pattern_locals.insert(id)
-        mut iteration_locals.insert(id)
-      }
-    }
-  }
-  for inside_block in blocks {
-    let block_body = scope.body.blocks[inside_block]
-    let start = if inside_block == head.body.entry { find_loop_body_start(block_body) } else { 0 }
-    let is_reachable = entries[inside_block] is Some(_)
-    for index, statement in block_body.statements.enumerate() {
-      if is_reachable && index >= start && statement.kind is Basic(Live(local)) {
-        let id = place.LocalId(index: local)
-        if scope.is_source(id) {
-          mut iteration_locals.insert(id)
-        }
-      }
-      if moves.find_init(statement) is Some(target) && target.root is Local(local) {
-        let id = place.LocalId(index: local)
-        if scope.is_temporary(id) {
-          mut iteration_locals.insert(id)
-        }
-      }
-    }
-  }
-  let effects = collect_blocks_effects(
-    definition,
-    scope,
-    body_kind,
-    mut type_facts,
-    tables,
-    moves_analysis,
-    entries,
-    blocks,
-    task: ConcurrentTask.Iteration(loop_block, body_entry: head.body.entry, own pattern_locals),
-  )
+  let iteration_locals = effects.iteration_locals
   for mutation in effects.mutations {
     if is_outside_iteration(scope, mutation.place, iteration_locals) {
       mut output.record_race(
@@ -373,53 +270,28 @@ fn check_concurrent_loop(
       mut output.record_race(
         diagnostics.RaceDiagnostic.IterationCallRace(
           origin: call.origin.node(),
-          function_place: scope.format_place(tables.interfaces, call.place),
+          function_place: scope.format_place(interfaces, call.place),
         ),
       )
     }
   }
 }
 
-fn check_concurrency(
-  definition: DefinitionContext,
-  scope: BodyScope,
-  body_kind: BodyKind,
-  type_facts: mut facts.TypeFacts,
-  output: mut CheckOutput,
-  tables: Tables,
-  moves_analysis: moves.Analysis,
-  entries: List[Option[state.BorrowState]],
-)
-  uses Panic, RunForever
+fn ConcurrentEffects.check(self, scope: BodyScope, output: mut CheckOutput, interfaces: interface.InterfaceTable)
+  uses Panic
 {
-  let regions = scope.body.region_tree()
-  for loop_block, basic in scope.body.blocks.enumerate() {
+  if self.effects.is_empty() { return }
+  for basic in scope.body.blocks {
     match basic.terminator {
-      Fork(branches, ..) => check_concurrent_fork(
-        definition,
-        scope,
-        body_kind,
-        mut type_facts,
-        mut output,
-        tables,
-        moves_analysis,
-        entries,
-        regions,
-        branches,
-      )
-      For(head) if head.loop.schedule is Concurrent => check_concurrent_loop(
-        definition,
-        scope,
-        body_kind,
-        mut type_facts,
-        mut output,
-        tables,
-        moves_analysis,
-        entries,
-        loop_block,
-        head,
-        blocks: regions.list_blocks(head.body),
-      )
+      Fork(branches, ..) => {
+        var effects: List[view BranchEffects] = []
+        for branch in branches {
+          mut effects.push(self.effects[branch])
+        }
+        check_concurrent_fork(scope, mut output, interfaces, effects)
+      }
+      For(head) if head.loop.schedule is Concurrent =>
+        check_concurrent_loop(scope, mut output, interfaces, self.effects[head.body])
       _ => {}
     }
   }
