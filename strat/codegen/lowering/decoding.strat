@@ -1,0 +1,360 @@
+use codegen.convention
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.monomorphic
+use mir.mir
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type Decoder(
+  source: lowered.Place,
+  source_arguments: List[ground.Type],
+  output: ground.Type,
+  error: ground.Type,
+  result: ResultSlot,
+)
+
+fn Decoder.binary(self) -> Bool {
+  self.source_arguments.is_empty()
+}
+
+fn Decoder.return_value(
+  self,
+  builder: mut lowered.Builder,
+  cleanups: Cleanups,
+  variant: well_known.Variant,
+  value: lowered.Place,
+)
+  uses Panic
+{
+  let Some(destination) = find_result_place(self.result) else { Panic.crash("Expected a decoder result") }
+  let payload = lowered.FieldOperand(field: types.FieldIndex(0), operand: lowered.Operand.Copy(place: value.copy()))
+  mut builder.assign(own destination, lowered.Rvalue.Build(
+    type: self.output.copy(), variant: Some(types.well_known_variant_index(variant)), fields: [own payload],
+  ))
+  cleanups.leave_to(mut builder, 0)
+  mut builder.finish(make_return_terminator(self.result))
+}
+
+fn Decoder.read(
+  self,
+  context: LoweringContext,
+  code: CodeInfo,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  name: String,
+  value_type: ground.Type,
+  arguments: own List[lowered.Place],
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let result_type = ground.Type.Declared(
+    definition: names.make_well_known_id(well_known.Item.Result),
+    arguments: [ground.Argument.Type(value_type.copy()), ground.Argument.Type(self.error.copy())],
+    refinement: None,
+  )
+  let result = lowered.make_local_place(mut builder.temporary(lowered.Type.Value(own result_type)))
+  var parameters = self.source_arguments.copy()
+  if name == "read_field" { mut parameters.push(value_type.copy()) }
+  lower_codec_call(context, code, mut cleanups, mut layout_env, mut builder, self.binary(), name, parameters, arguments, result)
+  let ok = types.well_known_variant_index(well_known.Variant.ResultOk)
+  let err = types.well_known_variant_index(well_known.Variant.ResultErr)
+  let success = mut builder.allocate_block()
+  let failure = mut builder.allocate_block()
+  mut builder.finish(lowered.Terminator.SwitchVariant(
+    place: result.copy(), cases: [lowered.VariantCase(variant: ok, target: success)], default_target: Some(failure),
+  ))
+  mut builder.start(failure)
+  let error = lowered.project(result, make_field_projection(Some(err), types.FieldIndex(0)))
+  self.return_value(mut builder, cleanups, well_known.Variant.ResultErr, error)
+  mut builder.start(success)
+  let value = lowered.project(result, make_field_projection(Some(ok), types.FieldIndex(0)))
+  mut cleanups.own_in_scope(value.copy())
+  own value
+}
+
+fn Decoder.reject(
+  self,
+  context: LoweringContext,
+  code: CodeInfo,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  name: String,
+  arguments: List[lowered.Place],
+)
+  uses Panic, RunForever
+{
+  let error = lowered.make_local_place(mut builder.temporary(lowered.Type.Value(self.error.copy())))
+  lower_codec_call(
+    context, code, mut cleanups, mut layout_env, mut builder, self.binary(), name, self.source_arguments, arguments, error,
+  )
+  self.return_value(mut builder, cleanups, well_known.Variant.ResultErr, error)
+}
+
+fn read_list_member(
+  context: LoweringContext,
+  code: CodeInfo,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  element: ground.Type,
+  name: String,
+  arguments: List[lowered.Place],
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let method = names.method_id(names.make_well_known_id(well_known.Item.List), name)
+  let callee = mir.Callee(
+    target: core.Target.Function(
+      callee: method, instantiation: [types.Argument.Type(monomorphic.convert_type(element))],
+    ),
+    uses: types.no_capabilities(),
+  )
+  let signature = read_callee_signature(context, method, [ground.Argument.Type(element.copy())])
+  let output = ground_type_in(context, signature.substitution, signature.signature.output)
+  let result = lowered.make_local_place(mut builder.temporary(lowered.Type.Value(output.copy())))
+  lower_call_with_places(
+    context, code, create_evidence([]), mut cleanups, mut layout_env, mut builder,
+    callee, arguments, result, site: None,
+  )
+  enter_view(mut layout_env, own result, output)
+}
+
+fn check_field_variant(
+  context: LoweringContext,
+  code: CodeInfo,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  decoder: Decoder,
+  field_type: types.Type,
+  value: lowered.Place,
+  representation: ground.Type,
+)
+  uses Panic, RunForever
+{
+  if field_type is Declared(definition, arguments)
+    && arguments.get(0) is Some(Type(inner))
+    && representation is Declared(arguments: concrete, ..)
+    && concrete.get(0) is Some(Type(element))
+  {
+    if names.is_well_known(well_known.Item.Option, definition) {
+      let some = types.well_known_variant_index(well_known.Variant.OptionSome)
+      let present = mut builder.allocate_block()
+      let done = mut builder.allocate_block()
+      mut builder.finish(lowered.Terminator.SwitchVariant(
+        place: value.copy(), cases: [lowered.VariantCase(variant: some, target: present)], default_target: Some(done),
+      ))
+      mut builder.start(present)
+      let payload = lowered.project(value, make_field_projection(Some(some), types.FieldIndex(0)))
+      check_field_variant(context, code, mut cleanups, mut layout_env, mut builder, decoder, inner, payload, element)
+      mut builder.jump(done)
+      mut builder.start(done)
+      return
+    }
+    if names.is_well_known(well_known.Item.List, definition) {
+      let count = read_list_member(context, code, mut cleanups, mut layout_env, mut builder, element, "length", [value.copy()])
+      let loop = mut builder.begin_loop(lowered.Operand.Copy(own count), integer: memory_layout.IntegerType.UInt64)
+      let member = read_list_member(
+        context, code, mut cleanups, mut layout_env, mut builder, element, "at",
+        [value.copy(), lowered.make_local_place(loop.index)],
+      )
+      check_field_variant(context, code, mut cleanups, mut layout_env, mut builder, decoder, inner, member, element)
+      mut builder.end_loop(loop)
+      return
+    }
+  }
+  let accepted = mut builder.allocate_block()
+  var cases: List[lowered.VariantCase] = []
+  match field_type {
+    VariantUnion(definition, variants, ..) => {
+      let Sum(members) = interface.read_type_interface(context.interface_table, definition).shape else {
+        Panic.crash("Expected a sum for a variant union")
+      }
+      for index, member in members.enumerate() {
+        if variants.contains(member.definition) {
+          mut cases.push(lowered.VariantCase(variant: types.VariantIndex(index), target: accepted))
+        }
+      }
+    }
+    Declared(definition, ..) => {
+      let Record(kind: VariantRecord(refinement), ..) = interface.read_type_interface(context.interface_table, definition).shape else {
+        Panic.crash("Expected a variant refinement")
+      }
+      mut cases.push(lowered.VariantCase(variant: refinement.variant, target: accepted))
+    }
+    _ => Panic.crash("Expected a narrowed field")
+  }
+  let rejected = mut builder.allocate_block()
+  mut builder.finish(lowered.Terminator.SwitchVariant(place: value.copy(), cases: own cases, default_target: Some(rejected)))
+  mut builder.start(rejected)
+  decoder.reject(context, code, mut cleanups, mut layout_env, mut builder, "invalid_variant", [decoder.source.copy()])
+  mut builder.start(accepted)
+}
+
+fn validate_decoded_value(
+  context: LoweringContext,
+  code: CodeInfo,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  decoder: Decoder,
+  subject: ground.Type,
+  value: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  let Declared(definition, arguments, ..) = subject else { Panic.crash("Expected a named type") }
+  let declared = interface.read_type_interface(context.interface_table, definition)
+  if !(declared.invariants is Runtime) { return }
+  let signature, call_result = make_c_signature(
+    context, mut layout_env, types.Substitution.default(),
+    [InterfaceParameter(mode: language.Mode.Read, parameter_type: monomorphic.convert_type(subject))],
+    types.no_capabilities(), types.bool_type(),
+  )
+  var operands: List[lowered.Operand] = []
+  if pass_argument(mut cleanups, mut layout_env, language.Mode.Read, subject, value) is Some(argument) {
+    mut operands.push(own argument)
+  }
+  let valid = lowered.make_local_place(mut builder.temporary(lowered.Type.Value(context.bool_type.copy())))
+  mut builder.emit(lowered.Statement.Call(
+    target: lowered.Target.Direct(
+      function_ref: lowered.FunctionRef.Item(item: lowered.make_code(definition, arguments)),
+      signature: own signature,
+    ),
+    arguments: own operands,
+    result: convention.make_destination(call_result, valid.copy()),
+  ))
+  let accepted = mut builder.allocate_block()
+  let rejected = mut builder.allocate_block()
+  mut builder.branch(lowered.Condition.Holds(lowered.Operand.Copy(own valid)), yes: accepted, no: rejected)
+  mut builder.start(rejected)
+  mut builder.emit_drop(value.copy())
+  let name = codec_name(context, mut layout_env, mut builder, context.declaration_table.show_name(definition))
+  decoder.reject(context, code, mut cleanups, mut layout_env, mut builder, "invalid_value", [decoder.source.copy(), own name])
+  mut builder.start(accepted)
+}
+
+fn decode_fields(
+  context: LoweringContext,
+  code: CodeInfo,
+  cleanups: mut Cleanups,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  decoder: Decoder,
+  subject: ground.Type,
+  variant: Option[types.VariantIndex],
+  fields: List[types.Field],
+  shapes: List[memory_layout.FieldShape],
+)
+  uses Panic, RunForever
+{
+  var values: List[lowered.FieldOperand] = []
+  for shape in shapes {
+    let Typed(field_type) = shape.member else { Panic.crash("Expected a typed field") }
+    let field = fields[shape.field.index]
+    let name = codec_name(context, mut layout_env, mut builder, field.field_name)
+    let value = decoder.read(
+      context, code, mut cleanups, mut layout_env, mut builder, "read_field",
+      ground.representation(field_type.copy()), [decoder.source.copy(), own name],
+    )
+    if interface.decoded_field_type(context.interface_table, field.type) != field.type {
+      check_field_variant(context, code, mut cleanups, mut layout_env, mut builder, decoder, field.type, value, field_type)
+    }
+    mut values.push(lowered.FieldOperand(field: shape.field, operand: lowered.Operand.Copy(place: own value)))
+  }
+  let unit = make_discard_place(mut cleanups, mut builder)
+  lower_codec_call(
+    context, code, mut cleanups, mut layout_env, mut builder, decoder.binary(),
+    if variant is Some(_) { "end_variant" } else { "end_record" },
+    decoder.source_arguments, [decoder.source.copy()], unit,
+  )
+  for field in values {
+    if field.operand is Copy(place) { mut cleanups.disarm(place) }
+  }
+  let value = lowered.make_local_place(mut builder.temporary(lowered.Type.Value(subject.copy())))
+  mut builder.assign(value.copy(), lowered.Rvalue.Build(type: subject.copy(), variant, fields: own values))
+  validate_decoded_value(context, code, mut cleanups, mut layout_env, mut builder, decoder, subject, value)
+  decoder.return_value(mut builder, cleanups, well_known.Variant.ResultOk, value)
+}
+
+fn lower_decoding(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  item: lowered.Item,
+  code: CodeInfo,
+  binary: Bool,
+) -> lowered.Definition
+  uses Panic, RunForever
+{
+  var cleanups = create_cleanups()
+  var builder = make_item_builder(item, code.definition, code.source_definition)
+  let call_result, returns = classify_output(context, mut layout_env, code.substitution, code.result)
+  let result = make_result_slot(mut builder, call_result)
+  let locals, parameters = structural_parameters(context, code, mut cleanups, mut layout_env, mut builder)
+  let output = ground_in_code(context, code, code.result)
+  let Declared(arguments, ..) = output else { Panic.crash("Expected Result") }
+  let Type(subject) = arguments[0] else { Panic.crash("Expected decoded type") }
+  let Type(error) = arguments[1] else { Panic.crash("Expected decoding error") }
+  let Declared(definition, ..) = subject else { Panic.crash("Expected a declared type") }
+  let source = parameters[0]
+  let decoder = Decoder(
+    source: source.place.copy(), source_arguments: if binary { [] } else { [source.place_type.copy()] },
+    output: output.copy(), error: error.copy(), result: result.copy(),
+  )
+  let shape = interface.read_type_interface(context.interface_table, definition).shape
+  match shape, layout_env.compute_shape(subject) {
+    Record(fields, ..), Record(shapes) => {
+      let count = codec_index(mut builder, shapes.length())
+      let _ = decoder.read(
+        context, code, mut cleanups, mut layout_env, mut builder, "read_record",
+        ground.make_primitive(language.Primitive.Unit), [source.place.copy(), own count],
+      )
+      decode_fields(context, code, mut cleanups, mut layout_env, mut builder, decoder, subject, None, fields, shapes)
+    }
+    Sum(variants), Sum(shapes) => {
+      let tag_type = if binary { context.types.uint64.copy() } else { context.types.string.copy() }
+      let tag = decoder.read(
+        context, code, mut cleanups, mut layout_env, mut builder, "read_variant", tag_type, [source.place.copy()],
+      )
+      for shape in shapes {
+        let variant = variants[shape.variant.index]
+        let expected = if binary {
+          codec_index(mut builder, shape.variant.index)
+        } else {
+          codec_name(context, mut layout_env, mut builder, variant.variant_name)
+        }
+        let matches = lowered.make_local_place(mut builder.temporary(lowered.Type.Value(context.bool_type.copy())))
+        lower_codec_call(
+          context, code, mut cleanups, mut layout_env, mut builder, binary, "tag_matches",
+          [], [tag.copy(), own expected], matches,
+        )
+        let selected = mut builder.allocate_block()
+        let next = mut builder.allocate_block()
+        mut builder.branch(lowered.Condition.Holds(lowered.Operand.Copy(own matches)), yes: selected, no: next)
+        mut builder.start(selected)
+        var branch = cleanups.copy()
+        decode_fields(
+          context, code, mut branch, mut layout_env, mut builder, decoder, subject, Some(shape.variant),
+          variant.fields.copy().unwrap_or([]), shape.fields,
+        )
+        mut builder.start(next)
+      }
+      if binary {
+        decoder.reject(context, code, mut cleanups, mut layout_env, mut builder, "invalid_variant", [source.place.copy()])
+      } else {
+        decoder.reject(context, code, mut cleanups, mut layout_env, mut builder, "unknown_variant", [source.place.copy(), own tag])
+      }
+    }
+    _, _ => Panic.crash("Expected matching product or sum layouts")
+  }
+  mut builder.start(mut builder.allocate_block())
+  finish_item(create_cleanups(), result, mut layout_env, mut builder, returns, rest: own locals)
+}
