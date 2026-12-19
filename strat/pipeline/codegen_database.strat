@@ -53,13 +53,10 @@ type DefinitionSourceStamp(
 )
 
 type LoweredMetadata(
-  payload_hash: List[UInt8],
   site_source_stamps: List[DefinitionSourceStamp],
   dependency_definitions: List[names.DefinitionId],
   dependencies_interface_hash: List[UInt8],
 )
-
-type ItemDigest(item_hash: List[UInt8], metadata_hash: List[UInt8])
 
 type StoredTestResult(
   compiler: CompilerFingerprint,
@@ -73,7 +70,6 @@ public opaque type LoadedLoweredState(
   interface_hashes: Map[names.DefinitionId, List[UInt8]],
   source_text_hashes: Map[names.DefinitionId, List[UInt8]],
   loaded_items: Set[lowered.Item],
-  digests_by_owner: Map[names.DefinitionId, List[ItemDigest]],
 )
 
 fn list_codegen_standard_paths(includes_tests: Bool) -> List[path.ItemPath] {
@@ -305,7 +301,7 @@ public fn load_run_closure(
   session: DatabaseSession,
   entries: List[names.DefinitionId],
   includes_tests: Bool,
-) -> Result[Unit, sqlite.Error]
+) -> Result[List[names.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
   let _ = load_standard_items_by_paths(
@@ -343,12 +339,13 @@ public fn load_run_closure(
   }
   var visited: Set[names.DefinitionId] = Set.with_capacity(run_roots.length())
   var position_targets: List[names.DefinitionId] = []
+  var expanded_definitions: Set[names.DefinitionId] = Set.with_capacity(run_roots.length())
   while !run_roots.is_empty() {
     let reached = load_mir_closure(
       mut interface_table, mut file_table, mut declaration_table,
       mut member_table, mut capability_providers, mut mir_table,
       mut store, session, seeds: run_roots, seen_closure: mut visited,
-      for_evaluation: false,
+      mut expanded_definitions, for_evaluation: false,
     )?
     var constants: List[ir.Evaluation] = []
     for definition in reached {
@@ -390,13 +387,14 @@ public fn load_run_closure(
     mut file_table,
     definition_ids: position_targets,
   )?
-  Ok(Unit)
+  Ok(List.collect(own expanded_definitions.cursor()))
 }
 
 public fn prepare_lowerer(
   store: mut database.Store,
   session: DatabaseSession,
   lowerer: mut backend.Lowerer,
+  reachable: List[names.DefinitionId],
   build_profile: profile.Profile,
   x86_64: x86_64_level.Level,
   report_progress: (fn(Progress) uses generic Granted),
@@ -417,10 +415,10 @@ public fn prepare_lowerer(
   }
 
   var loaded_items: Set[lowered.Item] = Set.with_capacity(256)
-  var digests_by_owner: Map[names.DefinitionId, List[ItemDigest]] = Map.with_capacity(64)
 
   let items = mut store.list_clean_lowered_items(
     session.active_package_ids,
+    reachable,
     profile: build_profile,
     target: target_fingerprint,
     accepts: fn(bytes) {
@@ -429,16 +427,12 @@ public fn prepare_lowerer(
         && compute_dependencies_interface_hash(metadata.dependency_definitions, interface_hashes) == Some(own metadata.dependencies_interface_hash)
     },
   )?
-  for pair in own items
+  for payload in own items
     invariant lowerer.system == old(lowerer.system)
   {
-    let (definition_id, item) = own pair
-    if binary.decode[emit_c.Fragment](item.payload) is Ok(fragment) {
+    if binary.decode[emit_c.Fragment](payload) is Ok(fragment) {
       mut loaded_items.insert(fragment.item().copy())
       mut lowerer.insert_preloaded(fragment.item().copy(), own fragment)
-      mut digests_by_owner.get_or_insert(definition_id, default: []).push(
-        ItemDigest(item_hash: own item.item_hash, metadata_hash: sha256_bytes(item.metadata)),
-      )
     }
   }
 
@@ -450,7 +444,6 @@ public fn prepare_lowerer(
       own interface_hashes,
       own source_text_hashes,
       own loaded_items,
-      own digests_by_owner,
     ),
   )
 }
@@ -544,7 +537,6 @@ public fn persist_lowered(
     }
 
     let metadata = LoweredMetadata(
-      payload_hash: sha256_bytes(encoded_entry),
       own site_source_stamps,
       own dependency_definitions,
       own dependencies_interface_hash,
@@ -562,33 +554,18 @@ public fn persist_lowered(
   var artifact_writes: List[database.ProfileArtifactWrite] = List.with_capacity(new_entries_by_owner.length())
   for owner_entry in own new_entries_by_owner {
     let owner = owner_entry.key
-    var digests = match loaded_state.digests_by_owner.get(owner.definition_id) {
-      Some(existing) => existing.copy()
-      None => []
-    }
-    for item in owner_entry.value {
-      mut digests.push(ItemDigest(item_hash: item.item_hash.copy(), metadata_hash: sha256_bytes(item.metadata)))
-    }
-    mut digests.sort_by_stable(fn(left, right) { left.item_hash.compare(right.item_hash) })
-    var fingerprint = binary.Encoder.new()
-    write_length_prefixed_bytes(mut fingerprint, loaded_state.target_fingerprint)
-    for digest in digests {
-      write_length_prefixed_bytes(mut fingerprint, digest.item_hash)
-      write_length_prefixed_bytes(mut fingerprint, digest.metadata_hash)
-    }
     mut artifact_writes.push(
       database.ProfileArtifactWrite(
         package_id: owner.package_id,
         definition_id: owner.definition_id,
         profile: loaded_state.build_profile,
         lowered: loaded_state.target_fingerprint.copy(),
-        lowered_hash: sha256_bytes(own fingerprint.finish()),
         items: own owner_entry.value,
       ),
     )
   }
 
-  let _ = mut store.write_profile_artifact(artifact_writes)?
+  mut store.write_profile_artifact(artifact_writes)?
 
   report_progress(Progress.StageEnded)
   Ok(LoweredDatabaseStats(lowered_loaded, lowered_computed))
@@ -695,18 +672,19 @@ public fn run_tests(
   } else {
     var run_mir = own mir_table
     var run_evaluations = own evaluations
-    if load_run_closure(
+    let reachable = match load_run_closure(
       mut interface_table, mut file_table, mut declaration_table, mut member_table, mut capability_providers,
       mut run_mir, mut run_evaluations, compiler.system, mut store, session, pending, includes_tests: true,
-    ) is Err(error) {
-      return DatabaseTestsOutcome.TestStoreError(own error)
+    ) {
+      Ok(definitions) => own definitions
+      Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
     }
     let constants = own run_evaluations.into_constants(declaration_table)
     var lowerer = backend.Lowerer.create(
       compiler.system, interface_table, declaration_table, member_table, capability_providers, run_mir, constants,
     )
     let loaded_state = match prepare_lowerer(
-      mut store, session, mut lowerer, build_profile, compiler.x86_64_level, report_progress,
+      mut store, session, mut lowerer, reachable, build_profile, compiler.x86_64_level, report_progress,
     ) {
       Ok(state) => own state
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
