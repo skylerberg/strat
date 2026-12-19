@@ -54,7 +54,9 @@ implementation supplies the body, contract and ownership annotations.
 An unloaded implementation differs from a checked declaration with no body.
 
 Lowering derives the declaration, member, implementation and interface
-indexes from the program. A method inherited from a trait uses the
+indexes from the program. When no bodies need checking, the pipeline skips
+lowering and reuses the indexes from declaration loading. A method
+inherited from a trait uses the
 trait method's body and the implementation's substitution. The driver
 discards name resolution and inference results before lowering. The pipeline
 keeps source locations for diagnostics and tracks which definitions need
