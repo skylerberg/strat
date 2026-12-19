@@ -26,7 +26,7 @@ cannot introduce a dependency.
 | Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
 | Interfaces | Provided members | A visible implementation can change method selection for this receiver and name. |
-| Inference and lowering | References | The typed definition and MIR local types refer to these declarations. |
+| Inference | References | The typed definition and its evidence refer to these declarations. |
 | Inference | Method lookups | A trait method call depends on lookup for this receiver and method name. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
