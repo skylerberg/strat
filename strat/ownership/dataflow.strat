@@ -1,0 +1,254 @@
+use mir.mir
+use ownership_kernel.kernel
+use standard.specification
+
+type Observation =
+  | Invoke(before: view kernel.Flow, call: view mir.Call, actuals: view List[Argument])
+  | Store(target: Option[view kernel.Place], value: view kernel.Value)
+
+fn assign(
+  flow: mut kernel.Flow, targets: List[kernel.Place], value: own kernel.Value, update: kernel.Update,
+  observe: (fn(Observation) modifies captures uses generic Granted),
+) uses generic Granted {
+  if targets.is_empty() { observe(Observation.Store(target: None, value)) }
+  for destination in targets {
+    if !(destination.root is Local(_)) {
+      observe(Observation.Store(target: None, value))
+      continue
+    }
+    observe(Observation.Store(target: Some(destination), value))
+    if targets.length() == 1 {
+      mut flow.store(destination, own value, update)
+      return
+    }
+    mut flow.store(destination, value.copy(), kernel.Update.Accumulate)
+  }
+}
+
+fn execute(
+  properties: Properties,
+  body: mir.GraphBody,
+  flow: mut kernel.Flow,
+  statement: mir.GraphStatement,
+  observe: (fn(Observation) modifies captures uses generic Granted),
+)
+  uses Panic, RunForever, generic Granted
+{
+  match statement.kind {
+    ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+    Basic(instruction) => match instruction {
+      Assert(..) | Echo(_) => {}
+      Live(local) => mut flow.end(kernel.Holder.Binding(local))
+      Dead(locals) => for local in locals {
+        mut flow.end(kernel.Holder.Binding(local))
+      }
+      LoanEnd(loans) => for id in loans {
+        mut flow.end(kernel.Holder.Scope(id))
+      }
+      LoanStart(loan, borrowed: operand, mode, ..) => {
+        let value = match operand {
+          Borrow(place, ..) => properties.address(body, place).borrowed(
+            flow,
+            if mode is Mut { kernel.Relation.Exclusive } else { kernel.Relation.Shared },
+          )
+          Use(..) | Take(..) | Immediate(..) => operand_value(properties, body, flow, operand)
+        }
+        mut flow.bind(kernel.Holder.Scope(id: loan), own value)
+      }
+      Bind(local, source, mode, operand_type, ..) => {
+        let value = read_value(properties, body, flow, source, mode, operand_type)
+        mut flow.bind(kernel.Holder.Binding(local), own value)
+      }
+      Assign(target, value, is_initialization) => {
+        let contents = if target.root is Local(local) && target.projections.is_empty()
+          && !properties.carries(body.locals[local].local_type) {
+          kernel.Value.empty()
+        } else { aggregate(properties, body, flow, value) }
+        let address = properties.address(body, target)
+        let targets = if is_initialization { [own address.place] } else { address.destinations(flow) }
+        assign(mut flow, targets, own contents, kernel.Update.Replace, observe)
+      }
+      Call(destination, call) => {
+        let actuals = arguments(properties, body, call)
+        observe(Observation.Invoke(before: flow, call, actuals))
+        let result_update = if destination is Some(target) && target.root is Local(local) {
+          let targets = [storage(body.locals, target)]
+          Some((own targets, call_result(properties, body, flow, call, actuals, body.locals[local].local_type)))
+        } else { None }
+        let updates = call_updates(properties, body, flow, call, actuals)
+        if own result_update is Some((targets, value)) {
+          assign(mut flow, targets, own value, kernel.Update.Replace, observe)
+        }
+        for targets, value in own updates {
+          assign(mut flow, targets, own value, kernel.Update.Accumulate, observe)
+        }
+      }
+    }
+  }
+}
+
+fn projection_depth(body: mir.GraphBody) -> UInt64 uses Panic {
+  var depth: UInt64 = 0
+  mir.visit_accessed_places(body, fn(place) modifies depth {
+    depth += place.projections.length()
+  })
+  depth
+}
+
+fn entries(
+  properties: Properties,
+  body: mir.GraphBody,
+  captures: List[UInt64],
+  edges: mir.BlockSuccessors,
+  depth: UInt64,
+) -> List[Option[kernel.Flow]]
+  requires edges.block_count() == body.blocks.length()
+  ensures result.length() == body.blocks.length()
+  ensures result[mir.entry_block] is Some(_)
+  ensures forall i in 0..result.length() => result[i] is Some(state) ==> state.bounded(depth)
+  uses Panic, RunForever
+{
+  solve(edges, depth, incoming(properties, body, captures), fn(block, outgoing: mut kernel.Flow) {
+    let basic = body.blocks[block]
+    for statement in basic.statements {
+      execute(properties, body, mut outgoing, statement, fn(_) {})
+    }
+    finish_block(body, basic.terminator, mut outgoing)
+  })
+}
+
+transparent proof fn facts(state: Option[kernel.Flow]) -> Integer {
+  match state {
+    None => 0
+    Some(flow) => 1 + flow.size()
+  }
+}
+
+transparent proof fn fact_count(states: Sequence[Option[kernel.Flow]]) -> Integer {
+  states.sum(fn(state) { facts(state) })
+}
+
+theorem finite(states: Sequence[Option[kernel.Flow]], depth: UInt64)
+  requires forall i in 0..states.length() => states[i] is Some(flow) ==> flow.bounded(depth)
+  ensures fact_count(states) <= states.length() * (1 + UInt64.maximum_value() * UInt64.maximum_value())
+  decreases states.length()
+{
+  if states.length() > 0 {
+    assert identical(states, states[..states.length() - 1].append(states[states.length() - 1]))
+    finite(states[..states.length() - 1], depth)
+    let last = states[states.length() - 1]
+    if last is Some(flow) {
+      kernel.finite_flow(flow, depth)
+      let size = flow.size()
+      assert size <= UInt64.maximum_value() * UInt64.maximum_value()
+    }
+  }
+}
+
+fn solve(
+  edges: mir.BlockSuccessors,
+  depth: UInt64,
+  entry: own kernel.Flow,
+  transfer: (fn(UInt64, mut kernel.Flow) uses generic Granted),
+) -> List[Option[kernel.Flow]]
+  ensures result.length() == edges.block_count()
+  ensures result[mir.entry_block] is Some(_)
+  ensures forall i in 0..result.length() => result[i] is Some(state) ==> state.bounded(depth)
+  cost calls(transfer) <= fact_count(result.model())
+  uses generic Granted
+{
+  let count = edges.block_count()
+  var incoming_states: List[Option[kernel.Flow]] = List.filled(None, count)
+  var initial_flow = own entry
+  mut initial_flow.limit(depth)
+  incoming_states[mir.entry_block] = Some(own initial_flow)
+  var work = edges.forward_worklist()
+  proof {
+    assert initial_flow.size() >= 0
+    assert forall i in 0..count => facts(incoming_states[i]) >= 0
+    specification.sum_is_positive(incoming_states.model(), measure: fn(state) { facts(state) }, index: mir.entry_block)
+    assert fact_count(incoming_states.model()) >= work.length()
+  }
+  while work.length() > 0
+    invariant incoming_states[mir.entry_block] is Some(_)
+    invariant forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+    invariant work.block_count() == count
+    invariant incoming_states.length() == count
+    invariant forall i in 0..count => work.contains(i) ==> incoming_states[i] is Some(_)
+    invariant fact_count(incoming_states.model()) >= work.length()
+    decreases count * (1 + UInt64.maximum_value() * UInt64.maximum_value()) - fact_count(incoming_states.model()) + work.length()
+    cost calls(transfer) <= fact_count(incoming_states.model()) - work.length()
+  {
+    proof { finite(incoming_states.model(), depth) }
+    proof let start = fact_count(incoming_states.model()) - work.length()
+    let Some(block) = mut work.pop() else { unreachable }
+    let Some(initial) = incoming_states[block] else { unreachable }
+    var outgoing = initial.duplicate()
+    transfer(block, mut outgoing)
+    mut outgoing.limit(depth)
+    propagate(mut incoming_states, mut work, edges.of(block), outgoing, depth)
+    proof {
+      assert fact_count(incoming_states.model()) - work.length() > start
+      finite(incoming_states.model(), depth)
+    }
+  }
+  incoming_states
+}
+
+fn finish_block(body: mir.GraphBody, terminator: mir.Terminator, outgoing: mut kernel.Flow) {
+  if terminator is For(head) && head.iteration is Pull(cursor, ..) {
+    let item = outgoing.contents(storage(body.locals, cursor)).summary([])
+    mut outgoing.bind(kernel.Holder.Binding(local: head.part), own item)
+  }
+}
+
+fn verify_edges(states: List[Option[kernel.Flow]], targets: List[UInt64], outgoing: kernel.Flow)
+  requires forall i in 0..targets.length() => targets[i] < states.length()
+  ensures forall i in 0..targets.length() =>
+    states[targets[i]] is Some(entry) && entry.includes(outgoing)
+  uses Panic
+{
+  for index in 0..targets.length()
+    invariant forall i in 0..index =>
+      states[targets[i]] is Some(entry) && entry.includes(outgoing)
+  {
+    let Some(entry) = states[targets[index]] else { Panic.crash("reachable successor has no entry state") }
+    if !entry.includes(outgoing) { Panic.crash("successor omits a reaching dependency") }
+  }
+}
+
+fn propagate(
+  incoming_states: mut List[Option[kernel.Flow]], work: mut mir.BlockWorklist,
+  targets: List[UInt64], outgoing: kernel.Flow, depth: UInt64,
+)
+  requires outgoing.bounded(depth)
+  requires forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+  requires work.block_count() == incoming_states.length()
+  requires mir.entry_block < incoming_states.length() && incoming_states[mir.entry_block] is Some(_)
+  requires forall i in 0..targets.length() => targets[i] < incoming_states.length()
+  requires forall i in 0..incoming_states.length() => work.contains(i) ==> incoming_states[i] is Some(_)
+  ensures forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+  ensures incoming_states.length() == old(incoming_states.length())
+  ensures work.block_count() == incoming_states.length()
+  ensures incoming_states[mir.entry_block] is Some(_)
+  ensures forall i in 0..incoming_states.length() => work.contains(i) ==> incoming_states[i] is Some(_)
+  ensures fact_count(incoming_states.model()) - work.length() >= old(fact_count(incoming_states.model())) - old(work.length())
+{
+  let count = incoming_states.length()
+  proof let budget = fact_count(incoming_states.model()) - work.length()
+  for next in targets
+    invariant fact_count(incoming_states.model()) - work.length() >= budget
+    invariant incoming_states[mir.entry_block] is Some(_)
+    invariant forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+    invariant work.block_count() == count
+    invariant incoming_states.length() == count
+    invariant forall i in 0..count => work.contains(i) ==> incoming_states[i] is Some(_)
+  {
+    if mut incoming_states[next] is Some(existing) {
+      if mut existing.join(outgoing) { mut work.enqueue(next) }
+    } else {
+      incoming_states[next] = Some(outgoing.duplicate())
+      mut work.enqueue(next)
+    }
+  }
+}

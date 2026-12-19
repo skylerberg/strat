@@ -1,0 +1,166 @@
+use core
+use core.types
+use mir.callee
+use mir.mir
+use ownership_kernel.kernel
+use semantics.interface
+
+type Argument(position: UInt64, origin: core.Origin, operations: List[kernel.Operation])
+  invariant !operations.is_empty()
+  invariant forall i in 0..operations.length() => (operations[i].action is Modify(_)) == (operations[0].action is Modify(_))
+
+fn arguments(properties: Properties, body: mir.GraphBody, call: mir.Call) -> List[Argument]
+  uses Panic, RunForever
+{
+  var inputs: List[Argument] = []
+  for position, argument in call.arguments.enumerate() {
+    let Use(place, origin, ..) | Borrow(place, origin, ..) | Take(place, origin, ..) = argument.value else { continue }
+    let base = properties.address(body, place)
+    var operations: List[kernel.Operation] = []
+    if argument.mode is Mut {
+      if callee.list_callee_modified_parts(properties.table, types.Substitution.default(), call.callee, position) is Some(parts) {
+        for part in parts
+          invariant forall i in 0..operations.length() => operations[i].action is Modify(_)
+        {
+          let address = kernel.Address(place: base.place.project(fields(part.field_path)), through: base.through)
+          mut operations.push(kernel.Operation(action: kernel.Action.Modify(elements_only: part.is_elements), own address))
+        }
+      }
+      if operations.is_empty() { mut operations.push(kernel.Operation(action: kernel.Action.Modify(elements_only: false), address: own base)) }
+    } else {
+      let input = mir.extract_operand_type(argument.value)
+      let action = if types.may_modify_captures(input) { kernel.Action.InvokeMut }
+        else if argument.mode is Own && !properties.copies_on_read(input) { kernel.Action.Move }
+        else { kernel.Action.Read }
+      mut operations.push(kernel.Operation(action, address: own base))
+    }
+    mut inputs.push(Argument(position, origin, own operations))
+  }
+  own inputs
+}
+
+fn retained(
+  properties: Properties,
+  body: mir.GraphBody,
+  flow: kernel.Flow,
+  call: mir.Call,
+  position: UInt64,
+  part: List[types.FieldIndex],
+  carried_only: Bool,
+) -> kernel.Value
+  uses Panic
+{
+  let argument = call.arguments[position]
+  let Use(place: original, ..) | Take(place: original, ..) | Borrow(place: original, ..) = argument.value else { return kernel.Value.empty() }
+  let base = properties.address(body, original)
+  let place = base.place.project(fields(part))
+  let input = mir.extract_operand_type(argument.value)
+  if types.is_view(input) { return flow.contents(place) }
+  if carried_only || argument.mode is Own || properties.copies_on_read(input) {
+    if !properties.carries(input) { return kernel.Value.empty() }
+    return kernel.Address(own place, through: base.through).carried(flow)
+  }
+  kernel.Address(own place, through: base.through).borrowed(flow, kernel.Relation.Shared)
+}
+
+fn call_result(
+  properties: Properties,
+  body: mir.GraphBody,
+  flow: kernel.Flow,
+  call: mir.Call,
+  actuals: List[Argument],
+  output: types.Type,
+) -> kernel.Value
+  uses Panic, RunForever
+{
+  var value = kernel.Value.empty()
+  let inputs = mir.list_parameter_arguments(call)
+  if !types.is_mut(output) && properties.contains_views(output) {
+    if !properties.contains_borrows(output) {
+      value = kernel.Value.immutable()
+    }
+    match callee.list_callee_viewed_parts(properties.table, call.callee) {
+      Some(parts) => for part in parts {
+        let _ = mut value.join(retained(properties, body, flow, call, part.position, part.field_path, part.carried_only))
+      }
+      None => for position in 0..inputs.length() {
+        let _ = mut value.join(retained(properties, body, flow, call, position, [], false))
+      }
+    }
+    if call.callee.target is Indirect(operand) && argument_place(body.locals, operand) is Some(function) {
+      let _ = mut value.join(flow.contents(function))
+    }
+  }
+  if properties.contains_borrows(output) {
+    for actual in actuals {
+      let argument = call.arguments[actual.position]
+      for operation in actual.operations {
+        if operation.action is Modify(_) {
+          let _ = mut value.join(operation.delegated(flow))
+        } else if properties.contains_borrows(mir.extract_operand_type(argument.value)) {
+          let _ = mut value.join(flow.contents(operation.address.place))
+        }
+      }
+    }
+  }
+  value.summary([])
+}
+
+fn can_retain(
+  properties: Properties,
+  call: mir.Call,
+  index: UInt64,
+  destination: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let input = mir.extract_operand_type(call.arguments[index].value)
+  if !properties.contains_views(input) { return false }
+  if input is Function(signature) && !properties.contains_views(signature.return_type)
+    && (!interface.holds_function(properties.table, properties.bounds, destination)
+      || !interface.holds_function_accepting(properties.table, signature, destination))
+  {
+    return false
+  }
+  match call.callee.target {
+    Function(callee, ..) | BoundMethod(method: callee, ..) | CapabilityMethod(method: callee, ..) => {
+      let Some(signature) = interface.find_signature(properties.table, callee) else { return true }
+      let receiver_count: UInt64 = if signature.receiver is Some(_) { 1 } else { 0 }
+      if index >= signature.parameters.length() + receiver_count { return true }
+      let formal = types.read_parameter_at(signature.receiver, signature.parameters, index)
+      let bounds = properties.table.effective_bounds(callee)
+      interface.may_be_view(properties.table, bounds, formal.type)
+    }
+    Indirect(..) | Intrinsic(..) => true
+  }
+}
+
+fn call_updates(
+  properties: Properties,
+  body: mir.GraphBody,
+  before: kernel.Flow,
+  call: mir.Call,
+  actuals: List[Argument],
+) -> List[(List[kernel.Place], kernel.Value)]
+  uses Panic, RunForever
+{
+  var updates: List[(List[kernel.Place], kernel.Value)] = []
+  let inputs = call.arguments
+  for actual in actuals {
+    let position = actual.position
+    let argument = inputs[position]
+    if !(actual.operations[0].action is Modify(_)) { continue }
+    let output_type = mir.extract_operand_type(argument.value)
+    if !properties.contains_views(output_type) { continue }
+    var value = kernel.Value.empty()
+    for index in 0..inputs.length() {
+      if !can_retain(properties, call, index, output_type) { continue }
+      let _ = mut value.join(retained(properties, body, before, call, index, [], true))
+    }
+    if value.count() == 0 { continue }
+    for operation in actual.operations {
+      mut updates.push((operation.address.destinations(before), value.summary([])))
+    }
+  }
+  updates
+}

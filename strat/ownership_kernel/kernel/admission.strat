@@ -1,0 +1,202 @@
+use standard.collections
+
+public opaque type Active(after: collections.BitSet, parent: Option[UInt64])
+
+public fn Flow.active(self, live: collections.BitSet, output: Option[UInt64], parent: Option[UInt64]) -> Active
+{
+  if self.count() == 0 { return Active(after: collections.BitSet.new(0), parent) }
+  var after = live.copy()
+  if output is Some(local) && local < after.length() { after[local] = false }
+  var pending: List[Holder] = []
+  for slot in self.slots {
+    match slot.holder {
+      Scope(id) => if parent != Some(id) { mut pending.push(slot.holder) }
+      Binding(local) => if local >= after.length() || after[local] { mut pending.push(slot.holder) }
+    }
+  }
+  var index: UInt64 = 0
+  while index < pending.length()
+    decreases UInt64.maximum_value() - index
+  {
+    let holder = pending[index]
+    index += 1
+    let Some(value) = self.lookup(holder) else { continue }
+    for edge in value.dependencies {
+      if edge.relation is Shared | Exclusive | Capture && edge.source.root is Local(local) && local < after.length() && !after[local] {
+        after[local] = true
+        mut pending.push(Holder.Binding(local))
+      }
+    }
+  }
+  Active(own after, parent)
+}
+
+public fn Active.contains(self, holder: Holder) -> Bool
+  ensures holder is Scope(id) ==> (result == (self.parent != Some(id)))
+  ensures holder is Binding(local) && local < self.after.length() ==>
+    (result == self.after[local])
+  ensures holder is Binding(local) && local >= self.after.length() ==> result
+  cost time O(1)
+  cost allocations == 0
+{
+  match holder {
+    Scope(id) => self.parent != Some(id)
+    Binding(local) => local >= self.after.length() || self.after[local]
+  }
+}
+
+public type Availability = Vacant | Initialized | MaybeVacant | Untracked
+
+public type Admission =
+  | InvalidAuthority
+  | InvalidResize
+  | InvalidStorage
+  | Denied(loan: Action)
+  | Granted
+  | Conditional
+  invariant self is Denied(loan) ==> loan is Share | Lend
+
+public fn Dependency.check(self, action: Action, place: Place) -> Decision
+  ensures self.loan() is None ==> result is Permit
+  ensures self.loan() is Some(loan) && compatible(action, loan) ==> result is Permit
+  ensures self.loan() is Some(loan) && !compatible(action, loan) ==> identical(result, place.separate(self.source))
+  ensures result is Permit ==> self.loan() is None || (self.loan() is Some(loan) && compatible(action, loan))
+    || place.disjoint(self.source)
+  cost time O(place.path.length() + self.source.path.length())
+  cost allocations == 0
+{
+  if self.loan() is Some(loan) { simultaneous(action, place, loan, self.source) }
+  else { Decision.Permit }
+}
+
+transparent proof fn Dependency.permitted(self, action: Action, place: Place, conditional: Bool) -> Bool {
+  self.loan() is None || (self.loan() is Some(loan) && compatible(action, loan))
+    || place.disjoint(self.source)
+    || (conditional && self.check(action, place) is Prove(..) && identical(self.check(action, place), place.separate(self.source)))
+}
+
+transparent proof fn Value.permitted(self, action: Action, place: Place, conditional: Bool) -> Bool {
+  forall i in 0..self.count() => self.at(i).permitted(action, place, conditional)
+}
+
+public transparent proof fn Flow.discharged(
+  self, active: Active, action: Action, place: Place, proven: Sequence[Decision],
+) -> Bool {
+  forall i in 0..self.count() => active.contains(self.holder(i)) ==>
+    forall j in 0..self.value(i).count() => {
+      let decision = self.value(i).at(j).check(action, place)
+      decision is Prove(..) ==> proven.contains(decision)
+    }
+}
+
+transparent proof fn Value.scan_cost(self, depth: Integer) -> Integer {
+  self.count() * (1 + depth) + self.dependencies.model().sum(fn(edge) { edge.source.path.length() })
+}
+
+public fn Flow.admit(self, active: Active, availability: Availability, operation: Operation) -> Admission
+  cost allocations == 0
+  ensures result is Granted | Conditional ==> operation.action is Write || !(availability is MaybeVacant)
+  ensures (result is InvalidAuthority) == (availability is Untracked || !operation.authorized(self))
+  ensures result is Granted | Conditional ==> !(availability is Untracked)
+  ensures result is Granted | Conditional ==> !operation.resizes_slice()
+  ensures !(availability is Untracked) && operation.authorized(self) && !operation.resizes_slice() ==> result == self.check(active, availability, operation.action, operation.address.place)
+{
+  if availability is Untracked || !operation.authorized(self) { return Admission.InvalidAuthority }
+  if operation.resizes_slice() { return Admission.InvalidResize }
+  self.check(active, availability, operation.action, operation.address.place)
+}
+
+fn Flow.check(self, active: Active, availability: Availability, action: Action, place: Place) -> Admission
+  ensures !(result is InvalidAuthority | InvalidResize)
+  cost time O(self.count() + self.slots.model().sum(fn(slot) { if active.contains(slot.holder) { slot.value.scan_cost(place.path.length()) } else { 0 } }))
+  ensures (result is InvalidStorage) == (!(action is Write) && (availability is MaybeVacant || (availability is Initialized) != action.requires_value()))
+  cost allocations == 0
+  ensures result is Granted | Conditional ==> forall proven: Sequence[Decision] =>
+    (result is Granted || self.discharged(active, action, place, proven)) ==>
+      forall cell: Cell => self.represents(active, place, availability, cell, proven) ==> cell.allows(Authority.Owner, action)
+{
+  if !(action is Write) && (availability is MaybeVacant || (availability is Initialized) != action.requires_value()) {
+    return Admission.InvalidStorage
+  }
+  var denied: Option[Action] = None
+  var conditional = false
+  for slot in self.slots
+    invariant denied is Some(loan) ==> loan is Lend | Share
+    invariant denied is None ==> forall j in 0..visited.length() =>
+      active.contains(self.holder(j)) ==> self.value(j).permitted(action, place, conditional)
+    cost time O(visited.length() + visited.sum(fn(slot) { if active.contains(slot.holder) { slot.value.scan_cost(place.path.length()) } else { 0 } }))
+    cost allocations == 0
+  {
+    if denied is Some(_) || !active.contains(slot.holder) { continue }
+    let value = slot.value
+    for edge in value.dependencies
+      invariant denied is Some(loan) ==> loan is Lend | Share
+      invariant denied is None ==> forall j in 0..self.count() =>
+        self.slots[j].holder.order() < slot.holder.order() && active.contains(self.holder(j)) ==>
+          self.value(j).permitted(action, place, conditional)
+      invariant denied is None ==> forall j in 0..visited.length() => value.at(j).permitted(action, place, conditional)
+      cost time O(visited.length() * (1 + place.path.length()) + visited.sum(fn(edge) { edge.source.path.length() }))
+      cost allocations == 0
+    {
+      if denied is Some(_) { continue }
+      match edge.check(action, place) {
+        Permit => {}
+        Conflict => {
+          let Some(loan) = edge.loan() else { unreachable }
+          denied = Some(loan)
+        }
+        Prove(..) => conditional = true
+      }
+    }
+  }
+  if denied is Some(loan) { return Admission.Denied(loan) }
+  proof {
+    assert forall proven: Sequence[Decision] => {
+      admission_is_safe(self, active, place, availability, action, conditional, proven)
+      (!conditional || self.discharged(active, action, place, proven)) ==>
+        forall cell: Cell => self.represents(active, place, availability, cell, proven) ==> cell.allows(Authority.Owner, action)
+    }
+  }
+  if conditional { Admission.Conditional } else { Admission.Granted }
+}
+
+transparent proof fn Flow.possible_loan(
+  self, active: Active, place: Place, loan: Action, discharged: Sequence[Decision],
+) -> Bool {
+  exists i in 0..self.count() => active.contains(self.holder(i)) &&
+    exists j in 0..self.value(i).count() => {
+      let edge = self.value(i).at(j)
+      edge.loan() == Some(loan) && !place.disjoint(edge.source)
+        && !(place.separate(edge.source) is Prove(..) && discharged.contains(place.separate(edge.source)))
+    }
+}
+
+transparent proof fn Flow.represents(
+  self, active: Active, place: Place, availability: Availability, cell: Cell, discharged: Sequence[Decision],
+) -> Bool {
+  (availability is MaybeVacant || cell.initialized == (availability is Initialized))
+    && (!cell.writers.is_empty() ==> self.possible_loan(active, place, Action.Lend, discharged))
+    && (!cell.readers.is_empty() ==> self.possible_loan(active, place, Action.Share, discharged))
+}
+
+public theorem admission_is_safe(
+  flow: Flow, active: Active, place: Place, availability: Availability, action: Action,
+  conditional: Bool, proven: Sequence[Decision],
+)
+  requires action is Write || (!(availability is MaybeVacant) && (availability is Initialized) == action.requires_value())
+  requires forall i in 0..flow.count() =>
+    active.contains(flow.holder(i)) ==> flow.value(i).permitted(action, place, conditional)
+  ensures (!conditional || flow.discharged(active, action, place, proven)) ==>
+    forall cell: Cell => flow.represents(active, place, availability, cell, proven) ==> cell.allows(Authority.Owner, action)
+{
+  if !conditional || flow.discharged(active, action, place, proven) {
+    assert !flow.possible_loan(active, place, Action.Lend, proven)
+    if action.exclusive() {
+      assert !flow.possible_loan(active, place, Action.Share, proven)
+    }
+    assert forall cell: Cell => {
+      let allowed = cell.allows(Authority.Owner, action)
+      flow.represents(active, place, availability, cell, proven) ==> allowed
+    }
+  }
+}
