@@ -51,12 +51,11 @@ Code generation supplies the inputs of each emitted fragment separately.
 
 The [Core package](core/strat.toml) defines declaration identities, types,
 checked definitions and their traversals. It depends on the standard library
-catalog and compiler support. The [semantics package](semantics/strat.toml) indexes declarations,
-formats types, specializes signatures and checks exhaustiveness. It depends
-on Core, the standard library catalog and compiler support. The type checker
-owns parsing results, name resolution, elaboration and inference. Lowering,
-ownership checking, evaluation, proving and code generation receive source
-locations separately from the checked definitions.
+catalog and compiler support. The checker owns name resolution, visibility,
+grants, bound solving and exhaustiveness checking. The declarations package
+indexes Core declarations by identity. Diagnostics use the source positions
+and declaration names. Specialization applies type arguments to checked
+signatures and contracts.
 
 The frontend publishes a [Core program](core/program/program.strat)
 keyed by definition ID. A checked definition has one variant for its kind.
@@ -65,12 +64,16 @@ shape and invariants. A capability declares its operations. The compiler
 projects the signature, body and contract from the definition. A parameter
 retains its declared type and mode when they differ from its binding.
 
-The checker resolves member and provider relationships. Each method
-retains its effective signature and its inherited contract with the
-substitution for the implementation. The driver discards name resolution
-and inference results before lowering. Later passes reuse the declaration
-and member indexes. They derive type properties, field layouts and generic
-specializations from Core.
+The checker resolves each member to its owner and each implementation to
+its capability method. The provider binding identifies the capability,
+the receiver type and the role of the implementation. The database and
+code generator consume this binding directly.
+
+Each method retains its effective signature and the substitution for
+its inherited contract. Specialization projects output arguments from
+that substitution. The prover uses the same projection for size change
+analysis. The checker discards its lookup scopes and grant decisions
+before lowering.
 
 A warm check can leave both the signature and the implementation unloaded.
 The pipeline loads the required parts from the database as it prepares
