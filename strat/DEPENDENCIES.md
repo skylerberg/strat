@@ -48,19 +48,20 @@ Code generation supplies the inputs of each emitted fragment separately.
 ## Core
 
 The frontend publishes a [Core program](type_checker/program/program.strat)
-keyed by definition ID. Each entry records a declaration. An available
-interface supplies the signature, scope and type facts. A checked
-implementation supplies the body, contract and ownership annotations.
-An unloaded implementation differs from a checked declaration with no body.
+keyed by definition ID. Each entry records the declaration and generic
+parameter names. The signature gives the type, trait, implementation or
+callable interface. An integer constant can carry its known value. The
+checked implementation supplies the body, contract and ownership
+annotations. An unloaded implementation differs from a checked declaration
+with no body.
 
-Lowering derives the declaration, member, implementation and interface
-indexes from the program. When no bodies need checking, the pipeline skips
-lowering and reuses the indexes from declaration loading. A method
-inherited from a trait uses the
+Lowering derives member and implementation indexes, generic bounds, type
+properties and method signatures from Core. An inherited method uses the
 trait method's body and the implementation's substitution. The driver
 discards name resolution and inference results before lowering. The pipeline
-keeps source locations for diagnostics and tracks which definitions need
-publication.
+keeps source locations for diagnostics and tracks pending definitions.
+When no bodies need checking, the pipeline skips lowering and reuses the
+indexes from declaration loading.
 
 A warm check can leave both the signature and the implementation unloaded.
 The pipeline loads the required parts from the database as it prepares
