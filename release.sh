@@ -224,18 +224,12 @@ if [ "$should_cancel_run" -eq 1 ]; then
 fi
 
 echo "Publishing GitHub release ${tag}"
-if [ -n "$target_sha" ]; then
-  "${root}/tools/release/publish.sh" \
-    --tag "$tag" \
-    --directory "${work_dir}/release" \
-    --repo "$repository" \
-    --target-sha "$target_sha"
-else
-  "${root}/tools/release/publish.sh" \
-    --tag "$tag" \
-    --directory "${work_dir}/release" \
-    --repo "$repository"
-fi
+"$root/tools/release/publish.sh" \
+  --tag "$tag" \
+  --run-id "$run_id" \
+  --directory "$work_dir/release" \
+  --repo "$repository" \
+  --target-sha "$target_sha"
 
 git fetch --tags origin >/dev/null 2>&1 || true
 
