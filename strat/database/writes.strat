@@ -1,5 +1,4 @@
 use standard.sqlite
-use support.language
 use type_checker.names
 
 fn add_dependency(
@@ -236,35 +235,29 @@ fn persist_artifacts(writes: List[ProfileArtifactWrite]) -> Result[List[PackageD
   Ok(own changed)
 }
 
-fn persist_test_results(writes: List[TestResultWrite]) -> Result[Unit, sqlite.Error]
+fn persist_test_results(writes: List[TestResultWrite], volatile: List[PackageDeclaration]) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 5
+  cost calls(Sql) <= 1
 {
   var batch = sqlite.Rows.new()
-  var edges = sqlite.Rows.new()
   for entry in writes {
-    for target in entry.run_roots {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.TestRun, target)
-    }
     add_key(mut batch, entry.package_id, entry.definition_id)
     mut batch.integer(profile_code(entry.profile))
     mut batch.blob(entry.test_result)
     mut batch.integer(if entry.uses_positions { 1 } else { 0 })
     mut batch.end_row()
   }
-  let arguments = [own batch.argument()]
-  select_writes(arguments)?
-  replace_dependencies([own edges.argument()], [DependencyKind.TestRun])?
-  clear_writes()?
   let _ = Sql.execute(
     """
-    ${batch_sql(["profile", "test_result", "uses_positions"])}
+    ${batch_sql(["profile", "test_result", "uses_positions"])},
+    ${execution_dependents_sql("SELECT c0, c1 FROM strat_rows(?2)")}
     INSERT INTO profile_artifact (package_id, def_id, profile, test_result, uses_positions)
-    SELECT package_id, def_id, profile, test_result, uses_positions FROM batch WHERE true
+    SELECT package_id, def_id, profile, test_result, uses_positions FROM batch
+    WHERE (package_id, def_id) NOT IN affected
     ON CONFLICT (package_id, def_id, profile) DO UPDATE SET
       test_result = excluded.test_result, uses_positions = excluded.uses_positions
     """,
-    arguments,
+    [own batch.argument(), declarations_value(volatile)],
   )?
   Ok(Unit)
 }
@@ -317,8 +310,15 @@ let removed_declaration_users_sql: String = declaration_dependents_sql(removed: 
 
 let execution_inputs: List[DependencyKind] = [
   DependencyKind.BodyReference, DependencyKind.Evaluation, DependencyKind.Interface,
-  DependencyKind.TestRun,
 ]
+
+fn execution_dependents_sql(seeds: String) -> String {
+  """
+  roots(package_id, def_id) AS (${seeds}),
+  ${package_dependent_ctes_sql(seed_packages_sql: "SELECT DISTINCT package_id FROM roots")},
+  ${reaches_by_edges_sql(closure: "affected", seeds: "roots", kinds: execution_inputs)}
+  """
+}
 
 fn invalidate_tests(seeds: String, arguments: List[sqlite.Value], positions_only: Bool) -> Result[Unit, sqlite.Error]
   uses Sql
@@ -327,18 +327,9 @@ fn invalidate_tests(seeds: String, arguments: List[sqlite.Value], positions_only
   let filter = if positions_only { "test_result IS NOT NULL AND uses_positions" } else { "test_result IS NOT NULL" }
   let _ = Sql.execute(
     """
-    WITH RECURSIVE
-      changes(package_id, def_id) AS (${seeds}),
-      roots(package_id, def_id) AS (
-        SELECT package_id, def_id FROM changes
-        UNION
-        SELECT d.package_id, d.container_id FROM changes JOIN declaration d USING (package_id, def_id)
-        WHERE d.container_id IS NOT NULL
-      ),
-      ${package_dependent_ctes_sql(seed_packages_sql: "SELECT DISTINCT package_id FROM roots")},
-      ${reaches_by_edges_sql(closure: "affected_tests", seeds: "roots", kinds: execution_inputs)}
+    WITH RECURSIVE ${execution_dependents_sql(seeds)}
     UPDATE profile_artifact SET test_result = NULL
-    WHERE ${filter} AND (package_id, def_id) IN affected_tests
+    WHERE ${filter} AND (package_id, def_id) IN affected
     """,
     arguments,
   )?
@@ -349,10 +340,17 @@ fn invalidate_users(selection: String, arguments: List[sqlite.Value]) -> Result[
   uses Sql
   cost calls(Sql) <= 4
 {
-  if Sql.execute(selection, arguments)? == 0 {
+  let affected = Sql.execute(selection, arguments)?
+  invalidate_tests(
+    """
+    SELECT package_id, def_id FROM temp.changed_declaration
+    UNION SELECT package_id, def_id FROM temp.affected_declaration
+    """,
+    [], positions_only: false,
+  )?
+  if affected == 0 {
     return Ok(Unit)
   }
-  invalidate_tests("SELECT package_id, def_id FROM temp.affected_declaration", [], positions_only: false)?
   let _ = Sql.execute(
     """
     UPDATE declaration AS d SET body_status = max(body_status, ${stale_body}), may_change_run_sites = 1,
@@ -368,7 +366,7 @@ fn invalidate_users(selection: String, arguments: List[sqlite.Value]) -> Result[
 
 fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 13
+  cost calls(Sql) <= 12
 {
   var batch = sqlite.Rows.new()
   var edges = sqlite.Rows.new()
@@ -419,18 +417,6 @@ fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error
   )?
   let dependencies = [own edges.argument()]
   if changed != 0 {
-    invalidate_tests(
-      """
-      SELECT package_id, def_id FROM temp.changed_declaration
-      UNION
-      SELECT t.package_id, t.def_id FROM temp.changed_declaration changed
-      JOIN declaration provider USING (package_id, def_id)
-      JOIN declaration t ON t.package_id = provider.package_id AND t.module = provider.module
-      WHERE provider.kind = ${definition_kind_code(language.DefinitionKind.TestProvide)}
-        AND t.kind = ${definition_kind_code(language.DefinitionKind.Test)}
-      """,
-      [], positions_only: false,
-    )?
     invalidate_users(changed_interface_users_sql, dependencies)?
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
