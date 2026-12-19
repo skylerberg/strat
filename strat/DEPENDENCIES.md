@@ -38,6 +38,8 @@ cannot introduce a dependency.
 | Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites and the types of its owner. |
 
 The pipeline computes bindings from resolved targets and source positions.
+The database stores the binding edges. Resolved names, brackets and holes
+exist only during frontend checking.
 The type walk visits bounds and capability conditions as well as
 ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. Inference supplies the resulting
@@ -77,9 +79,9 @@ includes type facts, bounds, merged method signatures and lookup keys.
 The compiler reconstructs these from Core when loading dependencies.
 Source annotations and application sites exist only during elaboration.
 When inference needs to recheck an unchanged definition, the frontend
-rebuilds its elaboration from syntax and resolved names.
+resolves its names and rebuilds its elaboration from syntax.
 
-Separate pending sets retain unfinished resolution, signature, body and
+Separate pending sets retain unfinished signature, body and
 proof work across commands. The database stores Core bodies,
 typed contracts and ownership facts even when a check skips proofs. It compares
 the body and ownership facts independently of the contract. The contract
