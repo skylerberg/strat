@@ -2319,6 +2319,9 @@ the additional capabilities needed to consume the cursor to the end.
 A finite cursor supplies `proof fn remaining(self) -> Integer`. Its result
 is nonnegative and decreases whenever `next` returns `Some`. Without this
 termination measure, consuming the cursor requires `RunForever`.
+A cursor adapter can make its progress guarantee conditional. Each
+`unless RunForever in E` on a postcondition of `next` contributes `E` to the
+adapter's `Exhaust`.
 
 - Methods such as `to_list`, `count`, `last`, `fold`, `find`, `any`, and `all`
   use both `Uses` and `Exhaust`.
