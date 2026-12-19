@@ -33,31 +33,44 @@ internal fn make_widen_expression(
   target_type: types.Type,
   expr: own core.Expression,
 ) -> core.Expression
-  uses Panic, RunForever
+  uses Panic
 {
   let is_view_target = target_type is View(_)
   let stripped_target = types.strip_wrappers(target_type).copy()
   var current = match own expr.kind {
-    Convert(conversion: Refine(variant), value: inner) => {
-      let same_sum_target = inner.expression_type == target_type
-        || (inner.expression_type is Declared(definition: inner_def, ..)
-          && target_type is Declared(definition: target_def, ..)
-          && inner_def == target_def)
+    Convert(conversion: NarrowVariant(variant), value: inner) => {
+      let inner_is_view = inner.expression_type is View(_)
+      let stripped_inner = types.strip_wrappers(inner.expression_type)
+      let same_sum_target = inner_is_view == is_view_target
+        && (inner.expression_type == target_type
+          || (stripped_inner is Declared(definition: inner_def, ..)
+            && stripped_target is Declared(definition: target_def, ..)
+            && inner_def == target_def))
       if same_sum_target {
         return own inner
-      } else if target_type is VariantUnion(..) {
+      } else if stripped_target is VariantUnion(variants: target_variants, ..) && inner_is_view == is_view_target {
+        if stripped_inner == stripped_target {
+          return own inner
+        }
+        let conversion = if stripped_inner is VariantUnion(variants: inner_variants, ..)
+          && inner_variants.all(fn(member) { target_variants.contains(member) })
+        {
+          core.Conversion.WidenUnion
+        } else {
+          core.Conversion.NarrowUnion
+        }
         return make_expression(
           mut tables,
           origin,
           expression_type: target_type.copy(),
-          kind: core.ExpressionKind.Convert(conversion: core.Conversion.Refine(variant: None), value: own inner),
+          kind: core.ExpressionKind.Convert(conversion, value: own inner),
         )
       } else {
         core.Expression(
           id: expr.id,
           origin: expr.origin,
           expression_type: own expr.expression_type,
-          kind: core.ExpressionKind.Convert(conversion: core.Conversion.Refine(variant), value: own inner),
+          kind: core.ExpressionKind.Convert(conversion: core.Conversion.NarrowVariant(variant), value: own inner),
         )
       }
     }
@@ -69,8 +82,8 @@ internal fn make_widen_expression(
     )
   }
   var current_stripped = types.strip_wrappers(current.expression_type).copy()
-  while current_stripped != stripped_target {
-    let Some(base_type) = interface.refinement_base(table, current_stripped) else {
+  for base_type in types.refinement_chain(current_stripped)[1..] {
+    if current_stripped == stripped_target {
       break
     }
     let step_type = if is_view_target { types.make_view(base_type) } else { base_type.copy() }
@@ -78,17 +91,21 @@ internal fn make_widen_expression(
       mut tables,
       origin,
       expression_type: own step_type,
-      kind: core.ExpressionKind.Convert(conversion: core.Conversion.Widen, value: own current),
+      kind: core.ExpressionKind.Convert(conversion: core.Conversion.WidenRefinement, value: own current),
     )
-    current_stripped = own base_type
+    current_stripped = base_type.copy()
   }
   if current_stripped == stripped_target {
     own current
   } else {
     let final_conversion = if stripped_target is Integer && types.is_integer_type(current_stripped) {
       core.Conversion.ToInteger
+    } else if interface.find_refinement(table, current_stripped) is Some(record) {
+      core.Conversion.WidenVariant(variant: record.variant)
+    } else if current_stripped is VariantUnion(..) {
+      core.Conversion.WidenUnion
     } else {
-      core.Conversion.Widen
+      core.Conversion.WidenRefinement
     }
     make_expression(
       mut tables,
@@ -99,51 +116,138 @@ internal fn make_widen_expression(
   }
 }
 
-internal fn make_refine_expression(
+fn widens_to_step(table: interface.InterfaceTable, source_chain: List[types.Type], candidate: types.Type) -> Bool
+  uses Panic
+{
+  if source_chain.contains(candidate) {
+    return true
+  }
+  let source_base = source_chain[source_chain.length() - 1]
+  if source_base is Declared(definition: variant_def, ..)
+    && interface.find_refinement(table, source_base) is Some(record)
+  {
+    return match candidate {
+      Declared(definition, ..) => definition == record.parent
+      VariantUnion(definition, variants, ..) => definition == record.parent && variants.contains(variant_def)
+      _ => false
+    }
+  }
+  if source_base is VariantUnion(definition: source_parent, variants: source_variants, ..) {
+    return match candidate {
+      Declared(definition, ..) => definition == source_parent
+      VariantUnion(definition, variants: candidate_variants, ..) =>
+        definition == source_parent && source_variants.all(fn(member) { candidate_variants.contains(member) })
+      _ => false
+    }
+  }
+  false
+}
+
+fn needs_variant_narrowing(
+  table: interface.InterfaceTable,
+  source_base: types.Type,
+  target_base: types.Type,
+) -> Bool
+  uses Panic
+{
+  match target_base {
+    VariantUnion(definition: target_def, variants: target_variants, ..) =>
+      !(source_base is VariantUnion(definition: source_def, variants: source_variants, ..)
+        && source_def == target_def && source_variants == target_variants)
+    Declared(definition: target_def, ..) if interface.find_refinement(table, target_base) is Some(_) =>
+      !(source_base is Declared(definition: source_def, ..) && source_def == target_def)
+    _ => false
+  }
+}
+
+fn narrow_non_refinement(
   table: interface.InterfaceTable,
   tables: mut CheckTables,
   origin: core.Origin,
   target_type: types.Type,
-  variant: Option[types.VariantIndex],
   expr: own core.Expression,
 ) -> core.Expression
-  uses Panic, RunForever
+  uses Panic
 {
-  let is_view_target = target_type is View(_)
-  let stripped_target = types.strip_wrappers(target_type).copy()
-  let stripped_source = types.strip_wrappers(expr.expression_type).copy()
-  if variant is None && interface.refinement_base(table, stripped_target) is Some(_) {
-    let chain = unwrap_refinement_chain(table, stripped_target)
-    var start_index: Option[UInt64] = None
-    for idx, step in chain.enumerate() {
-      if step == stripped_source {
-        start_index = Some(idx)
-        break
-      }
-    }
-    if start_index is Some(match_idx) && match_idx > 0 {
-      var current = own expr
-      var cursor = match_idx
-      while cursor > 0 {
-        cursor -= 1
-        let step_base = chain[cursor]
-        let step_type = if is_view_target { types.make_view(step_base) } else { step_base.copy() }
-        current = make_expression(
-          mut tables,
-          origin,
-          expression_type: own step_type,
-          kind: core.ExpressionKind.Convert(conversion: core.Conversion.Refine(variant: None), value: own current),
-        )
-      }
-      return own current
-    }
+  let stripped_target = types.strip_wrappers(target_type)
+  let conversion = match interface.find_refinement(table, stripped_target) {
+    Some(record) => core.Conversion.NarrowVariant(variant: record.variant)
+    None => core.Conversion.NarrowUnion
   }
   make_expression(
     mut tables,
     origin,
     expression_type: target_type.copy(),
-    kind: core.ExpressionKind.Convert(conversion: core.Conversion.Refine(variant), value: own expr),
+    kind: core.ExpressionKind.Convert(conversion, value: own expr),
   )
+}
+
+internal fn make_refine_expression(
+  table: interface.InterfaceTable,
+  tables: mut CheckTables,
+  origin: core.Origin,
+  target_type: types.Type,
+  expr: own core.Expression,
+) -> core.Expression
+  uses Panic
+{
+  let is_view_target = target_type is View(_)
+  let stripped_target = types.strip_wrappers(target_type).copy()
+  let stripped_source = types.strip_wrappers(expr.expression_type).copy()
+  if stripped_target is Refined(..) {
+    let target_chain = types.refinement_chain(stripped_target)
+    let source_chain = types.refinement_chain(stripped_source)
+    var match_idx: Option[UInt64] = None
+    var widens_to_match = false
+    for idx in 1..target_chain.length() {
+      if widens_to_step(table, source_chain, candidate: target_chain[idx]) {
+        match_idx = Some(idx)
+        widens_to_match = true
+        break
+      }
+    }
+    if match_idx is None {
+      match_idx = Some(target_chain.length() - 1)
+    }
+    let anchor_idx = match_idx.unwrap_or(target_chain.length() - 1)
+    let anchor_base = target_chain[anchor_idx]
+    let anchor_type = if is_view_target { types.make_view(anchor_base) } else { anchor_base.copy() }
+    var current = if stripped_source == anchor_base {
+      own expr
+    } else if widens_to_match {
+      make_widen_expression(table, mut tables, origin, target_type: anchor_type, expr: own expr)
+    } else {
+      let source_non_ref = source_chain[source_chain.length() - 1]
+      let widened_source = if stripped_source == source_non_ref {
+        own expr
+      } else {
+        let wide_type = if is_view_target { types.make_view(source_non_ref) } else { source_non_ref.copy() }
+        make_widen_expression(table, mut tables, origin, target_type: wide_type, expr: own expr)
+      }
+      if needs_variant_narrowing(table, source_base: source_non_ref, target_base: anchor_base) {
+        narrow_non_refinement(table, mut tables, origin, target_type: anchor_type, expr: own widened_source)
+      } else {
+        own widened_source
+      }
+    }
+    var cursor = anchor_idx
+    while cursor > 0
+      invariant cursor <= anchor_idx
+      decreases cursor
+    {
+      cursor -= 1
+      let step_base = target_chain[cursor]
+      let step_type = if is_view_target { types.make_view(step_base) } else { step_base.copy() }
+      current = make_expression(
+        mut tables,
+        origin,
+        expression_type: own step_type,
+        kind: core.ExpressionKind.Convert(conversion: core.Conversion.RefineValue, value: own current),
+      )
+    }
+    return own current
+  }
+  narrow_non_refinement(table, mut tables, origin, target_type, expr: own expr)
 }
 
 internal fn is_view_compatible_type(
@@ -156,49 +260,14 @@ internal fn is_view_compatible_type(
   types.is_view(value_type) || interface.is_view(table, bounds, value_type)
 }
 
-fn unwrap_refinement_chain(
-  table: interface.InterfaceTable,
-  value_type: types.Type,
-) -> List[types.Type]
-  uses Panic, RunForever
-{
-  var chain: List[types.Type] = [value_type.copy()]
-  var current = value_type.copy()
-  while true {
-    match interface.refinement_base(table, current) {
-      Some(base) => {
-        mut chain.push(base.copy())
-        current = own base
-      }
-      None => break
-    }
-  }
-  chain
-}
-
-internal fn unwrap_to_non_refinement(
-  table: interface.InterfaceTable,
-  value_type: types.Type,
-) -> types.Type
-  uses Panic, RunForever
-{
-  let has_view = value_type is View(_)
-  let has_mut = value_type is Mut(_)
-  var current = types.strip_wrappers(value_type).copy()
-  while true {
-    match interface.refinement_base(table, current) {
-      Some(base) => {
-        current = own base
-      }
-      None => break
-    }
-  }
-  if has_mut {
-    types.make_mut(current)
-  } else if has_view {
-    types.make_view(current)
+internal fn unwrap_to_non_refinement(value_type: types.Type) -> types.Type {
+  let unwrapped = types.unwrap_refinements(types.strip_wrappers(value_type))
+  if value_type is Mut(_) {
+    types.make_mut(unwrapped)
+  } else if value_type is View(_) {
+    types.make_view(unwrapped)
   } else {
-    current
+    unwrapped
   }
 }
 
@@ -211,7 +280,7 @@ internal fn widen_to_base_expression(
   uses Panic, RunForever
 {
   let raw_type = mut store.resolve_type_shallow(expr.expression_type)
-  let base_type = unwrap_to_non_refinement(table, raw_type)
+  let base_type = unwrap_to_non_refinement(raw_type)
   if base_type != raw_type {
     let expr_origin = expr.origin
     make_widen_expression(table, mut tables, origin: expr_origin, target_type: base_type, expr: own expr)
@@ -334,7 +403,7 @@ internal fn try_widen_type(
       return true
     }
   }
-  let chain = unwrap_refinement_chain(table, right_inner)
+  let chain = types.refinement_chain(right_inner)
   if chain.length() > 1 {
     for ancestor in chain[1..] {
       let candidate = if left_view { types.make_view(ancestor) } else { ancestor.copy() }
@@ -357,7 +426,7 @@ internal fn try_refine_type(
   expected: types.Type,
   actual: types.Type,
   in_specification: Bool,
-) -> Option[Option[types.VariantIndex]]
+) -> Bool
   uses Panic, RunForever
 {
   let left = mut store.resolve_type_shallow(expected)
@@ -365,7 +434,7 @@ internal fn try_refine_type(
   let left_view = left is View(_)
   let right_view = right is View(_)
   if left_view != right_view {
-    return None
+    return false
   }
   let left_inner = types.strip_view(left)
   let right_inner = types.strip_view(right)
@@ -384,7 +453,7 @@ internal fn try_refine_type(
           actual: types.Type.Declared(definition, arguments: right_args.copy()),
           in_specification,
         ) {
-          return Some(Some(refinement.variant))
+          return true
         }
       }
       VariantUnion(definition, arguments: right_args, variants) if definition == parent && variants.contains(variant_def) => {
@@ -397,7 +466,7 @@ internal fn try_refine_type(
           actual: types.Type.Declared(definition, arguments: right_args.copy()),
           in_specification,
         ) {
-          return Some(Some(refinement.variant))
+          return true
         }
       }
       _ => {}
@@ -415,7 +484,7 @@ internal fn try_refine_type(
           actual: types.Type.Declared(definition: right_parent, arguments: right_args.copy()),
           in_specification,
         ) {
-          return Some(None)
+          return true
         }
       }
       VariantUnion(definition: right_parent, arguments: right_args, variants: right_variants) if left_parent == right_parent && left_variants.any(fn(member) { right_variants.contains(member) }) => {
@@ -428,28 +497,28 @@ internal fn try_refine_type(
           actual: types.Type.Declared(definition: right_parent, arguments: right_args.copy()),
           in_specification,
         ) {
-          return Some(None)
+          return true
         }
       }
       _ => {}
     }
   }
-  let expected_chain = unwrap_refinement_chain(table, left_inner)
+  let expected_chain = types.refinement_chain(left_inner)
   if expected_chain.length() > 1 {
     for ancestor in expected_chain[1..] {
       let candidate = if right_view { types.make_view(ancestor) } else { ancestor.copy() }
       if try_unify_silent(mut store, table, bounds, origin, expected: candidate, actual: right, in_specification) {
-        return Some(None)
+        return true
       }
       if try_widen_type(mut store, table, bounds, origin, expected: candidate, actual: right, in_specification) {
-        return Some(None)
+        return true
       }
-      if try_refine_type(mut store, table, bounds, origin, expected: candidate, actual: right, in_specification) is Some(variant) {
-        return Some(variant)
+      if try_refine_type(mut store, table, bounds, origin, expected: candidate, actual: right, in_specification) {
+        return true
       }
     }
   }
-  None
+  false
 }
 
 fn check_function_subtyping(
@@ -572,7 +641,7 @@ internal fn has_header_view_part(
   uses Panic
 {
   match value_type {
-    Declared(arguments, ..) => arguments.any(fn(argument) {
+    Declared(arguments, ..) | Refined(arguments, ..) => arguments.any(fn(argument) {
       match argument {
         Type(inner) =>
           (!(inner is View(_)) && !types.contains_unsolved(inner) && interface.is_header(table, inner))
@@ -719,7 +788,7 @@ internal fn coerce_expression(
     )
     return coerce_expression(mut store, table, bounds, mut tables, own derefed_expr, expected: target, context, in_specification)
   }
-  let unwrapped_actual = unwrap_to_non_refinement(table, types.strip_wrappers(actual))
+  let unwrapped_actual = types.unwrap_refinements(types.strip_wrappers(actual))
   if target is Integer && in_specification && types.is_integer_type(unwrapped_actual) {
     let widened_actual = if types.strip_wrappers(actual) != unwrapped_actual {
       make_widen_expression(table, mut tables, origin, target_type: unwrapped_actual, expr: own expr)
@@ -743,7 +812,7 @@ internal fn coerce_expression(
       kind: core.ExpressionKind.Convert(conversion: core.Conversion.ToInteger, value: own expr),
     )
   }
-  let unwrapped_target = unwrap_to_non_refinement(table, target)
+  let unwrapped_target = unwrap_to_non_refinement(target)
   if actual is Integer && in_specification
     && (is_integer_or_bounded_integer(bounds, unwrapped_target) || types.is_float_type(unwrapped_target))
   {
@@ -754,7 +823,7 @@ internal fn coerce_expression(
       kind: core.ExpressionKind.Convert(conversion: core.Conversion.FromInteger, value: own expr),
     )
     if target != unwrapped_target {
-      return make_refine_expression(table, mut tables, origin, target_type: target, variant: None, expr: own converted)
+      return make_refine_expression(table, mut tables, origin, target_type: target, expr: own converted)
     }
     return own converted
   }
@@ -786,8 +855,8 @@ internal fn coerce_expression(
         kind: core.ExpressionKind.Convert(conversion: core.Conversion.ToView, value: own widened),
       )
     }
-    if try_refine_type(mut store, table, bounds, origin: node_id, expected: target_inner, actual, in_specification) is Some(variant) {
-      let refined = make_refine_expression(table, mut tables, origin, target_type: target_inner, variant, expr: own expr)
+    if try_refine_type(mut store, table, bounds, origin: node_id, expected: target_inner, actual, in_specification) {
+      let refined = make_refine_expression(table, mut tables, origin, target_type: target_inner, expr: own expr)
       return make_expression(
         mut tables,
         origin,
@@ -820,6 +889,9 @@ internal fn coerce_expression(
     }
   }
   if !(target is Variable(_)) && !(actual is Variable(_)) {
+    if try_unify_silent(mut store, table, bounds, origin: node_id, expected: target, actual, in_specification) {
+      return own expr
+    }
     if try_widen_type(mut store, table, bounds, origin: node_id, expected: target, actual, in_specification) {
       if target is AnonymousTuple(target_elems) && expr.kind is Tuple(elem_exprs)
         && target_elems.length() == elem_exprs.length()
@@ -839,8 +911,8 @@ internal fn coerce_expression(
       }
       return make_widen_expression(table, mut tables, origin, target_type: target, expr: own expr)
     }
-    if try_refine_type(mut store, table, bounds, origin: node_id, expected: target, actual, in_specification) is Some(variant) {
-      return make_refine_expression(table, mut tables, origin, target_type: target, variant, expr: own expr)
+    if try_refine_type(mut store, table, bounds, origin: node_id, expected: target, actual, in_specification) {
+      return make_refine_expression(table, mut tables, origin, target_type: target, expr: own expr)
     }
   }
   if target is Function(expected_fn) && actual is Function(actual_fn) {
@@ -912,8 +984,8 @@ internal fn coerce_for_read_parameter(
     if try_widen_type(mut store, table, bounds, origin: node_id, expected: target, actual: actual_inner, in_specification) {
       return make_widen_expression(table, mut tables, origin: expr_origin, target_type: types.make_view(target), expr: own expr)
     }
-    if try_refine_type(mut store, table, bounds, origin: node_id, expected: target, actual: actual_inner, in_specification) is Some(variant) {
-      return make_refine_expression(table, mut tables, origin: expr_origin, target_type: types.make_view(target), variant, expr: own expr)
+    if try_refine_type(mut store, table, bounds, origin: node_id, expected: target, actual: actual_inner, in_specification) {
+      return make_refine_expression(table, mut tables, origin: expr_origin, target_type: types.make_view(target), expr: own expr)
     }
   }
   if !(target is View(_) | Mut(_)) && actual is Mut(actual_inner) {
@@ -1130,7 +1202,7 @@ internal fn check_place_mutable(
       false
     }
     Temporary(temp_expr) => {
-      if temp_expr.kind is Convert(conversion: Refine(_), value) && value.kind is Use(inner_place) {
+      if temp_expr.kind is Convert(conversion: RefineValue | NarrowVariant(_) | NarrowUnion, value) && value.kind is Use(inner_place) {
         check_place_mutable(program, env, mut store, mut tables, mut state, place: inner_place, origin, mutation, is_proof_field_ok)
       } else if temp_expr.expression_type is Mut(_) || place.projections.any(fn(proj) { proj is Deref(..) }) {
         true
@@ -1150,7 +1222,7 @@ internal fn extract_single_variant_narrowing(
   uses Panic
 {
   let has_view = scrutinee_type is View(_)
-  let stripped = types.strip_view(scrutinee_type)
+  let stripped = types.unwrap_refinements(types.strip_view(scrutinee_type))
   let (definition, arguments) = match stripped {
     Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => (definition, arguments.copy())
     _ => return None
@@ -1176,7 +1248,7 @@ internal fn extract_alternatives_variant_narrowing(
     return None
   }
   let has_view = scrutinee_type is View(_)
-  let stripped = types.strip_view(scrutinee_type)
+  let stripped = types.unwrap_refinements(types.strip_view(scrutinee_type))
   let (definition, arguments) = match stripped {
     Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => (definition, arguments.copy())
     _ => return None
@@ -1216,7 +1288,7 @@ internal fn extract_excluded_variant_narrowing(
   uses Panic
 {
   let has_view = scrutinee_type is View(_)
-  let stripped = types.strip_view(scrutinee_type)
+  let stripped = types.unwrap_refinements(types.strip_view(scrutinee_type))
   let (definition, arguments, allowed_variants) = match stripped {
     Declared(definition, arguments) => {
       let variants = find_variants(table, definition, arguments)?
