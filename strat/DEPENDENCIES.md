@@ -51,10 +51,14 @@ Code generation supplies the inputs of each emitted fragment separately.
 
 The [Core package](core/strat.toml) defines declaration identities, types,
 checked definitions and their traversals. It depends on the standard library
-catalog and compiler support. The type checker resolves names and formats
-types using the declaration table.
+catalog and compiler support. The [semantics package](semantics/strat.toml) indexes declarations,
+formats types, specializes signatures and checks exhaustiveness. It depends
+on Core, the standard library catalog and compiler support. The type checker
+owns parsing results, name resolution, elaboration and inference. Lowering,
+ownership checking, evaluation, proving and code generation receive source
+locations separately from the checked definitions.
 
-The frontend publishes a [Core program](type_checker/program/program.strat)
+The frontend publishes a [Core program](semantics/program/program.strat)
 keyed by definition ID. A checked definition has one variant for its kind.
 A function owns its parameters, contract and optional body. A type owns its
 shape and invariants. A capability declares its operations. The compiler

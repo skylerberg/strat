@@ -1,0 +1,426 @@
+use core.identity
+use semantics.names
+use standard_library.well_known
+use support.diagnostic
+use support.path
+use support.source
+use syntax
+
+public type Files(
+  sources: names.FileTable,
+  definitions: Map[identity.DefinitionId, syntax.Node[syntax.Definition]],
+)
+
+public fn Files.default() -> Files {
+  Files(sources: names.FileTable.default(), definitions: Map.default())
+}
+
+public type DeclaredFile(
+  file_path: path.FilePath,
+  file_source: source.Source,
+  syntax_file: syntax.File,
+  positions: syntax.FilePositions,
+  imports: List[names.ImportEntry],
+  declarations: List[names.FileDeclaration],
+)
+
+fn split_container_methods(
+  definition: own syntax.Node[syntax.Definition],
+) -> (syntax.Node[syntax.Definition], List[syntax.Node[syntax.Definition]]) {
+  let id = definition.id
+  match own definition.syntax {
+    CapabilityImpl(capability, type, uses, methods: written_methods) => {
+      var methods: List[syntax.Node[syntax.Definition]] = List.with_capacity(written_methods.length())
+      for method in own written_methods {
+        mut methods.push(
+          syntax.Node(
+            syntax: syntax.Definition.Function(visibility: None, definition: own method.syntax),
+            id: method.id,
+          ),
+        )
+      }
+      (
+        syntax.Node(
+          syntax: syntax.Definition.CapabilityImpl(own capability, own type, own uses, methods: []),
+          id,
+        ),
+        own methods,
+      )
+    }
+    Capability(visibility, name, methods: written_methods) => {
+      var methods: List[syntax.Node[syntax.Definition]] = List.with_capacity(written_methods.length())
+      for method in own written_methods {
+        mut methods.push(syntax.Node(syntax: syntax.Definition.MethodDeclaration(visibility: None, signature: own method.syntax), id: method.id))
+      }
+      (
+        syntax.Node(syntax: syntax.Definition.Capability(visibility, own name, methods: []), id),
+        own methods,
+      )
+    }
+    other => (syntax.Node(syntax: own other, id), [])
+  }
+}
+
+fn index_by_address(
+  definitions: own List[syntax.Node[syntax.Definition]],
+  positions: own List[syntax.DefinitionPositions],
+) -> Map[names.SyntaxAddress, (syntax.Node[syntax.Definition], source.Positions)]
+  uses Panic
+{
+  var indexed: Map[names.SyntaxAddress, (syntax.Node[syntax.Definition], source.Positions)] = Map.with_capacity(definitions.length())
+  var remaining_positions = own positions
+  mut remaining_positions.reverse()
+  var definition_index: UInt64 = 0
+  for written_definition in own definitions {
+    let Some(definition_positions) = mut remaining_positions.try_pop() else {
+      Panic.crash("a definition without positions")
+    }
+    let container, methods = split_container_methods(own written_definition)
+    mut indexed.insert(
+      names.SyntaxAddress(definition_index, method_index: None),
+      value: (own container, own definition_positions.definition),
+    )
+    var method_positions = own definition_positions.methods
+    mut method_positions.reverse()
+    var method_index: UInt64 = 0
+    for method in own methods {
+      let Some(positions_of_method) = mut method_positions.try_pop() else {
+        Panic.crash("a method without positions")
+      }
+      mut indexed.insert(
+        names.SyntaxAddress(definition_index, method_index: Some(method_index)),
+        value: (own method, own positions_of_method),
+      )
+      method_index += 1
+    }
+    definition_index += 1
+  }
+  indexed
+}
+
+fn Files.attach_definition(
+  mut self,
+  definition_id: identity.DefinitionId,
+  address: names.SyntaxAddress,
+  syntax_by_address: mut Map[names.SyntaxAddress, (syntax.Node[syntax.Definition], source.Positions)],
+)
+  uses Panic
+{
+  let Some((definition, positions)) = mut syntax_by_address.take(address) else {
+    Panic.crash("Missing syntax for ${definition_id}")
+  }
+  mut self.sources.positions.insert(definition_id, value: own positions)
+  mut self.definitions.insert(definition_id, value: own definition)
+}
+
+internal fn Files.declare_file(
+  mut self,
+  declared: own DeclaredFile,
+) -> List[names.DeclaredItem]
+  uses Panic
+{
+  let file = mut self.sources.ensure_file(declared.file_path, own declared.file_source, own declared.imports, has_source_text: true)
+  var items: List[names.DeclaredItem] = List.with_capacity(declared.declarations.length())
+  var containers: Map[UInt64, UInt64] = Map.with_capacity(declared.declarations.length())
+  var syntax_by_address = index_by_address(own declared.syntax_file.definitions, own declared.positions.definitions)
+  for entry in own declared.declarations {
+    let definition_id = identity.make_duplicate_definition_id(entry.item_path, entry.ordinal)
+    let definition_index = entry.address.definition_index
+    let container = match entry.address.method_index {
+      Some(_) => {
+        let owner = mut items[containers[definition_index]]
+        if entry.ordinal == 0 {
+          mut owner.declaration.methods.push(definition_id)
+        }
+        Some(owner.declaration.id)
+      }
+      None => {
+        mut containers.insert(definition_index, value: items.length())
+        None
+      }
+    }
+    mut self.attach_definition(definition_id, entry.address, mut syntax_by_address)
+    let definition = self.read_definition(definition_id)
+    let declaration = names.Declaration(
+      address: entry.address,
+      id: definition_id,
+      item_path: own entry.item_path,
+      module_path: declared.file_path.module_path.copy(),
+      kind: entry.kind,
+      visibility: entry.visibility,
+      is_generic: entry.is_generic,
+      is_duplicate: entry.ordinal != 0 && !(entry.kind is TestProvide),
+      test_only: declared.file_path.is_test_file() || entry.kind is Test || entry.kind is TestProvide,
+      file,
+      container,
+      methods: [],
+      variants: match definition.syntax {
+        TypeDefinition(name, body: Variants(variants), ..) => variants.map(fn(variant) {
+          let member = variant.syntax.name.syntax.text
+          let alias = names.variant_path(declared.file_path.module_path, name.syntax.text, member)
+          names.VariantName(name: member.copy(), method_owner: identity.make_definition_id(alias))
+        })
+        _ => []
+      },
+    )
+    mut items.push(names.DeclaredItem(
+      location: names.DefinitionLocation(
+        span: self.sources.positions[definition_id].locate(definition.id),
+        header: match definition.syntax {
+          CapabilityImpl(capability, ..) => Some(capability.id)
+          TypeDefinition(name, ..) => Some(name.id)
+          _ => None
+        },
+      ),
+      generic_parameters: list_definition_generic_parameters(definition, declaration.item_path),
+      capability_parameters: list_definition_capability_parameters(definition),
+      own declaration,
+    ))
+  }
+  own items
+}
+
+public fn Files.attach_syntax(
+  mut self,
+  declaration_table: names.DeclarationTable,
+  file_id: identity.FileId,
+  definitions: own List[syntax.Node[syntax.Definition]],
+  positions: own List[syntax.DefinitionPositions],
+)
+  uses Panic
+{
+  var syntax_by_address = index_by_address(own definitions, own positions)
+  let ids = self.sources.read_file(file_id).definitions.copy()
+  for definition_id in ids {
+    let address = declaration_table.read_declaration(definition_id).address
+    mut self.attach_definition(definition_id, address, mut syntax_by_address)
+  }
+}
+
+public fn Files.read_definition(self, definition_id: identity.DefinitionId) -> view syntax.Node[syntax.Definition]
+  uses Panic
+  cost time O(1)
+{
+  self.definitions[definition_id]
+}
+
+public fn Files.find_definition(self, definition_id: identity.DefinitionId) -> Option[view syntax.Node[syntax.Definition]]
+  cost time O(1)
+{
+  self.definitions.get(definition_id)
+}
+
+internal fn cover_names(names: List[syntax.Node[syntax.Name]]) -> diagnostic.NodeRange[source.NodeId]
+  requires !names.is_empty()
+  cost time O(names.length())
+{
+  let rest = names[1..].map(fn(name) { name.id })
+  diagnostic.NodeRange(first: names[0].id, rest: own rest)
+}
+
+internal fn cover_path(name_path: syntax.NamePath) -> diagnostic.NodeRange[source.NodeId] {
+  var ids: List[source.NodeId] = name_path.modules.map(fn(module_name) { module_name.id })
+  if name_path.owner is Some(owner) {
+    mut ids.push(owner.id)
+  }
+  mut ids.push(name_path.last.id)
+  diagnostic.NodeRange(first: ids[0], rest: ids[1..].copy())
+}
+
+public fn extract_signature_name(signature: syntax.Signature) -> view syntax.Node[syntax.Name]
+  cost time O(1)
+{
+  match signature.name {
+    PlainName(name) => name
+    MemberName(name, ..) => name
+  }
+}
+
+internal fn list_parameter_names(generics: List[syntax.Node[syntax.GenericParameter]]) -> List[String] {
+  list_generic_kinds(generics).map(fn(info) { info.name.copy() })
+}
+
+fn collect_generic_capabilities(
+  type_expression: syntax.Node[syntax.TypeExpression],
+  output: mut List[syntax.Node[syntax.Name]],
+) {
+  match type_expression.syntax {
+    PathType(path_type) => {
+      for argument in path_type.syntax.arguments {
+        match argument {
+          TypeArgument(inner) =>
+            collect_generic_capabilities(inner, mut output)
+          Count(..) | CountName(_) | OutBinder(..) | Wildcard(_) | CapabilitySet(..) => {}
+        }
+      }
+    }
+    FunctionType(function_type) => {
+      for parameter in function_type.parameters {
+        collect_generic_capabilities(parameter.type, mut output)
+      }
+      if function_type.return_type is Some(output_type) {
+        collect_generic_capabilities(output_type, mut output)
+      }
+      collect_used_generic_capabilities(function_type.clauses, mut output)
+    }
+    VariantUnion(elements) | TupleType(elements) => {
+      for element in elements {
+        collect_generic_capabilities(element, mut output)
+      }
+    }
+    ViewType(viewed) | MutType(viewed) => collect_generic_capabilities(viewed, mut output)
+    SelfType => {}
+  }
+}
+
+fn collect_used_generic_capabilities(
+  clauses: List[syntax.Node[syntax.Clause]],
+  output: mut List[syntax.Node[syntax.Name]],
+) {
+  for clause in clauses {
+    match clause.syntax {
+      Uses(capability_uses) => {
+        for capability_use in capability_uses {
+          if capability_use.capability.syntax is GenericCapability(name) {
+            mut output.push(name.copy())
+          }
+        }
+      }
+      Requires(value: _, ..) | Ensures(value: _, ..) | Decreases(measures: _, ..) | Modifies(_) | Views(_) | Cost(cost: _, ..) => {}
+    }
+  }
+}
+
+fn collect_constrained_capabilities(
+  parameters: List[syntax.Node[syntax.Parameter]],
+  output: Option[syntax.Node[syntax.TypeExpression]],
+) -> List[syntax.Node[syntax.Name]] {
+  var constrained: List[syntax.Node[syntax.Name]] = []
+  for parameter in parameters {
+    if parameter.syntax is NamedParameter(type, ..) {
+      collect_generic_capabilities(type, output: mut constrained)
+    }
+  }
+  if output is Some(type) {
+    collect_generic_capabilities(type, output: mut constrained)
+  }
+  constrained
+}
+
+fn collect_capability_parameters(
+  parameters: List[syntax.Node[syntax.Parameter]],
+  output: Option[syntax.Node[syntax.TypeExpression]],
+  clauses: List[syntax.Node[syntax.Clause]],
+) -> List[names.CapabilityBinder] {
+  var binders = collect_constrained_capabilities(parameters, output)
+  let constrained_count = binders.length()
+  collect_used_generic_capabilities(clauses, output: mut binders)
+  var declared: List[names.CapabilityBinder] = []
+  var seen: Set[String] = Set.with_capacity(binders.length())
+  for index, name in binders.enumerate() {
+    if mut seen.insert_new(name.syntax.text.copy()) {
+      mut declared.push(names.CapabilityBinder(name: name.syntax.text.copy(), origin: name.id, constrained: index < constrained_count))
+    }
+  }
+  declared
+}
+
+fn list_owner_generic_parameters(name: syntax.DefinitionName) -> List[identity.GenericParameterInfo] {
+  match name {
+    MemberName(head, ..) => list_generic_kinds(head.syntax.generics)
+    PlainName(_) => []
+  }
+}
+
+fn list_signature_generic_parameters(signature: syntax.Signature, item_path: path.ItemPath) -> List[identity.GenericParameterInfo] {
+  if item_path is Method(owner, ..) && well_known.of_path(owner) is Some(item) && item.is_bound() {
+    return list_generic_kinds(signature.generics)
+  }
+  var collected = list_owner_generic_parameters(signature.name)
+  mut collected.append(list_generic_kinds(signature.generics))
+  collected
+}
+
+fn list_definition_generic_parameters(definition: syntax.Node[syntax.Definition], item_path: path.ItemPath) -> List[identity.GenericParameterInfo] {
+  match definition.syntax {
+    Function(definition: function_definition, ..) => list_signature_generic_parameters(function_definition.signature, item_path)
+    MethodDeclaration(signature, ..) => list_signature_generic_parameters(signature, item_path)
+    TypeDefinition(generics, ..) | Theorem(generics, ..) =>
+      list_generic_kinds(generics)
+    CapabilityImpl(type, ..) =>
+      list_generic_kinds(type.syntax.generics)
+    Constant(name, ..) => list_owner_generic_parameters(name)
+    Capability(..) | Test(..) | TestProvide(..) => []
+  }
+}
+
+fn list_definition_capability_parameters(definition: syntax.Node[syntax.Definition]) -> List[names.CapabilityBinder] {
+  match definition.syntax {
+    Function(definition: function_definition, ..) =>
+      collect_capability_parameters(
+        function_definition.signature.parameters,
+        function_definition.signature.output,
+        function_definition.signature.clauses,
+      )
+    MethodDeclaration(signature, ..) =>
+      collect_capability_parameters(signature.parameters, signature.output, signature.clauses)
+    Theorem(parameters, clauses, ..) =>
+      collect_capability_parameters(parameters, output: None, clauses: clauses)
+    TypeDefinition(..) | CapabilityImpl(..) | Capability(..) | Constant(..) | Test(..) | TestProvide(..) =>
+      []
+  }
+}
+
+internal type OutputBinder(
+  origin: source.NodeId,
+  name: view String,
+  bounds: view List[syntax.Node[syntax.PathType]],
+)
+
+fn collect_output_binders(
+  bounds: view List[syntax.Node[syntax.PathType]],
+  output: mut List[OutputBinder],
+) {
+  for bound in bounds {
+    for argument in bound.syntax.arguments {
+      match argument {
+        OutBinder(name, bounds: nested) => {
+          mut output.push(OutputBinder(origin: name.id, name: name.syntax.text, bounds: nested))
+          collect_output_binders(nested, mut output)
+        }
+        Wildcard(id) => mut output.push(OutputBinder(origin: id, name: "_", bounds: []))
+        _ => {}
+      }
+    }
+  }
+}
+
+internal fn list_output_binders(generics: view List[syntax.Node[syntax.GenericParameter]]) -> List[OutputBinder] {
+  var output: List[OutputBinder] = []
+  for generic in generics {
+    if generic.syntax is TypeParameter(bounds, ..) {
+      collect_output_binders(bounds, mut output)
+    }
+  }
+  output
+}
+
+internal fn list_generic_kinds(
+  generics: List[syntax.Node[syntax.GenericParameter]],
+) -> List[identity.GenericParameterInfo] {
+  var collected: List[identity.GenericParameterInfo] = List.with_capacity(generics.length())
+  for generic in generics {
+    let name, kind = match generic.syntax {
+      TypeParameter(name, ..) => (name.syntax.text.copy(), identity.GenericKind.TypeKind)
+      ValueParameter(name, ..) => (name.syntax.text.copy(), identity.GenericKind.ValueKind)
+      CapabilityParameter(name) => (name.syntax.text.copy(), identity.GenericKind.CapabilityKind)
+    }
+    mut collected.push(identity.GenericParameterInfo(origin: Some(generic.id), own name, kind, is_output: false))
+  }
+  for binder in list_output_binders(generics) {
+    mut collected.push(identity.GenericParameterInfo(
+      origin: Some(binder.origin), name: binder.name.copy(), kind: identity.GenericKind.OutputBinderKind, is_output: true,
+    ))
+  }
+  collected
+}
