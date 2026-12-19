@@ -49,6 +49,11 @@ Code generation supplies the inputs of each emitted fragment separately.
 
 ## Core
 
+The [Core package](core/strat.toml) defines declaration identities, types,
+checked definitions and their traversals. It depends on the standard library
+catalog and compiler support. The type checker resolves names and formats
+types using the declaration table.
+
 The frontend publishes a [Core program](type_checker/program/program.strat)
 keyed by definition ID. A checked definition has one variant for its kind.
 A function owns its parameters, contract and optional body. A type owns its

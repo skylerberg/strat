@@ -12,7 +12,7 @@ Ghost state adds no source syntax.
 
 ## Where ghost state lives
 
-The prover verifies `type_checker.core` using MIR regions for loop and
+The prover verifies `core` using MIR regions for loop and
 branch effects. A definition’s ghost state is a `GhostProgram`, defined in
 `prover/lowering/ghost.strat`. A producer passes a map from definitions to
 their programs to the prover pass, as `ghost_programs` of
