@@ -67,6 +67,11 @@ supply macOS runners, run `release.sh` on an Apple Silicon Mac:
 an existing run for an already-pushed tag), publishes the release via
 `tools/release/publish.sh`, and installs it with `install.sh`.
 
+Before publication, both paths run CI on `main` with the Linux archive
+and verify its checksum. CI saves the code databases for the stage1 build,
+compiler proofs, compiler tests, and integration runner. A push to `main`
+does not cancel this run. Publication waits for all four caches.
+
 ## The site
 
 `site/build.sh` builds the site of [strat-lang.com](https://strat-lang.com)
