@@ -45,6 +45,29 @@ references to the scheduler and passes them to lowering for publication.
 The evaluator receives the pattern constants from the same walk.
 Code generation supplies the inputs of each emitted fragment separately.
 
+## Core
+
+The frontend publishes a [Core program](type_checker/program/program.strat)
+keyed by definition ID. A checked definition has one variant for its kind.
+A function owns its parameters, contract and optional body. A type owns its
+shape and invariants. A capability declares its operations. The compiler
+projects the signature, body and contract from the definition. A parameter
+retains its declared type and mode when they differ from its binding.
+
+Lowering derives member and provider indexes, generic bounds, type
+properties and method signatures from Core. The driver
+discards name resolution and inference results before lowering. The pipeline
+keeps source locations for diagnostics and tracks pending definitions.
+For checks without compile-time evaluation, lowering indexes the loaded
+signatures, their members and the definitions referenced by the checked
+bodies. The pipeline keeps the package declaration indexes for scheduling
+later passes. Compile-time evaluation can reach stored bodies outside that
+set, so its input includes the complete declaration list.
+
+A warm check can leave both the signature and the implementation unloaded.
+The pipeline loads the required parts from the database as it prepares
+each pass. Proofs can use the contract independently of body invalidation.
+
 ## Propagation
 
 A source change schedules resolution. A body edit can retain a stored

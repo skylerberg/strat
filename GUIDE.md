@@ -365,9 +365,9 @@ stored references, and no lifetime annotations.
 
 ### Copying and moving
 
-The compiler classifies every type from its fields (opaque types declare
-`derives Plain` or `derives Copyable` explicitly, and non-opaque types may
-write either as a checked assertion):
+The compiler infers copying from a type's runtime fields, including the
+fields of opaque types. A declaration can assert the inferred property
+with `derives Plain` or `derives Copyable`.
 
 - **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
   `Character`, and records/sum types/arrays built solely from `Plain` types).
@@ -383,7 +383,7 @@ or call result already provides an owned value.
 For a place such as a variable, field, or element, the type determines whether
 the original remains usable. For a `Plain` place, `own` is optional and the
 original remains usable either way. For a non-`Plain` place, `own` moves the
-value. Use `.copy()` to keep the original if the type implements `Copyable`.
+value. Use `.copy()` to keep the original if the type is `Copyable`.
 
 ```strat
 fn collect_names(first: own String, second: own String) -> List[String] {
@@ -1638,10 +1638,11 @@ test "generics" {
 
 Strat infers `Equal`, `Ordered`, and `Hash` for records, tuples, and sums
 from the types of their runtime fields. A sum includes the fields of every
-variant. A `proof` field has no effect on comparison or hashing. An opaque
-type exposes structural operations through its `derives` clause. For example,
-`derives Equal, Hash` makes an opaque type usable as a map key if its runtime
-fields support hashing.
+variant. A `proof` field has no effect on comparison or hashing.
+The same rules apply to opaque types. Other packages can compare, order,
+hash, and copy an opaque value whenever its representation supports the
+operation. Only the defining package can access its fields. Changing a
+private field can change which operations the public type supports.
 
 Equality compares each field. Ordering compares fields in declaration order
 and stops at the first difference. For different variants of a sum, their
