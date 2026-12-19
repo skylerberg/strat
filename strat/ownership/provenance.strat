@@ -1,0 +1,396 @@
+use mir.mir
+use ownership.facts
+use ownership.place
+use ownership.state
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type ViewSource =
+  | PlaceOf(view_value: state.View)
+  | ValueOf(view_value: state.View)
+  | Held(root: place.Root)
+  | Carried(local: place.LocalId, tracked: Option[place.Place])
+  | Temporary(local: place.LocalId)
+  | Empty
+
+fn ViewSource.resolve_views(self, scope: BodyScope, borrow_state: state.BorrowState) -> List[state.View] {
+  match self {
+    PlaceOf(source) | ValueOf(source) => borrow_state.resolve_view(
+      source, aliases_root: fn(root) { scope.aliases_place(root) },
+    )
+    Held(root) => borrow_state.list_views_of(root)
+    Carried(local, tracked) => {
+      if borrow_state.find_carried_sources(local) is Some(sources) { return own sources }
+      match tracked {
+        Some(target) => borrow_state.resolve_view(
+          state.View.CopyOfViewIn(place: target.copy()), aliases_root: fn(root) { scope.aliases_place(root) },
+        )
+        None => borrow_state.list_views_of(place.Root.Local(local))
+      }
+    }
+    Temporary(local) => [state.View.BorrowOf(place: place.Place.of_local(local))]
+    Empty => []
+  }
+}
+
+fn ViewSource.borrowed_place(self) -> Option[view place.Place] {
+  match self {
+    PlaceOf(source) => Some(source.place())
+    _ => None
+  }
+}
+
+fn find_operand_type(operand: mir.Operand) -> Option[view types.Type]
+  cost time O(1)
+{
+  match operand {
+    Use(operand_type, ..) | Borrow(operand_type, ..) | Take(operand_type, ..) => Some(operand_type)
+    Immediate(..) => None
+  }
+}
+
+fn find_operand_origin(operand: mir.Operand) -> Option[core.Origin]
+  cost time O(1)
+{
+  match operand {
+    Use(origin, ..) | Borrow(origin, ..) | Take(origin, ..) => Some(origin)
+    Immediate(..) => None
+  }
+}
+
+fn is_view_operand(
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  operand: mir.Operand,
+) -> Bool
+  uses Panic, RunForever
+{
+  match find_operand_type(operand) {
+    Some(type_value) => mut type_facts.may_be_view(interfaces, type_value)
+    None => false
+  }
+}
+
+fn result_may_view(
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  mode: language.Mode,
+  type_value: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  (!(mode is Own) && !mut type_facts.borrows_nothing(interfaces, type_value))
+    || mut type_facts.may_be_view(interfaces, type_value)
+}
+
+fn compute_place_type(
+  type_facts: facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  local: UInt64,
+  projections: List[mir.Projection],
+) -> types.Type
+  uses Panic, RunForever
+{
+  var current = type_facts.normalize(interfaces, scope.local_info(place.LocalId(index: local)).local_type)
+  for projection in projections {
+    let projected = place.project_mir_projection(type_facts.bounds(), interfaces, current, projection)
+    current = type_facts.normalize(interfaces, projected)
+  }
+  current
+}
+
+fn is_inside_view(
+  type_facts: facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  mir_place: mir.Place,
+) -> Bool
+  uses Panic, RunForever
+{
+  match mir_place.root {
+    Local(local) => mir_place.projections.any(fn(projection) { projection is DerefView })
+      || types.is_view(compute_place_type(type_facts, interfaces, scope, local, mir_place.projections))
+    Constant(..) | Literal(..) => false
+  }
+}
+
+fn compute_written_place_type(
+  type_facts: facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  mir_place: mir.Place,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let resolved = scope.resolve_alias(mir_place)
+  match resolved.root {
+    Local(local) => compute_place_type(type_facts, interfaces, scope, local, resolved.projections)
+    Constant(..) | Literal(..) =>
+      Panic.crash("compiler bug in Ownership: a written place in a constant or a literal")
+  }
+}
+
+fn is_range_of_owner(projections: List[mir.Projection]) -> Bool
+  cost time O(1)
+{
+  let count = projections.length()
+  count > 0 && projections[count - 1] is Range(..) && !(count > 1 && projections[count - 2] is DerefView)
+}
+
+fn access_place(
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  mir_place: mir.Place,
+  borrowed_as: Option[types.Type],
+) -> ViewSource
+  uses Panic, RunForever
+{
+  let resolved = scope.resolve_alias(mir_place)
+  let ranges_an_owner = is_range_of_owner(resolved.projections)
+  match scope.track_place(resolved), borrowed_as {
+    Some(tracked), None if ranges_an_owner => ViewSource.ValueOf(state.View.BorrowOf(place: own tracked))
+    Some(tracked), None => ViewSource.ValueOf(state.View.CopyOfViewIn(place: own tracked))
+    Some(tracked), Some(type_value) => {
+      if is_inside_view(type_facts, interfaces, scope, mir_place: resolved)
+        || (mut type_facts.borrows_nothing(interfaces, type_value) && !ranges_an_owner)
+      {
+        ViewSource.PlaceOf(view_value: state.View.CopyOfViewIn(place: own tracked))
+      } else {
+        ViewSource.PlaceOf(view_value: state.View.BorrowOf(place: own tracked))
+      }
+    }
+    None, _ => match resolved.root {
+      Constant(..) | Literal(..) => ViewSource.Empty
+      Local(local) => {
+        let id = place.LocalId(index: local)
+        let local_info = scope.local_info(id)
+        let is_owned_temporary = local_info.kind is Temporary
+          && !types.is_mut(local_info.local_type)
+          && !is_inside_view(type_facts, interfaces, scope, mir_place: resolved)
+          && match borrowed_as {
+            Some(type_value) =>
+              !mut type_facts.borrows_nothing(interfaces, type_value)
+                && !mut type_facts.is_view(interfaces, type_value)
+            None => false
+          }
+        if is_owned_temporary {
+          ViewSource.Temporary(local: id)
+        } else {
+          ViewSource.Held(root: place.Root.Local(local: id))
+        }
+      }
+    }
+  }
+}
+
+fn access_operand(
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  is_use_by_reference: Bool,
+  operand: mir.Operand,
+) -> ViewSource
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place: borrowed, operand_type, ..) => access_place(
+      mut type_facts,
+      interfaces,
+      scope,
+      mir_place: borrowed,
+      borrowed_as: Some(operand_type.copy()),
+    )
+    Use(place: used, operand_type, ..) => {
+      let borrowed_as = if is_use_by_reference { Some(operand_type.copy()) } else { None }
+      access_place(mut type_facts, interfaces, scope, mir_place: used, borrowed_as: borrowed_as)
+    }
+    Take(place: moved_place, ..) => access_place(
+      mut type_facts,
+      interfaces,
+      scope,
+      mir_place: moved_place,
+      borrowed_as: None,
+    )
+    Immediate(..) => ViewSource.Empty
+  }
+}
+
+fn list_operand_views(
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  borrow_state: state.BorrowState,
+  operand: mir.Operand,
+) -> List[state.View]
+  uses Panic, RunForever
+{
+  access_operand(mut type_facts, interfaces, scope, is_use_by_reference: false, operand: operand)
+    .resolve_views(scope, borrow_state)
+}
+
+fn carried_source(scope: BodyScope, operand: mir.Operand) -> ViewSource {
+  match operand {
+    Borrow(place: mir_place, ..) | Use(place: mir_place, ..) | Take(place: mir_place, ..) => {
+      let resolved = scope.resolve_alias(mir_place)
+      let tracked = scope.track_place(resolved)
+      if resolved.root is Local(index) {
+        ViewSource.Carried(local: place.LocalId(index), own tracked)
+      } else {
+        match own tracked {
+          Some(target) => ViewSource.ValueOf(state.View.CopyOfViewIn(place: own target))
+          None => ViewSource.Empty
+        }
+      }
+    }
+    Immediate(..) => ViewSource.Empty
+  }
+}
+
+fn list_borrow_mut_sources(scope: BodyScope, mir_place: mir.Place) -> List[state.MutBorrowSource]
+  uses Panic
+{
+  let resolved = scope.resolve_alias(mir_place)
+  match scope.track_place(resolved) {
+    Some(tracked) => [
+      state.MutBorrowSource.Reborrow(
+        borrow: state.MutBorrow(borrowed: own tracked, is_exact: true),
+      ),
+    ]
+    None => match resolved.root {
+      Local(local) => {
+        let id = place.LocalId(index: local)
+        let info = scope.local_info(id)
+        if info.kind is Temporary {
+          if types.is_mut(info.local_type) {
+            [state.MutBorrowSource.InheritOf(root: place.Root.Local(local: id))]
+          } else {
+            [
+              state.MutBorrowSource.Reborrow(
+                borrow: state.MutBorrow(
+                  borrowed: place.Place.from_mir_projections(
+                    place.Root.Local(local: id),
+                    resolved.projections,
+                  ),
+                  is_exact: true,
+                ),
+              ),
+            ]
+          }
+        } else {
+          []
+        }
+      }
+      Constant(..) | Literal(..) => []
+    }
+  }
+}
+
+fn list_operand_mut_sources(
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  operand: mir.Operand,
+) -> List[state.MutBorrowSource]
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place: borrowed, mode: Mut, operand_type, ..) if types.is_mut(operand_type) =>
+      list_borrow_mut_sources(scope, borrowed)
+    Use(place: used, operand_type, ..) | Take(place: used, operand_type, ..) if mut type_facts.holds_mut(
+      interfaces,
+      operand_type,
+    ) => {
+      let resolved = scope.resolve_alias(used)
+      match scope.track_place(resolved) {
+        Some(tracked) => [state.MutBorrowSource.InheritOf(root: tracked.root)]
+        None => match resolved.root {
+          Local(local) if scope.is_temporary(place.LocalId(index: local)) =>
+            [state.MutBorrowSource.InheritOf(root: place.Root.Local(local: place.LocalId(index: local)))]
+          Local(_) | Constant(..) | Literal(..) => []
+        }
+      }
+    }
+    Use(..) | Borrow(..) | Take(..) | Immediate(..) => []
+  }
+}
+
+type Provenance(
+  views: List[ViewSource],
+  borrows: List[state.MutBorrowSource],
+)
+
+fn Provenance.empty() -> Provenance {
+  Provenance(views: [], borrows: [])
+}
+
+fn Provenance.resolve(self, scope: BodyScope, before: state.BorrowState) -> List[state.View] {
+  var views: List[state.View] = []
+  for source in self.views {
+    mut views.append(source.resolve_views(scope, before))
+  }
+  own views
+}
+
+fn value_provenance(
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  scope: BodyScope,
+  result_type: types.Type,
+  value: mir.Rvalue,
+) -> Provenance
+  uses Panic, RunForever
+{
+  var sources = Provenance.empty()
+  let holds_views = mut type_facts.may_be_view(interfaces, result_type)
+  let holds_mut = mut type_facts.holds_mut(interfaces, result_type)
+  match value {
+    Operation(..) | Compare(..) | IsVariant(..) | FunctionValue(..) | ValueParameter(_) => {}
+    Lambda(captures, ..) => {
+      if !captures.is_empty() {
+        mut sources.views.push(ViewSource.ValueOf(state.View.BorrowOf(place.Place.of_root(place.Root.Environment))))
+        for capture in captures {
+          if capture.is_modified { continue }
+          for captured in capture.borrowed_places {
+            if scope.track_place(captured) is Some(target) {
+              mut sources.views.push(ViewSource.ValueOf(state.View.CaptureOf(own target)))
+            }
+          }
+        }
+      }
+    }
+    Copy(operand) => {
+      if mut type_facts.is_view(interfaces, result_type) {
+        mut sources.views.push(access_operand(mut type_facts, interfaces, scope, false, operand))
+      } else if holds_views {
+        mut sources.views.push(carried_source(scope, operand))
+      }
+    }
+    Operand(operand) | Not(operand) | ToView(operand) => {
+      if holds_views || (operand is Borrow(place: target, mode: Read, operand_type, ..)
+        && (scope.is_temporary_place(target) || !mut type_facts.is_plain(interfaces, operand_type)))
+      {
+        mut sources.views.push(access_operand(mut type_facts, interfaces, scope, false, operand))
+      }
+      if operand is Borrow(place: target, mode: Mut, ..) {
+        sources.borrows = list_borrow_mut_sources(scope, target)
+      } else if holds_mut {
+        sources.borrows = list_operand_mut_sources(mut type_facts, interfaces, scope, operand)
+      }
+    }
+    Construct(..) | Array(_) | Tuple(_) => {
+      value.visit_operands(fn(operand, _) modifies type_facts, sources {
+        if holds_views && (operand is Borrow(..) || is_view_operand(mut type_facts, interfaces, operand)) {
+          mut sources.views.push(access_operand(mut type_facts, interfaces, scope, false, operand))
+        }
+        if holds_mut {
+          mut sources.borrows.append(list_operand_mut_sources(mut type_facts, interfaces, scope, operand))
+        }
+      })
+    }
+  }
+  own sources
+}

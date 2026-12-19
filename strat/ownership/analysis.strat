@@ -1,0 +1,223 @@
+use mir.mir
+use mir.moves
+use ownership.facts
+use ownership.place
+use ownership.state
+use type_checker.core
+use type_checker.types
+
+fn propagate_borrows(
+  blocks: List[Block],
+  scope: BodyScope,
+  successors: mir.BlockSuccessors,
+) -> List[Option[state.BorrowState]]
+  requires successors.block_count() == scope.body.blocks.length()
+  requires blocks.length() == successors.block_count()
+  ensures result.length() == successors.block_count()
+  uses Panic, RunForever
+{
+  let count = successors.block_count()
+  var entries: List[Option[state.BorrowState]] = List.filled(None, count: count)
+  entries[mir.entry_block] = Some(state.BorrowState.empty())
+  var pending = successors.forward_worklist()
+  while mut pending.pop() is Some(block)
+    invariant entries.length() == count
+    invariant pending.block_count() == count
+    invariant forall b in 0..count => pending.contains(b) ==> entries[b] is Some(_)
+  {
+    var after = match entries[block] {
+      Some(entry) => entry.copy()
+      None => unreachable
+    }
+    let basic = blocks[block]
+    for statement in basic.statements {
+      let transition = statement.operation.resolve(scope, after)
+      own transition.commit(scope, mut after)
+    }
+    let terminator = basic.terminator.operation
+    let transition = terminator.resolve(scope, after)
+    own transition.commit(scope, mut after)
+    for successor in successors.of(block)
+      invariant entries.length() == count
+      invariant pending.block_count() == count
+      invariant forall b in 0..count => pending.contains(b) ==> entries[b] is Some(_)
+    {
+      let changed = match mut entries[successor] {
+        None => {
+          entries[successor] = Some(after.copy())
+          true
+        }
+        Some(known) => mut known.join(after)
+      }
+      if changed {
+        mut pending.enqueue(successor)
+      }
+    }
+  }
+  entries
+}
+
+fn list_mut_bindings(scope: BodyScope) -> List[UInt64] {
+  var bindings: List[UInt64] = []
+  for local, info in scope.body.locals.enumerate() {
+    let id = place.LocalId(index: local)
+    if info.binding_mode() is Mut
+      && !scope.is_parameter(id) && !scope.captures.contains(id)
+    {
+      mut bindings.push(local)
+    }
+  }
+  bindings
+}
+
+fn record_resolutions(
+  resolutions: mut List[mir.BorrowResolution],
+  pending: mut List[UInt64],
+  cursor: mut UInt64,
+  body: mir.GraphBody,
+  point: ProgramPoint,
+  borrows: state.BorrowState,
+  liveness: moves.Liveness,
+  analysis: moves.Analysis,
+  initialized: moves.State,
+)
+  uses Panic
+{
+  if pending.is_empty() { return }
+  let basic = body.blocks[point.block]
+  let Some(location) = basic.points.get(cursor) else { return }
+  if location.step != point.step { return }
+  while cursor < basic.points.length() && basic.points[cursor].step == point.step
+    decreases basic.points.length() - cursor
+  {
+    cursor += 1
+  }
+  var locals: List[core.Local] = []
+  var index = pending.length()
+  while index > 0
+    decreases index
+  {
+    index -= 1
+    let local = pending[index]
+    let root = place.Root.Local(local: place.LocalId(index: local))
+    if !borrows.tracks_mut_holder(root)
+      || liveness.is_live_at(point.block, point.step, local)
+      || borrows.find_borrowing_holder(root, is_holder_live: fn(holder) {
+        holder is Local(id) && liveness.is_live_at(point.block, point.step, id.index)
+      }) is Some(_)
+      || analysis.find_possibly_empty(initialized, moves.PlacePath(local, projections: [])) is Some(_)
+    {
+      continue
+    }
+    let info = body.locals[local]
+    if info.kind is Source(local: source, ..) {
+      mut locals.push(source.copy())
+    }
+    let _ = mut pending.swap_remove(index)
+  }
+  if !locals.is_empty() {
+    mut resolutions.push(mir.BorrowResolution(point: location.point, locals: own locals))
+  }
+}
+
+fn check_borrows(
+  definition: DefinitionContext,
+  scope: BodyScope,
+  body_kind: BodyKind,
+  type_facts: mut facts.TypeFacts,
+  output: mut CheckOutput,
+  tables: Tables,
+  moves_analysis: moves.Analysis,
+  successors: mir.BlockSuccessors,
+  allowed_views: Option[List[types.Viewed]],
+)
+  requires successors.block_count() == scope.body.blocks.length()
+  requires moves_analysis.block_count() == scope.body.blocks.length()
+  uses Panic, RunForever
+{
+  let blocks = lower_body(definition.package, mut type_facts, tables, scope, body_kind, moves_analysis)
+  var entries = propagate_borrows(blocks, scope, successors)
+  let liveness = moves.compute_liveness(moves_analysis, scope.body, successors)
+  let bindings = list_mut_bindings(scope)
+  var reported_owners: Set[core.Origin] = []
+  var reported_use_origins: Set[core.Origin] = []
+  var task_effects = ConcurrentEffects.prepare(scope, entries)
+  for block, basic in blocks.enumerate() {
+    let Some(entry) = mut entries[block].take() else { continue }
+    var current = own entry
+    let original = scope.body.blocks[block]
+    let effects = moves_analysis.effects_in(block)
+    var pending = bindings.copy()
+    var cursor: UInt64 = 0
+    var initialized: Option[moves.State] = if pending.is_empty() || original.points.is_empty() {
+      None
+    } else {
+      Some(moves.entry_state(moves_analysis, block).copy())
+    }
+    for step, instruction in basic.statements.enumerate() {
+      let point = ProgramPoint(block, step)
+      let statement = original.statements[step]
+      if mut initialized is Some(held) {
+        record_resolutions(mut output.resolutions, mut pending, mut cursor, scope.body, point, current, liveness, moves_analysis, held)
+        let effect = effects.statement(step)
+        mut held.apply_moves(effect.operands)
+        mut held.apply_writes(effect)
+      }
+      for access in instruction.accesses {
+        check_access(
+          mut task_effects, definition, scope, mut type_facts, mut output, tables.interfaces, liveness,
+          mut reported_use_origins, point, current, access,
+        )
+      }
+      match instruction.operation {
+        Invoke(contract) => {
+          var accesses: List[Access] = []
+          let call = contract.effects(scope, current, mut accesses)
+          for access in accesses {
+            check_access(
+              mut task_effects, definition, scope, mut type_facts, mut output, tables.interfaces, liveness,
+              mut reported_use_origins, point, current, access,
+            )
+          }
+          check_call_overlaps(definition, scope, mut output, tables.interfaces, reported_use_origins, current, call)
+          check_call_owned_functions(scope, mut output, tables.interfaces, current, contract)
+        }
+        End(locals) => check_end_scopes(scope, mut output, liveness, mut reported_owners, point, current, locals)
+        StoreValue(_) => if statement.kind is Basic(Assign(value, ..)) {
+          check_rvalue_mut_conflicts(mut type_facts, tables.interfaces, scope, mut output, current, value)
+        }
+        Live(_) | Release(_) | Evaluate | Lend(..) => {}
+      }
+      let transition = instruction.operation.resolve(scope, current)
+      match transition {
+        Assign(pending_write) => check_write(
+          scope, body_kind, mut type_facts, mut output, tables.interfaces, current, statement.origin, pending_write,
+        )
+        Call(writes, ..) => {
+          for pending_write in writes {
+            check_write(scope, body_kind, mut type_facts, mut output, tables.interfaces, current, statement.origin, pending_write)
+          }
+        }
+        Unchanged | Start(_) | End(_) | Acquire(..) | Release(_) => {}
+      }
+      own transition.commit(scope, mut current)
+    }
+    let point = ProgramPoint(block, step: basic.statements.length())
+    if initialized is Some(held) {
+      record_resolutions(mut output.resolutions, mut pending, mut cursor, scope.body, point, current, liveness, moves_analysis, held)
+    }
+    for access in basic.terminator.accesses {
+      check_access(
+        mut task_effects, definition, scope, mut type_facts, mut output, tables.interfaces, liveness,
+        mut reported_use_origins, point, current, access,
+      )
+    }
+    if returned_operand(original.terminator) is Some(value) {
+      check_return_escapes(
+        scope, body_kind, mut type_facts, mut output, tables.interfaces, allowed_views,
+        current, original.terminator_origin, value,
+      )
+    }
+  }
+  task_effects.check(scope, mut output, tables.interfaces)
+}

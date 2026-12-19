@@ -1,0 +1,294 @@
+use mir.mir
+use mir.moves
+use ownership.diagnostics
+use ownership.facts
+use ownership.place
+use ownership.state
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type Access =
+  | Read(place: place.Place, origin: core.Origin)
+  | Move(
+      place: place.Place,
+      move_type: types.Type,
+      origin: core.Origin,
+      is_returned: Bool,
+      is_captured: Bool,
+      is_inside_view: Bool,
+    )
+  | MoveOutOfBorrow(origin: core.Origin)
+  | Mutate(place: place.Place, modified: List[place.Place], origin: core.Origin)
+  | Exclusive(place: place.Place, origin: core.Origin)
+  | Assign(place: place.Place, origin: core.Origin)
+  | CallModifyingFunction(place: place.Place, origin: core.Origin)
+
+type MutOperand(sources: List[state.MutBorrowSource], origin: core.Origin)
+
+fn extract_modifying_functions(
+  scope: BodyScope,
+  views: List[state.View],
+) -> List[place.Place] {
+  var seen: Set[place.LocalId] = []
+  var functions: List[place.Place] = []
+  for view_value in views {
+    let target = view_value.place()
+    if target.root is Local(id) && scope.is_modifying_function(target)
+      && mut seen.insert_new(id)
+    {
+      mut functions.push(place.Place.of_local(id))
+    }
+  }
+  functions
+}
+
+fn append_use_access(
+  scope: BodyScope,
+  body_kind: BodyKind,
+  type_facts: facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  moves_analysis: moves.Analysis,
+  accesses: mut List[Access],
+  use_entry: moves.Use,
+  all_returned: Bool,
+)
+  uses Panic, RunForever
+{
+  let origin = use_entry.origin
+  if use_entry.move_type is Some(operand_type) {
+    let resolved = scope.resolve_alias(use_entry.place)
+    let moves_through_non_borrowed_deref = resolved.projections.any(fn(projection) { projection is DerefMut })
+      && match resolved.root {
+        Local(local) => !(moves_analysis.ownership_of(local) is BorrowedMut)
+        Constant(..) | Literal(..) => false
+      }
+    if moves_through_non_borrowed_deref {
+      mut accesses.push(Access.MoveOutOfBorrow(origin: origin))
+      return
+    }
+    let is_moved_inside_view = is_inside_view(type_facts, interfaces, scope, mir_place: resolved)
+    let moved = match scope.track_place(resolved), resolved.root {
+      Some(tracked), _ => Some(own tracked)
+      None, Local(local) if is_moved_inside_view && scope.is_temporary(place.LocalId(index: local)) =>
+        Some(place.Place.from_mir_projections(place.Root.Local(local: place.LocalId(index: local)), resolved.projections))
+      None, _ => None
+    }
+    if own moved is Some(tracked) {
+      if tracked.root is Constant(_) && body_kind.is_constant() && use_entry.passed is None {
+        mut accesses.push(Access.Read(place: own tracked, origin: origin))
+      } else {
+        let captured = scope.is_read_capture(tracked)
+        mut accesses.push(
+          Access.Move(
+            place: own tracked,
+            move_type: operand_type.copy(),
+            origin: origin,
+            is_returned: all_returned,
+            is_captured: captured,
+            is_inside_view: is_moved_inside_view,
+          ),
+        )
+      }
+    }
+    return
+  }
+  if use_entry.kind is Borrow(mode) {
+    if mode is Mut || (use_entry.place.root is Local(local) && scope.is_alias(place.LocalId(index: local))) {
+      return
+    }
+  }
+  if scope.track_place(use_entry.place) is Some(tracked) {
+    mut accesses.push(Access.Read(place: own tracked, origin: origin))
+  }
+}
+
+fn append_use_accesses(
+  scope: BodyScope,
+  body_kind: BodyKind,
+  type_facts: facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  moves_analysis: moves.Analysis,
+  accesses: mut List[Access],
+  place_uses: List[moves.Use],
+  all_returned: Bool,
+)
+  uses Panic, RunForever
+{
+  for use_entry in place_uses {
+    append_use_access(scope, body_kind, type_facts, interfaces, moves_analysis, mut accesses, use_entry, all_returned)
+  }
+}
+
+fn append_mut_borrow_access(scope: BodyScope, accesses: mut List[Access], operand: mir.Operand) {
+  if operand is Borrow(place: borrowed, mode: Mut, operand_type, origin: borrow_origin)
+    && types.is_mut(operand_type)
+  {
+    if scope.track_place(borrowed) is Some(tracked) {
+      mut accesses.push(
+        Access.Exclusive(place: own tracked, origin: borrow_origin),
+      )
+    }
+  }
+}
+
+fn CallContract.effects(
+  self,
+  scope: BodyScope,
+  borrow_state: state.BorrowState,
+  accesses: mut List[Access],
+) -> CallEffects
+{
+  if self.indirect is Some((source, origin)) {
+    for target in extract_modifying_functions(scope, source.resolve_views(scope, borrow_state)) {
+      mut accesses.push(Access.CallModifyingFunction(place: own target, origin))
+    }
+  }
+  var borrowed: List[BorrowedArgument] = []
+  var viewed: List[ViewedArgument] = []
+  for position, arg in self.arguments.enumerate() {
+    let Some(origin) = find_operand_origin(arg.argument.value) else { continue }
+    let views = arg.source.resolve_views(scope, borrow_state)
+    let functions = extract_modifying_functions(scope, views)
+    let modified = arg.modified.map(fn(part) { part.place.copy() })
+    if arg.source.borrowed_place() is Some(tracked) && !functions.contains(tracked) {
+      let access = if arg.argument.is_borrowed_capture {
+        diagnostics.ArgumentAccess.ModifiedByLambda
+      } else {
+        diagnostics.ArgumentAccess.PassedMut
+      }
+      mut borrowed.push(BorrowedArgument(
+        place: tracked.copy(), modified: modified.copy(), access, origin, position,
+      ))
+    }
+    for target in own functions {
+      mut accesses.push(Access.CallModifyingFunction(place: target.copy(), origin))
+      mut borrowed.push(BorrowedArgument(
+        place: target.copy(), modified: [own target], access: diagnostics.ArgumentAccess.ModifyingFunction, origin, position,
+      ))
+    }
+    if arg.argument.mode is Mut && arg.source.borrowed_place() is Some(tracked) {
+      mut accesses.push(Access.Mutate(
+        place: tracked.copy(), own modified, origin,
+      ))
+    }
+    if arg.is_view && !(arg.source is PlaceOf(BorrowOf(_))) {
+      let places: List[place.Place] = views.filter_map(fn(source) {
+        if source is CopyOfViewIn(_) || scope.is_modifying_function(source.place()) { None }
+        else { Some(source.place().copy()) }
+      })
+      if !places.is_empty() { mut viewed.push(ViewedArgument(position, origin, own places)) }
+    }
+  }
+  CallEffects(own borrowed, own viewed)
+}
+
+fn append_pull_accesses(
+  package: path.Package,
+  type_facts: facts.TypeFacts,
+  tables: Tables,
+  scope: BodyScope,
+  accesses: mut List[Access],
+  iteration: mir.Iteration,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  if iteration is Pull(cursor, next, ..) {
+    if scope.track_place(cursor) is Some(tracked) {
+      let cursor_type = compute_written_place_type(type_facts, tables.interfaces, scope, cursor)
+      let modified = match list_modified_parts(
+        package,
+        type_facts,
+        tables,
+        called: next,
+        position: 0,
+        argument_type: cursor_type,
+        tracked: tracked,
+      ) {
+        Some(parts) => parts.map(fn(part) { part.place.copy() })
+        None => [tracked.copy()]
+      }
+      mut accesses.push(Access.Mutate(place: own tracked, modified: own modified, origin: origin))
+    }
+  }
+}
+
+fn returned_operand(terminator: mir.Terminator) -> Option[view mir.Operand]
+  cost time O(1)
+{
+  match terminator {
+    Return(value: Some(operand)) => Some(operand)
+    Cancel(returned: Some(cancel_return), ..) => Some(cancel_return.value)
+    _ => None
+  }
+}
+
+fn append_return_accesses(
+  scope: BodyScope,
+  body_kind: BodyKind,
+  type_facts: facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  moves_analysis: moves.Analysis,
+  accesses: mut List[Access],
+  place_uses: List[moves.Use],
+  returned: Option[view mir.Operand],
+)
+  uses Panic, RunForever
+{
+  for use_entry in place_uses {
+    let is_returned = use_entry.kind is Value && !scope.is_temporary_place(use_entry.place)
+    append_use_access(
+      scope,
+      body_kind,
+      type_facts,
+      interfaces,
+      moves_analysis,
+      mut accesses,
+      use_entry,
+      all_returned: is_returned,
+    )
+  }
+  if returned is Some(operand) {
+    append_mut_borrow_access(scope, mut accesses, operand)
+  }
+}
+
+fn list_terminator_accesses(
+  package: path.Package,
+  type_facts: facts.TypeFacts,
+  tables: Tables,
+  scope: BodyScope,
+  body_kind: BodyKind,
+  moves_analysis: moves.Analysis,
+  basic: mir.BasicBlock,
+  place_uses: List[moves.Use],
+) -> List[Access]
+  uses Panic, RunForever
+{
+  var accesses: List[Access] = []
+  match basic.terminator {
+    Branch(..) => append_use_accesses(scope, body_kind, type_facts, tables.interfaces, moves_analysis, mut accesses, place_uses, all_returned: false)
+    For(head) => match head.iteration {
+      Range(..) => append_use_accesses(scope, body_kind, type_facts, tables.interfaces, moves_analysis, mut accesses, place_uses, all_returned: false)
+      Pull(..) => append_pull_accesses(package, type_facts, tables, scope, mut accesses, head.iteration, basic.terminator_origin)
+    }
+    Return(_) | Cancel(..) => append_return_accesses(
+      scope,
+      body_kind,
+      type_facts,
+      tables.interfaces,
+      moves_analysis,
+      mut accesses,
+      place_uses,
+      returned_operand(basic.terminator),
+    )
+    IterationEnd(loop_block) => {
+      let iteration = mir.read_loop_head(scope.body, loop_block).iteration.copy()
+      append_pull_accesses(package, type_facts, tables, scope, mut accesses, iteration, basic.terminator_origin)
+    }
+    BranchEnd(..) | Goto(_) | While(..) | Fork(..) | Unreachable | Todo => {}
+  }
+  accesses
+}

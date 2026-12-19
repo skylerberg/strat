@@ -1,0 +1,384 @@
+use mir.mir
+use mir.moves
+use ownership.diagnostics
+use ownership.facts
+use ownership.place
+use ownership.state
+use support.language
+use support.path
+use type_checker.interface
+
+fn resolve_lender(duration: mir.LoanDuration) -> diagnostics.Lender
+  cost time O(1)
+{
+  match duration {
+    LoopBody => diagnostics.Lender.Loop
+    ProvideBody => diagnostics.Lender.ProvideBlock
+    OperandEvaluation => diagnostics.Lender.EarlierOperand
+    MatchArm => diagnostics.Lender.MatchArm
+  }
+}
+
+type Write =
+  | Define(local: place.LocalId, inherited: Option[place.LocalId])
+  | Replace(target: place.Place)
+  | Extend(target: place.Place)
+
+fn Write.root(self) -> place.Root
+  ensures self is Define(local, ..) ==> result == place.Root.Local(local)
+{
+  match self {
+    Define(local, ..) => place.Root.Local(local)
+    Replace(target) | Extend(target) => target.root
+  }
+}
+
+type Store(write: Write, sources: Provenance)
+
+type Operation =
+  | Evaluate
+  | Live(local: place.LocalId)
+  | End(locals: view List[UInt64])
+  | StoreValue(store: Store)
+  | Invoke(contract: CallContract)
+  | Lend(id: UInt64, source: ViewSource, mode: language.Mode, lender: diagnostics.Lender)
+  | Release(ids: view List[UInt64])
+
+type Instruction(
+  accesses: List[Access],
+  operation: Operation,
+)
+
+type Block(
+  statements: List[Instruction],
+  terminator: Instruction,
+)
+
+fn inherited_local(scope: BodyScope, value: mir.Rvalue) -> Option[place.LocalId] {
+  if value is Operand(Use(place: source, ..) | Take(place: source, ..) | Borrow(place: source, ..))
+    && scope.resolve_alias(source).root is Local(local)
+  {
+    return Some(place.LocalId(index: local))
+  }
+  None
+}
+
+fn local_definition(
+  scope: BodyScope,
+  type_facts: mut facts.TypeFacts,
+  interfaces: interface.InterfaceTable,
+  local: place.LocalId,
+  value: mir.Rvalue,
+) -> Option[Store]
+  uses Panic, RunForever
+{
+  let info = scope.local_info(local)
+  if info.kind is Alias(..) { return None }
+  let sources = value_provenance(mut type_facts, interfaces, scope, info.local_type, value)
+  let inherited: Option[place.LocalId] = if sources.views.is_empty() || info.kind is Temporary { None } else { inherited_local(scope, value) }
+  Some(Store(write: Write.Define(local, own inherited), own sources))
+}
+
+fn definition(store: own Option[Store]) -> Operation {
+  match own store {
+    Some(binding) => Operation.StoreValue(own binding)
+    None => Operation.Evaluate
+  }
+}
+
+fn write_target(scope: BodyScope, target: mir.Place) -> Write
+  uses Panic
+{
+  let resolved = scope.resolve_alias(target)
+  let root = match resolved.root {
+    Local(local) => place.Root.Local(place.LocalId(index: local))
+    Constant(..) | Literal(..) => Panic.crash("compiler bug in Ownership: write to immutable storage")
+  }
+  let destination = place.Place.from_mir_projections(root, resolved.projections)
+  if resolved.projections.is_empty() { Write.Replace(own destination) }
+  else { Write.Extend(own destination) }
+}
+
+fn lower_operation(
+  package: path.Package,
+  type_facts: mut facts.TypeFacts,
+  tables: Tables,
+  scope: BodyScope,
+  statement: mir.GraphStatement,
+) -> Operation
+  uses Panic, RunForever
+  views statement
+{
+  match statement.kind {
+    ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => Operation.Evaluate
+    Basic(basic) => match basic {
+      Live(local) => Operation.Live(place.LocalId(index: local))
+      Dead(locals) => Operation.End(locals)
+      Bind(local, source, mode, operand_type, origin) => definition(local_definition(
+        scope, mut type_facts, tables.interfaces, place.LocalId(index: local),
+        mir.Rvalue.Operand(mir.Operand.Borrow(place: source.copy(), operand_type: operand_type.copy(), mode, origin)),
+      ))
+      Assign(target, value, is_initialization: true) => {
+        let Local(index) = target.root else { unreachable }
+        definition(local_definition(scope, mut type_facts, tables.interfaces, place.LocalId(index), value))
+      }
+      Assign(target, value, is_initialization: false) => {
+        let target_type = compute_written_place_type(type_facts, tables.interfaces, scope, target)
+        let sources = value_provenance(mut type_facts, tables.interfaces, scope, target_type, value)
+        Operation.StoreValue(Store(write: write_target(scope, target), own sources))
+      }
+      Call(destination, call) => Operation.Invoke(
+        call_contract(package, mut type_facts, tables, scope, destination, call),
+      )
+      LoanStart(loan, borrowed, mode, duration) => {
+        let source = if borrowed is Use(..) | Take(..) && !is_view_operand(mut type_facts, tables.interfaces, borrowed) {
+          ViewSource.Empty
+        } else {
+          access_operand(mut type_facts, tables.interfaces, scope, false, borrowed)
+        }
+        Operation.Lend(id: loan, own source, mode, lender: resolve_lender(duration))
+      }
+      LoanEnd(loans) => Operation.Release(loans)
+      Assert(..) | Echo(_) => Operation.Evaluate
+    }
+  }
+}
+
+type PendingWrite(
+  write: view Write,
+  views: List[state.View],
+  borrows: view List[state.MutBorrowSource],
+)
+
+fn Store.resolve(self, scope: BodyScope, before: state.BorrowState) -> PendingWrite
+  views self
+{
+  PendingWrite(write: self.write, views: self.sources.resolve(scope, before), borrows: self.sources.borrows)
+}
+
+fn PendingWrite.commit(own self, scope: BodyScope, current: mut state.BorrowState)
+  uses Panic
+{
+  let root = self.write.root()
+  if !self.borrows.is_empty() {
+    match self.write {
+      Extend(_) => mut current.add_mut_borrows(root, self.borrows)
+      Define(..) | Replace(_) => mut current.bind_mut_borrows(root, self.borrows)
+    }
+  }
+  match self.write {
+    Define(local, inherited) => {
+      if !self.views.is_empty() && scope.is_source(local) {
+        let existing = inherited.and_then(fn(id) { current.find_carried_sources(id) })
+        let carried = match own existing {
+          Some(views) => own views
+          None => self.views.map(fn(source) {
+            match source {
+              BorrowOf(target) => state.View.CopyOfViewIn(target.copy())
+              other => other.copy()
+            }
+          })
+        }
+        mut current.set_carried_sources(local, own carried)
+      }
+      if !self.views.is_empty() || scope.local_info(local).role is LiteralView {
+        mut current.set_views(root, own self.views)
+      }
+    }
+    Replace(_) => mut current.set_views(root, own self.views)
+    Extend(_) => mut current.add_views(root, own self.views)
+  }
+}
+
+type Transition =
+  | Unchanged
+  | Start(local: place.LocalId)
+  | End(locals: view List[UInt64])
+  | Assign(pending: PendingWrite)
+  | Call(writes: List[PendingWrite], destination: view Option[Store])
+  | Acquire(id: UInt64, loans: List[state.ActiveLoan])
+  | Release(ids: view List[UInt64])
+
+fn Operation.resolve(self, scope: BodyScope, before: state.BorrowState) -> Transition
+  views self
+  ensures self is StoreValue(_) ==> result is Assign(_)
+  ensures self is Invoke(contract) ==> result is Call(writes, ..) && writes.length() == contract.stores.length()
+  ensures self is Lend(id, ..) ==> result is Acquire(id: loan, ..) && loan == id
+{
+  match self {
+    Evaluate => Transition.Unchanged
+    Live(local) => Transition.Start(local)
+    End(locals) => Transition.End(locals)
+    StoreValue(store) => Transition.Assign(store.resolve(scope, before))
+    Invoke(contract) => {
+      var writes: List[PendingWrite] = List.with_capacity(contract.stores.length())
+      for store in contract.stores
+        invariant writes.length() == visited.length()
+      {
+        mut writes.push(store.resolve(scope, before))
+      }
+      Transition.Call(own writes, destination: contract.result_store)
+    }
+    Lend(id, source, mode, lender) => {
+      let views = match source {
+        PlaceOf(view_value) | ValueOf(view_value) => [view_value.copy()]
+        Held(_) | Carried(..) | Temporary(_) | Empty => source.resolve_views(scope, before)
+      }
+      let loans = views.map(fn(source) {
+        state.ActiveLoan(borrowed: source.place().copy(), mode, lender: lender.copy())
+      })
+      Transition.Acquire(id, own loans)
+    }
+    Release(ids) => Transition.Release(ids)
+  }
+}
+
+fn Transition.commit(own self, scope: BodyScope, current: mut state.BorrowState)
+  uses Panic
+{
+  match own self {
+    Unchanged => {}
+    Start(local) => mut current.declare_live(local)
+    End(locals) => {
+      var ended: Set[place.Root] = Set.with_capacity(locals.length())
+      for local in locals {
+        let id = place.LocalId(index: local)
+        if !scope.is_alias(id) { mut ended.insert(place.Root.Local(id)) }
+      }
+      mut current.end_scopes(ended)
+    }
+    Assign(pending) => own pending.commit(scope, mut current)
+    Call(writes, destination) => {
+      for pending in own writes {
+        own pending.commit(scope, mut current)
+      }
+      if destination is Some(store) {
+        let result_write = store.resolve(scope, current)
+        own result_write.commit(scope, mut current)
+      }
+    }
+    Acquire(id, loans) => mut current.start_loan(id, own loans)
+    Release(ids) => mut current.end_loans(ids)
+  }
+}
+
+fn iteration_elements(body: mir.GraphBody) -> Set[UInt64] {
+  var elements: Set[UInt64] = []
+  for block in body.blocks {
+    if block.terminator is For(head) && head.elements is Some(parts)
+      && parts.element is SequenceElement(place: element, mode: Mut)
+      && element.projections.last() is Some(Element(node, ..))
+    {
+      mut elements.insert(node)
+    }
+  }
+  elements
+}
+
+fn borrows_iteration_element(target: place.Place, elements: Set[UInt64]) -> Bool {
+  target.steps.any(fn(step) { step is Element(node) && elements.contains(node) })
+}
+
+fn statement_instruction(
+  package: path.Package,
+  type_facts: mut facts.TypeFacts,
+  tables: Tables,
+  scope: BodyScope,
+  body_kind: BodyKind,
+  analysis: moves.Analysis,
+  statement: mir.GraphStatement,
+  uses_in_statement: List[moves.Use],
+  elements: Set[UInt64],
+) -> Instruction
+  uses Panic, RunForever
+  views statement
+{
+  let operation = lower_operation(package, mut type_facts, tables, scope, statement)
+  var accesses: List[Access] = []
+  let returned = operation is StoreValue(store) && store.write is Define(local, ..)
+    && scope.local_info(local).role is ReturnValue
+  append_use_accesses(scope, body_kind, type_facts, tables.interfaces, analysis, mut accesses, uses_in_statement, returned)
+  match operation {
+    StoreValue(store) => {
+      if store.write is Replace(target) | Extend(target) {
+        mut accesses.push(Access.Assign(place: target.copy(), origin: statement.origin))
+      }
+      for source in store.sources.borrows {
+        if source is Reborrow(borrow) && !borrows_iteration_element(borrow.borrowed, elements) {
+          mut accesses.push(Access.Exclusive(place: borrow.borrowed.copy(), origin: statement.origin))
+        }
+      }
+    }
+    Invoke(contract) => {
+      if contract.result_store is Some(store) && store.write is Replace(target) | Extend(target) {
+        mut accesses.push(Access.Assign(place: target.copy(), origin: statement.origin))
+      }
+    }
+    Evaluate => if statement.kind is ProvideStart(provided, ..) {
+      for entry in provided {
+        if entry.mode is Mut && find_operand_origin(entry.value) is Some(origin) {
+          let source = access_operand(mut type_facts, tables.interfaces, scope, true, entry.value)
+          if source.borrowed_place() is Some(target) {
+            mut accesses.push(Access.Exclusive(place: target.copy(), origin))
+          }
+        }
+      }
+    }
+    Lend(source, mode, lender, ..) => {
+      if lender is Loop | MatchArm && source.borrowed_place() is Some(target) {
+        let access = if mode is Mut {
+          Access.Exclusive(place: target.copy(), origin: statement.origin)
+        } else {
+          Access.Read(place: target.copy(), origin: statement.origin)
+        }
+        mut accesses.push(own access)
+      }
+    }
+    End(_) | Live(_) | Release(_) => {}
+  }
+  Instruction(own accesses, own operation)
+}
+
+fn lower_body(
+  package: path.Package,
+  type_facts: mut facts.TypeFacts,
+  tables: Tables,
+  scope: BodyScope,
+  body_kind: BodyKind,
+  analysis: moves.Analysis,
+) -> List[Block]
+  requires analysis.block_count() == scope.body.blocks.length()
+  ensures result.length() == scope.body.blocks.length()
+  ensures forall i in 0..result.length() => result[i].statements.length() == scope.body.blocks[i].statements.length()
+  uses Panic, RunForever
+  views scope
+{
+  let elements = iteration_elements(scope.body)
+  var blocks: List[Block] = List.with_capacity(scope.body.blocks.length())
+  for block, basic in scope.body.blocks.enumerate()
+    invariant blocks.length() == visited.length()
+    invariant forall i in 0..blocks.length() => blocks[i].statements.length() == scope.body.blocks[i].statements.length()
+  {
+    let effects = analysis.effects_in(block)
+    var statements: List[Instruction] = List.with_capacity(basic.statements.length())
+    for step, statement in basic.statements.enumerate()
+      invariant statements.length() == visited.length()
+    {
+      mut statements.push(statement_instruction(
+        package, mut type_facts, tables, scope, body_kind, analysis, statement, effects.statement(step).operands, elements,
+      ))
+    }
+    let accesses = list_terminator_accesses(
+      package, type_facts, tables, scope, body_kind, analysis, basic, effects.terminator,
+    )
+    let operation = if basic.terminator is For(head) && head.iteration is Pull(cursor, ..) {
+      let source = access_place(mut type_facts, tables.interfaces, scope, cursor, borrowed_as: None)
+      Operation.StoreValue(Store(
+        write: Write.Extend(place.Place.of_local(place.LocalId(index: head.part))),
+        sources: Provenance(views: [own source], borrows: []),
+      ))
+    } else { Operation.Evaluate }
+    mut blocks.push(Block(own statements, terminator: Instruction(own accesses, own operation)))
+  }
+  own blocks
+}
