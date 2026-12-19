@@ -24,7 +24,7 @@ Four rules define the language:
   contracts/control flow or handled explicitly. Crashing requires `uses Panic`.
 
 Strat has no comments; intent lives in compiler-checked names, contracts,
-invariants, laws, and tests.
+invariants, theorems, and tests.
 
 CI checks and proves every `strat` code block below, and runs its tests, as
 the main file of a package of its own. Plain text blocks show commands,
@@ -38,7 +38,7 @@ output, or rejected code with diagnostics.
 4. [Contracts, Termination, and Testing](#4-contracts-termination-and-testing)
 5. [Error Handling and Capabilities](#5-error-handling-and-capabilities)
 6. [Packages, Modules, and Collections](#6-packages-modules-and-collections)
-7. [Generics, Traits, and Laws](#7-generics-traits-and-laws)
+7. [Generics and Bounds](#7-generics-and-bounds)
 8. [Lambdas and Function Types](#8-lambdas-and-function-types)
 9. [Concurrency](#9-concurrency)
 10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
@@ -125,7 +125,7 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 - `let` binds an immutable variable; `var` binds a mutable variable.
 - Values, functions, fields, and modules use `lower_snake_case`; types,
-  variants, traits, and capabilities use `UpperCamelCase`.
+  variants, bounds, and capabilities use `UpperCamelCase`.
 - A local binding shadows an earlier binding of the same name until the
   end of its scope. In `let x = f(x)`, the argument refers to the previous
   `x`. Each parameter list, pattern, or set of concurrent branches must
@@ -354,7 +354,7 @@ main.strat:6:12: error[types.argument_label_mismatch]: expected argument for par
 
 Strat rejects comments (`//`, `/*`, `#`). Express intent in checked constructs:
 names (such as `treat_missing_account_as_empty`), `requires`/`ensures`, type
-`invariant`s, trait `law`s, `cost` clauses, descriptive `test` names, or
+`invariant`s, `theorem`s, `cost` clauses, descriptive `test` names, or
 Markdown docs beside the code.
 
 ## 2. Ownership and Views
@@ -555,9 +555,10 @@ variable named after a field is shorthand for `name: name`, as in
 `Rectangle(width, height)`. A record with one field is a newtype: its
 construction may leave the value unlabeled, as in `UserId(7)`. `with` updates
 fields non-destructively. `let (x, y) = point` destructures by name. A type
-constant such as `Config.quiet` names one value of its type. The trait
-`Default` gives a type a default value, `T.default()`, derived or written by
-hand. `with` adjusts that value: `Config.default() with (verbose: true)`.
+constant such as `Config.quiet` names one value of its type. The `Default` bound
+makes `T.default()` available. A type can derive the method or define it
+directly. Use `with` to adjust the value, as in
+`Config.default() with (verbose: true)`.
 
 A *tuple type* (`tuple type`) fixes the order of its fields. It constructs
 like a call: it takes every field in declaration order, and a label is
@@ -581,21 +582,16 @@ have no run-time cost.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
-  derives Equal
 
 type Config(retries: UInt64, verbose: Bool)
-  derives Equal
 
-impl Default for Config {
-  fn default() -> Config {
-    Config(retries: 3, verbose: false)
-  }
+fn Config.default() -> Config {
+  Config(retries: 3, verbose: false)
 }
 
 let Config.quiet: Config = Config(retries: 0, verbose: false)
 
 type UserId(number: UInt64)
-  derives Equal
 
 tuple type Span(start: UInt64, end: UInt64)
   invariant start <= end
@@ -632,13 +628,11 @@ test "records, tuple types, and invariants" {
 
 Methods are named `Type.method` in the type's module. A method taking `self`,
 `mut self`, or `own self` is called with dot syntax (`frame.area()`) or
-qualified (`Rectangle.area(frame)`); a method without `self` is an associated
-function/constructor (`Rectangle.square(10)`). Strat has no overloading: every
-method on a type or trait has a unique name.
+qualified (`Rectangle.area(frame)`). A method without `self` is an associated
+function such as `Rectangle.square(10)`. Each method on a type has a unique name.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
-  derives Equal
 
 fn Rectangle.square(size: UInt32) -> Rectangle {
   Rectangle(width: size, height: size)
@@ -716,9 +710,9 @@ variant. All members must belong to the same sum with the same type
 arguments. Order and repeated members do not affect the type. A match on
 a union needs to cover only its members. The union shares the sum's layout.
 
-A variant union uses its sum's impl of a trait, as long as no method of
-that impl takes a `mut Self` or returns `Self`. So a union can be compared,
-ordered, hashed, used as a map key, and encoded whenever its sum can. A
+A variant union uses its sum's equality, ordering, hashing, and encoding.
+For example, two variants used as keys in a map have the same hash as their
+values widened to the sum. A
 derived `binary.Decodable` or `Deserialize` decodes a union field as its sum
 and rejects any other variant.
 
@@ -747,8 +741,8 @@ fn read(message: Message.Move | Message.Stop) -> Int64 {
 
 In a match arm, `Move as movement` binds the whole variant. A read match
 can borrow the variant even when its fields own storage. Use `match own`
-to move a non-`Plain` payload out of a place. A variant can declare methods,
-implement traits, and enclose its field invariants in braces.
+to move a non-`Plain` payload out of a place. A variant can declare methods
+and enclose its field invariants in braces.
 
 ```text
 type Message =
@@ -1093,19 +1087,15 @@ typically with a custom sum type for `Error`:
 type SettingError =
   | MissingEquals(line: String)
   | BadNumber(name: String, text: String)
-  derives Equal
 
-impl Display for SettingError {
-  fn display(self, output: mut String) {
-    match self {
-      MissingEquals(line) => mut output.push("no `=` in `${line}`")
-      BadNumber(name, text) => mut output.push("`${name}` is not a number: `${text}`")
-    }
+fn SettingError.display(self, output: mut String) {
+  match self {
+    MissingEquals(line) => mut output.push("no `=` in `${line}`")
+    BadNumber(name, text) => mut output.push("`${name}` is not a number: `${text}`")
   }
 }
 
 type Setting(name: String, value: UInt64)
-  derives Equal
 
 fn parse_setting(line: String) -> Result[Setting, SettingError] {
   let parts = line.split_at_most("=", parts: 2)
@@ -1365,9 +1355,9 @@ test "custom and narrowing capability" {
   the same name; importing two modules with the same final segment is an error;
   unused `use` warns; modules within a package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
-  `String`, `ExitCode`, core traits (`Equal`, `Ordered`, etc.), and
+  `String`, `ExitCode`, core bounds such as `Equal` and `Ordered`, and
   standard capabilities are in scope everywhere and cannot be redefined.
-  The traits that give a type syntax (`core.Index`, `core.Iterable`,
+  Other bounds (`core.Index`, `core.Iterable`,
   `core.Cursor`, `list.FromElements`, `text.FromTemplate`, and
   the rest), `core.Range`, and `files.Path` are written with their module.
 
@@ -1527,11 +1517,10 @@ test "strings" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
-elements require `Hash` (`derives Equal, Hash`).
+elements require `Hash`. A record with hashable fields can serve as a key.
 
 Lookup, insertion, and removal take expected constant time for integers,
-floats, `Bool`, `Character`, and records that derive `Hash` over these
-types. A lookup can still compare every key in the worst case.
+floats, `Bool`, `Character`, and records whose fields have these types. A lookup can still compare every key in the worst case.
 
 A function that looks up one such key can state `cost time O(1)`. For a
 loop that grows a map or set, state the loop's cost in terms of
@@ -1600,11 +1589,11 @@ test "maps, sets, and deque" uses Panic {
 }
 ```
 
-## 7. Generics, Traits, and Laws
+## 7. Generics and Bounds
 
 ### Generic functions, value parameters, and generic types
 
-Type parameters go in brackets with optional trait bounds (`[Element: Ordered + Copyable]`).
+Type parameters go in brackets with optional bounds (`[Element: Ordered + Copyable]`).
 At a call, the compiler uses the expected result type and checks arguments
 from left to right. An earlier argument can supply the parameter types of
 a later lambda. Give type arguments explicitly when a call lacks enough
@@ -1632,7 +1621,6 @@ fn last_of[count: UInt64](values: Array[Int64, count]) -> Int64
 }
 
 type Pair[Value](first: Value, second: Value)
-  derives Equal
 
 fn Pair[Value: Ordered].larger(self) -> view Value {
   if self.first >= self.second { self.first } else { self.second }
@@ -1646,89 +1634,66 @@ test "generics" {
 }
 ```
 
-### Traits, `impl`, and coherence
+### Structural operations and named methods
 
-- A `trait` declares required methods and optional *provided* methods (with
-  bodies that an `impl` may override).
-- Trait methods terminate by default unless declared `uses RunForever`.
-- Supertraits use `:` (`trait Ordered: Equal`).
-- **Orphan / coherence rules:** an `impl` must live in the module of the
-  trait or the target type. Each type has at most one `impl` per trait.
-- **Method lookup:** dot calls search the type's own methods, traits
-  implemented in the target type's own module, prelude traits, traits in the
-  current module, and traits in modules imported with `use` (along with their
-  supertraits). Disambiguate colliding names with the type
-  (`Point.equal(first, second)`) or trait (`Ordered.compare(first, second)`).
-- **Generic evidence.** A generic application uses the same trait scope as
-  a dot call. A type parameter can also supply evidence through its declared
-  bounds. When an implementation requires further bounds, the compiler
-  checks them in the scope of the application. For example, if an
-  implementation of `Ready` for `Box[T]` requires `T: Tagged`, the caller
-  must have evidence for `Tagged` on the element type. Importing the module
-  of `Tagged` only in the file that declares the implementation does not
-  bring the trait into scope at the call.
+Strat infers `Equal`, `Ordered`, and `Hash` for records, tuples, and sums
+from the types of their runtime fields. A sum includes the fields of every
+variant. A `proof` field has no effect on comparison or hashing.
+
+Equality compares each field. Ordering compares fields in declaration order
+and stops at the first difference. For different variants of a sum, their
+declaration order determines the result. A range compares its start, stop,
+and inclusivity, so `0..3` and `0..=2` are distinct even though they yield the
+same integers. To sort by a particular field, use `sort_by_key`.
+
+The compiler recognizes a fixed set of bounds. For a bound such as
+`Display`, define the named method in the type's module. The method's own
+bounds determine when the operation is available. Here `Pair[Value]`
+supports interpolation when `Value` does.
 
 ```strat
-trait Summary {
-  fn headline(self) -> String
-
-  fn summarize(self) -> String {
-    "Read more: ${self.headline()}"
-  }
-}
-
-type Article(title: String, author: String)
-
-impl Summary for Article {
-  fn headline(self) -> String {
-    "${self.title}, by ${self.author}"
-  }
-}
-
 type Pair[Value](first: Value, second: Value)
 
-impl Display for Pair[Value: Display] {
-  fn display(self, output: mut String) {
-    mut output.push("(${self.first}, ${self.second})")
-  }
+fn Pair[Value: Display].display(self, output: mut String) {
+  mut output.push("(${self.first}, ${self.second})")
 }
 
-fn announce[Item: Summary](item: Item) -> String {
-  "New! ${item.summarize()}"
+fn announce[Item: Display](item: Item) -> String {
+  "New! ${item}"
 }
 
-test "traits and conditional impl" {
-  assert announce(Article(title: "Strat", author: "Ada")) == "New! Read more: Strat, by Ada"
-  assert "${Pair(first: 1, second: 2)}" == "(1, 2)"
+test "interpolation uses the display method of a generic pair" {
+  let pair = Pair(first: 1, second: 2)
+  assert announce(pair) == "New! (1, 2)"
 }
 ```
 
-### Standard traits, `derives`, operators, and output parameters
+For an operation specific to a program, pass a function to the generic code.
+A sum type can group several concrete types in a collection. Define a method
+on the sum and use `match` to select the behavior of each variant.
 
-| Trait | Provides | Implementation |
+### Standard bounds, `derives`, operators, and output parameters
+
+| Bound | Operations | How a type satisfies the bound |
 |---|---|---|
-| `Equal` | `==`, `!=` | `derives` or manual |
-| `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | `derives` (requires `Equal`) or manual |
-| `Encode` | `proof fn encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
-| `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding` | `derives` (requires `Equal`; writes `Encode` too) or manual |
-| `Default` | `Type.default()` | `derives` or manual |
-| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or manual |
-| `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
-| `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
-| `From[Source]` | `Type.from(v)` | Manual |
-| `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` ([Chapter 11](#11-advanced-features)) | Manual |
+| `Equal` | `==`, `!=` | Structural equality |
+| `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
+| `Hash` | `hash`, map keys and set elements | Structural hashing |
+| `Default` | `Type.default()` | `derives Default` or a `default` method |
+| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or explicit methods |
+| `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or explicit methods |
+| `Display` | String interpolation | `fn display(self, output: mut String)` |
+| `From[Source]` | `Type.from(v)` | Conversion from `Source` |
+| `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` | [Named methods](#11-advanced-features) |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary `-`) are built-in operations on built-in numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`, `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`). User-defined types provide explicit methods such as `add` or `subtract`.
 
-`Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
-manually implemented). `derives` requires every field's type to implement the
-trait.
+The compiler infers `Copyable`, `Plain`, and `Storable` from the fields.
+Each field must support the operations a type derives.
 
-A derived `Default` gives every field `Default.default()`. A type implements
-`Default` by hand when its default value differs from the default values of
-its fields, as `Config` does in [Chapter 3](#records-and-tuple-types). A
-caller adjusts the default value with `with`, as in
-`Config.default() with (retries: 5)`.
+A derived `default` method initializes each field with its type's default
+value. Define the method directly to choose different values, as `Config`
+does in [Chapter 3](#records-and-tuple-types).
 
 A derived `serialization.Deserialize` reads every field. A missing key of an
 `Option` field reads as `None`, and a missing key of any other field is an
@@ -1755,12 +1720,12 @@ quantifies over a type, or may overflow at runtime fails to check at the
 invariant. A record's invariant reads a field bare or as `self.field`, and a
 sum's invariant uses `match self` over variant patterns (including guards and
 multiple arms per variant). Any other use of `self`, or a decoder that checks
-more than the invariants state, requires an explicit `impl`.
+more than the invariants state, requires an explicit decoding method.
 
-Output parameters on a trait (`out Output`, `out Key`, `out capability Uses = {}`)
-are chosen by each `impl`, constrained in bounds directly (`core.Cursor[Int64]`),
-bound inline (`core.Cursor[out Element, out Uses]`), or ignored with `_`
-(`text.Parse[_]`).
+An output parameter describes a type or capability set determined by the
+operation. A bound can constrain it directly (`core.Cursor[Int64]`), bind it
+for use elsewhere in the signature (`core.Cursor[out Element, out Uses]`),
+or ignore it (`text.Parse[_]`).
 
 ```strat
 use standard.json
@@ -1768,10 +1733,9 @@ use standard.serialization
 
 type Account(owner: String, balance: Int64)
   invariant balance >= 0
-  derives Equal, serialization.Serialize, serialization.Deserialize
+  derives serialization.Serialize, serialization.Deserialize
 
 type Cents(amount: Int64)
-  derives Equal, Hash, Ordered
 
 fn Cents.add(self, other: Cents) -> Cents
   uses Panic unless Int64.minimum <= self.amount + other.amount && self.amount + other.amount <= Int64.maximum
@@ -1789,106 +1753,21 @@ test "deriving and comparisons" {
 }
 ```
 
-### Laws
+### Properties of comparison and hashing
 
-A `law` is a trait member with parameters, optional `requires` clauses, and a
-specification as its body. The prover proves each law for every `impl` of the
-trait. **It proves a law only from the contracts of the `impl`'s methods,
-never from their bodies.** A law that the prover cannot prove is
-`error[prover.law]`: "law `Trait.name` may not hold for `Type`". Code that
-calls a trait method may assume the trait's laws, including through a generic
-bound.
+A bound gives generic code the operations and their properties. For
+`Value: Equal`, equality is reflexive, symmetric, and transitive. For
+`Value: Ordered`, comparison is transitive and reversing the operands
+reverses the order. Two values compare as `Ordering.Equal` exactly when
+they are equal.
 
-A derived `impl` needs no hand-written law proof. `derives` writes contracts
-that discharge the laws, and for `Encode` it also writes the law proofs. The
-prover checks what `derives` writes.
+Equal keys write the same words to a hasher. The encoding is injective
+and prefix-free. Two distinct keys can still produce the same final hash,
+so a map checks equality when it searches a bucket.
 
-When the contracts are not enough, write a law proof, `proof law_name { ... }`,
-as a member of the `impl`. A law proof has no parameter list. Its body names
-the law's parameters, with the `impl`'s type substituted for `Self`. The body
-calls theorems or asserts facts about those parameters. In the example, the
-contracts of `Maximum` discharge both laws. From the contracts of `Flags`, the
-solver reaches its step limit on the commutativity of `|`. The proof of
-`commutative` for `Flags` therefore calls `or_is_commutative`, which asserts
-the identity `by bit_vector`
-([Chapter 10](#10-proof-engineering-and-cost-bounds)).
-
-```strat
-trait Combine: Equal + Storable {
-  fn empty() -> Self
-  fn combine(self, other: Self) -> Self
-
-  law left_identity(value: Self) {
-    Self.empty().combine(value) == value
-  }
-
-  law commutative(first: Self, second: Self) {
-    first.combine(second) == second.combine(first)
-  }
-}
-
-type Maximum(value: Int64)
-  derives Equal
-
-impl Combine for Maximum {
-  fn empty() -> Maximum
-    ensures result.value == Int64.minimum
-  {
-    Maximum(Int64.minimum)
-  }
-
-  fn combine(self, other: Maximum) -> Maximum
-    ensures result.value >= self.value && result.value >= other.value
-    ensures result.value == self.value || result.value == other.value
-  {
-    if self.value >= other.value { self } else { other }
-  }
-}
-
-type Flags(bits: UInt64)
-  derives Equal
-
-impl Combine for Flags {
-  fn empty() -> Flags
-    ensures result.bits == 0
-  {
-    Flags(0)
-  }
-
-  fn combine(self, other: Flags) -> Flags
-    ensures result.bits == (self.bits | other.bits)
-  {
-    Flags(self.bits | other.bits)
-  }
-
-  proof commutative {
-    or_is_commutative(first.bits, second: second.bits)
-  }
-}
-
-theorem or_is_commutative(first: UInt64, second: UInt64)
-  ensures (first | second) == (second | first)
-{
-  assert (first | second) == (second | first) by bit_vector
-}
-
-fn combine_all[Item: Combine](items: List[Item]) -> Item {
-  var total = Item.empty()
-  for item in items {
-    total = total.combine(item)
-  }
-  total
-}
-
-test "trait laws" {
-  assert combine_all([Maximum(3), Maximum(7)]) == Maximum(7)
-  assert combine_all([Flags(0b01), Flags(0b10)]) == Flags(0b11)
-}
-```
-
-Strat has no trait objects (`dyn Trait` / interfaces). For heterogeneous
-collections, wrap concrete types in a sum type and implement the trait on the
-sum type via `match`.
+The prover checks these properties for the standard library's operations.
+For a property specific to your program, state a `theorem` with the bounds
+its proof needs. See [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds).
 
 ## 8. Lambdas and Function Types
 
@@ -2101,7 +1980,7 @@ test "concurrent reads and channels" uses Panic, RunForever {
 
 ### Specifications
 
-Clauses, invariants, laws, and proofs use Strat's specification language:
+Clauses, invariants, and proofs use Strat's specification language.
 
 | Form | Meaning |
 |---|---|
@@ -2129,7 +2008,7 @@ specifications and proofs.
 | Declaration | Compiled | Body | Use for |
 |---|---|---|---|
 | Pure `fn` | Yes | Runtime code | Computations called at runtime and in specifications |
-| `proof fn` | No | Specification | Specification predicates, mathematical helpers over runtime or proof-only types, and specification trait methods such as `core.Model.model` and `Encode.encoding` |
+| `proof fn` | No | Specification | Specification predicates, mathematical helpers over runtime or proof-only types, and specification methods such as `model` |
 | `theorem` | No | Proof | Lemmas that establish an `ensures` postcondition from `requires` preconditions, including proofs by induction |
 
 A `proof fn` may accept and return runtime types, proof-only types, or both.
@@ -2137,23 +2016,18 @@ Plain `fn` declarations, `let` constants, and `type` fields cannot mention
 proof-only types, and runtime code cannot call a `proof fn` or use one as a
 value (`error[types.proof_only]`).
 
-A `proof fn` may also be a method on a type, a trait, or an `impl`. A trait
-method and its `impl` method must agree on `proof fn`: `core.Model.model` and
-`Encode.encoding` are `proof fn` methods, so their implementations are declared
-with `proof fn`.
+A method declared with `proof fn` can describe a type's mathematical model.
+The `model` method below exposes the counter's value as an `Integer` in
+contracts.
 
 ```strat
-use standard.core
-
 type BoundedCounter(value: UInt64, limit: UInt64)
   invariant self.value <= self.limit
 
-impl core.Model[Integer] for BoundedCounter {
-  proof fn model(self) -> Integer
-    ensures result == self.value
-  {
-    self.value
-  }
+proof fn BoundedCounter.model(self) -> Integer
+  ensures result == self.value
+{
+  self.value
 }
 
 proof fn is_sorted(items: List[Int64]) -> Bool
@@ -2311,7 +2185,6 @@ test "cost bounds" uses Panic {
 ```strat
 type TrackedCount(value: UInt64, proof steps: Integer)
   invariant steps == value
-  derives Equal, Hash
 
 fn advance_tracked(count: mut TrackedCount, limit: UInt64)
   requires count.value <= limit
@@ -2434,43 +2307,41 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 
 ### Cursors
 
-A *cursor* yields owned values one at a time via `core.Cursor[out Element,
-out capability Uses = {}, out capability Exhaust = {}]` (`fn next(mut self) ->
-Option[Element] uses Uses`). By default `Exhaust` is `{}`, so the cursor is
-finite and implements `proof fn remaining(self) -> Integer` so `for` loops and
-terminal methods terminate without `RunForever`. An unbounded cursor sets
-`Exhaust = {RunForever}` and inherits the default `remaining()`.
+A *cursor* yields one value at a time. Define `next(mut self) -> Option[Element]`
+to produce an element or signal the end with `None`. The `Uses` output of
+`core.Cursor` records the capabilities of `next`. The `Exhaust` output records
+the additional capabilities needed to consume the cursor to the end.
 
-- Provided methods: `to_list`, `count`, `last`, `fold`, `find`, `any`, `all`
-  (declare `uses Uses, Exhaust`) and chainable adapters `skip`, `take`,
-  `step_by`, `chain`, `zip`, `enumerate`, `peekable`. `take` always sets
-  `Exhaust = {}`; `skip`, `step_by`, `enumerate`, and `peekable` forward
-  `Exhaust`; `zip` forwards its first cursor's `Exhaust`; `chain` combines both
-  cursors' `Exhaust`.
+A finite cursor supplies `proof fn remaining(self) -> Integer`. Its result
+is nonnegative and decreases whenever `next` returns `Some`. Without this
+termination measure, consuming the cursor requires `RunForever`.
+
+- Methods such as `to_list`, `count`, `last`, `fold`, `find`, `any`, and `all`
+  use both `Uses` and `Exhaust`.
+- The `take` adapter bounds the number of elements. The adapters `skip`,
+  `step_by`, `enumerate`, and `peekable` preserve `Exhaust`. The `zip` adapter
+  uses its first cursor's `Exhaust` and `chain` combines both cursors' sets.
 - `core.IntoCursor` (`items.cursor()`) yields an owning finite cursor used by
   `for item in own items`.
 
 ```strat
-use standard.core
-
 type Countdown(left: UInt64)
 
-impl core.Cursor[UInt64] for Countdown {
-  proof fn remaining(self) -> Integer
-    ensures result == self.left
-  {
-    self.left
-  }
+proof fn Countdown.remaining(self) -> Integer
+  ensures result >= 0
+  ensures result == self.left
+{
+  self.left
+}
 
-  fn next(mut self) -> Option[UInt64]
-    ensures (result is Some(_)) ==> self.left < old(self.left)
-  {
-    if self.left == 0 {
-      return None
-    }
-    self.left -= 1
-    Some(self.left)
+fn Countdown.next(mut self) -> Option[UInt64]
+  ensures (result is Some(_)) ==> self.left < old(self.left)
+{
+  if self.left == 0 {
+    return None
   }
+  self.left -= 1
+  Some(self.left)
 }
 
 test "cursors" {
@@ -2482,49 +2353,45 @@ test "cursors" {
 
 ### Indexing and looping over custom types
 
-| Syntax | Trait | Key methods |
+| Syntax | Bound | Key methods |
 |---|---|---|
 | `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) -> view Element` |
 | `for x in mut xs` | `core.IterableMut` | `element_mut(mut self, position: UInt64) -> mut Element` |
 | `for x in own xs` | `core.IntoCursor` | `cursor(own self)` |
 | `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) -> view Output`, `at_mut(mut self, key) -> mut Output` |
-| `xs[k] = v` | `core.IndexAssign` | Insert/update entry (as on `Map`) |
+| `xs[k] = v` | `core.IndexAssign` | `accepts_key(self, key)`, `assign(mut self, key: own Key, value: own Output)` |
 
-`core.Iterable` automatically provides `map`, `filter`, and `fold`. Both
+`core.Iterable` provides `map`, `filter_map`, and `fold`. Both
 `contains_key` and `count` need `ensures` so `at` and `element` can prove
 bounds. A `Bool` is `Plain`, so `at` and `element` return `Bool`, which is
 `view Bool`.
 
 ```strat
-use standard.core
-
 type Board(cells: List[Bool])
 
-impl core.Index[UInt64, Bool] for Board {
-  fn contains_key(self, key: UInt64) -> Bool
-    ensures result == (key < self.cells.length())
-    cost time O(1)
-  {
-    key < self.cells.length()
-  }
-
-  fn at(self, key: UInt64) -> Bool
-    uses Panic unless key < self.cells.length()
-  {
-    self.cells[key]
-  }
+fn Board.contains_key(self, key: UInt64) -> Bool
+  ensures result == (key < self.cells.length())
+  cost time O(1)
+{
+  key < self.cells.length()
 }
 
-impl core.Iterable[Bool] for Board {
-  fn count(self) -> UInt64
-    ensures result == self.cells.length()
-  {
-    self.cells.length()
-  }
+fn Board.at(self, key: UInt64) -> Bool
+  uses Panic unless key < self.cells.length()
+{
+  self.cells[key]
+}
 
-  fn element(self, position: UInt64) -> Bool {
-    self.cells[position]
-  }
+fn Board.count(self) -> UInt64
+  ensures result == self.cells.length()
+{
+  self.cells.length()
+}
+
+fn Board.element(self, position: UInt64) -> Bool
+  requires position < self.count()
+{
+  self.cells[position]
 }
 
 test "custom Index and Iterable" {
@@ -2575,9 +2442,9 @@ Tagging a string literal with a type (`Tag"..."`) validates the literal at
 compile time and constructs a `Tag` value (and can be used in constants).
 Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
-`time.Layout`, `Character`, and `UInt8`. Define custom tags by implementing
-`text.FromTemplate[out Interpolation]` (`is_valid_template`, `from_template`;
-see `strat-show text.FromTemplate`).
+`time.Layout`, `Character`, and `UInt8`. Define the methods `is_valid_template` and
+`from_template` on a custom tag type. The bound
+`text.FromTemplate[out Interpolation]` determines the interpolation type.
 
 ```strat
 use standard.html
@@ -2706,7 +2573,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `collections` | `Deque`, `Heap`, `SortedMap`, `SortedSet`, `BitSet`, `LruCache` |
 | `compression` | Data compression/decompression |
 | `console` | `CapturedConsole`, terminal styles, secret input |
-| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `IntoCursor`, and `Model` |
+| `core` | `Range` and the bounds `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `IntoCursor`, and `Model` |
 | `cron` | Cron schedule parsing and execution |
 | `cryptography` | Hashing, MACs, ciphers, signatures, key agreement |
 | `csv` | CSV reader/writer |
@@ -2728,7 +2595,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `processes` | Subprocesses, `Command` template |
 | `random` | `below`, random bytes, `Generator`, `SeededRandom` |
 | `regex` | `Regex` template and matching |
-| `serialization` | Shared `Serialize` and `Deserialize` traits |
+| `serialization` | Shared `Serialize` and `Deserialize` bounds |
 | `simulation` | `World` deterministic full-machine test simulator |
 | `specification` | `Sequence`, `FiniteSet`, `FiniteMap` |
 | `streams` | Buffered handle readers/writers |
