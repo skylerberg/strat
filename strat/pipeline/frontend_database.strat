@@ -19,6 +19,7 @@ use syntax.printer
 use syntax.walk
 use type_checker.elaborator
 use type_checker.front_diagnostics
+use type_checker.infer
 use type_checker.interface
 use type_checker.interface_diagnostics
 use type_checker.names
@@ -117,6 +118,7 @@ type DatabaseStagesOutcome =
   | Ready(
     resolutions: resolve.ResolutionTable,
     interface_table: interface.InterfaceTable,
+    inferences: infer.InferenceTable,
     stats: StageStats,
   )
   | StageFailed(errors: FrontendErrors)
@@ -1902,6 +1904,7 @@ type ElaborateInterfacesOutcome =
   | ElaboratedInterfaces(writes: List[database.InterfaceWrite])
   | ResolutionFailed
   | ElaborateFailed(failures: List[interface.InterfaceFailure])
+  | InvariantFailed(diagnostics: List[InferenceDiagnostics])
   | ElaborateStoreError(error: sqlite.Error)
 
 fn elaborate_interfaces(
@@ -1917,6 +1920,7 @@ fn elaborate_interfaces(
   package_graph: names.PackageGraph,
   reported: mut List[Reported],
   interface_table: mut interface.InterfaceTable,
+  inferences: mut infer.InferenceTable,
   checked: CheckedPackages,
   total_loaded: UInt64,
   report_progress: (fn(Progress) uses generic Granted),
@@ -1926,6 +1930,7 @@ fn elaborate_interfaces(
   var changed: Set[names.DefinitionId] = []
   var writes: List[database.InterfaceWrite] = []
   var signatures: List[names.DefinitionId] = []
+  var invariants: List[names.DefinitionId] = []
   for batch in plan.batches {
     let dirty_ids, cached_ids = batch.partition(changed)
     if load_missing_interfaces(
@@ -1944,7 +1949,7 @@ fn elaborate_interfaces(
       return ElaborateInterfacesOutcome.ResolutionFailed
     }
     let dirty_checked_ids = dirty_ids.filter(fn(id) { checked.contains(declaration_table, id) })
-    let previous = writes.length()
+    let previous = writes.length() + invariants.length()
     let interface_stored_count = total_loaded - previous - dirty_ids.length()
     if dirty_ids.is_empty() {
       report_progress(
@@ -1974,7 +1979,18 @@ fn elaborate_interfaces(
       return ElaborateInterfacesOutcome.ElaborateFailed(own failures)
     }
     mut signatures.append(own dirty_checked_ids)
-    let encoded = match encode_interfaces(session, declaration_table, member_table, interface_table, dirty_ids) {
+    var ready: List[names.DefinitionId] = []
+    for id in dirty_ids {
+      if interface.find_type_interface(interface_table, id) is Some(declared)
+        && declared.invariants is Specification && declared.can_construct_from_fields()
+      {
+        mut invariants.push(id)
+        mut changed.insert(id)
+      } else {
+        mut ready.push(id)
+      }
+    }
+    let encoded = match encode_interfaces(session, declaration_table, member_table, interface_table, ready) {
       Ok(interface_writes) => own interface_writes
       Err(error) => return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
@@ -1985,6 +2001,22 @@ fn elaborate_interfaces(
       mut changed.insert(entry.definition_id)
     }
     mut writes.append(own encoded)
+  }
+  if !invariants.is_empty() {
+    if check_bodies(
+      mut inferences, package_graph, file_table, declaration_table, member_table, resolutions,
+      mut interface_table, definition_ids: invariants, report_progress: fn(_, _, _) {},
+    ) is Err(diagnostics) {
+      return ElaborateInterfacesOutcome.InvariantFailed(own diagnostics)
+    }
+    for id in invariants {
+      let Type(shape, ..) = inferences.read_checked(id).definition.kind else { Panic.crash("expected a type declaration") }
+      mut interface_table.set_invariant_check(id, check: shape.invariants)
+    }
+    match encode_interfaces(session, declaration_table, member_table, interface_table, invariants) {
+      Ok(encoded) => mut writes.append(own encoded)
+      Err(error) => return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
+    }
   }
   let failures = interface.check_signatures(
     mut interface_table, file_table, declaration_table, member_table, capability_providers, resolutions,
@@ -1997,12 +2029,20 @@ fn elaborate_interfaces(
     return ElaborateInterfacesOutcome.ElaborateFailed(own failures)
   }
   for write in mut writes {
+    if inferences.find_checked(write.definition_id) is Some(checked_type) {
+      for key in checked_type.method_dependencies.lookups {
+        mut write.signature_lookups.push(key)
+      }
+      for dependency in checked_type.method_dependencies.definitions {
+        mut write.signature_inputs.push(dependency)
+      }
+    }
     let Some(inputs) = interface_table.find_signature_dependencies(write.definition_id) else { continue }
     for key in inputs.lookups {
       mut write.signature_lookups.push(key)
     }
-    for implementation in inputs.methods {
-      mut write.signature_inputs.push(implementation)
+    for dependency in inputs.definitions {
+      mut write.signature_inputs.push(dependency)
     }
   }
   ElaborateInterfacesOutcome.ElaboratedInterfaces(writes: own writes)
@@ -2130,6 +2170,7 @@ fn run_resolve_and_interfaces_in_database(
       Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: None),
     )
   }
+  var inferences = infer.InferenceTable.with_capacity(pending.length())
   let writes = match elaborate_interfaces(
     mut store,
     plan,
@@ -2143,11 +2184,15 @@ fn run_resolve_and_interfaces_in_database(
     package_graph,
     mut reported,
     mut interface_table,
+    mut inferences,
     checked,
     total_loaded,
     report_progress,
   ) {
     ElaboratedInterfaces(encoded) => own encoded
+    InvariantFailed(diagnostics) => return DatabaseStagesOutcome.StageFailed(
+      fail_inference(mut reported, file_table, declaration_table, diagnostics, report_progress),
+    )
     ElaborateStoreError(error) => return DatabaseStagesOutcome.StageStoreError(own error)
     ResolutionFailed => return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))
     ElaborateFailed(failures) => {
@@ -2190,6 +2235,7 @@ fn run_resolve_and_interfaces_in_database(
   DatabaseStagesOutcome.Ready(
     own resolutions,
     own interface_table,
+    own inferences,
     stats: StageStats(
       interface_loaded: total_loaded - interface_computed,
       interface_computed: interface_computed,

@@ -1,3 +1,4 @@
+use standard_library.well_known
 use standard_library.intrinsic
 use type_checker.core
 use type_checker.interface
@@ -14,7 +15,17 @@ public type Function(
   definition: names.DefinitionId,
   substitution: types.Substitution,
   methods: List[BoundMethod],
+  structural_dependencies: List[names.DefinitionId],
 )
+
+public fn Function.list_references(self) -> List[names.DefinitionId] {
+  var references = [self.definition]
+  for method in self.methods {
+    mut references.push(method.definition)
+  }
+  mut references.append_items(self.structural_dependencies)
+  references
+}
 
 public type Resolution =
   | Function(definition: names.DefinitionId, instantiation: List[types.Argument])
@@ -104,7 +115,7 @@ fn visit_bound(
     if visited.contains(obligation) { continue }
     mut visited.push(own obligation)
     if interface.has_structural_shape(interface_table, condition.subject, reference) {
-      for component in interface.structural_components(interface_table, condition.subject) {
+      for component in interface.structural_components(interface_table, condition.subject, reference) {
         visit_bound(interface_table, types.TypeBound(subject: component.copy(), bound: reference.copy()), mut visited)
       }
     }
@@ -122,11 +133,54 @@ public fn collect_satisfied_bounds(
   visited
 }
 
+fn codec_helpers(codec: well_known.Item) -> List[names.DefinitionId] {
+  let helpers = if codec is BinaryEncodable | Serialize {
+    ["write_record", "write_variant", "write_field", "finish_record", "finish_variant"]
+  } else {
+    ["read_record", "read_variant", "read_field", "end_record", "end_variant", "tag_matches", "invalid_value", "unknown_variant"]
+  }
+  helpers.map(fn(name) { interface.codec_helper(codec, name) })
+}
+
+let binary_encoders: List[names.DefinitionId] = codec_helpers(well_known.Item.BinaryEncodable)
+let binary_decoders: List[names.DefinitionId] = codec_helpers(well_known.Item.BinaryDecodable)
+let serializers: List[names.DefinitionId] = codec_helpers(well_known.Item.Serialize)
+let deserializers: List[names.DefinitionId] = codec_helpers(well_known.Item.Deserialize)
+
+fn collect_codec_dependencies(
+  table: interface.InterfaceTable,
+  condition: types.TypeBound,
+  dependencies: mut List[names.DefinitionId],
+)
+  uses Panic
+{
+  let helpers = match condition.bound {
+    BinaryEncodable => binary_encoders
+    BinaryDecodable => binary_decoders
+    Serialize => serializers
+    Deserialize => deserializers
+    _ => return
+  }
+  if !interface.has_structural_shape(table, condition.subject, condition.bound) { return }
+  for helper in helpers {
+    if !dependencies.contains(helper) {
+      mut dependencies.push(helper)
+    }
+  }
+  if condition.bound is BinaryDecodable | Deserialize
+    && interface.structural_subject(table, condition.subject) is Declared(definition, ..)
+    && interface.read_type_interface(table, definition).invariants is Runtime
+  {
+    mut dependencies.push(definition)
+  }
+}
+
 fn collect_methods(
   interface_table: interface.InterfaceTable,
   parameter: names.GenericParameter,
   condition: types.TypeBound,
   methods: mut List[BoundMethod],
+  structural_dependencies: mut List[names.DefinitionId],
 )
   uses Panic, RunForever
 {
@@ -136,6 +190,7 @@ fn collect_methods(
     let satisfied = pending[index].copy()
     index += 1
     let bound = satisfied.bound
+    collect_codec_dependencies(interface_table, satisfied, mut structural_dependencies)
     for declared in interface.list_operations(interface_table, bound.definition()) {
       let declaration = declared.method_definition
       let (definition, arguments) = match interface.instantiate_method(
@@ -164,12 +219,13 @@ fn list_bound_methods(
   interface_table: interface.InterfaceTable,
   generics: List[types.Generic],
   substitution: types.Substitution,
+  structural_dependencies: mut List[names.DefinitionId],
 ) -> List[BoundMethod]
   uses Panic, RunForever
 {
   var methods: List[BoundMethod] = []
   for required in interface.list_required_bounds_of_parameters(generics, substitution) {
-    collect_methods(interface_table, required.parameter, required.condition, mut methods)
+    collect_methods(interface_table, required.parameter, required.condition, mut methods, mut structural_dependencies)
   }
   methods
 }
@@ -181,22 +237,34 @@ public fn list_code_passed_to_generics(
 ) -> List[names.DefinitionId]
   uses Panic, RunForever
 {
-  list_bound_methods(interface_table, generics, substitution).map(fn(method) { method.definition })
+  var structural_dependencies: List[names.DefinitionId] = []
+  list_bound_methods(interface_table, generics, substitution, mut structural_dependencies).map(fn(method) { method.definition })
 }
 
-public fn list_code_passed_with_function_value(
+fn resolve_function(
+  interface_table: interface.InterfaceTable,
+  function: names.DefinitionId,
+  arguments: List[types.Argument],
+) -> Function
+  uses Panic, RunForever
+{
+  let signature = interface.read_signature(interface_table, function)
+  let substitution = types.make_substitution(signature.generics, arguments)
+  var structural_dependencies: List[names.DefinitionId] = []
+  let methods = list_bound_methods(interface_table, signature.generics, substitution, mut structural_dependencies)
+  Function(definition: function, own substitution, own methods, own structural_dependencies)
+}
+
+public fn resolve_function_value(
   interface_table: interface.InterfaceTable,
   instance: types.Substitution,
   function: names.DefinitionId,
   instantiation: List[types.Argument],
-) -> List[names.DefinitionId]
+) -> Function
   uses Panic, RunForever
 {
-  let signature = interface.read_signature(interface_table, function)
   let arguments = instantiation.map(fn(argument) { substitute_argument(interface_table, instance, argument) })
-  list_code_passed_to_generics(
-    interface_table, signature.generics, types.make_substitution(signature.generics, arguments),
-  )
+  resolve_function(interface_table, function, arguments)
 }
 
 public fn resolve_callee[IndirectTarget](
@@ -240,20 +308,16 @@ public fn Resolution.function(self, table: interface.InterfaceTable) -> Option[F
   uses Panic, RunForever
 {
   match self {
-    Function(definition, instantiation) => {
-      let generics = interface.read_signature(table, definition).generics
-      let substitution = types.make_substitution(generics, instantiation)
-      let methods = list_bound_methods(table, generics, substitution)
-      Some(Function(definition, own substitution, own methods))
-    }
+    Function(definition, instantiation) => Some(resolve_function(table, definition, instantiation))
     Operation(declaration, receiver, instantiation) | Abstract(declaration, receiver, instantiation) => {
       let generics = interface.read_signature(table, declaration).generics
       let substitution = types.bind_operation(receiver.subject, receiver.bound, generics, instantiation)
-      var methods = list_bound_methods(table, generics, substitution)
+      var structural_dependencies: List[names.DefinitionId] = []
+      var methods = list_bound_methods(table, generics, substitution, mut structural_dependencies)
       if self is Operation(..) && !is_self_parameter(receiver.subject) {
-        collect_methods(table, types.make_self_parameter(receiver.bound.definition()), receiver, mut methods)
+        collect_methods(table, types.make_self_parameter(receiver.bound.definition()), receiver, mut methods, mut structural_dependencies)
       }
-      Some(Function(definition: declaration, own substitution, own methods))
+      Some(Function(definition: declaration, own substitution, own methods, own structural_dependencies))
     }
     Contract(_) | Other => None
   }
