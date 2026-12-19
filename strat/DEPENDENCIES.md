@@ -25,20 +25,20 @@ cannot introduce a dependency.
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
 | Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
-| Interfaces | Provided members | A visible implementation can change method selection for this receiver and name. |
+| Interfaces | Provided members | Adding a visible method can change lookup for its receiver and name. |
 | Inference | References | The typed definition and its evidence refer to these declarations. |
-| Inference | Method lookups | A trait method call depends on lookup for this receiver and method name. |
+| Inference | Method lookups | Finding a method depends on the receiver and the method name. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
 | Proof | Contracts | The proof relies on these specifications. |
-| Proof | Bodies | The proof needs bodies such as constants, recursive peers and members of an implementation. |
+| Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. |
 | Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. |
 | Proof | Cost roots | A change to a reachable cost input can change the bound. |
 | Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. |
 | Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites and the types of its owner. |
 
 The pipeline computes bindings from resolved targets and source positions.
-The type walk visits trait references and capability conditions as well as
+The type walk visits bounds and capability conditions as well as
 ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. Inference supplies the resulting
 references to the scheduler and passes them to lowering for publication.
@@ -50,13 +50,12 @@ Code generation supplies the inputs of each emitted fragment separately.
 The frontend publishes a [Core program](type_checker/program/program.strat)
 keyed by definition ID. A checked definition has one variant for its kind.
 A function owns its parameters, contract and optional body. A type owns its
-shape and invariants. A trait owns its members and laws. The compiler
+shape and invariants. A capability declares its operations. The compiler
 projects the signature, body and contract from the definition. A parameter
 retains its declared type and mode when they differ from its binding.
 
-Lowering derives member and implementation indexes, generic bounds, type
-properties and method signatures from Core. An inherited method uses the
-trait method's body and the implementation's substitution. The driver
+Lowering derives member and provider indexes, generic bounds, type
+properties and method signatures from Core. The driver
 discards name resolution and inference results before lowering. The pipeline
 keeps source locations for diagnostics and tracks pending definitions.
 For checks without compile-time evaluation, lowering indexes the loaded
