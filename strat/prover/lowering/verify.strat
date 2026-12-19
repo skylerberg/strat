@@ -15,18 +15,10 @@ use type_checker.interface
 use type_checker.names
 use type_checker.types
 
-type InheritedPostcondition(
-  scope: TypeScope,
-  inherited_parameters: List[core.Parameter],
-  body_parameters: List[core.Local],
-  expression: core.Expression,
-)
-
-type InheritedCost(
-  scope: TypeScope,
-  inherited_parameters: List[core.Parameter],
-  body_parameters: List[core.Local],
-  cost: core.Cost,
+type InheritedReturn(
+  parent: view InheritedContract,
+  postconditions: List[core.Expression],
+  costs: List[core.Cost],
 )
 
 type ReturnTarget =
@@ -37,8 +29,7 @@ type ReturnTarget =
     mut_params: List[core.Local],
     entry_ledger: CostLedger,
     entry_potential: logic.Term,
-    inherited_postconditions: List[InheritedPostcondition],
-    inherited_costs: List[InheritedCost],
+    inherited: Option[InheritedReturn],
   )
   | LambdaReturn(
     arguments: List[BoundPattern],
@@ -48,12 +39,13 @@ type ReturnTarget =
     modified_captures: List[ModifiedCapture],
   )
 
-fn has_amortized_bound(costs: List[core.Cost], inherited: List[InheritedCost]) -> Bool {
-  costs.any(fn(cost) { cost.is_amortized }) || inherited.any(fn(entry) { entry.cost.is_amortized })
+fn has_amortized_bound(costs: List[core.Cost], inherited: Option[InheritedReturn]) -> Bool {
+  costs.any(fn(cost) { cost.is_amortized })
+    || (inherited is Some(parent) && parent.costs.any(fn(cost) { cost.is_amortized }))
 }
 
 fn ReturnTarget.is_amortized(self) -> Bool {
-  self is FunctionReturn(costs, inherited_costs, ..) && has_amortized_bound(costs, inherited_costs)
+  self is FunctionReturn(costs, inherited, ..) && has_amortized_bound(costs, inherited)
 }
 
 fn ReturnTarget.return_costs(self) -> List[core.Cost] {
@@ -481,17 +473,47 @@ fn inherited_valuation(
   inherited
 }
 
-fn bind_inherited_valuations(
-  entry: Valuation,
-  post_valuation: Valuation,
-  inherited_parameters: List[core.Parameter],
-  body_parameters: List[core.Local],
-  return_value: Option[encoding.TypedTerm],
-) -> (Valuation, Valuation) {
-  let inherited_entry = inherited_valuation(entry, inherited_parameters, body_parameters)
-  var current = inherited_valuation(post_valuation, inherited_parameters, body_parameters)
-  mut current.set_result(return_value.copy())
-  (own inherited_entry, own current)
+fn check_postconditions(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
+  model: ProgramModel, allowed: AllowedCapabilities, body_spec: BodySpec,
+  env: SpecEnv, postconditions: List[core.Expression], return_value: Option[encoding.TypedTerm],
+  inherited_site: Option[verification.Location],
+)
+  uses Panic, RunForever
+{
+  let source = body_spec.scope.source
+  let promiser = if inherited_site is Some(_) || source != body_spec.recursion.home {
+    Some(definition_owner(model, source))
+  } else { None }
+  for postcondition in postconditions {
+    let todo_origins = list_expression_todo_origins(postcondition)
+    if !todo_origins.is_empty() {
+      for origin in todo_origins {
+        mut path.record_hole(ir.Hole(definition_id: source, origin))
+      }
+      continue
+    }
+    let Some(forked) = path.fork_branch() else { continue }
+    var scratch = own forked
+    let location = match inherited_site {
+      Some(site) => {
+        mut scratch.set_valuation(env.current.copy())
+        site
+      }
+      None => {
+        mut scratch.set_result(return_value.copy())
+        locate(source, postcondition.origin)
+      }
+    }
+    run_spec_expr_checks(mut symbols, mut axioms, mut scratch, model, body_spec, expression: postcondition)
+    let goal = denote_spec_expr(mut symbols, mut axioms, model, env, expression: postcondition).emit(mut symbols, mut scratch)
+    let clause = quote(source, postcondition.origin)
+    mut scratch.assert_check(allowed, ir.Check(
+      location, obligation: verification.Obligation.Postcondition(clause, promiser), goal, kind: ir.CheckKind.Refutable,
+    ))
+    append_checked_commands(target: mut path, commands: scratch.commands)
+    mut path.assume(goal)
+  }
 }
 
 fn check_return_obligations(
@@ -535,8 +557,7 @@ fn check_return_obligations(
       mut_params,
       entry_ledger,
       entry_potential,
-      inherited_postconditions,
-      inherited_costs,
+      inherited,
     ) => {
       let is_amortized_return = body_spec.returns.is_amortized()
       if !is_amortized_return && active_loop is Some(loop_state) {
@@ -563,109 +584,39 @@ fn check_return_obligations(
         mut symbols, mut axioms, mut path, model, allowed, env: post_env, costs: costs,
         kind: CostCheckKind.ReturnCost, entry_ledger: entry_ledger, potential_before: entry_potential, potential_after: potential_after,
       )
-      for inherited in inherited_costs {
-        let (inherited_entry, inherited_return) = bind_inherited_valuations(
-          entry: body_spec.entry,
-          post_valuation: post_valuation,
-          inherited_parameters: inherited.inherited_parameters,
-          body_parameters: inherited.body_parameters,
-          return_value: return_value,
-        )
-        let inherited_env = SpecEnv(
-          scope: inherited.scope, entry: inherited_entry, current: inherited_return, ghosts: empty_ghost_scope(),
-        )
-        check_cost_clauses(
-          mut symbols, mut axioms, mut path, model, allowed, env: inherited_env, costs: [inherited.cost.copy()],
-          kind: CostCheckKind.ReturnCost, entry_ledger: entry_ledger, potential_before: entry_potential, potential_after: potential_after,
-        )
-      }
-      let promiser: Option[names.DefinitionId] = if body_spec.scope.source == body_spec.recursion.home {
-        None
-      } else {
-        Some(definition_owner(model, source: body_spec.scope.source))
-      }
-      for postcondition in postconditions {
-        let todo_origins = list_expression_todo_origins(postcondition)
-        if !todo_origins.is_empty() {
-          for origin in todo_origins {
-            mut path.record_hole(ir.Hole(definition_id: body_spec.scope.source, origin))
-          }
-          continue
-        }
-        let clause = quote(body_spec.scope.source, postcondition.origin)
-        if path.fork_branch() is Some(forked_scratch) {
-          var scratch_path = own forked_scratch
-          mut scratch_path.set_result(return_value.copy())
-          run_spec_expr_checks(mut symbols, mut axioms, mut scratch_path, model, body_spec, expression: postcondition)
-          let goal = denote_spec_expr(mut symbols, mut axioms, model, env: post_env, expression: postcondition).emit(mut symbols, mut scratch_path)
-          mut scratch_path.assert_check(
-            allowed,
-            check: ir.Check(location: locate(body_spec.scope.source, postcondition.origin), obligation: verification.Obligation.Postcondition(clause, promiser), goal, kind: ir.CheckKind.Refutable),
+      let inherited_return: Option[Valuation] = match inherited {
+        None => None
+        Some(clauses) => {
+          let parent = clauses.parent
+          var current = inherited_valuation(post_valuation, parent.contract.parameters, parent.locals)
+          mut current.set_result(return_value.copy())
+          let env = SpecEnv(scope: parent.scope, entry: parent.entry, current, ghosts: empty_ghost_scope())
+          check_cost_clauses(
+            mut symbols, mut axioms, mut path, model, allowed, env, costs: clauses.costs,
+            kind: CostCheckKind.ReturnCost, entry_ledger, potential_before: entry_potential, potential_after,
           )
-          append_checked_commands(target: mut path, commands: scratch_path.commands)
-          mut path.assume(goal)
+          Some(own current)
         }
       }
-      for inherited in inherited_postconditions {
-        let todo_origins = list_expression_todo_origins(inherited.expression)
-        if !todo_origins.is_empty() {
-          for origin in todo_origins {
-            mut path.record_hole(ir.Hole(definition_id: inherited.scope.source, origin))
+      check_postconditions(mut symbols, mut axioms, mut path, model, allowed, body_spec, post_env, postconditions, return_value, inherited_site: None)
+      if inherited is Some(clauses) && !clauses.postconditions.is_empty() && inherited_return is Some(current) {
+        let parent = clauses.parent
+        var callbacks: Map[core.Local, BoundCallback] = Map.with_capacity(body_spec.tables.callbacks.length())
+        let offset = contract_parameter_alignment_offset(parent.contract.parameters, parent.locals.length())
+        for index, parameter in parent.contract.parameters.enumerate() {
+          if parent.locals.get(index + offset) is Some(local) && body_spec.tables.callbacks.get(local) is Some(callback) {
+            mut callbacks.insert(parameter.local.copy(), value: callback.copy())
           }
-          continue
         }
-        let (inherited_entry, inherited_curr) = bind_inherited_valuations(
-          entry: body_spec.entry,
-          post_valuation: post_valuation,
-          inherited_parameters: inherited.inherited_parameters,
-          body_parameters: inherited.body_parameters,
-          return_value: return_value,
+        let tables = body_spec.tables.copy() with (callbacks: own callbacks)
+        let inherited_spec = BodySpec.create(
+          scope: parent.scope, entry: parent.entry, ghosts: empty_ghost_scope(), returns: no_return,
+          recursion: body_spec.recursion, tables, ghost_program: no_ghost_program,
         )
-        let inherited_env = SpecEnv(
-          scope: inherited.scope, entry: inherited_entry, current: inherited_curr, ghosts: empty_ghost_scope(),
+        check_postconditions(
+          mut symbols, mut axioms, mut path, model, allowed, inherited_spec, spec_env(inherited_spec, current),
+          clauses.postconditions, return_value, inherited_site: Some(locate(body_spec.scope.source, return_origin)),
         )
-        let clause = quote(inherited.scope.source, inherited.expression.origin)
-        let inherited_promiser = Some(definition_owner(model, source: inherited.scope.source))
-        if path.fork_branch() is Some(forked_scratch) {
-          var scratch_path = own forked_scratch
-          mut scratch_path.set_valuation(inherited_curr.copy())
-          let inherited_tables = if body_spec.tables.callbacks.is_empty() {
-            body_spec.tables.copy()
-          } else {
-            var remapped_callbacks: Map[core.Local, BoundCallback] = Map.with_capacity(body_spec.tables.callbacks.length())
-            let offset = contract_parameter_alignment_offset(inherited.inherited_parameters, inherited.body_parameters.length())
-            for index, inherited_parameter in inherited.inherited_parameters.enumerate() {
-              if inherited.body_parameters.get(index + offset) is Some(body_local)
-                && body_spec.tables.callbacks.get(body_local) is Some(callback)
-              {
-                mut remapped_callbacks.insert(inherited_parameter.local.copy(), value: callback.copy())
-              }
-            }
-            body_spec.tables.copy() with (callbacks: own remapped_callbacks)
-          }
-          let inherited_spec = BodySpec.create(
-            scope: inherited.scope,
-            entry: inherited_entry,
-            ghosts: empty_ghost_scope(),
-            returns: no_return,
-            recursion: body_spec.recursion,
-            tables: inherited_tables,
-            ghost_program: no_ghost_program,
-          )
-          run_spec_expr_checks(mut symbols, mut axioms, mut scratch_path, model, body_spec: inherited_spec, expression: inherited.expression)
-          let goal = denote_spec_expr(mut symbols, mut axioms, model, env: inherited_env, expression: inherited.expression).emit(mut symbols, mut scratch_path)
-          mut scratch_path.assert_check(
-            allowed,
-            check: ir.Check(
-              location: locate(body_spec.scope.source, return_origin),
-              obligation: verification.Obligation.Postcondition(clause, promiser: inherited_promiser),
-              goal: goal,
-              kind: ir.CheckKind.Refutable,
-            ),
-          )
-          append_checked_commands(target: mut path, commands: scratch_path.commands)
-          mut path.assume(goal)
-        }
       }
     }
     LambdaReturn(
