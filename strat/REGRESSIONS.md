@@ -47,14 +47,6 @@ When a specification clause's `when` condition supplies a trait bound needed by 
 
 - `stage0/test/infer_tests.ml:3008`
 
-### Literal range loops with typed integer operators
-
-A `for` loop over an untyped literal range local (`let range = 0..3; for index in range { total = total + index }` with `total: UInt8`) fails with `types.mismatched_integers`.
-`find_elements_loop` in `strat/type_checker/infer/statements.strat` binds `index` as `view ?1`.
-`list_possible_members` in `strat/type_checker/infer/unify.strat` does not unwrap `View`, so `check_literal_operands` in `strat/type_checker/infer/operators.strat` fails to unify `UInt8` with `?1` and `?1` later defaults to `Int64`.
-
-- `stage0/test/infer_tests.ml:301`
-
 ## Pass architecture and missing infrastructure
 
 ### Whole-package frontend error barriers
@@ -105,28 +97,11 @@ However, `evaluator.Stop.TodoReached` in `strat/evaluator/value.strat` omits the
 
 ## Diagnostic quality and provenance
 
-### Literal default-type and decision provenance
+### Generic `types.cannot_infer` message
 
-`Unifier` in `strat/type_checker/infer/unify.strat` does not record where an untyped numeric literal took its default type `Int64` or where an earlier statement fixed a literal local's type.
-Downstream `types.mismatch` and `types.unsatisfied_bound` diagnostics therefore omit the origin explanation, secondary notes at the defaulting site, and `"Declare \`x\` with a type."` suggestion.
-`infer_tests.ml:586` checks that `"Declare ... with a type"` is omitted when the expected type is `Bool`, and fails because the default-origin explanation itself is absent.
-For a literal local used at three conflicting types (`infer_tests.ml:223`), `#2096` eliminated the duplicate errors so stage1 reports one mismatch, but the `"An earlier statement decided..."` explanation is still absent.
-
-- `stage0/test/infer_tests.ml:215`, `223`, `507`, `586`, `604`, `624`, `633`, `741`, `749`, `780`
-
-### Generic `types.cannot_infer` message and coarse span
-
-`Unifier` does not record the role or syntax node of an allocated type or value unknown (type parameter, value parameter, empty list literal, or empty map literal).
-`report_undetermined` in `strat/type_checker/infer/solver.strat` emits `"cannot infer type; add a type annotation"` at the enclosing statement frame instead of naming the undecided parameter or literal at its subexpression span.
+The diagnostic does not name the missing type or value parameter.
 
 - `stage0/test/infer_tests.ml:1408`, `1414`, `1418`, `1423`, `1881`, `1972`, `2350`
-
-### Numeric-domain narrowing provenance
-
-When an operation narrows a literal variable's numeric domain—via a sealed trait method (`SignedInteger`), a conditional impl bound (`UnsignedInteger`), unary negation (`NegatedUnsigned`), or an out-of-range integer pattern (`IntegerPatternOutOfRange`)—`narrow_variable` in `strat/type_checker/infer/solver.strat` intersects the domain and discards the narrowing cause.
-A later incompatible type check therefore falls back to generic `types.mismatch` or `types.mismatched_integers` instead of reporting `types.no_impl`, `types.unsatisfied_bound`, `types.negated_unsigned`, or `types.literal_out_of_range` at the narrowing site.
-
-- `stage0/test/infer_tests.ml:252`, `288`, `297`, `453`, `721`
 
 ### Fail-fast inference diagnostics
 
