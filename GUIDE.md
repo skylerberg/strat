@@ -177,8 +177,10 @@ Strat has no mutable globals: `var` is local to functions.
 
 ### Primitive types and conversions
 
-The compiler infers variable types from their declaration when unambiguous; add
-an annotation when needed (`let small: UInt8 = 3`).
+A declaration fixes the type of a local. For example, `let small = 3` gives
+`small` type `Int64`. A later call that takes a `UInt8` cannot change that
+type. Write `let small: UInt8 = 3` to give the literal an expected type.
+An empty collection needs an expected type, as in `var names: List[String] = []`.
 
 | Type | Notes |
 |---|---|
@@ -1603,8 +1605,10 @@ test "maps, sets, and deque" uses Panic {
 ### Generic functions, value parameters, and generic types
 
 Type parameters go in brackets with optional trait bounds (`[Element: Ordered + Copyable]`).
-The compiler infers type arguments at call sites or accepts explicit brackets
-(`List[String].with_capacity(8)`). Generic code is monomorphized per
+At a call, the compiler uses the expected result type and checks arguments
+from left to right. An earlier argument can supply the parameter types of
+a later lambda. Give type arguments explicitly when a call lacks enough
+context, as in `List[String].with_capacity(8)`. Generic code is monomorphized per
 instantiation. Lowercase parameters (`[count: UInt64]`) are compile-time
 `UInt64` value parameters usable in both bodies and contracts. Generic types
 attach conditional method bounds directly on methods (`Pair[Value: Ordered].larger`):
