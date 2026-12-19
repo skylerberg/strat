@@ -3,7 +3,6 @@ use database
 use mir.builder
 use mir.mir
 use packages.project_diagnostics
-use prover.call_edges
 use prover.ir
 use prover.lowering
 use prover.reachable
@@ -126,39 +125,6 @@ fn select_unproved(
   Ok(definition_ids.filter(fn(id) { !loaded_ids.contains(id) }))
 }
 
-fn collect_in_memory_core_seeds(
-  interface_table: interface.InterfaceTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  core_table: program.Program,
-  roots: List[names.DefinitionId],
-) -> List[names.DefinitionId]
-  uses Panic, RunForever
-{
-  var seeds = roots.copy()
-  for root in roots {
-    if core_table.find_definition(root) is Some(_) {
-      let facts = call_edges.collect_facts(
-        interface_table,
-        declaration_table,
-        member_table,
-        core_table,
-        root,
-      )
-      mut seeds.append(facts.list_references())
-      mut seeds.append(facts.list_assumed())
-      mut seeds.append(own facts.contract_targets)
-      for instance_use in facts.instance_uses {
-        mut seeds.append(interface.list_named_definitions(instance_use.used.type_value))
-      }
-    }
-    if interface.find_type_interface(interface_table, root) is Some(type_interface) {
-      mut seeds.append(interface.list_field_type_definitions(type_interface.shape))
-    }
-  }
-  seeds
-}
-
 fn prepare_proof_closure_in_database(
   interface_table: mut interface.InterfaceTable,
   file_table: mut names.FileTable,
@@ -190,19 +156,19 @@ fn prepare_proof_closure_in_database(
   )?
 
   let proof_roots = list_proof_roots(declaration_table, root_ids)
-  var frontier = collect_in_memory_core_seeds(
-    interface_table,
-    declaration_table,
-    member_table,
-    working_core,
-    proof_roots,
-  )
+  var frontier = proof_roots.copy()
+  for root in proof_roots {
+    if working_core.find_definition(root) is Some(_) {
+      mut frontier.append(reachable.list_node_targets(interface_table, declaration_table, member_table, working_core, root))
+    } else if interface.find_type_interface(interface_table, root) is Some(type_interface) {
+      mut frontier.append(interface.list_field_type_definitions(type_interface.shape))
+    }
+  }
   mut frontier.append(prover_paths.filter_map(fn(item) { declaration_table.find_id(item) }))
 
   var seen_core_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
   var core_node_ids: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
   var expanded_definitions: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
-  var walked_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
 
   while !frontier.is_empty() {
     var wave_ids: List[names.DefinitionId] = []
@@ -300,17 +266,9 @@ fn prepare_proof_closure_in_database(
       {
         return Err(database.corrupt_row_error("Missing checked definition for ${declaration_table.show(node)}"))
       }
-      if mut walked_nodes.insert_new(node) {
-        for target in reachable.list_node_targets(
-          interface_table,
-          declaration_table,
-          member_table,
-          working_core,
-          node,
-        ) {
-          if !seen_core_nodes.contains(target) {
-            mut next_frontier.push(target)
-          }
+      for target in reachable.list_node_targets(interface_table, declaration_table, member_table, working_core, node) {
+        if !seen_core_nodes.contains(target) {
+          mut next_frontier.push(target)
         }
       }
     }
@@ -360,6 +318,7 @@ fn prepare_proof_closure_in_database(
   }
   Ok(ProofClosure(
     core_table: own working_core,
+    recursion: lowering.RecursionAnalysis.build(graph),
     own graph,
     ownership_facts: own working_ownership_facts,
     own evaluations,
@@ -381,10 +340,8 @@ fn make_proof_write(
   member_table: names.MemberTable,
   interface_table: interface.InterfaceTable,
   graph: reachable.DependencyGraph,
-  recursion_groups: Map[names.DefinitionId, List[names.DefinitionId]],
-  proof_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  recursion: lowering.RecursionAnalysis,
   evaluated_definitions: Set[names.DefinitionId],
-  aborting_definitions: Set[names.DefinitionId],
   entry: ProvedDefinition,
 ) -> database.ProofWrite
   uses Panic, RunForever
@@ -406,13 +363,13 @@ fn make_proof_write(
           if interface.find_method_contract(interface_table, declaration_table, member_table, definition: target) is Some(contract) {
             mut contract_targets.insert(contract.method)
           }
-          if !aborting_definitions.contains(target) {
+          if !recursion.aborting.contains(target) {
             mut non_aborting_closure_roots.insert(target_index)
           }
         }
       }
     }
-    if !aborting_definitions.contains(entry.definition_id) && graph.runs.get(node_index) is Some(callees) {
+    if !recursion.aborting.contains(entry.definition_id) && graph.runs.get(node_index) is Some(callees) {
       for callee_index in callees {
         mut non_aborting_closure_roots.insert(callee_index)
       }
@@ -428,12 +385,12 @@ fn make_proof_write(
     }
   }
 
-  if recursion_groups.get(entry.definition_id) is Some(peers) {
+  if recursion.cyclic_groups.get(entry.definition_id) is Some(peers) {
     for peer in peers {
       mut body_targets.insert(peer)
     }
   }
-  if proof_groups.get(entry.definition_id) is Some(peers) {
+  if recursion.proof_groups.get(entry.definition_id) is Some(peers) {
     for peer in peers {
       mut body_targets.insert(peer)
     }
@@ -497,13 +454,11 @@ fn persist_passing_proofs(
   interface_table: interface.InterfaceTable,
   definitions: List[ProvedDefinition],
   graph: reachable.DependencyGraph,
+  recursion: lowering.RecursionAnalysis,
   evaluations: List[ir.Evaluation],
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  let recursion_groups = reachable.list_cyclic_groups(graph.nodes, graph.references)
-  let proof_groups = reachable.list_cyclic_groups(graph.nodes, graph.proof_dependencies)
-  let aborting_definitions = reachable.list_aborting_definitions(graph)
   let evaluated_definitions = list_evaluated_definitions(evaluations)
 
   var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
@@ -521,10 +476,8 @@ fn persist_passing_proofs(
       member_table,
       interface_table,
       graph,
-      recursion_groups,
-      proof_groups,
+      recursion,
       evaluated_definitions,
-      aborting_definitions,
       entry,
     ))
   }
@@ -533,7 +486,7 @@ fn persist_passing_proofs(
   for node_index, node in graph.nodes.enumerate() {
     if session.find_declaration_package_id(declaration_table, node) is Some(package_id) {
       let references = graph.references[node_index].filter_map(fn(index) { graph.nodes.get(index) })
-      let runs: List[names.DefinitionId] = if aborting_definitions.contains(node) {
+      let runs: List[names.DefinitionId] = if recursion.aborting.contains(node) {
         []
       } else {
         graph.runs[node_index].filter_map(fn(index) { graph.nodes.get(index) })
@@ -677,6 +630,7 @@ public fn prove(
     interface_table,
     definitions: output.definitions,
     proof_closure.graph,
+    proof_closure.recursion,
     proof_closure.evaluations,
   ) is Err(error) {
     return DatabaseProofOutcome.ProofStoreError(own error)
