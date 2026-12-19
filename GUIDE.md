@@ -366,8 +366,8 @@ stored references, and no lifetime annotations.
 ### Copying and moving
 
 The compiler infers copying from a type's runtime fields, including the
-fields of opaque types. A declaration can assert the inferred property
-with `derives Plain` or `derives Copyable`.
+fields of opaque types. A generic function can require `Plain` or `Copyable`
+when it needs to copy a value.
 
 - **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
   `Character`, and records/sum types/arrays built solely from `Plain` types).
@@ -712,9 +712,8 @@ a union needs to cover only its members. The union shares the sum's layout.
 
 A variant union uses its sum's equality, ordering, hashing, and encoding.
 For example, two variants used as keys in a map have the same hash as their
-values widened to the sum. A
-derived `binary.Decodable` or `Deserialize` decodes a union field as its sum
-and rejects any other variant.
+values widened to the sum. The binary and serialization decoders read a union
+field as its sum and reject variants outside the union.
 
 An immutable local or read parameter can expose variant fields and methods
 after an `is` test. The other branch excludes the variant when the pattern
@@ -1677,7 +1676,7 @@ For an operation specific to a program, pass a function to the generic code.
 A sum type can group several concrete types in a collection. Define a method
 on the sum and use `match` to select the behavior of each variant.
 
-### Standard bounds, `derives`, operators, and output parameters
+### Standard bounds, operators, and output parameters
 
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
@@ -1685,8 +1684,8 @@ on the sum and use `match` to select the behavior of each variant.
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
 | `Hash` | `hash`, map keys and set elements | Structural hashing |
 | `Default` | `Type.default()` | An explicit `default()` method |
-| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or explicit methods |
-| `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or explicit methods |
+| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | Inferred from runtime fields or supplied by explicit methods |
+| `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Inferred from runtime fields or supplied by explicit methods |
 | `Display` | String interpolation | `fn display(self, output: mut String)` |
 | `From[Source]` | `Type.from(v)` | Conversion from `Source` |
 | `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` | [Named methods](#11-advanced-features) |
@@ -1694,14 +1693,18 @@ on the sum and use `match` to select the behavior of each variant.
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary `-`) are built-in operations on built-in numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`, `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`). User-defined types provide explicit methods such as `add` or `subtract`.
 
 The compiler infers `Copyable`, `Plain`, and `Storable` from the fields.
-Each field must support the operations a type derives.
 
-An opaque type must define its own serialization methods.
+For a transparent record or sum, the compiler supplies each codec whose
+operation all runtime fields support. For example, `Box[Item](item: Item)`
+can be encoded as JSON when `Item` satisfies `serialization.Serialize`.
+An opaque type supplies its own methods to choose its external representation.
+The binary methods are `encode_binary` and `decode_binary`. The methods for
+JSON and other structured formats are `serialize` and `deserialize`.
 
-A derived `serialization.Deserialize` reads every field. A missing key of an
-`Option` field reads as `None`, and a missing key of any other field is an
-error. `binary.Decodable` and `Deserialize` construct a value, so
-a type with a `proof` field cannot derive them.
+A generated encoder skips `proof` fields. A type with a `proof` field needs
+an explicit decoder to construct the proof value. A generated
+`serialization.Deserialize` reads a missing `Option` field as `None` and
+reports an error for any other missing field.
 
 `standard.binary` encodes a record by concatenating its fields in declaration
 order. A sum starts with the zero-based index of its variant. The encoder
@@ -1714,7 +1717,7 @@ zero byte so every successful decode advances the cursor.
 The reader and writer must agree on the schema, including field and variant
 order.
 
-A derived `binary.Decodable` or `serialization.Deserialize` checks each
+A generated binary or serialization decoder checks each
 `invariant` of its type on the decoded fields before it constructs the value,
 and fails with an error (`binary.DecodeError.InvalidValue` or a
 `serialization.Error` at the value's path) when an invariant does not hold.
@@ -1732,11 +1735,9 @@ or ignore it (`text.Parse[_]`).
 
 ```strat
 use standard.json
-use standard.serialization
 
 type Account(owner: String, balance: Int64)
   invariant balance >= 0
-  derives serialization.Serialize, serialization.Deserialize
 
 type Cents(amount: Int64)
 
@@ -1746,12 +1747,15 @@ fn Cents.add(self, other: Cents) -> Cents
   Cents(self.amount + other.amount)
 }
 
-test "deriving and comparisons" {
+test "JSON checks the account invariant" {
   let account = Account(owner: "Ada", balance: 10)
   let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
   assert decoded == Ok(own account)
   let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
+}
+
+test "cent amounts support addition and structural ordering" {
   assert Cents(250).add(Cents(100)) == Cents(350) && Cents(1) < Cents(2)
 }
 ```
