@@ -27,22 +27,11 @@ It also rejects valid `cost allocations == 1` bounds on string literals, templat
 
 - `stage0/test/prover_tests.ml:1688`, `1690`, `1819`, `5652`
 
-### Renamed or swapped capability parameters in impl methods
-
-`make_expected_signature` in `strat/type_checker/interface/impls.strat` calls `rename_as_written` on capability parameters by positional index instead of requiring their names to match the trait declaration.
-Positional alpha-renaming causes three errors:
-
-- An `impl` method that renames a trait method's capability parameter is accepted instead of rejected with `types.signature_mismatch`.
-- An `impl` method that swaps two capability parameters across callback parameters while keeping both in `uses` is accepted instead of rejected with `types.signature_mismatch`.
-- An `impl` method that swaps two callback capability parameters while keeping only one in `uses` is rejected with `types.impl_uses` instead of `types.signature_mismatch`.
-
-- `stage0/test/interface_tests.ml:364`, `472`; `stage0/test/capabilities_tests.ml:627`
-
 ## Crashes and false rejections
 
 ### Grant checking of conditional `when` bound goals
 
-When a specification clause's `when` condition supplies a trait bound needed by a call inside that clause (for example, `ensures pairs(box, right: 3) when Item: Shown`), inference accepts the call under the clause's local bounds.
+When a specification clause's `when` condition supplies a bound needed by a call inside that clause, inference accepts the call under the clause's local bounds.
 `list_body_grant_requirements` in `strat/type_checker/grant_check/grant_check.strat` walks the core form with only the function's top-level bounds and panics with missing bound evidence.
 
 - `stage0/test/infer_tests.ml:3008`
@@ -58,7 +47,7 @@ This barrier accounts for four stage0 divergences:
 |---|---|---|---|
 | Patterns | Checks `let Full(..) = wrapper` for `patterns.refutable` when an unrelated field type fails to resolve; suppresses cascading `types.unknown_variant` on the broken type | Stops at `resolve.unknown_name` before pattern checking (`patterns_tests.ml:114` avoids `types.unknown_variant` only because inference never runs) | `patterns_tests.ml:114`, `118` |
 | `Shared` capability rules | Reports `types.unsatisfied_bound` (`Storable`) and `capabilities.not_available` / `capabilities.lambda_uses` (`Tasks`) in one file | Stops after `Pass.Interfaces` reports `types.unsatisfied_bound` before `Pass.Inference` runs (the `Shared`, `Tasks`, and `Storable` rules themselves are implemented and unit-tested) | `codegen/shared_tests.ml:47` |
-| Proving and template checks | Proves callers unaffected by an error in another function's body, signature, or trait method, and skips only a broken template check while proving callers | Stops at the first frontend error before proving unaffected definitions or template callers | `prover_tests.ml:1082`, `1112`, `1144`; `codegen/evaluate_tests.ml:58` |
+| Proving and template checks | Proves callers unaffected by an error in another function's body, signature, or method, and skips only a broken template check while proving callers | Stops at the first frontend error before proving unaffected definitions or template callers | `prover_tests.ml:1082`, `1112`, `1144`; `codegen/evaluate_tests.ml:58` |
 
 ### Unknown manifest capability grants
 
@@ -132,7 +121,7 @@ That inverted guard suppresses the `copy()` advice in `strat/type_checker/infere
 
 Three parts of a prover diagnostic are missing from what `strat/prover/diagnostics/describe.strat` renders:
 
-- `describe.strat` gives a prover diagnostic no note. A call's `requires` that may not hold has no note at the clause, and a failing bit-vector assertion in a law's proof has no note at the assertion in its impl's diagnostic.
+- `describe.strat` gives a prover diagnostic no note. A call with an unproved precondition has no note at the `requires` clause.
 - `describe.strat` does not receive `FileTable`, so it cannot format the file path and line number of a callee's clause in another file.
 - `lower.strat` hardcodes `withheld: [:]`, so `describe_withheld` never names a non-returning callee whose contract was withheld from a specification.
 
@@ -140,7 +129,7 @@ Three parts of a prover diagnostic are missing from what `strat/prover/diagnosti
 
 ### Own `ensures` spans and final-`if` refutation
 
-`verify.strat` reports a function's own postcondition failure at `postcondition.origin` rather than `return_origin`, unlike inherited trait postconditions.
+`verify.strat` reports a function's own postcondition failure at `postcondition.origin`.
 Failures on `?` early returns and `let ... else` returns therefore point to the `ensures` clause instead of the return expression.
 (The earlier duplicate failure on the `let` binding itself is fixed.)
 For a `mut` parameter whose `ensures` fails in one branch of a final `if`, `verify_control_expr` merges the branches into an SSA phi before checking the postcondition once, so the refutation query is not valid and `"always fails when reached"` is omitted.
@@ -165,11 +154,11 @@ Each entry stays here until a stage1 test covers it.
 |---|---|---|
 | Type inference error recovery | `#2096` removed `Type.Error`; type-argument arity errors and unknown variants now report `types.arity` and `types.unknown_variant` without crashing, and commit `3f6716a87` stops before inference on an invalid `IntoCursor.Cursor` | `infer_tests.ml:1785`, `2112`, `2120`, `2327` |
 | Core-form probe harness | Operator calls (`+`, `<` on `Self`) and derived `Equal.not_equal` lower correctly; earlier probes failed because `list_checked_core_at` filtered to `Origin.Written` instead of `origin.node()`, and `frontend.inferences` omits prebuilt `standard` | `infer_tests.ml:857`, `871`; `core_tests.ml:469` |
-| Derived impls and interface adaptation | `derive.strat` skips derived impls on duplicate types, and `interface/impls.strat` adapts impl method signatures and scopes under the trait's bounds; unit tests can verify both directly | `derive_tests.ml:69`; `interface_tests.ml:640`, `657` |
+| Derived methods | `derive.strat` skips method generation on duplicate types | `derive_tests.ml:69` |
 | Core clauses read by the prover | Both fixtures check cleanly with no abort; the prover reads a contract's clauses as `core.Expression`s over the function's parameters, a loop's invariant as a `core.LoopClause` of `While`, and a `proof` block as a `Proof` statement | `mir_tests.ml:693`, `793` |
-| MIR call-edges probe harness | `call_edges` works for `Int64.max` and derived `Equal` impls once `ProbeStore.prepare_proof` loads the prebuilt `standard` library's `core.BodyPart`s and `core.ContractPart`s | `mir_tests.ml:1149`, `1320` |
+| MIR call-edges probe harness | `call_edges` works for `Int64.max` and structural equality once `ProbeStore.prepare_proof` loads the prebuilt `standard` library's `core.BodyPart`s and `core.ContractPart`s | `mir_tests.ml:1149`, `1320` |
 | Mutually recursive inductive laws | Both derived `Ordered` and `Hash` fixtures prove without stack overflow after `#2243` and `#2292` | `prover_tests.ml:289`, `328` |
-| Circular proof and law detection | `#2243` detects circular restated clauses, circular law proofs (derived impl, function value, generic impl, subtrait), and circular mutually parameterized invariants (`Alternating` is circular in stage0); `prover_tests.ml:401` omits the secondary `prover.law` | `prover_tests.ml:276`, `382`, `388`, `401`, `478`, `800` |
+| Circular proof detection | `#2243` detects circular dependencies between mutually parameterized invariants | `prover_tests.ml:276`, `382`, `388`, `401`, `478`, `800` |
 | Non-returning calls in specifications and lambdas | `#2243` withholds postconditions and axioms of aborting or non-returning callees and isolates uncalled lambda bodies | `prover_tests.ml:1980`, `1983`, `2026`, `2039`, `2060` |
 | Conditional loop cost | `#2243` proves conditional loop costs (with wording `"may not be preserved"`) | `prover_tests.ml:869` |
 | Derived methods without `patterns.unreachable_arm` | Commit `5f7e624d3` removed unreachable arms from derived `Encode` law proofs; all three fixtures prove | `prover_tests.ml:325`, `3561`, `5272` |

@@ -1638,7 +1638,10 @@ test "generics" {
 
 Strat infers `Equal`, `Ordered`, and `Hash` for records, tuples, and sums
 from the types of their runtime fields. A sum includes the fields of every
-variant. A `proof` field has no effect on comparison or hashing.
+variant. A `proof` field has no effect on comparison or hashing. An opaque
+type exposes structural operations through its `derives` clause. For example,
+`derives Equal, Hash` makes an opaque type usable as a map key if its runtime
+fields support hashing.
 
 Equality compares each field. Ordering compares fields in declaration order
 and stops at the first difference. For different variants of a sum, their
@@ -1646,7 +1649,8 @@ declaration order determines the result. A range compares its start, stop,
 and inclusivity, so `0..3` and `0..=2` are distinct even though they yield the
 same integers. To sort by a particular field, use `sort_by_key`.
 
-The compiler recognizes a fixed set of bounds. For a bound such as
+The compiler recognizes a fixed set of bounds. Both `Ordered` and `Hash`
+imply `Equal`, so either bound lets generic code use `==`. For a bound such as
 `Display`, define the named method in the type's module. The method's own
 bounds determine when the operation is available. Here `Pair[Value]`
 supports interpolation when `Value` does.
