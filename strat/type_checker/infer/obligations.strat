@@ -1,10 +1,13 @@
+use standard.math
 use standard_library.well_known
 use support.language
 use support.source
+use syntax
 use type_checker.elaborator
 use type_checker.inference_diagnostics
 use type_checker.interface
 use type_checker.names
+use type_checker.resolve
 use type_checker.types
 
 internal fn scoped_solution(
@@ -74,54 +77,6 @@ internal type ObligationKind =
   | IndexMut(mutation: inference_diagnostics.Mutation)
   | General
 
-internal type TraitObligation(
-  origin: source.NodeId,
-  subject: types.Type,
-  bound: types.TraitReference,
-  kind: ObligationKind,
-  in_specification: Bool,
-)
-
-internal type ObligationQueue(
-  pending: List[TraitObligation],
-)
-
-internal fn ObligationQueue.empty() -> ObligationQueue
-  cost time O(1)
-{
-  ObligationQueue(pending: [])
-}
-
-internal fn ObligationQueue.push(mut self, obligation: own TraitObligation)
-  cost time O(1)
-{
-  mut self.pending.push(own obligation)
-}
-
-internal fn ObligationQueue.push_bound(
-  mut self,
-  origin: source.NodeId,
-  subject: types.Type,
-  bound: types.TraitReference,
-  of_type: Option[types.Type],
-  in_specification: Bool,
-) {
-  mut self.pending.push(
-    TraitObligation(
-      origin,
-      subject: subject.copy(),
-      bound: bound.copy(),
-      kind: ObligationKind.Bound(of_type: of_type.copy()),
-      in_specification,
-    ),
-  )
-}
-
-type SolveOutcome =
-  | Solved(progressed: Bool)
-  | Deferred(progressed: Bool)
-  | Failed
-
 fn find_impl_need(
   table: interface.InterfaceTable,
   lookup: interface.LookupScope,
@@ -159,272 +114,79 @@ fn find_impl_need(
   None
 }
 
-fn unify_trait_outputs(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  bounds: interface.Bounds,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+internal fn report_failed_bound(
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
   origin: source.NodeId,
-  wanted: types.TraitReference,
-  resolved: types.TraitReference,
-  in_specification: Bool,
-) -> Bool
-  uses Panic, RunForever
-{
-  if wanted.trait_arguments.length() != resolved.trait_arguments.length() {
-    return false
-  }
-  var progressed = false
-  for wanted_arg, resolved_arg in wanted.trait_arguments.zip(resolved.trait_arguments) {
-    if wanted_arg != resolved_arg {
-      let _ = unify_arguments(
-        mut store,
-        table,
-        bounds,
-        mut diagnostics,
-        origin,
-        expected: [resolved_arg.copy()],
-        actual: [wanted_arg.copy()],
-        in_specification,
-      )
-      progressed = true
-    }
-  }
-  progressed
-}
-
-fn is_unresolved_subject(store: TypeStore, subject: types.Type) -> Bool
-  uses RunForever
-{
-  match store.resolve_type_shallow_readonly(subject) {
-    Variable(_) => true
-    View(inner) | Mut(inner) => is_unresolved_subject(store, inner)
-    _ => false
-  }
-}
-
-fn is_open_existential_argument(arg: types.Argument) -> Bool {
-  match arg {
-    Type(Variable(_)) | Value(ValueVariable(_)) => true
-    Capability(caps) => types.contains_capability_variable(caps)
-    Type(_) | Value(_) => false
-  }
-}
-
-fn open_existential_outputs(
-  table: interface.InterfaceTable,
-  original_bound: types.TraitReference,
-  zonked_bound: types.TraitReference,
-) -> types.TraitReference
-  uses Panic
-{
-  let Some(trait_iface) = interface.find_trait_interface(table, zonked_bound.trait_definition) else {
-    return zonked_bound.copy()
-  }
-  if trait_iface.trait_generics.length() != zonked_bound.trait_arguments.length()
-    || original_bound.trait_arguments.length() != zonked_bound.trait_arguments.length()
-  {
-    return zonked_bound.copy()
-  }
-  var opened: List[types.Argument] = List.with_capacity(zonked_bound.trait_arguments.length())
-  for index in 0..zonked_bound.trait_arguments.length() {
-    let generic = trait_iface.trait_generics[index]
-    if generic.is_output && is_open_existential_argument(original_bound.trait_arguments[index]) {
-      mut opened.push(interface.open_argument(generic))
-    } else {
-      mut opened.push(zonked_bound.trait_arguments[index].copy())
-    }
-  }
-  types.TraitReference(trait_definition: zonked_bound.trait_definition, trait_arguments: own opened)
-}
-
-fn try_solve_obligation(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  lookup: interface.LookupScope,
-  bounds: interface.Bounds,
-  tables: mut CheckTables,
-  obligation: TraitObligation,
-) -> SolveOutcome
-  uses Panic, RunForever
-{
-  let subject = zonk_type(store, table, bounds, obligation.subject)
-  let bound = zonk_trait(store, table, bounds, obligation.bound)
-  if subject is Hole | Never {
-    return SolveOutcome.Solved(progressed: false)
-  }
-  if is_unresolved_subject(store, subject) {
-    return SolveOutcome.Deferred(progressed: false)
-  }
-  let query_bound = open_existential_outputs(table, original_bound: obligation.bound, zonked_bound: bound)
-  var local_inputs = interface.EvidenceInputs.default()
-  match interface.find_evidence_in_scope(
-    scope: interface.EvidenceScope.Scoped(lookup),
-    evidence_inputs: mut local_inputs,
-    table,
-    bounds,
-    type_value: subject,
-    wanted: query_bound,
-    checks_conditions: true,
-    excluded_impl: None,
-  ) {
-    Some(BuiltIn) => {
-      mut tables.evidence_inputs.include(own local_inputs)
-      SolveOutcome.Solved(progressed: false)
-    }
-    Some(Accepted(_)) => SolveOutcome.Deferred(progressed: false)
-    Some(Evidence(evidence)) => {
-      mut tables.evidence_inputs.include(own local_inputs)
-      var needs_recheck = false
-      if evidence is Impl(impl: impl_id, substitution) {
-        let impl_iface = interface.read_impl_interface(table, impl_id)
-        let impl_for = types.substitute(substitution, impl_iface.for_type)
-        if impl_for != subject && types.contains_unsolved(subject) {
-          let _ = unify_types(
-            mut store,
-            table,
-            bounds,
-            mut tables.diagnostics,
-            origin: obligation.origin,
-            context: UnifyContext.Standard,
-            expected: impl_for,
-            actual: subject,
-            in_specification: obligation.in_specification,
-          )
-        }
-        if types.contains_unsolved(subject)
-          && impl_iface.impl_generics.any(fn(generic) {
-            generic.kind is TypeGeneric(declared_bounds) && !declared_bounds.is_empty()
-          })
-        {
-          needs_recheck = true
-        }
-      }
-      let resolved_trait = interface.resolve_trait_from_evidence(table, bounds, subject, query_bound, evidence)
-      let _ = unify_trait_outputs(
-        mut store,
-        table,
-        bounds,
-        mut tables.diagnostics,
-        obligation.origin,
-        wanted: bound,
-        resolved: resolved_trait,
-        in_specification: obligation.in_specification,
-      )
-      let after_subject = zonk_type(store, table, bounds, obligation.subject)
-      let after_bound = zonk_trait(store, table, bounds, obligation.bound)
-      let progressed = after_subject != subject || after_bound != bound
-      if needs_recheck {
-        SolveOutcome.Deferred(progressed)
-      } else {
-        SolveOutcome.Solved(progressed)
-      }
-    }
-    None => {
-      if types.contains_unsolved(subject) || bound.trait_arguments.any(fn(arg) {
-        match arg {
-          Type(arg_type) => types.contains_unsolved(arg_type)
-          Value(ValueVariable(_)) => true
-          Capability(caps) => types.contains_capability_variable(caps)
-          Value(_) => false
-        }
-      }) {
-        return SolveOutcome.Deferred(progressed: false)
-      }
-      SolveOutcome.Failed
-    }
-  }
-}
-
-fn report_failed_obligation(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  lookup: interface.LookupScope,
-  bounds: interface.Bounds,
-  tables: mut CheckTables,
-  reported: mut List[(types.Type, types.TraitReference)],
-  obligation: TraitObligation,
+  subject: types.Type,
+  bound: types.TraitReference,
+  kind: ObligationKind,
 )
   uses Panic, RunForever
 {
-  let subject = zonk_type(store, table, bounds, obligation.subject)
-  let bound = zonk_trait(store, table, bounds, obligation.bound)
-  mut store.suppress_unsolved_in_type(obligation.subject)
-  for arg in obligation.bound.trait_arguments {
-    if arg is Type(arg_type) {
-      mut store.suppress_unsolved_in_type(arg_type)
-    }
-  }
-  if subject is Hole | Never {
+  if subject is Hole | Never || types.contains_hole(subject) {
     return
   }
-  for (prev_subject, prev_bound) in reported {
-    if prev_subject == subject && prev_bound == bound {
-      return
-    }
-  }
-  mut reported.push((subject.copy(), bound.copy()))
-  let impl_need = find_impl_need(table, lookup, bounds, subject, bound)
-  match obligation.kind {
+  let impl_need = find_impl_need(program.interface_table, env.lookup, env.bounds, subject, bound)
+  match kind {
     Operator => mut tables.report(
       inference_diagnostics.InferenceDiagnostic.OperatorNotImplemented(
-        origin: obligation.origin,
-        subject: own subject,
-        trait_reference: own bound,
+        origin,
+        subject: subject.copy(),
+        trait_reference: bound.copy(),
         own impl_need,
       ),
     )
     Iteration => mut tables.report(
       inference_diagnostics.InferenceDiagnostic.NotImplemented(
-        origin: obligation.origin,
-        subject: own subject,
-        trait_reference: own bound,
+        origin,
+        subject: subject.copy(),
+        trait_reference: bound.copy(),
         is_iteration: true,
         own impl_need,
       ),
     )
     IndexMut(mutation) => {
       let assign_trait = names.make_well_known_id(well_known.Item.IndexAssign)
-      let open_assign = interface.make_open_trait_reference(table, assign_trait)
-      let assigns = interface.find_evidence(table, bounds, type_value: subject, wanted: open_assign) is Some(_)
+      let open_assign = interface.make_open_trait_reference(program.interface_table, assign_trait)
+      let assigns = interface.find_evidence(program.interface_table, env.bounds, type_value: subject, wanted: open_assign) is Some(_)
       mut tables.report(
         inference_diagnostics.InferenceDiagnostic.IndexNotMutable(
-          origin: obligation.origin,
+          origin,
           mutation,
-          self_type: own subject,
+          self_type: subject.copy(),
           assigns,
         ),
       )
     }
     General => mut tables.report(
       inference_diagnostics.InferenceDiagnostic.NotImplemented(
-        origin: obligation.origin,
-        subject: own subject,
-        trait_reference: own bound,
+        origin,
+        subject: subject.copy(),
+        trait_reference: bound.copy(),
         is_iteration: false,
         own impl_need,
       ),
     )
     Bound(of_type) => {
-      let unmet = if subject is View(inner) && interface.find_evidence(table, bounds, type_value: inner, wanted: bound) is Some(_) {
+      let unmet = if subject is View(inner)
+        && interface.find_evidence(program.interface_table, env.bounds, type_value: inner, wanted: bound) is Some(_)
+      {
         inference_diagnostics.UnmetBound.DoesNotHoldForView
       } else {
-        match lookup.find_missing_trait_import(table, bounds, subject, wanted: bound) {
+        match env.lookup.find_missing_trait_import(program.interface_table, env.bounds, subject, wanted: bound) {
           Some(module_path) => inference_diagnostics.UnmetBound.TraitNotInScope(own module_path)
           None => inference_diagnostics.UnmetBound.DoesNotHold
         }
       }
-      let zonked_of = match of_type {
-        Some(owner_type) => Some(zonk_type(store, table, bounds, owner_type))
-        None => None
-      }
       mut tables.report(
         inference_diagnostics.InferenceDiagnostic.Mismatch(
-          origin: obligation.origin,
+          origin,
           mismatch: inference_diagnostics.Mismatch.UnsatisfiedBound(
-            of_type: own zonked_of,
-            subject: own subject,
-            bound: own bound,
+            of_type: of_type.copy(),
+            subject: subject.copy(),
+            bound: bound.copy(),
             own unmet,
             own impl_need,
           ),
@@ -434,579 +196,1098 @@ fn report_failed_obligation(
   }
 }
 
-fn default_single_numeric_slot(
-  store: mut TypeStore,
-  bounds: interface.Bounds,
+internal fn check_trait_bound(
+  program: ProgramView,
+  env: elaborator.Scope,
   tables: mut CheckTables,
-  index: UInt64,
+  origin: source.NodeId,
+  subject: types.Type,
+  bound: types.TraitReference,
+  kind: ObligationKind,
 ) -> Bool
-  requires index < store.type_slots.length()
-  ensures store.type_slots.length() == old(store.type_slots.length())
+  uses Panic, RunForever
+{
+  if subject is Hole | Never || types.contains_hole(subject) {
+    return true
+  }
+  let normalized_subject = interface.normalize(program.interface_table, env.bounds, subject)
+  let normalized_bound = interface.normalize_trait(program.interface_table, env.bounds, bound)
+  let has_hole_arg = normalized_bound.trait_arguments.any(fn(arg) {
+    arg is Type(arg_type) && types.contains_hole(arg_type)
+  })
+  let solution = scoped_solution(
+    program,
+    env,
+    mut tables.evidence_inputs,
+    type_value: normalized_subject,
+    wanted: normalized_bound,
+    checks_conditions: true,
+  )
+  match solution {
+    Some(Evidence(_) | BuiltIn) => return true
+    Some(Accepted(_)) if has_hole_arg => return true
+    _ => {}
+  }
+  report_failed_bound(program, env, mut tables, origin, subject: normalized_subject, bound: normalized_bound, kind)
+  false
+}
+
+internal fn check_instantiation_bounds(
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  generics: List[types.Generic],
+  substitution: types.Substitution,
+  of_type: Option[types.Type],
+) -> Bool
+  uses Panic, RunForever
+{
+  var all_satisfied = true
+  for generic in generics {
+    if generic.kind is TypeGeneric(declared_bounds) {
+      if types.find_argument(generic.generic, substitution) is Some(Type(subject_type)) {
+        for bound in declared_bounds {
+          if !check_trait_bound(
+            program,
+            env,
+            mut tables,
+            origin,
+            subject: subject_type,
+            bound: types.substitute_trait(substitution, bound),
+            kind: ObligationKind.Bound(of_type: of_type.copy()),
+          ) {
+            all_satisfied = false
+          }
+        }
+      }
+    }
+  }
+  all_satisfied
+}
+
+internal fn is_untyped_numeric_syntax(expression: syntax.Node[syntax.Expression]) -> Bool {
+  match expression.syntax {
+    Integer(_) | Float(_) => true
+    Parenthesized(inner) | Mode(inner, ..) => is_untyped_numeric_syntax(inner)
+    Prefix(operator: Negate | Complement, operand) => is_untyped_numeric_syntax(operand)
+    Binary(operator: Operation(Shift(_)), left, ..) => is_untyped_numeric_syntax(left)
+    Binary(operator: Operation(_), left, right) => is_untyped_numeric_syntax(left) && is_untyped_numeric_syntax(right)
+    _ => false
+  }
+}
+
+internal fn is_untyped_integer_syntax(expression: syntax.Node[syntax.Expression]) -> Bool {
+  match expression.syntax {
+    Integer(_) => true
+    Parenthesized(inner) | Mode(inner, ..) => is_untyped_integer_syntax(inner)
+    Prefix(operator: Negate | Complement, operand) => is_untyped_integer_syntax(operand)
+    Binary(operator: Operation(Shift(_)), left, ..) => is_untyped_integer_syntax(left)
+    Binary(operator: Operation(_), left, right) => is_untyped_integer_syntax(left) && is_untyped_integer_syntax(right)
+    _ => false
+  }
+}
+
+internal type ArgumentTier =
+  | Concrete
+  | DeferredValue
+  | DeferredCallable
+  derives Equal
+
+fn find_generic_variant_info(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  expression: syntax.Node[syntax.Expression],
+) -> Option[(List[types.Generic], types.Variant)]
   uses Panic
 {
-  if store.type_slots[index].parent != index {
+  let target_pair: Option[(names.DefinitionId, String)] = match expression.syntax {
+    TypeName(name) => match resolved.find_target(name) {
+      Some(Variant(type_definition: sum_def, variant)) => Some((sum_def, variant.copy()))
+      _ => None
+    }
+    TypeMember(base, name) => match resolved.find_target(name) {
+      Some(Variant(type_definition: sum_def, variant)) => Some((sum_def, variant.copy()))
+      _ => match resolve.find_head(resolved, base) {
+        Some(head) if head.target is Definition(kind: Type, definition: sum_def) =>
+          Some((sum_def, name.syntax.text.copy()))
+        _ => None
+      }
+    }
+    _ => None
+  }
+  let (sum_def, variant_name) = target_pair?
+  let iface = interface.find_type_interface(program.interface_table, sum_def)?
+  if iface.type_generics.is_empty() {
+    return None
+  }
+  let Sum(variants) = iface.shape else {
+    return None
+  }
+  for variant in variants {
+    if variant.variant_name == variant_name {
+      return Some((iface.type_generics.copy(), variant.copy()))
+    }
+  }
+  None
+}
+
+fn variant_covers_all_type_generics(
+  generics: List[types.Generic],
+  variant: types.Variant,
+) -> Bool
+{
+  let Some(fields) = variant.fields else {
     return false
   }
-  let state = store.type_slots[index].state.copy()
-  match own state {
-    Integer(literals, signed_only, unsigned_only, in_specification) => {
-      if signed_only && unsigned_only && !in_specification {
-        mut tables.report(
-          inference_diagnostics.InferenceDiagnostic.ShiftAmountNotUnsigned(
-            origin: store.type_slots[index].meta.origin,
-            excluded: inference_diagnostics.Shown.SomeInteger,
-          ),
-        )
-        store.type_slots[index].state = TypeVarState.Resolved(value: types.Type.Hole)
-        return true
-      }
-      let target = if in_specification {
-        types.Type.Integer
-      } else {
-        var fits_int64 = true
-        var fits_uint64 = !signed_only
-        var fits_any = true
-        for literal in literals {
-          let signed_value = if literal.is_negative { literal.value.negate() } else { literal.value.copy() }
-          if !types.int64_bits.can_represent(signed_value) {
-            fits_int64 = false
-          }
-          if !types.uint64_bits.can_represent(signed_value) {
-            fits_uint64 = false
-          }
-          if types.list_fitting_integer_types(signed_value).is_empty() {
-            fits_any = false
-            mut tables.report(
-              inference_diagnostics.InferenceDiagnostic.LiteralFitsNoInteger(
-                origin: literal.origin,
-                number: own signed_value,
-              ),
-            )
-          }
-        }
-        if !fits_any {
-          types.Type.Hole
-        } else if unsigned_only && fits_uint64 {
-          types.make_primitive(language.Primitive.UInt64)
-        } else {
-          types.make_primitive(language.Primitive.Int64)
-        }
-      }
-      if !(target is Hole) {
-        let _ = validate_integer_literals(
-          bounds,
-          mut tables.diagnostics,
-          target,
-          literals,
-          signed_only,
-          origin: store.type_slots[index].meta.origin,
-        )
-        store.type_slots[index].meta.defaulted_literals = literals.copy()
-      }
-      store.type_slots[index].state = TypeVarState.Resolved(value: own target)
-      true
-    }
-    Float(literals) => {
-      let target = types.make_primitive(language.Primitive.Float64)
-      validate_float_literals(bounds, mut tables.diagnostics, target, literals)
-      store.type_slots[index].state = TypeVarState.Resolved(value: own target)
-      true
-    }
-    General | Resolved(_) => false
-  }
-}
-
-fn mark_numeric_sign_constraints(
-  store: mut TypeStore,
-  pending: List[TraitObligation],
-)
-  uses RunForever
-{
-  for obligation in pending {
-    let subj = mut store.resolve_type_shallow(obligation.subject)
-    if types.strip_wrappers(subj) is Variable(root) && root < store.type_slots.length() {
-      if names.is_well_known(well_known.Item.UnsignedInteger, obligation.bound.trait_definition) {
-        mut store.mark_unsigned_only(types.Type.Variable(root))
-      } else if names.is_well_known(well_known.Item.SignedInteger, obligation.bound.trait_definition) {
-        let _ = mut store.mark_signed_only(types.Type.Variable(root), in_specification: obligation.in_specification)
-      }
-    }
-  }
-}
-
-fn replace_type_var_in_trait(
-  target_root: UInt64,
-  replacement: types.Type,
-  bound: types.TraitReference,
-) -> types.TraitReference {
-  var replaced_args: List[types.Argument] = List.with_capacity(bound.trait_arguments.length())
-  for arg in bound.trait_arguments {
-    let updated = match arg {
-      Type(Variable(id)) if id == target_root => types.Argument.Type(value: replacement.copy())
-      other => other.copy()
-    }
-    mut replaced_args.push(own updated)
-  }
-  types.TraitReference(trait_definition: bound.trait_definition, trait_arguments: own replaced_args)
-}
-
-internal fn integer_candidates(signed_only: Bool, unsigned_only: Bool) -> List[types.Type] {
-  var list: List[types.Type] = []
-  if !unsigned_only {
-    mut list.push(types.make_primitive(language.Primitive.Int64))
-    mut list.push(types.make_primitive(language.Primitive.Int32))
-    mut list.push(types.make_primitive(language.Primitive.Int16))
-    mut list.push(types.make_primitive(language.Primitive.Int8))
-  }
-  if !signed_only {
-    mut list.push(types.make_primitive(language.Primitive.UInt64))
-    mut list.push(types.make_primitive(language.Primitive.UInt32))
-    mut list.push(types.make_primitive(language.Primitive.UInt16))
-    mut list.push(types.make_primitive(language.Primitive.UInt8))
-  }
-  own list
-}
-
-fn find_unique_integer_solution_for_obligations(
-  store: TypeStore,
-  table: interface.InterfaceTable,
-  bounds: interface.Bounds,
-  scope: interface.EvidenceScope,
-  inputs: mut interface.EvidenceInputs,
-  pending: List[TraitObligation],
-  root: UInt64,
-) -> Option[types.Type]
-  requires root < store.type_slots.length()
-  uses Panic, RunForever
-{
-  let Integer(literals, signed_only, unsigned_only, in_specification) = store.type_slots[root].state else {
-    return None
-  }
-  if in_specification {
-    return None
-  }
-  var relevant: List[types.TraitReference] = []
-  for obligation in pending {
-    let subj = types.strip_wrappers(zonk_type(store, table, bounds, obligation.subject))
-    if subj is Variable(subj_root) && subj_root == root {
-      let zonked = zonk_trait(store, table, bounds, obligation.bound)
-      let has_concrete_arg = zonked.trait_arguments.any(fn(arg) {
-        arg is Type(arg_ty) && !types.contains_unsolved(arg_ty)
+  for generic in generics {
+    if generic.kind is TypeGeneric(_) {
+      let param = generic.generic
+      let covered = fields.any(fn(field) {
+        !field.is_proof && types.type_exists(fn(candidate) { candidate is GenericParameter(p) && p == param }, field.type)
       })
-      if has_concrete_arg {
-        mut relevant.push(own zonked)
+      if !covered {
+        return false
       }
     }
   }
-  if relevant.is_empty() {
-    return None
-  }
-  var matched: Option[types.Type] = None
-  for candidate_type in integer_candidates(signed_only, unsigned_only) {
-    if types.find_integer_bits(candidate_type) is Some(bits) && !literals.all(fn(literal) {
-      bits.can_represent(if literal.is_negative { literal.value.negate() } else { literal.value.copy() })
-    }) {
-      continue
-    }
-    var candidate_inputs = interface.EvidenceInputs.default()
-    var satisfies_all = true
-    for bound in relevant {
-      let concrete_bound = replace_type_var_in_trait(root, candidate_type, bound)
-      if interface.find_evidence_in_scope(
-        scope,
-        evidence_inputs: mut candidate_inputs,
-        table,
-        bounds,
-        type_value: candidate_type,
-        wanted: concrete_bound,
-        checks_conditions: true,
-        excluded_impl: None,
-      ) is None {
-        mut inputs.include_lookups(candidate_inputs)
-        satisfies_all = false
-        break
-      }
-    }
-    if satisfies_all {
-      mut inputs.include(own candidate_inputs)
-      if matched is Some(_) {
-        return None
-      }
-      matched = Some(own candidate_type)
-    }
-  }
-  own matched
+  true
 }
 
-internal fn default_numeric_vars(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  bounds: interface.Bounds,
-  scope: interface.EvidenceScope,
-  tables: mut CheckTables,
-  pending: List[TraitObligation],
-  from_var: UInt64,
+fn is_bare_generic_variant(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  expression: syntax.Node[syntax.Expression],
 ) -> Bool
-  uses Panic, RunForever
+  uses Panic
 {
-  mark_numeric_sign_constraints(mut store, pending)
-  let output_roots = collect_output_roots(mut store, table, pending)
-  for obligation in pending {
-    let subj = types.strip_wrappers(mut store.resolve_type_shallow(obligation.subject))
-    if subj is Variable(root) && root < store.type_slots.length() && !output_roots.contains(root) {
-      if find_unique_integer_solution_for_obligations(store, table, bounds, scope, mut tables.evidence_inputs, pending, root) is Some(chosen) {
-        store.type_slots[root].state = TypeVarState.Resolved(value: own chosen)
-        return true
-      }
-      if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
-        return true
-      }
-    }
-    for arg in obligation.bound.trait_arguments {
-      if arg is Type(arg_ty) {
-        let resolved_arg = types.strip_wrappers(mut store.resolve_type_shallow(arg_ty))
-        if resolved_arg is Variable(root) && root < store.type_slots.length() && !output_roots.contains(root) {
-          if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
-            return true
-          }
-        }
-      }
-    }
-  }
-  for obligation in pending {
-    let subj = types.strip_wrappers(mut store.resolve_type_shallow(obligation.subject))
-    if subj is Variable(root) && root < store.type_slots.length() {
-      if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
-        return true
-      }
-    }
-  }
-  var changed = false
-  let count = store.type_slots.length()
-  var index = from_var
-  while index < count
-    invariant store.type_slots.length() == count
-    decreases count - index
-  {
-    if default_single_numeric_slot(mut store, bounds, mut tables, index) {
-      changed = true
-    }
-    index += 1
-  }
-  changed
+  find_generic_variant_info(program, resolved, expression).is_some()
 }
 
-internal fn settle_obligations(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  lookup: interface.LookupScope,
-  bounds: interface.Bounds,
-  tables: mut CheckTables,
-  queue: mut ObligationQueue,
-  report_failures: Bool,
-)
-  uses Panic, RunForever
-{
-  var reported: List[(types.Type, types.TraitReference)] = []
-  while true {
-    var progressed = false
-    var remaining: List[TraitObligation] = []
-    let current_batch = own queue.pending
-    queue.pending = []
-    for obligation in own current_batch {
-      match try_solve_obligation(mut store, table, lookup, bounds, mut tables, obligation) {
-        Solved(did_progress) => {
-          if did_progress {
-            progressed = true
-          }
-        }
-        Deferred(did_progress) => {
-          if did_progress {
-            progressed = true
-          }
-          mut remaining.push(own obligation)
-        }
-        Failed => if report_failures {
-          report_failed_obligation(mut store, table, lookup, bounds, mut tables, mut reported, obligation)
-        } else {
-          mut remaining.push(own obligation)
-        }
+fn signature_has_return_only_type_generic(signature: types.Signature) -> Bool {
+  for generic in signature.generics {
+    if !generic.is_output && generic.kind is TypeGeneric(_) {
+      let param = generic.generic
+      let in_receiver = match signature.receiver {
+        Some(rec) => types.type_exists(fn(candidate) { candidate is GenericParameter(p) && p == param }, rec.type)
+        None => false
       }
-    }
-    mut remaining.append(own queue.pending)
-    queue.pending = own remaining
-    if !progressed {
-      break
-    }
-  }
-  if report_failures {
-    let leftover = own queue.pending
-    queue.pending = []
-    for obligation in own leftover {
-      match try_solve_obligation(mut store, table, lookup, bounds, mut tables, obligation) {
-        Solved(_) => {}
-        Deferred(_) | Failed => {
-          let subject = zonk_type(store, table, bounds, obligation.subject)
-          if subject is Variable(_) {
-            if interface.find_trait_interface(table, obligation.bound.trait_definition) is Some(trait_iface) {
-              for generic, arg in trait_iface.trait_generics.zip(obligation.bound.trait_arguments) {
-                if generic.is_output && arg is Type(arg_ty) {
-                  mut store.suppress_unsolved_in_type(arg_ty)
-                }
-              }
-            }
-          } else if !(subject is Hole | Never) {
-            report_failed_obligation(mut store, table, lookup, bounds, mut tables, mut reported, obligation)
-          }
-        }
-      }
-    }
-  }
-}
-
-fn collect_output_roots(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  pending: List[TraitObligation],
-) -> Set[UInt64]
-  uses Panic, RunForever
-{
-  var output_roots: Set[UInt64] = Set.with_capacity(4)
-  for obligation in pending {
-    if interface.find_trait_interface(table, obligation.bound.trait_definition) is Some(trait_iface) {
-      for generic, arg in trait_iface.trait_generics.zip(obligation.bound.trait_arguments) {
-        if generic.is_output && arg is Type(arg_ty) {
-          let resolved_arg = types.strip_wrappers(mut store.resolve_type_shallow(arg_ty))
-          if resolved_arg is Variable(root) && root < store.type_slots.length() {
-            mut output_roots.insert(root)
-          }
-        }
-      }
-    }
-  }
-  own output_roots
-}
-
-fn default_numeric_inputs_for_outputs(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  bounds: interface.Bounds,
-  tables: mut CheckTables,
-  pending: List[TraitObligation],
-  target_root: UInt64,
-) -> Bool
-  uses Panic, RunForever
-{
-  mark_numeric_sign_constraints(mut store, pending)
-  let output_roots = collect_output_roots(mut store, table, pending)
-  for obligation in pending {
-    if obligation.in_specification {
-      continue
-    }
-    let Some(trait_iface) = interface.find_trait_interface(table, obligation.bound.trait_definition) else {
-      continue
-    }
-    var produces_target = false
-    for generic, arg in trait_iface.trait_generics.zip(obligation.bound.trait_arguments) {
-      if generic.is_output && arg is Type(arg_ty) {
-        let resolved_arg = types.strip_wrappers(mut store.resolve_type_shallow(arg_ty))
-        if resolved_arg is Variable(root) && root == target_root {
-          produces_target = true
-          break
-        }
-      }
-    }
-    if !produces_target {
-      continue
-    }
-    let subj = types.strip_wrappers(mut store.resolve_type_shallow(obligation.subject))
-    if subj is Variable(root) && root < store.type_slots.length() && !output_roots.contains(root) {
-      if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
+      let in_params = signature.parameters.any(fn(info) {
+        types.type_exists(fn(candidate) { candidate is GenericParameter(p) && p == param }, info.type)
+      })
+      if !in_receiver && !in_params {
         return true
-      }
-    }
-    for generic, arg in trait_iface.trait_generics.zip(obligation.bound.trait_arguments) {
-      if !generic.is_output && arg is Type(arg_ty) {
-        let resolved_arg = types.strip_wrappers(mut store.resolve_type_shallow(arg_ty))
-        if resolved_arg is Variable(root) && root < store.type_slots.length() && !output_roots.contains(root) {
-          if default_single_numeric_slot(mut store, bounds, mut tables, index: root) {
-            return true
-          }
-        }
       }
     }
   }
   false
 }
 
-fn settle_output_root(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  lookup: interface.LookupScope,
-  bounds: interface.Bounds,
-  tables: mut CheckTables,
-  queue: mut ObligationQueue,
-  target_root: UInt64,
-)
-  uses Panic, RunForever
-{
-  while default_numeric_inputs_for_outputs(
-    mut store,
-    table,
-    bounds,
-    mut tables,
-    pending: queue.pending,
-    target_root,
-  ) {
-    settle_obligations(mut store, table, lookup, bounds, mut tables, mut queue, report_failures: false)
-  }
-}
-
-internal fn resolve_type_for_member_lookup(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  lookup: interface.LookupScope,
-  bounds: interface.Bounds,
-  tables: mut CheckTables,
-  queue: mut ObligationQueue,
-  type_value: types.Type,
-) -> types.Type
-  uses Panic, RunForever
-{
-  let resolved = mut store.resolve_type_shallow(type_value)
-  if !(types.strip_wrappers(resolved) is Variable(_)) || queue.pending.is_empty() {
-    return own resolved
-  }
-  settle_obligations(mut store, table, lookup, bounds, mut tables, mut queue, report_failures: false)
-  let after_settle = mut store.resolve_type_shallow(type_value)
-  if types.strip_wrappers(after_settle) is Variable(root) {
-    settle_output_root(mut store, table, lookup, bounds, mut tables, mut queue, target_root: root)
-  }
-  mut store.resolve_type_shallow(type_value)
-}
-
-internal fn settle_statement(
-  store: mut TypeStore,
-  table: interface.InterfaceTable,
-  lookup: interface.LookupScope,
-  bounds: interface.Bounds,
-  tables: mut CheckTables,
-  queue: mut ObligationQueue,
-  bound_var: Option[UInt64],
-)
-  uses Panic, RunForever
-{
-  settle_obligations(mut store, table, lookup, bounds, mut tables, mut queue, report_failures: false)
-  if bound_var is Some(root) {
-    settle_output_root(mut store, table, lookup, bounds, mut tables, mut queue, target_root: root)
-  }
-}
-
-internal fn instantiate_trait_generics(
-  store: mut TypeStore,
-  queue: mut ObligationQueue,
-  trait_definition: names.DefinitionId,
-  self_type: types.Type,
-  generics: List[types.Generic],
-  explicit_arguments: Option[List[types.Argument]],
-  origin: source.NodeId,
-  in_specification: Bool,
-) -> List[types.Argument]
+fn is_return_determined_call(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  callee: syntax.Node[syntax.Expression],
+) -> Bool
   uses Panic
 {
-  let self_substitution = types.bind_argument(
-    types.make_self_parameter(trait_definition),
-    argument: types.Argument.Type(value: self_type.copy()),
-    substitution: types.Substitution.default(),
-  )
-  let (_, args) = instantiate_generics_with_base(
-    mut store,
-    mut queue,
-    base_substitution: self_substitution,
-    generics,
-    explicit_arguments,
-    origin,
-    of_type: None,
-    in_specification,
-  )
-  args
+  match callee.syntax {
+    ValueName(name) => match resolved.find_target(name) {
+      Some(Definition(definition, ..)) => match interface.find_signature(program.interface_table, definition) {
+        Some(sig) => signature_has_return_only_type_generic(sig)
+        None => false
+      }
+      _ => false
+    }
+    Member(base, name) | TypeMember(base, name) => match resolved.find_target(name) {
+      Some(Definition(definition, ..)) => match interface.find_signature(program.interface_table, definition) {
+        Some(sig) => signature_has_return_only_type_generic(sig)
+        None => false
+      }
+      _ => if base.syntax is Bracket(..) {
+        false
+      } else {
+        match resolve.find_head(resolved, base) {
+          Some(head) if head.target is Definition(kind: Type, definition: type_def) => {
+            match program.member_table.find_method(type_def, name.syntax.text) {
+              Some(method_id) => match interface.find_signature(program.interface_table, method_id) {
+                Some(sig) => signature_has_return_only_type_generic(sig)
+                None => false
+              }
+              None => match interface.find_type_interface(program.interface_table, type_def) {
+                Some(iface) => !iface.type_generics.is_empty()
+                None => false
+              }
+            }
+          }
+          Some(head) if head.target is Definition(kind: Trait, ..) => true
+          _ => false
+        }
+      }
+    }
+    _ => false
+  }
 }
 
-internal fn instantiate_generics(
-  store: mut TypeStore,
-  queue: mut ObligationQueue,
-  generics: List[types.Generic],
-  explicit_arguments: Option[List[types.Argument]],
-  origin: source.NodeId,
-  of_type: Option[types.Type],
-  in_specification: Bool,
-) -> (types.Substitution, List[types.Argument])
+fn is_bare_generic_callable(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  expression: syntax.Node[syntax.Expression],
+) -> Bool
   uses Panic
 {
-  instantiate_generics_with_base(
-    mut store,
-    mut queue,
-    base_substitution: types.Substitution.default(),
-    generics,
-    explicit_arguments,
-    origin,
-    of_type,
-    in_specification,
-  )
+  match expression.syntax {
+    ValueName(name) | Member(name, ..) => match resolved.find_target(name) {
+      Some(Definition(definition, ..)) => match interface.find_signature(program.interface_table, definition) {
+        Some(sig) => !sig.generics.is_empty()
+        None => false
+      }
+      _ => false
+    }
+    TypeName(name) | TypeMember(name, ..) => match resolved.find_target(name) {
+      Some(Variant(type_definition: sum_def, variant: variant_name)) => match interface.find_type_interface(program.interface_table, sum_def) {
+        Some(iface) if !iface.type_generics.is_empty() => match iface.shape {
+          Sum(variants) => variants.any(fn(variant) { variant.variant_name == variant_name && variant.fields.is_some() })
+          _ => false
+        }
+        _ => false
+      }
+      _ => false
+    }
+    _ => false
+  }
 }
 
-internal fn instantiate_generics_with_base(
-  store: mut TypeStore,
-  queue: mut ObligationQueue,
+internal fn classify_argument_tier(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  expression: syntax.Node[syntax.Expression],
+) -> ArgumentTier
+  uses Panic
+{
+  match expression.syntax {
+    Parenthesized(inner) | Mode(inner, ..) => classify_argument_tier(program, resolved, inner)
+    Lambda(..) => ArgumentTier.DeferredCallable
+    If(then_block, else_block: Some(else_b), ..) => {
+      let then_callable = match then_block.syntax.statements.last() {
+        Some(stmt) if stmt.syntax is Expression(tail) => classify_argument_tier(program, resolved, tail) is DeferredCallable
+        _ => false
+      }
+      let else_callable = match else_b.syntax.statements.last() {
+        Some(stmt) if stmt.syntax is Expression(tail) => classify_argument_tier(program, resolved, tail) is DeferredCallable
+        _ => false
+      }
+      if then_callable || else_callable { ArgumentTier.DeferredCallable } else { ArgumentTier.Concrete }
+    }
+    List(items) if items.is_empty() => ArgumentTier.DeferredValue
+    Map(entries) if entries.is_empty() => ArgumentTier.DeferredValue
+    Call(callee, arguments) if find_generic_variant_info(program, resolved, callee) is Some((generics, variant)) =>
+      if !variant_covers_all_type_generics(generics, variant)
+        || arguments.any(fn(arg) { is_deferred_branch_expression(program, resolved, arg.value) })
+      {
+        ArgumentTier.DeferredValue
+      } else {
+        ArgumentTier.Concrete
+      }
+    Call(callee, ..) if is_return_determined_call(program, resolved, callee) => ArgumentTier.DeferredValue
+    _ if is_untyped_numeric_syntax(expression) => ArgumentTier.DeferredValue
+    _ if is_bare_generic_callable(program, resolved, expression) => ArgumentTier.DeferredCallable
+    _ if is_bare_generic_variant(program, resolved, expression) => ArgumentTier.DeferredValue
+    _ => ArgumentTier.Concrete
+  }
+}
+
+fn is_deferred_arm_body(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  statement: syntax.Node[syntax.Statement],
+) -> Bool
+  uses Panic
+{
+  match statement.syntax {
+    Expression(expr) => is_deferred_branch_expression(program, resolved, expr)
+    _ => false
+  }
+}
+
+internal fn is_deferred_branch_expression(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  expression: syntax.Node[syntax.Expression],
+) -> Bool
+  uses Panic
+{
+  match expression.syntax {
+    Parenthesized(inner) | Mode(inner, ..) => is_deferred_branch_expression(program, resolved, inner)
+    Block(inner) => is_deferred_block(program, resolved, inner)
+    Provide(body, ..) => is_deferred_block(program, resolved, body)
+    List(items) if items.is_empty() => true
+    Map(entries) if entries.is_empty() => true
+    Tuple(items) => {
+      for item in items {
+        if is_deferred_branch_expression(program, resolved, item) {
+          return true
+        }
+      }
+      false
+    }
+    Call(callee, arguments) => match find_generic_variant_info(program, resolved, callee) {
+      Some((generics, variant)) => {
+        if !variant_covers_all_type_generics(generics, variant) {
+          return true
+        }
+        for arg in arguments {
+          if is_deferred_branch_expression(program, resolved, arg.value) {
+            return true
+          }
+        }
+        false
+      }
+      None => is_return_determined_call(program, resolved, callee)
+    }
+    If(then_block, else_block: Some(else_b), ..) =>
+      is_deferred_block(program, resolved, then_block) || is_deferred_block(program, resolved, else_b)
+    Match(arms, ..) => {
+      for arm in arms {
+        if is_deferred_arm_body(program, resolved, arm.syntax.body) {
+          return true
+        }
+      }
+      false
+    }
+    _ if is_untyped_numeric_syntax(expression) => true
+    _ if is_bare_generic_variant(program, resolved, expression) => true
+    _ => false
+  }
+}
+
+internal fn is_deferred_block(
+  program: ProgramView,
+  resolved: resolve.Resolved,
+  block: syntax.Node[syntax.Block],
+) -> Bool
+  uses Panic
+{
+  match block.syntax.statements.last() {
+    Some(stmt) if stmt.syntax is Expression(tail) => is_deferred_branch_expression(program, resolved, tail)
+    _ => false
+  }
+}
+
+type LocalHoleFolder(
+  generics: List[types.Generic],
+  substitution: types.Substitution,
+)
+
+fn find_local_generic_kind(
+  generics: List[types.Generic],
+  parameter: names.GenericParameter,
+) -> Option[types.GenericKind]
+{
+  for generic in generics {
+    if generic.generic == parameter {
+      return Some(generic.kind.copy())
+    }
+  }
+  None
+}
+
+impl types.TypeFolder for LocalHoleFolder {
+  fn replace_type(mut self, type_value: types.Type) -> Option[types.Type] {
+    match type_value {
+      GenericParameter(parameter) => match types.find_argument(parameter, self.substitution) {
+        Some(Type(bound)) => Some(bound.copy())
+        _ => if find_local_generic_kind(self.generics, parameter) is Some(_) {
+          Some(types.Type.Hole)
+        } else {
+          None
+        }
+      }
+      Array(count: ValueParameter(parameter), ..) =>
+        if find_local_generic_kind(self.generics, parameter) is Some(ValueGeneric)
+          && types.find_argument(parameter, self.substitution) is None
+        {
+          Some(types.Type.Hole)
+        } else {
+          None
+        }
+      _ => None
+    }
+  }
+
+  fn fold_value(mut self, value: types.Value) -> types.Value {
+    match value {
+      ValueParameter(parameter) => match types.find_argument(parameter, self.substitution) {
+        Some(Value(bound)) => bound.copy()
+        _ => value.copy()
+      }
+      _ => value.copy()
+    }
+  }
+
+  fn fold_capabilities(mut self, capabilities: own types.CapabilitySet) -> types.CapabilitySet {
+    var result: List[types.CapabilityUse] = []
+    for item in types.list_uses(capabilities) {
+      match item.base {
+        CapabilityParameter(parameter) => match types.find_argument(parameter, self.substitution) {
+          Some(Capability(bound)) => {
+            for bound_item in types.list_uses(bound) {
+              mut result.push(types.inherit_condition(bound_item, condition: item.condition))
+            }
+          }
+          _ => mut result.push(item.copy())
+        }
+        _ => mut result.push(item.copy())
+      }
+    }
+    types.make_capability_set_from_uses(result)
+  }
+}
+
+type UnboundLocalSearch(
+  generics: List[types.Generic],
+  substitution: types.Substitution,
+  has_unbound: Bool,
+)
+
+impl types.TypeVisitor for UnboundLocalSearch {
+  fn visits_capability_types(self) -> Bool {
+    true
+  }
+
+  fn visit_type(mut self, type_value: types.Type) -> types.Descent {
+    if self.has_unbound {
+      return types.Descent.SkipParts
+    }
+    if type_value is GenericParameter(parameter)
+      && find_local_generic_kind(self.generics, parameter) is Some(_)
+      && types.find_argument(parameter, self.substitution) is None
+    {
+      self.has_unbound = true
+      return types.Descent.SkipParts
+    }
+    types.Descent.VisitParts
+  }
+
+  fn visit_value(mut self, value: types.Value) {
+    if value is ValueParameter(parameter)
+      && find_local_generic_kind(self.generics, parameter) is Some(_)
+      && types.find_argument(parameter, self.substitution) is None
+    {
+      self.has_unbound = true
+    }
+  }
+
+  fn visit_capability(mut self, capability: types.Capability) {
+    if capability is CapabilityParameter(parameter)
+      && find_local_generic_kind(self.generics, parameter) is Some(_)
+      && types.find_argument(parameter, self.substitution) is None
+    {
+      self.has_unbound = true
+    }
+  }
+}
+
+internal type LocalSolver(
+  generics: List[types.Generic],
   base_substitution: types.Substitution,
+  substitution: types.Substitution,
+  capability_uses: Map[names.GenericParameter, types.CapabilitySet],
+  saw_hole_generics: Set[names.GenericParameter],
+  fixed_generics: Set[names.GenericParameter],
+  extra_bounds: List[(types.Type, types.TraitReference, ObligationKind)],
+)
+
+internal fn LocalSolver.create(
   generics: List[types.Generic],
+  base_substitution: types.Substitution,
   explicit_arguments: Option[List[types.Argument]],
-  origin: source.NodeId,
-  of_type: Option[types.Type],
-  in_specification: Bool,
-) -> (types.Substitution, List[types.Argument])
-  uses Panic
+) -> LocalSolver
 {
   var substitution = types.Substitution.default()
-  var arguments: List[types.Argument] = List.with_capacity(generics.length())
+  var saw_hole_generics: Set[names.GenericParameter] = Set.with_capacity(0)
+  var fixed_generics: Set[names.GenericParameter] = Set.with_capacity(0)
   var explicit_index: UInt64 = 0
-  for generic in generics {
-    let argument = if !generic.is_output
-      && explicit_arguments is Some(supplied)
-      && explicit_index < supplied.length()
-    {
-      let chosen = supplied[explicit_index].copy()
-      explicit_index += 1
-      own chosen
+  if explicit_arguments is Some(supplied) {
+    for generic in generics {
+      if !generic.is_output && explicit_index < supplied.length() {
+        let arg = supplied[explicit_index]
+        if arg is Type(ty) && types.contains_hole(ty) {
+          mut saw_hole_generics.insert(generic.generic)
+        } else {
+          substitution = types.bind_argument(generic.generic, arg, own substitution)
+          mut fixed_generics.insert(generic.generic)
+        }
+        explicit_index += 1
+      }
+    }
+  }
+  LocalSolver(
+    generics: generics.copy(),
+    base_substitution: base_substitution.copy(),
+    own substitution,
+    capability_uses: Map.with_capacity(0),
+    own saw_hole_generics,
+    own fixed_generics,
+    extra_bounds: [],
+  )
+}
+
+internal fn LocalSolver.full_substitution(self) -> types.Substitution {
+  types.combine_substitutions(self.substitution, right: self.base_substitution)
+}
+
+internal fn LocalSolver.mentions_unbound(self, type_value: types.Type) -> Bool {
+  var search = UnboundLocalSearch(
+    generics: self.generics.copy(),
+    substitution: self.full_substitution(),
+    has_unbound: false,
+  )
+  types.walk_type(mut search, type_value)
+  search.has_unbound
+}
+
+internal fn LocalSolver.substitute_with_holes(self, type_value: types.Type) -> types.Type {
+  var folder = LocalHoleFolder(
+    generics: self.generics.copy(),
+    substitution: self.full_substitution(),
+  )
+  types.fold_type(mut folder, type_value)
+}
+
+internal fn LocalSolver.substitute_trait_with_holes(self, trait_ref: types.TraitReference) -> types.TraitReference {
+  var folder = LocalHoleFolder(
+    generics: self.generics.copy(),
+    substitution: self.full_substitution(),
+  )
+  types.fold_trait_reference(mut folder, trait_ref)
+}
+
+internal fn LocalSolver.expected_for_parameter(self, param_type: types.Type) -> Option[types.Type] {
+  let substituted = self.substitute_with_holes(param_type)
+  if substituted is Hole {
+    None
+  } else {
+    Some(own substituted)
+  }
+}
+
+internal fn LocalSolver.parameter_infers_uses(self, param_type: types.Type) -> Bool {
+  match types.strip_view(param_type) {
+    Function(fn_type) => {
+      let full_sub = self.full_substitution()
+      types.list_uses(fn_type.uses).any(fn(item) {
+        item.base is CapabilityParameter(parameter)
+          && find_local_generic_kind(self.generics, parameter) is Some(CapabilityGeneric(_))
+          && types.find_argument(parameter, full_sub) is None
+      })
+    }
+    _ => false
+  }
+}
+
+fn replace_binding(
+  substitution: types.Substitution,
+  parameter: names.GenericParameter,
+  argument: types.Argument,
+) -> types.Substitution
+{
+  var rebuilt = types.Substitution.default()
+  var replaced = false
+  for entry in types.list_arguments(substitution) {
+    if entry.parameter == parameter {
+      rebuilt = types.bind_argument(parameter, argument, own rebuilt)
+      replaced = true
     } else {
-      match generic.kind {
-        TypeGeneric(_) => types.Argument.Type(
-          value: mut store.fresh_type_var(origin, local: None, in_specification, is_lambda_parameter: false),
-        )
-        ValueGeneric => types.Argument.Value(value: mut store.fresh_value_var())
-        CapabilityGeneric(_) => types.Argument.Capability(
-          value: types.make_capability_set([mut store.fresh_capability_var()]),
-        )
-      }
-    }
-    substitution = types.bind_argument(generic.generic, argument, own substitution)
-    mut arguments.push(own argument)
-  }
-  let combined = types.combine_substitutions(substitution, right: base_substitution)
-  for generic, argument in generics.zip(arguments) {
-    if generic.kind is TypeGeneric(declared_bounds) && argument is Type(subject_type) {
-      for bound in declared_bounds {
-        mut queue.push_bound(
-          origin,
-          subject: subject_type,
-          bound: types.substitute_trait(combined, bound),
-          of_type,
-          in_specification,
-        )
-      }
+      rebuilt = types.bind_argument(entry.parameter, entry.argument, own rebuilt)
     }
   }
-  (own substitution, own arguments)
+  if !replaced {
+    rebuilt = types.bind_argument(parameter, argument, own rebuilt)
+  }
+  rebuilt
+}
+
+fn LocalSolver.bind_type(mut self, parameter: names.GenericParameter, value: types.Type) {
+  if value is Hole || types.contains_hole(value) {
+    return
+  }
+  if types.find_argument(parameter, self.substitution) is None {
+    self.substitution = types.bind_argument(parameter, types.Argument.Type(value: value.copy()), own self.substitution)
+  }
+}
+
+fn LocalSolver.bind_value(mut self, parameter: names.GenericParameter, value: types.Value) {
+  if types.find_argument(parameter, self.substitution) is None {
+    self.substitution = types.bind_argument(parameter, types.Argument.Value(value: value.copy()), own self.substitution)
+  }
+}
+
+fn LocalSolver.add_capability_uses(mut self, parameter: names.GenericParameter, uses: types.CapabilitySet) {
+  match self.capability_uses.get(parameter).copy() {
+    Some(existing) => {
+      let merged = types.union_capabilities(own existing, right: uses)
+      mut self.capability_uses.insert(parameter, own merged)
+    }
+    None => mut self.capability_uses.insert(parameter, uses.copy())
+  }
+}
+
+fn LocalSolver.match_value(mut self, pattern: types.Value, actual: types.Value) {
+  if pattern is ValueParameter(parameter) && find_local_generic_kind(self.generics, parameter) is Some(ValueGeneric) {
+    mut self.bind_value(parameter, actual)
+  }
+}
+
+fn LocalSolver.match_capabilities(mut self, pattern: types.CapabilitySet, actual: types.CapabilitySet, bind_directly: Bool) {
+  let pattern_uses = types.list_uses(pattern)
+  if bind_directly && pattern_uses.length() == 1 && pattern_uses[0].base is CapabilityParameter(parameter)
+    && find_local_generic_kind(self.generics, parameter) is Some(CapabilityGeneric(_))
+  {
+    if types.find_argument(parameter, self.substitution) is None {
+      self.substitution = types.bind_argument(parameter, types.Argument.Capability(value: actual.copy()), own self.substitution)
+    }
+    return
+  }
+  for item in pattern_uses {
+    if item.base is CapabilityParameter(parameter)
+      && find_local_generic_kind(self.generics, parameter) is Some(CapabilityGeneric(_))
+    {
+      let remaining = types.make_capability_set_from_uses(
+        types.list_uses(actual).filter(fn(actual_item) {
+          !pattern_uses.any(fn(pat_item) {
+            !(pat_item.base is CapabilityParameter(_)) && pat_item.base == actual_item.base
+          })
+        }),
+      )
+      mut self.add_capability_uses(parameter, remaining)
+    }
+  }
+}
+
+fn LocalSolver.match_arguments(
+  mut self,
+  table: interface.InterfaceTable,
+  pattern_args: List[types.Argument],
+  actual_args: List[types.Argument],
+  from_expected_return: Bool,
+  in_specification: Bool,
+  from_bound: Bool,
+)
+  uses Panic, RunForever
+{
+  if pattern_args.length() != actual_args.length() {
+    return
+  }
+  for pat_arg, act_arg in pattern_args.zip(actual_args) {
+    match pat_arg, act_arg {
+      Type(pat_ty), Type(act_ty) =>
+        mut self.match_type(table, pattern: pat_ty, actual: act_ty, from_expected_return, in_specification)
+      Value(pat_val), Value(act_val) => mut self.match_value(pat_val, act_val)
+      Capability(pat_cap), Capability(act_cap) => mut self.match_capabilities(pat_cap, act_cap, bind_directly: from_bound)
+      _, _ => {}
+    }
+  }
+}
+
+fn is_local_output_generic(
+  generics: List[types.Generic],
+  parameter: names.GenericParameter,
+) -> Bool
+{
+  for generic in generics {
+    if generic.generic == parameter {
+      return generic.is_output
+    }
+  }
+  false
+}
+
+internal fn LocalSolver.match_type(
+  mut self,
+  table: interface.InterfaceTable,
+  pattern: types.Type,
+  actual: types.Type,
+  from_expected_return: Bool,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  if actual is Hole {
+    if !from_expected_return && pattern is GenericParameter(parameter) && find_local_generic_kind(self.generics, parameter) is Some(TypeGeneric(_)) {
+      mut self.saw_hole_generics.insert(parameter)
+    }
+    return
+  }
+  match pattern {
+    GenericParameter(parameter) if find_local_generic_kind(self.generics, parameter) is Some(TypeGeneric(_)) => {
+      if from_expected_return && is_local_output_generic(self.generics, parameter) {
+        return
+      }
+      if from_expected_return && in_specification && actual is Integer {
+        return
+      }
+      let was_unbound = types.find_argument(parameter, self.substitution) is None
+      mut self.bind_type(parameter, actual)
+      if from_expected_return && was_unbound && types.find_argument(parameter, self.substitution) is Some(_) {
+        mut self.fixed_generics.insert(parameter)
+      }
+      return
+    }
+    View(pat_inner) => {
+      let act_inner = types.strip_view(actual)
+      mut self.match_type(table, pattern: pat_inner, actual: act_inner, from_expected_return, in_specification)
+      return
+    }
+    _ => {}
+  }
+  if actual is View(act_inner) {
+    mut self.match_type(table, pattern, actual: act_inner, from_expected_return, in_specification)
+    return
+  }
+  if actual is Mut(act_inner) && !(pattern is Mut(_)) {
+    mut self.match_type(table, pattern, actual: act_inner, from_expected_return, in_specification)
+    return
+  }
+  match pattern, actual {
+    Mut(pat_inner), Mut(act_inner) =>
+      mut self.match_type(table, pattern: pat_inner, actual: act_inner, from_expected_return, in_specification)
+    Storage(pat_elem), Storage(act_elem) =>
+      mut self.match_type(table, pattern: pat_elem, actual: act_elem, from_expected_return, in_specification)
+    Shared(pat_elem), Shared(act_elem) =>
+      mut self.match_type(table, pattern: pat_elem, actual: act_elem, from_expected_return, in_specification)
+    Array(element: pat_elem, count: pat_count), Array(element: act_elem, count: act_count) => {
+      mut self.match_type(table, pattern: pat_elem, actual: act_elem, from_expected_return, in_specification)
+      mut self.match_value(pat_count, act_count)
+    }
+    Declared(definition: list_def, arguments: list_args), Array(element: act_elem, ..) if !from_expected_return && names.is_well_known(well_known.Item.List, list_def) && list_args.length() == 1 && list_args[0] is Type(pat_elem) => {
+      mut self.match_type(table, pattern: pat_elem, actual: act_elem, from_expected_return, in_specification)
+    }
+    AnonymousTuple(pat_elems), AnonymousTuple(act_elems) if pat_elems.length() == act_elems.length() => {
+      for pat_elem, act_elem in pat_elems.zip(act_elems) {
+        mut self.match_type(table, pattern: pat_elem, actual: act_elem, from_expected_return, in_specification)
+      }
+    }
+    Declared(definition: pat_def, arguments: pat_args), Declared(definition: act_def, arguments: act_args) if pat_def == act_def => {
+      mut self.match_arguments(table, pat_args, act_args, from_expected_return, in_specification, from_bound: false)
+    }
+    Declared(definition: pat_def, arguments: pat_args), VariantUnion(definition: act_def, arguments: act_args, ..) if pat_def == act_def => {
+      mut self.match_arguments(table, pat_args, act_args, from_expected_return, in_specification, from_bound: false)
+    }
+    VariantUnion(definition: pat_def, arguments: pat_args, ..), Declared(definition: act_def, arguments: act_args) if pat_def == act_def => {
+      mut self.match_arguments(table, pat_args, act_args, from_expected_return, in_specification, from_bound: false)
+    }
+    VariantUnion(definition: pat_def, arguments: pat_args, ..), VariantUnion(definition: act_def, arguments: act_args, ..) if pat_def == act_def => {
+      mut self.match_arguments(table, pat_args, act_args, from_expected_return, in_specification, from_bound: false)
+    }
+    Declared(definition: pat_def, arguments: pat_args), Declared(..) => {
+      if interface.find_refinement(table, actual) is Some(refinement) && refinement.parent == pat_def {
+        if actual is Declared(arguments: act_args, ..) {
+          mut self.match_arguments(table, pat_args, act_args, from_expected_return, in_specification, from_bound: false)
+          return
+        }
+      }
+      var current: types.Type = actual.copy()
+      while interface.refinement_base(table, current) is Some(base) {
+        if base is Declared(definition: base_def, arguments: base_args) && base_def == pat_def {
+          mut self.match_arguments(table, pat_args, base_args, from_expected_return, in_specification, from_bound: false)
+          return
+        }
+        current = own base
+      }
+    }
+    Function(pat_fn), Function(act_fn) if pat_fn.parameters.length() == act_fn.parameters.length() => {
+      for pat_param, act_param in pat_fn.parameters.zip(act_fn.parameters) {
+        mut self.match_type(table, pattern: pat_param.type, actual: act_param.type, from_expected_return, in_specification)
+      }
+      mut self.match_type(table, pattern: pat_fn.return_type, actual: act_fn.return_type, from_expected_return, in_specification)
+      if !from_expected_return {
+        mut self.match_capabilities(pat_fn.uses, act_fn.uses, bind_directly: false)
+      }
+    }
+    _, _ => {}
+  }
+}
+
+internal fn LocalSolver.try_promote_view(
+  mut self,
+  program: ProgramView,
+  env: elaborator.Scope,
+  evidence_inputs: mut interface.EvidenceInputs,
+  origin: source.NodeId,
+  pattern: types.Type,
+  actual: types.Type,
+  is_borrowed_place: Bool,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  if in_specification || actual is Mut(_) | Hole | Never || types.contains_hole(actual) {
+    return
+  }
+  let GenericParameter(parameter) = pattern else {
+    return
+  }
+  let Some(TypeGeneric(declared_bounds)) = find_local_generic_kind(self.generics, parameter) else {
+    return
+  }
+  if self.fixed_generics.contains(parameter) {
+    return
+  }
+  let candidate_view: Option[types.Type] = if actual is View(_) {
+    Some(actual.copy())
+  } else if is_borrowed_place && interface.is_header(program.interface_table, actual) {
+    Some(interface.normalize_view(program.interface_table, env.bounds, actual))
+  } else {
+    None
+  }
+  let Some(viewed_actual) = own candidate_view else {
+    return
+  }
+  let should_promote = match types.find_argument(parameter, self.substitution) {
+    None => true
+    Some(Type(prev_ty)) if !(prev_ty is View(_)) =>
+      types_match(program.interface_table, env.bounds, origin, expected: prev_ty, actual: types.strip_view(viewed_actual))
+    _ => false
+  }
+  if !should_promote {
+    return
+  }
+  var view_ok = true
+  for bound in declared_bounds {
+    let substituted_bound = self.substitute_trait_with_holes(bound)
+    let has_open = substituted_bound.trait_arguments.any(fn(arg) {
+      arg is Type(arg_ty) && types.contains_hole(arg_ty)
+    })
+    if !has_open {
+      if !(scoped_solution(
+        program,
+        env,
+        mut evidence_inputs,
+        type_value: viewed_actual,
+        wanted: substituted_bound,
+        checks_conditions: true,
+      ) is Some(Evidence(_) | BuiltIn)) {
+        view_ok = false
+        break
+      }
+    }
+  }
+  if view_ok {
+    self.substitution = replace_binding(self.substitution, parameter, types.Argument.Type(value: own viewed_actual))
+  }
+}
+
+fn solve_bound_arguments(
+  solver: mut LocalSolver,
+  program: ProgramView,
+  env: elaborator.Scope,
+  evidence_inputs: mut interface.EvidenceInputs,
+  subject: types.Type,
+  bound: types.TraitReference,
+  in_specification: Bool,
+) -> Bool
+  uses Panic, RunForever
+{
+  if subject is Hole | Never || solver.mentions_unbound(subject) {
+    return false
+  }
+  let Some(trait_interface) = interface.find_trait_interface(program.interface_table, bound.trait_definition) else {
+    return false
+  }
+  if bound.trait_arguments.length() != trait_interface.trait_generics.length() {
+    return false
+  }
+  var has_unbound_arg = false
+  var has_unbound_input = false
+  var open_args: List[types.Argument] = List.with_capacity(bound.trait_arguments.length())
+  let full_sub = solver.full_substitution()
+  for trait_generic, arg in trait_interface.trait_generics.zip(bound.trait_arguments) {
+    let arg_has_unbound = match arg {
+      Type(arg_ty) => solver.mentions_unbound(arg_ty)
+      Value(ValueParameter(param)) =>
+        find_local_generic_kind(solver.generics, param) is Some(_) && types.find_argument(param, full_sub) is None
+      Capability(caps) => types.list_uses(caps).any(fn(item) {
+        item.base is CapabilityParameter(param)
+          && find_local_generic_kind(solver.generics, param) is Some(_)
+          && types.find_argument(param, full_sub) is None
+      })
+      _ => false
+    }
+    if arg_has_unbound {
+      has_unbound_arg = true
+      if !trait_generic.is_output {
+        has_unbound_input = true
+      }
+      mut open_args.push(types.Argument.Type(value: types.Type.Hole))
+    } else {
+      mut open_args.push(types.substitute_argument(full_sub, arg))
+    }
+  }
+  if !has_unbound_arg {
+    return false
+  }
+  let open_wanted = types.make_trait_reference(bound.trait_definition, own open_args)
+  let normalized_subject = interface.normalize(program.interface_table, env.bounds, subject)
+  if has_unbound_input {
+    let matching_bounds = interface.list_matching_bounds(program.interface_table, env.bounds, type_value: normalized_subject, wanted: open_wanted)
+    if !matching_bounds.is_empty() && matching_bounds.all(fn(candidate) { candidate == matching_bounds[0] }) {
+      let resolved = matching_bounds[0]
+      let before = types.list_arguments(solver.substitution).length()
+      mut solver.match_arguments(program.interface_table, bound.trait_arguments, resolved.trait_arguments, from_expected_return: false, in_specification, from_bound: true)
+      return types.list_arguments(solver.substitution).length() > before
+    }
+    let matching_impls = interface.list_matching_impls(
+      program.interface_table,
+      types.strip_view(normalized_subject),
+      open_wanted,
+      visible_packages: Some(env.lookup.visible_packages),
+      trait_generics: trait_interface.trait_generics,
+    )
+    if matching_impls.length() == 1 {
+      let candidate = matching_impls[0]
+      let impl_iface = interface.read_impl_interface(program.interface_table, candidate.impl_definition)
+      let resolved = types.substitute_trait(candidate.substitution, impl_iface.trait)
+      let before = types.list_arguments(solver.substitution).length()
+      mut solver.match_arguments(program.interface_table, bound.trait_arguments, resolved.trait_arguments, from_expected_return: false, in_specification, from_bound: true)
+      return types.list_arguments(solver.substitution).length() > before
+    }
+    return false
+  }
+  let Some(Evidence(evidence)) = scoped_solution(
+    program,
+    env,
+    mut evidence_inputs,
+    type_value: normalized_subject,
+    wanted: open_wanted,
+    checks_conditions: false,
+  ) else {
+    return false
+  }
+  let resolved = interface.resolve_trait_from_evidence(
+    program.interface_table,
+    env.bounds,
+    normalized_subject,
+    open_wanted,
+    evidence,
+  )
+  let before = types.list_arguments(solver.substitution).length()
+  mut solver.match_arguments(program.interface_table, bound.trait_arguments, resolved.trait_arguments, from_expected_return: false, in_specification, from_bound: true)
+  types.list_arguments(solver.substitution).length() > before
+}
+
+internal fn LocalSolver.solve_bounds(
+  mut self,
+  program: ProgramView,
+  env: elaborator.Scope,
+  evidence_inputs: mut interface.EvidenceInputs,
+  in_specification: Bool,
+)
+  uses Panic, RunForever
+{
+  let max_rounds = self.generics.length() + 1
+  let generics = self.generics.copy()
+  let extra_bounds = self.extra_bounds.copy()
+  for _ in 0..max_rounds {
+    var progressed = false
+    for generic in generics {
+      if generic.kind is TypeGeneric(declared_bounds) {
+        let full_sub = self.full_substitution()
+        let subject_opt = match types.find_argument(generic.generic, full_sub) {
+          Some(Type(subject)) => Some(subject.copy())
+          _ => None
+        }
+        if own subject_opt is Some(subject) {
+          for bound in declared_bounds {
+            if solve_bound_arguments(mut self, program, env, mut evidence_inputs, subject, bound, in_specification) {
+              progressed = true
+            }
+          }
+        }
+      }
+    }
+    for (subject_pattern, bound, _) in extra_bounds {
+      let subject = self.substitute_with_holes(subject_pattern)
+      if !types.contains_hole(subject) {
+        if solve_bound_arguments(mut self, program, env, mut evidence_inputs, subject, bound, in_specification) {
+          progressed = true
+        }
+      }
+    }
+    if !progressed {
+      break
+    }
+  }
+}
+
+internal fn LocalSolver.finalize(
+  mut self,
+  program: ProgramView,
+  env: elaborator.Scope,
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  of_type: Option[types.Type],
+  report_undetermined: Bool,
+  in_specification: Bool,
+) -> (types.Substitution, List[types.Argument], Bool)
+  uses Panic, RunForever
+{
+  mut self.solve_bounds(program, env, mut tables.evidence_inputs, in_specification)
+  var inst_args: List[types.Argument] = List.with_capacity(self.generics.length())
+  var unbound_outputs: List[names.GenericParameter] = []
+  var unbound_inputs: List[names.GenericParameter] = []
+  for generic in self.generics {
+    match types.find_argument(generic.generic, self.substitution) {
+      Some(bound) => mut inst_args.push(bound.copy())
+      None => match generic.kind {
+        CapabilityGeneric(_) => {
+          let chosen = match self.capability_uses.get(generic.generic).copy() {
+            Some(uses) => own uses
+            None => types.no_capabilities()
+          }
+          self.substitution = types.bind_argument(generic.generic, types.Argument.Capability(value: chosen.copy()), own self.substitution)
+          mut inst_args.push(types.Argument.Capability(value: own chosen))
+        }
+        TypeGeneric(_) => {
+          if !self.saw_hole_generics.contains(generic.generic) {
+            if generic.is_output {
+              mut unbound_outputs.push(generic.generic)
+            } else {
+              mut unbound_inputs.push(generic.generic)
+            }
+          }
+          self.substitution = types.bind_argument(generic.generic, types.Argument.Type(value: types.Type.Hole), own self.substitution)
+          mut inst_args.push(types.Argument.Type(value: types.Type.Hole))
+        }
+        ValueGeneric => {
+          mut unbound_inputs.push(generic.generic)
+          let fallback = types.Value.ValueParameter(parameter: generic.generic)
+          self.substitution = types.bind_argument(generic.generic, types.Argument.Value(value: fallback.copy()), own self.substitution)
+          mut inst_args.push(types.Argument.Value(value: own fallback))
+        }
+      }
+    }
+  }
+  let full_sub = self.full_substitution()
+  var bounds_ok = check_instantiation_bounds(program, env, mut tables, origin, self.generics, full_sub, of_type)
+  for (subject_pattern, bound, bound_kind) in self.extra_bounds {
+    let subject = types.substitute(full_sub, subject_pattern)
+    if !check_trait_bound(
+      program,
+      env,
+      mut tables,
+      origin,
+      subject,
+      bound: types.substitute_trait(full_sub, bound),
+      kind: bound_kind.copy(),
+    ) {
+      bounds_ok = false
+    }
+  }
+  let missing = !unbound_inputs.is_empty() || (!unbound_outputs.is_empty() && bounds_ok)
+  if missing && report_undetermined {
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.TypesUndetermined(origin))
+  }
+  (own full_sub, own inst_args, missing)
 }
 
 internal fn resolve_evidence_for_call(
@@ -1019,7 +1300,7 @@ internal fn resolve_evidence_for_call(
 ) -> types.Evidence
   uses Panic, RunForever
 {
-  if self_type is Hole | Never | Variable(_) {
+  if self_type is Hole | Never {
     return types.Evidence.Bound
   }
   match interface.find_evidence_in_scope(

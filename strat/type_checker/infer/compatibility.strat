@@ -1,0 +1,310 @@
+use standard.math
+use standard_library.well_known
+use support.language
+use support.number_literal
+use support.source
+use type_checker.inference_diagnostics
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+internal type UnifyContext =
+  | Standard
+  | BinaryOperand
+  | LoopAnnotation
+  | LambdaParam
+
+internal fn find_integer_bounds(
+  bounds: interface.Bounds,
+  type_value: types.Type,
+) -> Option[(types.IntegerRange, Bool, Bool)]
+{
+  match type_value {
+    Integer => None
+    Primitive(primitive) => match types.find_primitive_integer_bits(primitive) {
+      Some(bits) => Some((types.IntegerRange(low: bits.minimum(), high: bits.maximum()), bits.is_signed, !bits.is_signed))
+      None => None
+    }
+    GenericParameter(parameter) => match types.find_bound_integer_implementors(bounds.list(parameter)) {
+      Some(implementors) if !implementors.is_empty() => {
+        var low = types.int64_bits.minimum()
+        var high = types.uint64_bits.maximum()
+        var all_signed = true
+        var all_unsigned = true
+        for builtin in implementors {
+          if builtin.find_primitive() is Some(primitive) && types.find_primitive_integer_bits(primitive) is Some(bits) {
+            low = (own low).max(bits.minimum())
+            high = (own high).min(bits.maximum())
+            if bits.is_signed {
+              all_unsigned = false
+            } else {
+              all_signed = false
+            }
+          }
+        }
+        Some((types.IntegerRange(own low, own high), all_signed, all_unsigned))
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+internal fn is_integer_or_bounded_integer(bounds: interface.Bounds, type_value: types.Type) -> Bool {
+  type_value is Integer || types.is_integer_type(type_value) || find_integer_bounds(bounds, type_value) is Some(_)
+}
+
+internal fn is_float_or_bounded_float(bounds: interface.Bounds, type_value: types.Type) -> Bool {
+  if types.is_float_type(type_value) {
+    return true
+  }
+  match type_value {
+    GenericParameter(parameter) =>
+      bounds.list(parameter).any(fn(bound) { names.is_well_known(well_known.Item.FloatingPoint, bound.trait_definition) })
+    _ => false
+  }
+}
+
+internal fn is_numeric_or_bounded_numeric(bounds: interface.Bounds, type_value: types.Type) -> Bool {
+  is_integer_or_bounded_integer(bounds, type_value) || is_float_or_bounded_float(bounds, type_value)
+}
+
+internal fn validate_integer_literal(
+  bounds: interface.Bounds,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  value: math.BigInteger,
+  is_negative: Bool,
+  target: types.Type,
+) -> Bool
+{
+  if target is Integer | Hole | Never {
+    return true
+  }
+  let Some((range, all_signed, all_unsigned)) = find_integer_bounds(bounds, target) else {
+    return true
+  }
+  if is_negative && !all_signed {
+    mut diagnostics.push(
+      inference_diagnostics.InferenceDiagnostic.NegatedUnsigned(
+        origin,
+        excluded: target.copy(),
+        is_unsigned: all_unsigned,
+      ),
+    )
+    return false
+  }
+  let signed_value = if is_negative { value.negate() } else { value.copy() }
+  if signed_value < range.low || signed_value > range.high {
+    mut diagnostics.push(
+      inference_diagnostics.InferenceDiagnostic.LiteralDoesNotFit(
+        origin,
+        number: own signed_value,
+        excluded: target.copy(),
+        low: range.low.copy(),
+        high: range.high.copy(),
+      ),
+    )
+    return false
+  }
+  true
+}
+
+internal fn validate_float_literal(
+  bounds: interface.Bounds,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  written: String,
+  target: types.Type,
+)
+  uses Panic
+{
+  let check_float32 = target is Primitive(Float32) || match target {
+    GenericParameter(parameter) =>
+      bounds.list(parameter).any(fn(bound) { names.is_well_known(well_known.Item.FloatingPoint, bound.trait_definition) })
+    _ => false
+  }
+  let check_float64 = target is Primitive(Float64)
+  if !check_float32 && !check_float64 {
+    return
+  }
+  let overflows = if check_float32 {
+    number_literal.float32_value(written).is_infinite()
+  } else {
+    number_literal.float64_value(written).is_infinite()
+  }
+  if overflows {
+    mut diagnostics.push(
+      inference_diagnostics.InferenceDiagnostic.FloatTooLarge(
+        origin,
+        target: target.copy(),
+      ),
+    )
+  }
+}
+
+internal fn report_mismatch(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  context: UnifyContext,
+  expected: types.Type,
+  actual: types.Type,
+)
+  uses Panic, RunForever
+{
+  let mismatch = match context {
+    LoopAnnotation => inference_diagnostics.Mismatch.LoopElement(element: actual.copy(), annotated: expected.copy())
+    LambdaParam => inference_diagnostics.Mismatch.LambdaParameterType(passed: expected.copy(), annotated: actual.copy())
+    BinaryOperand if types.is_integer_type(expected) && types.is_integer_type(actual) && expected != actual =>
+      inference_diagnostics.Mismatch.MismatchedIntegers(left: expected.copy(), right: actual.copy())
+    Standard | BinaryOperand => {
+      let holds_view = !types.contains_hole(actual) && !types.contains_hole(expected)
+        && interface.is_view(table, bounds, actual) && !interface.is_view(table, bounds, expected)
+      inference_diagnostics.Mismatch.Expected(expected: expected.copy(), actual: actual.copy(), holds_view)
+    }
+  }
+  mut diagnostics.push(inference_diagnostics.InferenceDiagnostic.Mismatch(origin, own mismatch))
+}
+
+internal fn check_capabilities_equal(
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  expected: types.CapabilitySet,
+  actual: types.CapabilitySet,
+) -> Bool
+{
+  if expected == actual {
+    return true
+  }
+  mut diagnostics.push(
+    inference_diagnostics.InferenceDiagnostic.CapabilityMismatch(
+      origin,
+      left: expected.copy(),
+      right: actual.copy(),
+    ),
+  )
+  false
+}
+
+fn arguments_compatible(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  origin: source.NodeId,
+  expected: List[types.Argument],
+  actual: List[types.Argument],
+) -> Bool
+  uses Panic, RunForever
+{
+  if expected.length() != actual.length() {
+    return false
+  }
+  for left_arg, right_arg in expected.zip(actual) {
+    let ok = match left_arg, right_arg {
+      Type(left_type), Type(right_type) => types_match(table, bounds, origin, expected: left_type, actual: right_type)
+      Value(left_val), Value(right_val) => left_val == right_val
+      Capability(left_cap), Capability(right_cap) => left_cap == right_cap
+      _, _ => false
+    }
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+internal fn types_match(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  origin: source.NodeId,
+  expected: types.Type,
+  actual: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let _ = origin
+  if expected == actual || expected is Hole | Never || actual is Hole | Never {
+    return true
+  }
+  let left = interface.normalize(table, bounds, expected)
+  let right = interface.normalize(table, bounds, actual)
+  if left == right {
+    return true
+  }
+  match left, right {
+    View(l), View(r) => types_match(table, bounds, origin, expected: l, actual: r)
+    Mut(l), Mut(r) => types_match(table, bounds, origin, expected: l, actual: r)
+    Storage(l), Storage(r) => types_match(table, bounds, origin, expected: l, actual: r)
+    Shared(l), Shared(r) => types_match(table, bounds, origin, expected: l, actual: r)
+    Array(element: l_elem, count: l_count), Array(element: r_elem, count: r_count) =>
+      l_count == r_count && types_match(table, bounds, origin, expected: l_elem, actual: r_elem)
+    AnonymousTuple(l_elems), AnonymousTuple(r_elems) if l_elems.length() == r_elems.length() => {
+      for l_elem, r_elem in l_elems.zip(r_elems) {
+        if !types_match(table, bounds, origin, expected: l_elem, actual: r_elem) {
+          return false
+        }
+      }
+      true
+    }
+    Declared(definition: l_def, arguments: l_args), Declared(definition: r_def, arguments: r_args) if l_def == r_def =>
+      arguments_compatible(table, bounds, origin, l_args, r_args)
+    VariantUnion(definition: l_def, arguments: l_args, variants: l_vars), VariantUnion(definition: r_def, arguments: r_args, variants: r_vars) if l_def == r_def && l_vars == r_vars =>
+      arguments_compatible(table, bounds, origin, l_args, r_args)
+    Function(l_fn), Function(r_fn) if l_fn.parameters.length() == r_fn.parameters.length() => {
+      for l_param, r_param in l_fn.parameters.zip(r_fn.parameters) {
+        if l_param.mode != r_param.mode || !types_match(table, bounds, origin, expected: l_param.type, actual: r_param.type) {
+          return false
+        }
+      }
+      types_match(table, bounds, origin, expected: l_fn.return_type, actual: r_fn.return_type)
+        && l_fn.uses == r_fn.uses
+        && l_fn.costs == r_fn.costs
+        && types.modifies_imply(provided: r_fn.modifies, required: l_fn.modifies)
+        && types.views_imply(provided: r_fn.views, required: l_fn.views)
+    }
+    _, _ => {
+      if left is View(l_inner) && !(right is View(_)) && !types.contains_hole(right) && interface.is_plain(table, bounds, right) {
+        return types_match(table, bounds, origin, expected: l_inner, actual: right)
+      }
+      if right is View(r_inner) && !(left is View(_)) && !types.contains_hole(left) && interface.is_plain(table, bounds, left) {
+        return types_match(table, bounds, origin, expected: left, actual: r_inner)
+      }
+      false
+    }
+  }
+}
+
+internal fn check_types_equal(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
+  origin: source.NodeId,
+  context: UnifyContext,
+  expected: types.Type,
+  actual: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  if types_match(table, bounds, origin, expected, actual) {
+    return true
+  }
+  if expected is Function(l_fn) && actual is Function(r_fn) && l_fn.parameters.length() == r_fn.parameters.length() {
+    var sig_ok = true
+    for l_param, r_param in l_fn.parameters.zip(r_fn.parameters) {
+      if l_param.mode != r_param.mode || !types_match(table, bounds, origin, expected: l_param.type, actual: r_param.type) {
+        sig_ok = false
+        break
+      }
+    }
+    if sig_ok
+      && types_match(table, bounds, origin, expected: l_fn.return_type, actual: r_fn.return_type)
+      && l_fn.uses != r_fn.uses
+    {
+      let _ = check_capabilities_equal(mut diagnostics, origin, expected: l_fn.uses, actual: r_fn.uses)
+      return false
+    }
+  }
+  report_mismatch(table, bounds, mut diagnostics, origin, context, expected, actual)
+  false
+}
