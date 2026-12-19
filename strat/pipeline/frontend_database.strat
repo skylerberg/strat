@@ -298,64 +298,24 @@ type ModuleFile(
   items: List[names.DeclaredItem],
 )
 
-type StoredSyntax(file: syntax.File, positions: syntax.FilePositions)
-
-fn read_syntax(
-  blob: List[UInt8],
-  file_path: path.FilePath,
-  file_source: own source.Source,
-) -> Result[resolve.ParsedFile, sqlite.Error] {
-  match binary.decode[StoredSyntax](blob) {
-    Ok(tree) => Ok(resolve.ParsedFile(
+fn reparse(file_path: path.FilePath, file_source: own source.Source) -> Result[resolve.ParsedFile, sqlite.Error]
+  uses Panic
+{
+  match parser.parse_source(own file_source) {
+    Parsed(source: text, file: syntax_file, positions) => Ok(resolve.ParsedFile(
       file_path: file_path.copy(),
-      own file_source,
-      syntax_file: own tree.file,
-      positions: own tree.positions,
+      file_source: own text,
+      own syntax_file,
+      own positions,
     ))
-    Err(error) => Err(database.corrupt_row_error("Cannot decode syntax: ${error}"))
+    Rejected(..) => Err(database.corrupt_row_error("Cannot parse previously accepted file ${file_path}"))
   }
 }
 
-fn restore_files(
-  store: mut database.Store,
-  package_id: UInt64,
-  modules: List[project.ModuleSources],
-  file_ids: List[names.FileId],
-  module_inputs: mut List[ModuleInput],
-  written: mut Map[names.FileId, List[UInt8]],
-) -> Result[Unit, sqlite.Error]
-  uses RunForever
+fn ModuleFile.reparse_source(mut self, file: project.PackageFile) -> Result[Unit, sqlite.Error]
+  uses Panic
 {
-  if file_ids.is_empty() { return Ok(Unit) }
-  var requested: Set[names.FileId] = Set.with_capacity(file_ids.length())
-  for file_id in file_ids {
-    mut requested.insert(file_id)
-  }
-  var blobs = mut store.read_file_syntax([package_id], file_ids)?
-  for module_index, module in modules.enumerate() {
-    let Some(module_input) = mut module_inputs.get_mut(module_index) else {
-      return Err(database.corrupt_row_error("Missing module input for ${module.module_path}"))
-    }
-    for file_index, package_file in module.files.enumerate() {
-      let file_id = names.make_file_id(package_file.file)
-      if !requested.contains(file_id) {
-        continue
-      }
-      mut requested.remove(file_id)
-      let Some(blob) = mut blobs.take(file_id) else {
-        return Err(database.corrupt_row_error("Missing file syntax for ${package_file.file}"))
-      }
-      let Some(file) = mut module_input.files.get_mut(file_index) else {
-        return Err(database.corrupt_row_error("Missing module file for ${package_file.file}"))
-      }
-      let file_source = source.Source.decode(package_file.path, package_file.bytes)
-      file.parsed = Some(read_syntax(blob, package_file.file, own file_source)?)
-      mut written.insert(file_id, value: own blob)
-    }
-  }
-  if !requested.is_empty() {
-    return Err(database.corrupt_row_error("Missing source file for requested syntax"))
-  }
+  self.parsed = Some(reparse(file.file, source.Source.decode(file.path, file.bytes))?)
   Ok(Unit)
 }
 
@@ -417,11 +377,10 @@ fn hash_definition(
 fn build_package_file_inputs(
   package_file_entries: List[ProjectFileEntry],
   files: own Map[names.FileId, FileIndex],
-  syntax_blobs: mut Map[names.FileId, List[UInt8]],
   package_impls: List[names.ProviderRegistration],
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
-) -> Result[List[database.FileInput], sqlite.Error]
+) -> List[database.FileInput]
   uses Panic
 {
   var remaining = own files
@@ -460,9 +419,6 @@ fn build_package_file_inputs(
         ),
       )
     }
-    let Some(blob) = mut syntax_blobs.take(entry.file_id) else {
-      return Err(database.corrupt_row_error("Missing syntax for ${entry.canonical_path}"))
-    }
     mut file_inputs.push(
       database.FileInput(
         file_id: entry.file_id,
@@ -470,13 +426,12 @@ fn build_package_file_inputs(
         path: entry.canonical_path.copy(),
         source_hash: entry.source_hash.copy(),
         source: program_file.file_source.text.copy(),
-        syntax: own blob,
         file_index: binary.encode(file),
         declarations: own declaration_inputs,
       ),
     )
   }
-  Ok(own file_inputs)
+  own file_inputs
 }
 
 fn load_positions_for_definitions(
@@ -596,13 +551,12 @@ fn attach_syntax_for_definitions(
     modules: imported_modules,
   )?
   load_file_sources_for_files(mut store, session, mut file_table, file_ids: file_ids)?
-  let syntax_blobs = mut store.read_file_syntax(session.active_package_ids, file_ids)?
   for file_id in file_ids {
-    let Some(blob) = syntax_blobs.get(file_id) else {
-      return Err(database.corrupt_row_error("Missing file syntax for ${file_id}"))
-    }
     let file = file_table.read_file(file_id)
-    let parsed = read_syntax(blob, file.file_path, file.file_source.copy())?
+    if !file.has_source_text {
+      return Err(database.corrupt_row_error("Missing source for ${file.file_path}"))
+    }
+    let parsed = reparse(file.file_path, file.file_source.copy())?
     mut file_table.attach_syntax(
       declaration_table, file_id, own parsed.syntax_file.definitions, own parsed.positions.definitions,
     )
@@ -838,7 +792,6 @@ fn prepare_and_sync_frontend(
       mut by_file.insert(row.file_id, value: own index)
     }
     var module_inputs: List[ModuleInput] = List.with_capacity(modules.length())
-    var syntax_blobs: Map[names.FileId, List[UInt8]] = Map.with_capacity(sources.length())
     stored_files_count += unchanged.length()
     for module in modules {
       var module_file_ids: List[names.FileId] = List.with_capacity(module.files.length())
@@ -869,13 +822,11 @@ fn prepare_and_sync_frontend(
           parsed_files_count += 1
           match parser.parse_source(own file_source) {
             Parsed(source: parsed_text, file: syntax_file, positions: source_positions) => {
-              let tree = StoredSyntax(file: own syntax_file, positions: own source_positions)
-              mut syntax_blobs.insert(file_id, value: binary.encode(tree))
               let parsed = resolve.ParsedFile(
                 file_path: package_file.file.copy(),
                 file_source: own parsed_text,
-                syntax_file: own tree.file,
-                positions: own tree.positions,
+                own syntax_file,
+                positions: own source_positions,
               )
               namespace.imports = resolve.list_imports(visible_packages, parsed)
               for entry in resolve.list_entries(parsed.syntax_file) {
@@ -948,43 +899,32 @@ fn prepare_and_sync_frontend(
       }
     }
 
-    var affected: Set[names.FileId] = Set.with_capacity(sources.length())
     var changed_paths: Set[path.ItemPath] = Set.with_capacity(16)
     for entry in by_file {
       for item in entry.value.items {
         mut changed_paths.insert(item.declaration.item_path.copy())
       }
     }
-    var missing_syntax: List[names.FileId] = []
-    for module_input in module_inputs {
-      let visible_packages = visible[module_input.module_path.package]
-      for file_index, file in module_input.files.enumerate() {
-        let file_id = module_input.file_ids[file_index]
-        if file.parsed is Some(_) || !file.namespace.is_current(symbol_table, visible_packages) {
-          mut affected.insert(file_id)
-          if file.parsed is None {
-            mut missing_syntax.push(file_id)
-          }
-        }
-      }
-    }
-    if restore_files(mut store, package_id, modules, missing_syntax, mut module_inputs, mut syntax_blobs) is Err(error) {
-      return PrepareDatabaseOutcome.PrepareStoreError(own error)
-    }
-    var prepared: Map[names.FileId, List[names.FileDeclaration]] = Map.with_capacity(affected.length())
-    for module_input in mut module_inputs {
-      for file_index in 0..module_input.files.length() {
+    var prepared: Map[names.FileId, List[names.FileDeclaration]] = [:]
+    for module_index, module in modules.enumerate() {
+      let module_input = mut module_inputs[module_index]
+      let visible_packages = visible[module.module_path.package]
+      for file_index, package_file in module.files.enumerate() {
         let header = mut module_input.files[file_index]
         let file_id = module_input.file_ids[file_index]
-        if !affected.contains(file_id) {
-          continue
+        if header.parsed is None {
+          if header.namespace.is_current(symbol_table, visible_packages) {
+            continue
+          }
+          if mut header.reparse_source(package_file) is Err(error) {
+            return PrepareDatabaseOutcome.PrepareStoreError(own error)
+          }
         }
         let Some(parsed) = header.parsed else {
           return PrepareDatabaseOutcome.PrepareStoreError(
             database.corrupt_row_error("Frontend database: missing file syntax for ${file_id}"),
           )
         }
-        let visible_packages = visible[parsed.file_path.module_path.package]
         if unchanged.contains(file_id) {
           header.namespace.imports = resolve.list_imports(visible_packages, parsed)
         }
@@ -1010,19 +950,19 @@ fn prepare_and_sync_frontend(
     }
     var retained_files: List[names.FileId] = []
     var retained_ids: List[names.DefinitionId] = []
-    var additional_syntax: List[names.FileId] = []
     for module_index, module in modules.enumerate() {
       let module_input = mut module_inputs[module_index]
       for file_index, package_file in module.files.enumerate() {
         let file_id = module_input.file_ids[file_index]
         let header = mut module_input.files[file_index]
-        if affected.contains(file_id) {
+        if header.parsed is Some(_) {
           continue
         }
         if header.items.any(fn(item) { changed_paths.contains(item.declaration.item_path) })
         {
-          mut affected.insert(file_id)
-          mut additional_syntax.push(file_id)
+          if mut header.reparse_source(package_file) is Err(error) {
+            return PrepareDatabaseOutcome.PrepareStoreError(own error)
+          }
           continue
         }
         mut retained_files.push(file_id)
@@ -1037,13 +977,14 @@ fn prepare_and_sync_frontend(
         }
       }
     }
-    if restore_files(mut store, package_id, modules, additional_syntax, mut module_inputs, mut syntax_blobs) is Err(error) {
-      return PrepareDatabaseOutcome.PrepareStoreError(own error)
-    }
-    var affected_files: Map[names.FileId, FileIndex] = Map.with_capacity(affected.length())
+    let reparsed = unchanged.length() - retained_files.length()
+    parsed_files_count += reparsed
+    expected_parsed += reparsed
+    stored_files_count -= reparsed
+    var affected_files: Map[names.FileId, FileIndex] = Map.with_capacity(prepared.length())
     for module_input in own module_inputs {
       let visible_packages = visible[module_input.module_path.package]
-      let needs_ordinals = module_input.file_ids.any(fn(file_id) { affected.contains(file_id) })
+      let needs_ordinals = module_input.files.any(fn(file) { file.parsed is Some(_) })
       var ordinals = resolve.Ordinals.default()
       for file in own module_input.files {
         let items = if own file.parsed is Some(parsed) {
@@ -1090,18 +1031,14 @@ fn prepare_and_sync_frontend(
     let package_impls = names.list_declared_providers(declaration_table, package_ids)
     mut declared_ids.append(own package_ids)
 
-    if !affected.is_empty() || retained_files.length() != stored.length() {
-      let file_inputs = match build_package_file_inputs(
-        project_file_entries.filter(fn(entry) { affected.contains(entry.file_id) }),
+    if !affected_files.is_empty() || retained_files.length() != stored.length() {
+      let file_inputs = build_package_file_inputs(
+        project_file_entries.filter(fn(entry) { affected_files.contains(entry.file_id) }),
         own affected_files,
-        mut syntax_blobs,
         package_impls,
         file_table,
         declaration_table,
-      ) {
-        Ok(built_inputs) => own built_inputs
-        Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
-      }
+      )
       mut updates.push(database.PackageUpdate(
         package_id,
         own content_identity,
