@@ -1,29 +1,30 @@
-use type_checker.codecs
 use codegen.lowering
-use type_checker.callee
-use type_checker.program
+use core.identity
 use database
 use packages.project
 use prover.call_edges
 use support.path
+use type_checker.callee
+use type_checker.codecs
 use type_checker.front_diagnostics
 use type_checker.infer
 use type_checker.inference_diagnostics
+use type_checker.instantiation
 use type_checker.interface
 use type_checker.names
-use type_checker.instantiation
+use type_checker.program
 use type_checker.resolve
 
 public type CheckedPackages(packages: Set[path.Package], definition_count: UInt64)
 
-fn CheckedPackages.contains(self, declarations: names.DeclarationTable, id: names.DefinitionId) -> Bool
+fn CheckedPackages.contains(self, declarations: names.DeclarationTable, id: identity.DefinitionId) -> Bool
   uses Panic
 {
   self.packages.contains(declarations.locate_package(id))
 }
 
-public fn CheckedPackages.list_definitions(self, declarations: names.DeclarationTable) -> List[names.DefinitionId] {
-  var ids: List[names.DefinitionId] = List.with_capacity(self.definition_count)
+public fn CheckedPackages.list_definitions(self, declarations: names.DeclarationTable) -> List[identity.DefinitionId] {
+  var ids: List[identity.DefinitionId] = List.with_capacity(self.definition_count)
   for package in self.packages {
     mut ids.append_items(declarations.list_package_definitions(package))
   }
@@ -112,10 +113,10 @@ public fn check_frontend(
   let stage_stats = stages.stats
   report_progress(Progress.Activity(text: "listing unchecked definitions"))
   let runtime_callees = lowering.list_runtime_callee_ids(includes_tests: true)
-  var implicit_roots = list_codegen_standard_paths(includes_tests: true).map(fn(item) { names.make_definition_id(item) })
+  var implicit_roots = list_codegen_standard_paths(includes_tests: true).map(fn(item) { identity.make_definition_id(item) })
   mut implicit_roots.append_items(synthesized_definitions)
   if include_proof_roots {
-    mut implicit_roots.append(list_prover_standard_paths().map(fn(item) { names.make_definition_id(item) }))
+    mut implicit_roots.append(list_prover_standard_paths().map(fn(item) { identity.make_definition_id(item) }))
     for id in prepared.declaration_table.list_package_definitions(path.standard_package()) {
       if prepared.declaration_table.find_kind(id) is Some(Method) {
         for witness in call_edges.list_law_proofs(prepared.declaration_table, id) {
@@ -135,14 +136,15 @@ public fn check_frontend(
   var pending = own bodies.checked
   let external = own bodies.external
   let previous_instantiations = own bodies.previous
-  let bodies_loaded = prepared.checked.definition_count - pending.length()
-  let bodies_computed = pending.length()
+  let bodies_computed = pending.count_where(fn(id) { !bodies.reevaluate.contains(id) })
+  let bodies_loaded = prepared.checked.definition_count - bodies_computed
+  let bodies_reused = prepared.checked.definition_count - pending.length()
   if !pending.is_empty() || !external.is_empty() {
     report_progress(Progress.Activity(text: "preparing inference"))
   }
-  var reached: Set[names.DefinitionId] = []
-  var seeds: List[names.DefinitionId] = []
-  var additional: List[names.DefinitionId] = []
+  var reached: Set[identity.DefinitionId] = []
+  var seeds: List[identity.DefinitionId] = []
+  var additional: List[identity.DefinitionId] = []
   let external_packages = if !external.is_empty() {
     prepared.session.active_package_ids.filter(fn(id) { !prepared.session.checked_package_ids.contains(id) })
   } else {
@@ -170,12 +172,39 @@ public fn check_frontend(
   var inferences = own stages.inferences
   var definitions = program.Program.default()
   var unchecked_entries: List[UncheckedDefinition] = []
-  var generated_references: Map[names.DefinitionId, Set[names.DefinitionId]] = [:]
-  var pattern_constants: Map[names.DefinitionId, Set[names.DefinitionId]] = [:]
-  var fresh_instantiations: Map[names.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(pending.length())
+  var generated_references: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
+  var pattern_constants: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
+  var fresh_instantiations: Map[identity.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(pending.length())
+  var inferred_count: UInt64 = 0
+  var stored_methods: Map[identity.DefinitionId, List[interface.GeneratedMethod]] = [:]
   while !pending.is_empty() || !additional.is_empty() {
     mut pending.append_items(additional)
-    if prepare_definitions_for_inference(
+    let reevaluate = pending.filter(fn(id) { bodies.reevaluate.contains(id) })
+    if !reevaluate.is_empty() {
+      pending = pending.filter(fn(id) { !bodies.reevaluate.contains(id) })
+      var expanded: Set[identity.DefinitionId] = []
+      if load_reachable_interfaces(
+        mut store, prepared.session, mut prepared.file_table, mut prepared.declaration_table,
+        mut prepared.member_table, mut prepared.capability_providers, mut stages.interface_table,
+        mut expanded, seeds: reevaluate,
+      ) is Err(error) {
+        return DatabaseFrontendOutcome.StoreError(own error)
+      }
+      if load_positions_for_definitions(mut store, prepared.session, mut prepared.file_table, reevaluate) is Err(error) {
+        return DatabaseFrontendOutcome.StoreError(own error)
+      }
+      let records = match mut store.list_clean_core_for_ids(prepared.session.active_package_ids, reevaluate) {
+        Ok(rows) => own rows
+        Err(error) => return DatabaseFrontendOutcome.StoreError(own error)
+      }
+      for record in records {
+        match restore_core_record(record, prepared.declaration_table, stages.interface_table, mut definitions) {
+          Ok(methods) => mut stored_methods.insert(record.definition_id, own methods)
+          Err(error) => return DatabaseFrontendOutcome.StoreError(own error)
+        }
+      }
+    }
+    if !pending.is_empty() && prepare_definitions_for_inference(
       mut store,
       mut prepared.session,
       mut prepared.symbol_table,
@@ -200,7 +229,7 @@ public fn check_frontend(
     }
     seeds = []
     additional = []
-    let completed = unchecked_entries.length()
+    let completed = inferred_count
     if check_bodies(
       mut inferences,
       prepared.package_graph,
@@ -223,10 +252,24 @@ public fn check_frontend(
         fail_inference(mut reported, prepared.file_table, prepared.declaration_table, diagnostics, report_progress),
       )
     }
-    var targets: List[names.DefinitionId] = []
+    inferred_count += pending.length()
+    var targets: List[identity.DefinitionId] = []
+    var stored_inputs = if reevaluate.is_empty() {
+      Map[identity.DefinitionId, database.BodyInputs].default()
+    } else {
+      match mut store.load_body_inputs(prepared.session.active_package_ids, reevaluate) {
+        Ok(stored) => own stored
+        Err(error) => return DatabaseFrontendOutcome.StoreError(own error)
+      }
+    }
     for id in pending {
-      let checked = inferences.read_checked(id)
-      let definition = checked.definition
+      mut definitions.insert(prepared.declaration_table, id, inferences.read_checked(id).definition.copy())
+    }
+    mut pending.append(own reevaluate)
+    for id in pending {
+      let Some(definition) = definitions.find_definition(id) else {
+        return DatabaseFrontendOutcome.StoreError(database.corrupt_row_error("Missing Core for ${id}"))
+      }
       let edges = instantiation.extract_edges(prepared.declaration_table, id, definition)
       mut fresh_instantiations.insert(id, value: edges.copy())
       var references, constants = body_dependencies(definition)
@@ -241,11 +284,19 @@ public fn check_frontend(
         }
         _ => {}
       }
-      mut definitions.insert(prepared.declaration_table, id, definition.copy())
-      for dependency in checked.method_dependencies.definitions {
-        mut references.insert(dependency)
+      let body_lookups = if bodies.reevaluate.contains(id) {
+        let inputs = mut stored_inputs.take(id).unwrap_or(database.BodyInputs(references: [], lookups: []))
+        for target in inputs.references { mut references.insert(target) }
+        own inputs.lookups
+      } else {
+        let dependencies = inferences.read_checked(id).method_dependencies
+        for target in dependencies.definitions { mut references.insert(target) }
+        dependencies.lookups.map(fn(key) { key })
       }
-      let generated = checked.method_dependencies.generated.map(fn(method) { method.copy() })
+      let generated = match mut stored_methods.take(id) {
+        Some(methods) => own methods
+        None => inferences.read_checked(id).method_dependencies.generated.map(fn(method) { method.copy() })
+      }
       for method in generated {
         let id = method.definition()
         if !generated_references.contains(id) {
@@ -257,7 +308,6 @@ public fn check_frontend(
         }
         for dependency in generated_references[id] { mut references.insert(dependency) }
       }
-      let body_lookups = checked.method_dependencies.lookups.map(fn(key) { key })
       if !constants.is_empty() {
         mut pattern_constants.insert(id, own constants)
       }
@@ -290,7 +340,7 @@ public fn check_frontend(
       []
     }
   }
-  var missing: Set[names.DefinitionId] = []
+  var missing: Set[identity.DefinitionId] = []
   for dependencies in generated_references.values() {
     for id in dependencies {
       if stages.interface_table.find_interface(id) is None { mut missing.insert(id) }
@@ -305,8 +355,8 @@ public fn check_frontend(
   }
   report_progress(Progress.Step(
     activity: "checking bodies",
-    completed: unchecked_entries.length(),
-    total: unchecked_entries.length(),
+    completed: inferred_count,
+    total: inferred_count,
     stored: Some(bodies_loaded),
   ))
   report_progress(Progress.StageEnded)
@@ -346,7 +396,7 @@ public fn check_frontend(
   var unchecked_definitions = UncheckedDefinitions(
     program: own definitions,
     definitions: own unchecked_entries,
-    stored_count: bodies_loaded,
+    stored_count: bodies_reused,
     own evaluations,
     own pattern_constants,
   )
@@ -386,7 +436,7 @@ fn resolve_definitions_into(
   package_graph: names.PackageGraph,
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
-  definition_ids: List[names.DefinitionId],
+  definition_ids: List[identity.DefinitionId],
   reported: mut List[Reported],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Bool
