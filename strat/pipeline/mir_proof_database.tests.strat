@@ -1,5 +1,6 @@
 use core
 use core.identity
+use core.program
 use database
 use mir.mir
 use packages.manifest
@@ -7,14 +8,14 @@ use packages.project
 use prover.core as prover_core
 use prover.ir
 use prover.solver
+use semantics.interface
+use semantics.names
 use standard.binary
 use standard_library.libc
 use support.diagnostic
 use support.path
 use support.testing
 use type_checker.infer
-use type_checker.names
-use type_checker.program
 
 type MirCheckResult(
   frontend: FrontendOutput,
@@ -58,24 +59,15 @@ fn run_mir_database_check(
     StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
   }
   let lowered, core_table = match lower_and_check(
-    mut frontend.file_table, frontend.diagnostics.is_empty(),
+    mut frontend.declaration_table, mut frontend.member_table, mut frontend.capability_providers, mut frontend.interface_table,
+    mut frontend.file_table.sources, frontend.diagnostics.is_empty(),
     libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
     own unchecked_definitions,
     mut store,
     session,
     report_progress: fn(_) {},
   ) {
-    ReuseDeclarations(lowered, core_table, interface_table) => {
-      frontend.interface_table = own interface_table
-      (own lowered, own core_table)
-    }
-    LoweredInDatabase(lowered, core_table, declaration_table, member_table, capability_providers, interface_table) => {
-      frontend.declaration_table = own declaration_table
-      frontend.member_table = own member_table
-      frontend.capability_providers = own capability_providers
-      frontend.interface_table = own interface_table
-      (own lowered, own core_table)
-    }
+    LoweredInDatabase(lowered, core_table) => (own lowered, own core_table)
     MirStoreError(error) => Panic.crash("unexpected MIR store error: ${error}")
   }
   MirCheckResult(own frontend, frontend_stats, own session, own lowered, own core_table)
@@ -109,7 +101,7 @@ fn prove_in_database(
   let proof_outcome = provide solver_instance {
     prove(
       mut frontend.interface_table,
-      mut frontend.file_table,
+      mut frontend.file_table.sources,
       mut frontend.declaration_table,
       mut frontend.member_table,
       mut frontend.capability_providers,
@@ -367,8 +359,6 @@ test "a warm check defers lowering and preserves core and ownership facts"
   load_missing_interfaces(
     mut store,
     second.session,
-    second.frontend.declaration_table,
-    second.frontend.member_table,
     definition_ids: ids,
     mut second.frontend.interface_table,
   ).expect("load interfaces")
@@ -1062,7 +1052,7 @@ test "a static method retains its owner in Core without a receiver"
   assert signature.receiver is None
 }
 
-test "a serialized Core program reconstructs capability provider dispatch"
+test "serialized Core retains the implementation and contract of a capability method"
   uses Panic, RunForever
 {
   let source = """
@@ -1083,17 +1073,52 @@ test "a serialized Core program reconstructs capability provider dispatch"
   let local = find_definition_by_path(checked.frontend, shown: "app.LocalFetch")
   let fetch = find_definition_by_path(checked.frontend, shown: "app.Fetch")
   let restored = binary.decode[program.Program](binary.encode(checked.core_table)).expect("decode Core")
-  let declarations, members, providers, interfaces = restored.index()
-  let implementations = providers.list_providers_of_type(declarations.locate_package(local), local)
-  if implementations.length() != 1 {
-    Panic.crash("expected one provider, got ${implementations.length()}")
+  let Capability(capability) = restored.read_definition(fetch).kind else { Panic.crash("Expected Fetch") }
+  let method = capability.methods[0].method_definition
+  let provider = find_definition_by_path(checked.frontend, shown: "app.impl capability app.Fetch for app.LocalFetch")
+  let Provider(implementation) = restored.read_definition(provider).kind else { Panic.crash("Expected a provider") }
+  if implementation.capability != fetch || interface.find_head(implementation.for_type) != Some(local) {
+    Panic.crash("Expected Fetch for LocalFetch")
   }
-  let provider = implementations[0].impl_definition
-  let method = members.find_method(fetch, name: "get").expect("declared operation")
-  let implementation = members.find_provider_method(provider, method).expect("provider method")
-  assert restored.find_body_part(implementation) is Some(Function(..))
-  assert interfaces.find_merged_signature(implementation) is Some(_)
-  assert interfaces.find_elaborated(implementation) is None
+  let declaration = restored.find_declaration(provider).expect("Missing provider declaration")
+  let member = declaration.methods[0]
+  let implementation_method = restored.find_declaration(member).expect("Missing implementation method")
+  let owner = implementation_method.container().expect("Missing container")
+  let operation = implementation_method.capability_method().expect("Missing capability method")
+  if owner != provider || operation != method {
+    Panic.crash("Expected ${provider} and ${method}, got ${owner} and ${operation}")
+  }
+  let Function(inherited: Some(contract), ..) = restored.read_definition(member).kind else { Panic.crash("Missing inherited contract") }
+  if contract.method != method { Panic.crash("Expected contract ${method}, got ${contract.method}") }
+  assert restored.find_body_part(member) is Some(Function(..))
+}
+
+test "serialized Core includes the provider generics in a method signature" uses Panic, RunForever {
+  let source = """
+    capability Counter {
+      fn count() -> UInt64
+    }
+
+    type Fixed[Tag](tag: Tag)
+
+    impl capability Counter for Fixed[Tag] {
+      fn count(self) -> UInt64 { 1 }
+    }
+    """
+  let checked = check_and_lower_target(
+    [make_clean_standard_package(), make_source_package("app", text: source)],
+    target: "app",
+  )
+  let method = find_definition_by_path(checked.frontend, shown: "app.impl capability app.Counter for app.Fixed.count")
+  let restored = binary.decode[program.Program](binary.encode(checked.core_table)).expect("decode Core")
+  let provider = restored.find_declaration(method).expect("Missing method").container().expect("Missing provider")
+  let FunctionInterface(signature, ..) = restored.read_definition(method).interface() else { Panic.crash("Expected count") }
+  if signature.generics.length() != 1 {
+    Panic.crash("Expected one provider parameter, got ${signature.generics.length()}")
+  }
+  let generic = signature.generics[0].generic
+  if generic.owner != provider { Panic.crash("Expected ${provider}, got ${generic.owner}") }
+  assert generic.slot is Generic(index: 0)
 }
 
 test "a method becoming aborting invalidates the caller proof"
@@ -1375,14 +1400,15 @@ fn run_mir_and_proof_with_progress(
   var log = ProgressLog.empty()
   provide mut log {
     let lowered, core_table = match lower_and_check(
-      mut frontend.file_table, frontend.diagnostics.is_empty(),
+      mut frontend.declaration_table, mut frontend.member_table, mut frontend.capability_providers, mut frontend.interface_table,
+      mut frontend.file_table.sources, frontend.diagnostics.is_empty(),
       libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
       own unchecked_definitions,
       mut store,
       session,
       report_progress: fn(progress) { RecordedProgress.record(progress) },
     ) {
-      LoweredInDatabase(lowered, core_table, ..) | ReuseDeclarations(lowered, core_table, ..) => (own lowered, own core_table)
+      LoweredInDatabase(lowered, core_table) => (own lowered, own core_table)
       _ => Panic.crash("unexpected MIR failure in progress test")
     }
     var mir_table = own lowered.mir_table
@@ -1391,7 +1417,7 @@ fn run_mir_and_proof_with_progress(
     let proof_outcome = provide solver_instance {
       prove(
         mut frontend.interface_table,
-        mut frontend.file_table,
+        mut frontend.file_table.sources,
         mut frontend.declaration_table,
         mut frontend.member_table,
         mut frontend.capability_providers,
@@ -1595,14 +1621,15 @@ fn run_frontend_and_mir_with_progress(
       StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
     }
     let lowered = match lower_and_check(
-      mut frontend.file_table, frontend.diagnostics.is_empty(),
+      mut frontend.declaration_table, mut frontend.member_table, mut frontend.capability_providers, mut frontend.interface_table,
+      mut frontend.file_table.sources, frontend.diagnostics.is_empty(),
       libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
       own unchecked_definitions,
       mut store,
       session,
       report_progress: fn(progress) { RecordedProgress.record(progress) },
     ) {
-      LoweredInDatabase(lowered, ..) | ReuseDeclarations(lowered, ..) => own lowered
+      LoweredInDatabase(lowered, ..) => own lowered
       MirStoreError(error) => Panic.crash("unexpected MIR store error: ${error}")
     }
     (own frontend, frontend_stats, own lowered)
@@ -2042,7 +2069,7 @@ test "lower_and_check skips non-target dependency MIR while prove loads only rea
   )
   var used_id_option: Option[identity.DefinitionId] = None
   var unused_id_option: Option[identity.DefinitionId] = None
-  for definition_id in mir_result.frontend.file_table.list_ids() {
+  for definition_id in mir_result.frontend.file_table.sources.list_ids() {
     let shown = mir_result.frontend.declaration_table.show(definition_id)
     if shown == "standard.used_helper" {
       used_id_option = Some(definition_id)
@@ -2128,7 +2155,7 @@ test "proving follows newly reachable transitive dependencies"
   )
   testing.expect_no_diagnostics(list_package_diagnostics(full.reported, package: "app"))
   var unused_id_option: Option[identity.DefinitionId] = None
-  for definition_id in full.frontend.file_table.list_ids() {
+  for definition_id in full.frontend.file_table.sources.list_ids() {
     if full.frontend.declaration_table.show(definition_id) == "standard.unused_helper" {
       unused_id_option = Some(definition_id)
     }
@@ -2464,7 +2491,7 @@ test "prepare_proof skips graph MIR and unrelated dependency core bodies and pos
   let definition_ids = lowered_target.frontend.checked.list_definitions(lowered_target.frontend.declaration_table)
   let prepared = match prepare_proof(
     own lowered_target.frontend.interface_table,
-    own lowered_target.frontend.file_table,
+    own lowered_target.frontend.file_table.sources,
     own lowered_target.frontend.declaration_table,
     own lowered_target.frontend.member_table,
     own lowered_target.frontend.capability_providers,
@@ -2557,7 +2584,7 @@ test "prepare_proof skips unrelated methods of reached types"
   let definition_ids = lowered_target.frontend.checked.list_definitions(lowered_target.frontend.declaration_table)
   let prepared = match prepare_proof(
     own lowered_target.frontend.interface_table,
-    own lowered_target.frontend.file_table,
+    own lowered_target.frontend.file_table.sources,
     own lowered_target.frontend.declaration_table,
     own lowered_target.frontend.member_table,
     own lowered_target.frontend.capability_providers,

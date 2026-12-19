@@ -51,7 +51,7 @@ This barrier accounts for four stage0 divergences:
 
 ### Unknown manifest capability grants
 
-`grants.resolve_grant` in `strat/type_checker/interface/grants.strat` collects unresolvable bare grant names (such as granting `Ledger` instead of `store.ledger.Ledger`) into `Grant.unknown`, and `project_diagnostics.Problem.UngrantedCapability` already defines the diagnostic.
+`resolve.resolve_grant` in `strat/type_checker/resolve/grants.strat` collects unresolvable bare grant names (such as granting `Ledger` instead of `store.ledger.Ledger`) into `Grant.unknown`, and `project_diagnostics.Problem.UngrantedCapability` already defines the diagnostic.
 `finish_frontend` in `strat/pipeline/frontend.strat` never emits `Grant.unknown`, so only `capabilities.not_granted` appears at the call site.
 
 - `stage0/test/capabilities_tests.ml:304`

@@ -1,0 +1,417 @@
+use core
+use core.identity
+use core.types
+use standard_library.well_known
+use support.language
+
+public type Solution =
+  | Satisfied(bound: types.Bound)
+  | BuiltIn
+  | Undetermined
+
+fn check_property(
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  property: types.PropertyBound,
+) -> Option[Solution]
+  uses Panic, RunForever
+{
+  let decision = match property {
+    Copyable => decide_property(types.Property.Copyable, table, bounds, subject)
+    Plain => decide_property(types.Property.Plain, table, bounds, subject)
+    Storable => decide_storable(table, bounds, subject)
+    ViewByValue => decide_view_by_value(table, bounds, subject)
+  }
+  match decision {
+    Holds => Some(Solution.BuiltIn)
+    Fails => None
+    DependsOn(_) => Some(Solution.Undetermined)
+  }
+}
+
+public fn solve_bound(
+  table: InterfaceTable,
+  bounds: Bounds,
+  type_value: types.Type,
+  wanted: types.Bound,
+) -> Option[Solution]
+  uses Panic, RunForever
+{
+  var inputs = MethodDependencies.default()
+  resolve_bound(table, bounds, type_value, wanted, checks_conditions: true, method_dependencies: mut inputs)
+}
+
+public fn method_owner(declared: core.Interface) -> Option[view types.Type]
+{
+  let FunctionInterface(signature, static_owner, ..) = declared else { return None }
+  match signature.receiver {
+    Some(receiver) => Some(receiver.type)
+    None => match static_owner {
+      Some(owner) => Some(owner)
+      None => None
+    }
+  }
+}
+
+fn infer_receiver(
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  method: identity.DefinitionId,
+  generics: List[types.Generic],
+  checks_conditions: Bool,
+  inputs: mut MethodDependencies,
+  visited: mut Set[types.TypeBound],
+) -> Option[types.Substitution]
+  uses Panic, RunForever
+{
+  let owner = method_owner(table.find_interface(method)?)?
+  var bindings = match_type(generics, types.Substitution.default(), pattern: owner, type_value: subject)?
+  for required in list_required_bounds_of_parameters(generics, bindings) {
+    let condition = required.condition
+    let pattern = types.substitute_bound(bindings, condition.bound)
+    let outputs = generics.filter(fn(generic) {
+      generic.is_output && types.find_argument(generic.generic, bindings) is None
+    })
+    let infer = !outputs.is_empty() && !(pattern is From(_)) && !pattern.type_arguments().is_empty()
+    if !checks_conditions && !infer { continue }
+    let wanted = if infer { types.make_bound(pattern.definition(), []) } else { pattern.copy() }
+    let receiver_bounds = if !checks_conditions && condition.subject is GenericParameter(parameter) {
+      table.effective_bounds(parameter.owner)
+    } else {
+      bounds
+    }
+    let Some(solution) = resolve_condition(
+      table, receiver_bounds, type_value: condition.subject, wanted,
+      checks_conditions, method_dependencies: mut inputs, visited: mut visited,
+    ) else {
+      if checks_conditions { return None }
+      continue
+    }
+    if infer && solution is Satisfied(resolved) {
+      bindings = match_bound(outputs, own bindings, pattern, resolved)?
+    }
+  }
+  Some(own bindings)
+}
+
+fn select_method(
+  table: InterfaceTable,
+  owner: identity.DefinitionId,
+  operation: identity.DefinitionId,
+  bound: types.Bound,
+) -> Option[identity.DefinitionId]
+  uses Panic
+{
+  if bound is From(source) && table.operations.conversions.get(owner) is Some(overloads) {
+    for method in overloads {
+      let signature = find_signature(table, method)?
+      if signature.parameters.get(0) is Some(parameter)
+        && match_type(signature.generics, types.Substitution.default(), parameter.type, source) is Some(_)
+      {
+        return Some(method)
+      }
+    }
+    return None
+  }
+  table.find_implementation(owner, operation)
+}
+
+fn type_argument(container: types.Type, index: UInt64) -> Option[types.Type] {
+  let Declared(arguments, ..) = container else { return None }
+  let Some(Type(argument)) = arguments.get(index) else { return None }
+  Some(argument.copy())
+}
+
+fn infer_operation(
+  table: InterfaceTable,
+  owner: identity.DefinitionId,
+  operation: identity.DefinitionId,
+  method: identity.DefinitionId,
+  signature: types.Signature,
+  inputs: mut MethodDependencies,
+) -> Option[types.Bound] {
+  match identity.find_well_known_method(operation)? {
+    IndexAt => Some(types.Bound.Index(key: signature.parameters.get(0)?.type.copy(), output: types.strip_view(signature.output).copy()))
+    IndexMutAtMut => Some(types.Bound.IndexMut(key: signature.parameters.get(0)?.type.copy(), output: types.strip_mut(signature.output).copy()))
+    IndexAssignAssign => Some(types.Bound.IndexAssign(key: signature.parameters.get(0)?.type.copy(), output: signature.parameters.get(1)?.type.copy()))
+    IterableElement => Some(types.Bound.Iterable(types.strip_view(signature.output).copy()))
+    IterableMutElementMut => Some(types.Bound.IterableMut(types.strip_mut(signature.output).copy()))
+    IntoCursorCursor => Some(types.Bound.IntoCursor(signature.output.copy()))
+    ModelModel => Some(types.Bound.Model(signature.output.copy()))
+    CursorNext => {
+      let remaining = identity.method_id(owner, "remaining")
+      mut inputs.lookups.insert(remaining)
+      let exhaust = if table.find_implementation(owner, identity.make_well_known_method_id(well_known.Method.CursorRemaining)) is None {
+        types.make_capability_set([types.Capability.BuiltIn(language.BuiltinCapability.RunForever)])
+      } else {
+        let FunctionInterface(exhaust: conditional, ..) = table.find_interface(method)? else { return None }
+        conditional.copy()
+      }
+      Some(types.Bound.Cursor(element: type_argument(signature.output, 0)?, effects: Some(signature.uses.copy()), exhaust: Some(own exhaust)))
+    }
+    ParseParse => Some(types.Bound.Parse(type_argument(signature.output, 1)?))
+    FromFrom => Some(types.Bound.From(signature.parameters.get(0)?.type.copy()))
+    FromTemplateFromTemplate => Some(types.Bound.FromTemplate(type_argument(signature.parameters.get(0)?.type, 0)?))
+    FromElementsFromElements => Some(types.Bound.FromElements(type_argument(signature.parameters.get(0)?.type, 0)?))
+    FromEntriesFromEntries => {
+      let entry = type_argument(signature.parameters.get(0)?.type, 0)?
+      Some(types.Bound.FromEntries(key: type_argument(entry, 0)?, value: type_argument(entry, 1)?))
+    }
+    _ => None
+  }
+}
+
+fn has_signature(expected: types.Signature, actual: types.Signature, self_type: types.Type, subject: types.Type) -> Bool {
+  if expected.parameters.length() != actual.parameters.length()
+    || expected.is_proof_only != actual.is_proof_only
+    || (actual.views is Some(_) && !types.views_imply(provided: actual.views, required: expected.views))
+    || expected.receiver.copy().map(fn(receiver) { receiver.mode }) != actual.receiver.copy().map(fn(receiver) { receiver.mode })
+  {
+    return false
+  }
+  for formal, parameter in expected.parameters.zip(actual.parameters) {
+    if formal.mode != parameter.mode { return false }
+    if formal.type != parameter.type && !(formal.mode is Read && formal.type == self_type && parameter.type == subject) { return false }
+  }
+  expected.output == actual.output
+}
+
+public fn resolve_bound(
+  table: InterfaceTable,
+  bounds: Bounds,
+  type_value: types.Type,
+  wanted: types.Bound,
+  checks_conditions: Bool,
+  method_dependencies: mut MethodDependencies,
+) -> Option[Solution]
+  uses Panic, RunForever
+{
+  var visited: Set[types.TypeBound] = []
+  resolve_condition(table, bounds, type_value, wanted, checks_conditions, mut method_dependencies, mut visited)
+}
+
+fn resolve_condition(
+  table: InterfaceTable,
+  bounds: Bounds,
+  type_value: types.Type,
+  wanted: types.Bound,
+  checks_conditions: Bool,
+  method_dependencies: mut MethodDependencies,
+  visited: mut Set[types.TypeBound],
+) -> Option[Solution]
+  uses Panic, RunForever
+{
+  if wanted is Property(property) {
+    return if checks_conditions { check_property(table, bounds, type_value, property) } else { Some(Solution.BuiltIn) }
+  }
+  let bound = wanted.definition()
+  let subject = structural_subject(type_value)
+  let codec = codec_method(wanted)
+  if codec is Some(operation) && subject is Declared(definition, ..) {
+    let name = well_known.locate_method(operation).name
+    mut method_dependencies.definitions.insert(definition)
+    mut method_dependencies.lookups.insert(identity.method_id(definition, name))
+  }
+  if has_structural_shape(table, type_value, wanted) {
+    if codec is Some(operation) {
+      mut method_dependencies.lookups.insert(bound)
+      let declaration = identity.make_well_known_method_id(operation)
+      if !(table.find_interface(declaration) is Some(OperationInterface(..))) { return None }
+      mut method_dependencies.definitions.insert(declaration)
+      mut method_dependencies.generated.insert(generated_method(table, declaration, receiver: type_value, bound: wanted))
+    }
+    if (checks_conditions || wanted is Structural(_))
+      && mut visited.insert_new(types.TypeBound(subject: subject.copy(), bound: wanted.copy()))
+    {
+      for field in structural_components(table, subject, wanted) {
+        let component = if wanted is Structural(_) { types.strip_view(field) } else { field }
+        if wanted is Structural(operation) && component is Primitive(primitive) {
+          if primitive is Handle || (primitive is Unit && !(operation is Equal)) { return None }
+          continue
+        }
+        if resolve_condition(table, bounds, component, wanted, checks_conditions, mut method_dependencies, mut visited)? is Undetermined {
+          return Some(Solution.Undetermined)
+        }
+      }
+    }
+    return if wanted is Structural(_) { Some(Solution.BuiltIn) } else { Some(Solution.Satisfied(wanted.copy())) }
+  }
+  if wanted is BinaryDecodable | Deserialize && subject != type_value { return None }
+  if type_value != subject && list_operations(table, bound).any(fn(operation) {
+    !operation.is_provided && read_signature(table, operation.method_definition).receiver is Some(receiver) && receiver.mode is Mut
+  }) {
+    return None
+  }
+  if subject is Hole { return Some(Solution.Undetermined) }
+  if subject is GenericParameter(parameter) {
+    let query = normalize_bound(table, bounds, wanted)
+    for candidate in bounds.list(parameter) {
+      if candidate.definition() == bound {
+        let normalized = normalize_bound(table, bounds, candidate)
+        if match_bound([], types.Substitution.default(), normalized, query) is Some(_) {
+          return Some(Solution.Satisfied(own normalized))
+        }
+      }
+    }
+    return None
+  }
+  if wanted is Structural(_) && !has_standard_operations(table, subject) {
+    return None
+  }
+  if wanted is FixedWidthInteger(_) | SignedInteger(..) | UnsignedInteger(..) | FloatingPoint(_) {
+    let numeric = resolve_numeric_bound(subject, wanted)?
+    let _ = match_bound([], types.Substitution.default(), numeric, wanted)?
+    return Some(Solution.Satisfied(own numeric))
+  }
+  let owner = find_head(subject)?
+  if wanted is From(Hole)
+    && table.operations.conversions.get(owner) is Some(overloads) && overloads.length() > 1
+  {
+    mut method_dependencies.lookups.insert(identity.method_id(owner, "from"))
+    return Some(Solution.Satisfied(wanted.copy()))
+  }
+  mut method_dependencies.lookups.insert(bound)
+  let methods = list_operations(table, bound)
+  if methods.is_empty() { return None }
+  var signatures: List[(identity.DefinitionId, types.Signature)] = []
+  var inferred: Option[types.Bound] = None
+  for operation in methods {
+    mut method_dependencies.definitions.insert(operation.method_definition)
+    if operation.is_provided { continue }
+    let name = operation.method_name
+    mut method_dependencies.lookups.insert(identity.method_id(owner, name))
+    let method = select_method(table, owner, operation.method_definition, wanted)?
+    mut method_dependencies.definitions.insert(method)
+    let signature = find_signature(table, method)?
+    let receiver = infer_receiver(table, bounds, subject, method, signature.generics, checks_conditions, inputs: mut method_dependencies, visited: mut visited)?
+    if infer_operation(table, owner, operation.method_definition, method, signature, mut method_dependencies) is Some(projection) {
+      inferred = Some(normalize_bound(table, bounds, types.substitute_bound(receiver, projection)))
+    }
+    mut signatures.push((operation.method_definition, normalize_signature(table, bounds, types.substitute_signature(receiver, signature))))
+  }
+  let resolved = if wanted.type_arguments().is_empty() { wanted.copy() } else { inferred? }
+  let _ = match_bound([], types.Substitution.default(), resolved, normalize_bound(table, bounds, wanted))?
+  if checks_conditions {
+    if read_bound(resolved) is Some(required) {
+      let _ = resolve_condition(table, bounds, subject, required, checks_conditions, mut method_dependencies, mut visited)?
+    }
+    if resolved is FromEntries(key, ..) {
+      let _ = resolve_condition(table, bounds, key, types.equal_bound, checks_conditions, mut method_dependencies, mut visited)?
+    }
+  }
+  let bindings = types.bind_receiver(type_value, resolved)
+  for declaration, actual in signatures {
+    let formal = find_signature(table, declaration)?
+    if formal.generics.length() > actual.generics.length() { return None }
+    let offset = actual.generics.length() - formal.generics.length()
+    let renamed = rename_as_written(formal, actual.generics[offset..])
+    let expected = normalize_signature(table, bounds, types.substitute_signature(bindings, renamed))
+    if !has_signature(expected, actual, self_type: type_value, subject) { return None }
+  }
+  Some(Solution.Satisfied(own resolved))
+}
+
+public type MethodSelection =
+  | Inherent(implementation: InherentMethod)
+  | Provided(subject: types.Type, bindings: types.Substitution)
+  | Structural(subject: types.Type)
+
+public type MethodParameters(receiver: view List[types.Generic], method: view List[types.Generic])
+
+public fn split_method_parameters(signature: types.Signature, declaration: types.Signature) -> Option[MethodParameters]
+  views signature
+{
+  let arity = declaration.generics.length()
+  if signature.generics.length() < arity { return None }
+  let split = signature.generics.split_at(signature.generics.length() - arity)
+  Some(MethodParameters(receiver: split.first, method: split.second))
+}
+
+public opaque type InherentMethod(
+  definition: identity.DefinitionId,
+  receiver: types.Substitution,
+  parameters: MethodParameters,
+)
+
+public fn InherentMethod.method(self) -> identity.DefinitionId {
+  self.definition
+}
+
+public fn InherentMethod.receiver_arguments(self) -> List[types.Argument]
+  uses Panic
+{
+  types.list_bound_arguments(self.parameters.receiver, self.receiver)
+}
+
+public fn InherentMethod.required_bounds(self) -> List[RequiredBound] {
+  list_required_bounds_of_parameters(self.parameters.receiver, self.receiver)
+}
+
+public fn InherentMethod.receiver_substitution(own self) -> types.Substitution {
+  own self.receiver
+}
+
+public fn InherentMethod.instantiate(own self, arguments: List[types.Argument]) -> types.Substitution
+  uses Panic
+{
+  types.bind_arguments(self.parameters.method, arguments, own self.receiver)
+}
+
+public fn resolve_method(
+  table: InterfaceTable,
+  substitution: types.Substitution,
+  self_type: types.Type,
+  constraint: types.Bound,
+  method: identity.DefinitionId,
+) -> Option[MethodSelection]
+  uses Panic, RunForever
+  views table
+{
+  let receiver = types.substitute(substitution, self_type)
+  let bound = types.substitute_bound(substitution, constraint)
+  let subject = structural_subject(receiver)
+  let Some(OperationInterface(owner: operation_owner, is_provided, signature: declared, ..)) = table.find_interface(method) else { return None }
+  if operation_owner != bound.definition() { return None }
+  if has_structural_shape(table, receiver, bound) {
+    if !is_provided {
+      if bound is Structural(_) { return Some(MethodSelection.Structural(own subject)) }
+      let Declared(arguments, ..) = subject else { return None }
+      let definition = generated_method(table, declaration: method, receiver, bound).definition()
+      let parameters = split_method_parameters(find_signature(table, definition)?, declared)?
+      let bindings = types.make_substitution(parameters.receiver, arguments)
+      return Some(MethodSelection.Inherent(InherentMethod(definition, receiver: own bindings, own parameters)))
+    }
+  } else if bound is BinaryDecodable | Deserialize && receiver != subject {
+    return None
+  } else if find_head(subject) is Some(owner)
+    && select_method(table, owner, method, bound) is Some(definition)
+  {
+    var inputs = MethodDependencies.default()
+    var visited: Set[types.TypeBound] = []
+    let parameters = split_method_parameters(read_signature(table, definition), declared)?
+    let receiver = infer_receiver(table, Bounds.none(), subject, definition, parameters.receiver, checks_conditions: false, mut inputs, mut visited)?
+    for parameter in parameters.receiver {
+      if types.find_argument(parameter.generic, receiver) is None { return None }
+    }
+    return Some(MethodSelection.Inherent(InherentMethod(definition, own receiver, own parameters)))
+  }
+  if !is_provided { return None }
+  let bindings = types.bind_bound(bound, types.Substitution.default())
+  for parameter in types.bound_parameters(operation_owner) {
+    if types.find_argument(parameter.generic, bindings) is None { return None }
+  }
+  Some(MethodSelection.Provided(own subject, own bindings))
+}
+
+public fn find_method_contract(
+  table: InterfaceTable,
+  definition: identity.DefinitionId,
+) -> Option[view core.MethodContract]
+  views table
+  cost time O(1)
+{
+  let Some(FunctionInterface(inherited, ..)) = table.find_interface(definition) else { return None }
+  inherited
+}
