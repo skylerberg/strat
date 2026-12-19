@@ -30,7 +30,6 @@ public type GhostProgram(
   actions: Map[mir.ProgramPoint, List[GhostAction]],
   loop_invariants: Map[UInt64, List[GhostInvariant]],
 )
-  derives Default
 ```
 
 | Field or program point | Where the prover runs it |

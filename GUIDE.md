@@ -556,8 +556,8 @@ variable named after a field is shorthand for `name: name`, as in
 construction may leave the value unlabeled, as in `UserId(7)`. `with` updates
 fields non-destructively. `let (x, y) = point` destructures by name. A type
 constant such as `Config.quiet` names one value of its type. The `Default` bound
-makes `T.default()` available. A type can derive the method or define it
-directly. Use `with` to adjust the value, as in
+makes `T.default()` available. A type satisfies this bound by defining
+a `default()` method. Use `with` to adjust the value, as in
 `Config.default() with (verbose: true)`.
 
 A *tuple type* (`tuple type`) fixes the order of its fields. It constructs
@@ -1684,7 +1684,7 @@ on the sum and use `match` to select the behavior of each variant.
 | `Equal` | `==`, `!=` | Structural equality |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
 | `Hash` | `hash`, map keys and set elements | Structural hashing |
-| `Default` | `Type.default()` | `derives Default` or a `default` method |
+| `Default` | `Type.default()` | An explicit `default()` method |
 | `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | `derives` or explicit methods |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or explicit methods |
 | `Display` | String interpolation | `fn display(self, output: mut String)` |
@@ -1696,13 +1696,11 @@ Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary `
 The compiler infers `Copyable`, `Plain`, and `Storable` from the fields.
 Each field must support the operations a type derives.
 
-A derived `default` method initializes each field with its type's default
-value. Define the method directly to choose different values, as `Config`
-does in [Chapter 3](#records-and-tuple-types).
+An opaque type must define its own serialization methods.
 
 A derived `serialization.Deserialize` reads every field. A missing key of an
 `Option` field reads as `None`, and a missing key of any other field is an
-error. `Default`, `binary.Decodable`, and `Deserialize` construct a value, so
+error. `binary.Decodable` and `Deserialize` construct a value, so
 a type with a `proof` field cannot derive them.
 
 `standard.binary` encodes a record by concatenating its fields in declaration
