@@ -1708,10 +1708,17 @@ reports an error for any other missing field.
 
 `standard.binary` encodes a record by concatenating its fields in declaration
 order. A sum starts with the zero-based index of its variant. The encoder
-writes indices, list lengths and UTF-8 byte lengths as unsigned varints.
-Numbers use their declared width in little-endian order. A boolean or an
-option starts with a byte of value zero or one. An empty record occupies one
-zero byte so every successful decode advances the cursor.
+writes indices, list lengths, UTF-8 byte lengths and unsigned integers wider
+than one byte as unsigned varints. Each byte carries seven bits, least
+significant group first. The high bit indicates that another byte follows.
+Signed integers wider than one byte use ZigZag encoding before varint
+encoding, mapping 0, −1, 1, −2 to 0, 1, 2, 3.
+
+`UInt8` and `Int8` occupy one byte each. Floating-point numbers use their
+declared width in little-endian order. For fixed-width integers, use the
+methods on `binary.Encoder` and `binary.Decoder` that take a byte order.
+A boolean or an option starts with a byte of value zero or one. An empty
+record occupies one zero byte so every successful decode advances the cursor.
 
 `binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
 The reader and writer must agree on the schema, including field and variant
