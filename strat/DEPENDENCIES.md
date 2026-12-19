@@ -58,22 +58,19 @@ owns parsing results, name resolution, elaboration and inference. Lowering,
 ownership checking, evaluation, proving and code generation receive source
 locations separately from the checked definitions.
 
-The frontend publishes a [Core program](semantics/program/program.strat)
+The frontend publishes a [Core program](core/program/program.strat)
 keyed by definition ID. A checked definition has one variant for its kind.
 A function owns its parameters, contract and optional body. A type owns its
 shape and invariants. A capability declares its operations. The compiler
 projects the signature, body and contract from the definition. A parameter
 retains its declared type and mode when they differ from its binding.
 
-Lowering derives member and provider indexes, generic bounds, type
-properties and method signatures from Core. The driver
-discards name resolution and inference results before lowering. The pipeline
-keeps source locations for diagnostics and tracks pending definitions.
-For checks without compile-time evaluation, lowering indexes the loaded
-signatures, their members and the definitions referenced by the checked
-bodies. The pipeline keeps the package declaration indexes for scheduling
-later passes. Compile-time evaluation can reach stored bodies outside that
-set, so its input includes the complete declaration list.
+The checker resolves member and provider relationships. Each method
+retains its effective signature and its inherited contract with the
+substitution for the implementation. The driver discards name resolution
+and inference results before lowering. Later passes reuse the declaration
+and member indexes. They derive type properties, field layouts and generic
+specializations from Core.
 
 A warm check can leave both the signature and the implementation unloaded.
 The pipeline loads the required parts from the database as it prepares
