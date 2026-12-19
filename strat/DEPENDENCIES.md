@@ -48,12 +48,11 @@ Code generation supplies the inputs of each emitted fragment separately.
 ## Core
 
 The frontend publishes a [Core program](type_checker/program/program.strat)
-keyed by definition ID. Each entry records the declaration and generic
-parameter names. The signature gives the type, trait, implementation or
-callable interface. An integer constant can carry its known value. The
-checked implementation supplies the body, contract and ownership
-annotations. An unloaded implementation differs from a checked declaration
-with no body.
+keyed by definition ID. A checked definition has one variant for its kind.
+A function owns its parameters, contract and optional body. A type owns its
+shape and invariants. A trait owns its members and laws. The compiler
+projects the signature, body and contract from the definition. A parameter
+retains its declared type and mode when they differ from its binding.
 
 Lowering derives member and implementation indexes, generic bounds, type
 properties and method signatures from Core. An inherited method uses the
