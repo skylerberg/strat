@@ -27,7 +27,7 @@ time. Update in place instead:
 | A visited list copied into each recursive call | A `mut` list, pushed before the call and popped after it |
 | A map of bindings copied into each nested scope | One `mut` map and an undo log of the entries that each binding replaced, restored to a mark when the scope ends, as `Scope` in `type_checker/resolve` does |
 | A lookup that returns a copy of a table's entry | `-> view T`, or `-> Option[view T]` |
-| A record that copies a table's entries to serialize them | A record of `view` fields that derives `binary.Encodable`, beside the record of owned fields that is deserialized |
+| A record that copies a table's entries to serialize them | A record of `view` fields for encoding, beside a record of owned fields for decoding |
 | A decoded record copied into a table | An `own` parameter, whose fields move into the table |
 
 Copy only where the old value must survive and no log can undo the change;
