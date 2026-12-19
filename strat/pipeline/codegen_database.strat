@@ -62,7 +62,8 @@ type LoweredMetadata(
 type ItemDigest(item_hash: List[UInt8], metadata_hash: List[UInt8])
 
 type StoredTestResult(
-  closure_hash: List[UInt8],
+  compiler: CompilerFingerprint,
+  time_limit_ms: UInt64,
   record: backend.TestRecord,
 )
 
@@ -75,20 +76,9 @@ public opaque type LoadedLoweredState(
   digests_by_owner: Map[names.DefinitionId, List[ItemDigest]],
 )
 
-type PendingTestRun(
-  test_id: names.DefinitionId,
-  package_id: Option[UInt64],
-  closure_hash: Option[List[UInt8]],
-)
-
 type TestResultSlot =
   | Cached(record: backend.TestRecord)
   | Pending(run_index: UInt64)
-
-type SortedClosureUnit(
-  symbol: String,
-  fragment: view emit_c.Fragment,
-)
 
 fn list_codegen_standard_paths(includes_tests: Bool) -> List[path.ItemPath] {
   var item_paths = lowering.list_standard_paths(includes_tests)
@@ -664,52 +654,16 @@ fn is_storable_test_outcome(outcome: backend.TestOutcome) -> Bool
   }
 }
 
-fn compute_test_closure_hash(
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  compiler_fingerprint: CompilerFingerprint,
-  time_limit_ms: UInt64,
-  units: List[backend.CompiledUnit],
-) -> List[UInt8]
-  uses Panic
-{
-  let encoded_compiler = binary.encode(compiler_fingerprint)
-  var sorted_units = units.map(fn(unit) {
-    SortedClosureUnit(symbol: emit_c.make_symbol(declaration_table, unit.item), fragment: unit.fragment)
-  })
-  mut sorted_units.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
-
-  var encoder = binary.Encoder.new()
-  write_length_prefixed_bytes(mut encoder, encoded_compiler)
-  mut encoder.uint64(time_limit_ms, order: binary.ByteOrder.LittleEndian)
-  mut encoder.variable_uint64(sorted_units.length())
-  for entry in sorted_units {
-    entry.symbol.encode_binary(mut encoder)
-    let encoded_fragment = binary.encode(entry.fragment)
-    write_length_prefixed_bytes(mut encoder, sha256_bytes(encoded_fragment))
-    let sites = entry.fragment.all_sites()
-    mut encoder.variable_uint64(sites.length())
-    for site in sites {
-      if declaration_table.is_declared(site.source_definition) {
-        let position = lowered.resolve_position(declaration_table, file_table, site)
-        position.file.encode_binary(mut encoder)
-        mut encoder.uint64(position.line, order: binary.ByteOrder.LittleEndian)
-        mut encoder.uint64(position.column, order: binary.ByteOrder.LittleEndian)
-      }
-    }
-  }
-  sha256_bytes(own encoder.finish())
-}
-
 public fn run_tests(
   store: mut database.Store,
   session: DatabaseSession,
-  interface_table: interface.InterfaceTable,
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  capability_providers: names.Providers,
-  mir_table: mir.MirTable,
-  lowerer: own backend.Lowerer,
+  interface_table: mut interface.InterfaceTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  capability_providers: mut names.Providers,
+  mir_table: own mir.MirTable,
+  evaluations: own Evaluations,
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   program_path: files.Path,
@@ -718,22 +672,8 @@ public fn run_tests(
   report_progress: (fn(Progress) uses generic Granted),
   report_building: (fn(backend.Progress) uses generic Granted),
 ) -> DatabaseTestsOutcome
-  requires lowerer.system == compiler.system
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  var local_lowerer = own lowerer
-  let loaded_state = match prepare_lowerer(
-    mut store,
-    session,
-    mut local_lowerer,
-    build_profile,
-    compiler.x86_64_level,
-    report_progress,
-  ) {
-    Ok(state) => own state
-    Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
-  }
-
   report_progress(Progress.Activity(text: "loading test results"))
   var stored_test_results: Map[names.DefinitionId, List[UInt8]] = Map.with_capacity(tests.length())
   let rows = match mut store.list_profile_test_results(session.active_package_ids, profile: build_profile) {
@@ -747,78 +687,52 @@ public fn run_tests(
 
   let compiler_fingerprint = make_compiler_fingerprint(compiler, build_profile: build_profile)
   var result_slots: List[TestResultSlot] = List.with_capacity(tests.length())
-  var pending_runs: List[PendingTestRun] = []
+  var pending: List[names.DefinitionId] = []
   var tests_loaded: UInt64 = 0
-
-  let wrappers = local_lowerer.summarize_wrappers(fn(progress) { report_building(progress) })
-  for test_id in tests
-    invariant local_lowerer.system == compiler.system
-  {
-    let test_package_id = session.find_declaration_package_id(declaration_table, test_id)
-    if is_deterministic_test(interface_table, declaration_table, test_id) && test_package_id is Some(package_id) {
-      let closure_units = match mut local_lowerer.collect_test_closure(
-        wrappers,
-        test_id,
-        report_progress: fn(progress) { report_building(progress) },
-      ) {
-        Ok(units) => own units
-        Err(message) => return DatabaseTestsOutcome.TestBackendFailed(own message)
-      }
-      if own closure_units is Some(units) {
-        let uses_seed = units.any(fn(unit) { unit.fragment.reads_seed() })
-        if !uses_seed {
-          let closure_hash = compute_test_closure_hash(
-            file_table,
-            declaration_table,
-            compiler_fingerprint,
-            time_limit_ms,
-            units,
-          )
-          if stored_test_results.get(test_id) is Some(result_blob) {
-            if binary.decode[StoredTestResult](result_blob) is Ok(stored_result) {
-              if stored_result.closure_hash == closure_hash {
-                mut result_slots.push(TestResultSlot.Cached(record: own stored_result.record with (cached: true)))
-                tests_loaded += 1
-                continue
-              }
-            }
-          }
-          mut result_slots.push(TestResultSlot.Pending(run_index: pending_runs.length()))
-          mut pending_runs.push(
-            PendingTestRun(
-              test_id,
-              package_id: Some(package_id),
-              closure_hash: Some(own closure_hash),
-            ),
-          )
-          continue
-        }
-      }
+  for test_id in tests {
+    if stored_test_results.get(test_id) is Some(blob)
+      && binary.decode[StoredTestResult](blob) is Ok(stored)
+      && stored.compiler == compiler_fingerprint && stored.time_limit_ms == time_limit_ms
+    {
+      mut result_slots.push(TestResultSlot.Cached(record: own stored.record with (cached: true)))
+      tests_loaded += 1
+    } else {
+      mut result_slots.push(TestResultSlot.Pending(run_index: pending.length()))
+      mut pending.push(test_id)
     }
-    mut result_slots.push(TestResultSlot.Pending(run_index: pending_runs.length()))
-    mut pending_runs.push(
-      PendingTestRun(
-        test_id,
-        package_id: test_package_id,
-        closure_hash: None,
-      ),
-    )
   }
 
-  let tests_computed = pending_runs.length()
-  var test_result_writes: List[database.TestResultWrite] = []
   var fresh_records: List[backend.TestRecord] = []
-
-  if !pending_runs.is_empty() {
-    let pending_test_ids = pending_runs.map(fn(run) { run.test_id })
+  var lowered_stats = LoweredDatabaseStats(lowered_loaded: 0, lowered_computed: 0)
+  if pending.is_empty() {
+    report_progress(Progress.Step(activity: "running tests", completed: 0, total: 0, stored: Some(tests_loaded)))
+    report_progress(Progress.StageEnded)
+  } else {
+    var run_mir = own mir_table
+    var run_evaluations = own evaluations
+    if load_run_closure(
+      mut interface_table, mut file_table, mut declaration_table, mut member_table, mut capability_providers,
+      mut run_mir, mut run_evaluations, compiler.system, mut store, session, pending, includes_tests: true,
+    ) is Err(error) {
+      return DatabaseTestsOutcome.TestStoreError(own error)
+    }
+    let constants = own run_evaluations.into_constants(declaration_table)
+    var lowerer = backend.Lowerer.create(
+      compiler.system, interface_table, declaration_table, member_table, capability_providers, run_mir, constants,
+    )
+    let loaded_state = match prepare_lowerer(
+      mut store, session, mut lowerer, build_profile, compiler.x86_64_level, report_progress,
+    ) {
+      Ok(state) => own state
+      Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
+    }
     fresh_records = match backend.run_tests(
-      mut local_lowerer,
-      wrappers,
+      mut lowerer,
       file_table,
       compiler,
       build_profile,
       time_limit_ms,
-      pending_test_ids,
+      pending,
       program_path,
       report_progress: fn(progress) {
         match progress {
@@ -832,50 +746,39 @@ public fn run_tests(
       Ok(results) => own results
       Err(message) => return DatabaseTestsOutcome.TestBackendFailed(own message)
     }
-    for run, record in pending_runs.zip(fresh_records) {
-      if run.package_id is Some(package_id)
-        && run.closure_hash is Some(closure_hash)
-        && is_storable_test_outcome(record.outcome)
+    lowered_stats = match persist_lowered(
+      mut store, session, interface_table, declaration_table, capability_providers,
+      run_mir, lowerer, loaded_state, report_progress,
+    ) {
+      Ok(stats) => stats
+      Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
+    }
+
+    let reads_seed = lowerer.tests_reading_seed(pending)
+    var writes: List[database.TestResultWrite] = []
+    for test_id, record in pending.zip(fresh_records) {
+      if is_storable_test_outcome(record.outcome) && !reads_seed.contains(test_id)
+        && is_deterministic_test(interface_table, declaration_table, test_id)
+        && session.find_declaration_package_id(declaration_table, test_id) is Some(package_id)
       {
-        let stored = StoredTestResult(closure_hash: closure_hash.copy(), record: record.copy())
-        let encoded = binary.encode(stored)
-        mut test_result_writes.push(
-          database.TestResultWrite(
-            package_id,
-            definition_id: run.test_id,
-            profile: build_profile,
-            test_result: own encoded,
-          ),
+        let stored = StoredTestResult(compiler: compiler_fingerprint.copy(), time_limit_ms, record: record.copy())
+        let roots = lowering.list_run_roots(
+          interface_table, declaration_table, member_table, capability_providers, [test_id], includes_tests: true,
         )
+        mut writes.push(database.TestResultWrite(
+          package_id, definition_id: test_id, profile: build_profile, test_result: binary.encode(stored),
+          run_roots: roots.filter(fn(root) { root != test_id }),
+          uses_positions: !(record.outcome is Passed) || record.echoed is Some(_) || record.output is Some(_),
+        ))
       }
     }
-  } else {
-    report_building(local_lowerer.lowering_progress())
-    report_progress(Progress.Step(activity: "running tests", completed: 0, total: 0, stored: Some(tests_loaded)))
-    report_progress(Progress.StageEnded)
-  }
-
-  let lowered_stats = match persist_lowered(
-    mut store,
-    session,
-    interface_table,
-    declaration_table,
-    capability_providers,
-    mir_table,
-    local_lowerer,
-    loaded_state,
-    report_progress: report_progress,
-  ) {
-    Ok(stats) => stats
-    Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
-  }
-
-  if !test_result_writes.is_empty() {
-    report_progress(Progress.Activity(text: "storing test results"))
-    if mut store.write_test_result(test_result_writes) is Err(error) {
-      return DatabaseTestsOutcome.TestStoreError(own error)
+    if !writes.is_empty() {
+      report_progress(Progress.Activity(text: "storing test results"))
+      if mut store.write_test_result(writes) is Err(error) {
+        return DatabaseTestsOutcome.TestStoreError(own error)
+      }
+      report_progress(Progress.StageEnded)
     }
-    report_progress(Progress.StageEnded)
   }
 
   var final_records: List[backend.TestRecord] = List.with_capacity(result_slots.length())
@@ -892,7 +795,7 @@ public fn run_tests(
       lowered_loaded: lowered_stats.lowered_loaded,
       lowered_computed: lowered_stats.lowered_computed,
       tests_loaded,
-      tests_computed,
+      tests_computed: pending.length(),
     ),
   )
 }
