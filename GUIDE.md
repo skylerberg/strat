@@ -1717,16 +1717,16 @@ zero byte so every successful decode advances the cursor.
 The reader and writer must agree on the schema, including field and variant
 order.
 
-A generated binary or serialization decoder checks each
-`invariant` of its type on the decoded fields before it constructs the value,
-and fails with an error (`binary.DecodeError.InvalidValue` or a
-`serialization.Error` at the value's path) when an invariant does not hold.
-The check runs each invariant as code, so an invariant that calls a `proof fn`,
-quantifies over a type, or may overflow at runtime fails to check at the
-invariant. A record's invariant reads a field bare or as `self.field`, and a
-sum's invariant uses `match self` over variant patterns (including guards and
-multiple arms per variant). Any other use of `self`, or a decoder that checks
-more than the invariants state, requires an explicit decoding method.
+A structural decoder checks each type invariant before returning the value.
+A failed check returns `binary.DecodeError.InvalidValue` or a
+`serialization.Error` at the value's path. The prover checks the runtime
+operations in these invariants, including arithmetic that could overflow.
+
+An invariant can read a field directly or through `self.field`. A sum
+invariant can inspect the variant with `is` or bind its fields with
+`match self`. An invariant that passes the unchecked value to another
+function, calls a `proof fn`, or quantifies over a type requires an explicit
+decoder.
 
 An output parameter describes a type or capability set determined by the
 operation. A bound can constrain it directly (`core.Cursor[Int64]`), bind it
