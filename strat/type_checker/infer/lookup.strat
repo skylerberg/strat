@@ -125,13 +125,13 @@ internal fn find_inherent_method(
   program: ProgramView,
   receiver_type: types.Type,
   name: String,
-) -> Option[(names.DefinitionId, types.Type, Bool)]
+) -> Option[MethodCandidate.Inherent]
   uses Panic, RunForever
 {
   let stripped = types.strip_wrappers(receiver_type)
   if interface.find_head(stripped) is Some(owner) {
     if program.member_table.find_method(owner, name) is Some(method_id) {
-      return Some((method_id, stripped.copy(), false))
+      return Some(MethodCandidate.Inherent(definition: method_id, receiver_type: stripped.copy(), is_widened: false))
     }
   }
   if stripped is Array(element, ..) {
@@ -144,7 +144,7 @@ internal fn find_inherent_method(
         && method_sig.modifies.all(fn(part) { part.position != 0 || part.is_elements })
       if (method_sig.receiver is Some(rec) && rec.mode is Read) || fixed_length_mut {
         let list_type = types.make_declared(list_id, [element.copy()])
-        return Some((method_id, own list_type, true))
+        return Some(MethodCandidate.Inherent(definition: method_id, receiver_type: own list_type, is_widened: true))
       }
     }
   }
@@ -153,7 +153,7 @@ internal fn find_inherent_method(
     for ancestor in chain[1..] {
       if interface.find_head(ancestor) is Some(owner) {
         if program.member_table.find_method(owner, name) is Some(method_id) {
-          return Some((method_id, ancestor.copy(), true))
+          return Some(MethodCandidate.Inherent(definition: method_id, receiver_type: ancestor.copy(), is_widened: true))
         }
       }
     }
@@ -163,7 +163,7 @@ internal fn find_inherent_method(
     && sum_type is Declared(definition: parent, ..)
   {
     if program.member_table.find_method(parent, name) is Some(method_id) {
-      return Some((method_id, own sum_type, true))
+      return Some(MethodCandidate.Inherent(definition: method_id, receiver_type: own sum_type, is_widened: true))
     }
   }
   None
@@ -241,18 +241,9 @@ internal fn lookup_field_on_type(
       ))
     }
   }
-  let has_visible_inherent = match find_inherent_method(program, resolved, field_name) {
-    Some((method_id, _, _)) => {
-      let decl = program.declaration_table.read_declaration(method_id)
-      names.find_hidden_visibility(from: env.declaration.module_path, module_path: decl.module_path, visibility: decl.visibility) is None
-    }
-    None => false
-  }
-  let has_bound_method = {
-    let lookup = lookup_operations(program, env, mut tables.method_dependencies, receiver_type: resolved, name: field_name, wants_receiver: true)
-    lookup.copy_method is Some(_) || !lookup.candidates.is_empty()
-  }
-  if has_visible_inherent || has_bound_method {
+  if (find_inherent_method(program, resolved, field_name) is Some(method) && is_visible_method(program, env, method))
+    || lookup_operations(program, env, mut tables.method_dependencies, receiver_type: resolved, name: field_name, wants_receiver: true) is Copy(_) | Candidates(_)
+  {
     mut tables.report(inference_diagnostics.InferenceDiagnostic.MethodAsField(origin, name: field_name.copy()))
   } else {
     mut tables.report(
@@ -266,12 +257,55 @@ internal fn lookup_field_on_type(
   None
 }
 
-internal type OperationLookup(
-  candidates: List[MethodCandidate.OperationMethod],
-  copy_method: Option[MethodCandidate.CopyMethod],
-  unsatisfied: List[(types.Bound, names.DefinitionId, types.Type)],
-  static_mismatch: Option[names.DefinitionId],
-)
+internal fn is_visible_method(program: ProgramView, env: elaborator.Scope, method: MethodCandidate.Inherent) -> Bool
+  uses Panic
+{
+  let declaration = program.declaration_table.read_declaration(method.definition)
+  names.find_hidden_visibility(from: env.declaration.module_path, declaration.module_path, declaration.visibility) is None
+}
+
+internal fn list_bound_methods(
+  table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  self_type: types.Type,
+  name: String,
+) -> List[MethodCandidate.OperationMethod] {
+  let GenericParameter(parameter) = self_type else { return [] }
+  var methods: List[MethodCandidate.OperationMethod] = []
+  for constraint in bounds.list(parameter) {
+    if interface.find_operation(table, constraint.definition(), name) is Some(method)
+      && !methods.any(fn(candidate) { candidate.constraint == constraint })
+    {
+      mut methods.push(MethodCandidate.OperationMethod(constraint: constraint.copy(), method, self_type: self_type.copy()))
+    }
+  }
+  methods
+}
+
+internal type OperationLookup =
+  | Copy(method: MethodCandidate.CopyMethod)
+  | Candidates(methods: List[MethodCandidate.OperationMethod])
+  | Unsatisfied(method: MethodCandidate.OperationMethod)
+  | WrongReceiver
+  | Missing
+
+internal fn list_qualified_operations(
+  program: ProgramView,
+  env: elaborator.Scope,
+  inputs: mut interface.MethodDependencies,
+  receiver_type: types.Type,
+  name: String,
+) -> List[MethodCandidate.OperationMethod]
+  uses Panic, RunForever
+{
+  if lookup_operations(program, env, mut inputs, receiver_type, name, wants_receiver: false) is Candidates(methods) {
+    return own methods
+  }
+  match lookup_operations(program, env, mut inputs, receiver_type, name, wants_receiver: true) {
+    Candidates(methods) => own methods
+    _ => []
+  }
+}
 
 internal fn lookup_operations(
   program: ProgramView,
@@ -283,55 +317,36 @@ internal fn lookup_operations(
 ) -> OperationLookup
   uses Panic, RunForever
 {
-  var candidates: List[MethodCandidate.OperationMethod] = []
-  var unsatisfied: List[(types.Bound, names.DefinitionId, types.Type)] = []
-  var static_mismatch: Option[names.DefinitionId] = None
-  var seen_bounds: Set[names.DefinitionId] = Set.with_capacity(4)
   let table = program.interface_table
   let stripped = types.strip_mut(receiver_type)
   if wants_receiver && name == "copy" {
     let copy_ref = types.Bound.Copyable
     if scoped_solution(program, env, mut inputs, type_value: types.strip_view(stripped), wanted: copy_ref, checks_conditions: true) is Some(Satisfied(_) | BuiltIn) {
-      return OperationLookup(
-        own candidates,
-        copy_method: Some(MethodCandidate.CopyMethod(self_type: types.strip_view(stripped).copy())),
-        own unsatisfied,
-        static_mismatch,
-      )
+      return OperationLookup.Copy(MethodCandidate.CopyMethod(self_type: types.strip_view(stripped).copy()))
     }
   }
   let base_subject = types.strip_view(stripped)
   if base_subject is GenericParameter(_) {
-    for bound_method in interface.list_bound_methods(table, env.bounds, self_type: base_subject, name) {
-      let sig = interface.read_method_signature(table, bound_method.method)
-      if wants_receiver != (sig.receiver is Some(_)) {
-        if static_mismatch is None {
-          static_mismatch = Some(bound_method.method)
-        }
-        continue
-      }
-      mut candidates.push(
-        MethodCandidate.OperationMethod(
-          constraint: bound_method.constraint.copy(),
-          method: bound_method.method,
-          self_type: base_subject.copy(),
-        ),
-      )
-    }
-    return OperationLookup(own candidates, copy_method: None, own unsatisfied, static_mismatch)
+    var methods = list_bound_methods(table, env.bounds, self_type: base_subject, name)
+    if methods.is_empty() { return OperationLookup.Missing }
+    mut methods.retain(fn(candidate) {
+      wants_receiver == (interface.read_signature(table, candidate.method).receiver is Some(_))
+    })
+    if methods.is_empty() { return OperationLookup.WrongReceiver }
+    return OperationLookup.Candidates(own methods)
   }
+  var candidates: List[MethodCandidate.OperationMethod] = []
+  var unsatisfied: List[MethodCandidate.OperationMethod] = []
+  var static_mismatch = false
   if interface.find_head(base_subject) is Some(receiver) {
     mut inputs.lookups.insert(names.method_id(receiver, name))
   }
   for entry in table.list_operations_named(name) {
-    if seen_bounds.contains(entry.owner_id) {
-      continue
-    }
     let open_ref = interface.open_bound(entry.owner_id)
     var diagnostic_inputs = interface.MethodDependencies.default()
-    if wants_receiver != (entry.method_info.method_receiver is Some(_)) {
-      if static_mismatch is None && scoped_solution(program, env, mut diagnostic_inputs, type_value: base_subject, wanted: open_ref, checks_conditions: true) is Some(Satisfied(_) | BuiltIn) {
-        static_mismatch = Some(entry.method_info.method_definition)
+    if wants_receiver != (interface.read_signature(table, entry.method).receiver is Some(_)) {
+      if candidates.is_empty() && !static_mismatch && scoped_solution(program, env, mut diagnostic_inputs, type_value: base_subject, wanted: open_ref, checks_conditions: true) is Some(Satisfied(_) | BuiltIn) {
+        static_mismatch = true
       }
       continue
     }
@@ -345,27 +360,25 @@ internal fn lookup_operations(
         {
           (own resolved, inner.copy())
         } else {
-          if scoped_solution(program, env, mut diagnostic_inputs, type_value: base_subject, wanted: open_ref, checks_conditions: false) is Some(Satisfied(resolved)) {
-            mut unsatisfied.push((own resolved, entry.method_info.method_definition, base_subject.copy()))
+          if candidates.is_empty() && unsatisfied.length() < 2
+            && scoped_solution(program, env, mut diagnostic_inputs, type_value: base_subject, wanted: open_ref, checks_conditions: false) is Some(Satisfied(resolved))
+          {
+            mut unsatisfied.push(MethodCandidate.OperationMethod(constraint: own resolved, method: entry.method, self_type: base_subject.copy()))
           }
           continue
         }
       }
     }
-    mut seen_bounds.insert(entry.owner_id)
-    mut candidates.push(MethodCandidate.OperationMethod(own constraint, method: entry.method_info.method_definition, own self_type))
+    mut candidates.push(MethodCandidate.OperationMethod(own constraint, method: entry.method, own self_type))
   }
-  if candidates.is_empty() && unsatisfied.is_empty() && static_mismatch is None {
-    if base_subject is Declared(..) && interface.find_sum_type(table, base_subject) is Some(parent_sum) {
-      let widened_receiver = if stripped is View(_) {
-        types.make_view(parent_sum)
-      } else {
-        own parent_sum
-      }
-      return lookup_operations(program, env, mut inputs, receiver_type: widened_receiver, name, wants_receiver)
-    }
+  if !candidates.is_empty() { return OperationLookup.Candidates(own candidates) }
+  if unsatisfied.length() == 1 { return OperationLookup.Unsatisfied(unsatisfied[0].copy()) }
+  if static_mismatch { return OperationLookup.WrongReceiver }
+  if unsatisfied.is_empty() && base_subject is Declared(..) && interface.find_sum_type(table, base_subject) is Some(parent_sum) {
+    let widened_receiver = if stripped is View(_) { types.make_view(parent_sum) } else { own parent_sum }
+    return lookup_operations(program, env, mut inputs, receiver_type: widened_receiver, name, wants_receiver)
   }
-  OperationLookup(own candidates, copy_method: None, own unsatisfied, static_mismatch)
+  OperationLookup.Missing
 }
 
 internal fn is_syntax_place(
@@ -406,15 +419,6 @@ internal fn strip_mode_expression(
     }
     Parenthesized(inner) => strip_mode_expression(resolved, inner)
     _ => (None, expression.copy())
-  }
-}
-
-internal fn convert_syntax_mode(mode: syntax.Mode) -> language.Mode
-  cost time O(1)
-{
-  match mode {
-    Mut => language.Mode.Mut
-    Own => language.Mode.Own
   }
 }
 
