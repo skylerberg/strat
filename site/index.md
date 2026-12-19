@@ -189,11 +189,11 @@ results and re-runs only tests reachable from your edit.
 <tr><th>Step</th><th>Computed</th><th>Reused</th><th>Time</th></tr>
 </thead>
 <tbody>
-<tr><td>Resolving names</td><td class="num computed">1</td><td class="num stored">17,698</td><td class="num">28µs</td></tr>
-<tr><td>Elaborating interfaces</td><td class="num">0</td><td class="num stored">17,699</td><td class="num">0µs</td></tr>
-<tr class="row-highlight"><td>Checking bodies</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">500µs</td></tr>
-<tr class="row-highlight"><td>Building MIR</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">67µs</td></tr>
-<tr class="row-highlight"><td>Checking ownership</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">126µs</td></tr>
+<tr><td>Resolving names</td><td class="num computed">1</td><td class="num stored">17,698</td><td class="num">&lt;1ms</td></tr>
+<tr><td>Elaborating interfaces</td><td class="num">0</td><td class="num stored">17,699</td><td class="num">&lt;1ms</td></tr>
+<tr class="row-highlight"><td>Checking bodies</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">&lt;1ms</td></tr>
+<tr class="row-highlight"><td>Building MIR</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">&lt;1ms</td></tr>
+<tr class="row-highlight"><td>Checking ownership</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">&lt;1ms</td></tr>
 <tr class="row-highlight"><td>Proving</td><td class="num computed">1</td><td class="num stored">17,006</td><td class="num">8ms</td></tr>
 </tbody>
 </table>
@@ -230,9 +230,9 @@ test "backup copies a file in memory" {
 :::
 
 <pre class="terminal"><code><span class="prompt">strat test</span>
-<span class="pass">pass</span> backup.test "backup copies a file in memory" (121µs)
+<span class="pass">pass</span> backup.test "backup copies a file in memory" (&lt;1ms)
 <span class="prompt">strat test</span>
-<span class="stored">cached</span> backup.test "backup copies a file in memory" (0µs)</code></pre>
+<span class="stored">cached</span> backup.test "backup copies a file in memory" (&lt;1ms)</code></pre>
 ::::
 :::::
 ::::::
