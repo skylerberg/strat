@@ -59,8 +59,11 @@ properties and method signatures from Core. An inherited method uses the
 trait method's body and the implementation's substitution. The driver
 discards name resolution and inference results before lowering. The pipeline
 keeps source locations for diagnostics and tracks pending definitions.
-When no bodies need checking, the pipeline skips lowering and reuses the
-indexes from declaration loading.
+For checks without compile-time evaluation, lowering indexes the loaded
+signatures, their members and the definitions referenced by the checked
+bodies. The pipeline keeps the package declaration indexes for scheduling
+later passes. Compile-time evaluation can reach stored bodies outside that
+set, so its input includes the complete declaration list.
 
 A warm check can leave both the signature and the implementation unloaded.
 The pipeline loads the required parts from the database as it prepares
