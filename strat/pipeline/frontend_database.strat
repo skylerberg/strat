@@ -34,8 +34,6 @@ public type DatabaseContext(
 )
 
 public type DatabaseStats(
-  resolved_loaded: UInt64,
-  resolved_computed: UInt64,
   interface_loaded: UInt64,
   interface_computed: UInt64,
   bodies_loaded: UInt64,
@@ -43,8 +41,6 @@ public type DatabaseStats(
 )
 
 type StageStats(
-  resolved_loaded: UInt64,
-  resolved_computed: UInt64,
   interface_loaded: UInt64,
   interface_computed: UInt64,
 )
@@ -1362,13 +1358,18 @@ fn list_test_provider_seeds(
 }
 
 fn list_body_roots(
+  store: mut database.Store,
+  session: DatabaseSession,
   declaration_table: names.DeclarationTable,
   resolutions: resolve.ResolutionTable,
   definition_ids: List[names.DefinitionId],
-) -> List[names.DefinitionId] {
+) -> Result[List[names.DefinitionId], sqlite.Error]
+  uses RunForever
+{
   var seeds = definition_ids.copy()
   mut seeds.append(list_test_provider_seeds(declaration_table, definition_ids))
   var named_ids: Set[names.DefinitionId] = Set.with_capacity(definition_ids.length())
+  var missing: List[names.DefinitionId] = []
   for definition_id in definition_ids {
     if resolutions.find_resolved(definition_id) is Some(resolved) {
       for resolved_name in resolved.names {
@@ -1380,6 +1381,8 @@ fn list_body_roots(
           _ => {}
         }
       }
+    } else {
+      mut missing.push(definition_id)
     }
     if declaration_table.find_declaration(definition_id) is Some(declaration) {
       if declaration.container is Some(owner) && mut named_ids.insert_new(owner) {
@@ -1387,7 +1390,8 @@ fn list_body_roots(
       }
     }
   }
-  seeds
+  mut seeds.append(mut store.list_binding_targets(session.active_package_ids, missing)?)
+  Ok(own seeds)
 }
 
 fn add_interface_roots(
@@ -1676,7 +1680,7 @@ fn prepare_definitions_for_inference(
   member_table: mut names.MemberTable,
   capability_providers: mut names.Providers,
   interface_table: mut interface.InterfaceTable,
-  resolutions: mut resolve.ResolutionTable,
+  resolutions: resolve.ResolutionTable,
   definition_ids: List[names.DefinitionId],
   seeds: own List[names.DefinitionId],
   additional: List[names.DefinitionId],
@@ -1697,9 +1701,6 @@ fn prepare_definitions_for_inference(
       includes_body_edges: true,
     )?
   }
-  if !resolution_ids.is_empty() {
-    load_resolutions(mut store, session, definition_ids: resolution_ids, resolutions: mut resolutions)?
-  }
   var syntax_ids = definition_ids.copy()
   for id in definition_ids {
     if declaration_table.read_declaration(id).container is Some(container) {
@@ -1718,9 +1719,9 @@ fn prepare_definitions_for_inference(
   )?
   var inputs = own seeds
   if inputs.is_empty() {
-    inputs = list_body_roots(declaration_table, resolutions, definition_ids)
+    inputs = list_body_roots(mut store, session, declaration_table, resolutions, definition_ids)?
   } else if !additional.is_empty() {
-    mut inputs.append(list_body_roots(declaration_table, resolutions, additional))
+    mut inputs.append(list_body_roots(mut store, session, declaration_table, resolutions, additional)?)
   }
   add_interface_roots(file_table, declaration_table, definition_ids, mut inputs)
   ensure_interfaces_loaded_for_closure(
@@ -1733,27 +1734,6 @@ fn prepare_definitions_for_inference(
     seed_ids: inputs,
     interface_table: mut interface_table,
   )
-}
-
-fn load_resolutions(
-  store: mut database.Store,
-  session: DatabaseSession,
-  definition_ids: List[names.DefinitionId],
-  resolutions: mut resolve.ResolutionTable,
-) -> Result[Unit, sqlite.Error]
-  uses RunForever
-{
-  let missing_ids: List[names.DefinitionId] = definition_ids.filter(fn(definition_id) { !resolutions.contains(definition_id) })
-  if missing_ids.is_empty() {
-    return Ok(Unit)
-  }
-  let resolved_blobs = mut store.list_clean_resolved_for_ids(session.active_package_ids, missing_ids)?
-  for entry in resolved_blobs {
-    if binary.decode[resolve.ResolvedDefinition](entry.blob) is Ok(resolved_definition) {
-      mut resolutions.insert(entry.definition_id, own resolved_definition)
-    }
-  }
-  Ok(Unit)
 }
 
 fn find_body_outside_interface(
@@ -1783,7 +1763,7 @@ fn binding_target(target: resolve.Target) -> Option[names.DefinitionId] {
   }
 }
 
-fn persist_resolutions(
+fn persist_bindings(
   store: mut database.Store,
   file_table: names.FileTable,
   session: DatabaseSession,
@@ -1793,7 +1773,7 @@ fn persist_resolutions(
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  var resolved_writes: List[database.ResolvedWrite] = List.with_capacity(definition_ids.length())
+  var binding_writes: List[database.BindingWrite] = List.with_capacity(definition_ids.length())
   for definition_id in definition_ids {
     let Some(package_id) = session.find_declaration_package_id(declaration_table, definition_id) else {
       return Err(database.corrupt_row_error("Frontend database: ${definition_id} has no package in the code database"))
@@ -1828,18 +1808,17 @@ fn persist_resolutions(
       let target_id = names.make_definition_id(path.ItemPath.Top(module_path: declaration.module_path.copy(), name: name.copy()))
       mut absent_names.push(target_id)
     }
-    mut resolved_writes.push(
-      database.ResolvedWrite(
+    mut binding_writes.push(
+      database.BindingWrite(
         package_id,
         definition_id,
-        resolved: binary.encode(resolved_definition),
         header_bindings: header_bindings.map(fn(id) { id }),
         body_bindings: body_bindings.map(fn(id) { id }),
         own absent_names,
       ),
     )
   }
-  mut store.write_resolved(resolved_writes)
+  mut store.write_bindings(binding_writes)
 }
 
 fn encode_interfaces(
@@ -1915,57 +1894,13 @@ fn encode_interfaces(
   Ok(own interface_writes)
 }
 
-type ResolveOutcome(computed_count: UInt64, is_resolved: Bool)
-
-fn resolve_and_persist_definitions(
-  store: mut database.Store,
-  session: DatabaseSession,
-  symbol_table: names.SymbolTable,
-  package_graph: names.PackageGraph,
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  resolutions: mut resolve.ResolutionTable,
-  definition_ids: List[names.DefinitionId],
-  definition_count: UInt64,
-  reported: mut List[Reported],
-  report_progress: (fn(Progress) uses generic Granted),
-) -> Result[ResolveOutcome, sqlite.Error]
-  uses Panic, RunForever, generic Granted
-{
-  load_resolutions(mut store, session, definition_ids, resolutions: mut resolutions)?
-  let unresolved_ids = definition_ids.filter(fn(definition_id) { !resolutions.contains(definition_id) })
-  var containers = unresolved_ids.filter_map[names.DefinitionId](fn(id) {
-    let container = declaration_table.read_declaration(id).container?
-    if declaration_table.generic_parameters.contains(container) { Some(container) } else { None }
-  })
-  mut containers.sort_unique()
-  load_resolutions(mut store, session, definition_ids: containers, resolutions: mut resolutions)?
-  let resolution_stored_count = definition_count - unresolved_ids.length()
-  let is_resolved = resolve_definitions_into(
-    mut resolutions,
-    symbol_table,
-    package_graph,
-    file_table,
-    declaration_table,
-    definition_ids: unresolved_ids,
-    reported: mut reported,
-    stored_count: resolution_stored_count,
-    report_progress: report_progress,
-  )
-  let resolved_ids = unresolved_ids.filter(fn(definition_id) { resolutions.contains(definition_id) })
-  if !resolved_ids.is_empty() {
-    report_progress(Progress.Activity(text: "storing resolutions"))
-    persist_resolutions(mut store, file_table, session, declaration_table, resolutions, definition_ids: resolved_ids)?
-  }
-  Ok(ResolveOutcome(computed_count: unresolved_ids.length(), is_resolved))
-}
-
 public fn make_frontend_errors(file_table: names.FileTable, reported: List[Reported]) -> FrontendErrors {
   FrontendErrors(diagnostics: reported.copy(), sources: list_reported_sources(file_table, reported))
 }
 
 type ElaborateInterfacesOutcome =
   | ElaboratedInterfaces(writes: List[database.InterfaceWrite])
+  | ResolutionFailed
   | ElaborateFailed(failures: List[interface.InterfaceFailure])
   | ElaborateStoreError(error: sqlite.Error)
 
@@ -1977,7 +1912,10 @@ fn elaborate_interfaces(
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   capability_providers: names.Providers,
-  resolutions: resolve.ResolutionTable,
+  resolutions: mut resolve.ResolutionTable,
+  symbol_table: names.SymbolTable,
+  package_graph: names.PackageGraph,
+  reported: mut List[Reported],
   interface_table: mut interface.InterfaceTable,
   checked: CheckedPackages,
   total_loaded: UInt64,
@@ -1997,6 +1935,13 @@ fn elaborate_interfaces(
     }
     if dirty_ids.is_empty() && !plan.candidates.is_empty() {
       continue
+    }
+    let unresolved = dirty_ids.filter(fn(id) { !resolutions.contains(id) })
+    if !resolve_definitions_into(
+      mut resolutions, symbol_table, package_graph, file_table, declaration_table, unresolved, mut reported,
+      report_progress: fn(_) {},
+    ) {
+      return ElaborateInterfacesOutcome.ResolutionFailed
     }
     let dirty_checked_ids = dirty_ids.filter(fn(id) { checked.contains(declaration_table, id) })
     let previous = writes.length()
@@ -2093,7 +2038,6 @@ fn run_resolve_and_interfaces_in_database(
     }
   }
   var resolutions = resolve.ResolutionTable.empty()
-  var resolved_count: UInt64 = 0
   let resolution_count = checked.definition_count + pending.count_where(fn(id) { !checked.contains(declaration_table, id) })
   if !pending.is_empty() {
     if attach_syntax_for_definitions(
@@ -2108,26 +2052,14 @@ fn run_resolve_and_interfaces_in_database(
     ) is Err(error) {
       return DatabaseStagesOutcome.StageStoreError(own error)
     }
-    match resolve_and_persist_definitions(
-      mut store,
-      session,
-      symbol_table,
-      package_graph,
-      file_table,
-      declaration_table,
-      mut resolutions,
-      definition_ids: pending,
-      definition_count: resolution_count,
-      reported: mut reported,
-      report_progress: report_progress,
+    if !resolve_definitions_into(
+      mut resolutions, symbol_table, package_graph, file_table, declaration_table, pending, mut reported, report_progress,
     ) {
-      Ok(outcome) => {
-        if !outcome.is_resolved {
-          return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))
-        }
-        resolved_count = outcome.computed_count
-      }
-      Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
+      return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))
+    }
+    report_progress(Progress.Activity(text: "storing bindings"))
+    if persist_bindings(mut store, file_table, session, declaration_table, resolutions, pending) is Err(error) {
+      return DatabaseStagesOutcome.StageStoreError(own error)
     }
     report_progress(Progress.Activity(text: "preparing interfaces"))
   }
@@ -2149,11 +2081,11 @@ fn run_resolve_and_interfaces_in_database(
     ) is Err(error) {
       return DatabaseStagesOutcome.StageStoreError(own error)
     }
-    if load_resolutions(mut store, session, definition_ids: additional, resolutions: mut resolutions) is Err(error) {
-      return DatabaseStagesOutcome.StageStoreError(own error)
-    }
   }
-  var interface_seeds = list_body_roots(declaration_table, resolutions, plan.candidates)
+  var interface_seeds = match list_body_roots(mut store, session, declaration_table, resolutions, plan.candidates) {
+    Ok(roots) => own roots
+    Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
+  }
   add_interface_roots(file_table, declaration_table, plan.candidates, mut interface_seeds)
   for grant in package_grants {
     let resolved = interface.resolve_grant(
@@ -2195,7 +2127,7 @@ fn run_resolve_and_interfaces_in_database(
   let total_loaded = resolution_count + additional.count_where(fn(id) { !checked.contains(declaration_table, id) })
   if pending.is_empty() {
     report_progress(
-      Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: Some(total_loaded)),
+      Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: None),
     )
   }
   let writes = match elaborate_interfaces(
@@ -2206,7 +2138,10 @@ fn run_resolve_and_interfaces_in_database(
     declaration_table,
     member_table,
     capability_providers,
-    resolutions,
+    mut resolutions,
+    symbol_table,
+    package_graph,
+    mut reported,
     mut interface_table,
     checked,
     total_loaded,
@@ -2214,6 +2149,7 @@ fn run_resolve_and_interfaces_in_database(
   ) {
     ElaboratedInterfaces(encoded) => own encoded
     ElaborateStoreError(error) => return DatabaseStagesOutcome.StageStoreError(own error)
+    ResolutionFailed => return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))
     ElaborateFailed(failures) => {
       if attach_syntax_for_definitions(
         mut store,
@@ -2255,8 +2191,6 @@ fn run_resolve_and_interfaces_in_database(
     own resolutions,
     own interface_table,
     stats: StageStats(
-      resolved_loaded: total_loaded - resolved_count,
-      resolved_computed: resolved_count,
       interface_loaded: total_loaded - interface_computed,
       interface_computed: interface_computed,
     ),
