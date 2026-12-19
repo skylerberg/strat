@@ -311,27 +311,6 @@ fn decode_file_syntax(blob: List[UInt8]) -> Result[FileSyntax, sqlite.Error] {
   }
 }
 
-fn group_declarations(
-  declarations: List[database.StageBlob],
-) -> Result[Map[names.FileId, List[names.DeclaredItem]], sqlite.Error] {
-  var by_file: Map[names.FileId, List[names.DeclaredItem]] = [:]
-  for row in declarations {
-    let entry = decode_declaration(row)?
-    mut by_file.get_or_insert(entry.declaration.file, default: []).push(own entry)
-  }
-  var sorted: Map[names.FileId, List[names.DeclaredItem]] = Map.with_capacity(by_file.length())
-  for entry in own by_file {
-    var items = own entry.value
-    mut items.sort_by_stable(fn(left, right) {
-      let first = left.declaration.address
-      let second = right.declaration.address
-      first.definition_index.compare(second.definition_index).then(first.method_index.compare(second.method_index))
-    })
-    mut sorted.insert(entry.key, value: own items)
-  }
-  Ok(own sorted)
-}
-
 fn file_declarations(items: List[names.DeclaredItem]) -> resolve.FileDeclarations {
   var declarations = resolve.FileDeclarations.default()
   for item in items {
@@ -477,7 +456,7 @@ fn hash_definition(
 
 fn build_package_file_inputs(
   package_file_entries: List[ProjectFileEntry],
-  files: Map[names.FileId, resolve.ModuleFile],
+  files: own Map[names.FileId, resolve.ModuleFile],
   syntax_blobs: mut Map[names.FileId, List[UInt8]],
   package_impls: List[names.ProviderRegistration],
   file_table: names.FileTable,
@@ -485,12 +464,13 @@ fn build_package_file_inputs(
 ) -> Result[List[database.FileInput], sqlite.Error]
   uses Panic
 {
+  var remaining = own files
   let impl_links = index_impl_links(package_impls, declaration_table)
   var file_inputs: List[database.FileInput] = List.with_capacity(package_file_entries.length())
   for entry in package_file_entries {
     let program_file = file_table.read_file(entry.file_id)
     let source_bytes = program_file.file_source.text.bytes().copy()
-    let file = files[entry.file_id]
+    let file = mut remaining.take(entry.file_id).expect("missing affected file")
     var declaration_inputs: List[database.DeclarationInput] = List.with_capacity(program_file.definitions.length())
     for item in file.items {
       let declaration = item.declaration
@@ -514,7 +494,6 @@ fn build_package_file_inputs(
           is_synthesized: declaration.is_derived,
           text_hash: own text_hash,
           positions: binary.encode(locations),
-          declared: binary.encode(item),
           owner: find_member_owner(declaration_table, declaration),
           impl_link: impl_links.get(definition_id),
         ),
@@ -530,8 +509,10 @@ fn build_package_file_inputs(
         path: entry.canonical_path.copy(),
         source_hash: entry.source_hash.copy(),
         source: program_file.file_source.text.copy(),
-        syntax: binary.encode(FileSyntax(written: own blob, expansions: file.declarations.expansions.copy())),
-        imports: binary.encode(file.namespace),
+        syntax: binary.encode(FileSyntax(written: own blob, expansions: own file.declarations.expansions)),
+        file_index: binary.encode(FileIndex(
+          file_path: program_file.file_path.copy(), namespace: own file.namespace, items: own file.items,
+        )),
         declarations: own declaration_inputs,
       ),
     )
@@ -665,7 +646,7 @@ fn attach_syntax_for_definitions(
     var parsed = read_syntax(tree.written, file.file_path, file.file_source.copy())?
     resolve.restore_expansions(mut parsed, tree.expansions)
     mut file_table.attach_syntax(
-      mut declaration_table, file_id, own parsed.syntax_file.definitions, own parsed.positions.definitions,
+      declaration_table, file_id, own parsed.syntax_file.definitions, own parsed.positions.definitions,
     )
   }
   Ok(Unit)
@@ -803,7 +784,7 @@ fn prepare_and_sync_frontend(
         database.corrupt_row_error("Frontend database: missing package snapshot for ${synced_package.package_id}"),
       )
     }
-    let unchanged = list_unchanged_files(entry.value.project_file_entries, stored.files)
+    let unchanged = list_unchanged_files(entry.value.project_file_entries, stored)
     expected_parsed += entry.value.project_file_entries.length() - unchanged.length()
     mut unchanged_by_package.insert(synced_package.package_id, value: own unchanged)
   }
@@ -882,17 +863,13 @@ fn prepare_and_sync_frontend(
       )
     }
     let modules = project.list_module_files(sources)
-    var by_file = match group_declarations(stored.declarations) {
-      Ok(grouped) => own grouped
-      Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
-    }
-    var namespaces: Map[names.FileId, resolve.Namespace] = [:]
-    for row in stored.files {
-      let decoded_namespace = match decode_namespace(row.imports) {
-        Ok(namespace) => own namespace
+    var by_file: Map[names.FileId, FileIndex] = Map.with_capacity(stored.length())
+    for row in stored {
+      let index = match decode_file_index(row.file_index) {
+        Ok(decoded) => own decoded
         Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
       }
-      mut namespaces.insert(row.file_id, value: own decoded_namespace)
+      mut by_file.insert(row.file_id, value: own index)
     }
     var module_inputs: List[ModuleInput] = List.with_capacity(modules.length())
     var syntax_blobs: Map[names.FileId, List[UInt8]] = Map.with_capacity(sources.length())
@@ -904,8 +881,10 @@ fn prepare_and_sync_frontend(
         let visible_packages = visible[package_file.file.module_path.package]
         mut symbol_table.add_module(package_file.file.module_path.copy())
         let file_id = names.make_file_id(package_file.file)
-        let items = mut by_file.take(file_id).unwrap_or([])
-        var namespace = mut namespaces.take(file_id).unwrap_or(resolve.Namespace.default())
+        var namespace, items = match mut by_file.take(file_id) {
+          Some(index) => (own index.namespace, own index.items)
+          None => (resolve.Namespace.default(), [])
+        }
         let parsed: Option[resolve.ParsedFile] = if unchanged.contains(file_id) {
           for item in items {
             insert_stored_symbol_entry(mut symbol_table, item.declaration)
@@ -1006,7 +985,7 @@ fn prepare_and_sync_frontend(
     var affected: Set[names.FileId] = Set.with_capacity(sources.length())
     var changed_paths: Set[path.ItemPath] = Set.with_capacity(16)
     for entry in by_file {
-      for item in entry.value {
+      for item in entry.value.items {
         mut changed_paths.insert(item.declaration.item_path.copy())
       }
     }
@@ -1157,7 +1136,7 @@ fn prepare_and_sync_frontend(
     let package_impls = names.list_declared_providers(declaration_table, package_ids)
     mut declared_ids.append(own package_ids)
 
-    if !affected.is_empty() || retained_files.length() != stored.files.length() {
+    if !affected.is_empty() || retained_files.length() != stored.length() {
       var affected_files: Map[names.FileId, resolve.ModuleFile] = Map.with_capacity(affected.length())
       for module_input in own module_inputs {
         var file_index: UInt64 = 0
@@ -1170,7 +1149,7 @@ fn prepare_and_sync_frontend(
       }
       let file_inputs = match build_package_file_inputs(
         project_file_entries.filter(fn(entry) { affected.contains(entry.file_id) }),
-        affected_files,
+        own affected_files,
         mut syntax_blobs,
         package_impls,
         file_table,
