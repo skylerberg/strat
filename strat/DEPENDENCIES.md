@@ -70,13 +70,17 @@ each pass. Proofs can use the contract independently of body invalidation.
 
 ## Propagation
 
-A source change schedules resolution. A body edit can retain a stored
-interface. An interface component propagates changed interface hashes to
-the next components. Signature checking runs once over the selected
-definitions. Separate pending sets retain unfinished resolution,
-interface, body and proof work across commands.
+An edit schedules resolution, elaboration and inference for the whole
+definition. The database stores the Core signature. It compares signature
+hashes before propagating changes to dependent components. The hash
+includes type facts, bounds, merged method signatures and lookup keys.
+The compiler reconstructs these from Core when loading dependencies.
+Source annotations and application sites exist only during elaboration.
+When inference needs to recheck an unchanged definition, the frontend
+rebuilds its elaboration from syntax and resolved names.
 
-The interface hash covers the elaborated signature. The database stores Core bodies,
+Separate pending sets retain unfinished resolution, signature, body and
+proof work across commands. The database stores Core bodies,
 typed contracts and ownership facts even when a check skips proofs. It compares
 the body and ownership facts independently of the contract. The contract
 includes the defining equation of a transparent proof function. Proofs
