@@ -1,0 +1,365 @@
+use standard_library.well_known
+use support.language
+use support.path
+use type_checker.names
+use type_checker.types
+
+public type Solution =
+  | Satisfied(bound: types.Bound)
+  | BuiltIn
+  | Undetermined
+
+fn find_built_in_solution(decision: Decision) -> Option[Solution] {
+  match decision {
+    Holds => Some(Solution.BuiltIn)
+    Fails => None
+    DependsOn(_) => Some(Solution.Undetermined)
+  }
+}
+
+public fn solve_bound(
+  table: InterfaceTable,
+  bounds: Bounds,
+  type_value: types.Type,
+  wanted: types.Bound,
+) -> Option[Solution]
+  uses Panic, RunForever
+{
+  var inputs = MethodDependencies.default()
+  resolve_bound(table, bounds, type_value, wanted, checks_conditions: true, method_dependencies: mut inputs)
+}
+
+fn receiver_arguments(
+  table: InterfaceTable,
+  bounds: Bounds,
+  subject: types.Type,
+  method: names.DefinitionId,
+  checks_conditions: Bool,
+  inputs: mut MethodDependencies,
+) -> Option[types.Substitution]
+  uses Panic, RunForever
+{
+  let signature = find_signature(table, method)?
+  let owner = table.read_scope(method).self_type.copy()?
+  var bindings = match_type(signature.generics, types.Substitution.default(), pattern: owner, type_value: subject)?
+  for required in list_required_bounds_of_parameters(signature.generics, bindings) {
+    let condition = required.condition
+    let query = types.substitute_bound(bindings, condition.bound)
+    var arguments = query.arguments()
+    var inferred = false
+    for argument in mut arguments {
+      if signature.generics.any(fn(parameter) {
+        parameter.is_output && types.find_argument(parameter.generic, bindings) is None
+          && types.list_generic_arguments([parameter.copy()]).contains(argument)
+      }) {
+        inferred = true
+        argument = types.Argument.Type(types.Type.Hole)
+      }
+    }
+    if !checks_conditions && !inferred { continue }
+    let receiver_bounds = if !checks_conditions && condition.subject is GenericParameter(parameter) {
+      table.effective_bounds(parameter.owner)
+    } else {
+      bounds
+    }
+    let Some(solution) = resolve_bound(
+      table, receiver_bounds, type_value: condition.subject, wanted: types.make_bound(query.definition(), arguments),
+      checks_conditions, method_dependencies: mut inputs,
+    ) else {
+      if checks_conditions { return None }
+      continue
+    }
+    if inferred && solution is Satisfied(resolved) {
+      bindings = match_arguments(
+        signature.generics, own bindings, condition.bound.arguments(), resolved.arguments(),
+      )?
+    }
+  }
+  Some(own bindings)
+}
+
+fn select_method(
+  table: InterfaceTable,
+  owner: names.DefinitionId,
+  name: String,
+  bound: types.Bound,
+) -> Option[names.DefinitionId]
+  uses Panic
+{
+  if name == "from" && table.conversions.get(owner) is Some(overloads) {
+    let From(source) = bound else { return None }
+    for method in overloads {
+      let signature = find_signature(table, method)?
+      if signature.parameters.get(0) is Some(parameter)
+        && match_type(signature.generics, types.Substitution.default(), parameter.type, source) is Some(_)
+      {
+        return Some(method)
+      }
+    }
+    return None
+  }
+  let method = names.method_id(owner, name)
+  if find_signature(table, method) is Some(_) { Some(method) } else { None }
+}
+
+fn type_argument(container: types.Type, index: UInt64) -> Option[types.Type] {
+  let Declared(arguments, ..) = container else { return None }
+  let Some(Type(argument)) = arguments.get(index) else { return None }
+  Some(argument.copy())
+}
+
+fn infer_operation(
+  table: InterfaceTable,
+  owner: names.DefinitionId,
+  wanted: types.Bound,
+  signature: types.Signature,
+  inputs: mut MethodDependencies,
+) -> Option[types.Bound] {
+  match wanted {
+    Index(..) => Some(types.Bound.Index(key: signature.parameters.get(0)?.type.copy(), output: types.strip_view(signature.output).copy()))
+    IndexMut(..) => Some(types.Bound.IndexMut(key: signature.parameters.get(0)?.type.copy(), output: types.strip_mut(signature.output).copy()))
+    IndexAssign(..) => Some(types.Bound.IndexAssign(key: signature.parameters.get(0)?.type.copy(), output: signature.parameters.get(1)?.type.copy()))
+    Iterable(_) => Some(types.Bound.Iterable(types.strip_view(signature.output).copy()))
+    IterableMut(_) => Some(types.Bound.IterableMut(types.strip_mut(signature.output).copy()))
+    IntoCursor(_) => Some(types.Bound.IntoCursor(signature.output.copy()))
+    Model(_) => Some(types.Bound.Model(signature.output.copy()))
+    Cursor(..) => {
+      let remaining = names.method_id(owner, "remaining")
+      mut inputs.lookups.insert(remaining)
+      let exhaust = if find_signature(table, remaining) is None {
+        types.make_capability_set([types.Capability.BuiltIn(language.BuiltinCapability.RunForever)])
+      } else {
+        let next = table.find_elaborated(names.method_id(owner, "next"))?
+        let Signature(exhaust: conditional, ..) = next.source else { return None }
+        conditional.copy()
+      }
+      Some(types.Bound.Cursor(element: type_argument(signature.output, 0)?, effects: Some(signature.uses.copy()), exhaust: Some(own exhaust)))
+    }
+    Parse(_) => Some(types.Bound.Parse(type_argument(signature.output, 1)?))
+    From(_) => Some(types.Bound.From(signature.parameters.get(0)?.type.copy()))
+    FromTemplate(_) => Some(types.Bound.FromTemplate(type_argument(signature.parameters.get(0)?.type, 0)?))
+    FromElements(_) => Some(types.Bound.FromElements(type_argument(signature.parameters.get(0)?.type, 0)?))
+    FromEntries(..) => {
+      let entry = type_argument(signature.parameters.get(0)?.type, 0)?
+      Some(types.Bound.FromEntries(key: type_argument(entry, 0)?, value: type_argument(entry, 1)?))
+    }
+    _ => None
+  }
+}
+
+fn has_signature(expected: types.Signature, actual: types.Signature, self_type: types.Type, subject: types.Type) -> Bool {
+  if expected.parameters.length() != actual.parameters.length()
+    || expected.is_proof_only != actual.is_proof_only
+    || (actual.views is Some(_) && !types.views_imply(provided: actual.views, required: expected.views))
+    || expected.receiver.copy().map(fn(receiver) { receiver.mode }) != actual.receiver.copy().map(fn(receiver) { receiver.mode })
+  {
+    return false
+  }
+  for formal, parameter in expected.parameters.zip(actual.parameters) {
+    if formal.mode != parameter.mode { return false }
+    if formal.type != parameter.type && !(formal.mode is Read && formal.type == self_type && parameter.type == subject) { return false }
+  }
+  expected.output == actual.output
+}
+
+internal fn resolve_bound(
+  table: InterfaceTable,
+  bounds: Bounds,
+  type_value: types.Type,
+  wanted: types.Bound,
+  checks_conditions: Bool,
+  method_dependencies: mut MethodDependencies,
+) -> Option[Solution]
+  uses Panic, RunForever
+{
+  let bound = wanted.definition()
+  let property = match wanted {
+    Copyable => Some(decide_property(types.Property.Copyable, table, bounds, type_value))
+    Plain => Some(decide_property(types.Property.Plain, table, bounds, type_value))
+    Storable => Some(decide_storable(table, bounds, type_value))
+    ViewByValue => Some(decide_view_by_value(table, bounds, type_value))
+    _ => None
+  }
+  if property is Some(decision) {
+    return if checks_conditions { find_built_in_solution(decision) } else { Some(Solution.BuiltIn) }
+  }
+  if has_structural_shape(table, type_value, wanted) {
+    return find_built_in_solution(decide_structural(table, bounds, type_value, wanted))
+  }
+  let subject = structural_subject(table, type_value)
+  if type_value != subject && list_operations(table, bound).any(fn(operation) {
+    !operation.is_provided && operation.method_receiver is Some(Mut)
+  }) {
+    return None
+  }
+  if subject is Hole { return Some(Solution.Undetermined) }
+  if subject is GenericParameter(_) {
+    let query = normalize_bound(table, bounds, wanted)
+    for candidate in list_known_bounds(bounds, subject) {
+      if candidate.definition() == bound {
+        let normalized = normalize_bound(table, bounds, candidate)
+        if match_arguments([], types.Substitution.default(), normalized.arguments(), query.arguments()) is Some(_) {
+          return Some(Solution.Satisfied(own normalized))
+        }
+      }
+    }
+    return None
+  }
+  if wanted is Equal | Ordered | Hash | Encode && !has_standard_operations(table, subject) {
+    return None
+  }
+  if wanted is FixedWidthInteger(_) | SignedInteger(..) | UnsignedInteger(..) | FloatingPoint(_) {
+    let numeric = resolve_numeric_bound(subject, wanted)?
+    let _ = match_arguments([], types.Substitution.default(), numeric.arguments(), wanted.arguments())?
+    return Some(Solution.Satisfied(own numeric))
+  }
+  let owner = find_head(subject)?
+  if wanted is From(Hole)
+    && table.conversions.get(owner) is Some(overloads) && overloads.length() > 1
+  {
+    mut method_dependencies.lookups.insert(names.method_id(owner, "from"))
+    return Some(Solution.Satisfied(wanted.copy()))
+  }
+  let projection = match wanted {
+    Index(..) => Some("at")
+    IndexMut(..) => Some("at_mut")
+    IndexAssign(..) => Some("assign")
+    Iterable(_) => Some("element")
+    IterableMut(_) => Some("element_mut")
+    IntoCursor(_) => Some("cursor")
+    Model(_) => Some("model")
+    Cursor(..) => Some("next")
+    Parse(_) => Some("parse")
+    From(_) => Some("from")
+    FromTemplate(_) => Some("from_template")
+    FromElements(_) => Some("from_elements")
+    FromEntries(..) => Some("from_entries")
+    _ => None
+  }
+  let resolved = if projection is Some(name) {
+    mut method_dependencies.lookups.insert(names.method_id(owner, name))
+    let method = select_method(table, owner, name, wanted)?
+    let receiver = receiver_arguments(table, bounds, subject, method, checks_conditions, inputs: mut method_dependencies)?
+    let projection = infer_operation(table, owner, wanted, find_signature(table, method)?, mut method_dependencies)?
+    normalize_bound(table, bounds, types.substitute_bound(receiver, projection))
+  } else {
+    wanted.copy()
+  }
+  let _ = match_arguments([], types.Substitution.default(), resolved.arguments(), normalize_bound(table, bounds, wanted).arguments())?
+  if checks_conditions {
+    if read_bound(resolved) is Some(required) {
+      let _ = resolve_bound(table, bounds, subject, required, checks_conditions, mut method_dependencies)?
+    }
+    if resolved is FromEntries(key, ..) {
+      let _ = resolve_bound(table, bounds, key, types.Bound.Equal, checks_conditions, mut method_dependencies)?
+    }
+  }
+  mut method_dependencies.lookups.insert(bound)
+  let methods = list_operations(table, bound)
+  if methods.is_empty() { return None }
+  let bindings = types.bind_receiver(type_value, resolved)
+  for operation in methods {
+    mut method_dependencies.methods.insert(operation.method_definition)
+    if operation.is_provided { continue }
+    let name = operation.method_name
+    mut method_dependencies.lookups.insert(names.method_id(owner, name))
+    let method = select_method(table, owner, name, resolved)?
+    mut method_dependencies.methods.insert(method)
+    let receiver = receiver_arguments(table, bounds, subject, method, checks_conditions, inputs: mut method_dependencies)?
+    let actual = normalize_signature(table, bounds, types.substitute_signature(receiver, find_signature(table, method)?))
+    let formal = find_signature(table, operation.method_definition)?
+    if formal.generics.length() > actual.generics.length() { return None }
+    let offset = actual.generics.length() - formal.generics.length()
+    let renamed = rename_as_written(formal, actual.generics[offset..])
+    let expected = normalize_signature(table, bounds, types.substitute_signature(bindings, renamed))
+    if !has_signature(expected, actual, self_type: type_value, subject) { return None }
+  }
+  Some(Solution.Satisfied(own resolved))
+}
+
+public fn instantiate_method(
+  table: InterfaceTable,
+  substitution: types.Substitution,
+  self_type: types.Type,
+  constraint: types.Bound,
+  method: names.DefinitionId,
+  instantiation: List[types.Argument],
+) -> Option[(names.DefinitionId, List[types.Argument])]
+  uses Panic, RunForever
+{
+  let subject = structural_subject(table, types.substitute(substitution, self_type))
+  let bound = types.substitute_bound(substitution, constraint)
+  if has_structural_shape(table, subject, bound) {
+    return Some((method, [types.Argument.Type(own subject)]))
+  }
+  let operation = list_operations(table, bound.definition()).find(fn(entry) { entry.method_definition == method })?
+  var arguments: List[types.Argument] = []
+  var target = method
+  if find_head(subject) is Some(owner)
+    && select_method(table, owner, operation.method_name, bound) is Some(definition)
+  {
+    var inputs = MethodDependencies.default()
+    let bindings = receiver_arguments(table, Bounds.none(), subject, definition, checks_conditions: false, mut inputs)?
+    let signature = read_signature(table, definition)
+    let method_arity = read_signature(table, method).generics.length()
+    if signature.generics.length() < method_arity { return None }
+    let receiver_arity = signature.generics.length() - method_arity
+    for parameter in signature.generics[..receiver_arity] {
+      let argument = types.find_argument(parameter.generic, bindings)?
+      mut arguments.push(argument.copy())
+    }
+    target = definition
+  } else if operation.is_provided {
+    mut arguments.push(types.Argument.Type(subject.copy()))
+    mut arguments.append_items(bound.arguments())
+  } else {
+    return None
+  }
+  for argument in instantiation {
+    mut arguments.push(types.substitute_argument(substitution, argument))
+  }
+  Some((target, own arguments))
+}
+
+public type MethodContract(method: names.DefinitionId, substitution: types.Substitution)
+
+public fn find_method_contract(
+  table: InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  definition: names.DefinitionId,
+) -> Option[MethodContract]
+  uses Panic, RunForever
+{
+  let member = member_table.find_method_member(declaration_table, definition)?
+  if member_table.find_capability_method(definition) is Some(method) {
+    let declared = find_signature(table, method)?
+    let written = find_declared_signature(table, definition)?
+    if declared.generics.length() != written.generics.length() { return None }
+    return Some(MethodContract(method, substitution: types.make_substitution(declared.generics, types.list_generic_arguments(written.generics))))
+  }
+  let declaration = declaration_table.find_declaration(definition)?
+  if declaration.container is Some(_) { return None }
+  let signature = find_signature(table, definition)?
+  let subject = table.read_scope(definition).self_type.copy()?
+  for entry in table.list_operations_named(member.name) {
+    let bound = entry.owner_id
+    if is_structural_bound(bound) && declaration.module_path.package != path.standard_package() { continue }
+    let operation = entry.method_info
+    let Some(required) = find_signature(table, operation.method_definition) else { continue }
+    if required.generics.length() > signature.generics.length() { continue }
+    var query = open_bound(bound)
+    if names.is_well_known(well_known.Item.From, bound) && signature.parameters.get(0) is Some(parameter) {
+      query = types.Bound.From(parameter.type.copy())
+    }
+    let Some(Satisfied(reference)) = solve_bound(table, table.effective_bounds(definition), subject, query) else { continue }
+    let receiver = types.bind_receiver(subject, reference)
+    let offset = signature.generics.length() - required.generics.length()
+    let method = types.make_substitution(required.generics, types.list_generic_arguments(signature.generics[offset..]))
+    return Some(MethodContract(
+      method: operation.method_definition,
+      substitution: types.combine_substitutions(receiver, method),
+    ))
+  }
+  None
+}

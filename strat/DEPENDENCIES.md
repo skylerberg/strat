@@ -25,20 +25,20 @@ cannot introduce a dependency.
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
 | Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
-| Interfaces | Provided members | A visible implementation can change method selection for this receiver and name. |
+| Interfaces | Provided members | Adding a visible method can change lookup for its receiver and name. |
 | Inference | References | The typed definition and its evidence refer to these declarations. |
-| Inference | Method lookups | A trait method call depends on lookup for this receiver and method name. |
+| Inference | Method lookups | Finding a method depends on the receiver and the method name. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
 | Proof | Contracts | The proof relies on these specifications. |
-| Proof | Bodies | The proof needs bodies such as constants, recursive peers and members of an implementation. |
+| Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. |
 | Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. |
 | Proof | Cost roots | A change to a reachable cost input can change the bound. |
 | Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. |
 | Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites and the types of its owner. |
 
 The pipeline computes bindings from resolved targets and source positions.
-The type walk visits trait references and capability conditions as well as
+The type walk visits bounds and capability conditions as well as
 ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. Inference supplies the resulting
 references to the scheduler and passes them to lowering for publication.
