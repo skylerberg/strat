@@ -67,7 +67,6 @@ public type FileRecord(
   path: String,
   source_hash: List[UInt8],
   source: String,
-  syntax: List[UInt8],
   file_index: List[UInt8],
 )
 
@@ -170,7 +169,6 @@ public type ProfileArtifactWrite(
   definition_id: names.DefinitionId,
   profile: profile.Profile,
   lowered: List[UInt8],
-  lowered_hash: List[UInt8],
   items: List[LoweredItem],
 )
 
@@ -928,17 +926,15 @@ fn file_ids_value(file_ids: List[names.FileId]) -> sqlite.Value {
   own rows.argument()
 }
 
-fn selected_files_sql(columns: String) -> String {
-  """
+let file_sources_sql: String = """
   WITH seed AS (SELECT DISTINCT c0 AS file_id FROM strat_rows(?1))
-  SELECT file.file_id, ${columns}
+  SELECT file.file_id, file.path, content.source
   FROM seed
   CROSS JOIN file INDEXED BY index_file_id ON file.file_id = seed.file_id
   CROSS JOIN file_content content ON content.id = file.content_id
   WHERE file.package_id IN (SELECT c0 FROM strat_rows(?2))
   ORDER BY file.file_id ASC
   """
-}
 
 fn read_file_source(row: sqlite.Row) -> Result[FileSourceRow, sqlite.Error] {
   let file_id = row_file_id(row, column: 0)?
@@ -964,36 +960,7 @@ fn load_sources(package_ids: List[UInt64], file_ids: List[names.FileId]) -> Resu
   if package_ids.is_empty() || file_ids.is_empty() {
     return Ok([])
   }
-  Sql.sources(selected_files_sql("file.path, content.source"), [file_ids_value(file_ids), package_ids_value(package_ids)])
-}
-
-public fn Store.read_file_syntax(
-  mut self,
-  active_package_ids: List[UInt64],
-  file_ids: List[names.FileId],
-) -> Result[Map[names.FileId, List[UInt8]], sqlite.Error]
-  uses RunForever
-{
-  provide mut self.database { load_syntax(active_package_ids, file_ids) }
-}
-
-fn load_syntax(
-  package_ids: List[UInt64],
-  file_ids: List[names.FileId],
-) -> Result[Map[names.FileId, List[UInt8]], sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 1
-{
-  if package_ids.is_empty() || file_ids.is_empty() {
-    return Ok([:])
-  }
-  let rows = Sql.syntax(selected_files_sql("content.syntax"), [file_ids_value(file_ids), package_ids_value(package_ids)])?
-  var blobs: Map[names.FileId, List[UInt8]] = Map.with_capacity(rows.length())
-  for row in own rows {
-    let id, blob = own row
-    mut blobs.insert(id, value: own blob)
-  }
-  Ok(own blobs)
+  Sql.sources(file_sources_sql, [file_ids_value(file_ids), package_ids_value(package_ids)])
 }
 
 fn read_file_stamp(row: sqlite.Row) -> Result[(UInt64, FileStamp), sqlite.Error] {
@@ -1872,54 +1839,57 @@ fn load_stamps(package_ids: List[UInt64]) -> Result[List[DeclarationStampRecord]
   )
 }
 
-fn read_lowered_item(
+fn read_lowered_payload(
   row: sqlite.Row,
   accepts: fn(List[UInt8]) -> Bool,
-) -> Result[Option[(names.DefinitionId, LoweredItem)], sqlite.Error] {
-  let metadata = row_blob(row, column: 2)?
-  if !accepts(metadata) {
+) -> Result[Option[List[UInt8]], sqlite.Error] {
+  if !accepts(row_blob(row, column: 0)?) {
     return Ok(None)
   }
-  let definition_id = row_definition_id(row, column: 0)?
-  let item_hash = row_blob(row, column: 1)?
-  let payload = row_blob(row, column: 3)?
-  Ok(Some((definition_id, LoweredItem(own item_hash, own metadata, own payload))))
+  Ok(Some(row_blob(row, column: 1)?))
 }
 
 public fn Store.list_clean_lowered_items(
   mut self,
   package_ids: List[UInt64],
+  reachable: List[names.DefinitionId],
   profile: profile.Profile,
   target: List[UInt8],
   accepts: fn(List[UInt8]) -> Bool,
-) -> Result[List[(names.DefinitionId, LoweredItem)], sqlite.Error]
+) -> Result[List[List[UInt8]], sqlite.Error]
   uses RunForever
 {
-  provide mut self.database { load_items(package_ids, profile, target, accepts) }
+  provide mut self.database { load_items(package_ids, reachable, profile, target, accepts) }
 }
 
 fn load_items(
   package_ids: List[UInt64],
+  reachable: List[names.DefinitionId],
   profile: profile.Profile,
   target: List[UInt8],
   accepts: fn(List[UInt8]) -> Bool,
-) -> Result[List[(names.DefinitionId, LoweredItem)], sqlite.Error]
+) -> Result[List[List[UInt8]], sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
 {
   let rows = Sql.items(
     """
-    SELECT pa.def_id, i.item_hash, i.metadata, i.payload
+    SELECT i.metadata, i.payload
     FROM profile_artifact pa
     JOIN declaration d USING (package_id, def_id)
     JOIN lowered_item i USING (item_set_id)
     WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1)) AND pa.profile = ?2 AND pa.lowered = ?3
-      AND d.body_status = 0
+      AND pa.def_id IN (SELECT c0 FROM strat_rows(?4)) AND d.body_status = 0
     """,
-    [package_ids_value(package_ids), sqlite.Value.Integer(value: profile_code(profile)), sqlite.Value.Blob(value: target.copy())],
+    [
+      package_ids_value(package_ids),
+      sqlite.Value.Integer(value: profile_code(profile)),
+      sqlite.Value.Blob(value: target.copy()),
+      definition_ids_value(reachable),
+    ],
     accepts,
   )?
-  var items: List[(names.DefinitionId, LoweredItem)] = List.with_capacity(rows.length())
+  var items: List[List[UInt8]] = List.with_capacity(rows.length())
   for row in own rows {
     if own row is Some(item) {
       mut items.push(own item)
@@ -2009,11 +1979,11 @@ public fn Store.write_proof(
 public fn Store.write_profile_artifact(
   mut self,
   writes: List[ProfileArtifactWrite],
-) -> Result[List[PackageDeclaration], sqlite.Error]
+) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   if writes.is_empty() {
-    return Ok([])
+    return Ok(Unit)
   }
   mut self.write_batch(fn() { persist_artifacts(writes) })
 }
