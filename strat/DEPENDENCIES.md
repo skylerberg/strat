@@ -45,6 +45,25 @@ references to the scheduler and passes them to lowering for publication.
 The evaluator receives the pattern constants from the same walk.
 Code generation supplies the inputs of each emitted fragment separately.
 
+## Core
+
+The frontend publishes a [Core program](type_checker/program/program.strat)
+keyed by definition ID. Each entry records a declaration. An available
+interface supplies the signature, scope and type facts. A checked
+implementation supplies the body, contract and ownership annotations.
+An unloaded implementation differs from a checked declaration with no body.
+
+Lowering derives the declaration, member, implementation and interface
+indexes from the program. A method inherited from a trait uses the
+trait method's body and the implementation's substitution. The driver
+discards name resolution and inference results before lowering. The pipeline
+keeps source locations for diagnostics and tracks which definitions need
+publication.
+
+A warm check can leave both the signature and the implementation unloaded.
+The pipeline loads the required parts from the database as it prepares
+each pass. Proofs can use the contract independently of body invalidation.
+
 ## Propagation
 
 A source change schedules resolution. A body edit can retain a stored
