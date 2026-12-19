@@ -15,7 +15,6 @@ use support.language
 use support.path
 use support.source
 use syntax
-use syntax.printer
 use syntax.walk
 use type_checker.elaborator
 use type_checker.front_diagnostics
@@ -63,7 +62,6 @@ type InterfaceFingerprint(
   type_facts: Option[view interface.TypeFacts],
   merged_signature: Option[view interface.MethodSignature],
 )
-  derives binary.Encodable
 
 public opaque type DatabaseSession(
   package_ids_by_name: Map[path.Package, UInt64],
@@ -295,21 +293,11 @@ fn collect_project_file_entries(package: project.Package) -> List[ProjectFileEnt
   entries
 }
 
-type FileSyntax(written: List[UInt8], expansions: List[resolve.CachedExpansion])
-  derives binary.Encodable, binary.Decodable
-
 type ModuleInput(
   module_path: path.ModulePath,
   file_ids: List[names.FileId],
   files: List[resolve.ModuleFile],
 )
-
-fn decode_file_syntax(blob: List[UInt8]) -> Result[FileSyntax, sqlite.Error] {
-  match binary.decode[FileSyntax](blob) {
-    Ok(tree) => Ok(own tree)
-    Err(error) => Err(database.corrupt_row_error("Cannot decode file syntax: ${error}"))
-  }
-}
 
 fn group_declarations(
   declarations: List[database.StageBlob],
@@ -323,39 +311,31 @@ fn group_declarations(
   for entry in own by_file {
     var items = own entry.value
     mut items.sort_by_stable(fn(left, right) {
-      let first = left.declaration.address
-      let second = right.declaration.address
-      first.definition_index.compare(second.definition_index).then(first.method_index.compare(second.method_index))
+      left.declaration.address.compare(right.declaration.address)
     })
     mut sorted.insert(entry.key, value: own items)
   }
   Ok(own sorted)
 }
 
-fn file_declarations(items: List[names.DeclaredItem]) -> resolve.FileDeclarations {
-  var declarations = resolve.FileDeclarations.default()
+fn file_declarations(items: List[names.DeclaredItem]) -> List[names.FileDeclaration] {
+  var declarations: List[names.FileDeclaration] = []
   for item in items {
     let declaration = item.declaration
-    let entry = names.FileDeclaration(
+    if declaration.address is Variant(..) { continue }
+    mut declarations.push(names.FileDeclaration(
       item_path: declaration.item_path.copy(),
       kind: declaration.kind,
       visibility: declaration.visibility,
       is_generic: declaration.is_generic,
-      is_derived: declaration.is_derived,
       address: declaration.address,
       ordinal: 0,
-    )
-    if declaration.is_derived {
-      mut declarations.derived.push(own entry)
-    } else {
-      mut declarations.written.push(own entry)
-    }
+    ))
   }
   own declarations
 }
 
 type StoredSyntax(file: syntax.File, positions: syntax.FilePositions)
-  derives binary.Encodable, binary.Decodable
 
 fn read_syntax(
   blob: List[UInt8],
@@ -405,13 +385,9 @@ fn restore_files(
       let Some(file) = mut module_input.files.get_mut(file_index) else {
         return Err(database.corrupt_row_error("Missing module file for ${package_file.file}"))
       }
-      let tree = decode_file_syntax(blob)?
-      file.declarations.expansions = own tree.expansions
-      if file.parsed is None {
-        let file_source = source.Source.decode(package_file.path, package_file.bytes)
-        file.parsed = Some(read_syntax(tree.written, package_file.file, own file_source)?)
-        mut written.insert(file_id, value: own tree.written)
-      }
+      let file_source = source.Source.decode(package_file.path, package_file.bytes)
+      file.parsed = Some(read_syntax(blob, package_file.file, own file_source)?)
+      mut written.insert(file_id, value: own blob)
     }
   }
   if !requested.is_empty() {
@@ -491,18 +467,20 @@ fn build_package_file_inputs(
     let program_file = file_table.read_file(entry.file_id)
     let source_bytes = program_file.file_source.text.bytes().copy()
     let file = files[entry.file_id]
+    var sum_hashes: Map[names.DefinitionId, List[UInt8]] = [:]
     var declaration_inputs: List[database.DeclarationInput] = List.with_capacity(program_file.definitions.length())
     for item in file.items {
       let declaration = item.declaration
       let definition_id = declaration.id
-      let span = item.span
-      let definition = file_table.read_definition(definition_id)
-      let locations = file_table.read_positions(definition_id)
-      let text_hash = if declaration.is_derived {
-        let printed = printer.show_definition(definition)
-        hash_definition(definition, printed.bytes(), file.namespace.imports)
+      let (text_hash, positions): (List[UInt8], Option[List[UInt8]]) = if declaration.address is Variant(parent, ..) {
+        (sum_hashes[parent].copy(), None)
       } else {
-        hash_definition(definition, source_bytes[span.start..span.stop], file.namespace.imports)
+        let definition = file_table.read_definition(definition_id)
+        let digest = hash_definition(definition, source_bytes[item.span.start..item.span.stop], file.namespace.imports)
+        if definition.syntax is TypeDefinition(body: Variants(_), ..) {
+          mut sum_hashes.insert(definition_id, value: digest.copy())
+        }
+        (own digest, Some(binary.encode(file_table.read_positions(definition_id))))
       }
       mut declaration_inputs.push(
         database.DeclarationInput(
@@ -511,9 +489,8 @@ fn build_package_file_inputs(
           kind: declaration.kind,
           container: declaration.container,
           visibility: declaration.visibility,
-          is_synthesized: declaration.is_derived,
           text_hash: own text_hash,
-          positions: binary.encode(locations),
+          own positions,
           declared: binary.encode(item),
           owner: find_member_owner(declaration_table, declaration),
           impl_link: impl_links.get(definition_id),
@@ -530,7 +507,7 @@ fn build_package_file_inputs(
         path: entry.canonical_path.copy(),
         source_hash: entry.source_hash.copy(),
         source: program_file.file_source.text.copy(),
-        syntax: binary.encode(FileSyntax(written: own blob, expansions: file.declarations.expansions.copy())),
+        syntax: own blob,
         imports: binary.encode(file.namespace),
         declarations: own declaration_inputs,
       ),
@@ -550,8 +527,9 @@ fn load_positions_for_definitions(
   var query_ids: List[names.DefinitionId] = []
   var seen_ids: Set[names.DefinitionId] = Set.with_capacity(definition_ids.length())
   for definition_id in definition_ids {
-    if file_table.find_positions(definition_id) is None && mut seen_ids.insert_new(definition_id) {
-      mut query_ids.push(definition_id)
+    let owner = file_table.position_owner(definition_id)
+    if file_table.find_positions(owner) is None && mut seen_ids.insert_new(owner) {
+      mut query_ids.push(owner)
     }
   }
   if query_ids.is_empty() {
@@ -660,12 +638,10 @@ fn attach_syntax_for_definitions(
     let Some(blob) = syntax_blobs.get(file_id) else {
       return Err(database.corrupt_row_error("Missing file syntax for ${file_id}"))
     }
-    let tree = decode_file_syntax(blob)?
     let file = file_table.read_file(file_id)
-    var parsed = read_syntax(tree.written, file.file_path, file.file_source.copy())?
-    resolve.restore_expansions(mut parsed, tree.expansions)
+    let parsed = read_syntax(blob, file.file_path, file.file_source.copy())?
     mut file_table.attach_syntax(
-      mut declaration_table, file_id, own parsed.syntax_file.definitions, own parsed.positions.definitions,
+      declaration_table, file_id, own parsed.syntax_file.definitions, own parsed.positions.definitions,
     )
   }
   Ok(Unit)
@@ -958,7 +934,7 @@ fn prepare_and_sync_frontend(
         }
         mut module_file_ids.push(file_id)
         mut module_files.push(
-          resolve.ModuleFile(own parsed, declarations: resolve.FileDeclarations.default(), own namespace, own items),
+          resolve.ModuleFile(own parsed, declarations: [], own namespace, own items),
         )
       }
       mut module_inputs.push(
@@ -1017,7 +993,7 @@ fn prepare_and_sync_frontend(
         let file_id = module_input.file_ids[file_index]
         if file.parsed is Some(_) || !file.namespace.is_current(symbol_table, visible_packages) {
           mut affected.insert(file_id)
-          if file.parsed is None || file.items.any(fn(item) { item.declaration.is_derived }) {
+          if file.parsed is None {
             mut missing_syntax.push(file_id)
           }
         }
@@ -1044,7 +1020,7 @@ fn prepare_and_sync_frontend(
         }
         let written = resolve.declare_written(symbol_table, visible_packages, parsed, mut header.namespace)
         let previous = header.items.filter_map(fn(item) {
-          if !item.declaration.is_derived { Some(item.declaration.item_path.copy()) } else { None }
+          if !(item.declaration.address is Variant(..)) { Some(item.declaration.item_path.copy()) } else { None }
         })
         let current = written.map(fn(item) { item.item_path.copy() })
         if previous != current {
@@ -1059,13 +1035,7 @@ fn prepare_and_sync_frontend(
             }
           }
         }
-        header.declarations.written = own written
-      }
-    }
-    var changed_method_owners: Set[path.ItemPath] = Set.with_capacity(8)
-    for item in changed_paths {
-      if item is Method(owner, ..) {
-        mut changed_method_owners.insert(owner.copy())
+        header.declarations = own written
       }
     }
     var retained_files: List[names.FileId] = []
@@ -1080,8 +1050,6 @@ fn prepare_and_sync_frontend(
           continue
         }
         if header.items.any(fn(item) { changed_paths.contains(item.declaration.item_path) })
-          || (header.items.any(fn(item) { item.declaration.is_derived })
-              && header.items.any(fn(item) { !item.declaration.is_derived && changed_method_owners.contains(item.declaration.item_path) }))
         {
           mut affected.insert(file_id)
           header.declarations = file_declarations(header.items)
@@ -1103,7 +1071,6 @@ fn prepare_and_sync_frontend(
     if restore_files(mut store, package_id, modules, additional_syntax, mut module_inputs, mut syntax_blobs) is Err(error) {
       return PrepareDatabaseOutcome.PrepareStoreError(own error)
     }
-    var package_derive_diagnostics: List[resolve.DeriveDiagnosticEntry] = []
     for module_input in mut module_inputs {
       let needs_ordinals = module_input.file_ids.any(fn(file_id) { affected.contains(file_id) })
       if needs_ordinals {
@@ -1113,25 +1080,7 @@ fn prepare_and_sync_frontend(
           }
         }
       }
-      let diagnostics = resolve.declare_module(
-        symbol_table,
-        mut file_table,
-        mut declaration_table,
-        package: module_input.module_path.package,
-        visible_packages: visible[module_input.module_path.package],
-        files: mut module_input.files,
-      )
-      mut package_derive_diagnostics.append(own diagnostics)
-    }
-    for entry in package_derive_diagnostics {
-      report_description(
-        mut rejected,
-        file_table,
-        declaration_table,
-        entry.definition_id,
-        front_diagnostics.describe_derive(entry.diagnostic),
-        pass: Pass.Deriving,
-      )
+      resolve.declare_module(mut file_table, mut declaration_table, files: mut module_input.files)
     }
     var stored_locations: List[names.DefinitionId] = []
     for definition_id in retained_ids {
@@ -1739,15 +1688,11 @@ fn prepare_definitions_for_inference(
 }
 
 fn find_body_outside_interface(
-  declaration: names.Declaration,
   definition: syntax.Node[syntax.Definition],
 ) -> Option[view syntax.Node[syntax.Block]]
   views definition
   cost time O(1)
 {
-  if declaration.is_derived {
-    return None
-  }
   match definition.syntax {
     Function(definition: written, ..) => Some(written.body)
     Theorem(body, ..) => Some(body)
@@ -1783,7 +1728,7 @@ fn persist_bindings(
     let resolved_definition = resolutions.read(definition_id)
     let declaration = declaration_table.read_declaration(definition_id)
     let spans = file_table.read_positions(definition_id).list_relative_spans()
-    let body = find_body_outside_interface(declaration, file_table.read_definition(definition_id))
+    let body = find_body_outside_interface(file_table.read_definition(definition_id))
     var header_bindings: Set[names.DefinitionId] = []
     var body_bindings: Set[names.DefinitionId] = []
     var absent_names: List[names.DefinitionId] = []

@@ -59,7 +59,7 @@ This barrier accounts for four stage0 divergences:
 ### Core-IR invariant linter
 
 Stage1 has no pass equivalent to stage0's `Core_lint` to check core-IR invariants (operand and expression type agreement, declared locals, and call argument/parameter agreement).
-Malformed core forms produced by lowering or derive therefore reach later passes unchecked.
+Malformed core forms produced by lowering therefore reach later passes unchecked.
 
 - `stage0/test/core_tests.ml:403`
 
@@ -72,8 +72,8 @@ Stage1 reports internal compiler bugs with `Panic.crash`.
 
 ### Extra branch in MIR lowering of `&&`
 
-Derived `Equal.equal` short-circuits at runtime, but `lower_truth_value` in `strat/mir/builder/builder.strat` emits a conditional branch on the final operand of `&&` instead of assigning it directly to the result local.
-A two-field derived `Equal.equal` therefore emits two `if (` branches in C instead of one.
+`lower_truth_value` in `strat/mir/builder/builder.strat` emits a conditional branch on the final operand of `&&` instead of assigning it directly to the result local.
+The stage0 fixture used a conjunction of two field comparisons in a generated equality method.
 
 - `stage0/test/codegen/source_tests.ml:34`
 
@@ -153,15 +153,13 @@ Each entry stays here until a stage1 test covers it.
 | Area | Stage1 status | Stage0 tests |
 |---|---|---|
 | Type inference error recovery | `#2096` removed `Type.Error`; type-argument arity errors and unknown variants now report `types.arity` and `types.unknown_variant` without crashing, and commit `3f6716a87` stops before inference on an invalid `IntoCursor.Cursor` | `infer_tests.ml:1785`, `2112`, `2120`, `2327` |
-| Core-form probe harness | Operator calls (`+`, `<` on `Self`) and derived `Equal.not_equal` lower correctly; earlier probes failed because `list_checked_core_at` filtered to `Origin.Written` instead of `origin.node()`, and `frontend.inferences` omits prebuilt `standard` | `infer_tests.ml:857`, `871`; `core_tests.ml:469` |
-| Derived methods | `derive.strat` skips method generation on duplicate types | `derive_tests.ml:69` |
+| Core-form probe harness | Operator calls (`+`, `<` on `Self`) and `Equal.not_equal` lower correctly. Earlier probes failed because `list_checked_core_at` filtered to `Origin.Written` instead of `origin.node()`, and `frontend.inferences` omits prebuilt `standard` | `infer_tests.ml:857`, `871`; `core_tests.ml:469` |
 | Core clauses read by the prover | Both fixtures check cleanly with no abort; the prover reads a contract's clauses as `core.Expression`s over the function's parameters, a loop's invariant as a `core.LoopClause` of `While`, and a `proof` block as a `Proof` statement | `mir_tests.ml:693`, `793` |
 | MIR call-edges probe harness | `call_edges` works for `Int64.max` and structural equality once `ProbeStore.prepare_proof` loads the prebuilt `standard` library's `core.BodyPart`s and `core.ContractPart`s | `mir_tests.ml:1149`, `1320` |
-| Mutually recursive inductive laws | Both derived `Ordered` and `Hash` fixtures prove without stack overflow after `#2243` and `#2292` | `prover_tests.ml:289`, `328` |
+| Mutually recursive inductive laws | Both structural `Ordered` and `Hash` fixtures prove without stack overflow after `#2243` and `#2292` | `prover_tests.ml:289`, `328` |
 | Circular proof detection | `#2243` detects circular dependencies between mutually parameterized invariants | `prover_tests.ml:276`, `382`, `388`, `401`, `478`, `800` |
 | Non-returning calls in specifications and lambdas | `#2243` withholds postconditions and axioms of aborting or non-returning callees and isolates uncalled lambda bodies | `prover_tests.ml:1980`, `1983`, `2026`, `2039`, `2060` |
 | Conditional loop cost | `#2243` proves conditional loop costs (with wording `"may not be preserved"`) | `prover_tests.ml:869` |
-| Derived methods without `patterns.unreachable_arm` | Commit `5f7e624d3` removed unreachable arms from derived `Encode` law proofs; all three fixtures prove | `prover_tests.ml:325`, `3561`, `5272` |
 | Escaping view of a `mut` parameter | Stage1 omits the `view List` type suggestion and advises accepting a `view` parameter (shorter wording than stage0, matching its read-only sibling probes) | `ownership_tests.ml:325` |
 | Codegen conditional-`uses` copies and `#line` directives | Conditional-`uses` specialization works (earlier probes matched `strat_runtime_panic` in the C preamble), and `#2027` fixed per-statement `#line` directives and relative `SitePosition.Node` (`source_tests.ml:225` and `247` use `"Truss"` in stage0's test names) | `codegen/source_tests.ml:225`, `247`, `287`, `304`, `368` |
 | Runtime signals and cross-package `SeededTasks` | Signal runtime matches stage0 (earlier probe did not block `SIGUSR1`/`SIGTERM` before launch); `list_capability_impls` resolves cross-package `provide tasks.SeededTasks.new`, leaving only the multi-thread coroutine test to re-add | `codegen/program_tests.ml:449`; `codegen/concurrent_tests.ml:149` |
