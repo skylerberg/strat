@@ -153,7 +153,13 @@ public fn FileId.display(self, output: mut String)
   mut output.push("file ${self.high}:${self.low}")
 }
 
-public type SyntaxAddress(definition_index: UInt64, method_index: Option[UInt64])
+public type SyntaxAddress =
+  | Written(definition_index: UInt64, method_index: Option[UInt64])
+  | Variant(definition_index: UInt64, index: UInt64, parent: DefinitionId, is_indirect: Bool)
+
+internal fn variant_name(parent: String, name: String) -> String {
+  "${parent}.${name}"
+}
 
 public type Declaration(
   address: SyntaxAddress,
@@ -168,7 +174,6 @@ public type Declaration(
   container: Option[DefinitionId],
   methods: List[DefinitionId],
   test_only: Bool,
-  variant_parent: Option[DefinitionId],
 )
 
 public type FileDeclaration(
@@ -221,12 +226,14 @@ public type DeclaredItem(
   capability_parameters: List[CapabilityBinder],
 )
 
+type DefinitionLocation(span: source.Span, owner: DefinitionId)
+
 public type FileTable(
   files: Map[FileId, ProgramFile],
   file_order: List[FileId],
   definitions: Map[DefinitionId, syntax.Node[syntax.Definition]],
   positions: Map[DefinitionId, source.Positions],
-  definition_spans: Map[DefinitionId, source.Span],
+  definition_locations: Map[DefinitionId, DefinitionLocation],
 )
 
 public fn FileTable.default() -> FileTable {
@@ -235,7 +242,7 @@ public fn FileTable.default() -> FileTable {
     file_order: [],
     definitions: Map.default(),
     positions: Map.default(),
-    definition_spans: Map.default(),
+    definition_locations: Map.default(),
   )
 }
 
@@ -384,7 +391,7 @@ fn index_by_address(
     }
     let container, methods = split_container_methods(own written_definition)
     mut indexed.insert(
-      SyntaxAddress(definition_index, method_index: None),
+      SyntaxAddress.Written(definition_index, method_index: None),
       value: (own container, own definition_positions.definition),
     )
     var method_positions = own definition_positions.methods
@@ -395,7 +402,7 @@ fn index_by_address(
         Panic.crash("a method without positions")
       }
       mut indexed.insert(
-        SyntaxAddress(definition_index, method_index: Some(method_index)),
+        SyntaxAddress.Written(definition_index, method_index: Some(method_index)),
         value: (own method, own positions_of_method),
       )
       method_index += 1
@@ -418,6 +425,58 @@ fn DeclarationTable.place_order(mut self, definition_id: DefinitionId, order: ow
   mut self.orders.insert(definition_id, value: own order)
 }
 
+fn variant_record(container: syntax.Node[syntax.Definition], index: UInt64) -> syntax.Node[syntax.Definition]
+  uses Panic
+{
+  let TypeDefinition(visibility, name, generics, body: Variants(variants), ..) = container.syntax else {
+    Panic.crash("variant parent is not a sum")
+  }
+  let variant = variants[index]
+  let record = syntax.Definition.TypeDefinition(
+    visibility: visibility.copy(),
+    is_tuple: false,
+    name: syntax.Node(
+      syntax: syntax.Name(text: variant_name(name.syntax.text, variant.syntax.name.syntax.text)),
+      id: variant.syntax.name.id,
+    ),
+    generics: generics.copy(),
+    body: syntax.TypeBody.Fields(variant.syntax.fields.copy().unwrap_or([])),
+    clauses: variant.syntax.clauses.copy(),
+  )
+  syntax.Node(syntax: own record, id: variant.id)
+}
+
+fn FileTable.attach_definition(
+  mut self,
+  declaration_table: mut DeclarationTable,
+  definition_id: DefinitionId,
+  address: SyntaxAddress,
+  syntax_by_address: mut Map[SyntaxAddress, (syntax.Node[syntax.Definition], source.Positions)],
+)
+  uses Panic
+{
+  let node = if address is Variant(parent, index, ..) {
+    variant_record(self.read_definition(parent), index)
+  } else {
+    let Some((definition, positions)) = mut syntax_by_address.take(address) else {
+      Panic.crash("Missing syntax for ${definition_id}")
+    }
+    mut declaration_table.place_order(definition_id, order: compute_node_order(positions.list_relative_spans()))
+    mut self.positions.insert(definition_id, value: own positions)
+    own definition
+  }
+  mut self.definitions.insert(definition_id, value: own node)
+}
+
+fn Declaration.position_owner(self) -> DefinitionId
+  cost time O(1)
+{
+  match self.address {
+    Variant(parent, ..) => parent
+    Written(..) => self.id
+  }
+}
+
 internal fn FileTable.declare_file(
   mut self,
   declaration_table: mut DeclarationTable,
@@ -431,23 +490,22 @@ internal fn FileTable.declare_file(
   var syntax_by_address = index_by_address(own declared.syntax_file.definitions, own declared.positions.definitions)
   for entry in own declared.declarations {
     let definition_id = make_duplicate_definition_id(entry.item_path, entry.ordinal)
-    let container = match entry.address.method_index {
-      Some(_) => {
-        let owner = mut items[containers[entry.address.definition_index]]
+    let container = match entry.address {
+      Written(definition_index, method_index: Some(_)) => {
+        let owner = mut items[containers[definition_index]]
         if entry.ordinal == 0 {
           mut owner.declaration.methods.push(definition_id)
         }
         Some(owner.declaration.id)
       }
-      None => {
-        mut containers.insert(entry.address.definition_index, value: items.length())
+      Written(definition_index, method_index: None) => {
+        mut containers.insert(definition_index, value: items.length())
         None
       }
+      Variant(..) => None
     }
-    let Some((definition, positions)) = mut syntax_by_address.take(entry.address) else {
-      Panic.crash("no definition at its address in its file")
-    }
-    mut declaration_table.place_order(definition_id, order: compute_node_order(positions.list_relative_spans()))
+    mut self.attach_definition(mut declaration_table, definition_id, entry.address, mut syntax_by_address)
+    let definition = self.read_definition(definition_id)
     let declaration = Declaration(
       address: entry.address,
       id: definition_id,
@@ -457,12 +515,6 @@ internal fn FileTable.declare_file(
       visibility: entry.visibility,
       is_generic: entry.is_generic,
       is_duplicate: entry.ordinal != 0 && !(entry.kind is TestProvide),
-      variant_parent: match definition.syntax {
-        TypeDefinition(refinement: Some(record), ..) => Some(make_definition_id(path.ItemPath.Top(
-          module_path: declared.file_path.module_path.copy(), name: record.parent.copy(),
-        )))
-        _ => None
-      },
       test_only: declared.file_path.is_test_file() || entry.kind is Test || entry.kind is TestProvide,
       file,
       container,
@@ -470,13 +522,11 @@ internal fn FileTable.declare_file(
     )
     mut items.push(DeclaredItem(
       file_path: declared.file_path.copy(),
-      span: positions.locate(definition.id),
+      span: self.positions[declaration.position_owner()].locate(definition.id),
       generic_parameters: list_definition_generic_parameters(definition, declaration.item_path),
       capability_parameters: list_definition_capability_parameters(definition),
       own declaration,
     ))
-    mut self.definitions.insert(definition_id, value: own definition)
-    mut self.positions.insert(definition_id, value: own positions)
   }
   own items
 }
@@ -526,6 +576,7 @@ public fn FileTable.install_declaration(
 {
   let definition_id = entry.declaration.id
   mut self.files[entry.declaration.file].definitions.push(definition_id)
+  let owner = entry.declaration.position_owner()
   mut declaration_table.index_declaration(own entry.declaration)
   if !entry.generic_parameters.is_empty() {
     mut declaration_table.generic_parameters.insert(definition_id, value: own entry.generic_parameters)
@@ -533,7 +584,7 @@ public fn FileTable.install_declaration(
   if !entry.capability_parameters.is_empty() {
     mut declaration_table.capability_parameters.insert(definition_id, value: own entry.capability_parameters)
   }
-  mut self.definition_spans.insert(definition_id, value: entry.span)
+  mut self.definition_locations.insert(definition_id, value: DefinitionLocation(span: entry.span, owner))
   definition_id
 }
 
@@ -568,12 +619,15 @@ public fn FileTable.attach_syntax(
   let ids = self.read_file(file_id).definitions.copy()
   for definition_id in ids {
     let address = declaration_table.read_declaration(definition_id).address
-    let Some((definition, spans)) = mut syntax_by_address.take(address) else {
-      Panic.crash("Missing syntax for ${definition_id}")
+    if address is Written(..) {
+      mut self.attach_definition(mut declaration_table, definition_id, address, mut syntax_by_address)
     }
-    mut declaration_table.place_order(definition_id, order: compute_node_order(spans.list_relative_spans()))
-    mut self.definitions.insert(definition_id, value: own definition)
-    mut self.positions.insert(definition_id, value: own spans)
+  }
+  for definition_id in ids {
+    let address = declaration_table.read_declaration(definition_id).address
+    if address is Variant(..) {
+      mut self.attach_definition(mut declaration_table, definition_id, address, mut syntax_by_address)
+    }
   }
 }
 
@@ -1039,10 +1093,19 @@ public fn FileTable.find_definition(self, definition_id: DefinitionId) -> Option
   self.definitions.get(definition_id)
 }
 
+public fn FileTable.position_owner(self, definition_id: DefinitionId) -> DefinitionId
+  cost time O(1)
+{
+  match self.definition_locations.get(definition_id) {
+    Some(location) => location.owner
+    None => definition_id
+  }
+}
+
 public fn FileTable.find_positions(self, definition_id: DefinitionId) -> Option[view source.Positions]
   cost time O(1)
 {
-  self.positions.get(definition_id)
+  self.positions.get(self.position_owner(definition_id))
 }
 
 public fn FileTable.insert_positions(
@@ -1059,7 +1122,7 @@ public fn FileTable.read_positions(self, definition_id: DefinitionId) -> view so
   uses Panic
   cost time O(1)
 {
-  self.positions[definition_id]
+  self.positions[self.position_owner(definition_id)]
 }
 
 public fn FileTable.locate(self, definition_id: DefinitionId, node: source.NodeId) -> source.Span
@@ -1081,8 +1144,8 @@ public fn FileTable.locate_first_node(self, definition_id: DefinitionId) -> sour
 public fn FileTable.locate_definition(self, definition_id: DefinitionId) -> source.Span
   uses Panic
 {
-  match self.definition_spans.get(definition_id) {
-    Some(span) => span
+  match self.definition_locations.get(definition_id) {
+    Some(location) => location.span
     None => self.locate(definition_id, node: self.read_definition(definition_id).id)
   }
 }
@@ -1091,7 +1154,7 @@ internal fn DeclarationTable.read_order(self, definition_id: DefinitionId) -> vi
   uses Panic
   cost time O(1)
 {
-  self.orders[definition_id]
+  self.orders[self.read_declaration(definition_id).position_owner()]
 }
 
 public fn DeclarationTable.find_id(self, item_path: path.ItemPath) -> Option[DefinitionId] {
