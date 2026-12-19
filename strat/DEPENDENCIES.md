@@ -53,8 +53,9 @@ the next components. Signature checking runs once over the selected
 definitions. Separate pending sets retain unfinished resolution,
 interface, body and proof work across commands.
 
-The interface hash covers the elaborated signature. MIR publication compares
-the encoded typed contract and the body hash independently. The contract
+The interface hash covers the elaborated signature. The database stores Core bodies,
+typed contracts and ownership facts even when a check skips proofs. It compares
+the body and ownership facts independently of the contract. The contract
 includes the defining equation of a transparent proof function. Proofs
 that rely on a specification wait for its typed contract. A contract edit
 invalidates those proofs without scheduling inference in callers. Proofs
@@ -83,8 +84,9 @@ require both branches to be available even though only one branch ran.
 A new call requires its current callee even when the previous definition
 had no such edge.
 
-Run sites approximate
-changes to call topology. Proof preparation and MIR loading still expand
+The compiler lowers Core to MIR for ownership, evaluation, proofs and code
+generation. Run sites approximate changes to call topology.
+Proof preparation and executable body loading still expand
 frontiers with database access. Package linking still issues queries per
 package. Local SQL cost bounds therefore do not establish a bound for a
 whole command. Publication currently uses individual batch transactions.
