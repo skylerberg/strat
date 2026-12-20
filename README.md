@@ -110,7 +110,6 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
 | `tools/strat-format/` | Formats Strat source |
 | `tools/strat-lint/` | Reports lint findings and fixes them |
-| `tools/strat-proofs/` | Inspects the work of the prover |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
