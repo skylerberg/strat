@@ -1532,8 +1532,8 @@ test "interpolation uses the display method of a generic pair" {
 | `Equal` | `==`, `!=` | Structural equality |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
 | `Hash` | `hash`, map keys and set elements | Structural hashing |
-| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | Inferred from runtime fields or supplied by explicit methods |
-| `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Inferred from runtime fields or supplied by explicit methods |
+| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | Structural encoding and decoding of runtime fields |
+| `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Structural serialization and deserialization of runtime fields |
 | `Display` | String interpolation | `fn display(self, output: mut String)` |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
@@ -1543,14 +1543,13 @@ Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
-For a transparent record or sum, the compiler supplies `binary.Encodable`,
+For records and sums, the compiler supplies `binary.Encodable`,
 `binary.Decodable`, `serialization.Serialize`, and `serialization.Deserialize`
-whenever all runtime fields support them. Opaque types (and types with
-`proof` fields that need decoding) define explicit methods (`encode_binary`,
-`decode_binary`, `serialize`, `deserialize`). Generated decoders check type
-invariants before returning a value and report an error when an invariant
-fails. Generated `serialization.Deserialize` reads a missing `Option` field
-as `None`.
+structurally whenever all runtime fields support them (decoding also requires
+no `proof` fields and no specification-only invariants). Generated decoders
+check executable type invariants before returning a value and report an error
+when an invariant fails. Generated `serialization.Deserialize` reads a missing
+`Option` field as `None`.
 
 ```strat
 use standard.json
