@@ -1,0 +1,175 @@
+use core
+use core.identity
+use core.program
+use database
+use mir.mir
+use standard.binary
+use standard.sqlite
+
+fn decode_core_declarations(bytes: List[UInt8]) -> Result[List[core.Declaration], sqlite.Error] {
+  match binary.decode[List[core.Declaration]](bytes) {
+    Ok(declarations) => Ok(own declarations)
+    Err(error) => Err(database.corrupt_row_error("Invalid Core declarations: ${error}"))
+  }
+}
+
+fn load_core_signatures(
+  store: mut database.Store,
+  package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[program.Entry.Signature], sqlite.Error]
+  uses RunForever
+{
+  let rows = mut store.list_clean_interfaces_for_ids(package_ids, definition_ids)?
+  if rows.is_empty() { return Ok([]) }
+  var entries: List[program.Entry.Signature] = List.with_capacity(rows.length())
+  var signatures: Map[identity.DefinitionId, core.Interface] = Map.with_capacity(rows.length())
+  for entry in rows {
+    let Ok(signature) = binary.decode[core.Interface](entry.blob) else {
+      return Err(database.corrupt_row_error("Invalid stored signature for ${entry.definition_id}"))
+    }
+    mut signatures.insert(entry.definition_id, value: own signature)
+  }
+  let files = mut store.list_core_declarations(package_ids, definition_ids)?
+  for bytes in files {
+    let declarations = decode_core_declarations(bytes)?
+    for declaration in own declarations {
+      let id = declaration.id
+      if mut signatures.take(id) is Some(signature) {
+        mut entries.push(program.Entry.Signature(own signature, own declaration))
+      }
+    }
+  }
+  if !signatures.is_empty() {
+    return Err(database.corrupt_row_error("Missing declarations for stored Core signatures"))
+  }
+  Ok(own entries)
+}
+
+type StoredBody(
+  generated: List[core.GeneratedMethod],
+  part: StoredBodyPart,
+  origin: core.Origin,
+)
+
+type StoredBodyView(
+  generated: view List[core.GeneratedMethod],
+  part: core.BodyPart,
+  origin: core.Origin,
+)
+
+type StoredBodyPart =
+  | Function(parameters: List[core.Parameter], body: core.Block, origin: core.Origin)
+  | Initializer(value: core.Expression, origin: core.Origin)
+  | NoBody
+
+type StoredContract =
+  | Function(contract: core.FunctionContract)
+  | Type(clauses: core.TypeClauses)
+  | NoContract
+
+fn StoredBodyPart.borrow(self) -> core.BodyPart {
+  match self {
+    Function(parameters, body, origin) => core.BodyPart.Function(parameters, body, origin)
+    Initializer(value, origin) => core.BodyPart.Initializer(value, origin)
+    NoBody => core.BodyPart.NoBody
+  }
+}
+
+fn encode_body(definition: core.Definition, generated: List[core.GeneratedMethod]) -> List[UInt8] {
+  let part = definition.body_part()
+  var inputs: List[core.Parameter] = []
+  let executable = if part is Function(parameters, body, origin)
+    && parameters.any(fn(parameter) { parameter.callback_contract is Some(_) })
+  {
+    for parameter in parameters {
+      mut inputs.push(core.Parameter(
+        local: parameter.local.copy(), mode: parameter.mode, type: parameter.type.copy(),
+        callback_contract: None,
+      ))
+    }
+    core.BodyPart.Function(parameters: inputs, body, origin)
+  } else { part }
+  binary.encode(StoredBodyView(
+    generated,
+    part: executable,
+    origin: definition.origin,
+  ))
+}
+
+fn restore_definition(
+  signature: own core.Interface,
+  part: own StoredBodyPart,
+  origin: core.Origin,
+  contract: own StoredContract,
+) -> Result[core.Definition, sqlite.Error]
+  uses Panic
+{
+  let kind = match own part, own contract {
+    Function(body: block, ..), Function(specification) =>
+      core.DefinitionBody.Function(own specification, body: Some(own block))
+    NoBody, Function(specification) =>
+      core.DefinitionBody.Function(own specification, body: None)
+    Function(body: block, ..), NoContract if signature is TestInterface(..) =>
+      core.DefinitionBody.Test(body: own block)
+    Initializer(value, ..), NoContract => core.DefinitionBody.Constant(value: own value)
+    NoBody, Type(clauses) => core.DefinitionBody.Type(own clauses)
+    NoBody, NoContract if signature is TypeInterface(_) => core.DefinitionBody.Type(core.TypeClauses(invariants: [], potential: None))
+    NoBody, NoContract => core.DefinitionBody.Empty
+    _, _ => return Err(database.corrupt_row_error("Incompatible Core body and contract"))
+  }
+  Ok(core.Definition(
+    own signature,
+    body: own kind,
+    origin,
+  ))
+}
+
+fn restore_core_record(
+  record: database.CoreRecord,
+  destination: mut program.Program.Typed,
+) -> Result[List[core.GeneratedMethod], sqlite.Error]
+  uses Panic
+{
+  let definition_id = record.definition_id
+  let Ok(body) = binary.decode[StoredBody](record.core_body) else {
+    return Err(database.corrupt_row_error("Invalid stored core body for ${definition_id}"))
+  }
+  let Ok(contract) = binary.decode[StoredContract](record.contract) else {
+    return Err(database.corrupt_row_error("Invalid stored contract for ${definition_id}"))
+  }
+  let Some(Signature(signature, declaration)) = mut destination.definitions.take(definition_id) else {
+    return Err(database.corrupt_row_error("Missing Core signature for ${definition_id}"))
+  }
+  let definition = restore_definition(own signature, own body.part, body.origin, own contract)?
+  mut destination.definitions.insert(definition_id, program.Entry.Source(own declaration, own definition))
+  Ok(own body.generated)
+}
+
+fn load_core_for_definitions(
+  store: mut database.Store,
+  package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+  destination: mut program.Program.Typed,
+  ownership_facts: mut Map[identity.DefinitionId, mir.OwnershipFacts],
+) -> Result[List[core.GeneratedMethod], sqlite.Error]
+  uses Panic, RunForever
+{
+  var generated: List[core.GeneratedMethod] = []
+  let query_ids = definition_ids.filter(fn(definition_id) {
+    destination.find_definition(definition_id) is None
+  })
+  for record in mut store.list_clean_core_for_ids(package_ids, query_ids)? {
+    let definition_id = record.definition_id
+    mut generated.append(restore_core_record(record, mut destination)?)
+    if record.ownership_facts is Some(facts_blob) {
+      let Ok(facts) = binary.decode[mir.OwnershipFacts](facts_blob) else {
+        return Err(database.corrupt_row_error("Invalid stored ownership facts for ${definition_id}"))
+      }
+      if !facts.is_empty() {
+        mut ownership_facts.insert(definition_id, value: own facts)
+      }
+    }
+  }
+  Ok(own generated)
+}
