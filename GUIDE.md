@@ -136,21 +136,10 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
   holes.
 
-A top-level `let` declares a compile-time constant with an explicit type.
-The compiler evaluates the initializer and emits the value as static data.
-No constant initializer runs at program startup.
-
-Initializers can use control flow, local bindings and lambdas. They must
-terminate without capabilities and finish within the evaluation step limit.
-A constant can contain a named function. It cannot contain a lambda, a
-handle or shared mutable state. A constant cannot depend on itself or on
-the runtime hash seed. Use a sorted collection for a constant lookup table
-or build a hash table explicitly at runtime.
-
-Array lengths and other type-level counts are needed before function bodies
-are checked. They can use `UInt64` constants computed from integer literals,
-integer operators and other such constants. Function calls and record field
-projections are unavailable in these counts.
+A top-level `let` declares a compile-time constant with an explicit type,
+evaluated into static data from a pure, terminating expression. Type-level
+counts such as array lengths accept `UInt64` constants built from integer
+literals, integer operators, and other such constants.
 
 ```strat
 let seconds_per_hour: UInt64 = 60 * 60
@@ -177,10 +166,9 @@ Strat has no mutable globals: `var` is local to functions.
 
 ### Primitive types and conversions
 
-A declaration fixes the type of a local. For example, `let small = 3` gives
-`small` type `Int64`. A later call that takes a `UInt8` cannot change that
-type. Write `let small: UInt8 = 3` to give the literal an expected type.
-An empty collection needs an expected type, as in `var names: List[String] = []`.
+Integer literals default to `Int64` unless given an expected type, as in
+`let small: UInt8 = 3`. An empty collection requires an expected type, as in
+`var names: List[String] = []`.
 
 | Type | Notes |
 |---|---|
@@ -288,19 +276,10 @@ test "caller with Panic" uses Panic {
 
 - A call supplies every argument in parameter order. Arguments evaluate from
   left to right. A label on an argument is optional and must name the
-  parameter at its position, as in `resize(image, width: 800, 600)`. Calls
-  through function values do not take argument labels.
-- An assignment evaluates the index expressions of its target, then its value,
-  and then indexes the collection to store the value. The store checks a
-  built-in index against the collection as the value left it, and calls
-  `at_mut` for a custom one.
-- A compound assignment `x op= e` means `x = x op e`, with the index
-  expressions of `x` evaluated once. It reads `x`, through `at` for a custom
-  index, before it evaluates `e`, so `x += f(mut x)` adds the old `x`.
+  parameter at its position, as in `resize(image, width: 800, 600)`.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
-- There is no overloading; definition order in a file does not
-  matter.
+- Definition order in a file does not matter. Functions cannot be overloaded.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
@@ -365,25 +344,21 @@ stored references, and no lifetime annotations.
 
 ### Copying and moving
 
-The compiler infers copying from a type's runtime fields, including the
-fields of opaque types. A generic function can require `Plain` or `Copyable`
-when it needs to copy a value.
+The compiler infers copying from a type's runtime fields. A generic function
+can require `Plain` or `Copyable` when it needs to copy a value.
 
 - **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
   `Character`, and records/sum types/arrays built solely from `Plain` types).
-  An owned argument or assignment copies a `Plain` value implicitly.
+  `Plain` values copy implicitly.
 - **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
   containing them). Copied only where `.copy()` is written.
 - **Non-`Copyable`**: unique resources such as open file handles.
 
 Storing a value in a `var`, an `own` parameter, a record field, a collection
 element, or a return value requires ownership. A temporary such as a literal
-or call result already provides an owned value.
-
-For a place such as a variable, field, or element, the type determines whether
-the original remains usable. For a `Plain` place, `own` is optional and the
-original remains usable either way. For a non-`Plain` place, `own` moves the
-value. Use `.copy()` to keep the original if the type is `Copyable`.
+or call result already provides an owned value. For a non-`Plain` place (a
+variable, field, or element), write `own` to move the value or `.copy()` to
+copy it.
 
 ```strat
 fn collect_names(first: own String, second: own String) -> List[String] {
@@ -570,15 +545,11 @@ entries, `enumerate`, and `zip` yield tuple types.
 
 ### Type invariants
 
-The compiler proves a type's `invariant` at construction and after each
-assignment. A later assignment cannot repair a violation. To change related
-fields together, use a single `with` update. The compiler checks the resulting
-value once. A call that takes several `mut` arguments also commits all its
-outputs together. When a mutable borrow ends, the enclosing value must
-satisfy its invariant.
-
-The compiler assumes the invariant on every received value. These proofs
-have no run-time cost.
+The compiler proves a type's `invariant` at construction, after each
+assignment, and when a mutable borrow ends. To update related fields
+together, use a single `with` update or a call taking multiple `mut`
+arguments so the invariant is checked once on the result. The compiler
+assumes the invariant on every received value.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
@@ -681,7 +652,7 @@ fn first_or_zero(items: List[Int64]) -> Int64 {
 The call to `first` requires proof that `items` is nonempty. The early
 return establishes that fact. Inside `first`, the invariant proves the
 index is in bounds. An annotated binding or a return type can require
-the same proof. A failed invariant is an error even with `uses Panic`.
+the same proof.
 
 A refined value can widen to its base. A `mut` argument requires the
 exact type. To update a refinement, assign a replacement that satisfies
@@ -700,20 +671,14 @@ and generic parameters of the sum. Write `Option.Some[Int64]` for the
 `Some` variant of `Option[Int64]`.
 
 A parameter, return type, or annotation can select the variant type at
-construction. Without that context a constructor infers the sum. A variant
-has the same representation as its sum, including the tag. Passing a variant
-as its sum requires no conversion at runtime. A `mut` parameter requires
-the exact type, since the callee could assign another variant.
+construction; without that context a constructor infers the sum. A variant
+shares its sum's runtime layout, so widening to the sum is free. A `mut`
+parameter requires the exact type, since the callee could assign another
+variant.
 
-A variant union such as `Message.Move | Message.Stop` accepts either
-variant. All members must belong to the same sum with the same type
-arguments. Order and repeated members do not affect the type. A match on
-a union needs to cover only its members. The union shares the sum's layout.
-
-A variant union uses its sum's equality, ordering, hashing, and encoding.
-For example, two variants used as keys in a map have the same hash as their
-values widened to the sum. The binary and serialization decoders read a union
-field as its sum and reject variants outside the union.
+A variant union such as `Message.Move | Message.Stop` accepts any of the
+listed variants of the same sum (with the same type arguments) and shares
+the sum's layout. A `match` on a union needs to cover only its members.
 
 An immutable local or read parameter can expose variant fields and methods
 after an `is` test. The other branch excludes the variant when the pattern
@@ -723,9 +688,7 @@ unconditional `requires` clause can establish the same fact.
 
 At an argument, return, or annotated binding, the expected type can narrow
 a sum to a variant or union. The prover checks membership using the facts
-available at that point, including postconditions. The compiler emits no
-runtime tag check for this conversion. A failed proof reports
-`prover.variant_not_proven` even in a function that uses `Panic`.
+available at that point, including postconditions (`error[prover.variant_not_proven]`).
 
 ```text
 type Message = Move(x: Int64) | Stop | Pause
@@ -958,7 +921,6 @@ A loop terminates when its measure strictly decreases on each iteration:
 | Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
-| `for` loop over a `Range`, `List`, `Array`, or standard collection | implicit |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
 | Loop with `decreases m, n` | Non-negative integers or inductive values `m, n`, compared lexicographically |
 | Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
@@ -979,10 +941,6 @@ sizes. Otherwise the prover infers sizes from the parameters.
 | With `decreases m unless RunForever in E` | The measure when `E` excludes `RunForever` | `decreases source.remaining() unless RunForever in Exhaust` |
 | Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
 | Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
-
-For example, `decreases 0` cannot prove a self-call terminates, even if
-the call passes `n - 1`. Omit the clause to use the decrease in `n`, or
-declare `decreases n` if `n` is non-negative.
 
 In mutual recursion, a call may preserve a size if another call in the
 cycle strictly decreases it. A function with `decreases n` can call a
@@ -1398,8 +1356,7 @@ fixtures = []
 - **Capability grants:** each dependency entry lists the exact capabilities it
   may use (`geometry = []` restricts `geometry` to pure computation). Calling a
   dependency function that uses an ungranted capability fails with
-  `error[capabilities.not_granted]`. No tool widens grants automatically. Unused
-  dependencies warn.
+  `error[capabilities.not_granted]`. Unused dependencies warn.
 - **Test dependencies:** a `test` or `test provide` declaration in any file
   and every declaration in a `.tests.strat` file can use both tables.
   Production code cannot reference a test dependency or a declaration in a
@@ -1407,12 +1364,12 @@ fixtures = []
   of the grants. In this example, only tests can use `fixtures` or call
   `geometry` functions that use `FileRead`. `strat-lint` reports regular
   dependencies and granted capabilities that only tests use.
-- **Dependency cycles:** packages can depend on each other. Each package
-  still needs a direct dependency and its own grants for each package it
-  uses. A package cannot list itself as a dependency. The `dependency-cycle`
-  lint reports cycles formed entirely by `[dependencies]` entries. For
-  example, if `parser` depends on `syntax`, the tests of `syntax` can depend
-  on `parser` through `[test-dependencies]` without a warning.
+- **Dependency cycles:** packages can depend on each other; each package still
+  declares a direct dependency and its own grants for each package it uses.
+  The `dependency-cycle` lint reports cycles formed entirely by
+  `[dependencies]` entries. For example, if `parser` depends on `syntax`, the
+  tests of `syntax` can depend on `parser` through `[test-dependencies]`
+  without a warning.
 - **Projects:** a parent `strat.toml` with `[project]` builds all child packages
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
@@ -1440,10 +1397,10 @@ panic out of bounds in code that declares `uses Panic`; `get` returns `Option`.
 | `for index, item in items.enumerate()` | Index and view (tuple type) |
 | `for item in items.reversed()` | Reverse order |
 
-`List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`, `any`, and `all`.
-`filter_map`, `flat_map`, and `fold`. A callback passed to `map`/`filter` knows
-only that its argument is an element of the collection (unless caller
-`requires` bounds every element).
+`List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`,
+`any`, and `all`. A callback passed to `map`/`filter` knows only that its
+argument is an element of the collection (unless caller `requires` bounds
+every element).
 
 ```strat
 fn longest(names: own List[String]) -> Option[String] {
@@ -1517,13 +1474,6 @@ test "strings" {
 `Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
 elements require `Hash`. A record with hashable fields can serve as a key.
 
-Lookup, insertion, and removal take expected constant time for integers,
-floats, `Bool`, `Character`, and records whose fields have these types. A lookup can still compare every key in the worst case.
-
-A function that looks up one such key can state `cost time O(1)`. For a
-loop that grows a map or set, state the loop's cost in terms of
-`visited.length()`, as `occurrences` does below.
-
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
   `Option`. `get_mut` returns `Option[mut Value]`; `update` mutates in place
@@ -1555,27 +1505,9 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   groups
 }
 
-fn occurrences(items: List[Int64]) -> Map[Int64, UInt64]
-  cost time O(items.length())
-{
-  var counts: Map[Int64, UInt64] = [:]
-  for item in items
-    invariant forall key: Int64 => counts.model().contains_key(key) ==> counts.model().get(key) <= visited.length()
-    cost time O(visited.length())
-  {
-    if counts.get(item) is Some(count) {
-      counts[item] = count + 1
-    } else {
-      counts[item] = 1
-    }
-  }
-  counts
-}
-
 test "maps, sets, and deque" uses Panic {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
-  assert occurrences([3, -1, 3]).get(3) == Some(2)
   var seen: Set[Int64] = [1, 2]
   mut seen.insert(3)
   mut seen.remove(1)
@@ -1635,24 +1567,16 @@ test "generics" {
 ### Structural operations and named methods
 
 Strat infers `Equal`, `Ordered`, and `Hash` for records, tuples, and sums
-from the types of their runtime fields. A sum includes the fields of every
-variant. A `proof` field has no effect on comparison or hashing.
-The same rules apply to opaque types. Other packages can compare, order,
-hash, and copy an opaque value whenever its representation supports the
-operation. Only the defining package can access its fields. Changing a
-private field can change which operations the public type supports.
+from the types of their runtime fields (including all variants of a sum).
 
 Equality compares each field. Ordering compares fields in declaration order
-and stops at the first difference. For different variants of a sum, their
-declaration order determines the result. A range compares its start, stop,
-and inclusivity, so `0..3` and `0..=2` are distinct even though they yield the
-same integers. To sort by a particular field, use `sort_by_key`.
+and stops at the first difference; for sums, variant declaration order
+determines the result. To sort by a particular field, use `sort_by_key`.
 
-The compiler recognizes a fixed set of bounds. Both `Ordered` and `Hash`
-imply `Equal`, so either bound lets generic code use `==`. For a bound such as
-`Display`, define the named method in the type's module. The method's own
-bounds determine when the operation is available. Here `Pair[Value]`
-supports interpolation when `Value` does.
+Both `Ordered` and `Hash` imply `Equal`, so either bound lets generic code
+use `==`. For a method-based bound such as `Display`, define the method in
+the type's module; the method's own bounds determine when the operation is
+available. Here `Pair[Value]` supports interpolation when `Value` does.
 
 ```strat
 type Pair[Value](first: Value, second: Value)
@@ -1671,10 +1595,6 @@ test "interpolation uses the display method of a generic pair" {
 }
 ```
 
-For an operation specific to a program, pass a function to the generic code.
-A sum type can group several concrete types in a collection. Define a method
-on the sum and use `match` to select the behavior of each variant.
-
 ### Standard bounds and operators
 
 | Bound | Operations | How a type satisfies the bound |
@@ -1688,50 +1608,21 @@ on the sum and use `match` to select the behavior of each variant.
 | `Display` | String interpolation | `fn display(self, output: mut String)` |
 | `From[Source]` | `Type.from(v)` | Conversion from `Source` |
 
-Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary `-`) are built-in operations on built-in numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`, `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`). User-defined types provide explicit methods such as `add` or `subtract`.
+Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
+`-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
+`Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
+`SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
 
-The compiler infers `Copyable`, `Plain`, and `Storable` from the fields.
+The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
-For a transparent record or sum, the compiler supplies each codec whose
-operation all runtime fields support. For example, `Box[Item](item: Item)`
-can be encoded as JSON when `Item` satisfies `serialization.Serialize`.
-An opaque type supplies its own methods to choose its external representation.
-The binary methods are `encode_binary` and `decode_binary`. The methods for
-JSON and other structured formats are `serialize` and `deserialize`.
-
-A generated encoder skips `proof` fields. A type with a `proof` field needs
-an explicit decoder to construct the proof value. A generated
-`serialization.Deserialize` reads a missing `Option` field as `None` and
-reports an error for any other missing field.
-
-`standard.binary` encodes a record by concatenating its fields in declaration
-order. A sum starts with the zero-based index of its variant. The encoder
-writes indices, list lengths, UTF-8 byte lengths and unsigned integers wider
-than one byte as unsigned varints. Each byte carries seven bits, least
-significant group first. The high bit indicates that another byte follows.
-Signed integers wider than one byte use ZigZag encoding before varint
-encoding, mapping 0, −1, 1, −2 to 0, 1, 2, 3.
-
-`UInt8` and `Int8` occupy one byte each. Floating-point numbers use their
-declared width in little-endian order. For fixed-width integers, use the
-methods on `binary.Encoder` and `binary.Decoder` that take a byte order.
-A boolean or an option starts with a byte of value zero or one. An empty
-record occupies one zero byte so every successful decode advances the cursor.
-
-`binary.decode[Value]` consumes exactly one value and rejects trailing bytes.
-The reader and writer must agree on the schema, including field and variant
-order.
-
-A structural decoder checks each type invariant before returning the value.
-A failed check returns `binary.DecodeError.InvalidValue` or a
-`serialization.Error` at the value's path. The prover checks the runtime
-operations in these invariants, including arithmetic that could overflow.
-
-An invariant can read a field directly or through `self.field`. A sum
-invariant can inspect the variant with `is` or bind its fields with
-`match self`. An invariant that passes the unchecked value to another
-function, calls a `proof fn`, or quantifies over a type requires an explicit
-decoder.
+For a transparent record or sum, the compiler supplies `binary.Encodable`,
+`binary.Decodable`, `serialization.Serialize`, and `serialization.Deserialize`
+whenever all runtime fields support them. Opaque types (and types with
+`proof` fields that need decoding) define explicit methods (`encode_binary`,
+`decode_binary`, `serialize`, `deserialize`). Generated decoders check type
+invariants before returning a value and report an error when an invariant
+fails. Generated `serialization.Deserialize` reads a missing `Option` field
+as `None`.
 
 ```strat
 use standard.json
@@ -1768,13 +1659,9 @@ A bound gives generic code the operations and their properties. For
 reverses the order. Two values compare as `Ordering.Equal` exactly when
 they are equal.
 
-Equal keys write the same words to a hasher. The encoding is injective
-and prefix-free. Two distinct keys can still produce the same final hash,
-so a map checks equality when it searches a bucket.
-
-The prover checks these properties for the standard library's operations.
-For a property specific to your program, state a `theorem` with the bounds
-its proof needs. See [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds).
+Equal keys hash identically. The prover uses these laws for generic code;
+for a property specific to your program, state a `theorem`
+([Chapter 10](#10-proof-engineering-and-cost-bounds)).
 
 ## 8. Lambdas and Function Types
 
@@ -1793,9 +1680,7 @@ its proof needs. See [Proof Engineering and Cost Bounds](#10-proof-engineering-a
 - A read-only capture borrows only the fields that the lambda's body reads. The
   other fields of the variable can be moved or mutated while the lambda is in
   use, as `Readings.trim` does below. Reading an element borrows its whole
-  collection, and matching a value borrows the whole value. A specification in
-  the lambda borrows nothing: it refers to the values that the variables had
-  when the lambda was created.
+  collection, and matching a value borrows the whole value.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1914,10 +1799,6 @@ enclosing function declares with `uses` or a `provide` around them gives, as
 [Chapter 2](#2-ownership-and-views), preventing data races
 (`error[ownership.data_race]` if one branch mutates a place another branch
 reads or mutates).
-
-A cursor in a `concurrent for` loop may yield shared views. Successive calls
-to `next` may borrow the same place, so the loop rejects elements that
-contain a mutable borrow, including `Option[mut T]`.
 
 Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
@@ -2077,12 +1958,6 @@ clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
 `potential(value)`, and `time(callback)`.
-
-`O(log(n))` is not `O(1)`. The prover does not bound `log(n)` by the width of
-the type of `n`, so a binary search of a list does not prove `cost time O(1)`.
-When the width is the intended constant, as for the digits of a machine
-integer, state it in a `proof` block:
-`assert log(value) <= log(18446744073709551615)`.
 
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
@@ -2442,19 +2317,10 @@ From tightest to loosest binding:
 - Every command accepts `-C DIRECTORY`, and every command but `new` accepts
   `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
   (invocation/tool error).
-- A command writes a table of its steps to stderr: for each step, the items
-  it computed, the items it reused from the code database or the object
-  cache, and the time it took. On a terminal, the running step is redrawn as
-  it advances; elsewhere, as in CI, each step's row is written once it ends.
-  `--json` writes no table.
-- `STRAT_CC` and `STRAT_Z3` override the C compiler and Z3 paths.
-  `STRAT_CFLAGS` adds arguments to every compile and link of C. It splits
-  into arguments as a POSIX shell splits words, without expansion: blanks
-  separate arguments, single quotes keep every character, double quotes keep
-  every character but read `\"` and `\\` as `"` and `\`, and a backslash
-  outside quotes keeps the next character. Release
-  builds include debug line tables and frame pointers; x86-64 CPU level is set
-  under `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
+- `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3` override the C compiler, C
+  compiler/linker flags, and Z3 path. Release builds include debug line tables
+  and frame pointers; x86-64 CPU level is set under `[build]`
+  ([Chapter 6](#packages-capability-grants-and-projects)).
 - `strat-show PATH...` prints signatures (`--body` includes implementations,
   `--json` writes one JSON document, `-C DIRECTORY` shows what the packages
   of that directory see). It is a program of its own: run
@@ -2477,11 +2343,10 @@ Import with `use standard.name`, then reference `name.Item`.
 | `collections` | `Deque`, `Heap`, `SortedMap`, `SortedSet`, `BitSet`, `LruCache` |
 | `compression` | Data compression/decompression |
 | `console` | `CapturedConsole`, terminal styles, secret input |
-| `core` | `Range` and the bounds `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `IntoCursor`, and `Model` |
+| `core` | `Range`, `Ordering`, `Hasher`, and core bounds (`Equal`, `Ordered`, `Hash`, `Default`, `Copyable`, `Plain`, `From`) |
 | `cron` | Cron schedule parsing and execution |
 | `cryptography` | Hashing, MACs, ciphers, signatures, key agreement |
 | `csv` | CSV reader/writer |
-| `cursors` | `Skip`, `Take`, `Zip`, `Chain`, `Enumerate`, `Peekable`, `StepBy` |
 | `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
 | `environment` | `FixedEnvironment`, platform/architecture/standard directories |
 | `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
