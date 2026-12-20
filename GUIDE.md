@@ -137,7 +137,10 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   holes.
 
 A top-level `let` declares a compile-time constant with an explicit type,
-evaluated into static data from a pure, terminating expression. Type-level
+evaluated into static data from a pure, terminating expression. During constant
+initialization, each use of another constant supplies an independent value.
+A pure call can take that value as `own` and change it without changing the
+original constant. At runtime, constant storage is read-only. Type-level
 counts such as array lengths accept `UInt64` constants built from integer
 literals, integer operators, and other such constants.
 
@@ -1676,7 +1679,10 @@ for a property specific to your program, state a `theorem`
   lists them in `modifies`: `fn(item) modifies total { total += item }`. The
   function type records this effect with `modifies captures`. Calling the
   function through an alias has the same effect. Concurrent calls must have
-  compatible accesses to their captures. A lambda parameter may be `mut`
+  compatible accesses to their captures. Invoking a callback can modify its
+  environment while leaving the callback binding unchanged. A lambda cannot
+  write a place while another capture holds a live view of it, including a
+  view carried by another function. A lambda parameter may be `mut`
   when the expected function type allows it.
 - A read-only capture borrows only the fields that the lambda's body reads. The
   other fields of the variable can be moved or mutated while the lambda is in
@@ -2194,7 +2200,12 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 Write `-> mut T` (or a finite wrapper such as `-> Option[mut T]` or
 `-> (mut A, mut B)`) to return exclusive mutable access to a place inside one
 or more `mut` parameters. Callers can mutate the result directly or bind it
-with `let`. In `ensures`, `result` denotes the initial value of the borrowed
+with `let`. By default, callers must treat every eligible mutable input as a
+possible source of the returned borrow. A `views` clause narrows the sources.
+For example, a method with `views self` can update a separate counter without
+keeping the counter borrowed through the result.
+
+In `ensures`, `result` denotes the initial value of the borrowed
 place, `final(result)` (or `final(v)` for a destructured binding `v: mut T`)
 denotes its value when the borrow ends, and `self` denotes the post-borrow-end
 state.
