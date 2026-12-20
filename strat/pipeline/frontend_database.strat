@@ -5,11 +5,11 @@ use core.types
 use database
 use declarations.names
 use diagnostics.locations
+use operations
 use packages.manifest
 use packages.project
 use parser
-use specialization.codecs
-use specialization.interface
+use pipeline.codecs
 use standard.binary
 use standard.cryptography
 use standard.graph
@@ -31,6 +31,7 @@ use type_checker.parsed
 use type_checker.resolve
 use type_checker.validation
 use type_checker.visibility
+use type_properties
 
 public type DatabaseContext(
   workspace_root: String,
@@ -51,20 +52,10 @@ type StageStats(
   interface_computed: UInt64,
 )
 
-public type DatabaseFrontendOutcome =
-  | Checked(
-      output: FrontendOutput,
-      stats: DatabaseStats,
-      session: DatabaseSession,
-      unchecked_definitions: UncheckedDefinitions,
-    )
-  | Failed(errors: FrontendErrors)
-  | StoreError(error: sqlite.Error)
-
 type InterfaceFingerprint(
   provided_lookups: view List[identity.DefinitionId],
   interface: view core.Interface,
-  type_facts: Option[view interface.TypeFacts],
+  type_facts: Option[view type_properties.TypeFacts],
 )
 
 public opaque type DatabaseSession(
@@ -126,7 +117,9 @@ type DatabaseStagesOutcome =
   | Ready(
     resolutions: resolve.ResolutionTable,
     grants: checking.Grants,
-    interface_table: interface.Analysis,
+    definitions: program.Program.Typed,
+    type_facts: type_properties.Facts,
+    implementations: operations.Index,
     inferences: infer.InferenceTable,
     stats: StageStats,
   )
@@ -1132,7 +1125,7 @@ fn TypeReferences.collect_signature(mut self, signature: types.Signature) {
   mut self.collect_type(signature.output)
 }
 
-fn TypeReferences.collect_bounds(mut self, bounds: interface.Bounds) {
+fn TypeReferences.collect_bounds(mut self, bounds: type_properties.Bounds) {
   for parameter, references in bounds.by_parameter {
     mut self.definitions.insert(parameter.owner)
     for bound in references {
@@ -1193,7 +1186,7 @@ fn TypeReferences.collect_signature_inputs(
   mut self,
   annotations: elaborator.Annotations,
   signature: core.Interface,
-  bounds: interface.Bounds,
+  bounds: type_properties.Bounds,
 ) {
   mut self.collect_applications(annotations.applications)
   for entry in annotations.written_capabilities {
@@ -1212,7 +1205,9 @@ fn ensure_interfaces_loaded_for_closure(
   file_table: mut parsed.Files,
   declaration_table: mut names.DeclarationTable,
   seed_ids: List[identity.DefinitionId],
-  interface_table: mut interface.Analysis,
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  implementations: mut operations.Index,
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
@@ -1228,7 +1223,7 @@ fn ensure_interfaces_loaded_for_closure(
     mut store,
     session,
     definition_ids: reached_ids,
-    interface_table: mut interface_table,
+    mut definitions, mut type_facts, mut implementations,
   )
 }
 
@@ -1239,7 +1234,9 @@ fn prepare_definitions_for_inference(
   symbol_table: mut resolve.SymbolTable,
   file_table: mut parsed.Files,
   declaration_table: mut names.DeclarationTable,
-  interface_table: mut interface.Analysis,
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  implementations: mut operations.Index,
   resolutions: resolve.ResolutionTable,
   definition_ids: List[identity.DefinitionId],
   seeds: own List[identity.DefinitionId],
@@ -1294,7 +1291,7 @@ fn prepare_definitions_for_inference(
     mut file_table,
     mut declaration_table,
     seed_ids: inputs,
-    interface_table: mut interface_table,
+    mut definitions, mut type_facts, mut implementations,
   )
 }
 
@@ -1383,7 +1380,8 @@ fn encode_interfaces(
   inferences: infer.InferenceTable,
   session: DatabaseSession,
   declaration_table: names.DeclarationTable,
-  interface_table: interface.Analysis,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
   definition_ids: List[identity.DefinitionId],
 ) -> Result[List[database.InterfaceWrite], sqlite.Error]
   uses Panic, RunForever
@@ -1394,8 +1392,8 @@ fn encode_interfaces(
       return Err(database.corrupt_row_error("Frontend database: ${definition_id} has no package in the code database"))
     }
     let annotations = inferences.read_annotations(definition_id)
-    let signature = interface_table.read_interface(definition_id)
-    let bounds = interface_table.effective_bounds(definition_id)
+    let signature = definitions.read_interface(definition_id)
+    let bounds = type_properties.effective_bounds(definitions, definition_id)
     var references = TypeReferences.default()
     mut references.collect_signature_inputs(annotations, signature, bounds)
     var dependency_targets = own references.definitions
@@ -1404,11 +1402,11 @@ fn encode_interfaces(
     if declaration.container() is Some(container_id) && container_id != definition_id {
       mut dependency_targets.insert(container_id)
     }
-    match interface_table.find_interface(definition_id) {
+    match definitions.find_interface(definition_id) {
       Some(TestInterface(providers, ..)) => for provider in providers { mut dependency_targets.insert(provider) }
       Some(TestProvideInterface(signature, ..)) => {
         for provider_id in checking.list_test_provider_chain(
-          interface_table, declaration_table,
+          definitions, declaration_table,
           declaration.module_path,
           signature.uses,
         ) {
@@ -1427,7 +1425,7 @@ fn encode_interfaces(
     }
     let signature_lookups = if signature is ProviderInterface(provider)
       && declaration.relationship is Provider(binding: (is_system: true, ..))
-      && interface.find_head(provider.for_type) is Some(owner)
+      && types.find_head(provider.for_type) is Some(owner)
     {
       [identity.method_id(owner, "default")]
     } else {
@@ -1436,7 +1434,7 @@ fn encode_interfaces(
     let fingerprint = InterfaceFingerprint(
       provided_lookups,
       interface: signature,
-      type_facts: interface_table.find_type_facts(definition_id),
+      type_facts: type_facts.find_type_facts(definition_id),
     )
     let interface_hash = sha256_bytes(binary.encode(fingerprint))
     mut interface_writes.push(
@@ -1478,7 +1476,9 @@ fn elaborate_interfaces(
   grants: checking.Grants,
   package_graph: visibility.PackageGraph,
   reported: mut List[Reported],
-  interface_table: mut interface.Analysis,
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  implementations: mut operations.Index,
   inferences: mut infer.InferenceTable,
   checked: List[database.PackageDeclaration],
   total_loaded: UInt64,
@@ -1493,7 +1493,7 @@ fn elaborate_interfaces(
   for batch in plan.batches {
     let dirty_ids, cached_ids = batch.partition(changed)
     if load_missing_interfaces(
-      mut store, session, definition_ids: cached_ids, mut interface_table,
+      mut store, session, definition_ids: cached_ids, mut definitions, mut type_facts, mut implementations,
     ) is Err(error) {
       return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
@@ -1522,7 +1522,7 @@ fn elaborate_interfaces(
     }
     if elaborator.build_interfaces_into(
       mut inferences,
-      mut interface_table,
+      mut definitions, mut type_facts, mut implementations,
       file_table,
       declaration_table,
       resolutions,
@@ -1544,7 +1544,7 @@ fn elaborate_interfaces(
     mut signatures.append(own dirty_checked_ids)
     var ready: List[identity.DefinitionId] = []
     for id in dirty_ids {
-      if interface.find_type_interface(interface_table, id) is Some(declared)
+      if definitions.find_type_interface(id) is Some(declared)
         && declared.invariants is Specification && declared.can_construct_from_fields()
       {
         mut invariants.push(id)
@@ -1553,7 +1553,7 @@ fn elaborate_interfaces(
         mut ready.push(id)
       }
     }
-    let encoded = match encode_interfaces(inferences, session, declaration_table, interface_table, ready) {
+    let encoded = match encode_interfaces(inferences, session, declaration_table, definitions, type_facts, ready) {
       Ok(interface_writes) => own interface_writes
       Err(error) => return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
@@ -1568,22 +1568,23 @@ fn elaborate_interfaces(
   if !invariants.is_empty() {
     if check_bodies(
       mut inferences, grants, package_graph, file_table, declaration_table, resolutions,
-      mut interface_table, definition_ids: invariants, report_progress: fn(_, _, _) {},
+      mut definitions, mut type_facts, mut implementations, definition_ids: invariants, report_progress: fn(_, _, _) {},
     ) is Err(diagnostics) {
       return ElaborateInterfacesOutcome.InvariantFailed(own diagnostics)
     }
     for id in invariants {
       let signature = inferences.read_checked(id).definition.signature.copy()
-      mut interface_table.insert_signature(declaration_table.read_declaration(id).copy(), own signature)
+      mut implementations.insert_signature(mut definitions, declaration_table.read_declaration(id).copy(), own signature)
     }
-    match encode_interfaces(inferences, session, declaration_table, interface_table, invariants) {
+    match encode_interfaces(inferences, session, declaration_table, definitions, type_facts, invariants) {
       Ok(encoded) => mut writes.append(own encoded)
       Err(error) => return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
   }
   let dependencies = match validation.check_signatures(
     grants, inferences,
-    interface_table, file_table, declaration_table, resolutions,
+    definitions, type_facts, implementations,
+    file_table, declaration_table, resolutions,
     signatures,
     report_progress: fn(activity, completed, total) {
       report_progress(Progress.Step(activity: activity.copy(), completed, total, stored: None))
@@ -1631,7 +1632,9 @@ fn run_resolve_and_interfaces_in_database(
     Ok(listed) => own listed
     Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
   }
-  var interface_table = interface.Analysis.empty()
+  var definitions = program.Program.default()
+  var type_facts = type_properties.Facts.empty()
+  var implementations = operations.Index.empty()
   for definition_id in pending {
     if !declaration_table.is_declared(definition_id) {
       return DatabaseStagesOutcome.StageStoreError(
@@ -1698,7 +1701,7 @@ fn run_resolve_and_interfaces_in_database(
   }
   let dependencies = interface_ids.filter(fn(id) { !candidates.contains(id) })
   if load_missing_interfaces(
-    mut store, session, definition_ids: dependencies, mut interface_table,
+    mut store, session, definition_ids: dependencies, mut definitions, mut type_facts, mut implementations,
   ) is Err(error) {
     return DatabaseStagesOutcome.StageStoreError(own error)
   }
@@ -1721,7 +1724,7 @@ fn run_resolve_and_interfaces_in_database(
     grants,
     package_graph,
     mut reported,
-    mut interface_table,
+    mut definitions, mut type_facts, mut implementations,
     mut inferences,
     checked,
     total_loaded,
@@ -1765,7 +1768,7 @@ fn run_resolve_and_interfaces_in_database(
   DatabaseStagesOutcome.Ready(
     own resolutions,
     own grants,
-    own interface_table,
+    own definitions, own type_facts, own implementations,
     own inferences,
     stats: StageStats(
       interface_loaded: total_loaded - interface_computed,
