@@ -799,7 +799,13 @@ public fn parse_date(text: String) -> Option[Instant] {
 
 public type Limits(head_bytes: UInt64, body_bytes: UInt64)
 
-type Head(method: Method, target: String, version_one_zero: Bool, headers: Headers)
+type HttpVersion = OneZero | OneOne
+
+type ConnectionPolicy = KeepAlive | Close
+
+type HeadBody = Empty | Follows
+
+type Head(method: Method, target: String, version: HttpVersion, headers: Headers)
 
 fn line_text(bytes: own List[UInt8]) -> Result[String, Error] {
   var line = own bytes
@@ -939,7 +945,7 @@ fn read_head[Stream: streams.Duplex](
   Ok(Some(Head(
     method: Method.from_name(parts[0]),
     target: parts[1].copy(),
-    version_one_zero: version == "HTTP/1.0",
+    version: if version == "HTTP/1.0" { HttpVersion.OneZero } else { HttpVersion.OneOne },
     headers: own headers,
   )))
 }
@@ -1139,7 +1145,13 @@ fn push_text(bytes: mut List[UInt8], text: String) {
   mut bytes.append_items(text.bytes())
 }
 
-fn head_bytes(status: UInt16, fields: List[hpack.Field], is_end: Bool, version_one_zero: Bool, close: Bool) -> List[UInt8]
+fn head_bytes(
+  status: UInt16,
+  fields: List[hpack.Field],
+  body: HeadBody,
+  version: HttpVersion,
+  connection: ConnectionPolicy,
+) -> List[UInt8]
   uses Clock
 {
   var head: List[UInt8] = List.with_capacity(256)
@@ -1167,13 +1179,14 @@ fn head_bytes(status: UInt16, fields: List[hpack.Field], is_end: Bool, version_o
   }
   let has_payload = has_body(Status(code: status))
   if has_payload && !has_length {
-    if is_end {
-      push_text(mut head, text: "Content-Length: 0\r\n")
-    } else if !version_one_zero {
-      push_text(mut head, text: "Transfer-Encoding: chunked\r\n")
+    match body {
+      Empty => push_text(mut head, text: "Content-Length: 0\r\n")
+      Follows => if version == HttpVersion.OneOne {
+        push_text(mut head, text: "Transfer-Encoding: chunked\r\n")
+      }
     }
   }
-  if status != 101 && (close || (has_payload && !has_length && !is_end && version_one_zero)) {
+  if status != 101 && (connection == ConnectionPolicy.Close || (has_payload && !has_length && body == HeadBody.Follows && version == HttpVersion.OneZero)) {
     push_text(mut head, text: "Connection: close\r\n")
   }
   push_text(mut head, text: "\r\n")
@@ -1229,15 +1242,15 @@ public fn respond(
 fn write_one[Stream: streams.Duplex](
   connection: Stream,
   outbound: tasks.Channel[flow.Outbound],
-  version_one_zero: Bool,
-  close: Bool,
+  version: HttpVersion,
+  policy: ConnectionPolicy,
   shutdown: Option[Shutdown],
 ) -> Bool
   uses Handles, Tasks, Clock, RunForever
 {
   var is_chunked = false
   var can_continue = true
-  var is_closing = close
+  var connection_policy = policy
   for message in outbound.messages() {
     match own message {
       Head(status, fields, is_end, ack, ..) => {
@@ -1248,12 +1261,15 @@ fn write_one[Stream: streams.Duplex](
           }
         }
         let has_payload = has_body(Status(code: status))
-        is_chunked = has_payload && !has_length && !is_end && !version_one_zero
-        if has_payload && !has_length && !is_end && version_one_zero {
+        let body = if is_end { HeadBody.Empty } else { HeadBody.Follows }
+        is_chunked = has_payload && !has_length && body == HeadBody.Follows && version == HttpVersion.OneOne
+        if has_payload && !has_length && body == HeadBody.Follows && version == HttpVersion.OneZero {
           can_continue = false
         }
-        is_closing = is_closing || has_begun(shutdown)
-        let bytes = head_bytes(status, fields: fields, is_end: is_end, version_one_zero: version_one_zero, close: is_closing)
+        if has_begun(shutdown) {
+          connection_policy = ConnectionPolicy.Close
+        }
+        let bytes = head_bytes(status, fields: fields, body: body, version: version, connection: connection_policy)
         let is_sent = connection.send_all(bytes) is Ok(_)
         can_continue = can_continue && is_sent
         let _ = ack.send(is_sent)
@@ -1280,7 +1296,7 @@ fn write_one[Stream: streams.Duplex](
       _ => {}
     }
   }
-  can_continue && !is_closing
+  can_continue && connection_policy == ConnectionPolicy.KeepAlive
 }
 
 fn error_status(error: Error) -> Status {
@@ -1528,7 +1544,13 @@ fn refuse[Stream: streams.Duplex](connection: Stream, error: Error)
     hpack.Field(name: "Content-Type", value: "text/plain; charset=utf-8"),
     hpack.Field(name: "Content-Length", value: "${text.length()}"),
   ]
-  var bytes = head_bytes(status.code, fields: fields, is_end: false, version_one_zero: false, close: true)
+  var bytes = head_bytes(
+    status.code,
+    fields: fields,
+    body: HeadBody.Follows,
+    version: HttpVersion.OneOne,
+    connection: ConnectionPolicy.Close,
+  )
   push_text(mut bytes, text: text)
   let _ = connection.send_all(bytes)
 }
@@ -1595,12 +1617,15 @@ fn serve_one[Stream: streams.Duplex](
     if has_token(head.headers.get("Expect"), token: "100-continue") {
       let _ = connection.send_all("HTTP/1.1 100 Continue\r\n\r\n".bytes())
     }
-    let close = is_upgrade || if head.version_one_zero {
-      !has_token(head.headers.get("Connection"), token: "keep-alive")
+    let policy = if is_upgrade || match head.version {
+      OneZero => !has_token(head.headers.get("Connection"), token: "keep-alive")
+      OneOne => has_token(head.headers.get("Connection"), token: "close")
+    } {
+      ConnectionPolicy.Close
     } else {
-      has_token(head.headers.get("Connection"), token: "close")
+      ConnectionPolicy.KeepAlive
     }
-    let version_one_zero = head.version_one_zero
+    let version = head.version
     let is_head = head.method == Method.Head
     let chunks = tasks.Channel[flow.Chunk].new(capacity: 4)
     let outbound = tasks.Channel[flow.Outbound].new(capacity: 2)
@@ -1643,7 +1668,7 @@ fn serve_one[Stream: streams.Duplex](
           return
         }
       }
-      can_continue = write_one(connection, outbound: outbound, version_one_zero: version_one_zero, close: close, shutdown: shutdown)
+      can_continue = write_one(connection, outbound: outbound, version: version, policy: policy, shutdown: shutdown)
     }
     if !is_whole || !is_reusable || !can_continue {
       return
@@ -3085,8 +3110,8 @@ public opaque type WebSocketReader(
   fragment_opcode: UInt8,
   is_fragment_compressed: Bool,
   limit: UInt64,
-  is_server: Bool,
-  is_deflate: Bool,
+  role: websocket.Role,
+  compression: websocket.Compression,
   sending: Sending,
   close_code: Option[UInt16],
 )
@@ -3128,7 +3153,7 @@ public fn WebSocketReader.receive(mut self) -> Result[Option[Message], Error]
     return Ok(None)
   }
   while true {
-    match websocket.parse(self.buffer.bytes(), is_server: self.is_server, limit: self.limit, is_deflate: self.is_deflate) {
+    match websocket.parse(self.buffer.bytes(), role: self.role, limit: self.limit, compression: self.compression) {
       Incomplete => {
         let count = mut self.body.read_into(mut self.buffer)?
         if count == 0 {
@@ -3285,7 +3310,7 @@ public fn WebSocket.split(own self) -> WebSocketParts {
 fn new_socket(
   body: own Body,
   outbound: tasks.Channel[flow.Outbound],
-  is_server: Bool,
+  role: websocket.Role,
   masks: Option[random.Generator],
   protocol: own Option[String],
   limit: UInt64,
@@ -3305,8 +3330,8 @@ fn new_socket(
     fragment_opcode: 0,
     is_fragment_compressed: false,
     limit: limit,
-    is_server: is_server,
-    is_deflate: deflate is Some(_),
+    role: role,
+    compression: if deflate is Some(_) { websocket.Compression.Deflate } else { websocket.Compression.Uncompressed },
     sending: Sending(outbound: outbound.copy(), ack: tasks.Channel.new(capacity: 1), masks: reader_masks, is_closed: false),
     close_code: None,
   )
@@ -3380,7 +3405,7 @@ public fn accept_websocket(
     None => None
   }
   mut responder.switch_protocols(own fields)?
-  Ok(new_socket(own request.body, outbound: responder.outbound, is_server: true, masks: None, protocol: own protocol, limit: options.message_limit, deflate: deflate))
+  Ok(new_socket(own request.body, outbound: responder.outbound, role: websocket.Role.Server, masks: None, protocol: own protocol, limit: options.message_limit, deflate: deflate))
 }
 
 public type Event(data: String, name: Option[String], id: Option[String], retry_milliseconds: Option[UInt64])
@@ -3630,7 +3655,7 @@ fn run_websocket[Stream: streams.Duplex, Output: Storable](
       var socket = new_socket(
         channel_body(chunks, credit: None, limit: unlimited),
         outbound: outbound,
-        is_server: false,
+        role: websocket.Role.Client,
         masks: Some(random.Generator.seeded(seed)),
         protocol: own protocol,
         limit: message_limit,

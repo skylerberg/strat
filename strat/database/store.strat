@@ -33,7 +33,8 @@ public type PackageReference =
 public type PackageLink =
   | Reused
   | Shared
-  | Kept(has_content_key: Bool)
+  | KeptShared
+  | KeptLocal
   | Relinked
   | Created
 
@@ -47,9 +48,8 @@ public fn PackageSyncResult.has_content_key(self) -> Bool
   cost time O(1)
 {
   match self.link {
-    Reused | Shared => true
-    Kept(has_content_key) => has_content_key
-    Relinked | Created => false
+    Reused | Shared | KeptShared => true
+    KeptLocal | Relinked | Created => false
   }
 }
 
@@ -833,7 +833,12 @@ fn link_packages(
     let id, link = if exact is Some(version) {
       (version.id, if version.workspace is Some(root) && root == workspace_root { PackageLink.Reused } else { PackageLink.Shared })
     } else if local is Some(version) {
-      (version.id, if version.dependencies == required { PackageLink.Kept(has_content_key: version.key is Some(_)) } else { PackageLink.Relinked })
+      let link = if version.dependencies == required {
+        if version.key is Some(_) { PackageLink.KeptShared } else { PackageLink.KeptLocal }
+      } else {
+        PackageLink.Relinked
+      }
+      (version.id, link)
     } else {
       let Some(next) = sequence.checked_add(1) else { return Err(mismatch_error("package identifiers exhausted")) }
       sequence = next
@@ -1207,7 +1212,8 @@ fn read_analysis_record(row: sqlite.Row) -> Result[AnalysisRecord, sqlite.Error]
 
 type AnalysisTarget =
   | Root(definition_id: identity.DefinitionId)
-  | Body(definition_id: identity.DefinitionId, checked: Bool)
+  | CheckedBody(definition_id: identity.DefinitionId)
+  | ExternalBody(definition_id: identity.DefinitionId)
 
 fn read_analysis_target(row: sqlite.Row) -> Result[AnalysisTarget, sqlite.Error] {
   let definition_id = row_definition_id(row, column: 0)?
@@ -1215,7 +1221,11 @@ fn read_analysis_target(row: sqlite.Row) -> Result[AnalysisTarget, sqlite.Error]
     return Ok(AnalysisTarget.Root(definition_id))
   }
   let checked = row_int64(row, column: 1)?
-  Ok(AnalysisTarget.Body(definition_id, checked: checked != 0))
+  if checked != 0 {
+    Ok(AnalysisTarget.CheckedBody(definition_id))
+  } else {
+    Ok(AnalysisTarget.ExternalBody(definition_id))
+  }
 }
 
 public type PendingAnalysis(
@@ -1248,13 +1258,8 @@ public fn Store.pending_analysis(
   for row in own rows {
     match own row {
       Root(id) => mut roots.push(id)
-      Body(definition_id, checked: is_checked) => {
-        if is_checked {
-          mut checked.push(definition_id)
-        } else {
-          mut external.insert(definition_id)
-        }
-      }
+      CheckedBody(definition_id) => mut checked.push(definition_id)
+      ExternalBody(definition_id) => mut external.insert(definition_id)
     }
   }
   Ok(PendingAnalysis(own checked, own external, own roots))
@@ -2101,11 +2106,12 @@ fn load_modules(modules: Map[UInt64, List[String]]) -> Result[DeclaredBundle, sq
 let declaration_requirement: String =
   "edge.input_kind BETWEEN ${DependencyKind.Interface.code()} AND ${DependencyKind.BodyReference.code()}"
 
-fn closure_step_sql(includes_body_edges: Bool) -> String {
-  let edge_filter = if includes_body_edges {
-    declaration_requirement.copy()
-  } else {
-    "edge.input_kind = ${DependencyKind.Interface.code()}"
+public type ClosureEdges = InterfaceOnly | WithBodies
+
+fn closure_step_sql(edges: ClosureEdges) -> String {
+  let edge_filter = match edges {
+    WithBodies => declaration_requirement.copy()
+    InterfaceOnly => "edge.input_kind = ${DependencyKind.Interface.code()}"
   }
   """
   INSERT OR IGNORE INTO temp.closure_next (def_id)
@@ -2176,8 +2182,8 @@ fn closure_step_sql(includes_body_edges: Bool) -> String {
   """
 }
 
-let interface_closure_step_sql: String = closure_step_sql(includes_body_edges: false)
-let body_closure_step_sql: String = closure_step_sql(includes_body_edges: true)
+let interface_closure_step_sql: String = closure_step_sql(edges: ClosureEdges.InterfaceOnly)
+let body_closure_step_sql: String = closure_step_sql(edges: ClosureEdges.WithBodies)
 
 fn clear_closure_tables() -> Result[Unit, sqlite.Error]
   uses Sql
@@ -2191,7 +2197,7 @@ fn expand_closure_waves(
   active_package_ids: List[UInt64],
   existing_reached: List[identity.DefinitionId],
   fresh_seeds: List[identity.DefinitionId],
-  includes_body_edges: Bool,
+  edges: ClosureEdges,
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
   uses RunForever, Sql
 {
@@ -2205,7 +2211,10 @@ fn expand_closure_waves(
     "INSERT OR IGNORE INTO temp.closure_wave (def_id) SELECT c0 FROM strat_rows(?1)",
     [definition_ids_value(fresh_seeds)],
   )?
-  let step_sql = if includes_body_edges { body_closure_step_sql } else { interface_closure_step_sql }
+  let step_sql = match edges {
+    WithBodies => body_closure_step_sql
+    InterfaceOnly => interface_closure_step_sql
+  }
   var added = fresh_seeds.copy()
   while true {
     let _ = Sql.execute("DELETE FROM temp.closure_next", [])?
@@ -2230,7 +2239,7 @@ public fn Store.extend_declaration_closure(
   reached: mut Set[identity.DefinitionId],
   seed_ids: List[identity.DefinitionId],
   active_package_ids: List[UInt64],
-  includes_body_edges: Bool,
+  edges: ClosureEdges,
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
   uses RunForever
 {
@@ -2252,7 +2261,7 @@ public fn Store.extend_declaration_closure(
   }
   let added = mut self.database.read_transaction(fn(transaction) {
     provide mut transaction {
-      expand_closure_waves(active_package_ids, existing, fresh_seeds, includes_body_edges)
+      expand_closure_waves(active_package_ids, existing, fresh_seeds, edges)
     }
   })?
   for id in added {
@@ -2265,7 +2274,7 @@ public fn Store.list_declaration_closure(
   mut self,
   seed_ids: List[identity.DefinitionId],
   active_package_ids: List[UInt64],
-  includes_body_edges: Bool,
+  edges: ClosureEdges,
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
   uses RunForever
 {
@@ -2273,7 +2282,7 @@ public fn Store.list_declaration_closure(
     return Ok([])
   }
   var reached: Set[identity.DefinitionId] = Set.with_capacity(seed_ids.length())
-  mut self.extend_declaration_closure(mut reached, seed_ids, active_package_ids, includes_body_edges)
+  mut self.extend_declaration_closure(mut reached, seed_ids, active_package_ids, edges)
 }
 
 public fn Store.mark_package_seeded(
