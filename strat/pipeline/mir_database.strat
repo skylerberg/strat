@@ -7,7 +7,6 @@ use mir.builder
 use mir.callee
 use mir.mir
 use operations
-use pipeline.codecs
 use prover
 use specialization.instantiation
 use standard.binary
@@ -18,20 +17,6 @@ use type_properties
 public type DatabaseMirOutcome =
   | LoweredInDatabase(lowered: Lowered)
   | MirStoreError(error: sqlite.Error)
-
-type UncheckedDefinition(
-  definition_id: identity.DefinitionId,
-  references: Set[identity.DefinitionId],
-  body_lookups: List[identity.DefinitionId],
-  generated: List[core.GeneratedMethod],
-)
-
-public opaque type UncheckedDefinitions(
-  definitions: List[UncheckedDefinition],
-  stored_count: UInt64,
-  previous_instantiations: Map[identity.DefinitionId, List[instantiation.Edge]],
-  pattern_constants: Map[identity.DefinitionId, Set[identity.DefinitionId]],
-)
 
 fn load_missing_interfaces(
   store: mut database.Store,
@@ -98,58 +83,23 @@ fn load_reachable_interfaces(
   )
 }
 
-fn ensure_generated_method(definitions: mut program.Program.Typed, implementations: operations.Index, method: core.GeneratedMethod)
-  uses Panic, RunForever
-{
-  if definitions.find_definition(method.definition()) is None {
-    let definition = codecs.generate(definitions, implementations, method)
-    mut definitions.insert_generated(method, own definition)
-  }
-}
-
 fn lower_stored_bodies(
   store: mut database.Store,
   session: DatabaseSession,
   definition_ids: List[identity.DefinitionId],
   core_definitions: mut program.Program.Typed,
-  implementations: operations.Index,
   mir_table: mut mir.MirTable,
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  var predicates: List[identity.DefinitionId] = []
-  var query_ids: List[identity.DefinitionId] = []
-  for definition_id in definition_ids {
-    if mir_table.find_body_part(definition_id) is Some(_) { continue }
-    if core_definitions.find_type_interface(definition_id) is Some(declared) && declared.invariants is Runtime(_) {
-      mut predicates.push(definition_id)
-    } else {
-      mut query_ids.push(definition_id)
+  let missing = definition_ids.filter(fn(id) { mir_table.find_body_part(id) is None })
+  load_core_for_definitions(mut store, session.active_package_ids, missing, mut core_definitions)?
+  for id in missing {
+    if core_definitions.find_definition(id) is Some(definition) {
+      mut mir_table.insert_body_part(id, builder.lower_definition(definition))
+    } else if core_definitions.is_declared(id) {
+      return Err(database.corrupt_row_error("Missing core body for ${core_definitions.show(id)}"))
     }
-  }
-  for entry in mut store.list_clean_core_for_ids(session.active_package_ids, predicates)? {
-    let Ok(Type(clauses)) = binary.decode[StoredContract](entry.contract) else {
-      return Err(database.corrupt_row_error("Invalid stored type clauses for ${entry.definition_id}"))
-    }
-    if clauses.invariants.is_empty() {
-      return Err(database.corrupt_row_error("Missing stored invariants for ${entry.definition_id}"))
-    }
-    let declared = core_definitions.read_type_interface(entry.definition_id)
-    let lowered = builder.make_type_predicate(declared, clauses)
-    mut mir_table.insert_body_part(entry.definition_id, own lowered)
-  }
-  for entry in mut store.list_clean_bodies_for_ids(session.active_package_ids, query_ids)? {
-    let Ok(body_part) = binary.decode[StoredBody](entry.blob) else {
-      return Err(database.corrupt_row_error("Invalid stored core body for ${entry.definition_id}"))
-    }
-    for method in body_part.generated {
-      let id = method.definition()
-      if mir_table.find_body_part(id) is Some(_) { continue }
-      ensure_generated_method(mut core_definitions, implementations, method)
-      mut mir_table.insert_body_part(id, builder.lower_definition(core_definitions.read_definition(id)))
-    }
-    let lowered = builder.make_body_part(body_part.part.borrow(), core_definitions.read_interface(entry.definition_id))
-    mut mir_table.insert_body_part(entry.definition_id, own lowered)
   }
   Ok(Unit)
 }
@@ -158,7 +108,8 @@ fn persist_core_entries(
   store: mut database.Store,
   session: DatabaseSession,
   core_definitions: program.Program.Typed,
-  definitions: own List[UncheckedDefinition],
+  definition_ids: List[identity.DefinitionId],
+  generated: Map[identity.DefinitionId, identity.DefinitionId],
   instantiations: Map[identity.DefinitionId, List[instantiation.Edge]],
   ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
   failed: Set[identity.DefinitionId],
@@ -168,16 +119,24 @@ fn persist_core_entries(
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
-  if definitions.is_empty() {
+  if definition_ids.is_empty() {
     return Ok(Unit)
   }
   report_progress(Progress.Activity(text: "storing core"))
   var encoded_evaluations = own evaluations
   var ownership_failures: List[database.PackageDeclaration] = []
-  var core_writes: List[database.CoreWrite] = List.with_capacity(definitions.length())
+  var core_writes: List[database.CoreWrite] = List.with_capacity(definition_ids.length())
 
-  for entry in own definitions {
-    let definition_id = entry.definition_id
+  var generated_by_owner: Map[identity.DefinitionId, List[program.Entry.Generated]] = [:]
+  if !generated.is_empty() {
+    for owner, target in mut store.list_body_references(session.active_package_ids, definition_ids)? {
+      let Some(entry) = core_definitions.definitions.get(target) else { continue }
+      if generated.contains(target) && entry is Generated(..) {
+        mut generated_by_owner.get_or_insert(owner, default: []).push(entry.copy())
+      }
+    }
+  }
+  for definition_id in definition_ids {
     let Some(package_id) = session.find_declaration_package_id(core_definitions, definition_id) else {
       return Err(database.corrupt_row_error("Core database: ${definition_id} has no package in the code database"))
     }
@@ -209,7 +168,7 @@ fn persist_core_entries(
       database.CoreWrite(
         package_id,
         definition_id,
-        core_body: encode_body(definition, entry.generated),
+        core_body: encode_body(definition, mut generated_by_owner.take(definition_id).unwrap_or([])),
         contract: binary.encode(definition.contract_part()),
         ownership_facts: own ownership_facts_bytes,
         instantiations: own instantiations_bytes,
@@ -220,14 +179,6 @@ fn persist_core_entries(
           Method => operations.is_structural_method(core_definitions, definition_id)
           _ => true
         },
-        references: entry.references.filter_map(fn(target) {
-          if target != definition_id && core_definitions.has_definition(target) {
-            Some(target)
-          } else {
-            None
-          }
-        }),
-        body_lookups: own entry.body_lookups,
         own evaluated_calls,
       ),
     )
@@ -249,20 +200,18 @@ public fn lower_and_check(
   file_table: mut locations.SourceMap,
   can_publish: Bool,
   system: libc.System,
-  unchecked_definitions: own UncheckedDefinitions,
+  unchecked_ids: List[identity.DefinitionId],
+  bodies_reused: UInt64,
   store: mut database.Store,
   session: DatabaseSession,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> DatabaseMirOutcome
   uses Panic, RunForever, generic Granted
 {
-  let definitions = own unchecked_definitions.definitions
-  let unchecked_ids = definitions.map(fn(entry) { entry.definition_id })
-  let bodies_reused = unchecked_definitions.stored_count
   var mir_table = mir.MirTable.default()
   var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(unchecked_ids.length())
 
-  if definitions.is_empty() {
+  if unchecked_ids.is_empty() {
     report_progress(Progress.Step(activity: "building MIR", completed: 0, total: 0, stored: Some(bodies_reused)))
     report_progress(Progress.StageEnded)
     report_progress(Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: Some(bodies_reused)))
@@ -280,7 +229,7 @@ public fn lower_and_check(
   }
   if report_instantiation_cycles(
     mut store, session, mut core_definitions, mut type_facts, mut implementations, mut file_table, mut reported,
-    unchecked_definitions.previous_instantiations, instantiations, report_progress,
+    instantiations, report_progress,
   ) is Err(error) {
     return DatabaseMirOutcome.MirStoreError(own error)
   }
@@ -292,13 +241,10 @@ public fn lower_and_check(
 
   var body_ids = unchecked_ids.copy()
   var generated: Map[identity.DefinitionId, identity.DefinitionId] = [:]
-  for entry in definitions {
-    for method in entry.generated {
-      let id = method.definition()
-      if !generated.contains(id) {
-        mut generated.insert(id, method.declaration)
-        mut body_ids.push(id)
-      }
+  for id, entry in core_definitions.definitions {
+    if entry is Generated(method, ..) {
+      mut generated.insert(id, method.declaration)
+      mut body_ids.push(id)
     }
   }
   let lowered_parts = lower_graph_checked(
@@ -327,7 +273,7 @@ public fn lower_and_check(
   let evaluation_dependencies = if can_publish {
     match evaluate_and_check_patterns(
       mut file_table, mut core_definitions, mut type_facts, mut implementations,
-      mut mir_table, unchecked_ids, own unchecked_definitions.pattern_constants,
+      mut mir_table, unchecked_ids,
       mut store, session, mut evaluations,
       mut reported, mut failed, report_progress,
     ) {
@@ -341,7 +287,8 @@ public fn lower_and_check(
     mut store,
     session,
     core_definitions,
-    definitions: own definitions,
+    definition_ids: unchecked_ids,
+    generated,
     instantiations,
     ownership_facts: ownership_facts,
     failed: failed,
@@ -369,6 +316,10 @@ fn load_mir_closure(
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
+  load_reachable_interfaces(
+    mut store, session, mut core_definitions, mut type_facts, mut implementations,
+    mut expanded_definitions, seeds,
+  )?
   var frontier = seeds.copy()
   var position_targets: List[identity.DefinitionId] = List.with_capacity(frontier.length() + 32)
 
@@ -380,26 +331,10 @@ fn load_mir_closure(
         mut position_targets.push(id)
       }
     }
-    if !wave_ids.is_empty() {
-      load_reachable_interfaces(
-        mut store,
-        session,
-        mut core_definitions, mut type_facts, mut implementations,
-        mut expanded_definitions,
-        seeds: wave_ids,
-      )?
-      if !for_evaluation {
-        wave_ids = wave_ids.filter(fn(id) { !(core_definitions.find_interface(id) is Some(ConstantInterface(_))) })
-      }
-      let sources = wave_ids.filter(fn(id) { core_definitions.is_declared(id) })
-      lower_stored_bodies(mut store, session, sources, mut core_definitions, implementations, mut mir_table)?
-      for source in sources {
-        if mir_table.find_body_part(source) is None {
-          return Err(database.corrupt_row_error("Missing core body for ${core_definitions.show(source)}"))
-        }
-      }
+    if !for_evaluation {
+      mut wave_ids.retain(fn(id) { !(core_definitions.find_interface(id) is Some(ConstantInterface(_))) })
     }
-
+    lower_stored_bodies(mut store, session, wave_ids, mut core_definitions, mut mir_table)?
     var next_frontier: List[identity.DefinitionId] = []
     for node in wave_ids {
       let references = callee.list_graph_references(

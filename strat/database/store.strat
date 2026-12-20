@@ -1,15 +1,9 @@
 use core.identity
-use specialization.instantiation
 use standard.binary
 use standard.files
 use standard.graph
-use standard.specification
 use standard.sqlite
 use support.profile
-
-transparent proof fn count_unvisited(visited: Sequence[Bool]) -> Integer {
-  visited.sum(fn(is_visited) { if is_visited { 0 } else { 1 } })
-}
 
 public opaque type Store(database: sqlite.Database)
 
@@ -118,7 +112,6 @@ public type CoreRecord(
   definition_id: identity.DefinitionId,
   core_body: List[UInt8],
   contract: List[UInt8],
-  ownership_facts: Option[List[UInt8]],
 )
 
 public type StageBlob(
@@ -144,6 +137,13 @@ public type InterfaceWrite(
   signature_lookups: List[identity.DefinitionId],
 )
 
+public type BodyInputWrite(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  references: List[identity.DefinitionId],
+  lookups: List[identity.DefinitionId],
+)
+
 public type CoreWrite(
   package_id: UInt64,
   definition_id: identity.DefinitionId,
@@ -154,8 +154,6 @@ public type CoreWrite(
   evaluations: Option[List[UInt8]],
   run_sites_hash: Option[List[UInt8]],
   exports_body_cost: Bool,
-  references: List[identity.DefinitionId],
-  body_lookups: List[identity.DefinitionId],
   evaluated_calls: List[identity.DefinitionId],
 )
 
@@ -1329,13 +1327,12 @@ fn read_core_record(row: sqlite.Row) -> Result[CoreRecord, sqlite.Error] {
   let definition_id = row_definition_id(row, column: 0)?
   let core_body = row_blob(row, column: 1)?
   let contract = row_blob(row, column: 2)?
-  let ownership_facts = row_optional_blob(row, column: 3)?
-  Ok(CoreRecord(definition_id, own core_body, own contract, own ownership_facts))
+  Ok(CoreRecord(definition_id, own core_body, own contract))
 }
 
 type PendingBody =
   | Root(definition_id: identity.DefinitionId)
-  | Body(definition_id: identity.DefinitionId, checked: Bool, reevaluate: Bool, previous: List[instantiation.Edge])
+  | Body(definition_id: identity.DefinitionId, checked: Bool, reevaluate: Bool)
 
 fn read_pending_body(row: sqlite.Row) -> Result[PendingBody, sqlite.Error] {
   let definition_id = row_definition_id(row, column: 0)?
@@ -1343,22 +1340,8 @@ fn read_pending_body(row: sqlite.Row) -> Result[PendingBody, sqlite.Error] {
     return Ok(PendingBody.Root(definition_id))
   }
   let checked = row_int64(row, column: 1)?
-  let previous = match row_optional_blob(row, column: 2)? {
-    Some(blob) => decode_instantiations(definition_id, blob)?
-    None => []
-  }
-  let reevaluate = row_int64(row, column: 3)? != 0
-  Ok(PendingBody.Body(definition_id, checked: checked != 0, reevaluate, own previous))
-}
-
-fn decode_instantiations(
-  definition_id: identity.DefinitionId,
-  blob: List[UInt8],
-) -> Result[List[instantiation.Edge], sqlite.Error] {
-  match binary.decode[List[instantiation.Edge]](blob) {
-    Ok(edges) => Ok(own edges)
-    Err(error) => Err(corrupt_row_error("could not decode instantiations of ${definition_id}: ${error}"))
-  }
+  let reevaluate = row_int64(row, column: 2)? != 0
+  Ok(PendingBody.Body(definition_id, checked: checked != 0, reevaluate))
 }
 
 public type PendingBodies(
@@ -1366,7 +1349,6 @@ public type PendingBodies(
   checked: List[identity.DefinitionId],
   external: Set[identity.DefinitionId],
   roots: List[identity.DefinitionId],
-  previous: Map[identity.DefinitionId, List[instantiation.Edge]],
 )
 
 public fn Store.pending_bodies(
@@ -1435,16 +1417,16 @@ let unchecked_sql: String =
     SELECT link.dependency_id FROM required_packages
     CROSS JOIN package_dependency link ON link.package_id = required_packages.id
   )
-  SELECT pending.def_id, pending.package_id IN checked, CASE WHEN stored.is_checked = 1 THEN stored.instantiations END,
+  SELECT pending.def_id, pending.package_id IN checked,
     declaration.body_status = 0 AND stored.is_checked IS 1
   FROM pending
   LEFT JOIN declaration USING (package_id, def_id)
   LEFT JOIN core_result stored ON stored.id = declaration.core_id
   UNION ALL
-  SELECT def_id, 0, NULL, 0 FROM declaration
+  SELECT def_id, 0, 0 FROM declaration
   WHERE package_id IN (SELECT id FROM required_packages INTERSECT SELECT id FROM external) AND body_status = ${unbuilt_body}
   UNION ALL
-  SELECT def_id, NULL, NULL, 0 FROM roots
+  SELECT def_id, NULL, 0 FROM roots
   """
 
 fn load_unchecked(
@@ -1466,192 +1448,65 @@ fn load_unchecked(
   var checked: List[identity.DefinitionId] = []
   var external: Set[identity.DefinitionId] = []
   var reevaluate: Set[identity.DefinitionId] = []
-  var previous: Map[identity.DefinitionId, List[instantiation.Edge]] = [:]
   for row in own rows {
     match own row {
       Root(id) => mut roots.push(id)
-      Body(definition_id, checked: is_checked, reevaluate: evaluation_only, previous: edges) => {
+      Body(definition_id, checked: is_checked, reevaluate: evaluation_only) => {
         if evaluation_only { mut reevaluate.insert(definition_id) }
         if is_checked {
           mut checked.push(definition_id)
         } else {
           mut external.insert(definition_id)
         }
-        if !edges.is_empty() {
-          mut previous.insert(definition_id, own edges)
-        }
       }
     }
   }
-  Ok(PendingBodies(own reevaluate, own checked, own external, own roots, own previous))
+  Ok(PendingBodies(own reevaluate, own checked, own external, own roots))
 }
 
-fn load_body_inputs(
-  arguments: List[sqlite.Value],
-  kind: DependencyKind,
-) -> Result[List[(identity.DefinitionId, identity.DefinitionId)], sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 1
-{
-  Sql.dependency_pairs(
-    """
-    ${selected_definitions}
-    SELECT seed.def_id, edge.target_def_id
-    FROM seed
-    CROSS JOIN declaration_dependency edge ON edge.dependent_def_id = seed.def_id
-    WHERE edge.dependent_package_id IN (SELECT c0 FROM strat_rows(?2))
-      AND edge.input_kind = ${kind.code()}
-    """,
-    arguments,
-  )
-}
-
-public type BodyInputs(references: Set[identity.DefinitionId], lookups: List[identity.DefinitionId])
-
-public fn Store.load_body_inputs(
+public fn Store.list_body_references(
   mut self,
   package_ids: List[UInt64],
   definition_ids: List[identity.DefinitionId],
-) -> Result[Map[identity.DefinitionId, BodyInputs], sqlite.Error]
+) -> Result[List[(identity.DefinitionId, identity.DefinitionId)], sqlite.Error]
   uses RunForever
 {
-  let arguments = [definition_ids_value(definition_ids), package_ids_value(package_ids)]
-  var inputs: Map[identity.DefinitionId, BodyInputs] = Map.with_capacity(definition_ids.length())
   provide mut self.database {
-    for id, target in load_body_inputs(arguments, DependencyKind.BodyReference)? {
-      let entry = mut inputs.get_or_insert(id, default: BodyInputs(references: [], lookups: []))
-      mut entry.references.insert(target)
-    }
-    for id, target in load_body_inputs(arguments, DependencyKind.BodyLookup)? {
-      let entry = mut inputs.get_or_insert(id, default: BodyInputs(references: [], lookups: []))
-      mut entry.lookups.push(target)
-    }
-    Ok(own inputs)
+    Sql.dependency_pairs(
+      """
+      ${selected_definitions}
+      SELECT seed.def_id, edge.target_def_id
+      FROM seed
+      CROSS JOIN declaration_dependency edge ON edge.dependent_def_id = seed.def_id
+      WHERE edge.dependent_package_id IN (SELECT c0 FROM strat_rows(?2))
+        AND edge.input_kind = ${DependencyKind.BodyReference.code()}
+      """,
+      [definition_ids_value(definition_ids), package_ids_value(package_ids)],
+    )
   }
 }
-
-type PackageInstantiations(
-  indices: Map[identity.DefinitionId, UInt64],
-  blobs: List[List[UInt8]],
-)
-  invariant forall key: identity.DefinitionId =>
-    !indices.model().contains_key(key) || indices.model().get(key) < blobs.length()
-
-fn PackageInstantiations.empty() -> PackageInstantiations {
-  PackageInstantiations(indices: [:], blobs: [])
-}
-
-fn PackageInstantiations.insert(mut self, definition_id: identity.DefinitionId, blob: own List[UInt8]) {
-  match self.indices.get(definition_id) {
-    Some(index) => self.blobs[index] = own blob
-    None => {
-      let index = self.blobs.length()
-      var blobs = own self.blobs
-      mut blobs.push(own blob)
-      var indices = own self.indices
-      mut indices.insert(definition_id, value: index)
-      self = PackageInstantiations(own indices, own blobs)
-    }
-  }
-}
-
-public opaque type StoredInstantiations(by_package: Map[UInt64, PackageInstantiations])
 
 public fn Store.load_instantiations(
   mut self,
   package_ids: List[UInt64],
-) -> Result[StoredInstantiations, sqlite.Error]
+) -> Result[Map[UInt64, Map[identity.DefinitionId, List[UInt8]]], sqlite.Error]
   uses RunForever
 {
-  provide mut self.database { load_stored_instantiations(package_ids) }
-}
-
-fn load_stored_instantiations(package_ids: List[UInt64]) -> Result[StoredInstantiations, sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 1
-{
-  let rows = Sql.package_blobs(
-    """
-    SELECT package_id, def_id, instantiations FROM declaration_core
-    WHERE package_id IN (SELECT c0 FROM strat_rows(?1)) AND instantiations IS NOT NULL
-    """,
-    [package_ids_value(package_ids)],
-  )?
-  var by_package: Map[UInt64, PackageInstantiations] = Map.with_capacity(package_ids.length())
+  let rows = provide mut self.database {
+    Sql.package_blobs(
+      """
+      SELECT package_id, def_id, instantiations FROM declaration_core
+      WHERE package_id IN (SELECT c0 FROM strat_rows(?1)) AND is_checked = 1 AND instantiations IS NOT NULL
+      """,
+      [package_ids_value(package_ids)],
+    )
+  }?
+  var by_package: Map[UInt64, Map[identity.DefinitionId, List[UInt8]]] = [:]
   for row in own rows {
     let declaration, blob = own row
-    mut by_package.get_or_insert(declaration.package_id, default: PackageInstantiations.empty()).insert(
-      declaration.definition_id,
-      own blob,
-    )
+    mut by_package.get_or_insert(declaration.package_id, default: [:]).insert(declaration.definition_id, own blob)
   }
-  Ok(StoredInstantiations(own by_package))
-}
-
-public fn StoredInstantiations.closure(
-  self,
-  package_id: UInt64,
-  roots: List[identity.DefinitionId],
-  fresh: Map[identity.DefinitionId, List[instantiation.Edge]],
-) -> Result[Map[identity.DefinitionId, List[instantiation.Edge]], sqlite.Error] {
-  var fresh_indices: Map[identity.DefinitionId, UInt64] = Map.with_capacity(fresh.length())
-  var fresh_edges: List[List[instantiation.Edge]] = List.with_capacity(fresh.length())
-  for entry in fresh
-    invariant forall key: identity.DefinitionId =>
-      !fresh_indices.model().contains_key(key) || fresh_indices.model().get(key) < fresh_edges.length()
-  {
-    let index = fresh_edges.length()
-    mut fresh_edges.push(entry.value.copy())
-    mut fresh_indices.insert(entry.key, value: index)
-  }
-  let stored_package = self.by_package.get(package_id)
-  let stored_count = match stored_package {
-    Some(package_instantiations) => package_instantiations.blobs.length()
-    None => 0
-  }
-  var visited_fresh = List.filled(false, count: fresh_edges.length())
-  var visited_stored = List.filled(false, count: stored_count)
-  var pending = roots.copy()
-  var graph: Map[identity.DefinitionId, List[instantiation.Edge]] = [:]
-  while mut pending.try_pop() is Some(target)
-    invariant visited_fresh.length() == fresh_edges.length()
-    invariant visited_stored.length() == stored_count
-    decreases count_unvisited(visited_fresh.model()) + count_unvisited(visited_stored.model()), pending.length()
-  {
-    proof {
-      specification.sum_is_at_least_zero(visited_fresh.model(), measure: fn(is_visited) { if is_visited { 0 } else { 1 } })
-      specification.sum_is_at_least_zero(visited_stored.model(), measure: fn(is_visited) { if is_visited { 0 } else { 1 } })
-    }
-    let edges = match fresh_indices.get(target) {
-      Some(index) => {
-        if visited_fresh[index] {
-          continue
-        }
-        visited_fresh[index] = true
-        fresh_edges[index].copy()
-      }
-      None => match stored_package {
-        Some(package_instantiations) => match package_instantiations.indices.get(target) {
-          Some(index) => {
-            if visited_stored[index] {
-              continue
-            }
-            visited_stored[index] = true
-            decode_instantiations(target, package_instantiations.blobs[index])?
-          }
-          None => continue
-        }
-        None => continue
-      }
-    }
-    if !edges.is_empty() {
-      for edge in edges {
-        mut pending.push(edge.target)
-      }
-      mut graph.insert(target, own edges)
-    }
-  }
-  Ok(own graph)
+  Ok(own by_package)
 }
 
 fn definition_ids_value(ids: List[identity.DefinitionId]) -> sqlite.Value {
@@ -1728,14 +1583,17 @@ let interfaces_sql: String = selected_blobs_sql(
     AND d.needs_interface = 0
     """,
 )
-let bodies_sql: String = selected_blobs_sql("core", ["core_body"], condition: "AND d.body_status = 0")
+let ownership_sql: String = selected_blobs_sql(
+  "core", ["ownership_facts"],
+  condition: "AND d.body_status = 0 AND stored.is_checked = 1 AND stored.ownership_facts IS NOT NULL",
+)
 let core_sql: String = selected_blobs_sql(
   "core",
-  ["core_body", "contract", "ownership_facts"],
+  ["core_body", "contract"],
   condition: "AND d.body_status = 0",
 )
 
-public fn Store.list_clean_bodies_for_ids(
+public fn Store.list_ownership_facts(
   mut self,
   active_package_ids: List[UInt64],
   definition_ids: List[identity.DefinitionId],
@@ -1743,7 +1601,7 @@ public fn Store.list_clean_bodies_for_ids(
   uses RunForever
 {
   provide mut self.database {
-    load_blobs(active_package_ids, definition_ids, bodies_sql)
+    load_blobs(active_package_ids, definition_ids, ownership_sql)
   }
 }
 
@@ -2014,6 +1872,13 @@ public fn Store.write_interface(
     return Ok(Unit)
   }
   mut self.write_batch(fn() { persist_interfaces(writes) })
+}
+
+public fn Store.write_body_inputs(mut self, writes: List[BodyInputWrite]) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if writes.is_empty() { return Ok(Unit) }
+  mut self.write_batch(fn() { persist_body_inputs(writes) })
 }
 
 public fn Store.write_core(
