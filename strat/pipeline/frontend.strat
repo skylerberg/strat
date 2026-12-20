@@ -4,31 +4,17 @@ use core.identity
 use core.program
 use database
 use declarations.names
+use diagnostics.locations
 use packages.project
 use specialization.instantiation
 use specialization.interface
+use standard.sqlite
 use support.path
 use type_checker.infer
 use type_checker.inference_diagnostics
 use type_checker.parsed
 use type_checker.resolve
 use type_checker.visibility
-
-public type CheckedPackages(packages: Set[path.Package], definition_count: UInt64)
-
-fn CheckedPackages.contains(self, declarations: program.Program, id: identity.DefinitionId) -> Bool
-  uses Panic
-{
-  self.packages.contains(declarations.locate_package(id))
-}
-
-public fn CheckedPackages.list_definitions(self, declarations: names.DeclarationTable) -> List[identity.DefinitionId] {
-  var ids: List[identity.DefinitionId] = List.with_capacity(self.definition_count)
-  for package in self.packages {
-    mut ids.append_items(declarations.list_package_definitions(package))
-  }
-  own ids
-}
 
 public type FrontendOutput(
   symbol_table: resolve.SymbolTable,
@@ -38,9 +24,13 @@ public type FrontendOutput(
   resolutions: resolve.ResolutionTable,
   interface_table: interface.Analysis,
   inferences: infer.InferenceTable,
-  checked: CheckedPackages,
+  checked: List[database.PackageDeclaration],
   diagnostics: List[Reported],
 )
+
+public fn FrontendOutput.list_definitions(self) -> List[identity.DefinitionId] {
+  self.checked.map(fn(entry) { entry.definition_id })
+}
 
 fn make_package_graph(all_packages: List[project.Package]) -> visibility.PackageGraph {
   var package_graph = visibility.PackageGraph.default()
@@ -66,6 +56,71 @@ fn collect_visible_packages(package_graph: visibility.PackageGraph, checked_pack
 }
 
 public type FrontendErrors(diagnostics: List[Reported], sources: List[SourceFile])
+
+public type EntryPoints(mains: List[identity.DefinitionId], tests: List[identity.DefinitionId])
+
+public type ProgramOutcome =
+  | Checked(
+      definitions: program.Program.Typed,
+      sources: locations.SourceMap,
+      entries: EntryPoints,
+      checked: List[database.PackageDeclaration],
+      session: DatabaseSession,
+      unchecked_definitions: UncheckedDefinitions,
+    )
+  | Failed(errors: FrontendErrors)
+  | StoreError(error: sqlite.Error)
+
+public fn check_program(
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  store: mut database.Store,
+  database_context: DatabaseContext,
+  report_progress: (fn(Progress) uses generic Granted),
+  include_proof_roots: Bool,
+) -> ProgramOutcome
+  uses Panic, RunForever, generic Granted
+{
+  let output, session, unchecked_definitions = match check_frontend(
+    all_packages, target_packages, mut store, database_context, report_progress, include_proof_roots,
+  ) {
+    Checked(output, session, unchecked_definitions, ..) => (own output, own session, own unchecked_definitions)
+    Failed(errors) => return ProgramOutcome.Failed(own errors)
+    StoreError(error) => return ProgramOutcome.StoreError(own error)
+  }
+  if !output.diagnostics.is_empty() {
+    return ProgramOutcome.Failed(make_frontend_errors(output.file_table, output.diagnostics))
+  }
+  var entries = EntryPoints(mains: [], tests: [])
+  var missing: List[identity.DefinitionId] = []
+  for package in target_packages {
+    for id in output.declaration_table.list_package_definitions(package) {
+      let declaration = output.declaration_table.read_declaration(id)
+      if declaration.kind is Test {
+        mut entries.tests.push(id)
+      } else if declaration.item_path.is_entry_point() {
+        mut entries.mains.push(id)
+      } else {
+        continue
+      }
+      if !output.interface_table.program.is_declared(id) { mut missing.push(id) }
+    }
+  }
+  var definitions = own output.interface_table.program
+  if !missing.is_empty() {
+    let headers = match load_core_signatures(mut store, session.active_package_ids, missing) {
+      Ok(headers) => own headers
+      Err(error) => return ProgramOutcome.StoreError(own error)
+    }
+    for header in own headers {
+      mut definitions.definitions.insert(header.declaration.id, own header)
+    }
+  }
+  ProgramOutcome.Checked(
+    own definitions, sources: own output.file_table.sources, own entries, checked: own output.checked,
+    own session, own unchecked_definitions,
+  )
+}
 
 public fn check_frontend(
   all_packages: List[project.Package],
@@ -132,8 +187,8 @@ public fn check_frontend(
   let external = own bodies.external
   let previous_instantiations = own bodies.previous
   let bodies_computed = pending.count_where(fn(id) { !bodies.reevaluate.contains(id) })
-  let bodies_loaded = prepared.checked.definition_count - bodies_computed
-  let bodies_reused = prepared.checked.definition_count - pending.length()
+  let bodies_loaded = prepared.checked.length() - bodies_computed
+  let bodies_reused = prepared.checked.length() - pending.length()
   if !pending.is_empty() || !external.is_empty() {
     report_progress(Progress.Activity(text: "preparing inference"))
   }
@@ -199,7 +254,8 @@ public fn check_frontend(
     }
     if !pending.is_empty() && prepare_definitions_for_inference(
       mut store,
-      mut prepared.session,
+      prepared.session,
+      mut prepared.loaded_modules,
       mut prepared.symbol_table,
       mut prepared.file_table,
       mut prepared.declaration_table,
@@ -339,7 +395,7 @@ public fn check_frontend(
       mut missing_list.push(id)
     }
     if ensure_interfaces_loaded_for_closure(
-      mut store, prepared.session, mut prepared.file_table.sources, mut prepared.declaration_table,
+      mut store, prepared.session, mut prepared.file_table, mut prepared.declaration_table,
       missing_list,
       mut stages.interface_table,
     ) is Err(error) {
@@ -381,13 +437,9 @@ public fn check_frontend(
     bodies_loaded,
     bodies_computed,
   )
-  let evaluations = unchecked_entries.flat_map(fn(entry) {
-    list_owned_evaluations(output.interface_table.program, entry.definition_id)
-  })
   let unchecked_definitions = UncheckedDefinitions(
     definitions: own unchecked_entries,
     stored_count: bodies_reused,
-    own evaluations,
     own pattern_constants,
   )
   DatabaseFrontendOutcome.Checked(own output, stats, own session, own unchecked_definitions)
