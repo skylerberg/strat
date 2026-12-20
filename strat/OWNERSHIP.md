@@ -105,3 +105,17 @@ The analysis assumes well-typed MIR, including resolved operand types, complete 
 ## Evaluation order
 
 An operand loan reserves storage during evaluation of later operands. A match guard preserves an already evaluated scrutinee after pattern bindings have acquired their projections. The guard reservation prevents writes to the scrutinee without reading it again. A loop reservation lasts through the body. The iteration binding alone can derive its projected authority from the reservation. Distinguishing reservation from acquisition avoids taking a second loan of storage already delegated to a binding.
+
+## Semantic boundary
+
+Read this document in full after context compaction. Evaluate known defects only after the complete implementation.
+
+Core preserves place identity through widening and refinement. A change of the static type alone neither consumes the place nor creates storage. A conversion to a view borrows the place. A computation that produces a value requires storage before a borrow. A read context distributes over control flow before joining its results.
+
+A call has one set of result sources. An explicit clause specifies each source projection and whether it selects carried dependencies. Without a clause, a read of caller storage can lend the storage, a value argument can transfer its contents, and an indirect call can transfer its environment. A mutable argument always provides access to caller storage, even for a Plain type. Multiple clauses on the same parameter contribute independently. Temporary lifetime extension and ownership use the same sources.
+
+MIR preserves these sources and resolves operand access. A read of a copyable Plain value and consumption of an owned value can transfer dependencies without borrowing the binding. Mutability of a projected slot describes the access path. The stored value has its own type and dependencies.
+
+The signature bounds possible dependencies. A rigid function type parameter can carry a view. Strat excludes mutable borrows from function type arguments. An exclusive output requires a corresponding delegation through the mutation footprint or a carried exclusive reference. A result restriction does not constrain writes into mutable arguments. Application evaluates all transfers against the incoming flow. Diagnostics consume the admission result.
+
+Check the representation at each boundary. Verify preservation of place identity, coverage of declared sources, retention of dependencies under projection, and agreement between move and access decisions. These properties cover individual translations. They do not establish a full compiler refinement theorem.
