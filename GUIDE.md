@@ -487,9 +487,9 @@ test "moving out of places and scrutinees" {
   (newtypes) may omit the label (`UserId(7)`).
 - **Updating and destructuring:** `frame with (width: 60)` produces a copy with
   updated fields, and `let (width, height) = frame` destructures by field name.
-- **Type constants and `Default`:** a type can own named constants such as
-  `Config.quiet`, and defining a `default()` method satisfies the `Default`
-  bound (combine with `with`, as in `Config.default() with (verbose: true)`).
+- **Type constants and defaults:** a type can own named constants such as
+  `Config.quiet`, or a conventional `default()` constructor (combine with
+  `with`, as in `Config.default() with (verbose: true)`).
 - **Tuple types** (`tuple type`) fix field order. They construct like calls
   (fields in declaration order, with optional matching labels) and destructure
   positionally (`let low, high = span` or `let (low, high) = span`) or by name
@@ -1195,7 +1195,7 @@ test "custom and narrowing capability" {
   an error, local variables shadow imported module names, and modules within a
   package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
-  `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`, `Default`,
+  `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`,
   `Display`, `Copyable`, `Plain`, `From`), and standard capabilities are always
   in scope and cannot be redefined. Other types and bounds (`core.Range`,
   `files.Path`, `binary.Encodable`, `text.FromTemplate`) are referenced through
@@ -1501,7 +1501,6 @@ test "interpolation uses the display method of a generic pair" {
 | `Equal` | `==`, `!=` | Structural equality |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
 | `Hash` | `hash`, map keys and set elements | Structural hashing |
-| `Default` | `Type.default()` | An explicit `default()` method |
 | `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | Inferred from runtime fields or supplied by explicit methods |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Inferred from runtime fields or supplied by explicit methods |
 | `Display` | String interpolation | `fn display(self, output: mut String)` |
