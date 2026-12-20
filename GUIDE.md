@@ -1440,15 +1440,13 @@ test "maps, sets, and deque" uses Panic {
 
 ## 7. Generics and Bounds
 
-### Generic functions, value parameters, and generic types
+### Generic functions and generic types
 
 - **Type parameters** go in brackets with optional bounds
   (`[Element: Ordered + Copyable]`) and are monomorphized per instantiation.
   Calls infer type arguments from the expected result type and arguments
   left-to-right; pass them explicitly when context is ambiguous
   (`List[String].with_capacity(8)`).
-- **Value parameters** are lowercase compile-time `UInt64` parameters
-  (`[count: UInt64]`), usable in both bodies and contracts.
 - **Conditional method bounds** attach directly to a generic type's method
   signature (`Pair[Value: Ordered].larger`).
 
@@ -1464,12 +1462,6 @@ fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element]
   best
 }
 
-fn last_of[count: UInt64](values: Array[Int64, count]) -> Int64
-  requires count > 0
-{
-  values[count - 1]
-}
-
 type Pair[Value](first: Value, second: Value)
 
 fn Pair[Value: Ordered].larger(self) -> view Value {
@@ -1478,8 +1470,6 @@ fn Pair[Value: Ordered].larger(self) -> view Value {
 
 test "generics" {
   assert largest([3, 9, 4]) == Some(9) && largest(["b", "c", "a"]) == Some("c")
-  let triple: Array[Int64, 3] = [1, 2, 3]
-  assert last_of(triple) == 3
   assert Pair(first: 3, second: 8).larger() == 8
 }
 ```

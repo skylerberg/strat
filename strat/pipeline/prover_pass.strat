@@ -4,27 +4,19 @@ use database
 use diagnostics.locations
 use mir.mir
 use packages.project_diagnostics
-use prover.call_edges
-use prover.core
-use prover.diagnostics
+use prover
+use prover.ghost
 use prover.ir
-use prover.lowering
-use prover.reachable
-use prover.size_change
 use prover.solver
 use specialization.interface
 use standard.sqlite
-use standard.tasks
 use standard_library.intrinsic
 
-let channel_depth_per_worker: UInt64 = 2
-
 type ProofClosure(
-  graph: reachable.DependencyGraph,
-  recursion: lowering.RecursionAnalysis,
+  closure: prover.Closure,
   ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
-  evaluations: List[ir.Evaluation],
-  runs: Map[ir.Evaluation, ir.EvaluationRun],
+  evaluations: List[prover.Evaluation],
+  runs: Map[prover.Evaluation, prover.EvaluationRun],
 )
 
 fn list_proof_roots(
@@ -36,13 +28,10 @@ fn list_proof_roots(
   roots
 }
 
-public opaque type ProofAnalysis(
+type ProofAnalysis(
   file_table: view locations.SourceMap,
-  closure: view ProofClosure,
-  mir_table: view mir.MirTable,
-  model: lowering.ProgramModel,
-  termination: lowering.TerminationAnalysis,
-  definition_ids: view List[identity.DefinitionId],
+  definitions: view program.Program.Typed,
+  session: prover.Session,
 )
 
 fn prepare_proof_analysis(
@@ -52,20 +41,23 @@ fn prepare_proof_analysis(
   closure: view ProofClosure,
   definition_ids: view List[identity.DefinitionId],
   report_progress: (fn(Progress) uses generic Granted),
-  ghost_programs: own Map[identity.DefinitionId, lowering.GhostProgram],
+  ghost_programs: own Map[identity.DefinitionId, ghost.GhostProgram],
 ) -> ProofAnalysis
   uses Panic, RunForever, generic Granted
   views interface_table, file_table, mir_table, closure, definition_ids
 {
   report_progress(Progress.Activity(text: "deciding termination"))
-  let model = lowering.build_program_model(
+  let session = prover.prepare(
     interface_table,
-    closure.recursion,
+    mir_table,
+    closure: closure.closure,
+    ownership_facts: closure.ownership_facts,
+    evaluations: closure.evaluations,
     runs: closure.runs.copy(),
+    definition_ids,
     ghost_programs: own ghost_programs,
   )
-  let termination = lowering.analyze_termination(model, definitions: definition_ids)
-  ProofAnalysis(file_table, closure, mir_table, own model, own termination, definition_ids)
+  ProofAnalysis(file_table, definitions: interface_table.program, own session)
 }
 
 public type ProofNode(holes: List[project_diagnostics.Located], relied_on: List[identity.DefinitionId])
@@ -81,7 +73,7 @@ public type Proved(reported: List[Reported], proof_graph: ProofGraph)
 fn locate_hole(
   file_table: locations.SourceMap,
   definitions: program.Program,
-  hole: ir.Hole,
+  hole: prover.Hole,
 ) -> project_diagnostics.Located
   uses Panic
 {
@@ -90,182 +82,52 @@ fn locate_hole(
   project_diagnostics.Located(path: program_file.file_source.path.copy(), line: position.line, column: position.column)
 }
 
-fn list_relied_on(graph: reachable.DependencyGraph, definition_id: identity.DefinitionId) -> List[identity.DefinitionId] {
-  var relied_nodes: List[identity.DefinitionId] = []
-  if graph.node_indices.get(definition_id) is Some(index) && graph.relied_on.get(index) is Some(targets) {
-    for target in targets {
-      if graph.nodes.get(target) is Some(relied_node) {
-        mut relied_nodes.push(relied_node)
-      }
-    }
-  }
-  relied_nodes
-}
-
-type DefinitionProofWork(
-  definition_id: identity.DefinitionId,
-  report: Result[core.ProofReport, String],
-)
-
-type ProvedDefinition(
-  definition_id: identity.DefinitionId,
-  passed: Bool,
-  holes: List[ir.Hole],
-  relied_on: List[identity.DefinitionId],
-  has_cost_clauses: Bool,
-  proven_comparisons: List[size_change.Comparison],
-)
-
 type ProverPassOutput(
   reported: List[Reported],
-  definitions: List[ProvedDefinition],
+  batch: prover.ProofBatch,
 )
-
-fn record_proof_report(
-  reported: mut List[Reported],
-  proof_graph: mut ProofGraph,
-  needs_reliance: Bool,
-  file_table: locations.SourceMap,
-  definitions: program.Program,
-  graph: reachable.DependencyGraph,
-  definition_id: identity.DefinitionId,
-  has_cost_clauses: Bool,
-  proof_report: own core.ProofReport,
-) -> ProvedDefinition
-  uses Panic
-{
-  let passed = proof_report.failures.is_empty()
-  for failure in proof_report.failures {
-    let description = diagnostics.describe(definitions, definition_id, failure)
-    report_description(
-      mut reported,
-      file_table,
-      definitions,
-      definition_id,
-      description,
-      pass: Pass.Proving,
-    )
-  }
-  let relied_nodes = list_relied_on(graph, definition_id)
-  if needs_reliance {
-    let holes = proof_report.holes.map(fn(hole) { locate_hole(file_table, definitions, hole) })
-    mut proof_graph.nodes.insert(definition_id, ProofNode(own holes, relied_on: relied_nodes.copy()))
-  }
-  ProvedDefinition(
-    definition_id,
-    passed,
-    holes: own proof_report.holes,
-    relied_on: own relied_nodes,
-    has_cost_clauses,
-    proven_comparisons: own proof_report.proven_comparisons,
-  )
-}
 
 fn run_prover_pass(
   analysis: own ProofAnalysis,
-  stored_comparisons: own Map[identity.DefinitionId, List[size_change.Comparison]],
+  stored_comparisons: own Map[identity.DefinitionId, prover.Comparisons],
   proof_graph: mut ProofGraph,
   needs_reliance: Bool,
   stored: Option[UInt64],
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[ProverPassOutput, String]
-  uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
+  uses solver.SolveProof, Panic, RunForever, Tasks, generic Granted
 {
+  let definitions = analysis.definitions
+  let file_table = analysis.file_table
+  let session = own analysis.session
+  let batch = own session.prove(
+    stored_comparisons: own stored_comparisons,
+    on_step: fn(completed, total) {
+      report_progress(Progress.Step(activity: "proving", completed, total, stored))
+    },
+  )?
   var reported: List[Reported] = []
-  let definition_ids = analysis.definition_ids
-  var proof_targets = definition_ids.copy()
-  for input_id in analysis.termination.comparison_inputs() {
-    if !analysis.model.program().is_declared(input_id) {
-      mut proof_targets.push(input_id)
-    }
-  }
-  let total = proof_targets.length()
-  var proof_reports: List[core.ProofReport] = List.with_capacity(total)
-  if total <= 1 || solver.SolveProof.worker_count() <= 1 {
-    for index in 0..total {
-      report_progress(Progress.Step(activity: "proving", completed: index, total: total, stored))
-      let definition_id = proof_targets[index]
-      let proof_report = core.prove_definition(fn(selection) { analysis.lower_definition(definition_id, selection) })?
-      mut proof_reports.push(own proof_report)
-    }
-    if total > 0 {
-      report_progress(Progress.Step(activity: "proving", completed: total, total: total, stored))
-    }
-  } else {
-    let limiter = tasks.Limiter.new(solver.SolveProof.worker_count().min(total))
-    let completed: tasks.Cell[UInt64] = tasks.Cell.new(0)
-    var work_items: List[DefinitionProofWork] = List.with_capacity(total)
-    for definition_id in proof_targets {
-      mut work_items.push(
-        DefinitionProofWork(
-          definition_id,
-          report: Err("Prover pass: definition proof did not run".copy()),
-        ),
+  for entry in batch.definitions {
+    for description in entry.diagnostics {
+      report_description(
+        mut reported,
+        file_table,
+        definitions,
+        entry.definition_id,
+        description,
+        pass: Pass.Proving,
       )
     }
-    report_progress(Progress.Step(activity: "proving", completed: 0, total: total, stored))
-    concurrent for item in mut work_items {
-      let definition_id = item.definition_id
-      item.report = limiter.hold(fn() {
-        let report = core.prove_definition(fn(selection) { analysis.lower_definition(definition_id, selection) })
-        let done = completed.update(fn(count: mut UInt64) {
-          if count < total {
-            count = count + 1
-          }
-          count
-        })
-        report_progress(Progress.Step(activity: "proving", completed: done, total: total, stored))
-        report
-      }).unwrap_or(Err("Prover pass: proving was cancelled".copy()))
+    if needs_reliance {
+      let holes = entry.holes.map(fn(hole) { locate_hole(file_table, definitions, hole) })
+      mut proof_graph.nodes.insert(entry.definition_id, ProofNode(own holes, relied_on: entry.dependencies.relied_on.copy()))
     }
-    for item in own work_items {
-      match own item.report {
-        Ok(report) => mut proof_reports.push(own report)
-        Err(message) => return Err(own message)
-      }
-    }
-  }
-  var comparisons = own stored_comparisons
-  for definition_id, proof_report in proof_targets.zip(proof_reports) {
-    if !proof_report.proven_comparisons.is_empty() {
-      mut comparisons.insert(definition_id, proof_report.proven_comparisons.copy())
-    }
-  }
-  var termination_failures = lowering.list_termination_failures(
-    analysis.model,
-    analysis: own analysis.termination,
-    definitions: definition_ids,
-    comparisons: comparisons,
-  )
-  var definitions: List[ProvedDefinition] = List.with_capacity(definition_ids.length())
-  for report in own proof_reports {
-    if definitions.length() >= definition_ids.length() {
-      break
-    }
-    let definition_id = definition_ids[definitions.length()]
-    var completed = own report
-    if mut termination_failures.take(definition_id) is Some(failures) {
-      mut completed.failures.append(own failures)
-    }
-    mut definitions.push(
-      record_proof_report(
-        mut reported,
-        mut proof_graph,
-        needs_reliance,
-        analysis.file_table,
-        analysis.model.program(),
-        analysis.closure.graph,
-        definition_id,
-        has_cost_clauses: call_edges.has_cost_clauses(analysis.model.program(), definition_id),
-        proof_report: own completed,
-      ),
-    )
   }
   report_progress(Progress.StageEnded)
-  Ok(ProverPassOutput(own reported, own definitions))
+  Ok(ProverPassOutput(own reported, own batch))
 }
 
-public opaque type PreparedProof(
+type PreparedProof(
   interface_table: interface.Analysis,
   file_table: locations.SourceMap,
   mir_table: mir.MirTable,
@@ -273,7 +135,7 @@ public opaque type PreparedProof(
   definition_ids: List[identity.DefinitionId],
 )
 
-public fn prepare_proof(
+fn prepare_proof(
   interface_table: own interface.Analysis,
   file_table: own locations.SourceMap,
   mir_table: own mir.MirTable,
@@ -310,12 +172,12 @@ public fn prepare_proof(
   )
 }
 
-public fn prove_prepared(
+fn prove_prepared(
   prepared: own PreparedProof,
   report_progress: (fn(Progress) uses generic Granted),
-  ghost_programs: own Map[identity.DefinitionId, lowering.GhostProgram],
+  ghost_programs: own Map[identity.DefinitionId, ghost.GhostProgram],
 ) -> Result[Proved, String]
-  uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
+  uses solver.SolveProof, Panic, RunForever, Tasks, generic Granted
 {
   var proof_graph = ProofGraph.default()
   let analysis = prepare_proof_analysis(
@@ -338,7 +200,7 @@ public fn prove_prepared(
   Ok(Proved(reported: own output.reported, own proof_graph))
 }
 
-public fn analyze_prepared_proof(
+fn analyze_prepared_proof(
   prepared: view PreparedProof,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> ProofAnalysis
@@ -356,110 +218,24 @@ public fn analyze_prepared_proof(
   )
 }
 
-public fn ProofAnalysis.definition_ids(self) -> view List[identity.DefinitionId]
+fn ProofAnalysis.definition_ids(self) -> view List[identity.DefinitionId]
   cost time O(1)
 {
-  self.definition_ids
+  self.session.definition_ids()
 }
 
-public fn ProofAnalysis.program(self) -> view program.Program.Typed
+fn ProofAnalysis.program(self) -> view program.Program.Typed
   cost time O(1)
 {
-  self.model.program()
+  self.session.program()
 }
 
-public fn ProofAnalysis.file_table(self) -> view locations.SourceMap
-  cost time O(1)
-{
-  self.file_table
-}
-
-public fn ProofAnalysis.lower_definition(
+fn ProofAnalysis.lower_definition(
   self,
   definition_id: identity.DefinitionId,
   selection: ir.LawSelection,
 ) -> ir.ProofUnit
   uses Panic, RunForever
 {
-  lowering.lower_unit(
-    self.model,
-    self.termination,
-    self.closure.graph,
-    self.mir_table,
-    self.closure.ownership_facts.get(definition_id).copy().unwrap_or(mir.OwnershipFacts.default()),
-    definition_id,
-    selection,
-  )
-}
-
-public type DefinitionProofItem(definition_id: identity.DefinitionId, definition_proof: core.Proof)
-
-fn count_workers() -> UInt64
-  uses Environment
-{
-  Environment.platform().processor_count.max(1)
-}
-
-type PreparedProofWork(
-  definition_id: identity.DefinitionId,
-  definition_proof: Result[core.Proof, String],
-)
-
-public fn list_prepared_proofs(
-  prepared: own PreparedProof,
-  report_progress: (fn(Progress) uses generic Granted),
-) -> Result[List[DefinitionProofItem], String]
-  uses Environment, Panic, RunForever, Tasks, generic Granted
-{
-  let analysis = analyze_prepared_proof(prepared, report_progress)
-  let definition_ids = analysis.definition_ids
-  let total = definition_ids.length()
-  let workers = count_workers()
-  var proofs: List[DefinitionProofItem] = List.with_capacity(total)
-  if total <= 1 || workers <= 1 {
-    for index in 0..total {
-      report_progress(Progress.Step(activity: "generating obligations", completed: index, total: total, stored: None))
-      let definition_id = definition_ids[index]
-      let definition_proof = core.prove(analysis.lower_definition(definition_id, selection: ir.LawSelection.AllCases))
-      mut proofs.push(DefinitionProofItem(definition_id, own definition_proof))
-    }
-    if total > 0 {
-      report_progress(Progress.Step(activity: "generating obligations", completed: total, total: total, stored: None))
-    }
-  } else {
-    let limiter = tasks.Limiter.new(workers.min(total))
-    let completed: tasks.Cell[UInt64] = tasks.Cell.new(0)
-    var work_items: List[PreparedProofWork] = List.with_capacity(total)
-    for definition_id in definition_ids {
-      mut work_items.push(
-        PreparedProofWork(
-          definition_id,
-          definition_proof: Err("Prover pass: definition proof did not run".copy()),
-        ),
-      )
-    }
-    report_progress(Progress.Step(activity: "generating obligations", completed: 0, total: total, stored: None))
-    concurrent for item in mut work_items {
-      let definition_id = item.definition_id
-      item.definition_proof = limiter.hold[Result[core.Proof, String]](fn() {
-        let definition_proof = core.prove(analysis.lower_definition(definition_id, selection: ir.LawSelection.AllCases))
-        let done = completed.update(fn(count: mut UInt64) {
-          if count < total {
-            count = count + 1
-          }
-          count
-        })
-        report_progress(Progress.Step(activity: "generating obligations", completed: done, total: total, stored: None))
-        Ok(own definition_proof)
-      }).unwrap_or(Err("Prover pass: generating obligations was cancelled".copy()))
-    }
-    for item in own work_items {
-      match own item.definition_proof {
-        Ok(definition_proof) => mut proofs.push(DefinitionProofItem(definition_id: item.definition_id, own definition_proof))
-        Err(message) => return Err(own message)
-      }
-    }
-  }
-  report_progress(Progress.StageEnded)
-  Ok(own proofs)
+  self.session.lower_definition(definition_id, selection)
 }
