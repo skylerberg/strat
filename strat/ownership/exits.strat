@@ -1,0 +1,157 @@
+use core
+use core.types
+use mir.callee
+use mir.mir
+use mir.moves
+use ownership_kernel.kernel
+use support.diagnostic
+
+type BodyKind = Runtime | Initializer | Specification | Capability
+
+type Contract(modifies: view List[types.Modified], views: view Option[List[types.Viewed]], kind: BodyKind)
+
+fn OwnershipResult.changes(mut self, properties: Properties, body: mir.GraphBody, contract: Contract)
+  uses Panic, RunForever
+{
+  if contract.modifies.is_empty() { return }
+  let changes = mir.list_graph_changed_places(body, fn(function, position) {
+    callee.contract(properties.table, function).modified(position)
+  })
+  for change in changes {
+    let Some(position) = parameter(body, storage(body.locals, change.place).root) else { continue }
+    if !contract.modifies.any(fn(part) { part.position == position }) { continue }
+    let part = mir.classify_changed_part(change)
+    let parameter_type = body.locals[body.parameters[position]].local_type
+    let path: List[types.FieldIndex] = if part.is_elements && types.find_sequence_element(parameter_type) is Some(_) {
+      []
+    } else { own part.fields }
+    let modified = types.Modified(position, field_path: own path, is_elements: part.is_elements)
+    if !contract.modifies.any(fn(container) { types.is_part_within(container, modified) }) {
+      mut self.reject(diagnostic.OwnershipCode.UndeclaredChange, change.origin)
+    }
+  }
+}
+
+fn permits(part: types.Viewed, position: UInt64, edge: kernel.Dependency) -> Bool {
+  part.position == position && (!part.carried_only || edge.carried())
+    && edge.source.path.starts_with(fields(part.field_path))
+}
+
+fn OwnershipResult.escape(
+  mut self, body: mir.GraphBody, edge: kernel.Dependency, origin: core.Origin,
+) uses Panic {
+  let code = if edge.relation is Exclusive { diagnostic.OwnershipCode.BorrowEscapes }
+    else if edge.source.root is Local(index) && body.locals[index].kind is Temporary {
+      diagnostic.OwnershipCode.ViewsTemporary
+    } else { diagnostic.OwnershipCode.ViewEscapes }
+  mut self.reject(code, origin)
+}
+
+fn OwnershipResult.returned(
+  mut self, body: mir.GraphBody, captures: List[UInt64], contract: Contract, value: kernel.Value, origin: core.Origin,
+) uses Panic {
+  for index in 0..value.count() {
+    let edge = value.at(index)
+    if edge.relation is Frozen | Suspended { continue }
+    if edge.source.root is Static || (edge.source.root is Local(local) | Carried(local) && captures.contains(local) && !(edge.relation is Exclusive)) { continue }
+    let Some(position) = parameter(body, edge.source.root) else {
+      mut self.escape(body, edge, origin)
+      continue
+    }
+    let info = body.locals[body.parameters[position]]
+    if !edge.carried() && (info.kind is Source(mode: Own, ..)
+      || (edge.relation is Exclusive && !(info.kind is Source(mode: Mut, ..)))) {
+      mut self.escape(body, edge, origin)
+    } else if contract.kind is Capability && !edge.carried() {
+      mut self.reject(diagnostic.OwnershipCode.ViewCrossesCapability, origin)
+    } else if contract.views is Some(parts) && !parts.any(fn(part) { permits(part, position, edge) }) {
+      mut self.reject(diagnostic.OwnershipCode.UndeclaredView, origin)
+    }
+  }
+}
+
+fn OwnershipResult.stored(
+  mut self, body: mir.GraphBody, capability: Bool, destination: kernel.Place, value: kernel.Value, origin: core.Origin,
+) uses Panic {
+  let Local(local) | Carried(local) = destination.root else { return }
+  let info = body.locals[local]
+  let external = destination.root is Carried(_) || (body.parameters.contains(local) && info.kind is Source(mode: Mut, ..))
+  if value.has_exclusive() && (external || info.kind is Source(is_var: true, ..)
+    || destination.path.any(fn(part) { part is Element(_) | Iteration(_) | Slice(_) | WholeSlice })) {
+    mut self.reject(diagnostic.OwnershipCode.BorrowEscapes, origin)
+  }
+  for index in 0..value.count() {
+    let edge = value.at(index)
+    if edge.relation is Frozen | Suspended { continue }
+    if edge.source.root == destination.root && !edge.carried() {
+      mut self.reject(diagnostic.OwnershipCode.SelfReferential, origin)
+    } else if external && !edge.carried() && !(edge.source.root is Static) {
+      if capability && parameter(body, edge.source.root) is Some(_) {
+        mut self.reject(diagnostic.OwnershipCode.ViewCrossesCapability, origin)
+      } else {
+        mut self.escape(body, edge, origin)
+      }
+    }
+  }
+}
+
+fn OwnershipResult.end_local(
+  mut self, body: mir.GraphBody, flow: kernel.Flow, loans: kernel.Active, local: UInt64,
+) uses Panic {
+  for index in 0..flow.count() {
+    let holder = flow.holder(index)
+    let Binding(other) = holder else { continue }
+    if !loans.contains(holder) { continue }
+    let value = flow.value(index)
+    for part in 0..value.count() {
+      let edge = value.at(part)
+      if edge.source.root == kernel.Root.Local(index: local) && !(edge.relation is Inherited | Frozen | Suspended) {
+        mut self.escape(body, edge, body.locals[other].origin)
+      }
+    }
+  }
+}
+
+fn OwnershipResult.restore(
+  mut self, analysis: moves.Analysis, initialized: moves.State, local: UInt64,
+) uses Panic {
+  if analysis.unrestored(initialized, local) is Some(origin) {
+    mut self.reject(diagnostic.OwnershipCode.NotReinitialized, origin)
+  }
+}
+
+fn OwnershipResult.resolve(
+  mut self, body: mir.GraphBody, flow: kernel.Flow, live: moves.Liveness, boundary: Boundary, point: mut UInt64, resolved: mut Set[UInt64],
+) uses Panic {
+  let points = body.blocks[boundary.block].points
+  while point < points.length() && points[point].step == boundary.step
+    decreases points.length() - point
+  {
+    let location = points[point]
+    point += 1
+    let loans = flow.active(live.live_at(boundary.block, boundary.step), None, None)
+    var sources: Set[UInt64] = []
+    for index in 0..flow.count() {
+      if !loans.contains(flow.holder(index)) { continue }
+      let value = flow.value(index)
+      for part in 0..value.count() {
+        let edge = value.at(part)
+        if edge.source.root is Local(local) && !edge.carried() { mut sources.insert(local) }
+      }
+    }
+    var locals: List[core.Local] = []
+    for index in 0..flow.count() {
+      let Binding(local) = flow.holder(index) else { continue }
+      if resolved.contains(local) || !flow.value(index).has_exclusive() { continue }
+      let Source(local: name, ..) = body.locals[local].kind else { continue }
+      if loans.contains(kernel.Holder.Binding(local)) { continue }
+      if !sources.contains(local) {
+        mut resolved.insert(local)
+        mut locals.push(name.copy())
+      }
+    }
+    if !locals.is_empty() {
+      mut self.facts.borrow_resolutions.push(mir.BorrowResolution(point: location.point, own locals))
+    }
+  }
+}

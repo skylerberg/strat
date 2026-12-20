@@ -1,0 +1,194 @@
+use core
+use core.types
+use mir.mir
+use mir.moves
+use ownership_kernel.kernel
+use support.diagnostic
+
+fn operation(operand: moves.Use, kind: BodyKind) -> kernel.Action
+  ensures (result is Move) == (operand.move_type is Some(moved) && !types.is_mut(moved) && !(kind is Initializer && operand.place.root is Constant(_)))
+  ensures !(result is Move) ==> (result is Lend) == (operand.kind is Borrow(Mut) && operand.passed is None)
+  ensures result is Read | Lend | Move
+{
+  if operand.move_type is Some(moved) && !types.is_mut(moved) && !(kind is Initializer && operand.place.root is Constant(_)) { return kernel.Action.Move }
+  match operand.kind, operand.passed {
+    Borrow(Mut), None => kernel.Action.Lend
+    Borrow(Read | Own) | Value | Take, None => kernel.Action.Read
+    Borrow(_) | Value | Take, Some(_) => kernel.Action.Read
+  }
+}
+
+fn OwnershipResult.use_place(
+  mut self, flow: kernel.Flow, loans: kernel.Active, request: kernel.Operation, origin: core.Origin,
+  missing: Option[moves.EmptyPath], effect: moves.PathEffect,
+) -> Bool
+  ensures !result ==> !self.diagnostics.is_empty()
+  ensures self.diagnostics.is_empty() ==> missing is None && (!(request.action is Move) || effect is Move(_))
+  ensures self.diagnostics.is_empty() ==>
+    accounted(flow, loans, request.action, request.address.place,
+      flow.admit(loans, kernel.Availability.Initialized, request), self.facts.disjoint_pairs)
+  requires request.action is Read | Lend | Move
+{
+  let availability = if request.action is Move && !(effect is Move(_)) { kernel.Availability.Untracked }
+    else if missing is Some(_) { kernel.Availability.MaybeVacant }
+    else { kernel.Availability.Initialized }
+  mut self.admit(flow, loans, request, origin, availability, if missing is Some(empty) { empty.first_move } else { None })
+}
+
+fn OwnershipResult.operands(
+  mut self, properties: Properties, body: mir.GraphBody, analysis: moves.Analysis,
+  initialized: mut moves.State, flow: kernel.Flow, loans: kernel.Active,
+  operands: List[moves.Use], kind: BodyKind, accesses: mut Option[List[Access]],
+)
+  ensures old(accesses) is Some(prior) ==> accesses is Some(after) && after.length() >= prior.length()
+  uses Panic
+{
+  for operand in operands
+    invariant old(accesses) is Some(prior) ==> accesses is Some(after) && after.length() >= prior.length()
+  {
+    let request = kernel.Operation(action: operation(operand, kind), address: properties.address(body, operand.place))
+    let admitted = mut self.use_place(flow, loans, request, operand.origin, analysis.use_conflict(initialized, operand), operand.effect)
+    observe_access(mut accesses, flow, request, operand.origin)
+    if request.action is Move {
+      if admitted && operand.origin is ImplicitMove(_)
+        && operand.place.root is Local(source) && (body.locals[source].kind is Source(..) || !operand.place.projections.is_empty()) {
+        mut self.reject(diagnostic.OwnershipCode.NeedsOwned, operand.origin)
+      }
+      mut initialized.apply_move(operand)
+    }
+  }
+}
+
+type Partition(element: view mir.Place, loan: UInt64)
+
+fn partitions(body: mir.GraphBody) -> Map[UInt64, Partition]
+  uses Panic
+{
+  var by_region: Map[UInt64, Partition] = [:]
+  for block in body.blocks {
+    let For(head) = block.terminator else { continue }
+    let Some(iteration) = head.elements else { continue }
+    let SequenceElement(place, ..) = iteration.element else { continue }
+    for statement in body.blocks[head.body.entry].statements {
+      if statement.kind is Basic(LoanStart(loan, duration: LoopBody, borrowed: Borrow(place: collection, ..), ..))
+        && collection == iteration.collection {
+        mut by_region.insert(head.body.entry, Partition(element: place, loan))
+        break
+      }
+    }
+  }
+  own by_region
+}
+
+fn iteration_parent(partition: Option[view Partition], statement: mir.GraphStatement) -> Option[UInt64] {
+  if partition is Some(part) && statement.kind is Basic(Bind(source, ..))
+    && source.root == part.element.root && source.projections.starts_with(part.element.projections) {
+    Some(part.loan)
+  } else { None }
+}
+
+fn OwnershipResult.statement(
+  mut self, properties: Properties, body: mir.GraphBody,
+  analysis: moves.Analysis, initialized: mut moves.State, flow: mut kernel.Flow,
+  boundary: Boundary, statement: mir.GraphStatement, prepared: Option[view Invocation], kind: BodyKind, element: Option[view Partition], accesses: mut Option[List[Access]],
+) uses Panic, RunForever {
+  let effect = analysis.effects_in(boundary.block).statement(boundary.step)
+  let destination = moves.destination(statement)
+  let output = if destination is Some(place) && place.root is Local(local)
+    && place.projections.is_empty() && (statement.kind is Basic(Bind(..) | Call(..) | Assign(is_initialization: true, ..))
+      || properties.address(body, place).through is Direct) { Some(local) } else { None }
+  let loans = flow.active(boundary.after, output, parent: iteration_parent(element, statement))
+  mut self.operands(properties, body, analysis, mut initialized, flow, loans, effect.operands, kind, mut accesses)
+  if analysis.assignment_conflict(initialized, effect) is Some(empty) {
+    mut self.unavailable(statement.origin, empty.first_move)
+  }
+  match statement.kind {
+    Basic(Dead(locals)) => for local in locals {
+      mut self.end_local(body, flow, loans, local)
+      mut self.restore(analysis, initialized, local)
+    }
+    Basic(Assign(..) | Bind(..) | Call(..) | Assert(..) | Echo(_) | Live(_) | LoanStart(..) | LoanEnd(_))
+    | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+  }
+  if destination is Some(target) {
+    let action = if statement.kind is Basic(Assign(is_initialization: true, ..) | Bind(..)) {
+      kernel.Action.Initialize
+    } else { kernel.Action.Write }
+    let address = if statement.kind is Basic(Bind(local, ..)) {
+      kernel.Address(place: kernel.Place.local(local), through: kernel.Route.Direct)
+    } else if action is Initialize || statement.kind is Basic(Call(..)) {
+      kernel.Address(place: storage(body.locals, target), through: kernel.Route.Direct)
+    } else { properties.address(body, target) }
+    let request = kernel.Operation(action, own address)
+    let _ = mut self.admit(flow, loans, request, statement.origin, if action is Initialize { kernel.Availability.Vacant } else { kernel.Availability.MaybeVacant }, None)
+    observe_access(mut accesses, flow, request, statement.origin)
+  }
+  mut initialized.apply_writes(effect)
+  execute(properties, body, mut flow, statement, prepared, fn(observation) modifies self, accesses {
+    match observation {
+      Invoke(before, origin, invocation) => mut self.arguments(before, origin, invocation, loans, mut accesses)
+      Store(target: Some(destination), value) => mut self.stored(body, kind is Capability, destination, value, statement.origin)
+      Store(target: None, ..) => mut self.reject(diagnostic.OwnershipCode.NotOwned, statement.origin)
+    }
+  })
+}
+
+fn OwnershipResult.body(
+  mut self, properties: Properties, body: mir.GraphBody,
+  captures: List[UInt64], contract: Contract,
+)
+  requires forall i in 0..captures.length() => captures[i] < body.locals.length()
+  uses Panic, RunForever
+{
+  mut self.changes(properties, body, contract)
+  let edges = body.dataflow_successors()
+  let analysis = moves.analyse(body, captures, edges, properties.table, properties.bounds)
+  let live = moves.compute_liveness(analysis, body, edges)
+  let depth = projection_depth(body)
+  let calls = invocations(properties, body)
+  var initial = incoming(properties, body, captures)
+  mut initial.limit(depth)
+  let states = entries(properties, body, initial.duplicate(), calls, edges, depth)
+  verify_edges(states, [mir.entry_block], initial)
+  let elements = partitions(body)
+  let parallel = has_tasks(body)
+  var events: List[Events] = if parallel { List.filled(Events(accesses: [], terminator: 0), body.blocks.length()) } else { [] }
+  for block in 0..body.blocks.length() {
+    let basic = body.blocks[block]
+    let element = elements.get(basic.region.entry)
+    let Some(entry) = states[block] else { continue }
+    var accesses: Option[List[Access]] = if parallel { Some([]) } else { None }
+    var flow = entry.duplicate()
+    var initialized = moves.entry_state(analysis, block).copy()
+    var resolved: Set[UInt64] = []
+    var point: UInt64 = 0
+    for step, statement in basic.statements.enumerate() {
+      let boundary = Boundary(after: live.live_after(block, step), block, step)
+      mut self.resolve(body, flow, live, boundary, mut point, mut resolved)
+      mut self.statement(properties, body, analysis, mut initialized, mut flow, boundary, statement, calls.get((block, step)), contract.kind, element, mut accesses)
+    }
+    let boundary = Boundary(after: live.live_after(block, basic.statements.length()), block, step: basic.statements.length())
+    mut self.resolve(body, flow, live, boundary, mut point, mut resolved)
+    let start = if accesses is Some(records) { records.length() } else { 0 }
+    mut self.operands(properties, body, analysis, mut initialized, flow, flow.active(boundary.after, output: None, parent: None),
+      analysis.effects_in(block).terminator, contract.kind, mut accesses)
+    match basic.terminator {
+      Return(value) => {
+        for local in body.parameters { mut self.restore(analysis, initialized, local) }
+        for local in captures { mut self.restore(analysis, initialized, local) }
+        if value is Some(operand) {
+          mut self.returned(body, captures, contract, operand_value(properties, body, flow, operand), basic.terminator_origin)
+        }
+      }
+      Cancel(..) | For(_) | Fork(..) | Branch(..) | BranchEnd(_) | IterationEnd(_)
+      | While(..) | Goto(_) | Unreachable | Todo => {}
+    }
+    if own accesses is Some(records) {
+      events[block] = Events(accesses: own records, terminator: start)
+    }
+    finish_block(properties, body, basic.terminator, mut flow)
+    mut flow.limit(depth)
+    verify_edges(states, edges.of(block), flow)
+  }
+  if parallel { mut self.tasks(properties, body, events) }
+}
