@@ -24,7 +24,7 @@ fn scrutinee_of_pattern(place: mir.Place, pattern: core.Pattern) -> Scrutinee {
   Scrutinee(place: place.copy(), origin: pattern.origin, kind: ScrutineeKind.Place)
 }
 
-type PatternBinding = AsWritten | OwningParts | GuardView | OwnedOnly
+type PatternBinding = AsWritten | OwningParts | GuardView | OwnedOnly | Proof
 
 type MatchBinding = AsWritten | OwningParts | DeferredOwned(alternative: Option[UInt64])
 
@@ -1054,90 +1054,6 @@ fn test_pattern_branch(
   }
 }
 
-fn loan_proof_binding(
-  cfg: mut Cfg,
-  scopes: mut Scopes,
-  place: mir.Place,
-  value_type: types.Type,
-  scrutinee_origin: core.Origin,
-  origin: core.Origin,
-)
-  uses Panic
-{
-  let loan = mut cfg.emit_loan_start(
-    mir.Operand.Borrow(
-      place: place.copy(),
-      operand_type: value_type.copy(),
-      mode: language.Mode.Mut,
-      origin: scrutinee_origin,
-    ),
-    mode: language.Mode.Mut,
-    duration: mir.LoanDuration.MatchArm,
-    origin: origin,
-  )
-  mut scopes.record_loan(loan, is_body_loan: true)
-}
-
-fn loan_proof_pattern(
-  cfg: mut Cfg,
-  scopes: mut Scopes,
-  pattern: core.Pattern,
-  scrutinee: mir.Place,
-  scrutinee_origin: core.Origin,
-)
-  uses Panic
-{
-  let (matched, _) = dereference_borrowed_scrutinee(pattern, scrutinee)
-  match pattern.kind {
-    Bind(mode: Mut, is_proof: true, ..) =>
-      loan_proof_binding(mut cfg, mut scopes, matched, pattern.pattern_type, scrutinee_origin, pattern.origin)
-    VariantBinding(mode: Mut, is_proof: true, binding_type, binding_origin, ..) =>
-      loan_proof_binding(mut cfg, mut scopes, matched, binding_type, scrutinee_origin, binding_origin)
-    Variant(variant, fields) => {
-      for field in fields {
-        loan_proof_pattern(
-          mut cfg,
-          mut scopes,
-          field.pattern,
-          project_place(
-            matched.copy(),
-            mir.Projection.VariantField(variant: variant, field: field.field),
-          ),
-          scrutinee_origin,
-        )
-      }
-    }
-    Record(fields) => {
-      for field in fields {
-        loan_proof_pattern(
-          mut cfg,
-          mut scopes,
-          field.pattern,
-          project_place(matched.copy(), mir.Projection.Field(field: field.field)),
-          scrutinee_origin,
-        )
-      }
-    }
-    Tuple(elements) => {
-      for index, element in elements.enumerate() {
-        loan_proof_pattern(
-          mut cfg,
-          mut scopes,
-          element,
-          project_place(matched.copy(), mir.Projection.TupleElement(index: index)),
-          scrutinee_origin,
-        )
-      }
-    }
-    Alternatives(alternatives) => {
-      for alternative in alternatives {
-        loan_proof_pattern(mut cfg, mut scopes, alternative, matched.copy(), scrutinee_origin)
-      }
-    }
-    Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) | VariantBinding(..) => {}
-  }
-}
-
 fn bind_local_pattern(
   cfg: mut Cfg,
   scopes: mut Scopes,
@@ -1155,12 +1071,8 @@ fn bind_local_pattern(
 )
   uses Panic
 {
-  if is_proof {
-    if mode is Mut && binding is AsWritten {
-      loan_proof_binding(mut cfg, mut scopes, place, value_type, scrutinee_origin, origin)
-    }
-    return
-  }
+  let erased = is_proof || binding is Proof
+  if erased && (!(mode is Mut) || !(binding is AsWritten | Proof)) { return }
   if binding is OwnedOnly && mode is Read | Mut {
     return
   }
@@ -1214,6 +1126,7 @@ fn bind_local_pattern(
       }
     }
   }
+  if erased { cfg.infos[bound].role = mir.LocalRole.Proof }
   mut cfg.emit_basic(mir.Basic.Live(local: bound), origin)
   let assigned_operand = if effective_mode is Own {
     mir.Operand.Use(
@@ -1256,19 +1169,14 @@ fn bind_field_patterns(
       None => mir.Projection.Field(field: field.field)
     }
     let projected = project_place(matched.copy(), own projection)
-    if field.is_proof {
-      if part_binding is AsWritten {
-        loan_proof_pattern(mut cfg, mut scopes, field.pattern, projected, scrutinee_origin)
-      }
-      continue
-    }
+    if field.is_proof && !(part_binding is AsWritten | Proof) { continue }
     bind_pattern(
       mut cfg,
       mut scopes,
       field.pattern,
       projected,
       scrutinee_origin,
-      part_binding,
+      if field.is_proof { PatternBinding.Proof } else { part_binding },
       is_local_scrutinee,
       target_scope,
     )
@@ -1293,7 +1201,7 @@ fn bind_pattern(
     _ => binding
   }
   match pattern.kind {
-    Wildcard if !(binding is OwnedOnly) && mir.is_in_sequence(scrutinee) => {
+    Wildcard if !(binding is OwnedOnly | Proof) && mir.is_in_sequence(scrutinee) => {
       let _ = hold_operand(
         mut cfg,
         mut scopes,
@@ -1373,6 +1281,9 @@ fn bind_pattern(
           target_scope,
         )
       }
+    }
+    Alternatives(patterns) if binding is Proof => for alternative in patterns {
+      bind_pattern(mut cfg, mut scopes, alternative, scrutinee, scrutinee_origin, binding, is_local_scrutinee, target_scope)
     }
     Alternatives(_) =>
       Panic.crash("compiler bug in MIR: alternatives are expanded before they are bound")
@@ -2246,7 +2157,7 @@ fn lower_value(
     }
     Connective(..) | Matches(..) => lower_truth_value(mut emitter, mut lambdas, node)
     Convert(conversion: Refine | Widen, value) =>
-      lower_value(mut emitter, mut lambdas, value, None, is_returned)
+      lower_value(mut emitter, mut lambdas, value, extension_scope, is_returned)
     Convert(conversion: ToView, value: viewed) => {
       let viewed_place = match viewed.source_place() {
         Some(place) => place.copy()
@@ -2786,7 +2697,7 @@ fn lower_statement(
         for step in target.projections {
           match step {
             Field(selection, ..) => mut place.projections.push(field_selection_projection(selection))
-            Deref(..) => {}
+            Deref(..) => mut place.projections.push(mir.Projection.DerefMut)
             Element(..) | Range(..) => {
               is_elements = true
               break

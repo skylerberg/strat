@@ -501,13 +501,17 @@ fn find_owned_for_read(type_facts: type_properties.Facts, value_type: types.Type
 fn yields_place(expression: core.Expression) -> Bool {
   if expression.source_place() is Some(_) { return true }
   if !(expression.kind is If(..) | Match(..) | Block(_)) { return false }
+  yields_outer_place(expression, local_bindings(expression))
+}
+
+fn local_bindings(expression: core.Expression) -> Set[core.Local] {
   var bindings: Set[core.Local] = []
   core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies bindings {
     if node is Pattern(pattern) && pattern.kind is Bind(local, ..) | VariantBinding(local, ..) {
       mut bindings.insert(local.copy())
     }
   }, expression)
-  yields_outer_place(expression, bindings)
+  own bindings
 }
 
 fn yields_outer_place(expression: core.Expression, bindings: Set[core.Local]) -> Bool
@@ -539,12 +543,37 @@ internal fn observe_expression(
     || !yields_place(expression) { return own expression }
   let target = type_properties.normalize_view(table, bounds, expression.expression_type)
   if !(target is View(_)) { return own expression }
-  borrow_places(mut tables, own expression, target)
+  distribute(mut tables, own expression, Demand.Observe(target))
 }
 
-fn borrow_tail(tables: mut CheckTables, block: mut core.Block, target: types.Type) uses Panic, RunForever {
+internal fn acquire(tables: mut CheckTables, value: own core.Expression, implicit: Bool) -> core.Expression
+  ensures result.expression_type == value.expression_type
+  uses Panic, RunForever
+{
+  if !implicit { return own value }
+  if value.reads_binding() { return require_copy(mut tables, own value) }
+  if !(value.kind is If(..) | Match(..) | Block(_) | Echo(_) | Convert(conversion: Refine | Widen, ..)) {
+    return own value
+  }
+  let bindings = local_bindings(value)
+  distribute(mut tables, own value, Demand.Acquire(bindings))
+}
+
+fn require_copy(tables: mut CheckTables, value: own core.Expression) -> core.Expression
+  ensures result.expression_type == value.expression_type
+  uses Panic
+{
+  let origin = value.origin
+  make_expression(mut tables, origin, expression_type: value.expression_type.copy(),
+    kind: core.ExpressionKind.Convert(conversion: core.Conversion.RequireCopy, own value),
+  )
+}
+
+type Demand = Observe(target: view types.Type) | Acquire(bindings: view Set[core.Local])
+
+fn distribute_tail(tables: mut CheckTables, block: mut core.Block, demand: Demand) uses Panic, RunForever {
   if mut block.value.take() is Some(value) {
-    block.value = Some(borrow_places(mut tables, own value, target))
+    block.value = Some(distribute(mut tables, own value, demand))
   }
 }
 
@@ -552,7 +581,7 @@ fn borrow_result(tables: mut CheckTables, expression: own core.Expression, targe
   uses Panic, RunForever
 {
   if expression.expression_type is Never || expression.expression_type == target { return own expression }
-  if yields_place(expression) { return borrow_places(mut tables, own expression, target) }
+  if yields_place(expression) { return distribute(mut tables, own expression, Demand.Observe(target)) }
   to_view(mut tables, own expression, target)
 }
 
@@ -564,23 +593,33 @@ fn to_view(tables: mut CheckTables, expression: own core.Expression, target: typ
   )
 }
 
-fn borrow_places(tables: mut CheckTables, expression: own core.Expression, target: types.Type) -> core.Expression
+fn distribute(tables: mut CheckTables, expression: own core.Expression, demand: Demand) -> core.Expression
+  ensures demand is Acquire(_) ==> result.expression_type == expression.expression_type
   uses Panic, RunForever
 {
-  if !(expression.kind is If(else_branch: Some(_), ..) | Match(..) | Block(_)) {
-    return to_view(mut tables, own expression, target)
+  if !(expression.kind is If(else_branch: Some(_), ..) | Match(..) | Block(_) | Echo(_)) {
+    if demand is Observe(target) { return to_view(mut tables, own expression, target) }
+    if demand is Acquire(bindings) && expression.source_place() is Some(place)
+      && place.root is Local(local, ..) && bindings.contains(local) { return own expression }
+    if expression.reads_binding() { return require_copy(mut tables, own expression) }
+    var converted = own expression
+    if mut converted.kind is Convert(conversion: Refine | Widen, value) {
+      value = distribute(mut tables, value.copy(), demand)
+    }
+    return own converted
   }
   var joined = own expression
   match mut joined.kind {
     If(then_branch, else_branch: Some(other), ..) => {
-      borrow_tail(mut tables, mut then_branch, target)
-      borrow_tail(mut tables, mut other, target)
+      distribute_tail(mut tables, mut then_branch, demand)
+      distribute_tail(mut tables, mut other, demand)
     }
-    Match(arms, ..) => for arm in mut arms { borrow_tail(mut tables, mut arm.body, target) }
-    Block(block) => borrow_tail(mut tables, mut block, target)
+    Match(arms, ..) => for arm in mut arms { distribute_tail(mut tables, mut arm.body, demand) }
+    Block(block) => distribute_tail(mut tables, mut block, demand)
+    Echo(value) => value = distribute(mut tables, value.copy(), demand)
     _ => unreachable
   }
-  joined.expression_type = target.copy()
+  if demand is Observe(target) { joined.expression_type = target.copy() }
   own joined
 }
 
@@ -962,7 +1001,7 @@ internal fn check_place_mutable(
   match place.root {
     Local(local: SelfLocal, ..) => {
       if state.self_binding is Some(binding) {
-        if !delegated && !(binding.mode is Mut) {
+        if binding.mode is Read || (!delegated && !(binding.mode is Mut)) {
           mut tables.report(inference_diagnostics.InferenceDiagnostic.ReadOnlyMutation(origin, mutation, name: "self"))
           return false
         }

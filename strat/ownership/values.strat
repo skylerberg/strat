@@ -32,7 +32,7 @@ fn storage(locals: List[mir.LocalInfo], operand: mir.Place) -> kernel.Place {
 fn Properties.address(self, body: mir.GraphBody, operand: mir.Place) -> kernel.Address uses Panic {
   let address = resolve(body.locals, operand)
   if address.through is Direct && address.place.root is Local(local) {
-    let through = match body.access_mode(local, self.type_facts, self.bounds) {
+    let through = match body.access_mode(local) {
       Own => kernel.Route.Direct
       Mut => kernel.Route.Delegate(0)
       Read => kernel.Route.View(0)
@@ -74,8 +74,21 @@ fn resolve(locals: List[mir.LocalInfo], operand: mir.Place) -> kernel.Address {
   kernel.Address(place: kernel.Place(root, own path), through)
 }
 
-fn fields(path: List[types.FieldIndex]) -> List[kernel.Part] {
-  path.map(fn(field) { kernel.Part.Field(index: field.index) })
+fn Properties.project(self, input: types.Type, fields: List[types.FieldIndex]) -> Option[(List[kernel.Part], types.Type)]
+  uses Panic
+{
+  var path: List[kernel.Part] = []
+  var current = input.copy()
+  for field in fields {
+    let receiver = types.strip_wrappers(current)
+    let member = type_properties.project_field(self.core_definitions, receiver, field, Some(self.caller))?
+    mut path.push(match receiver.singleton_variant() {
+      Some(variant) => kernel.Part.Payload(variant: variant.index, index: field.index)
+      None => kernel.Part.Field(index: field.index)
+    })
+    current = own member.type
+  }
+  Some((own path, own current))
 }
 
 fn parameter(body: mir.GraphBody, root: kernel.Root) -> Option[UInt64] {
@@ -87,60 +100,84 @@ fn Properties.carries(self, value: types.Type) -> Bool uses Panic {
   self.contains_views(value) || self.contains_borrows(value)
 }
 
-fn Properties.input(self, source: kernel.Place, input: types.Type) -> kernel.Value
+type Position = Parameter | Result
+
+type Component =
+  | Borrow(extent: kernel.Extent)
+  | Contents(carriers: List[type_properties.Carrier])
+
+type Slot(path: List[kernel.Part], component: Component)
+
+fn component_path(path: List[kernel.Part], part: kernel.Part) -> List[kernel.Part] {
+  var nested = path.copy()
+  mut nested.push(part)
+  own nested
+}
+
+fn Properties.slots(self, position: Position, input: types.Type, path: List[kernel.Part], slots: mut List[Slot])
   uses Panic, RunForever
 {
   if input is Mut(inner) {
-    let restricted = inner is GenericParameter(_) || type_properties.can_slice(self.type_facts, input)
-    let target = if restricted { source.project([kernel.Part.Summary(kernel.Extent.Fixed)]) } else { source.copy() }
-    return kernel.Value.single(own target, kernel.Relation.Exclusive)
-  }
-  if !self.contains_borrows(input) && type_properties.may_invoke_mut(self.carriers(input)) {
-    var callback = kernel.Value.single(source.copy(), kernel.Relation.MutCapture)
-    if !(input is Function(_)) { let _ = mut callback.join(kernel.Value.single(source.copy(), kernel.Relation.Inherited)) }
-    return own callback
+    let restricted = type_properties.may_be_slice(inner) && !(position is Result && inner is GenericParameter(_))
+    let extent = if restricted { kernel.Extent.Fixed } else { kernel.Extent.Whole }
+    mut slots.push(Slot(path: path.copy(), component: Component.Borrow(extent)))
+    return
   }
   if self.contains_borrows(input) {
-    var value = kernel.Value.empty()
     if input is AnonymousTuple(elements) {
       for index, element in elements.enumerate() {
-        let path = [kernel.Part.Tuple(index)]
-        mut value.embed(path, self.input(source.project(path), element))
+        self.slots(position, element, component_path(path, kernel.Part.Tuple(index)), mut slots)
       }
-      return own value
+      return
     }
     if input is Declared(definition, arguments) | VariantUnion(definition, arguments, ..) {
       if type_properties.find_fields(self.core_definitions, definition, arguments, None) is Some(members) {
         for index, member in members.enumerate() {
-          let path = [kernel.Part.Field(index)]
-          mut value.embed(path, self.input(source.project(path), member.type))
+          self.slots(position, member.type, component_path(path, kernel.Part.Field(index)), mut slots)
         }
-        return own value
+        return
       }
       if type_properties.find_variants(self.core_definitions, definition, arguments) is Some(variants) {
         for tag, variant in variants.enumerate() {
           let Some(members) = variant.fields else { continue }
           for index, member in members.enumerate() {
-            let path = [kernel.Part.Payload(variant: tag, index)]
-            mut value.embed(path, self.input(source.project(path), member.type))
+            self.slots(position, member.type, component_path(path, kernel.Part.Payload(variant: tag, index)), mut slots)
           }
         }
-        return own value
+        return
       }
     }
-    return kernel.Value.single(source.copy(), kernel.Relation.Inherited)
+    mut slots.push(Slot(path: path.copy(), component: Component.Borrow(kernel.Extent.Fixed)))
   }
   if self.contains_views(input) {
-    kernel.Value.single(source.copy(), kernel.Relation.Inherited)
-  } else { kernel.Value.empty() }
+    mut slots.push(Slot(path: path.copy(), component: Component.Contents(self.carriers(input))))
+  }
 }
 
 fn input_value(properties: Properties, body: mir.GraphBody, local: UInt64) -> kernel.Value
   uses Panic, RunForever
 {
-  let info = body.locals[local]
-  let source = kernel.Place(root: kernel.Root.Carried(index: local), path: [])
-  properties.input(source, info.local_type)
+  var slots: List[Slot] = []
+  properties.slots(Position.Parameter, body.locals[local].local_type, [], mut slots)
+  var value = kernel.Value.empty()
+  for slot in slots {
+    let source = kernel.Place(root: kernel.Root.Carried(index: local), path: slot.path.copy())
+    match slot.component {
+      Borrow(extent) => {
+        let target = if extent is Fixed { source.project([kernel.Part.Summary(extent)]) } else { source.copy() }
+        mut value.embed(slot.path, kernel.Value.single(own target, kernel.Relation.Exclusive))
+      }
+      Contents(carriers) => {
+        if type_properties.may_invoke_mut(carriers) {
+          mut value.embed(slot.path, kernel.Value.single(source.copy(), kernel.Relation.MutCapture))
+        }
+        if carriers.is_empty() || carriers.any(fn(carrier) { !(carrier is Function(modifies: true, ..)) }) {
+          mut value.embed(slot.path, kernel.Value.single(source.copy(), kernel.Relation.Inherited))
+        }
+      }
+    }
+  }
+  own value
 }
 
 fn incoming(properties: Properties, body: mir.GraphBody, captures: List[UInt64]) -> kernel.Flow

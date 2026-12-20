@@ -13,6 +13,8 @@ type Input(
 )
   invariant !(access.action is InvokeMut) ==> lends is Independent
 
+type Sources(arguments: view List[Input], environment: view Option[kernel.Operation])
+
 type Modification(operation: kernel.Operation, transfers: List[kernel.Transfer])
   invariant operation.action is Modify(_)
 
@@ -20,7 +22,15 @@ type Argument(origin: core.Origin, mode: language.Mode, access: kernel.Operation
 
 type Destination = Result(local: UInt64) | Scope(loan: UInt64)
 
-type Output(destination: Destination, transfers: List[kernel.Transfer])
+type Output(destination: Destination, slots: List[SlotTransfer])
+
+type SlotTransfer(path: List[kernel.Part], transfers: List[kernel.Transfer])
+
+fn Output.resolve(self, flow: kernel.Flow) -> kernel.Value {
+  var value = kernel.Value.empty()
+  for slot in self.slots { mut value.embed(slot.path, flow.transfer(slot.transfers)) }
+  own value
+}
 
 type Invocation(arguments: List[Argument], indirect: Option[kernel.Operation], result: Option[Output])
 
@@ -49,12 +59,21 @@ fn Input.contents(self, address: kernel.Address) -> kernel.Transfer {
   } else { kernel.Transfer.Contents(address.copy()) }
 }
 
-fn Properties.transfers(self, inputs: List[Input], target: types.Type) -> List[kernel.Transfer] uses Panic {
-  let destination = self.carriers(target)
+fn transfer_environment(
+  transfers: mut List[kernel.Transfer], operation: kernel.Operation, requested: type_properties.Dependence, extent: kernel.Extent,
+) {
+  if !(requested is Exclusive) { mut transfers.push(kernel.Transfer.Contents(operation.address.copy())) }
+  captures(mut transfers, operation, requested, extent)
+}
+
+fn Sources.transfers(self, destination: List[type_properties.Carrier]) -> List[kernel.Transfer] {
   if destination.is_empty() { return [] }
   let requested = dependencies(destination)
   var transfers: List[kernel.Transfer] = []
-  for input in inputs {
+  if self.environment is Some(operation) {
+    transfer_environment(mut transfers, operation, requested, kernel.Extent.Whole)
+  }
+  for input in self.arguments {
     if input.carriers.any(fn(source) { type_properties.may_transfer(destination, source) }) {
       input.lend(mut transfers, requested, kernel.Extent.Whole)
       mut transfers.push(input.contents(input.access.address))
@@ -64,24 +83,24 @@ fn Properties.transfers(self, inputs: List[Input], target: types.Type) -> List[k
 }
 
 fn Properties.writes(
-  self, parts: Option[List[types.Modified]], inputs: List[Input], base: kernel.Address, input: types.Type,
+  self, parts: Option[List[types.Modified]], sources: Sources, base: kernel.Address, input: types.Type,
 ) -> List[Modification] uses Panic {
   var writes: List[Modification] = []
   if parts is Some(entries) {
     if entries.is_empty() { return [] }
     for part in entries {
-      let Some(target) = type_properties.find_indexed_field_path_type(self.core_definitions, input, part.field_path, self.caller) else {
+      let Some((path, target)) = self.project(input, part.field_path) else {
         writes = []
         break
       }
-      let address = kernel.Address(place: base.place.project(fields(part.field_path)), through: base.through)
+      let address = kernel.Address(place: base.place.project(path), through: base.through)
       let operation = kernel.Operation(action: kernel.Action.Modify(elements_only: part.is_elements), own address)
-      mut writes.push(Modification(own operation, transfers: self.transfers(inputs, target)))
+      mut writes.push(Modification(own operation, transfers: sources.transfers(self.carriers(target))))
     }
   }
   if writes.is_empty() {
     let operation = kernel.Operation(action: kernel.Action.Modify(false), address: base.copy())
-    mut writes.push(Modification(own operation, transfers: self.transfers(inputs, input)))
+    mut writes.push(Modification(own operation, transfers: sources.transfers(self.carriers(input))))
   }
   own writes
 }
@@ -91,7 +110,8 @@ fn Properties.result_transfers(
   source: core.ResultSource, requested: type_properties.Dependence, extent: kernel.Extent,
 ) uses Panic {
   let base = input.access.address
-  let path = if source is Projection(part) { fields(part.field_path) } else { [] }
+  let projection = if source is Projection(part) { self.project(input.type, part.field_path) } else { None }
+  let path = if projection is Some((parts, _)) { parts.copy() } else { [] }
   let address = kernel.Address(place: base.place.project(path), through: base.through)
   let storage = source.borrows(input.position)
   if !(requested is Exclusive) {
@@ -99,7 +119,7 @@ fn Properties.result_transfers(
       mut transfers.push(kernel.Transfer.Borrow(address: address.copy(), relation: kernel.Relation.Shared))
     } else if self.carries(input.type) { mut transfers.push(input.contents(address)) }
   } else if storage {
-    let exact: Option[view kernel.Address] = if source is Projection(_) { Some(address) } else { None }
+    let exact: Option[view kernel.Address] = if projection is Some(_) { Some(address) } else { None }
     for write in writes {
       if write.operation.delegation(exact, extent) is Some(transfer) { mut transfers.push(own transfer) }
     }
@@ -112,7 +132,7 @@ fn Properties.result_transfers(
 }
 
 fn invocations(properties: Properties, body: mir.GraphBody, analysis: moves.Analysis, kind: BodyKind) -> Map[(UInt64, UInt64), Invocation]
-  uses Panic
+  uses Panic, RunForever
 {
   var calls: Map[(UInt64, UInt64), Invocation] = [:]
   for block, basic in body.blocks.enumerate() {
@@ -144,7 +164,7 @@ fn acquisition(properties: Properties, body: mir.GraphBody, provided: List[mir.P
     let address = properties.address(body, place)
     let input = mir.extract_operand_type(provider.value)
     let writes = if provider.receiver is Mutable(parts) {
-      properties.writes(Some(parts.copy()), [], address, input)
+      properties.writes(Some(parts.copy()), Sources(arguments: [], environment: None), address, input)
     } else { [] }
     let action = if type_properties.may_invoke_mut(properties.carriers(input)) { kernel.Action.InvokeMut } else { kernel.Action.Read }
     let access = kernel.Operation(action, own address)
@@ -153,37 +173,17 @@ fn acquisition(properties: Properties, body: mir.GraphBody, provided: List[mir.P
     captures(mut transfers, access, type_properties.Dependence.Exclusive, kernel.Extent.Whole)
     mut arguments.push(Argument(origin: provider.origin, mode: provider.mode, own access, own writes))
   }
-  Invocation(own arguments, indirect: None, result: Some(Output(destination: Destination.Scope(loan), own transfers)))
-}
-
-fn result_extent(properties: Properties, contract: callee.Contract) -> kernel.Extent uses Panic {
-  let restricted = match contract {
-    Named(signature, ..) => type_properties.can_slice(properties.type_facts, signature.output)
-    Indirect(signature, ..) => type_properties.can_slice(properties.type_facts, signature.return_type)
-    Intrinsic(_) => true
-  }
-  if restricted { kernel.Extent.Fixed } else { kernel.Extent.Whole }
+  Invocation(own arguments, indirect: None, result: Some(Output(destination: Destination.Scope(loan), slots: [SlotTransfer(path: [], own transfers)])))
 }
 
 fn invocation(
   properties: Properties, body: mir.GraphBody, call: mir.Call, destination: Option[UInt64],
   operands: List[moves.Use], kind: BodyKind,
 ) -> Invocation
-  uses Panic
+  uses Panic, RunForever
 {
   let contract = callee.contract(properties.core_definitions, call.callee)
-  var result_dependencies: List[type_properties.Dependence] = []
-  if destination is Some(local) {
-    let output = body.locals[local].local_type
-    if !types.is_mut(output) && properties.contains_views(output) {
-      mut result_dependencies.push(dependencies(properties.carriers(output)))
-    }
-    if properties.contains_borrows(output) { mut result_dependencies.push(type_properties.Dependence.Exclusive) }
-  }
-  let extent = if result_dependencies.contains(type_properties.Dependence.Exclusive) { result_extent(properties, contract) } else { kernel.Extent.Whole }
   var arguments: List[Argument] = []
-  var transfers: List[kernel.Transfer] = []
-  if result_dependencies.any(fn(request) { !(request is Exclusive) }) { mut transfers.push(kernel.Transfer.Static) }
   var inputs: List[Input] = []
   for operand in operands {
     let Some(position) = operand.argument else { continue }
@@ -203,29 +203,49 @@ fn invocation(
     let access = kernel.Operation(action, address: own base)
     mut inputs.push(Input(position, origin: operand.origin, mode: argument.mode, type: input, own access, own carriers, lends))
   }
-  for input in inputs {
-    let writes = if input.mode is Mut {
-      properties.writes(contract.modified(input.position), inputs, input.access.address, input.type)
-    } else { [] }
-    for source in call.result_sources {
-      if !source.includes(input.position) { continue }
-      for requested in result_dependencies {
-        properties.result_transfers(mut transfers, input, writes, source, requested, extent)
-      }
-    }
-    mut arguments.push(Argument(origin: input.origin, mode: input.mode, access: input.access.copy(), own writes))
-  }
   let indirect = if contract is Indirect(signature, place) {
     let action = if signature.may_modify_captures { kernel.Action.InvokeMut } else { kernel.Action.Read }
     Some(kernel.Operation(action, address: properties.address(body, place)))
   } else { None }
-  if call.result_sources.contains(core.ResultSource.Environment) && indirect is Some(operation) {
-    for requested in result_dependencies {
-      if !(requested is Exclusive) { mut transfers.push(kernel.Transfer.Contents(operation.address.copy())) }
-      captures(mut transfers, operation, requested, extent)
-    }
+  let sources = Sources(arguments: inputs, environment: indirect)
+  for input in inputs {
+    let writes = if input.mode is Mut {
+      properties.writes(contract.modified(input.position), sources, input.access.address, input.type)
+    } else { [] }
+    mut arguments.push(Argument(origin: input.origin, mode: input.mode, access: input.access.copy(), own writes))
   }
-  let result = if destination is Some(local) { Some(Output(destination: Destination.Result(local), own transfers)) } else { None }
+  let result = if destination is Some(local) {
+    var components: List[Slot] = []
+    let output = body.locals[local].local_type
+    if properties.contains_borrows(output) && contract is Named(signature, ..) {
+      properties.slots(Position.Result, signature.output, [], mut components)
+    } else { properties.slots(Position.Parameter, output, [], mut components) }
+    var slots: List[SlotTransfer] = []
+    for slot in own components {
+      let requested = match slot.component {
+        Borrow(_) => type_properties.Dependence.Exclusive
+        Contents(carriers) => dependencies(carriers)
+      }
+      let extent = match slot.component {
+        Borrow(restriction) => restriction
+        Contents(_) => kernel.Extent.Whole
+      }
+      var transfers: List[kernel.Transfer] = []
+      if !(requested is Exclusive) { mut transfers.push(kernel.Transfer.Static) }
+      for input, argument in inputs.zip(arguments) {
+        for source in call.result_sources {
+          if source.includes(input.position) {
+            properties.result_transfers(mut transfers, input, argument.writes, source, requested, extent)
+          }
+        }
+      }
+      if call.result_sources.contains(core.ResultSource.Environment) && indirect is Some(operation) {
+        transfer_environment(mut transfers, operation, requested, extent)
+      }
+      mut slots.push(SlotTransfer(path: own slot.path, own transfers))
+    }
+    Some(Output(destination: Destination.Result(local), own slots))
+  } else { None }
   Invocation(own arguments, own indirect, own result)
 }
 
