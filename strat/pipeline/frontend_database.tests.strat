@@ -1,5 +1,7 @@
+use compilation
 use core
 use core.identity
+use core.program
 use database
 use diagnostics.type_display
 use packages.manifest
@@ -10,6 +12,7 @@ use support.diagnostic
 use support.path
 use support.testing
 use type_properties
+use workspace
 
 fn open_memory_store() -> database.Store
   uses Panic, RunForever
@@ -44,10 +47,10 @@ fn check_in_database(
     mut store,
     database_context,
     report_progress: fn(_) {},
-    additional_roots: list_prover_roots(),
+    additional_roots: compilation.list_prover_roots(),
   ) {
     Checked as output => CheckedDatabaseResult(
-      stats: output.stats, package_ids: output.prepared.session.package_ids().copy(), own output,
+      stats: output.stats, package_ids: output.prepared.session.package_ids.copy(), own output,
     )
     Failed(errors) => {
       let details = errors.diagnostics.map(fn(item) { "${item.diagnostic.message}" })
@@ -71,7 +74,7 @@ fn expect_database_errors(
     mut store,
     database_context,
     report_progress: fn(_) {},
-    additional_roots: list_prover_roots(),
+    additional_roots: compilation.list_prover_roots(),
   ) {
     Checked(..) => Panic.crash("expected database frontend check to fail")
     Failed(errors) => own errors
@@ -184,7 +187,7 @@ test "a later duplicate leaves the first declaration unparsed" uses Panic, RunFo
       mut store,
       context,
       report_progress: fn(progress) { RecordedProgress.record(progress) },
-      additional_roots: list_prover_roots(),
+      additional_roots: compilation.list_prover_roots(),
     )
   }
   match outcome {
@@ -310,7 +313,7 @@ test "loading a single Core method preserves its owner without loading the owner
   let owner = find_definition_by_path(checked.output, shown: "app.Counter")
   let method = find_definition_by_path(checked.output, shown: "app.Counter.read")
   let package_id = checked.package_ids[path.Package(parts: ["app"])]
-  let entries = load_core_signatures(mut store, [package_id], [method]).expect("load method")
+  let entries = workspace.load_core_signatures(mut store, [package_id], [method]).expect("load method")
   testing.expect_strings(
     "method and owner",
     expected: ["${method} of ${owner}"],
@@ -1053,7 +1056,7 @@ type RecordedStep(
 )
 
 capability RecordedProgress {
-  fn record(progress: Progress)
+  fn record(progress: workspace.Progress)
 }
 
 type ProgressLog(
@@ -1068,7 +1071,7 @@ fn ProgressLog.empty() -> ProgressLog {
 impl capability RecordedProgress for ProgressLog
   uses Panic
 {
-  fn record(mut self, progress: Progress) {
+  fn record(mut self, progress: workspace.Progress) {
     match progress {
       Step(activity, completed, total, stored) => mut self.steps.push(
         RecordedStep(activity: activity.copy(), completed, total, stored),
@@ -1118,10 +1121,10 @@ fn check_in_database_with_progress(
       mut store,
       database_context,
       report_progress: fn(progress) { RecordedProgress.record(progress) },
-      additional_roots: list_prover_roots(),
+      additional_roots: compilation.list_prover_roots(),
     ) {
       Checked as output => CheckedDatabaseResult(
-      stats: output.stats, package_ids: output.prepared.session.package_ids().copy(), own output,
+      stats: output.stats, package_ids: output.prepared.session.package_ids.copy(), own output,
     )
       Failed(errors) => Panic.crash("expected database frontend check to succeed, got ${errors.diagnostics.length()} diagnostics")
       StoreError(error) => Panic.crash("unexpected store error: ${error}")
@@ -2642,6 +2645,56 @@ test "an empty record encoder schedules only its framing helpers from source"
   let _ = own store.close()
 }
 
+test "inference records body dependencies before lowering" uses Panic, RunForever {
+  var store = open_memory_store()
+  let app = make_source_package("app", text: """
+    fn callee() -> Bool { true }
+    fn caller() -> Bool { callee() }
+
+    """)
+  let checked = check_in_database(
+    mut store, [make_clean_standard_package(), own app], target: "app",
+    database_context: make_database_context("/workspace/body-dependencies"),
+  )
+  let caller = find_definition_by_path(checked.output, "app.caller")
+  let callee = find_definition_by_path(checked.output, "app.callee")
+  let packages = checked.output.prepared.session.active_package_ids
+  let edges = mut store.list_body_dependents(packages, [callee]).expect("load body dependents")
+  if edges != [(caller, callee)] {
+    Panic.crash("Expected a single edge from caller to callee, got ${edges.length()} edges with different dependencies")
+  }
+  own store.close().expect("close store")
+}
+
+test "a stored caller supplies its encoder body without generating it again" uses Panic, RunForever {
+  var store = open_memory_store()
+  let app = make_source_package("app", text: """
+    use standard.binary
+
+    type Record()
+    fn run() { binary.encode(Record()) }
+
+    """)
+  let first = run_mir_database_check(
+    mut store, [encoder_standard(), own app], target: "app",
+    database_context: make_database_context("/workspace/stored-encoder"),
+  )
+  let caller = find_definition_by_path(first.frontend, "app.run")
+  let generated = first.frontend.stages.inferences.read_checked(caller).method_dependencies.generated
+  if generated.count() != 1 { Panic.crash("Expected one encoder, got ${generated.count()}") }
+  let encoder = generated.element(0).definition()
+  let packages = first.session.active_package_ids
+  var restored = program.Program.default()
+  for header in workspace.load_core_signatures(mut store, packages, [caller]).expect("load caller signature") {
+    mut restored.definitions.insert(caller, own header)
+  }
+  workspace.load_core_for_definitions(mut store, packages, [caller], mut restored).expect("load caller")
+  let expected = first.frontend.stages.definitions.read_definition(encoder)
+  let actual = restored.read_definition(encoder)
+  if actual != expected { Panic.crash("Expected the stored encoder for ${encoder}, got a different definition") }
+  own store.close().expect("close store")
+}
+
 test "a cached caller restores one generic encoder for two instantiations" uses Panic, RunForever {
   var store = open_memory_store()
   let context = make_database_context("/workspace/generic-encoder")
@@ -2663,7 +2716,7 @@ test "a cached caller restores one generic encoder for two instantiations" uses 
   var cached = run_mir_database_check(mut store, packages, target: "app", database_context: context)
   var seen: Set[identity.DefinitionId] = []
   var expanded: Set[identity.DefinitionId] = []
-  let _ = load_mir_closure(
+  let _ = compilation.load_mir_closure(
     mut cached.frontend.stages.definitions, mut cached.frontend.stages.type_facts, mut cached.frontend.stages.implementations,
     mut cached.lowered.mir_table,
     mut store, cached.session, seeds: [caller], seen_closure: mut seen, expanded_definitions: mut expanded,

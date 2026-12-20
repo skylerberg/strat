@@ -4,13 +4,16 @@ use core.program
 use database
 use declarations.names
 use diagnostics.locations
+use operations
 use packages.project
+use pipeline.codecs
 use standard.sqlite
 use support.path
 use type_checker.inference_diagnostics
 use type_checker.parsed
 use type_checker.resolve
 use type_checker.visibility
+use workspace
 
 fn make_package_graph(all_packages: List[project.Package]) -> visibility.PackageGraph {
   var package_graph = visibility.PackageGraph.default()
@@ -35,7 +38,7 @@ fn collect_visible_packages(package_graph: visibility.PackageGraph, checked_pack
   visible_packages
 }
 
-public type FrontendErrors(diagnostics: List[Reported], sources: List[SourceFile])
+public type FrontendErrors(diagnostics: List[workspace.Reported], sources: List[workspace.SourceFile])
 
 public type EntryPoints(mains: List[identity.DefinitionId], tests: List[identity.DefinitionId])
 
@@ -45,8 +48,9 @@ public type ProgramOutcome =
       sources: locations.SourceMap,
       entries: EntryPoints,
       checked: List[database.PackageDeclaration],
-      session: DatabaseSession,
-      unchecked_definitions: UncheckedDefinitions,
+      session: workspace.DatabaseSession,
+      pending_ids: List[identity.DefinitionId],
+      bodies_reused: UInt64,
     )
   | Failed(errors: FrontendErrors)
   | StoreError(error: sqlite.Error)
@@ -56,15 +60,15 @@ public fn check_program(
   target_packages: List[path.Package],
   store: mut database.Store,
   database_context: DatabaseContext,
-  report_progress: (fn(Progress) uses generic Granted),
+  report_progress: (fn(workspace.Progress) uses generic Granted),
   additional_roots: own List[identity.DefinitionId],
 ) -> ProgramOutcome
   uses Panic, RunForever, generic Granted
 {
-  let prepared, stages, reported, unchecked_definitions = match run_frontend(
+  let prepared, stages, reported, pending_ids, bodies_reused = match run_frontend(
     all_packages, target_packages, mut store, database_context, report_progress, own additional_roots,
   ) {
-    Checked(prepared, stages, reported, unchecked_definitions, ..) => (own prepared, own stages, own reported, own unchecked_definitions)
+    Checked(prepared, stages, reported, pending_ids, bodies_reused, ..) => (own prepared, own stages, own reported, own pending_ids, bodies_reused)
     Failed(errors) => return ProgramOutcome.Failed(own errors)
     StoreError(error) => return ProgramOutcome.StoreError(own error)
   }
@@ -89,7 +93,7 @@ public fn check_program(
   let session = own prepared.session
   var definitions = own stages.definitions
   if !missing.is_empty() {
-    let headers = match load_core_signatures(mut store, session.active_package_ids, missing) {
+    let headers = match workspace.load_core_signatures(mut store, session.active_package_ids, missing) {
       Ok(headers) => own headers
       Err(error) => return ProgramOutcome.StoreError(own error)
     }
@@ -99,7 +103,7 @@ public fn check_program(
   }
   ProgramOutcome.Checked(
     own definitions, sources: own prepared.file_table.sources, own entries, checked: own prepared.checked,
-    own session, own unchecked_definitions,
+    own session, own pending_ids, bodies_reused,
   )
 }
 
@@ -108,8 +112,9 @@ type InferenceOutcome =
       prepared: PrepareDatabaseOutcome.Prepared,
       stages: DatabaseStagesOutcome.Ready,
       stats: DatabaseStats,
-      reported: List[Reported],
-      unchecked_definitions: UncheckedDefinitions,
+      reported: List[workspace.Reported],
+      pending_ids: List[identity.DefinitionId],
+      bodies_reused: UInt64,
     )
   | Failed(errors: FrontendErrors)
   | StoreError(error: sqlite.Error)
@@ -119,7 +124,7 @@ fn run_frontend(
   target_packages: List[path.Package],
   store: mut database.Store,
   database_context: DatabaseContext,
-  report_progress: (fn(Progress) uses generic Granted),
+  report_progress: (fn(workspace.Progress) uses generic Granted),
   additional_roots: own List[identity.DefinitionId],
 ) -> InferenceOutcome
   uses Panic, RunForever, generic Granted
@@ -135,9 +140,10 @@ fn run_frontend(
     PrepareFailed(errors) => return InferenceOutcome.Failed(own errors)
     PrepareStoreError(error) => return InferenceOutcome.StoreError(own error)
   }
-  var reported: List[Reported] = []
+  var reported: List[workspace.Reported] = []
   var stages = match run_resolve_and_interfaces_in_database(
     mut store,
+    prepared.synced_ids,
     prepared.session,
     prepared.symbol_table,
     prepared.package_graph,
@@ -153,11 +159,11 @@ fn run_frontend(
     StageStoreError(error) => return InferenceOutcome.StoreError(own error)
   }
   let stage_stats = stages.stats
-  report_progress(Progress.Activity(text: "listing unchecked definitions"))
+  report_progress(workspace.Progress.Activity(text: "listing unchecked definitions"))
   var implicit_roots = own additional_roots
   mut implicit_roots.append_items(synthesized_definitions)
   let bodies = match mut store.pending_bodies(
-    prepared.session.synced_package_ids,
+    prepared.synced_ids,
     prepared.session.checked_package_ids,
     implicit_roots,
   ) {
@@ -170,7 +176,7 @@ fn run_frontend(
   let bodies_loaded = prepared.checked.length() - bodies_computed
   let bodies_reused = prepared.checked.length() - pending.length()
   if !pending.is_empty() || !external.is_empty() {
-    report_progress(Progress.Activity(text: "preparing inference"))
+    report_progress(workspace.Progress.Activity(text: "preparing inference"))
   }
   var reached: Set[identity.DefinitionId] = []
   var seeds: List[identity.DefinitionId] = []
@@ -199,39 +205,32 @@ fn run_frontend(
     }
     additional = reachable.filter(fn(id) { external.contains(id) })
   }
-  var unchecked_entries: List[UncheckedDefinition] = []
+  var pending_ids: List[identity.DefinitionId] = []
+  var inputs: List[database.BodyInputWrite] = []
   var generated_references: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
-  var pattern_constants: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
   var inferred_count: UInt64 = 0
-  var stored_methods: Map[identity.DefinitionId, List[core.GeneratedMethod]] = [:]
   while !pending.is_empty() || !additional.is_empty() {
     mut pending.append_items(additional)
     let reevaluate = pending.filter(fn(id) { bodies.reevaluate.contains(id) })
     if !reevaluate.is_empty() {
       pending = pending.filter(fn(id) { !bodies.reevaluate.contains(id) })
       var expanded: Set[identity.DefinitionId] = []
-      if load_reachable_interfaces(
+      if workspace.load_reachable_signatures(
         mut store, prepared.session, mut stages.definitions, mut stages.type_facts, mut stages.implementations,
         mut expanded, seeds: reevaluate,
       ) is Err(error) {
         return InferenceOutcome.StoreError(own error)
       }
-      if load_positions_for_definitions(mut store, prepared.session, mut prepared.file_table.sources, reevaluate) is Err(error) {
+      if workspace.load_positions_for_definitions(mut store, prepared.session, mut prepared.file_table.sources, reevaluate) is Err(error) {
         return InferenceOutcome.StoreError(own error)
       }
-      let records = match mut store.list_clean_core_for_ids(prepared.session.active_package_ids, reevaluate) {
-        Ok(rows) => own rows
-        Err(error) => return InferenceOutcome.StoreError(own error)
-      }
-      for record in records {
-        match restore_core_record(record, mut stages.definitions) {
-          Ok(methods) => mut stored_methods.insert(record.definition_id, own methods)
-          Err(error) => return InferenceOutcome.StoreError(own error)
-        }
+      if workspace.load_core_for_definitions(mut store, prepared.session.active_package_ids, reevaluate, mut stages.definitions) is Err(error) {
+        return InferenceOutcome.StoreError(own error)
       }
     }
     if !pending.is_empty() && prepare_definitions_for_inference(
       mut store,
+      prepared.prebuilt,
       prepared.session,
       mut prepared.loaded_modules,
       mut prepared.symbol_table,
@@ -265,7 +264,7 @@ fn run_frontend(
       mut stages.definitions, mut stages.type_facts, mut stages.implementations,
       pending,
       report_progress: fn(activity, index, count) {
-        report_progress(Progress.Step(
+        report_progress(workspace.Progress.Step(
           activity: activity.copy(),
           completed: completed + index,
           total: completed + count,
@@ -279,23 +278,15 @@ fn run_frontend(
     }
     inferred_count += pending.length()
     var targets: List[identity.DefinitionId] = []
-    var stored_inputs = if reevaluate.is_empty() {
-      Map[identity.DefinitionId, database.BodyInputs].default()
-    } else {
-      match mut store.load_body_inputs(prepared.session.active_package_ids, reevaluate) {
-        Ok(stored) => own stored
-        Err(error) => return InferenceOutcome.StoreError(own error)
-      }
-    }
     for id in pending {
       mut stages.definitions.insert(prepared.declaration_table.read_declaration(id), stages.inferences.read_checked(id).definition.copy())
     }
-    mut pending.append(own reevaluate)
+    mut pending_ids.append(own reevaluate)
     for id in pending {
       let Some(definition) = stages.definitions.find_definition(id) else {
         return InferenceOutcome.StoreError(database.corrupt_row_error("Missing Core for ${id}"))
       }
-      var references, constants = body_dependencies(definition)
+      var references = body_dependencies(definition)
       let declaration = stages.definitions.read_declaration(id)
       if declaration.relationship is Provider(..) {
         for method in declaration.methods { mut references.insert(method) }
@@ -303,44 +294,36 @@ fn run_frontend(
       if declaration.relationship is Associated(laws: Some(laws), ..) {
         for witness in laws.proofs { mut references.insert(witness.definition_id) }
       }
-      let body_lookups = if bodies.reevaluate.contains(id) {
-        let inputs = mut stored_inputs.take(id).unwrap_or(database.BodyInputs(references: [], lookups: []))
-        for target in inputs.references { mut references.insert(target) }
-        own inputs.lookups
-      } else {
-        let dependencies = stages.inferences.read_checked(id).method_dependencies
-        for target in dependencies.definitions { mut references.insert(target) }
-        dependencies.lookups.map(fn(key) { key })
-      }
-      let generated = match mut stored_methods.take(id) {
-        Some(methods) => own methods
-        None => stages.inferences.read_checked(id).method_dependencies.generated.map(fn(method) { method.copy() })
-      }
-      for method in generated {
+      let dependencies = stages.inferences.read_checked(id).method_dependencies
+      for target in dependencies.definitions { mut references.insert(target) }
+      for method in dependencies.generated {
         let id = method.definition()
+        mut references.insert(id)
         if !generated_references.contains(id) {
           ensure_generated_method(mut stages.definitions, stages.implementations, method)
-          let dependencies, _ = body_dependencies(stages.definitions.read_definition(id))
+          let dependencies = body_dependencies(stages.definitions.read_definition(id))
           mut generated_references.insert(id, own dependencies)
         }
         for dependency in generated_references[id] { mut references.insert(dependency) }
-      }
-      if !constants.is_empty() {
-        mut pattern_constants.insert(id, own constants)
       }
       if !external.is_empty() {
         for target in references {
           mut targets.push(target)
         }
       }
-      mut unchecked_entries.push(
-        UncheckedDefinition(
-          definition_id: id,
-          own references,
-          own body_lookups,
-          own generated,
-        ),
-      )
+      mut pending_ids.push(id)
+      let Some(package_id) = prepared.session.find_declaration_package_id(stages.definitions, id) else {
+        return InferenceOutcome.StoreError(database.corrupt_row_error("Missing package for inferred definition ${id}"))
+      }
+      mut inputs.push(database.BodyInputWrite(
+        package_id, definition_id: id,
+        references: references.filter_map(fn(target) {
+          if target != id {
+            Some(target)
+          } else { None }
+        }),
+        lookups: dependencies.lookups.map(fn(key) { key }),
+      ))
     }
     pending = if !external.is_empty() && !targets.is_empty() {
       match mut store.extend_declaration_closure(
@@ -375,30 +358,27 @@ fn run_frontend(
       return InferenceOutcome.StoreError(own error)
     }
   }
-  report_progress(Progress.Step(
+  report_progress(workspace.Progress.Step(
     activity: "checking bodies",
     completed: inferred_count,
     total: inferred_count,
     stored: Some(bodies_loaded),
   ))
-  report_progress(Progress.StageEnded)
+  report_progress(workspace.Progress.StageEnded)
   let stats = DatabaseStats(
     interface_loaded: stage_stats.interface_loaded,
     interface_computed: stage_stats.interface_computed,
     bodies_loaded,
     bodies_computed,
   )
-  let unchecked_definitions = UncheckedDefinitions(
-    definitions: own unchecked_entries,
-    stored_count: bodies_reused,
-    previous_instantiations: own bodies.previous,
-    own pattern_constants,
-  )
-  InferenceOutcome.Checked(own prepared, own stages, stats, own reported, own unchecked_definitions)
+  if reported.is_empty() && mut store.write_body_inputs(inputs) is Err(error) {
+    return InferenceOutcome.StoreError(own error)
+  }
+  InferenceOutcome.Checked(own prepared, own stages, stats, own reported, own pending_ids, bodies_reused)
 }
 
 fn report_inference_diagnostics(
-  reported: mut List[Reported],
+  reported: mut List[workspace.Reported],
   file_table: parsed.Files,
   declaration_table: names.DeclarationTable,
   entries: List[InferenceDiagnostics],
@@ -407,7 +387,7 @@ fn report_inference_diagnostics(
 {
   for entry in entries {
     for description in inference_diagnostics.describe_unique(declaration_table, entry.diagnostics) {
-      report_description(mut reported, file_table.sources, declaration_table.program, entry.definition_id, description, pass: Pass.Inference)
+      workspace.report_description(mut reported, file_table.sources, declaration_table.program, entry.definition_id, description, pass: workspace.Pass.Inference)
     }
   }
 }
@@ -419,8 +399,8 @@ fn resolve_definitions_into(
   file_table: parsed.Files,
   declaration_table: names.DeclarationTable,
   definition_ids: List[identity.DefinitionId],
-  reported: mut List[Reported],
-  report_progress: (fn(Progress) uses generic Granted),
+  reported: mut List[workspace.Reported],
+  report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Bool
   uses Panic, generic Granted
 {
@@ -433,20 +413,20 @@ fn resolve_definitions_into(
     declaration_table,
     definition_ids,
     report_progress: fn(activity, completed, total) {
-      report_progress(Progress.Step(activity: activity.copy(), completed, total, stored: None))
+      report_progress(workspace.Progress.Step(activity: activity.copy(), completed, total, stored: None))
     },
   ) {
     Ok(_) => true
     Err(failures) => {
       for failure in failures {
         for item in failure.diagnostics {
-          report_description(
+          workspace.report_description(
             mut reported,
             file_table.sources,
             declaration_table.program,
             failure.definition_id,
             resolve.describe_resolve(declaration_table, item),
-            pass: Pass.Resolution,
+            pass: workspace.Pass.Resolution,
           )
         }
       }
@@ -455,23 +435,32 @@ fn resolve_definitions_into(
   }
 
   if !is_resolved || !reported.is_empty() {
-    report_progress(Progress.StageEnded)
+    report_progress(workspace.Progress.StageEnded)
     return false
   }
   true
 }
 
 fn fail_inference(
-  reported: mut List[Reported],
+  reported: mut List[workspace.Reported],
   file_table: parsed.Files,
   declaration_table: names.DeclarationTable,
   diagnostics: List[InferenceDiagnostics],
-  report_progress: (fn(Progress) uses generic Granted),
+  report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> FrontendErrors
   uses Panic, generic Granted
 {
   report_inference_diagnostics(mut reported, file_table, declaration_table, diagnostics)
-  report_progress(Progress.StageEnded)
-  let sources = list_reported_sources(file_table.sources, reported)
+  report_progress(workspace.Progress.StageEnded)
+  let sources = workspace.list_reported_sources(file_table.sources, reported)
   FrontendErrors(diagnostics: reported.copy(), own sources)
+}
+
+fn ensure_generated_method(definitions: mut program.Program.Typed, implementations: operations.Index, method: core.GeneratedMethod)
+  uses Panic, RunForever
+{
+  if definitions.find_definition(method.definition()) is None {
+    let definition = codecs.generate(definitions, implementations, method)
+    mut definitions.insert_generated(method, own definition)
+  }
 }
