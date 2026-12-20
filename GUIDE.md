@@ -1234,7 +1234,7 @@ test "custom and narrowing capability" {
   package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
   `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`,
-  `Display`, `Copyable`, `Plain`), and standard capabilities are always
+  `Copyable`, `Plain`), and standard capabilities are always
   in scope and cannot be redefined. Other types and bounds (`core.Range`,
   `files.Path`, `binary.Encodable`, `text.FromTemplate`) are referenced through
   their module.
@@ -1504,26 +1504,8 @@ determines the result. Equal values always compare as `Ordering.Equal` and
 hash identically. To sort by a particular field, use `sort_by_key`.
 
 Both `Ordered` and `Hash` imply `Equal`, so either bound lets generic code
-use `==`. For a method-based bound such as `Display`, define the method in
-the type's module; the method's own bounds determine when the operation is
-available. Here `Pair[Value]` supports interpolation when `Value` does.
-
-```strat
-type Pair[Value](first: Value, second: Value)
-
-fn Pair[Value: Display].display(self, output: mut String) {
-  mut output.push("(${self.first}, ${self.second})")
-}
-
-fn announce[Item: Display](item: Item) -> String {
-  "New! ${item}"
-}
-
-test "interpolation uses the display method of a generic pair" {
-  let pair = Pair(first: 1, second: 2)
-  assert announce(pair) == "New! (1, 2)"
-}
-```
+use `==`. String interpolation accepts `String` and primitive values; custom
+types format themselves through ordinary methods.
 
 ### Standard bounds and operators
 
@@ -1534,7 +1516,6 @@ test "interpolation uses the display method of a generic pair" {
 | `Hash` | `hash`, map keys and set elements | Structural hashing |
 | `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | Structural encoding and decoding of runtime fields |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Structural serialization and deserialization of runtime fields |
-| `Display` | String interpolation | `fn display(self, output: mut String)` |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
