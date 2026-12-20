@@ -1,0 +1,914 @@
+use core
+use core.identity
+use core.types
+use mir.mir
+use specialization.interface
+use standard_library.intrinsic
+use support.language
+
+type WorkItem(
+  instance_id: identity.DefinitionId,
+  definition: identity.DefinitionId,
+  normalized: List[types.Argument],
+  erased: List[types.Argument],
+  specialization: Option[identity.DefinitionId],
+)
+
+type Monomorphizer(
+  interface_table: view interface.Analysis,
+  mir_table: view mir.MirTable,
+  instances: Map[identity.DefinitionId, Instance],
+  by_key: Map[LookupKey, identity.DefinitionId],
+  constant_functions: Map[Seed, identity.DefinitionId],
+  seen: Set[identity.DefinitionId],
+  queue: List[WorkItem],
+)
+
+fn make_substitution(
+  generics: List[types.Generic],
+  arguments: List[types.Argument],
+) -> types.Substitution
+  uses Panic
+{
+  if generics.length() != arguments.length() {
+    Panic.crash(
+      "Monomorphize: ${generics.length()} generic parameters for ${arguments.length()} arguments",
+    )
+  }
+  types.make_substitution(generics, arguments)
+}
+
+fn make_declaration_substitution(
+  owner: identity.DefinitionId,
+  generics: List[types.Generic],
+  instantiation: List[types.Argument],
+) -> types.Substitution
+  uses Panic
+{
+  if instantiation.is_empty() {
+    Panic.crash("Monomorphize: ${owner} has no Self argument")
+  }
+  match instantiation[0] {
+    Type(self_type) => {
+      let parameters = types.bound_parameters(owner)
+      let method_start = 1 + parameters.length()
+      types.bind_argument(
+        types.make_self_parameter(owner),
+        types.Argument.Type(value: self_type.copy()),
+        types.combine_substitutions(
+          make_substitution(parameters, instantiation[1..method_start]),
+          right: make_substitution(generics, instantiation[method_start..]),
+        ),
+      )
+    }
+    Value(_) | Capability(_) => Panic.crash("Monomorphize: ${owner} has no Self argument")
+  }
+}
+
+fn make_instance_substitution(
+  interface_table: interface.Analysis,
+  definition: identity.DefinitionId,
+  generics: List[types.Generic],
+  instantiation: List[types.Argument],
+) -> types.Substitution
+  uses Panic
+{
+  match interface_table.find_interface(definition) {
+    Some(OperationInterface(owner, ..)) =>
+      make_declaration_substitution(owner, generics, instantiation)
+    Some(FunctionInterface(signature, ..) | TheoremInterface(signature)) =>
+      signature.make_substitution(arguments: instantiation)
+    _ => make_substitution(generics, instantiation)
+  }
+}
+
+fn Monomorphizer.enqueue(
+  mut self,
+  definition: identity.DefinitionId,
+  raw_instantiation: List[types.Argument],
+) -> identity.DefinitionId
+  uses Panic, RunForever
+{
+  let normalized = raw_instantiation.map(fn(argument) {
+    normalize_argument(self.interface_table, argument)
+  })
+  let erased = normalized.map(fn(argument) {
+    erase_argument(self.interface_table, argument)
+  })
+  let specialization = make_specialization(normalized, erased)
+  let instance_id = make_instance_id(definition, normalized)
+  if mut self.seen.insert_new(instance_id) {
+    let key = LookupKey(definition, erased_instantiation: erased.copy(), specialization)
+    mut self.by_key.insert(own key, instance_id)
+    mut self.queue.push(WorkItem(
+      instance_id,
+      definition,
+      normalized: own normalized,
+      erased: own erased,
+      specialization,
+    ))
+  }
+  instance_id
+}
+
+fn substitute_and_erase_type(
+  interface_table: interface.Analysis,
+  substitution: types.Substitution,
+  type_value: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  erase_type(interface_table, types.substitute(substitution, type_value))
+}
+
+fn substitute_and_normalize_type(
+  interface_table: interface.Analysis,
+  substitution: types.Substitution,
+  type_value: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  normalize_type(interface_table, types.substitute(substitution, type_value))
+}
+
+fn substitute_and_erase_argument(
+  interface_table: interface.Analysis,
+  substitution: types.Substitution,
+  argument: types.Argument,
+) -> types.Argument
+  uses Panic, RunForever
+{
+  erase_argument(interface_table, types.substitute_argument(substitution, argument))
+}
+
+fn find_field_type(
+  interface_table: interface.Analysis,
+  owner_type: types.Type,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  match owner_type {
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      let fields = interface.find_fields(interface_table, definition, arguments, variant)?
+      if field.index < fields.length() {
+        Some(normalize_type(interface_table, fields[field.index].type))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn Monomorphizer.rewrite_place(
+  mut self,
+  substitution: types.Substitution,
+  pre_erasure_locals: List[types.Type],
+  place: mir.Place,
+) -> mir.Place
+  uses Panic, RunForever
+  ensures (result.root is Local(_)) == (place.root is Local(_))
+  ensures (result.root is Constant(_) | Literal(..)) == (place.root is Constant(_) | Literal(..))
+  ensures result.projections.length() == place.projections.length()
+{
+  var current_type: Option[types.Type] = match place.root {
+    Local(local) if local < pre_erasure_locals.length() => Some(pre_erasure_locals[local].copy())
+    Constant(constant) => match self.interface_table.find_interface(constant) {
+      Some(ConstantInterface(constant_interface)) =>
+        Some(normalize_type(self.interface_table, constant_interface.type))
+      _ => None
+    }
+    Literal(literal_type, ..) =>
+      Some(substitute_and_normalize_type(self.interface_table, substitution, literal_type))
+    Local(_) => None
+  }
+  let rewritten_root = match place.root {
+    Local(local) => mir.Root.Local(local)
+    Constant(constant) => mir.Root.Constant(constant)
+    Literal(value, literal_type) => mir.Root.Literal(
+      value: value.copy(),
+      literal_type: substitute_and_erase_type(self.interface_table, substitution, literal_type),
+    )
+  }
+  var rewritten_projections: List[mir.Projection] = List.with_capacity(place.projections.length())
+  for projection in place.projections
+    invariant rewritten_projections.length() == visited.length()
+  {
+    let rewritten = match projection {
+      DerefView => {
+        current_type = match current_type {
+          Some(View(inner)) => Some(inner.copy())
+          other => other.copy()
+        }
+        mir.Projection.DerefView
+      }
+      DerefMut => {
+        current_type = match current_type {
+          Some(Mut(inner)) => Some(inner.copy())
+          other => other.copy()
+        }
+        mir.Projection.DerefMut
+      }
+      Field(field) => match current_type {
+        Some(owner_type) => match owner_type.singleton_variant() {
+          Some(variant) => {
+            current_type = find_field_type(self.interface_table, owner_type, Some(variant), field)
+            mir.Projection.VariantField(variant, field)
+          }
+          None => {
+            current_type = find_field_type(self.interface_table, owner_type, None, field)
+            mir.Projection.Field(field)
+          }
+        }
+        None => mir.Projection.Field(field)
+      }
+      VariantField(variant, field) => {
+        current_type = match current_type {
+          Some(owner_type) => find_field_type(self.interface_table, owner_type, Some(variant), field)
+          None => None
+        }
+        mir.Projection.VariantField(variant, field)
+      }
+      TupleElement(index) => {
+        current_type = match current_type {
+          Some(AnonymousTuple(elements)) if index < elements.length() => Some(elements[index].copy())
+          _ => None
+        }
+        mir.Projection.TupleElement(index)
+      }
+      Element(selection, index, sequence, origin) => {
+        let substituted_sequence = substitute_and_normalize_type(self.interface_table, substitution, sequence)
+        current_type = match types.find_sequence_element(substituted_sequence) {
+          Some(element_type) => Some(element_type.copy())
+          None => None
+        }
+        mir.Projection.Element(
+          selection,
+          index: mut self.rewrite_operand(substitution, pre_erasure_locals, index),
+          sequence: erase_type(self.interface_table, substituted_sequence),
+          origin,
+        )
+      }
+      Range(node, start, stop, sequence, origin) => {
+        let substituted_sequence = substitute_and_normalize_type(self.interface_table, substitution, sequence)
+        current_type = Some(substituted_sequence.copy())
+        mir.Projection.Range(
+          node,
+          start: mut self.rewrite_operand(substitution, pre_erasure_locals, start),
+          stop: match stop {
+            Some(stop_operand) => Some(mut self.rewrite_operand(substitution, pre_erasure_locals, stop_operand))
+            None => None
+          },
+          sequence: erase_type(self.interface_table, substituted_sequence),
+          origin,
+        )
+      }
+    }
+    mut rewritten_projections.push(own rewritten)
+  }
+  mir.Place(root: own rewritten_root, projections: own rewritten_projections)
+}
+
+fn Monomorphizer.rewrite_operand(
+  mut self,
+  substitution: types.Substitution,
+  pre_erasure_locals: List[types.Type],
+  operand: mir.Operand,
+) -> mir.Operand
+  uses Panic, RunForever
+  ensures match operand, result {
+    Use(place: before, ..), Use(place: after, ..) =>
+      (after.root is Constant(_) | Literal(..)) == (before.root is Constant(_) | Literal(..))
+    Take(place: before, ..), Take(place: after, ..) =>
+      (after.root is Constant(_) | Literal(..)) == (before.root is Constant(_) | Literal(..))
+    Borrow(..), Borrow(..) => true
+    Immediate(..), Immediate(..) => true
+    _, _ => false
+  }
+{
+  match operand {
+    Use(place, operand_type, origin) => mir.Operand.Use(
+      place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+      operand_type: substitute_and_erase_type(self.interface_table, substitution, operand_type),
+      origin,
+    )
+    Borrow(place, operand_type, mode, origin) => mir.Operand.Borrow(
+      place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+      operand_type: substitute_and_erase_type(self.interface_table, substitution, operand_type),
+      mode,
+      origin,
+    )
+    Take(place, operand_type, origin) => mir.Operand.Take(
+      place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+      operand_type: substitute_and_erase_type(self.interface_table, substitution, operand_type),
+      origin,
+    )
+    Immediate(value, operand_type) => mir.Operand.Immediate(
+      value: value.copy(),
+      operand_type: substitute_and_erase_type(self.interface_table, substitution, operand_type),
+    )
+  }
+}
+
+fn Monomorphizer.rewrite_callee(
+  mut self,
+  substitution: types.Substitution,
+  pre_erasure_locals: List[types.Type],
+  callee: mir.Callee,
+) -> mir.Callee
+  uses Panic, RunForever
+{
+  let rewritten_target: core.Target[mir.Operand] = match callee.target {
+    Function(callee: function_id, instantiation) => {
+      let concrete = instantiation.map(fn(argument) { types.substitute_argument(substitution, argument) })
+      let target_id = mut self.enqueue(function_id, concrete)
+      core.Target.Function(callee: target_id, instantiation: [])
+    }
+    BoundMethod(dispatch, bound, method, self_type, instantiation) => {
+      let receiver = substitute_and_normalize_type(self.interface_table, substitution, self_type)
+      let target = interface.specialize_dispatch(self.interface_table, dispatch, receiver, bound, method)
+      let definition, prefix = match target {
+        Some(Direct(id)) if id != method =>
+          (id, types.owner_arguments(receiver).expect("Monomorphize: expected method receiver"))
+        Some(Direct(_) | Structural) => {
+          var arguments = [types.Argument.Type(interface.structural_subject(receiver))]
+          if bound.type_argument() is Some(argument) {
+            mut arguments.push(types.Argument.Type(types.substitute(substitution, argument)))
+          }
+          (method, own arguments)
+        }
+        _ => Panic.crash("Monomorphize: no concrete method for bound call")
+      }
+      var full_instantiation = own prefix
+      for argument in instantiation {
+        mut full_instantiation.push(types.substitute_argument(substitution, argument))
+      }
+      let target_id = mut self.enqueue(definition, full_instantiation)
+      core.Target.Function(callee: target_id, instantiation: [])
+    }
+    CapabilityMethod(capability, method, instantiation) => core.Target.CapabilityMethod(
+      capability,
+      method,
+      instantiation: instantiation.map(fn(argument) {
+        substitute_and_erase_argument(self.interface_table, substitution, argument)
+      }),
+    )
+    Intrinsic(operation, type_arguments) => core.Target.Intrinsic(
+      operation: operation.copy(),
+      type_arguments: type_arguments.map(fn(argument) {
+        substitute_and_erase_argument(self.interface_table, substitution, argument)
+      }),
+    )
+    Indirect(value) => core.Target.Indirect(
+      value: mut self.rewrite_operand(substitution, pre_erasure_locals, value),
+    )
+  }
+  mir.Callee(
+    target: own rewritten_target,
+    uses: types.substitute_capabilities(substitution, callee.uses),
+  )
+}
+
+fn Monomorphizer.rewrite_scalar(
+  mut self,
+  substitution: types.Substitution,
+  pre_erasure_locals: List[types.Type],
+  scalar: intrinsic.ScalarExpression[mir.Operand, types.Type],
+) -> intrinsic.ScalarExpression[mir.Operand, types.Type]
+  uses Panic, RunForever
+{
+  match scalar {
+    Unary(operation, operand) => intrinsic.ScalarExpression.Unary(
+      operation,
+      operand: mut self.rewrite_operand(substitution, pre_erasure_locals, operand),
+    )
+    Binary(operation, left, right) => intrinsic.ScalarExpression.Binary(
+      operation,
+      left: mut self.rewrite_operand(substitution, pre_erasure_locals, left),
+      right: mut self.rewrite_operand(substitution, pre_erasure_locals, right),
+    )
+    Fits(operand, target) => intrinsic.ScalarExpression.Fits(
+      operand: mut self.rewrite_operand(substitution, pre_erasure_locals, operand),
+      target: substitute_and_erase_type(self.interface_table, substitution, target),
+    )
+    FusedMultiplyAdd(value, multiplier, addend) => intrinsic.ScalarExpression.FusedMultiplyAdd(
+      value: mut self.rewrite_operand(substitution, pre_erasure_locals, value),
+      multiplier: mut self.rewrite_operand(substitution, pre_erasure_locals, multiplier),
+      addend: mut self.rewrite_operand(substitution, pre_erasure_locals, addend),
+    )
+  }
+}
+
+fn Monomorphizer.rewrite_rvalue(
+  mut self,
+  substitution: types.Substitution,
+  pre_erasure_locals: List[types.Type],
+  rvalue: mir.Rvalue,
+) -> mir.Rvalue
+  uses Panic, RunForever
+{
+  match rvalue {
+    Operand(value) => mir.Rvalue.Operand(
+      value: mut self.rewrite_operand(substitution, pre_erasure_locals, value),
+    )
+    Operation(scalar) => mir.Rvalue.Operation(
+      scalar: mut self.rewrite_scalar(substitution, pre_erasure_locals, scalar),
+    )
+    Compare(comparison, left, right) => mir.Rvalue.Compare(
+      comparison,
+      left: mut self.rewrite_operand(substitution, pre_erasure_locals, left),
+      right: mut self.rewrite_operand(substitution, pre_erasure_locals, right),
+    )
+    Not(value) => mir.Rvalue.Not(
+      value: mut self.rewrite_operand(substitution, pre_erasure_locals, value),
+    )
+    Construct(variant, fields, constructed_type) => {
+      var rewritten_fields: List[mir.ConstructField] = List.with_capacity(fields.length())
+      for field in fields {
+        mut rewritten_fields.push(mir.ConstructField(
+          field: field.field,
+          value: mut self.rewrite_operand(substitution, pre_erasure_locals, field.value),
+        ))
+      }
+      mir.Rvalue.Construct(
+        variant,
+        fields: own rewritten_fields,
+        constructed_type: substitute_and_erase_type(self.interface_table, substitution, constructed_type),
+      )
+    }
+    Array(elements) => {
+      var rewritten: List[mir.Operand] = List.with_capacity(elements.length())
+      for element in elements {
+        mut rewritten.push(mut self.rewrite_operand(substitution, pre_erasure_locals, element))
+      }
+      mir.Rvalue.Array(elements: own rewritten)
+    }
+    Tuple(elements) => {
+      var rewritten: List[mir.Operand] = List.with_capacity(elements.length())
+      for element in elements {
+        mut rewritten.push(mut self.rewrite_operand(substitution, pre_erasure_locals, element))
+      }
+      mir.Rvalue.Tuple(elements: own rewritten)
+    }
+    IsVariant(place, variant) => mir.Rvalue.IsVariant(
+      place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+      variant,
+    )
+    ToView(value) => mir.Rvalue.ToView(
+      value: mut self.rewrite_operand(substitution, pre_erasure_locals, value),
+    )
+    Copy(value) => mir.Rvalue.Copy(
+      value: mut self.rewrite_operand(substitution, pre_erasure_locals, value),
+    )
+    FunctionValue(function, instantiation) => {
+      let concrete = instantiation.map(fn(argument) { types.substitute_argument(substitution, argument) })
+      let target_id = mut self.enqueue(function, concrete)
+      mir.Rvalue.FunctionValue(function: target_id, instantiation: [])
+    }
+    Lambda(body, captures) => {
+      var rewritten_captures: List[mir.Capture] = List.with_capacity(captures.length())
+      for capture in captures {
+        var rewritten_borrowed: List[mir.Place] = List.with_capacity(capture.borrowed_places.length())
+        for borrowed in capture.borrowed_places {
+          mut rewritten_borrowed.push(mut self.rewrite_place(substitution, pre_erasure_locals, borrowed))
+        }
+        mut rewritten_captures.push(mir.Capture(
+          capture_type: substitute_and_erase_type(self.interface_table, substitution, capture.capture_type),
+          place: mut self.rewrite_place(substitution, pre_erasure_locals, capture.place),
+          borrowed_places: own rewritten_borrowed,
+          access: capture.access,
+        ))
+      }
+      mir.Rvalue.Lambda(body, captures: own rewritten_captures)
+    }
+    ValueParameter(parameter) => match types.substitute_argument(
+      substitution,
+      types.Argument.Value(value: types.Value.ValueParameter(parameter)),
+    ) {
+      Value(Known(known_value)) => mir.Rvalue.Operand(
+        value: mir.Operand.Immediate(
+          value: mir.Constant.Integer(value: known_value.copy()),
+          operand_type: types.make_primitive(language.Primitive.UInt64),
+        ),
+      )
+      _ => Panic.crash("Monomorphize: value parameter was not substituted")
+    }
+  }
+}
+
+fn Monomorphizer.enqueue_provider_methods(
+  mut self,
+  impl_definition: identity.DefinitionId,
+  arguments: List[types.Argument],
+)
+  uses Panic, RunForever
+{
+  for method in self.interface_table.program.read_declaration(impl_definition).methods {
+    let _ = mut self.enqueue(method, arguments)
+  }
+}
+
+fn Monomorphizer.rewrite_statement(
+  mut self,
+  substitution: types.Substitution,
+  pre_erasure_locals: List[types.Type],
+  statement: mir.GraphStatement,
+) -> mir.GraphStatement
+  uses Panic, RunForever
+{
+  let rewritten_kind = match statement.kind {
+    Basic(basic) => {
+      let rewritten_basic = match basic {
+        Assign(target, value, is_initialization) => mir.Basic.Assign(
+          target: mut self.rewrite_place(substitution, pre_erasure_locals, target),
+          value: mut self.rewrite_rvalue(substitution, pre_erasure_locals, value),
+          is_initialization,
+        )
+        Call(destination, call) => {
+          let rewritten_dest = match destination {
+            Some(place) => Some(mut self.rewrite_place(substitution, pre_erasure_locals, place))
+            None => None
+          }
+          var rewritten_args: List[mir.Argument] = List.with_capacity(call.arguments.length())
+          for argument in call.arguments {
+            mut rewritten_args.push(mir.Argument(
+              mode: argument.mode,
+              value: mut self.rewrite_operand(substitution, pre_erasure_locals, argument.value),
+              is_borrowed_capture: argument.is_borrowed_capture,
+            ))
+          }
+          mir.Basic.Call(
+            destination: own rewritten_dest,
+            call: mir.Call(
+              callee: mut self.rewrite_callee(substitution, pre_erasure_locals, call.callee),
+              arguments: own rewritten_args,
+              origin: call.origin,
+            ),
+          )
+        }
+        Live(local) => mir.Basic.Live(local)
+        Dead(locals) => mir.Basic.Dead(locals: locals.copy())
+        Assert(condition, message) => mir.Basic.Assert(
+          condition: mut self.rewrite_operand(substitution, pre_erasure_locals, condition),
+          message: message.copy(),
+        )
+        Echo(value) => mir.Basic.Echo(
+          value: mut self.rewrite_operand(substitution, pre_erasure_locals, value),
+        )
+        LoanStart(loan, borrowed, mode, duration) => mir.Basic.LoanStart(
+          loan,
+          borrowed: mut self.rewrite_operand(substitution, pre_erasure_locals, borrowed),
+          mode,
+          duration,
+        )
+        LoanEnd(loans) => mir.Basic.LoanEnd(loans: loans.copy())
+        Bind(local, source, mode, operand_type, origin) => mir.Basic.Bind(
+          local,
+          source: mut self.rewrite_place(substitution, pre_erasure_locals, source),
+          mode,
+          operand_type: substitute_and_erase_type(self.interface_table, substitution, operand_type),
+          origin,
+        )
+      }
+      mir.GraphStatementKind.Basic(basic: own rewritten_basic)
+    }
+    ProvideStart(provided, can_use_tasks, loan) => {
+      var rewritten_provided: List[mir.Provided] = List.with_capacity(provided.length())
+      for entry in provided {
+        var rewritten_provides: List[core.Provided] = List.with_capacity(entry.provides.length())
+        for item in entry.provides {
+          let provider_generics = interface.read_provider_interface(self.interface_table, item.impl).provider_generics
+          let concrete_args = types.list_bound_arguments(provider_generics, item.arguments).map(fn(argument) {
+            types.substitute_argument(substitution, argument)
+          })
+          mut self.enqueue_provider_methods(item.impl, concrete_args)
+          let erased_args = concrete_args.map(fn(argument) { erase_argument(self.interface_table, argument) })
+          mut rewritten_provides.push(core.Provided(
+            capability: item.capability,
+            impl: item.impl,
+            arguments: types.make_substitution(provider_generics, erased_args),
+          ))
+        }
+        mut rewritten_provided.push(mir.Provided(
+          receiver: entry.receiver.copy(),
+          mode: entry.mode,
+          value: mut self.rewrite_operand(substitution, pre_erasure_locals, entry.value),
+          provides: own rewritten_provides,
+          origin: entry.origin,
+        ))
+      }
+      mir.GraphStatementKind.ProvideStart(provided: own rewritten_provided, can_use_tasks, loan)
+    }
+    ProvideEnd => mir.GraphStatementKind.ProvideEnd
+    ProofWrite(place, is_elements) => mir.GraphStatementKind.ProofWrite(
+      place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+      is_elements,
+    )
+    Drop(place) => mir.GraphStatementKind.Drop(
+      place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+    )
+    DropVariantStorage(place, variant) => mir.GraphStatementKind.DropVariantStorage(
+      place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+      variant,
+    )
+  }
+  mir.GraphStatement(kind: own rewritten_kind, origin: statement.origin)
+}
+
+fn Monomorphizer.rewrite_terminator(
+  mut self,
+  substitution: types.Substitution,
+  pre_erasure_locals: List[types.Type],
+  terminator: mir.Terminator,
+) -> mir.Terminator
+  uses Panic, RunForever
+{
+  match terminator {
+    Goto(target) => mir.Terminator.Goto(target)
+    Branch(condition, yes, no) => mir.Terminator.Branch(
+      condition: mut self.rewrite_operand(substitution, pre_erasure_locals, condition),
+      yes,
+      no,
+    )
+    For(head) => {
+      let rewritten_iteration = match head.iteration {
+        Range(start, stop, is_inclusive) => mir.Iteration.Range(
+          start: mut self.rewrite_operand(substitution, pre_erasure_locals, start),
+          stop: mut self.rewrite_operand(substitution, pre_erasure_locals, stop),
+          is_inclusive,
+        )
+        Pull(cursor, next, next_origin) => mir.Iteration.Pull(
+          cursor: mut self.rewrite_place(substitution, pre_erasure_locals, cursor),
+          next: mut self.rewrite_callee(substitution, pre_erasure_locals, next),
+          next_origin,
+        )
+      }
+      let rewritten_elements = match head.elements {
+        Some(elements) => Some(mir.LoopElements(
+          element: match elements.element {
+            FromCall(local) => mir.LoopElement.FromCall(local)
+            SequenceElement(place, mode) => mir.LoopElement.SequenceElement(
+              place: mut self.rewrite_place(substitution, pre_erasure_locals, place),
+              mode,
+            )
+          },
+          collection: mut self.rewrite_place(substitution, pre_erasure_locals, elements.collection),
+        ))
+        None => None
+      }
+      mir.Terminator.For(
+        head: mir.LoopHead(
+          iteration: own rewritten_iteration,
+          part: head.part,
+          elements: own rewritten_elements,
+          body: head.body,
+          after: head.after,
+          resumption: head.resumption.copy(),
+          loop: head.loop,
+        ),
+      )
+    }
+    Fork(fork, branches, join, resumption) => mir.Terminator.Fork(
+      fork,
+      branches: branches.copy(),
+      join,
+      resumption: resumption.copy(),
+    )
+    BranchEnd(branch) => mir.Terminator.BranchEnd(branch)
+    IterationEnd(loop_block) => mir.Terminator.IterationEnd(loop_block)
+    Return(value) => mir.Terminator.Return(
+      value: match value {
+        Some(operand) => Some(mut self.rewrite_operand(substitution, pre_erasure_locals, operand))
+        None => None
+      },
+    )
+    Cancel(task, winner, number, returned) => mir.Terminator.Cancel(
+      task,
+      winner,
+      number,
+      returned: match returned {
+        Some(cancel_return) => Some(mir.CancelReturn(
+          value: mut self.rewrite_operand(substitution, pre_erasure_locals, cancel_return.value),
+          local: cancel_return.local,
+        ))
+        None => None
+      },
+    )
+    Unreachable => mir.Terminator.Unreachable
+    Todo => mir.Terminator.Todo
+    While(node, header) => mir.Terminator.While(node, header)
+  }
+}
+
+fn Monomorphizer.rewrite_body(
+  mut self,
+  substitution: types.Substitution,
+  body: mir.GraphBody,
+) -> mir.GraphBody
+  uses Panic, RunForever
+  ensures result.locals.length() == body.locals.length()
+{
+  var pre_erasure_locals: List[types.Type] = List.with_capacity(body.locals.length())
+  var rewritten_locals: List[mir.LocalInfo] = List.with_capacity(body.locals.length())
+  for local in body.locals
+    invariant pre_erasure_locals.length() == visited.length()
+    invariant rewritten_locals.length() == visited.length()
+  {
+    let pre_erasure = substitute_and_normalize_type(self.interface_table, substitution, local.local_type)
+    let erased = erase_type(self.interface_table, pre_erasure)
+    mut pre_erasure_locals.push(own pre_erasure)
+    mut rewritten_locals.push(mir.LocalInfo(
+      kind: local.kind.copy(),
+      local_type: own erased,
+      origin: local.origin,
+      has_several_bindings: local.has_several_bindings,
+      role: local.role.copy(),
+    ))
+  }
+  var rewritten_blocks: List[mir.BasicBlock] = List.with_capacity(body.blocks.length())
+  for block in body.blocks
+    invariant rewritten_blocks.length() == visited.length()
+    invariant forall i in 0..visited.length() => rewritten_blocks[i].region == body.blocks[i].region
+  {
+    var rewritten_statements: List[mir.GraphStatement] = List.with_capacity(block.statements.length())
+    for statement in block.statements {
+      mut rewritten_statements.push(mut self.rewrite_statement(substitution, pre_erasure_locals, statement))
+    }
+    let rewritten_terminator = mut self.rewrite_terminator(substitution, pre_erasure_locals, block.terminator)
+    mut rewritten_blocks.push(mir.BasicBlock(
+      statements: own rewritten_statements,
+      terminator: own rewritten_terminator,
+      terminator_origin: block.terminator_origin,
+      region: block.region,
+      points: block.points.copy(),
+    ))
+  }
+  mir.GraphBody(
+    parameters: body.parameters.copy(),
+    locals: own rewritten_locals,
+    blocks: own rewritten_blocks,
+  )
+}
+
+fn Monomorphizer.rewrite_graph(
+  mut self,
+  substitution: types.Substitution,
+  graph: mir.Graph,
+) -> mir.Graph
+  uses Panic, RunForever
+{
+  let root = mut self.rewrite_body(substitution, graph.root)
+  var lambdas: List[mir.LambdaBody] = List.with_capacity(graph.lambdas.length())
+  for lambda in graph.lambdas {
+    let rewritten_body = mut self.rewrite_body(substitution, lambda.body)
+    mut lambdas.push(mir.LambdaBody(
+      body: own rewritten_body,
+      captures: lambda.captures.copy(),
+      modifies: lambda.modifies.copy(),
+      views: lambda.views.copy(),
+    ))
+  }
+  mir.Graph(root: own root, lambdas: own lambdas)
+}
+
+fn Monomorphizer.enqueue_structural_component(
+  mut self,
+  operation: types.RuntimeOperation,
+  field_type: types.Type,
+)
+  uses Panic, RunForever
+{
+  let self_type = erase_type(self.interface_table, types.strip_view(field_type).copy())
+  let bound = types.Bound.Structural(operation)
+  let method = operation.method()
+  let dispatch = interface.dispatch_for(self.interface_table, self_type, bound, method)
+    .expect("Monomorphize: missing structural component operation")
+  match dispatch {
+    Direct(id) if id != method => {
+      let arguments = types.owner_arguments(self_type).expect("Monomorphize: expected method receiver")
+      let _ = mut self.enqueue(id, arguments)
+    }
+    Direct(_) | Structural => {
+      let _ = mut self.enqueue(method, [types.Argument.Type(interface.structural_subject(self_type))])
+    }
+    Parameter => Panic.crash("Monomorphize: unresolved structural dispatch")
+  }
+}
+
+fn Monomorphizer.enqueue_structural_components(
+  mut self,
+  operation: types.RuntimeOperation,
+  subject: types.Type,
+)
+  uses Panic, RunForever
+{
+  let bound = types.Bound.Structural(operation)
+  let tag_type = types.make_primitive(language.Primitive.UInt64)
+  mut self.enqueue_structural_component(operation, tag_type)
+  for component in interface.structural_components(self.interface_table, subject, bound) {
+    mut self.enqueue_structural_component(operation, component)
+  }
+}
+
+fn Monomorphizer.process_item(mut self, item: WorkItem)
+  uses Panic, RunForever
+{
+  let signature = interface.read_signature(self.interface_table, item.definition)
+  let substitution = make_instance_substitution(
+    self.interface_table,
+    item.definition,
+    signature.generics,
+    item.normalized,
+  )
+  let enclosing_impl = if self.interface_table.program.find_declaration(item.definition) is Some(declaration)
+    && declaration.relationship is ProviderMethod(container, ..) {
+    Some(container)
+  } else {
+    None
+  }
+  var parameters: List[Parameter] = []
+  if signature.receiver is Some(receiver) {
+    mut parameters.push(Parameter(
+      mode: receiver.mode,
+      parameter_type: substitute_and_erase_type(self.interface_table, substitution, receiver.type),
+    ))
+  }
+  for parameter in signature.parameters {
+    mut parameters.push(Parameter(
+      mode: parameter.mode,
+      parameter_type: substitute_and_erase_type(self.interface_table, substitution, parameter.type),
+    ))
+  }
+  let output = substitute_and_erase_type(self.interface_table, substitution, signature.output)
+  let used_capabilities = types.substitute_capabilities(substitution, signature.uses)
+  let structural_operation = types.structural_operation(item.definition)
+  let graph: Option[mir.Graph] = match structural_operation {
+    Some(operation) => {
+      if !item.erased.is_empty() && item.erased[0] is Type(subject) {
+        mut self.enqueue_structural_components(operation, subject)
+      }
+      None
+    }
+    None => match self.mir_table.find_body_graph(item.definition) {
+      Some(source_graph) => Some(mut self.rewrite_graph(substitution, source_graph))
+      None => None
+    }
+  }
+  mut self.instances.insert(
+    item.instance_id,
+    Instance(
+      instance_id: item.instance_id,
+      definition: item.definition,
+      source_definition: Some(item.definition),
+      enclosing_impl,
+      erased_instantiation: item.erased.copy(),
+      specialization: item.specialization,
+      parameters: own parameters,
+      output: own output,
+      used_capabilities: own used_capabilities,
+      graph: own graph,
+      structural_operation,
+    ),
+  )
+}
+
+public fn monomorphize(
+  interface_table: interface.Analysis,
+  mir_table: mir.MirTable,
+  roots: List[identity.DefinitionId],
+  constant_functions: List[Seed],
+) -> MonomorphizedProgram
+  uses Panic, RunForever
+{
+  var state = Monomorphizer(
+    interface_table,
+    mir_table,
+    instances: Map.with_capacity(roots.length() * 2 + 16),
+    by_key: Map.with_capacity(roots.length() * 2 + 16),
+    constant_functions: Map.with_capacity(constant_functions.length()),
+    seen: Set.with_capacity(roots.length() * 2 + 16),
+    queue: List.with_capacity(roots.length() * 2 + 16),
+  )
+  for root in roots {
+    if interface_table.find_interface(root) is Some(FunctionInterface(..) | OperationInterface(..) | TestInterface(..) | TestProvideInterface(..)) {
+      let _ = mut state.enqueue(root, [])
+    }
+  }
+  for seed in constant_functions {
+    let instance_id = mut state.enqueue(seed.definition, seed.instantiation)
+    mut state.constant_functions.insert(seed.copy(), instance_id)
+  }
+  var head: UInt64 = 0
+  while head < state.queue.length() {
+    let item = state.queue[head].copy()
+    mut state.process_item(item)
+    head += 1
+  }
+  MonomorphizedProgram(
+    instances: own state.instances,
+    by_key: own state.by_key,
+    constant_functions: own state.constant_functions,
+  )
+}
