@@ -972,10 +972,16 @@ fn content_length(headers: Headers) -> Result[Option[UInt64], Error] {
   Ok(declared)
 }
 
+type ChunkedState =
+  | SizeLine
+  | Data(remaining: UInt64)
+  | TrailingLineEnd
+  | Finished
+
 type Framing =
   | Empty
   | Length(remaining: UInt64)
-  | Chunked(left: UInt64, needs_line_end: Bool, is_finished: Bool)
+  | Chunked(state: ChunkedState)
   | UntilClose
 
 fn framing_of(headers: Headers, is_response: Bool) -> Result[Framing, Error] {
@@ -994,7 +1000,7 @@ fn framing_of(headers: Headers, is_response: Bool) -> Result[Framing, Error] {
         }
         None => return Err(malformed("an empty Transfer-Encoding"))
       }
-      Ok(Framing.Chunked(left: 0, needs_line_end: false, is_finished: false))
+      Ok(Framing.Chunked(state: ChunkedState.SizeLine))
     }
     None => match length {
       Some(count) => Ok(if count == 0 { Framing.Empty } else { Framing.Length(remaining: count) })
@@ -1040,52 +1046,54 @@ fn next_piece[Stream: streams.Duplex](
         let piece = take_some(connection, inbox: mut inbox, limit: 16384)?
         return if piece.is_empty() { Ok(None) } else { Ok(Some(own piece)) }
       }
-      Chunked(left, needs_line_end, is_finished) => {
-        if is_finished {
-          return Ok(None)
-        }
-        if left > 0 {
-          let piece = take_some(connection, inbox: mut inbox, limit: if left < 16384 { left } else { 16384 })?
-          if piece.is_empty() {
-            return Err(Error.Closed)
-          }
-          left = left.saturating_subtract(piece.length())
-          if left == 0 {
-            needs_line_end = true
-          }
-          return Ok(Some(own piece))
-        }
-        var budget: UInt64 = 4096
-        if needs_line_end {
-          match read_line(connection, inbox: mut inbox, budget: mut budget)? {
-            Some(ending) => {
-              if !ending.is_empty() {
-                return Err(malformed("a chunk that does not end with a line break"))
-              }
+      Chunked(state) => {
+        match state {
+          Finished => return Ok(None)
+          Data(remaining) => {
+            let limit = if remaining < 16384 { remaining } else { 16384 }
+            let piece = take_some(connection, inbox: mut inbox, limit: limit)?
+            if piece.is_empty() {
+              return Err(Error.Closed)
             }
-            None => return Err(Error.Closed)
+            let left = remaining.saturating_subtract(piece.length())
+            state = if left == 0 { ChunkedState.TrailingLineEnd } else { ChunkedState.Data(remaining: left) }
+            return Ok(Some(own piece))
           }
-          needs_line_end = false
+          TrailingLineEnd => {
+            var budget: UInt64 = 4096
+            match read_line(connection, inbox: mut inbox, budget: mut budget)? {
+              Some(ending) => {
+                if !ending.is_empty() {
+                  return Err(malformed("a chunk that does not end with a line break"))
+                }
+              }
+              None => return Err(Error.Closed)
+            }
+            state = ChunkedState.SizeLine
+          }
+          SizeLine => {
+            var budget: UInt64 = 4096
+            let line = match read_line(connection, inbox: mut inbox, budget: mut budget)? {
+              Some(line) => own line
+              None => return Err(Error.Closed)
+            }
+            let size_text = match line.find(";") {
+              Some(at) => line.part(0, to: at).trim()
+              None => line.trim()
+            }
+            let size = match UInt64.parse_radix(size_text, radix: 16) {
+              Ok(size) => size
+              Err(_) => return Err(malformed("a chunk size that is not a hexadecimal number"))
+            }
+            if size == 0 {
+              var trailer_budget: UInt64 = 65536
+              let _ = read_headers(connection, inbox: mut inbox, budget: mut trailer_budget)?
+              state = ChunkedState.Finished
+              return Ok(None)
+            }
+            state = ChunkedState.Data(remaining: size)
+          }
         }
-        let line = match read_line(connection, inbox: mut inbox, budget: mut budget)? {
-          Some(line) => own line
-          None => return Err(Error.Closed)
-        }
-        let size_text = match line.find(";") {
-          Some(at) => line.part(0, to: at).trim()
-          None => line.trim()
-        }
-        let size = match UInt64.parse_radix(size_text, radix: 16) {
-          Ok(size) => size
-          Err(_) => return Err(malformed("a chunk size that is not a hexadecimal number"))
-        }
-        if size == 0 {
-          var trailer_budget: UInt64 = 65536
-          let _ = read_headers(connection, inbox: mut inbox, budget: mut trailer_budget)?
-          is_finished = true
-          return Ok(None)
-        }
-        left = size
       }
     }
   }
@@ -3443,8 +3451,7 @@ public fn Responder.send_comment(mut self, comment: String) -> Result[Unit, Erro
 
 public opaque type EventParser(
   pending: streams.ByteQueue,
-  data: String,
-  has_data: Bool,
+  data: Option[String],
   name: Option[String],
   id: Option[String],
   retry: Option[UInt64],
@@ -3452,7 +3459,7 @@ public opaque type EventParser(
 )
 
 public fn EventParser.new() -> EventParser {
-  EventParser(pending: [], data: "", has_data: false, name: None, id: None, retry: None, is_started: false)
+  EventParser(pending: [], data: None, name: None, id: None, retry: None, is_started: false)
 }
 
 fn line_end(bytes: List[UInt8]) -> Option[UInt64]
@@ -3467,12 +3474,13 @@ fn line_end(bytes: List[UInt8]) -> Option[UInt64]
 }
 
 fn take_event(parser: mut EventParser) -> Option[Event] {
-  if !parser.has_data {
-    parser.name = None
-    return None
+  let data = match map.exchange(mut parser.data, value: None) {
+    Some(data) => own data
+    None => {
+      parser.name = None
+      return None
+    }
   }
-  let data = map.exchange(mut parser.data, value: "")
-  parser.has_data = false
   let name = map.exchange(mut parser.name, value: None)
   Some(Event(data: own data, name: own name, id: parser.id.copy(), retry_milliseconds: parser.retry))
 }
@@ -3494,11 +3502,15 @@ fn parse_field(parser: mut EventParser, line: String) {
     value = value.part(1, to: value.length())
   }
   if field == "data" {
-    if parser.has_data {
-      mut parser.data.push("\n")
+    match mut parser.data {
+      Some(existing) => {
+        mut existing.push("\n")
+        mut existing.push(value)
+      }
+      None => {
+        parser.data = Some(value.copy())
+      }
     }
-    mut parser.data.push(value)
-    parser.has_data = true
   } else if field == "event" {
     parser.name = Some(value.copy())
   } else if field == "id" {
