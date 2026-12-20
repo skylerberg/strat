@@ -1,11 +1,11 @@
 use core
 use core.core_walk
 use core.identity
+use core.program
 use core.types
 use diagnostics.type_display
 use operations
 use specialization.callee
-use specialization.interface
 use standard_library.intrinsic
 use type_properties
 
@@ -67,7 +67,9 @@ type CollectorState(
 )
 
 type FactLookup(
-  interface_table: view interface.Analysis,
+  core_definitions: view program.Program.Typed,
+  type_facts: view type_properties.Facts,
+  implementations: view operations.Index,
 )
 
 fn empty_collector_state() -> CollectorState
@@ -170,11 +172,11 @@ fn append_bound_type_targets(bound: types.Bound, targets: mut List[identity.Defi
 }
 
 fn append_signature_bound_targets(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
   definition: identity.DefinitionId,
   targets: mut List[identity.DefinitionId],
 ) {
-  let Some(signature) = interface_table.program.find_signature(definition) else {
+  let Some(signature) = core_definitions.find_signature(definition) else {
     return
   }
   for generic in signature.generics {
@@ -185,7 +187,8 @@ fn append_signature_bound_targets(
 }
 
 internal fn resolve_call(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
+  implementations: operations.Index,
   resolution: callee.Resolution,
 ) -> (List[identity.DefinitionId], Option[callee.Function])
   uses Panic, RunForever
@@ -194,21 +197,21 @@ internal fn resolve_call(
     Some(definition) => [definition]
     None => []
   }
-  let Some(function) = resolution.function(interface_table) else { return (own targets, None) }
+  let Some(function) = resolution.function(core_definitions, implementations) else { return (own targets, None) }
   var resolved = own function
   if resolution is Operation(declaration, receiver, ..) | Abstract(declaration, receiver, ..)
     && receiver.bound.numeric_types() is Some(builtins)
-    && interface_table.program.find_interface(declaration) is Some(OperationInterface(is_provided, ..))
+    && core_definitions.find_interface(declaration) is Some(OperationInterface(is_provided, ..))
   {
     if is_provided {
       mut resolved.methods.retain(fn(passed) {
         if !(passed.parameter.slot is SelfType) { return true }
-        let Some(OperationInterface(owner, ..)) = interface_table.program.find_interface(passed.declaration) else { return true }
+        let Some(OperationInterface(owner, ..)) = core_definitions.find_interface(passed.declaration) else { return true }
         !(identity.find_builtin_bound(owner) is Some(FixedWidthInteger | SignedInteger | UnsignedInteger | FloatingPoint))
       })
     } else if receiver.subject is GenericParameter(_) {
       let implementations = builtins.filter_map(fn(builtin) {
-        interface_table.operations.find_implementation(identity.make_builtin_type_id(builtin), declaration)
+        implementations.find_implementation(identity.make_builtin_type_id(builtin), declaration)
       })
       return (own implementations, Some(own resolved))
     }
@@ -217,7 +220,9 @@ internal fn resolve_call(
 }
 
 internal fn list_edge_site_edges(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  implementations: operations.Index,
   instance: types.Substitution,
   site: EdgeSite,
 ) -> List[Edge]
@@ -226,8 +231,8 @@ internal fn list_edge_site_edges(
   var edges: List[Edge] = []
   match site {
     CallSite(callee: called, ..) => {
-      let resolution = callee.resolve_callee(interface_table, instance, called.target)
-      let targets, function = resolve_call(interface_table, resolution)
+      let resolution = callee.resolve_callee(core_definitions, type_facts, implementations, instance, called.target)
+      let targets, function = resolve_call(core_definitions, implementations, resolution)
       for target in targets {
         mut edges.push(Edge.Calls(target))
       }
@@ -237,7 +242,7 @@ internal fn list_edge_site_edges(
       }
     }
     FunctionValueSite(function, instantiation, ..) => {
-      let resolution = callee.resolve_function_value(interface_table, instance, function, instantiation)
+      let resolution = callee.resolve_function_value(core_definitions, type_facts, implementations, instance, function, instantiation)
       var passed: List[identity.DefinitionId] = [function]
       mut passed.append(resolution.methods.map(fn(method) { method.definition }))
       mut edges.push(Edge.Passes(argument: HigherOrderArgument.FunctionValue(function), code: own passed))
@@ -246,7 +251,7 @@ internal fn list_edge_site_edges(
       var handler_code: List[identity.DefinitionId] = []
       for implementation in implementations {
         for provided in implementation.provides {
-          mut handler_code.append_items(interface_table.program.read_declaration(provided.impl).methods)
+          mut handler_code.append_items(core_definitions.read_declaration(provided.impl).methods)
         }
       }
       if !handler_code.is_empty() {
@@ -258,14 +263,15 @@ internal fn list_edge_site_edges(
 }
 
 fn list_laws_of_bounds(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
+  implementations: operations.Index,
   conditions: List[types.TypeBound],
   is_assumed_by_the_callee: Bool,
 ) -> List[AssumedLaws]
   uses Panic, RunForever
 {
-  operations.collect_satisfied_bounds(interface_table.program, interface_table.operations, conditions).filter_map(fn(entry) {
-    let operation_id = operation_method(interface_table, entry.subject, entry.bound)?
+  operations.collect_satisfied_bounds(core_definitions, implementations, conditions).filter_map(fn(entry) {
+    let operation_id = operation_method(core_definitions, implementations, entry.subject, entry.bound)?
     Some(AssumedLaws(
       operation_id,
       constraint: entry.bound.copy(),
@@ -277,26 +283,30 @@ fn list_laws_of_bounds(
 }
 
 fn list_laws_of_generics(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  implementations: operations.Index,
   instance: types.Substitution,
   target_callee: identity.DefinitionId,
   instantiation: List[types.Argument],
 ) -> List[AssumedLaws]
   uses Panic, RunForever
 {
-  let signature = interface_table.program.read_signature(target_callee)
+  let signature = core_definitions.read_signature(target_callee)
   let arguments = signature.make_substitution(instantiation)
   let conditions = types.list_required_bounds_of_parameters(signature.generics, arguments).map(fn(required) {
     types.TypeBound(
-      subject: callee.substitute_type(interface_table, instance, required.subject),
-      bound: callee.substitute_bound(interface_table, instance, required.bound),
+      subject: callee.substitute_type(type_facts, instance, required.subject),
+      bound: callee.substitute_bound(type_facts, instance, required.bound),
     )
   })
-  list_laws_of_bounds(interface_table, conditions, is_assumed_by_the_callee: true)
+  list_laws_of_bounds(core_definitions, implementations, conditions, is_assumed_by_the_callee: true)
 }
 
 fn list_laws_assumed_at(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  implementations: operations.Index,
   instance: types.Substitution,
   site: EdgeSite,
 ) -> List[AssumedLaws]
@@ -307,18 +317,18 @@ fn list_laws_assumed_at(
     CallSite(callee: call_target, ..) => match call_target.target {
       BoundMethod(bound: constraint, method, self_type, instantiation, ..) => {
         let condition = types.TypeBound(
-          subject: callee.substitute_type(interface_table, instance, self_type),
-          bound: callee.substitute_bound(interface_table, instance, constraint),
+          subject: callee.substitute_type(type_facts, instance, self_type),
+          bound: callee.substitute_bound(type_facts, instance, constraint),
         )
-        mut laws.append(list_laws_of_bounds(interface_table, [own condition], is_assumed_by_the_callee: false))
-        mut laws.append(list_laws_of_generics(interface_table, instance, method, instantiation))
+        mut laws.append(list_laws_of_bounds(core_definitions, implementations, [own condition], is_assumed_by_the_callee: false))
+        mut laws.append(list_laws_of_generics(core_definitions, type_facts, implementations, instance, method, instantiation))
       }
       Function(callee: function, instantiation) =>
-        mut laws.append(list_laws_of_generics(interface_table, instance, function, instantiation))
+        mut laws.append(list_laws_of_generics(core_definitions, type_facts, implementations, instance, function, instantiation))
       CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
     }
     FunctionValueSite(function, instantiation, ..) =>
-      mut laws.append(list_laws_of_generics(interface_table, instance, function, instantiation))
+      mut laws.append(list_laws_of_generics(core_definitions, type_facts, implementations, instance, function, instantiation))
     ProvideSite(..) => {}
   }
   laws
@@ -329,7 +339,9 @@ fn intrinsic_may_abort(operation: intrinsic.Operation, creates_empty_storage: Bo
 }
 
 internal fn list_run_facts(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  implementations: operations.Index,
   definition: identity.DefinitionId,
 ) -> RunFacts
   uses Panic, RunForever
@@ -337,13 +349,13 @@ internal fn list_run_facts(
   if identity.find_contracted_operation(definition) is Some(operation) {
     return RunFacts(callees: [], has_abort_site: intrinsic.may_abort(operation))
   }
-  if interface_table.program.find_interface(definition) is Some(OperationInterface(signature, ..))
+  if core_definitions.find_interface(definition) is Some(OperationInterface(signature, ..))
     && !(signature.is_proof_only || types.states_no_allocation(signature.costs))
   {
     return RunFacts(callees: [], has_abort_site: true)
   }
   let instance = types.Substitution.default()
-  let Some(body_part) = interface_table.program.find_body_part(definition) else {
+  let Some(body_part) = core_definitions.find_body_part(definition) else {
     return RunFacts(callees: [], has_abort_site: false)
   }
   var callees: List[identity.DefinitionId] = []
@@ -355,19 +367,19 @@ internal fn list_run_facts(
           has_abort_site = has_abort_site || intrinsic_may_abort(operation, form is Explicit(creates_empty_storage: true))
         }
         Indirect(value) => {
-          let called_type = callee.substitute_type(interface_table, instance, value.value_type())
+          let called_type = callee.substitute_type(type_facts, instance, value.value_type())
           let Function(signature) = called_type else {
             Panic.crash("a call through a value of type `${type_display.show_unnamed(called_type)}`")
           }
           has_abort_site = has_abort_site || !types.never_allocates(signature)
         }
         Function(..) | BoundMethod(..) | CapabilityMethod(..) => {
-          let resolution = callee.resolve_callee(interface_table, instance, called.target)
+          let resolution = callee.resolve_callee(core_definitions, type_facts, implementations, instance, called.target)
           if !has_abort_site && resolution is Operation(declaration, ..) | Abstract(declaration, ..) {
-            let signature = interface_table.program.read_signature(declaration)
+            let signature = core_definitions.read_signature(declaration)
             has_abort_site = !(signature.is_proof_only || types.states_no_allocation(signature.costs))
           }
-          let targets, function = resolve_call(interface_table, resolution)
+          let targets, function = resolve_call(core_definitions, implementations, resolution)
           mut callees.append(own targets)
           if function is Some(resolved) {
             for method in resolved.methods { mut callees.push(method.definition) }
@@ -375,7 +387,7 @@ internal fn list_run_facts(
         }
       }
     } else {
-      for edge in list_edge_site_edges(interface_table, instance, site) {
+      for edge in list_edge_site_edges(core_definitions, type_facts, implementations, instance, site) {
         if edge is Passes(code, ..) { mut callees.append_items(code) }
       }
     }
@@ -385,10 +397,10 @@ internal fn list_run_facts(
 }
 
 fn list_signature_types(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
   definition: identity.DefinitionId,
 ) -> List[types.Type] {
-  match interface_table.program.find_interface(definition) {
+  match core_definitions.find_interface(definition) {
     Some(FunctionInterface(signature, ..))
     | Some(OperationInterface(signature, ..))
     | Some(TestInterface(signature, ..))
@@ -410,17 +422,17 @@ fn list_signature_types(
   }
 }
 
-fn has_fields(interface_table: interface.Analysis, type_definition: identity.DefinitionId) -> Bool
+fn has_fields(core_definitions: program.Program.Typed, type_definition: identity.DefinitionId) -> Bool
   cost time O(1)
 {
-  match interface_table.program.find_type_interface(type_definition) {
+  match core_definitions.find_type_interface(type_definition) {
     Some(type_interface) => type_interface.shape is Record(..) | Refinement(_) | Sum(_)
     None => false
   }
 }
 
 fn note_type_use(
-  interface_table: interface.Analysis,
+  type_facts: type_properties.Facts,
   instance: types.Substitution,
   origin: Option[core.Origin],
   type_value: types.Type,
@@ -429,7 +441,7 @@ fn note_type_use(
 )
   uses Panic, RunForever
 {
-  let substituted = callee.substitute_type(interface_table, instance, type_value)
+  let substituted = callee.substitute_type(type_facts, instance, type_value)
   let parts = list_declared_parts(substituted)
   for part in own parts {
     if mut seen.insert_new(part.copy()) {
@@ -457,7 +469,7 @@ fn FactLookup.visit_edge_site(
       Function(..) | Intrinsic(..) | Indirect(_) => {}
     }
   }
-  for edge in list_edge_site_edges(self.interface_table, instance, site) {
+  for edge in list_edge_site_edges(self.core_definitions, self.type_facts, self.implementations, instance, site) {
     match edge {
       Calls(target) => mut state.dependencies.push(Dependency(definition: target, kind: DependencyKind.DirectCall, origin))
       Passes(argument, code) => for passed in code {
@@ -465,7 +477,7 @@ fn FactLookup.visit_edge_site(
       }
     }
   }
-  let assumed_list = list_laws_assumed_at(self.interface_table, instance, site)
+  let assumed_list = list_laws_assumed_at(self.core_definitions, self.type_facts, self.implementations, instance, site)
   for assumed in own assumed_list {
     mut state.laws.push(own assumed with (origin: Some(origin)))
   }
@@ -546,9 +558,9 @@ fn FactLookup.collect_inherited_contracts(
 )
   uses Panic, RunForever
 {
-  if self.interface_table.program.find_method_contract(definition) is Some(implemented)
+  if self.core_definitions.find_method_contract(definition) is Some(implemented)
   {
-    if self.interface_table.program.find_function_contract(implemented.method) is Some(contract) {
+    if self.core_definitions.find_function_contract(implemented.method) is Some(contract) {
       var state = empty_collector_state()
       self.visit_function_contract_facts(implemented.substitution, contract, mut state)
       mut dependencies.append(own state.dependencies)
@@ -565,8 +577,8 @@ fn FactLookup.collect_proven_laws(
   uses Panic, RunForever
 {
   var state = empty_collector_state()
-  for law in list_operation_laws(self.interface_table.program, operation.bound) {
-    let substitution = law.substitution(self.interface_table, operation.subject)
+  for law in list_operation_laws(self.core_definitions, operation.bound) {
+    let substitution = law.substitution(self.core_definitions, operation.subject)
     mut state.contract_targets.push(law.definition)
     for precondition in law.preconditions {
       self.visit_expression_facts(substitution, precondition, mut state)
@@ -590,13 +602,13 @@ fn FactLookup.collect_instance_dependencies(
   if arguments.is_empty() || !mut entered.insert_new(type_value.copy()) {
     return []
   }
-  let type_interface = self.interface_table.program.read_type_interface(definition)
+  let type_interface = self.core_definitions.read_type_interface(definition)
   let substitution = types.make_type_substitution(type_interface.type_generics, arguments)
   if enclosing.contains(definition) {
-    return callee.list_code_passed_to_generics(self.interface_table, type_interface.type_generics, substitution)
+    return callee.list_code_passed_to_generics(self.core_definitions, self.implementations, type_interface.type_generics, substitution)
   }
   var clause_state = empty_collector_state()
-  if self.interface_table.program.find_type_clauses(definition) is Some(type_clauses) {
+  if self.core_definitions.find_type_clauses(definition) is Some(type_clauses) {
     for requirement in type_clauses.invariants {
       self.visit_expression_facts(substitution, requirement.value, mut clause_state)
     }
@@ -608,7 +620,7 @@ fn FactLookup.collect_instance_dependencies(
   var next_enclosing = enclosing.copy()
   mut next_enclosing.push(definition)
   for field_type in types.list_field_types(type_interface.shape, runtime_only: false) {
-    let substituted = callee.substitute_type(self.interface_table, substitution, field_type)
+    let substituted = callee.substitute_type(self.type_facts, substitution, field_type)
     let parts = list_declared_parts(substituted)
     for part in own parts {
       mut dependencies.append(self.collect_instance_dependencies(next_enclosing, type_value: part, entered: mut entered))
@@ -618,33 +630,35 @@ fn FactLookup.collect_instance_dependencies(
 }
 
 internal fn collect_facts(
-  interface_table: interface.Analysis,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  implementations: operations.Index,
   definition: identity.DefinitionId,
 ) -> NodeFacts
   uses Panic, RunForever
 {
-  let lookup = FactLookup(interface_table)
+  let lookup = FactLookup(core_definitions, type_facts, implementations)
   let instance = types.Substitution.default()
   var code_state = empty_collector_state()
   var raw_type_uses: List[TypeUse] = []
   let source = definition
-  if interface_table.program.find_body_part(source) is Some(body_part) {
+  if core_definitions.find_body_part(source) is Some(body_part) {
     let sites, type_uses = collect_body_sites(body_part)
     lookup.visit_code_sites(instance, sites, mut code_state)
     raw_type_uses = own type_uses
   }
   var contract_state = empty_collector_state()
-  if interface_table.program.find_function_contract(source) is Some(contract) {
+  if core_definitions.find_function_contract(source) is Some(contract) {
     lookup.visit_function_contract_facts(instance, contract, mut contract_state)
     mut raw_type_uses.append(list_function_contract_type_uses(contract))
   }
-  for signature_type in list_signature_types(interface_table, definition) {
+  for signature_type in list_signature_types(core_definitions, definition) {
     mut raw_type_uses.push(TypeUse(type_value: own signature_type, origin: None))
   }
   var seen_types: Set[types.Type] = Set.with_capacity(raw_type_uses.length())
   var ordered_types: List[TypeUse] = []
   for raw_use in raw_type_uses {
-    note_type_use(interface_table, instance, raw_use.origin, raw_use.type_value, mut seen_types, mut ordered_types)
+    note_type_use(type_facts, instance, raw_use.origin, raw_use.type_value, mut seen_types, mut ordered_types)
   }
   var inherited_dependencies: List[Dependency] = []
   var inherited_laws: List[AssumedLaws] = []
@@ -659,7 +673,7 @@ internal fn collect_facts(
   )
   var invariant_state = empty_collector_state()
   var potential_state = empty_collector_state()
-  if interface_table.program.find_type_clauses(definition) is Some(type_clauses) {
+  if core_definitions.find_type_clauses(definition) is Some(type_clauses) {
     for requirement in type_clauses.invariants {
       lookup.visit_expression_facts(types.Substitution.default(), requirement.value, mut invariant_state)
     }
@@ -667,13 +681,13 @@ internal fn collect_facts(
       lookup.visit_expression_facts(types.Substitution.default(), potential_expr, mut potential_state)
     }
   }
-  let operation = operation_subject(interface_table, definition)
+  let operation = operation_subject(core_definitions, definition)
   var law_state = match operation {
     Some(subject) => lookup.collect_proven_laws(subject)
     None => empty_collector_state()
   }
   let own_law_proofs = match operation {
-    Some(_) => operations.list_law_proofs(interface_table.program, definition).map(fn(matched) { matched.definition_id })
+    Some(_) => operations.list_law_proofs(core_definitions, definition).map(fn(matched) { matched.definition_id })
     None => []
   }
   let proven = if operation is Some(_) { Some(definition) } else { None }
@@ -687,15 +701,15 @@ internal fn collect_facts(
   mut contract_targets.append(own invariant_state.contract_targets)
   mut contract_targets.append(own potential_state.contract_targets)
   mut contract_targets.append(own law_state.contract_targets)
-  append_signature_bound_targets(interface_table, definition, targets: mut contract_targets)
-  let package = interface_table.program.locate_package(definition)
+  append_signature_bound_targets(core_definitions, definition, targets: mut contract_targets)
+  let package = core_definitions.locate_package(definition)
   var instance_uses: List[InstanceUse] = []
   var used_package_types: List[identity.DefinitionId] = []
   for used in ordered_types {
     mut contract_targets.append(type_properties.list_named_definitions(used.type_value))
     if used.type_value is Declared(definition: head, ..) | VariantUnion(definition: head, ..)
-      && interface_table.program.locate_package(head) == package
-      && has_fields(interface_table, type_definition: head)
+      && core_definitions.locate_package(head) == package
+      && has_fields(core_definitions, type_definition: head)
     {
       mut used_package_types.push(head)
     }

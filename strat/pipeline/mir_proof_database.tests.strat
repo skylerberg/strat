@@ -4,13 +4,13 @@ use core.program
 use core.types
 use database
 use mir.mir
+use operations
 use packages.manifest
 use packages.project
 use prover
 use prover.core as prover_core
 use prover.ir
 use prover.solver
-use specialization.interface
 use standard.binary
 use standard_library.libc
 use standard_library.well_known
@@ -19,16 +19,17 @@ use support.language
 use support.path
 use support.testing
 use type_checker.infer
+use type_properties
 
 type MirCheckResult(
-  frontend: FrontendOutput,
+  frontend: InferenceOutcome.Checked,
   frontend_stats: DatabaseStats,
   session: DatabaseSession,
   lowered: Lowered,
 )
 
 type FullDatabaseCheckResult(
-  frontend: FrontendOutput,
+  frontend: InferenceOutcome.Checked,
   mir_table: mir.MirTable,
   proof_graph: ProofGraph,
   frontend_stats: DatabaseStats,
@@ -45,7 +46,7 @@ fn run_mir_database_check(
 ) -> MirCheckResult
   uses Panic, RunForever
 {
-  var frontend, frontend_stats, session, unchecked_definitions = match check_frontend(
+  var frontend_stats, session, unchecked_definitions, frontend = match run_frontend(
     all_packages,
     [path.Package(parts: [target.copy()])],
     mut store,
@@ -53,7 +54,7 @@ fn run_mir_database_check(
     report_progress: fn(_) {},
     additional_roots: list_prover_roots(),
   ) {
-    Checked(output, stats, session, unchecked_definitions) => (own output, stats, own session, own unchecked_definitions)
+    Checked as output => (output.stats, output.prepared.session.copy(), output.unchecked_definitions.copy(), own output)
     Failed(errors) => {
       let details: List[String] = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
       Panic.crash("unexpected frontend failure: ${details.join("; ")}")
@@ -61,8 +62,8 @@ fn run_mir_database_check(
     StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
   }
   let lowered = match lower_and_check(
-    mut frontend.interface_table,
-    mut frontend.file_table.sources, frontend.diagnostics.is_empty(),
+    mut frontend.stages.definitions, mut frontend.stages.type_facts, mut frontend.stages.implementations,
+    mut frontend.prepared.file_table.sources, frontend.reported.is_empty(),
     libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
     own unchecked_definitions,
     mut store,
@@ -95,21 +96,21 @@ fn prove_in_database(
   uses Environment, Handles, Panic, Processes, RunForever, Tasks
 {
   var frontend = own checked.frontend
-  var reported = frontend.diagnostics.copy()
+  var reported = frontend.reported.copy()
   mut reported.append_items(checked.lowered.diagnostics)
   var mir_table = own checked.lowered.mir_table
   var evaluations = own checked.lowered.evaluations
   let solver_instance = solver.create(worker_count: Environment.platform().processor_count)
   let proof_outcome = provide solver_instance {
     prove(
-      mut frontend.interface_table,
-      mut frontend.file_table.sources,
+      mut frontend.stages.definitions, mut frontend.stages.type_facts, mut frontend.stages.implementations,
+      mut frontend.prepared.file_table.sources,
       mut mir_table,
       own checked.lowered.ownership_facts,
       mut evaluations,
       mut store,
       checked.session,
-      frontend.checked,
+      frontend.prepared.checked,
       needs_reliance,
       includes: fn(_, _) { true },
       report_progress: fn(_) {},
@@ -162,11 +163,11 @@ fn encode_core_snapshot(
   encoded_by_name
 }
 
-fn find_definition_by_path(frontend: FrontendOutput, shown: String) -> identity.DefinitionId
+fn find_definition_by_path(frontend: InferenceOutcome.Checked, shown: String) -> identity.DefinitionId
   uses Panic
 {
   for definition_id in frontend.list_definitions() {
-    if frontend.declaration_table.show(definition_id) == shown {
+    if frontend.prepared.declaration_table.show(definition_id) == shown {
       return definition_id
     }
   }
@@ -181,7 +182,7 @@ fn snapshot_app_core(app_source: String) -> Map[String, List[UInt8]]
     target: "app",
   )
   encode_core_snapshot(
-    checked.frontend.interface_table.program,
+    checked.frontend.stages.definitions,
     checked.lowered.ownership_facts,
     checked.frontend.list_definitions(),
   )
@@ -329,7 +330,7 @@ test "a warm check defers lowering and preserves core and ownership facts"
   let database_context = make_database_context("/workspace/mir-warm")
 
   let first = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
-  let checked_count = first.frontend.checked.length()
+  let checked_count = first.frontend.prepared.checked.length()
   assert checked_count == 2
   assert first.frontend_stats.bodies_loaded == 0
   assert first.frontend_stats.bodies_computed == checked_count
@@ -346,9 +347,9 @@ test "a warm check defers lowering and preserves core and ownership facts"
   assert second.frontend_stats.bodies_computed == 0
   testing.expect_no_diagnostics(list_package_diagnostics(second.lowered.diagnostics, package: "app"))
   let swap_id_second = find_definition_by_path(second.frontend, shown: "app.swap_elements")
-  assert !second.frontend.resolutions.contains(swap_id_second)
+  assert !second.frontend.stages.resolutions.contains(swap_id_second)
   assert second.lowered.mir_table.find_body_part(swap_id_second) is None
-  assert second.frontend.interface_table.program.find_body_part(swap_id_second) is None
+  assert second.frontend.stages.definitions.find_body_part(swap_id_second) is None
   assert second.lowered.ownership_facts.get(swap_id_second) is None
 
   let ids = [swap_id_first, find_definition_by_path(first.frontend, shown: "app.exchange")]
@@ -364,13 +365,14 @@ test "a warm check defers lowering and preserves core and ownership facts"
   ).expect("load core on demand")
   assert generated.is_empty()
   for id in ids {
-    let expected = binary.encode(first.frontend.interface_table.program.definitions[id])
+    let expected = binary.encode(first.frontend.stages.definitions.definitions[id])
     let actual = binary.encode(restored.definitions[id])
     if actual != expected { Panic.crash("Stored Core entry differs for ${id}") }
   }
-  var analysis = interface.analyze(own restored)
+  var core_definitions = own restored
+  let implementations = operations.build(core_definitions)
   lower_stored_bodies(
-    mut store, second.session, ids, mut analysis, mut second.lowered.mir_table,
+    mut store, second.session, ids, mut core_definitions, implementations, mut second.lowered.mir_table,
   ).expect("lower stored bodies")
   assert second.lowered.mir_table.find_body_graph(swap_id_second) is Some(_)
   let second_pairs: List[core.DisjointPair] = match second.lowered.ownership_facts.get(swap_id_second) {
@@ -461,7 +463,7 @@ test "body formatting edit with unchanged core preserves stored proof without re
     make_source_package("app", text: source_v1),
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
-  let checked_count = first.frontend.checked.length()
+  let checked_count = first.frontend.prepared.checked.length()
   assert checked_count == 2
   testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
   assert first.frontend_stats.bodies_loaded == 0
@@ -534,7 +536,7 @@ test "body edit changing core re-proves only the edited function while callers s
     make_source_package("app", text: source_v1),
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
-  let checked_count = first.frontend.checked.length()
+  let checked_count = first.frontend.prepared.checked.length()
   assert checked_count == 3
   testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
   assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
@@ -605,7 +607,7 @@ test "contract edit invalidates caller proof and reports postcondition failure"
     make_source_package("app", text: source_v1),
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
-  let checked_count = first.frontend.checked.length()
+  let checked_count = first.frontend.prepared.checked.length()
   assert checked_count == 3
   testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
   assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
@@ -1012,7 +1014,7 @@ test "Core projects the receiver and named parameters of a method in declaration
     target: "app",
   )
   let method = find_definition_by_path(checked.frontend, shown: "app.Counter.add")
-  let definition = checked.frontend.interface_table.program.read_definition(method)
+  let definition = checked.frontend.stages.definitions.read_definition(method)
   let FunctionInterface(signature, ..) = definition.signature else { Panic.crash("expected a function") }
   var names = signature.parameters.map(fn(parameter) { parameter.name.copy() })
   if signature.receiver is Some(_) {
@@ -1035,7 +1037,7 @@ test "a static method retains its owner in Core without a receiver"
   let counter = find_definition_by_path(checked.frontend, shown: "app.Counter")
   let method = find_definition_by_path(checked.frontend, shown: "app.Counter.zero")
   let FunctionInterface(signature, static_owner: Some(Declared(definition, ..)), ..) =
-    checked.frontend.interface_table.program.read_definition(method).signature else { Panic.crash("expected a static method") }
+    checked.frontend.stages.definitions.read_definition(method).signature else { Panic.crash("expected a static method") }
   if definition != counter {
     Panic.crash("expected owner ${counter}, got ${definition}")
   }
@@ -1059,7 +1061,7 @@ test "serialized tests retain their providers in dependency order" uses Panic, R
   let outer = find_definition_by_path(checked.frontend, shown: "app.test provide app.Outer")
   let inner = find_definition_by_path(checked.frontend, shown: "app.test provide app.Inner")
   let test_id = find_definition_by_path(checked.frontend, shown: "app.test \"nested\"")
-  let definition = checked.frontend.interface_table.program.read_definition(test_id)
+  let definition = checked.frontend.stages.definitions.read_definition(test_id)
   let restored = binary.decode[core.Definition](binary.encode(definition)).expect("decode test")
   let TestInterface(providers, ..) = restored.signature else { Panic.crash("Expected a test") }
   if providers != [outer, inner] {
@@ -1087,7 +1089,7 @@ test "serialized Core retains the implementation and contract of a capability me
   )
   let local = find_definition_by_path(checked.frontend, shown: "app.LocalFetch")
   let fetch = find_definition_by_path(checked.frontend, shown: "app.Fetch")
-  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.interface_table.program)).expect("decode Core")
+  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.stages.definitions)).expect("decode Core")
   let CapabilityInterface(capability) = restored.read_definition(fetch).signature else { Panic.crash("Expected Fetch") }
   let method = capability.methods[0].method_definition
   let provider = find_definition_by_path(checked.frontend, shown: "app.impl capability app.Fetch for app.LocalFetch")
@@ -1119,7 +1121,7 @@ test "a serialized result refinement names the resolved variant by index" uses P
     """
   let checked = check_and_lower_target([make_clean_standard_package(), make_source_package("app", text: source)], target: "app")
   let id = find_definition_by_path(checked.frontend, shown: "app.make")
-  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.interface_table.program)).expect("decode Core")
+  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.stages.definitions)).expect("decode Core")
   let FunctionInterface(signature, ..) = restored.read_definition(id).signature else { Panic.crash("Expected a function") }
   if signature.variant_fact != Some(types.VariantFact.ResultVariant(types.VariantIndex(1))) {
     Panic.crash("Expected a result refinement to variant 1")
@@ -1133,9 +1135,8 @@ test "a runtime invariant exposes its predicate signature in serialized Core" us
     """
   let checked = check_and_lower_target([make_clean_standard_package(), make_source_package("app", text: source)], target: "app")
   let id = find_definition_by_path(checked.frontend, shown: "app.Positive")
-  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.interface_table.program)).expect("decode Core")
-  let analysis = interface.analyze(own restored)
-  let signature = analysis.program.read_signature(id)
+  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.stages.definitions)).expect("decode Core")
+  let signature = restored.read_signature(id)
   let Some(receiver) = signature.receiver else { Panic.crash("Expected an invariant receiver") }
   assert receiver.mode is Read
   assert receiver.type == types.make_declared(id, [])
@@ -1159,7 +1160,7 @@ test "serialized Core includes the provider generics in a method signature" uses
     target: "app",
   )
   let method = find_definition_by_path(checked.frontend, shown: "app.impl capability app.Counter for app.Fixed.count")
-  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.interface_table.program)).expect("decode Core")
+  let restored = binary.decode[program.Program.Typed](binary.encode(checked.frontend.stages.definitions)).expect("decode Core")
   let provider = restored.find_declaration(method).expect("Missing method").container().expect("Missing provider")
   let FunctionInterface(signature, ..) = restored.read_definition(method).signature else { Panic.crash("Expected count") }
   let parameters = signature.method_parameters()
@@ -1402,7 +1403,7 @@ test "transitive callee body edit invalidates cost-bounded caller proof"
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   testing.expect_no_diagnostics(list_package_diagnostics(first.reported, package: "app"))
-  let checked_count = first.frontend.checked.length()
+  let checked_count = first.frontend.prepared.checked.length()
   assert first.proof_stats == ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
 
   let packages_v2 = [
@@ -1425,7 +1426,7 @@ fn run_mir_and_proof_with_progress(
 ) -> ProgressLog
   uses Environment, Handles, Panic, Processes, RunForever, Tasks
 {
-  var frontend, session, unchecked_definitions = match check_frontend(
+  var session, unchecked_definitions, frontend = match run_frontend(
     all_packages,
     [path.Package(parts: ["app"])],
     mut store,
@@ -1433,14 +1434,14 @@ fn run_mir_and_proof_with_progress(
     report_progress: fn(_) {},
     additional_roots: list_prover_roots(),
   ) {
-    Checked(output, session, unchecked_definitions, ..) => (own output, own session, own unchecked_definitions)
+    Checked as output => (output.prepared.session.copy(), output.unchecked_definitions.copy(), own output)
     _ => Panic.crash("unexpected frontend failure in progress test")
   }
   var log = ProgressLog.empty()
   provide mut log {
     let lowered = match lower_and_check(
-      mut frontend.interface_table,
-      mut frontend.file_table.sources, frontend.diagnostics.is_empty(),
+      mut frontend.stages.definitions, mut frontend.stages.type_facts, mut frontend.stages.implementations,
+      mut frontend.prepared.file_table.sources, frontend.reported.is_empty(),
       libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
       own unchecked_definitions,
       mut store,
@@ -1455,14 +1456,14 @@ fn run_mir_and_proof_with_progress(
     let solver_instance = solver.create(worker_count: Environment.platform().processor_count)
     let proof_outcome = provide solver_instance {
       prove(
-        mut frontend.interface_table,
-        mut frontend.file_table.sources,
+        mut frontend.stages.definitions, mut frontend.stages.type_facts, mut frontend.stages.implementations,
+        mut frontend.prepared.file_table.sources,
         mut mir_table,
         own lowered.ownership_facts,
         mut evaluations,
         mut store,
         session,
-        frontend.checked,
+        frontend.prepared.checked,
         needs_reliance: false,
         includes: fn(_, _) { true },
         report_progress: fn(progress) { RecordedProgress.record(progress) },
@@ -1625,7 +1626,7 @@ test "MIR and proof database passes report each read and write of the code datab
 }
 
 type MirProgressCheckResult(
-  frontend: FrontendOutput,
+  frontend: InferenceOutcome.Checked,
   frontend_stats: DatabaseStats,
   lowered: Lowered,
   log: ProgressLog,
@@ -1640,7 +1641,7 @@ fn run_frontend_and_mir_with_progress(
 {
   var log = ProgressLog.empty()
   let (frontend, frontend_stats, lowered) = provide mut log {
-    var frontend, frontend_stats, session, unchecked_definitions = match check_frontend(
+    var frontend_stats, session, unchecked_definitions, frontend = match run_frontend(
       all_packages,
       [path.Package(parts: ["app"])],
       mut store,
@@ -1648,7 +1649,7 @@ fn run_frontend_and_mir_with_progress(
       report_progress: fn(progress) { RecordedProgress.record(progress) },
       additional_roots: list_prover_roots(),
     ) {
-      Checked(output, stats, session, unchecked_definitions) => (own output, stats, own session, own unchecked_definitions)
+      Checked as output => (output.stats, output.prepared.session.copy(), output.unchecked_definitions.copy(), own output)
       Failed(errors) => {
         let details: List[String] = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
         Panic.crash("unexpected frontend failure: ${details.join("; ")}")
@@ -1656,8 +1657,8 @@ fn run_frontend_and_mir_with_progress(
       StoreError(error) => Panic.crash("unexpected frontend store error: ${error}")
     }
     let lowered = match lower_and_check(
-      mut frontend.interface_table,
-      mut frontend.file_table.sources, frontend.diagnostics.is_empty(),
+      mut frontend.stages.definitions, mut frontend.stages.type_facts, mut frontend.stages.implementations,
+      mut frontend.prepared.file_table.sources, frontend.reported.is_empty(),
       libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
       own unchecked_definitions,
       mut store,
@@ -1716,7 +1717,7 @@ test "body edit only infers and usage checks the edited definition while clean p
   assert cold.frontend_stats.bodies_computed == 3
   assert find_last_step(cold.log, activity: "checking bodies")
     == Some(RecordedStep(activity: "checking bodies", completed: 3, total: 3, stored: Some(0)))
-  testing.expect_no_diagnostics(list_package_diagnostics(cold.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(cold.frontend.reported, package: "app"))
   testing.expect_no_diagnostics(list_package_diagnostics(cold.lowered.diagnostics, package: "app"))
 
   let warm = run_frontend_and_mir_with_progress(mut store, packages_v1, database_context: database_context)
@@ -1724,7 +1725,7 @@ test "body edit only infers and usage checks the edited definition while clean p
   assert warm.frontend_stats.bodies_computed == 0
   assert find_last_step(warm.log, activity: "checking bodies")
     == Some(RecordedStep(activity: "checking bodies", completed: 0, total: 0, stored: Some(3)))
-  testing.expect_no_diagnostics(list_package_diagnostics(warm.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(warm.frontend.reported, package: "app"))
   testing.expect_no_diagnostics(list_package_diagnostics(warm.lowered.diagnostics, package: "app"))
 
   let packages_v2 = [
@@ -1736,7 +1737,7 @@ test "body edit only infers and usage checks the edited definition while clean p
   assert partial.frontend_stats.bodies_computed == 1
   assert find_last_step(partial.log, activity: "checking bodies")
     == Some(RecordedStep(activity: "checking bodies", completed: 1, total: 1, stored: Some(2)))
-  testing.expect_no_diagnostics(list_package_diagnostics(partial.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(partial.frontend.reported, package: "app"))
   testing.expect_no_diagnostics(list_package_diagnostics(partial.lowered.diagnostics, package: "app"))
   let _ = own store.close()
 }
@@ -1761,8 +1762,8 @@ test "adding a public function preserves the importing function's interface and 
     Panic.crash("expected one interface, got ${stats.interface_computed}")
   }
   let inferred = result.frontend.list_definitions().filter_map(fn(id) {
-    if result.frontend.inferences.find_checked(id) is Some(_) {
-      Some(result.frontend.declaration_table.show(id))
+    if result.frontend.stages.inferences.find_checked(id) is Some(_) {
+      Some(result.frontend.prepared.declaration_table.show(id))
     } else {
       None
     }
@@ -1827,7 +1828,7 @@ test "a changed edge closes a cycle through an edited peer with unchanged instan
     target: "app",
     database_context: database_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(initial.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(initial.frontend.reported, package: "app"))
   let second = run_mir_database_check(
     mut store,
     [make_clean_standard_package(), make_source_package("app", text: edited)],
@@ -1875,7 +1876,7 @@ test "restoring a call after an ownership error checks it against the peer store
     target: "app",
     database_context: database_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(initial.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(initial.frontend.reported, package: "app"))
   let partial = run_mir_database_check(
     mut store,
     [make_clean_standard_package(), make_source_package("app", text: broken)],
@@ -1951,7 +1952,7 @@ test "incremental check detects growing generic instantiation cycle through stor
   ]
   let first = run_mir_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   assert first.frontend_stats.bodies_computed == 3
-  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.reported, package: "app"))
 
   let packages_v2 = [
     make_clean_standard_package(),
@@ -2014,7 +2015,7 @@ test "an edit that closes an instantiation cycle reports the growing call of the
     target: "app",
     database_context: database_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.reported, package: "app"))
 
   let second = run_mir_database_check(
     mut store,
@@ -2050,17 +2051,17 @@ test "a check after a complete check of an unchanged package loads no interface 
   let packages = [make_clean_standard_package(), make_source_package("app", text: app_source)]
   let database_context = make_database_context("/workspace/unchanged-after-complete-check")
   let first = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
-  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(first.frontend.reported, package: "app"))
 
   let second = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
   assert second.frontend_stats.bodies_computed == 0
   let loaded_ids = second.frontend.list_definitions().filter(fn(definition_id) {
-    second.frontend.interface_table.program.find_interface(definition_id) is Some(_)
+    second.frontend.stages.definitions.find_interface(definition_id) is Some(_)
   })
   testing.expect_strings(
     "the definitions whose interfaces the check loaded",
     expected: [],
-    actual: loaded_ids.map(fn(definition_id) { second.frontend.declaration_table.show(definition_id) }),
+    actual: loaded_ids.map(fn(definition_id) { second.frontend.prepared.declaration_table.show(definition_id) }),
   )
   let _ = own store.close()
 }
@@ -2104,8 +2105,8 @@ test "lower_and_check skips non-target dependency MIR while prove loads only rea
   )
   var used_id_option: Option[identity.DefinitionId] = None
   var unused_id_option: Option[identity.DefinitionId] = None
-  for definition_id in mir_result.frontend.file_table.sources.list_ids() {
-    let shown = mir_result.frontend.declaration_table.show(definition_id)
+  for definition_id in mir_result.frontend.prepared.file_table.sources.list_ids() {
+    let shown = mir_result.frontend.prepared.declaration_table.show(definition_id)
     if shown == "standard.used_helper" {
       used_id_option = Some(definition_id)
     } else if shown == "standard.unused_helper" {
@@ -2116,8 +2117,8 @@ test "lower_and_check skips non-target dependency MIR while prove loads only rea
   let Some(unused_id) = unused_id_option else { Panic.crash("standard.unused_helper not found") }
   assert mir_result.lowered.mir_table.find_body_part(used_id) is None
   assert mir_result.lowered.mir_table.find_body_part(unused_id) is None
-  assert mir_result.frontend.interface_table.program.find_body_part(used_id) is None
-  assert mir_result.frontend.interface_table.program.find_body_part(unused_id) is None
+  assert mir_result.frontend.stages.definitions.find_body_part(used_id) is None
+  assert mir_result.frontend.stages.definitions.find_body_part(unused_id) is None
 
   let full = run_full_database_check(
     mut store,
@@ -2190,8 +2191,8 @@ test "proving follows newly reachable transitive dependencies"
   )
   testing.expect_no_diagnostics(list_package_diagnostics(full.reported, package: "app"))
   var unused_id_option: Option[identity.DefinitionId] = None
-  for definition_id in full.frontend.file_table.sources.list_ids() {
-    if full.frontend.declaration_table.show(definition_id) == "standard.unused_helper" {
+  for definition_id in full.frontend.prepared.file_table.sources.list_ids() {
+    if full.frontend.prepared.declaration_table.show(definition_id) == "standard.unused_helper" {
       unused_id_option = Some(definition_id)
     }
   }
@@ -2439,11 +2440,11 @@ test "closure-scoped declaration loading skips unused modules of a prebuilt stan
     target: "app",
     database_context: consumer_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(first_frontend.output.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(first_frontend.output.reported, package: "app"))
   let unused_module = path.make_standard_module(["unused_mod"])
   let used_module = path.make_standard_module(["used_mod"])
-  assert first_frontend.output.declaration_table.list_module_definitions(unused_module).is_empty()
-  assert !first_frontend.output.declaration_table.list_module_definitions(used_module).is_empty()
+  assert first_frontend.output.prepared.declaration_table.list_module_definitions(unused_module).is_empty()
+  assert !first_frontend.output.prepared.declaration_table.list_module_definitions(used_module).is_empty()
 
   let first_proved = run_full_database_check(
     mut consumer_store,
@@ -2499,7 +2500,7 @@ test "prepare_proof skips graph MIR and unrelated dependency core bodies and pos
     target: "standard",
     database_context: seed_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(seeded.frontend.diagnostics, package: "standard"))
+  testing.expect_no_diagnostics(list_package_diagnostics(seeded.frontend.reported, package: "standard"))
 
   let app_source = """
     use standard
@@ -2522,11 +2523,11 @@ test "prepare_proof skips graph MIR and unrelated dependency core bodies and pos
     target: "app",
     database_context: app_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(lowered_target.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(lowered_target.frontend.reported, package: "app"))
   let definition_ids = lowered_target.frontend.list_definitions()
   let prepared = match prepare_proof(
-    own lowered_target.frontend.interface_table,
-    own lowered_target.frontend.file_table.sources,
+    own lowered_target.frontend.stages.definitions, own lowered_target.frontend.stages.type_facts, own lowered_target.frontend.stages.implementations,
+    own lowered_target.frontend.prepared.file_table.sources,
     own lowered_target.lowered.mir_table,
     own lowered_target.lowered.ownership_facts,
     own lowered_target.lowered.evaluations,
@@ -2542,7 +2543,7 @@ test "prepare_proof skips graph MIR and unrelated dependency core bodies and pos
   var emit_id_option: Option[identity.DefinitionId] = None
   var unused_id_option: Option[identity.DefinitionId] = None
   for definition_id in prepared.file_table.list_ids() {
-    let shown = prepared.interface_table.program.show(definition_id)
+    let shown = prepared.core_definitions.show(definition_id)
     if shown == "standard.Counter.read" {
       read_id_option = Some(definition_id)
     } else if shown == "standard.Logger.emit" {
@@ -2554,11 +2555,11 @@ test "prepare_proof skips graph MIR and unrelated dependency core bodies and pos
   let Some(read_id) = read_id_option else { Panic.crash("standard.Counter.read not found") }
   let Some(emit_id) = emit_id_option else { Panic.crash("standard.Logger.emit not found") }
   let Some(unused_id) = unused_id_option else { Panic.crash("standard.Counter.unused_method not found") }
-  assert prepared.interface_table.program.find_contract_part(read_id) is Some(_)
-  assert prepared.interface_table.program.find_contract_part(emit_id) is Some(_)
+  assert prepared.core_definitions.find_contract_part(read_id) is Some(_)
+  assert prepared.core_definitions.find_contract_part(emit_id) is Some(_)
   assert prepared.mir_table.find_body_part(read_id) is None
-  assert prepared.interface_table.program.find_body_part(unused_id) is None
-  assert prepared.interface_table.program.find_contract_part(unused_id) is None
+  assert prepared.core_definitions.find_body_part(unused_id) is None
+  assert prepared.core_definitions.find_contract_part(unused_id) is None
   assert prepared.file_table.find_positions(unused_id) is None
 
   let _ = own store.close()
@@ -2592,7 +2593,7 @@ test "prepare_proof skips unrelated methods of reached types"
     target: "standard",
     database_context: seed_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(seeded.frontend.diagnostics, package: "standard"))
+  testing.expect_no_diagnostics(list_package_diagnostics(seeded.frontend.reported, package: "standard"))
 
   let app_source = """
     use standard
@@ -2611,11 +2612,11 @@ test "prepare_proof skips unrelated methods of reached types"
     target: "app",
     database_context: app_context,
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(lowered_target.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(lowered_target.frontend.reported, package: "app"))
   let definition_ids = lowered_target.frontend.list_definitions()
   let prepared = match prepare_proof(
-    own lowered_target.frontend.interface_table,
-    own lowered_target.frontend.file_table.sources,
+    own lowered_target.frontend.stages.definitions, own lowered_target.frontend.stages.type_facts, own lowered_target.frontend.stages.implementations,
+    own lowered_target.frontend.prepared.file_table.sources,
     own lowered_target.lowered.mir_table,
     own lowered_target.lowered.ownership_facts,
     own lowered_target.lowered.evaluations,
@@ -2630,7 +2631,7 @@ test "prepare_proof skips unrelated methods of reached types"
   var read_id_option: Option[identity.DefinitionId] = None
   var tag_method: Option[identity.DefinitionId] = None
   for definition_id in prepared.file_table.list_ids() {
-    let shown = prepared.interface_table.program.show(definition_id)
+    let shown = prepared.core_definitions.show(definition_id)
     if shown == "standard.Counter.read" {
       read_id_option = Some(definition_id)
     } else if shown == "standard.Counter.tag" {
@@ -2638,9 +2639,9 @@ test "prepare_proof skips unrelated methods of reached types"
     }
   }
   let Some(read_id) = read_id_option else { Panic.crash("standard.Counter.read not found") }
-  assert prepared.interface_table.program.find_contract_part(read_id) is Some(_)
+  assert prepared.core_definitions.find_contract_part(read_id) is Some(_)
   if tag_method is Some(tag_id) {
-    assert prepared.interface_table.program.find_contract_part(tag_id) is None
+    assert prepared.core_definitions.find_contract_part(tag_id) is None
   }
 
   let _ = own store.close()
@@ -3531,7 +3532,7 @@ fn prepare_app_proof(app_source: String) -> PreparedProof
   )
 }
 
-fn list_app_comparisons(analysis: ProofAnalysis, full_name: String) -> List[prover_core.ComparisonQuery]
+fn list_app_comparisons(analysis: prover.Session, full_name: String) -> List[prover_core.ComparisonQuery]
   uses Panic, RunForever
 {
   for definition_id in analysis.definition_ids() {
@@ -3806,7 +3807,7 @@ test "a different target architecture cannot reuse a stored evaluation"
   testing.expect_strings(
     "evaluations reused across architectures",
     expected: [],
-    actual: other.list_definitions().map(fn(id) { checked.frontend.declaration_table.show(id) }),
+    actual: other.list_definitions().map(fn(id) { checked.frontend.prepared.declaration_table.show(id) }),
   )
   let _ = own store.close()
 }
@@ -3854,7 +3855,7 @@ test "an evaluated constant reuses its Core after its callee body changes" uses 
   let edited = make_multi_file_package("app", [own constant, own flag with (text: "fn flag() -> Bool { false }\n")])
   let checked = run_mir_database_check(mut store, [make_clean_standard_package(), own edited], target: "app", database_context: context)
   let owner = find_definition_by_path(checked.frontend, shown: "app.selected")
-  if checked.frontend.file_table.find_definition(owner) is Some(_) {
+  if checked.frontend.prepared.file_table.find_definition(owner) is Some(_) {
     Panic.crash("expected stored Core for selected, got syntax")
   }
   if !(checked.lowered.evaluations.outcomes.get(prover.Evaluation.ConstantValue(owner)) is Some(Evaluated(Bool(false)))) {
@@ -3908,11 +3909,11 @@ test "the database restores the target of a function constant"
   let owner = find_definition_by_path(checked.frontend, shown: "app.predicate")
   var restored = Evaluations.empty(checked.lowered.evaluations.system)
   let _ = mut restored.load(mut store, checked.session, [owner]).expect("load evaluations")
-  let constants = own restored.into_constants(checked.frontend.interface_table.program)
+  let constants = own restored.into_constants(checked.frontend.stages.definitions)
   var restored_functions: List[String] = []
   for constant, outcome in constants {
     if constant == owner && outcome is Evaluated(Function(definition, ..)) {
-      mut restored_functions.push(checked.frontend.declaration_table.show(definition))
+      mut restored_functions.push(checked.frontend.prepared.declaration_table.show(definition))
     }
   }
   testing.expect_strings("function target", expected: ["app.identity"], actual: restored_functions)
@@ -3942,7 +3943,7 @@ test "checking a computed pattern leaves the integer interface unchanged"
   )
   testing.expect_no_diagnostics(checked.lowered.diagnostics.map(fn(item) { item.diagnostic.copy() }))
   let upper = find_definition_by_path(checked.frontend, shown: "app.upper")
-  let outcome = checked.frontend.interface_table.program.find_constant_value(upper)
+  let outcome = checked.frontend.stages.definitions.find_constant_value(upper)
   testing.expect_strings("integer interface", expected: ["call"], actual: match outcome {
     InvalidCount(ComputedByCall) => ["call"]
     InvalidCount(_) => ["invalid"]
@@ -4021,7 +4022,7 @@ test "an inferred call result contributes its type to the caller's dependencies"
   ], target: "app", database_context: make_database_context("/workspace/inferred-result"))
   let token = find_definition_by_path(checked.frontend, shown: "app.Token")
   let discard = find_definition_by_path(checked.frontend, shown: "app.discard")
-  let references, _ = body_dependencies(checked.frontend.interface_table.program.read_definition(discard))
+  let references, _ = body_dependencies(checked.frontend.stages.definitions.read_definition(discard))
   if !references.contains(token) {
     Panic.crash("expected discard to reference ${token} through the result of produce")
   }
@@ -4048,7 +4049,7 @@ test "a callback postcondition contributes its callee to the enclosing function'
   ], target: "app", database_context: make_database_context("/workspace/callback-postcondition"))
   let valid = find_definition_by_path(checked.frontend, shown: "app.valid")
   let apply = find_definition_by_path(checked.frontend, shown: "app.apply")
-  let references, _ = body_dependencies(checked.frontend.interface_table.program.read_definition(apply))
+  let references, _ = body_dependencies(checked.frontend.stages.definitions.read_definition(apply))
   if !references.contains(valid) {
     Panic.crash("expected apply to depend on valid through its callback postcondition")
   }
