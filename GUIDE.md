@@ -958,7 +958,7 @@ A loop terminates when its measure strictly decreases on each iteration:
 | Loop | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
-| `for` loop over a finite `core.Cursor` | `remaining()` |
+| `for` loop over a `Range`, `List`, `Array`, or standard collection | implicit |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
 | Loop with `decreases m, n` | Non-negative integers or inductive values `m, n`, compared lexicographically |
 | Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
@@ -1356,8 +1356,7 @@ test "custom and narrowing capability" {
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
   `String`, `ExitCode`, core bounds such as `Equal` and `Ordered`, and
   standard capabilities are in scope everywhere and cannot be redefined.
-  Other bounds (`core.Index`, `core.Iterable`,
-  `core.Cursor`, `list.FromElements`, `text.FromTemplate`, and
+  Other bounds (`text.FromTemplate`, `binary.Encodable`, and
   the rest), `core.Range`, and `files.Path` are written with their module.
 
 #### Visibility
@@ -1441,7 +1440,7 @@ panic out of bounds in code that declares `uses Panic`; `get` returns `Option`.
 | `for index, item in items.enumerate()` | Index and view (tuple type) |
 | `for item in items.reversed()` | Reverse order |
 
-`core.Iterable` types (`List`, `Array`, ranges, `Map`) provide `map`, `filter`,
+`List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`, `any`, and `all`.
 `filter_map`, `flat_map`, and `fold`. A callback passed to `map`/`filter` knows
 only that its argument is an element of the collection (unless caller
 `requires` bounds every element).
@@ -1676,7 +1675,7 @@ For an operation specific to a program, pass a function to the generic code.
 A sum type can group several concrete types in a collection. Define a method
 on the sum and use `match` to select the behavior of each variant.
 
-### Standard bounds, operators, and output parameters
+### Standard bounds and operators
 
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
@@ -1688,7 +1687,6 @@ on the sum and use `match` to select the behavior of each variant.
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Inferred from runtime fields or supplied by explicit methods |
 | `Display` | String interpolation | `fn display(self, output: mut String)` |
 | `From[Source]` | `Type.from(v)` | Conversion from `Source` |
-| `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` | [Named methods](#11-advanced-features) |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary `-`) are built-in operations on built-in numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`, `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`). User-defined types provide explicit methods such as `add` or `subtract`.
 
@@ -1734,11 +1732,6 @@ invariant can inspect the variant with `is` or bind its fields with
 `match self`. An invariant that passes the unchecked value to another
 function, calls a `proof fn`, or quantifies over a type requires an explicit
 decoder.
-
-An output parameter describes a type or capability set determined by the
-operation. A bound can constrain it directly (`core.Cursor[Int64]`), bind it
-for use elsewhere in the signature (`core.Cursor[out Element, out Uses]`),
-or ignore it (`text.Parse[_]`).
 
 ```strat
 use standard.json
@@ -2319,111 +2312,6 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 
 ## 11. Advanced Features
 
-### Cursors
-
-A *cursor* yields one value at a time. Define `next(mut self) -> Option[Element]`
-to produce an element or signal the end with `None`. The `Uses` output of
-`core.Cursor` records the capabilities of `next`. The `Exhaust` output records
-the additional capabilities needed to consume the cursor to the end.
-
-A finite cursor supplies `proof fn remaining(self) -> Integer`. Its result
-is nonnegative and decreases whenever `next` returns `Some`. Without this
-termination measure, consuming the cursor requires `RunForever`.
-A cursor adapter can make its progress guarantee conditional. Each
-`unless RunForever in E` on a postcondition of `next` contributes `E` to the
-adapter's `Exhaust`.
-
-- Methods such as `to_list`, `count`, `last`, `fold`, `find`, `any`, and `all`
-  use both `Uses` and `Exhaust`.
-- The `take` adapter bounds the number of elements. The adapters `skip`,
-  `step_by`, `enumerate`, and `peekable` preserve `Exhaust`. The `zip` adapter
-  uses its first cursor's `Exhaust` and `chain` combines both cursors' sets.
-- `core.IntoCursor` (`items.cursor()`) yields an owning finite cursor used by
-  `for item in own items`.
-
-```strat
-type Countdown(left: UInt64)
-
-proof fn Countdown.remaining(self) -> Integer
-  ensures result >= 0
-  ensures result == self.left
-{
-  self.left
-}
-
-fn Countdown.next(mut self) -> Option[UInt64]
-  ensures (result is Some(_)) ==> self.left < old(self.left)
-{
-  if self.left == 0 {
-    return None
-  }
-  self.left -= 1
-  Some(self.left)
-}
-
-test "cursors" {
-  assert Countdown(left: 5).take(2).to_list() == [4, 3]
-  assert Countdown(left: 5).skip(3).to_list() == [1, 0]
-  assert Countdown(left: 4).count() == 4
-}
-```
-
-### Indexing and looping over custom types
-
-| Syntax | Bound | Key methods |
-|---|---|---|
-| `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) -> view Element` |
-| `for x in mut xs` | `core.IterableMut` | `element_mut(mut self, position: UInt64) -> mut Element` |
-| `for x in own xs` | `core.IntoCursor` | `cursor(own self)` |
-| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) -> view Output`, `at_mut(mut self, key) -> mut Output` |
-| `xs[k] = v` | `core.IndexAssign` | `accepts_key(self, key)`, `assign(mut self, key: own Key, value: own Output)` |
-
-`core.Iterable` provides `map`, `filter_map`, and `fold`. Both
-`contains_key` and `count` need `ensures` so `at` and `element` can prove
-bounds. A `Bool` is `Plain`, so `at` and `element` return `Bool`, which is
-`view Bool`.
-
-```strat
-type Board(cells: List[Bool])
-
-fn Board.contains_key(self, key: UInt64) -> Bool
-  ensures result == (key < self.cells.length())
-  cost time O(1)
-{
-  key < self.cells.length()
-}
-
-fn Board.at(self, key: UInt64) -> Bool
-  uses Panic unless key < self.cells.length()
-{
-  self.cells[key]
-}
-
-fn Board.count(self) -> UInt64
-  ensures result == self.cells.length()
-{
-  self.cells.length()
-}
-
-fn Board.element(self, position: UInt64) -> Bool
-  requires position < self.count()
-{
-  self.cells[position]
-}
-
-test "custom Index and Iterable" {
-  let board = Board(cells: [true, false, true])
-  assert board[2]
-  var total: UInt64 = 0
-  for cell in board
-    invariant total <= visited.length()
-  {
-    if cell { total += 1 }
-  }
-  assert total == 2
-}
-```
-
 ### Returning mutable borrows
 
 Write `-> mut T` (or a finite wrapper such as `-> Option[mut T]` or
@@ -2460,8 +2348,7 @@ compile time and constructs a `Tag` value (and can be used in constants).
 Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
 `time.Layout`, `Character`, and `UInt8`. Define the methods `is_valid_template` and
-`from_template` on a custom tag type. The bound
-`text.FromTemplate[out Interpolation]` determines the interpolation type.
+`from_template` on a custom tag type. The parameter of `from_template` determines the interpolation type.
 
 ```strat
 use standard.html
@@ -2602,7 +2489,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `html` | `Html` template, escaping, sanitizing |
 | `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
 | `json` | JSON parse/encode/decode, `json.Value` template |
-| `list`, `map`, `set` | Prelude collections `List`, `Map`, `Set`; `list.FromElements` and `map.FromEntries` for literals |
+| `list`, `map`, `set` | Prelude collections `List`, `Map`, `Set` |
 | `log` | Structured logging, `ConsoleLog`, `DiscardLog` |
 | `mail` | SMTP client |
 | `math` | `BigInteger`, `Decimal`, statistics (`mean`, `median`) |
