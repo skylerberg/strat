@@ -20,35 +20,61 @@ type FileIndex(
   items: List[names.DeclaredItem],
 )
 
-type FileSyntax(
-  namespace: resolve.Namespace,
-  binders: Map[identity.DefinitionId, names.Binders],
+type NameInput(module: path.ModulePath, name: String)
+type FileFingerprint(visible: view List[path.Package], entries: view List[Option[resolve.Entry]])
+
+type FileDependencies(
+  modules: List[path.ModulePath],
+  names: List[NameInput],
+  fingerprint: List[UInt8],
 )
 
-fn decode_file_index(
-  bytes: List[UInt8],
-  core_declarations: List[UInt8],
-  source_index: List[UInt8],
-) -> Result[FileIndex, sqlite.Error] {
-  let Ok(file) = binary.decode[FileSyntax](bytes) else {
-    return Err(database.corrupt_row_error("Invalid file syntax index"))
+fn file_dependencies(namespace: resolve.Namespace, visible: List[path.Package]) -> FileDependencies {
+  let entries = namespace.lookups.map(fn(lookup) { lookup.entry.copy() })
+  FileDependencies(
+    modules: namespace.imports.map(fn(entry) { entry.module_path.copy() }),
+    names: namespace.lookups.map(fn(lookup) { NameInput(module: lookup.module_path.copy(), name: lookup.name.copy()) }),
+    fingerprint: workspace.sha256_bytes(binary.encode(FileFingerprint(visible, entries))),
+  )
+}
+
+fn FileDependencies.is_current(self, symbols: resolve.SymbolTable, visible: List[path.Package]) -> Bool {
+  if !self.modules.all(fn(module) { symbols.module_exists(module) }) { return false }
+  let entries = self.names.map(fn(input) { symbols.find_entry(input.module, input.name).copy() })
+  self.fingerprint == workspace.sha256_bytes(binary.encode(FileFingerprint(visible, entries)))
+}
+
+type CachedFile(dependencies: FileDependencies, items: List[names.DeclaredItem])
+
+fn cached_files(
+  store: mut database.Store,
+  package_id: UInt64,
+  unchanged: Set[identity.FileId],
+) -> Result[Map[identity.FileId, CachedFile], sqlite.Error]
+  uses Panic, RunForever
+{
+  var files: Map[identity.FileId, CachedFile] = [:]
+  if unchanged.is_empty() { return Ok(own files) }
+  var headers: Map[identity.DefinitionId, core.Declaration] = [:]
+  for row in mut store.package_headers(package_id)? {
+    mut headers.insert(row.definition_id, workspace.decode_header(row)?)
   }
-  let index = workspace.decode_source_index(source_index)?
-  let declarations = workspace.decode_core_declarations(core_declarations)?
-  var locations = own index.definitions
-  var parameters = own file.binders
-  var items: List[names.DeclaredItem] = List.with_capacity(declarations.length())
-  for declaration in own declarations {
-    let Some(location) = mut locations.take(declaration.id) else {
-      return Err(database.corrupt_row_error("Missing declaration location"))
+  for row in mut store.file_inputs(package_id, unchanged.map(fn(id) { id }))? {
+    let index = workspace.decode_source_index(row.source_index)?
+    let Ok(dependencies) = binary.decode[FileDependencies](row.file_inputs) else {
+      return Err(database.corrupt_row_error("Invalid source dependencies"))
     }
-    let binders = mut parameters.take(declaration.id).unwrap_or(names.Binders(generic_parameters: [], capability_parameters: []))
-    mut items.push(names.DeclaredItem(own declaration, location, own binders))
+    var items: List[names.DeclaredItem] = []
+    for entry in index.definitions {
+      let Some(declaration) = mut headers.take(entry.key) else { continue }
+      mut items.push(names.DeclaredItem(own declaration, location: entry.value.copy(), capability_parameters: []))
+    }
+    if items.length() == index.definitions.length() {
+      mut items.sort_by_stable(fn(left, right) { left.location.span.start.compare(right.location.span.start) })
+      mut files.insert(row.file_id, CachedFile(own dependencies, own items))
+    }
   }
-  if !locations.is_empty() || !parameters.is_empty() {
-    return Err(database.corrupt_row_error("Missing Core declarations"))
-  }
-  Ok(FileIndex(file_path: own index.file_path, namespace: own file.namespace, own items))
+  Ok(own files)
 }
 
 fn parse_package_module_path(package: path.Package, module_name: String) -> Option[path.ModulePath] {
@@ -113,37 +139,36 @@ fn insert_stored_symbol_entry(
   }
 }
 
-fn install_declared_bundle(
+fn install_headers(
+  store: mut database.Store,
+  package_ids: List[UInt64],
   file_table: mut parsed.Files,
   declaration_table: mut names.DeclarationTable,
   bundle: database.DeclaredBundle,
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
-  uses Panic
+  uses Panic, RunForever
 {
-  var missing: Set[identity.DefinitionId] = Set.with_capacity(bundle.definition_ids.length())
-  for id in bundle.definition_ids {
-    if !declaration_table.is_declared(id) { mut missing.insert(id) }
-  }
-  var newly_loaded_ids: List[identity.DefinitionId] = List.with_capacity(missing.length())
+  let missing = bundle.definition_ids.filter(fn(id) { !declaration_table.is_declared(id) })
+  if missing.is_empty() { return Ok([]) }
+  var installed: List[identity.DefinitionId] = []
   for row in bundle.files {
-    if missing.is_empty() { break }
-    let index = decode_file_index(row.file_index, row.core_declarations, row.source_index)?
-    let file_id = mut file_table.sources.ensure_file(
-      index.file_path,
-      source.Source.create(row.path.copy(), text: ""),
-      has_source_text: false,
+    let index = workspace.decode_source_index(row.source_index)?
+    let _ = mut file_table.sources.ensure_file(
+      index.file_path, source.Source.create(row.path.copy(), text: ""), has_source_text: false,
     )
-    mut file_table.imports.insert(file_id, own index.namespace.imports)
-    for item in own index.items {
-      if mut missing.take(item.declaration.id) is Some(_) {
-        mut newly_loaded_ids.push(names.install_declaration(mut file_table.sources, mut declaration_table, entry: own item))
-      }
+    for entry in index.definitions {
+      mut file_table.sources.definition_locations.insert(entry.key, entry.value.copy())
     }
   }
-  if !missing.is_empty() {
-    return Err(database.corrupt_row_error("Missing declarations in file index"))
+  for row in mut store.load_headers(package_ids, missing)? {
+    let declaration = workspace.decode_header(row)?
+    let Some(location) = file_table.sources.definition_locations.get(declaration.id) else {
+      return Err(database.corrupt_row_error("Missing location for Core header"))
+    }
+    let item = names.DeclaredItem(own declaration, location: location.copy(), capability_parameters: [])
+    mut installed.push(names.install_declaration(mut file_table.sources, mut declaration_table, entry: own item))
   }
-  Ok(own newly_loaded_ids)
+  Ok(own installed)
 }
 
 fn load_declaration_closure_into_session(
@@ -186,8 +211,8 @@ fn load_stored_declarations(
     return Ok(Unit)
   }
   let bundle = mut store.read_declared_bundle(session.active_package_ids, missing_ids)?
-  let _ = install_declared_bundle(
-    mut file_table,
+  let _ = install_headers(
+    mut store, session.active_package_ids, mut file_table,
     mut declaration_table,
     bundle,
   )?
@@ -218,8 +243,10 @@ fn load_stored_modules_top_level(
   }
   if !modules_by_package.is_empty() {
     let bundle = mut store.list_module_top_level_declared(modules_by_package)?
-    let _ = install_declared_bundle(
-      mut file_table,
+    var ids: List[UInt64] = []
+    for id in modules_by_package.keys() { mut ids.push(id) }
+    let _ = install_headers(
+      mut store, ids, mut file_table,
       mut declaration_table,
       bundle,
     )?
@@ -263,8 +290,8 @@ fn load_stored_items_by_paths(
     mut packages.push(id)
   }
   let bundle = mut store.read_declared_bundle(packages, ids)?
-  install_declared_bundle(
-    mut file_table,
+  install_headers(
+    mut store, packages, mut file_table,
     mut declaration_table,
     bundle,
   )
@@ -323,6 +350,11 @@ fn collect_import_modules(
   var seen: Set[path.ModulePath] = Set.with_capacity(16)
   for module in modules {
     for file in module.files {
+      if file.cached is Some(cached) {
+        for module in cached.dependencies.modules {
+          if mut seen.insert_new(module.copy()) { mut imported.push(module.copy()) }
+        }
+      }
       for entry in file.namespace.imports {
         if mut seen.insert_new(entry.module_path.copy()) {
           mut imported.push(entry.module_path.copy())

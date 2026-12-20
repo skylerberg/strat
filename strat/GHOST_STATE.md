@@ -120,12 +120,11 @@ forgotten, which loses precision and never proves something false.
 ```text
 public type GhostReason =
   | Written
-  | Generated(origin: core.Origin, check: GeneratedCheck)
+  | Generated(origin: core.Origin)
 ```
 
 A written assertion keeps its description, which quotes its source. A
-generated check names the construct it checks by `origin`, and its
-description by `check`.
+generated check names the construct it checks by `origin`.
 
 ## Tests
 

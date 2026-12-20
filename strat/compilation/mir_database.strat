@@ -39,12 +39,11 @@ public fn lower_stored_bodies(
   Ok(Unit)
 }
 
-fn persist_core_entries(
+fn persist_analysis(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   core_definitions: program.Program.Typed,
   definition_ids: List[identity.DefinitionId],
-  generated: List[identity.DefinitionId],
   instantiations: Map[identity.DefinitionId, List[instantiation.Edge]],
   ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
   failed: Set[identity.DefinitionId],
@@ -57,20 +56,11 @@ fn persist_core_entries(
   if definition_ids.is_empty() {
     return Ok(Unit)
   }
-  report_progress(workspace.Progress.Activity(text: "storing core"))
+  report_progress(workspace.Progress.Activity(text: "storing analysis"))
   var encoded_evaluations = own evaluations
   var ownership_failures: List[database.PackageDeclaration] = []
-  var core_writes: List[database.CoreWrite] = List.with_capacity(definition_ids.length())
+  var analysis_writes: List[database.AnalysisWrite] = List.with_capacity(definition_ids.length())
 
-  var generated_by_owner: Map[identity.DefinitionId, List[view program.Entry.Generated]] = [:]
-  if !generated.is_empty() {
-    for owner, target in mut store.list_body_dependents(session.active_package_ids, generated)? {
-      let Some(entry) = core_definitions.definitions.get(target) else { continue }
-      if entry is Generated(..) {
-        mut generated_by_owner.get_or_insert(owner, default: []).push(entry)
-      }
-    }
-  }
   for definition_id in definition_ids {
     let Some(package_id) = session.find_declaration_package_id(core_definitions, definition_id) else {
       return Err(database.corrupt_row_error("Core database: ${definition_id} has no package in the code database"))
@@ -99,12 +89,12 @@ fn persist_core_entries(
       Some(targets) => targets.map(fn(target) { target })
       None => []
     }
-    mut core_writes.push(
-      database.CoreWrite(
+    mut analysis_writes.push(
+      database.AnalysisWrite(
         package_id,
         definition_id,
-        core_body: workspace.encode_body(definition, mut generated_by_owner.take(definition_id).unwrap_or([])),
-        contract: binary.encode(definition.contract_part()),
+        body_hash: workspace.sha256_bytes(binary.encode(definition.body_part())),
+        contract: workspace.sha256_bytes(binary.encode(definition.contract_part())),
         ownership_facts: own ownership_facts_bytes,
         instantiations: own instantiations_bytes,
         evaluations: mut encoded_evaluations.take(definition_id),
@@ -119,7 +109,7 @@ fn persist_core_entries(
     )
   }
 
-  let _ = mut store.write_core(core_writes, ownership_failures)?
+  let _ = mut store.write_analysis(analysis_writes, ownership_failures)?
   report_progress(workspace.Progress.StageEnded)
   Ok(Unit)
 }
@@ -131,14 +121,49 @@ public fn lower_and_check(
   file_table: mut locations.SourceMap,
   can_publish: Bool,
   system: libc.System,
-  unchecked_ids: List[identity.DefinitionId],
-  bodies_reused: UInt64,
+  checked_count: UInt64,
+  additional_roots: own List[identity.DefinitionId],
   store: mut database.Store,
   session: workspace.DatabaseSession,
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> DatabaseMirOutcome
   uses Panic, RunForever, generic Granted
 {
+  var roots = own additional_roots
+  mut roots.append_items(workspace.synthesized_definitions)
+  let work = match mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, roots) {
+    Ok(listed) => own listed
+    Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
+  }
+  let bodies_reused = checked_count - work.checked.length()
+  var unchecked_ids = own work.checked
+  if !work.external.is_empty() {
+    mut roots.append(own work.roots)
+    mut roots.append_items(unchecked_ids)
+    let reachable = match mut store.list_declaration_closure(roots, session.active_package_ids, includes_body_edges: true) {
+      Ok(ids) => own ids
+      Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
+    }
+    for id in reachable {
+      if work.external.contains(id) { mut unchecked_ids.push(id) }
+    }
+  }
+  let missing = unchecked_ids.filter(fn(id) { core_definitions.find_definition(id) is None })
+  if !missing.is_empty() {
+    var expanded: Set[identity.DefinitionId] = []
+    if workspace.load_reachable_signatures(
+      mut store, session, mut core_definitions, mut type_facts, mut implementations,
+      mut expanded, seeds: missing,
+    ) is Err(error) {
+      return DatabaseMirOutcome.MirStoreError(own error)
+    }
+    if workspace.load_positions_for_definitions(mut store, session, mut file_table, missing) is Err(error) {
+      return DatabaseMirOutcome.MirStoreError(own error)
+    }
+    if workspace.load_core_for_definitions(mut store, session.active_package_ids, missing, mut core_definitions) is Err(error) {
+      return DatabaseMirOutcome.MirStoreError(own error)
+    }
+  }
   var mir_table = mir.MirTable.default()
   var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(unchecked_ids.length())
 
@@ -171,10 +196,8 @@ public fn lower_and_check(
   }
 
   var body_ids = unchecked_ids.copy()
-  var generated: List[identity.DefinitionId] = []
   for id, entry in core_definitions.definitions {
     if entry is Generated(..) {
-      mut generated.push(id)
       mut body_ids.push(id)
     }
   }
@@ -213,12 +236,11 @@ public fn lower_and_check(
   } else {
     [:]
   }
-  if can_publish && persist_core_entries(
+  if can_publish && persist_analysis(
     mut store,
     session,
     core_definitions,
     definition_ids: unchecked_ids,
-    generated,
     instantiations,
     ownership_facts: ownership_facts,
     failed: failed,
