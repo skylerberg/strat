@@ -381,8 +381,10 @@ test "parameter modes" {
 Read-only parameters, `let` bindings of places, `for` bindings, and slices are
 *views* of their owner. Write `view T` when returning a view from a function or
 storing one in a record field or `var` (`view List[Int64]`, `view String`).
-Converting a place to a view is Strat's only implicit conversion; a record or
-list containing a `view` field is itself a view.
+A record or list can own storage and carry views at the same time. A copy
+owns its own storage and retains the dependencies of each copied view.
+For example, copying a record with a `String` and a `view String` copies
+the owned string and keeps the view tied to its original owner.
 
 Two rules prevent use-after-free and dangling views:
 
