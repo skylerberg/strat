@@ -433,13 +433,13 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
   or `mut` parameter, and cannot escape its owner.
 - **Slice length:** a mutable borrow of a slice permits element changes.
   Reborrowing the slice or binding it in a pattern preserves its length.
-  A function returning `mut List[T]` can return a slice, so callers must
-  preserve its length unless the signature guarantees a whole place.
-  For example, `views whole self.items` permits a borrow of the field
-  itself and excludes a slice or a borrow carried inside the field.
-  The compiler checks this guarantee on every return. A plain
-  `views self.items` permits subranges. The `modifies` clause alone
-  describes writes and gives no such guarantee.
+  A function returning `mut List[T]` can return a slice. With an explicit
+  `views self.items` clause, the mutable result must borrow the named
+  field itself on every return. The caller inherits the field's original
+  restrictions. The clause `views in self.items` instead selects borrows
+  carried inside the field. Omit the clause to allow a mutable subrange.
+  A shared result needs only a lifetime bound, so `views self.items`
+  permits shared subranges. The `modifies` clause describes writes.
   An inner list in a slice of lists can grow.
 - **Postconditions:** in `ensures`, `result` is the initial value of the
   borrowed place, `final(result)` is its value when the borrow ends, and `self`
