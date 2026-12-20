@@ -5,11 +5,9 @@ use mir.mir
 use ownership_kernel.kernel
 use specialization.interface
 
-type Retention = Independent | OwnedFunction | Contents(source: Source) | Closure(source: Source)
+type Retention = Independent | OwnedFunction | Callback(result: Option[Source]) | Contents(source: Source)
 
-type Destination = Independent | Views | Closures
-
-type Modification(operation: kernel.Operation, destination: Destination)
+type Modification(operation: kernel.Operation, retains_views: Bool)
   invariant operation.action is Modify(_)
 
 type Argument(origin: core.Origin, access: kernel.Operation, writes: List[Modification], retention: Retention)
@@ -17,6 +15,7 @@ type Argument(origin: core.Origin, access: kernel.Operation, writes: List[Modifi
 type Source =
   | Static
   | View(place: kernel.Place)
+  | InvocationResult(address: kernel.Address)
   | Contents(address: kernel.Address)
   | Reborrow(address: kernel.Address)
   | Storage(address: kernel.Address)
@@ -30,15 +29,11 @@ fn Source.resolve(self, flow: kernel.Flow) -> kernel.Value {
     Static => kernel.Value.immutable()
     View(place) => flow.contents(place)
     Delegate(operation) => operation.delegated(flow)
+    InvocationResult(address) => address.carried(flow).invocation_result()
     Contents(address) => address.carried(flow)
     Reborrow(address) => address.reborrowed(flow)
     Storage(address) => address.borrowed(flow, kernel.Relation.Shared)
   }
-}
-
-fn Properties.destination(self, target: types.Type) -> Destination uses Panic {
-  if !self.contains_views(target) { return Destination.Independent }
-  if interface.holds_function(self.table, self.bounds, target) { Destination.Closures } else { Destination.Views }
 }
 
 fn Properties.writes(
@@ -53,14 +48,21 @@ fn Properties.writes(
       }
       let address = kernel.Address(place: base.place.project(fields(part.field_path)), through: base.through)
       let operation = kernel.Operation(action: kernel.Action.Modify(elements_only: part.is_elements), own address)
-      mut writes.push(Modification(own operation, destination: self.destination(target)))
+      mut writes.push(Modification(own operation, retains_views: self.contains_views(target)))
     }
   }
   if writes.is_empty() {
     let operation = kernel.Operation(action: kernel.Action.Modify(false), address: base.copy())
-    mut writes.push(Modification(own operation, destination: self.destination(input)))
+    mut writes.push(Modification(own operation, retains_views: self.contains_views(input)))
   }
   own writes
+}
+
+fn Properties.callback(self, address: kernel.Address, input: types.Type) -> Retention uses Panic {
+  if types.strip_view(input) is Function(signature) && !self.carries(signature.return_type) {
+    return Retention.Callback(None)
+  }
+  Retention.Callback(Some(Source.InvocationResult(address.copy())))
 }
 
 fn Properties.retention(
@@ -68,26 +70,29 @@ fn Properties.retention(
 ) -> Retention uses Panic {
   if contract is Named(definition, signature) {
     let formal = types.read_parameter_at(signature.receiver, signature.parameters, position)
-    if formal.mode is Own && formal.type is Function(_) { return Retention.OwnedFunction }
+    if formal.type is Function(_) {
+      return if formal.mode is Own { Retention.OwnedFunction } else { self.callback(address, input) }
+    }
     if !interface.may_be_view(self.table, self.table.effective_bounds(definition), formal.type) {
       return Retention.Independent
     }
   } else if contract is Indirect(signature) && signature.parameters.get(position) is Some(formal)
-    && formal.mode is Own && formal.type is Function(_) {
-    return Retention.OwnedFunction
+    && formal.type is Function(_) {
+    return if formal.mode is Own { Retention.OwnedFunction } else { self.callback(address, input) }
   }
   if types.is_view(input) { return Retention.Contents(Source.View(address.place.copy())) }
   if !self.contains_views(input) { return Retention.Independent }
-  let source = Source.Contents(address.copy())
-  if input is Function(signature) && !self.contains_views(signature.return_type) {
-    Retention.Closure(own source)
-  } else { Retention.Contents(own source) }
+  Retention.Contents(Source.Contents(address.copy()))
 }
 
 fn Properties.result_sources(
   self, sources: mut List[Source], argument: Argument, input: types.Type, consumed: Bool,
   part: types.Viewed, shared: Bool, exclusive: Bool,
 ) uses Panic {
+  if argument.retention is Callback(result_source) {
+    if result_source is Some(source) { mut sources.push(source.copy()) }
+    return
+  }
   let base = argument.access.address
   let path = if interface.find_indexed_field_path_type(self.table, input, part.field_path, Some(self.caller)) is Some(_) {
     fields(part.field_path)
@@ -174,7 +179,7 @@ fn invocation(properties: Properties, body: mir.GraphBody, call: mir.Call, outpu
     let action = call_access(mir.extract_operand_type(operand), consumed: false)
     Some(kernel.Operation(action, address: properties.address(body, place)))
   } else { None }
-  if shared && indirect is Some(operation) { mut sources.push(Source.Contents(operation.address.copy())) }
+  if shared && indirect is Some(operation) { mut sources.push(Source.InvocationResult(operation.address.copy())) }
   Invocation(own arguments, own indirect, own sources)
 }
 
@@ -185,26 +190,20 @@ fn Invocation.result(self, flow: kernel.Flow) -> kernel.Value {
 }
 
 fn Invocation.updates(self, before: kernel.Flow) -> List[(List[kernel.Place], kernel.Value)] {
-  if !self.arguments.any(fn(argument) { argument.writes.any(fn(write) { !(write.destination is Independent) }) }) { return [] }
+  if !self.arguments.any(fn(argument) { argument.writes.any(fn(write) { write.retains_views }) }) { return [] }
   var views = kernel.Value.empty()
-  var closures = kernel.Value.empty()
   for input in self.arguments {
     match input.retention {
-      Independent | OwnedFunction => {}
-      Contents(source) => { let _ = mut views.join(source.resolve(before)) }
-      Closure(source) => { let _ = mut closures.join(source.resolve(before)) }
+      Independent | OwnedFunction | Callback(None) => {}
+      Contents(source) | Callback(Some(source)) => { let _ = mut views.join(source.resolve(before)) }
     }
   }
-  let _ = mut closures.join(views)
+  if views.count() == 0 { return [] }
+  let value = views.summary([])
   var updates: List[(List[kernel.Place], kernel.Value)] = []
   for destination in self.arguments {
     for write in destination.writes {
-      let value: view kernel.Value = match write.destination {
-        Independent => continue
-        Views => views
-        Closures => closures
-      }
-      if value.count() > 0 { mut updates.push((write.operation.address.destinations(before), value.summary([]))) }
+      if write.retains_views { mut updates.push((write.operation.address.destinations(before), value.copy())) }
     }
   }
   updates
