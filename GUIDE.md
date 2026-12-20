@@ -121,7 +121,10 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   capabilities, dependencies, unreachable code, and `todo` holes.
 
 A top-level `let` declares a compile-time constant with an explicit type,
-evaluated into static data from a pure, terminating expression. Type-level
+evaluated into static data from a pure, terminating expression. During constant
+initialization, each use of another constant supplies an independent value.
+A pure call can take that value as `own` and change it without changing the
+original constant. At runtime, constant storage is read-only. Type-level
 counts such as array lengths accept `UInt64` constants built from integer
 literals, integer operators, and other such constants.
 
@@ -422,6 +425,10 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
 - **Using a mutable borrow:** mutate the result directly or bind it with `let`
   (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
   borrowed owner stays exclusively locked until the borrow's last use.
+- **Sources:** callers must treat every eligible mutable input as a possible
+  source of the result. A `views` clause narrows the sources. A method with
+  `views self` can update a separate counter without keeping the counter
+  borrowed through the result.
 - **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
   or `mut` parameter, and cannot escape its owner.
 - **Postconditions:** in `ensures`, `result` is the initial value of the
@@ -1552,16 +1559,19 @@ test "cent amounts support addition and structural ordering" {
 
 ### Lambdas and function types
 
-- `fn(x) { expr }` writes a lambda (always passed inside call parentheses).
+- `fn(x) { expr }` writes a lambda.
 - Parameter types flow outside-in from the call site; standalone lambdas must
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
-- Lambdas capture variables from their enclosing scope **read-only** unless
-  the lambda lists them in `modifies`:
-  `fn(item) modifies total { total += item }`. Such a lambda is passed only to
-  a parameter whose type says `modifies captures`, which the callee calls
-  sequentially. A lambda parameter may be `mut` when the expected function
-  type allows it.
+- Lambdas capture variables from their enclosing scope **read-only**
+  unless the lambda lists them in `modifies`, as in
+  `fn(item) modifies total { total += item }`. The function type records this
+  effect with `modifies captures`. Calling an alias has the same effect. Concurrent calls must have
+  compatible accesses to their captures. Invoking a callback can modify its
+  environment while leaving the callback binding unchanged. A lambda cannot
+  write a place while another capture holds a live view of it, including a
+  view carried by another function. A lambda parameter may be `mut`
+  when the expected function type allows it.
 - A read-only capture borrows only the fields that the lambda's body reads. The
   other fields of the variable can be moved or mutated while the lambda is in
   use, as `Readings.trim` does below. Reading an element borrows its whole
@@ -1608,10 +1618,12 @@ test "a lambda reads one field while the call mutates another" {
   postcondition relation via `callback.ensures(input, output)` (use a direct
   call `callback(input)` in specifications only when `callback` is pure).
   Lambdas have no explicit contract clauses; their body is their contract.
-- **Returning and storing functions:** a capturing lambda is a view of its
-  enclosing scope and cannot escape. A non-capturing lambda can be returned or
-  stored. Function parameters are callable only; parameters declared `own` can
-  be stored and accept only non-capturing functions.
+- **Returning and storing functions:** a function value carries the dependencies
+  of its captures. You can store it, pass it as `own`, or return it as long as
+  the captured bindings remain live. Moving or copying the function preserves
+  these dependencies. A return clause `views in callback` permits the result
+  to carry the dependencies of `callback`. Returning a lambda that captures
+  a local whose lifetime ends at return is invalid.
 
 ```strat
 use standard.console
