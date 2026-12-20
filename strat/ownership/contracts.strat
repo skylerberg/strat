@@ -4,18 +4,28 @@ use mir.callee
 use mir.mir
 use ownership_kernel.kernel
 use specialization.interface
+use support.language
 
-type Retention = Independent | OwnedFunction | Callback(result: Option[Source]) | Contents(source: Source)
+type Input(
+  position: UInt64, origin: core.Origin, mode: language.Mode, type: view types.Type,
+  address: kernel.Address, carriers: List[interface.Carrier],
+)
 
-type Modification(operation: kernel.Operation, retains_views: Bool)
+type Modification(operation: kernel.Operation, sources: List[Source])
   invariant operation.action is Modify(_)
 
-type Argument(origin: core.Origin, access: kernel.Operation, writes: List[Modification], retention: Retention)
+type Argument(origin: core.Origin, access: kernel.Operation, writes: List[Modification])
+
+fn accepts(destination: List[interface.Carrier], source: interface.Carrier) -> Bool {
+  match source {
+    Unknown | Reference | Parameter(_) | Function(returns_views: true, ..) => !destination.is_empty()
+    Function(arity, ..) => destination.any(fn(target) { target is Unknown || (target is Function(arity: count, ..) && count == arity) })
+  }
+}
 
 type Source =
   | Static
   | View(place: kernel.Place)
-  | InvocationResult(address: kernel.Address)
   | Contents(address: kernel.Address)
   | Reborrow(address: kernel.Address)
   | Storage(address: kernel.Address)
@@ -29,15 +39,26 @@ fn Source.resolve(self, flow: kernel.Flow) -> kernel.Value {
     Static => kernel.Value.immutable()
     View(place) => flow.contents(place)
     Delegate(operation) => operation.delegated(flow)
-    InvocationResult(address) => address.carried(flow).invocation_result()
     Contents(address) => address.carried(flow)
     Reborrow(address) => address.reborrowed(flow)
     Storage(address) => address.borrowed(flow, kernel.Relation.Shared)
   }
 }
 
+fn Properties.transfers(self, inputs: List[Input], target: types.Type) -> List[Source] uses Panic {
+  let destination = self.carriers(target)
+  if destination.is_empty() { return [] }
+  var sources: List[Source] = []
+  for input in inputs {
+    if input.carriers.any(fn(source) { accepts(destination, source) }) {
+      mut sources.push(if types.is_view(input.type) { Source.View(input.address.place.copy()) } else { Source.Contents(input.address.copy()) })
+    }
+  }
+  own sources
+}
+
 fn Properties.writes(
-  self, parts: Option[List[types.Modified]], base: kernel.Address, input: types.Type,
+  self, parts: Option[List[types.Modified]], inputs: List[Input], base: kernel.Address, input: types.Type,
 ) -> List[Modification] uses Panic {
   var writes: List[Modification] = []
   if parts is Some(entries) {
@@ -48,51 +69,20 @@ fn Properties.writes(
       }
       let address = kernel.Address(place: base.place.project(fields(part.field_path)), through: base.through)
       let operation = kernel.Operation(action: kernel.Action.Modify(elements_only: part.is_elements), own address)
-      mut writes.push(Modification(own operation, retains_views: self.contains_views(target)))
+      mut writes.push(Modification(own operation, sources: self.transfers(inputs, target)))
     }
   }
   if writes.is_empty() {
     let operation = kernel.Operation(action: kernel.Action.Modify(false), address: base.copy())
-    mut writes.push(Modification(own operation, retains_views: self.contains_views(input)))
+    mut writes.push(Modification(own operation, sources: self.transfers(inputs, input)))
   }
   own writes
-}
-
-fn Properties.callback(self, address: kernel.Address, input: types.Type) -> Retention uses Panic {
-  if types.strip_view(input) is Function(signature) && !self.carries(signature.return_type) {
-    return Retention.Callback(None)
-  }
-  Retention.Callback(Some(Source.InvocationResult(address.copy())))
-}
-
-fn Properties.retention(
-  self, contract: callee.Contract, position: UInt64, address: kernel.Address, input: types.Type,
-) -> Retention uses Panic {
-  if contract is Named(definition, signature) {
-    let formal = types.read_parameter_at(signature.receiver, signature.parameters, position)
-    if formal.type is Function(_) {
-      return if formal.mode is Own { Retention.OwnedFunction } else { self.callback(address, input) }
-    }
-    if !interface.may_be_view(self.table, self.table.effective_bounds(definition), formal.type) {
-      return Retention.Independent
-    }
-  } else if contract is Indirect(signature) && signature.parameters.get(position) is Some(formal)
-    && formal.type is Function(_) {
-    return if formal.mode is Own { Retention.OwnedFunction } else { self.callback(address, input) }
-  }
-  if types.is_view(input) { return Retention.Contents(Source.View(address.place.copy())) }
-  if !self.contains_views(input) { return Retention.Independent }
-  Retention.Contents(Source.Contents(address.copy()))
 }
 
 fn Properties.result_sources(
   self, sources: mut List[Source], argument: Argument, input: types.Type, consumed: Bool,
   part: types.Viewed, shared: Bool, exclusive: Bool,
 ) uses Panic {
-  if argument.retention is Callback(result_source) {
-    if result_source is Some(source) { mut sources.push(source.copy()) }
-    return
-  }
   let base = argument.access.address
   let path = if interface.find_indexed_field_path_type(self.table, input, part.field_path, Some(self.caller)) is Some(_) {
     fields(part.field_path)
@@ -132,12 +122,8 @@ fn invocations(properties: Properties, body: mir.GraphBody) -> Map[(UInt64, UInt
   calls
 }
 
-fn call_access(input: types.Type, consumed: Bool) -> kernel.Action
-  ensures (result is InvokeMut) == types.may_modify_captures(input)
-  cost time O(1)
-  cost allocations == 0
-{
-  if types.may_modify_captures(input) { kernel.Action.InvokeMut }
+fn call_access(carriers: List[interface.Carrier], consumed: Bool) -> kernel.Action {
+  if interface.may_invoke_mut(carriers) { kernel.Action.InvokeMut }
   else if consumed { kernel.Action.Move }
   else { kernel.Action.Read }
 }
@@ -152,16 +138,26 @@ fn invocation(properties: Properties, body: mir.GraphBody, call: mir.Call, outpu
   var arguments: List[Argument] = []
   var sources: List[Source] = []
   if shared && !exclusive { mut sources.push(Source.Static) }
+  var inputs: List[Input] = []
   for position, argument in mir.list_parameter_arguments(call).enumerate() {
     let Use(place, origin, ..) | Borrow(place, origin, ..) | Take(place, origin, ..) = argument.value else { continue }
     let base = properties.address(body, place)
     let input = mir.extract_operand_type(argument.value)
-    let writes = if argument.mode is Mut { properties.writes(contract.modified(position), base, input) } else { [] }
-    let retention = properties.retention(contract, position, base, input)
-    let consumed = argument.mode is Own
-    let action = call_access(input, consumed: consumed && !properties.copies_on_read(input))
-    let access = kernel.Operation(action, address: own base)
-    let actual = Argument(origin, own access, own writes, own retention)
+    var carriers = properties.carriers(input)
+    if !carriers.is_empty() && contract is Named(definition, signature) {
+      let formal = types.read_parameter_at(signature.receiver, signature.parameters, position)
+      if !interface.may_be_view(properties.table, properties.table.effective_bounds(definition), formal.type) { carriers = [] }
+    }
+    mut inputs.push(Input(position, origin, mode: argument.mode, type: input, address: own base, own carriers))
+  }
+  for arg in inputs {
+    let position = arg.position
+    let input = arg.type
+    let writes = if arg.mode is Mut { properties.writes(contract.modified(position), inputs, arg.address, input) } else { [] }
+    let consumed = arg.mode is Own
+    let action = call_access(arg.carriers, consumed: consumed && !properties.copies_on_read(input))
+    let access = kernel.Operation(action, address: arg.address.copy())
+    let actual = Argument(origin: arg.origin, own access, own writes)
     if shared || exclusive {
       if viewed is Some(parts) {
         for part in parts {
@@ -176,34 +172,26 @@ fn invocation(properties: Properties, body: mir.GraphBody, call: mir.Call, outpu
   }
   let indirect = if call.callee.target is Indirect(operand)
     && operand is Use(place, ..) | Borrow(place, ..) | Take(place, ..) {
-    let action = call_access(mir.extract_operand_type(operand), consumed: false)
+    let action = call_access(properties.carriers(mir.extract_operand_type(operand)), consumed: false)
     Some(kernel.Operation(action, address: properties.address(body, place)))
   } else { None }
-  if shared && indirect is Some(operation) { mut sources.push(Source.InvocationResult(operation.address.copy())) }
+  if shared && indirect is Some(operation) { mut sources.push(Source.Contents(operation.address.copy())) }
   Invocation(own arguments, own indirect, own sources)
 }
 
-fn Invocation.result(self, flow: kernel.Flow) -> kernel.Value {
+fn resolve_all(sources: List[Source], flow: kernel.Flow) -> kernel.Value {
   var value = kernel.Value.empty()
-  for source in self.sources { let _ = mut value.join(source.resolve(flow)) }
+  for source in sources { let _ = mut value.join(source.resolve(flow)) }
   value.summary([])
 }
 
 fn Invocation.updates(self, before: kernel.Flow) -> List[(List[kernel.Place], kernel.Value)] {
-  if !self.arguments.any(fn(argument) { argument.writes.any(fn(write) { write.retains_views }) }) { return [] }
-  var views = kernel.Value.empty()
-  for input in self.arguments {
-    match input.retention {
-      Independent | OwnedFunction | Callback(None) => {}
-      Contents(source) | Callback(Some(source)) => { let _ = mut views.join(source.resolve(before)) }
-    }
-  }
-  if views.count() == 0 { return [] }
-  let value = views.summary([])
   var updates: List[(List[kernel.Place], kernel.Value)] = []
   for destination in self.arguments {
     for write in destination.writes {
-      if write.retains_views { mut updates.push((write.operation.address.destinations(before), value.copy())) }
+      if write.sources.is_empty() { continue }
+      let value = resolve_all(write.sources, before)
+      if value.count() > 0 { mut updates.push((write.operation.address.destinations(before), own value)) }
     }
   }
   updates

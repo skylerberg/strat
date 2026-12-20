@@ -1787,15 +1787,16 @@ its proof needs. See [Proof Engineering and Cost Bounds](#10-proof-engineering-a
 
 ### Lambdas and function types
 
-- `fn(x) { expr }` writes a lambda (always passed inside call parentheses).
+- `fn(x) { expr }` writes a lambda.
 - Parameter types flow outside-in from the call site; standalone lambdas must
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
 - Lambdas capture variables from their enclosing scope **read-only**
   (`error[types.not_assignable]` on mutating a capture) unless the lambda
-  lists them in `modifies`: `fn(item) modifies total { total += item }`. Such
-  a lambda is passed only to a parameter whose type says `modifies captures`,
-  which the callee calls sequentially. A lambda parameter may be `mut`
+  lists them in `modifies`: `fn(item) modifies total { total += item }`. The
+  function type records this effect with `modifies captures`. Calling the
+  function through an alias has the same effect. Concurrent calls must have
+  compatible accesses to their captures. A lambda parameter may be `mut`
   when the expected function type allows it.
 - A read-only capture borrows only the fields that the lambda's body reads. The
   other fields of the variable can be moved or mutated while the lambda is in
@@ -1845,11 +1846,12 @@ test "a lambda reads one field while the call mutates another" {
   postcondition relation via `callback.ensures(input, output)` (use a direct
   call `callback(input)` in specifications only when `callback` is pure).
   Lambdas have no explicit contract clauses; their body is their contract.
-- **Returning and storing functions:** a capturing lambda is a view of its
-  enclosing scope and cannot escape (`error[ownership.view_escapes]`). A
-  non-capturing lambda can be returned or stored. Function parameters are
-  callable only; parameters declared `own` can be stored and accept only
-  non-capturing functions.
+- **Returning and storing functions:** a function value carries the dependencies
+  of its captures. You can store it, pass it as `own`, or return it as long as
+  the captured bindings remain live. Moving or copying the function preserves
+  these dependencies. A return clause `views in callback` permits the result
+  to carry the dependencies of `callback`. Returning a lambda that captures
+  a local whose lifetime ends at return reports `error[ownership.view_escapes]`.
 
 ```strat
 use standard.console
