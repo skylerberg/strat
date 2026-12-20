@@ -313,7 +313,8 @@ can require `Plain` or `Copyable` when it needs to copy a value.
 
 Storing a value in a `var`, an `own` parameter, a record field, a collection
 element, or a return value requires ownership. A temporary such as a literal
-or call result already provides an owned value. For a non-`Plain` place (a
+or call result already provides an owned value. A field of a fresh owned
+record can transfer its value directly. For a non-`Plain` place (a
 variable, field, or element), write `own` to move the value or `.copy()` to
 copy it.
 
@@ -1384,7 +1385,10 @@ Standard tags include `regex.Regex`, `html.Html` (auto-escaping
 interpolations), `url.Url`, `json.Value`, `files.Glob`, `processes.Command`,
 `http.Route`, `time.Layout`, `Character`, and `UInt8`. Custom tag types define
 `is_valid_template` and `from_template` (whose parameter fixes the
-interpolation type).
+interpolation type). Each interpolation follows the rules for an element
+of `Template.interpolations`. When the element type is `String`, use
+`${own name}` to move a string from a binding or `${name.copy()}` to keep it.
+An element of type `view String` borrows the string.
 
 ```strat
 use standard.html
