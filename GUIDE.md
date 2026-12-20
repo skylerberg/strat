@@ -26,9 +26,9 @@ Four rules define the language:
 Strat has no comments; intent lives in compiler-checked names, contracts,
 invariants, theorems, and tests.
 
-CI checks and proves every `strat` code block below, and runs its tests, as
-the main file of a package of its own. Plain text blocks show commands,
-output, or rejected code with diagnostics.
+CI checks and proves every `strat` code block below, and runs its tests, as a
+standalone package. Plain text blocks show commands, output, or rejected code
+with diagnostics.
 
 ### Contents
 
@@ -42,7 +42,6 @@ output, or rejected code with diagnostics.
 8. [Lambdas and Function Types](#8-lambdas-and-function-types)
 9. [Concurrency](#9-concurrency)
 10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
-11. [Advanced Features](#11-advanced-features)
 
 Appendices: [A. Keywords](#appendix-a-keywords),
 [B. Operators](#appendix-b-operators),
@@ -83,17 +82,14 @@ fn main(arguments: List[String]) -> ExitCode
 }
 ```
 
-- `fn main` may take no parameters or a `List[String]` of command-line
-  arguments (starting with the program name), and returns either `Unit`
-  (exiting with status `0`) or an `ExitCode`.
+- `fn main` takes either no parameters or a `List[String]` of command-line
+  arguments (starting with the program name), and returns `Unit` (exit status
+  `0`) or an `ExitCode`.
 - `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
-- The final expression of a block is its return value. Strat has no semicolons.
-  A line break ends a statement unless the next line starts with a token that
-  cannot begin one, such as `+`, `&&`, `.`, or `else`. A `-` followed by a space
-  continues the line as a subtraction. A `-` attached to its operand begins a
-  statement as a negation. Inside `(` and `[`, a line break never ends a
-  statement.
+- The final expression of a block is its return value. Strat has no semicolons:
+  line breaks end statements except inside `(...)` or `[...]`, or when the next
+  line continues an expression (such as `+`, `&&`, `.`, or `else`).
 
 | Command | Effect |
 |---|---|
@@ -103,9 +99,9 @@ fn main(arguments: List[String]) -> ExitCode
 | `strat build` | Build a release binary named after the package |
 | `strat-show PATH` | Print the signature of any package, module, type, or definition |
 
-A program of one file needs no manifest: `strat run hello.strat` checks,
-builds, and runs the file by itself, and `check`, `build`, `test`, and
-`install` take a file the same way.
+Single-file programs need no manifest: `strat run hello.strat` checks, builds,
+and runs the file directly, and `check`, `build`, `test`, and `install` accept
+a `.strat` file the same way.
 
 [Appendix C](#appendix-c-the-strat-command) lists all commands and flags.
 
@@ -131,10 +127,8 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   `x`. Each parameter list, pattern, or set of concurrent branches must
   bind distinct names.
 - **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
-  discard explicitly). `strat-lint` reports unused variables, parameters,
-  imports, definitions, fields, capabilities, dependencies, unmodified
-  `modifies` entries, unreachable code, unreachable pattern arms, and `todo`
-  holes.
+  discard explicitly). `strat-lint` reports unused bindings, imports,
+  capabilities, dependencies, unreachable code, and `todo` holes.
 
 A top-level `let` declares a compile-time constant with an explicit type,
 evaluated into static data from a pure, terminating expression. Type-level
@@ -433,13 +427,10 @@ test "parameter modes" {
 ### Views and mutable borrows
 
 Read-only parameters, `let` bindings of places, `for` bindings, and slices are
-*views* of their owner. A view returned from a function or stored in a field or
-`var` writes `view T` for any type `T` (`view List[Int64]`, `view String`,
-`view Cell`). Converting a place to a view is Strat's only implicit conversion.
-A record or list containing a `view` field is itself a view. A view of a
-`Plain` type without an `Array` is a copy, so `view Int64` is `Int64`, and a
-view of an `Option` holds a view, so `view Option[String]` is
-`Option[view String]`.
+*views* of their owner. Write `view T` when returning a view from a function or
+storing one in a record field or `var` (`view List[Int64]`, `view String`).
+Converting a place to a view is Strat's only implicit conversion; a record or
+list containing a `view` field is itself a view.
 
 Two rules prevent use-after-free and dangling views:
 
@@ -447,6 +438,9 @@ Two rules prevent use-after-free and dangling views:
    moved** (`error[ownership.mutated_while_viewed]`).
 2. **A view cannot outlive its owner.** A function can return a view only of
    values viewed by its parameters (`error[ownership.view_escapes]`).
+
+A `let` or `var` viewing a temporary (`let middle = make_list()[1..4]`) extends
+the temporary's lifetime to the end of the block.
 
 ```strat
 fn tail(items: List[Int64]) -> view List[Int64]
@@ -462,7 +456,7 @@ fn first_name(names: List[String]) -> Option[String] {
   }
 }
 
-test "views and mutable borrows" {
+test "views" {
   let items = [1, 2, 3, 4]
   assert items[1..3] == [2, 3]
   assert tail(items) == [2, 3, 4]
@@ -470,22 +464,44 @@ test "views and mutable borrows" {
 }
 ```
 
-A method that gives read access to a part returns a view (for example,
-`List.get(self, index: UInt64) -> Option[view Element]`). The caller keeps the
-receiver borrowed while the view is live. A method that gives mutable access
-returns a *mutable borrow* `mut T` or a wrapper such as `Option[mut T]` (for
-example, `Map.get_mut` or `Map.get_or_insert`). A mutable borrow can be bound
-with `let` (such as `let Some(entry) = mut map.get_mut(key) else { return }`)
-and keeps its borrowed arguments exclusively locked until its last use. It
-cannot be stored in `var`, in a collection, or in a `mut` parameter, and it
-cannot escape its owner (`error[ownership.borrow_escapes]`). Indexing a place
-(`names[0]`) yields a place, so `let first = names[0]` binds a view. A `let` or `var`
-viewing a temporary (`let middle = make_list()[1..4]`) extends the temporary's
-lifetime to the end of the block.
+#### Returning mutable borrows
+
+Methods that expose mutable access to a part return a *mutable borrow* `mut T`
+or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
+`Map.get_or_insert`).
+
+- **Using a mutable borrow:** mutate the result directly or bind it with `let`
+  (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
+  borrowed owner stays exclusively locked until the borrow's last use.
+- **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
+  or `mut` parameter, and cannot escape its owner
+  (`error[ownership.borrow_escapes]`).
+- **Postconditions:** in `ensures`, `result` is the initial value of the
+  borrowed place, `final(result)` is its value when the borrow ends, and `self`
+  is the owner's state after the borrow ends.
+
+```strat
+type Item(name: String, count: UInt64)
+type Shelf(items: List[Item])
+
+fn Shelf.first_item(mut self) -> mut Item
+  requires self.items.length() > 0
+  ensures self.items.length() == old(self.items.length())
+{
+  mut self.items[0]
+}
+
+test "returning a mutable borrow" {
+  var shelf = Shelf(items: [Item(name: "pen", count: 1)])
+  let item = mut shelf.first_item()
+  item.count = 5
+  assert shelf.items[0].count == 5
+}
+```
 
 ### Moving out of places and `match own`
 
-You may move a field out of a value or move out of a `mut` parameter with `own`
+You may move a field out of a value or move out of a `mut` parameter with `own`,
 provided it is reinitialized before use or return (`Option.take` uses this).
 
 Patterns bind views of the scrutinee's fields by default. Write `match own`,
@@ -512,44 +528,33 @@ test "moving out of places and scrutinees" {
 }
 ```
 
-| Failure prevented | Rule |
-|---|---|
-| Unexpected mutation | Only `mut` arguments change, marked at the call site |
-| Use after free | Single owner; no view outlives its owner |
-| Iterator/slice invalidation | Owner cannot mutate while any view is live |
-| Data race | Concurrent branches cannot share mutable state ([Chapter 9](#9-concurrency)) |
-| Hidden allocation | Non-`Plain` values copy only on explicit `.copy()` |
-
 ## 3. Types, Invariants, and Pattern Matching
 
 ### Records and tuple types
 
-A *record* has named fields. A construction supplies every field exactly once,
-labeled, in any order. It evaluates the field values in source order. A bare
-variable named after a field is shorthand for `name: name`, as in
-`Rectangle(width, height)`. A record with one field is a newtype: its
-construction may leave the value unlabeled, as in `UserId(7)`. `with` updates
-fields non-destructively. `let (x, y) = point` destructures by name. A type
-constant such as `Config.quiet` names one value of its type. The `Default` bound
-makes `T.default()` available. A type satisfies this bound by defining
-a `default()` method. Use `with` to adjust the value, as in
-`Config.default() with (verbose: true)`.
-
-A *tuple type* (`tuple type`) fixes the order of its fields. It constructs
-like a call: it takes every field in declaration order, and a label is
-optional and must name the field at its position. It destructures positionally
-with or without parentheses, or by name when fields are labeled or `..` is
-present. A positional binding named after another field at the wrong position
-(`let end, start = span` or `let (end, start) = span`) is a compile error. Map
-entries, `enumerate`, and `zip` yield tuple types.
+- **Records** have named fields. Construct a record by labeling every field in
+  any order (`Rectangle(width: 30, height: 50)`); field expressions evaluate in
+  source order. A bare variable matching a field name is shorthand for
+  `name: name` (`Rectangle(width, height)`), and single-field records
+  (newtypes) may omit the label (`UserId(7)`).
+- **Updating and destructuring:** `frame with (width: 60)` produces a copy with
+  updated fields, and `let (width, height) = frame` destructures by field name.
+- **Type constants and `Default`:** a type can own named constants such as
+  `Config.quiet`, and defining a `default()` method satisfies the `Default`
+  bound (combine with `with`, as in `Config.default() with (verbose: true)`).
+- **Tuple types** (`tuple type`) fix field order. They construct like calls
+  (fields in declaration order, with optional matching labels) and destructure
+  positionally (`let low, high = span` or `let (low, high) = span`) or by name
+  when labels or `..` are present. Naming a positional binding after a field at
+  the wrong position (`let end, start = span`) is a compile error. Map entries,
+  `enumerate`, and `zip` yield tuple types.
 
 ### Type invariants
 
-The compiler proves a type's `invariant` at construction, after each
-assignment, and when a mutable borrow ends. To update related fields
-together, use a single `with` update or a call taking multiple `mut`
-arguments so the invariant is checked once on the result. The compiler
-assumes the invariant on every received value.
+A type's `invariant` is proven at construction, after each assignment, and when
+a mutable borrow ends, and is assumed on every received value. To update
+related fields together, use a `with` expression or a call taking multiple
+`mut` arguments so the invariant is checked once on the combined result.
 
 ```strat
 type Rectangle(width: UInt32, height: UInt32)
@@ -627,101 +632,12 @@ test "methods" {
 }
 ```
 
-### Named refinements
-
-A declaration of the form `type T: U` gives a name to values of `U` that
-satisfy the invariants of `T`. The two types share a runtime representation.
-A refinement can build on another refinement. It inherits all the invariants
-of its base. A declaration without a new invariant can name a variant union.
-
-```text
-type Positive: Int64
-  invariant self > 0
-
-type NonEmpty[T]: List[T]
-  invariant !self.is_empty()
-
-fn first(items: NonEmpty[Int64]) -> Int64 { items[0] }
-
-fn first_or_zero(items: List[Int64]) -> Int64 {
-  if items.is_empty() { return 0 }
-  first(items)
-}
-```
-
-The call to `first` requires proof that `items` is nonempty. The early
-return establishes that fact. Inside `first`, the invariant proves the
-index is in bounds. An annotated binding or a return type can require
-the same proof.
-
-A refined value can widen to its base. A `mut` argument requires the
-exact type. To update a refinement, assign a replacement that satisfies
-its invariants. The compiler rejects writes through a widened receiver.
-
-### Sum types, recursive types, `Option`, and `Result`
+### Sum types, `Option`, and `Result`
 
 Sum types list variants separated by `|`. Variants are qualified in expressions
-(`Message.Move`) and unqualified in patterns (`Move(x, y)`), where fields match
-by name (`Move(x: column, ..)` renames `x`). Mark recursive variants `indirect`
-to heap-allocate their fields.
-
-Each variant declares a distinct type. `Message.Move` has the fields of
-`Move` and belongs only to `Message`. The variant inherits the visibility
-and generic parameters of the sum. Write `Option.Some[Int64]` for the
-`Some` variant of `Option[Int64]`.
-
-A parameter, return type, or annotation can select the variant type at
-construction; without that context a constructor infers the sum. A variant
-shares its sum's runtime layout, so widening to the sum is free. A `mut`
-parameter requires the exact type, since the callee could assign another
-variant.
-
-A variant union such as `Message.Move | Message.Stop` accepts any of the
-listed variants of the same sum (with the same type arguments) and shares
-the sum's layout. A `match` on a union needs to cover only its members.
-
-An immutable local or read parameter can expose variant fields and methods
-after an `is` test. The other branch excludes the variant when the pattern
-matches every payload of that variant. If one branch returns, the other
-branch's refinement continues after the conditional. An assertion or an
-unconditional `requires` clause can establish the same fact.
-
-At an argument, return, or annotated binding, the expected type can narrow
-a sum to a variant or union. The prover checks membership using the facts
-available at that point, including postconditions (`error[prover.variant_not_proven]`).
-
-```text
-type Message = Move(x: Int64) | Stop | Pause
-
-fn coordinate(move: Message.Move) -> Int64 { move.x }
-
-fn read(message: Message.Move | Message.Stop) -> Int64 {
-  if message is Stop { return 0 }
-  coordinate(message)
-}
-```
-
-In a match arm, `Move as movement` binds the whole variant. A read match
-can borrow the variant even when its fields own storage. Use `match own`
-to move a non-`Plain` payload out of a place. A variant can declare methods
-and enclose its field invariants in braces.
-
-```text
-type Message =
-  | Move(x: Int64, y: Int64)
-  | Stop
-
-fn Message.Move.at_origin(self) -> Bool {
-  self.x == 0 && self.y == 0
-}
-
-fn should_stop(message: Message) -> Bool {
-  match message {
-    Move as movement => movement.at_origin()
-    Stop => true
-  }
-}
-```
+(`Expression.Number`) and unqualified in patterns (`Number(value)`), where
+fields match by name (`Move(x: column, ..)` renames `x`). Mark recursive
+variants `indirect` to heap-allocate their fields.
 
 Strat has no null. The prelude defines `Option[Value]` (`Some(value)` / `None`)
 and `Result[Value, Error]` (`Ok(value)` / `Err(error)`), whose variants are
@@ -805,6 +721,94 @@ test "patterns, is, and let else" {
   assert classify(3, right: 3) == "equal"
   assert first_long_word(["strat", "go"]) == Some(5)
   assert double_first([21]) == Some(42) && double_first([]) == None
+}
+```
+
+### Variant types and variant unions
+
+Each variant of a sum also declares its own type (such as `Message.Move` or
+`Option.Some[Int64]`), inheriting the sum's visibility, generic parameters, and
+runtime layout. A variant can declare its own methods and field invariants.
+
+- **Widening and narrowing:** a variant widens freely to its sum type (except
+  for `mut` parameters, which require the exact type). Conversely, an expected
+  variant or union type narrows a sum whenever the prover can prove membership
+  from `is` checks, early returns, assertions, or contracts
+  (`error[prover.variant_not_proven]`).
+- **Variant unions:** `Message.Move | Message.Stop` accepts any of the listed
+  variants of the same sum; a `match` on a union needs to cover only those
+  variants.
+- **Binding a variant in `match`:** `Move as movement` binds the matched
+  variant value directly so you can pass it or call variant methods on it.
+
+```strat
+type Message =
+  | Move(x: Int64, y: Int64)
+  | Stop
+  | Pause
+
+fn Message.Move.at_origin(self) -> Bool {
+  self.x == 0 && self.y == 0
+}
+
+fn coordinate(move: Message.Move) -> Int64 {
+  move.x
+}
+
+fn read_x(message: Message.Move | Message.Stop) -> Int64 {
+  if message is Stop { return 0 }
+  coordinate(message)
+}
+
+fn should_stop(message: Message) -> Bool {
+  match message {
+    Move as movement => movement.at_origin()
+    Stop | Pause => true
+  }
+}
+
+test "variant types and unions" {
+  let step = Message.Move(x: 4, y: 0)
+  assert read_x(step) == 4 && read_x(Message.Stop) == 0
+  assert should_stop(Message.Move(x: 0, y: 0)) && !should_stop(step)
+}
+```
+
+### Named refinements
+
+`type T: U` defines a named refinement of `U` with additional `invariant`
+clauses (or names a variant union when no invariant is added). A refinement
+shares `U`'s runtime layout, inherits all invariants of its base, and widens
+freely to `U`. Passing a base value where a refinement is expected requires a
+proof of the refinement's invariants—established by an `if` guard, early return,
+or contract—while `mut` parameters require the exact refined type.
+
+```strat
+type Positive: Int64
+  invariant self > 0
+
+type NonEmpty[T]: List[T]
+  invariant !self.is_empty()
+
+fn first(items: NonEmpty[Int64]) -> Int64 {
+  items[0]
+}
+
+fn first_or_zero(items: List[Int64]) -> Int64 {
+  if items.is_empty() { return 0 }
+  first(items)
+}
+
+fn double_positive(value: Positive) -> Int64
+  requires value <= Int64.maximum / 2
+{
+  value * 2
+}
+
+test "named refinements" {
+  assert first_or_zero([9, 4]) == 9 && first_or_zero([]) == 0
+  let positive: Positive = 7
+  assert double_positive(positive) == 14
 }
 ```
 
@@ -925,15 +929,15 @@ A loop terminates when its measure strictly decreases on each iteration:
 | Loop with `decreases m, n` | Non-negative integers or inductive values `m, n`, compared lexicographically |
 | Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
 
-The prover checks recursion by size-change termination. At each recursive
-call it compares the callee's sizes with the caller's sizes on entry.
-Every cycle must strictly decrease some size without letting it grow on
-the rest of the cycle. A call in a `proof` block or in the condition of an
-`assert` is a recursive call like a call that runs.
+The prover checks recursion by size-change termination: at each recursive call
+it compares the callee's measures with the caller's on entry, requiring every
+cycle to strictly decrease at least one measure without growing it elsewhere in
+the cycle. Calls inside `proof` blocks and `assert` conditions count as
+recursive calls just like runtime calls.
 
-Each function chooses its sizes independently, even in mutual recursion.
-If any `decreases` clauses apply, their measures are the function's only
-sizes. Otherwise the prover infers sizes from the parameters.
+Each function chooses its measures independently, even in mutual recursion: if
+`decreases` clauses apply, those are its only measures; otherwise the prover
+infers measures from its parameters.
 
 | Function | Sizes | Example |
 |---|---|---|
@@ -994,12 +998,11 @@ Without `invariant power >= 1`, `while power <= limit` fails with
 - `test "name" { ... }` defines a test in any file of a module. `strat check`
   type-checks and proves tests like ordinary functions; tests calling panicking
   or diverging code declare `uses Panic` / `uses RunForever`.
-- **Test files:** put a module's tests in files of its directory whose names
-  end in `.tests.strat`: `json/json.tests.strat` beside `json/json.strat`, and
-  a file per topic where one file grows long, such as `http/csrf.tests.strat`.
-  A test file is a file of its module, so its tests can call private
-  definitions, and the modules that only tests import stay out of the source
-  files' `use` lines.
+- **Test files:** place a module's tests in `.tests.strat` files in the
+  module's directory (such as `json/json.tests.strat` beside `json/json.strat`,
+  or `http/csrf.tests.strat` per topic). Test files belong to the module, so
+  they can call private definitions while keeping test-only imports out of
+  production files.
 - `assert condition` fails the test when false (only valid in tests and proofs);
   subsequent lines in the test may rely on the asserted fact.
 - **Deterministic caching:** A test whose `uses` names at most `Panic` and
@@ -1105,11 +1108,10 @@ and exit with status 101 plus a stack trace.
   `Duration.seconds`) use the same pattern.
 - `Panic.crash(message)` diverges, so subsequent code may rely on the guarded
   condition being false.
-- In code that declares `uses Panic`, an overflow, a division by zero, a shift
-  out of range, an index or a slice out of bounds, and a missing key
-  (`ports[name]`) panic where they fail instead of needing a proof. The element
-  that a `for` loop visits, and every index in a `requires`, `ensures`,
-  invariant, or `proof` block, is still proven.
+- In a function with `uses Panic`, overflow, division by zero, out-of-range
+  shifts, out-of-bounds indexing or slicing, and missing map keys panic at
+  runtime instead of requiring a proof. Loop iteration and specification
+  expressions remain proven.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64
@@ -1132,16 +1134,6 @@ test "Panic helpers" uses Panic {
   assert average(20, count: 4) == 5
 }
 ```
-
-| Situation | Approach |
-|---|---|
-| External input failure (user, file, network) | Return `Result` |
-| Absent value as a normal case | Return `Option` |
-| Rule that every valid value of a type satisfies | Type `invariant` |
-| Precondition every caller must prove | `requires` |
-| Fact already checked by an `if` | Nothing; the prover knows it |
-| General operation serving both proving callers and panicking callers | `uses Panic unless condition` |
-| Script or prototype where proving safety is deferred | `uses Panic`, `expect`, `Panic.crash` |
 
 ### Capabilities and `provide`
 
@@ -1299,23 +1291,23 @@ test "custom and narrowing capability" {
 
 ### Modules, paths, and visibility
 
-- **Module:** every directory containing `.strat` files. All files in a
-  directory share one namespace (file names have no semantic meaning). The
-  directory with `strat.toml` is the package's root module (`geometry`);
-  subdirectories extend the path (`geometry.measure`). A package's name may
-  have several parts, and a path starts with all of them: the module
-  `measure` of `acme.geometry` is `acme.geometry.measure`.
-- **Imports (`use`):** `use geometry.measure` imports the module, never
-  individual names; calls stay qualified as `measure.manhattan`. All paths
-  start with a package name (no relative `super`/`self::`, no import aliases).
-  Full paths work without `use`. A local variable shadows an imported module of
-  the same name; importing two modules with the same final segment is an error;
-  unused `use` warns; modules within a package may import cyclically.
+- **Modules:** every directory containing `.strat` files is a module, and all
+  files in a directory share one namespace. The directory containing
+  `strat.toml` is the package's root module (`geometry`), and subdirectories
+  extend the path (`geometry.measure`). Multi-part package names work the same
+  way (`acme.geometry.measure`).
+- **Imports (`use`):** `use geometry.measure` imports the module (never
+  individual names), and calls stay qualified (`measure.manhattan`). All paths
+  start from a package name, with no relative imports or aliases; full paths
+  also work without `use`. Importing two modules with the same final segment is
+  an error, local variables shadow imported module names, and modules within a
+  package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
-  `String`, `ExitCode`, core bounds such as `Equal` and `Ordered`, and
-  standard capabilities are in scope everywhere and cannot be redefined.
-  Other bounds (`text.FromTemplate`, `binary.Encodable`, and
-  the rest), `core.Range`, and `files.Path` are written with their module.
+  `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`, `Default`,
+  `Display`, `Copyable`, `Plain`, `From`), and standard capabilities are always
+  in scope and cannot be redefined. Other types and bounds (`core.Range`,
+  `files.Path`, `binary.Encodable`, `text.FromTemplate`) are referenced through
+  their module.
 
 #### Visibility
 
@@ -1347,39 +1339,27 @@ geometry = ["FileRead"]
 fixtures = []
 ```
 
-- A package with a root `main` is an executable; otherwise it is a library.
-  `standard` is implicitly available to all packages.
-- **Package names:** a dependency's name with `.` is written in quotes
-  (`"acme.geometry" = []`). No package name in a build is a prefix of another,
-  such as `acme.geometry` of `acme.geometry.extras`, since a path that starts
-  with the longer name could then name a module of either package.
+- **Executables vs. libraries:** a package with a root `main` is an executable;
+  otherwise it is a library. `standard` is implicitly available to every
+  package. Quote dotted package names in dependency tables
+  (`"acme.geometry" = []`).
 - **Capability grants:** each dependency entry lists the exact capabilities it
-  may use (`geometry = []` restricts `geometry` to pure computation). Calling a
-  dependency function that uses an ungranted capability fails with
-  `error[capabilities.not_granted]`. Unused dependencies warn.
-- **Test dependencies:** a `test` or `test provide` declaration in any file
-  and every declaration in a `.tests.strat` file can use both tables.
-  Production code cannot reference a test dependency or a declaration in a
-  test file. When a package appears in both tables, tests receive the union
-  of the grants. In this example, only tests can use `fixtures` or call
-  `geometry` functions that use `FileRead`. `strat-lint` reports regular
-  dependencies and granted capabilities that only tests use.
-- **Dependency cycles:** packages can depend on each other; each package still
-  declares a direct dependency and its own grants for each package it uses.
-  The `dependency-cycle` lint reports cycles formed entirely by
-  `[dependencies]` entries. For example, if `parser` depends on `syntax`, the
-  tests of `syntax` can depend on `parser` through `[test-dependencies]`
-  without a warning.
-- **Projects:** a parent `strat.toml` with `[project]` builds all child packages
-  together and can configure `[test] time_limit = 10` and
-  `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
-  package is its own single-package project.
-- **Path packages:** the project's manifest gives the directory of a package
-  outside the project in `[paths]`, relative to the manifest, such as
-  `lexer = "../toolchain/lexer"`. Packages depend on a path package by name,
-  as on a package of the project. `[paths]` lists every package outside the
-  project that the build reaches, a path package's own dependencies
-  included.
+  may use (`geometry = []` restricts `geometry` to pure code). Calling a
+  dependency function that requires an ungranted capability fails with
+  `error[capabilities.not_granted]`.
+- **Test dependencies:** `[test-dependencies]` grants extra packages or
+  capabilities to `test` blocks and `.tests.strat` files only (unioned with
+  `[dependencies]` when a package appears in both). Production code cannot
+  reference test dependencies or declarations in `.tests.strat` files.
+- **Projects and external paths:** a parent `strat.toml` with `[project]`
+  builds all child packages together and can configure `[test] time_limit = 10`
+  and `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). Use
+  `[paths]` in the project manifest to include packages outside the project
+  directory (such as `lexer = "../toolchain/lexer"`).
+- **Dependency cycles:** packages may depend on each other (each still lists
+  its direct dependencies and grants); `strat-lint` warns on cycles formed
+  solely by `[dependencies]`, allowing test-only back-edges through
+  `[test-dependencies]`.
 
 ### Lists
 
@@ -1469,19 +1449,46 @@ test "strings" {
 }
 ```
 
+#### Tagged templates
+
+Prefixing a string literal with a type (`Tag"..."`) validates the literal at
+compile time and constructs a `Tag` value (usable in constants as well).
+Standard tags include `regex.Regex`, `html.Html` (auto-escaping
+interpolations), `url.Url`, `json.Value`, `files.Glob`, `processes.Command`,
+`http.Route`, `time.Layout`, `Character`, and `UInt8`. Custom tag types define
+`is_valid_template` and `from_template` (whose parameter fixes the
+interpolation type).
+
+```strat
+use standard.html
+use standard.regex
+
+fn greeting_page(name: own String) -> html.Html {
+  html.Html"<p>Hello, ${own name}</p>"
+}
+
+test "tagged templates" {
+  let word = regex.Regex"[a-z]+"
+  assert word.is_full_match("strat") && !word.is_full_match("Strat")
+  assert greeting_page("<script>").text() == "<p>Hello, &lt;script&gt;</p>"
+}
+```
+
 ### Maps, sets, and `standard.collections`
 
-`Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
-elements require `Hash`. A record with hashable fields can serve as a key.
+`Map[Key, Value]` and `Set[Element]` preserve insertion order and require
+`Hash` on keys and elements.
 
-- Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
-  inserts/replaces; `ports[key]` requires proof of membership; `get` returns
-  `Option`. `get_mut` returns `Option[mut Value]`; `update` mutates in place
-  via a callback; `get_or_insert` returns `mut Value`. `for k, v in map` unpacks `map.Entry` tuple types;
+- **Map literals and indexing:** `[:]` is an empty map; `["http": 80]` is a
+  non-empty map. `ports[key] = value` inserts or replaces, `ports[key]`
+  requires proof of membership, and `get` returns `Option[view Value]`.
+- **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
+  returns `mut Value`, and `update` mutates an entry through a callback.
+- **Iteration:** `for key, value in map` unpacks `map.Entry` tuple types;
   `keys()` and `values()` iterate one side.
-- Set literals use `[1, 2]` when a `Set` type is expected.
-- `standard.collections` also provides `Deque`, `Heap`, `SortedMap`,
-  `SortedSet`, `BitSet`, and `LruCache`.
+- **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
+  is expected. `standard.collections` also provides `Deque`, `Heap`,
+  `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`.
 
 ```strat
 use standard.collections
@@ -1523,14 +1530,15 @@ test "maps, sets, and deque" uses Panic {
 
 ### Generic functions, value parameters, and generic types
 
-Type parameters go in brackets with optional bounds (`[Element: Ordered + Copyable]`).
-At a call, the compiler uses the expected result type and checks arguments
-from left to right. An earlier argument can supply the parameter types of
-a later lambda. Give type arguments explicitly when a call lacks enough
-context, as in `List[String].with_capacity(8)`. Generic code is monomorphized per
-instantiation. Lowercase parameters (`[count: UInt64]`) are compile-time
-`UInt64` value parameters usable in both bodies and contracts. Generic types
-attach conditional method bounds directly on methods (`Pair[Value: Ordered].larger`):
+- **Type parameters** go in brackets with optional bounds
+  (`[Element: Ordered + Copyable]`) and are monomorphized per instantiation.
+  Calls infer type arguments from the expected result type and arguments
+  left-to-right; pass them explicitly when context is ambiguous
+  (`List[String].with_capacity(8)`).
+- **Value parameters** are lowercase compile-time `UInt64` parameters
+  (`[count: UInt64]`), usable in both bodies and contracts.
+- **Conditional method bounds** attach directly to a generic type's method
+  signature (`Pair[Value: Ordered].larger`).
 
 ```strat
 fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
@@ -1792,13 +1800,11 @@ test "lambdas, capability parameters, and callback contracts" {
 ## 9. Concurrency
 
 `concurrent { ... }` runs each statement in the block as a task and joins at
-block exit; `let` bindings in branches stay in scope afterward.
-`concurrent for` runs each iteration as a task. Both use `Tasks`, which the
-enclosing function declares with `uses` or a `provide` around them gives, as
-`tasks.SeededTasks` does in tests. Both enforce the ownership rules of
-[Chapter 2](#2-ownership-and-views), preventing data races
-(`error[ownership.data_race]` if one branch mutates a place another branch
-reads or mutates).
+block exit, leaving any `let` bindings in scope afterward; `concurrent for`
+runs each iteration as a task. Both require the `Tasks` capability (declared
+with `uses Tasks` or supplied via `provide`, as with `tasks.SeededTasks` in
+tests) and enforce the ownership rules of [Chapter 2](#2-ownership-and-views)
+to prevent data races (`error[ownership.data_race]`).
 
 Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
@@ -1971,7 +1977,7 @@ its arguments' values after the call.
 | `cost allocations == 0` | Zero heap allocations |
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
-| `cost amortized time O(1)` | Amortized bound, on a method of a type declaring `cost potential` (as on `List.push`) or a function with a `mut` or `own` parameter whose type declares `cost potential` |
+| `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
 
 Without a loop `cost` clause, the prover multiplies the loop's iteration bound
 by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
@@ -2185,61 +2191,6 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 | `ensures` fails at a `return` / `requires` fails at a call | Inspect the note pointing to the failing clause and strengthen the missing path fact |
 | `forall` fails despite a per-element theorem | Instantiate the theorem inside `assert forall i in ... => { lemma(x[i]); prop }` |
 
-## 11. Advanced Features
-
-### Returning mutable borrows
-
-Write `-> mut T` (or a finite wrapper such as `-> Option[mut T]` or
-`-> (mut A, mut B)`) to return exclusive mutable access to a place inside one
-or more `mut` parameters. Callers can mutate the result directly or bind it
-with `let`. In `ensures`, `result` denotes the initial value of the borrowed
-place, `final(result)` (or `final(v)` for a destructured binding `v: mut T`)
-denotes its value when the borrow ends, and `self` denotes the post-borrow-end
-state.
-
-```strat
-type Item(name: String, count: UInt64)
-type Shelf(items: List[Item])
-
-fn Shelf.first_item(mut self) -> mut Item
-  requires self.items.length() > 0
-  ensures self.items.length() == old(self.items.length())
-{
-  mut self.items[0]
-}
-
-test "returning a mutable borrow" {
-  var shelf = Shelf(items: [Item(name: "pen", count: 1)])
-  let item = mut shelf.first_item()
-  item.count = 5
-  assert shelf.items[0].count == 5
-}
-```
-
-### Tagged templates
-
-Tagging a string literal with a type (`Tag"..."`) validates the literal at
-compile time and constructs a `Tag` value (and can be used in constants).
-Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
-`url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
-`time.Layout`, `Character`, and `UInt8`. Define the methods `is_valid_template` and
-`from_template` on a custom tag type. The parameter of `from_template` determines the interpolation type.
-
-```strat
-use standard.html
-use standard.regex
-
-fn greeting_page(name: own String) -> html.Html {
-  html.Html"<p>Hello, ${own name}</p>"
-}
-
-test "tagged templates" {
-  let word = regex.Regex"[a-z]+"
-  assert word.is_full_match("strat") && !word.is_full_match("Strat")
-  assert greeting_page("<script>").text() == "<p>Hello, &lt;script&gt;</p>"
-}
-```
-
 ## Appendix A: Keywords
 
 Reserved everywhere:
@@ -2265,7 +2216,7 @@ Contextual keywords (ordinary identifiers elsewhere):
 | `old(expr)` | Entry value in specifications |
 | `identical(a, b)` | Value identity in specifications |
 | `visited` | Prior elements/indexes in loop clauses |
-| `final(result)` | Lent value on lend exit in `ensures` |
+| `final(result)` | Value of a mutable borrow when it ends, in `ensures` |
 | `log(n)`, `power(base, exp)` | Exact integer functions in specifications |
 | `by bit_vector`, `by evaluation` | Proof strategy after `assert` |
 | `generic` | Capability parameter prefix in `uses` |
@@ -2305,30 +2256,20 @@ From tightest to loosest binding:
 | `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
-- A `FILE` is a path ending in `.strat`, and the command takes the file as a
-  program by itself: a package whose one file is `FILE`, which depends on the
-  standard library only, with the default `[test]` and `[build]` settings. No
-  manifest is read. `build` and `install` name the program after the file.
-  `run` takes its first argument as `FILE` only before `--`. A `.strat` file
-  that `test` names is a program by itself unless it is in the project of the
-  directory that the command runs from, whose tests in that file it then
-  selects.
-
-- Every command accepts `-C DIRECTORY`, and every command but `new` accepts
-  `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
-  (invocation/tool error).
-- `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3` override the C compiler, C
-  compiler/linker flags, and Z3 path. Release builds include debug line tables
-  and frame pointers; x86-64 CPU level is set under `[build]`
-  ([Chapter 6](#packages-capability-grants-and-projects)).
-- `strat-show PATH...` prints signatures (`--body` includes implementations,
-  `--json` writes one JSON document, `-C DIRECTORY` shows what the packages
-  of that directory see). It is a program of its own: run
-  `strat install tools/strat-show` in a checkout of the repository to install
-  it beside `strat`. Useful queries: `strat-show List`,
-  `strat-show String.split`, `strat-show Console`, `strat-show standard.json`,
-  `strat-show FixedWidthInteger`, `strat-show Int64.checked_add`. Show one
-  standard module at a time rather than all of `standard`.
+- **Single-file mode:** passing a `.strat` file runs the command on that file
+  as a standalone package depending only on `standard` (no manifest needed).
+  For `strat test`, a `.strat` file inside the current project selects that
+  file's tests instead.
+- **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
+  every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
+  are `0` (ok), `1` (code error), and `2` (invocation/tool error).
+- **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
+  override the C compiler, C compiler/linker flags, and Z3 path. Release builds
+  include debug line tables and frame pointers; set the x86-64 CPU level under
+  `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
+- **`strat-show PATH...`:** prints signatures for a module, type, or
+  definition (e.g., `strat-show List`, `strat-show String.split`,
+  `strat-show standard.json`); accepts `--body`, `--json`, and `-C DIRECTORY`.
 
 ## Appendix D: The Standard Library
 
@@ -2350,7 +2291,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
 | `environment` | `FixedEnvironment`, platform/architecture/standard directories |
 | `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
-| `graph` | `reachable`, `shortest_paths`, and `strongly_connected_components` from a list of roots, over a `successors` function (`uses RunForever`, since its graph may be infinite) or a finite `Graph` (terminates) |
+| `graph` | `Graph`, `reachable`, `shortest_paths`, `strongly_connected_components` |
 | `html` | `Html` template, escaping, sanitizing |
 | `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
 | `json` | JSON parse/encode/decode, `json.Value` template |
@@ -2367,6 +2308,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `serialization` | Shared `Serialize` and `Deserialize` bounds |
 | `simulation` | `World` deterministic full-machine test simulator |
 | `specification` | `Sequence`, `FiniteSet`, `FiniteMap` |
+| `sqlite` | SQLite databases, prepared statements, transactions |
 | `streams` | Buffered handle readers/writers |
 | `tasks` | `Channel`, `Cell`, `Counter`, `Limiter`, `Pool`, `SeededTasks`, `with_timeout` |
 | `text` | `String`, `Parse`, `FromTemplate`, `Template` |
