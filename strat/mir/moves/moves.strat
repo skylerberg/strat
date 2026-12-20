@@ -3,13 +3,11 @@ use core.types
 use mir.mir
 use standard.collections
 use support.language
-use type_properties
 
 public type LocalOwnership = Owner | BorrowedMut | Untracked
 
 public opaque type Analysis(
   tree: MovePaths,
-  resources: mir.Delegations,
   ownership: List[LocalOwnership],
   effects: List[BlockEffects],
   entries: List[State],
@@ -219,19 +217,14 @@ public fn destination(statement: mir.GraphStatement) -> Option[mir.Place]
   }
 }
 
-fn resource_path(resources: mir.Delegations, place: mir.Place) -> Option[PlacePath] {
-  let resource = resources.resource(place)
-  if mir.is_in_sequence(resource) { find_place_path(place) } else { find_place_path(resource) }
+fn resource_path(resources: mir.Resources, point: (UInt64, UInt64), place: mir.Place) -> Option[PlacePath] {
+  find_place_path(resources.unique(point, place)?)
 }
 
-internal fn Analysis.resource_path(self, place: mir.Place) -> Option[PlacePath] {
-  resource_path(self.resources, place)
-}
-
-fn initialized_path(resources: mir.Delegations, statement: mir.GraphStatement) -> Option[PlacePath] {
+internal fn initialized_path(resources: mir.Resources, point: (UInt64, UInt64), statement: mir.GraphStatement) -> Option[PlacePath] {
   let target = destination(statement)?
-  if statement.kind is Basic(Bind(..)) { return find_place_path(target) }
-  if mir.is_in_sequence(target) { None } else { resource_path(resources, target) }
+  if statement.kind is Basic(Bind(..) | Assign(is_initialization: true, ..) | Call(..)) { return find_place_path(target) }
+  if mir.is_in_sequence(target) { None } else { resource_path(resources, point, target) }
 }
 
 public fn Analysis.ownership_of(self, local: UInt64) -> LocalOwnership
@@ -398,43 +391,69 @@ fn Demand.resolve(
 }
 
 fn resolve_moves(
-  resources: mir.Delegations,
   requests: own List[Request],
   type_moves: mut Map[types.Type, Bool],
-  candidates: mut Set[PlacePath],
-  ownership: List[LocalOwnership],
   is_moving: (fn(types.Type) -> Bool uses generic Granted),
 ) -> List[Use] uses Panic, generic Granted {
   var operands: List[Use] = List.with_capacity(requests.length())
   for request in own requests {
     let kind = request.kind.resolve(mut type_moves, is_moving)
-    if kind is Move && !mir.is_in_sequence(request.place) && resource_path(resources, request.place) is Some(path) {
-      consider_path(mut candidates, ownership, own path)
-    }
     mut operands.push(Use(argument: request.argument, place: own request.place, origin: request.origin, kind, effect: PathEffect.Untracked))
   }
   own operands
+}
+
+fn consider_moves(
+  candidates: mut Set[PlacePath], ownership: List[LocalOwnership],
+  resources: mir.Resources, point: (UInt64, UInt64), operands: List[Use],
+) uses Panic {
+  for operand in operands {
+    if operand.kind is Move && !mir.is_in_sequence(operand.place)
+      && resource_path(resources, point, operand.place) is Some(path) {
+      consider_path(mut candidates, ownership, own path)
+    }
+  }
+}
+
+public fn prepare(body: mir.GraphBody, is_moving: (fn(types.Type) -> Bool uses generic Granted)) -> List[BlockEffects]
+  ensures result.length() == body.blocks.length()
+  uses Panic, generic Granted
+{
+  var type_moves: Map[types.Type, Bool] = [:]
+  var effects: List[BlockEffects] = List.with_capacity(body.blocks.length())
+  for basic in body.blocks
+    invariant effects.length() == visited.length()
+  {
+    var statements: List[StatementEffects] = List.with_capacity(basic.statements.length())
+    for statement in basic.statements {
+      let operands = resolve_moves(collect_statement_uses(statement), mut type_moves, is_moving)
+      mut statements.push(StatementEffects(own operands, initialized: None, ended: []))
+    }
+    let terminator = resolve_moves(collect_terminator_uses(basic), mut type_moves, is_moving)
+    mut effects.push(BlockEffects(own statements, own terminator, on_entry: []))
+  }
+  own effects
 }
 
 public fn analyse(
   body: mir.GraphBody,
   captures: List[UInt64],
   successors: mir.BlockSuccessors,
-  type_facts: type_properties.Facts,
-  bounds: type_properties.Bounds,
+  prepared: own List[BlockEffects],
 ) -> Analysis
+  requires prepared.length() == body.blocks.length()
   requires forall i in 0..captures.length() => captures[i] < body.locals.length()
   requires successors.block_count() == body.blocks.length()
   ensures result.block_count() == body.blocks.length()
   uses Panic, RunForever
 {
-  analyse_with(
+  analyse_prepared(
     body,
     captures,
     successors,
     tracks: fn(_) { true },
     find_passed: fn(_) { None },
-    is_moving: fn(operand_type) { !type_properties.is_plain(type_facts, bounds, operand_type) },
+    own prepared,
   )
 }
 
@@ -446,6 +465,23 @@ internal fn analyse_with(
   find_passed: (fn(UInt64) -> Option[language.Mode] uses generic Granted),
   is_moving: (fn(types.Type) -> Bool uses generic Granted),
 ) -> Analysis
+  requires forall i in 0..captures.length() => captures[i] < body.locals.length()
+  requires successors.block_count() == body.blocks.length()
+  ensures result.block_count() == body.blocks.length()
+  uses Panic, RunForever, generic Granted
+{
+  analyse_prepared(body, captures, successors, tracks, find_passed, prepare(body, is_moving))
+}
+
+fn analyse_prepared(
+  body: mir.GraphBody,
+  captures: List[UInt64],
+  successors: mir.BlockSuccessors,
+  tracks: (fn(PlacePath) -> Bool uses generic Granted),
+  find_passed: (fn(UInt64) -> Option[language.Mode] uses generic Granted),
+  prepared: own List[BlockEffects],
+) -> Analysis
+  requires prepared.length() == body.blocks.length()
   requires forall i in 0..captures.length() => captures[i] < body.locals.length()
   requires successors.block_count() == body.blocks.length()
   ensures result.block_count() == body.blocks.length()
@@ -486,8 +522,8 @@ internal fn analyse_with(
       if is_owner { LocalOwnership.Owner } else if is_borrowed { LocalOwnership.BorrowedMut } else { LocalOwnership.Untracked },
     )
   }
-  let resources = body.delegations()
-  var type_moves: Map[types.Type, Bool] = [:]
+  let resources = body.resources
+  var effects = own prepared
   var candidates: Set[PlacePath] = []
   let entry_locals = mir.list_entry_locals(body, captures)
   for local in entry_locals {
@@ -499,15 +535,10 @@ internal fn analyse_with(
       consider_path(mut candidates, ownership, PlacePath(local: local, projections: []))
     }
   }
-  var effects: List[BlockEffects] = List.with_capacity(body.blocks.length())
-  for basic in body.blocks
-    invariant effects.length() == visited.length()
-  {
-    var statements: List[StatementEffects] = List.with_capacity(basic.statements.length())
-    for statement in basic.statements {
-      let place_uses = resolve_moves(resources, collect_statement_uses(statement), mut type_moves, mut candidates, ownership, is_moving)
-      mut statements.push(StatementEffects(operands: own place_uses, initialized: None, ended: []))
-      if initialized_path(resources, statement) is Some(path) {
+  for block, basic in body.blocks.enumerate() {
+    for step, statement in basic.statements.enumerate() {
+      consider_moves(mut candidates, ownership, resources, (block, step), effects[block].statement(step).operands)
+      if initialized_path(resources, (block, step), statement) is Some(path) {
         consider_path(mut candidates, ownership, own path)
       }
       if statement.kind is Basic(Dead(locals)) {
@@ -516,14 +547,13 @@ internal fn analyse_with(
         }
       }
     }
-    let terminator = resolve_moves(resources, collect_terminator_uses(basic), mut type_moves, mut candidates, ownership, is_moving)
-    mut effects.push(BlockEffects(statements: own statements, terminator: own terminator, on_entry: []))
+    consider_moves(mut candidates, ownership, resources, (block, basic.statements.length()), effects[block].terminator)
   }
   let tree = build_paths(own candidates, tracks)
   for block, basic in body.blocks.enumerate()
     invariant effects.length() == body.blocks.length()
   {
-    tree.resolve_block(resources, ownership, mut effects[block], basic)
+    tree.resolve_block(resources, block, ownership, mut effects[block], basic)
     if held_on_entry.get(block) is Some(locals) {
       effects[block].on_entry = tree.local_ranges(locals)
     }
@@ -531,7 +561,6 @@ internal fn analyse_with(
   let entries = propagate_moves(effects, successors, tree.paths.length(), tree.local_ranges(entry_locals))
   Analysis(
     tree: own tree,
-    own resources,
     effects: own effects,
     ownership: own ownership,
     entries: own entries,

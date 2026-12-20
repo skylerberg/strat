@@ -77,6 +77,7 @@ public type BasicBlock(
 )
 
 public type GraphBody(
+  resources: Resources,
   parameters: List[UInt64],
   locals: List[LocalInfo],
   blocks: List[BasicBlock],
@@ -122,6 +123,7 @@ internal fn GraphBody.from_fields(
   }
   Ok(
     GraphBody(
+      resources: Resources(points: [:]),
       parameters: own parameters,
       locals: own locals,
       blocks: own blocks,
@@ -624,84 +626,91 @@ fn note_terminator_changes(
   }
 }
 
-type Delegation = Binding(source: Place) | Handle(source: Place) | Ambiguous
+public type Target = Exact(place: Place) | Region(prefix: Place, elements: Bool)
 
-public opaque type Delegations(targets: Map[UInt64, Delegation])
+public type Resolution(route: Place, targets: List[Target])
 
-public fn GraphBody.delegations(self) -> Delegations {
-  var bindings = Delegations(targets: [:])
-  for block in self.blocks {
-    for statement in block.statements {
-      if statement.kind is Basic(instruction) { mut bindings.record(self.locals, instruction) }
+public type Resources(points: Map[(UInt64, UInt64), List[Resolution]])
+
+public fn resolution(resources: Resources, point: (UInt64, UInt64), place: Place) -> Option[view Resolution]
+  views resources
+  ensures result is Some(route) ==> route.route.projections.length() <= place.projections.length()
+{
+  let Some(routes) = resources.points.get(point) else { return None }
+  for route in routes {
+    if route.route.root == place.root && place.projections.starts_with(route.route.projections) {
+      return Some(route)
     }
   }
-  own bindings
+  None
 }
 
-fn Delegations.record(mut self, locals: List[LocalInfo], instruction: Basic) {
-  match instruction {
-    Bind(local, source, mode: Mut, ..) if local < locals.length() && !locals[local].has_several_bindings =>
-      mut self.targets.insert(local, Delegation.Binding(source.copy()))
-    Assign(target, value, is_initialization: true) if target.root is Local(local)
-      && local < locals.length() && types.is_mut(locals[local].local_type) => {
-      let target = if !self.targets.contains(local) && value is Operand(Borrow(place, mode: Mut, ..)) {
-        Delegation.Handle(place.copy())
-      } else { Delegation.Ambiguous }
-      mut self.targets.insert(local, own target)
+public fn Resolution.project(self, place: Place, target: Target) -> Place
+  requires self.route.projections.length() <= place.projections.length()
+  ensures target is Region(..) ==> result == place
+{
+  match target {
+    Exact(base) => base.project(place.projections[self.route.projections.length()..])
+    Region(..) => place.copy()
+  }
+}
+
+public fn Resources.unique(self, point: (UInt64, UInt64), place: Place) -> Option[Place]
+  ensures resolution(self, point, place) is Some(binding) && binding.targets.length() != 1 ==> result is None
+{
+  let Some(binding) = resolution(self, point, place) else { return Some(place.copy()) }
+  if binding.targets.length() != 1 { return None }
+  Some(binding.project(place, binding.targets[0]))
+}
+
+fn append_changes(
+  changes: mut List[Changed], resources: Resources, point: (UInt64, UInt64), pending: own List[Changed],
+) {
+  for change in own pending {
+    let Some(binding) = resolution(resources, point, change.place) else {
+      mut changes.push(own change)
+      continue
     }
-    _ => {}
-  }
-}
-
-public fn Delegations.resource(self, place: Place) -> Place {
-  var resource = place.copy()
-  for _ in 0..self.targets.length() {
-    let Local(local) = resource.root else { break }
-    match self.targets.get(local) {
-      Some(Binding(source)) => resource = source.project(resource.projections)
-      Some(Handle(source)) if resource.projections.first() is Some(DerefMut) =>
-        resource = source.project(resource.projections[1..])
-      _ => break
+    for target in binding.targets {
+      match target {
+        Exact(_) => {
+          let place = binding.project(change.place, target)
+          mut changes.push(Changed(origin: change.origin, own place, is_elements: change.is_elements))
+        }
+        Region(prefix, elements) =>
+          mut changes.push(Changed(origin: change.origin, place: prefix.copy(), is_elements: elements))
+      }
     }
   }
-  own resource
 }
 
-type PlaceWrites(changes: List[Changed], bindings: Delegations)
-
-fn PlaceWrites.default() -> PlaceWrites { PlaceWrites(changes: [], bindings: Delegations(targets: [:])) }
-
-fn PlaceWrites.resolve(own self) -> List[Changed] {
-  var changes = own self.changes
-  for change in mut changes {
-    change.place = self.bindings.resource(change.place)
-  }
-  own changes
-}
-
-fn PlaceWrites.note_block(
-  mut self, locals: List[LocalInfo],
+fn note_block(
+  changes: mut List[Changed], resources: Resources, block: UInt64,
   basic: BasicBlock,
   list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
 )
   uses generic Granted
 {
-  for statement in basic.statements {
+  for step, statement in basic.statements.enumerate() {
+    var pending: List[Changed] = []
     let origin = statement.origin
     match statement.kind {
-      Basic(instruction) => mut self.note_basic(locals, origin, instruction, list_modified)
+      Basic(instruction) => note_basic(mut pending, origin, instruction, list_modified)
       ProvideStart(provided, ..) => {
         for provider in provided {
           if provider.receiver is Mutable(parts) && provider.value is Borrow(place, ..) {
-            note_modified_parts(mut self.changes, provider.origin, place, parts)
+            note_modified_parts(mut pending, provider.origin, place, parts)
           }
         }
       }
-      ProofWrite(place, is_elements) => mut self.changes.push(Changed(origin, place: place.copy(), is_elements))
+      ProofWrite(place, is_elements) => mut pending.push(Changed(origin, place: place.copy(), is_elements))
       ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
     }
+    append_changes(mut changes, resources, (block, step), own pending)
   }
-  note_terminator_changes(mut self.changes, basic, list_modified)
+  var pending: List[Changed] = []
+  note_terminator_changes(mut pending, basic, list_modified)
+  append_changes(mut changes, resources, (block, basic.statements.length()), own pending)
 }
 
 public fn list_graph_changed_places(
@@ -710,11 +719,11 @@ public fn list_graph_changed_places(
 ) -> List[Changed]
   uses generic Granted
 {
-  var writes = PlaceWrites.default()
-  for basic in body.blocks {
-    mut writes.note_block(body.locals, basic, list_modified)
+  var changes: List[Changed] = []
+  for index, basic in body.blocks.enumerate() {
+    note_block(mut changes, body.resources, index, basic, list_modified)
   }
-  own writes.resolve()
+  own changes
 }
 
 public fn RegionTree.list_changed_places(
@@ -725,12 +734,14 @@ public fn RegionTree.list_changed_places(
 ) -> List[Changed]
   uses Panic, generic Granted
 {
-  var writes = PlaceWrites.default()
+  var changes: List[Changed] = []
   if self.pull_headers.get(region) is Some(header) {
-    note_terminator_changes(mut writes.changes, body.blocks[header], list_modified)
+    var pending: List[Changed] = []
+    note_terminator_changes(mut pending, body.blocks[header], list_modified)
+    append_changes(mut changes, body.resources, (header, body.blocks[header].statements.length()), own pending)
   }
   for index in self.list_blocks(region) {
-    mut writes.note_block(body.locals, body.blocks[index], list_modified)
+    note_block(mut changes, body.resources, index, body.blocks[index], list_modified)
   }
-  own writes.resolve()
+  own changes
 }
