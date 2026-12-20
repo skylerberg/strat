@@ -43,10 +43,7 @@ with diagnostics.
 9. [Concurrency](#9-concurrency)
 10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
 
-Appendices: [A. Keywords](#appendix-a-keywords),
-[B. Operators](#appendix-b-operators),
-[C. The strat Command](#appendix-c-the-strat-command),
-[D. The Standard Library](#appendix-d-the-standard-library).
+Appendix: [The strat Command](#appendix-the-strat-command).
 
 ## 1. Toolchain and Basics
 
@@ -91,19 +88,12 @@ fn main(arguments: List[String]) -> ExitCode
   line breaks end statements except inside `(...)` or `[...]`, or when the next
   line continues an expression (such as `+`, `&&`, `.`, or `else`).
 
-| Command | Effect |
-|---|---|
-| `strat check` | Check syntax, types, ownership, capabilities, and proofs |
-| `strat test` | Check and run tests |
-| `strat run` | Build for development and run |
-| `strat build` | Build a release binary named after the package |
-| `strat-show PATH` | Print the signature of any package, module, type, or definition |
-
-Single-file programs need no manifest: `strat run hello.strat` checks, builds,
-and runs the file directly, and `check`, `build`, `test`, and `install` accept
-a `.strat` file the same way.
-
-[Appendix C](#appendix-c-the-strat-command) lists all commands and flags.
+Run `strat check` to verify, `strat test` to run tests, `strat run` to build
+and run, `strat build` for a release binary, and `strat-show PATH` to inspect
+signatures. Single-file programs need no manifest: `strat run hello.strat`
+checks, builds, and runs the file directly, and `check`, `build`, `test`, and
+`install` accept a `.strat` file the same way. See the
+[Appendix](#appendix-the-strat-command) for all commands and flags.
 
 ### Diagnostics
 
@@ -217,10 +207,6 @@ fn add_in_range(left: UInt8, right: UInt8) -> UInt8
   left + right
 }
 
-fn add_if_fits(left: UInt8, right: UInt8) -> Option[UInt8] {
-  if left <= UInt8.maximum - right { Some(left + right) } else { None }
-}
-
 fn add_checked(left: UInt8, right: UInt8) -> Option[UInt8] {
   left.checked_add(right)
 }
@@ -235,22 +221,11 @@ fn add_or_panic(left: UInt8, right: UInt8) -> UInt8
   left + right
 }
 
-fn increment(value: UInt8) -> UInt8
-  uses Panic
-{
-  add_or_panic(value, right: 1)
-}
-
 test "overflow handling" {
   assert add_in_range(100, right: 155) == 255
-  assert add_if_fits(200, right: 100) == None
   assert add_checked(200, right: 55) == Some(255)
   assert add_clamped(200, right: 100) == 255
   assert add_or_panic(100, right: 155) == 255
-}
-
-test "caller with Panic" uses Panic {
-  assert increment(41) == 42
 }
 ```
 
@@ -279,6 +254,8 @@ test "caller with Panic" uses Panic {
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
   `break` and `continue`; `while true` with no `break` has type `Never`.
 - `match` must be exhaustive (`_` is the wildcard).
+- Operator precedence is a partial order: bitwise operators, `&&`/`||`, and
+  comparisons do not mix or chain without explicit parentheses.
 
 ```strat
 fn greeting(name: String, punctuation: String) -> String {
@@ -312,23 +289,6 @@ test "functions and control flow" {
   assert seen == [1, 3, 4]
 }
 ```
-
-A label that names the parameter at another position is an error:
-
-```text
-main.strat:6:12: error[types.argument_label_mismatch]: expected argument for parameter `name`, found label `punctuation`
-  |   greeting(punctuation: "!", name: "Ada")
-  |            ^^^^^^^^^^^
-
-1 error
-```
-
-### Comments
-
-Strat rejects comments (`//`, `/*`, `#`). Express intent in checked constructs:
-names (such as `treat_missing_account_as_empty`), `requires`/`ensures`, type
-`invariant`s, `theorem`s, `cost` clauses, descriptive `test` names, or
-Markdown docs beside the code.
 
 ## 2. Ownership and Views
 
@@ -369,17 +329,6 @@ test "copy and move" {
   assert first == [1, 2] && second == [1, 2, 3]
   assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
 }
-```
-
-Using a variable after moving it fails:
-
-```text
-main.strat:3:22: error[ownership.use_after_move]: `name` is used after it was moved.
-  |   mut names.push(own name)
-  |                      ^^^^
-  note: main.strat:2:22: `name` is moved here.
-
-1 error
 ```
 
 ### Parameter modes
@@ -435,9 +384,9 @@ list containing a `view` field is itself a view.
 Two rules prevent use-after-free and dangling views:
 
 1. **While a view is live (until its last use), its owner cannot be mutated or
-   moved** (`error[ownership.mutated_while_viewed]`).
+   moved.**
 2. **A view cannot outlive its owner.** A function can return a view only of
-   values viewed by its parameters (`error[ownership.view_escapes]`).
+   values viewed by its parameters.
 
 A `let` or `var` viewing a temporary (`let middle = make_list()[1..4]`) extends
 the temporary's lifetime to the end of the block.
@@ -474,8 +423,7 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
   (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
   borrowed owner stays exclusively locked until the borrow's last use.
 - **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
-  or `mut` parameter, and cannot escape its owner
-  (`error[ownership.borrow_escapes]`).
+  or `mut` parameter, and cannot escape its owner.
 - **Postconditions:** in `ensures`, `result` is the initial value of the
   borrowed place, `final(result)` is its value when the borrow ends, and `self`
   is the owner's state after the borrow ends.
@@ -684,7 +632,7 @@ test "sum types and Option" {
 | `pattern if cond` | Pattern when guard holds |
 
 - `match left, right` matches multiple scrutinees per arm. Every `match` must
-  be exhaustive (`error[patterns.not_covered]`); unreachable arms warn.
+  be exhaustive; unreachable arms warn.
 - `value is pattern` evaluates to `Bool`, bringing pattern bindings into scope
   on the right of `&&` and `==>`, and inside the `if` or `while` body.
 - `let pattern = value else { ... }` binds for the enclosing block; the `else`
@@ -733,8 +681,7 @@ runtime layout. A variant can declare its own methods and field invariants.
 - **Widening and narrowing:** a variant widens freely to its sum type (except
   for `mut` parameters, which require the exact type). Conversely, an expected
   variant or union type narrows a sum whenever the prover can prove membership
-  from `is` checks, early returns, assertions, or contracts
-  (`error[prover.variant_not_proven]`).
+  from `is` checks, early returns, assertions, or contracts.
 - **Variant unions:** `Message.Move | Message.Stop` accepts any of the listed
   variants of the same sum; a `match` on a union needs to cover only those
   variants.
@@ -820,10 +767,9 @@ callers as long as its signature holds.
 
 ### Preconditions, postconditions, and `modifies`
 
-- `requires P`: precondition proven at every call site (`error[prover.requires]`).
-- `ensures Q`: postcondition proven at every return (`error[prover.ensures]`);
-  `result` names the return value, and `old(expr)` names an expression's entry
-  value.
+- `requires P`: precondition proven at every call site.
+- `ensures Q`: postcondition proven at every return; `result` names the return
+  value, and `old(expr)` names an expression's entry value.
 - `modifies place`: lists the parts of a `mut` argument that the function may
   mutate. Unlisted parts keep their entry values in proofs, and the borrow
   checker allows live views or sibling read-only arguments of unmodified fields
@@ -920,35 +866,19 @@ test "loop invariants" {
 using `RunForever` cannot declare a `time` cost and cannot be called in
 specifications.
 
-A loop terminates when its measure strictly decreases on each iteration:
+Loops must decrease a measure on every iteration, and recursion is checked by
+size-change termination (every recursive cycle—including calls in `proof`
+blocks and `assert` conditions—must strictly decrease at least one measure
+without growing it elsewhere in the cycle). Each function chooses its measures
+independently, even in mutual recursion:
 
-| Loop | Termination measure |
+| Construct | Termination measure |
 |---|---|
-| `for` loop over a range or collection | Remaining elements |
-| `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
-| Loop with `decreases m, n` | Non-negative integers or inductive values `m, n`, compared lexicographically |
-| Generic loop with `decreases m unless RunForever in E` | `m` unless `E` includes `RunForever`; requires `E` (or `RunForever`) |
-
-The prover checks recursion by size-change termination: at each recursive call
-it compares the callee's measures with the caller's on entry, requiring every
-cycle to strictly decrease at least one measure without growing it elsewhere in
-the cycle. Calls inside `proof` blocks and `assert` conditions count as
-recursive calls just like runtime calls.
-
-Each function chooses its measures independently, even in mutual recursion: if
-`decreases` clauses apply, those are its only measures; otherwise the prover
-infers measures from its parameters.
-
-| Function | Sizes | Example |
-|---|---|---|
-| With `decreases m, n` | Each declared measure, a non-negative integer or inductive value | `decreases nesting_limit - depth` |
-| With `decreases m unless RunForever in E` | The measure when `E` excludes `RunForever` | `decreases source.remaining() unless RunForever in Exhaust` |
-| Without an active measure | Structural sizes of parameters and their parts, including fields, elements, values in a `Map`, and shorter slices | `Expression.evaluate` on a subexpression, `total(items[1..])` |
-| Without an active measure | Sizes of fixed-width integer parameters | `count_down(n - 1)` |
-
-In mutual recursion, a call may preserve a size if another call in the
-cycle strictly decreases it. A function with `decreases n` can call a
-function that infers its size from an integer parameter, and vice versa.
+| `for` loop | Remaining elements |
+| `while` loop starting with `<`, `<=`, `>`, `>=` | Distance between the two sides |
+| Recursive function without `decreases` | Structural sizes of parameters/parts (fields, elements, map values, shorter slices) and fixed-width integer parameters |
+| Explicit `decreases m, n` | Non-negative integers or inductive values, compared lexicographically (replaces inferred measures) |
+| Generic `decreases m unless RunForever in E` | `m` when `E` excludes `RunForever`; requires `E` (or `RunForever`) |
 
 ```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64
@@ -990,8 +920,8 @@ test "termination" {
 }
 ```
 
-Without `invariant power >= 1`, `while power <= limit` fails with
-`error[prover.termination]: This loop's measure may not decrease.`
+Without `invariant power >= 1`, `while power <= limit` fails termination
+checking because `power` could be `0`.
 
 ### Testing, `todo`, and `echo`
 
@@ -1023,19 +953,6 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
   `strat build` rejects reachable `echo` expressions.
 
-```strat
-fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents + cents / 10 <= UInt64.maximum
-{
-  cents + cents / 10
-}
-
-test "tax calculation" {
-  assert price_with_tax(1000) == 1100
-  assert price_with_tax(1005) == 1105
-}
-```
-
 ## 5. Error Handling and Capabilities
 
 ### Recoverable errors with `Result`
@@ -1047,13 +964,6 @@ typically with a custom sum type for `Error`:
 type SettingError =
   | MissingEquals(line: String)
   | BadNumber(name: String, text: String)
-
-fn SettingError.display(self, output: mut String) {
-  match self {
-    MissingEquals(line) => mut output.push("no `=` in `${line}`")
-    BadNumber(name, text) => mut output.push("`${name}` is not a number: `${text}`")
-  }
-}
 
 type Setting(name: String, value: UInt64)
 
@@ -1070,28 +980,17 @@ fn parse_setting(line: String) -> Result[Setting, SettingError] {
   Ok(Setting(name: name.copy(), value))
 }
 
-fn parse_settings(text: String) -> Result[List[Setting], SettingError] {
-  var settings: List[Setting] = []
-  for line in text.lines() {
-    if line.trim().is_empty() {
-      continue
-    }
-    mut settings.push(parse_setting(line)?)
-  }
-  Ok(own settings)
-}
-
 test "Result and ?" {
-  assert parse_settings("retries = 3\n\ntimeout = 30") ==
-    Ok([Setting(name: "retries", value: 3), Setting(name: "timeout", value: 30)])
-  assert parse_settings("retries") == Err(SettingError.MissingEquals("retries"))
+  assert parse_setting("retries = 3") == Ok(Setting(name: "retries", value: 3))
+  assert parse_setting("retries") == Err(SettingError.MissingEquals("retries"))
+  assert parse_setting("retries = nope") == Err(SettingError.BadNumber(name: "retries", text: "nope"))
 }
 ```
 
-`?` returns an `Err` unchanged (no implicit conversion; mismatch is
-`error[types.wrong_try]`). Convert errors explicitly with `map_error`, or
-convert `Option` to `Result` with `option.ok_or(error)`. Key combinators:
-`map`, `map_error`, `and_then`, `unwrap_or`, `ok`, `is_ok`, `is_err`.
+`?` returns an `Err` unchanged with no implicit error conversion. Convert
+errors explicitly with `map_error`, or convert `Option` to `Result` with
+`option.ok_or(error)`. Key combinators: `map`, `map_error`, `and_then`,
+`unwrap_or`, `ok`, `is_ok`, `is_err`.
 
 ### Unrecoverable errors with `Panic`
 
@@ -1246,9 +1145,7 @@ capability Inventory {
 type StockRoom(counts: Map[String, UInt64])
 
 impl capability Inventory for StockRoom {
-  fn count(self, item: String) -> UInt64 {
-    self.counts.get(item).unwrap_or(0)
-  }
+  fn count(self, item: String) -> UInt64 { self.counts.get(item).unwrap_or(0) }
 
   fn take(mut self, item: String) -> Bool {
     if self.counts.get(item) is Some(count) && count > 0 {
@@ -1265,13 +1162,8 @@ type ReadOnly()
 impl capability Inventory for ReadOnly
   uses Inventory
 {
-  fn count(self, item: String) -> UInt64 {
-    Inventory.count(item)
-  }
-
-  fn take(self, item: String) -> Bool {
-    false
-  }
+  fn count(self, item: String) -> UInt64 { Inventory.count(item) }
+  fn take(self, item: String) -> Bool { false }
 }
 
 fn restock_report(item: String) -> String
@@ -1345,8 +1237,7 @@ fixtures = []
   (`"acme.geometry" = []`).
 - **Capability grants:** each dependency entry lists the exact capabilities it
   may use (`geometry = []` restricts `geometry` to pure code). Calling a
-  dependency function that requires an ungranted capability fails with
-  `error[capabilities.not_granted]`.
+  dependency function that requires an ungranted capability is a compile error.
 - **Test dependencies:** `[test-dependencies]` grants extra packages or
   capabilities to `test` blocks and `.tests.strat` files only (unioned with
   `[dependencies]` when a package appears in both). Production code cannot
@@ -1420,9 +1311,8 @@ test "lists" {
 `String`).
 
 - **String literals are static constants:** `let name = "Ada"` binds a view
-  (zero allocation) and cannot be moved with `own`
-  (`error[ownership.not_owned]`); pass `"Ada"` directly or `name.copy()` where
-  an owned `String` is needed, or bind with `var`.
+  (zero allocation) and cannot be moved with `own`; pass `"Ada"` directly or
+  `name.copy()` where an owned `String` is needed, or bind with `var`.
 - **No `+` operator and no indexing:** build text with `"${...}"` interpolation
   or `mut text.push(...)` / `push_character`. `length()` is byte length; use
   `bytes()`, `characters()`, `graphemes()`, and `character_count()` for text
@@ -1579,7 +1469,8 @@ from the types of their runtime fields (including all variants of a sum).
 
 Equality compares each field. Ordering compares fields in declaration order
 and stops at the first difference; for sums, variant declaration order
-determines the result. To sort by a particular field, use `sort_by_key`.
+determines the result. Equal values always compare as `Ordering.Equal` and
+hash identically. To sort by a particular field, use `sort_by_key`.
 
 Both `Ordered` and `Hash` imply `Equal`, so either bound lets generic code
 use `==`. For a method-based bound such as `Display`, define the method in
@@ -1659,18 +1550,6 @@ test "cent amounts support addition and structural ordering" {
 }
 ```
 
-### Properties of comparison and hashing
-
-A bound gives generic code the operations and their properties. For
-`Value: Equal`, equality is reflexive, symmetric, and transitive. For
-`Value: Ordered`, comparison is transitive and reversing the operands
-reverses the order. Two values compare as `Ordering.Equal` exactly when
-they are equal.
-
-Equal keys hash identically. The prover uses these laws for generic code;
-for a property specific to your program, state a `theorem`
-([Chapter 10](#10-proof-engineering-and-cost-bounds)).
-
 ## 8. Lambdas and Function Types
 
 ### Lambdas and function types
@@ -1679,12 +1558,12 @@ for a property specific to your program, state a `theorem`
 - Parameter types flow outside-in from the call site; standalone lambdas must
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
-- Lambdas capture variables from their enclosing scope **read-only**
-  (`error[types.not_assignable]` on mutating a capture) unless the lambda
-  lists them in `modifies`: `fn(item) modifies total { total += item }`. Such
-  a lambda is passed only to a parameter whose type says `modifies captures`,
-  which the callee calls sequentially. A lambda parameter may be `mut`
-  when the expected function type allows it.
+- Lambdas capture variables from their enclosing scope **read-only** unless
+  the lambda lists them in `modifies`:
+  `fn(item) modifies total { total += item }`. Such a lambda is passed only to
+  a parameter whose type says `modifies captures`, which the callee calls
+  sequentially. A lambda parameter may be `mut` when the expected function
+  type allows it.
 - A read-only capture borrows only the fields that the lambda's body reads. The
   other fields of the variable can be moved or mutated while the lambda is in
   use, as `Readings.trim` does below. Reading an element borrows its whole
@@ -1732,10 +1611,9 @@ test "a lambda reads one field while the call mutates another" {
   call `callback(input)` in specifications only when `callback` is pure).
   Lambdas have no explicit contract clauses; their body is their contract.
 - **Returning and storing functions:** a capturing lambda is a view of its
-  enclosing scope and cannot escape (`error[ownership.view_escapes]`). A
-  non-capturing lambda can be returned or stored. Function parameters are
-  callable only; parameters declared `own` can be stored and accept only
-  non-capturing functions.
+  enclosing scope and cannot escape. A non-capturing lambda can be returned or
+  stored. Function parameters are callable only; parameters declared `own` can
+  be stored and accept only non-capturing functions.
 
 ```strat
 use standard.console
@@ -1743,9 +1621,7 @@ use standard.console
 fn visit_all[Item](items: List[Item], visit: (fn(Item) uses generic Granted))
   uses generic Granted
 {
-  for item in items {
-    visit(item)
-  }
+  for item in items { visit(item) }
 }
 
 fn pick(
@@ -1771,19 +1647,6 @@ fn mapped(value: Option[Int64], transform: (fn(Int64) -> Int64 uses generic Gran
   }
 }
 
-fn halved(value: Option[Int64]) -> Option[Int64]
-  ensures match value {
-    Some(inner) => result is Some(half) && half == inner / 2
-    None => result is None
-  }
-{
-  mapped(value, transform: fn(inner) { inner / 2 })
-}
-
-fn parity_check() -> fn(Int64) -> Bool {
-  fn(value) { value % 2 == 0 }
-}
-
 test "lambdas, capability parameters, and callback contracts" {
   var screen = console.CapturedConsole.new(input: [])
   provide mut screen {
@@ -1791,9 +1654,7 @@ test "lambdas, capability parameters, and callback contracts" {
   }
   assert screen.captured_output() == "a\nb\n"
   assert pick([1, 2, 3], choose: fn(count) { count - 1 }) == 3
-  assert halved(Some(4)) == Some(2)
-  let is_even = parity_check()
-  assert is_even(42)
+  assert mapped(Some(4), transform: fn(inner) { inner / 2 }) == Some(2)
 }
 ```
 
@@ -1804,7 +1665,7 @@ block exit, leaving any `let` bindings in scope afterward; `concurrent for`
 runs each iteration as a task. Both require the `Tasks` capability (declared
 with `uses Tasks` or supplied via `provide`, as with `tasks.SeededTasks` in
 tests) and enforce the ownership rules of [Chapter 2](#2-ownership-and-views)
-to prevent data races (`error[ownership.data_race]`).
+to prevent data races.
 
 Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
@@ -1908,7 +1769,7 @@ specifications and proofs.
 A `proof fn` may accept and return runtime types, proof-only types, or both.
 Plain `fn` declarations, `let` constants, and `type` fields cannot mention
 proof-only types, and runtime code cannot call a `proof fn` or use one as a
-value (`error[types.proof_only]`).
+value.
 
 A method declared with `proof fn` can describe a type's mathematical model.
 The `model` method below exposes the counter's value as an `Integer` in
@@ -2021,22 +1882,8 @@ fn Reader.skip_digits(mut self)
   }
 }
 
-fn count_cells(rows: List[List[Int64]]) -> UInt64
-  uses Panic
-  cost time O(rows.length() + rows.model().sum(fn(cells) { cells.length() }))
-{
-  var count: UInt64 = 0
-  for row in rows
-    cost time O(visited.length() + visited.sum(fn(cells) { cells.length() }))
-  {
-    count += row.length()
-  }
-  count
-}
-
-test "cost bounds" uses Panic {
+test "cost bounds" {
   assert halvings(0) == 0 && halvings(12) == 4
-  assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
   var reader = Reader(text: "12ab", position: 0)
   mut reader.skip_digits()
   assert reader.position == 2
@@ -2127,125 +1974,26 @@ fn low_bit(value: UInt64) -> UInt64
   value & 1
 }
 
-fn count_bits(nibble: UInt64) -> UInt64 {
-  var value = nibble
-  var bits: UInt64 = 0
-  while value > 0
-    invariant bits + value <= nibble
-    decreases value
-  {
-    bits += low_bit(value)
-    value = value >> 1
-  }
-  bits
-}
+let small_squares: List[UInt64] = [0, 1, 4, 9]
 
-fn build_nibble_bits() -> List[UInt64] {
-  var table: List[UInt64] = []
-  for nibble: UInt64 in 0..16 {
-    mut table.push(count_bits(nibble))
-  }
-  table
-}
-
-let nibble_bits: List[UInt64] = build_nibble_bits()
-
-fn nibble_popcount(nibble: UInt64) -> UInt64
-  requires nibble < 16
-  ensures result <= 4
+fn square_below_four(index: UInt64) -> UInt64
+  requires index < 4
+  ensures result <= 9
 {
   proof {
-    assert nibble_bits.length() == 16 by evaluation
-    assert forall index in 0..nibble_bits.length() => nibble_bits[index] <= 4 by evaluation
+    assert small_squares.length() == 4 by evaluation
+    assert forall i in 0..small_squares.length() => small_squares[i] <= 9 by evaluation
   }
-  nibble_bits[nibble]
-}
-
-fn capacity_exceeds_bits(bits: UInt64) -> UInt64
-  ensures result == bits
-  ensures power(2, result) > bits
-{
-  proof {
-    power_of_two_exceeds(bits)
-  }
-  bits
+  small_squares[index]
 }
 
 test "theorems, bit_vector, and evaluation" {
-  assert capacity_exceeds_bits(10) == 10
   assert low_bit(7) == 1
-  assert nibble_popcount(0b1011) == 3
+  assert square_below_four(3) == 9
 }
 ```
 
-### Troubleshooting failed proofs
-
-The prover never guesses; it relies solely on `requires`, enclosing `if`
-conditions, callee `ensures`, type invariants, and loop invariants.
-
-| Diagnostic | Remedy |
-|---|---|
-| `"may not hold"` / `"may overflow"` (no solver limit) | Missing fact: add `requires`, an `if`, `checked_*` arithmetic, a callee `ensures`, a loop `invariant`, or `uses Panic unless` the bound |
-| `"This fails every time the code reaches it"` | Path assumptions refute the goal; fix the code or prove the path unreachable |
-| `"The solver reached its step limit"` | Split reasoning with intermediate `assert`s in a `proof` block or a `theorem` |
-| `ensures` fails at a `return` / `requires` fails at a call | Inspect the note pointing to the failing clause and strengthen the missing path fact |
-| `forall` fails despite a per-element theorem | Instantiate the theorem inside `assert forall i in ... => { lemma(x[i]); prop }` |
-
-## Appendix A: Keywords
-
-Reserved everywhere:
-
-```text
-assert break concurrent continue echo else exists false fn for forall if in is
-let match mut own proof provide public return self Self todo true unreachable
-use var view while with
-```
-
-Reserved for future use (compile error if written):
-
-```text
-async await defer unsafe
-```
-
-Contextual keywords (ordinary identifiers elsewhere):
-
-| Words | Meaning |
-|---|---|
-| `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | `cost` clauses |
-| `result` | Return value in `ensures` and `cost` |
-| `old(expr)` | Entry value in specifications |
-| `identical(a, b)` | Value identity in specifications |
-| `visited` | Prior elements/indexes in loop clauses |
-| `final(result)` | Value of a mutable borrow when it ends, in `ensures` |
-| `log(n)`, `power(base, exp)` | Exact integer functions in specifications |
-| `by bit_vector`, `by evaluation` | Proof strategy after `assert` |
-| `generic` | Capability parameter prefix in `uses` |
-| `tuple` | Before `type`, to declare a tuple type |
-
-## Appendix B: Operators
-
-From tightest to loosest binding:
-
-| Operators | Meaning |
-|---|---|
-| `.field`, `.method()`, `[index]`, `(args)`, `?`, `with (...)` | Access, call, error propagation, record update |
-| `-a`, `!a`, `~a`, `mut place`, `own place` | Unary negation, logical/bitwise not, modes |
-| `*`, `/`, `%` | Multiply, divide toward zero, remainder with LHS sign |
-| `+`, `-` | Add, subtract |
-| `..`, `..=` | Exclusive and inclusive ranges |
-| `==`, `!=`, `<`, `<=`, `>`, `>=`, `is` | Comparisons and pattern test |
-| `&&`, `\|\|` | Short-circuit logical and / or (do not mix without parens) |
-| `==>` | Logical implication |
-
-- **Precedence is a partial order:** bitwise ops (`&`, `|`, `^`, `<<`, `>>`)
-  combine only with themselves; `&&`/`||` do not mix; comparisons, `is`,
-  ranges, and `==>` do not chain. Parenthesize explicitly.
-- Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`,
-  `>>=`) are statements.
-- Rejected sequences from other languages: `//`, `/*`, `#`, `;`, `'`, `` ` ``,
-  `@`, `++`, `--`, `===`, `!==`.
-
-## Appendix C: The strat Command
+## Appendix: The strat Command
 
 | Command | Effect |
 |---|---|
@@ -2267,55 +2015,7 @@ From tightest to loosest binding:
   override the C compiler, C compiler/linker flags, and Z3 path. Release builds
   include debug line tables and frame pointers; set the x86-64 CPU level under
   `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
-- **`strat-show PATH...`:** prints signatures for a module, type, or
-  definition (e.g., `strat-show List`, `strat-show String.split`,
-  `strat-show standard.json`); accepts `--body`, `--json`, and `-C DIRECTORY`.
-
-## Appendix D: The Standard Library
-
-Import with `use standard.name`, then reference `name.Item`.
-
-| Module | Contents |
-|---|---|
-| `arguments` | CLI parser (flags, values, subcommands, help) |
-| `base32`, `base64`, `hex` | Byte/text encodings |
-| `binary` | Big/little-endian binary codecs |
-| `checksum` | CRC, Adler, xxHash |
-| `collections` | `Deque`, `Heap`, `SortedMap`, `SortedSet`, `BitSet`, `LruCache` |
-| `compression` | Data compression/decompression |
-| `console` | `CapturedConsole`, terminal styles, secret input |
-| `core` | `Range`, `Ordering`, `Hasher`, and core bounds (`Equal`, `Ordered`, `Hash`, `Default`, `Copyable`, `Plain`, `From`) |
-| `cron` | Cron schedule parsing and execution |
-| `cryptography` | Hashing, MACs, ciphers, signatures, key agreement |
-| `csv` | CSV reader/writer |
-| `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
-| `environment` | `FixedEnvironment`, platform/architecture/standard directories |
-| `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
-| `graph` | `Graph`, `reachable`, `shortest_paths`, `strongly_connected_components` |
-| `html` | `Html` template, escaping, sanitizing |
-| `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
-| `json` | JSON parse/encode/decode, `json.Value` template |
-| `list`, `map`, `set` | Prelude collections `List`, `Map`, `Set` |
-| `log` | Structured logging, `ConsoleLog`, `DiscardLog` |
-| `mail` | SMTP client |
-| `math` | `BigInteger`, `Decimal`, statistics (`mean`, `median`) |
-| `metrics` | Counters, gauges, histograms |
-| `network` | TCP/UDP sockets, listeners, IP addresses |
-| `otp`, `password` | OTPs and password hashing |
-| `processes` | Subprocesses, `Command` template |
-| `random` | `below`, random bytes, `Generator`, `SeededRandom` |
-| `regex` | `Regex` template and matching |
-| `serialization` | Shared `Serialize` and `Deserialize` bounds |
-| `simulation` | `World` deterministic full-machine test simulator |
-| `specification` | `Sequence`, `FiniteSet`, `FiniteMap` |
-| `sqlite` | SQLite databases, prepared statements, transactions |
-| `streams` | Buffered handle readers/writers |
-| `tasks` | `Channel`, `Cell`, `Counter`, `Limiter`, `Pool`, `SeededTasks`, `with_timeout` |
-| `text` | `String`, `Parse`, `FromTemplate`, `Template` |
-| `time` | `Instant`, `Duration`, dates, time zones, layouts, `FixedClock`, `ManualClock` |
-| `tls` | TLS client/server |
-| `toml` | TOML parse/encode/decode, each key's line and column (`parse_document`) |
-| `trace` | Distributed tracing context |
-| `unicode` | Categories, the identifier properties `XID_Start` and `XID_Continue`, `Bidi_Control`, normalization, case folding, display width |
-| `url` | URL parsing/building, `Url` template |
-| `uuid` | Random, time-ordered, and name-based UUIDs |
+- **Inspecting signatures and the standard library:** `strat-show PATH...`
+  prints signatures for any module, type, or definition (for example,
+  `strat-show List`, `strat-show String.split`, `strat-show standard.json`);
+  accepts `--body`, `--json`, and `-C DIRECTORY`.
