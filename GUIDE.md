@@ -431,6 +431,16 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
   borrowed through the result.
 - **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
   or `mut` parameter, and cannot escape its owner.
+- **Slice length:** a mutable borrow of a slice permits element changes.
+  Reborrowing the slice or binding it in a pattern preserves its length.
+  A function returning `mut List[T]` can return a slice, so callers must
+  preserve its length unless the signature guarantees a whole place.
+  For example, `views whole self.items` permits a borrow of the field
+  itself and excludes a slice or a borrow carried inside the field.
+  The compiler checks this guarantee on every return. A plain
+  `views self.items` permits subranges. The `modifies` clause alone
+  describes writes and gives no such guarantee.
+  An inner list in a slice of lists can grow.
 - **Postconditions:** in `ensures`, `result` is the initial value of the
   borrowed place, `final(result)` is its value when the borrow ends, and `self`
   is the owner's state after the borrow ends.
@@ -1591,6 +1601,13 @@ test "cent amounts support addition and structural ordering" {
   other fields of the variable can be moved or mutated while the lambda is in
   use, as `Readings.trim` does below. Reading an element borrows its whole
   collection, and matching a value borrows the whole value.
+- A result can borrow the callback's captures. A live view prevents
+  mutation of its source. A live mutable borrow excludes other accesses.
+  Two callback parameters can refer to the same captures. After the last
+  use of a result, the callback can use those resources again.
+  An explicit `views` clause on a function type limits the result to the
+  listed inputs and static storage. Use `views nothing` when results
+  must remain independent of both arguments and captures.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.

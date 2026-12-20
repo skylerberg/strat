@@ -22,8 +22,11 @@ type Source =
   | Contents(address: kernel.Address)
   | Reborrow(address: kernel.Address)
   | Storage(address: kernel.Address)
-  | Delegate(operation: kernel.Operation)
-  invariant self is Delegate(operation) ==> operation.action is Modify(_)
+  | Whole(address: kernel.Address)
+  | Delegate(operation: kernel.Operation, extent: kernel.Extent)
+  | Captures(operation: kernel.Operation, loan: kernel.Loan)
+  invariant self is Captures(operation, ..) ==> operation.action is InvokeMut
+  invariant self is Delegate(operation, ..) ==> operation.action is Modify(_)
 
 type Output = Result(local: UInt64, sources: List[Source]) | Scope(loan: UInt64)
 
@@ -33,10 +36,29 @@ fn Source.resolve(self, flow: kernel.Flow) -> kernel.Value {
   match self {
     Static => kernel.Value.immutable()
     View(place) => flow.contents(place)
-    Delegate(operation) => operation.delegated(flow)
+    Delegate(operation, extent) => operation.delegated(flow, extent)
+    Captures(operation, loan) => operation.captured(flow, loan)
     Contents(address) => address.carried(flow)
     Reborrow(address) => address.reborrowed(flow)
+    Whole(address) => address.borrowed(flow, kernel.Relation.Exclusive)
     Storage(address) => address.borrowed(flow, kernel.Relation.Shared)
+  }
+}
+
+type ResultLoans(views: Bool, loan: Option[kernel.Loan])
+
+fn shared_loan(carriers: List[interface.Carrier]) -> Option[kernel.Loan] {
+  if carriers.any(fn(target) { target is Reference | Unknown | Parameter(_) }) { Some(kernel.Loan.Shared) } else { None }
+}
+
+fn capture_source(sources: mut List[Source], inputs: List[interface.Carrier], address: kernel.Address, requested: Option[kernel.Loan]) {
+  let Some(loan) = requested else { return }
+  if inputs.any(fn(source) {
+    source is Unknown | Function(modifies: true, result: Exclusive, ..)
+      || (loan is Shared && source is Function(modifies: true, result: Shared, ..))
+  }) {
+    let operation = kernel.Operation(action: kernel.Action.InvokeMut, address: address.copy())
+    mut sources.push(Source.Captures(own operation, loan))
   }
 }
 
@@ -46,6 +68,7 @@ fn Properties.transfers(self, inputs: List[Input], target: types.Type) -> List[S
   var sources: List[Source] = []
   for input in inputs {
     if input.carriers.any(fn(source) { interface.may_transfer(destination, source) }) {
+      capture_source(mut sources, input.carriers, input.address, shared_loan(destination))
       mut sources.push(if types.is_view(input.type) { Source.View(input.address.place.copy()) } else { Source.Contents(input.address.copy()) })
     }
   }
@@ -76,24 +99,35 @@ fn Properties.writes(
 }
 
 fn Properties.result_sources(
-  self, sources: mut List[Source], argument: Argument, input: types.Type, consumed: Bool,
-  part: types.Viewed, shared: Bool, exclusive: Bool,
+  self, sources: mut List[Source], argument: Argument, actual: Input, part: types.Viewed, result_loans: ResultLoans,
 ) uses Panic {
+  let input = actual.type
+  let consumed = actual.mode is Own
   let base = argument.access.address
   let path = if interface.find_indexed_field_path_type(self.table, input, part.field_path, Some(self.caller)) is Some(_) {
     fields(part.field_path)
   } else { [] }
   let address = kernel.Address(place: base.place.project(path), through: base.through)
-  if shared {
+  if part.source is Whole {
+    if result_loans.views { mut sources.push(Source.Storage(address.copy())) }
+    if result_loans.loan is Some(Exclusive(_)) && argument.writes.any(fn(write) {
+      write.operation.action is Modify(false) && address.place.path.starts_with(write.operation.address.place.path)
+    }) {
+      mut sources.push(Source.Whole(own address))
+    }
+    return
+  }
+  capture_source(mut sources, actual.carriers, address, result_loans.loan)
+  if result_loans.views {
     if types.is_view(input) {
       mut sources.push(Source.View(address.place.copy()))
-    } else if part.carried_only || consumed || self.copies_on_read(input) {
+    } else if part.source is Carried || consumed || self.copies_on_read(input) {
       if self.carries(input) { mut sources.push(Source.Contents(address.copy())) }
     } else { mut sources.push(Source.Storage(address.copy())) }
   }
-  if exclusive {
-    if !part.carried_only {
-      for write in argument.writes { mut sources.push(Source.Delegate(write.operation.copy())) }
+  if result_loans.loan is Some(Exclusive(extent)) {
+    if !(part.source is Carried) {
+      for write in argument.writes { mut sources.push(Source.Delegate(operation: write.operation.copy(), extent)) }
     }
     if self.contains_borrows(input) {
       mut sources.push(if consumed { Source.Contents(own address) } else { Source.Reborrow(own address) })
@@ -149,11 +183,7 @@ fn Invocation.retained(self, flow: kernel.Flow) -> kernel.Value {
     let relation = if argument.mode is Mut { kernel.Relation.Exclusive } else { kernel.Relation.Shared }
     let _ = mut retained.join(access.address.borrowed(flow, relation))
     if access.action is InvokeMut {
-      for effect in access.effects(flow) {
-        if effect.action is InvokeMut {
-          let _ = mut retained.join(kernel.Value.single(effect.place.copy(), kernel.Relation.Exclusive))
-        }
-      }
+      let _ = mut retained.join(access.captured(flow, kernel.Loan.Exclusive(kernel.Extent.Whole)))
     }
   }
   own retained
@@ -165,17 +195,29 @@ fn call_access(carriers: List[interface.Carrier], consumed: Bool) -> kernel.Acti
   else { kernel.Action.Read }
 }
 
+fn result_extent(properties: Properties, contract: callee.Contract) -> kernel.Extent uses Panic {
+  let carriers = match contract {
+    Named(signature, ..) => interface.carriers(properties.table, signature.output)
+    Indirect(signature, ..) => interface.carriers(properties.table, signature.return_type)
+    Intrinsic(_) => return kernel.Extent.Fixed
+  }
+  if carriers.any(fn(item) { item is Slice | Unknown }) { kernel.Extent.Fixed } else { kernel.Extent.Whole }
+}
+
 fn invocation(properties: Properties, body: mir.GraphBody, call: mir.Call, destination: Option[UInt64]) -> Invocation
   uses Panic
 {
   let contract = callee.contract(properties.table, call.callee)
   let output: Option[view types.Type] = if destination is Some(local) { Some(body.locals[local].local_type) } else { None }
-  let shared = output is Some(result_type) && !types.is_mut(result_type) && properties.contains_views(result_type)
-  let exclusive = output is Some(result_type) && properties.contains_borrows(result_type)
+  let views = output is Some(value) && !types.is_mut(value) && properties.contains_views(value)
+  let loan = if output is Some(value) && properties.contains_borrows(value) {
+    Some(kernel.Loan.Exclusive(result_extent(properties, contract)))
+  } else if views && output is Some(value) { shared_loan(properties.carriers(value)) } else { None }
+  let result_loans = ResultLoans(views, loan)
   let viewed = contract.viewed()
   var arguments: List[Argument] = []
   var sources: List[Source] = []
-  if shared && !exclusive { mut sources.push(Source.Static) }
+  if views && !(loan is Some(Exclusive(_))) { mut sources.push(Source.Static) }
   var inputs: List[Input] = []
   for position, argument in mir.list_parameter_arguments(call).enumerate() {
     let Use(place, origin, ..) | Borrow(place, origin, ..) | Take(place, origin, ..) = argument.value else { continue }
@@ -196,14 +238,14 @@ fn invocation(properties: Properties, body: mir.GraphBody, call: mir.Call, desti
     let action = call_access(arg.carriers, consumed: consumed && !properties.copies_on_read(input))
     let access = kernel.Operation(action, address: arg.address.copy())
     let actual = Argument(origin: arg.origin, mode: arg.mode, own access, own writes)
-    if shared || exclusive {
+    if views || loan is Some(_) {
       if viewed is Some(parts) {
         for part in parts {
-          if part.position == position { properties.result_sources(mut sources, actual, input, consumed, part, shared, exclusive) }
+          if part.position == position { properties.result_sources(mut sources, actual, arg, part, result_loans) }
         }
       } else {
-        let whole = types.Viewed(position, field_path: [], carried_only: false)
-        properties.result_sources(mut sources, actual, input, consumed, whole, shared, exclusive)
+        let whole = types.Viewed(position, field_path: [], source: language.ViewSource.Reachable)
+        properties.result_sources(mut sources, actual, arg, whole, result_loans)
       }
     }
     mut arguments.push(own actual)
@@ -212,7 +254,12 @@ fn invocation(properties: Properties, body: mir.GraphBody, call: mir.Call, desti
     let action = if signature.may_modify_captures { kernel.Action.InvokeMut } else { kernel.Action.Read }
     Some(kernel.Operation(action, address: properties.address(body, place)))
   } else { None }
-  if shared && indirect is Some(operation) { mut sources.push(Source.Contents(operation.address.copy())) }
+  if viewed is None && indirect is Some(operation) {
+    if views { mut sources.push(Source.Contents(operation.address.copy())) }
+    if operation.action is InvokeMut && loan is Some(requested) {
+      mut sources.push(Source.Captures(operation: operation.copy(), loan: requested))
+    }
+  }
   let result = if destination is Some(local) { Some(Output.Result(local, own sources)) } else { None }
   Invocation(own arguments, own indirect, own result)
 }
