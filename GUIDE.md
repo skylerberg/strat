@@ -777,11 +777,15 @@ callers as long as its signature holds.
 - `requires P`: precondition proven at every call site.
 - `ensures Q`: postcondition proven at every return; `result` names the return
   value, and `old(expr)` names an expression's entry value.
-- `modifies place`: lists the parts of a `mut` argument that the function may
-  mutate. Unlisted parts keep their entry values in proofs, and the borrow
-  checker allows live views or sibling read-only arguments of unmodified fields
-  across the call. Missing parts are errors; unused parts
-  warn.
+- A `modifies` clause lists every place the function may change through its
+  `mut` parameters, including `mut self` and proof fields. Without a clause,
+  the function may change any part of every `mut` parameter.
+  For example, `modifies self, buffer[..]` permits changes to the whole
+  receiver and the elements of `buffer`. The length of `buffer` and every
+  other parameter stay unchanged. A field path such as `self.count` permits
+  changes only to that field and its contents. The function may still read
+  unlisted places. Callers can keep views of those places live across the
+  call and rely on their entry values in proofs.
 
 State what callers need in `ensures` rather than mirroring the body.
 
