@@ -64,25 +64,30 @@ An operation pairs an action with an address. A direct address names storage. A 
 
 A loan retains both storage dependencies and suspensions. Each reborrow projects the ancestor edges and adds a suspension at the immediate exclusive parent. An exclusive suspension excludes reads and writes. A shared suspension freezes writes. Suspension edges convey no write authority and impose no storage lifetime on the handle. Liveness starts from the MIR boundary and active scopes. The kernel follows storage edges to a fixed point so a live loan keeps dependencies inside the borrowed value live. Resolution uses liveness at the program point.
 
-A call instantiates one group of operations per addressable argument. The group supplies simultaneous access checks, task effects, delegation and mutable destinations. A missing modification footprint covers the whole argument. A missing views clause includes every eligible input. A declared empty views clause excludes parameter dependencies. An opaque result can rearrange components, so all projections inherit the dependency set. A mutable result delegates an unknown subplace of its footprint. A mutable parameter can also receive carried dependencies independently of the return value. Each output resolves against the incoming flow.
+MIR distinguishes invoking a function from passing its value. A closure keeps its captured bindings alive because the environment stores their addresses. Read captures borrow the projected resources that the closure reads. Mutable captures describe effects to activate at invocation. An owned function parameter requires a self-contained environment. Generic storage can retain dependencies on the stored value.
 
-The interface currently describes mutation and result views. It supplies no independent read footprint, mapping from inputs to individual result components, exact delegation path, or per-destination dependency relation. The interpreter therefore includes reads of the actuals, summarizes output components and accumulates possible transfers. Restoration is a separate obligation of every mutable input. MIR distinguishes an inactive binding from a move that requires restoration. Joining move states preserves an outstanding move from either predecessor.
+Each call site has one instantiated contract. The solver and replay share it. An argument grants read access to its whole place. A modification clause narrows write access. Each modification names a typed destination and the sources of dependencies it can receive. An inaccessible field path forces a whole-argument approximation. Provider implementations use the effective signature with the receiver in its implementation position.
 
-Task and argument comparisons expand operations into effects on bindings and their dependencies. Accesses through a common exclusive delegate compare projections relative to that delegate. A cursor pull borrows the cursor exclusively. Its effects include the resources held by the cursor. Forks compare sibling effects. A parallel loop compares distinct iterations and producer effects. Only the iteration element identified by MIR is partitioned.
+The result combines static storage, borrowed storage, carried dependencies and delegations. The clause `views in` permits carried dependencies. A reborrow of an exclusive reference also suspends its parent. At entry, a reference carried inside an input has a distinct root from the input binding. Stores through that reference update a separate holder. Every output resolves against the incoming flow.
+
+A signature supplies no independent read footprint, mapping from inputs to individual result components, exact delegation path, or per-destination dependency relation. The interpreter therefore includes reads of the actuals, summarizes output components and accumulates possible transfers. Restoration is a separate obligation of every mutable input. Joining move states preserves an outstanding move from either predecessor.
+
+Task and argument comparisons expand operations into effects on bindings and their dependencies. Two callback invocations supplied as sibling arguments can run sequentially. Nested invocations and parallel tasks require compatible accesses. Unknown mutable callback environments may alias. Accesses through a common exclusive delegate compare projections relative to that delegate. A cursor pull borrows the cursor exclusively. Its effects include the resources held by the cursor. Forks compare sibling effects. A parallel loop compares distinct iterations and producer effects. Only the iteration element identified by MIR is partitioned.
 
 ## Boundary audit
 
 | Input or event | Interpretation |
 | --- | --- |
-| Literal or constant | Static storage can provide shared access. It cannot supply exclusive authority. |
+| Literal or constant | Static storage provides shared access. Constant initialization can reuse constant values without consuming runtime storage. |
 | Empty value | No carried dependencies. Dereferencing a local view or delegate still requires a matching source at the selected projection. A suspension alone is insufficient. |
 | Immediate operand | MIR constants have no addressable resource. |
 | Imprecise component | Selection retains dependencies on enclosing components. A summary in a source path prevents proving disjointness beyond the summary. |
+| Full slice | A zero start and absent stop denote the whole sequence. This projection overlaps every subrange and preserves the length obligation. |
 | Missing move path | An attempted move without a tracked move effect fails admission. |
 | Missing modification clause | Each mutable argument permits modification of its whole place. A range requires a guarantee of element-only mutation. |
 | Missing result clause | All eligible arguments and the environment of an indirect call are possible sources. Static storage is also a possible source of a view. |
 | Missing formal type | The corresponding actual can supply dependencies whenever its type can carry them. |
-| Indirect call | The function type describes effects. Invocation can access captures. MIR supplies additional mutable capture arguments at callback call sites. |
+| Indirect call | The function type describes effects. Invocation can access captures. Stored closures retain their capture effects across moves and calls. |
 | Missing control-flow predecessor | Only the entry is seeded. Replay checks that every edge from a reached block contributes to its successor. |
 | Scope end | A binding can be inactive on some paths. Any outstanding move of a borrowed place on any path remains an obligation. |
 | Drop | Drop elaboration runs after ownership. Before elaboration the storage boundary is the MIR death of the local. |
