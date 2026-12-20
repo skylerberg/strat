@@ -5,27 +5,10 @@ use ownership_kernel.kernel
 use standard.specification
 
 type Observation =
+  | MissingAuthority
+  | Bind(local: UInt64, value: view kernel.Value)
   | Invoke(before: view kernel.Flow, origin: core.Origin, invocation: view Invocation)
   | Store(target: Option[view kernel.Place], value: view kernel.Value)
-
-fn assign(
-  flow: mut kernel.Flow, targets: List[kernel.Place], value: own kernel.Value, update: kernel.Update,
-  observe: (fn(Observation) modifies captures uses generic Granted),
-) uses generic Granted {
-  if targets.is_empty() { observe(Observation.Store(target: None, value)) }
-  for destination in targets {
-    if !(destination.root is Local(_) | Carried(_) | Environment(_)) {
-      observe(Observation.Store(target: None, value))
-      continue
-    }
-    observe(Observation.Store(target: Some(destination), value))
-    if targets.length() == 1 {
-      mut flow.store(destination, own value, update)
-      return
-    }
-    mut flow.store(destination, value.copy(), kernel.Update.Accumulate)
-  }
-}
 
 fn apply_invocation(
   flow: mut kernel.Flow, prepared: Option[view Invocation], origin: core.Origin,
@@ -34,15 +17,29 @@ fn apply_invocation(
   let Some(effects) = prepared else { Panic.crash("missing ownership contract for MIR invocation") }
   observe(Observation.Invoke(before: flow, origin, invocation: effects))
   let updates = effects.updates(flow)
-  if effects.result is Some(output) {
-    let value = output.resolve(flow)
-    match output.destination {
-      Result(local) => assign(mut flow, [kernel.Place.local(local)], own value, kernel.Update.Replace, observe)
-      Scope(loan) => mut flow.bind(kernel.Holder.Scope(loan), own value)
+  match effects.result {
+    Discard => {}
+    Scope(loan, transfers) => {
+      let value = flow.transfer(transfers)
+      mut flow.bind(kernel.Holder.Scope(loan), own value)
+    }
+    Result(local, slots) => {
+      var value = kernel.Value.empty()
+      for slot in slots {
+        let contents = flow.transfer(slot.transfers)
+        if slot.requested is Exclusive && !slot.path.any(fn(part) { part is Payload(..) }) && !contents.writable([]) {
+          observe(Observation.MissingAuthority)
+        }
+        if slot.path.is_empty() && value.count() == 0 { value = own contents }
+        else { mut value.embed(slot.path, contents) }
+      }
+      let place = kernel.Place.local(local)
+      observe(Observation.Store(target: Some(place), value))
+      mut flow.bind(kernel.Holder.Binding(local), own value)
     }
   }
-  for targets, value in own updates {
-    assign(mut flow, targets, own value, kernel.Update.Accumulate, observe)
+  for write in own updates {
+    mut flow.apply(own write, fn(target, value) modifies observe { observe(Observation.Store(target, value)) })
   }
 }
 
@@ -82,6 +79,7 @@ fn execute(
         let value = if mode is Read && !types.is_view(operand_type) {
           properties.address(body, source).borrowed(flow, kernel.Relation.Shared)
         } else { read_value(properties, body, flow, source, mode, operand_type) }
+        observe(Observation.Bind(local, value))
         mut flow.bind(kernel.Holder.Binding(local), own value)
       }
       Assign(target, value, is_initialization) => {
@@ -89,9 +87,11 @@ fn execute(
           && !properties.carries(body.locals[local].local_type) {
           kernel.Value.empty()
         } else { aggregate(properties, body, flow, value) }
-        let address = properties.address(body, target)
-        let targets = if is_initialization { [own address.place] } else { address.destinations(flow) }
-        assign(mut flow, targets, own contents, kernel.Update.Replace, observe)
+        let address = if is_initialization {
+          kernel.Address(place: storage(body.locals, target), through: kernel.Route.Direct)
+        } else { properties.address(body, target) }
+        let write = own address.assignment(flow, own contents)
+        mut flow.apply(own write, fn(target, value) modifies observe { observe(Observation.Store(target, value)) })
       }
       Call(call, ..) => apply_invocation(mut flow, prepared, call.origin, observe)
     }
@@ -112,7 +112,7 @@ fn entries(
   entry: own kernel.Flow,
   calls: Map[(UInt64, UInt64), Invocation],
   edges: mir.BlockSuccessors,
-  depth: UInt64,
+  depth: UInt64, resources: mut mir.Resources,
 ) -> List[Option[kernel.Flow]]
   requires edges.block_count() == body.blocks.length()
   ensures result.length() == body.blocks.length()
@@ -120,12 +120,25 @@ fn entries(
   ensures forall i in 0..result.length() => result[i] is Some(state) ==> state.bounded(depth)
   uses Panic
 {
-  solve(edges, depth, own entry, fn(block, outgoing: mut kernel.Flow) {
+  for index in 0..entry.count() {
+    if entry.holder(index) is Binding(local) {
+      record(mut resources, body, kernel.Place.local(local), entry.value(index))
+    }
+  }
+  solve(edges, depth, own entry, fn(block, outgoing: mut kernel.Flow) modifies resources {
     let basic = body.blocks[block]
     for step, statement in basic.statements.enumerate() {
-      execute(properties, body, mut outgoing, statement, calls.get((block, step)), fn(_) {})
+      execute(properties, body, mut outgoing, statement, calls.get((block, step)), fn(event) modifies resources {
+        match event {
+          Bind(local, value) => record(mut resources, body, kernel.Place.local(local), value)
+          Store(target: Some(target), value) => record(mut resources, body, target, value)
+          Store(target: None, ..) | Invoke(..) | MissingAuthority => {}
+        }
+      })
     }
-    finish_block(properties, body, basic.terminator, mut outgoing)
+    finish_block(properties, body, basic.terminator, mut outgoing, fn(local, value) modifies resources {
+      record(mut resources, body, kernel.Place.local(local), value)
+    })
   })
 }
 
@@ -161,7 +174,7 @@ fn solve(
   edges: mir.BlockSuccessors,
   depth: UInt64,
   entry: own kernel.Flow,
-  transfer: (fn(UInt64, mut kernel.Flow) uses generic Granted),
+  transfer: (fn(UInt64, mut kernel.Flow) modifies captures uses generic Granted),
 ) -> List[Option[kernel.Flow]]
   ensures result.length() == edges.block_count()
   ensures result[mir.entry_block] is Some(_)
@@ -207,13 +220,17 @@ fn solve(
   incoming_states
 }
 
-fn finish_block(properties: Properties, body: mir.GraphBody, terminator: mir.Terminator, outgoing: mut kernel.Flow) uses Panic {
+fn finish_block(properties: Properties, body: mir.GraphBody, terminator: mir.Terminator, outgoing: mut kernel.Flow,
+  bind: (fn(UInt64, kernel.Value) modifies captures uses generic Granted),
+) uses Panic, generic Granted {
   if terminator is Cancel(returned: Some(exit), ..) {
     let value = operand_value(properties, body, outgoing, exit.value)
+    bind(exit.local, value)
     mut outgoing.bind(kernel.Holder.Binding(exit.local), own value)
   }
   if terminator is For(head) && head.iteration is Pull(cursor, ..) {
     let item = outgoing.contents(storage(body.locals, cursor)).summary([])
+    bind(head.part, item)
     mut outgoing.bind(kernel.Holder.Binding(local: head.part), own item)
   }
 }

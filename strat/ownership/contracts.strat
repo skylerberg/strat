@@ -20,23 +20,29 @@ type Modification(operation: kernel.Operation, transfers: List[kernel.Transfer])
 
 type Argument(origin: core.Origin, mode: language.Mode, access: kernel.Operation, writes: List[Modification])
 
-type Destination = Result(local: UInt64) | Scope(loan: UInt64)
+type SlotTransfer(path: List[kernel.Part], requested: type_properties.Dependence, transfers: List[kernel.Transfer])
 
-type Output(destination: Destination, slots: List[SlotTransfer])
+type Output = Discard | Result(local: UInt64, slots: List[SlotTransfer]) | Scope(loan: UInt64, transfers: List[kernel.Transfer])
 
-type SlotTransfer(path: List[kernel.Part], transfers: List[kernel.Transfer])
-
-fn Output.resolve(self, flow: kernel.Flow) -> kernel.Value {
-  var value = kernel.Value.empty()
-  for slot in self.slots { mut value.embed(slot.path, flow.transfer(slot.transfers)) }
-  own value
-}
-
-type Invocation(arguments: List[Argument], indirect: Option[kernel.Operation], result: Option[Output])
+type Invocation(arguments: List[Argument], indirect: Option[kernel.Operation], result: Output)
 
 fn dependencies(carriers: List[type_properties.Carrier]) -> type_properties.Dependence {
   if carriers.any(fn(target) { target is Reference | Unknown | Parameter(_) }) { type_properties.Dependence.Shared }
   else { type_properties.Dependence.Independent }
+}
+
+fn Component.dependence(self) -> type_properties.Dependence {
+  match self {
+    WholeBorrow | RestrictedBorrow | AbstractBorrow => type_properties.Dependence.Exclusive
+    Contents(carriers) => dependencies(carriers)
+  }
+}
+
+fn Component.captured_extent(self) -> kernel.Extent
+  cost time O(1)
+  cost allocations == 0
+{
+  if self is AbstractBorrow | RestrictedBorrow { kernel.Extent.Fixed } else { kernel.Extent.Whole }
 }
 
 fn captures(
@@ -107,8 +113,9 @@ fn Properties.writes(
 
 fn Properties.result_transfers(
   self, transfers: mut List[kernel.Transfer], input: Input, writes: List[Modification],
-  source: core.ResultSource, requested: type_properties.Dependence, extent: kernel.Extent,
+  source: core.ResultSource, component: Component,
 ) uses Panic {
+  let requested = component.dependence()
   let base = input.access.address
   let projection = if source is Projection(part) { self.project(input.type, part.field_path) } else { None }
   let path = if projection is Some((parts, _)) { parts.copy() } else { [] }
@@ -119,6 +126,7 @@ fn Properties.result_transfers(
       mut transfers.push(kernel.Transfer.Borrow(address: address.copy(), relation: kernel.Relation.Shared))
     } else if self.carries(input.type) { mut transfers.push(input.contents(address)) }
   } else if storage {
+    let extent = if component is RestrictedBorrow { kernel.Extent.Fixed } else { kernel.Extent.Whole }
     for write in writes {
       let target = if projection is Some(_) { kernel.LoanTarget.Exact(address) }
         else if write.operation.action is Modify(true) && extent is Whole { kernel.LoanTarget.Element }
@@ -127,13 +135,13 @@ fn Properties.result_transfers(
     }
     if source is Projection(_) { return }
   }
-  input.lend(mut transfers, requested, extent)
+  input.lend(mut transfers, requested, component.captured_extent())
   if requested is Exclusive && self.contains_borrows(input.type) {
     mut transfers.push(if input.mode is Own { kernel.Transfer.Contents(own address) } else { kernel.Transfer.Reborrow(own address) })
   }
 }
 
-fn invocations(properties: Properties, body: mir.GraphBody, analysis: moves.Analysis, kind: BodyKind) -> Map[(UInt64, UInt64), Invocation]
+fn invocations(properties: Properties, body: mir.GraphBody, effects: List[moves.BlockEffects], kind: BodyKind) -> Map[(UInt64, UInt64), Invocation]
   uses Panic, RunForever
 {
   var calls: Map[(UInt64, UInt64), Invocation] = [:]
@@ -147,7 +155,7 @@ fn invocations(properties: Properties, body: mir.GraphBody, analysis: moves.Anal
             Some(local)
           }
         }
-        mut calls.insert((block, step), invocation(properties, body, call, output, analysis.effects_in(block).statement(step).operands, kind))
+        mut calls.insert((block, step), invocation(properties, body, call, output, effects[block].statement(step).operands, kind))
       } else if statement.kind is ProvideStart(provided, loan, ..) {
         mut calls.insert((block, step), acquisition(properties, body, provided, loan))
       }
@@ -175,7 +183,7 @@ fn acquisition(properties: Properties, body: mir.GraphBody, provided: List[mir.P
     captures(mut transfers, access, type_properties.Dependence.Exclusive, kernel.Extent.Whole)
     mut arguments.push(Argument(origin: provider.origin, mode: provider.mode, own access, own writes))
   }
-  Invocation(own arguments, indirect: None, result: Some(Output(destination: Destination.Scope(loan), slots: [SlotTransfer(path: [], own transfers)])))
+  Invocation(own arguments, indirect: None, result: Output.Scope(loan, own transfers))
 }
 
 fn invocation(
@@ -219,48 +227,35 @@ fn invocation(
   let result = if destination is Some(local) {
     var components: List[Slot] = []
     let output = body.locals[local].local_type
-    let from_callback = inputs.any(fn(input) {
-      input.lends is Exclusive && call.result_sources.any(fn(source) { source.includes(input.position) })
-    })
-    if properties.contains_borrows(output) && contract is Named(signature, ..) && !from_callback {
-      properties.slots(Position.DeclaredResult, signature.output, [], mut components)
-    } else { properties.slots(Position.Supplied, output, [], mut components) }
+    let result_type = if properties.contains_borrows(output) && contract is Named(signature, ..) { signature.output } else { output }
+    properties.slots(false, result_type, [], mut components)
     var slots: List[SlotTransfer] = []
     for slot in own components {
-      let requested = match slot.component {
-        Borrow(_) => type_properties.Dependence.Exclusive
-        Contents(carriers) => dependencies(carriers)
-      }
-      let extent = match slot.component {
-        Borrow(restriction) => restriction
-        Contents(_) => kernel.Extent.Whole
-      }
+      let requested = slot.component.dependence()
       var transfers: List[kernel.Transfer] = []
       if !(requested is Exclusive) { mut transfers.push(kernel.Transfer.Static) }
       for input, argument in inputs.zip(arguments) {
         for source in call.result_sources {
           if source.includes(input.position) {
-            properties.result_transfers(mut transfers, input, argument.writes, source, requested, extent)
+            properties.result_transfers(mut transfers, input, argument.writes, source, slot.component)
           }
         }
       }
       if call.result_sources.contains(core.ResultSource.Environment) && indirect is Some(operation) {
-        transfer_environment(mut transfers, operation, requested, extent)
+        transfer_environment(mut transfers, operation, requested, slot.component.captured_extent())
       }
-      mut slots.push(SlotTransfer(path: own slot.path, own transfers))
+      mut slots.push(SlotTransfer(path: own slot.path, requested, own transfers))
     }
-    Some(Output(destination: Destination.Result(local), own slots))
-  } else { None }
+    Output.Result(local, own slots)
+  } else { Output.Discard }
   Invocation(own arguments, own indirect, own result)
 }
 
-fn Invocation.updates(self, before: kernel.Flow) -> List[(List[kernel.Place], kernel.Value)] {
-  var updates: List[(List[kernel.Place], kernel.Value)] = []
+fn Invocation.updates(self, before: kernel.Flow) -> List[kernel.Write] {
+  var updates: List[kernel.Write] = []
   for destination in self.arguments {
     for write in destination.writes {
-      if write.transfers.is_empty() { continue }
-      let value = before.transfer(write.transfers)
-      if value.count() > 0 { mut updates.push((write.operation.address.destinations(before), own value)) }
+      if write.operation.modification(before, write.transfers) is Some(update) { mut updates.push(own update) }
     }
   }
   updates

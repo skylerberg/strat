@@ -100,10 +100,10 @@ fn Properties.carries(self, value: types.Type) -> Bool uses Panic {
   self.contains_views(value) || self.contains_borrows(value)
 }
 
-type Position = Supplied | DeclaredResult
-
 type Component =
-  | Borrow(extent: kernel.Extent)
+  | WholeBorrow
+  | AbstractBorrow
+  | RestrictedBorrow
   | Contents(carriers: List[type_properties.Carrier])
 
 type Slot(path: List[kernel.Part], component: Component)
@@ -114,26 +114,30 @@ fn component_path(path: List[kernel.Part], part: kernel.Part) -> List[kernel.Par
   own nested
 }
 
-fn Properties.slots(self, position: Position, input: types.Type, path: List[kernel.Part], slots: mut List[Slot])
+fn Properties.slots(self, projected: Bool, input: types.Type, path: List[kernel.Part], slots: mut List[Slot])
   uses Panic, RunForever
 {
   if input is Mut(inner) {
-    let restricted = type_properties.may_be_slice(inner) && !(position is DeclaredResult && inner is GenericParameter(_))
-    let extent = if restricted { kernel.Extent.Fixed } else { kernel.Extent.Whole }
-    mut slots.push(Slot(path: path.copy(), component: Component.Borrow(extent)))
+    let component = if inner is GenericParameter(_) {
+      Component.AbstractBorrow
+    } else {
+      if type_properties.may_be_slice(inner) { Component.RestrictedBorrow } else { Component.WholeBorrow }
+    }
+    mut slots.push(Slot(path: path.copy(), own component))
     return
   }
-  if self.contains_borrows(input) {
+  let borrowed = self.contains_borrows(input)
+  if borrowed || (projected && self.contains_views(input) && types.find_sequence_element(input) is None) {
     if input is AnonymousTuple(elements) {
       for index, element in elements.enumerate() {
-        self.slots(position, element, component_path(path, kernel.Part.Tuple(index)), mut slots)
+        self.slots(projected, element, component_path(path, kernel.Part.Tuple(index)), mut slots)
       }
       return
     }
     if input is Declared(definition, arguments) | VariantUnion(definition, arguments, ..) {
       if type_properties.find_fields(self.core_definitions, definition, arguments, None) is Some(members) {
         for index, member in members.enumerate() {
-          self.slots(position, member.type, component_path(path, kernel.Part.Field(index)), mut slots)
+          self.slots(projected, member.type, component_path(path, kernel.Part.Field(index)), mut slots)
         }
         return
       }
@@ -141,34 +145,38 @@ fn Properties.slots(self, position: Position, input: types.Type, path: List[kern
         for tag, variant in variants.enumerate() {
           let Some(members) = variant.fields else { continue }
           for index, member in members.enumerate() {
-            self.slots(position, member.type, component_path(path, kernel.Part.Payload(variant: tag, index)), mut slots)
+            let payload = component_path(path, kernel.Part.Payload(variant: tag, index))
+            if !variant.is_indirect { self.slots(projected, member.type, payload, mut slots) }
+            else if self.contains_views(member.type) {
+              mut slots.push(Slot(path: own payload, component: Component.Contents(self.carriers(member.type))))
+            }
           }
         }
         return
       }
     }
-    mut slots.push(Slot(path: path.copy(), component: Component.Borrow(kernel.Extent.Fixed)))
+    if borrowed { mut slots.push(Slot(path: path.copy(), component: Component.RestrictedBorrow)) }
   }
   if self.contains_views(input) {
     mut slots.push(Slot(path: path.copy(), component: Component.Contents(self.carriers(input))))
   }
 }
 
-fn input_value(properties: Properties, body: mir.GraphBody, local: UInt64) -> kernel.Value
+fn input_value(properties: Properties, body: mir.GraphBody, local: UInt64, projected: Bool) -> kernel.Value
   uses Panic, RunForever
 {
   let info = body.locals[local]
   let frozen = info.kind is Source(storage: CapturedSlot | CapturedLoan, mode: Read, ..)
   var slots: List[Slot] = []
   if info.kind is Source(storage: CapturedLoan, ..) && !types.is_mut(info.local_type) {
-    properties.slots(Position.Supplied, types.make_mut(info.local_type), [], mut slots)
-  } else { properties.slots(Position.Supplied, info.local_type, [], mut slots) }
+    properties.slots(projected, types.make_mut(info.local_type), [], mut slots)
+  } else { properties.slots(projected, info.local_type, [], mut slots) }
   var value = kernel.Value.empty()
   for slot in slots {
     let source = kernel.Place(root: kernel.Root.Carried(index: local), path: slot.path.copy())
     match slot.component {
-      Borrow(extent) => {
-        let target = if extent is Fixed { source.project([kernel.Part.Summary(extent)]) } else { source.copy() }
+      AbstractBorrow | RestrictedBorrow | WholeBorrow => {
+        let target = if slot.component is WholeBorrow { source.copy() } else { source.project([kernel.Part.Summary(kernel.Extent.Fixed)]) }
         mut value.embed(slot.path, kernel.Value.single(own target, if frozen { kernel.Relation.Shared } else { kernel.Relation.Exclusive }))
       }
       Contents(carriers) => {
@@ -184,15 +192,18 @@ fn input_value(properties: Properties, body: mir.GraphBody, local: UInt64) -> ke
   own value
 }
 
-fn incoming(properties: Properties, body: mir.GraphBody, captures: List[UInt64]) -> kernel.Flow
+fn incoming(properties: Properties, body: mir.GraphBody, captures: List[UInt64], contract: Contract) -> kernel.Flow
   uses Panic, RunForever
 {
   var flow = kernel.Flow.empty()
-  for local in body.parameters {
-    mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
+  for index, local in body.parameters.enumerate() {
+    let projected = contract.views is Some(parts) && parts.any(fn(part) {
+      part.position == index && part.carried_only && !part.field_path.is_empty()
+    })
+    mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local, projected))
   }
   for local in captures {
-    mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
+    mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local, projected: false))
   }
   flow
 }
@@ -207,19 +218,20 @@ fn read_value(
     match type_properties.read_effect(properties.type_facts, properties.bounds, value_type) {
       Borrow => kernel.Transfer.Borrow(address: properties.address(body, place), relation: kernel.Relation.Shared)
       Reborrow => kernel.Transfer.Reborrow(properties.address(body, place))
-      Copy => return value_dependencies(properties, body, flow, place, value_type)
+      Copy => return value_dependencies(properties, body, flow, place, value_type, copy: true)
     }
   }
   transfer.resolve(flow)
 }
 
 fn value_dependencies(
-  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, place: mir.Place, value_type: types.Type,
+  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, place: mir.Place, value_type: types.Type, copy: Bool,
 ) -> kernel.Value uses Panic {
   if !properties.carries(value_type) { return kernel.Value.empty() }
   let transfer = if place.projections.last() is Some(Range(..)) {
     kernel.Transfer.Borrow(address: properties.address(body, place), relation: kernel.Relation.Shared)
-  } else { kernel.Transfer.Contents(resolve(body.locals, place)) }
+  } else if copy { kernel.Transfer.Copy(resolve(body.locals, place)) }
+  else { kernel.Transfer.Contents(resolve(body.locals, place)) }
   transfer.resolve(flow)
 }
 
@@ -229,7 +241,7 @@ fn operand_value(
   match operand {
     Immediate(..) => kernel.Value.empty()
     Borrow(place, operand_type, mode, ..) => read_value(properties, body, flow, place, mode, operand_type)
-    Use(place, operand_type, ..) => value_dependencies(properties, body, flow, place, operand_type)
+    Use(place, operand_type, ..) => value_dependencies(properties, body, flow, place, operand_type, copy: false)
   }
 }
 
@@ -246,7 +258,7 @@ fn aggregate(
     Operand(operand) | ToView(operand) => return operand_value(properties, body, flow, operand)
     Copy(operand) => if operand is Use(place, ..) | Borrow(place, ..) {
       if !properties.contains_views(types.strip_wrappers(mir.extract_operand_type(operand))) { return kernel.Value.empty() }
-      return properties.address(body, place).carried(flow)
+      return kernel.Transfer.Copy(properties.address(body, place)).resolve(flow)
     }
     Construct(constructed_type: View(_), fields: members, ..) if members.is_empty() => return kernel.Value.immutable()
     Construct(variant, fields: members, ..) => for member in members {
