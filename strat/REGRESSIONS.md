@@ -1,58 +1,20 @@
 # Known regressions
 
-This document tracks stage0 test claims that stage1, the Strat compiler in this directory, does not yet satisfy.
+This document tracks stage0 test claims that stage1, the Strat compiler in this directory, does not yet satisfy and that cannot be expressed as `integration-tests/known-defects/` tests.
 Stage0, the retired OCaml compiler, is preserved at commit `6ee77d4c9`.
 
-Entries are grouped by root cause and ordered by severity: soundness bugs, crashes and false rejections, pass architecture and missing infrastructure, and diagnostic quality.
-The final section lists stage0 tests whose behavior now works in stage1 but still lacks a stage1 test.
+Entries are grouped by root cause: pass architecture and missing infrastructure, and diagnostic quality and provenance.
+Defects that can be expressed as whole-program pass/fail or diagnostic-code claims live under `integration-tests/known-defects/`.
 
 Each entry cites its stage0 tests by path and line number at commit `6ee77d4c9` (for example, `git show 6ee77d4c9:stage0/test/prover_tests.ml`).
-A fix makes stage1 satisfy the claim, adds a stage1 test, and removes the entry.
-
-## Soundness bugs
-
-### Escaping callback with `requires` chosen by `if`
-
-When a function chooses between a callback with a `requires` clause and one without via `if` (for example, `let chosen = if flag { visit } else { other }; chosen(5)`), the prover accepts the call with zero errors instead of reporting `prover.requires`.
-`check_escaping_callback_expr` in `strat/prover/lowering/verify.strat` runs only for record constructors and array literals, not `if` branches or `let` bindings.
-At the call site, `find_callback_for_expr` in `strat/prover/lowering/verify_calls.strat` fails to resolve the SSA phi term produced by `if`.
-
-- `stage0/test/prover_tests.ml:1954`
-
-### Allocation cost of owned string and template literals
-
-Lowering owned string literals (`"abc"`) and template literal elements (`Count"hey"`) in `strat/prover/lowering/verify.strat` charges zero allocations instead of one.
-The prover therefore unsoundly accepts `cost allocations == 0` on a returned string literal.
-It also rejects valid `cost allocations == 1` bounds on string literals, templates, and helpers that allocate a string literal—including `one()` in the amortized-allocation fixture (`prover_tests.ml:5652`), where amortized potential itself proves.
-
-- `stage0/test/prover_tests.ml:1688`, `1690`, `1819`, `5652`
-
-## Crashes and false rejections
-
-### Grant checking of conditional `when` bound goals
-
-When a specification clause's `when` condition supplies a bound needed by a call inside that clause, inference accepts the call under the clause's local bounds.
-`list_body_grant_requirements` in `strat/type_checker/grant_check/grant_check.strat` walks the core form with only the function's top-level bounds and panics with missing bound evidence.
-
-- `stage0/test/infer_tests.ml:3008`
+A fix makes stage1 satisfy the claim, adds a stage1 unit test, and removes the entry.
 
 ## Pass architecture and missing infrastructure
-
-### Whole-package frontend error barriers
-
-Stage1 aborts the entire checked package in `strat/pipeline/frontend.strat` after any resolution, interface, or inference error instead of isolating broken definitions.
-This barrier accounts for four stage0 divergences:
-
-| Area | Stage0 behavior | Stage1 behavior | Stage0 tests |
-|---|---|---|---|
-| Patterns | Checks `let Full(..) = wrapper` for `patterns.refutable` when an unrelated field type fails to resolve; suppresses cascading `types.unknown_variant` on the broken type | Stops at `resolve.unknown_name` before pattern checking (`patterns_tests.ml:114` avoids `types.unknown_variant` only because inference never runs) | `patterns_tests.ml:114`, `118` |
-| `Shared` capability rules | Reports `types.unsatisfied_bound` (`Storable`) and `capabilities.not_available` / `capabilities.lambda_uses` (`Tasks`) in one file | Stops after `Pass.Interfaces` reports `types.unsatisfied_bound` before `Pass.Inference` runs (the `Shared`, `Tasks`, and `Storable` rules themselves are implemented and unit-tested) | `codegen/shared_tests.ml:47` |
-| Proving and template checks | Proves callers unaffected by an error in another function's body, signature, or method, and skips only a broken template check while proving callers | Stops at the first frontend error before proving unaffected definitions or template callers | `prover_tests.ml:1082`, `1112`, `1144`; `codegen/evaluate_tests.ml:58` |
 
 ### Unknown manifest capability grants
 
 `resolve.resolve_grant` in `strat/type_checker/resolve/grants.strat` collects unresolvable bare grant names (such as granting `Ledger` instead of `store.ledger.Ledger`) into `Grant.unknown`, and `project_diagnostics.Problem.UngrantedCapability` already defines the diagnostic.
-`finish_frontend` in `strat/pipeline/frontend.strat` never emits `Grant.unknown`, so only `capabilities.not_granted` appears at the call site.
+`strat/pipeline/frontend_database.strat` never emits `Grant.unknown`, so only `capabilities.not_granted` appears at the call site.
 
 - `stage0/test/capabilities_tests.ml:304`
 
@@ -77,13 +39,6 @@ The stage0 fixture used a conjunction of two field comparisons in a generated eq
 
 - `stage0/test/codegen/source_tests.ml:34`
 
-### Source location on `todo` constant evaluation
-
-Evaluating a constant whose MIR hits `todo` marks dependent tests `Incomplete` and still runs unaffected tests.
-However, `evaluator.Stop.TodoReached` in `strat/evaluator/value.strat` omits the `todo` terminator's source location (`at file:line:col`).
-
-- `stage0/test/codegen/lowering_tests.ml:74`
-
 ## Diagnostic quality and provenance
 
 ### Generic `types.cannot_infer` message
@@ -92,27 +47,18 @@ The diagnostic does not name the missing type or value parameter.
 
 - `stage0/test/infer_tests.ml:1408`, `1414`, `1418`, `1423`, `1881`, `1972`, `2350`
 
-### Fail-fast inference diagnostics
+### Fail-fast pattern diagnostics
 
-Stage1 returns `Err(Stopped)` or exits before `final_type_checks` on the first error in a call or body, omitting secondary diagnostics that stage0 accumulated:
+`strat/type_checker/infer/patterns.strat` suppresses secondary pattern diagnostics of the same code after reporting the first error:
 
-| Missing secondary diagnostic | First error that stops checking | Stage0 tests |
+| Missing secondary diagnostic | First error that stops reporting | Stage0 tests |
 |---|---|---|
-| Additional `types.missing_label` diagnostics | First unlabeled argument in `match_fields` | `infer_tests.ml:1574`, `1579` |
-| Second `types.out_of_order` on swapped tuple pattern fields | First out-of-order field in `check_tuple_fields` | `infer_tests.ml:1595` |
-| `types.string_addition` in an extra argument | `types.arity` before checking argument expressions | `infer_tests.ml:957` |
-| `types.unsatisfied_bound` on `Combine[String].combine(1, 2)` | `types.mismatch` on argument `2` against `String` before solving `Combine[String]` | `infer_tests.ml:2285` |
-
-### Suppressed `copy()` advice for copyable views
-
-`holds_view_for_owner` in `strat/type_checker/infer/conversions.strat` returns `false` when `is_copyable && is_view_of_owner`.
-That inverted guard suppresses the `copy()` advice in `strat/type_checker/inference_diagnostics/helpers.strat` for copyable types such as `String` and `Cell` when a view is passed where an owned value is expected.
-
-- `stage0/test/ownership_tests.ml:1141`, `1425`
+| Additional `types.missing_label` diagnostics in record patterns | First unlabeled field (`had_field_error`) | `infer_tests.ml:1574`, `1579` |
+| Second `types.out_of_order` on swapped tuple pattern fields | First out-of-order field (`reported_out_of_order`) | `infer_tests.ml:1595` |
 
 ### Desugaring context in `for`-loop capability errors
 
-`check_callee_uses` in `strat/type_checker/infer/capabilities.strat` passes only `origin.node()` into `Subject.Call`, dropping `core.Desugaring.ForLoop`.
+`check_callee_uses` in `strat/type_checker/infer/capabilities.strat` passes `inference_diagnostics.Subject.Call`, dropping `core.Desugaring.ForLoop`.
 `describe_call` therefore reports `"this call"` instead of naming the `for` loop, even though `front_diagnostics.describe_call` already supports `Some(ForLoop)`.
 
 - `stage0/test/capabilities_tests.ml:88`
@@ -131,8 +77,7 @@ Three parts of a prover diagnostic are missing from what `strat/prover/diagnosti
 
 `verify.strat` reports a function's own postcondition failure at `postcondition.origin`.
 Failures on `?` early returns and `let ... else` returns therefore point to the `ensures` clause instead of the return expression.
-(The earlier duplicate failure on the `let` binding itself is fixed.)
-For a `mut` parameter whose `ensures` fails in one branch of a final `if`, `verify_control_expr` merges the branches into an SSA phi before checking the postcondition once, so the refutation query is not valid and `"always fails when reached"` is omitted.
+For a `mut` parameter whose `ensures` fails in one branch of a final `if`, `verify_if_expr` merges the branches into an SSA phi before checking the postcondition once, so the refutation query is not valid and `"always fails when reached"` is omitted.
 
 - `stage0/test/prover_tests.ml:1852`, `3425`, `3430`
 
@@ -141,26 +86,5 @@ For a `mut` parameter whose `ensures` fails in one branch of a final `if`, `veri
 `strat/prover/core/prover.strat` deduplicates failures by `(location, instance, obligation)`.
 Identical failures at distinct source locations on different paths (such as two `items[index]` expressions in the branches of an `if`) therefore emit separate diagnostics.
 The two concurrent early-exit postcondition tests currently emit one `prover.ensures` only because the `ensures`-span bug above collapses both `return` statements onto `postcondition.origin`; fixing return spans will expose the same deduplication gap there.
-The probe "concurrent branches with early exits may both run" states the claim of `5626`; a fix of the return spans must fix this deduplication too, or the probe fails.
 
 - `stage0/test/prover_tests.ml:3631`, `5290`, `5626`
-
-## Fixed or working, awaiting tests
-
-These stage0 tests either now pass in stage1 after recent compiler changes or failed earlier due to probe-harness bugs rather than compiler defects.
-Each entry stays here until a stage1 test covers it.
-
-| Area | Stage1 status | Stage0 tests |
-|---|---|---|
-| Type inference error recovery | `#2096` removed `Type.Error`; type-argument arity errors and unknown variants now report `types.arity` and `types.unknown_variant` without crashing, and commit `3f6716a87` stops before inference on an invalid `IntoCursor.Cursor` | `infer_tests.ml:1785`, `2112`, `2120`, `2327` |
-| Core-form probe harness | Operator calls (`+`, `<` on `Self`) and `Equal.not_equal` lower correctly. Earlier probes failed because `list_checked_core_at` filtered to `Origin.Written` instead of `origin.node()`, and `frontend.inferences` omits prebuilt `standard` | `infer_tests.ml:857`, `871`; `core_tests.ml:469` |
-| Core clauses read by the prover | Both fixtures check cleanly with no abort; the prover reads a contract's clauses as `core.Expression`s over the function's parameters, a loop's invariant as a `core.LoopClause` of `While`, and a `proof` block as a `Proof` statement | `mir_tests.ml:693`, `793` |
-| MIR call-edges probe harness | `call_edges` works for `Int64.max` and structural equality once `ProbeStore.prepare_proof` loads the prebuilt `standard` library's `core.BodyPart`s and `core.ContractPart`s | `mir_tests.ml:1149`, `1320` |
-| Mutually recursive inductive laws | Both structural `Ordered` and `Hash` fixtures prove without stack overflow after `#2243` and `#2292` | `prover_tests.ml:289`, `328` |
-| Circular proof detection | `#2243` detects circular dependencies between mutually parameterized invariants | `prover_tests.ml:276`, `382`, `388`, `401`, `478`, `800` |
-| Non-returning calls in specifications and lambdas | `#2243` withholds postconditions and axioms of aborting or non-returning callees and isolates uncalled lambda bodies | `prover_tests.ml:1980`, `1983`, `2026`, `2039`, `2060` |
-| Conditional loop cost | `#2243` proves conditional loop costs (with wording `"may not be preserved"`) | `prover_tests.ml:869` |
-| Escaping view of a `mut` parameter | Stage1 omits the `view List` type suggestion and advises accepting a `view` parameter (shorter wording than stage0, matching its read-only sibling probes) | `ownership_tests.ml:325` |
-| Codegen conditional-`uses` copies and `#line` directives | Conditional-`uses` specialization works (earlier probes matched `strat_runtime_panic` in the C preamble), and `#2027` fixed per-statement `#line` directives and relative `SitePosition.Node` (`source_tests.ml:225` and `247` use `"Truss"` in stage0's test names) | `codegen/source_tests.ml:225`, `247`, `287`, `304`, `368` |
-| Runtime signals and cross-package `SeededTasks` | Signal runtime matches stage0 (earlier probe did not block `SIGUSR1`/`SIGTERM` before launch); `list_capability_impls` resolves cross-package `provide tasks.SeededTasks.new`, leaving only the multi-thread coroutine test to re-add | `codegen/program_tests.ml:449`; `codegen/concurrent_tests.ml:149` |
-| Unported end-to-end module test suite | The `types.not_a_value` error on standard library tests is fixed and CI runs `standard/**/*.tests.strat`; 144 standalone tests from `stage0/test/codegen/modules/` remain unported | `codegen/module_tests.ml:34` |
