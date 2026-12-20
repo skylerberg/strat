@@ -618,11 +618,14 @@ fn lower_place_value(
       None => return None
     }
   }
-  var current_type = written.root.value_type().copy()
+  if written.projections.is_empty() {
+    return Some(own place)
+  }
+  var current_type: view types.Type = written.root.value_type()
   for projection in written.projections {
     if types.is_view(current_type) {
       place = project_place(own place, mir.Projection.DerefView)
-      current_type = types.strip_view(current_type).copy()
+      current_type = types.strip_view(current_type)
     }
     let lowered_projection = match projection {
       Field(selection, ..) => field_selection_projection(selection)
@@ -652,7 +655,7 @@ fn lower_place_value(
       Deref(..) => mir.Projection.DerefMut
     }
     place = project_place(own place, own lowered_projection)
-    current_type = projection.value_type().copy()
+    current_type = projection.value_type()
   }
   Some(own place)
 }
@@ -819,11 +822,11 @@ fn branch_expression(
         Some(place) => place
         None => return
       }
-      branch_match_patterns(
+      branch_match_pattern(
         mut emitter,
         mut lambdas,
-        [pattern.copy()],
-        [scrutinee_of_operand(scrutinee, value)],
+        pattern,
+        scrutinee_of_operand(scrutinee, value),
         yes: yes,
         refutation: Refutation.FailsTo(block: no),
         origin: node.origin,
@@ -1474,6 +1477,57 @@ fn expand_patterns(patterns: List[core.Pattern]) -> List[List[core.Pattern]]
   combinations
 }
 
+fn has_alternatives(pattern: core.Pattern) -> Bool {
+  match pattern.kind {
+    Alternatives(_) => true
+    Variant(fields, ..) | Record(fields) => {
+      for field in fields {
+        if !field.is_proof && has_alternatives(field.pattern) {
+          return true
+        }
+      }
+      false
+    }
+    Tuple(elements) => {
+      for element in elements {
+        if has_alternatives(element) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn bind_matched_pattern(
+  cfg: mut Cfg,
+  scopes: mut Scopes,
+  pattern: core.Pattern,
+  scrutinee: Scrutinee,
+  binding: MatchBinding,
+  target_scope: Option[UInt64],
+)
+  uses Panic
+{
+  let pattern_binding = match binding {
+    AsWritten => PatternBinding.AsWritten
+    OwningParts => PatternBinding.OwningParts
+    DeferredOwned(..) if scrutinee.kind is Value => PatternBinding.GuardView
+    DeferredOwned(..) => PatternBinding.AsWritten
+  }
+  bind_pattern(
+    mut cfg,
+    mut scopes,
+    pattern,
+    scrutinee.place,
+    scrutinee.origin,
+    pattern_binding,
+    is_local_scrutinee: scrutinee.kind is Variable,
+    target_scope,
+  )
+}
+
 fn bind_matched_patterns(
   cfg: mut Cfg,
   scopes: mut Scopes,
@@ -1488,22 +1542,7 @@ fn bind_matched_patterns(
     Panic.crash("compiler bug in MIR: pattern count does not match scrutinee count")
   }
   for pattern, scrutinee in patterns.zip(scrutinees) {
-    let pattern_binding = match binding {
-      AsWritten => PatternBinding.AsWritten
-      OwningParts => PatternBinding.OwningParts
-      DeferredOwned(..) if scrutinee.kind is Value => PatternBinding.GuardView
-      DeferredOwned(..) => PatternBinding.AsWritten
-    }
-    bind_pattern(
-      mut cfg,
-      mut scopes,
-      pattern,
-      scrutinee.place,
-      scrutinee.origin,
-      pattern_binding,
-      is_local_scrutinee: scrutinee.kind is Variable,
-      target_scope,
-    )
+    bind_matched_pattern(mut cfg, mut scopes, pattern, scrutinee, binding, target_scope)
   }
 }
 
@@ -1575,6 +1614,160 @@ fn branch_match_alternatives(
       }
     }
   }
+}
+
+fn branch_match_single_alternative(
+  emitter: mut GraphEmitter,
+  lambdas: mut List[mir.LambdaBody],
+  pattern: core.Pattern,
+  scrutinee: Scrutinee,
+  alt_index: UInt64,
+  is_last: Bool,
+  yes: UInt64,
+  refutation: Refutation,
+  origin: core.Origin,
+  binding: MatchBinding,
+  target_scope: Option[UInt64],
+) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  if !emitter.cfg.reaches() {
+    return None
+  }
+  if is_last && refutation is Irrefutable {
+    record_matched_alternative(mut emitter.cfg, binding, alt_index, origin)
+    bind_matched_pattern(mut emitter.cfg, mut emitter.scopes, pattern, scrutinee, binding, target_scope)
+    mut emitter.cfg.close_current(mir.Terminator.Goto(target: yes), origin)
+    return None
+  }
+  let fail_block = match refutation {
+    FailsTo(block) if is_last => block
+    _ => mut emitter.cfg.allocate_block()
+  }
+  test_pattern_branch(mut emitter, mut lambdas, pattern, scrutinee.place, fail_block)
+  if emitter.cfg.reaches() {
+    record_matched_alternative(mut emitter.cfg, binding, alt_index, origin)
+    bind_matched_pattern(mut emitter.cfg, mut emitter.scopes, pattern, scrutinee, binding, target_scope)
+    mut emitter.cfg.close_current(mir.Terminator.Goto(target: yes), origin)
+  }
+  if is_last { None } else { Some(fail_block) }
+}
+
+fn branch_match_pattern(
+  emitter: mut GraphEmitter,
+  lambdas: mut List[mir.LambdaBody],
+  pattern: core.Pattern,
+  scrutinee: Scrutinee,
+  yes: UInt64,
+  refutation: Refutation,
+  origin: core.Origin,
+  binding: MatchBinding,
+  target_scope: Option[UInt64],
+)
+  uses Panic, RunForever
+{
+  if !has_alternatives(pattern) {
+    let _ = branch_match_single_alternative(
+      mut emitter,
+      mut lambdas,
+      pattern,
+      scrutinee,
+      alt_index: 0,
+      is_last: true,
+      yes,
+      refutation,
+      origin,
+      binding,
+      target_scope,
+    )
+    return
+  }
+  let alternatives = expand_single_pattern(pattern)
+  for alt_index, alternative in alternatives.enumerate() {
+    let is_last = alt_index + 1 == alternatives.length()
+    match branch_match_single_alternative(
+      mut emitter,
+      mut lambdas,
+      alternative,
+      scrutinee,
+      alt_index,
+      is_last,
+      yes,
+      refutation,
+      origin,
+      binding,
+      target_scope,
+    ) {
+      Some(fail_block) => {
+        if emitter.cfg.is_block_reached(fail_block) {
+          mut emitter.cfg.start_block(fail_block)
+        } else {
+          return
+        }
+      }
+      None => return
+    }
+  }
+}
+
+fn match_pattern_covering(
+  emitter: mut GraphEmitter,
+  lambdas: mut List[mir.LambdaBody],
+  pattern: core.Pattern,
+  scrutinee: Scrutinee,
+  origin: core.Origin,
+  binding: MatchBinding,
+  target_scope: Option[UInt64],
+)
+  uses Panic, RunForever
+{
+  if !has_alternatives(pattern) {
+    bind_matched_pattern(mut emitter.cfg, mut emitter.scopes, pattern, scrutinee, binding, target_scope)
+    return
+  }
+  let matched = mut emitter.cfg.allocate_block()
+  branch_match_pattern(
+    mut emitter,
+    mut lambdas,
+    pattern,
+    scrutinee,
+    yes: matched,
+    refutation: Refutation.Irrefutable,
+    origin: origin,
+    binding: binding,
+    target_scope: target_scope,
+  )
+  if emitter.cfg.is_block_reached(matched) {
+    mut emitter.cfg.start_block(matched)
+  }
+}
+
+fn match_pattern_value(
+  emitter: mut GraphEmitter,
+  lambdas: mut List[mir.LambdaBody],
+  pattern: core.Pattern,
+  scrutinee: Scrutinee,
+  origin: core.Origin,
+  binding: MatchBinding,
+  target_scope: Option[UInt64],
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let target = allocate_temporary(mut emitter.cfg, mut emitter.scopes, types.bool_type(), origin)
+  let yes = mut emitter.cfg.allocate_block()
+  let no = mut emitter.cfg.allocate_block()
+  branch_match_pattern(
+    mut emitter,
+    mut lambdas,
+    pattern,
+    scrutinee,
+    yes: yes,
+    refutation: Refutation.FailsTo(block: no),
+    origin: origin,
+    binding: binding,
+    target_scope: target_scope,
+  )
+  materialize_boolean(mut emitter.cfg, target, yes, no, types.bool_type(), origin)
 }
 
 fn branch_match_patterns(
@@ -2628,11 +2821,11 @@ fn lower_statement(
       match scrutinee, else_branch {
         None, _ => {}
         Some(place), None => {
-          match_patterns_covering(
+          match_pattern_covering(
             mut emitter,
             mut lambdas,
-            [pattern.copy()],
-            [scrutinee_of_operand(place, value)],
+            pattern,
+            scrutinee_of_operand(place, value),
             origin,
             binding: MatchBinding.AsWritten,
             target_scope: binding_scope,
@@ -2642,11 +2835,11 @@ fn lower_statement(
           let matched_scope = mut emitter.scopes.make_scope(ScopeFrame.Bindings)
           let matched = mut emitter.cfg.allocate_block()
           let failed = mut emitter.cfg.allocate_block()
-          branch_match_patterns(
+          branch_match_pattern(
             mut emitter,
             mut lambdas,
-            [pattern.copy()],
-            [scrutinee_of_operand(place, value)],
+            pattern,
+            scrutinee_of_operand(place, value),
             yes: matched,
             refutation: Refutation.FailsTo(block: failed),
             origin: origin,
@@ -3002,21 +3195,21 @@ fn lower_statement_for(
   }
   let body_scope = mut emitter.scopes.enter_scope()
   match iteration_kind {
-    IntegerRange(..) => match_patterns_covering(
+    IntegerRange(..) => match_pattern_covering(
       mut emitter,
       mut lambdas,
-      [pattern.copy()],
-      [scrutinee_of_pattern(make_local_place(part), pattern)],
+      pattern,
+      scrutinee_of_pattern(make_local_place(part), pattern),
       origin,
       binding: MatchBinding.OwningParts,
       target_scope: Some(body_scope),
     )
     Elements(elements) => {
-      match_patterns_covering(
+      match_pattern_covering(
         mut emitter,
         mut lambdas,
-        [elements.position.copy()],
-        [scrutinee_of_pattern(make_local_place(part), elements.position)],
+        elements.position,
+        scrutinee_of_pattern(make_local_place(part), elements.position),
         origin,
         binding: MatchBinding.OwningParts,
         target_scope: Some(body_scope),
@@ -3025,11 +3218,11 @@ fn lower_statement_for(
         is Some((element_place, loop_elements))
       {
         iterated_elements = Some(own loop_elements)
-        match_patterns_covering(
+        match_pattern_covering(
           mut emitter,
           mut lambdas,
-          [pattern.copy()],
-          [scrutinee_of_pattern(element_place, pattern)],
+          pattern,
+          scrutinee_of_pattern(element_place, pattern),
           origin,
           binding: MatchBinding.AsWritten,
           target_scope: Some(body_scope),
@@ -3053,11 +3246,11 @@ fn lower_statement_for(
           origin: origin,
         )
       }
-      match_patterns_covering(
+      match_pattern_covering(
         mut emitter,
         mut lambdas,
-        [pattern.copy()],
-        [scrutinee_of_pattern(make_local_place(part), pattern)],
+        pattern,
+        scrutinee_of_pattern(make_local_place(part), pattern),
         origin,
         binding: MatchBinding.AsWritten,
         target_scope: Some(body_scope),
@@ -3192,21 +3385,21 @@ fn lower_quantifier_loop(
 
   let body_scope = mut emitter.scopes.enter_scope()
   let matched = match loop_binder {
-    OverRange(pattern, ..) => match_patterns_value(
+    OverRange(pattern, ..) => match_pattern_value(
       mut emitter,
       mut lambdas,
-      [pattern.copy()],
-      [scrutinee_of_pattern(make_local_place(part), pattern)],
+      pattern,
+      scrutinee_of_pattern(make_local_place(part), pattern),
       origin,
       binding: MatchBinding.OwningParts,
       target_scope: Some(body_scope),
     )
     OverElements(pattern, elements) => {
-      match_patterns_covering(
+      match_pattern_covering(
         mut emitter,
         mut lambdas,
-        [elements.position.copy()],
-        [scrutinee_of_pattern(make_local_place(part), elements.position)],
+        elements.position,
+        scrutinee_of_pattern(make_local_place(part), elements.position),
         origin,
         binding: MatchBinding.OwningParts,
         target_scope: Some(body_scope),
@@ -3214,11 +3407,11 @@ fn lower_quantifier_loop(
       match lower_loop_element(mut emitter, mut lambdas, elements.collection, elements.element, elements.mode) {
         Some((element_place, loop_elements)) => {
           iterated_elements = Some(own loop_elements)
-          match_patterns_value(
+          match_pattern_value(
             mut emitter,
             mut lambdas,
-            [pattern.copy()],
-            [scrutinee_of_pattern(element_place, pattern)],
+            pattern,
+            scrutinee_of_pattern(element_place, pattern),
             origin,
             binding: MatchBinding.AsWritten,
             target_scope: Some(body_scope),
@@ -3329,11 +3522,11 @@ fn lower_lambda(
   let body_scope = mut inner.scopes.enter_scope()
   for pattern, parameter_local in parameters.zip(parameter_locals) {
     if !(pattern.kind is Bind(..)) {
-      match_patterns_covering(
+      match_pattern_covering(
         mut inner,
         mut lambdas,
-        [pattern.copy()],
-        [scrutinee_of_pattern(make_local_place(parameter_local), pattern)],
+        pattern,
+        scrutinee_of_pattern(make_local_place(parameter_local), pattern),
         pattern.origin,
         binding: MatchBinding.AsWritten,
         target_scope: Some(body_scope),
