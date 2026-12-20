@@ -1203,7 +1203,7 @@ test "custom and narrowing capability" {
   package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
   `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`,
-  `Display`, `Copyable`, `Plain`, `From`), and standard capabilities are always
+  `Display`, `Copyable`, `Plain`), and standard capabilities are always
   in scope and cannot be redefined. Other types and bounds (`core.Range`,
   `files.Path`, `binary.Encodable`, `text.FromTemplate`) are referenced through
   their module.
@@ -1360,8 +1360,8 @@ interpolation type).
 use standard.html
 use standard.regex
 
-fn greeting_page(name: own String) -> html.Html {
-  html.Html"<p>Hello, ${own name}</p>"
+fn greeting_page(name: String) -> html.Html {
+  html.Html"<p>Hello, ${html.text(name)}</p>"
 }
 
 test "tagged templates" {
@@ -1511,7 +1511,6 @@ test "interpolation uses the display method of a generic pair" {
 | `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | Inferred from runtime fields or supplied by explicit methods |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Inferred from runtime fields or supplied by explicit methods |
 | `Display` | String interpolation | `fn display(self, output: mut String)` |
-| `From[Source]` | `Type.from(v)` | Conversion from `Source` |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
