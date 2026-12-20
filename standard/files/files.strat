@@ -626,10 +626,10 @@ public type WriteMode =
 
 public type LinkKind = Symbolic | Hard
 
-public opaque type FileReader(reader: streams.BufferedReader[File])
+public opaque type FileReader(file: File, pending: streams.ByteQueue)
 
 internal fn FileReader.new(file: own File) -> FileReader {
-  FileReader(reader: streams.BufferedReader[File].new(own file))
+  FileReader(file: own file, pending: [])
 }
 
 internal fn FileReader.opened(simulated_handle: UInt64) -> FileReader {
@@ -639,31 +639,93 @@ internal fn FileReader.opened(simulated_handle: UInt64) -> FileReader {
 public fn FileReader.read_line(mut self) -> Result[Option[String], SystemError]
   uses Handles, RunForever
 {
-  mut self.reader.read_line()
+  var bytes: List[UInt8] = []
+  var more = true
+  while more {
+    let unread = self.pending.bytes()
+    var index: UInt64 = 0
+    var at_delimiter = false
+    while index < unread.length() && !at_delimiter
+      invariant index <= unread.length()
+      decreases unread.length() - index + (if at_delimiter { 0 } else { 1 })
+    {
+      at_delimiter = unread[index] == 10
+      index += 1
+    }
+    mut bytes.append_items(unread[..index])
+    mut self.pending.skip(index)
+    if at_delimiter {
+      more = false
+    } else {
+      var chunk: List[UInt8] = []
+      let count = mut self.file.read(mut chunk, limit: 65536)?
+      mut self.pending.append_list(own chunk)
+      more = count > 0
+    }
+  }
+  if bytes.is_empty() {
+    return Ok(None)
+  }
+  if bytes[bytes.length() - 1] == 10 {
+    mut bytes.truncate(bytes.length() - 1)
+    if bytes.length() > 0 && bytes[bytes.length() - 1] == 13 {
+      mut bytes.truncate(bytes.length() - 1)
+    }
+  }
+  match String.from_utf8(own bytes) {
+    Ok(text) => Ok(Some(own text))
+    Err(_) => Err(SystemError.InvalidData)
+  }
 }
 
 public fn FileReader.metadata(self) -> Result[Metadata, SystemError]
   uses Handles
 {
-  self.reader.source().metadata()
+  self.file.metadata()
 }
 
 public fn FileReader.close(own self) -> Result[Unit, SystemError]
   uses Handles
 {
-  own self.reader.finish().close()
+  own self.file.close()
 }
 
 public fn FileReader.read(mut self, buffer: mut List[UInt8], limit: UInt64) -> Result[UInt64, SystemError]
   uses Handles
 {
-  mut self.reader.read(mut buffer, limit: limit)
+  if self.pending.is_empty() {
+    if limit >= 65536 {
+      return mut self.file.read(mut buffer, limit: limit)
+    }
+    var chunk: List[UInt8] = []
+    let _ = mut self.file.read(mut chunk, limit: 65536)?
+    mut self.pending.append_list(own chunk)
+  }
+  let available = self.pending.length()
+  let count = if limit < available { limit } else { available }
+  mut buffer.append_items(self.pending.bytes()[..count])
+  mut self.pending.skip(count)
+  Ok(count)
 }
 
 public fn FileReader.seek(mut self, to: streams.Position) -> Result[UInt64, SystemError]
   uses Handles
 {
-  mut self.reader.seek_with(to, seek: fn(file: mut File, position: streams.Position) { mut file.seek(position) })
+  let unread = self.pending.length()
+  mut self.pending.clear()
+  match to {
+    FromCurrent(offset) => {
+      let position = mut self.file.seek(streams.Position.FromCurrent(offset: 0))?
+      let target = if offset >= 0 {
+        position.saturating_subtract(unread).saturating_add(offset.to_unsigned_bits())
+      } else {
+        position.saturating_subtract(unread).saturating_subtract(offset.unsigned_absolute())
+      }
+      mut self.file.seek(streams.Position.FromStart(offset: target))
+    }
+    FromStart(offset) => mut self.file.seek(streams.Position.FromStart(offset: offset))
+    FromEnd(offset) => mut self.file.seek(streams.Position.FromEnd(offset: offset))
+  }
 }
 
 public opaque type File(handle: streams.Handle)
@@ -738,11 +800,38 @@ public fn is_present(path: Path) -> Bool
   FileRead.metadata(path).is_ok()
 }
 
+public fn File.write_all(mut self, bytes: List[UInt8]) -> Result[Unit, SystemError]
+  uses Handles
+{
+  write_all_to_file(mut self, bytes)
+}
+
+public fn File.write_text(mut self, text: String) -> Result[Unit, SystemError]
+  uses Handles
+{
+  write_all_to_file(mut self, bytes: text.bytes())
+}
+
+fn write_all_to_file(file: mut File, bytes: List[UInt8]) -> Result[Unit, SystemError]
+  uses Handles
+{
+  var writer = streams.Writer.new(fn(action) modifies file {
+    match action {
+      Write(chunk) => mut file.write(chunk)
+      Flush => match mut file.flush() {
+        Ok(_) => Ok(0)
+        Err(error) => Err(error)
+      }
+    }
+  })
+  mut writer.write_all(bytes)
+}
+
 fn write_new_file(file: Path, contents: List[UInt8]) -> Result[Unit, SystemError]
   uses FileWrite, Handles
 {
   var opened = FileWrite.open(file, mode: WriteMode.CreateNew)?
-  let written = match mut opened.write_all(contents) {
+  let written = match write_all_to_file(mut opened, bytes: contents) {
     Ok(_) => mut opened.synchronize()
     Err(error) => Err(error)
   }
@@ -780,7 +869,7 @@ public fn append(file: Path, contents: List[UInt8]) -> Result[Unit, SystemError]
   uses FileWrite, Handles
 {
   var opened = FileWrite.open(file, mode: WriteMode.Append)?
-  let written = mut opened.write_all(contents)
+  let written = write_all_to_file(mut opened, bytes: contents)
   let closed = own opened.close()
   match written {
     Ok(_) => closed
@@ -802,7 +891,17 @@ public fn copy(from: Path, to: Path) -> Result[UInt64, SystemError]
   let copied = match FileWrite.open(to, mode: WriteMode.Replace) {
     Ok(opened) => {
       var sink = own opened
-      let count = streams.copy(mut source, sink: mut sink)
+      var reader = streams.Reader.new(fn(buffer, limit) modifies source { mut source.read(mut buffer, limit) })
+      var writer = streams.Writer.new(fn(action) modifies sink {
+        match action {
+          Write(chunk) => mut sink.write(chunk)
+          Flush => match mut sink.flush() {
+            Ok(_) => Ok(0)
+            Err(error) => Err(error)
+          }
+        }
+      })
+      let count = streams.copy(mut reader, sink: mut writer)
       let closed = own sink.close()
       match closed {
         Ok(_) => count
