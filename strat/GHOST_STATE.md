@@ -16,7 +16,7 @@ The prover verifies `core` using MIR regions for loop and
 branch effects. A definition’s ghost state is a `GhostProgram`, defined in
 `prover/ghost/ghost.strat`. A producer passes a map from definitions to
 their programs to the prover pass, as `ghost_programs` of
-`pipeline.prove_prepared`, which hands it to `prover.prepare_with_ghost_programs`.
+`pipeline.prove_prepared`, which hands it to `prover.prepare`.
 Code generation,
 the ownership check, MIR, and the evaluator never see a ghost, so none of
 them needs a case to erase one.
