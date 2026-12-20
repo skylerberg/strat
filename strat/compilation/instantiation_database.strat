@@ -1,0 +1,117 @@
+use core.identity
+use core.program
+use database
+use diagnostics.front_diagnostics
+use diagnostics.locations
+use operations
+use specialization.instantiation
+use standard.binary
+use standard.sqlite
+use support.diagnostic
+use type_properties
+use workspace
+
+fn report_instantiation_cycles(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  implementations: mut operations.Index,
+  sources: mut locations.SourceMap,
+  reported: mut List[workspace.Reported],
+  fresh_instantiations: Map[identity.DefinitionId, List[instantiation.Edge]],
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever, generic Granted
+{
+  var candidates: List[identity.DefinitionId] = []
+  for id, edges in fresh_instantiations {
+    if !edges.is_empty() { mut candidates.push(id) }
+  }
+  if candidates.is_empty() { return Ok(Unit) }
+  var unchanged: Set[identity.DefinitionId] = []
+  for previous in mut store.list_previous_instantiations(session.active_package_ids, candidates)? {
+    if previous.blob == binary.encode(fresh_instantiations[previous.definition_id]) {
+      mut unchanged.insert(previous.definition_id)
+    }
+  }
+  var changed: Map[UInt64, List[identity.DefinitionId]] = [:]
+  for id in candidates {
+    if unchanged.contains(id) { continue }
+    let Some(package_id) = session.find_declaration_package_id(core_definitions, id) else {
+      return Err(database.corrupt_row_error("Missing package for instantiation of ${id}"))
+    }
+    mut changed.get_or_insert(package_id, default: []).push(id)
+  }
+  if changed.is_empty() { return Ok(Unit) }
+  var package_ids: List[UInt64] = []
+  for id in changed.keys() { mut package_ids.push(id) }
+  let stored = mut store.load_instantiations(package_ids)?
+  var growing: List[identity.DefinitionId] = []
+  report_progress(
+    workspace.Progress.Step(activity: "checking instantiation cycles", completed: 0, total: changed.length(), stored: None),
+  )
+  let empty: Map[identity.DefinitionId, List[UInt8]] = [:]
+  for entry in changed {
+    let roots = entry.value
+    let cached = match stored.get(entry.key) {
+      Some(edges) => edges
+      None => empty
+    }
+    let graph = instantiation_closure(cached, roots, fresh: fresh_instantiations)?
+    mut growing.append(instantiation.find_growing_cycles(graph, roots))
+  }
+  report_progress(
+    workspace.Progress.Step(
+      activity: "checking instantiation cycles",
+      completed: changed.length(),
+      total: changed.length(),
+      stored: None,
+    ),
+  )
+  workspace.load_root_signatures(mut store, session, growing, mut core_definitions, mut type_facts, mut implementations)?
+  workspace.load_diagnostic_sources(mut store, session, mut sources, core_definitions, growing)?
+  for definition_id in growing {
+    workspace.report_description(
+      mut reported,
+      sources,
+      core_definitions,
+      definition_id,
+      diagnostic.Description(
+        code: diagnostic.Code.Package(diagnostic.PackageCode.InstantiationCycle),
+        location: front_diagnostics.at_definition_header(),
+        message: [diagnostic.Piece.Text("recursive generic instantiation grows type arguments without bound during monomorphization")],
+        notes: [],
+      ),
+      pass: workspace.Pass.InstantiationCycles,
+    )
+  }
+  Ok(Unit)
+}
+
+fn instantiation_closure(
+  stored: Map[identity.DefinitionId, List[UInt8]],
+  roots: List[identity.DefinitionId],
+  fresh: Map[identity.DefinitionId, List[instantiation.Edge]],
+) -> Result[Map[identity.DefinitionId, List[instantiation.Edge]], sqlite.Error]
+  uses RunForever
+{
+  var graph: Map[identity.DefinitionId, List[instantiation.Edge]] = [:]
+  var visited: Set[identity.DefinitionId] = []
+  var pending = roots.copy()
+  while mut pending.try_pop() is Some(id) {
+    if !mut visited.insert_new(id) { continue }
+    let edges = if fresh.get(id) is Some(edges) {
+      edges.copy()
+    } else if stored.get(id) is Some(bytes) {
+      match binary.decode[List[instantiation.Edge]](bytes) {
+        Ok(edges) => own edges
+        Err(error) => return Err(database.corrupt_row_error("Invalid instantiations of ${id}: ${error}"))
+      }
+    } else { continue }
+    if edges.is_empty() { continue }
+    for edge in edges { mut pending.push(edge.target) }
+    mut graph.insert(id, own edges)
+  }
+  Ok(own graph)
+}
