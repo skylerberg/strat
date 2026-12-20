@@ -78,30 +78,6 @@ fn clear_writes() -> Result[Unit, sqlite.Error]
   Ok(Unit)
 }
 
-fn persist_bindings(writes: List[BindingWrite]) -> Result[Unit, sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 4
-{
-  var batch = sqlite.Rows.new()
-  var edges = sqlite.Rows.new()
-  for entry in writes {
-    add_key(mut batch, entry.package_id, entry.definition_id)
-    mut batch.end_row()
-    for target in entry.header_bindings {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.Resolution, target)
-    }
-    for target in entry.body_bindings {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.BodyResolution, target)
-    }
-    for target in entry.absent_names {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.Lookup, target)
-    }
-  }
-  select_writes([own batch.argument()])?
-  replace_dependencies([own edges.argument()], resolution_inputs)?
-  clear_writes()
-}
-
 fn persist_call_graph(updates: List[CallGraphWrite]) -> Result[Unit, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 1
@@ -167,7 +143,7 @@ fn persist_proofs(
   let _ = Sql.execute(
     """
     UPDATE declaration SET needs_proof = 0
-    WHERE needs_proof = 1 AND body_status = 0
+    WHERE needs_proof = 1 AND analysis_status = 0
       AND (package_id, def_id) IN (SELECT package_id, def_id FROM temp.written_declaration)
     """,
     [],
@@ -268,7 +244,7 @@ fn declaration_dependents_sql(removed: Bool) -> String {
     SELECT DISTINCT pd.package_id, provider.target_def_id
     FROM providers provider
     CROSS JOIN package_dependent pd ON pd.source_package_id = provider.package_id
-  ), dependents(package_id, def_id, needs_interface, clears_proof) AS (
+  ), dependents(package_id, def_id, invalid, clears_proof) AS (
     SELECT edge.dependent_package_id, edge.dependent_def_id, ${invalidates_all} OR edge.input_kind IN (${dependency_codes(interface_inputs)}),
       ${invalidates_all} OR edge.input_kind IN (${dependency_codes(signature_consumers)})
     FROM temp.changed_declaration changed
@@ -282,10 +258,10 @@ fn declaration_dependents_sql(removed: Bool) -> String {
     UNION ALL
     SELECT *, ${invalidates_all}, 1 FROM (${non_aborting_closure_dependents_sql})
     UNION ALL
-    SELECT dependent_package_id, dependent_def_id, needs_interface, 1 FROM (${lookup_consumers_sql})
+    SELECT dependent_package_id, dependent_def_id, invalid, 1 FROM (${lookup_consumers_sql})
   )
-  INSERT INTO temp.affected_declaration (package_id, def_id, needs_interface, clears_proof)
-  SELECT package_id, def_id, MAX(needs_interface), MAX(clears_proof)
+  INSERT INTO temp.affected_declaration (package_id, def_id, invalid, clears_proof)
+  SELECT package_id, def_id, MAX(invalid), MAX(clears_proof)
   FROM dependents GROUP BY package_id, def_id
   """
 }
@@ -334,10 +310,10 @@ fn invalidate_users() -> Result[Unit, sqlite.Error]
   )?
   let _ = Sql.execute(
     """
-    UPDATE declaration AS d SET body_status = max(body_status, ${stale_body}), may_change_run_sites = 1,
+    UPDATE declaration AS d SET analysis_status = max(analysis_status, ${stale_analysis}), may_change_run_sites = 1,
       proof_id = CASE WHEN NOT a.clears_proof THEN d.proof_id END,
-      needs_interface = d.needs_interface OR
-        (a.needs_interface AND (a.package_id, a.def_id) NOT IN temp.written_declaration)
+      invalid = d.invalid OR
+        (a.invalid AND (a.package_id, a.def_id) NOT IN temp.written_declaration)
     FROM temp.affected_declaration a WHERE d.package_id = a.package_id AND d.def_id = a.def_id
     """, [],
   )?
@@ -345,16 +321,47 @@ fn invalidate_users() -> Result[Unit, sqlite.Error]
   Ok(Unit)
 }
 
-fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error]
+fn persist_generated(rows: own sqlite.Rows) -> Result[Unit, sqlite.Error]
   uses Sql
-  cost calls(Sql) <= 12
+  cost calls(Sql) <= 1
 {
+  let _ = Sql.execute(
+    """
+    ${batch_sql(["definition"])}
+    INSERT INTO generated (package_id, def_id, definition)
+    SELECT package_id, def_id, definition FROM batch WHERE true
+    ON CONFLICT (package_id, def_id) DO UPDATE SET definition = excluded.definition
+    WHERE generated.definition IS NOT excluded.definition
+    """, [own rows.argument()],
+  )?
+  Ok(Unit)
+}
+
+fn persist_core(writes: List[CoreWrite]) -> Result[Unit, sqlite.Error]
+  uses Sql
+  cost calls(Sql) <= 14
+{
+  var generated = sqlite.Rows.new()
   var batch = sqlite.Rows.new()
   var edges = sqlite.Rows.new()
   for entry in writes {
     add_key(mut batch, entry.package_id, entry.definition_id)
     mut batch.blob(entry.interface_hash)
     mut batch.blob(entry.interface)
+    mut batch.blob(entry.header)
+    mut batch.blob(entry.body)
+    for method in entry.generated {
+      add_key(mut generated, entry.package_id, method.definition_id)
+      mut generated.blob(method.blob)
+      mut generated.end_row()
+      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.Generated, method.definition_id)
+    }
+    for target in entry.references {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.BodyReference, target)
+    }
+    for target in entry.lookups {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.BodyLookup, target)
+    }
     mut batch.end_row()
     for target in entry.signature_inputs {
       add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.Interface, target)
@@ -375,23 +382,23 @@ fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error
     SELECT package_id, def_id FROM batch
     JOIN temp.written_declaration USING (package_id, def_id)
     JOIN declaration USING (package_id, def_id)
-    LEFT JOIN interface_result stored ON stored.id = declaration.interface_id
+    LEFT JOIN core_result stored ON stored.id = declaration.core_id
     WHERE stored.interface_hash IS NOT batch.interface_hash
     """,
     arguments,
   )?
   let _ = Sql.execute(
     """
-    ${batch_sql(["interface_hash", "interface"])}
-    INSERT INTO declaration_interface (package_id, def_id, interface_hash, interface)
-    SELECT package_id, def_id, interface_hash, interface FROM batch
+    ${batch_sql(["interface_hash", "interface", "header", "body"])}
+    INSERT INTO declaration_core (package_id, def_id, interface_hash, interface, header, body)
+    SELECT package_id, def_id, interface_hash, interface, header, body FROM batch
     JOIN temp.written_declaration USING (package_id, def_id)
     """,
     arguments,
   )?
   let _ = Sql.execute(
     """
-    UPDATE declaration SET needs_interface = 0
+    UPDATE declaration SET invalid = 0
     WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.written_declaration)
     """,
     [],
@@ -402,7 +409,11 @@ fn persist_interfaces(writes: List[InterfaceWrite]) -> Result[Unit, sqlite.Error
     invalidate_users()?
     let _ = Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
-  replace_dependencies(dependencies, [DependencyKind.Interface, DependencyKind.Provides, DependencyKind.SignatureLookup])?
+  replace_dependencies(dependencies, [
+    DependencyKind.Interface, DependencyKind.Provides, DependencyKind.SignatureLookup,
+    DependencyKind.BodyReference, DependencyKind.BodyLookup, DependencyKind.Generated,
+  ])?
+  if !generated.is_empty() { persist_generated(own generated)? }
   clear_writes()
 }
 
@@ -485,8 +496,8 @@ fn clear_ownership_failures(failures: List[PackageDeclaration]) -> Result[Unit, 
   let _ = Sql.execute(
     """
     ${batch_sql(columns: [])}
-    INSERT INTO declaration_core (package_id, def_id, core_body, contract, ownership_facts, is_checked)
-    SELECT package_id, def_id, core_body, contract, ownership_facts, 0 FROM declaration_core
+    INSERT INTO declaration_analysis (package_id, def_id, body_hash, contract, ownership_facts, is_checked)
+    SELECT package_id, def_id, body_hash, contract, ownership_facts, 0 FROM declaration_analysis
     WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM batch)
     """,
     [own batch.argument()],
@@ -494,11 +505,11 @@ fn clear_ownership_failures(failures: List[PackageDeclaration]) -> Result[Unit, 
   Ok(Unit)
 }
 
-fn add_core_parts(
+fn add_analysis(
   rows: mut sqlite.Rows,
   package_id: UInt64,
   definition_id: identity.DefinitionId,
-  core_body: List[UInt8],
+  body_hash: List[UInt8],
   contract: List[UInt8],
   ownership_facts: Option[List[UInt8]],
   instantiations: Option[List[UInt8]],
@@ -506,7 +517,7 @@ fn add_core_parts(
   is_checked: Int64,
 ) {
   add_key(mut rows, package_id, definition_id)
-  mut rows.blob(core_body)
+  mut rows.blob(body_hash)
   mut rows.blob(contract)
   add_optional_blob(mut rows, ownership_facts)
   add_optional_blob(mut rows, instantiations)
@@ -514,40 +525,19 @@ fn add_core_parts(
   mut rows.integer(is_checked)
 }
 
-let insert_core_parts_sql: String =
+let insert_analysis_sql: String =
   """
-  ${batch_sql(["core_body", "contract", "ownership_facts", "instantiations", "evaluations", "is_checked"])}
-  INSERT INTO declaration_core (
-    package_id, def_id, core_body, contract, ownership_facts, is_checked, instantiations, evaluations
+  ${batch_sql(["body_hash", "contract", "ownership_facts", "instantiations", "evaluations", "is_checked"])}
+  INSERT INTO declaration_analysis (
+    package_id, def_id, body_hash, contract, ownership_facts, is_checked, instantiations, evaluations
   )
-  SELECT package_id, def_id, batch.core_body, batch.contract,
+  SELECT package_id, def_id, batch.body_hash, batch.contract,
     batch.ownership_facts, batch.is_checked, batch.instantiations, batch.evaluations
   FROM batch JOIN declaration USING (package_id, def_id)
   """
 
-fn persist_body_inputs(writes: List[BodyInputWrite]) -> Result[Unit, sqlite.Error]
-  uses Sql
-  cost calls(Sql) <= 4
-{
-  var batch = sqlite.Rows.new()
-  var edges = sqlite.Rows.new()
-  for entry in writes {
-    add_key(mut batch, entry.package_id, entry.definition_id)
-    mut batch.end_row()
-    for target in entry.references {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.BodyReference, target)
-    }
-    for target in entry.lookups {
-      add_dependency(mut edges, entry.package_id, entry.definition_id, DependencyKind.BodyLookup, target)
-    }
-  }
-  select_writes([own batch.argument()])?
-  replace_dependencies([own edges.argument()], [DependencyKind.BodyReference, DependencyKind.BodyLookup])?
-  clear_writes()
-}
-
-fn persist_core(
-  writes: List[CoreWrite],
+fn persist_analysis(
+  writes: List[AnalysisWrite],
   ownership_failures: List[PackageDeclaration],
 ) -> Result[List[PackageDeclaration], sqlite.Error]
   uses Sql
@@ -563,8 +553,8 @@ fn persist_core(
   var run_sites = sqlite.Rows.new()
   var edges = sqlite.Rows.new()
   for entry in writes {
-    add_core_parts(
-      mut batch, entry.package_id, entry.definition_id, entry.core_body,
+    add_analysis(
+      mut batch, entry.package_id, entry.definition_id, entry.body_hash,
       entry.contract, entry.ownership_facts, entry.instantiations, entry.evaluations, is_checked: 1,
     )
     add_optional_blob(mut batch, entry.run_sites_hash)
@@ -581,9 +571,9 @@ fn persist_core(
   }
   let arguments = [own batch.argument()]
   select_writes(arguments)?
-  let body_changed = "stored.core_body IS NOT batch.core_body OR stored.ownership_facts IS NOT batch.ownership_facts"
+  let body_changed = "stored.body_hash IS NOT batch.body_hash OR stored.ownership_facts IS NOT batch.ownership_facts"
   let core_batch = batch_sql([
-    "core_body", "contract", "ownership_facts", "instantiations", "evaluations", "is_checked", "run_sites_hash",
+    "body_hash", "contract", "ownership_facts", "instantiations", "evaluations", "is_checked", "run_sites_hash",
     "exports_body_cost",
   ])
   let _ = Sql.execute(
@@ -594,7 +584,7 @@ fn persist_core(
       batch.exports_body_cost OR batch.run_sites_hash IS NULL
       OR declaration.run_sites_hash IS NOT batch.run_sites_hash OR stored.contract IS NOT batch.contract
     FROM batch JOIN declaration USING (package_id, def_id)
-    LEFT JOIN core_result stored ON stored.id = declaration.core_id
+    LEFT JOIN analysis_result stored ON stored.id = declaration.analysis_id
     WHERE ${body_changed} OR stored.contract IS NOT batch.contract
     """,
     arguments,
@@ -607,14 +597,14 @@ fn persist_core(
     """,
     arguments,
   )?
-  let _ = Sql.execute(insert_core_parts_sql, arguments)?
+  let _ = Sql.execute(insert_analysis_sql, arguments)?
   let _ = Sql.execute(
     "UPDATE declaration SET proof_id = NULL WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)",
     [],
   )?
   let _ = Sql.execute(
     """
-    UPDATE declaration SET body_status = needs_interface, needs_proof = proof_id IS NULL
+    UPDATE declaration SET analysis_status = invalid, needs_proof = proof_id IS NULL
     WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.written_declaration)
     """,
     [],
