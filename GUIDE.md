@@ -1054,6 +1054,17 @@ implementation mutates state; providing a type provides every capability it
 implements). Providing an implementation requires any capabilities that the
 implementation itself declares in `uses`.
 
+A `provide` block holds each implementation for the entire block. A named
+implementation is borrowed for reading, `mut` borrows it exclusively, and
+`own` transfers the value into the block. A temporary implementation also
+retains every view and mutable borrow it holds. All implementations must be
+safe to use together, even when a nested call uses them implicitly.
+
+A capability method cannot return a view into its implementation or store
+one in a caller's argument. This includes views the implementation holds.
+The method can store an owned copy of an argument in the implementation.
+It cannot retain a dependency on the argument there.
+
 | Capability | Purpose | Test fake |
 |---|---|---|
 | `Console` | Standard input, output, error | `console.CapturedConsole` |
