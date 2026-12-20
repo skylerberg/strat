@@ -1,14 +1,10 @@
 use core.identity
-use core.program
 use database
 use declarations.names
 use mir.builder
 use mir.mir
 use packages.project_diagnostics
-use prover.ir
-use prover.lowering
-use prover.reachable
-use prover.size_change
+use prover
 use prover.solver
 use specialization.interface
 use standard.binary
@@ -25,14 +21,14 @@ public type DatabaseProofOutcome =
   | ProofStoreError(error: sqlite.Error)
 
 type StoredProof(
-  holes: List[ir.Hole],
+  holes: List[prover.Hole],
   relied_on: List[identity.DefinitionId],
 )
 
 fn locate_stored_proof(
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
-  stored_holes: List[ir.Hole],
+  stored_holes: List[prover.Hole],
   relied_on: own List[identity.DefinitionId],
 ) -> Option[ProofNode]
   uses Panic
@@ -143,7 +139,7 @@ fn prepare_proof_closure_in_database(
   var frontier = proof_roots.copy()
   for root in proof_roots {
     if interface_table.program.find_definition(root) is Some(_) {
-      mut frontier.append(reachable.list_node_targets(interface_table, root))
+      mut frontier.append(prover.list_node_targets(interface_table, root))
     } else if interface.find_type_interface(interface_table, root) is Some(type_interface) {
       mut frontier.append(interface.list_field_type_definitions(type_interface.shape))
     }
@@ -248,7 +244,7 @@ fn prepare_proof_closure_in_database(
       {
         return Err(database.corrupt_row_error("Missing checked definition for ${declaration_table.show(node)}"))
       }
-      for target in reachable.list_node_targets(interface_table, node) {
+      for target in prover.list_node_targets(interface_table, node) {
         if !seen_core_nodes.contains(target) {
           mut next_frontier.push(target)
         }
@@ -256,7 +252,7 @@ fn prepare_proof_closure_in_database(
     }
     frontier = own next_frontier
   }
-  let graph = reachable.build_proof_graph(
+  let closure = prover.build_closure(
     interface_table,
     roots: proof_roots,
   )
@@ -269,7 +265,7 @@ fn prepare_proof_closure_in_database(
     }
   }
   load_diagnostic_sources(mut store, session, mut file_table, declaration_table, core_node_ids)?
-  let evaluations = graph.nodes.flat_map(fn(definition_id) {
+  let evaluations = closure.nodes().flat_map(fn(definition_id) {
     list_owned_evaluations(interface_table.program, definition_id)
   })
   let _ = evaluate_batch(
@@ -277,191 +273,65 @@ fn prepare_proof_closure_in_database(
     mut mir_table, mut store, session, evaluations,
     mut checked_evaluations, fresh: [], report_progress: fn(_) {},
   )?
-  var runs: Map[ir.Evaluation, ir.EvaluationRun] = Map.with_capacity(evaluations.length())
+  var runs: Map[prover.Evaluation, prover.EvaluationRun] = Map.with_capacity(evaluations.length())
   for evaluation in evaluations {
     if make_evaluation_run(interface_table.program, file_table, checked_evaluations.outcomes[evaluation]) is Some(run) {
       mut runs.insert(evaluation.copy(), own run)
     }
   }
   Ok(ProofClosure(
-    recursion: lowering.RecursionAnalysis.build(graph),
-    own graph,
+    own closure,
     ownership_facts: own working_ownership_facts,
     own evaluations,
     own runs,
   ))
 }
 
-fn list_evaluated_definitions(evaluations: List[ir.Evaluation]) -> Set[identity.DefinitionId] {
-  var evaluated: Set[identity.DefinitionId] = Set.with_capacity(evaluations.length())
-  for evaluation in evaluations {
-    mut evaluated.insert(locate_evaluation(evaluation))
-  }
-  evaluated
-}
-
-fn make_proof_write(
-  package_id: UInt64,
-  declaration_table: names.DeclarationTable,
-  interface_table: interface.Analysis,
-  graph: reachable.DependencyGraph,
-  recursion: lowering.RecursionAnalysis,
-  evaluated_definitions: Set[identity.DefinitionId],
-  entry: ProvedDefinition,
-) -> database.ProofWrite
-  uses Panic, RunForever
-{
-  var contract_targets: Set[identity.DefinitionId] = Set.with_capacity(entry.relied_on.length() + 8)
-  var body_targets: Set[identity.DefinitionId] = Set.with_capacity(8)
-  var evaluation_indices: Set[UInt64] = []
-  var cost_roots: List[identity.DefinitionId] = []
-  var non_aborting_closure_roots: Set[UInt64] = Set.with_capacity(8)
-
-  if interface.find_method_contract(interface_table, entry.definition_id) is Some(contract) {
-    mut contract_targets.insert(contract.method)
-  }
-  if graph.node_indices.get(entry.definition_id) is Some(node_index) {
-    if graph.proof_dependencies.get(node_index) is Some(dependencies) {
-      for target_index in dependencies {
-        if graph.nodes.get(target_index) is Some(target) {
-          mut contract_targets.insert(target)
-          if interface.find_method_contract(interface_table, definition: target) is Some(contract) {
-            mut contract_targets.insert(contract.method)
-          }
-          if !recursion.aborting.contains(target) {
-            mut non_aborting_closure_roots.insert(target_index)
-          }
-        }
-      }
-    }
-    if !recursion.aborting.contains(entry.definition_id) && graph.runs.get(node_index) is Some(callees) {
-      for callee_index in callees {
-        mut non_aborting_closure_roots.insert(callee_index)
-      }
-    }
-    if graph.references.get(node_index) is Some(references) {
-      if evaluated_definitions.contains(entry.definition_id) {
-        for reference_index in references {
-          mut evaluation_indices.insert(reference_index)
-        }
-      } else if entry.has_cost_clauses {
-        cost_roots = references.filter_map(fn(index) { graph.nodes.get(index) })
-      }
-    }
-  }
-
-  if recursion.cyclic_groups.get(entry.definition_id) is Some(peers) {
-    for peer in peers {
-      mut body_targets.insert(peer)
-    }
-  }
-  if recursion.proof_groups.get(entry.definition_id) is Some(peers) {
-    for peer in peers {
-      mut body_targets.insert(peer)
-    }
-  }
-  for hole in entry.holes {
-    mut body_targets.insert(hole.definition_id)
-  }
-  if declaration_table.find_declaration(entry.definition_id) is Some(own_declaration) {
-    if own_declaration.kind is CapabilityImpl {
-      for member in own_declaration.methods {
-        mut body_targets.insert(member)
-      }
-    }
-  }
-
-  for target in contract_targets {
-    if declaration_table.find_declaration(target) is Some(target_declaration) {
-      if names.is_constant(target_declaration.kind) {
-        mut body_targets.insert(target)
-      } else if target_declaration.kind is CapabilityImpl {
-        for member in target_declaration.methods {
-          mut body_targets.insert(member)
-        }
-      }
-    }
-    if evaluated_definitions.contains(target) {
-      match graph.node_indices.get(target) {
-        Some(target_index) => mut evaluation_indices.insert(target_index)
-        None => mut body_targets.insert(target)
-      }
-    }
-  }
-
-  for hole in entry.holes {
-    mut contract_targets.insert(hole.definition_id)
-  }
-  let evaluation_roots = evaluation_indices.filter_map(fn(index) { graph.nodes.get(index) })
-  let non_aborting_roots = non_aborting_closure_roots.filter_map(fn(index) { graph.nodes.get(index) })
-  database.ProofWrite(
-    package_id,
-    definition_id: entry.definition_id,
-    proof_bytes: binary.encode(StoredProof(holes: entry.holes.copy(), relied_on: entry.relied_on.copy())),
-    comparisons: if entry.proven_comparisons.is_empty() { None } else { Some(binary.encode(entry.proven_comparisons)) },
-    contracts: contract_targets.filter_map(fn(target) {
-      if target != entry.definition_id && declaration_table.is_declared(target) { Some(target) } else { None }
-    }),
-    bodies: body_targets.filter_map(fn(target) {
-      if target != entry.definition_id && declaration_table.is_declared(target) { Some(target) } else { None }
-    }),
-    cost_roots: cost_roots.filter(fn(target) { target != entry.definition_id }),
-    evaluation_roots: evaluation_roots.filter(fn(target) { target != entry.definition_id }),
-    non_aborting_roots: non_aborting_roots.filter(fn(target) { target != entry.definition_id }),
-  )
-}
-
 fn persist_passing_proofs(
   store: mut database.Store,
   session: DatabaseSession,
   declaration_table: names.DeclarationTable,
-  interface_table: interface.Analysis,
-  definitions: List[ProvedDefinition],
-  graph: reachable.DependencyGraph,
-  recursion: lowering.RecursionAnalysis,
-  evaluations: List[ir.Evaluation],
+  batch: prover.ProofBatch,
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  let evaluated_definitions = list_evaluated_definitions(evaluations)
-
-  var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
-
-  for entry in definitions {
-    if !entry.passed {
+  var proof_writes: List[database.ProofWrite] = List.with_capacity(batch.definitions.length())
+  for entry in batch.definitions {
+    if !entry.diagnostics.is_empty() {
       continue
     }
     let Some(package_id) = session.find_declaration_package_id(declaration_table.program, entry.definition_id) else {
       return Err(database.corrupt_row_error("Proof database: ${entry.definition_id} has no package in the code database"))
     }
-    mut proof_writes.push(make_proof_write(
+    let encoded_comparisons: Option[List[UInt8]] = match entry.comparisons {
+      Some(comparisons) => Some(comparisons.encode())
+      None => None
+    }
+    mut proof_writes.push(database.ProofWrite(
       package_id,
-      declaration_table,
-      interface_table,
-      graph,
-      recursion,
-      evaluated_definitions,
-      entry,
+      definition_id: entry.definition_id,
+      proof_bytes: binary.encode(StoredProof(
+        holes: entry.holes.copy(),
+        relied_on: entry.dependencies.relied_on.copy(),
+      )),
+      comparisons: own encoded_comparisons,
+      contracts: entry.dependencies.contracts.copy(),
+      bodies: entry.dependencies.bodies.copy(),
+      cost_roots: entry.dependencies.cost_roots.copy(),
+      evaluation_roots: entry.dependencies.evaluation_roots.copy(),
+      non_aborting_roots: entry.dependencies.non_aborting_roots.copy(),
     ))
   }
 
-  var call_graph_dependencies: List[database.CallGraphWrite] = List.with_capacity(graph.nodes.length())
-  for node_index, node in graph.nodes.enumerate() {
-    if session.find_declaration_package_id(declaration_table.program, node) is Some(package_id) {
-      let references = graph.references[node_index].filter_map(fn(index) { graph.nodes.get(index) })
-      let runs: List[identity.DefinitionId] = if recursion.aborting.contains(node) {
-        []
-      } else {
-        graph.runs[node_index].filter_map(fn(index) { graph.nodes.get(index) })
-      }
-      if !references.is_empty() || !runs.is_empty() {
-        mut call_graph_dependencies.push(database.CallGraphWrite(
-          package_id,
-          definition_id: node,
-          references: references.filter(fn(target) { target != node }),
-          non_aborting_calls: runs.filter(fn(target) { target != node }),
-        ))
-      }
+  var call_graph_dependencies: List[database.CallGraphWrite] = List.with_capacity(batch.call_graph.length())
+  for edge in batch.call_graph {
+    if session.find_declaration_package_id(declaration_table.program, edge.definition_id) is Some(package_id) {
+      mut call_graph_dependencies.push(database.CallGraphWrite(
+        package_id,
+        definition_id: edge.definition_id,
+        references: edge.references.copy(),
+        non_aborting_calls: edge.non_aborting_calls.copy(),
+      ))
     }
   }
   mut store.write_proof(proof_writes, call_graph_dependencies)
@@ -481,7 +351,7 @@ public fn prove(
   includes: fn(names.DeclarationTable, identity.DefinitionId) -> Bool,
   report_progress: (fn(Progress) uses generic Granted),
 ) -> DatabaseProofOutcome
-  uses solver.SolveProof, Environment, Panic, RunForever, Tasks, generic Granted
+  uses solver.SolveProof, Panic, RunForever, Tasks, generic Granted
 {
   var proof_graph = ProofGraph.default()
   report_progress(Progress.Activity(text: "selecting proofs"))
@@ -534,7 +404,7 @@ public fn prove(
     report_progress: report_progress,
     ghost_programs: [:],
   )
-  let inputs = analysis.termination.comparison_inputs()
+  let inputs = analysis.session.comparison_peers()
   var required: Set[identity.DefinitionId] = Set.with_capacity(inputs.length())
   for id in inputs {
     mut required.insert(id)
@@ -550,13 +420,13 @@ public fn prove(
       mut peers.push(database.PackageDeclaration(package_id, definition_id))
     }
   }
-  var stored_comparisons: Map[identity.DefinitionId, List[size_change.Comparison]] = [:]
+  var stored_comparisons: Map[identity.DefinitionId, prover.Comparisons] = [:]
   let comparisons = match mut store.list_comparisons(peers) {
     Ok(rows) => own rows
     Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
   }
   for entry in comparisons {
-    let Ok(decoded) = binary.decode[List[size_change.Comparison]](entry.blob) else {
+    let Some(decoded) = prover.Comparisons.decode(entry.blob) else {
       return DatabaseProofOutcome.ProofStoreError(database.corrupt_row_error("Invalid termination comparisons"))
     }
     mut stored_comparisons.insert(entry.definition_id, own decoded)
@@ -579,11 +449,7 @@ public fn prove(
     mut store,
     session,
     declaration_table,
-    interface_table,
-    definitions: output.definitions,
-    proof_closure.graph,
-    proof_closure.recursion,
-    proof_closure.evaluations,
+    batch: output.batch,
   ) is Err(error) {
     return DatabaseProofOutcome.ProofStoreError(own error)
   }

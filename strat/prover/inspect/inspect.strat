@@ -1,0 +1,735 @@
+use core
+use core.identity
+use core.program
+use diagnostics.front_diagnostics
+use prover
+use prover.call_edges
+use prover.core as prover_core
+use prover.diagnostics
+use prover.ir
+use prover.logic
+use prover.size_change
+use prover.solver
+use specialization.interface
+use standard.hex
+use standard.tasks
+use standard.time
+use support.diagnostic
+
+public fn list_references(
+  interface_table: interface.Analysis,
+  definition: identity.DefinitionId,
+) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  call_edges.collect_facts(interface_table, definition).list_references()
+}
+
+public fn list_relied_on(
+  closure: prover.Closure,
+  definition_id: identity.DefinitionId,
+) -> List[identity.DefinitionId] {
+  var relied_nodes: List[identity.DefinitionId] = []
+  let graph = closure.graph
+  if graph.node_indices.get(definition_id) is Some(index) && graph.relied_on.get(index) is Some(targets) {
+    for target in targets {
+      if graph.nodes.get(target) is Some(relied_node) {
+        mut relied_nodes.push(relied_node)
+      }
+    }
+  }
+  relied_nodes
+}
+
+public fn has_abort_site(closure: prover.Closure) -> Bool {
+  closure.graph.has_abort_site.contains(true)
+}
+
+public type ObligationKind(code: diagnostic.ProverCode, name: String)
+
+public type ComparisonSummary(
+  callee: identity.DefinitionId,
+  origin: core.Origin,
+  arc: String,
+)
+
+public type DefinitionSummary(
+  obligations: List[ObligationKind],
+  comparisons: List[ComparisonSummary],
+  holes: UInt64,
+  immediate_failures: UInt64,
+)
+
+fn show_size_change_variable(variable: size_change.Variable) -> String {
+  match variable {
+    ParameterRank(position) => "rank(param ${position})"
+    ParameterValue(position) => "param ${position}"
+    Measure(index) => "measure ${index}"
+  }
+}
+
+fn show_size_change_arc(arc: size_change.Arc) -> String {
+  let relation = if arc.is_strict { "<" } else { "<=" }
+  "${show_size_change_variable(arc.target)} ${relation} ${show_size_change_variable(arc.source)}"
+}
+
+fn summarize_proof(definition_proof: prover_core.Proof) -> DefinitionSummary {
+  let outcome = definition_proof.outcome
+  let obligations = outcome.obligations.map(fn(item) {
+    ObligationKind(
+      code: diagnostics.find_code(item.site.obligation),
+      name: diagnostics.name_obligation(item.site.obligation).copy(),
+    )
+  })
+  let comparisons = outcome.comparisons.map(fn(item) {
+    ComparisonSummary(
+      callee: item.comparison.callee,
+      origin: item.comparison.origin,
+      arc: show_size_change_arc(item.comparison.arc),
+    )
+  })
+  DefinitionSummary(
+    own obligations,
+    own comparisons,
+    holes: outcome.holes.length(),
+    immediate_failures: outcome.immediate_failures.length(),
+  )
+}
+
+public fn summarize_definition(
+  session: prover.Session,
+  definition_id: identity.DefinitionId,
+) -> DefinitionSummary
+  uses Panic, RunForever
+{
+  let definition_proof = prover_core.prove(session.lower_definition(definition_id, selection: ir.LawSelection.AllCases))
+  summarize_proof(definition_proof)
+}
+
+type SummaryWork(
+  definition_id: identity.DefinitionId,
+  summary: Result[DefinitionSummary, String],
+)
+
+public fn summarize_all(
+  session: prover.Session,
+  worker_count: UInt64,
+  on_step: (fn(UInt64, UInt64) uses generic Granted),
+) -> Result[List[(identity.DefinitionId, DefinitionSummary)], String]
+  uses Panic, RunForever, Tasks, generic Granted
+{
+  let definition_ids = session.definition_ids()
+  let total = definition_ids.length()
+  let workers = worker_count.max(1)
+  var summaries: List[(identity.DefinitionId, DefinitionSummary)] = List.with_capacity(total)
+  if total <= 1 || workers <= 1 {
+    for index in 0..total {
+      on_step(index, total)
+      let definition_id = definition_ids[index]
+      let summary = summarize_definition(session, definition_id)
+      mut summaries.push((definition_id, own summary))
+    }
+    if total > 0 {
+      on_step(total, total)
+    }
+  } else {
+    let limiter = tasks.Limiter.new(workers.min(total))
+    let completed: tasks.Cell[UInt64] = tasks.Cell.new(0)
+    var work_items: List[SummaryWork] = List.with_capacity(total)
+    for definition_id in definition_ids {
+      mut work_items.push(SummaryWork(
+        definition_id,
+        summary: Err("Prover inspect: definition summary did not run".copy()),
+      ))
+    }
+    on_step(0, total)
+    concurrent for item in mut work_items {
+      let definition_id = item.definition_id
+      item.summary = limiter.hold[Result[DefinitionSummary, String]](fn() {
+        let summary = summarize_definition(session, definition_id)
+        let done = completed.update(fn(count: mut UInt64) {
+          if count < total {
+            count = count + 1
+          }
+          count
+        })
+        on_step(done, total)
+        Ok(own summary)
+      }).unwrap_or(Err("Prover inspect: generating obligations was cancelled".copy()))
+    }
+    for item in own work_items {
+      match own item.summary {
+        Ok(summary) => mut summaries.push((item.definition_id, own summary))
+        Err(message) => return Err(own message)
+      }
+    }
+  }
+  Ok(own summaries)
+}
+
+public type QueryDetails(
+  text: String,
+  declared_names: List[String],
+  applies_limited: Bool,
+  has_untriggered_theorem_fact: Bool,
+  has_untriggered_fact: Bool,
+  code: diagnostic.ProverCode,
+  obligation_name: String,
+)
+
+public fn inspect_obligation_queries(
+  session: prover.Session,
+  definition_id: identity.DefinitionId,
+) -> List[QueryDetails]
+  uses Panic, RunForever
+{
+  let definition_proof = prover_core.prove(session.lower_definition(definition_id, selection: ir.LawSelection.General))
+  let arena = definition_proof.arena
+  var details: List[QueryDetails] = List.with_capacity(definition_proof.outcome.obligations.length())
+  for obligation in definition_proof.outcome.obligations {
+    var declared_names: List[String] = []
+    for declaration in obligation.query.declarations {
+      if declaration is Constant(symbol, ..) {
+        match arena.read_symbol(symbol) {
+          Variable(Named(label)) | Variable(Indexed(label, ..)) => mut declared_names.push(label.copy())
+          _ => {}
+        }
+      }
+    }
+    let applies_limited = obligation.query.facts.any(fn(fact) {
+      logic.exists_subterm(arena, fact, predicate: fn(subterm) {
+        arena.read_term(subterm) is Apply(symbol, ..) && arena.read_symbol(symbol) is ForCallee(kind: Limited, ..)
+      })
+    })
+    let has_untriggered_theorem_fact = obligation.query.facts.any(fn(fact) {
+      logic.exists_subterm(arena, fact, predicate: fn(subterm) {
+        arena.read_term(subterm) is Forall(triggers, is_written: false, ..) && triggers.is_empty()
+      })
+    })
+    mut details.push(QueryDetails(
+      text: logic.show_query(arena, obligation.query),
+      own declared_names,
+      applies_limited,
+      has_untriggered_theorem_fact,
+      has_untriggered_fact: logic.has_untriggered_fact(arena, obligation.query),
+      code: diagnostics.find_code(obligation.site.obligation),
+      obligation_name: diagnostics.name_obligation(obligation.site.obligation).copy(),
+    ))
+  }
+  details
+}
+
+public type AnswerKind =
+  | Proven
+  | Falsifiable
+  | OutOfSteps
+  | Incomplete(reason: String)
+
+fn to_answer_kind(answer: solver.Answer) -> AnswerKind {
+  match answer {
+    Proven => AnswerKind.Proven
+    Falsifiable => AnswerKind.Falsifiable
+    Unknown(reason: OutOfSteps) => AnswerKind.OutOfSteps
+    Unknown(reason: Incomplete(reason)) => AnswerKind.Incomplete(reason: reason.copy())
+  }
+}
+
+public type DerivationStep(
+  depth: UInt64,
+  rule: String,
+  conclusion: String,
+  residual: Option[String],
+  dependencies: List[String],
+)
+
+fn rule_name(rule: prover_core.Rule) -> String {
+  match rule {
+    Hypothesis => "hypothesis"
+    Guard => "guard"
+    Implication => "implication"
+    Conjunction => "conjunction"
+    Disjunction => "disjunction"
+    Definition => "definition"
+    Instantiation => "instantiation"
+    Witness => "witness"
+    IntegerBound => "integer_bound"
+    Maximum => "maximum"
+    Contradiction => "contradiction"
+    Congruence => "congruence"
+    Unresolved => "unresolved"
+  }
+}
+
+fn collect_derivation(
+  arena: logic.Arena,
+  declarations: program.Program,
+  derivation: prover_core.Derivation,
+  depth: UInt64,
+  steps: mut List[DerivationStep],
+)
+  uses Panic, RunForever
+{
+  var dependencies: List[String] = []
+  for dependency in derivation.dependencies {
+    let source = match dependency {
+      Assumption(term) => "assume ${logic.show_term(arena, declarations, term)}"
+      Fact(term, guard, index) => {
+        let stated = logic.show_term(arena, declarations, term)
+        if guard == logic.true_term() {
+          "fact ${index} ${stated}"
+        } else {
+          "fact ${index} (${logic.show_term(arena, declarations, guard)}) ==> ${stated}"
+        }
+      }
+    }
+    mut dependencies.push(own source)
+  }
+  let residual: Option[String] = if derivation.complete() {
+    None
+  } else {
+    Some(logic.show_term(arena, declarations, derivation.residual))
+  }
+  mut steps.push(DerivationStep(
+    depth,
+    rule: rule_name(derivation.rule),
+    conclusion: logic.show_term(arena, declarations, derivation.conclusion),
+    residual: own residual,
+    dependencies: own dependencies,
+  ))
+  for premise in derivation.premises {
+    collect_derivation(arena, declarations, premise, depth + 1, mut steps)
+  }
+}
+
+fn list_derivation_steps(
+  arena: logic.Arena,
+  declarations: program.Program,
+  derivations: List[prover_core.Derivation],
+) -> List[DerivationStep]
+  uses Panic, RunForever
+{
+  var steps: List[DerivationStep] = []
+  for derivation in derivations {
+    collect_derivation(arena, declarations, derivation, depth: 0, steps: mut steps)
+  }
+  steps
+}
+
+fn elapsed_microseconds(started: time.Duration, finished: time.Duration) -> UInt64
+  uses Panic
+{
+  let elapsed = finished.checked_subtract(started).expect("elapsed time exceeds the duration range")
+  let microseconds = elapsed.total_microseconds()
+  if microseconds <= 0 {
+    0
+  } else {
+    microseconds.to_unsigned_bits()
+  }
+}
+
+public opaque type TimedSolver(
+  inner: solver.Solver,
+  durations: tasks.Cell[Map[solver.InputHash, UInt64]],
+  pool_workers: UInt64,
+)
+
+public fn TimedSolver.create(inner: own solver.Solver, pool_workers: UInt64) -> TimedSolver {
+  TimedSolver(
+    inner: own inner,
+    durations: tasks.Cell.new([:]),
+    pool_workers: pool_workers.max(1),
+  )
+}
+
+public fn TimedSolver.stop(own self)
+  uses Processes, Handles, Panic, RunForever, Tasks
+{
+  solver.stop(self.inner)
+}
+
+fn TimedSolver.duration_of(self, input_hash: solver.InputHash) -> UInt64
+  uses Tasks
+{
+  self.durations.read(fn(durations) {
+    match durations.get(input_hash) {
+      Some(value) => value
+      None => 0
+    }
+  })
+}
+
+impl capability solver.SolveProof for TimedSolver
+  uses Clock, Processes, Handles, Panic, RunForever, Tasks
+{
+  fn answer(self, input: String) -> Result[String, String] {
+    let started = Clock.monotonic()
+    let reply = provide self.inner {
+      solver.SolveProof.answer(input)
+    }
+    let elapsed = elapsed_microseconds(started, Clock.monotonic())
+    let input_hash = solver.hash_input(input)
+    self.durations.update(fn(durations: mut Map[solver.InputHash, UInt64]) {
+      mut durations.insert(input_hash, elapsed)
+    })
+    own reply
+  }
+
+  fn worker_count(self) -> UInt64 {
+    self.pool_workers
+  }
+}
+
+public type QueryOrigin =
+  | Obligation(
+      code: diagnostic.ProverCode,
+      obligation_name: String,
+      description: diagnostic.Description[front_diagnostics.Node],
+      splits_on_failure: Bool,
+      is_refutation: Bool,
+    )
+  | Comparison(
+      callee: identity.DefinitionId,
+      origin: core.Origin,
+      arc: String,
+    )
+
+public type QuerySolveMetrics(
+  answer: AnswerKind,
+  rlimit: Option[UInt64],
+  microseconds: UInt64,
+  was_cached_in_definition: Bool,
+)
+
+public type QueryMetrics(
+  index: UInt64,
+  origin: QueryOrigin,
+  declarations: UInt64,
+  facts: UInt64,
+  quantified_facts: UInt64,
+  sorts: UInt64,
+  symbols: UInt64,
+  smt_bytes: UInt64,
+  input_hash: String,
+  render_microseconds: UInt64,
+  is_duplicate_in_definition: Bool,
+  solve_result: Option[QuerySolveMetrics],
+  smt_body: Option[String],
+)
+
+public type DefinitionMetrics(
+  tasks: UInt64,
+  obligations: UInt64,
+  comparisons: UInt64,
+  holes: UInt64,
+  immediate_failures: UInt64,
+  unique_queries: UInt64,
+  total_smt_bytes: UInt64,
+  total_rlimit: UInt64,
+  lower_microseconds: UInt64,
+  prove_microseconds: UInt64,
+  render_microseconds: UInt64,
+  solve_microseconds: UInt64,
+  queries: List[QueryMetrics],
+  derivations: List[DerivationStep],
+)
+
+fn count_quantified_facts(arena: logic.Arena, facts: List[logic.Term]) -> UInt64
+  uses Panic, RunForever
+{
+  var count: UInt64 = 0
+  for fact in facts {
+    let is_quantified = logic.exists_subterm(arena, fact, fn(subterm) {
+      arena.read_term(subterm) is Forall(..) | Exists(..)
+    })
+    if is_quantified {
+      count += 1
+    }
+  }
+  count
+}
+
+type PreparedEntry(
+  metrics: QueryMetrics,
+  prepared: solver.PreparedRequest,
+)
+
+fn build_prepared_entry(
+  arena: logic.Arena,
+  definitions: program.Program,
+  query_index: UInt64,
+  origin: own QueryOrigin,
+  query: logic.Query,
+  seen_in_definition: mut Set[solver.InputHash],
+  capture_smt: Bool,
+) -> PreparedEntry
+  uses Clock, Panic, RunForever
+{
+  let reduced_budget = match origin {
+    Obligation(splits_on_failure, is_refutation, ..) => splits_on_failure || is_refutation
+    Comparison(..) => false
+  }
+  let started = Clock.monotonic()
+  let rendered = logic.render_query(arena, query)
+  let prepared = solver.prepare_rendered_query(text: rendered.text, reduced_budget: reduced_budget)
+  let render_microseconds = elapsed_microseconds(started, Clock.monotonic())
+  let is_duplicate_in_definition = !mut seen_in_definition.insert_new(prepared.input_hash)
+  let smt_body = if capture_smt {
+    let legend = logic.show_query_legend(arena, definitions, rendered)
+    Some("${legend}${prepared.input}")
+  } else {
+    None
+  }
+  let metrics = QueryMetrics(
+    index: query_index,
+    origin: own origin,
+    declarations: query.declarations.length(),
+    facts: query.facts.length(),
+    quantified_facts: count_quantified_facts(arena, query.facts),
+    sorts: rendered.sorts.length(),
+    symbols: rendered.symbols.length(),
+    smt_bytes: prepared.input.length(),
+    input_hash: hex.encode(prepared.input_hash.bytes[..]),
+    render_microseconds,
+    is_duplicate_in_definition,
+    solve_result: None,
+    smt_body: own smt_body,
+  )
+  PreparedEntry(own metrics, own prepared)
+}
+
+type SolvedBatch(microseconds: UInt64, results: List[QuerySolveMetrics])
+
+fn solve_prepared_entries(
+  entries: mut List[PreparedEntry],
+  timed_solver: TimedSolver,
+) -> Result[SolvedBatch, String]
+  uses Clock, Processes, Handles, Panic, RunForever, Tasks
+  ensures !(result is Ok(batch) && batch.results.length() != entries.length())
+{
+  if entries.is_empty() {
+    return Ok(SolvedBatch(microseconds: 0, results: []))
+  }
+  var requests: List[solver.PreparedRequest] = List.with_capacity(entries.length())
+  for entry in entries {
+    mut requests.push(entry.prepared.copy())
+  }
+  let started = Clock.monotonic()
+  let solved = provide timed_solver {
+    solver.solve_prepared(requests)
+  }?
+  let solve_microseconds = elapsed_microseconds(started, Clock.monotonic())
+  if solved.length() != entries.length() {
+    Panic.crash("Prover inspect: ${solved.length()} solver answers for ${entries.length()} queries")
+  }
+  var seen_solved: Set[solver.InputHash] = Set.with_capacity(entries.length())
+  var results: List[QuerySolveMetrics] = List.with_capacity(entries.length())
+  for index in 0..entries.length()
+    invariant results.length() == index
+  {
+    let entry_hash = entries[index].prepared.input_hash
+    let was_cached_in_definition = !mut seen_solved.insert_new(entry_hash)
+    let rlimit = match solved[index].runs.first() {
+      Some(run) => solver.read_rlimit(run.output)
+      None => None
+    }
+    let query_microseconds: UInt64 = if was_cached_in_definition {
+      0
+    } else {
+      timed_solver.duration_of(entry_hash)
+    }
+    let solve_result = QuerySolveMetrics(
+      answer: to_answer_kind(solved[index].answer),
+      rlimit,
+      microseconds: query_microseconds,
+      was_cached_in_definition,
+    )
+    entries[index].metrics.solve_result = Some(solve_result.copy())
+    mut results.push(own solve_result)
+  }
+  Ok(SolvedBatch(microseconds: solve_microseconds, results: own results))
+}
+
+fn inspect_selection(
+  session: prover.Session,
+  definition_id: identity.DefinitionId,
+  capture_smt: Bool,
+  show_derivations: Bool,
+  maybe_solver: Option[TimedSolver],
+  selection: ir.LawSelection,
+  metrics: mut DefinitionMetrics,
+  seen_in_definition: mut Set[solver.InputHash],
+) -> Result[List[String], String]
+  uses Clock, Processes, Handles, Panic, RunForever, Tasks
+{
+  let definitions = session.program()
+  var split_laws: List[String] = []
+  let lower_started = Clock.monotonic()
+  let unit = session.lower_definition(definition_id, selection)
+  metrics.lower_microseconds += elapsed_microseconds(lower_started, Clock.monotonic())
+  metrics.tasks += unit.tasks.length()
+  let prove_started = Clock.monotonic()
+  let (definition_proof, derivations) = if show_derivations {
+    prover_core.prove_with_derivations(own unit)
+  } else {
+    (prover_core.prove(own unit), [])
+  }
+  metrics.prove_microseconds += elapsed_microseconds(prove_started, Clock.monotonic())
+  let outcome = definition_proof.outcome
+  let arena = definition_proof.arena
+  mut metrics.derivations.append(list_derivation_steps(arena, definitions, derivations))
+  metrics.obligations += outcome.obligations.length()
+  metrics.comparisons += outcome.comparisons.length()
+  metrics.holes += outcome.holes.length()
+  metrics.immediate_failures += outcome.immediate_failures.length()
+  var obligation_entries: List[PreparedEntry] = List.with_capacity(outcome.obligations.length())
+  var next_query_index = metrics.queries.length()
+  for obligation in outcome.obligations {
+    let origin = QueryOrigin.Obligation(
+      code: diagnostics.find_code(obligation.site.obligation),
+      obligation_name: diagnostics.name_obligation(obligation.site.obligation).copy(),
+      description: diagnostics.describe_site(definitions, definition_id, obligation.site),
+      splits_on_failure: obligation.on_failure is SplitLaw(_),
+      is_refutation: false,
+    )
+    let entry = build_prepared_entry(
+      arena,
+      definitions,
+      query_index: next_query_index,
+      origin: own origin,
+      query: obligation.query,
+      seen_in_definition: mut seen_in_definition,
+      capture_smt: capture_smt,
+    )
+    mut obligation_entries.push(own entry)
+    next_query_index += 1
+  }
+  var comparison_entries: List[PreparedEntry] = List.with_capacity(outcome.comparisons.length())
+  for comparison_query in outcome.comparisons {
+    let origin = QueryOrigin.Comparison(
+      callee: comparison_query.comparison.callee,
+      origin: comparison_query.comparison.origin,
+      arc: show_size_change_arc(comparison_query.comparison.arc),
+    )
+    let entry = build_prepared_entry(
+      arena,
+      definitions,
+      query_index: next_query_index,
+      origin: own origin,
+      query: comparison_query.query,
+      seen_in_definition: mut seen_in_definition,
+      capture_smt: capture_smt,
+    )
+    mut comparison_entries.push(own entry)
+    next_query_index += 1
+  }
+  var refutation_entries: List[PreparedEntry] = []
+  if maybe_solver is Some(timed_solver) {
+    let solved_obligations = solve_prepared_entries(mut obligation_entries, timed_solver)?
+    metrics.solve_microseconds += solved_obligations.microseconds
+    for obligation, result in outcome.obligations.zip(solved_obligations.results) {
+      let solver_answer = match result.answer {
+        Proven => solver.Answer.Proven
+        Falsifiable => solver.Answer.Falsifiable
+        OutOfSteps => solver.Answer.Unknown(reason: solver.Unknown.OutOfSteps)
+        Incomplete(reason) => solver.Answer.Unknown(reason: solver.Unknown.Incomplete(reason: reason.copy()))
+      }
+      if obligation.law_to_split(solver_answer) is Some(law_name) {
+        mut split_laws.push(own law_name)
+      } else if !(result.answer is Proven) && obligation.on_failure is Refute(refutation: refutation_term) {
+        let origin = QueryOrigin.Obligation(
+          code: diagnostics.find_code(obligation.site.obligation),
+          obligation_name: diagnostics.name_obligation(obligation.site.obligation).copy(),
+          description: diagnostics.describe_site(definitions, definition_id, obligation.site),
+          splits_on_failure: false,
+          is_refutation: true,
+        )
+        let refutation_query = logic.Query(
+          declarations: obligation.query.declarations.copy(),
+          facts: obligation.query.facts.copy(),
+          goal: refutation_term,
+        )
+        let refutation_entry = build_prepared_entry(
+          arena,
+          definitions,
+          query_index: next_query_index,
+          origin: own origin,
+          query: refutation_query,
+          seen_in_definition: mut seen_in_definition,
+          capture_smt: capture_smt,
+        )
+        mut refutation_entries.push(own refutation_entry)
+        next_query_index += 1
+      }
+    }
+    let solved_refutations = solve_prepared_entries(mut refutation_entries, timed_solver)?
+    metrics.solve_microseconds += solved_refutations.microseconds
+    let solved_comparisons = solve_prepared_entries(mut comparison_entries, timed_solver)?
+    metrics.solve_microseconds += solved_comparisons.microseconds
+  }
+  mut obligation_entries.append(own refutation_entries)
+  mut obligation_entries.append(own comparison_entries)
+  for entry in own obligation_entries {
+    let query = own entry.metrics
+    if !query.is_duplicate_in_definition {
+      metrics.unique_queries += 1
+    }
+    metrics.total_smt_bytes += query.smt_bytes
+    metrics.render_microseconds += query.render_microseconds
+    if query.solve_result is Some(result) && !result.was_cached_in_definition && result.rlimit is Some(steps) {
+      metrics.total_rlimit += steps
+    }
+    mut metrics.queries.push(own query)
+  }
+  Ok(own split_laws)
+}
+
+public fn inspect_definition(
+  session: prover.Session,
+  definition_id: identity.DefinitionId,
+  capture_smt: Bool,
+  show_derivations: Bool,
+  maybe_solver: Option[TimedSolver],
+) -> Result[DefinitionMetrics, String]
+  uses Clock, Processes, Handles, Panic, RunForever, Tasks
+{
+  var metrics = DefinitionMetrics(
+    tasks: 0,
+    obligations: 0,
+    comparisons: 0,
+    holes: 0,
+    immediate_failures: 0,
+    unique_queries: 0,
+    total_smt_bytes: 0,
+    total_rlimit: 0,
+    lower_microseconds: 0,
+    prove_microseconds: 0,
+    render_microseconds: 0,
+    solve_microseconds: 0,
+    queries: [],
+    derivations: [],
+  )
+  var seen: Set[solver.InputHash] = Set.with_capacity(0)
+  let split_laws = inspect_selection(
+    session,
+    definition_id,
+    capture_smt,
+    show_derivations,
+    maybe_solver,
+    selection: ir.LawSelection.General,
+    metrics: mut metrics,
+    seen_in_definition: mut seen,
+  )?
+  if !split_laws.is_empty() {
+    let _ = inspect_selection(
+      session,
+      definition_id,
+      capture_smt,
+      show_derivations,
+      maybe_solver,
+      selection: ir.LawSelection.Split(own split_laws),
+      metrics: mut metrics,
+      seen_in_definition: mut seen,
+    )?
+  }
+  Ok(own metrics)
+}

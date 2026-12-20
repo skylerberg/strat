@@ -14,9 +14,9 @@ Ghost state adds no source syntax.
 
 The prover verifies `core` using MIR regions for loop and
 branch effects. A definition’s ghost state is a `GhostProgram`, defined in
-`prover/lowering/ghost.strat`. A producer passes a map from definitions to
+`prover/ghost/ghost.strat`. A producer passes a map from definitions to
 their programs to the prover pass, as `ghost_programs` of
-`pipeline.prove_prepared`, which hands it to `lowering.build_program_model`.
+`pipeline.prove_prepared`, which hands it to `prover.prepare_with_ghost_programs`.
 Code generation,
 the ownership check, MIR, and the evaluator never see a ghost, so none of
 them needs a case to erase one.
@@ -120,7 +120,7 @@ forgotten, which loses precision and never proves something false.
 ```text
 public type GhostReason =
   | Written
-  | Generated(origin: core.Origin, check: diagnostics.GeneratedCheck)
+  | Generated(origin: core.Origin, check: GeneratedCheck)
 ```
 
 A written assertion keeps its description, which quotes its source. A
