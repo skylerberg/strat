@@ -378,9 +378,12 @@ test "parameter modes" {
 
 ### Views and mutable borrows
 
-Read-only parameters, `let` bindings of places, `for` bindings, and slices are
+A read-only argument or a `let` binding copies a `Plain` value unless its type
+contains an array. For example, reading an integer from a list leaves the list
+free to change. A read of the list itself borrows its storage. Slices are
 *views* of their owner. Write `view T` when returning a view from a function or
 storing one in a record field or `var` (`view List[Int64]`, `view String`).
+
 A record or list can own storage and carry views at the same time. A copy
 owns its own storage and retains the dependencies of each copied view.
 For example, copying a record with a `String` and a `view String` copies
