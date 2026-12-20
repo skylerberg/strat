@@ -122,8 +122,10 @@ Check the representation at each boundary. Verify preservation of place identity
 
 ## Construction and consumption
 
-Core classifies an operand by the storage supplying its value. Widening, refinement and projections preserve a binding's identity. A projection of a freshly computed record can transfer its field without consuming a binding. An implicit acquisition from a binding requires an implicit copy. Explicit consumption commits the move at evaluation. Source locations identify diagnostics only.
+Core classifies an operand by the storage supplying its value. Widening, refinement and projections preserve a binding's identity. A projection of a freshly computed record can transfer its field without consuming a binding. An implicit acquisition from a binding requires an implicit copy. Explicit consumption commits the move at evaluation. Source locations carry no move permission.
 
 MIR carries the consumption rule on the use of a place. Move analysis resolves the rule before collecting move paths. Only a move can vacate a path. Failure to copy is a rejection even when the path is untracked. The ability to move the source determines whether the diagnostic suggests writing `own`.
 
 A header view has a value representation. A constructor with no runtime fields can supply that representation directly and carries static shared authority. A pointer view requires addressable storage. A constructor with a runtime payload must account for that payload's storage and dependencies.
+
+A mutable parameter supplies direct access to its slot. If the slot holds a view, replacement checks the lifetime of the incoming value. Dereferencing that view still grants only shared access to its referent.
