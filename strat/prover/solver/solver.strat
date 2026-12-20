@@ -48,10 +48,6 @@ type PreparedRequest(input: String, input_hash: InputHash, step_limit: UInt64)
 
 type InputHash(bytes: Array[UInt8, 32])
 
-type Run(input_hash: InputHash, output: String)
-
-internal type Solved(answer: Answer, runs: List[Run])
-
 public capability SolveProof {
   fn answer(input: String) -> Result[String, String]
   fn worker_count() -> UInt64
@@ -69,7 +65,6 @@ public opaque type Solver(
   permits: tasks.Limiter,
   init_lock: tasks.Limiter,
   init_state: tasks.Cell[Option[Result[Unit, String]]],
-  queries_run: tasks.Cell[UInt64],
   worker_count: UInt64,
 )
 
@@ -380,7 +375,6 @@ fn create_program(program: own String, worker_count: UInt64) -> Solver {
     permits: tasks.Limiter.new(permits: bounded_workers),
     init_lock: tasks.Limiter.new(permits: 1),
     init_state: tasks.Cell.new(None),
-    queries_run: tasks.Cell.new(0),
     worker_count: bounded_workers,
   )
 }
@@ -401,12 +395,6 @@ public fn find() -> Result[Solver, String]
   let solver_instance = create(worker_count: Environment.platform().processor_count)
   ensure_verified(solver_instance)?
   Ok(own solver_instance)
-}
-
-fn Solver.count_queries_run(self) -> UInt64
-  uses Tasks
-{
-  self.queries_run.read(fn(count) { count })
 }
 
 public fn stop(solver: Solver)
@@ -437,18 +425,6 @@ fn answer_from(solver: Solver, input: String) -> Result[String, String]
     match converse(mut coprocess, text: message, until: end_of_answer().copy()) {
       Ok(output) => {
         let _ = solver.idle.send(own coprocess)
-        let has_overflowed = solver.queries_run.update(fn(count: mut UInt64) {
-          match count.checked_add(1) {
-            Some(next) => {
-              count = next
-              false
-            }
-            None => true
-          }
-        })
-        if has_overflowed {
-          return Result.Err("Solver: the count of queries run overflowed".copy())
-        }
         Result.Ok(own output)
       }
       Err(output) => {
@@ -595,35 +571,28 @@ fn read_answer(step_limit: UInt64, output: String) -> Result[Answer, String] {
   }
 }
 
-fn run_hashed_check(
-  step_limit: UInt64,
-  input: String,
-  input_hash: InputHash,
-  answer_query: (fn(String) -> Result[String, String] modifies captures uses generic Granted),
-) -> Result[Solved, String]
-  uses generic Granted
+fn run_check(step_limit: UInt64, input: String) -> Result[Answer, String]
+  uses SolveProof
 {
-  let output = answer_query(input)?
-  let answer = read_answer(step_limit, output)?
-  Ok(Solved(answer: own answer, runs: [Run(input_hash: input_hash, output: own output)]))
+  let output = SolveProof.answer(input)?
+  read_answer(step_limit, output)
 }
 
 fn solve_prepared_sequential(
   requests: List[PreparedRequest],
-  answer_query: (fn(String) -> Result[String, String] modifies captures uses generic Granted),
-) -> Result[List[Solved], String]
-  uses generic Granted
-  ensures !(result is Ok(solved) && solved.length() != requests.length())
+) -> Result[List[Answer], String]
+  uses SolveProof
+  ensures !(result is Ok(answers) && answers.length() != requests.length())
 {
-  var by_hash: Map[InputHash, Solved] = [:]
-  var outcomes: List[Solved] = List.with_capacity(requests.length())
+  var by_hash: Map[InputHash, Answer] = [:]
+  var outcomes: List[Answer] = List.with_capacity(requests.length())
   for request in requests
     invariant outcomes.length() == visited.length()
   {
     match by_hash.get(request.input_hash) {
       Some(outcome) => mut outcomes.push(outcome.copy())
       None => {
-        let outcome = run_hashed_check(request.step_limit, request.input, request.input_hash, answer_query)?
+        let outcome = run_check(request.step_limit, request.input)?
         mut by_hash.insert(request.input_hash, outcome.copy())
         mut outcomes.push(own outcome)
       }
@@ -634,21 +603,18 @@ fn solve_prepared_sequential(
 
 type ParallelWorkItem(
   input: String,
-  input_hash: InputHash,
   step_limit: UInt64,
-  outcome: Result[Solved, String],
+  outcome: Result[Answer, String],
 )
 
 fn solve_prepared(
   requests: List[PreparedRequest],
-) -> Result[List[Solved], String]
+) -> Result[List[Answer], String]
   uses SolveProof, Tasks
-  ensures !(result is Ok(solved) && solved.length() != requests.length())
+  ensures !(result is Ok(answers) && answers.length() != requests.length())
 {
   if requests.length() <= 1 || SolveProof.worker_count() <= 1 {
-    return solve_prepared_sequential(requests, answer_query: fn(input) {
-      SolveProof.answer(input)
-    })
+    return solve_prepared_sequential(requests)
   }
   var seen_hashes: Map[InputHash, UInt64] = Map.with_capacity(requests.length())
   var request_slots: List[UInt64] = List.with_capacity(requests.length())
@@ -666,22 +632,16 @@ fn solve_prepared(
         mut request_slots.push(slot)
         mut work_items.push(ParallelWorkItem(
           input: request.input.copy(),
-          input_hash: request.input_hash,
           step_limit: request.step_limit,
-          outcome: Ok(Solved(answer: Answer.Unknown(reason: Unknown.OutOfSteps), runs: [])),
+          outcome: Ok(Answer.Unknown(reason: Unknown.OutOfSteps)),
         ))
       }
     }
   }
   if work_items.length() == 1 {
     let item = work_items[0]
-    let outcome = run_hashed_check(
-      item.step_limit,
-      item.input,
-      item.input_hash,
-      answer_query: fn(input) { SolveProof.answer(input) },
-    )?
-    var outcomes: List[Solved] = List.with_capacity(requests.length())
+    let outcome = run_check(item.step_limit, item.input)?
+    var outcomes: List[Answer] = List.with_capacity(requests.length())
     for _ in requests
       invariant outcomes.length() == visited.length()
     {
@@ -691,23 +651,18 @@ fn solve_prepared(
   }
   let work_count = work_items.length()
   concurrent for item in mut work_items {
-    item.outcome = run_hashed_check(
-      item.step_limit,
-      item.input,
-      item.input_hash,
-      answer_query: fn(input) { SolveProof.answer(input) },
-    )
+    item.outcome = run_check(item.step_limit, item.input)
   }
-  var solved_items: List[Solved] = List.with_capacity(work_count)
+  var solved_items: List[Answer] = List.with_capacity(work_count)
   for item in own work_items
     invariant solved_items.length() == visited.length()
   {
     match own item.outcome {
-      Ok(solved) => mut solved_items.push(own solved)
+      Ok(answer) => mut solved_items.push(own answer)
       Err(message) => return Err(own message)
     }
   }
-  var outcomes: List[Solved] = List.with_capacity(requests.length())
+  var outcomes: List[Answer] = List.with_capacity(requests.length())
   for slot in request_slots
     invariant outcomes.length() == visited.length()
   {
@@ -719,9 +674,9 @@ fn solve_prepared(
 internal fn solve_all(
   arena: logic.Arena,
   requests: List[Request],
-) -> Result[List[Solved], String]
+) -> Result[List[Answer], String]
   uses SolveProof, Panic, RunForever, Tasks
-  ensures !(result is Ok(solved) && solved.length() != requests.length())
+  ensures !(result is Ok(answers) && answers.length() != requests.length())
 {
   var prepared: List[PreparedRequest] = List.with_capacity(requests.length())
   for request in requests
