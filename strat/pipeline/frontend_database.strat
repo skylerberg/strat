@@ -383,14 +383,15 @@ fn build_package_file_inputs(
   for entry in package_file_entries {
     let program_file = file_table.sources.read_file(entry.file_id)
     let source_bytes = program_file.file_source.text.bytes().copy()
-    var file = mut remaining.take(entry.file_id).expect("missing affected file")
+    let file = mut remaining.take(entry.file_id).expect("missing affected file")
     var declaration_inputs: List[database.DeclarationInput] = List.with_capacity(program_file.definitions.length())
-    for item in mut file.items {
-      item.declaration.relationship = declaration_table.read_declaration(item.declaration.id).relationship.copy()
-      let declaration = item.declaration
+    var declarations: List[core.Declaration] = List.with_capacity(file.items.length())
+    var definitions: Map[identity.DefinitionId, names.DeclarationSyntax] = Map.with_capacity(file.items.length())
+    for item in own file.items {
+      let declaration = declaration_table.read_declaration(item.declaration.id)
       let definition_id = declaration.id
       let definition = file_table.read_definition(definition_id)
-      let text_hash = hash_definition(definition, source_bytes[item.location.span.start..item.location.span.stop], file.namespace.imports)
+      let text_hash = hash_definition(definition, source_bytes[item.syntax.location.span.start..item.syntax.location.span.stop], file.namespace.imports)
       let positions = binary.encode(file_table.sources.read_positions(definition_id))
       mut declaration_inputs.push(
         database.DeclarationInput(
@@ -405,7 +406,10 @@ fn build_package_file_inputs(
           impl_link: declaration.provider(),
         ),
       )
+      mut declarations.push(declaration.copy())
+      mut definitions.insert(definition_id, value: own item.syntax)
     }
+    let syntax = FileSyntax(file_path: own file.file_path, namespace: own file.namespace, own definitions)
     mut file_inputs.push(
       database.FileInput(
         file_id: entry.file_id,
@@ -413,7 +417,8 @@ fn build_package_file_inputs(
         path: entry.canonical_path.copy(),
         source_hash: entry.source_hash.copy(),
         source: program_file.file_source.text.copy(),
-        file_index: binary.encode(file),
+        file_index: binary.encode(syntax),
+        core_declarations: binary.encode(declarations),
         declarations: own declaration_inputs,
       ),
     )
@@ -468,10 +473,19 @@ fn load_file_sources_for_files(
   }
   let rows = mut store.read_file_sources(session.active_package_ids, query_file_ids)?
   for row in own rows {
-    mut file_table.replace_file_source(
-      row.file_id,
+    let file = decode_file_syntax(row.file_index)?
+    if identity.make_file_id(file.file_path) != row.file_id {
+      return Err(database.corrupt_row_error("Stored file path does not match its identity"))
+    }
+    let _ = mut file_table.ensure_file(
+      file.file_path,
       source.Source.create(row.path, text: own row.source),
+      own file.namespace.imports,
+      has_source_text: true,
     )
+    for id, syntax in file.definitions {
+      mut file_table.definition_locations.insert(id, syntax.location)
+    }
   }
   Ok(Unit)
 }
@@ -480,13 +494,13 @@ fn load_diagnostic_sources(
   store: mut database.Store,
   session: DatabaseSession,
   file_table: mut names.FileTable,
-  declaration_table: names.DeclarationTable,
+  definitions: program.Program,
   definition_ids: List[identity.DefinitionId],
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
   let file_ids: List[identity.FileId] = definition_ids.filter_map(fn(id) {
-    Some(declaration_table.find_declaration(id)?.file)
+    Some(definitions.find_declaration(id)?.file)
   })
   load_file_sources_for_files(mut store, session, mut file_table, file_ids)?
   load_positions_for_definitions(mut store, session, mut file_table, definition_ids)
@@ -749,7 +763,7 @@ fn prepare_and_sync_frontend(
     let modules = project.list_module_files(sources)
     var by_file: Map[identity.FileId, FileIndex] = Map.with_capacity(stored.length())
     for row in stored {
-      let index = match decode_file_index(row.file_index) {
+      let index = match decode_file_index(row.file_index, row.core_declarations) {
         Ok(decoded) => own decoded
         Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
       }
@@ -769,7 +783,7 @@ fn prepare_and_sync_frontend(
         }
         let parsed: Option[resolve.ParsedFile] = if unchanged.contains(file_id) {
           for item in items {
-            insert_stored_symbol_entry(mut symbol_table, item.declaration, is_generic: !item.generic_parameters.is_empty())
+            insert_stored_symbol_entry(mut symbol_table, item.declaration, is_generic: !item.syntax.generic_parameters.is_empty())
           }
           None
         } else {
@@ -1027,7 +1041,7 @@ fn report_instantiation_cycles(
       stored: None,
     ),
   )
-  load_diagnostic_sources(mut store, session, mut output.file_table.sources, output.declaration_table, growing)?
+  load_diagnostic_sources(mut store, session, mut output.file_table.sources, output.declaration_table.program, growing)?
   for definition_id in growing {
     report_description(
       mut output.diagnostics,
@@ -1306,32 +1320,6 @@ fn TypeReferences.collect_signature_inputs(
   mut self.collect_bounds(bounds)
 }
 
-fn load_missing_interfaces(
-  store: mut database.Store,
-  declarations: names.DeclarationTable,
-  session: DatabaseSession,
-  definition_ids: List[identity.DefinitionId],
-  interface_table: mut interface.Analysis,
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  let needed_ids = definition_ids.filter(fn(id) { interface_table.find_interface(id) is None })
-  if needed_ids.is_empty() {
-    return Ok(Unit)
-  }
-  let interface_blobs = mut store.list_clean_interfaces_for_ids(session.active_package_ids, needed_ids)?
-  var type_ids: List[identity.DefinitionId] = []
-  for entry in interface_blobs {
-    let Ok(signature) = binary.decode[core.Interface](entry.blob) else {
-      return Err(database.corrupt_row_error("Invalid stored signature for ${entry.definition_id}"))
-    }
-    if signature is TypeInterface(_) { mut type_ids.push(entry.definition_id) }
-    mut interface_table.insert_signature(entry.definition_id, declarations.find_declaration(entry.definition_id).copy(), own signature)
-  }
-  interface.compute_type_facts(mut interface_table, type_ids, report_progress: fn(_, _, _) {})
-  Ok(Unit)
-}
-
 fn ensure_interfaces_loaded_for_closure(
   store: mut database.Store,
   session: DatabaseSession,
@@ -1351,7 +1339,7 @@ fn ensure_interfaces_loaded_for_closure(
     includes_body_edges: false,
   )?
   load_missing_interfaces(
-    mut store, declaration_table,
+    mut store,
     session,
     definition_ids: reached_ids,
     interface_table: mut interface_table,
@@ -1611,7 +1599,7 @@ fn elaborate_interfaces(
   for batch in plan.batches {
     let dirty_ids, cached_ids = batch.partition(changed)
     if load_missing_interfaces(
-      mut store, declaration_table, session, definition_ids: cached_ids, mut interface_table,
+      mut store, session, definition_ids: cached_ids, mut interface_table,
     ) is Err(error) {
       return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
@@ -1629,7 +1617,7 @@ fn elaborate_interfaces(
     ) {
       return ElaborateInterfacesOutcome.ResolutionFailed
     }
-    let dirty_checked_ids = dirty_ids.filter(fn(id) { checked.contains(declaration_table, id) })
+    let dirty_checked_ids = dirty_ids.filter(fn(id) { checked.contains(declaration_table.program, id) })
     let previous = writes.length() + invariants.length()
     let interface_stored_count = total_loaded - previous - dirty_ids.length()
     if dirty_ids.is_empty() {
@@ -1692,7 +1680,7 @@ fn elaborate_interfaces(
     }
     for id in invariants {
       let signature = inferences.read_checked(id).definition.signature.copy()
-      mut interface_table.insert_signature(id, Some(declaration_table.read_declaration(id).copy()), own signature)
+      mut interface_table.insert_signature(declaration_table.read_declaration(id).copy(), own signature)
     }
     match encode_interfaces(inferences, session, declaration_table, interface_table, invariants) {
       Ok(encoded) => mut writes.append(own encoded)
@@ -1758,7 +1746,7 @@ fn run_resolve_and_interfaces_in_database(
     }
   }
   var resolutions = resolve.ResolutionTable.empty()
-  let resolution_count = checked.definition_count + pending.count_where(fn(id) { !checked.contains(declaration_table, id) })
+  let resolution_count = checked.definition_count + pending.count_where(fn(id) { !checked.contains(declaration_table.program, id) })
   if !pending.is_empty() {
     let files = files_missing_syntax(file_table, declaration_table, pending)
     if attach_syntax_for_files(mut store, session, mut file_table, files) is Err(error) {
@@ -1816,12 +1804,12 @@ fn run_resolve_and_interfaces_in_database(
   }
   let dependencies = interface_ids.filter(fn(id) { !candidates.contains(id) })
   if load_missing_interfaces(
-    mut store, declaration_table, session, definition_ids: dependencies, mut interface_table,
+    mut store, session, definition_ids: dependencies, mut interface_table,
   ) is Err(error) {
     return DatabaseStagesOutcome.StageStoreError(own error)
   }
 
-  let total_loaded = resolution_count + additional.count_where(fn(id) { !checked.contains(declaration_table, id) })
+  let total_loaded = resolution_count + additional.count_where(fn(id) { !checked.contains(declaration_table.program, id) })
   if pending.is_empty() {
     report_progress(
       Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: None),
@@ -1853,7 +1841,7 @@ fn run_resolve_and_interfaces_in_database(
     ResolutionFailed => return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))
     ElaborateFailed(failures) => {
       let ids = failures.map(fn(failure) { failure.definition_id })
-      if load_diagnostic_sources(mut store, session, mut file_table.sources, declaration_table, ids) is Err(error) {
+      if load_diagnostic_sources(mut store, session, mut file_table.sources, declaration_table.program, ids) is Err(error) {
         return DatabaseStagesOutcome.StageStoreError(own error)
       }
       for failure in failures {
