@@ -1,0 +1,101 @@
+# Ownership design
+
+Strat has mutable value semantics. A value owns its resources and carries its dependencies. A loan delegates access to part of a value. Moving a value transfers the resources and dependencies together. The storage occupied by a variable has a separate identity from the value it contains.
+
+## Semantic kernel
+
+Build a standalone package depending only on the standard library. Keep source positions, diagnostics, MIR, type inference, symbol tables, worklists and caches outside the kernel. Use opaque types, invariants, exhaustive matching, proof functions, postconditions and theorems. Separate the specification from efficient representations. Make the set of trusted assumptions explicit.
+
+A place is a root followed by projections. Distinguish fields, tuple elements, variant payloads, indices and ranges. Structural comparison yields disjointness, overlap or an explicit obligation. Distinct indices and nonintersecting ranges can require arithmetic proofs. Distinct fields of indexed elements are disjoint whether the indices coincide or differ. A structural change to a collection can invalidate all its elements.
+
+An authority belongs to an owner or a loan. Shared and exclusive loans delegate authority from a parent. Reborrowing suspends incompatible uses of the parent only on the delegated part. Returning authority requires all dependent delegations to have ended. Preserve the path through which access is exercised.
+
+The primitive operations initialize, read, move, borrow, write, end a loan and destroy storage. Derive access requirements directly from each operation. A projected write needs a valid base. Resolve implicit Plain copies before consumption. Only explicit copies duplicate Copyable values with owned storage. Composite values retain the structure of their dependencies. Distinguish borrowing storage from inheriting dependencies already carried in a value. A missing fact must never silently authorize access.
+
+Specify unique ownership, initialization, valid dependencies, valid delegation, exclusive access and resource conservation. Establish safety of initial configurations and preservation by every admitted step. Show why the invariants exclude dangling and conflicting accesses. Keep conditional decisions distinct from unconditional permissions. Every condition must reach the prover. Rejection produces a semantic witness that reporting can explain later.
+
+## Abstract interpretation
+
+Define which concrete states an abstract state represents. Joins must include both inputs. Possible moves, loans and dependencies accumulate by union. Definite initialization and authority require intersection. Transfer must overapproximate every concrete successor. Admission must imply legality for every represented state. Prove the dataflow laws and that a fixed point accounts for all reachable edges. Use a finite abstraction with no guessed iteration bound. Preserve component precision for records and variants. Summarize dynamic collections conservatively. End loans at last use including transitive uses and reborrows.
+
+## Contracts and interpretation
+
+Verify each function against its signature. Callers rely only on verified contracts. Model reads, consumption, modification footprints, returned loans, and dependency transfer into every output, including mutable parameters. Resolve simultaneous outputs against the same incoming state. The clause `views self` permits borrowing receiver storage. The clause `views in self` permits dependencies carried inside the receiver. The distinction matters for generic containers. Respect `modifies`, stable slice lengths, invariant restoration and `final` at the end of mutable borrows.
+
+Interpret typed MIR exhaustively. Use resolved modes, types, liveness and move paths from earlier stages. Avoid an independently maintained instruction graph. Account for temporaries, pattern bindings, evaluated assertions, closure captures, callable contracts, implicit capability providers and all exit paths. Preserve the external pipeline and lint contract. Return violations, disjointness obligations and borrow resolutions. Keep diagnostic construction and source formatting separate.
+
+Use the same compatibility law for simultaneous arguments, scoped loans and structured tasks. Compare siblings, distinct iterations and the cursor producer. Include accesses through values and captures. Join and cancellation must restore authority and account for outstanding resources.
+
+## Construction and evaluation
+
+1. Build the independent semantic model and safety predicates.
+2. Implement primitive operations and check preservation proofs before connecting compiler code.
+3. Establish the abstract domain, joins, transfer and refinement.
+4. Define modular ownership contracts.
+5. Interpret typed MIR.
+6. Model structured concurrency.
+7. Integrate diagnostics and prover facts.
+8. Check packages, then evaluate the finished implementation with active integration tests and CI.
+9. Evaluate excluded defects independently at the end.
+
+The design draws on Hylo projections, Swift exclusivity and lifetime dependence, Rust move paths and loan origins, and the value semantics of Aeneas. Passing tests supplies evidence. A soundness claim additionally requires proofs connecting the kernel, abstraction, interpretation and execution.
+
+## Complexity and refinement
+
+Charge a dependency for its source and component projections. Order dependencies by source, relation and component so projection and embedding can stream in order. Look up a holder by binary search. Bound admission by the holders scanned and the active dependencies compared. Require zero allocations for lookup, inclusion and admission. Account for materialization separately. Establish allocation contracts for growing collections before claiming a heap bound.
+
+Bound stored paths by the sum of projection counts across accessed places in the function. Preserve a conservative summary of omitted projections. Prove distinct encodings for distinct bounded facts. Charge a pending block to a new reachable block or a new dependency at its entry. Prove termination and bound transfer calls by final entry facts. Require every reachable successor to include its incoming transfer.
+
+Attach safety and cost contracts to executable operations. Check preservation through every adapter. A conditional permission requires discharge of every outstanding disjointness obligation. Reserve integration tests for the completed design.
+
+## Verification boundary
+
+The kernel models one accessed place relative to its owner. A flow represents the concrete cell when its availability includes the cell's initialization state and its active dependencies account for every conflicting reader and writer. Admission quantifies over all such cells. A conditional admission assumes discharge of the recorded disjointness obligations. The adapter maps their index and slice projections to the prover's expression identifiers. The prover emits a projection event at each relevant index or slice evaluation. Lowering traverses both arms of each branch. At the later endpoint it emits one assertion for every earlier occurrence of the opposite endpoint. The path to the assertion supplies the current execution condition. Each assertion requires separation under the earlier occurrence's guard. Nested selections require every slice offset to be available. Overlapping guards must agree on the offset. A missing endpoint rejects the body.
+
+The postcondition on assertion generation counts checks against the prior occurrences. The argument for coverage relies on Core emitting every evaluation, the command traversal visiting it under the correct condition, and the prover modeling loops and tasks faithfully. A proof of correspondence between concrete executions and that traversal remains open.
+
+The transfer proofs cover kernel operations on dependencies. MIR lowering, type classification, liveness, move paths, contract selection, capture analysis and task scheduling supply semantic inputs. Proving that those inputs cover concrete executions remains a separate obligation. Replay checks inclusion at every reachable control-flow edge.
+
+The solver counts a first visit and each new dependency once per block. The bound on transfer calls uses the final number of such facts. The termination measure uses a representational ceiling only to prove well-foundedness. Path encoding establishes finiteness without fixing an iteration limit. A bound on transfer calls leaves the cost and termination of the callback itself to its implementation.
+
+The release standard library provides no allocation contract for growing a list. Lookup, comparison, inclusion, and admission have zero-allocation contracts. Heap allocation for materialized state and total work across MIR interpretation remain outside these bounds.
+
+## Operations and authority
+
+An operation pairs an action with an address. A direct address names storage. A view permits shared access. A mutable dereference identifies the projection holding the delegate. Admission requires a nonempty set of exclusive sources at that projection. A shared alternative prevents a write, even when another predecessor provided exclusive authority. Only exclusive storage edges supply write targets. A write through an absent or ambiguous delegate cannot replace the binding. A unique static path permits replacement. A set of possible targets or a dynamic target requires accumulation.
+
+A loan retains both storage dependencies and suspensions. Each reborrow projects the ancestor edges and adds a suspension at the immediate exclusive parent. An exclusive suspension excludes reads and writes. A shared suspension freezes writes. Suspension edges convey no write authority and impose no storage lifetime on the handle. Liveness starts from the MIR boundary and active scopes. The kernel follows storage edges to a fixed point so a live loan keeps dependencies inside the borrowed value live. Resolution uses liveness at the program point.
+
+MIR distinguishes invoking a function from passing its value. A closure keeps its captured bindings alive because the environment stores their addresses. Read captures borrow the projected resources that the closure reads. Mutable captures describe effects to activate at invocation. Function values carry their dependencies through storage, copies, moves and returns. The type of an aggregate records whether it can contain a function that modifies captures.
+
+Each call site has one instantiated contract. The solver and replay share it. An indirect contract pairs the callable place with its function signature. A MIR call with a result initializes a whole local. The invocation binds that destination to its possible sources. An argument grants read access to its whole place. A modification clause narrows write access. Type facts describe the references, function values and type parameters that can carry dependencies through a value. Each modification records the possible sources for its destination before dataflow begins. A function value retains its arity through assignment. A rigid type parameter cannot accept an arbitrary concrete function. An invocation can also transfer dependencies through its result. Unknown sources contribute to every destination that can carry dependencies. An inaccessible field path forces a whole-argument approximation. Core publishes the effective signature with the receiver in its implementation position. A selected method uses its implementation contract. A deferred call uses the declared operation contract during ownership analysis.
+
+The result combines static storage, borrowed storage, carried dependencies and delegations. The clause `views in` permits carried dependencies. A reborrow of an exclusive reference also suspends its parent. At entry, a reference carried inside an input has a distinct root from the input binding. Stores through that reference update a separate holder. Every output resolves against the incoming flow.
+
+A signature supplies no independent read footprint, mapping from inputs to individual result components, exact delegation path, or per-destination dependency relation. The interpreter therefore includes reads of the actuals, summarizes output components and accumulates possible transfers. Restoration is a separate obligation of every mutable input. Joining move states preserves an outstanding move from either predecessor.
+
+Task and argument comparisons expand operations into effects on bindings and their dependencies. Two callback invocations supplied as sibling arguments can run sequentially. Nested invocations and parallel tasks require compatible accesses. A mutable callback parameter carries its own provenance. Invocation maps opaque captures to a common resource because their environments may alias. A local closure retains the identities of its concrete captures. A write captures the binding for modification. Forwarding a callback reads its binding and activates the effects of the callback. Activation checks each captured mutation against the transitive reads of the same environment. Core distinguishes forwarding, declared modification and an actual write. The lifetime of the enclosing frame is a separate dependency. Accesses through a common exclusive delegate compare projections relative to that delegate. A cursor pull borrows the cursor exclusively. Its effects include the resources held by the cursor. Forks compare sibling effects. A parallel loop compares distinct iterations and producer effects. MIR distinguishes iteration elements from indexed accesses. An iteration can visit any element. Its identity partitions distinct iterations of that loop and provides no arithmetic evidence against a sibling access. The builder records the interval of locals allocated for an iteration, including its nested task results. The task checker still compares effects on their referents. A cancellation transfers the returned value and its dependencies to the resumption slot. MIR checks the winner and slot against the numbered exit. The resumed return checks the function contract. Joining the group selects a winner without granting shared write authority to the returned referents.
+
+## Boundary audit
+
+| Input or event | Interpretation |
+| --- | --- |
+| Literal or constant | Static storage provides shared access. Constant initialization can reuse constant values without consuming runtime storage. |
+| Empty value | No carried dependencies. Dereferencing a local view or delegate still requires a matching source at the selected projection. A suspension alone is insufficient. |
+| Immediate operand | MIR constants have no addressable resource. |
+| Imprecise component | Selection retains dependencies on enclosing components. A summary in a source path prevents proving disjointness beyond the summary. |
+| Full slice | A zero start and absent stop denote the whole sequence. This projection overlaps every subrange and preserves the length obligation. |
+| Missing move path | An attempted move without a tracked move effect fails admission. |
+| Missing modification clause | Each mutable argument permits modification of its whole place. A range requires a guarantee of element-only mutation. |
+| Missing result clause | All eligible arguments and the environment of an indirect call are possible sources. Static storage is also a possible source of a view. |
+| Missing formal type | The corresponding actual can supply dependencies whenever its type can carry them. |
+| Indirect call | The function type describes effects. Invocation can access captures. Stored closures retain their capture effects across moves and calls. |
+| Missing control-flow predecessor | Only the entry is seeded. Replay checks that every edge from a reached block contributes to its successor. |
+| Scope end | A binding can be inactive on some paths. Any outstanding move of a borrowed place on any path remains an obligation. |
+| Drop | Drop elaboration runs after ownership. Before elaboration the storage boundary is the MIR death of the local. |
+
+The analysis assumes well-typed MIR, including resolved operand types, complete capture lists, explicit dereferences and correct binding modes. A source language hole is outside this input boundary. Changes to these assumptions require a corresponding change to MIR translation. A proof of local admission does not establish completeness of the translation or of the resource effects supplied for foreign code.
+
+## Evaluation order
+
+An operand loan reserves storage during evaluation of later operands. A match guard preserves an already evaluated scrutinee after pattern bindings have acquired their projections. The guard reservation prevents writes to the scrutinee without reading it again. A loop reservation lasts through the body. The iteration binding alone can derive its projected authority from the reservation. Distinguishing reservation from acquisition avoids taking a second loan of storage already delegated to a binding.
