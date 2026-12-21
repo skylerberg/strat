@@ -1498,14 +1498,24 @@ test "generics" {
 Strat infers `Equal`, `Ordered`, and `Hash` for records, tuples, and sums
 from the types of their runtime fields (including all variants of a sum).
 
-Equality compares each field. Ordering compares fields in declaration order
-and stops at the first difference; for sums, variant declaration order
-determines the result. Equal values always compare as `Ordering.Equal` and
-hash identically. To sort by a particular field, use `sort_by_key`.
+Structural equality compares each field. Structural ordering compares fields
+in declaration order and stops at the first difference. Sums compare variant
+tags in declaration order before comparing fields of the same variant.
+Equal values always compare as `Ordering.Equal` and hash identically. To sort
+by a particular field, use `sort_by_key`.
 
 Both `Ordered` and `Hash` imply `Equal`, so either bound lets generic code
-use `==`. String interpolation accepts `String` and primitive values; custom
-types format themselves through ordinary methods.
+use `==`. A bound permits an operation. A generic function can use `==` on a
+`Hash` parameter without calling `hash`.
+
+The receiver type determines which method a name denotes. For example,
+`x.absolute()` calls the signed integer method when `x` has type `Int64`
+and the floating-point method when it has type `Float64`. In generic code,
+the bounds on the receiver must identify the method. Defining a method
+named `equal` does not change the meaning of `==`.
+
+String interpolation accepts `String` and primitive values. Custom types
+format themselves through ordinary methods.
 
 ### Standard bounds and operators
 
