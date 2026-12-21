@@ -36,9 +36,15 @@ stored. `lowering` answers how the machine does it.
 - **Decisions are in the program.** No table beside a `Body` says what a
   statement means.
 - **`emission.Writer` is the only code that builds SSA.** `lowering`,
-  `primitives`, `structural`, and `runtime` use it. It owns the current block and
-  the current contents of each region, which change together, fork at a branch,
-  and join after it. No other package sees either.
+  `primitives`, `structural`, and `runtime` use it. No other package sees a
+  region, a contents value, or a block under construction.
+- **An access is described once.** An operation of the writer names the place
+  that it touches. `finish` partitions the places that were used into regions,
+  gives each region its contents along every path, and derives the function's
+  footprint. Nothing predicts an access before it is written. `relate` states
+  that two places can name the same memory, as for the sources of a loan.
+- **Only `finish` can fail.** It reports heap memory that is neither freed nor
+  reached from the result.
 
 ## Rules
 
