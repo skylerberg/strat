@@ -1236,7 +1236,7 @@ test "custom and narrowing capability" {
   `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`,
   `Copyable`, `Plain`), and standard capabilities are always
   in scope and cannot be redefined. Other types and bounds (`core.Range`,
-  `files.Path`, `binary.Encodable`, `text.FromTemplate`) are referenced through
+  `files.Path`, `binary.Encoder`, `text.FromTemplate`) are referenced through
   their module.
 
 #### Visibility
@@ -1524,8 +1524,8 @@ format themselves through ordinary methods.
 | `Equal` | `==`, `!=` | Structural equality |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
 | `Hash` | `hash`, map keys and set elements | Structural hashing |
-| `binary.Encodable`, `binary.Decodable` | Binary encoding and decoding in declaration order | Structural encoding and decoding of runtime fields |
-| `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | Structural serialization and deserialization of runtime fields |
+| `Decomposable` | Inspect a value with `reflect` | Each runtime field is decomposable |
+| `Constructible` | Initialize fields with `construct` | Each field is constructible and construction can check the invariants |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
@@ -1534,13 +1534,11 @@ Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
-For records and sums, the compiler supplies `binary.Encodable`,
-`binary.Decodable`, `serialization.Serialize`, and `serialization.Deserialize`
-structurally whenever all runtime fields support them (decoding also requires
-no `proof` fields and no specification-only invariants). Generated decoders
-check executable type invariants before returning a value and report an error
-when an invariant fails. Generated `serialization.Deserialize` reads a missing
-`Option` field as `None`.
+Binary, JSON, and TOML codecs use reflection. They visit record fields in
+declaration order. A binary sum tag is a variant index. A tree format uses
+the variant name. JSON and TOML readers interpret a missing `Option` field
+as `None`. Construction rejects proof fields and specification-only
+invariants. A failed runtime invariant yields a decoding error.
 
 ```strat
 use standard.json
@@ -1944,7 +1942,7 @@ test "cost bounds" {
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
-  `Ordered`, `Serialize`, and `Encodable`, may be omitted in patterns without
+  `Ordered`, and `Decomposable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
 - **`assert cond by bit_vector`**: proves bitwise integer and boolean assertions
   with Z3's bit-vector theory, using the assumptions from the surrounding path.
