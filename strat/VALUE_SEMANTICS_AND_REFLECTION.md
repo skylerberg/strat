@@ -212,11 +212,31 @@ A decoded value cannot borrow temporary decoder storage. Proof fields
 require proof evidence. Specification-only invariants cannot silently become
 unchecked runtime conditions.
 
-Before stabilizing syntax, settle the visibility of structural metadata,
-how generic code establishes that every field supports an operation, how
-construction reports invariant failure, and how to express a runtime variant
-choice without duplicating traversal. Keep logical value projection separate
-from permission to inspect or construct a representation.
+### Public representations
+
+An opaque declaration can export a representation without exposing its
+fields. A representation is independent of the proof projection in a
+value model. For example, BigInteger uses signed magnitude for interchange
+and an integer for its mathematical value.
+
+```text
+public opaque type BigInteger(negative: Bool, magnitude: List[UInt64])
+  representation signed_magnitude restore from_signed_magnitude
+
+reflect T {
+  Representation[R](conversion) => write_value(conversion.project(value), sink: mut sink)
+  ...
+}
+```
+
+The projection accepts T by read and returns an owned R. The constructor
+consumes R and returns Option[T]. Both functions are pure and total.
+A public type cannot expose a private R. The representation clause fixes
+the two definition IDs. The arm binds the instantiated result type of the
+projection to R. A use of project or restore calls just that function.
+A decoder must propagate rejection. A projection does not imply that
+its result is smaller than the input, or that conversion is an inverse.
+Neither property may be assumed by the prover.
 
 ## 4. Move serialization into libraries
 
@@ -227,19 +247,13 @@ handling and custom formats. Reflection supplies only typed decomposition
 and construction. Preserve the existing wire format or explicitly version
 and invalidate incompatible databases and archives.
 
-Remove compiler codec bounds, format helper lookup, generated codec Core
-and MIR, codec caches, and dedicated verification and dependency paths once
-ordinary library functions cover their behavior. Revisit which remaining
-structural operations can use the same mechanism. Keep primitive semantics
-and laws authoritative in one place.
+[Intrinsic constraints](https://github.com/skylerberg/strat/pull/3237)
+builds on the released reflection support. The draft
+[library codecs](https://github.com/skylerberg/strat/pull/3232) removes
+all four codec operations, their bounds, generated bodies and helper lookup.
+The compiler uses ordinary binary library functions for persistence.
 
-## Draft stack and remaining checks
-
-The stack starts with [closed operations](https://github.com/skylerberg/strat/pull/3227).
-[Collection semantics](https://github.com/skylerberg/strat/pull/3230) builds on that work.
-[Typed reflection](https://github.com/skylerberg/strat/pull/3231) supplies the language
-features for [library codecs](https://github.com/skylerberg/strat/pull/3232).
-Each draft targets its immediate predecessor.
+## Remaining checks
 
 The generic codec bodies exercise the remaining reflection requirements.
 
@@ -264,7 +278,7 @@ The generic codec bodies exercise the remaining reflection requirements.
   only on the successful path. The existing permission to decode some
   opaque records does not grant access to private fields in a reflection arm.
 
-Before retiring generated codecs, check both directions of compatibility
+Before merging the library codecs, check both directions of compatibility
 between the released and reflected binary implementations. Include Core
 definitions with opaque identifiers and nested sums. Check the same edited
 project using a local database, a shared package and an imported archive.
@@ -277,7 +291,9 @@ can therefore land with a library implementation that uses it while compiler
 sources remain compatible with the bootstrap release. Check tools that pair
 the bootstrap compiler with checkout sources separately.
 
-Release and install a compiler supporting reflection before using reflection
-syntax or new library APIs in the compiler's own sources. The database can
-continue calling the existing binary APIs throughout the migration. Merge
-and release only with explicit approval.
+The installed release can parse reflection. A representation clause in
+the compiler itself needs a release with public representations. Keep
+the stage-one bootstrap independent of new syntax until that release.
+Migrate opaque IDs, substitutions and capability sets before relying on
+an archive built with the new codecs. Merge and release only with explicit
+approval.
