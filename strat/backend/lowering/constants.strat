@@ -1,0 +1,179 @@
+use backend.data
+use backend.instances
+use backend.layout
+use backend.scalar
+use constant_value
+use core.identity
+use core.program
+use core.types
+use type_properties
+
+type MemberTypes(types: List[instances.Type], is_boxed: Bool)
+
+fn read_member_types(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  container: instances.Type,
+  variant: Option[types.VariantIndex],
+) -> Result[MemberTypes, LoweringError] {
+  match container {
+    Tuple(elements) => Ok(MemberTypes(types: elements.copy(), is_boxed: false))
+    View(viewed) => read_member_types(definitions, type_facts, viewed, variant)
+    Declared(definition, arguments) => {
+      let interface = definitions.find_type_interface(definition).ok_or(LoweringError.UnknownType)?
+      let substitution = bind_instance_arguments(interface.type_generics, arguments)?
+      let declared = find_fields(definitions, definition, variant)?
+      Ok(
+        MemberTypes(
+          types: list_field_instances(definitions, type_facts, substitution, declared.fields)?,
+          is_boxed: declared.is_boxed,
+        ),
+      )
+    }
+    _ => Err(LoweringError.MismatchedShape)
+  }
+}
+
+fn encode_member(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  members: List[instances.Type],
+  fields: List[constant_value.FieldValue],
+) -> Result[List[data.Datum], LoweringError] {
+  var datums: List[data.Datum] = []
+  for index, type in members.enumerate() {
+    var datum: Option[data.Datum] = None
+    for field in fields {
+      if field.field.index == index {
+        datum = Some(encode_value(definitions, type_facts, mut layouts, type, field.value)?)
+      }
+    }
+    match own datum {
+      Some(encoded) => mut datums.push(own encoded)
+      None => {
+        if lay_out(definitions, type_facts, mut layouts, type)?.size > 0 {
+          return Err(LoweringError.MismatchedShape)
+        }
+        mut datums.push(data.Datum.Record([]))
+      }
+    }
+  }
+  Ok(own datums)
+}
+
+fn encode_elements(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  element: instances.Type,
+  elements: List[constant_value.ConstantValue],
+) -> Result[List[data.Datum], LoweringError] {
+  var datums: List[data.Datum] = []
+  for value in elements {
+    mut datums.push(encode_value(definitions, type_facts, mut layouts, element, value)?)
+  }
+  Ok(own datums)
+}
+
+fn encode_bits(expected: layout.Layout, bits: UInt64) -> Result[data.Datum, LoweringError] {
+  let scalar = scalar_of(expected).ok_or(LoweringError.MismatchedShape)?
+  Ok(data.Datum.Bits(scalar, bits))
+}
+
+fn encode_word(value: UInt64) -> data.Datum {
+  data.Datum.Bits(scalar: scalar.Scalar.Integer(scalar.Width.Bits64), bits: value)
+}
+
+fn encode_value(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  type: instances.Type,
+  value: constant_value.ConstantValue,
+) -> Result[data.Datum, LoweringError]
+  decreases value
+{
+  let expected = lay_out(definitions, type_facts, mut layouts, type)?
+  if expected.size == 0 {
+    return Ok(data.Datum.Record([]))
+  }
+  match value {
+    Unit => Err(LoweringError.MismatchedShape)
+    Bool(value: holds) => encode_bits(expected, bits: if holds { 1 } else { 0 })
+    Integer(kind, value: number) => encode_bits(expected, bits: kind.unsigned_bits(number))
+    Float32(bits) => encode_bits(expected, bits: UInt64.from_integer(bits))
+    Float64(bits) => encode_bits(expected, bits)
+    Character(code_point) => encode_bits(expected, bits: UInt64.from_integer(code_point))
+    Construct(variant, fields) => {
+      let members = read_member_types(definitions, type_facts, type, variant)?
+      let datums = encode_member(definitions, type_facts, mut layouts, members.types, fields)?
+      let Some(index) = variant else {
+        return Ok(data.Datum.Record(own datums))
+      }
+      if !members.is_boxed {
+        return Ok(data.Datum.Variant(variant: index.index, fields: own datums))
+      }
+      let contents = lay_out(definitions, type_facts, mut layouts, instances.Type.Tuple(own members.types))?
+      let boxed = if contents.size == 0 { data.Datum.Record([]) } else { data.Datum.Record(own datums) }
+      Ok(
+        data.Datum.Variant(
+          variant: index.index,
+          fields: [data.Datum.Buffer(element: own contents, elements: [own boxed])],
+        ),
+      )
+    }
+    Array(elements) => {
+      let Array(element, ..) = type else {
+        return Err(LoweringError.MismatchedShape)
+      }
+      Ok(data.Datum.Elements(encode_elements(definitions, type_facts, mut layouts, element, elements)?))
+    }
+    Storage(elements, capacity) => {
+      let element = match type {
+        Buffer(element) | View(viewed: Buffer(element)) => element
+        _ => return Err(LoweringError.MismatchedShape)
+      }
+      let element_layout = lay_out(definitions, type_facts, mut layouts, element)?
+      let datums = encode_elements(definitions, type_facts, mut layouts, element, elements)?
+      Ok(
+        data.Datum.Record(
+          [
+            data.Datum.Buffer(element: own element_layout, elements: own datums),
+            encode_word(elements.length()),
+            encode_word(capacity),
+          ],
+        ),
+      )
+    }
+    Function(..) => Err(LoweringError.Unhandled(Construct.FunctionValue))
+  }
+}
+
+fn encode_constant_data(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  constant: identity.DefinitionId,
+  value: constant_value.ConstantValue,
+) -> Result[LoweredData, LoweringError] {
+  let Some(ConstantInterface(interface)) = definitions.find_interface(constant) else {
+    return Err(LoweringError.UnknownConstant(constant))
+  }
+  var resolution = Resolution.empty()
+  mut resolution.dependencies.insert(constant)
+  let type = instantiate(definitions, type_facts, types.Substitution.default(), interface.type)?
+  let _ = mut resolution.consult_type(definitions, type)?
+  for definition in type_properties.list_named_definitions(interface.type) {
+    mut resolution.dependencies.insert(definition)
+  }
+  let datum = encode_value(definitions, type_facts, mut layouts, type, value)?
+  Ok(
+    LoweredData(
+      layout: lay_out(definitions, type_facts, mut layouts, type)?,
+      own datum,
+      references: [],
+      dependencies: list_sorted(resolution.dependencies),
+    ),
+  )
+}

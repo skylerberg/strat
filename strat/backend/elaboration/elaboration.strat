@@ -1,0 +1,273 @@
+use backend.instances
+use core
+use core.identity
+use core.program
+use core.types
+use mir.drops
+use mir.mir
+use mir.moves
+use support.language
+use type_properties
+
+public type ElaborationError =
+  | MissingSignature(definition: identity.DefinitionId)
+  | WrongArguments(definition: identity.DefinitionId)
+
+public fn elaborate_drops(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  graph: mir.Graph,
+  instance: instances.Instance.Function | instances.Instance.Lambda,
+) -> Result[mir.Graph, ElaborationError]
+  uses Panic, RunForever
+{
+  let function = match instance {
+    Function(function) => function
+    Lambda(enclosing, ..) => enclosing
+  }
+  let signature = find_signature(definitions, function.definition)?
+  let Some(substitution) = instances.bind_arguments(signature, function.arguments) else {
+    return Err(ElaborationError.WrongArguments(function.definition))
+  }
+  let modes = signature.parameters.map(fn(parameter) { parameter.mode })
+  let root = elaborate_body(definitions, type_facts, substitution, graph.root, captures: [], modes)
+  var lambdas: List[mir.LambdaBody] = []
+  for lambda in graph.lambdas {
+    let lambda_modes = lambda.body.parameters.map(fn(local) { lambda.body.locals[local].binding_mode() })
+    let body = elaborate_body(definitions, type_facts, substitution, lambda.body, lambda.captures, lambda_modes)
+    if !lambda.captures.all(fn(local) { local < body.locals.length() }) {
+      Panic.crash("drop elaboration removed a captured local")
+    }
+    mut lambdas.push(lambda.copy() with (body: own body))
+  }
+  Ok(mir.Graph(own root, own lambdas))
+}
+
+fn find_signature(
+  definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+) -> Result[types.Signature, ElaborationError] {
+  match definitions.find_interface(definition) {
+    Some(FunctionInterface(signature, ..) | TestInterface(signature, ..) | TestProvideInterface(signature, ..)) =>
+      Ok(signature.copy())
+    _ => Err(ElaborationError.MissingSignature(definition))
+  }
+}
+
+fn elaborate_body(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  body: mir.GraphBody,
+  captures: List[UInt64],
+  modes: List[language.Mode],
+) -> mir.GraphBody
+  uses Panic, RunForever
+{
+  if !(forall i in 0..captures.length() => captures[i] < body.locals.length()) {
+    Panic.crash("a capture names a local that is out of range")
+  }
+  drops
+    .elaborate(
+      body,
+      captures,
+      classify: fn(path) { classify_path(definitions, type_facts, substitution, body, path) },
+      needs_drop: fn(type) {
+        find_runtime_type(definitions, type_facts, substitution, type) is Some(instance)
+          && needs_drop(definitions, type_facts, instance)
+      },
+      find_passed: fn(local) {
+        match body.parameters.index_of(local) {
+          Some(position) => modes.get(position)
+          None => None
+        }
+      },
+    )
+    .body
+}
+
+fn find_runtime_type(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  type: types.Type,
+) -> Option[instances.Type]
+  uses Panic
+{
+  match instances.instantiate(definitions, type_facts, substitution, type) {
+    Ok(instance) => Some(own instance)
+    Err(ProofOnly(_)) => None
+    Err(_) => Panic.crash("the type of an owned place has no instance")
+  }
+}
+
+fn read_type(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  type: types.Type,
+) -> instances.Type
+  uses Panic
+{
+  find_runtime_type(definitions, type_facts, substitution, type).expect("a runtime field has a runtime type")
+}
+
+type VariantFields(fields: List[instances.Type], runtime: List[types.FieldIndex], is_boxed: Bool)
+
+type Shape =
+  | Record(fields: VariantFields)
+  | Sum(variants: List[VariantFields])
+
+fn bind_type_arguments(interface: types.TypeInterface, arguments: List[instances.Type]) -> types.Substitution
+  uses Panic
+{
+  let signature = types.Signature(
+    owner_arity: 0,
+    generics: interface.type_generics.copy(),
+    capability_parameters: [],
+    has_receiver: false,
+    parameters: [],
+    output: types.unit_type(),
+    uses: types.make_capability_set([]),
+    costs: [],
+    modifies: [],
+    views: None,
+    is_proof_only: false,
+    variant_fact: None,
+  )
+  let type_arguments = arguments.map(fn(argument) { instances.Argument.Type(argument.copy()) })
+  instances.bind_arguments(signature, type_arguments).expect("a type has as many arguments as parameters")
+}
+
+fn read_fields(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  fields: List[types.Field],
+  is_boxed: Bool,
+) -> VariantFields
+  uses Panic
+{
+  var instantiated: List[instances.Type] = []
+  var runtime: List[types.FieldIndex] = []
+  for index, field in fields.enumerate() {
+    if field.is_proof {
+      mut instantiated.push(instances.Type.Tuple([]))
+    } else {
+      mut instantiated.push(read_type(definitions, type_facts, substitution, field.type))
+      mut runtime.push(types.FieldIndex(index))
+    }
+  }
+  VariantFields(fields: own instantiated, own runtime, is_boxed)
+}
+
+fn read_shape(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  definition: identity.DefinitionId,
+  arguments: List[instances.Type],
+) -> Shape
+  uses Panic
+{
+  let interface = definitions.find_type_interface(definition).expect("a declared type has an interface")
+  let substitution = bind_type_arguments(interface, arguments)
+  match interface.shape {
+    Record(fields, ..) => Shape.Record(read_fields(definitions, type_facts, substitution, fields, is_boxed: false))
+    Sum(variants) => Shape.Sum(
+      variants.map(fn(variant) {
+        let fields: List[types.Field] = match variant.fields {
+          Some(declared) => declared.copy()
+          None => []
+        }
+        read_fields(definitions, type_facts, substitution, fields, variant.is_indirect)
+      }),
+    )
+    Refinement(_) => Panic.crash("an instance names a refinement instead of its base")
+    TodoType => Panic.crash("an instance names an unfinished type")
+  }
+}
+
+fn needs_drop(definitions: program.Program.Typed, type_facts: type_properties.Facts, type: instances.Type) -> Bool
+  uses Panic, RunForever
+{
+  match type {
+    Buffer(_) | Shared(_) | Primitive(Handle) => true
+    Primitive(_) | View(_) | Mutable(_) | Function(_) | Never => false
+    Array(element, count) => count > 0 && needs_drop(definitions, type_facts, element)
+    Tuple(elements) => elements.any(fn(element) { needs_drop(definitions, type_facts, element) })
+    Declared(definition, arguments) => match read_shape(definitions, type_facts, definition, arguments) {
+      Record(fields) => fields.fields.any(fn(field) { needs_drop(definitions, type_facts, field) })
+      Sum(variants) => variants.any(fn(variant) {
+        variant.is_boxed || variant.fields.any(fn(field) { needs_drop(definitions, type_facts, field) })
+      })
+    }
+  }
+}
+
+fn find_member(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  container: instances.Type,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+) -> instances.Type
+  uses Panic
+{
+  match container {
+    Tuple(elements) => elements[field.index].copy()
+    Declared(definition, arguments) => match read_shape(definitions, type_facts, definition, arguments), variant {
+      Record(fields), None => fields.fields[field.index].copy()
+      Sum(variants), Some(index) => variants[index.index].fields[field.index].copy()
+      _, _ => Panic.crash("a moved path names a field that its type lacks")
+    }
+    _ => Panic.crash("a moved path names a field of a type without fields")
+  }
+}
+
+fn classify_path(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  body: mir.GraphBody,
+  path: moves.PlacePath,
+) -> drops.Droppable
+  uses Panic, RunForever
+{
+  let info = body.locals[path.local]
+  if info.kind is Source(storage: Proof, ..) {
+    return drops.Droppable.NoDrop
+  }
+  let Some(local_type) = find_runtime_type(definitions, type_facts, substitution, info.local_type) else {
+    return drops.Droppable.NoDrop
+  }
+  var type = own local_type
+  for projection in path.projections {
+    type = match projection {
+      Field(field) => find_member(definitions, type_facts, type, variant: None, field)
+      TupleElement(index) => find_member(definitions, type_facts, type, variant: None, types.FieldIndex(index))
+      VariantField(variant, field) => find_member(definitions, type_facts, type, variant: Some(variant), field)
+      DerefMut => match type {
+        Mutable(target) => target.copy()
+        _ => Panic.crash("a moved path dereferences a value that is not a mutable borrow")
+      }
+      DerefView => return drops.Droppable.NoDrop
+    }
+  }
+  if !needs_drop(definitions, type_facts, type) {
+    return drops.Droppable.NoDrop
+  }
+  match type {
+    Tuple(elements) => drops.Droppable.Tuple(arity: elements.length())
+    Declared(definition, arguments) => match read_shape(definitions, type_facts, definition, arguments) {
+      Record(fields) => drops.Droppable.Record(fields: fields.runtime.copy())
+      Sum(variants) => {
+        var described: List[drops.SumVariant] = []
+        for index, variant in variants.enumerate() {
+          mut described.push(drops.SumVariant(variant: types.VariantIndex(index), fields: variant.runtime.copy()))
+        }
+        drops.Droppable.Sum(variants: own described)
+      }
+    }
+    _ => drops.Droppable.Whole
+  }
+}

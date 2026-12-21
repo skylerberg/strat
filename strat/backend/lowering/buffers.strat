@@ -1,0 +1,550 @@
+use backend.layout
+use backend.meaning
+use backend.regions
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use mir.mir
+use standard_library.intrinsic
+
+type BufferPlan(operation: intrinsic.Buffer, storage: layout.Layout, element: layout.Layout)
+
+type StorageHeader(path: PlacePath, fields: BufferHeader, elements: ssa.Place)
+
+type OpenStorage(address: ssa.ValueId, object: ssa.Place, elements: ssa.Place, fields: BufferHeader)
+
+fn takes_storage(operation: intrinsic.Buffer) -> Bool {
+  match operation {
+    StorageLength
+    | StorageCapacity
+    | StorageSetCapacity
+    | StorageLengthen
+    | StorageShorten
+    | StoragePush
+    | StoragePop
+    | StorageInsert
+    | StorageRemove
+    | StorageSwap
+    | StorageRange
+    | StorageAs
+    | StorageAddress
+    | StorageAt => true
+    _ => false
+  }
+}
+
+fn changes_storage(operation: intrinsic.Buffer) -> Bool {
+  operation is StorageSetCapacity
+  | StorageLengthen
+  | StorageShorten
+  | StoragePush
+  | StoragePop
+  | StorageInsert
+  | StorageRemove
+  | StorageSwap
+}
+
+fn trace_storage(frame: Frame, plan: BufferPlan, operands: List[mir.Operand]) -> Result[StorageHeader, LoweringError] {
+  let operand = operands.first().ok_or(LoweringError.MismatchedOperands)?
+  let place = match operand {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => return Err(LoweringError.MismatchedOperands)
+  }
+  var path = frame.trace(place)?
+  if path.layout != plan.storage {
+    if !(path.layout.form is Scalar(Pointer)) {
+      return Err(LoweringError.Unhandled(Construct.WrapperConversion))
+    }
+    let type = path.type.copy()
+    path = own path.into_pointee(own type, plan.storage.copy())
+  }
+  let fields = find_buffer_header(path.layout).ok_or(LoweringError.MismatchedShape)?
+  let elements = elements_place(path.pointees, add_offset(path.offset, fields.buffer)?)
+  Ok(StorageHeader(own path, fields, own elements))
+}
+
+fn OpenStorage.load_field(
+  self,
+  cursor: mut Cursor,
+  memory: Memory,
+  type: scalar.Scalar,
+  offset: UInt64,
+) -> Result[ssa.ValueId, LoweringError] {
+  let field = mut cursor.offset_address(self.address, offset)
+  memory.load(mut cursor, type, field, self.object)
+}
+
+fn OpenStorage.store_field(
+  self,
+  cursor: mut Cursor,
+  memory: mut Memory,
+  offset: UInt64,
+  value: ssa.ValueId,
+) -> Result[Unit, LoweringError] {
+  let field = mut cursor.offset_address(self.address, offset)
+  mut memory.store(mut cursor, field, self.object, value)
+}
+
+fn OpenStorage.element_address(
+  self,
+  cursor: mut Cursor,
+  memory: Memory,
+  index: ssa.ValueId,
+  stride: UInt64,
+) -> Result[ssa.ValueId, LoweringError] {
+  let buffer = self.load_field(mut cursor, memory, pointer, self.fields.buffer)?
+  let address = mut cursor.element_address(buffer, index, stride)
+  Ok(mut cursor.dereferenceable(address, stride))
+}
+
+fn compare_words(
+  cursor: mut Cursor,
+  comparison: meaning.IntegerComparison,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut cursor.compare_integers(comparison, scalar.Width.Bits64, left, right)
+}
+
+fn add_words(cursor: mut Cursor, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  mut cursor.integer_binary(meaning.IntegerBinary.Add, scalar.Width.Bits64, left, right)
+}
+
+fn subtract_words(cursor: mut Cursor, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  mut cursor.integer_binary(meaning.IntegerBinary.Subtract, scalar.Width.Bits64, left, right)
+}
+
+fn reject_less(
+  cursor: mut Cursor,
+  memory: Memory,
+  checks: Checks,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  failure: Failure,
+) -> Result[Unit, LoweringError] {
+  if checks is Reported(..) {
+    let is_less = compare_words(mut cursor, meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), left, right)
+    reject_when(mut cursor, checks, memory.external()?, violation: is_less, failure)
+  }
+  Ok(Unit)
+}
+
+fn reject_not_less(
+  cursor: mut Cursor,
+  memory: Memory,
+  checks: Checks,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  failure: Failure,
+) -> Result[Unit, LoweringError] {
+  if checks is Reported(..) {
+    let is_at_least = compare_words(
+      mut cursor,
+      meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned),
+      left: right,
+      right: left,
+    )
+    reject_when(mut cursor, checks, memory.external()?, violation: is_at_least, failure)
+  }
+  Ok(Unit)
+}
+
+fn evaluate_word(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operands: List[mir.Operand],
+  position: UInt64,
+) -> Result[ssa.ValueId, LoweringError] {
+  let operand = operands.get(position).ok_or(LoweringError.MismatchedOperands)?
+  let evaluated = evaluate_scalar(mut cursor, mut memory, values, checks, frame, operand)?
+  if evaluated.kind != unsigned(scalar.Width.Bits64) {
+    return Err(LoweringError.MismatchedOperands)
+  }
+  Ok(evaluated.value)
+}
+
+fn resize_buffer(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  buffer: ssa.ValueId,
+  old_capacity: ssa.ValueId,
+  capacity: ssa.ValueId,
+  element: layout.Layout,
+  elements: ssa.Place,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, LoweringError] {
+  let stride = mut cursor.word_constant(element.size)
+  let alignment = mut cursor.word_constant(element.alignment)
+  let site = address_site(mut cursor, origin)
+  let resized = mut cursor.output(pointer)
+  mut memory.call_allocator(
+    mut cursor,
+    runtime.Routine.ResizeBuffer,
+    [buffer, old_capacity, capacity, stride, alignment, site],
+    results: [resized],
+    elements,
+    origin,
+  )?
+  Ok(resized)
+}
+
+fn dangling_buffer(cursor: mut Cursor, element: layout.Layout) -> ssa.ValueId {
+  mut cursor.constant(pointer, bits: element.alignment)
+}
+
+fn open_result(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  target: PlacePath,
+) -> Result[OpenStorage, LoweringError] {
+  let fields = find_buffer_header(target.layout).ok_or(LoweringError.MismatchedShape)?
+  let address = address_place(mut cursor, mut memory, values, checks, target)?
+  Ok(
+    OpenStorage(
+      address,
+      object: target.object.copy(),
+      elements: elements_place(target.pointees, add_offset(target.offset, fields.buffer)?),
+      fields,
+    ),
+  )
+}
+
+fn OpenStorage.write_header(
+  self,
+  cursor: mut Cursor,
+  memory: mut Memory,
+  buffer: ssa.ValueId,
+  length: ssa.ValueId,
+  capacity: ssa.ValueId,
+) -> Result[Unit, LoweringError] {
+  self.store_field(mut cursor, mut memory, self.fields.buffer, value: buffer)?
+  self.store_field(mut cursor, mut memory, self.fields.length, value: length)?
+  self.store_field(mut cursor, mut memory, self.fields.capacity, value: capacity)
+}
+
+fn OpenStorage.move_elements(
+  self,
+  cursor: mut Cursor,
+  memory: mut Memory,
+  target_index: ssa.ValueId,
+  source_index: ssa.ValueId,
+  count: ssa.ValueId,
+  stride: UInt64,
+) -> Result[Unit, LoweringError] {
+  if stride == 0 {
+    return Ok(Unit)
+  }
+  let buffer = self.load_field(mut cursor, memory, pointer, self.fields.buffer)?
+  let target = mut cursor.element_address(buffer, target_index, stride)
+  let source = mut cursor.element_address(buffer, source_index, stride)
+  let size = mut cursor.word_constant(stride)
+  let bytes = mut cursor.integer_binary(meaning.IntegerBinary.Multiply, scalar.Width.Bits64, left: count, right: size)
+  mut memory.copy_bytes(mut cursor, target, self.elements, source, self.elements, bytes)
+}
+
+fn load_source(
+  cursor: mut Cursor,
+  memory: Memory,
+  address: ssa.ValueId,
+  object: ssa.Place,
+  value: layout.Layout,
+) -> Result[Source, LoweringError] {
+  if value.size == 0 {
+    return Ok(Source.Nothing)
+  }
+  normalize(mut cursor, memory, Source.Stored(address, object: object.copy(), layout: value.copy()))
+}
+
+fn lower_buffer_operation(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  plan: BufferPlan,
+  operands: List[mir.Operand],
+  scratch: Map[UInt64, ssa.SlotId],
+  destination: Option[PlacePath],
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let element = plan.element
+  let stride = element.size
+  let zero = mut cursor.word_constant(0)
+  let one = mut cursor.word_constant(1)
+  if !takes_storage(plan.operation) {
+    let Some(target) = destination else {
+      return Err(LoweringError.MismatchedShape)
+    }
+    let capacity = match plan.operation {
+      StorageEmpty => zero
+      StorageWithCapacity => evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 0)?
+      _ => return Err(LoweringError.Unhandled(Construct.IntrinsicCall))
+    }
+    let result = open_result(mut cursor, mut memory, values, checks, target)?
+    let unallocated = dangling_buffer(mut cursor, element)
+    let buffer = if plan.operation is StorageEmpty {
+      unallocated
+    } else {
+      resize_buffer(
+        mut cursor,
+        mut memory,
+        buffer: unallocated,
+        old_capacity: zero,
+        capacity,
+        element,
+        result.elements,
+        origin,
+      )?
+    }
+    return result.write_header(mut cursor, mut memory, buffer, length: zero, capacity)
+  }
+  let header = trace_storage(frame, plan, operands)?
+  let storage = OpenStorage(
+    address: address_place(mut cursor, mut memory, values, checks, header.path)?,
+    object: header.path.object.copy(),
+    elements: header.elements.copy(),
+    fields: header.fields,
+  )
+  let fields = storage.fields
+  match plan.operation {
+    StorageLength | StorageCapacity => {
+      let offset = if plan.operation is StorageLength { fields.length } else { fields.capacity }
+      let count = storage.load_field(mut cursor, memory, word, offset)?
+      if destination is Some(target) {
+        write_scalar(mut cursor, mut memory, mut values, checks, target, value: count)?
+      }
+    }
+    StorageAddress => {
+      let buffer = storage.load_field(mut cursor, memory, pointer, fields.buffer)?
+      let address = mut cursor.compute(
+        ssa.Operation.Convert(conversion: meaning.Conversion.PointerToInteger, value: buffer),
+      )
+      if destination is Some(target) {
+        write_scalar(mut cursor, mut memory, mut values, checks, target, value: address)?
+      }
+    }
+    StorageSetCapacity => {
+      let capacity = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      reject_less(mut cursor, memory, checks, left: capacity, right: length, Failure.CapacityBelowLength)?
+      let old_capacity = storage.load_field(mut cursor, memory, word, fields.capacity)?
+      let buffer = storage.load_field(mut cursor, memory, pointer, fields.buffer)?
+      let resized = resize_buffer(
+        mut cursor,
+        mut memory,
+        buffer,
+        old_capacity,
+        capacity,
+        element,
+        storage.elements,
+        origin,
+      )?
+      storage.store_field(mut cursor, mut memory, fields.buffer, value: resized)?
+      storage.store_field(mut cursor, mut memory, fields.capacity, value: capacity)?
+    }
+    StorageLengthen => {
+      let amount = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      let capacity = storage.load_field(mut cursor, memory, word, fields.capacity)?
+      let room = subtract_words(mut cursor, left: capacity, right: length)
+      reject_less(mut cursor, memory, checks, left: room, right: amount, Failure.LengthAboveCapacity)?
+      let longer = add_words(mut cursor, left: length, right: amount)
+      storage.store_field(mut cursor, mut memory, fields.length, value: longer)?
+    }
+    StorageShorten => {
+      let shorter = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      reject_less(mut cursor, memory, checks, left: length, right: shorter, Failure.ShortenedPastLength)?
+      storage.store_field(mut cursor, mut memory, fields.length, value: shorter)?
+    }
+    StoragePush | StorageInsert => {
+      let is_insertion = plan.operation is StorageInsert
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      let capacity = storage.load_field(mut cursor, memory, word, fields.capacity)?
+      let index = if is_insertion {
+        evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      } else {
+        length
+      }
+      let operand = operands.last().ok_or(LoweringError.MismatchedOperands)?
+      let inserted = evaluate_operand(mut cursor, mut memory, values, checks, frame, operand)?
+      if !inserted.has_layout(element) {
+        return Err(LoweringError.Unhandled(Construct.WrapperConversion))
+      }
+      if is_insertion {
+        reject_less(mut cursor, memory, checks, left: length, right: index, Failure.IndexOutOfBounds)?
+        reject_not_less(mut cursor, memory, checks, left: length, right: capacity, Failure.NoRoomToInsert)?
+        let after = add_words(mut cursor, left: index, right: one)
+        let count = subtract_words(mut cursor, left: length, right: index)
+        storage.move_elements(mut cursor, mut memory, target_index: after, source_index: index, count, stride)?
+      } else {
+        reject_not_less(mut cursor, memory, checks, left: length, right: capacity, Failure.NoRoomToPush)?
+      }
+      let address = storage.element_address(mut cursor, memory, index, stride)?
+      store_source(mut cursor, mut memory, address, storage.elements, inserted)?
+      let longer = add_words(mut cursor, left: length, right: one)
+      storage.store_field(mut cursor, mut memory, fields.length, value: longer)?
+    }
+    StoragePop | StorageRemove => {
+      let is_removal = plan.operation is StorageRemove
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      let requested = if is_removal {
+        evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      } else {
+        zero
+      }
+      let failure = if is_removal { Failure.IndexOutOfBounds } else { Failure.PoppedFromEmpty }
+      reject_not_less(mut cursor, memory, checks, left: requested, right: length, failure)?
+      let shorter = subtract_words(mut cursor, left: length, right: one)
+      let index = if is_removal { requested } else { shorter }
+      let address = storage.element_address(mut cursor, memory, index, stride)?
+      let removed = load_source(mut cursor, memory, address, storage.elements, element)?
+      if destination is Some(target) {
+        write_path(mut cursor, mut memory, mut values, checks, target, removed)?
+      }
+      if is_removal {
+        let after = add_words(mut cursor, left: index, right: one)
+        let count = subtract_words(mut cursor, left: length, right: after)
+        storage.move_elements(mut cursor, mut memory, target_index: index, source_index: after, count, stride)?
+      }
+      storage.store_field(mut cursor, mut memory, fields.length, value: shorter)?
+    }
+    StorageSwap => {
+      let first = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let second = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 2)?
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      reject_not_less(mut cursor, memory, checks, left: first, right: length, Failure.IndexOutOfBounds)?
+      reject_not_less(mut cursor, memory, checks, left: second, right: length, Failure.IndexOutOfBounds)?
+      if stride > 0 {
+        let first_address = storage.element_address(mut cursor, memory, first, stride)?
+        let second_address = storage.element_address(mut cursor, memory, second, stride)?
+        let held = load_source(mut cursor, memory, first_address, storage.elements, element)?
+        let moved = load_source(mut cursor, memory, second_address, storage.elements, element)?
+        if held is Value(..) {
+          store_source(mut cursor, mut memory, first_address, storage.elements, moved)?
+          store_source(mut cursor, mut memory, second_address, storage.elements, held)?
+        } else {
+          let slot = scratch.get(0).copy().ok_or(LoweringError.MismatchedShape)?
+          let held_address = mut cursor.compute(ssa.Operation.SlotAddress(slot))
+          let held_object = exact_place(ssa.RegionRoot.SlotMemory(slot))
+          store_source(mut cursor, mut memory, held_address, held_object, held)?
+          store_source(mut cursor, mut memory, first_address, storage.elements, moved)?
+          let saved = Source.Stored(address: held_address, object: own held_object, layout: element.copy())
+          store_source(mut cursor, mut memory, second_address, storage.elements, saved)?
+        }
+      }
+    }
+    StorageRange => {
+      let start = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let stop = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 2)?
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      check_range(mut cursor, checks, memory.external()?, start, stop, length)
+      let count = subtract_words(mut cursor, left: stop, right: start)
+      let buffer = storage.load_field(mut cursor, memory, pointer, fields.buffer)?
+      let first = mut cursor.element_address(buffer, start, stride)
+      if destination is Some(target) {
+        let result = open_result(mut cursor, mut memory, values, checks, target)?
+        result.write_header(mut cursor, mut memory, buffer: first, length: count, capacity: count)?
+      }
+    }
+    StorageAs => {
+      if destination is Some(target) {
+        if target.layout.size != plan.storage.size {
+          return Err(LoweringError.MismatchedShape)
+        }
+        let copied = Source.Stored(
+          address: storage.address,
+          object: storage.object.copy(),
+          layout: target.layout.copy(),
+        )
+        write_path(mut cursor, mut memory, mut values, checks, target, copied)?
+      }
+    }
+    StorageAt => {
+      let index = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let length = storage.load_field(mut cursor, memory, word, fields.length)?
+      reject_not_less(mut cursor, memory, checks, left: index, right: length, Failure.IndexOutOfBounds)?
+      if destination is Some(target) {
+        let address = storage.element_address(mut cursor, memory, index, stride)?
+        let viewed = match classify_view(target.layout, element)? {
+          ByValue => load_source(mut cursor, memory, address, storage.elements, element)?
+          ByAddress => Source.Value(value: address, scalar: pointer)
+        }
+        write_path(mut cursor, mut memory, mut values, checks, target, viewed)?
+      }
+    }
+    _ => return Err(LoweringError.Unhandled(Construct.IntrinsicCall))
+  }
+  Ok(Unit)
+}
+
+fn Accesses.note_buffer_operation(
+  mut self,
+  frame: Frame,
+  plan: BufferPlan,
+  operands: List[mir.Operand],
+  destination: Option[PlacePath],
+) -> Result[Unit, LoweringError] {
+  if destination is Some(target) {
+    mut self.note_target(target)
+  }
+  for operand in operands {
+    note_read(mut self, frame, operand)?
+  }
+  if plan.operation is StorageWithCapacity | StorageSetCapacity {
+    mut self.written.insert(external_place.copy())
+  }
+  if !takes_storage(plan.operation) {
+    if destination is Some(target) {
+      mut self.note_changed(target.list_pointees()?)
+    }
+    return Ok(Unit)
+  }
+  let header = trace_storage(frame, plan, operands)?
+  mut self.note_path(header.path)
+  mut self.places.insert(header.elements.copy())
+  if changes_storage(plan.operation) {
+    mut self.written.insert(header.path.object.copy())
+    mut self.written.insert(header.elements.copy())
+  }
+  let held = list_pointees(plan.element, header.elements, offset: 0)?
+  match plan.operation {
+    StoragePush | StorageInsert => {
+      let operand = operands.last().ok_or(LoweringError.MismatchedOperands)?
+      match operand {
+        Use(place, ..) | Borrow(place, ..) => {
+          let inserted = frame.trace(place)?
+          if borrows_mutably(operand) {
+            return Err(LoweringError.Unhandled(Construct.WrapperConversion))
+          }
+          mut self.identify(held, inserted.list_pointees()?)
+        }
+        Immediate(..) => {}
+      }
+    }
+    StoragePop | StorageRemove => if destination is Some(target) {
+      mut self.identify(target.list_pointees()?, held)
+    }
+    StorageRange | StorageAs => if destination is Some(target) {
+      mut self.identify(target.list_pointees()?, header.path.list_pointees()?)
+    }
+    StorageAt => if destination is Some(target) {
+      match classify_view(target.layout, plan.element)? {
+        ByValue => mut self.identify(target.list_pointees()?, held)
+        ByAddress => {
+          for place in target.list_pointees()? {
+            mut self.effects.insert(place.copy())
+            mut self.ambiguities.push(regions.Ambiguity(first: place.copy(), second: reachable_from(header.elements)))
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  Ok(Unit)
+}
