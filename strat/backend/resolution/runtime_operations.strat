@@ -1,0 +1,480 @@
+use backend.body
+use backend.expansion
+use backend.foreign
+use backend.instances
+use backend.meaning
+use backend.representation
+use backend.routines
+use backend.runtime
+use backend.scalar
+use backend.structural
+use backend.symbol
+use core.identity
+use core.types
+use mir.mir
+use standard_library.intrinsic
+use standard_library.libc
+use support.language
+use support.path
+
+let seed_part_count: UInt64 = 3
+
+fn identify_callback(callback: foreign.Callback) -> instances.Instance.Callback {
+  let modules = callback.module_name.split(".").map(fn(part) { part.copy() })
+  let item = path.make_standard_path(own modules, name: callback.name.copy())
+  instances.Instance.Callback(identity.make_definition_id(item))
+}
+
+fn symbol_of_callback(callback: foreign.Callback) -> symbol.Symbol {
+  instances.symbol_of(identify_callback(callback))
+}
+
+fn supply_operand(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operand: mir.Operand,
+) -> Result[expansion.Supplied, ResolutionError] {
+  if operand is Use(place, ..) | Borrow(place, ..) {
+    let located = locate(mut typing, scope, mut output, place)?
+    let supplied = located.adapt(mut typing, strip_borrows(located.type))?
+    if supplied.type is Buffer(_) {
+      return Ok(expansion.Supplied.Elements(as_buffer(supplied.place, lay_out_scalar(byte))?))
+    }
+    if types.is_mut(mir.extract_operand_type(operand)) || operand is Borrow(mode: Mut, ..) {
+      return Ok(expansion.Supplied.Output(supplied.place.copy()))
+    }
+  }
+  let read = read_scalar(mut typing, scope, mut output, operand)?
+  let signedness = match read.kind {
+    Integer(signedness, ..) => signedness
+    Float(_) | Truth | CodePoint => scalar.Signedness.Unsigned
+  }
+  Ok(expansion.Supplied.Scalar(operand: read.value.copy(), type: read.kind.scalar(), signedness))
+}
+
+fn supply_operands(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operands: List[mir.Operand],
+) -> Result[List[expansion.Supplied], ResolutionError] {
+  var supplied: List[expansion.Supplied] = []
+  for operand in operands {
+    mut supplied.push(supply_operand(mut typing, scope, mut output, operand)?)
+  }
+  Ok(own supplied)
+}
+
+fn describe_destination(destination: Option[Located]) -> Result[expansion.Destination, ResolutionError] {
+  match destination {
+    None => Ok(expansion.Destination.Discarded)
+    Some(target) if target.place.layout.size == 0 => Ok(expansion.Destination.Discarded)
+    Some(target) if representation.find_buffer_fields(target.place.layout) is Some(_) =>
+      Ok(expansion.Destination.Elements(as_buffer(target.place, lay_out_scalar(byte))?))
+    Some(target) => Ok(expansion.Destination.Scalar(target.place.copy()))
+  }
+}
+
+fn accept_expansion(outcome: own Result[Unit, expansion.ExpansionError]) -> Result[Unit, ResolutionError] {
+  match own outcome {
+    Ok(_) => Ok(Unit)
+    Err(error) => Err(ResolutionError.Unexpanded(own error))
+  }
+}
+
+fn reference_callbacks(output: mut Output, operation: foreign.Operation, binding: Option[libc.Binding]) {
+  match operation {
+    Call(arguments, ..) => for argument in arguments {
+      match argument {
+        CallbackAddress(callback) => {
+          let _ = mut output.name(identify_callback(callback))
+        }
+        TableAddress(_) => if binding is Some(bound) {
+          let _ = mut output.name(instances.Instance.MethodTable(bound))
+        }
+        _ => {}
+      }
+    }
+    CallbackAddress(callback) => {
+      let _ = mut output.name(identify_callback(callback))
+    }
+    _ => {}
+  }
+}
+
+fn call_foreign(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operation: foreign.Operation,
+  binding: Option[libc.Binding],
+  operands: List[mir.Operand],
+  destination: Option[Located],
+) -> Result[Unit, ResolutionError] {
+  reference_callbacks(mut output, operation, binding)
+  let supplied = supply_operands(mut typing, scope, mut output, operands)?
+  let table: Option[symbol.Symbol] = match binding {
+    Some(bound) => Some(instances.symbol_of(instances.Instance.MethodTable(bound)))
+    None => None
+  }
+  let site = output.site()
+  accept_expansion(
+    expansion.expand_operation(
+      mut output.builder,
+      operation,
+      supplied,
+      symbol_of_callback,
+      table,
+      describe_destination(destination)?,
+      site,
+    ),
+  )
+}
+
+fn call_routine(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  routine: routines.Routine.ResumeCoroutine | routines.Routine.SuspendCoroutine | routines.Routine.ResumeTask | routines.Routine.SwitchTask,
+  operands: List[mir.Operand],
+  destination: Option[Located],
+) -> Result[Unit, ResolutionError] {
+  var arguments: List[body.Operand] = []
+  for operand in operands {
+    mut arguments.push(read_scalar(mut typing, scope, mut output, operand)?.value.copy())
+  }
+  let target: Option[body.Place] = match destination {
+    Some(located) if located.place.layout.size > 0 => Some(located.place.copy())
+    _ => None
+  }
+  let site = output.site()
+  expansion.call_routine(mut output.builder, routine, arguments, target, site)
+  Ok(Unit)
+}
+
+fn static_place(object: runtime.StaticObject, steps: List[body.Step], type: scalar.Scalar) -> body.Place {
+  let exposed = body.Place(
+    root: body.Root.Static(runtime.static_symbol(object)),
+    steps: [],
+    layout: lay_out_scalar(type),
+  )
+  extend_place(exposed, steps, lay_out_scalar(type))
+}
+
+fn hold_external(output: mut Output, place: body.Place) -> body.Place {
+  let to_integer = meaning.Conversion.PointerToInteger
+  let start = mut output.convert(to_integer, body.Operand.AddressOf(place.copy()))
+  body.Place(root: body.Root.Raw(own start), steps: [], layout: place.layout.copy())
+}
+
+fn read_static(
+  output: mut Output,
+  destination: Option[Located],
+  object: runtime.StaticObject,
+  steps: List[body.Step],
+) {
+  let variable = hold_external(mut output, static_place(object, steps, word))
+  write_result(mut output, destination, body.Value.Use(body.Operand.Read(own variable)))
+}
+
+fn find_type_argument(
+  typing: mut representation.Types,
+  scope: Scope,
+  type_arguments: List[types.Type],
+  position: UInt64,
+) -> Result[instances.Type, ResolutionError] {
+  scope.instantiate(mut typing, type_arguments.get(position).ok_or(ResolutionError.MismatchedOperands)?)
+}
+
+fn share_value(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  type_arguments: List[types.Type],
+  operands: List[mir.Operand],
+  target: Located,
+) -> Result[Unit, ResolutionError] {
+  let type = find_type_argument(mut typing, scope, type_arguments, position: 0)?
+  let contents = accept_type(mut typing.lay_out(type))?
+  let value = read_operand(mut typing, scope, mut output, find_operand(operands, position: 0)?, type)?
+  let site = output.site()
+  expansion.share(mut output.builder, value, contents, target.place, site)
+  Ok(Unit)
+}
+
+fn locate_shared(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operands: List[mir.Operand],
+) -> Result[body.Operand, ResolutionError] {
+  let located = locate_operand(mut typing, scope, mut output, find_operand(operands, position: 0)?)?
+  let shared = located.adapt(mut typing, strip_borrows(located.type))?
+  if shared.place.layout.form is Scalar(Pointer) {
+    Ok(body.Operand.Read(shared.place.copy()))
+  } else {
+    Err(ResolutionError.MismatchedType)
+  }
+}
+
+fn open_work(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operands: List[mir.Operand],
+  position: UInt64,
+) -> Result[expansion.Function, ResolutionError] {
+  let function = open_function(mut typing, scope, mut output, find_operand(operands, position)?)?
+  Ok(expansion.Function(code: function.code.copy(), environment: function.environment.copy()))
+}
+
+fn update_shared(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  type_arguments: List[types.Type],
+  operands: List[mir.Operand],
+  destination: Option[Located],
+) -> Result[Unit, ResolutionError] {
+  let shared = locate_shared(mut typing, scope, mut output, operands)?
+  let input = instances.Parameter(
+    mode: language.Mode.Own,
+    type: find_type_argument(mut typing, scope, type_arguments, position: 1)?,
+  )
+  let argument = pass_operand(mut typing, scope, mut output, find_operand(operands, position: 1)?, input)?
+  let change = open_work(mut typing, scope, mut output, operands, position: 2)?
+  let produced = find_type_argument(mut typing, scope, type_arguments, position: 2)?
+  let target: Option[body.Place] = match destination {
+    Some(located) => Some(located.place.copy())
+    None => {
+      let value = accept_type(mut typing.lay_out(produced))?
+      if value.size > 0 { Some(mut output.add_local(value)) } else { None }
+    }
+  }
+  let site = output.site()
+  expansion.update_shared(mut output.builder, shared, input: [own argument], change, target, site)
+  Ok(Unit)
+}
+
+fn resolve_runtime(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operation: intrinsic.Runtime,
+  type_arguments: List[types.Type],
+  operands: List[mir.Operand],
+  destination: Option[Located],
+) -> Result[Unit, ResolutionError] {
+  match operation {
+    HandleFrom | HandleDescriptor | HandleRelease => {
+      let read = read_scalar(mut typing, scope, mut output, find_operand(operands, position: 0)?)?
+      write_result(mut output, destination, body.Value.Use(read.value.copy()))
+      Ok(Unit)
+    }
+    SharedKey => {
+      let shared = locate_shared(mut typing, scope, mut output, operands)?
+      let to_integer = meaning.Conversion.PointerToInteger
+      write_result(mut output, destination, body.Value.Convert(conversion: to_integer, operand: own shared))
+      Ok(Unit)
+    }
+    LiveBlocks => {
+      read_static(mut output, destination, runtime.StaticObject.LiveBlocks, steps: [])
+      Ok(Unit)
+    }
+    SeedPart => {
+      let part = read_word(mut typing, scope, mut output, operands, position: 0)?
+      let remainder = meaning.IntegerBinary.Remainder(scalar.Signedness.Unsigned)
+      let index = mut output.integer_binary(
+        remainder,
+        scalar.Width.Bits64,
+        left: part,
+        right: word_constant(seed_part_count),
+      )
+      let steps = [body.Step.Element(index: own index, stride: representation.word_bytes)]
+      read_static(mut output, destination, runtime.StaticObject.SeedParts, steps)
+      Ok(Unit)
+    }
+    ReportTestsTo => {
+      let descriptor = read_scalar(mut typing, scope, mut output, find_operand(operands, position: 0)?)?
+      let int = scalar.Scalar.Integer(scalar.Width.Bits32)
+      let object = runtime.StaticObject.ReportDescriptor
+      let variable = hold_external(mut output, static_place(object, steps: [], int))
+      mut output.assign(variable, body.Value.Use(descriptor.value.copy()))
+      Ok(Unit)
+    }
+    CoroutineResume => call_routine(
+      mut typing,
+      scope,
+      mut output,
+      routines.Routine.ResumeCoroutine,
+      operands,
+      destination,
+    )
+    CoroutineSuspend => call_routine(
+      mut typing,
+      scope,
+      mut output,
+      routines.Routine.SuspendCoroutine,
+      operands,
+      destination,
+    )
+    SharedNew => {
+      let Some(target) = destination else {
+        return Err(ResolutionError.MismatchedType)
+      }
+      share_value(mut typing, scope, mut output, type_arguments, operands, target)
+    }
+    SharedUpdate => update_shared(mut typing, scope, mut output, type_arguments, operands, destination)
+    CoroutineStart => {
+      let work = open_work(mut typing, scope, mut output, operands, position: 0)?
+      let item = read_word(mut typing, scope, mut output, operands, position: 1)?
+      let word_type = instances.Type.Primitive(language.Primitive.UInt64)
+      let target = make_target(mut typing, mut output, destination, word_type)?
+      let site = output.site()
+      expansion.start_coroutine(mut output.builder, work, item, target, site)
+      Ok(Unit)
+    }
+    TasksSpawn => {
+      let group = read_word(mut typing, scope, mut output, operands, position: 0)?
+      let work = open_work(mut typing, scope, mut output, operands, position: 1)?
+      let item = read_word(mut typing, scope, mut output, operands, position: 2)?
+      let word_type = instances.Type.Primitive(language.Primitive.UInt64)
+      let target = make_target(mut typing, mut output, destination, word_type)?
+      let site = output.site()
+      expansion.start_task(mut output.builder, group, work, item, target, site)
+      Ok(Unit)
+    }
+    ExchangeStorage => {
+      let (_, buffer) = open_storage(mut typing, scope, mut output, operands, position: 0)?
+      let slot = read_word(mut typing, scope, mut output, operands, position: 1)?
+      expansion.exchange(mut output.builder, buffer, slot)
+      Ok(Unit)
+    }
+    EnvironmentEntry => {
+      let requested = read_word(mut typing, scope, mut output, operands, position: 0)?
+      let supplied = supply_operand(mut typing, scope, mut output, find_operand(operands, position: 1)?)?
+      let Output(place: presence) = supplied else {
+        return Err(ResolutionError.MismatchedOperands)
+      }
+      let variable = body.Place(
+        root: body.Root.Imported(foreign.environment_variable()),
+        steps: [],
+        layout: lay_out_scalar(pointer),
+      )
+      let entries = mut output.hold(pointer, body.Value.Use(body.Operand.Read(own variable)))
+      let site = output.site()
+      accept_expansion(
+        expansion.find_environment_entry(
+          mut output.builder,
+          entries,
+          requested,
+          presence,
+          describe_destination(destination)?,
+          site,
+        ),
+      )
+    }
+    SystemIsOs(os) => {
+      let holds = constant(meaning.truth, bits: if scope.system.os == os { 1 } else { 0 })
+      write_result(mut output, destination, body.Value.Use(own holds))
+      Ok(Unit)
+    }
+    SystemIsArchitecture(architecture) => {
+      let holds = constant(meaning.truth, bits: if scope.system.architecture == architecture { 1 } else { 0 })
+      write_result(mut output, destination, body.Value.Use(own holds))
+      Ok(Unit)
+    }
+    LibcNumber(number) => {
+      let bits = libc.evaluate_number(scope.system, number).to_unsigned_bits()
+      if destination is Some(target) {
+        let kind = kind_of(target.type)?
+        let truncated = meaning.truncate(require_integer(kind)?.width, bits)
+        mut output.assign(target.place, body.Value.Use(constant(kind.scalar(), bits: truncated)))
+      }
+      Ok(Unit)
+    }
+    Libc(function) => match foreign.describe_function(function, scope.system) {
+      Operation(described) =>
+        call_foreign(mut typing, scope, mut output, described, binding: None, operands, destination)
+      RuntimeRoutine if function is ResumeTask =>
+        call_routine(mut typing, scope, mut output, routines.Routine.ResumeTask, operands, destination)
+      _ => Err(ResolutionError.Unhandled(Construct.IntrinsicCall))
+    }
+    Native(binding) => match foreign.describe_binding(binding, scope.system) {
+      Operation(described) =>
+        call_foreign(mut typing, scope, mut output, described, binding: Some(binding), operands, destination)
+      RuntimeVariable(..) => {
+        let Runtime(variable) = binding else {
+          return Err(ResolutionError.UnknownCallee)
+        }
+        let object = runtime.find_variable(variable).ok_or(ResolutionError.UnknownCallee)?
+        let start = body.Operand.AddressOf(static_place(object, steps: [], word))
+        let to_integer = meaning.Conversion.PointerToInteger
+        write_result(mut output, destination, body.Value.Convert(conversion: to_integer, operand: own start))
+        Ok(Unit)
+      }
+      RuntimeRoutine if binding is Runtime(SwitchTask) =>
+        call_routine(mut typing, scope, mut output, routines.Routine.SwitchTask, operands, destination)
+      _ => Err(ResolutionError.Unhandled(Construct.IntrinsicCall))
+    }
+    Crash | RunTest | TestGroup | RunTestGroup => Err(ResolutionError.Unhandled(Construct.IntrinsicCall))
+  }
+}
+
+fn collect_array(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  type_arguments: List[types.Type],
+  operands: List[mir.Operand],
+  target: Located,
+) -> Result[Unit, ResolutionError] {
+  let array = find_type_argument(mut typing, scope, type_arguments, position: 0)?
+  let Array(element, count) = array else {
+    return Err(ResolutionError.MismatchedType)
+  }
+  let value = read_operand(mut typing, scope, mut output, find_operand(operands, position: 0)?, array)?
+  let contents = accept_type(mut typing.lay_out(array))?
+  let buffer = as_buffer(target.place, accept_type(mut typing.lay_out(element))?)?
+  let site = output.site()
+  expansion.collect_array(mut output.builder, buffer, array: value, array_layout: contents, count, site)
+  Ok(Unit)
+}
+
+fn fill_array(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  type_arguments: List[types.Type],
+  operands: List[mir.Operand],
+  target: Located,
+) -> Result[Unit, ResolutionError] {
+  let Array(element, count) = find_type_argument(mut typing, scope, type_arguments, position: 0)? else {
+    return Err(ResolutionError.MismatchedType)
+  }
+  let filled = accept_type(mut typing.describe(element))?
+  if filled.layout.size == 0 || count == 0 {
+    return Ok(Unit)
+  }
+  let parameter = instances.Parameter(mode: language.Mode.Read, type: element.copy())
+  let argument = pass_operand(mut typing, scope, mut output, find_operand(operands, position: 0)?, parameter)?
+  let source = if filled.needs_drop {
+    let copy = structural.Operation.Copy
+    let callee = mut output.name(instances.Instance.Structural(operation: copy, subject: element.copy()))
+    expansion.ElementSource.Produced(
+      body.Call(
+        callee: body.Callee.Direct(callee),
+        arguments: [own argument],
+        borrowed: [],
+        retained: [],
+        reaches_external: true,
+      ),
+    )
+  } else {
+    expansion.ElementSource.Value(argument.value.copy())
+  }
+  let site = output.site()
+  expansion.fill_array(mut output.builder, target.place, filled.layout, count, source, site)
+  Ok(Unit)
+}
