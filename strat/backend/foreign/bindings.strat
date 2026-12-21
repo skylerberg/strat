@@ -57,6 +57,7 @@ public type Operation =
   | Load(location: Location, scalar: scalar.Scalar, conversion: Conversion)
   | Store(location: Location, scalar: scalar.Scalar, conversion: Conversion)
   | FieldAddress(offset: UInt64)
+  | CallbackAddress(callback: Callback)
   | Constant(value: Int64, scalar: scalar.Scalar)
   | AtomicLoad
   | AtomicExchange
@@ -66,9 +67,12 @@ public type Description =
   | Operation(operation: Operation)
   | RuntimeVariable(size: UInt64, alignment: UInt64, first_word: Int64)
   | RuntimeRoutine
+  | RoutineAddress
   | Unavailable
 
 let poller_events_size: UInt64 = 2048
+let signals_mask_size: UInt64 = 128
+let wait_slot_count: UInt64 = 1024
 let constraints_offset: UInt64 = 8
 let constraint_stride: UInt64 = 12
 let constraint_usages_offset: UInt64 = 32
@@ -167,11 +171,12 @@ fn make_module_table() -> Table {
   )
 }
 
+fn scheduler_callback(name: String) -> Callback {
+  Callback(module_name: "system.tasks", name: name.copy(), parameters: [], output: None)
+}
+
 fn hook(offset: UInt64, name: String) -> TableEntry {
-  TableEntry.Code(
-    offset,
-    callback: Callback(module_name: "system.tasks", name: name.copy(), parameters: [], output: None),
-  )
+  TableEntry.Code(offset, callback: scheduler_callback(name))
 }
 
 fn make_hook_table() -> Table {
@@ -180,7 +185,7 @@ fn make_hook_table() -> Table {
     alignment: 8,
     entries: [
       hook(offset: 0, "finish_task"),
-      hook(offset: 8, "start_pool"),
+      hook(offset: 8, "worker"),
       hook(offset: 16, "blocking_begin"),
       hook(offset: 24, "blocking_end"),
       hook(offset: 32, "monitor"),
@@ -334,11 +339,7 @@ fn describe_sqlite_call(call: libc.SqliteCall) -> Operation {
     )
     AllocateTable => allocate_zeroed(24)
     AllocateCursor => allocate_zeroed(40)
-    Release => make_call(
-      function: make_import("free", parameters: [pointer], output: None),
-      arguments: [Argument.Parameter(0)],
-      output: CallOutput.Returned,
-    )
+    Release => release_allocation()
     FirstValue => load_field(0, address)
     PublishTable | PublishCursor => store_field(0, address)
     PublishRowid => store_field(0, bits64)
@@ -362,6 +363,14 @@ fn describe_sqlite_call(call: libc.SqliteCall) -> Operation {
     IndexConstraintEq => Operation.Constant(value: 2, scalar: bits32)
     Nomem => Operation.Constant(value: 7, scalar: bits32)
   }
+}
+
+fn release_allocation() -> Operation {
+  make_call(
+    function: make_import("free", parameters: [pointer], output: None),
+    arguments: [Argument.Parameter(0)],
+    output: CallOutput.Returned,
+  )
 }
 
 fn allocate_zeroed(size: Int64) -> Operation {
@@ -423,27 +432,43 @@ fn describe_runtime_binding(binding: libc.RuntimeBinding, system: libc.System) -
     PthreadMutexUnlock => Description.Operation(call_synchronization("pthread_mutex_unlock", arity: 1, system))
     PthreadCondWait => Description.Operation(call_synchronization("pthread_cond_wait", arity: 2, system))
     PthreadCondSignal => Description.Operation(call_synchronization("pthread_cond_signal", arity: 1, system))
-    InstallHooks
-    | WorkerLimit
-    | StartWorker
-    | ThreadCaller
-    | StartPoller
-    | NewGroup
-    | WaitSlot
-    | InstallSignal
-    | EnsurePool
-    | EnsureMonitor
-    | MonitorSleep
-    | EnsureSignals
-    | NotifySignals
-    | Interrupt
-    | FreeGroup
-    | SwitchTask
-    | UnblockSignals => Description.RuntimeRoutine
-    PoolLock | MonitorLock | InterrupterLock | PollerLock | TimerLock | SignalsLock => own lock
+    PthreadMutexInit => Description.Operation(
+      make_call(
+        function: make_import("pthread_mutex_init", parameters: [pointer, pointer], output: Some(bits32)),
+        arguments: [Argument.Parameter(0), Argument.Constant(0)],
+        output: CallOutput.Returned,
+      ),
+    )
+    PthreadMutexDestroy => Description.Operation(call_synchronization("pthread_mutex_destroy", arity: 1, system))
+    PthreadCreate => Description.Operation(
+      make_call(
+        function: select_version(
+          make_import("pthread_create", parameters: [pointer, pointer, pointer, pointer], output: Some(bits32)),
+          system,
+        ),
+        arguments: [Argument.Parameter(0), Argument.Constant(0), Argument.Parameter(1), Argument.Parameter(2)],
+        output: CallOutput.Returned,
+      ),
+    )
+    Calloc => Description.Operation(
+      make_call(
+        function: make_import("calloc", parameters: [unsigned64, unsigned64], output: Some(address)),
+        arguments: [Argument.Parameter(0), Argument.Parameter(1)],
+        output: CallOutput.Returned,
+      ),
+    )
+    Free => Description.Operation(release_allocation())
+    InstallHooks | ThreadCaller | SwitchTask => Description.RuntimeRoutine
+    ThreadEntry | InterruptHandler | SignalsHandler => Description.RoutineAddress
+    WorkerCode => Description.Operation(Operation.CallbackAddress(scheduler_callback("worker")))
+    MonitorCode => Description.Operation(Operation.CallbackAddress(scheduler_callback("monitor")))
+    PollerCode => Description.Operation(Operation.CallbackAddress(scheduler_callback("poller")))
+    PoolLock | MonitorLock | InterrupterLock | PollerLock | TimerLock | SignalsLock | ThreadLock => own lock
     PoolWake | MonitorWake => own condition
     PoolWorkers | Threads | Active | MonitorAsleep | Tick => count_variable(1)
     PollerEvents => Description.RuntimeVariable(size: poller_events_size, alignment: 8, first_word: 0)
+    SignalsMask => Description.RuntimeVariable(size: signals_mask_size, alignment: 8, first_word: 0)
+    WaitSlots => Description.RuntimeVariable(size: wait_slot_count * (32 + mutex), alignment: 8, first_word: 0)
     LoadByte => Description.Operation(load_field(0, bits8))
     FreeAddresses => Description.Operation(
       make_call(
@@ -452,7 +477,14 @@ fn describe_runtime_binding(binding: libc.RuntimeBinding, system: libc.System) -
         output: CallOutput.Returned,
       ),
     )
-    PollerStarted
+    Testing
+    | CreatedThread
+    | PoolStarted
+    | MonitorStarted
+    | SignalsStarted
+    | SignalsReader
+    | SignalsWriter
+    | PollerStarted
     | PollerDescriptor
     | TimerDescriptor
     | Blocked
@@ -469,6 +501,7 @@ fn describe_runtime_binding(binding: libc.RuntimeBinding, system: libc.System) -
     TaskNext => Description.Operation(Operation.FieldAddress(48))
     TaskCancellable => Description.Operation(Operation.FieldAddress(56))
     TaskSibling => Description.Operation(Operation.FieldAddress(64))
+    TaskThread => Description.Operation(Operation.FieldAddress(72))
     TaskBlocking => Description.Operation(Operation.FieldAddress(80))
     TaskTimerPosition => Description.Operation(Operation.FieldAddress(88))
     TaskState => Description.Operation(Operation.FieldAddress(96))
@@ -479,11 +512,15 @@ fn describe_runtime_binding(binding: libc.RuntimeBinding, system: libc.System) -
     GroupNext => Description.Operation(Operation.FieldAddress(40 + mutex))
     GroupJoiner => Description.Operation(Operation.FieldAddress(48 + mutex))
     GroupInterrupted => Description.Operation(Operation.FieldAddress(56 + mutex))
+    GroupStopped => Description.Operation(Operation.FieldAddress(64 + mutex))
+    GroupSize => Description.Operation(Operation.Constant(value: Int64.from_integer(72 + mutex), scalar: bits64))
     CallerSince => Description.Operation(Operation.FieldAddress(0))
     CallerNext => Description.Operation(Operation.FieldAddress(8))
+    CallerListed => Description.Operation(Operation.FieldAddress(16))
     WaitSlotLock => Description.Operation(Operation.FieldAddress(0))
     WaitSlotWakes => Description.Operation(Operation.FieldAddress(mutex))
     WaitSlotParked => Description.Operation(Operation.FieldAddress(8 + mutex))
+    WaitSlotSize => Description.Operation(Operation.Constant(value: Int64.from_integer(32 + mutex), scalar: bits64))
   }
 }
 
