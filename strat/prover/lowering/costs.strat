@@ -349,73 +349,6 @@ fn lookup_contract(
   model.core_definitions.find_function_contract(definition)
 }
 
-fn measure_structural_body_allocations(
-  model: ProgramModel,
-  scope: TypeScope,
-  parameters: List[core.Parameter],
-  body: core.Block,
-) -> Option[UInt64]
-  uses Panic, RunForever
-{
-  if block_may_return(body)
-    || model.recursion.cyclic_groups.contains(scope.source)
-  {
-    return None
-  }
-  var scratch_symbols = SymbolTable.create()
-  var scratch_path = Path.create(Store.empty(), tracks_costs: true)
-  var scratch_lexical = LexicalScope.empty()
-  for parameter in parameters {
-    let param_type = types.substitute_erased(scope.substitution, parameter.type)
-    let param_term = mut scratch_path.arrive(mut scratch_symbols, label: "cost.param", value_type: param_type)
-    mut scratch_path.bind_local(parameter.local, value_type: param_type, term: param_term)
-  }
-  let entry_val = match scratch_path.view_store() {
-    Some(store) => store.valuation.copy()
-    None => return None
-  }
-  let body_home = if model.core_definitions.find_declaration(scope.source) is Some(_) {
-    scope.source
-  } else {
-    scope.home
-  }
-  let body_scope = TypeScope(
-    home: body_home,
-    source: scope.source,
-    substitution: scope.substitution.copy(),
-    bounds: scope.bounds.copy(),
-  )
-  let scratch_spec = BodySpec.create(
-    scope: body_scope,
-    entry: entry_val,
-    ghosts: empty_ghost_scope(),
-    returns: no_return,
-    recursion: RecursionSpec.without_sizes(home: body_home),
-    tables: BodyTables(callbacks: [:], effects: no_effects, disjoint_pairs: []),
-    ghost_program: no_ghost_program,
-  )
-  let _ = verify_block(
-    mut scratch_symbols,
-    mut scratch_path,
-    mut scratch_lexical,
-    model,
-    allowed: AllowedCapabilities.none(),
-    body_spec: scratch_spec,
-    active_loop: None,
-    block: body,
-    borrows: [],
-  )
-  let upper = match scratch_path.view_store() {
-    Some(store) => store.ledger.read_upper(core.Resource.Metric(metric: language.Metric.Allocations))?
-    None => return None
-  }
-  let normalized = logic.normalize_linear(mut scratch_symbols.arena, upper)
-  match scratch_symbols.arena.read_term(normalized).copy() {
-    Integer(count) => count.to_uint64()
-    _ => None
-  }
-}
-
 fn resolve_static_or_bound_method_cost(
   symbols: mut SymbolTable,
   model: ProgramModel,
@@ -436,8 +369,7 @@ fn resolve_static_or_bound_method_cost(
   ) is Some((bound_term, _)) {
     return Some(bound_term)
   }
-  let receiver = types.substitute(scope.substitution, self_type)
-  if callee is Operation(operation) && !(types.find_head(operations.structural_subject(receiver)) is Some(owner) && model.implementations.find_implementation(owner, operation) is Some(_)) {
+  if callee is Operation(_) {
     return Some(
       method_cost_term(
         mut symbols, model, scope, metric,
@@ -516,7 +448,7 @@ fn find_static_method_bound(
     return Some((metric_least_cost(metric), true))
   }
   if metric is Time && callee is Operation(operation) && operation is Structural(_)
-    && model.implementations.has_structural_shape(model.core_definitions, self_type, operation.bound())
+    && operations.has_structural_shape(model.core_definitions, self_type, operation.bound())
     && !size_change.holds_itself(model.core_definitions, self_type)
   {
     let bound = operation.bound()
@@ -542,9 +474,7 @@ fn find_static_method_bound(
     Scalar(_) => return Some((metric_least_cost(metric), true))
     Copy => return None
     Function(definition: function) => function
-    Operation(operation) => {
-      model.implementations.find_implementation(types.find_head(operations.structural_subject(receiver))?, operation)?
-    }
+    Operation(_) => return None
   }
   let parameters = model.core_definitions.read_signature(selected_method).method_parameters()
   let method_scope = TypeScope(
@@ -569,16 +499,6 @@ fn find_static_method_bound(
             AtMost(_) | Exactly(_) => Some((logic.at_least_zero(mut symbols.arena, folded), false))
           }
         }
-      }
-    }
-  }
-  if metric is Allocations
-    && callee is Operation(Structural(Equal | Hash | Ordered))
-    && !model.recursion.cyclic_groups.contains(selected_method)
-  {
-    if model.core_definitions.find_body_part(selected_method) is Some(Function(parameters, body, ..)) {
-      if measure_structural_body_allocations(model, scope: method_scope, parameters: parameters, body: body) is Some(count) {
-        return Some((mut symbols.arena.integer(math.BigInteger.from_integer(count)), false))
       }
     }
   }
@@ -610,9 +530,12 @@ fn method_cost_term(
     return static_bound
   }
   let self_type_id = mut symbols.arena.intern_type(erased_self)
-  let symbol = mut symbols.arena.intern_symbol(
-    logic.SymbolNode.MethodCost(metric, method: callee.definition(), self_type: self_type_id),
-  )
+  let symbol = mut symbols.arena.intern_symbol(match callee {
+    Function(definition) => logic.SymbolNode.MethodCost(metric, method: definition, self_type: self_type_id)
+    Operation(operation) => logic.SymbolNode.OperationCost(metric, operation, subject: self_type_id)
+    Copy => logic.SymbolNode.CopyCost(metric, subject: self_type_id)
+    Scalar(_) => return least
+  })
   let cost_term = mut symbols.arena.symbol_term(symbol)
   var assumptions: List[logic.Term] = [logic.less_equal(mut symbols.arena, left: least, right: cost_term)]
   if static_bound_opt is Some((static_bound, _)) {
@@ -1297,40 +1220,7 @@ fn charge_direct_call(
             is_recursive: is_recursive,
           )
           None => {
-            var handled_structural_allocations = false
-            if metric is Allocations && !is_recursive
-              && operations.is_structural_method(model.core_definitions, resolved.contracts.callee)
-            {
-              if model.core_definitions.find_body_part(resolved.contracts.callee) is Some(Function(parameters, body, ..)) {
-                let callee_scope = TypeScope(
-                  home: scope.home,
-                  source: resolved.contracts.callee,
-                  substitution: resolved.contracts.substitution.copy(),
-                  bounds: type_properties.effective_bounds(model.core_definitions, resolved.contracts.callee),
-                )
-                if measure_structural_body_allocations(model, scope: callee_scope, parameters: parameters, body: body) is Some(alloc_count) {
-                  let count_term = mut symbols.arena.integer(math.BigInteger.from_integer(alloc_count))
-                  charge_bounded_resource(mut symbols, mut path, resource: metric_resource, upper_bound: count_term)
-                  handled_structural_allocations = true
-                }
-              }
-            }
-            if !handled_structural_allocations {
-              match resolved.receiver {
-                Some((operation, subject)) => {
-                  let cost_term = method_cost_term(
-                    mut symbols, model, scope, metric,
-                    callee: core.StaticCallee.Operation(operation), self_type: subject,
-                  )
-                  match metric {
-                    Time => charge_resource(mut symbols, mut path, resource: metric_resource, amount: Some(cost_term))
-                    Allocations | AllocatedBytes =>
-                      charge_bounded_resource(mut symbols, mut path, resource: metric_resource, upper_bound: cost_term)
-                  }
-                }
-                None => charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
-              }
-            }
+            charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
           }
         }
       }
@@ -1796,7 +1686,7 @@ fn block_has_recursive_call(
 {
   for site in call_edges.list_block_edge_sites(block, reach: core_walk.Reach.Run) {
     if site is CallSite(callee, form: Explicit(..), ..)
-      && resolve_call(model.core_definitions, model.implementations, scope, callee) is Some(resolved)
+      && resolve_call(model.core_definitions, scope, callee) is Some(resolved)
       && model.recursion.cyclic_groups.same_component(scope.home, resolved.contracts.callee)
     {
       return true
@@ -2632,7 +2522,6 @@ fn denote_seed_total_term(
       seed_total_id, types.Substitution.default(),
     ),
     uses: types.no_capabilities(),
-    receiver: None,
   )
   let total_symbol = resolve_pure_call_symbol(
     mut symbols, model, scope, resolved: resolved_seed_total,

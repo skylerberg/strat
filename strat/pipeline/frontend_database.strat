@@ -72,7 +72,6 @@ type DatabaseStagesOutcome =
     grants: checking.Grants,
     definitions: program.Program.Typed,
     type_facts: type_properties.Facts,
-    implementations: operations.Index,
     inferences: infer.InferenceTable,
     inputs: List[SignatureInputs],
   )
@@ -281,11 +280,12 @@ fn list_unchanged_files(
 }
 
 fn hash_definition(
+  relationship: core.Relationship,
   definition: syntax.Node[syntax.Definition],
   text: List[UInt8],
   imports: List[names.ImportEntry],
 ) -> List[UInt8] {
-  if imports.is_empty() {
+  if imports.is_empty() && relationship is Standalone {
     return workspace.sha256_bytes(text)
   }
   var names: Set[String] = []
@@ -300,12 +300,13 @@ fn hash_definition(
       mut bindings.push((entry.alias.copy(), entry.module_path.copy()))
     }
   }
-  if bindings.is_empty() {
+  if bindings.is_empty() && relationship is Standalone {
     return workspace.sha256_bytes(text)
   }
   mut bindings.sort_unique()
   var encoder = binary.Encoder.new()
   workspace.write_length_prefixed_bytes(mut encoder, text)
+  relationship.encode_binary(mut encoder)
   for binding in bindings {
     let alias, module_path = binding
     alias.encode_binary(mut encoder)
@@ -335,7 +336,7 @@ fn build_package_file_inputs(
       let declaration = declarations.read_declaration(item.declaration.id)
       let definition_id = declaration.id
       let definition = file_table.read_definition(definition_id)
-      let text_hash = hash_definition(definition, source_bytes[item.location.span.start..item.location.span.stop], file.namespace.imports)
+      let text_hash = hash_definition(declaration.relationship, definition, source_bytes[item.location.span.start..item.location.span.stop], file.namespace.imports)
       let positions = file_table.sources.read_positions(definition_id).encode_bytes()
       mut declaration_inputs.push(
         database.DeclarationInput(
@@ -346,8 +347,6 @@ fn build_package_file_inputs(
           visibility: declaration.visibility,
           text_hash: own text_hash,
           own positions,
-          owner: declaration.member_owner(),
-          impl_link: declaration.provider(),
         ),
       )
       mut definitions.insert(definition_id, value: item.location)
@@ -798,7 +797,7 @@ fn prepare_and_sync_frontend(
     }
 
     for file_id in affected_files.keys() {
-      resolve.resolve_relationships(mut declaration_table.program, file_table.sources.read_file(file_id).definitions)
+      resolve.resolve_relationships(mut declaration_table, file_table.sources.read_file(file_id).definitions)
     }
 
     if !affected_files.is_empty() || retained_files.length() != stored.length() {
@@ -927,18 +926,6 @@ fn list_body_roots(
       }
     }
   }
-  var entry_capabilities: List[identity.DefinitionId] = []
-  for id in definition_ids {
-    if resolutions.contains(id) && declaration_table.program.find_declaration(id) is Some(entry)
-      && (entry.item_path.is_entry_point() || entry.item_path is Test(..) | TestProvide(..)) {
-      for dependency in resolutions.read(id).signature_dependencies {
-        if declaration_table.program.find_kind(dependency) is Some(Capability) { mut entry_capabilities.push(dependency) }
-      }
-    }
-  }
-  if !entry_capabilities.is_empty() {
-    mut seeds.append(mut store.list_system_providers(session.active_package_ids, entry_capabilities)?)
-  }
   for id in named_ids {
     if identity.find_builtin_bound(id) is Some(_) {
       for implied in type_properties.list_implied_bounds(types.make_bound(id)) {
@@ -950,34 +937,6 @@ fn list_body_roots(
   }
   if !missing.is_empty() {
     mut seeds.append(mut store.list_declaration_closure(missing, session.active_package_ids, includes_body_edges: true)?)
-  }
-  var selectors: Set[String] = []
-  for id in definition_ids {
-    if resolutions.contains(id) {
-      for name in resolutions.read(id).selectors { mut selectors.insert(name.copy()) }
-    }
-  }
-  let has_provide = definition_ids.any(fn(id) { resolutions.contains(id) && resolutions.read(id).has_provide })
-  if !seeds.is_empty() {
-    var visited: Set[identity.DefinitionId] = []
-    var pending = seeds.copy()
-    while !pending.is_empty() {
-      let owners = mut store.extend_declaration_closure(mut visited, pending, session.active_package_ids, includes_body_edges: false)?
-      pending = []
-      if has_provide { mut pending.append(mut store.list_receiver_signatures(session.active_package_ids, owners)?) }
-      for package_id in session.active_package_ids {
-        if selectors.is_empty() { break }
-        let members = mut store.list_members(package_id, owners)?
-        for row in mut store.load_headers([package_id], members)? {
-          let member = workspace.decode_header(row)?
-          if member.item_path is Method(name: selector, ..) | MemberConstant(name: selector, ..) && selectors.contains(selector) {
-            mut pending.push(member.id)
-          }
-        }
-      }
-      mut seeds.append(pending.copy())
-    }
-    mut seeds.append(mut store.list_operation_signatures(session.active_package_ids, visited.map(fn(id) { id }))?)
   }
   Ok(own seeds)
 }
@@ -1105,7 +1064,7 @@ fn TypeReferences.collect_interface(mut self, definition_interface: core.Interfa
   }
   match definition_interface {
     FunctionInterface(signature, static_owner, inherited) => {
-      if inherited is Some(contract) { mut self.definitions.insert(contract.requirement.definition()) }
+      if inherited is Some(contract) { mut self.definitions.insert(contract.method) }
       if static_owner is Some(owner) {
         mut self.collect_type(owner)
       }
@@ -1124,9 +1083,7 @@ fn TypeReferences.collect_interface(mut self, definition_interface: core.Interfa
         TodoType => {}
       }
     }
-    CapabilityInterface(capability) => for method in capability.methods {
-      mut self.definitions.insert(method.method_definition)
-    }
+    CapabilityInterface(_) => {}
     ProviderInterface(provider_interface) => {
       if provider_interface.default_method is Some(method) { mut self.definitions.insert(method) }
       mut self.collect_generics(provider_interface.provider_generics)
@@ -1165,7 +1122,6 @@ fn ensure_interfaces_loaded_for_closure(
   seed_ids: List[identity.DefinitionId],
   definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
-  implementations: mut operations.Index,
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
@@ -1181,7 +1137,7 @@ fn ensure_interfaces_loaded_for_closure(
     mut store,
     session,
     definition_ids: reached_ids,
-    mut definitions, mut type_facts, mut implementations,
+    mut definitions, mut type_facts,
   )
 }
 
@@ -1217,7 +1173,6 @@ type SignatureInputs(
   interface_hash: List[UInt8],
   signature_inputs: List[identity.DefinitionId],
   provided_lookups: List[identity.DefinitionId],
-  signature_lookups: List[identity.DefinitionId],
 )
 
 fn signature_inputs(
@@ -1262,19 +1217,19 @@ fn signature_inputs(
       _ => Unit
     }
 
-    let provided_lookups = match signature, declaration.item_path {
-      _, _ if declaration.relationship is Operation(contract) => [contract.bound().definition(), definition_id]
-      ProviderInterface(provider), _ if types.find_head(provider.for_type) is Some(owner) => [owner]
-      _, Method(owner, name, ..) if declaration.container() is None => [identity.method_id(identity.make_definition_id(owner), name)]
-      _, _ => []
+    if declaration.item_path.is_entry_point() || declaration.item_path is Test(..) | TestProvide(..) {
+      if definitions.find_signature(definition_id) is Some(entry) {
+        for usage in types.list_uses(entry.uses) {
+          if usage.base is Capability(id) && definitions.find_capability_interface(id) is Some(capability)
+            && capability.system_provider is Some(provider) {
+            mut dependency_targets.insert(provider)
+          }
+        }
+      }
     }
-    let signature_lookups = if signature is ProviderInterface(provider)
-      && declaration.relationship is Provider(binding: (is_system: true, ..))
-      && types.find_head(provider.for_type) is Some(owner)
-    {
-      [identity.method_id(owner, "default")]
-    } else {
-      []
+    let provided_lookups = match signature, declaration.item_path {
+      ProviderInterface(provider), _ if types.find_head(provider.for_type) is Some(owner) => [owner]
+      _, _ => []
     }
     let fingerprint = InterfaceFingerprint(
       provided_lookups,
@@ -1290,7 +1245,6 @@ fn signature_inputs(
           if declaration_table.program.has_definition(target) { Some(target) } else { None }
         }),
         own provided_lookups,
-        own signature_lookups,
       ),
     )
   }
@@ -1322,7 +1276,6 @@ fn elaborate_interfaces(
   reported: mut List[workspace.Reported],
   definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
-  implementations: mut operations.Index,
   inferences: mut infer.InferenceTable,
   total_loaded: UInt64,
   report_progress: (fn(workspace.Progress) uses generic Granted),
@@ -1353,7 +1306,7 @@ fn elaborate_interfaces(
       if dirty_ids.is_empty() { break }
     }
     if workspace.load_missing_signatures(
-      mut store, session, definition_ids: cached_ids, mut definitions, mut type_facts, mut implementations,
+      mut store, session, definition_ids: cached_ids, mut definitions, mut type_facts,
     ) is Err(error) {
       return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
@@ -1379,7 +1332,7 @@ fn elaborate_interfaces(
       add_interface_roots(file_table, declaration_table, unresolved, mut seeds)
       if ensure_interfaces_loaded_for_closure(
         mut store, session, mut file_table, mut declaration_table, seeds,
-        mut definitions, mut type_facts, mut implementations,
+        mut definitions, mut type_facts,
       ) is Err(error) {
         return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
       }
@@ -1395,7 +1348,7 @@ fn elaborate_interfaces(
     }
     if elaborator.build_interfaces_into(
       mut inferences,
-      mut definitions, mut type_facts, mut implementations,
+      mut definitions, mut type_facts,
       file_table,
       declaration_table,
       resolutions,
@@ -1440,13 +1393,13 @@ fn elaborate_interfaces(
   if !invariants.is_empty() {
     if check_bodies(
       mut inferences, grants, package_graph, file_table, declaration_table, resolutions,
-      mut definitions, mut type_facts, mut implementations, definition_ids: invariants, report_progress: fn(_, _, _) {},
+      mut definitions, mut type_facts, definition_ids: invariants, report_progress: fn(_, _, _) {},
     ) is Err(diagnostics) {
       return ElaborateInterfacesOutcome.InvariantFailed(own diagnostics)
     }
     for id in invariants {
       let signature = inferences.read_checked(id).definition.signature.copy()
-      mut implementations.insert_signature(mut definitions, declaration_table.program.read_declaration(id).copy(), own signature)
+      mut definitions.insert_signature( declaration_table.program.read_declaration(id).copy(), own signature)
     }
     match signature_inputs(inferences, session, declaration_table, definitions, type_facts, invariants) {
       Ok(encoded) => mut writes.append(own encoded)
@@ -1455,7 +1408,7 @@ fn elaborate_interfaces(
   }
   let dependencies = match validation.check_signatures(
     inferences,
-    definitions, type_facts, implementations,
+    definitions, type_facts,
     file_table, declaration_table, resolutions,
     checked_ids: writes.map(fn(entry) { entry.definition_id }),
     report_progress: fn(activity, completed, total) {
@@ -1494,7 +1447,6 @@ fn run_resolve_and_interfaces_in_database(
   }
   var definitions = program.Program.default()
   var type_facts = type_properties.Facts.empty()
-  var implementations = operations.Index.empty()
   for definition_id in pending {
     if !declaration_table.program.is_declared(definition_id) {
       return DatabaseStagesOutcome.StageStoreError(
@@ -1565,7 +1517,7 @@ fn run_resolve_and_interfaces_in_database(
   }
   let dependencies = interface_ids.filter(fn(id) { !candidates.contains(id) })
   if workspace.load_missing_signatures(
-    mut store, session, definition_ids: dependencies, mut definitions, mut type_facts, mut implementations,
+    mut store, session, definition_ids: dependencies, mut definitions, mut type_facts,
   ) is Err(error) {
     return DatabaseStagesOutcome.StageStoreError(own error)
   }
@@ -1589,7 +1541,7 @@ fn run_resolve_and_interfaces_in_database(
     grants,
     package_graph,
     mut reported,
-    mut definitions, mut type_facts, mut implementations,
+    mut definitions, mut type_facts,
     mut inferences,
     total_loaded,
     report_progress,
@@ -1624,7 +1576,7 @@ fn run_resolve_and_interfaces_in_database(
   DatabaseStagesOutcome.Ready(
     own resolutions,
     own grants,
-    own definitions, own type_facts, own implementations,
+    own definitions, own type_facts,
     own inferences,
     inputs: own writes,
   )
