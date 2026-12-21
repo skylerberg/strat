@@ -1,8 +1,8 @@
-use backend.optimization.memory.rewriting
+use backend.optimization.addresses
 use backend.ssa
 
 type Predecessor =
-  | Stored(access: rewriting.Access, value: ssa.ValueId, input: ssa.ValueId)
+  | Stored(access: addresses.Access, value: ssa.ValueId, input: ssa.ValueId)
   | Moved(input: ssa.ValueId)
 
 type LoadedValue =
@@ -11,7 +11,7 @@ type LoadedValue =
 
 fn find_loaded_value(
   predecessors: Map[ssa.ValueId, Predecessor],
-  access: rewriting.Access,
+  access: addresses.Access,
   contents: ssa.ValueId,
 ) -> LoadedValue
   decreases contents.index
@@ -31,87 +31,129 @@ fn find_loaded_value(
   }
 }
 
-type Read(access: rewriting.Access, contents: ssa.ValueId)
+type Read(access: addresses.Access, contents: ssa.ValueId)
 
 type AvailableLoad(output: ssa.ValueId, block: ssa.BlockId)
 
+fn number_value(numbering: mut ssa.Numbering, values: List[ssa.Value], value: ssa.ValueId) -> ssa.ValueId
+  requires ssa.values_are_ordered(values)
+  requires value.index < values.length()
+  decreases value.index
+{
+  if !numbering.contains(value) {
+    if values[value.index] is Computed(operation) {
+      for operand in operation.operands() {
+        let _ = number_value(mut numbering, values, operand.value)
+      }
+    }
+    return mut numbering.define(value, values[value.index])
+  }
+  numbering.rename(value)
+}
+
+fn number_all(numbering: mut ssa.Numbering, values: List[ssa.Value], numbered: List[ssa.ValueId])
+  requires ssa.values_are_ordered(values)
+{
+  for value in numbered {
+    if value.index < values.length() {
+      let _ = number_value(mut numbering, values, value)
+    }
+  }
+}
+
+fn number_step(numbering: mut ssa.Numbering, values: List[ssa.Value], step: ssa.Step) -> ssa.Step
+  requires ssa.values_are_ordered(values)
+{
+  number_all(mut numbering, values, step.operands())
+  number_all(mut numbering, values, step.input_contents())
+  number_all(mut numbering, values, step.definitions())
+  ssa.rename_step(step, rename: fn(value) { numbering.rename(value) })
+}
+
+fn number_terminator(
+  numbering: mut ssa.Numbering,
+  values: List[ssa.Value],
+  terminator: ssa.Terminator,
+) -> ssa.Terminator
+  requires ssa.values_are_ordered(values)
+{
+  number_all(mut numbering, values, terminator.operands())
+  number_all(mut numbering, values, terminator.input_contents())
+  for edge in terminator.edges() {
+    number_all(mut numbering, values, edge.arguments)
+  }
+  ssa.rename_terminator(terminator, rename: fn(value) { numbering.rename(value) })
+}
+
 internal fn forward_loads(function: ssa.Function) -> ssa.Draft {
   let draft = function.draft()
-  let count = draft.values.length()
-  let representatives = rewriting.find_representatives(rewriting.list_parameter_sources(function))
-  let is_retained = fn(parameter: ssa.ValueId) { rewriting.is_representative(representatives, parameter) }
-  var renaming = rewriting.Renaming.create()
-  var refined: Map[ssa.ValueId, rewriting.Address] = [:]
+  let values = draft.values
+  let replacements = ssa.find_replacements(ssa.map_incoming_arguments(draft.blocks))
+  let retained = ssa.drop_parameters(draft.blocks, is_dropped: fn(value) { replacements.contains(value) })
+  var numbering = ssa.Numbering.empty()
+  var refined: Map[ssa.ValueId, addresses.Address] = [:]
   var predecessors: Map[ssa.ValueId, Predecessor] = [:]
   var available: Map[Read, List[AvailableLoad]] = [:]
   var blocks: List[ssa.Block] = []
   for block_index, block in draft.blocks.enumerate() {
     let user = ssa.BlockId(block_index)
-    var parameters: List[ssa.ValueId] = []
     for parameter in block.parameters {
-      let renamed = mut renaming.rename(draft.values, representatives[parameter.index])
-      if is_retained(parameter) {
-        mut parameters.push(renamed)
-      } else {
-        mut renaming.substitute(parameter, renamed)
-      }
+      let representative = replacements.rename(parameter)
+      number_all(mut numbering, values, [representative])
+      mut numbering.substitute(parameter, numbering.rename(representative))
     }
     var steps: List[ssa.LocatedStep] = []
     for located in block.steps {
-      if located.step is Load(output, address, contents)
-        && rewriting.scalar_type_of(draft.values, output) is Some(type)
-      {
-        let location = mut renaming.rename(draft.values, address)
-        let current = mut renaming.rename(draft.values, contents)
-        let access = rewriting.Access(address: rewriting.locate(renaming.values, refined, location), type)
+      if located.step is Load(output, address, contents) && ssa.find_scalar_type(values, output) is Some(type) {
+        number_all(mut numbering, values, [address, contents])
+        let location = numbering.rename(address)
+        let current = numbering.rename(contents)
+        let access = addresses.Access(address: addresses.locate(numbering.values(), refined, location), type)
         let holder = match find_loaded_value(predecessors, access, contents: current) {
           Known(value) => {
-            mut renaming.substitute(output, value)
+            mut numbering.substitute(output, value)
             continue
           }
           HeldBy(contents: holder) => holder
         }
         let loads = mut available.get_or_insert(Read(own access, contents: holder), default: [])
         if loads.find(fn(load) { function.dominators().dominates(load.block, block: user) }) is Some(earlier) {
-          mut renaming.substitute(output, earlier.output)
+          mut numbering.substitute(output, earlier.output)
           continue
         }
-        let renamed = mut renaming.rename(draft.values, output)
+        number_all(mut numbering, values, [output])
+        let renamed = numbering.rename(output)
         mut loads.push(AvailableLoad(output: renamed, block: user))
         mut steps.push(
           ssa.LocatedStep(
             step: ssa.Step.Load(output: renamed, address: location, contents: current),
-            origin: located.origin,
+            origins: located.origins.copy(),
           ),
         )
         continue
       }
-      let step = mut renaming.rename_step(draft.values, located.step)
+      let step = number_step(mut numbering, values, located.step)
       match step {
         Refine(output, value, ..) =>
-          mut refined.insert(output, rewriting.locate(renaming.values, refined, address: value))
+          mut refined.insert(output, addresses.locate(numbering.values(), refined, address: value))
         Store(address, value, contents) => {
-          if rewriting.scalar_type_of(renaming.values, value) is Some(type) {
-            let access = rewriting.Access(address: rewriting.locate(renaming.values, refined, address), type)
+          if ssa.find_scalar_type(numbering.values(), value) is Some(type) {
+            let access = addresses.Access(address: addresses.locate(numbering.values(), refined, address), type)
             mut predecessors.insert(contents.output, Predecessor.Stored(own access, value, input: contents.input))
           }
         }
         Adopt(output, contents) => mut predecessors.insert(output, Predecessor.Moved(input: contents))
         _ => {}
       }
-      mut steps.push(ssa.LocatedStep(own step, origin: located.origin))
+      mut steps.push(ssa.LocatedStep(own step, origins: located.origins.copy()))
     }
-    let terminator = rewriting.retain_arguments(block.terminator, draft.blocks, is_retained, value_count: count)
     mut blocks.push(
-      ssa.Block(own parameters, own steps, terminator: mut renaming.rename_terminator(draft.values, terminator)),
+      ssa.Block(
+        parameters: retained[block_index].parameters.map(fn(parameter) { numbering.rename(parameter) }),
+        own steps,
+        terminator: number_terminator(mut numbering, values, retained[block_index].terminator),
+      ),
     )
   }
-  ssa.Draft(
-    symbol: draft.symbol,
-    signature: draft.signature.copy(),
-    slots: draft.slots.copy(),
-    regions: draft.regions.copy(),
-    values: own renaming.values,
-    own blocks,
-  )
+  draft.with_body(values: numbering.values().copy(), own blocks)
 }
