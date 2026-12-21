@@ -171,6 +171,15 @@ divides into three parts:
 - **Machine routines** switch stacks, start a stack, and check the features of
   the processor. Each native generator emits its own.
 
+| Machine routine | Contract |
+|---|---|
+| `SwitchStack(save, restore)` | Stores the stack pointer at the address `save` and loads it from the address `restore`. It preserves every register that the native convention preserves. |
+| `StartStack(top, entry, argument)` | Returns a stack pointer. Switching to it calls `entry(argument)` with the native convention. The first frame has a frame pointer of zero, which ends a walk of the stack. |
+| `RequireFeatures()` | Ends the program with status 126 when the processor lacks a feature that the code assumes. It exists on every target and uses only the baseline instructions. |
+
+Native code keeps a frame pointer in every function that makes a call, so that a
+panic can walk the stack.
+
 Thread-local values use `pthread_getspecific`, so an image needs no
 thread-local relocations. A task can resume on another thread, so no pass may
 keep such a value across a suspension. The call writes `External`, which
