@@ -1,0 +1,381 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.x86_64.encoding
+
+type Ending(steps: List[MachineStep], exit: Exit, successors: List[registers.Successor])
+
+type ExtraBlock(ending: Ending, follows: UInt64, loop_depth: UInt64, splits_edge: Bool)
+
+type ExtraBlocks(first: UInt64, blocks: List[ExtraBlock])
+
+fn ExtraBlocks.add(mut self, block: own ExtraBlock) -> Option[UInt64] {
+  let index = self.first.checked_add(self.blocks.length())?
+  mut self.blocks.push(own block)
+  Some(index)
+}
+
+fn list_arguments(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  edge: ssa.Edge,
+) -> Option[List[registers.VirtualRegister]] {
+  var arguments: List[registers.VirtualRegister] = []
+  for argument in edge.arguments {
+    if definitions.type(argument) is Some(_) {
+      mut arguments.push(use_value(definitions, mut uses, mut selected, argument)?)
+    }
+  }
+  Some(own arguments)
+}
+
+fn count_entries(blocks: List[ssa.Block]) -> Map[UInt64, Usage] {
+  var entries: Map[UInt64, Usage] = [:]
+  for block in blocks {
+    for edge in block.terminator.edges() {
+      let usage = if entries.contains_key(edge.target.index) { Usage.Repeatedly } else { Usage.Once }
+      mut entries.insert(edge.target.index, usage)
+    }
+  }
+  entries
+}
+
+fn split_edge(
+  extras: mut ExtraBlocks,
+  loop_depths: List[UInt64],
+  source: UInt64,
+  target: UInt64,
+  arguments: List[registers.VirtualRegister],
+) -> Option[UInt64] {
+  let loop_depth = loop_depths.get(source)?.min(loop_depths.get(target)?)
+  mut extras.add(
+    ExtraBlock(
+      ending: Ending(
+        steps: [],
+        exit: Exit.Jump(target),
+        successors: [registers.Successor(block: target, arguments: arguments.copy())],
+      ),
+      follows: source,
+      loop_depth,
+      splits_edge: true,
+    ),
+  )
+}
+
+fn connect(
+  extras: mut ExtraBlocks,
+  entries: Map[UInt64, Usage],
+  loop_depths: List[UInt64],
+  source: UInt64,
+  target: UInt64,
+  arguments: List[registers.VirtualRegister],
+) -> Option[UInt64] {
+  if arguments.is_empty() && entries.get(target) is Some(Once) {
+    return Some(target)
+  }
+  split_edge(mut extras, loop_depths, source, target, arguments)
+}
+
+fn successor(block: UInt64) -> registers.Successor {
+  registers.Successor(block, arguments: [])
+}
+
+type Case(value: UInt64, target: UInt64, arguments: List[registers.VirtualRegister])
+
+type Destination(target: UInt64, arguments: List[registers.VirtualRegister])
+
+fn compare_with(
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  value: registers.VirtualRegister,
+  bits: UInt64,
+) {
+  if fits_immediate(width, bits) is Some(immediate) {
+    mut selected.add(
+      Instruction.SetFlags(Check.Integers(width, source: Source.Immediate(immediate))),
+      [reads_anywhere(value)],
+    )
+  } else {
+    let constant = load_integer(mut uses, mut selected, bits)
+    mut selected.add(
+      Instruction.SetFlags(Check.Integers(width, source: Source.Located)),
+      [reads(value), reads_anywhere(constant)],
+    )
+  }
+}
+
+fn branch(selected: SelectedSteps, condition: encoding.Condition, yes: UInt64, no: UInt64) -> Ending {
+  Ending(
+    steps: selected.steps.copy(),
+    exit: Exit.Branch(test: FlagTest.When(condition), yes, no),
+    successors: [successor(yes), successor(no)],
+  )
+}
+
+let fewest_table_cases: UInt64 = 5
+let most_table_entries_per_case: UInt64 = 4
+
+fn table_length(cases: List[Case]) -> Option[UInt64] {
+  if cases.length() < fewest_table_cases {
+    return None
+  }
+  let distance = cases.last()?.value.checked_subtract(cases.first()?.value)?
+  if distance / most_table_entries_per_case < cases.length() { distance.checked_add(1) } else { None }
+}
+
+fn jump_through_table(
+  uses: mut Uses,
+  extras: mut ExtraBlocks,
+  entries: Map[UInt64, Usage],
+  loop_depths: List[UInt64],
+  source: UInt64,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  value: registers.VirtualRegister,
+  cases: List[Case],
+  length: UInt64,
+  otherwise: Destination,
+) -> Option[Ending] {
+  let first = cases.first()?.value
+  let extended = general_register(mut uses)
+  mut selected.add(
+    Instruction.Extend(signedness: scalar.Signedness.Unsigned, width, source: Source.Located),
+    [reads_anywhere(value), writes(extended)],
+  )
+  let position = general_register(mut uses)
+  add_constant(mut uses, mut selected, extended, addend: first.to_signed_bits().wrapping_negate().to_unsigned_bits(), output: position)
+  compare_with(mut uses, mut selected, scalar.Width.Bits64, position, bits: length.checked_subtract(1)?)
+  let outside = split_edge(mut extras, loop_depths, source, otherwise.target, otherwise.arguments)?
+  let gap: Option[UInt64] = if length == cases.length() {
+    None
+  } else {
+    Some(split_edge(mut extras, loop_depths, source, otherwise.target, otherwise.arguments)?)
+  }
+  var targets: List[UInt64] = []
+  var successors: List[registers.Successor] = []
+  if gap is Some(block) {
+    mut successors.push(successor(block))
+  }
+  var next = first
+  for case in cases {
+    let distance = case.value.checked_subtract(next)?
+    if distance > 0 {
+      mut targets.append(List.filled(gap?, count: distance))
+    }
+    let target = connect(mut extras, entries, loop_depths, source, case.target, case.arguments)?
+    mut targets.push(target)
+    mut successors.push(successor(target))
+    next = case.value.wrapping_add(1)
+  }
+  let table = general_register(mut uses)
+  var jump = SelectedSteps.start(selected.point, selected.origins)
+  mut jump.add(
+    Instruction.JumpThroughTable(own targets),
+    [reads(position), writes_early(table, registers.Constraint.AnyRegister)],
+  )
+  let inside = mut extras.add(
+    ExtraBlock(
+      ending: Ending(steps: jump.steps.copy(), exit: Exit.Stop, own successors),
+      follows: source,
+      loop_depth: loop_depths.get(source)?,
+      splits_edge: false,
+    ),
+  )?
+  Some(branch(selected, encoding.Condition.Above, yes: outside, no: inside))
+}
+
+fn choose_case(
+  uses: mut Uses,
+  extras: mut ExtraBlocks,
+  entries: Map[UInt64, Usage],
+  loop_depths: List[UInt64],
+  source: UInt64,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  value: registers.VirtualRegister,
+  cases: List[Case],
+  otherwise: Destination,
+) -> Option[Ending]
+  decreases cases.length()
+{
+  if table_length(cases) is Some(length) {
+    return jump_through_table(
+      mut uses,
+      mut extras,
+      entries,
+      loop_depths,
+      source,
+      mut selected,
+      width,
+      value,
+      cases,
+      length,
+      otherwise,
+    )
+  }
+  if cases.is_empty() {
+    return Some(
+      Ending(
+        steps: selected.steps.copy(),
+        exit: Exit.Jump(otherwise.target),
+        successors: [registers.Successor(block: otherwise.target, arguments: otherwise.arguments.copy())],
+      ),
+    )
+  }
+  if cases.length() == 1 {
+    compare_with(mut uses, mut selected, width, value, bits: cases[0].value)
+    let target = connect(mut extras, entries, loop_depths, source, cases[0].target, cases[0].arguments)?
+    let rest = split_edge(mut extras, loop_depths, source, otherwise.target, otherwise.arguments)?
+    return Some(branch(selected, encoding.Condition.Equal, yes: target, no: rest))
+  }
+  let middle = cases.length() / 2
+  compare_with(mut uses, mut selected, width, value, bits: cases[middle].value)
+  var halves: List[UInt64] = []
+  for half in [cases[..middle], cases[middle..]] {
+    var half_selected = SelectedSteps.start(selected.point, selected.origins)
+    let ending = choose_case(
+      mut uses,
+      mut extras,
+      entries,
+      loop_depths,
+      source,
+      mut half_selected,
+      width,
+      value,
+      cases: half,
+      otherwise,
+    )?
+    let block = mut extras.add(
+      ExtraBlock(own ending, follows: source, loop_depth: loop_depths.get(source)?, splits_edge: false),
+    )?
+    mut halves.push(block)
+  }
+  Some(branch(selected, encoding.Condition.Below, yes: halves.first()?, no: halves.last()?))
+}
+
+fn select_switch(
+  definitions: Definitions,
+  uses: mut Uses,
+  extras: mut ExtraBlocks,
+  entries: Map[UInt64, Usage],
+  source: UInt64,
+  selected: mut SelectedSteps,
+  value: ssa.ValueId,
+  switch_cases: List[ssa.SwitchCase],
+  otherwise: ssa.Edge,
+) -> Option[Ending] {
+  let Some(Integer(width)) = definitions.type(value) else {
+    return None
+  }
+  let scrutinee = use_value(definitions, mut uses, mut selected, value)?
+  var cases: List[Case] = []
+  var values: Set[UInt64] = []
+  for case in switch_cases {
+    if case.value <= meaning.maximum_of(width) && mut values.insert_new(case.value) {
+      let arguments = list_arguments(definitions, mut uses, mut selected, case.edge)?
+      mut cases.push(Case(value: case.value, target: case.edge.target.index, own arguments))
+    }
+  }
+  mut cases.sort_by_key(fn(case) { case.value })
+  let default = Destination(
+    target: otherwise.target.index,
+    arguments: list_arguments(definitions, mut uses, mut selected, otherwise)?,
+  )
+  choose_case(
+    mut uses,
+    mut extras,
+    entries,
+    definitions.loop_depths,
+    source,
+    mut selected,
+    width,
+    scrutinee,
+    cases,
+    default,
+  )
+}
+
+fn select_return(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  signature: ssa.Signature,
+  values: List[ssa.ValueId],
+) -> Option[Unit] {
+  let returned = typed_registers(definitions, mut uses, mut selected, values)?
+  let parameters = assign_locations(signature.parameters, argument_registers, argument_vectors)?
+  let results = assign_locations(returned.map(fn(value) { value.type }), result_registers, result_vectors)?
+  let operands = pass_values(
+    mut uses,
+    mut selected,
+    returned,
+    results,
+    AddressBase.IncomingArguments,
+    first_offset: parameters.stack_bytes,
+  )?
+  mut selected.add(Instruction.Return, operands)
+  Some(Unit)
+}
+
+fn select_terminator(
+  definitions: Definitions,
+  uses: mut Uses,
+  extras: mut ExtraBlocks,
+  entries: Map[UInt64, Usage],
+  signature: ssa.Signature,
+  source: UInt64,
+  selected: mut SelectedSteps,
+  terminator: ssa.Terminator,
+) -> Option[Ending] {
+  match terminator {
+    Jump(edge) => {
+      let arguments = list_arguments(definitions, mut uses, mut selected, edge)?
+      let target = edge.target.index
+      Some(
+        Ending(
+          steps: selected.steps.copy(),
+          exit: Exit.Jump(target),
+          successors: [registers.Successor(block: target, own arguments)],
+        ),
+      )
+    }
+    Branch(condition, yes, no) => {
+      let yes_arguments = list_arguments(definitions, mut uses, mut selected, yes)?
+      let no_arguments = list_arguments(definitions, mut uses, mut selected, no)?
+      let check = check_condition(definitions, mut uses, mut selected, condition)?
+      mut selected.add(Instruction.SetFlags(check.check.copy()), check.operands)
+      let depths = definitions.loop_depths
+      let accepted = connect(mut extras, entries, depths, source, yes.target.index, yes_arguments)?
+      let rejected = connect(mut extras, entries, depths, source, no.target.index, no_arguments)?
+      Some(
+        Ending(
+          steps: selected.steps.copy(),
+          exit: Exit.Branch(test: check.test, yes: accepted, no: rejected),
+          successors: [successor(accepted), successor(rejected)],
+        ),
+      )
+    }
+    Switch(value, cases, otherwise) => select_switch(
+      definitions,
+      mut uses,
+      mut extras,
+      entries,
+      source,
+      mut selected,
+      value,
+      cases,
+      otherwise,
+    )
+    Return(values, ..) => {
+      select_return(definitions, mut uses, mut selected, signature, values)?
+      Some(Ending(steps: selected.steps.copy(), exit: Exit.Stop, successors: []))
+    }
+    Unreachable(_) => {
+      mut selected.add(Instruction.Trap, [])
+      Some(Ending(steps: selected.steps.copy(), exit: Exit.Stop, successors: []))
+    }
+  }
+}

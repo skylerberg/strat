@@ -1,0 +1,300 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use backend.x86_64.encoding
+
+let largest_inline_copy: UInt64 = 128
+
+fn typed_register(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  value: ssa.ValueId,
+) -> Option[TypedRegister] {
+  let type = definitions.type(value)?
+  Some(TypedRegister(register: use_value(definitions, mut uses, mut selected, value)?, type))
+}
+
+fn typed_registers(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  values: List[ssa.ValueId],
+) -> Option[List[TypedRegister]]
+  ensures result is Some(registers) ==> registers.length() == values.length()
+{
+  var typed: List[TypedRegister] = []
+  for value in values
+    invariant typed.length() == visited.length()
+  {
+    mut typed.push(typed_register(definitions, mut uses, mut selected, value)?)
+  }
+  Some(own typed)
+}
+
+fn defined_register(
+  definitions: Definitions,
+  uses: mut Uses,
+  value: ssa.ValueId,
+) -> Option[TypedRegister] {
+  let type = definitions.type(value)?
+  Some(TypedRegister(register: mut uses.register_of(definitions, value)?, type))
+}
+
+fn load_instruction(type: scalar.Scalar, address: Address) -> Instruction {
+  match type {
+    Integer(width) => Instruction.Load(width, address: address.copy())
+    Pointer => Instruction.Load(width: scalar.Width.Bits64, address: address.copy())
+    Float32 => Instruction.LoadFloat(precision: meaning.Precision.Single, address: address.copy())
+    Float64 => Instruction.LoadFloat(precision: meaning.Precision.Double, address: address.copy())
+  }
+}
+
+fn store_immediate(
+  definitions: Definitions,
+  type: scalar.Scalar,
+  value: ssa.ValueId,
+  address: Address,
+) -> Option[Instruction] {
+  let width = match type {
+    Integer(width) => width
+    Pointer | Float64 => scalar.Width.Bits64
+    Float32 => scalar.Width.Bits32
+  }
+  match definitions.operation(value)? {
+    Constant(bits, ..) => Some(
+      Instruction.StoreImmediate(width, address: address.copy(), value: fits_immediate(width, bits)?),
+    )
+    _ => None
+  }
+}
+
+fn select_store(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+) -> Option[Unit] {
+  let type = definitions.type(value)?
+  let target = use_address(definitions, mut uses, mut selected, address)?
+  if store_immediate(definitions, type, value, target.address) is Some(instruction) {
+    mut selected.add(instruction.copy(), target.operands)
+    return Some(Unit)
+  }
+  let source = use_value(definitions, mut uses, mut selected, value)?
+  let instruction = match type {
+    Integer(width) => Instruction.Store(width, address: target.address.copy())
+    Pointer => Instruction.Store(width: scalar.Width.Bits64, address: target.address.copy())
+    Float32 => Instruction.StoreFloat(precision: meaning.Precision.Single, address: target.address.copy())
+    Float64 => Instruction.StoreFloat(precision: meaning.Precision.Double, address: target.address.copy())
+  }
+  mut selected.add(instruction.copy(), join_operands([reads(source)], target.operands, []))
+  Some(Unit)
+}
+
+fn word_argument(register: registers.VirtualRegister) -> TypedRegister {
+  TypedRegister(register, type: scalar.Scalar.Integer(scalar.Width.Bits64))
+}
+
+fn select_copy(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  target: ssa.ValueId,
+  source: ssa.ValueId,
+  bytes: ssa.ValueId,
+  is_disjoint: Bool,
+) -> Option[Unit] {
+  if is_disjoint && definitions.constant(bytes) is Some(count) && count <= largest_inline_copy {
+    if count == 0 {
+      return Some(Unit)
+    }
+    let source_address = use_address(definitions, mut uses, mut selected, source)?
+    let target_address = use_address(definitions, mut uses, mut selected, target)?
+    let block = vector_register(mut uses)
+    mut selected.add(
+      Instruction.CopyBytes(
+        source: source_address.address.copy(),
+        target: target_address.address.copy(),
+        count,
+      ),
+      join_operands(
+        source_address.operands.copy(),
+        target_address.operands,
+        [writes_early(block, registers.Constraint.AnyRegister)],
+      ),
+    )
+    return Some(Unit)
+  }
+  let target_register = use_value(definitions, mut uses, mut selected, target)?
+  let source_register = use_value(definitions, mut uses, mut selected, source)?
+  let count = use_value(definitions, mut uses, mut selected, bytes)?
+  select_call(
+    mut uses,
+    mut selected,
+    CallTarget.Import(standard_function(if is_disjoint { "memcpy" } else { "memmove" })),
+    callee: None,
+    arguments: [word_argument(target_register), word_argument(source_register), word_argument(count)],
+    results: [],
+    is_variadic: false,
+  )
+}
+
+fn select_allocation(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  address: ssa.ValueId,
+  bytes: ssa.ValueId,
+  alignment: UInt64,
+) -> Option[Unit] {
+  let output = mut uses.register_of(definitions, address)?
+  let count = use_value(definitions, mut uses, mut selected, bytes)?
+  let boundary = load_integer(mut uses, mut selected, bits: alignment)
+  select_call(
+    mut uses,
+    mut selected,
+    CallTarget.Function(symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate)),
+    callee: None,
+    arguments: [word_argument(count), word_argument(boundary)],
+    results: [word_argument(output)],
+    is_variadic: false,
+  )
+}
+
+fn select_atomic_update(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  output: ssa.ValueId,
+  operator: ssa.AtomicOperator,
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+) -> Option[Unit] {
+  let target = use_address(definitions, mut uses, mut selected, address)?
+  let operand = use_value(definitions, mut uses, mut selected, value)?
+  let is_unused = definitions.usage(output) is Unused
+  let unused_operator: Option[encoding.Arithmetic] = match operator {
+    Exchange => None
+    Add => Some(encoding.Arithmetic.Add)
+    Or => Some(encoding.Arithmetic.Or)
+  }
+  if is_unused && unused_operator is Some(arithmetic) {
+    mut selected.add(
+      Instruction.AtomicWrite(operator: arithmetic, address: target.address.copy()),
+      join_operands([reads(operand)], target.operands, []),
+    )
+    return Some(Unit)
+  }
+  let previous = mut uses.register_of(definitions, output)?
+  let instruction = match operator {
+    Exchange => Instruction.AtomicExchange(target.address.copy())
+    Add => Instruction.AtomicAdd(target.address.copy())
+    Or => Instruction.AtomicOr(target.address.copy())
+  }
+  let definition = if operator is Or {
+    writes_early(previous, registers.Constraint.Fixed(rax))
+  } else {
+    replaces(previous, operand: 0)
+  }
+  mut selected.add(instruction.copy(), join_operands([reads(operand)], target.operands, [definition]))
+  Some(Unit)
+}
+
+fn select_ssa_call(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  results: List[ssa.ValueId],
+) -> Option[Unit] {
+  let passed = typed_registers(definitions, mut uses, mut selected, arguments)?
+  let address = match callee {
+    Indirect(address) => Some(use_value(definitions, mut uses, mut selected, address)?)
+    Direct(_) | Foreign(..) => None
+  }
+  let target = match callee {
+    Direct(symbol) => CallTarget.Function(symbol)
+    Indirect(_) => CallTarget.Pointer
+    Foreign(symbol, ..) => CallTarget.Import(symbol.copy())
+  }
+  var returned: List[TypedRegister] = []
+  for result_value in results {
+    mut returned.push(defined_register(definitions, mut uses, result_value)?)
+  }
+  select_call(
+    mut uses,
+    mut selected,
+    target,
+    address,
+    passed,
+    returned,
+    is_variadic: callee is Foreign(variadic_from: Some(_), ..),
+  )
+}
+
+fn select_step(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  step: ssa.Step,
+) -> Option[Unit] {
+  match step {
+    Refine(..) | Load(..) | Adopt(..) | Absent(_) | Discard(_) => {}
+    Store(address, value, ..) => select_store(definitions, mut uses, mut selected, address, value)?
+    Copy(target, source, bytes, contents, source_contents) => select_copy(
+      definitions,
+      mut uses,
+      mut selected,
+      target,
+      source,
+      bytes,
+      is_disjoint: definitions.region(contents.output)? != definitions.region(source_contents)?,
+    )?
+    Allocate(address, bytes, alignment, ..) =>
+      select_allocation(definitions, mut uses, mut selected, address, bytes, alignment)?
+    Free(address, ..) => {
+      let freed = use_value(definitions, mut uses, mut selected, address)?
+      select_call(
+        mut uses,
+        mut selected,
+        CallTarget.Function(symbol.buffer_routine_symbol(symbol.BufferRoutine.Free)),
+        callee: None,
+        arguments: [word_argument(freed)],
+        results: [],
+        is_variadic: false,
+      )?
+    }
+    AtomicLoad(output, address, ..) => {
+      let source = use_address(definitions, mut uses, mut selected, address)?
+      let loaded = mut uses.register_of(definitions, output)?
+      mut selected.add(
+        Instruction.Load(width: scalar.Width.Bits64, address: source.address.copy()),
+        join_operands(source.operands.copy(), [writes(loaded)], []),
+      )
+    }
+    AtomicUpdate(output, operator, address, value, ..) =>
+      select_atomic_update(definitions, mut uses, mut selected, output, operator, address, value)?
+    AtomicCompareExchange(output, address, expected, desired, ..) => {
+      let target = use_address(definitions, mut uses, mut selected, address)?
+      let expected_register = use_value(definitions, mut uses, mut selected, expected)?
+      let desired_register = use_value(definitions, mut uses, mut selected, desired)?
+      let previous = mut uses.register_of(definitions, output)?
+      mut selected.add(
+        Instruction.CompareExchange(target.address.copy()),
+        join_operands(
+          [reads_from(expected_register, rax), reads(desired_register)],
+          target.operands,
+          [writes_to(previous, rax)],
+        ),
+      )
+    }
+    Call(callee, arguments, results, ..) =>
+      select_ssa_call(definitions, mut uses, mut selected, callee, arguments, results)?
+  }
+  Some(Unit)
+}

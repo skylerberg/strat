@@ -1,0 +1,214 @@
+use backend.object
+use backend.registers
+use backend.scalar
+use backend.symbol
+use backend.x86_64.encoding
+
+fn group_moves(moves: List[registers.InsertedMoves]) -> Map[registers.MovePoint, List[registers.Move]] {
+  var grouped: Map[registers.MovePoint, List[registers.Move]] = [:]
+  for inserted in moves {
+    mut grouped.get_or_insert(inserted.point, default: []).append_items(inserted.moves)
+  }
+  grouped
+}
+
+fn emit_moves(
+  frame: Frame,
+  moves: Map[registers.MovePoint, List[registers.Move]],
+  point: registers.MovePoint,
+) -> Option[encoding.Code] {
+  var code = encoding.Code.empty()
+  if moves.get(point) is Some(inserted) {
+    for move in inserted {
+      emit_move(mut code, frame, move)?
+    }
+  }
+  Some(own code)
+}
+
+fn is_transparent(
+  block: MachineBlock,
+  index: UInt64,
+  moves: Map[registers.MovePoint, List[registers.Move]],
+) -> Bool {
+  block.splits_edge && !moves.contains_key(registers.MovePoint(block: index, before_step: 0))
+}
+
+fn list_destinations(
+  blocks: List[MachineBlock],
+  moves: Map[registers.MovePoint, List[registers.Move]],
+) -> List[UInt64] {
+  var destinations: List[UInt64] = []
+  for index, block in blocks.enumerate() {
+    mut destinations.push(
+      match block.exit {
+        Jump(target) if is_transparent(block, index, moves) => target
+        _ => index
+      },
+    )
+  }
+  own destinations
+}
+
+fn emit_branch(pieces: mut List[Piece], test: FlagTest, yes: UInt64, no: UInt64, next: Option[UInt64]) {
+  match test {
+    When(condition) => {
+      if next == Some(yes) {
+        mut pieces.push(Piece.Jump(jump: encoding.Jump.When(condition.inverted()), target: no))
+        return
+      }
+      mut pieces.push(Piece.Jump(jump: encoding.Jump.When(condition), target: yes))
+    }
+    WhenOrderedEqual => {
+      mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.Parity), target: no))
+      if next == Some(yes) {
+        mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.NotEqual), target: no))
+        return
+      }
+      mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.Equal), target: yes))
+    }
+  }
+  if next != Some(no) {
+    mut pieces.push(Piece.Jump(jump: encoding.Jump.Always, target: no))
+  }
+}
+
+fn emit_table_jump(
+  pieces: mut List[Piece],
+  tables: mut List[Piece],
+  table: UInt64,
+  locations: List[registers.Location],
+  targets: List[UInt64],
+) -> Option[Unit] {
+  var reader = LocationReader(locations, next: 0)
+  let position = mut reader.take_register()?
+  let address = mut reader.take_register()?
+  if !reader.is_finished() || position.code == 4 {
+    return None
+  }
+  mut pieces.push(Piece.LabelAddress(register: encoding.r11, target: table))
+  var code = encoding.Code.empty()
+  let index = encoding.Index(register: position, scale: encoding.Scale.Four)
+  let entry = encoding.Memory.Based(base: encoding.r11, index: Some(index), displacement: 0)
+  mut code.sign_extend(scalar.Width.Bits32, address, encoding.Place.InMemory(own entry))
+  mut code.arithmetic(encoding.Arithmetic.Add, wide, address, place_of(encoding.r11))
+  mut code.jump_indirect(address)
+  mut pieces.push(Piece.Straight(own code))
+  mut tables.push(Piece.Label(table))
+  mut tables.push(Piece.Offsets(base: table, targets: targets.copy()))
+  Some(Unit)
+}
+
+fn emit_blocks(selection: Selection, proposal: registers.Proposal, frame: Frame) -> Option[List[Piece]] {
+  let moves = group_moves(proposal.moves)
+  let destinations = list_destinations(selection.blocks, moves)
+  if proposal.operands.length() != selection.blocks.length() {
+    return None
+  }
+  var next_blocks: List[Option[UInt64]] = []
+  for index, destination in destinations.enumerate() {
+    if destination == index {
+      mut next_blocks.push(Some(index))
+    }
+  }
+  mut next_blocks.push(None)
+  var pieces: List[Piece] = [Piece.Straight(enter_frame(frame)?)]
+  var tables: List[Piece] = []
+  var emitted: UInt64 = 0
+  for index, block in selection.blocks.enumerate() {
+    if destinations.get(index) != Some(index) {
+      continue
+    }
+    emitted = emitted.checked_add(1)?
+    let next = next_blocks.get(emitted).copy()?
+    mut pieces.push(Piece.Label(index))
+    let block_locations = proposal.operands.get(index)?
+    if block_locations.length() != block.steps.length() {
+      return None
+    }
+    for position, step in block.steps.enumerate() {
+      let point = registers.MovePoint(block: index, before_step: position)
+      mut pieces.push(Piece.Straight(emit_moves(frame, moves, point)?))
+      let locations = block_locations.get(position)?
+      if locations.length() != step.operands.length() {
+        return None
+      }
+      if step.instruction is JumpThroughTable(targets) {
+        let table = selection.blocks.length().checked_add(index)?
+        var landings: List[UInt64] = []
+        for target in targets {
+          mut landings.push(destinations.get(target)?)
+        }
+        emit_table_jump(mut pieces, mut tables, table, locations, landings)?
+      } else {
+        mut pieces.push(Piece.Straight(emit_instruction(frame, step.instruction, locations)?))
+        if step.instruction is Call(..) && !step.origins.is_empty() {
+          mut pieces.push(Piece.ReturnAddress(step.origins.copy()))
+        }
+      }
+    }
+    let final_moves = emit_moves(
+      frame,
+      moves,
+      registers.MovePoint(block: index, before_step: block.steps.length()),
+    )?
+    if block.exit is Stop && final_moves.length() > 0 {
+      return None
+    }
+    mut pieces.push(Piece.Straight(own final_moves))
+    match block.exit {
+      Stop => {}
+      Jump(target) => {
+        let destination = destinations.get(target)?
+        if next != Some(destination) {
+          mut pieces.push(Piece.Jump(jump: encoding.Jump.Always, target: destination))
+        }
+      }
+      Branch(test, yes, no) =>
+        emit_branch(mut pieces, test, yes: destinations.get(yes)?, no: destinations.get(no)?, next)
+    }
+  }
+  mut pieces.append(own tables)
+  Some(own pieces)
+}
+
+fn assemble(
+  item: symbol.Symbol,
+  name: String,
+  selection: Selection,
+  proposal: registers.Proposal,
+) -> Option[object.Fragment] {
+  let frame = arrange_frame(selection, proposal)?
+  let rendered = render(emit_blocks(selection, proposal, frame)?)?
+  Some(finish_fragment(item, name, rendered))
+}
+
+fn finish_fragment(item: symbol.Symbol, name: String, rendered: Rendered) -> object.Fragment {
+  object.Fragment(
+    symbol: item,
+    name: name.copy(),
+    section: object.Section.Code,
+    alignment: 16,
+    bytes: rendered.code.bytes.copy(),
+    references: rendered.code.references.copy(),
+    lines: rendered.lines.copy(),
+  )
+}
+
+fn describe_problem(selection: Selection) -> registers.Problem {
+  registers.Problem(
+    classes: selection.classes.copy(),
+    blocks: selection.blocks.map(fn(block) {
+      registers.Block(
+        parameters: block.parameters.copy(),
+        steps: block.steps.map(fn(step) {
+          registers.Step(operands: step.operands.copy(), clobbers: step.clobbers.copy())
+        }),
+        successors: block.successors.copy(),
+        loop_depth: block.loop_depth,
+      )
+    }),
+    general: list_general_registers(),
+    floating_point: list_vector_registers(),
+  )
+}
