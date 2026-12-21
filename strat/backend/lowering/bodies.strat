@@ -1,0 +1,273 @@
+use backend.convention
+use backend.layout
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use mir.mir
+use support.source
+
+fn receive_parameters(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  homes: List[Home],
+  arrivals: List[Arrival],
+  scalars: List[ssa.ValueId],
+) -> Result[Unit, Refusal] {
+  for local, home in homes.enumerate() {
+    if home is InMemory(object, ..) && object.root is SlotMemory(slot) {
+      mut values.addresses.insert(local, mut cursor.compute(ssa.Operation.SlotAddress(slot)))
+    }
+  }
+  for arrival in arrivals {
+    match arrival.passing {
+      Erased => {}
+      ByAddress => {
+        let address = scalars.get(arrival.first).copy().ok_or(Refusal.MismatchedOperands)?
+        mut values.addresses.insert(arrival.local, address)
+      }
+      InRegisters(parts) => {
+        for index, part in parts.enumerate() {
+          let position = add_offset(arrival.first, index)?
+          let value = scalars.get(position).copy().ok_or(Refusal.MismatchedOperands)?
+          match homes.get(arrival.local) {
+            Some(InRegister(..)) => mut values.registers.insert(arrival.local, value)
+            Some(InMemory(object, ..)) => {
+              let address = mut cursor.offset_address(values.address(arrival.local)?, part.offset)
+              mut memory.store(mut cursor, address, object, value)?
+            }
+            Some(Erased | Unplaced) | None => return Err(Refusal.UnknownLocal(arrival.local))
+          }
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn lower_return(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  produced: layout.Layout,
+  result_address: Option[ssa.ValueId],
+  operand: Option[mir.Operand],
+) -> Result[Unit, Refusal] {
+  var returned: List[ssa.ValueId] = []
+  let passing = convention.pass_result(produced)
+  if operand is Some(value) && !(passing is Erased) {
+    let source = evaluate_operand(mut cursor, mut memory, values, checks, frame, value)?
+    if !source.has_layout(produced) {
+      return Err(Refusal.Unhandled(Construct.WrapperConversion))
+    }
+    match passing {
+      Erased => {}
+      InRegisters(parts) => { returned = split_parts(mut cursor, memory, source, parts)? }
+      ByAddress => {
+        let address = result_address.ok_or(Refusal.MismatchedShape)?
+        store_source(mut cursor, mut memory, address, exact_place(ssa.RegionRoot.ResultMemory(0)), source)?
+      }
+    }
+  }
+  mut cursor.finish(ssa.Terminator.Return(values: own returned, contents: memory.list_returned()))
+  Ok(Unit)
+}
+
+type LoweredBody(draft: ssa.Draft, positions: List[source.NodeId], texts: Set[String])
+
+fn describe_footprint(plan: FramePlan) -> ssa.Footprint {
+  var reads: List[ssa.Place] = []
+  var writes: List[ssa.Place] = []
+  for index, region in plan.partition.regions().enumerate() {
+    let is_written = plan.written.contains(ssa.RegionId(index))
+    for place in region.places {
+      if place.root is SlotMemory(_) | Allocated(_) {
+        continue
+      }
+      if is_written {
+        mut writes.push(place.copy())
+      } else {
+        mut reads.push(place.copy())
+      }
+    }
+  }
+  ssa.Footprint(own reads, own writes, consumes: [], creates: [])
+}
+
+fn list_result_scalars(produced: layout.Layout) -> List[scalar.Scalar] {
+  match convention.pass_result(produced) {
+    InRegisters(parts) => parts.map(fn(part) { part.scalar })
+    Erased | ByAddress => []
+  }
+}
+
+fn lower_body(
+  name: symbol.Symbol,
+  sites: symbol.Symbol,
+  body: mir.GraphBody,
+  function: FunctionPlan,
+  calls: Map[CallSite, CallTarget],
+  plan: FramePlan,
+) -> Result[LoweredBody, Refusal] {
+  let frame = plan.frame
+  var cursor = Cursor.create(
+    name,
+    ssa.Signature(
+      convention: ssa.Convention.Native,
+      parameters: plan.scalars.copy(),
+      results: list_result_scalars(function.result),
+      footprint: describe_footprint(plan),
+    ),
+  )
+  for slot in plan.slots {
+    let _ = mut cursor.add_slot(slot)
+  }
+  var scalars: List[ssa.ValueId] = []
+  for type in plan.scalars {
+    mut scalars.push(mut cursor.add_parameter(ssa.ValueType.Scalar(type)))
+  }
+  var memory = Memory.enter(mut cursor, plan.partition.copy())
+  var values = LocalValues(registers: [:], addresses: [:])
+  receive_parameters(mut cursor, mut memory, mut values, frame.homes, plan.arrivals, scalars)?
+  let result_address: Option[ssa.ValueId] = if convention.pass_result(function.result) is ByAddress {
+    scalars.first().copy()
+  } else {
+    None
+  }
+  var positions: List[source.NodeId] = []
+  var entries: Map[Node, NodeEntry] = [:]
+  var loops: Map[UInt64, OpenLoop] = [:]
+  let headers = list_loop_headers(body.blocks)
+  let variation = Variation(reassigned: list_reassigned_locals(body), written: plan.written.copy())
+  let no_scratch: Map[UInt64, ssa.SlotId] = [:]
+  var departures = [
+    depart(cursor, memory, values, Exit.Jump(transfer_to(Node.MirBlock(mir.entry_block)))),
+  ]
+  for block_index, block in body.blocks.enumerate() {
+    let node = Node.MirBlock(block_index)
+    let arrivals = list_arrivals(departures, node)
+    if arrivals.is_empty() {
+      continue
+    }
+    let _ = mut cursor.start_block()
+    let entry = join_values(
+      mut cursor,
+      mut memory,
+      mut values,
+      frame.homes,
+      arrivals,
+      is_loop_header: headers.contains(block_index),
+      variation,
+    )?
+    mut entries.insert(node, own entry)
+    var continuation = Continuation.Continues
+    for step, statement in block.statements.enumerate() {
+      let site = CallSite(block: block_index, step)
+      let origin = record_position(mut positions, sites, node: statement.origin.node())
+      continuation = lower_statement(
+        mut cursor,
+        mut memory,
+        mut values,
+        make_checks(function.can_panic, origin),
+        frame,
+        statement,
+        calls.get(site).copy(),
+        plan.scratch.get(site).unwrap_or(no_scratch),
+        origin,
+      )?
+      if continuation is Ends {
+        break
+      }
+    }
+    if continuation is Ends {
+      continue
+    }
+    let origin = record_position(mut positions, sites, node: block.terminator_origin.node())
+    let checks = make_checks(function.can_panic, origin)
+    let exit = match block.terminator {
+      Goto(target) => Exit.Jump(transfer_to(Node.MirBlock(target)))
+      While(header, ..) => Exit.Jump(transfer_to(Node.MirBlock(header.entry)))
+      Branch(condition, yes, no) => Exit.Branch(
+        condition: evaluate_condition(mut cursor, mut memory, values, checks, frame, condition)?,
+        yes: transfer_to(Node.MirBlock(yes)),
+        no: transfer_to(Node.MirBlock(no)),
+      )
+      Return(operand) => {
+        lower_return(
+          mut cursor,
+          mut memory,
+          values,
+          checks,
+          frame,
+          function.result,
+          result_address,
+          operand,
+        )?
+        continue
+      }
+      Unreachable => {
+        mut cursor.finish(ssa.Terminator.Unreachable(contents: memory.list_escaping()?))
+        continue
+      }
+      Todo => {
+        fail_with_message(mut cursor, memory, runtime.Routine.ReachTodo, "todo reached", origin)?
+        continue
+      }
+      IterationEnd(loop_block) => {
+        let loop = loops.get(loop_block).ok_or(Refusal.UnknownBlock(loop_block))?
+        end_iteration(mut cursor, loop, Node.LoopHeader(loop_block))?
+      }
+      For(head) => {
+        let header = Node.LoopHeader(block_index)
+        let started = match head.iteration {
+          Range(start, stop, is_inclusive) => start_counting(
+            mut cursor,
+            mut memory,
+            mut values,
+            checks,
+            frame,
+            mut departures,
+            variation,
+            start,
+            stop,
+            is_inclusive,
+            head,
+            header,
+          )?
+          Pull(cursor: pulled, ..) => {
+            let site = CallSite(block: block_index, step: block.statements.length())
+            let next = find_defined(calls, site)?
+            let slots = plan.scratch.get(site).ok_or(Refusal.UnknownCallee)?
+            let slot = slots.get(0).copy().ok_or(Refusal.UnknownCallee)?
+            start_pulling(
+              mut cursor,
+              mut memory,
+              mut values,
+              checks,
+              frame,
+              mut departures,
+              variation,
+              pulled,
+              next,
+              slot,
+              head,
+              header,
+              origin,
+            )?
+          }
+        }
+        mut entries.insert(header, started.entry.copy())
+        mut loops.insert(block_index, started.loop.copy())
+        started.exit.copy()
+      }
+      Fork(..) | BranchEnd(_) | Cancel(..) => return Err(Refusal.Unhandled(Construct.TaskGroup))
+    }
+    mut departures.push(depart(cursor, memory, values, own exit))
+  }
+  finish_departures(mut cursor, entries, departures)?
+  let texts = cursor.texts.copy()
+  Ok(LoweredBody(draft: own cursor.into_draft()?, own positions, own texts))
+}
