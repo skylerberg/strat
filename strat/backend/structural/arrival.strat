@@ -1,0 +1,132 @@
+use backend.convention
+use backend.layout
+use backend.scalar
+use backend.ssa
+
+type Direction = Argument | Result
+
+type Reach(owner: ByteRange, place: ssa.Place)
+
+type Arrival(
+  passing: convention.Passing,
+  size: UInt64,
+  alignment: UInt64,
+  bytes: Option[ssa.Place],
+  reaches: List[Reach],
+)
+  invariant alignment >= 1
+
+fn Arrival.places(self) -> List[ssa.Place] {
+  var places = self.reaches.map(fn(reach) { reach.place.copy() })
+  if self.bytes is Some(bytes) {
+    mut places.push(bytes.copy())
+  }
+  places
+}
+
+fn extent_of(treatment: Treatment) -> ssa.Extent {
+  if treatment is Calls(_) { ssa.Extent.Reachable } else { ssa.Extent.Exact }
+}
+
+fn root_of(direction: Direction, index: UInt64) -> ssa.RegionRoot {
+  match direction {
+    Argument => ssa.RegionRoot.ParameterMemory(index)
+    Result => ssa.RegionRoot.ResultMemory(index)
+  }
+}
+
+fn reach_pointer(shape: Shape, owner: ByteRange, root: ssa.RegionRoot, path: List[ssa.PathStep]) -> List[Reach] {
+  let extent = if shape.calls() { ssa.Extent.Reachable } else { ssa.Extent.Exact }
+  if !(shape is Buffer(..)) {
+    return [Reach(owner, place: ssa.Place(root, path: path.copy(), extent))]
+  }
+  var element_path = path.copy()
+  mut element_path.push(ssa.PathStep.Elements)
+  var reaches = [Reach(owner, place: ssa.Place(root, path: element_path.copy(), extent: ssa.Extent.Exact))]
+  if shape.calls() {
+    mut element_path.push(ssa.PathStep.Pointee)
+    mut reaches.push(Reach(owner, place: ssa.Place(root, path: own element_path, extent)))
+  }
+  reaches
+}
+
+fn describe_arrival(
+  shape: Shape,
+  subject_layout: layout.Layout,
+  passing: convention.Passing,
+  direction: Direction,
+  scalars: mut List[scalar.Scalar],
+  pointer_width: scalar.PointerWidth,
+) -> Result[Arrival, StructuralError] {
+  let size = subject_layout.size
+  let whole = ssa.PathStep.Bytes(offset: 0, length: size)
+  let spans = shape.owning_ranges(size)
+  var bytes: Option[ssa.Place] = None
+  var reaches: List[Reach] = []
+  match passing {
+    Erased => {}
+    ByAddress => {
+      let root = root_of(direction, scalars.length())
+      mut scalars.push(scalar.Scalar.Pointer)
+      bytes = Some(ssa.Place(root, path: [whole], extent: ssa.Extent.Exact))
+      let owner = ByteRange(start: 0, end: size)
+      if shape is Buffer(pointer, ..) {
+        let pointer_bytes = ssa.PathStep.Bytes(offset: pointer.start, length: pointer.length())
+        reaches = reach_pointer(shape, pointer, root, path: [pointer_bytes, ssa.PathStep.Pointee])
+      } else if !spans.is_empty() {
+        reaches = reach_pointer(shape, owner, root, path: [whole, ssa.PathStep.Pointee])
+      }
+    }
+    InRegisters(parts) => for part in parts {
+      let root = root_of(direction, scalars.length())
+      mut scalars.push(part.scalar)
+      let owner = ByteRange.of_length(part.offset, length: part.scalar.bytes(pointer_width))?
+      let owns = match shape {
+        Buffer(pointer, ..) => owner.overlaps(pointer)
+        _ => spans.any(fn(span) { owner.overlaps(span) })
+      }
+      if owns {
+        mut reaches.append(reach_pointer(shape, owner, root, path: []))
+      }
+    }
+  }
+  Ok(Arrival(passing: passing.copy(), size, alignment: subject_layout.alignment, own bytes, own reaches))
+}
+
+fn Emitter.add_slot(mut self, arrival: Arrival) -> (ssa.ValueId, Memory) {
+  let slot = mut self.builder.add_slot(ssa.Slot(bytes: arrival.size, alignment: arrival.alignment))
+  let region = mut self.add_region(ssa.Place(root: ssa.RegionRoot.SlotMemory(slot), path: [], extent: ssa.Extent.Exact))
+  let address = mut self.builder.compute(ssa.Operation.SlotAddress(slot))
+  (address, mut self.absent(region))
+}
+
+fn Emitter.add_parameter(mut self, type: ssa.ValueType) -> ssa.ValueId {
+  mut self.builder.add_parameter(self.block, type)
+}
+
+fn Emitter.receive(mut self, arrival: Arrival) -> Operand {
+  var owned: List[OwnedMemory] = []
+  let address, bytes = if arrival.bytes is Some(place) {
+    let pointer = mut self.add_parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer))
+    let bytes_region = mut self.add_region(place)
+    let contents = mut self.add_parameter(ssa.ValueType.Contents(bytes_region))
+    (pointer, Memory(region: bytes_region, contents))
+  } else {
+    let slot, spilled = mut self.add_slot(arrival)
+    var memory = spilled
+    if arrival.passing is InRegisters(parts) {
+      for part in parts {
+        let value = mut self.add_parameter(ssa.ValueType.Scalar(part.scalar))
+        let part_address = mut self.shift(slot, bytes: part.offset)
+        mut self.store(part_address, value, mut memory)
+      }
+    }
+    (slot, memory)
+  }
+  for reach in arrival.reaches {
+    let region = mut self.add_region(reach.place)
+    let contents = mut self.add_parameter(ssa.ValueType.Contents(region))
+    mut owned.push(OwnedMemory(owner: reach.owner, memory: Memory(region, contents)))
+  }
+  Operand(address, bytes, own owned, is_transitive: false)
+}
