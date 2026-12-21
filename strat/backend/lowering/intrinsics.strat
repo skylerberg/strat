@@ -1,0 +1,545 @@
+use backend.foreign
+use backend.instances
+use backend.layout
+use backend.meaning
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use backend.structural
+use core.program
+use core.types
+use mir.mir
+use standard_library.intrinsic
+use standard_library.libc
+use support.language
+use type_properties
+
+type NativeAccess =
+  | Load(location: foreign.Location, scalar: scalar.Scalar, conversion: foreign.Conversion)
+  | Store(location: foreign.Location, scalar: scalar.Scalar, conversion: foreign.Conversion)
+  | FieldAddress(offset: UInt64)
+
+type AtomicAccess = LoadWord | ExchangeWord | CompareExchangeWord
+
+type StaticAccess = CountLiveBlocks | ReadSeedPart | SetReportDescriptor
+
+type IntrinsicPlan =
+  | Unbound(operation: intrinsic.Operation, storage: layout.Layout)
+  | Constant(bits: UInt64)
+  | Forwarded(scalar: scalar.Scalar)
+  | Bytes(operation: ByteOperation, storage: layout.Layout)
+  | Array(operation: ArrayOperation)
+  | Static(access: StaticAccess)
+  | VariableAddress(object: runtime.StaticObject)
+  | Atomic(access: AtomicAccess)
+  | Native(access: NativeAccess)
+  | Routine(routine: runtime.Routine)
+  | Foreign(call: ForeignCall)
+
+let byte_storage: types.Type = types.Type.Storage(types.Type.Primitive(language.Primitive.UInt8))
+let seed_part_count: UInt64 = 3
+
+fn Resolution.plan_intrinsic(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  layouts: mut instances.Layouts,
+  operation: intrinsic.Operation,
+  type_arguments: List[types.Type],
+) -> Result[Option[IntrinsicPlan], LoweringError] {
+  match operation {
+    Buffer(StorageFromArray | ArrayFilled) => {
+      let array = type_arguments.first().ok_or(LoweringError.MismatchedOperands)?
+      let element = type_arguments.get(1).ok_or(LoweringError.MismatchedOperands)?
+      let represented = mut self.represent(definitions, type_facts, substitution, mut layouts, array)?
+      let Array(count, ..) = represented.type else {
+        return Err(LoweringError.MismatchedShape)
+      }
+      let filled = mut self.represent(definitions, type_facts, substitution, mut layouts, element)?
+      if operation is Buffer(StorageFromArray) {
+        return Ok(Some(IntrinsicPlan.Array(ArrayOperation.Collect(element: own filled.layout, count))))
+      }
+      mut self.reference_structural(structural.Operation.Copy, filled)
+      Ok(Some(IntrinsicPlan.Array(ArrayOperation.Fill(type: element.copy(), element: own filled, count))))
+    }
+    Runtime(HandleFrom | HandleDescriptor | HandleRelease) =>
+      Ok(Some(IntrinsicPlan.Forwarded(scalar.Scalar.Integer(scalar.Width.Bits32))))
+    Runtime(SharedKey) => Ok(Some(IntrinsicPlan.Forwarded(pointer)))
+    Runtime(LiveBlocks) => Ok(Some(IntrinsicPlan.Static(StaticAccess.CountLiveBlocks)))
+    Runtime(SeedPart) => Ok(Some(IntrinsicPlan.Static(StaticAccess.ReadSeedPart)))
+    Runtime(ReportTestsTo) => Ok(Some(IntrinsicPlan.Static(StaticAccess.SetReportDescriptor)))
+    Runtime(CoroutineResume) => Ok(Some(IntrinsicPlan.Routine(runtime.Routine.ResumeCoroutine)))
+    Runtime(CoroutineSuspend) => Ok(Some(IntrinsicPlan.Routine(runtime.Routine.SuspendCoroutine)))
+    Buffer(CompareBytes | FindByte)
+    | Runtime(SystemIsOs(_) | SystemIsArchitecture(_) | LibcNumber(_) | Libc(_) | Native(_)) => {
+      let represented = mut self.represent(definitions, type_facts, substitution, mut layouts, byte_storage)?
+      Ok(Some(IntrinsicPlan.Unbound(operation, storage: own represented.layout)))
+    }
+    _ => Ok(None)
+  }
+}
+
+fn bind_libc_function(
+  function: libc.Function,
+  system: libc.System,
+  storage: layout.Layout,
+) -> Result[IntrinsicPlan, LoweringError] {
+  match foreign.describe_function(function, system) {
+    Imported(function: imported) =>
+      Ok(IntrinsicPlan.Foreign(plan_libc_call(imported, libc.make_signature(function), system, storage)?))
+    AtomicLoad => Ok(IntrinsicPlan.Atomic(AtomicAccess.LoadWord))
+    AtomicExchange => Ok(IntrinsicPlan.Atomic(AtomicAccess.ExchangeWord))
+    AtomicCompareExchange => Ok(IntrinsicPlan.Atomic(AtomicAccess.CompareExchangeWord))
+    Routine if function is ResumeTask => Ok(IntrinsicPlan.Routine(runtime.Routine.ResumeTask))
+    Routine | Unavailable => Err(LoweringError.Unhandled(Construct.IntrinsicCall))
+  }
+}
+
+fn bind_native(
+  binding: libc.Binding,
+  system: libc.System,
+  storage: layout.Layout,
+) -> Result[IntrinsicPlan, LoweringError] {
+  match foreign.describe_binding(binding, system) {
+    Call(function, arguments, output) =>
+      Ok(IntrinsicPlan.Foreign(plan_described_call(function, arguments, output, system, storage)?))
+    Load(location, scalar, conversion) =>
+      Ok(IntrinsicPlan.Native(NativeAccess.Load(location: location.copy(), scalar, conversion)))
+    Store(location, scalar, conversion) =>
+      Ok(IntrinsicPlan.Native(NativeAccess.Store(location: location.copy(), scalar, conversion)))
+    FieldAddress(offset) => Ok(IntrinsicPlan.Native(NativeAccess.FieldAddress(offset)))
+    Constant(value, ..) => Ok(IntrinsicPlan.Constant(value.to_unsigned_bits()))
+    RuntimeVariable(..) => match binding {
+      Runtime(variable) =>
+        Ok(IntrinsicPlan.VariableAddress(runtime.find_variable(variable).ok_or(LoweringError.UnknownCallee)?))
+      _ => Err(LoweringError.UnknownCallee)
+    }
+    RuntimeRoutine(..) => if binding is Runtime(SwitchTask) {
+      Ok(IntrinsicPlan.Routine(runtime.Routine.SwitchTask))
+    } else {
+      Err(LoweringError.Unhandled(Construct.IntrinsicCall))
+    }
+  }
+}
+
+fn bind_intrinsic(
+  operation: intrinsic.Operation,
+  system: libc.System,
+  storage: layout.Layout,
+) -> Result[IntrinsicPlan, LoweringError] {
+  match operation {
+    Buffer(CompareBytes) =>
+      Ok(IntrinsicPlan.Bytes(operation: ByteOperation.Compare(find_import("memcmp", system)?), storage: storage.copy()))
+    Buffer(FindByte) =>
+      Ok(IntrinsicPlan.Bytes(operation: ByteOperation.Find(find_import("memchr", system)?), storage: storage.copy()))
+    Runtime(SystemIsOs(os)) => Ok(IntrinsicPlan.Constant(if system.os == os { 1 } else { 0 }))
+    Runtime(SystemIsArchitecture(architecture)) =>
+      Ok(IntrinsicPlan.Constant(if system.architecture == architecture { 1 } else { 0 }))
+    Runtime(LibcNumber(number)) => Ok(IntrinsicPlan.Constant(libc.evaluate_number(system, number).to_unsigned_bits()))
+    Runtime(Libc(function)) => bind_libc_function(function, system, storage)
+    Runtime(Native(binding)) => bind_native(binding, system, storage)
+    _ => Err(LoweringError.Unhandled(Construct.IntrinsicCall))
+  }
+}
+
+fn bind_system(
+  calls: Map[CallSite, CallTarget],
+  system: libc.System,
+) -> Result[Map[CallSite, CallTarget], LoweringError] {
+  var bound: Map[CallSite, CallTarget] = [:]
+  for site, target in calls {
+    mut bound.insert(
+      site,
+      if target is Intrinsic(Unbound(operation, storage)) {
+        CallTarget.Intrinsic(bind_intrinsic(operation, system, storage)?)
+      } else {
+        target.copy()
+      },
+    )
+  }
+  Ok(own bound)
+}
+
+fn Accesses.note_intrinsic(
+  mut self,
+  frame: Frame,
+  plan: IntrinsicPlan,
+  operands: List[mir.Operand],
+  destination: Option[PlacePath],
+  slots: mut List[ssa.Slot],
+) -> Result[Map[UInt64, ssa.SlotId], LoweringError] {
+  for operand in operands {
+    note_read(mut self, frame, operand)?
+  }
+  if destination is Some(target) {
+    mut self.note_target(target)
+    mut self.note_changed(target.list_pointees()?)
+  }
+  match plan {
+    Unbound(..) => return Err(LoweringError.UnknownCallee)
+    Constant(_)
+    | Forwarded(_)
+    | Static(CountLiveBlocks | ReadSeedPart)
+    | VariableAddress(_)
+    | Native(Load(..) | FieldAddress(_)) => {}
+    Static(SetReportDescriptor) | Atomic(_) | Native(Store(..)) | Routine(_) =>
+      mut self.written.insert(external_place.copy())
+    Bytes(operation, storage) => mut self.note_byte_operation(frame, operation, storage, operands)?
+    Array(operation) => return mut self.note_array_operation(frame, operation, operands, destination, mut slots)
+    Foreign(call) => return mut self.note_foreign_call(frame, call, operands, mut slots)
+  }
+  Ok([:])
+}
+
+fn evaluate_at(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operands: List[mir.Operand],
+  position: UInt64,
+) -> Result[TypedValue, LoweringError] {
+  evaluate_scalar(mut cursor, mut memory, values, checks, frame, find_operand(operands, position)?)
+}
+
+fn evaluate_address(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operands: List[mir.Operand],
+  position: UInt64,
+) -> Result[ssa.ValueId, LoweringError] {
+  let bits = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position)?
+  Ok(convert(mut cursor, meaning.Conversion.IntegerToPointer, value: bits))
+}
+
+fn address_location(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operands: List[mir.Operand],
+  location: foreign.Location,
+) -> Result[ssa.ValueId, LoweringError] {
+  let base = evaluate_address(mut cursor, mut memory, values, checks, frame, operands, position: 0)?
+  match location {
+    Field(offset) => Ok(mut cursor.offset_address(base, offset))
+    Element(array, stride, offset) => {
+      let index = evaluate_at(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let extended = resize_integer(mut cursor, index.value, require_integer(index.kind)?, target: scalar.Width.Bits64)
+      let array_field = mut cursor.offset_address(base, array)
+      let elements = memory.load(mut cursor, pointer, array_field, external_place)?
+      let element = mut cursor.element_address(elements, extended, stride)
+      Ok(mut cursor.offset_address(element, offset))
+    }
+  }
+}
+
+fn convert_loaded(
+  cursor: mut Cursor,
+  type: scalar.Scalar,
+  conversion: foreign.Conversion,
+  value: ssa.ValueId,
+) -> Result[ssa.ValueId, LoweringError] {
+  match conversion {
+    Unconverted =>
+      Ok(if type is Pointer { convert(mut cursor, meaning.Conversion.PointerToInteger, value) } else { value })
+    Extended(signedness) => {
+      let Integer(width) = type else {
+        return Err(LoweringError.MismatchedShape)
+      }
+      Ok(resize_integer(mut cursor, value, IntegerKind(signedness, width), target: scalar.Width.Bits32))
+    }
+    Truncated | FromSignedInteger => Err(LoweringError.MismatchedShape)
+  }
+}
+
+fn convert_stored(
+  cursor: mut Cursor,
+  type: scalar.Scalar,
+  conversion: foreign.Conversion,
+  stored: TypedValue,
+) -> Result[ssa.ValueId, LoweringError] {
+  match conversion {
+    Unconverted | Truncated => {
+      let parameter = foreign.Parameter(scalar: type, signedness: scalar.Signedness.Unsigned)
+      match type {
+        Integer(width) => Ok(resize_integer(mut cursor, stored.value, require_integer(stored.kind)?, target: width))
+        _ => convert_argument(mut cursor, parameter, stored)
+      }
+    }
+    FromSignedInteger => {
+      let source = require_integer(stored.kind)?
+      let precision = match type {
+        Float32 => meaning.Precision.Single
+        Float64 => meaning.Precision.Double
+        Integer(_) | Pointer => return Err(LoweringError.MismatchedShape)
+      }
+      let to_float = meaning.Conversion.IntegerToFloat(
+        signedness: source.signedness,
+        source: source.width,
+        target: precision,
+      )
+      Ok(convert(mut cursor, to_float, stored.value))
+    }
+    Extended(_) => Err(LoweringError.MismatchedShape)
+  }
+}
+
+fn lower_native_access(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  access: NativeAccess,
+  operands: List[mir.Operand],
+) -> Result[Option[ssa.ValueId], LoweringError] {
+  match access {
+    Load(location, scalar, conversion) => {
+      let address = address_location(mut cursor, mut memory, values, checks, frame, operands, location)?
+      let loaded = memory.load(mut cursor, scalar, address, external_place)?
+      Ok(Some(convert_loaded(mut cursor, scalar, conversion, loaded)?))
+    }
+    Store(location, scalar, conversion) => {
+      let address = address_location(mut cursor, mut memory, values, checks, frame, operands, location)?
+      let operand = operands.last().ok_or(LoweringError.MismatchedOperands)?
+      let stored = evaluate_scalar(mut cursor, mut memory, values, checks, frame, operand)?
+      let converted = convert_stored(mut cursor, scalar, conversion, stored)?
+      mut memory.store(mut cursor, address, external_place, value: converted)?
+      Ok(None)
+    }
+    FieldAddress(offset) => {
+      let base = evaluate_address(mut cursor, mut memory, values, checks, frame, operands, position: 0)?
+      let field = mut cursor.offset_address(base, offset)
+      Ok(Some(convert(mut cursor, meaning.Conversion.PointerToInteger, value: field)))
+    }
+  }
+}
+
+fn lower_atomic_access(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  access: AtomicAccess,
+  operands: List[mir.Operand],
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, LoweringError] {
+  let address = evaluate_address(mut cursor, mut memory, values, checks, frame, operands, position: 0)?
+  let external = memory.region_of(external_place)?
+  match access {
+    LoadWord => {
+      let output = mut cursor.output(word)
+      let contents = mut memory.replace(mut cursor, external)?
+      mut cursor.add_step(ssa.Step.AtomicLoad(output, address, own contents), origin: Some(origin))
+      Ok(output)
+    }
+    ExchangeWord => {
+      let value = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let output = mut cursor.output(word)
+      let contents = mut memory.replace(mut cursor, external)?
+      mut cursor.add_step(
+        ssa.Step.AtomicUpdate(output, operator: ssa.AtomicOperator.Exchange, address, value, own contents),
+        origin: Some(origin),
+      )
+      Ok(output)
+    }
+    CompareExchangeWord => {
+      let expected = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 1)?
+      let desired = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 2)?
+      let output = mut cursor.output(word)
+      let contents = mut memory.replace(mut cursor, external)?
+      mut cursor.add_step(
+        ssa.Step.AtomicCompareExchange(output, address, expected, desired, own contents),
+        origin: Some(origin),
+      )
+      let is_exchanged = compare_words(mut cursor, meaning.IntegerComparison.Equal, left: output, right: expected)
+      let truth = IntegerKind(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits8)
+      Ok(resize_integer(mut cursor, is_exchanged, truth, target: scalar.Width.Bits32))
+    }
+  }
+}
+
+fn lower_static_access(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  access: StaticAccess,
+  operands: List[mir.Operand],
+) -> Result[Option[ssa.ValueId], LoweringError] {
+  match access {
+    CountLiveBlocks => {
+      let address = mut cursor.symbol_address(runtime.static_symbol(runtime.StaticObject.LiveBlocks))
+      Ok(Some(memory.load(mut cursor, word, address, external_place)?))
+    }
+    ReadSeedPart => {
+      let part = evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 0)?
+      let count = mut cursor.word_constant(seed_part_count)
+      let divisor = mut cursor.refine(
+        word,
+        value: count,
+        ssa.Claim.Within(ssa.Range.Unsigned(low: seed_part_count, high: seed_part_count)),
+      )
+      let index = mut cursor.integer_binary(
+        meaning.IntegerBinary.Remainder(scalar.Signedness.Unsigned),
+        scalar.Width.Bits64,
+        left: part,
+        right: divisor,
+      )
+      let parts = mut cursor.symbol_address(runtime.static_symbol(runtime.StaticObject.SeedParts))
+      let address = mut cursor.element_address(parts, index, stride: pointer_bytes)
+      Ok(Some(memory.load(mut cursor, word, address, external_place)?))
+    }
+    SetReportDescriptor => {
+      let descriptor = evaluate_at(mut cursor, mut memory, values, checks, frame, operands, position: 0)?
+      let address = mut cursor.symbol_address(runtime.static_symbol(runtime.StaticObject.ReportDescriptor))
+      mut memory.store(mut cursor, address, external_place, value: descriptor.value)?
+      Ok(None)
+    }
+  }
+}
+
+fn call_routine(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  routine: runtime.Routine,
+  operands: List[mir.Operand],
+  origin: ssa.Origin,
+) -> Result[Option[ssa.ValueId], LoweringError] {
+  let signature = runtime.routine_signature(routine)
+  if signature.parameters.length() != operands.length() {
+    return Err(LoweringError.MismatchedOperands)
+  }
+  var arguments: List[ssa.ValueId] = []
+  for position, type in signature.parameters.enumerate() {
+    let parameter = foreign.Parameter(scalar: type, signedness: scalar.Signedness.Unsigned)
+    let evaluated = evaluate_at(mut cursor, mut memory, values, checks, frame, operands, position)?
+    mut arguments.push(convert_argument(mut cursor, parameter, evaluated)?)
+  }
+  var results: List[ssa.ValueId] = []
+  for type in signature.results {
+    mut results.push(mut cursor.output(type))
+  }
+  let effects = mut memory.apply_effects(mut cursor, reads: [static_place.copy()], writes: [external_place.copy()])?
+  mut cursor.add_step(
+    ssa.Step.Call(
+      callee: ssa.Callee.Direct(runtime.routine_symbol(routine)),
+      own arguments,
+      results: results.copy(),
+      own effects,
+    ),
+    origin: Some(origin),
+  )
+  Ok(results.first().copy())
+}
+
+fn forward_scalar(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operand: mir.Operand,
+  type: scalar.Scalar,
+) -> Result[ssa.ValueId, LoweringError] {
+  let expected = lay_out_word_sized(type)
+  let located = locate_argument(mut cursor, mut memory, values, checks, frame, operand, expected)?
+  match normalize(mut cursor, memory, located.source)? {
+    Value(value, ..) => Ok(value)
+    Nothing | Stored(..) => Err(LoweringError.MismatchedOperands)
+  }
+}
+
+fn lower_intrinsic(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  plan: IntrinsicPlan,
+  operands: List[mir.Operand],
+  scratch: Map[UInt64, ssa.SlotId],
+  destination: Option[PlacePath],
+  origin: ssa.Origin,
+) -> Result[Continuation, LoweringError] {
+  let produced: Option[ssa.ValueId] = match plan {
+    Unbound(..) => return Err(LoweringError.UnknownCallee)
+    Foreign(call) => return lower_foreign_call(
+      mut cursor,
+      mut memory,
+      mut values,
+      checks,
+      frame,
+      call,
+      operands,
+      scratch,
+      destination,
+      origin,
+    )
+    Array(operation) => {
+      if destination is Some(target) {
+        lower_array_operation(
+          mut cursor,
+          mut memory,
+          mut values,
+          checks,
+          frame,
+          operation,
+          operands,
+          scratch,
+          target,
+          origin,
+        )?
+      }
+      None
+    }
+    Bytes(operation, storage) =>
+      Some(lower_byte_operation(mut cursor, mut memory, values, checks, frame, operation, storage, operands, origin)?)
+    Constant(bits) => match destination {
+      Some(target) => {
+        let type = scalar_of(target.layout).ok_or(LoweringError.MismatchedShape)?
+        Some(match type {
+          Integer(width) => mut cursor.constant(type, bits: meaning.truncate(width, bits))
+          _ => mut cursor.constant(type, bits)
+        })
+      }
+      None => None
+    }
+    Forwarded(type) => {
+      let operand = find_operand(operands, position: 0)?
+      let forwarded = forward_scalar(mut cursor, mut memory, values, checks, frame, operand, type)?
+      Some(
+        if type is Pointer {
+          convert(mut cursor, meaning.Conversion.PointerToInteger, value: forwarded)
+        } else {
+          forwarded
+        },
+      )
+    }
+    Static(access) => lower_static_access(mut cursor, mut memory, values, checks, frame, access, operands)?
+    VariableAddress(variable) => {
+      let address = mut cursor.symbol_address(runtime.static_symbol(variable))
+      Some(convert(mut cursor, meaning.Conversion.PointerToInteger, value: address))
+    }
+    Atomic(access) =>
+      Some(lower_atomic_access(mut cursor, mut memory, values, checks, frame, access, operands, origin)?)
+    Native(access) => lower_native_access(mut cursor, mut memory, values, checks, frame, access, operands)?
+    Routine(routine) => call_routine(mut cursor, mut memory, values, checks, frame, routine, operands, origin)?
+  }
+  if destination is Some(target) && produced is Some(value) {
+    write_scalar(mut cursor, mut memory, mut values, checks, target, value)?
+  }
+  Ok(Continuation.Continues)
+}

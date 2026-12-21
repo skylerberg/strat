@@ -1,0 +1,830 @@
+use backend.data
+use backend.instances
+use backend.interpreter
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use backend.structural
+use backend.symbol
+use core
+use core.identity
+use core.types
+use mir.mir
+use standard.math
+use standard_library.intrinsic
+use standard_library.libc
+use support.language
+use type_properties
+
+let intrinsic_function_id: identity.DefinitionId = identity.DefinitionId(high: 7, low: 40)
+let core_int8: types.Type = types.Type.Primitive(language.Primitive.Int8)
+let core_int32: types.Type = types.Type.Primitive(language.Primitive.Int32)
+let core_int64: types.Type = types.Type.Primitive(language.Primitive.Int64)
+let macos_system: libc.System = libc.System(os: libc.Os.Macos, architecture: libc.Architecture.Arm64)
+let bytes_type: types.Type = types.Type.Storage(core_uint8.copy())
+let record_address: UInt64 = 0x100
+let errno_address: UInt64 = 0x200
+let foreign_text: UInt64 = 0x300
+
+fn integer(value: Int64, type: types.Type) -> mir.Operand {
+  mir.Operand.Immediate(value: mir.Constant.Integer(math.BigInteger.from_integer(value)), operand_type: type.copy())
+}
+
+fn read(value: own mir.Operand) -> mir.Argument
+  uses Panic
+{
+  if value is Use(place, ..) && place.root is Constant(_) | Literal(..) {
+    Panic.crash("the argument reads static data")
+  }
+  mir.Argument(mode: language.Mode.Read, own value, is_borrowed_capture: false)
+}
+
+fn read_local(local: UInt64, type: types.Type) -> mir.Argument
+  uses Panic
+{
+  read(borrow(mir.Place.local(local), type, language.Mode.Read))
+}
+
+fn change_local(local: UInt64, type: types.Type) -> mir.Argument {
+  mir.Argument(
+    mode: language.Mode.Mut,
+    value: borrow(mir.Place.local(local), type, language.Mode.Mut),
+    is_borrowed_capture: false,
+  )
+}
+
+fn call_operation(
+  operation: intrinsic.Operation.Buffer | intrinsic.Operation.Runtime,
+  type_arguments: List[types.Type],
+  arguments: List[mir.Argument],
+  destination: Option[UInt64],
+) -> mir.GraphStatement {
+  statement(
+    mir.GraphStatementKind.Basic(
+      mir.Basic.Call(
+        destination: match destination {
+          Some(local) => Some(mir.Place.local(local))
+          None => None
+        },
+        call: mir.Call(
+          result_sources: [],
+          callee: mir.Callee(
+            target: core.Target.Intrinsic(operation, type_arguments: type_arguments.copy()),
+            uses: types.make_capability_set([]),
+          ),
+          arguments: arguments.copy(),
+          origin: written(),
+        ),
+      ),
+    ),
+  )
+}
+
+fn call_runtime(
+  operation: intrinsic.Runtime,
+  arguments: List[mir.Argument],
+  destination: Option[UInt64],
+) -> mir.GraphStatement {
+  call_operation(intrinsic.Operation.Runtime(operation), [], arguments, destination)
+}
+
+fn call_libc(function: libc.Function, arguments: List[mir.Argument], destination: UInt64) -> mir.GraphStatement {
+  call_runtime(intrinsic.Runtime.Libc(function), arguments, Some(destination))
+}
+
+fn call_sqlite(
+  call: libc.SqliteCall,
+  arguments: List[mir.Argument],
+  destination: Option[UInt64],
+) -> mir.GraphStatement {
+  call_runtime(intrinsic.Runtime.Native(libc.Binding.Sqlite(call)), arguments, destination)
+}
+
+fn build_storage(
+  local: UInt64,
+  element: types.Type,
+  capacity: UInt64,
+  elements: List[Int64],
+) -> List[mir.GraphStatement]
+  uses Panic
+{
+  var statements = [
+    call_operation(
+      intrinsic.Operation.Buffer(intrinsic.Buffer.StorageWithCapacity),
+      [element.copy()],
+      [read(number(capacity))],
+      Some(local),
+    ),
+  ]
+  for value in elements {
+    mut statements.push(
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StoragePush),
+        [element.copy()],
+        [
+          change_local(local, types.Type.Storage(element.copy())),
+          mir.Argument(mode: language.Mode.Own, value: integer(value, element), is_borrowed_capture: false),
+        ],
+        destination: None,
+      ),
+    )
+  }
+  statements
+}
+
+fn drop_local(local: UInt64) -> mir.GraphStatement {
+  statement(mir.GraphStatementKind.Drop(mir.Place.local(local)))
+}
+
+type IntrinsicProgram(locals: List[types.Type], statements: List[mir.GraphStatement], returned: UInt64)
+
+fn IntrinsicProgram.body(self) -> mir.GraphBody
+  uses Panic
+{
+  let returned = use_place(mir.Place.local(self.returned), self.locals[self.returned])
+  make_body(0, self.locals, [block(self.statements.copy(), returning(own returned))])
+}
+
+type LinkedProgram(functions: Map[symbol.Symbol, ssa.Draft], texts: List[String])
+
+fn lower_program(program: IntrinsicProgram, system: libc.System) -> Result[LinkedProgram, LoweringError]
+  uses Panic, RunForever
+{
+  var definitions = declare_chain_program()
+  declare_function(mut definitions, intrinsic_function_id, [], program.locals[program.returned])
+  let type_facts = type_properties.derive(definitions)
+  var layouts = instances.Layouts.create(scalar.PointerWidth.Bits64)
+  let instance = function_of(intrinsic_function_id)
+  let graph = mir.Graph(root: program.body(), lambdas: [])
+  let lowered = lower_instance(definitions, type_facts, graph, mut layouts, instance, system)?
+  var functions: Map[symbol.Symbol, ssa.Draft] = [:]
+  mut functions.insert(instances.symbol_of(instance), require_checked(lowered.draft))
+  for reference in lowered.references {
+    if reference is Structural(operation, subject) {
+      let glue = lower_structural_glue(definitions, type_facts, mut layouts, operation, subject)?
+      mut functions.insert(instances.symbol_of(reference), require_checked(glue.draft))
+    }
+  }
+  for routine in [runtime.Routine.ResizeBuffer, runtime.Routine.AllocateBuffer, runtime.Routine.FreeBuffer] {
+    match runtime.lower_routine(routine, system, counts_blocks: false) {
+      Ok(draft) => mut functions.insert(runtime.routine_symbol(routine), own draft)
+      Err(_) => Panic.crash("the runtime rejects the routine")
+    }
+  }
+  Ok(LinkedProgram(own functions, texts: lowered.texts.copy()))
+}
+
+fn run_program(
+  program: IntrinsicProgram,
+  system: libc.System,
+  memory: mut interpreter.Memory,
+  call_foreign: (fn(symbol.Import, List[UInt64], mut interpreter.Memory) -> List[UInt64] uses Panic),
+) -> UInt64
+  uses Panic, RunForever
+{
+  let linked = require_lowered(lower_program(program, system))
+  mut memory.load_fragments(linked.texts.map(data.render_text))
+  let entry = instances.symbol_of(function_of(intrinsic_function_id))
+  match interpreter.run(linked.functions, call_foreign, mut memory, entry, []) {
+    Ok(results) => {
+      if !memory.live_blocks().is_empty() {
+        Panic.crash("the function leaks")
+      }
+      results[0]
+    }
+    Err(fault) => Panic.crash("the function faults: ${describe_fault(fault)}")
+  }
+}
+
+fn evaluate_program(program: IntrinsicProgram) -> UInt64
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  run_program(program, tested_system, mut memory, run_c_library)
+}
+
+fn compare_memory(memory: interpreter.Memory, arguments: List[UInt64]) -> UInt64
+  uses Panic
+{
+  let left = memory.read_bytes(arguments[0], count: arguments[2]).expect("the left bytes are written")
+  let right = memory.read_bytes(arguments[1], count: arguments[2]).expect("the right bytes are written")
+  if left == right {
+    0
+  } else if left < right {
+    0xFFFF_FFF0
+  } else {
+    16
+  }
+}
+
+fn find_in_memory(memory: interpreter.Memory, arguments: List[UInt64]) -> UInt64
+  uses Panic
+{
+  let bytes = memory.read_bytes(arguments[0], count: arguments[2]).expect("the bytes are written")
+  match bytes.find_index(fn(byte) { UInt64.from_integer(byte) == arguments[1] }) {
+    Some(index) => arguments[0] + index
+    None => 0
+  }
+}
+
+fn measure_terminated(memory: interpreter.Memory, address: UInt64) -> UInt64
+  uses Panic
+{
+  let limit: UInt64 = 64
+  for offset in 0..limit {
+    if memory.read_bytes(address + offset, count: 1) == Some([0]) {
+      return offset
+    }
+  }
+  Panic.crash("the text has no terminator")
+}
+
+fn run_c_library(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  match imported.name {
+    "memcmp" => [compare_memory(memory, arguments)]
+    "memchr" => [find_in_memory(memory, arguments)]
+    "write" => {
+      let bytes = memory.read_bytes(arguments[1], count: arguments[2]).expect("the bytes are written")
+      mut memory.write_bytes(record_address, bytes)
+      [arguments[2]]
+    }
+    "read" => {
+      mut memory.write_bytes(arguments[1], [7, 8])
+      [2]
+    }
+    "clock_gettime" => {
+      mut memory.write(arguments[1], 40)
+      mut memory.write(arguments[1] + 8, 2)
+      [0]
+    }
+    "mkdir" => {
+      mut memory.write(record_address, arguments[1])
+      [0]
+    }
+    "getenv" => if memory.read_bytes(arguments[0], count: 1) == Some([72]) {
+      mut memory.write_bytes(foreign_text, [97, 98, 99, 0])
+      [foreign_text]
+    } else {
+      [0]
+    }
+    "strlen" => [measure_terminated(memory, arguments[0])]
+    "__errno_location" => [errno_address]
+    _ => run_allocator(imported, arguments, mut memory)
+  }
+}
+
+fn compare_storages(left: List[Int64], right: List[Int64]) -> UInt64
+  uses Panic, RunForever
+{
+  var statements = build_storage(0, core_uint8, capacity: left.length(), left)
+  mut statements.append(build_storage(1, core_uint8, capacity: right.length(), right))
+  mut statements.push(
+    call_operation(
+      intrinsic.Operation.Buffer(intrinsic.Buffer.CompareBytes),
+      [],
+      [read_local(0, bytes_type), read_local(1, bytes_type)],
+      Some(2),
+    ),
+  )
+  mut statements.append([drop_local(0), drop_local(1)])
+  evaluate_program(
+    IntrinsicProgram(locals: [bytes_type.copy(), bytes_type.copy(), core_int8.copy()], own statements, returned: 2),
+  )
+}
+
+test "byte sequences are ordered by their first difference" uses Panic, RunForever {
+  assert compare_storages([1, 9], right: [2]) == 255
+  assert compare_storages([3], right: [2, 9]) == 1
+}
+
+test "a prefix precedes the longer sequence" uses Panic, RunForever {
+  assert compare_storages([1], right: [1, 0]) == 255
+  assert compare_storages([1, 0], right: [1]) == 1
+}
+
+test "equal byte sequences compare as zero" uses Panic, RunForever {
+  assert compare_storages([4, 5], right: [4, 5]) == 0
+}
+
+fn find_in_storage(elements: List[Int64], sought: Int64) -> UInt64
+  uses Panic, RunForever
+{
+  var statements = build_storage(0, core_uint8, capacity: elements.length(), elements)
+  mut statements.push(
+    call_operation(
+      intrinsic.Operation.Buffer(intrinsic.Buffer.FindByte),
+      [],
+      [read_local(0, bytes_type), read(integer(sought, core_uint8))],
+      Some(1),
+    ),
+  )
+  mut statements.push(drop_local(0))
+  evaluate_program(IntrinsicProgram(locals: [bytes_type.copy(), core_uint64.copy()], own statements, returned: 1))
+}
+
+test "a byte is found at its first index" uses Panic, RunForever {
+  assert find_in_storage([5, 200, 200], sought: 200) == 1
+}
+
+test "the index of an absent byte is the length" uses Panic, RunForever {
+  assert find_in_storage([5, 6], sought: 7) == 2
+}
+
+fn array_type(element: types.Type, count: UInt64) -> types.Type {
+  types.Type.Array(element: element.copy(), count)
+}
+
+test "the elements of an array move into a storage" uses Panic, RunForever {
+  let array = array_type(core_uint64, count: 3)
+  let pop = intrinsic.Operation.Buffer(intrinsic.Buffer.StoragePop)
+  let statements = [
+    assign_local(0, mir.Rvalue.Array([number(4), number(5), number(6)])),
+    call_operation(
+      intrinsic.Operation.Buffer(intrinsic.Buffer.StorageFromArray),
+      [array.copy(), core_uint64.copy()],
+      [mir.Argument(mode: language.Mode.Own, value: use_place(mir.Place.local(0), array), is_borrowed_capture: false)],
+      Some(1),
+    ),
+    call_operation(pop, [core_uint64.copy()], [change_local(1, storage_type())], Some(2)),
+    call_operation(pop, [core_uint64.copy()], [change_local(1, storage_type())], Some(2)),
+    drop_local(1),
+  ]
+  let program = IntrinsicProgram(
+    locals: [array.copy(), storage_type(), core_uint64.copy()],
+    own statements,
+    returned: 2,
+  )
+  assert evaluate_program(program) == 5
+}
+
+fn constant_element(local: UInt64, index: UInt64, element: types.Type, count: UInt64) -> mir.Place {
+  project(
+    mir.Place.local(local),
+    mir.Projection.Element(
+      selection: mir.Selection.Index(index),
+      index: number(index),
+      sequence: array_type(element, count),
+      origin: written(),
+    ),
+  )
+}
+
+fn fill(element: types.Type, count: UInt64, source: UInt64, destination: UInt64) -> mir.GraphStatement
+  uses Panic
+{
+  call_operation(
+    intrinsic.Operation.Buffer(intrinsic.Buffer.ArrayFilled),
+    [array_type(element, count), element.copy()],
+    [read_local(source, element)],
+    Some(destination),
+  )
+}
+
+test "every element of a filled array holds the value" uses Panic, RunForever {
+  let last = use_place(constant_element(1, index: 2, core_uint64, count: 3), core_uint64)
+  let program = IntrinsicProgram(
+    locals: [core_uint64.copy(), array_type(core_uint64, count: 3), core_uint64.copy()],
+    statements: [
+      assign_local(0, mir.Rvalue.Operand(number(9))),
+      fill(core_uint64, count: 3, source: 0, destination: 1),
+      assign_local(2, mir.Rvalue.Operand(own last)),
+    ],
+    returned: 2,
+  )
+  assert evaluate_program(program) == 9
+}
+
+test "an array filled with an owned value holds independent copies" uses Panic, RunForever {
+  let element = storage_type()
+  var statements = build_storage(0, core_uint64, capacity: 1, [6])
+  mut statements.append(
+    [
+      fill(element, count: 2, source: 0, destination: 1),
+      drop_local(0),
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StorageLength),
+        [core_uint64.copy()],
+        [read(borrow(constant_element(1, index: 1, element, count: 2), element, language.Mode.Read))],
+        Some(2),
+      ),
+      drop_local(1),
+    ],
+  )
+  let program = IntrinsicProgram(
+    locals: [element.copy(), array_type(element, count: 2), core_uint64.copy()],
+    own statements,
+    returned: 2,
+  )
+  assert evaluate_program(program) == 1
+}
+
+test "a libc call reads the elements of a storage" uses Panic, RunForever {
+  var statements = build_storage(0, core_uint8, capacity: 2, [21, 22])
+  mut statements.append(
+    [
+      call_libc(
+        libc.Function.Write,
+        [read(integer(1, core_int32)), read_local(0, bytes_type), read(number(2))],
+        destination: 1,
+      ),
+      drop_local(0),
+    ],
+  )
+  var memory = interpreter.Memory.empty()
+  let program = IntrinsicProgram(locals: [bytes_type.copy(), core_int64.copy()], own statements, returned: 1)
+  assert run_program(program, tested_system, mut memory, run_c_library) == 2
+  assert memory.read_bytes(record_address, count: 2) == Some([21, 22])
+}
+
+test "a libc call fills the room after the elements of a storage" uses Panic, RunForever {
+  var statements = build_storage(0, core_uint8, capacity: 3, [1])
+  mut statements.append(
+    [
+      call_libc(
+        libc.Function.Read,
+        [read(integer(0, core_int32)), change_local(0, bytes_type), read(number(2))],
+        destination: 1,
+      ),
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StorageLengthen),
+        [core_uint8.copy()],
+        [change_local(0, bytes_type), read(number(2))],
+        destination: None,
+      ),
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StoragePop),
+        [core_uint8.copy()],
+        [change_local(0, bytes_type)],
+        Some(2),
+      ),
+      drop_local(0),
+    ],
+  )
+  let program = IntrinsicProgram(
+    locals: [bytes_type.copy(), core_int64.copy(), core_uint8.copy()],
+    own statements,
+    returned: 2,
+  )
+  assert evaluate_program(program) == 8
+}
+
+test "a structure that a libc call writes is read back into its parameters" uses Panic, RunForever {
+  let program = IntrinsicProgram(
+    locals: [core_int64.copy(), core_int64.copy(), core_int32.copy(), core_int64.copy()],
+    statements: [
+      assign_local(0, mir.Rvalue.Operand(integer(0, core_int64))),
+      assign_local(1, mir.Rvalue.Operand(integer(0, core_int64))),
+      call_libc(
+        libc.Function.ClockGettime,
+        [read(integer(1, core_int32)), change_local(0, core_int64), change_local(1, core_int64)],
+        destination: 2,
+      ),
+      assign_local(3, add(use_place(mir.Place.local(0), core_int64), use_place(mir.Place.local(1), core_int64))),
+    ],
+    returned: 3,
+  )
+  assert evaluate_program(program) == 42
+}
+
+test "errno is loaded through the address that its call returns" uses Panic, RunForever {
+  var memory = interpreter.Memory.empty()
+  mut memory.write(errno_address, 11)
+  let program = IntrinsicProgram(
+    locals: [core_int32.copy()],
+    statements: [call_libc(libc.Function.Errno, [], destination: 0)],
+    returned: 0,
+  )
+  assert run_program(program, tested_system, mut memory, run_c_library) == 11
+}
+
+fn read_variable(first_byte: Int64, returned: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  let text_view = types.Type.View(bytes_type.copy())
+  var statements = build_storage(0, core_uint8, capacity: 2, [first_byte, 0])
+  mut statements.append(
+    [
+      assign_local(1, mir.Rvalue.Operand(boolean(false))),
+      call_libc(libc.Function.Getenv, [read_local(0, bytes_type), change_local(1, core_bool)], destination: 2),
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StorageLength),
+        [core_uint8.copy()],
+        [read(use_place(project(mir.Place.local(2), mir.Projection.DerefView), bytes_type))],
+        Some(3),
+      ),
+      drop_local(0),
+    ],
+  )
+  var memory = interpreter.Memory.empty()
+  let locals = [bytes_type.copy(), core_bool.copy(), own text_view, core_uint64.copy()]
+  run_program(IntrinsicProgram(own locals, own statements, returned), tested_system, mut memory, run_c_library)
+}
+
+test "a text result is viewed up to its terminator" uses Panic, RunForever {
+  assert read_variable(first_byte: 72, returned: 1) == 1
+  assert read_variable(first_byte: 72, returned: 3) == 3
+}
+
+test "a null text result is absent and empty" uses Panic, RunForever {
+  assert read_variable(first_byte: 80, returned: 1) == 0
+  assert read_variable(first_byte: 80, returned: 3) == 0
+}
+
+test "a mode keeps 16 bits and is extended by zeros on macOS" uses Panic, RunForever {
+  var statements = build_storage(0, core_uint8, capacity: 1, [0])
+  mut statements.append(
+    [
+      call_libc(libc.Function.Mkdir, [read_local(0, bytes_type), read(integer(0x1FFFF, core_int32))], destination: 1),
+      drop_local(0),
+    ],
+  )
+  var memory = interpreter.Memory.empty()
+  let program = IntrinsicProgram(locals: [bytes_type.copy(), core_int32.copy()], own statements, returned: 1)
+  assert run_program(program, macos_system, mut memory, run_c_library) == 0
+  assert memory.read(record_address) == Some(0xFFFF)
+}
+
+test "a number has the value of the system" uses Panic, RunForever {
+  let program = IntrinsicProgram(
+    locals: [core_int32.copy()],
+    statements: [call_runtime(intrinsic.Runtime.LibcNumber(libc.Number.ONonblock), [], Some(0))],
+    returned: 0,
+  )
+  var memory = interpreter.Memory.empty()
+  assert run_program(program, tested_system, mut memory, no_foreign) == 2048
+  assert run_program(program, macos_system, mut memory, no_foreign) == 4
+}
+
+test "a test of the system is a constant" uses Panic, RunForever {
+  let program = IntrinsicProgram(
+    locals: [core_bool.copy()],
+    statements: [call_runtime(intrinsic.Runtime.SystemIsOs(libc.Os.Linux), [], Some(0))],
+    returned: 0,
+  )
+  var memory = interpreter.Memory.empty()
+  assert run_program(program, tested_system, mut memory, no_foreign) == 1
+  assert run_program(program, macos_system, mut memory, no_foreign) == 0
+}
+
+fn exchange_word(expected: UInt64) -> (UInt64, Option[UInt64])
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  mut memory.write(record_address, 5)
+  let program = IntrinsicProgram(
+    locals: [core_int32.copy()],
+    statements: [
+      call_libc(
+        libc.Function.AtomicCompareExchange,
+        [read(number(record_address)), read(number(expected)), read(number(6))],
+        destination: 0,
+      ),
+    ],
+    returned: 0,
+  )
+  let outcome = run_program(program, tested_system, mut memory, no_foreign)
+  (outcome, memory.read(record_address))
+}
+
+test "a compare-exchange reports whether it stored" uses Panic, RunForever {
+  assert exchange_word(expected: 5) == (1, Some(6))
+  assert exchange_word(expected: 4) == (0, Some(5))
+}
+
+fn run_sqlite(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  match imported.name {
+    "sqlite3_prepare_v2" => {
+      mut memory.write(arguments[3], 0x700)
+      if arguments[0] == 1 {
+        mut memory.write(arguments[4], arguments[1] + 2)
+      }
+      [0]
+    }
+    "sqlite3_column_text" => [if arguments[1] == 0 { foreign_text } else { 0 }]
+    "sqlite3_column_bytes" => [if arguments[1] == 0 { 2 } else { 0 }]
+    "open" => {
+      let attempts = memory.read(record_address).unwrap_or(0)
+      mut memory.write(record_address, attempts + 1)
+      mut memory.write(errno_address, 4)
+      [if attempts < 2 { 0xFFFF_FFFF } else { 3 }]
+    }
+    _ => run_c_library(imported, arguments, mut memory)
+  }
+}
+
+fn prepare_statement(database: UInt64, returned: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  var statements = build_storage(0, core_uint8, capacity: 3, [1, 2, 3])
+  mut statements.append(
+    [
+      assign_local(1, mir.Rvalue.Operand(number(9))),
+      assign_local(2, mir.Rvalue.Operand(number(9))),
+      call_sqlite(
+        libc.SqliteCall.Prepare,
+        [read(number(database)), read_local(0, bytes_type), change_local(1, core_uint64), change_local(2, core_uint64)],
+        Some(3),
+      ),
+      drop_local(0),
+    ],
+  )
+  let locals = [bytes_type.copy(), core_uint64.copy(), core_uint64.copy(), core_int32.copy()]
+  var memory = interpreter.Memory.empty()
+  run_program(IntrinsicProgram(own locals, own statements, returned), tested_system, mut memory, run_sqlite)
+}
+
+test "an output pointer is returned as an integer" uses Panic, RunForever {
+  assert prepare_statement(database: 1, returned: 1) == 0x700
+}
+
+test "an output pointer into a buffer becomes an offset" uses Panic, RunForever {
+  assert prepare_statement(database: 1, returned: 2) == 2
+}
+
+test "an unset pointer into a buffer becomes its length" uses Panic, RunForever {
+  assert prepare_statement(database: 2, returned: 2) == 3
+}
+
+fn read_column(index: Int64, operation: intrinsic.Buffer.StorageLength | intrinsic.Buffer.StoragePop) -> UInt64
+  uses Panic, RunForever
+{
+  let result_type = if operation is StorageLength { core_uint64.copy() } else { core_uint8.copy() }
+  let program = IntrinsicProgram(
+    locals: [bytes_type.copy(), own result_type],
+    statements: [
+      call_sqlite(libc.SqliteCall.ColumnText, [read(number(1)), read(integer(index, core_int32))], Some(0)),
+      call_operation(
+        intrinsic.Operation.Buffer(operation),
+        [core_uint8.copy()],
+        [change_local(0, bytes_type)],
+        Some(1),
+      ),
+      drop_local(0),
+    ],
+    returned: 1,
+  )
+  var memory = interpreter.Memory.empty()
+  mut memory.write_bytes(foreign_text, [30, 31, 0])
+  run_program(program, tested_system, mut memory, run_sqlite)
+}
+
+test "a bytes result is copied into a storage" uses Panic, RunForever {
+  assert read_column(index: 0, intrinsic.Buffer.StoragePop) == 31
+}
+
+test "a null bytes result is an empty storage" uses Panic, RunForever {
+  assert read_column(index: 1, intrinsic.Buffer.StorageLength) == 0
+}
+
+test "an interrupted open is repeated" uses Panic, RunForever {
+  var statements = build_storage(0, core_uint8, capacity: 1, [0])
+  mut statements.append(
+    [
+      call_runtime(intrinsic.Runtime.Native(libc.Binding.SqliteLogQueries), [read_local(0, bytes_type)], Some(1)),
+      drop_local(0),
+    ],
+  )
+  var memory = interpreter.Memory.empty()
+  let program = IntrinsicProgram(locals: [bytes_type.copy(), core_int32.copy()], own statements, returned: 1)
+  assert run_program(program, tested_system, mut memory, run_sqlite) == 3
+  assert memory.read(record_address) == Some(3)
+}
+
+test "an indexed byte field is loaded and extended" uses Panic, RunForever {
+  var memory = interpreter.Memory.empty()
+  mut memory.write(record_address + 8, 0x400)
+  mut memory.write_bytes(0x400 + 12 + 5, [200])
+  let program = IntrinsicProgram(
+    locals: [core_int32.copy()],
+    statements: [
+      call_sqlite(
+        libc.SqliteCall.ConstraintUsable,
+        [read(number(record_address)), read(integer(1, core_int32))],
+        Some(0),
+      ),
+    ],
+    returned: 0,
+  )
+  assert run_program(program, tested_system, mut memory, no_foreign) == 200
+}
+
+test "an integer is converted before it is stored in a float field" uses Panic, RunForever {
+  var memory = interpreter.Memory.empty()
+  mut memory.write(record_address + 64, 0)
+  let program = IntrinsicProgram(
+    locals: [core_uint64.copy()],
+    statements: [
+      call_sqlite(
+        libc.SqliteCall.SetCost,
+        [read(number(record_address)), read(integer(3, core_int32))],
+        destination: None,
+      ),
+      assign_local(0, mir.Rvalue.Operand(number(0))),
+    ],
+    returned: 0,
+  )
+  assert run_program(program, tested_system, mut memory, no_foreign) == 0
+  let cost: Float64 = 3.0
+  assert memory.read(record_address + 64) == Some(cost.to_bits())
+}
+
+test "a runtime variable is the address of its static object" uses Panic, RunForever {
+  var memory = interpreter.Memory.empty()
+  let binding = libc.Binding.Runtime(libc.RuntimeBinding.PoolWorkers)
+  let program = IntrinsicProgram(
+    locals: [core_uint64.copy()],
+    statements: [call_runtime(intrinsic.Runtime.Native(binding), [], Some(0))],
+    returned: 0,
+  )
+  let address = run_program(program, tested_system, mut memory, no_foreign)
+  let variable = symbol.Referent.Defined(runtime.static_symbol(runtime.StaticObject.PoolWorkers))
+  assert address == mut memory.address_of(variable)
+}
+
+test "a function that the system lacks is refused" uses Panic, RunForever {
+  let program = IntrinsicProgram(
+    locals: [core_int32.copy()],
+    statements: [
+      call_libc(
+        libc.Function.ProcPidpath,
+        [read(integer(0, core_int32)), read(integer(0, core_int32)), read(number(0))],
+        destination: 0,
+      ),
+    ],
+    returned: 0,
+  )
+  assert lower_program(program, tested_system) is Err(Unhandled(IntrinsicCall))
+}
+
+test "a call that never returns ends its block" uses Panic, RunForever {
+  let program = IntrinsicProgram(
+    locals: [core_uint64.copy()],
+    statements: [
+      call_runtime(intrinsic.Runtime.Libc(libc.Function.Exit), [read(integer(3, core_int32))], destination: None),
+    ],
+    returned: 0,
+  )
+  let linked = require_lowered(lower_program(program, tested_system))
+  let entry = linked.functions[instances.symbol_of(function_of(intrinsic_function_id))]
+  assert entry.blocks.last() is Some(last) && last.terminator is Unreachable(_)
+}
+
+test "a call that returns a view writes the memory that the view reaches" uses Panic, RunForever {
+  var statements = build_storage(0, core_uint8, capacity: 1, [0])
+  mut statements.append(
+    [
+      assign_local(1, mir.Rvalue.Operand(boolean(false))),
+      call_libc(libc.Function.Getenv, [read_local(0, bytes_type), change_local(1, core_bool)], destination: 2),
+      drop_local(0),
+      assign_local(3, mir.Rvalue.Operand(number(0))),
+    ],
+  )
+  let program = IntrinsicProgram(
+    locals: [bytes_type.copy(), core_bool.copy(), types.Type.View(bytes_type.copy()), core_uint64.copy()],
+    own statements,
+    returned: 3,
+  )
+  let linked = require_lowered(lower_program(program, tested_system))
+  let entry = linked.functions[instances.symbol_of(function_of(intrinsic_function_id))]
+  var written_roots: List[ssa.RegionRoot] = []
+  for located in entry.blocks.flat_map(fn(lowered) { lowered.steps.copy() }) {
+    if located.step is Call(callee: Foreign(symbol: imported, ..), effects, ..) && imported.name == "getenv" {
+      for contents in effects.writes {
+        if entry.values[contents.output.index] is Output(Contents(region)) {
+          mut written_roots.append(entry.regions[region.index].places.map(fn(place) { place.root }))
+        }
+      }
+    }
+  }
+  assert written_roots.contains(ssa.RegionRoot.External)
+  assert written_roots.any(fn(root) { root is SlotMemory(_) })
+}
+
+test "the descriptor of a handle is its value" uses Panic, RunForever {
+  let handle = types.Type.Primitive(language.Primitive.Handle)
+  let program = IntrinsicProgram(
+    locals: [handle.copy(), core_int32.copy()],
+    statements: [
+      call_runtime(intrinsic.Runtime.HandleFrom, [read(integer(6, core_int32))], Some(0)),
+      call_runtime(intrinsic.Runtime.HandleDescriptor, [read_local(0, handle)], Some(1)),
+    ],
+    returned: 1,
+  )
+  assert evaluate_program(program) == 6
+}
+
+test "a seed part is chosen modulo the number of parts" uses Panic, RunForever {
+  var memory = interpreter.Memory.empty()
+  let parts = mut memory.address_of(symbol.Referent.Defined(runtime.static_symbol(runtime.StaticObject.SeedParts)))
+  mut memory.write(parts + 8, 77)
+  let program = IntrinsicProgram(
+    locals: [core_uint64.copy()],
+    statements: [call_runtime(intrinsic.Runtime.SeedPart, [read(number(4))], Some(0))],
+    returned: 0,
+  )
+  assert run_program(program, tested_system, mut memory, no_foreign) == 77
+}
