@@ -1,0 +1,215 @@
+use backend.ssa
+
+let size_budget: UInt64 = 256
+
+type Unrolled(values: List[ssa.Value], iterations: List[Iteration])
+
+fn copy_iterations(draft: ssa.Draft, loop: Loop, dependents: Set[ssa.ValueId]) -> Option[Unrolled] {
+  var values = draft.values.copy()
+  var iterations: List[Iteration] = []
+  var constants = find_initial_constants(draft, loop.header)
+  var budget = size_budget
+  while budget > 0
+    decreases budget
+  {
+    let iteration = copy_iteration(mut values, draft, loop, dependents, own constants)
+    let next_constants = iteration.next_constants.copy()
+    if iteration.step_count >= budget || iteration.operation_count >= budget - iteration.step_count {
+      return None
+    }
+    budget -= iteration.step_count + iteration.operation_count + 1
+    let has_known_exit = iteration.has_known_exit
+    mut iterations.push(own iteration)
+    match own next_constants {
+      None => return Some(Unrolled(own values, own iterations))
+      Some(known) => {
+        if !has_known_exit {
+          return None
+        }
+        constants = own known
+      }
+    }
+  }
+  None
+}
+
+type BlockKey =
+  | Outside(block: ssa.BlockId)
+  | InIteration(iteration: UInt64, block: ssa.BlockId)
+
+type PlacedBlock(key: BlockKey, next_header: BlockKey, block: ssa.Block)
+
+fn extend_edges(
+  terminator: ssa.Terminator,
+  live: Map[ssa.BlockId, List[ssa.ValueId]],
+  copying: Copying,
+) -> ssa.Terminator {
+  ssa.map_edges(terminator, change: fn(edge) {
+    var arguments = edge.arguments.copy()
+    if live.get(edge.target) is Some(passed) {
+      mut arguments.append(passed.map(fn(value) { copying.rename(value) }))
+    }
+    ssa.Edge(target: edge.target, own arguments)
+  })
+}
+
+fn copy_outside_block(
+  values: mut List[ssa.Value],
+  dependents: Set[ssa.ValueId],
+  live: Map[ssa.BlockId, List[ssa.ValueId]],
+  entering: List[ssa.ValueId],
+  block: ssa.Block,
+) -> ssa.Block {
+  var copying = Copying.start([:])
+  var parameters = block.parameters.copy()
+  for value in entering {
+    let type = match values.get(value.index) {
+      Some(Parameter(type) | Output(type)) => type
+      _ => continue
+    }
+    let parameter = ssa.ValueId(values.length())
+    mut values.push(ssa.Value.Parameter(type))
+    mut copying.identifiers.insert(value, parameter)
+    mut parameters.push(parameter)
+  }
+  var steps: List[ssa.LocatedStep] = []
+  for located in block.steps {
+    mut steps.push(mut copying.copy_step(mut values, dependents, located))
+  }
+  let terminator = mut copying.copy_terminator(mut values, dependents, block.terminator)
+  ssa.Block(own parameters, own steps, terminator: extend_edges(terminator, live, copying))
+}
+
+fn place_iterations(
+  header: ssa.BlockId,
+  iterations: List[Iteration],
+  live: Map[ssa.BlockId, List[ssa.ValueId]],
+) -> List[PlacedBlock] {
+  var placed: List[PlacedBlock] = []
+  for index, iteration in iterations.enumerate() {
+    for copied in iteration.blocks {
+      mut placed.push(
+        PlacedBlock(
+          key: BlockKey.InIteration(iteration: index, block: copied.source),
+          next_header: BlockKey.InIteration(iteration: index + 1, block: header),
+          block: ssa.Block(
+            parameters: copied.block.parameters.copy(),
+            steps: copied.block.steps.copy(),
+            terminator: extend_edges(copied.block.terminator, live, iteration.copying),
+          ),
+        ),
+      )
+    }
+  }
+  placed
+}
+
+fn find_target(loop: Loop, source: PlacedBlock, target: ssa.BlockId) -> BlockKey {
+  if target == loop.header {
+    return source.next_header
+  }
+  match source.key {
+    InIteration(iteration, ..) if loop.body.contains(target) => BlockKey.InIteration(iteration, block: target)
+    _ => BlockKey.Outside(target)
+  }
+}
+
+fn number_blocks(loop: Loop, placed: List[PlacedBlock]) -> List[ssa.Block] {
+  var identifiers: Map[BlockKey, ssa.BlockId] = [:]
+  for index, block in placed.enumerate() {
+    mut identifiers.insert(block.key, ssa.BlockId(index))
+  }
+  placed.map(fn(placed_block) {
+    ssa.Block(
+      parameters: placed_block.block.parameters.copy(),
+      steps: placed_block.block.steps.copy(),
+      terminator: ssa.map_edges(placed_block.block.terminator, change: fn(edge) {
+        match identifiers.get(find_target(loop, placed_block, edge.target)) {
+          Some(target) => ssa.Edge(target, arguments: edge.arguments.copy())
+          None => edge.copy()
+        }
+      }),
+    )
+  })
+}
+
+fn makes_call(draft: ssa.Draft, loop: Loop) -> Bool {
+  draft.blocks
+    .enumerate()
+    .map(fn(indexed) {
+      loop.body.contains(ssa.BlockId(indexed.index))
+        && indexed.element.steps.any(fn(located) { located.step is Call(..) | Allocate(..) | Free(..) })
+    })
+    .contains(true)
+}
+
+fn unroll_loop(draft: ssa.Draft, loop: Loop) -> Option[ssa.Draft] {
+  if makes_call(draft, loop) {
+    return None
+  }
+  let definitions = list_definitions(draft.blocks, loop)
+  let dependents = find_dependents(draft.values, definitions)
+  let unrolled = copy_iterations(draft, loop, dependents)?
+  let live = find_live_values(draft, loop, definitions, dependents)
+  var values = unrolled.values.copy()
+  var placed: List[PlacedBlock] = []
+  for index, block in draft.blocks.enumerate() {
+    let identifier = ssa.BlockId(index)
+    if identifier == loop.header {
+      mut placed.append(place_iterations(loop.header, unrolled.iterations, live))
+    }
+    if loop.body.contains(identifier) {
+      continue
+    }
+    let entering: List[ssa.ValueId] = match live.get(identifier) {
+      Some(passed) => passed.copy()
+      None => []
+    }
+    mut placed.push(
+      PlacedBlock(
+        key: BlockKey.Outside(identifier),
+        next_header: BlockKey.InIteration(iteration: 0, block: loop.header),
+        block: copy_outside_block(mut values, dependents, live, entering, block),
+      ),
+    )
+  }
+  let blocks = number_blocks(loop, placed)
+  let replacements = ssa.find_replacements(ssa.map_incoming_arguments(blocks))
+  Some(ssa.compact(ssa.replace_values(draft.with_body(own values, own blocks), replacements)))
+}
+
+fn is_innermost(loops: List[Loop], loop: Loop) -> Bool {
+  loops.all(fn(other) { other.header == loop.header || !loop.body.contains(other.header) })
+}
+
+fn unroll_any_loop(function: ssa.Function) -> Option[ssa.Draft] {
+  let loops = find_loops(function)
+  for loop in loops {
+    if is_innermost(loops, loop) && unroll_loop(function.draft(), loop) is Some(unrolled) {
+      return Some(unrolled.copy())
+    }
+  }
+  None
+}
+
+internal fn unroll_loops(function: ssa.Function) -> ssa.Draft {
+  var current = function.copy()
+  var loop_count = find_loops(current).length()
+  while true
+    decreases loop_count
+  {
+    let Some(unrolled) = unroll_any_loop(current) else {
+      return current.draft().copy()
+    }
+    let checked = match ssa.check(unrolled.copy()) {
+      Ok(checked) => own checked
+      Err(_) => return own unrolled
+    }
+    let next_count = find_loops(checked).length()
+    if next_count >= loop_count {
+      return own unrolled
+    }
+    current = own checked
+    loop_count = next_count
+  }
+}
