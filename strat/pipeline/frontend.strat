@@ -4,9 +4,7 @@ use core.program
 use database
 use declarations.names
 use diagnostics.locations
-use operations
 use packages.project
-use pipeline.codecs
 use standard.binary
 use standard.sqlite
 use support.path
@@ -145,17 +143,16 @@ fn run_frontend(
   let bodies_computed = pending.length()
   let bodies_loaded = prepared.file_table.sources.list_ids().length() - bodies_computed
   var writes: List[database.CoreWrite] = []
-  var generated_references: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
   if !pending.is_empty() {
     report_progress(workspace.Progress.Activity(text: "preparing inference"))
-    if check_bodies(
-      mut stages.inferences,
+    match check_bodies(
+      mut store, prepared.session, mut stages.inferences,
       stages.grants,
       prepared.package_graph,
-      prepared.file_table,
-      prepared.declaration_table,
+      mut prepared.file_table,
+      mut prepared.declaration_table,
       stages.resolutions,
-      mut stages.definitions, mut stages.type_facts, mut stages.implementations,
+      mut stages.definitions, mut stages.type_facts,
       pending,
       report_progress: fn(activity, index, count) {
         report_progress(workspace.Progress.Step(
@@ -165,10 +162,12 @@ fn run_frontend(
           stored: Some(bodies_loaded),
         ))
       },
-    ) is Err(diagnostics) {
-      return InferenceOutcome.Failed(
+    ) {
+      Err(Store(error)) => return InferenceOutcome.StoreError(own error)
+      Err(Diagnostics(diagnostics)) => return InferenceOutcome.Failed(
         fail_inference(mut reported, prepared.file_table, prepared.declaration_table.program, diagnostics, report_progress),
       )
+      Ok(_) => {}
     }
     for id in pending {
       mut stages.definitions.insert(prepared.declaration_table.program.read_declaration(id), stages.inferences.read_checked(id).definition.copy())
@@ -178,37 +177,14 @@ fn run_frontend(
       let Some(definition) = stages.definitions.find_definition(id) else {
         return InferenceOutcome.StoreError(database.corrupt_row_error("Missing Core for ${id.to_string()}"))
       }
-      var references = body_dependencies(definition)
+      var references = body_dependencies(stages.definitions, definition)
       let declaration = prepared.declaration_table.program.read_declaration(id)
-      if declaration.relationship is Provider(..) {
-        for method in declaration.methods { mut references.insert(method) }
-      }
-      if declaration.relationship is Associated(laws: Some(laws), ..) {
-        for witness in laws.proofs { mut references.insert(witness.definition_id) }
-      }
-      let dependencies = stages.inferences.read_checked(id).method_dependencies
-      for target in dependencies.definitions { mut references.insert(target) }
-      var generated: List[database.StageBlob] = []
-      for method in dependencies.generated {
-        let id = method.definition()
-        mut references.insert(id)
-        if !generated_references.contains(id) {
-          ensure_generated_method(mut stages.definitions, stages.implementations, method)
-          let dependencies = body_dependencies(stages.definitions.read_definition(id))
-          mut generated_references.insert(id, own dependencies)
-        }
-        let entry = stages.definitions.definitions[id]
-        if entry is Generated(..) {
-          mut generated.push(database.StageBlob(definition_id: id, blob: binary.encode(entry)))
-        }
-        for dependency in generated_references[id] { mut references.insert(dependency) }
-      }
       let Some(package_id) = prepared.session.find_declaration_package_id(stages.definitions, id) else {
         return InferenceOutcome.StoreError(database.corrupt_row_error("Missing package for inferred definition ${id.to_string()}"))
       }
       let resolution = stages.resolutions.read(id)
       var signature_inputs = input.signature_inputs.copy()
-      var signature_lookups = input.signature_lookups.copy()
+      var signature_lookups: List[identity.DefinitionId] = []
       for dependency in resolution.signature_dependencies {
         if dependency != id && prepared.declaration_table.program.has_definition(dependency) {
           mut signature_inputs.push(dependency)
@@ -236,28 +212,8 @@ fn run_frontend(
         references: references.filter_map(fn(target) {
           if target != id { Some(target) } else { None }
         }),
-        lookups: dependencies.lookups.map(fn(key) { key }),
-        own generated,
+        lookups: stages.inferences.read_checked(id).lookups.map(fn(key) { key }),
       ))
-    }
-  }
-  var missing: Set[identity.DefinitionId] = []
-  for dependencies in generated_references.values() {
-    for id in dependencies {
-      if stages.definitions.find_interface(id) is None { mut missing.insert(id) }
-    }
-  }
-  if !missing.is_empty() {
-    var missing_list: List[identity.DefinitionId] = []
-    for id in own missing {
-      mut missing_list.push(id)
-    }
-    if ensure_interfaces_loaded_for_closure(
-      mut store, prepared.session, mut prepared.file_table, mut prepared.declaration_table,
-      missing_list,
-      mut stages.definitions, mut stages.type_facts, mut stages.implementations,
-    ) is Err(error) {
-      return InferenceOutcome.StoreError(own error)
     }
   }
   report_progress(workspace.Progress.Step(
@@ -293,19 +249,21 @@ fn report_inference_diagnostics(
 }
 
 fn resolve_definitions_into(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
   resolutions: mut resolve.ResolutionTable,
   symbol_table: resolve.SymbolTable,
   package_graph: visibility.PackageGraph,
-  file_table: parsed.Files,
-  declaration_table: names.DeclarationTable,
+  file_table: mut parsed.Files,
+  declaration_table: mut names.DeclarationTable,
   definition_ids: List[identity.DefinitionId],
   reported: mut List[workspace.Reported],
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Bool
-  uses Panic, generic Granted
+) -> Result[Bool, sqlite.Error]
+  uses Panic, RunForever, generic Granted
 {
-  if definition_ids.is_empty() { return true }
-  let is_resolved = match resolve.resolve_into(
+  if definition_ids.is_empty() { return Ok(true) }
+  let archived = match resolve.resolve_into(
     mut resolutions,
     symbol_table,
     package_graph,
@@ -316,7 +274,7 @@ fn resolve_definitions_into(
       report_progress(workspace.Progress.Step(activity: activity.copy(), completed, total, stored: None))
     },
   ) {
-    Ok(_) => true
+    Ok(references) => own references
     Err(failures) => {
       for failure in failures {
         for item in failure.diagnostics {
@@ -330,15 +288,34 @@ fn resolve_definitions_into(
           )
         }
       }
-      false
+      report_progress(workspace.Progress.StageEnded)
+      return Ok(false)
     }
   }
 
-  if !is_resolved || !reported.is_empty() {
+  if !reported.is_empty() {
     report_progress(workspace.Progress.StageEnded)
-    return false
+    return Ok(false)
   }
-  true
+  if !archived.is_empty() {
+    var methods: List[identity.DefinitionId] = []
+    for (_, reference) in archived {
+      if identity.find_builtin_type(reference.owner) is None {
+        mut methods.push(identity.method_id(reference.owner, reference.selector))
+      }
+    }
+    load_stored_declarations(mut store, session, mut file_table, mut declaration_table, methods)?
+    var constants: List[identity.DefinitionId] = []
+    for (_, reference) in archived {
+      if !declaration_table.program.is_declared(identity.method_id(reference.owner, reference.selector)) {
+        let item = declaration_table.program.read_path(reference.owner)
+        mut constants.push(identity.make_definition_id(path.ItemPath.MemberConstant(owner: item.copy(), name: reference.selector.copy())))
+      }
+    }
+    load_stored_declarations(mut store, session, mut file_table, mut declaration_table, constants)?
+    mut resolutions.bind_archived_members(declaration_table, archived)
+  }
+  Ok(true)
 }
 
 fn fail_inference(
@@ -354,13 +331,4 @@ fn fail_inference(
   report_progress(workspace.Progress.StageEnded)
   let sources = workspace.list_reported_sources(file_table.sources, reported)
   FrontendErrors(diagnostics: reported.copy(), own sources)
-}
-
-fn ensure_generated_method(definitions: mut program.Program.Typed, implementations: operations.Index, method: core.GeneratedMethod)
-  uses Panic, RunForever
-{
-  if definitions.find_definition(method.definition()) is None {
-    let definition = codecs.generate(definitions, implementations, method)
-    mut definitions.insert_generated(method, own definition)
-  }
 }

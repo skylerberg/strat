@@ -2,14 +2,16 @@ use core.identity
 use core.program
 use core.types
 use mir.mir
-use operations
-use specialization.callee
+use specialization
 use standard_library.intrinsic
+use standard_library.well_known
+use operations
 use type_properties
 
 public type Contract =
   | Named(definition: identity.DefinitionId, signature: view types.Signature)
   | Indirect(signature: view types.FunctionType, place: view mir.Place)
+  | Operation
   | Intrinsic(operation: intrinsic.Operation)
 
 public fn contract(core_definitions: program.Program.Typed, called: mir.Callee) -> Contract
@@ -17,8 +19,9 @@ public fn contract(core_definitions: program.Program.Typed, called: mir.Callee) 
   views core_definitions, called
 {
   let definition = match called.target {
-    Function(callee, ..) | CapabilityMethod(method: callee, ..) => callee
-    BoundMethod(dispatch, method, ..) => dispatch.contract_definition(method)
+    Function(callee, ..) => callee
+    CapabilityMethod(capability, slot, ..) => core_definitions.capability_method(capability, slot)
+    Operation(_) => return Contract.Operation
     Intrinsic(operation, ..) => return Contract.Intrinsic(operation.copy())
     Indirect(operand) => {
       let Use(place, ..) | Borrow(place, ..) = operand else {
@@ -39,124 +42,100 @@ public fn Contract.modified(self, position: UInt64) -> Option[List[types.Modifie
     Indirect(signature, ..) => types.list_modified_parts(signature.modifies, position)
     Intrinsic(Buffer(StorageSwap)) if position == 0 =>
       Some([types.Modified(position, field_path: [], is_elements: true)])
-    Intrinsic(_) => None
+    Operation | Intrinsic(_) => None
   }
 }
 
-public fn list_callee_modified_parts(
-  core_definitions: program.Program.Typed,
-  implementations: operations.Index,
-  instance: types.Substitution,
-  called: mir.Callee,
-  position: UInt64,
-) -> Option[List[types.Modified]]
-  uses Panic
-{
-  if called.target is BoundMethod(dispatch: Parameter, self_type, bound, method, ..)
-    && operations.dispatch_for(core_definitions, implementations, types.substitute(instance, self_type), bound, method) is Some(Direct(definition)) {
-    return types.list_modified_parts(core_definitions.read_signature(definition).modifies, position)
-  }
-  contract(core_definitions, called).modified(position)
-}
-
-fn collect_callee_references(
-  core_definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  implementations: operations.Index,
-  instance: types.Substitution,
-  call_target: mir.Callee,
-  references: mut List[identity.DefinitionId],
+fn collect_call(
+  definitions: program.Program.Typed, type_facts: type_properties.Facts,
+  substitution: types.Substitution, called: mir.Callee, references: mut List[specialization.Instance],
 )
   uses Panic, RunForever
 {
-  let resolution = callee.resolve_callee(core_definitions, type_facts, implementations, instance, call_target.target)
-  if resolution.target() is Some(target) {
-    mut references.push(target)
-  }
-  if resolution.function(core_definitions, implementations) is Some(function) {
-    for method in function.methods { mut references.push(method.definition) }
-  }
-}
-
-fn collect_graph_references(
-  core_definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  implementations: operations.Index,
-  instance: types.Substitution,
-  graph: mir.Graph,
-  references: mut List[identity.DefinitionId],
-)
-  uses Panic, RunForever
-{
-  graph.visit_bodies(fn(body) modifies references {
-    mir.visit_accessed_places(body, fn(place) modifies references {
-      if place.root is Constant(constant) {
-        mut references.push(constant)
+  match called.target {
+    Function(callee: definition, instantiation) => {
+      let arguments = instantiation.map(fn(argument) { specialization.substitute_argument(type_facts, substitution, argument) })
+      mut references.push(specialization.Instance.Named(definition, own arguments))
+    }
+    Operation(call) => {
+      let subject = specialization.substitute_type(type_facts, substitution, call.subject)
+      if call.operation is BinaryEncodable | BinaryDecodable | Serialize | Deserialize {
+        mut references.push(specialization.specialize_codec(call.operation, subject))
+      } else {
+        operations.visit_algorithms(definitions, call.operation, subject, fn(definition, parameters) modifies references {
+          let arguments = parameters.map(fn(parameter) { types.Argument.Type(parameter.copy()) })
+          mut references.push(specialization.Instance.Named(definition, own arguments))
+        })
       }
+    }
+    CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
+  }
+}
+
+public fn list_graph_references(
+  definitions: program.Program.Typed, type_facts: type_properties.Facts,
+  mir_table: mir.MirTable, instance: specialization.Instance, includes_evaluated_asserts: Bool,
+  signatures: mut List[identity.DefinitionId],
+) -> List[specialization.Instance]
+  uses Panic, RunForever
+{
+  let code, substitution = match instance {
+    Named(definition, arguments) => {
+      let Some(code) = mir_table.find_code(definition) else { return [] }
+      let substitution = if arguments.is_empty() { types.Substitution.default() } else {
+        definitions.read_signature(definition).make_substitution(arguments)
+      }
+      (code, own substitution)
+    }
+    Codec(codec) => (mir_table.codecs[codec], types.Substitution.default())
+  }
+  var references: List[specialization.Instance] = []
+  let visit = fn(body: mir.GraphBody) modifies references, signatures {
+    mir.visit_accessed_places(body, fn(place) modifies references {
+      if place.root is Constant(constant) { mut references.push(specialization.root(constant)) }
     })
     for basic in body.blocks {
       for statement in basic.statements {
         match statement.kind {
           Basic(Assign(value: FunctionValue(function, instantiation), ..)) => {
-            let resolution = callee.resolve_function_value(core_definitions, type_facts, implementations, instance, function, instantiation)
-            mut references.append(resolution.list_references())
+            let arguments = instantiation.map(fn(argument) { specialization.substitute_argument(type_facts, substitution, argument) })
+            mut references.push(specialization.Instance.Named(definition: function, own arguments))
           }
-          Basic(Call(call, ..)) => collect_callee_references(
-            core_definitions, type_facts, implementations,
-            instance,
-            call.callee,
-            mut references,
-          )
-          ProvideStart(provided, ..) => {
-            for implementation in provided {
-              for provided_capability in implementation.provides {
-                mut references.append_items(core_definitions.read_declaration(provided_capability.impl).methods)
+          Basic(Call(call, ..)) => collect_call(definitions, type_facts, substitution, call.callee, mut references)
+          ProvideStart(provided, can_use_tasks, ..) => for implementation in provided {
+            if can_use_tasks && implementation.requires_lock() {
+              mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksLock))
+              mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksUnlock))
+            }
+            for binding in implementation.provides {
+              let provider = definitions.read_provider_interface(binding.impl)
+              let arguments = types.list_bound_types(provider.provider_generics, binding.arguments).map(fn(argument) {
+                types.Argument.Type(specialization.substitute_type(type_facts, substitution, argument))
+              })
+              for method in provider.slots {
+                mut references.push(specialization.Instance.Named(definition: method, arguments: arguments.copy()))
               }
             }
           }
           Basic(_) | ProofWrite(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
         }
       }
+      if basic.terminator is Fork(..) | For((loop: (schedule: Concurrent(_), ..), ..)) {
+        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksOpen))
+        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksSpawn))
+        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksJoin))
+      }
+      if basic.terminator is Cancel(..) {
+        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksCancel))
+      }
       if basic.terminator is For(head) && head.iteration is Pull(next, ..) {
-        collect_callee_references(
-          core_definitions, type_facts, implementations,
-          instance,
-          next,
-          mut references,
-        )
+        collect_call(definitions, type_facts, substitution, next, mut references)
       }
     }
-  })
-}
-
-public fn list_graph_references(
-  core_definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  implementations: operations.Index,
-  mir_table: mir.MirTable,
-  definition: identity.DefinitionId,
-  includes_evaluated_asserts: Bool,
-) -> List[identity.DefinitionId]
-  uses Panic, RunForever
-{
-  let Some(code) = mir_table.find_code(definition) else {
-    return []
   }
-  let instance = types.Substitution.default()
-  var references: List[identity.DefinitionId] = []
-  if code.graph is Some(graph) {
-    collect_graph_references(core_definitions, type_facts, implementations, instance, graph, mut references)
-  }
+  if code.graph is Some(graph) { graph.visit_bodies(visit) }
   if includes_evaluated_asserts {
-    for evaluated_assert in code.evaluated_asserts {
-      collect_graph_references(
-        core_definitions, type_facts, implementations,
-        instance,
-        evaluated_assert.graph,
-        mut references,
-      )
-    }
+    for assertion in code.evaluated_asserts { assertion.graph.visit_bodies(visit) }
   }
-  mut references.sort_unique()
-  references
+  own references
 }

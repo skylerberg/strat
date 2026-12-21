@@ -3,7 +3,6 @@ use core.core_walk
 use core.identity
 use core.program
 use core.types
-use operations
 use standard_library.well_known
 use support.language
 use support.source
@@ -164,49 +163,25 @@ fn has_blocking_capability(uses: types.CapabilitySet) -> Bool {
   })
 }
 
-fn bound_methods_use_blocking_capability(definitions: program.Program.Typed, implementations: operations.Index, bound: types.Bound) -> Bool {
-  for operation in operations.list_operations(implementations, bound.definition()) {
-    if definitions.find_signature(operation) is Some(signature)
-      && has_blocking_capability(signature.uses)
-    {
-      return true
-    }
-  }
-  false
-}
-
-fn check_monitor_callbacks(
+fn CapabilityChecker.check_monitor_callbacks(
+  mut self,
   program: ProgramView,
-  diagnostics: mut List[inference_diagnostics.InferenceDiagnostic],
   implementation_origin: source.NodeId,
   provided: core.Provided,
 ) {
-  let Some(cap_interface) = program.definitions.find_capability_interface(provided.capability) else {
-    return
-  }
+  mut self.monitor_dependencies.insert(provided.capability)
+  let Some(cap_interface) = program.definitions.find_capability_interface(provided.capability) else { return }
   for method in cap_interface.methods {
+    mut self.monitor_dependencies.insert(method.method_definition)
     if program.definitions.find_signature(method.method_definition) is Some(sig) {
       for param in sig.parameters {
         let stripped = types.strip_view(param.type)
         let may_deadlock = match stripped {
           Function(fn_type) => has_blocking_capability(fn_type.uses)
-          GenericParameter(generic_param) => {
-            var has_blocking = false
-            for generic in sig.generics {
-              if generic.generic == generic_param {
-                for bound in generic.bounds {
-                  if bound_methods_use_blocking_capability(program.definitions, program.implementations, bound) {
-                    has_blocking = true
-                  }
-                }
-              }
-            }
-            has_blocking
-          }
           _ => false
         }
         if may_deadlock {
-          mut diagnostics.push(
+          mut self.diagnostics.push(
             inference_diagnostics.InferenceDiagnostic.CallbackMayDeadlock(
               implementation: implementation_origin,
               capability_definition: provided.capability,
@@ -250,7 +225,7 @@ fn is_finite_cursor(program: ProgramView, next: core.Callee) -> Bool {
   let Some(owner) = declaration.owner() else {
     return false
   }
-  program.definitions.find_signature(identity.method_id(owner, "remaining")) is Some(_)
+  program.declaration_table.program.is_declared(identity.method_id(owner, "remaining"))
 }
 
 fn check_loop_termination_capabilities(
@@ -281,6 +256,7 @@ fn check_loop_termination_capabilities(
 }
 
 type CapabilityChecker(
+  monitor_dependencies: Set[identity.DefinitionId],
   scope: CapabilityScope,
   diagnostics: List[inference_diagnostics.InferenceDiagnostic],
 )
@@ -620,7 +596,7 @@ fn CapabilityChecker.visit(mut self, program: ProgramView, env: Scope, node: cor
                   )
                 }
                 for provided in implementation.provides {
-                  check_monitor_callbacks(program, mut self.diagnostics, implementation.origin.node(), provided)
+                  mut self.check_monitor_callbacks(program, implementation.origin.node(), provided)
                 }
               }
             }
@@ -711,12 +687,7 @@ fn find_proof_only_instantiation(expression: core.Expression) -> Option[(types.T
     Call(callee, ..) => match callee.target {
       Function(instantiation, ..) | CapabilityMethod(instantiation, ..) =>
         find_proof_only_in_arguments(instantiation)
-      BoundMethod(self_type, instantiation, ..) =>
-        if types.find_proof_only_type(self_type) is Some(spec_type) {
-          Some((self_type.copy(), own spec_type))
-        } else {
-          find_proof_only_in_arguments(instantiation)
-        }
+      Operation(call) => types.find_proof_only_type(call.subject).map(fn(spec_type) { (call.subject.copy(), spec_type.copy()) })
       Intrinsic(type_arguments, ..) => {
         for argument in type_arguments {
           if types.find_proof_only_type(argument) is Some(spec_type) {
@@ -732,6 +703,14 @@ fn find_proof_only_instantiation(expression: core.Expression) -> Option[(types.T
   }
 }
 
+fn CapabilityChecker.publish(own self, program: ProgramView, tables: mut CheckTables) {
+  for dependency in self.monitor_dependencies {
+    mut tables.lookups.insert(dependency)
+    let _ = mut tables.require_interface(program.definitions, dependency)
+  }
+  mut tables.diagnostics.append(own self.diagnostics)
+}
+
 fn check_expr_capabilities(
   program: ProgramView,
   env: Scope,
@@ -741,9 +720,9 @@ fn check_expr_capabilities(
 )
   uses Panic, RunForever
 {
-  var checker = CapabilityChecker(scope: scope.copy(), diagnostics: [])
+  var checker = CapabilityChecker(scope: scope.copy(), diagnostics: [], monitor_dependencies: [])
   core_walk.walk_expression_shallow(core_walk.Reach.Everything, fn(node) modifies checker { mut checker.visit(program, env, node) }, expression)
-  mut tables.diagnostics.append(own checker.diagnostics)
+  own checker.publish(program, mut tables)
 }
 
 fn check_block_capabilities(
@@ -755,9 +734,9 @@ fn check_block_capabilities(
 )
   uses Panic, RunForever
 {
-  var checker = CapabilityChecker(scope: scope.copy(), diagnostics: [])
+  var checker = CapabilityChecker(scope: scope.copy(), diagnostics: [], monitor_dependencies: [])
   core_walk.walk_block_shallow(core_walk.Reach.Everything, fn(node) modifies checker { mut checker.visit(program, env, node) }, block)
-  mut tables.diagnostics.append(own checker.diagnostics)
+  own checker.publish(program, mut tables)
 }
 
 internal fn check_definition_capabilities(
@@ -818,7 +797,7 @@ internal fn check_definition_capabilities(
           {
             let tasks_id = identity.make_well_known_id(well_known.Item.Tasks)
             if impl_iface.capability != tasks_id
-              && find_provided_capabilities(program, env, impl_iface.for_type).any(fn(provided) {
+              && find_provided_capabilities(program, mut tables, env, impl_iface.for_type).any(fn(provided) {
                 provided.capability == tasks_id
               })
             {
@@ -881,8 +860,7 @@ fn callee_has_generic_parameter(callee: core.Callee) -> Bool {
   match callee.target {
     Function(instantiation, ..) | CapabilityMethod(instantiation, ..) =>
       arguments_have_generic_parameter(instantiation)
-    BoundMethod(self_type, instantiation, ..) =>
-      has_generic_parameter(self_type) || arguments_have_generic_parameter(instantiation)
+    Operation(call) => has_generic_parameter(call.subject)
     Intrinsic(type_arguments, ..) =>
       type_arguments.any(fn(argument) { has_generic_parameter(argument) })
     Indirect(_) => false

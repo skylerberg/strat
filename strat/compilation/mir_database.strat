@@ -1,11 +1,15 @@
+use compilation.codecs
+use core.core_walk
 use core.identity
+use core.types
+use ownership
 use core.program
 use database
 use diagnostics.locations
 use mir.builder
 use mir.callee
+use specialization
 use mir.mir
-use operations
 use prover
 use specialization.instantiation
 use standard.binary
@@ -100,8 +104,7 @@ fn persist_analysis(
         evaluations: mut encoded_evaluations.take(definition_id),
         run_sites_hash: Some(prover.hash_run_sites(definition.body_part())),
         exports_body_cost: match core_definitions.read_declaration(definition_id).kind {
-          Function => false
-          Method => operations.is_structural_method(core_definitions, definition_id)
+          Function | Method => false
           _ => true
         },
         own evaluated_calls,
@@ -117,7 +120,6 @@ fn persist_analysis(
 public fn lower_and_check(
   core_definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
-  implementations: mut operations.Index,
   file_table: mut locations.SourceMap,
   can_publish: Bool,
   system: libc.System,
@@ -152,7 +154,7 @@ public fn lower_and_check(
   if !missing.is_empty() {
     var expanded: Set[identity.DefinitionId] = []
     if workspace.load_reachable_signatures(
-      mut store, session, mut core_definitions, mut type_facts, mut implementations,
+      mut store, session, mut core_definitions, mut type_facts,
       mut expanded, seeds: missing,
     ) is Err(error) {
       return DatabaseMirOutcome.MirStoreError(own error)
@@ -178,13 +180,12 @@ public fn lower_and_check(
   }
 
   var reported: List[workspace.Reported] = []
-  var instantiations: Map[identity.DefinitionId, List[instantiation.Edge]] = Map.with_capacity(unchecked_ids.length())
-  for id in unchecked_ids {
-    let definition = core_definitions.read_definition(id)
-    mut instantiations.insert(id, instantiation.extract_edges(core_definitions, id, definition))
+  let instantiations = match load_instantiations(mut store, session, mut core_definitions, mut type_facts, unchecked_ids) {
+    Ok(edges) => own edges
+    Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
   }
   if report_instantiation_cycles(
-    mut store, session, mut core_definitions, mut type_facts, mut implementations, mut file_table, mut reported,
+    mut store, session, mut core_definitions, mut type_facts, mut file_table, mut reported,
     instantiations, report_progress,
   ) is Err(error) {
     return DatabaseMirOutcome.MirStoreError(own error)
@@ -195,15 +196,9 @@ public fn lower_and_check(
     )
   }
 
-  var body_ids = unchecked_ids.copy()
-  for id, entry in core_definitions.definitions {
-    if entry is Generated(..) {
-      mut body_ids.push(id)
-    }
-  }
   let lowered_parts = lower_graph_checked(
     core_definitions,
-    body_ids,
+    unchecked_ids,
     stored_count: bodies_reused,
     report_progress: report_progress,
   )
@@ -225,7 +220,7 @@ public fn lower_and_check(
   var evaluations = Evaluations.empty(system)
   let evaluation_dependencies = if can_publish {
     match evaluate_and_check_patterns(
-      mut file_table, mut core_definitions, mut type_facts, mut implementations,
+      mut file_table, mut core_definitions, mut type_facts,
       mut mir_table, unchecked_ids,
       mut store, session, mut evaluations,
       mut reported, mut failed, report_progress,
@@ -257,51 +252,68 @@ public fn lower_and_check(
 public fn load_mir_closure(
   core_definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
-  implementations: mut operations.Index,
   mir_table: mut mir.MirTable,
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  seeds: List[identity.DefinitionId],
-  seen_closure: mut Set[identity.DefinitionId],
+  seeds: List[specialization.Instance],
+  seen_closure: mut Set[specialization.Instance],
   expanded_definitions: mut Set[identity.DefinitionId],
   for_evaluation: Bool,
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
-  workspace.load_reachable_signatures(
-    mut store, session, mut core_definitions, mut type_facts, mut implementations,
-    mut expanded_definitions, seeds,
-  )?
+  var signatures: List[identity.DefinitionId] = []
   var frontier = seeds.copy()
-  var position_targets: List[identity.DefinitionId] = List.with_capacity(frontier.length() + 32)
-
+  var position_targets: List[identity.DefinitionId] = []
   while !frontier.is_empty() {
+    var instances: List[specialization.Instance] = []
     var wave_ids: List[identity.DefinitionId] = []
-    for id in frontier {
-      if mut seen_closure.insert_new(id) {
-        mut wave_ids.push(id)
-        mut position_targets.push(id)
+    for instance in own frontier {
+      if mut seen_closure.insert_new(instance.copy()) {
+        if instance is Named(definition, ..) { mut wave_ids.push(definition) }
+        mut instances.push(own instance)
       }
     }
+    for instance in instances {
+      if instance is Codec(method) && !mir_table.codecs.contains(method) {
+        if core_definitions.read_type_interface(method.subject_definition()).shape is Sum(_)
+          && codecs.tag_matcher(method.operation) is Some(matcher) {
+          workspace.load_root_signatures(mut store, session, [matcher], mut core_definitions, mut type_facts)?
+        }
+        let definition = codecs.generate(core_definitions, method)
+        core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies wave_ids {
+          if node is Callee(callee, ..) && callee.target is Function(callee: helper, ..) {
+            mut wave_ids.push(helper)
+          }
+        }, definition)
+        let Body(code) = builder.lower_definition(definition) else { Panic.crash("Missing codec body") }
+        mut mir_table.codecs.insert(method.copy(), own code)
+      }
+    }
+    mut wave_ids.sort_unique()
+    workspace.load_reachable_signatures(
+      mut store, session, mut core_definitions, mut type_facts,
+      mut expanded_definitions, seeds: wave_ids,
+    )?
+    mut position_targets.append_items(wave_ids)
     if !for_evaluation {
       mut wave_ids.retain(fn(id) { !(core_definitions.find_interface(id) is Some(ConstantInterface(_))) })
     }
     lower_stored_bodies(mut store, session, wave_ids, mut core_definitions, mut mir_table)?
-    var next_frontier: List[identity.DefinitionId] = []
-    for node in wave_ids {
-      let references = callee.list_graph_references(
-        core_definitions, type_facts, implementations,
-        mir_table,
-        node,
-        includes_evaluated_asserts: for_evaluation,
-      )
-      for reference in references {
-        if !seen_closure.contains(reference) {
-          mut next_frontier.push(reference)
-        }
+    frontier = []
+    for instance in instances {
+      if instance is Codec(codec) {
+        let checked = ownership.check_codec(core_definitions, type_facts, codec, mir_table.codecs[codec])
+        if !checked.diagnostics.is_empty() { Panic.crash("Invalid ownership in generated codec") }
       }
+      mut frontier.append(callee.list_graph_references(
+        core_definitions, type_facts, mir_table, instance, includes_evaluated_asserts: for_evaluation, mut signatures,
+      ))
     }
-    frontier = own next_frontier
+  }
+  if !for_evaluation && !signatures.is_empty() {
+    mut signatures.sort_unique()
+    workspace.load_missing_signatures(mut store, session, signatures, mut core_definitions, mut type_facts)?
   }
   mut position_targets.sort_unique()
   Ok(own position_targets)

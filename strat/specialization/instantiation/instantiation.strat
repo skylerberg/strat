@@ -3,6 +3,7 @@ use core
 use core.core_walk
 use core.identity
 use core.types
+use operations
 use standard.graph
 
 public type Edge(
@@ -13,6 +14,7 @@ public type Edge(
 type InstantiationCollector(
   owner: identity.DefinitionId,
   instantiations: List[Edge],
+  missing: List[identity.DefinitionId],
 )
 
 fn mentions_owner_parameter(owner: identity.DefinitionId, nested_type: types.Type) -> Bool {
@@ -39,6 +41,110 @@ fn any_argument_grows(owner: identity.DefinitionId, arguments: List[types.Argume
   arguments.any(fn(argument) { argument_grows(owner, argument) })
 }
 
+public type Algorithm(definition: identity.DefinitionId, arguments: List[types.Argument])
+
+type Invocation(callee: identity.DefinitionId, substitution: types.Substitution)
+type Pending(invocation: Invocation, expanding: List[identity.DefinitionId])
+type Traversal(pending: List[Pending], algorithms: List[Algorithm], missing: List[identity.DefinitionId])
+
+fn Traversal.follow(
+  mut self, definitions: program.Program.Typed, callee: identity.DefinitionId,
+  arguments: List[types.Argument], expanding: List[identity.DefinitionId],
+)
+  uses Panic
+{
+  if !arguments.any(fn(argument) { argument is Type(value) && !(value is GenericParameter(_)) }) { return }
+  let Some(signature) = definitions.find_signature(callee) else {
+    mut self.missing.push(callee)
+    return
+  }
+  if !signature.generics.any(fn(generic) {
+    generic.bounds.any(fn(bound) { bound is Operation(operation) && !operation.is_codec() })
+  }) { return }
+  let invocation = Invocation(callee, substitution: signature.make_substitution(arguments))
+  mut self.pending.push(Pending(own invocation, expanding: expanding.copy()))
+}
+
+fn Traversal.forward(
+  mut self, definitions: program.Program.Typed, caller: Pending,
+  callee: identity.DefinitionId, arguments: List[types.Argument],
+)
+  uses Panic
+{
+  if arguments.is_empty() { return }
+  let actual = arguments.map(fn(argument) { types.substitute_argument(caller.invocation.substitution, argument) })
+  if actual == arguments { return }
+  if any_argument_grows(caller.invocation.callee, arguments) {
+    if caller.expanding.contains(callee) { return }
+    var expanding = caller.expanding.copy()
+    mut expanding.push(callee)
+    mut self.follow(definitions, callee, actual, expanding)
+  } else {
+    mut self.follow(definitions, callee, actual, caller.expanding)
+  }
+}
+
+fn type_arguments(parameters: List[types.Type]) -> List[types.Argument] {
+  parameters.map(fn(parameter) { types.Argument.Type(parameter.copy()) })
+}
+
+fn Traversal.visit(mut self, definitions: program.Program.Typed, caller: Pending, node: core_walk.Part)
+  uses Panic, RunForever
+{
+  match node {
+    Callee(callee, ..) => match callee.target {
+      Function(callee: target, instantiation) => mut self.forward(definitions, caller, target, instantiation)
+      Operation(call) if !call.operation.is_codec() => {
+        var parameters: List[identity.GenericParameter] = []
+        operations.visit_leaves(definitions, call.operation, call.subject, fn(algorithm, arguments) modifies self {
+          mut self.forward(definitions, caller, algorithm, type_arguments(arguments))
+        }, fn(parameter) modifies parameters { mut parameters.push(parameter) })
+        for parameter in parameters {
+          if types.find_argument(parameter, caller.invocation.substitution) is Some(Type(subject)) {
+            operations.visit_algorithms(definitions, call.operation, subject, fn(algorithm, arguments) modifies self {
+              let actual = type_arguments(arguments)
+              mut self.follow(definitions, algorithm, actual, caller.expanding)
+              mut self.algorithms.push(Algorithm(definition: algorithm, arguments: own actual))
+            })
+          }
+        }
+      }
+      _ => {}
+    }
+    Expression(expression) => {
+      if expression.kind is FunctionValue(function, instantiation, ..) {
+        mut self.forward(definitions, caller, function, instantiation)
+      }
+    }
+    _ => {}
+  }
+}
+
+public fn collect_algorithms(
+  definitions: program.Program.Typed, reach: core_walk.Reach,
+  callee: identity.DefinitionId, arguments: List[types.Argument],
+) -> (List[Algorithm], List[identity.DefinitionId])
+  uses Panic, RunForever
+{
+  var traversal = Traversal(pending: [], algorithms: [], missing: [])
+  mut traversal.follow(definitions, callee, arguments, expanding: [])
+  var visited: Set[Invocation] = []
+  while mut traversal.pending.try_pop() is Some(caller) {
+    if !mut visited.insert_new(caller.invocation.copy()) { continue }
+    let Some(definition) = definitions.find_definition(caller.invocation.callee) else {
+      mut traversal.missing.push(caller.invocation.callee)
+      continue
+    }
+    let visit = fn(node: core_walk.Part) modifies traversal { mut traversal.visit(definitions, caller, node) }
+    if reach is Everything {
+      core_walk.walk_definition(reach, visit, definition)
+    } else if definition.body_part() is Function(body, ..) {
+      core_walk.walk_block(reach, visit, body)
+    }
+  }
+  (own traversal.algorithms, own traversal.missing)
+}
+
 fn InstantiationCollector.record_instantiation(mut self, target: identity.DefinitionId, instantiation: List[types.Argument]) {
   if instantiation.any(fn(argument) { !(argument is Capability(_)) }) {
     mut self.instantiations.push(
@@ -47,16 +153,35 @@ fn InstantiationCollector.record_instantiation(mut self, target: identity.Defini
   }
 }
 
-fn InstantiationCollector.visit(mut self, node: core_walk.Part) {
+fn InstantiationCollector.record_call(
+  mut self, definitions: program.Program.Typed, target: identity.DefinitionId, arguments: List[types.Argument],
+)
+  uses Panic, RunForever
+{
+  mut self.record_instantiation(target, arguments)
+  let algorithms, missing = collect_algorithms(definitions, core_walk.Reach.Everything, target, arguments)
+  mut self.missing.append(own missing)
+  for algorithm in algorithms {
+    mut self.record_instantiation(algorithm.definition, algorithm.arguments)
+  }
+}
+
+fn InstantiationCollector.visit(mut self, definitions: program.Program.Typed, node: core_walk.Part)
+  uses Panic, RunForever
+{
   match node {
     Callee(callee, ..) => {
       if callee.target is Function(callee: target, instantiation) {
-        mut self.record_instantiation(target, instantiation)
+        mut self.record_call(definitions, target, instantiation)
+      } else if callee.target is Operation(call) && !call.operation.is_codec() {
+        operations.visit_algorithms(definitions, call.operation, call.subject, fn(algorithm, parameters) modifies self {
+          mut self.record_call(definitions, algorithm, type_arguments(parameters))
+        })
       }
     }
     Expression(expression) => {
       if expression.kind is FunctionValue(function: target, instantiation, ..) {
-        mut self.record_instantiation(target, instantiation)
+        mut self.record_call(definitions, target, instantiation)
       }
     }
     _ => {}
@@ -64,20 +189,16 @@ fn InstantiationCollector.visit(mut self, node: core_walk.Part) {
 }
 
 public fn extract_edges(
-  declaration_table: program.Program,
+  definitions: program.Program.Typed,
   definition_id: identity.DefinitionId,
   definition: core.Definition,
-) -> List[Edge]
-  uses Panic
+) -> (List[Edge], List[identity.DefinitionId])
+  uses Panic, RunForever
 {
-  var collector = InstantiationCollector(owner: definition_id, instantiations: [])
-  core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, definition)
-  let package = declaration_table.read_declaration(definition_id).module_path.package
-  var instantiations: List[Edge] = collector.instantiations.filter(fn(edge) {
-    declaration_table.locate_package(edge.target) == package
-  })
-  mut instantiations.sort_unique()
-  instantiations
+  var collector = InstantiationCollector(owner: definition_id, instantiations: [], missing: [])
+  core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(definitions, node) }, definition)
+  mut collector.instantiations.sort_unique()
+  (own collector.instantiations, own collector.missing)
 }
 
 public fn find_growing_cycles(

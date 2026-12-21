@@ -349,121 +349,18 @@ fn lookup_contract(
   model.core_definitions.find_function_contract(definition)
 }
 
-fn measure_structural_body_allocations(
-  model: ProgramModel,
-  scope: TypeScope,
-  parameters: List[core.Parameter],
-  body: core.Block,
-) -> Option[UInt64]
-  uses Panic, RunForever
-{
-  if block_may_return(body)
-    || model.recursion.cyclic_groups.contains(scope.source)
-  {
-    return None
-  }
-  var scratch_symbols = SymbolTable.create()
-  var scratch_path = Path.create(Store.empty(), tracks_costs: true)
-  var scratch_lexical = LexicalScope.empty()
-  for parameter in parameters {
-    let param_type = types.substitute_erased(scope.substitution, parameter.type)
-    let param_term = mut scratch_path.arrive(mut scratch_symbols, label: "cost.param", value_type: param_type)
-    mut scratch_path.bind_local(parameter.local, value_type: param_type, term: param_term)
-  }
-  let entry_val = match scratch_path.view_store() {
-    Some(store) => store.valuation.copy()
-    None => return None
-  }
-  let body_home = if model.core_definitions.find_declaration(scope.source) is Some(_) {
-    scope.source
-  } else {
-    scope.home
-  }
-  let body_scope = TypeScope(
-    home: body_home,
-    source: scope.source,
-    substitution: scope.substitution.copy(),
-    bounds: scope.bounds.copy(),
-  )
-  let scratch_spec = BodySpec.create(
-    scope: body_scope,
-    entry: entry_val,
-    ghosts: empty_ghost_scope(),
-    returns: no_return,
-    recursion: RecursionSpec.without_sizes(home: body_home),
-    tables: BodyTables(callbacks: [:], effects: no_effects, disjoint_pairs: []),
-    ghost_program: no_ghost_program,
-  )
-  let _ = verify_block(
-    mut scratch_symbols,
-    mut scratch_path,
-    mut scratch_lexical,
-    model,
-    allowed: AllowedCapabilities.none(),
-    body_spec: scratch_spec,
-    active_loop: None,
-    block: body,
-    borrows: [],
-  )
-  let upper = match scratch_path.view_store() {
-    Some(store) => store.ledger.read_upper(core.Resource.Metric(metric: language.Metric.Allocations))?
-    None => return None
-  }
-  let normalized = logic.normalize_linear(mut scratch_symbols.arena, upper)
-  match scratch_symbols.arena.read_term(normalized).copy() {
-    Integer(count) => count.to_uint64()
-    _ => None
-  }
-}
-
-fn resolve_static_or_bound_method_cost(
-  symbols: mut SymbolTable,
-  model: ProgramModel,
-  scope: TypeScope,
-  metric: language.Metric,
-  bound: types.Bound,
-  method: identity.DefinitionId,
-  self_type: types.Type,
-  depth: UInt64,
-) -> Option[logic.Term]
-  uses Panic, RunForever
-{
-  if depth >= 8 {
-    return None
-  }
-  if find_static_method_bound(
-    mut symbols, model, scope, metric,
-    bound, method, self_type, depth: depth + 1,
-  ) is Some((bound_term, _)) {
-    return Some(bound_term)
-  }
-  let receiver = types.substitute(scope.substitution, self_type)
-  if operations.dispatch_for(model.core_definitions, model.implementations, receiver, bound, method) is None | Some(Parameter) {
-    return Some(
-      method_cost_term(
-        mut symbols, model, scope, metric,
-        method, bound, self_type,
-      ),
-    )
-  }
-  None
-}
-
 fn eval_static_cost_bound(
   symbols: mut SymbolTable,
   model: ProgramModel,
   scope: TypeScope,
   expression: core.Expression,
-  depth: UInt64,
+  active: List[identity.DefinitionId],
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
-  if depth >= 8 {
-    return None
-  }
   match expression.kind {
     Integer(literal_value) => Some(mut symbols.arena.integer(literal_value.copy()))
-    Copy(operand: Value(inner), ..) => eval_static_cost_bound(mut symbols, model, scope, expression: inner, depth: depth + 1)
+    Copy(operand: Value(inner), ..) => eval_static_cost_bound(mut symbols, model, scope, expression: inner, active)
     Copy(operand: Place(place), ..) if place.projections.is_empty() => match place.root {
       Constant(constant, ..) => match find_constant_integer_value(model.core_definitions, constant) {
         Some(value) => Some(mut symbols.arena.integer(own value))
@@ -471,7 +368,7 @@ fn eval_static_cost_bound(
       }
       _ => None
     }
-    Convert(value: inner, ..) => eval_static_cost_bound(mut symbols, model, scope, expression: inner, depth: depth + 1)
+    Convert(value: inner, ..) => eval_static_cost_bound(mut symbols, model, scope, expression: inner, active)
     Use(place) if place.projections.is_empty() => match place.root {
       Constant(constant, ..) => match find_constant_integer_value(model.core_definitions, constant) {
         Some(value) => Some(mut symbols.arena.integer(own value))
@@ -479,17 +376,13 @@ fn eval_static_cost_bound(
       }
       _ => None
     }
-    Specification(MethodCost(metric: inner_metric, bound: inner_bound, method: inner_method, self_type: inner_self)) => {
+    Specification(MethodCost(metric: inner_metric, callee, self_type: inner_self)) => {
       let sub_self = types.substitute_erased(scope.substitution, inner_self)
-      resolve_static_or_bound_method_cost(
-        mut symbols, model, scope, metric: inner_metric,
-        bound: inner_bound,
-        method: inner_method, self_type: sub_self, depth: depth + 1,
-      )
+      Some(cost_term(mut symbols, model, scope, metric: inner_metric, callee, self_type: sub_self, active))
     }
     Operator(operator) if operator is Binary(operation, left: Value(lhs), right: Value(rhs)) && operation is Add | Multiply => {
-      let left = eval_static_cost_bound(mut symbols, model, scope, expression: lhs, depth: depth + 1)?
-      let right = eval_static_cost_bound(mut symbols, model, scope, expression: rhs, depth: depth + 1)?
+      let left = eval_static_cost_bound(mut symbols, model, scope, expression: lhs, active)?
+      let right = eval_static_cost_bound(mut symbols, model, scope, expression: rhs, active)?
       let combined = match operation {
         Add => logic.add(mut symbols.arena, left, right)
         _ => logic.multiply(mut symbols.arena, left, right)
@@ -500,32 +393,32 @@ fn eval_static_cost_bound(
   }
 }
 
-fn find_static_method_bound(
+fn static_cost_bound(
   symbols: mut SymbolTable,
   model: ProgramModel,
   scope: TypeScope,
   metric: language.Metric,
-  bound: types.Bound,
-  method: identity.DefinitionId,
+  callee: core.StaticCallee,
   self_type: types.Type,
-  depth: UInt64,
+  active: List[identity.DefinitionId],
 ) -> Option[(logic.Term, Bool)]
   uses Panic, RunForever
 {
-  if depth >= 8 {
-    return None
+  if callee is Operation(operation) && !operation.is_codec() && (!(metric is Time) || self_type is Primitive(_)) {
+    return Some((metric_least_cost(metric), true))
   }
-  let structural = model.implementations.has_structural_shape(self_type, bound)
-  if structural && operations.codec_method(bound) is Some(_) { return None }
-  if metric is Time && structural && !size_change.holds_itself(model.core_definitions, self_type) {
+  let selected = if callee is Operation(operation) {
+    value_call(model, operation, operations.structural_subject(self_type))
+  } else { None }
+  if selected is None && metric is Time && callee is Operation(operation) && !operation.is_codec()
+    && !(self_type is Storage(_)) && operations.has_structural_shape(model.core_definitions, self_type, operation)
+    && !size_change.holds_itself(model.core_definitions, self_type)
+  {
     var symbolic_sum: Option[logic.Term] = None
-    for field in operations.structural_components(model.core_definitions, self_type, bound) {
+    for field in operations.structural_components(model.core_definitions, self_type, operation) {
       let field_type = types.erase_views(field)
       if field_type is Primitive(_) { continue }
-      let field_cost = resolve_static_or_bound_method_cost(
-        mut symbols, model, scope, metric,
-        bound, method, self_type: field_type, depth: depth + 1,
-      )?
+      let field_cost = cost_term(mut symbols, model, scope, metric, callee, self_type: field_type, active)
       if field_cost != logic.one_term() {
         symbolic_sum = match symbolic_sum {
           Some(accumulated) => Some(logic.add(mut symbols.arena, left: accumulated, right: field_cost))
@@ -535,22 +428,34 @@ fn find_static_method_bound(
     }
     return Some((symbolic_sum.unwrap_or(logic.one_term()), true))
   }
-  let receiver = types.substitute(scope.substitution, self_type)
-  let Direct(selected_method) = operations.dispatch_for(model.core_definitions, model.implementations, receiver, bound, method)? else { return None }
-  let parameters = model.core_definitions.read_signature(selected_method).method_parameters()
+  let definition = match callee {
+    Scalar(_) => return Some((metric_least_cost(metric), true))
+    Copy => return None
+    Function(definition: function) => function
+    Operation(_) => if selected is Some(algorithm) { algorithm.contracts.callee } else { return None }
+  }
+  if active.contains(definition) { return None }
+  var ancestors = active.copy()
+  mut ancestors.push(definition)
+  let substitution = if selected is Some(algorithm) {
+    algorithm.contracts.substitution.copy()
+  } else {
+    let parameters = model.core_definitions.read_signature(definition).method_parameters()
+    types.bind_owner(parameters.receiver, self_type)?
+  }
   let method_scope = TypeScope(
     home: scope.home,
-    source: selected_method,
-    substitution: types.bind_owner(parameters.receiver, receiver)?,
-    bounds: type_properties.effective_bounds(model.core_definitions, selected_method),
+    source: definition,
+    own substitution,
+    bounds: type_properties.effective_bounds(model.core_definitions, definition),
   )
-  if lookup_contract(model, selected_method) is Some(function_contract) {
+  if lookup_contract(model, definition) is Some(function_contract) {
     for cost in function_contract.contract.costs {
       if !cost.is_expected
         && cost.resource is Metric(cost_metric)
         && cost_metric == metric
       {
-        if eval_static_cost_bound(mut symbols, model, scope: method_scope, expression: cost.bound.expression(), depth: depth + 1) is Some(raw_bound) {
+        if eval_static_cost_bound(mut symbols, model, scope: method_scope, expression: cost.bound.expression(), active: ancestors) is Some(raw_bound) {
           let folded = logic.normalize_linear(mut symbols.arena, raw_bound)
           return match cost.bound {
             OrderOf(_) => match symbols.arena.read_term(folded) {
@@ -563,54 +468,48 @@ fn find_static_method_bound(
       }
     }
   }
-  if metric is Allocations
-    && bound is Structural(Equal | Hash | Ordered)
-    && !model.recursion.cyclic_groups.contains(selected_method)
-  {
-    if model.core_definitions.find_body_part(selected_method) is Some(Function(parameters, body, ..)) {
-      if measure_structural_body_allocations(model, scope: method_scope, parameters: parameters, body: body) is Some(count) {
-        return Some((mut symbols.arena.integer(math.BigInteger.from_integer(count)), false))
-      }
-    }
-  }
   None
 }
 
-fn method_cost_term(
+fn cost_term(
   symbols: mut SymbolTable,
   model: ProgramModel,
   scope: TypeScope,
   metric: language.Metric,
-  method: identity.DefinitionId,
-  bound: types.Bound,
+  callee: core.StaticCallee,
   self_type: types.Type,
+  active: List[identity.DefinitionId],
 ) -> logic.Term
   uses Panic, RunForever
 {
   let erased_self = types.erase_views(self_type)
-  if bound is Property(Copyable) && type_properties.is_plain(model.type_facts, scope.bounds, erased_self) {
+  if callee is Scalar(_) { return metric_least_cost(metric) }
+  if callee is Copy && type_properties.is_plain(model.type_facts, scope.bounds, erased_self) {
     return metric_least_cost(metric)
   }
-  let static_bound_opt = find_static_method_bound(
-    mut symbols, model, scope, metric, bound, method, self_type: erased_self, depth: 0,
+  let static_bound_opt = static_cost_bound(
+    mut symbols, model, scope, metric, callee, self_type: erased_self, active,
   )
   let least = metric_least_cost(metric)
-  if metric is Time && static_bound_opt is Some((static_bound, is_derived))
-    && (static_bound == least || is_derived)
+  if static_bound_opt is Some((static_bound, is_derived))
+    && (is_derived || (metric is Time && static_bound == least))
   {
     return static_bound
   }
   let self_type_id = mut symbols.arena.intern_type(erased_self)
-  let symbol = mut symbols.arena.intern_symbol(
-    logic.SymbolNode.MethodCost(metric, method, self_type: self_type_id),
-  )
+  let symbol = mut symbols.arena.intern_symbol(match callee {
+    Function(definition) => logic.SymbolNode.MethodCost(metric, method: definition, self_type: self_type_id)
+    Operation(operation) => logic.SymbolNode.OperationCost(metric, operation, subject: self_type_id)
+    Copy => logic.SymbolNode.CopyCost(metric, subject: self_type_id)
+    Scalar(_) => return least
+  })
   let cost_term = mut symbols.arena.symbol_term(symbol)
   var assumptions: List[logic.Term] = [logic.less_equal(mut symbols.arena, left: least, right: cost_term)]
   if static_bound_opt is Some((static_bound, _)) {
     let upper = logic.larger(mut symbols.arena, left: least, right: static_bound)
     mut assumptions.push(logic.less_equal(mut symbols.arena, left: cost_term, right: upper))
   }
-  mut symbols.enqueue_symbol(AxiomRequest.MethodCost(symbol, assumptions: own assumptions))
+  mut symbols.enqueue_symbol(AxiomRequest.Assumptions(symbol, assumptions: own assumptions))
   cost_term
 }
 
@@ -626,14 +525,13 @@ fn copy_cost_term(
   if type_properties.is_plain(model.type_facts, scope.bounds, value_type) {
     metric_least_cost(metric)
   } else {
-    method_cost_term(
+    cost_term(
       mut symbols,
       model,
       scope,
       metric,
-      method: identity.make_well_known_method_id(well_known.Method.CopyableCopy),
-      bound: types.copyable_bound.copy(),
-      self_type: value_type,
+      callee: core.StaticCallee.Copy,
+      self_type: value_type, active: [],
     )
   }
 }
@@ -1289,49 +1187,7 @@ fn charge_direct_call(
             is_recursive: is_recursive,
           )
           None => {
-            var handled_structural_allocations = false
-            if metric is Allocations && !is_recursive
-              && operations.is_structural_method(model.core_definitions, resolved.contracts.callee)
-            {
-              if model.core_definitions.find_body_part(resolved.contracts.callee) is Some(Function(parameters, body, ..)) {
-                let callee_scope = TypeScope(
-                  home: scope.home,
-                  source: resolved.contracts.callee,
-                  substitution: resolved.contracts.substitution.copy(),
-                  bounds: type_properties.effective_bounds(model.core_definitions, resolved.contracts.callee),
-                )
-                if measure_structural_body_allocations(model, scope: callee_scope, parameters: parameters, body: body) is Some(alloc_count) {
-                  let count_term = mut symbols.arena.integer(math.BigInteger.from_integer(alloc_count))
-                  charge_bounded_resource(mut symbols, mut path, resource: metric_resource, upper_bound: count_term)
-                  handled_structural_allocations = true
-                }
-              }
-            }
-            if !handled_structural_allocations {
-              match resolved.receiver {
-                Some(_) if identity.is_well_known_method(well_known.Method.CopyableCopy, resolved.contracts.declaration())
-                  && transition.inputs.length() == 1 =>
-                {
-                  let copy_param = transition.inputs[0]
-                  charge_copy_metric(
-                    mut symbols, mut path, model, scope,
-                    metric: metric, value_type: copy_param.value_type, value: copy_param.term,
-                  )
-                }
-                Some(condition) => {
-                  let cost_term = method_cost_term(
-                    mut symbols, model, scope, metric,
-                    method: resolved.contracts.declaration(), bound: condition.bound, self_type: condition.subject,
-                  )
-                  match metric {
-                    Time => charge_resource(mut symbols, mut path, resource: metric_resource, amount: Some(cost_term))
-                    Allocations | AllocatedBytes =>
-                      charge_bounded_resource(mut symbols, mut path, resource: metric_resource, upper_bound: cost_term)
-                  }
-                }
-                None => charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
-              }
-            }
+            charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
           }
         }
       }
@@ -1797,7 +1653,7 @@ fn block_has_recursive_call(
 {
   for site in call_edges.list_block_edge_sites(block, reach: core_walk.Reach.Run) {
     if site is CallSite(callee, form: Explicit(..), ..)
-      && resolve_call(model.core_definitions, model.implementations, scope, callee) is Some(resolved)
+      && resolve_call(model.core_definitions, scope, callee) is Some(resolved)
       && model.recursion.cyclic_groups.same_component(scope.home, resolved.contracts.callee)
     {
       return true
@@ -2633,7 +2489,6 @@ fn denote_seed_total_term(
       seed_total_id, types.Substitution.default(),
     ),
     uses: types.no_capabilities(),
-    receiver: None,
   )
   let total_symbol = resolve_pure_call_symbol(
     mut symbols, model, scope, resolved: resolved_seed_total,

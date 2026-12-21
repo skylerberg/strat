@@ -3,6 +3,7 @@ use core.core_walk
 use core.identity
 use core.program
 use core.types
+use operations
 use prover
 use prover.encoding
 use prover.ir
@@ -867,7 +868,7 @@ fn check_call_uses(
           Some(caller_sig) => {
             let caller_uses = types.substitute_capabilities(
               scope.substitution,
-              effective_function_uses( model.core_definitions, definition_id: scope.home, signature: caller_sig),
+              caller_sig.uses,
             )
             types.list_uses(caller_uses).any(fn(item) {
               item.base == use_item.base && !(item.condition is Unconditional)
@@ -1379,7 +1380,6 @@ fn verify_direct_call(
   let modifies_opt = model.core_definitions.find_signature(resolved.contracts.callee).map(fn(sig) { sig.modifies.copy() })
   let post_param_typed = prepare_call_mut_outputs(mut symbols, mut path, model, scope: body_spec.scope, evaluated: evaluated, modifies_opt: modifies_opt)
   let is_pure = !call_writes(evaluated.arguments, evaluated.param_typed) && !has_effectful_capability(resolved.uses)
-  let comparison = structural_comparison(mut symbols, model, body_spec.scope, resolved, evaluated.param_typed)
   let is_theorem_or_unit = types.erase_views(resolved_result_type) == types.unit_type()
     || model.core_definitions.find_kind(resolved.contracts.callee) is Some(Theorem)
   for entry in clauses {
@@ -1392,9 +1392,7 @@ fn verify_direct_call(
       }
     }
   }
-  let (result_term, has_callee_axiom) = if comparison is Some(result) {
-    (result, false)
-  } else if is_theorem_or_unit {
+  let (result_term, has_callee_axiom) = if is_theorem_or_unit {
     (mut symbols.arena.symbol_term(logic.unit_symbol()), false)
   } else if is_pure {
     let application = apply_pure_call(mut symbols, model, body_spec.scope, resolved, evaluated.param_typed, resolved_result_type)
@@ -1593,7 +1591,6 @@ fn try_verify_contracted_intrinsic(
   let resolved = ResolvedCall(
     contracts: function_contracts(model.core_definitions, contract_id, own sub),
     uses: types.no_capabilities(),
-    receiver: None,
   )
   let call_location = locate(body_spec.scope.source, call_origin)
   let clauses = resolved.contracts.clauses()
@@ -2116,8 +2113,49 @@ fn verify_call(
   }
   let resolved_result_type = types.substitute_erased(body_spec.scope.substitution, result_type)
   match callee.target {
-    Function(..) | BoundMethod(..) | CapabilityMethod(..) => {
-      let Some(resolved) = resolve_call(model.core_definitions, model.implementations, body_spec.scope, callee) else { return None }
+    Operation(call) => {
+      let scope = body_spec.scope
+      let subject = operations.structural_subject(types.substitute_erased(scope.substitution, call.subject))
+      if value_call(model, call.operation, subject) is Some(algorithm) {
+        return verify_direct_call(mut symbols, mut path, lexical, model, allowed, body_spec, call_origin, evaluated, algorithm, resolved_result_type)
+      }
+      let call_site = verification.Call(at: locate(scope.source, call_origin), callee: None)
+      check_call_arguments_valid(mut symbols, mut path, model, scope, allowed, call_origin, evaluated.param_typed, call_site)
+      var builder = FormulaBuilder.create()
+      let term = match operation_term(mut symbols, mut builder, model, scope, call, evaluated.param_typed) {
+        Some(result) => builder.finish(result).emit(mut symbols, mut path)
+        None => arrive_valid(mut symbols, mut path, model, scope, label: "operation.result", value_type: resolved_result_type)
+      }
+      if call.operation is Hash {
+        assume_valid(mut symbols, mut path, model, scope, value_type: resolved_result_type, term)
+      }
+      if call.operation.is_codec() {
+        let outputs = prepare_call_mut_outputs(mut symbols, mut path, model, scope, evaluated, modifies_opt: None)
+        let transition = CallTransition(inputs: evaluated.param_typed, outputs, returned: None)
+        commit_call_mut_outputs(mut symbols, mut path, model, scope, allowed, evaluated, transition, effects: [:], written_captures: [])
+      }
+      if call.operation.is_codec() {
+        for metric in language.Metric.all() {
+          charge_resource(mut symbols, mut path, core.Resource.Metric(metric), amount: None)
+        }
+      } else if path.tracks_costs {
+        let operation = core.StaticCallee.Operation(call.operation)
+        let time = language.Metric.Time
+        let amount = if SequenceModel.of_builtin(subject) is Some(sequence) && evaluated.param_typed.first() is Some(first) {
+          let items = sequence.declare_model_term(mut symbols, first.term)
+          let length = encoding.sequence_length_term(mut symbols.arena, sequence.element_type, items)
+          let element = cost_term(mut symbols, model, scope, time, operation, sequence.element_type, active: [])
+          let traversal = logic.multiply(mut symbols.arena, left: length, right: element)
+          logic.add(mut symbols.arena, left: logic.one_term(), right: traversal)
+        } else {
+          cost_term(mut symbols, model, scope, time, operation, subject, active: [])
+        }
+        charge_bounded_resource(mut symbols, mut path, core.Resource.Metric(time), upper_bound: amount)
+      }
+      finish_call_result(mut path, resolved_result_type, term)
+    }
+    Function(..) | CapabilityMethod(..) => {
+      let Some(resolved) = resolve_call(model.core_definitions, body_spec.scope, callee) else { return None }
       verify_direct_call(mut symbols, mut path, lexical, model, allowed, body_spec, call_origin, evaluated, resolved, resolved_result_type)
     }
     Indirect(callee_operand) => verify_indirect_call(
@@ -2131,6 +2169,14 @@ fn verify_call(
       check_call_uses(mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed, clauses: [], param_typed: evaluated.param_typed, uses_set: substituted_uses, call_location: call_location, call_site: call_site)
       let _ = check_call_function_arguments(mut symbols, mut path, model, allowed, body_spec, clauses: [], call_origin: call_origin, evaluated: evaluated, call_location: call_location)
       match operation {
+        IntegerProperty(property) => {
+          charge_atomic_operation(mut symbols, mut path)
+          let term = match integer_property_term(mut symbols, body_spec.scope.substitution, property, type_arguments) {
+            Some(value) => value
+            None => arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "integer.property", value_type: resolved_result_type)
+          }
+          finish_call_result(mut path, resolved_result_type, term)
+        }
         Buffer(buf_op) => verify_buffer_intrinsic(mut symbols, mut path, model, allowed, body_spec, call_origin, evaluated, buf_op, type_arguments, resolved_result_type)
         Runtime(runtime_op) => verify_runtime_intrinsic(mut symbols, mut path, model, allowed, body_spec, call_origin, evaluated, runtime_op, type_arguments, resolved_result_type)
       }

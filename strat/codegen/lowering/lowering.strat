@@ -1,13 +1,16 @@
+use codegen.convention
 use codegen.ground
 use codegen.lowered
 use codegen.memory_layout
 use codegen.monomorphic
+use codegen.storage
 use core
 use core.identity
 use core.program
 use core.types
 use mir.mir
 use operations
+use specialization
 use standard_library.well_known
 use support.language
 
@@ -26,18 +29,17 @@ fn emit_structural_return(
 
 fn structural_parameters(
   context: LoweringContext,
-  code: CodeInfo,
+  signature: types.Signature,
   cleanups: mut Cleanups,
   layout_env: mut memory_layout.LayoutEnvironment,
   builder: mut lowered.Builder,
 ) -> (List[UInt64], List[TypedPlace])
   uses Panic, RunForever
 {
-  let signature = read_signature(context, code.definition)
   var locals: List[UInt64] = []
   var parameters: List[TypedPlace] = []
   for param in signature.parameters {
-    let place_type = ground_in_code(context, code, param.type)
+    let place_type = ground_type_in(context, types.Substitution.default(), param.type)
     let allocated = allocate_parameter(
       mut cleanups, mut layout_env, mut builder,
       in_scope: false, name: None, mode: param.mode, type_value: place_type,
@@ -74,50 +76,108 @@ fn structural_cases(
   }
 }
 
+fn indexed_element(base: lowered.Place, index: own lowered.Operand, dynamic: Bool) -> lowered.Place {
+  if dynamic {
+    storage.index_element(base, own index)
+  } else {
+    lowered.project(base, lowered.Projection.Index(operand: own index))
+  }
+}
+
 fn lower_structural(
   context: LoweringContext,
   layout_env: mut memory_layout.LayoutEnvironment,
-  item: lowered.Item,
-  code: CodeInfo,
-  operation: types.RuntimeOperation,
+  item: lowered.Item.Operation,
+  operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash,
 ) -> lowered.Definition
   uses Panic, RunForever
 {
+  let signature = structural_signature(operation, item.subject)
   var cleanups = create_cleanups()
-  var builder = make_item_builder(item, code.definition, code.source_definition)
-  let call_result, returns = classify_output(context, mut layout_env, code.substitution, code.result)
+  var builder = lowered.Builder.create(item, None)
+  let call_result, returns = classify_output(context, mut layout_env, types.Substitution.default(), signature.output)
   let result = make_result_slot(mut builder, call_result)
-  let parameter_locals, parameters = structural_parameters(context, code, mut cleanups, mut layout_env, mut builder)
+  let parameter_locals, parameters = structural_parameters(context, signature, mut cleanups, mut layout_env, mut builder)
   let left = parameters[0].place
   let right = parameters[1].place
-  let output = ground_in_code(context, code, code.result)
+  let output = ground_type_in(context, types.Substitution.default(), signature.output)
   let equal = types.well_known_variant_index(well_known.Variant.OrderingEqual)
   var accumulator = right.copy()
-  if parameters[0].place_type is Array(element, count) {
+  if parameters[0].place_type is Primitive(primitive) {
+    if operation is Hash {
+      if primitive is Unit {
+        emit_structural_return(result, mut builder, lowered.make_copy(right.copy()))
+      } else {
+        let word = mut cleanups.allocate_binding(mut builder, ground.make_primitive(language.Primitive.UInt64))
+        mut builder.call_intrinsic(lowered.Intrinsic.CanonicalWord, [lowered.Operand.Copy(left.copy())], output: Some(word.copy()))
+        let write = identity.make_well_known_method_id(well_known.Method.HasherWrite)
+        let callee = lowered.Item.Code(definition: write, instantiation: [], assumed: [])
+        let writer = read_signature(context, write)
+        require_equal_lengths(writer.parameters.length(), 2)
+        let destination = find_result_place(result).expect("Missing hasher result")
+        emit_operation(mut builder, mut cleanups, mut layout_env, context, own callee, writer, [right.copy(), own word], destination)
+        mut builder.finish(make_return_terminator(result))
+      }
+    } else if primitive is Unit {
+      emit_structural_return(result, mut builder, lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: true))))
+    } else if operation is Equal {
+      emit_structural_return(result, mut builder, lowered.Rvalue.Compare(condition: lowered.Test(
+        comparison: lowered.Comparison.Equal, left: lowered.Operand.Copy(left.copy()), right: lowered.Operand.Copy(right.copy()),
+      )))
+    } else {
+      for comparison, variant in [(lowered.Comparison.Less, well_known.Variant.OrderingLess), (lowered.Comparison.Equal, well_known.Variant.OrderingEqual)] {
+        let matched = mut builder.allocate_block()
+        let next = mut builder.allocate_block()
+        mut builder.branch(lowered.make_comparison(comparison, lowered.Operand.Copy(left.copy()), lowered.Operand.Copy(right.copy())), yes: matched, no: next)
+        mut builder.start(matched)
+        emit_structural_return(result, mut builder, lowered.Rvalue.Build(type: output.copy(), variant: Some(types.well_known_variant_index(variant)), fields: []))
+        mut builder.start(next)
+      }
+      emit_structural_return(result, mut builder, lowered.Rvalue.Build(type: output.copy(), variant: Some(types.well_known_variant_index(well_known.Variant.OrderingGreater)), fields: []))
+    }
+    return finish_item(cleanups, result, mut layout_env, mut builder, returns, rest: own parameter_locals)
+  }
+  let input = parameters[0].place_type
+  if input is Array(element, ..) | Storage(element) {
+    let dynamic = input is Storage(_)
+    let length_type = ground.make_primitive(language.Primitive.UInt64)
     let current_place = if operation is Hash {
       let slot = mut cleanups.allocate_binding(mut builder, output)
-      mut builder.assign(slot.copy(), lowered.make_copy(right.copy()))
+      if dynamic {
+        lower_component(mut builder, mut cleanups, mut layout_env, context, operation, length_type, [storage.project_length(left), right.copy()], slot)
+      } else {
+        mut builder.assign(slot.copy(), lowered.make_copy(right.copy()))
+      }
       Some(own slot)
     } else {
       None
     }
-    let counted_loop = mut builder.begin_loop(
-      lowered.make_uint64_constant(count),
-      integer: memory_layout.IntegerType.UInt64,
-    )
-    let index_operand = lowered.make_local_copy(counted_loop.index)
-    let first = enter_view(mut layout_env, lowered.project(left, lowered.Projection.Index(operand: index_operand.copy())), element)
+    let limit = if input is Array(count, ..) {
+      lowered.make_uint64_constant(count)
+    } else if operation is Hash {
+      copy_storage_length(left)
+    } else {
+      lowered.make_local_copy(common_length(mut builder, left, right))
+    }
+    let counted_loop = mut builder.begin_loop(own limit, integer: memory_layout.IntegerType.UInt64)
+    let index = lowered.make_local_copy(counted_loop.index)
+    let first = enter_view(mut layout_env, indexed_element(left, index.copy(), dynamic), element)
     let second = match current_place {
       Some(slot) => slot.copy()
-      None => enter_view(mut layout_env, lowered.project(right, lowered.Projection.Index(operand: own index_operand)), element)
+      None => enter_view(mut layout_env, indexed_element(right, own index, dynamic), element)
     }
     let next = mut cleanups.allocate_binding(mut builder, output)
-    lower_component(mut builder, mut cleanups, mut layout_env, context, code, operation, element, [own first, own second], next)
+    lower_component(mut builder, mut cleanups, mut layout_env, context, operation, element, [own first, own second], next)
     match current_place {
       Some(slot) => mut builder.assign(slot.copy(), lowered.make_copy(next.copy()))
       None => return_if_distinct(mut builder, result, operation, next)
     }
     mut builder.end_loop(counted_loop)
+    if dynamic && !(operation is Hash) {
+      let by_length = mut cleanups.allocate_binding(mut builder, output)
+      lower_component(mut builder, mut cleanups, mut layout_env, context, operation, length_type, [storage.project_length(left), storage.project_length(right)], by_length)
+      return_if_distinct(mut builder, result, operation, by_length)
+    }
     let value = match operation {
       Equal => lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: true)))
       Ordered => lowered.Rvalue.Build(type: output.copy(), variant: Some(equal), fields: [])
@@ -146,7 +206,7 @@ fn lower_structural(
       own tag
     }
     let tag_result = mut cleanups.allocate_binding(mut builder, output)
-    lower_component(mut builder, mut cleanups, mut layout_env, context, code, operation, tag_type, [own first, own second], tag_result)
+    lower_component(mut builder, mut cleanups, mut layout_env, context, operation, tag_type, [own first, own second], tag_result)
     if operation is Hash {
       accumulator = own tag_result
     } else {
@@ -170,7 +230,7 @@ fn lower_structural(
         enter_view(mut layout_env, lowered.project(right, own projection), field_type)
       }
       let next = mut cleanups.allocate_binding(mut builder, output)
-      lower_component(mut builder, mut cleanups, mut layout_env, context, code, operation, field_type, [own first, own second], next)
+      lower_component(mut builder, mut cleanups, mut layout_env, context, operation, field_type, [own first, own second], next)
       if operation is Hash {
         current = own next
       } else {
@@ -194,39 +254,67 @@ fn lower_structural(
   )
 }
 
-fn lower_component(
-  builder: mut lowered.Builder,
-  cleanups: mut Cleanups,
-  layout_env: mut memory_layout.LayoutEnvironment,
+fn structural_signature(operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash, subject: ground.Type) -> types.Signature {
+  types.operation_signature_for(operation, monomorphic.convert_type(subject))
+}
+
+fn value_callee(
   context: LoweringContext,
-  code: CodeInfo,
-  operation: types.RuntimeOperation,
-  field_type: ground.Type,
-  arguments: List[lowered.Place],
-  destination: lowered.Place,
+  operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash,
+  operand: ground.Type,
+) -> (lowered.Item, types.Signature) {
+  let subject = ground.find_viewed(operand).unwrap_or(operand)
+  let signature = structural_signature(operation, subject)
+  if subject is Declared(arguments, ..)
+    && operations.value_algorithm(context.core_definitions, operation, monomorphic.convert_type(subject)) is Some(algorithm)
+  {
+    let code = lowered.make_code(algorithm, arguments.map(fn(argument) { ground.Argument.Type(argument.copy()) }))
+    return (own code, own signature)
+  }
+  (lowered.Item.Operation(operation, subject: subject.copy()), own signature)
+}
+
+fn lower_component(
+  builder: mut lowered.Builder, cleanups: mut Cleanups, layout_env: mut memory_layout.LayoutEnvironment,
+  context: LoweringContext, operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash, field_type: ground.Type,
+  arguments: List[lowered.Place], destination: lowered.Place,
 )
   uses Panic, RunForever
 {
-  let self_type = types.strip_view(monomorphic.convert_type(field_type)).copy()
-  let bound = types.Bound.Structural(operation)
-  let method = operation.method()
-  let target: mir.DirectTarget = core.Target[mir.Operand].BoundMethod(
-    dispatch: operations.dispatch_for(context.core_definitions, context.implementations, self_type, bound, method).expect("Missing field operation"),
-    own bound,
-    method,
-    own self_type,
-    instantiation: [],
+  let item, signature = value_callee(context, operation, field_type)
+  require_equal_lengths(signature.parameters.length(), arguments.length())
+  emit_operation(mut builder, mut cleanups, mut layout_env, context, own item, signature, arguments, destination)
+}
+
+fn emit_operation(
+  builder: mut lowered.Builder, cleanups: mut Cleanups, layout_env: mut memory_layout.LayoutEnvironment,
+  context: LoweringContext, item: own lowered.Item, signature: types.Signature,
+  arguments: List[lowered.Place], destination: lowered.Place,
+)
+  uses Panic, RunForever
+  requires arguments.length() == signature.parameters.length()
+{
+  let abi, result = make_c_signature(
+    context, mut layout_env, types.Substitution.default(), signature.parameters, signature.uses, signature.output,
   )
-  lower_call_with_places(
-    context, code, create_evidence([]), mut cleanups, mut layout_env, mut builder,
-    target, arguments, destination, site: None,
-  )
+  var operands: List[lowered.Operand] = []
+  for parameter, place in signature.parameters.zip(arguments) {
+    let argument_type = ground_type_in(context, types.Substitution.default(), parameter.type)
+    if pass_argument(mut cleanups, mut layout_env, parameter.mode, argument_type, place) is Some(operand) {
+      mut operands.push(own operand)
+    }
+  }
+  mut builder.emit(lowered.Statement.Call(
+    target: lowered.Target.Direct(function_ref: lowered.FunctionRef.Item(own item), signature: own abi),
+    arguments: own operands,
+    result: convention.make_destination(result, destination.copy()),
+  ))
 }
 
 fn return_if_distinct(
   builder: mut lowered.Builder,
   result_slot: ResultSlot,
-  operation: types.RuntimeOperation,
+  operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash,
   value: lowered.Place,
 )
   uses Panic
@@ -286,25 +374,24 @@ fn lower_source_code(
     code.used_capabilities,
   )
   code.assumed = assumed.copy()
-  if types.structural_operation(definition) is Some(operation) {
-    return lower_structural(
-      context,
-      mut layout_env,
-      item,
-      code,
-      operation,
-    )
+  let Some(graph) = context.mir_table.find_body_graph(definition) else {
+    Panic.crash("Lower: ${context.core_definitions.show(definition)} has no MIR")
   }
+  lower_graph(context, mut layout_env, item, code, graph)
+}
+
+fn lower_graph(
+  context: LoweringContext, layout_env: mut memory_layout.LayoutEnvironment,
+  item: lowered.Item, code: CodeInfo, graph: mir.Graph,
+) -> lowered.Definition
+  uses Panic, RunForever
+{
   var cleanups = create_cleanups()
   var builder = make_item_builder(item, code.definition, code.source_definition)
   let call_result, returns = classify_output(context, mut layout_env, code.substitution, code.result)
   let result = make_result_slot(mut builder, call_result)
   var parameter_locals: List[UInt64] = []
   var parameter_places: List[lowered.Place] = []
-  let source_definition = code.source_definition.unwrap_or(definition)
-  let Some(graph) = context.mir_table.find_body_graph(source_definition) else {
-    Panic.crash("Lower: ${context.core_definitions.show(definition)} has no MIR")
-  }
   for local in graph.root.parameters {
     let extracted = extract_parameter(graph.root, local)
     let param_type = ground_in_code(context, code, extracted.parameter_type)
@@ -366,6 +453,7 @@ internal fn lower_with_context(
   context: LoweringContext,
   layout_env: mut memory_layout.LayoutEnvironment,
   item: lowered.Item.Code
+    | lowered.Item.Operation
     | lowered.Item.Drop
     | lowered.Item.Copy
     | lowered.Item.Debug
@@ -376,6 +464,15 @@ internal fn lower_with_context(
   uses Panic, RunForever
 {
   match item {
+    Operation(operation, subject) => {
+      if operation is Equal | Ordered | Hash { return lower_structural(context, mut layout_env, item, operation) }
+      let receiver = monomorphic.convert_type(subject)
+      if !(receiver is Declared(..) | VariantUnion(..)) { Panic.crash("Expected a product or sum") }
+      let codec = core.Codec(operation, subject: own receiver)
+      let Some(graph) = context.mir_table.codecs[codec].graph else { Panic.crash("Missing codec graph") }
+      let code = make_unwritten_code(codec.subject_definition(), types.Substitution.default()) with (result: codec.signature().output)
+      lower_graph(context, mut layout_env, item, code, graph)
+    }
     Code as code_item => lower_source_code(context, mut layout_env, code_item)
     Generated(generated) => lower_generated(context, mut layout_env, generated)
     Table(table) => lower_table(context, mut layout_env, table)
@@ -386,39 +483,11 @@ internal fn lower_with_context(
   }
 }
 
-fn list_real_implementation_roots(
-  core_definitions: program.Program.Typed,
-  implementations: operations.Index,
-  entry: identity.DefinitionId,
-  roots: mut List[identity.DefinitionId],
-)
-  uses Panic, RunForever
-{
-  let Some(signature) = core_definitions.find_signature(entry) else {
-    return
-  }
-  for capability_definition in monomorphic.list_capabilities(
-    types.Substitution.default(),
-    signature.uses,
-  ) {
-    if capability_definition != panic_capability() {
-      if implementations.system_provider(capability_definition) is Some(impl_definition) {
-        let provider_interface = core_definitions.read_provider_interface(impl_definition)
-        mut roots.append_items(core_definitions.read_declaration(impl_definition).methods)
-        if provider_interface.default_method is Some(default_method) {
-          mut roots.push(default_method)
-        }
-      }
-    }
-  }
-}
-
 public fn list_run_roots(
   core_definitions: program.Program.Typed,
-  implementations: operations.Index,
   entries: List[identity.DefinitionId],
   includes_tests: Bool,
-) -> List[identity.DefinitionId]
+) -> (List[identity.DefinitionId], List[identity.DefinitionId])
   uses Panic, RunForever
 {
   var run_entries = entries.copy()
@@ -428,12 +497,19 @@ public fn list_run_roots(
     }
   }
   mut run_entries.append(list_runtime_callee_ids(includes_tests))
-  var roots: List[identity.DefinitionId] = []
-  for entry in run_entries.distinct() {
-    mut roots.push(entry)
-    list_real_implementation_roots(core_definitions, implementations, entry, mut roots)
+  let roots = run_entries.distinct()
+  var providers: List[identity.DefinitionId] = []
+  for entry in roots {
+    let Some(signature) = core_definitions.find_signature(entry) else { continue }
+    for capability in monomorphic.list_capabilities(types.Substitution.default(), signature.uses) {
+      if capability != panic_capability()
+        && core_definitions.read_capability_interface(capability).system_provider is Some(provider)
+      {
+        mut providers.push(provider)
+      }
+    }
   }
-  roots
+  (own roots, providers.distinct())
 }
 
 internal fn seed_initializer_item() -> lowered.Item {
