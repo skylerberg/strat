@@ -1,0 +1,298 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+public type Fault =
+  | StaleContents(value: ssa.ValueId)
+  | UndefinedValue(value: ssa.ValueId)
+  | FalseClaim(value: ssa.ValueId)
+  | UnwrittenAddress(address: UInt64)
+  | UnknownFunction(symbol: symbol.Symbol)
+  | WrongArity(block: ssa.BlockId)
+  | ReachedUnreachable
+
+public opaque type Memory(words: Map[UInt64, UInt64], next_address: UInt64)
+
+public fn Memory.empty() -> Memory {
+  Memory(words: [:], next_address: 0x1000)
+}
+
+public fn Memory.allocate(mut self, bytes: UInt64) -> UInt64
+  uses Panic
+{
+  let address = self.next_address
+  self.next_address += (bytes / 16 + 1) * 16
+  address
+}
+
+public fn Memory.write(mut self, address: UInt64, word: UInt64) {
+  mut self.words.insert(address, word)
+}
+
+public fn Memory.read(self, address: UInt64) -> Option[UInt64] {
+  self.words.get(address).copy()
+}
+
+type Frame(words: Map[ssa.ValueId, UInt64], current: Map[ssa.RegionId, ssa.ValueId])
+
+fn Frame.word(self, value: ssa.ValueId) -> Result[UInt64, Fault] {
+  match self.words.get(value) {
+    Some(word) => Ok(word)
+    None => Err(Fault.UndefinedValue(value))
+  }
+}
+
+fn Frame.words(self, values: List[ssa.ValueId]) -> Result[List[UInt64], Fault] {
+  var words: List[UInt64] = []
+  for value in values {
+    mut words.push(self.word(value)?)
+  }
+  Ok(own words)
+}
+
+fn region_of(function: ssa.Draft, value: ssa.ValueId) -> Option[ssa.RegionId]
+  uses Panic
+{
+  match function.values[value.index] {
+    Parameter(Contents(region)) | Output(Contents(region)) => Some(region)
+    _ => None
+  }
+}
+
+fn Frame.require_current(self, function: ssa.Draft, contents: ssa.ValueId) -> Result[ssa.RegionId, Fault]
+  uses Panic
+{
+  let Some(region) = region_of(function, contents) else {
+    return Err(Fault.UndefinedValue(contents))
+  }
+  if self.current.get(region) != Some(contents) {
+    return Err(Fault.StaleContents(contents))
+  }
+  Ok(region)
+}
+
+fn Frame.define_contents(mut self, function: ssa.Draft, contents: ssa.ValueId) -> Result[Unit, Fault]
+  uses Panic
+{
+  let Some(region) = region_of(function, contents) else {
+    return Err(Fault.UndefinedValue(contents))
+  }
+  mut self.current.insert(region, contents)
+  Ok(Unit)
+}
+
+fn Frame.replace_contents(mut self, function: ssa.Draft, contents: ssa.Write) -> Result[Unit, Fault]
+  uses Panic
+{
+  let _ = self.require_current(function, contents.input)?
+  mut self.define_contents(function, contents.output)
+}
+
+fn Frame.consume_contents(mut self, function: ssa.Draft, contents: List[ssa.ValueId]) -> Result[Unit, Fault]
+  uses Panic
+{
+  for value in contents {
+    let region = self.require_current(function, value)?
+    mut self.current.remove(region)
+  }
+  Ok(Unit)
+}
+
+fn evaluate(frame: Frame, slots: List[UInt64], operation: ssa.Operation, type: scalar.Scalar) -> Result[UInt64, Fault]
+  uses Panic
+{
+  let width = if type is Integer(width) { width } else { scalar.Width.Bits64 }
+  match operation {
+    Constant(bits) => Ok(bits)
+    SlotAddress(slot) => Ok(slots[slot.index])
+    SymbolAddress(..) => Panic.crash("the interpreter has no static data")
+    Unary(operator, value) => Ok(meaning.evaluate_unary(operator, type, frame.word(value)?))
+    Binary(operator, left, right) => {
+      let divisor = frame.word(right)?
+      let is_accepted = match operator {
+        Divide(_) | Remainder(_) => divisor != 0
+        ShiftLeft | ShiftRight(_) | RotateLeft => divisor < 8 * width.bytes()
+        _ => true
+      }
+      if !is_accepted {
+        return Err(Fault.FalseClaim(right))
+      }
+      Ok(meaning.evaluate_binary(operator, width, frame.word(left)?, divisor))
+    }
+    FusedMultiplyAdd(..) => Panic.crash("the interpreter has no fused multiply-add")
+    Compare(comparison, left, right) => {
+      let holds = meaning.evaluate_comparison(
+        comparison,
+        scalar.Scalar.Integer(scalar.Width.Bits64),
+        frame.word(left)?,
+        frame.word(right)?,
+      )
+      Ok(if holds { 1 } else { 0 })
+    }
+    Convert(conversion, value) => Ok(meaning.evaluate_conversion(conversion, type, type, frame.word(value)?))
+    Select(condition, yes, no) => if frame.word(condition)? != 0 { frame.word(yes) } else { frame.word(no) }
+    ElementAddress(base, index, stride, offset) => {
+      let scaled = frame.word(index)?.wrapping_multiply(stride)
+      Ok(frame.word(base)?.wrapping_add(scaled).wrapping_add(offset.to_unsigned_bits()))
+    }
+  }
+}
+
+fn compute_available(frame: mut Frame, function: ssa.Draft, slots: List[UInt64])
+  uses Panic
+{
+  for index, value in function.values.enumerate() {
+    let identifier = ssa.ValueId(index)
+    if value is Computed(type, operation) && evaluate(frame, slots, operation, type) is Ok(word) {
+      mut frame.words.insert(identifier, word)
+    }
+  }
+}
+
+fn holds(claim: ssa.Claim, word: UInt64) -> Bool {
+  match claim {
+    Within(Unsigned(low, high)) => low <= word && word <= high
+    Within(Signed(low, high)) => low <= word.to_signed_bits() && word.to_signed_bits() <= high
+    Dereferenceable(_) => word != 0
+  }
+}
+
+fn enter_block(frame: mut Frame, function: ssa.Draft, edge: ssa.Edge) -> Result[Unit, Fault]
+  uses Panic
+{
+  let parameters = function.blocks[edge.target.index].parameters
+  if parameters.length() != edge.arguments.length() {
+    return Err(Fault.WrongArity(edge.target))
+  }
+  var words: List[(ssa.ValueId, UInt64)] = []
+  for parameter, argument in parameters.zip(edge.arguments) {
+    if region_of(function, parameter) is Some(_) {
+      mut frame.replace_contents(function, ssa.Write(input: argument, output: parameter))?
+    } else {
+      mut words.push((parameter, frame.word(argument)?))
+    }
+  }
+  for (parameter, word) in words {
+    mut frame.words.insert(parameter, word)
+  }
+  Ok(Unit)
+}
+
+public fn run(
+  functions: Map[symbol.Symbol, ssa.Draft],
+  call_foreign: (fn(symbol.Import, List[UInt64], mut Memory) -> List[UInt64] uses Panic),
+  memory: mut Memory,
+  entry: symbol.Symbol,
+  arguments: List[UInt64],
+) -> Result[List[UInt64], Fault]
+  uses Panic, RunForever
+{
+  let Some(function) = functions.get(entry) else {
+    return Err(Fault.UnknownFunction(entry))
+  }
+  var slots: List[UInt64] = []
+  for slot in function.slots {
+    mut slots.push(mut memory.allocate(slot.bytes))
+  }
+  var frame = Frame(words: [:], current: [:])
+  var next_argument: UInt64 = 0
+  for parameter in function.blocks[0].parameters {
+    if region_of(function, parameter) is Some(_) {
+      mut frame.define_contents(function, parameter)?
+    } else {
+      mut frame.words.insert(parameter, arguments[next_argument])
+      next_argument += 1
+    }
+  }
+  var block = ssa.BlockId(0)
+  while true {
+    compute_available(mut frame, function, slots)
+    for located in function.blocks[block.index].steps {
+      match located.step {
+        Refine(output, value, claim) => {
+          let word = frame.word(value)?
+          if !holds(claim, word) {
+            return Err(Fault.FalseClaim(value))
+          }
+          mut frame.words.insert(output, word)
+        }
+        Load(output, address, contents) => {
+          let _ = frame.require_current(function, contents)?
+          let location = frame.word(address)?
+          let Some(word) = memory.read(location) else {
+            return Err(Fault.UnwrittenAddress(location))
+          }
+          mut frame.words.insert(output, word)
+        }
+        Store(address, value, contents) => {
+          mut frame.replace_contents(function, contents)?
+          mut memory.write(frame.word(address)?, frame.word(value)?)
+        }
+        Copy(target, source, bytes, contents, source_contents) => {
+          let _ = frame.require_current(function, source_contents)?
+          mut frame.replace_contents(function, contents)?
+          let from = frame.word(source)?
+          let to = frame.word(target)?
+          for word_index in 0..frame.word(bytes)? / 8 {
+            if memory.read(from + 8 * word_index) is Some(word) {
+              mut memory.write(to + 8 * word_index, word)
+            }
+          }
+        }
+        Allocate(address, bytes, contents, ..) => {
+          let location = mut memory.allocate(frame.word(bytes)?)
+          mut frame.words.insert(address, location)
+          mut frame.define_contents(function, contents)?
+        }
+        Free(contents, ..) => mut frame.consume_contents(function, contents)?
+        Adopt(output, contents) => {
+          mut frame.consume_contents(function, [contents])?
+          mut frame.define_contents(function, output)?
+        }
+        Call(callee, arguments: passed, results, effects) => {
+          for contents in effects.reads {
+            let _ = frame.require_current(function, contents)?
+          }
+          mut frame.consume_contents(function, effects.consumes)?
+          let words = frame.words(passed)?
+          let returned = match callee {
+            Direct(symbol) => run(functions, call_foreign, mut memory, symbol, words)?
+            Foreign(symbol, ..) => call_foreign(symbol, words, mut memory)
+            Indirect(_) => Panic.crash("the interpreter has no code addresses")
+          }
+          for result, word in results.zip(returned) {
+            mut frame.words.insert(result, word)
+          }
+          for contents in effects.writes {
+            mut frame.replace_contents(function, contents)?
+          }
+          for contents in effects.creates {
+            mut frame.define_contents(function, contents)?
+          }
+        }
+      }
+      compute_available(mut frame, function, slots)
+    }
+    let edge = match function.blocks[block.index].terminator {
+      Jump(edge) => edge.copy()
+      Branch(condition, yes, no) => if frame.word(condition)? != 0 { yes.copy() } else { no.copy() }
+      Switch(value, cases, otherwise) => {
+        let word = frame.word(value)?
+        match cases.find(fn(case) { case.value == word }) {
+          Some(case) => case.edge.copy()
+          None => otherwise.copy()
+        }
+      }
+      Return(values, contents) => {
+        for value in contents {
+          let _ = frame.require_current(function, value)?
+        }
+        return frame.words(values)
+      }
+      Unreachable(_) => return Err(Fault.ReachedUnreachable)
+    }
+    enter_block(mut frame, function, edge)?
+    block = edge.target
+  }
+}
