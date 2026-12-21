@@ -103,6 +103,17 @@ Pure operations have no block. `Builder.compute` returns the existing value
 for an equal operation, so common subexpressions never exist. A generator
 places each pure operation at its uses.
 
+## Representation
+
+- **`Encoding.Tag`** stores the index of the variant in declaration order.
+- **`Encoding.Niche`** stores `first_value + k` for a variant other than
+  `dataful`, where `k` counts the variants other than `dataful` that are
+  declared before it. Any other stored value means `dataful`.
+- **`Payload.Boxed`** gives the offset of the pointer to the box.
+- **`object.Field.Relative32`** holds `target + addend - address`, where
+  `address` is the address of the field itself. A generator accounts for the
+  distance to the next instruction in the addend.
+
 ## Control flow
 
 Control flow is reducible, and each block follows a predecessor in the list
