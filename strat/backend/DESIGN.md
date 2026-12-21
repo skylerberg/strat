@@ -6,12 +6,12 @@ Each package's types and public functions are final enough to implement
 against. A body that is `todo` is unimplemented.
 
 ```text
-MIR ─► elaboration ─► resolution ─► body ─► lowering ─► ssa ─► optimization ─► ssa
-            instances ─┘   glue ─────┘        │                                 │
-                                      primitives, regions                ┌──────┼──────┐
-                                              │                        arm64  x86_64  wasm
-                         structural, runtime ─┴─► emission               └──┬───┘
-                                                                         object ─► linker ─► image
+MIR ─► elaboration ─► resolution ─► body ─► translation ─► ssa ─► optimization ─► ssa
+            instances ─┘   glue ─────┘          │                                  │
+                                            primitives                      ┌──────┼──────┐
+                                                │                         arm64  x86_64  wasm
+                           structural, runtime ─┴─► emission                └──┬───┘
+                                                                            object ─► linker ─► image
 ```
 
 ## From MIR to SSA
@@ -20,13 +20,13 @@ MIR ─► elaboration ─► resolution ─► body ─► lowering ─► ssa 
 symbols, and explicit checks, and no type of the front end. It separates two
 questions. `resolution` answers what a program means: which function a call
 reaches, how a type is laid out, and where evidence and captured values are
-stored. `lowering` answers how the machine does it.
+stored. `translation` answers how the machine does it.
 
 | Package | Input | Output | Never imports |
 |---|---|---|---|
 | `resolution` | An elaborated MIR graph and an instance | `body.Body` | `ssa`, `emission`, `regions` |
 | `glue` | An instance without a MIR body | `body.Body` | `mir`, `ssa`, `emission` |
-| `lowering` | `body.Body` | `ssa.Draft` | `core`, `mir`, `type_properties`, `instances` |
+| `translation` | `body.Body` | `ssa.Draft` | `core`, `mir`, `type_properties`, `instances` |
 | `primitives` | `body.Primitive` | Steps written through `emission` | `core`, `mir`, `type_properties`, `instances` |
 | `emission` | Calls of `Writer` | `ssa.Draft` | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
@@ -35,7 +35,7 @@ stored. `lowering` answers how the machine does it.
   environment, and a call through either is a `body.Callee`.
 - **Decisions are in the program.** No table beside a `Body` says what a
   statement means.
-- **`emission.Writer` is the only code that builds SSA.** `lowering`,
+- **`emission.Writer` is the only code that builds SSA.** `translation`,
   `primitives`, `structural`, and `runtime` use it. No other package sees a
   region, a contents value, or a block under construction.
 - **An access is described once.** An operation of the writer names the place
@@ -45,6 +45,9 @@ stored. `lowering` answers how the machine does it.
   that two places can name the same memory, as for the sources of a loan.
 - **Only `finish` can fail.** It reports heap memory that is neither freed nor
   reached from the result.
+
+`resolution`, `glue`, `translation`, and `primitives` replace the package
+`lowering`, which stays as the reference until they pass the same tests.
 
 ## Rules
 
