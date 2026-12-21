@@ -15,7 +15,7 @@ MIR ─► lowering ─► ssa ─► optimization ─► ssa ─┬► arm64  �
 
 ## Rules
 
-1. Only `instances`, `lowering`, `foreign`, and `build` import a package of
+1. Only `instances`, `lowering`, `foreign`, `runtime`, and `build` import a package of
    the compiler. Every other package depends on `standard` and on `backend`
    packages.
 2. No package receives a grant of `Panic` or `RunForever`, except in
@@ -50,7 +50,7 @@ of type `Contents(region)`, so memory needs no separate analysis.
 | `Store`, `Copy` | Consumes the contents and defines the next |
 | `Allocate` | Defines the first contents of a fresh region |
 | `Adopt` | Moves contents to another region, when an owner stores an owned pointer |
-| `Free` | Consumes contents and defines none |
+| `Free` | Consumes contents and defines none. The address is always that of an allocated block, so a caller tests the capacity of a buffer first. |
 | `Absent`, `Discard` | Defines or consumes contents and emits no code, so that paths agree where they join |
 | `AtomicLoad`, `AtomicUpdate`, `AtomicCompareExchange` | Consumes the contents and defines the next, with sequential consistency |
 | `Call` | Reads, writes, consumes, and creates contents, listed separately |
@@ -185,10 +185,28 @@ divides into three parts:
 Native code keeps a frame pointer in every function that makes a call, so that a
 panic can walk the stack.
 
+A generator implements `Allocate` and `Free` as calls of
+`symbol.buffer_routine_symbol`, with the size and alignment or with the address.
+
 Thread-local values use `pthread_getspecific`, so an image needs no
 thread-local relocations. A task can resume on another thread, so no pass may
 keep such a value across a suspension. The call writes `External`, which
 prevents it. The backend does not support the sanitizers.
+
+## Backtraces
+
+A call passes nothing for a backtrace. A panic walks the frame pointers and
+looks up each return address, so only a panic pays for its trace.
+
+- An `Origin` list on a step names the source site and then the sites of the
+  calls that were inlined around it, innermost first.
+- A generator adds one `LineEntry` for each of them at the offset that follows a
+  call, which is the return address.
+- The linker keeps one row for each function that has line entries, with its
+  address, its length, and the address of its entries. An update patches only
+  the rows of the functions that it places. A panic scans the rows.
+- A walk ends at a zero frame pointer. It can end early at a foreign frame that
+  keeps no frame pointer.
 
 ## Evidence
 
@@ -208,6 +226,10 @@ rejects their incorrect variants, and the interpreter executes them.
 `build` stores the result of each stage by symbol, stage, and configuration.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
+
+The driver stores the linked program, with its references and placements, in one
+compact file that each command loads. Its size grows with the program, so its
+load time is to be measured before anything more complex replaces it.
 
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
