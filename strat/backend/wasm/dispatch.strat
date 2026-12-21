@@ -1,0 +1,278 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+let saved_word_bytes: UInt64 = 8
+
+type StepPosition(block: UInt64, step: UInt64)
+
+type SavedLocals(state_offset: UInt64, locals: List[Local])
+  invariant state_offset < address_space
+
+fn may_suspend(step: ssa.Step, suspending: Set[symbol.Symbol]) -> Bool {
+  match step {
+    Call(callee: Direct(symbol), ..) => suspending.contains(symbol)
+    Call(callee: Indirect(_), ..) => true
+    _ => false
+  }
+}
+
+fn number_resumptions(blocks: List[ssa.Block], suspending: Set[symbol.Symbol]) -> Map[StepPosition, UInt64] {
+  var positions: List[StepPosition] = []
+  for block_index, block in blocks.enumerate() {
+    for step_index, located in block.steps.enumerate() {
+      if may_suspend(located.step, suspending) {
+        mut positions.push(StepPosition(block: block_index, step: step_index))
+      }
+    }
+  }
+  var states: Map[StepPosition, UInt64] = [:]
+  for index, position in positions.enumerate() {
+    mut states.insert(position, blocks.length() + index)
+  }
+  states
+}
+
+fn find_loop_extension(lifetime: Lifetime, last_latches: List[Option[UInt64]]) -> Option[UInt64]
+  ensures result is Some(last) ==> last > lifetime.last
+{
+  for header, latch in last_latches.enumerate() {
+    if lifetime.first < header && header <= lifetime.last && latch is Some(last) && last > lifetime.last {
+      return Some(last)
+    }
+  }
+  None
+}
+
+fn extend_over_loops(lifetime: Lifetime, last_latches: List[Option[UInt64]]) -> Lifetime {
+  var extended = lifetime
+  while find_loop_extension(extended, last_latches) is Some(last)
+    decreases UInt64.maximum - extended.last
+  {
+    extended = Lifetime(first: extended.first, last)
+  }
+  extended
+}
+
+fn Body.list_live_locals(self, schedule: Schedule, flow: ControlFlow, block: UInt64) -> List[Local] {
+  var live: Set[Local] = []
+  for (key: value, value: home) in self.homes {
+    if schedule.lifetimes.get(value) is Some(lifetime) && lifetime.first <= block {
+      if extend_over_loops(lifetime, flow.last_latches).last >= block {
+        mut live.insert(home)
+      }
+    }
+  }
+  live.map(fn(local) { local })
+}
+
+fn SavedLocals.offset_of(mut self, local: Local) -> UInt64
+  modifies self.locals
+{
+  let ordinal = match self.locals.index_of(local) {
+    Some(index) => index
+    None => {
+      mut self.locals.push(local)
+      self.locals.length() - 1
+    }
+  }
+  self.state_offset + wrap_displacement(ordinal, stride: saved_word_bytes, offset: 8)
+}
+
+fn Local.number_type(self) -> NumberType {
+  match self {
+    Parameter(type, ..) | Variable(type, ..) => type
+  }
+}
+
+fn Body.push_unwinding(
+  mut self,
+  frame: Frame,
+  saved: mut SavedLocals,
+  state: UInt64,
+  live: List[Local],
+  results: List[scalar.Scalar],
+)
+  modifies self.instructions, saved.locals
+{
+  mut self.push_all(
+    [
+      Instruction.GlobalGet(Global.SuspensionPhase),
+      Instruction.If,
+      Instruction.LocalGet(frame.base),
+      constant(NumberType.Integer32, bits: state),
+      store(scalar.Scalar.Pointer, saved.state_offset),
+    ],
+  )
+  for local in live {
+    let offset = mut saved.offset_of(local)
+    mut self.push_all(
+      [
+        Instruction.LocalGet(frame.base),
+        Instruction.LocalGet(local),
+        store(representation(local.number_type()), offset),
+      ],
+    )
+  }
+  for result in results {
+    mut self.push(constant(number_type(result), bits: 0))
+  }
+  mut self.push_all(frame.leave())
+  mut self.push_all([Instruction.Plain(return_from_function), Instruction.End])
+}
+
+fn SavedLocals.restore(self, frame: Frame, next_state: Local) -> List[Instruction] {
+  var instructions = [
+    Instruction.GlobalGet(Global.SuspensionPhase),
+    Instruction.If,
+    Instruction.LocalGet(frame.base),
+    load(scalar.Scalar.Pointer, self.state_offset),
+    Instruction.LocalSet(next_state),
+  ]
+  for index, local in self.locals.enumerate() {
+    let offset = self.state_offset + wrap_displacement(index, stride: saved_word_bytes, offset: 8)
+    mut instructions.append(
+      [
+        Instruction.LocalGet(frame.base),
+        load(representation(local.number_type()), offset),
+        Instruction.LocalSet(local),
+      ],
+    )
+  }
+  mut instructions.push(Instruction.End)
+  instructions
+}
+
+fn Body.settle_operand(mut self, values: List[ssa.Value], schedule: Schedule, frame: Frame, value: ssa.ValueId)
+  requires is_evaluable(values, frame) && value.index < values.length()
+  requires delayed_refer_below(self.delayed, count: values.length())
+  ensures delayed_refer_below(self.delayed, count: values.length())
+{
+  if values[value.index] is Computed(operation) && is_rematerialized(operation) {
+    return
+  }
+  if schedule.demands.get(value) is Some(InLocal) {
+    mut self.settle(values, schedule, frame, value)
+  }
+  if !self.homes.contains(value) {
+    mut self.evaluate(values, schedule, frame, value)
+    mut self.define(values, output: value)
+  }
+}
+
+fn Body.perform_suspending_call(
+  mut self,
+  draft: ssa.Draft,
+  schedule: Schedule,
+  frame: Frame,
+  flow: ControlFlow,
+  scopes: mut List[Scope],
+  saved: mut SavedLocals,
+  block: UInt64,
+  state: UInt64,
+  step: ssa.Step.Call,
+  origin: Option[ssa.Origin],
+)
+  requires is_evaluable(draft.values, frame) && ssa.step_refers_below(step, count: draft.values.length())
+  requires delayed_refer_below(self.delayed, count: draft.values.length())
+  ensures delayed_refer_below(self.delayed, count: draft.values.length())
+{
+  for operand in list_step_operands(step, count: draft.values.length())
+    invariant delayed_refer_below(self.delayed, count: draft.values.length())
+  {
+    mut self.settle_operand(draft.values, schedule, frame, value: operand)
+  }
+  mut self.finish_loads(draft.values, schedule, frame, list_changed_contents(step))
+  let _ = mut scopes.try_pop()
+  mut self.close_block()
+  mut self.push_arguments(draft.values, schedule, frame, step)
+  mut self.push_function_call(draft.values, step, origin)
+  mut self.push_unwinding(
+    frame,
+    mut saved,
+    state,
+    live: self.list_live_locals(schedule, flow, block),
+    results: draft.signature.results,
+  )
+  mut self.receive_results(draft.values, step)
+}
+
+fn Body.open_states(
+  mut self,
+  blocks: List[ssa.Block],
+  resumptions: Map[StepPosition, UInt64],
+  next_state: Local,
+) -> List[Scope]
+  modifies self.instructions
+{
+  var states: List[Scope] = []
+  var depths: List[UInt64] = []
+  var resumption_depths: List[UInt64] = []
+  for block_index, block in blocks.enumerate() {
+    mut depths.push(states.length())
+    mut states.push(Scope.Follow(ssa.BlockId(block_index)))
+    for step_index in 0..block.steps.length() {
+      if resumptions.contains(StepPosition(block: block_index, step: step_index)) {
+        mut resumption_depths.push(states.length())
+        mut states.push(Scope.Enclosing)
+      }
+    }
+  }
+  mut depths.append(own resumption_depths)
+  mut self.push(Instruction.Loop)
+  var scopes = [Scope.Dispatch(next_state)]
+  for state in states.reversed() {
+    mut self.push(Instruction.Block)
+    mut scopes.push(state)
+  }
+  mut self.push_all([Instruction.LocalGet(next_state), Instruction.BreakTable(own depths, otherwise: 0)])
+  scopes
+}
+
+fn Body.emit_dispatched(
+  mut self,
+  draft: ssa.Draft,
+  schedule: Schedule,
+  frame: Frame,
+  flow: ControlFlow,
+  resumptions: Map[StepPosition, UInt64],
+  saved: mut SavedLocals,
+  next_state: Local,
+) -> Result[Unit, GenerationError]
+  requires is_well_referenced(draft) && has_known_slots(draft.values, frame) && describes(schedule, flow, draft)
+  requires delayed_refer_below(self.delayed, count: draft.values.length())
+{
+  var scopes = mut self.open_states(draft.blocks, resumptions, next_state)
+  for block_index, block in draft.blocks.enumerate()
+    invariant delayed_refer_below(self.delayed, count: draft.values.length())
+  {
+    let _ = mut scopes.try_pop()
+    mut self.close_block()
+    for step_index, located in block.steps.enumerate()
+      invariant delayed_refer_below(self.delayed, count: draft.values.length())
+    {
+      if resumptions.get(StepPosition(block: block_index, step: step_index)) is Some(state)
+        && located.step is Call(..)
+      {
+        mut self.perform_suspending_call(
+          draft,
+          schedule,
+          frame,
+          flow,
+          mut scopes,
+          mut saved,
+          block: block_index,
+          state,
+          located.step,
+          located.origin,
+        )
+      } else {
+        mut self.perform(draft.values, schedule, frame, located.step, located.origin)
+      }
+    }
+    mut self.emit_terminator(draft, schedule, frame, flow, mut scopes, block: ssa.BlockId(block_index))?
+  }
+  mut self.push(Instruction.End)
+  Ok(Unit)
+}

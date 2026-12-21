@@ -1,0 +1,148 @@
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+public type Fragment(
+  symbol: symbol.Symbol,
+  name: String,
+  type: FunctionType,
+  body: List[UInt8],
+  references: List[Reference],
+  lines: List[Line],
+)
+  invariant forall i in 0..references.length() => references[i].offset + reference_bytes <= body.length()
+
+fn check_slots(values: List[ssa.Value], slots: UInt64) -> Option[GenerationError]
+  ensures result is None ==>
+    (forall i in 0..values.length() => values[i] is Computed(SlotAddress(slot)) ==> slot.index < slots)
+{
+  for value in values
+    invariant forall i in 0..visited.length() => values[i] is Computed(SlotAddress(slot)) ==> slot.index < slots
+  {
+    if value is Computed(SlotAddress(slot)) && slot.index >= slots {
+      return Some(GenerationError.UnknownSlot(slot))
+    }
+  }
+  None
+}
+
+fn receive_parameters(signature: ssa.Signature, parameters: List[ssa.ValueId], values: List[ssa.Value]) -> Body
+  ensures result.delayed.length() == 0
+{
+  var body = Body.create()
+  var ordinal: UInt64 = 0
+  for parameter in parameters
+    invariant ordinal <= visited.length()
+    invariant body.delayed.length() == 0
+  {
+    if type_of(values, parameter) is Some(type) {
+      let home = Local.Parameter(type: number_type(type), ordinal)
+      mut body.homes.insert(parameter, home)
+      if signature.convention is Foreign && type is Integer(width) && is_narrow(width) {
+        mut body.push(Instruction.LocalGet(home))
+        mut body.push_all(mask(width))
+        mut body.push(Instruction.LocalSet(home))
+      }
+      ordinal += 1
+    }
+  }
+  body
+}
+
+fn close_function(instructions: mut List[Instruction], returns_values: Bool) {
+  match instructions.last() {
+    Some(Plain(0x0F)) => {
+      let _ = mut instructions.try_pop()
+    }
+    Some(End) if returns_values => mut instructions.push(Instruction.Plain(trap))
+    _ => {}
+  }
+}
+
+fn emit_structured(
+  function: ssa.Function,
+  schedule: Schedule,
+  flow: ControlFlow,
+) -> Result[List[Instruction], GenerationError]
+  requires describes(schedule, flow, function.draft())
+{
+  let draft = function.draft()
+  var body = receive_parameters(draft.signature, draft.blocks[0].parameters, draft.values)
+  let Some(frame) = plan_frame(mut body, draft.slots, draft.blocks) else {
+    return Err(GenerationError.FrameTooLarge)
+  }
+  if check_slots(draft.values, slots: draft.slots.length()) is Some(error) {
+    return Err(error)
+  }
+  var scopes: List[Scope] = []
+  mut body.emit_tree(draft, schedule, frame, flow, mut scopes, block: ssa.BlockId(0))?
+  var instructions = frame.enter()
+  mut instructions.append(own body.instructions)
+  Ok(own instructions)
+}
+
+fn emit_state_machine(
+  function: ssa.Function,
+  schedule: Schedule,
+  flow: ControlFlow,
+  resumptions: Map[StepPosition, UInt64],
+) -> Result[List[Instruction], GenerationError]
+  requires describes(schedule, flow, function.draft())
+{
+  let draft = function.draft()
+  var body = receive_parameters(draft.signature, draft.blocks[0].parameters, draft.values)
+  let Some(slots_frame) = plan_frame(mut body, draft.slots, draft.blocks) else {
+    return Err(GenerationError.FrameTooLarge)
+  }
+  if check_slots(draft.values, slots: draft.slots.length()) is Some(error) {
+    return Err(error)
+  }
+  let next_state = mut body.add_variable(NumberType.Integer32)
+  var saved = SavedLocals(state_offset: slots_frame.length, locals: [])
+  let state_bytes: UInt64 = if resumptions.is_empty() { 0 } else { saved_word_bytes }
+  let Some(frame) = slots_frame.reserve(state_bytes) else {
+    return Err(GenerationError.FrameTooLarge)
+  }
+  mut body.emit_dispatched(draft, schedule, frame, flow, resumptions, mut saved, next_state)?
+  let Some(saved_bytes) = saved.locals.length().checked_multiply(saved_word_bytes) else {
+    return Err(GenerationError.FrameTooLarge)
+  }
+  let Some(final_frame) = frame.reserve(saved_bytes) else {
+    return Err(GenerationError.FrameTooLarge)
+  }
+  var instructions = final_frame.enter()
+  if !resumptions.is_empty() {
+    mut instructions.append(saved.restore(final_frame, next_state))
+  }
+  mut instructions.append(own body.instructions)
+  Ok(own instructions)
+}
+
+fn emit_function(function: ssa.Function, suspension: Suspension) -> Result[List[Instruction], GenerationError] {
+  let draft = function.draft()
+  let flow = analyze_control_flow(draft.blocks, function.dominators())
+  let schedule = plan_schedule(draft, function.dominators(), flow.loop_depths)
+  let resumptions: Map[StepPosition, UInt64] = match suspension {
+    StateMachine(suspending) if suspending.contains(draft.symbol) => number_resumptions(draft.blocks, suspending)
+    StateMachine(_) | StackSwitching => [:]
+  }
+  if resumptions.is_empty() {
+    match emit_structured(function, schedule, flow) {
+      Err(Irreducible(..)) => {}
+      result => return own result
+    }
+  }
+  emit_state_machine(function, schedule, flow, resumptions)
+}
+
+public fn generate(function: ssa.Function, name: String, suspension: Suspension) -> Result[Fragment, GenerationError] {
+  let draft = function.draft()
+  let type = FunctionType(
+    parameters: draft.signature.parameters.map(fn(type) { number_type(type) }),
+    results: draft.signature.results.map(fn(type) { number_type(type) }),
+  )
+  var instructions = emit_function(function, suspension)?
+  close_function(mut instructions, returns_values: !type.results.is_empty())
+  let (bytes, references, lines) = encode_function(own instructions, parameters: type.parameters.length())?
+  Ok(Fragment(symbol: draft.symbol, name: name.copy(), own type, body: own bytes, own references, own lines))
+}
