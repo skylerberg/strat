@@ -1,0 +1,336 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+type Fact =
+  | Pending
+  | Known(bounds: Option[Bounds])
+
+type Facts(facts: List[Fact])
+
+fn width_of(draft: ssa.Draft, value: ssa.ValueId) -> scalar.Width {
+  let type = match draft.values.get(value.index) {
+    Some(Computed(operation)) => operation.result()
+    Some(Parameter(Scalar(type)) | Output(Scalar(type))) => type
+    _ => return scalar.Width.Bits64
+  }
+  if type is Integer(width) { width } else { scalar.Width.Bits64 }
+}
+
+fn bound_unary(operator: meaning.IntegerUnary, width: scalar.Width) -> Option[Bounds] {
+  match operator {
+    LeadingZeros | TrailingZeros | CountOnes =>
+      reconcile(width, Interval(low: 0, high: 8 * width.bytes()), all_signed_of(width))
+    Complement | SwapBytes => Some(unrestricted(width))
+  }
+}
+
+fn bound_conversion(conversion: meaning.Conversion, value: Bounds) -> Option[Bounds] {
+  match conversion {
+    ZeroExtend(source, target) => bound_zero_extension(source, target, value)
+    SignExtend(source, target) => bound_sign_extension(source, target, value)
+    TruncateInteger(source, target) => bound_truncation(source, target, value)
+    FloatToInteger(target, ..) => Some(unrestricted(target))
+    FloatToBits(precision) => Some(unrestricted(precision.width()))
+    IntegerToFloat(..) | FloatToFloat(..) | BitsToFloat(_) | PointerToInteger | IntegerToPointer =>
+      Some(unrestricted(scalar.Width.Bits64))
+  }
+}
+
+fn Facts.set(mut self, value: ssa.ValueId, bounds: Option[Bounds])
+  requires value.index < self.facts.length()
+  ensures self.facts.length() == old(self.facts.length())
+{
+  self.facts[value.index] = Fact.Known(bounds)
+}
+
+fn Facts.join(mut self, value: ssa.ValueId, bounds: Option[Bounds])
+  requires value.index < self.facts.length()
+  ensures self.facts.length() == old(self.facts.length())
+{
+  let joined = match self.facts[value.index] {
+    Pending => bounds
+    Known(bounds: present) => join_reachable(present, bounds)
+  }
+  mut self.set(value, joined)
+}
+
+fn Facts.find(mut self, draft: ssa.Draft, value: ssa.ValueId) -> Option[Bounds]
+  requires self.facts.length() == draft.values.length()
+  requires value.index < draft.values.length()
+  requires ssa.values_are_ordered(draft.values)
+  ensures self.facts.length() == old(self.facts.length())
+  decreases value.index
+{
+  if self.facts[value.index] is Known(bounds) {
+    return bounds
+  }
+  let width = width_of(draft, value)
+  let bounds = match draft.values[value.index] {
+    Parameter(_) | Output(_) => Some(unrestricted(width))
+    Computed(operation) => match operation {
+      Constant(type: Integer(constant_width), bits) => Some(exactly(constant_width, bits))
+      Constant(..) | SymbolAddress(..) | SlotAddress(_) | FusedMultiplyAdd(..) | ElementAddress(..) =>
+        Some(unrestricted(width))
+      Unary(operator: OnInteger(operator, width: operand_width), ..) => bound_unary(operator, operand_width)
+      Unary(..) => Some(unrestricted(width))
+      Binary(operator: OnIntegers(operator, width: operand_width), left, right) => {
+        let left_bounds = mut self.find(draft, left)
+        let right_bounds = mut self.find(draft, right)
+        match left_bounds, right_bounds {
+          Some(present_left), Some(present_right) =>
+            bound_integers(operator, operand_width, present_left, present_right)
+          _, _ => None
+        }
+      }
+      Binary(..) => Some(unrestricted(width))
+      Compare(..) => reconcile(width, Interval(low: 0, high: 1), all_signed_of(width))
+      Convert(conversion, value: source) => match mut self.find(draft, source) {
+        Some(present) => bound_conversion(conversion, present)
+        None => None
+      }
+      Select(yes, no, ..) => {
+        let yes_bounds = mut self.find(draft, yes)
+        let no_bounds = mut self.find(draft, no)
+        join_reachable(yes_bounds, no_bounds)
+      }
+    }
+  }
+  mut self.set(value, bounds)
+  bounds
+}
+
+fn list_repeated_blocks(blocks: List[ssa.Block]) -> List[Bool]
+  ensures result.length() == blocks.length()
+{
+  var are_repeated = List.filled(false, count: blocks.length())
+  for index, block in blocks.enumerate()
+    invariant are_repeated.length() == blocks.length()
+  {
+    for edge in block.terminator.edges()
+      invariant are_repeated.length() == blocks.length()
+    {
+      if edge.target.index <= index && edge.target.index < are_repeated.length() {
+        are_repeated[edge.target.index] = true
+      }
+    }
+  }
+  are_repeated
+}
+
+fn pass_arguments(
+  hulls: mut Hulls,
+  facts: mut Facts,
+  start: UInt64,
+  draft: ssa.Draft,
+  are_repeated: List[Bool],
+  edge: ssa.Edge,
+)
+  requires start + 4 * draft.values.length() <= hulls.length()
+  requires facts.facts.length() == draft.values.length()
+  requires are_repeated.length() == draft.blocks.length()
+  requires ssa.values_are_ordered(draft.values)
+  requires ssa.edge_refers_below(edge, count: draft.values.length()) && edge.target.index < draft.blocks.length()
+  requires forall i in 0..draft.blocks.length() => ssa.block_refers_below(draft.blocks[i], count: draft.values.length())
+  ensures hulls.length() == old(hulls.length()) && facts.facts.length() == old(facts.facts.length())
+  ensures hulls.descent.potential() <= old(hulls.descent.potential())
+{
+  let parameters = draft.blocks[edge.target.index].parameters
+  for index in 0..edge.arguments.length().min(parameters.length())
+    invariant hulls.length() == old(hulls.length()) && facts.facts.length() == old(facts.facts.length())
+    invariant hulls.descent.potential() <= old(hulls.descent.potential())
+  {
+    let parameter = parameters[index]
+    let bounds = mut facts.find(draft, edge.arguments[index])
+    if !are_repeated[edge.target.index] {
+      mut facts.join(parameter, bounds)
+    } else if bounds is Some(present) {
+      mut hulls.include(start + 4 * parameter.index, present)
+    }
+  }
+}
+
+fn define_results(
+  facts: mut Facts,
+  draft: ssa.Draft,
+  callee: ssa.Callee,
+  results: List[ssa.ValueId],
+  members: Map[symbol.Symbol, List[Option[Bounds]]],
+  result_ranges: Map[symbol.Symbol, ResultRanges],
+)
+  requires facts.facts.length() == draft.values.length()
+  requires ssa.all_below(results, count: draft.values.length())
+  ensures facts.facts.length() == old(facts.facts.length())
+{
+  for index, result in results.enumerate()
+    invariant facts.facts.length() == old(facts.facts.length())
+  {
+    let width = width_of(draft, value: result)
+    let every = unrestricted(width)
+    let bounds = match callee {
+      Direct(symbol) => match members.get(symbol) {
+        Some(member_results) => member_results.get(index).copy().unwrap_or(Some(every))
+        None => match result_ranges.get(symbol) {
+          Some(ranges) => match ranges.results.get(index) {
+            Some(Some(range)) => every.restrict(width, range)
+            _ => Some(every)
+          }
+          None => Some(every)
+        }
+      }
+      Indirect(_) | Foreign(..) => Some(every)
+    }
+    mut facts.set(result, bounds)
+  }
+}
+
+fn bound_results(
+  hulls: mut Hulls,
+  start: UInt64,
+  function: ssa.Function,
+  are_repeated: List[Bool],
+  members: Map[symbol.Symbol, List[Option[Bounds]]],
+  result_ranges: Map[symbol.Symbol, ResultRanges],
+) -> List[Option[Bounds]]
+  requires start + 4 * function.draft().values.length() <= hulls.length()
+  requires are_repeated.length() == function.draft().blocks.length()
+  ensures hulls.length() == old(hulls.length())
+  ensures hulls.descent.potential() <= old(hulls.descent.potential())
+  ensures result.length() == function.draft().signature.results.length()
+{
+  let draft = function.draft()
+  let count = draft.values.length()
+  var facts = Facts(List.filled(Fact.Pending, count))
+  var results: List[Option[Bounds]] = List.filled(None, count: draft.signature.results.length())
+  for index, block in draft.blocks.enumerate()
+    invariant facts.facts.length() == count && results.length() == draft.signature.results.length()
+    invariant hulls.length() == old(hulls.length())
+    invariant hulls.descent.potential() <= old(hulls.descent.potential())
+  {
+    if are_repeated[index] {
+      for parameter in block.parameters
+        invariant facts.facts.length() == count
+      {
+        mut facts.set(parameter, hulls.at(start + 4 * parameter.index, width: width_of(draft, parameter)))
+      }
+    }
+    for located in block.steps
+      invariant facts.facts.length() == count
+    {
+      match located.step {
+        Refine(output, value, claim) => {
+          let bounds = mut facts.find(draft, value)
+          let refined = match bounds, claim {
+            Some(present), Within(range) => present.restrict(width_of(draft, value), range)
+            _, _ => bounds
+          }
+          mut facts.set(output, refined)
+        }
+        Call(callee, results: outputs, ..) => define_results(mut facts, draft, callee, outputs, members, result_ranges)
+        _ => {}
+      }
+    }
+    match block.terminator {
+      Jump(edge) => pass_arguments(mut hulls, mut facts, start, draft, are_repeated, edge)
+      Branch(yes, no, ..) => {
+        pass_arguments(mut hulls, mut facts, start, draft, are_repeated, edge: yes)
+        pass_arguments(mut hulls, mut facts, start, draft, are_repeated, edge: no)
+      }
+      Switch(cases, otherwise, ..) => {
+        pass_arguments(mut hulls, mut facts, start, draft, are_repeated, edge: otherwise)
+        for case in cases
+          invariant facts.facts.length() == count
+          invariant hulls.length() == old(hulls.length())
+          invariant hulls.descent.potential() <= old(hulls.descent.potential())
+        {
+          pass_arguments(mut hulls, mut facts, start, draft, are_repeated, case.edge)
+        }
+      }
+      Return(values, ..) => {
+        for position in 0..values.length().min(results.length())
+          invariant facts.facts.length() == count && results.length() == draft.signature.results.length()
+        {
+          results[position] = join_reachable(results[position], mut facts.find(draft, values[position]))
+        }
+      }
+      Unreachable(_) => {}
+    }
+  }
+  results
+}
+
+fn export_ranges(types: List[scalar.Scalar], results: List[Option[Bounds]]) -> ResultRanges
+  requires types.length() == results.length()
+{
+  var ranges: List[Option[ssa.Range]] = []
+  for type, bounds in types.zip(results) {
+    mut ranges.push(if type is Integer(width) && bounds is Some(present) { present.range(width) } else { None })
+  }
+  ResultRanges(results: own ranges)
+}
+
+public fn infer_result_ranges(group: Group, callees: Map[symbol.Symbol, ResultRanges]) -> List[ResultRanges]
+  ensures result.length() == group.length()
+{
+  var hulls = Hulls(descent: Descent.empty(), landmarks: list_landmarks(group, callees))
+  var starts: List[UInt64] = []
+  var repeated_blocks: List[List[Bool]] = []
+  for function in group
+    invariant starts.length() == visited.length() && repeated_blocks.length() == visited.length()
+    invariant forall i in 0..visited.length() => repeated_blocks[i].length() == group[i].draft().blocks.length()
+    invariant forall i in 0..visited.length() =>
+      starts[i] + 4 * (group[i].draft().values.length() + group[i].draft().signature.results.length()) <= hulls.length()
+  {
+    let draft = function.draft()
+    mut starts.push(hulls.length())
+    mut repeated_blocks.push(list_repeated_blocks(draft.blocks))
+    mut hulls.add(count: draft.values.length() + draft.signature.results.length())
+  }
+  while true
+    invariant starts.length() == group.length() && repeated_blocks.length() == group.length()
+    invariant forall i in 0..group.length() => repeated_blocks[i].length() == group[i].draft().blocks.length()
+    invariant forall i in 0..group.length() =>
+      starts[i] + 4 * (group[i].draft().values.length() + group[i].draft().signature.results.length()) <= hulls.length()
+    decreases hulls.descent.height()
+  {
+    var members: Map[symbol.Symbol, List[Option[Bounds]]] = [:]
+    for index, function in group.enumerate() {
+      let draft = function.draft()
+      let start = starts[index] + 4 * draft.values.length()
+      var results: List[Option[Bounds]] = []
+      for position, type in draft.signature.results.enumerate() {
+        let width = if type is Integer(width) { width } else { scalar.Width.Bits64 }
+        mut results.push(hulls.at(start + 4 * position, width))
+      }
+      mut members.insert(function.symbol(), own results)
+    }
+    mut hulls.descent.start_round()
+    proof let height = hulls.descent.height()
+    proof let length = hulls.length()
+    var inferred: List[ResultRanges] = []
+    for index, function in group.enumerate()
+      invariant inferred.length() == visited.length()
+      invariant hulls.length() == length
+      invariant hulls.descent.potential() <= height
+    {
+      let draft = function.draft()
+      let results = bound_results(mut hulls, starts[index], function, repeated_blocks[index], members, callees)
+      for position, bounds in results.enumerate()
+        invariant hulls.length() == length
+        invariant hulls.descent.potential() <= height
+      {
+        if bounds is Some(present) {
+          mut hulls.include(starts[index] + 4 * (draft.values.length() + position), present)
+        }
+      }
+      mut inferred.push(export_ranges(draft.signature.results, results))
+    }
+    if !hulls.descent.has_changed {
+      return inferred
+    }
+    proof {
+      height_is_at_least_zero(hulls.descent)
+    }
+  }
+}
