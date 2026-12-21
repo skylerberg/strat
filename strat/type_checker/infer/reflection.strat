@@ -1,6 +1,7 @@
 use core
 use core.identity
 use core.types
+use standard_library.well_known
 use support.source
 use syntax
 use type_checker.inference_diagnostics
@@ -18,6 +19,9 @@ fn reflected_shapes(program: ProgramView, env: Scope, subject: types.Type) -> Li
         }
       }
       return own shapes
+    }
+    if env.bounds.list(parameter).contains(types.Bound.Decomposable) {
+      return types.ReflectionShape.all().filter(fn(shape) { !(shape is Other) })
     }
     return types.ReflectionShape.all()
   }
@@ -86,25 +90,112 @@ fn check_reflection(
     mut tables.report(inference_diagnostics.InferenceDiagnostic.NonExhaustiveReflection(origin, missing: shape.show().copy()))
     return make_hole_expression(mut tables, core.Origin.Written(node_id: origin))
   }
-  if subject is GenericParameter(_) {
-    return invalid_reflection(mut tables, origin, "reflection requires a concrete type in this scope")
+  let infer_result = expected is None || (expected is Some(hint) && types.contains_hole(hint))
+  var result_type = if expected is Some(target) && !infer_result { target.copy() } else { types.Type.Never }
+  var checked: List[core.ReflectionArm] = []
+  var borrows = false
+  var diverges = true
+  let in_specification = state.context.is_specification()
+  for arm in arms {
+    let shape = shape_pattern(arm.syntax.pattern.syntax)
+    let parameters = if arm.syntax.pattern.syntax is Shape(parameters: names, ..) {
+      names.map(fn(binding) {
+        identity.GenericParameter(
+          owner: env.declaration.id,
+          slot: identity.GenericParameterSlot.Reflection(index: binding.id.number()),
+        )
+      })
+    } else { [] }
+    if subject is Declared(arguments, ..) && !parameters.is_empty() && parameters.length() != arguments.length() {
+      return invalid_reflection(mut tables, arm.id, "the collection declaration has the wrong number of parameters")
+    }
+    let bounds = reflection_bounds(env.bounds, subject, shape, parameters)
+    let branch = env.copy() with (bounds)
+    let demand = match expected {
+      Some(target) if !infer_result => Some(type_properties.normalize(program.type_facts, bounds, target))
+      _ if !(result_type is Never | Hole) && arm.syntax.body.syntax is Expression(value) && needs_context(value.syntax) =>
+        Some(branch_context(result_type))
+      _ => expected.copy()
+    }
+    let checkpoint = state.refinements.mark()
+    let output = state.current_return_type.copy()
+    state.current_return_type = type_properties.normalize(program.type_facts, bounds, output)
+    let block, arm_type = check_arm_body(program, branch, mut tables, mut state, arm.syntax.body, demand)
+    state.current_return_type = own output
+    mut state.refinements.restore(checkpoint)
+    if !(arm_type is Never) {
+      diverges = false
+      if infer_result {
+        if block.value is Some(value) && is_borrowed_place_expression(state, value) { borrows = true }
+        if escapes_arm(arm_type, parameters) {
+          return invalid_reflection(mut tables, arm.id, "a reflected type parameter cannot escape its arm")
+        }
+        result_type = join_branch_types(program, env, mut tables, arm.syntax.body.id, result_type, arm_type, in_specification)
+      }
+    }
+    mut checked.push(core.ReflectionArm(own shape, own parameters, body: own block, origin: core.Origin.Written(node_id: arm.id)))
   }
-  let Some(arm) = arms.first() else { return invalid_reflection(mut tables, origin, "reflection requires an arm") }
-  var bounds = env.bounds.copy()
-  if arm.syntax.pattern.syntax is Shape(parameters, ..) && subject is Declared(arguments, ..) {
-    for binding, argument in parameters.zip(arguments) {
-      let slot = identity.GenericParameterSlot.Reflection(index: binding.id.number())
-      mut bounds.refine(identity.GenericParameter(owner: env.declaration.id, slot), argument)
+  if diverges {
+    result_type = types.Type.Never
+  } else if infer_result {
+    result_type = branch_result(program, env, own result_type, borrows)
+    for arm in mut checked {
+      arm.body = coerce_branch_tail(program, env, mut tables, arm.body.copy(), result_type, in_specification)
     }
   }
-  let branch = env.copy() with (bounds)
-  let block, result_type = check_arm_body(program, branch, mut tables, mut state, arm.syntax.body, expected)
-  make_expression(
-    mut tables,
-    origin: core.Origin.Written(node_id: origin),
-    expression_type: own result_type,
-    kind: core.ExpressionKind.Block(own block),
-  )
+  let kind = if subject is GenericParameter(_) {
+    core.ExpressionKind.Reflect(subject: own subject, arms: own checked)
+  } else {
+    let Some(arm) = mut checked.try_pop() else { return invalid_reflection(mut tables, origin, "reflection requires an arm") }
+    core.ExpressionKind.Block(own arm.body)
+  }
+  make_expression(mut tables, origin: core.Origin.Written(node_id: origin), expression_type: own result_type, own kind)
+}
+
+fn escapes_arm(value: types.Type, parameters: List[identity.GenericParameter]) -> Bool {
+  var escapes = false
+  types.walk_type(value, fn(part) modifies escapes {
+    if part is Type(GenericParameter(parameter)) && parameters.contains(parameter) { escapes = true }
+    types.Descent.VisitParts
+  })
+  escapes
+}
+
+fn reflection_bounds(
+  outer: type_properties.Bounds,
+  subject: types.Type,
+  shape: Option[types.ReflectionShape],
+  parameters: List[identity.GenericParameter],
+) -> type_properties.Bounds {
+  var bounds = outer.copy()
+  if subject is Declared(arguments, ..) && parameters.length() == arguments.length() {
+    for binding, argument in parameters.zip(arguments) { mut bounds.refine(binding, argument) }
+    return own bounds
+  }
+  let GenericParameter(parameter) = subject else { return own bounds }
+  let Some(selected) = shape else { return own bounds }
+  var generics: List[types.Generic] = []
+  for index, binding in parameters.enumerate() {
+    var constraints = outer.list(parameter).filter(fn(bound) { bound is Decomposable | Constructible })
+    if index == 0 && selected is Map | Set { mut constraints.push(types.hash_bound.copy()) }
+    mut generics.push(types.Generic(generic: binding, bounds: own constraints))
+  }
+  let narrowed = match selected {
+    Primitive(primitive) => types.Type.Primitive(primitive)
+    String => types.string_type()
+    List | Option | Set | Map => {
+      let item = match selected {
+        List => well_known.Item.List
+        Option => well_known.Item.Option
+        Set => well_known.Item.Set
+        _ => well_known.Item.Map
+      }
+      types.make_declared(identity.make_well_known_id(item), types.list_generic_types(generics))
+    }
+    Record | Sum | Other => return own bounds
+  }
+  mut bounds.refine(parameter, narrowed)
+  type_properties.Bounds.close(generics).with_fallback(bounds)
 }
 
 fn check_construction(
