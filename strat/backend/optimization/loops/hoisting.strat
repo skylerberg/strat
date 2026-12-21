@@ -1,0 +1,188 @@
+use backend.optimization.memory.rewriting
+use backend.ssa
+
+type Placement(block: ssa.BlockId, contents: ssa.ValueId)
+
+type Overwrites(
+  sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]],
+  stored: Map[ssa.ValueId, rewriting.Access],
+)
+
+fn find_overwrites(function: ssa.Function) -> Overwrites {
+  let draft = function.draft()
+  let refined = rewriting.locate_refinements(draft)
+  var sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]] = [:]
+  var stored: Map[ssa.ValueId, rewriting.Access] = [:]
+  for index, incoming in rewriting.list_parameter_sources(function).enumerate() {
+    let parameter = ssa.ValueId(index)
+    if rewriting.region_of(draft.values, parameter) is Some(region) && !incoming.is_empty() {
+      mut sources.get_or_insert(region, default: [:]).insert(parameter, incoming.copy())
+    }
+  }
+  for block in draft.blocks {
+    for located in block.steps {
+      if located.step is Store(address, value, contents)
+        && rewriting.region_of(draft.values, contents.output) is Some(region)
+        && rewriting.scalar_type_of(draft.values, value) is Some(type)
+      {
+        mut sources.get_or_insert(region, default: [:]).insert(contents.output, [contents.input])
+        mut stored.insert(
+          contents.output,
+          rewriting.Access(address: rewriting.locate(draft.values, refined, address), type),
+        )
+      }
+    }
+  }
+  Overwrites(own sources, own stored)
+}
+
+fn Overwrites.leaves_unchanged(
+  self,
+  sources: Map[ssa.ValueId, List[ssa.ValueId]],
+  access: rewriting.Access,
+  contents: ssa.ValueId,
+) -> Bool {
+  match self.stored.get(contents) {
+    Some(stored) => access.is_disjoint_from(stored)
+    None => sources.contains_key(contents)
+  }
+}
+
+fn Overwrites.skip_stores(self, access: rewriting.Access, contents: ssa.ValueId, region: ssa.RegionId) -> ssa.ValueId
+  decreases contents.index
+{
+  if self.stored.get(contents) is Some(stored)
+    && access.is_disjoint_from(stored)
+    && self.sources.get(region) is Some(sources)
+    && sources.get(contents) is Some(inputs)
+    && inputs.first() is Some(input)
+    && input.index < contents.index
+  {
+    return self.skip_stores(access, contents: input, region)
+  }
+  contents
+}
+
+type Entrance(block: ssa.BlockId, argument: ssa.ValueId)
+
+fn find_only_entrance(function: ssa.Function, header: ssa.BlockId, position: UInt64) -> Option[Entrance]
+  ensures result is Some(entrance) ==> entrance.argument.index < function.draft().values.length()
+{
+  let draft = function.draft()
+  let count = draft.values.length()
+  var entrance: Option[Entrance] = None
+  for index, block in draft.blocks.enumerate()
+    invariant entrance is Some(known) ==> known.argument.index < count
+  {
+    if index >= header.index {
+      break
+    }
+    for edge in rewriting.list_edges(block.terminator, value_count: count, block_count: draft.blocks.length())
+      invariant entrance is Some(known) ==> known.argument.index < count
+    {
+      if edge.target != header {
+        continue
+      }
+      if entrance is Some(_) {
+        return None
+      }
+      entrance = Some(Entrance(block: ssa.BlockId(index), argument: edge.arguments.get(position)?))
+    }
+  }
+  entrance
+}
+
+fn find_loop_entrance(
+  function: ssa.Function,
+  overwrites: Overwrites,
+  loops: List[Loop],
+  access: rewriting.Access,
+  parameter: ssa.ValueId,
+  region: ssa.RegionId,
+  user: ssa.BlockId,
+) -> Option[Entrance]
+  ensures result is Some(entrance) ==> entrance.argument.index < function.draft().values.length()
+{
+  let draft = function.draft()
+  let loop = loops.find(fn(loop) {
+    loop.body.contains(user)
+      && draft.blocks.get(loop.header.index) is Some(block) && block.parameters.contains(parameter)
+  })?
+  let position = draft.blocks.get(loop.header.index)?.parameters.index_of(parameter)?
+  let entrance = find_only_entrance(function, loop.header, position)?
+  let sources = overwrites.sources.get(region)?
+  let repeated = sources.get(parameter)?.filter(fn(source) { source != entrance.argument })
+  var inner_sources = sources.copy()
+  mut inner_sources.remove(parameter)
+  for contents in rewriting.reach(repeated, inner_sources) {
+    if contents != parameter && !overwrites.leaves_unchanged(sources, access, contents) {
+      return None
+    }
+  }
+  Some(entrance)
+}
+
+fn choose_shallowest_dominator(
+  dominators: ssa.Dominators,
+  loops: List[Loop],
+  block: ssa.BlockId,
+  limit: ssa.BlockId,
+) -> ssa.BlockId
+  requires block.index < dominators.block_count()
+  ensures result.index <= block.index
+{
+  var shallowest = block
+  var candidate = block
+  while candidate.index > limit.index
+    invariant candidate.index <= block.index && shallowest.index <= block.index
+    decreases candidate.index
+  {
+    candidate = dominators.immediate_dominator(candidate)
+    if count_enclosing_loops(loops, candidate) < count_enclosing_loops(loops, shallowest) {
+      shallowest = candidate
+    }
+  }
+  shallowest
+}
+
+fn place_load(
+  function: ssa.Function,
+  overwrites: Overwrites,
+  loops: List[Loop],
+  homes: mut Homes,
+  access: rewriting.Access,
+  address_home: ssa.BlockId,
+  region: ssa.RegionId,
+  current: Placement,
+) -> Placement
+  requires current.block.index < function.draft().blocks.length()
+  requires current.contents.index < function.draft().values.length()
+  ensures result.block.index <= current.block.index
+  ensures result.contents.index < function.draft().values.length()
+  decreases current.block.index
+{
+  let draft = function.draft()
+  let Some(contents_home) = mut homes.find(draft.values, current.contents) else {
+    return current
+  }
+  let limit = if contents_home.index > address_home.index { contents_home } else { address_home }
+  let moved = Placement(
+    block: choose_shallowest_dominator(function.dominators(), loops, current.block, limit),
+    contents: current.contents,
+  )
+  let earlier = overwrites.skip_stores(access, contents: current.contents, region)
+  match find_loop_entrance(function, overwrites, loops, access, parameter: earlier, region, user: current.block) {
+    Some(entrance) if address_home.index <= entrance.block.index && entrance.block.index < current.block.index =>
+      place_load(
+        function,
+        overwrites,
+        loops,
+        mut homes,
+        access,
+        address_home,
+        region,
+        current: Placement(block: entrance.block, contents: entrance.argument),
+      )
+    _ => moved
+  }
+}
