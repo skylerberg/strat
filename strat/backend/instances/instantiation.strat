@@ -1,0 +1,319 @@
+use core.identity
+use core.program
+use core.types
+use standard_library.well_known
+use support.language
+use type_properties
+
+internal type InstantiationError =
+  | UnboundParameter(parameter: identity.GenericParameter)
+  | ProofOnly(type: types.Type)
+  | Undecided
+  | Undeclared(definition: identity.DefinitionId)
+  | WrongArity(definition: identity.DefinitionId)
+  | RecursiveRefinement(definition: identity.DefinitionId)
+
+type Reading(type: Type, is_plain: Bool, holds_array: Bool)
+
+type Interpretation(owned: Reading, viewed: Reading)
+
+type Binding =
+  | Type(interpretation: Interpretation)
+  | Capabilities(capabilities: List[identity.DefinitionId])
+
+type Bindings(by_parameter: Map[identity.GenericParameter, Result[Binding, InstantiationError]])
+
+fn read_view(viewed: own Type) -> Reading {
+  Reading(type: Type.View(viewed: own viewed), is_plain: true, holds_array: false)
+}
+
+fn interpret_plain(type: own Type) -> Interpretation {
+  let reading = Reading(own type, is_plain: true, holds_array: false)
+  Interpretation(owned: reading.copy(), viewed: own reading)
+}
+
+fn interpret_owner(type: own Type) -> Interpretation {
+  Interpretation(viewed: read_view(type.copy()), owned: Reading(own type, is_plain: false, holds_array: false))
+}
+
+fn read_tuple(elements: List[Reading]) -> Reading {
+  Reading(
+    type: Type.Tuple(elements.map(fn(element) { element.type.copy() })),
+    is_plain: elements.all(fn(element) { element.is_plain }),
+    holds_array: elements.any(fn(element) { element.holds_array }),
+  )
+}
+
+fn select_properties(facts: type_properties.TypeFacts, variant: Option[types.VariantIndex]) -> view type_properties.FieldProperties
+  views facts
+{
+  if variant is Some(member) && member.index < facts.variants.length() {
+    facts.variants[member.index]
+  } else {
+    facts.properties
+  }
+}
+
+fn read_declared(
+  definition: identity.DefinitionId,
+  arguments: List[Reading],
+  properties: type_properties.FieldProperties,
+) -> Reading {
+  Reading(
+    type: Type.Declared(definition, arguments: arguments.map(fn(argument) { argument.type.copy() })),
+    is_plain: match properties.plain {
+      Never => false
+      Requires(parameters) =>
+        parameters.all(fn(parameter) { arguments.get(parameter) is Some(argument) && argument.is_plain })
+    },
+    holds_array: match properties.holds_array {
+      Always => true
+      IfAny(parameters) =>
+        parameters.any(fn(parameter) { arguments.get(parameter) is Some(argument) && argument.holds_array })
+    },
+  )
+}
+
+fn interpret_declared(
+  definition: identity.DefinitionId,
+  arguments: List[Interpretation],
+  variant: Option[types.VariantIndex],
+  facts: type_properties.TypeFacts,
+) -> Interpretation {
+  let properties = select_properties(facts, variant)
+  let owned = read_declared(definition, arguments.map(fn(argument) { argument.owned.copy() }), properties)
+  if owned.is_plain && !owned.holds_array {
+    return Interpretation(viewed: owned.copy(), own owned)
+  }
+  if facts.view_layout is Wrapper(held) && held.length() == arguments.length() {
+    var viewed: List[Reading] = List.with_capacity(arguments.length())
+    for argument, is_held in arguments.zip(held) {
+      mut viewed.push(if is_held { argument.viewed.copy() } else { argument.owned.copy() })
+    }
+    return Interpretation(viewed: read_declared(definition, viewed, properties), own owned)
+  }
+  Interpretation(viewed: read_view(owned.type.copy()), own owned)
+}
+
+fn is_proof_only(definition: identity.DefinitionId) -> Bool {
+  identity.is_well_known(well_known.Item.Sequence, definition)
+    || identity.is_well_known(well_known.Item.FiniteSet, definition)
+    || identity.is_well_known(well_known.Item.FiniteMap, definition)
+}
+
+fn list_capabilities(
+  bindings: Bindings,
+  capabilities: types.CapabilitySet,
+) -> Result[List[identity.DefinitionId], InstantiationError] {
+  var definitions: List[identity.DefinitionId] = []
+  for item in types.list_uses(capabilities) {
+    match item.base {
+      BuiltIn(Panic) => mut definitions.push(identity.make_builtin_capability_id(language.BuiltinCapability.Panic))
+      BuiltIn(RunForever | System) => {}
+      Capability(definition) => mut definitions.push(definition)
+      CapabilityParameter(parameter) => match bindings.by_parameter.get(parameter) {
+        Some(Ok(Capabilities(bound))) => mut definitions.append_items(bound)
+        Some(Err(reason)) => return Err(reason.copy())
+        Some(Ok(Type(_))) | None => return Err(InstantiationError.UnboundParameter(parameter))
+      }
+    }
+  }
+  mut definitions.sort_unique()
+  Ok(own definitions)
+}
+
+fn interpret(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  bindings: Bindings,
+  expanded: List[identity.DefinitionId],
+  type: types.Type,
+) -> Result[Interpretation, InstantiationError]
+  decreases definitions.definitions.length() - expanded.length(), type
+{
+  match type {
+    Primitive(Handle) => Ok(interpret_owner(Type.Primitive(language.Primitive.Handle)))
+    Primitive(primitive) => Ok(interpret_plain(Type.Primitive(primitive)))
+    Never => Ok(interpret_plain(Type.Never))
+    Integer => Err(InstantiationError.ProofOnly(type.copy()))
+    Hole => Err(InstantiationError.Undecided)
+    GenericParameter(parameter) => match bindings.by_parameter.get(parameter) {
+      Some(Ok(Type(interpretation))) => Ok(interpretation.copy())
+      Some(Err(reason)) => Err(reason.copy())
+      Some(Ok(Capabilities(_))) | None => Err(InstantiationError.UnboundParameter(parameter))
+    }
+    View(inner) => {
+      let viewed = interpret(definitions, type_facts, bindings, expanded, inner)?.viewed
+      Ok(Interpretation(owned: viewed.copy(), own viewed))
+    }
+    Mut(inner) => {
+      let target = interpret(definitions, type_facts, bindings, expanded, inner)?
+      Ok(Interpretation(
+        owned: Reading(type: Type.Mutable(target: target.owned.type.copy()), is_plain: false, holds_array: false),
+        viewed: own target.viewed,
+      ))
+    }
+    Array(element, count) => {
+      let item = interpret(definitions, type_facts, bindings, expanded, element)?.owned
+      let array = Type.Array(element: own item.type, count)
+      Ok(Interpretation(
+        viewed: read_view(array.copy()),
+        owned: Reading(type: own array, is_plain: item.is_plain, holds_array: true),
+      ))
+    }
+    Storage(element) => {
+      let item = interpret(definitions, type_facts, bindings, expanded, element)?.owned
+      Ok(interpret_owner(Type.Buffer(element: own item.type)))
+    }
+    Shared(element) => {
+      let item = interpret(definitions, type_facts, bindings, expanded, element)?.owned
+      Ok(interpret_owner(Type.Shared(element: own item.type)))
+    }
+    AnonymousTuple(elements) => {
+      var items: List[Interpretation] = List.with_capacity(elements.length())
+      for element in elements {
+        mut items.push(interpret(definitions, type_facts, bindings, expanded, element)?)
+      }
+      Ok(Interpretation(
+        owned: read_tuple(items.map(fn(item) { item.owned.copy() })),
+        viewed: read_tuple(items.map(fn(item) { item.viewed.copy() })),
+      ))
+    }
+    Function(function_type) => {
+      var parameters: List[Parameter] = List.with_capacity(function_type.parameters.length())
+      for parameter in function_type.parameters {
+        let item = interpret(definitions, type_facts, bindings, expanded, parameter.type)?.owned
+        mut parameters.push(Parameter(mode: parameter.mode, type: own item.type))
+      }
+      let output = interpret(definitions, type_facts, bindings, expanded, function_type.return_type)?.owned
+      let capabilities = list_capabilities(bindings, function_type.uses)?
+      Ok(interpret_plain(Type.Function(FunctionType(own parameters, result: own output.type, own capabilities))))
+    }
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      if is_proof_only(definition) { return Err(InstantiationError.ProofOnly(type.copy())) }
+      let Some(declared) = definitions.find_type_interface(definition) else {
+        return Err(InstantiationError.Undeclared(definition))
+      }
+      if declared.type_generics.length() != arguments.length() {
+        return Err(InstantiationError.WrongArity(definition))
+      }
+      if declared.shape is Refinement(base) {
+        if expanded.contains(definition) || expanded.length() >= definitions.definitions.length() {
+          return Err(InstantiationError.RecursiveRefinement(definition))
+        }
+        var by_parameter: Map[identity.GenericParameter, Result[Binding, InstantiationError]] = [:]
+        for generic, argument in declared.type_generics.zip(arguments) {
+          mut by_parameter.insert(generic.generic, match interpret(definitions, type_facts, bindings, expanded, argument) {
+            Ok(interpretation) => Ok(Binding.Type(own interpretation))
+            Err(reason) => Err(own reason)
+          })
+        }
+        var nested = expanded.copy()
+        mut nested.push(definition)
+        return interpret(definitions, type_facts, Bindings(own by_parameter), nested, base)
+      }
+      let Some(facts) = type_facts.find_type_facts(definition) else {
+        return Err(InstantiationError.Undeclared(definition))
+      }
+      var items: List[Interpretation] = List.with_capacity(arguments.length())
+      for argument in arguments {
+        mut items.push(interpret(definitions, type_facts, bindings, expanded, argument)?)
+      }
+      Ok(interpret_declared(definition, items, variant: type.singleton_variant(), facts))
+    }
+  }
+}
+
+fn bind_substitution(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+) -> Bindings {
+  let unbound = Bindings([:])
+  var by_parameter: Map[identity.GenericParameter, Result[Binding, InstantiationError]] = [:]
+  for binding in types.list_arguments(substitution) {
+    mut by_parameter.insert(binding.parameter, match binding.argument {
+      Type(type) => match interpret(definitions, type_facts, unbound, expanded: [], type) {
+        Ok(interpretation) => Ok(Binding.Type(own interpretation))
+        Err(reason) => Err(own reason)
+      }
+      Capability(capabilities) => match list_capabilities(unbound, capabilities) {
+        Ok(members) => Ok(Binding.Capabilities(own members))
+        Err(reason) => Err(own reason)
+      }
+    })
+  }
+  Bindings(own by_parameter)
+}
+
+internal fn instantiate_type(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  type: types.Type,
+) -> Result[Type, InstantiationError] {
+  let bindings = bind_substitution(definitions, type_facts, substitution)
+  let interpretation = interpret(definitions, type_facts, bindings, expanded: [], type)?
+  Ok(own interpretation.owned.type)
+}
+
+internal fn instantiate_argument(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  argument: types.Argument,
+) -> Result[Argument, InstantiationError] {
+  match argument {
+    Type(type) => Ok(Argument.Type(instantiate_type(definitions, type_facts, substitution, type)?))
+    Capability(capabilities) => {
+      let bindings = bind_substitution(definitions, type_facts, substitution)
+      Ok(Argument.Capabilities(list_capabilities(bindings, capabilities)?))
+    }
+  }
+}
+
+fn to_capability_set(capabilities: List[identity.DefinitionId]) -> types.CapabilitySet {
+  types.make_capability_set(capabilities.map(types.make_capability))
+}
+
+internal fn to_core_type(type: Type) -> types.Type {
+  match type {
+    Declared(definition, arguments) => types.Type.Declared(definition, arguments: arguments.map(to_core_type))
+    Primitive(primitive) => types.Type.Primitive(primitive)
+    Tuple(elements) => types.Type.AnonymousTuple(elements.map(to_core_type))
+    Array(element, count) => types.Type.Array(element: to_core_type(element), count)
+    Buffer(element) => types.Type.Storage(to_core_type(element))
+    Shared(element) => types.Type.Shared(to_core_type(element))
+    View(viewed) => types.Type.View(to_core_type(viewed))
+    Mutable(target) => types.Type.Mut(to_core_type(target))
+    Function(signature) => types.Type.Function(types.FunctionType(
+      parameters: signature.parameters.map(fn(parameter) {
+        types.FunctionParameter(mode: parameter.mode, type: to_core_type(parameter.type))
+      }),
+      return_type: to_core_type(signature.result),
+      uses: to_capability_set(signature.capabilities),
+      costs: [],
+      modifies: [],
+      views: None,
+      may_modify_captures: false,
+    ))
+    Never => types.Type.Never
+  }
+}
+
+internal fn bind_arguments(signature: types.Signature, arguments: List[Argument]) -> Option[types.Substitution] {
+  let type_count = signature.generics.length()
+  if arguments.length() < type_count || arguments.length() - type_count != signature.capability_parameters.length() {
+    return None
+  }
+  var substitution = types.Substitution.default()
+  for generic, argument in signature.generics.zip(arguments[..type_count]) {
+    let Type(type) = argument else { return None }
+    substitution = types.bind_argument(generic.generic, types.Argument.Type(to_core_type(type)), own substitution)
+  }
+  for parameter, argument in signature.capability_parameters.zip(arguments[type_count..]) {
+    let Capabilities(capabilities) = argument else { return None }
+    substitution = types.bind_argument(parameter, types.Argument.Capability(to_capability_set(capabilities)), own substitution)
+  }
+  Some(own substitution)
+}
