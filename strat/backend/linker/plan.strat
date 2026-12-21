@@ -1,0 +1,342 @@
+use backend.object
+use backend.symbol
+
+type Layout = Incremental | Compact
+
+type Assignment(blocks: Map[symbol.Symbol, Block], removed: Set[symbol.Symbol])
+
+fn Assignment.replaces(self, symbol: symbol.Symbol) -> Bool
+  cost time O(1)
+{
+  self.removed.contains(symbol) || self.blocks.contains(symbol)
+}
+
+fn Assignment.block_of(self, placements: Map[symbol.Symbol, Placement], symbol: symbol.Symbol) -> Option[Block]
+  cost time O(1)
+{
+  if self.blocks.get(symbol) is Some(block) {
+    return Some(block)
+  }
+  if self.removed.contains(symbol) {
+    return None
+  }
+  match placements.get(symbol) {
+    Some(placement) => Some(placement.block)
+    None => None
+  }
+}
+
+type AssignedFragment(fragment: object.Fragment, block: Block)
+  invariant fragment.bytes.length() <= block.class.capacity
+
+type Plan(
+  removed: Set[symbol.Symbol],
+  placed: Map[symbol.Symbol, Placement],
+  requests: SlotRequests,
+)
+
+fn latest_fragments(placed: own List[object.Fragment]) -> Map[symbol.Symbol, object.Fragment]
+  cost time O(placed.length())
+{
+  var fragments: Map[symbol.Symbol, object.Fragment] = [:]
+  for fragment in own placed
+    cost time O(visited.length())
+  {
+    mut fragments.insert(fragment.symbol, own fragment)
+  }
+  fragments
+}
+
+fn choose_class(fragment: object.Fragment, layout: Layout) -> Option[BlockClass]
+  ensures result is Some(class) ==> fragment.bytes.length() <= class.capacity && class.alignment >= 1
+  cost time O(1)
+{
+  match layout {
+    Incremental => spacious_class(fragment.section, fragment.bytes.length(), fragment.alignment)
+    Compact => Some(
+      BlockClass(section: fragment.section, capacity: fragment.bytes.length(), alignment: fragment.alignment),
+    )
+  }
+}
+
+fn Placements.assign_block(
+  self,
+  fragment: object.Fragment,
+  layout: Layout,
+  reservation: mut Reservation,
+) -> Option[Block]
+  ensures result is Some(block) ==> fragment.bytes.length() <= block.class.capacity
+{
+  if self.placements.get(fragment.symbol) is Some(placement) && placement.block.can_hold(fragment) {
+    return Some(placement.block)
+  }
+  let class = choose_class(fragment, layout)?
+  mut reservation.reserve(self.free, class)
+}
+
+fn Placements.add_referrers(
+  self,
+  target: symbol.Symbol,
+  route: Route,
+  assignment: Assignment,
+  affected: mut Set[symbol.Symbol],
+) {
+  if self.dependents.referrers.get(Dependence(target, route)) is Some(referrers) {
+    for referrer in referrers {
+      if !assignment.replaces(referrer) {
+        mut affected.insert(referrer)
+      }
+    }
+  }
+}
+
+fn Placements.list_affected(self, assignment: Assignment) -> Set[symbol.Symbol] {
+  var affected: Set[symbol.Symbol] = []
+  for symbol in assignment.removed {
+    self.add_referrers(symbol, Route.Direct, assignment, mut affected)
+    self.add_referrers(symbol, Route.ThroughSlot, assignment, mut affected)
+  }
+  for symbol, block in assignment.blocks {
+    if self.placements.get(symbol) is Some(placement) && placement.block != block {
+      self.add_referrers(symbol, Route.Direct, assignment, mut affected)
+      if !(block.class.section is Code) {
+        self.add_referrers(symbol, Route.ThroughSlot, assignment, mut affected)
+      }
+    }
+  }
+  affected
+}
+
+type Destination(address: UInt64, route: Route)
+
+fn Placements.resolve(
+  self,
+  site: Site,
+  referrer: symbol.Symbol,
+  assignment: Assignment,
+  layout: Layout,
+  requests: mut SlotRequests,
+) -> Result[Destination, LinkError] {
+  match site.target {
+    Defined(target) => {
+      let Some(block) = assignment.block_of(self.placements, target) else {
+        return Err(LinkError.Undefined(symbol: target, referrer))
+      }
+      if layout is Incremental
+        && target != referrer
+        && block.class.section is Code
+        && call_branch(site.field, site.addend) is Some(branch) {
+        let slot = mut requests.find_call_slot(
+          self.slots,
+          self.free,
+          target,
+          destination: block.address,
+          branch,
+          referrer,
+        )?
+        if slot is Some(address) {
+          return Ok(Destination(address, route: Route.ThroughSlot))
+        }
+      }
+      Ok(Destination(address: block.address, route: Route.Direct))
+    }
+    Imported(import) => {
+      let address = if site.field is Arm64Branch26 {
+        mut requests.find_import_stub(self.slots, self.free, import)?
+      } else {
+        mut requests.find_import_slot(self.slots, self.free, import)?
+      }
+      Ok(Destination(address, route: Route.Direct))
+    }
+  }
+}
+
+fn misfit(target: symbol.Referent, referrer: symbol.Symbol) -> LinkError {
+  match target {
+    Defined(symbol) => LinkError.OutOfReach(symbol, referrer)
+    Imported(_) => LinkError.OutOfSpace(section: object.Section.WritableData)
+  }
+}
+
+fn Placements.link_site(
+  self,
+  site: own Site,
+  block: Block,
+  referrer: symbol.Symbol,
+  assignment: Assignment,
+  layout: Layout,
+  requests: mut SlotRequests,
+) -> Result[Site, LinkError]
+  requires site.offset + site.field.width() <= block.class.capacity
+  ensures result is Ok(linked) ==> linked.offset == old(site.offset) && identical(linked.field, old(site.field))
+{
+  let destination = self.resolve(site, referrer, assignment, layout, mut requests)?
+  let Some(word) = encode_field(
+    site.field,
+    unlinked: site.word,
+    address: block.address + site.offset,
+    destination.address,
+    site.addend,
+  ) else {
+    return Err(misfit(site.target, referrer))
+  }
+  Ok(own site with (word: word, route: destination.route))
+}
+
+fn Placements.place_fragment(
+  self,
+  assigned: own AssignedFragment,
+  assignment: Assignment,
+  layout: Layout,
+  requests: mut SlotRequests,
+) -> Result[Placement, LinkError] {
+  let block = assigned.block
+  let (symbol, references, bytes: unlinked, ..) = own assigned.fragment
+  var bytes = unlinked.copy()
+  let length = bytes.length()
+  var sites: List[Site] = List.with_capacity(references.length())
+  for reference in own references
+    invariant bytes.length() == length && length <= block.class.capacity
+    invariant forall i in 0..sites.length() => sites[i].offset + sites[i].field.width() <= block.class.capacity
+  {
+    let width = reference.field.width()
+    let offset = reference.offset
+    let site = Site(
+      offset,
+      field: reference.field,
+      target: own reference.target,
+      addend: reference.addend,
+      word: read_word(bytes, offset, width),
+      route: Route.Direct,
+    )
+    let linked = self.link_site(own site, block, referrer: symbol, assignment, layout, mut requests)?
+    write_word(mut bytes, offset, width, linked.word)
+    mut sites.push(own linked)
+  }
+  mut requests.update.patches.push(Patch(address: block.address, own bytes))
+  Ok(Placement(block, own unlinked, own sites))
+}
+
+fn Placements.relink_referrer(
+  self,
+  referrer: symbol.Symbol,
+  placement: Placement,
+  assignment: Assignment,
+  requests: mut SlotRequests,
+) -> Result[Placement, LinkError] {
+  var sites: List[Site] = List.with_capacity(placement.sites.length())
+  for site in placement.sites
+    invariant forall i in 0..sites.length() =>
+      sites[i].offset + sites[i].field.width() <= placement.block.class.capacity
+  {
+    let linked = self.link_site(site.copy(), placement.block, referrer, assignment, Layout.Incremental, mut requests)?
+    if linked.word != site.word {
+      let bytes = word_bytes(linked.word, width: linked.field.width())
+      mut requests.update.patches.push(Patch(address: placement.block.address + linked.offset, own bytes))
+    }
+    mut sites.push(own linked)
+  }
+  Ok(Placement(block: placement.block, unlinked: placement.unlinked.copy(), own sites))
+}
+
+fn Placements.redirect_slots(
+  self,
+  assignment: Assignment,
+  patches: mut List[Patch],
+) -> Result[Unit, LinkError] {
+  for symbol, block in assignment.blocks {
+    if self.placements.get(symbol) is Some(placement)
+      && placement.block.address != block.address
+      && block.class.section is Code
+      && self.slots.calls.get(symbol) is Some(slot) {
+      let Some(bytes) = encode_branch(slot.branch, slot.block.address, destination: block.address) else {
+        return Err(LinkError.OutOfReach(symbol, referrer: symbol))
+      }
+      mut patches.push(Patch(address: slot.block.address, own bytes))
+    }
+  }
+  Ok(Unit)
+}
+
+fn Placements.plan(self, change: own Change, layout: Layout) -> Result[Plan, LinkError] {
+  let (placed: fragments, removed: symbols) = own change
+  var requests = SlotRequests(
+    added: Slots.empty(),
+    reservation: self.free.start_reservation(),
+    update: Update(patches: [], imports: []),
+  )
+  let latest = latest_fragments(own fragments)
+  var assignment = Assignment(blocks: [:], removed: [])
+  for symbol in symbols {
+    if !latest.contains(symbol) {
+      mut assignment.removed.insert(symbol)
+    }
+  }
+  var assigned_fragments: List[AssignedFragment] = []
+  for symbol, fragment in own latest {
+    if self.placements.get(symbol) is Some(placement) && placement.holds(fragment) {
+      continue
+    }
+    let Some(block) = self.assign_block(fragment, layout, mut requests.reservation) else {
+      return Err(LinkError.OutOfSpace(fragment.section))
+    }
+    mut assignment.blocks.insert(symbol, block)
+    mut assigned_fragments.push(AssignedFragment(own fragment, block))
+  }
+  var placed: Map[symbol.Symbol, Placement] = [:]
+  for assigned in own assigned_fragments {
+    let symbol = assigned.fragment.symbol
+    mut placed.insert(symbol, self.place_fragment(own assigned, assignment, layout, mut requests)?)
+  }
+  for referrer in self.list_affected(assignment) {
+    if self.placements.get(referrer) is Some(placement) {
+      mut placed.insert(referrer, self.relink_referrer(referrer, placement, assignment, mut requests)?)
+    }
+  }
+  self.redirect_slots(assignment, mut requests.update.patches)?
+  Ok(Plan(removed: own assignment.removed, own placed, own requests))
+}
+
+fn Placements.release_call_slot(mut self, symbol: symbol.Symbol)
+  cost time O(1)
+{
+  if mut self.slots.calls.take(symbol) is Some(slot) {
+    mut self.free.release(slot.block)
+  }
+}
+
+fn Placements.commit(mut self, plan: own Plan) -> Update {
+  let (removed, placed, requests) = own plan
+  let (added, reservation, update) = own requests
+  mut self.free.commit(own reservation)
+  for symbol in removed {
+    if mut self.placements.take(symbol) is Some(placement) {
+      mut self.dependents.remove(symbol, placement.sites)
+      mut self.free.release(placement.block)
+    }
+    mut self.release_call_slot(symbol)
+  }
+  for symbol, placement in own placed {
+    if mut self.placements.take(symbol) is Some(previous) {
+      mut self.dependents.remove(symbol, previous.sites)
+      if previous.block != placement.block {
+        mut self.free.release(previous.block)
+      }
+    }
+    if !(placement.block.class.section is Code) {
+      mut self.release_call_slot(symbol)
+    }
+    mut self.dependents.add(symbol, placement.sites)
+    mut self.placements.insert(symbol, own placement)
+  }
+  for symbol, slot in added.calls {
+    mut self.slots.calls.insert(symbol, slot)
+  }
+  for import, address in added.imports {
+    mut self.slots.imports.insert(import.copy(), address)
+  }
+  for import, address in added.import_stubs {
+    mut self.slots.import_stubs.insert(import.copy(), address)
+  }
+  own update
+}
