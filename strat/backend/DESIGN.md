@@ -19,7 +19,8 @@ MIR ─► lowering ─► ssa ─► optimization ─► ssa ─┬► arm64  �
    the compiler. Every other package depends on `standard` and on `backend`
    packages.
 2. No package receives a grant of `Panic` or `RunForever`, except in
-   `[test-dependencies]` and for `interpreter`, which only tests use.
+   `[test-dependencies]`. Only `interpreter` and `examples` use `Panic`, and
+   only tests depend on them.
 3. A public function takes exactly the values it reads. No type is named
    `Context`, `State`, or `Environment`.
 4. A target is a value that `build` matches once. A package other than
@@ -45,6 +46,8 @@ of type `Contents(region)`, so memory needs no separate analysis.
 | `Allocate` | Defines the first contents of a fresh region |
 | `Adopt` | Moves contents to another region, when an owner stores an owned pointer |
 | `Free` | Consumes contents and defines none |
+| `Absent`, `Discard` | Defines or consumes contents and emits no code, so that paths agree where they join |
+| `AtomicLoad`, `AtomicUpdate`, `AtomicCompareExchange` | Consumes the contents and defines the next, with sequential consistency |
 | `Call` | Reads, writes, consumes, and creates contents, listed separately |
 
 - **Regions come from ownership.** `regions.partition` receives the access
@@ -59,6 +62,11 @@ of type `Contents(region)`, so memory needs no separate analysis.
   that outlive the function. Dead store elimination is this rule.
 - **Contents are linear.** At each point a region has one current contents
   value, and a step can name only that one. `ssa.check` rejects a stale name.
+- **Joining paths agree.** A block without a parameter for a region requires
+  every predecessor to leave the same contents in it.
+- **A function returns the contents that it changed.** `ssa.check` rejects a
+  `Return` that omits them, because dead store elimination would delete the
+  store.
 - **Loads move up and never down.** A load is a pinned step. It can move to
   any point that its address and contents dominate, which needs no alias
   analysis. Loop-invariant loads follow from the same rule.
@@ -77,18 +85,62 @@ the refined value. A division takes a refined divisor, and an indexed access
 takes a refined address. `Refine` is pinned below the branch that justifies
 it, so no dependent operation can move above that branch.
 
-Arithmetic wraps. An operation has no flag for overflow, because the refined
-range of its operands carries that fact.
+| Operand | Claims that `ssa.check` accepts |
+|---|---|
+| Divisor of an unsigned division | A range without zero |
+| Divisor of a signed division | A range without zero and minus one, or `DivisorOf` the same dividend |
+| Float converted to an integer | `ConvertsTo` the same integer type |
+
+`DivisorOf` names the dividend because the quotient of the least integer by
+minus one traps on x86-64, and only the pair of operands excludes that case.
+
+Every operator names the type of its operands, and `meaning` defines its
+result. Arithmetic wraps, and a shift counts its amount modulo the width. An
+operation has no flag for overflow, because the refined range of its operands
+carries that fact.
 
 Pure operations have no block. `Builder.compute` returns the existing value
 for an equal operation, so common subexpressions never exist. A generator
 places each pure operation at its uses.
 
+## Control flow
+
+Control flow is reducible, and each block follows a predecessor in the list
+of blocks. An edge to an earlier block targets a dominator. The dominators
+therefore follow from one pass, and `ssa.check` rejects any other graph.
+
+## Checked functions
+
+`ssa.check` establishes that each value has one definition that dominates its
+uses, that types match, that guarded operands are proven, and that contents
+are linear. The checker is tested for these properties and does not state them
+as postconditions. `Function.draft` does state that every reference is in
+range, so a pass can index a checked function without `Panic`.
+
+## Runtime
+
+The backend contains no C and no assembly source. The C runtime of `codegen`
+divides into three parts:
+
+- **Sequences of libc calls** move into the standard library as Strat code,
+  as the scheduler already has. `foreign` describes the layouts and constants
+  that C headers define for each target. A test compares them with the headers,
+  and it is the only use of a C compiler.
+- **Operations that Strat cannot express** are the routines of `runtime`,
+  which it builds as SSA. A signal handler, a thread's entry point, and `main`
+  have the foreign calling convention.
+- **Machine routines** switch stacks, start a stack, and check the features of
+  the processor. Each native generator emits its own.
+
+Thread-local values use `pthread_getspecific`, so an image needs no
+thread-local relocations. A task can resume on another thread, so no pass may
+keep such a value across a suspension. The call writes `External`, which
+prevents it. The backend does not support the sanitizers.
+
 ## Evidence
 
-`interpreter/lowered_functions.tests.strat` holds five functions lowered by
-hand. The interpreter executes them and rejects a step that names stale
-contents.
+`examples` holds five functions lowered by hand. `ssa.check` accepts them and
+rejects their incorrect variants, and the interpreter executes them.
 
 | Function | Claim |
 |---|---|
@@ -117,13 +169,12 @@ lists the packages whose implementation its tests call.
 
 | Work package | Needs | Complete when |
 |---|---|---|
-| `meaning` | | Every operation evaluates, and its postcondition states its result |
-| `ssa` | | `check` accepts the hand-lowered functions and rejects one draft per `Violation` |
 | `layout`, `convention` | | Fields do not overlap, niches encode every variant, and the postconditions prove |
 | `registers` | | `check` proves `is_valid`, and `spill_everything` always passes it |
 | `object`, `linker`, `schedule` | | A change patches only its fragments and their referrers, with a cost bound that states so |
 | `image` | `linker` | The host loads and runs an image in each format |
-| `foreign`, `runtime` | | Every libc function and binding has an entry, and the runtime library builds |
+| `foreign` | | Every libc function and binding has an entry, and the layouts match the C headers |
+| `runtime` | `foreign` | Every routine passes `ssa.check` and runs in the interpreter |
 | `store` | | The SQLite implementation and `MemoryArtifacts` pass the same tests |
 | `regions` | | Partitions are disjoint, and every access has a region |
 | `rules` | `meaning` | Every rewrite has a theorem over `meaning` |
@@ -136,15 +187,13 @@ lists the packages whose implementation its tests call.
 | `build` | all of the above | `integration-tests/codegen/` passes through the driver |
 | `wasm` | `ssa` | Deferred until a native target passes the integration tests |
 
-`ssa.check` and `meaning` come first, because most tests call them.
+`scalar`, `symbol`, `meaning`, `ssa`, `interpreter`, and `examples` are
+implemented.
 
 ## Open decisions
 
-- **Runtime.** The scheduler is already Strat code. The rest, such as signal
-  handlers and context switches, is C, and several bindings read C structures
-  and macros. The proposal is one dynamic library, compiled from C when a
-  release is built, that exports those operations as functions. A user then
-  needs no C compiler, and the linker reads no foreign object file.
+- **Dominance queries.** `Dominators.dominates` walks the dominator tree, so
+  a query costs its depth. A large function may need a constant-time query.
 - **Element disjointness.** All elements of a buffer share one region. The
   proof that two indices differ is not yet represented.
 - **Vectors.** SSA has no vector type.

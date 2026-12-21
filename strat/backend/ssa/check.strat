@@ -1,0 +1,296 @@
+use backend.meaning
+use backend.scalar
+
+fn check_claim(
+  values: List[Value],
+  placement: Placement,
+  value: ValueId,
+  claim: Claim,
+  user: Point,
+) -> Result[Unit, Violation] {
+  let type = match type_of(values, value)? {
+    Scalar(type) => type
+    Contents(_) => return Err(Violation.WrongType(value))
+  }
+  let is_expected = match claim, type {
+    Within(_), Integer(_) => true
+    Dereferenceable(_), Pointer => true
+    ConvertsTo(..), Float32 | Float64 => true
+    DivisorOf(dividend, width, ..), Integer(actual) => {
+      placement.require_operand(values, dividend, type, user)?
+      width == actual
+    }
+    _, _ => false
+  }
+  if is_expected { Ok(Unit) } else { Err(Violation.WrongType(value)) }
+}
+
+fn check_step(
+  values: List[Value],
+  placement: Placement,
+  contents: mut Contents,
+  step: Step,
+  user: Point,
+) -> Result[Unit, Violation]
+  ensures contents.current.length() == old(contents.current.length())
+{
+  let pointer = scalar.Scalar.Pointer
+  match step {
+    Refine(output, value, claim) => {
+      placement.require_available(value, user)?
+      check_claim(values, placement, value, claim, user)?
+      if type_of(values, output)? != type_of(values, value)? {
+        return Err(Violation.WrongType(output))
+      }
+    }
+    Load(output, address, contents: loaded) => {
+      placement.require_operand(values, address, pointer, user)?
+      let _ = contents.require_current(values, loaded)?
+      if type_of(values, output)? is Contents(_) {
+        return Err(Violation.WrongType(output))
+      }
+    }
+    Store(address, value, contents: write) => {
+      placement.require_operand(values, address, pointer, user)?
+      placement.require_available(value, user)?
+      if type_of(values, value)? is Contents(_) {
+        return Err(Violation.WrongType(value))
+      }
+      mut contents.replace(values, write)?
+    }
+    Copy(target, source, bytes, contents: write, source_contents) => {
+      placement.require_operand(values, target, pointer, user)?
+      placement.require_operand(values, source, pointer, user)?
+      placement.require_operand(values, bytes, meaning.word, user)?
+      let _ = contents.require_current(values, source_contents)?
+      mut contents.replace(values, write)?
+    }
+    Allocate(address, bytes, contents: fresh, ..) => {
+      require_type(values, address, pointer)?
+      placement.require_operand(values, bytes, meaning.word, user)?
+      mut contents.define(values, fresh)?
+    }
+    Free(address, contents: freed) => {
+      placement.require_operand(values, address, pointer, user)?
+      for value in freed
+        invariant contents.current.length() == old(contents.current.length())
+      {
+        mut contents.consume(values, value)?
+      }
+    }
+    Adopt(output, contents: adopted) => {
+      mut contents.consume(values, adopted)?
+      mut contents.define(values, output)?
+    }
+    Absent(contents: absent) => mut contents.define(values, absent)?
+    Discard(contents: discarded) => mut contents.consume(values, discarded)?
+    AtomicLoad(output, address, contents: write) => {
+      require_type(values, output, meaning.word)?
+      placement.require_operand(values, address, pointer, user)?
+      mut contents.replace(values, write)?
+    }
+    AtomicUpdate(output, address, value, contents: write, ..) => {
+      require_type(values, output, meaning.word)?
+      placement.require_operand(values, address, pointer, user)?
+      placement.require_operand(values, value, meaning.word, user)?
+      mut contents.replace(values, write)?
+    }
+    AtomicCompareExchange(output, address, expected, desired, contents: write) => {
+      require_type(values, output, meaning.word)?
+      placement.require_operand(values, address, pointer, user)?
+      placement.require_operand(values, expected, meaning.word, user)?
+      placement.require_operand(values, desired, meaning.word, user)?
+      mut contents.replace(values, write)?
+    }
+    Call(callee, arguments, results, effects) => {
+      if callee is Indirect(address) {
+        placement.require_operand(values, address, pointer, user)?
+      }
+      for argument in arguments {
+        placement.require_available(argument, user)?
+        if type_of(values, argument)? is Contents(_) {
+          return Err(Violation.WrongType(argument))
+        }
+      }
+      for result in results {
+        if type_of(values, result)? is Contents(_) {
+          return Err(Violation.WrongType(result))
+        }
+      }
+      for read in effects.reads {
+        let _ = contents.require_current(values, read)?
+      }
+      for write in effects.writes
+        invariant contents.current.length() == old(contents.current.length())
+      {
+        mut contents.replace(values, write)?
+      }
+      for consumed in effects.consumes
+        invariant contents.current.length() == old(contents.current.length())
+      {
+        mut contents.consume(values, consumed)?
+      }
+      for created in effects.creates
+        invariant contents.current.length() == old(contents.current.length())
+      {
+        mut contents.define(values, created)?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_outgoing_contents(
+  draft: Draft,
+  initial: Contents,
+  contents: Contents,
+  listed: List[ValueId],
+  is_visible: fn(RegionRoot) -> Bool,
+) -> Result[Unit, Violation] {
+  for value in listed {
+    let _ = contents.require_current(draft.values, value)?
+  }
+  for index, region in draft.regions.enumerate() {
+    if is_visible(region.root)
+      && contents.current.get(index) is Some(Some(current))
+      && initial.current.get(index) != Some(Some(current))
+      && !listed.contains(current)
+    {
+      return Err(Violation.UnreturnedContents(region: RegionId(index), block: contents.user))
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_terminator(
+  draft: Draft,
+  placement: Placement,
+  initial: Contents,
+  contents: Contents,
+  terminator: Terminator,
+  user: Point,
+) -> Result[Unit, Violation] {
+  match terminator {
+    Jump(_) => {}
+    Branch(condition, ..) => placement.require_operand(draft.values, condition, meaning.truth, user)?
+    Switch(value, ..) => {
+      placement.require_available(value, user)?
+      if !(type_of(draft.values, value)? is Scalar(Integer(_))) {
+        return Err(Violation.WrongType(value))
+      }
+    }
+    Return(values, contents: listed) => {
+      if values.length() != draft.signature.results.length() {
+        return Err(Violation.WrongArity(block: user.block))
+      }
+      for value, type in values.zip(draft.signature.results) {
+        placement.require_operand(draft.values, value, type, user)?
+      }
+      check_outgoing_contents(draft, initial, contents, listed, is_visible: fn(root) {
+        root is External | StaticData | ParameterMemory(_) | ResultMemory(_)
+      })?
+    }
+    Unreachable(contents: listed) =>
+      check_outgoing_contents(draft, initial, contents, listed, is_visible: fn(root) { root is External })?
+  }
+  Ok(Unit)
+}
+
+fn check_edge(
+  draft: Draft,
+  placement: Placement,
+  leaving: Contents,
+  entering: Contents,
+  edge: Edge,
+  user: Point,
+) -> Result[Unit, Violation] {
+  let Some(target) = draft.blocks.get(edge.target.index) else {
+    return Err(Violation.UnknownTarget(source: user.block))
+  }
+  if target.parameters.length() != edge.arguments.length() {
+    return Err(Violation.WrongArity(edge.target))
+  }
+  var passed: Set[RegionId] = []
+  for parameter, argument in target.parameters.zip(edge.arguments) {
+    if type_of(draft.values, parameter)? != type_of(draft.values, argument)? {
+      return Err(Violation.WrongType(argument))
+    }
+    match type_of(draft.values, argument)? {
+      Scalar(_) => placement.require_available(argument, user)?
+      Contents(region) => {
+        let _ = leaving.require_current(draft.values, argument)?
+        mut passed.insert(region)
+      }
+    }
+  }
+  for index in 0..draft.regions.length() {
+    let region = RegionId(index)
+    if !passed.contains(region) && leaving.current.get(index) != entering.current.get(index) {
+      return Err(Violation.DisagreeingContents(region, source: user.block, target: edge.target))
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_entry(draft: Draft) -> Result[Unit, Violation] {
+  let Some(entry) = draft.blocks.first() else {
+    return Err(Violation.NoEntryBlock)
+  }
+  var types: List[scalar.Scalar] = []
+  for parameter in entry.parameters {
+    if type_of(draft.values, parameter)? is Scalar(type) {
+      mut types.push(type)
+    }
+  }
+  if types == draft.signature.parameters { Ok(Unit) } else { Err(Violation.WrongArity(block: BlockId(0))) }
+}
+
+fn check_blocks(draft: Draft, placement: Placement) -> Result[Unit, Violation]
+  requires placement.dominators.block_count() == draft.blocks.length()
+{
+  var entries: List[Contents] = []
+  var exits: List[Contents] = []
+  for index, block in draft.blocks.enumerate()
+    invariant entries.length() == visited.length() && exits.length() == visited.length()
+  {
+    let identifier = BlockId(index)
+    let inherited: List[Option[ValueId]] = if index == 0 {
+      List.filled(None, count: draft.regions.length())
+    } else {
+      exits[placement.dominators.immediate_dominator(identifier).index].current.copy()
+    }
+    var contents = Contents(current: own inherited, user: identifier)
+    mut contents.enter(draft.values, block.parameters)?
+    mut entries.push(contents.copy())
+    for step_index, located in block.steps.enumerate() {
+      check_step(
+        draft.values,
+        placement,
+        mut contents,
+        located.step,
+        user: Point(block: identifier, position: step_index),
+      )?
+    }
+    check_terminator(
+      draft,
+      placement,
+      entries[0],
+      contents,
+      block.terminator,
+      user: Point(block: identifier, position: block.steps.length()),
+    )?
+    mut exits.push(own contents)
+  }
+  for index, block in draft.blocks.enumerate()
+    invariant entries.length() == draft.blocks.length() && exits.length() == draft.blocks.length()
+  {
+    let user = Point(block: BlockId(index), position: block.steps.length())
+    for edge in block.terminator.edges() {
+      let Some(entering) = entries.get(edge.target.index) else {
+        return Err(Violation.UnknownTarget(source: BlockId(index)))
+      }
+      check_edge(draft, placement, exits[index], entering, edge, user)?
+    }
+  }
+  Ok(Unit)
+}

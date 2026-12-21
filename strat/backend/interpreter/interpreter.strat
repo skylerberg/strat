@@ -34,6 +34,10 @@ public fn Memory.read(self, address: UInt64) -> Option[UInt64] {
   self.words.get(address).copy()
 }
 
+fn read_word(memory: Memory, address: UInt64) -> Result[UInt64, Fault] {
+  memory.read(address).ok_or(Fault.UnwrittenAddress(address))
+}
+
 type Frame(words: Map[ssa.ValueId, UInt64], current: Map[ssa.RegionId, ssa.ValueId])
 
 fn Frame.word(self, value: ssa.ValueId) -> Result[UInt64, Fault] {
@@ -99,39 +103,45 @@ fn Frame.consume_contents(mut self, function: ssa.Draft, contents: List[ssa.Valu
   Ok(Unit)
 }
 
-fn evaluate(frame: Frame, slots: List[UInt64], operation: ssa.Operation, type: scalar.Scalar) -> Result[UInt64, Fault]
+fn is_accepted(operator: meaning.Binary, left: UInt64, right: UInt64) -> Bool
+  ensures result ==> meaning.accepts_operands(operator, left, right)
+{
+  match operator {
+    OnIntegers(operator: Divide(signedness) | Remainder(signedness), width) =>
+      meaning.is_divisor(signedness, width, left, right)
+    _ => true
+  }
+}
+
+fn evaluate(frame: Frame, slots: List[UInt64], operation: ssa.Operation) -> Result[UInt64, Fault]
   uses Panic
 {
-  let width = if type is Integer(width) { width } else { scalar.Width.Bits64 }
   match operation {
-    Constant(bits) => Ok(bits)
+    Constant(bits, ..) => Ok(bits)
     SlotAddress(slot) => Ok(slots[slot.index])
     SymbolAddress(..) => Panic.crash("the interpreter has no static data")
-    Unary(operator, value) => Ok(meaning.evaluate_unary(operator, type, frame.word(value)?))
+    Unary(operator, value) => Ok(meaning.evaluate_unary(operator, frame.word(value)?))
     Binary(operator, left, right) => {
-      let divisor = frame.word(right)?
-      let is_accepted = match operator {
-        Divide(_) | Remainder(_) => divisor != 0
-        ShiftLeft | ShiftRight(_) | RotateLeft => divisor < 8 * width.bytes()
-        _ => true
+      let first = frame.word(left)?
+      let second = frame.word(right)?
+      if is_accepted(operator, first, second) {
+        Ok(meaning.evaluate_binary(operator, first, second))
+      } else {
+        Err(Fault.FalseClaim(right))
       }
-      if !is_accepted {
-        return Err(Fault.FalseClaim(right))
+    }
+    FusedMultiplyAdd(precision, first, second, addend) =>
+      Ok(meaning.evaluate_fused_multiply_add(precision, frame.word(first)?, frame.word(second)?, frame.word(addend)?))
+    Compare(comparison, left, right) =>
+      Ok(if meaning.evaluate_comparison(comparison, frame.word(left)?, frame.word(right)?) { 1 } else { 0 })
+    Convert(conversion, value) => {
+      let source = frame.word(value)?
+      if conversion is FloatToInteger(signedness, source: precision, target) {
+        return meaning.convert_to_integer(signedness, precision, target, source).ok_or(Fault.FalseClaim(value))
       }
-      Ok(meaning.evaluate_binary(operator, width, frame.word(left)?, divisor))
+      Ok(meaning.evaluate_conversion(conversion, source))
     }
-    FusedMultiplyAdd(..) => Panic.crash("the interpreter has no fused multiply-add")
-    Compare(comparison, left, right) => {
-      let holds = meaning.evaluate_comparison(
-        comparison,
-        scalar.Scalar.Integer(scalar.Width.Bits64),
-        frame.word(left)?,
-        frame.word(right)?,
-      )
-      Ok(if holds { 1 } else { 0 })
-    }
-    Convert(conversion, value) => Ok(meaning.evaluate_conversion(conversion, type, type, frame.word(value)?))
-    Select(condition, yes, no) => if frame.word(condition)? != 0 { frame.word(yes) } else { frame.word(no) }
+    Select(condition, yes, no, ..) => if frame.word(condition)? != 0 { frame.word(yes) } else { frame.word(no) }
     ElementAddress(base, index, stride, offset) => {
       let scaled = frame.word(index)?.wrapping_multiply(stride)
       Ok(frame.word(base)?.wrapping_add(scaled).wrapping_add(offset.to_unsigned_bits()))
@@ -144,17 +154,27 @@ fn compute_available(frame: mut Frame, function: ssa.Draft, slots: List[UInt64])
 {
   for index, value in function.values.enumerate() {
     let identifier = ssa.ValueId(index)
-    if value is Computed(type, operation) && evaluate(frame, slots, operation, type) is Ok(word) {
+    if value is Computed(operation) && evaluate(frame, slots, operation) is Ok(word) {
       mut frame.words.insert(identifier, word)
     }
   }
 }
 
-fn holds(claim: ssa.Claim, word: UInt64) -> Bool {
+fn holds(frame: Frame, claim: ssa.Claim, type: ssa.ValueType, bits: UInt64) -> Result[Bool, Fault] {
   match claim {
-    Within(Unsigned(low, high)) => low <= word && word <= high
-    Within(Signed(low, high)) => low <= word.to_signed_bits() && word.to_signed_bits() <= high
-    Dereferenceable(_) => word != 0
+    Within(Unsigned(low, high)) => Ok(low <= bits && bits <= high)
+    Within(Signed(low, high)) => {
+      let width = if type is Scalar(Integer(width)) { width } else { scalar.Width.Bits64 }
+      let value = meaning.to_signed(width, bits)
+      Ok(low <= value && value <= high)
+    }
+    Dereferenceable(_) => Ok(bits != 0)
+    DivisorOf(dividend, signedness, width) =>
+      Ok(meaning.is_divisor(signedness, width, left: frame.word(dividend)?, right: bits))
+    ConvertsTo(signedness, width) => {
+      let precision = if type is Scalar(Float32) { meaning.Precision.Single } else { meaning.Precision.Double }
+      Ok(meaning.convert_to_integer(signedness, precision, width, bits) is Some(_))
+    }
   }
 }
 
@@ -212,7 +232,11 @@ public fn run(
       match located.step {
         Refine(output, value, claim) => {
           let word = frame.word(value)?
-          if !holds(claim, word) {
+          let type = match function.values[output.index] {
+            Output(type) => type
+            _ => return Err(Fault.UndefinedValue(output))
+          }
+          if !holds(frame, claim, type, word)? {
             return Err(Fault.FalseClaim(value))
           }
           mut frame.words.insert(output, word)
@@ -249,6 +273,33 @@ public fn run(
         Adopt(output, contents) => {
           mut frame.consume_contents(function, [contents])?
           mut frame.define_contents(function, output)?
+        }
+        Absent(contents) => mut frame.define_contents(function, contents)?
+        Discard(contents) => mut frame.consume_contents(function, [contents])?
+        AtomicLoad(output, address, contents) => {
+          mut frame.replace_contents(function, contents)?
+          mut frame.words.insert(output, read_word(memory, frame.word(address)?)?)
+        }
+        AtomicUpdate(output, operator, address, value, contents) => {
+          mut frame.replace_contents(function, contents)?
+          let location = frame.word(address)?
+          let previous = read_word(memory, location)?
+          let operand = frame.word(value)?
+          mut memory.write(location, word: match operator {
+            Exchange => operand
+            Add => previous.wrapping_add(operand)
+            Or => previous | operand
+          })
+          mut frame.words.insert(output, previous)
+        }
+        AtomicCompareExchange(output, address, expected, desired, contents) => {
+          mut frame.replace_contents(function, contents)?
+          let location = frame.word(address)?
+          let previous = read_word(memory, location)?
+          if previous == frame.word(expected)? {
+            mut memory.write(location, word: frame.word(desired)?)
+          }
+          mut frame.words.insert(output, previous)
         }
         Call(callee, arguments: passed, results, effects) => {
           for contents in effects.reads {
