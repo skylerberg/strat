@@ -50,6 +50,11 @@ of type `Contents(region)`, so memory needs no separate analysis.
 | `AtomicLoad`, `AtomicUpdate`, `AtomicCompareExchange` | Consumes the contents and defines the next, with sequential consistency |
 | `Call` | Reads, writes, consumes, and creates contents, listed separately |
 
+- **A region is a list of places.** A place is a root, a path from it, and an
+  extent. `Exact` covers only the bytes at the path, and `Reachable` also covers
+  the memory behind the pointers in them. A region lists every place that was
+  merged into it, so a footprint derived from it omits none. A footprint also
+  consists of places.
 - **Regions come from ownership.** `regions.partition` receives the access
   paths of a function. A path steps through fields, owned pointees, and
   elements, so memory reached through one `mut` parameter is disjoint from
@@ -110,9 +115,18 @@ places each pure operation at its uses.
   `dataful`, where `k` counts the variants other than `dataful` that are
   declared before it. Any other stored value means `dataful`.
 - **`Payload.Boxed`** gives the offset of the pointer to the box.
-- **`object.Field.Relative32`** holds `target + addend - address`, where
-  `address` is the address of the field itself. A generator accounts for the
-  distance to the next instruction in the addend.
+- **`object.Field`** states how the linker writes a reference. An imported
+  target resolves to the address of its pointer slot, except in
+  `Arm64Branch26`, which reaches a stub.
+
+  | Field | Value |
+  |---|---|
+  | `Relative32` | `target + addend - address`, where `address` is the field's own. A generator accounts for the distance to the next instruction in the addend. An addend of -4 on code is a call, which can go through a call slot. |
+  | `Arm64Branch26` | `(target + addend - address) / 4` in bits 0 to 25 |
+  | `Arm64PageHigh21` | The distance in 4 KiB pages from the instruction to `target + addend` |
+  | `Arm64PageLow12(scale)` | `(target + addend) mod 4096`, shifted right by `scale`, in bits 10 to 21 |
+  | `Absolute64` | `target + addend`, at an address that is a multiple of 8 |
+
 - **Every part of a value that travels in registers is written.** A variant
   without a payload has zeros in the parts that it does not use, so SSA has no
   undefined value. This applies wherever a sum is constructed: in `lowering`,
