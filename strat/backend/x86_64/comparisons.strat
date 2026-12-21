@@ -1,0 +1,191 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.x86_64.encoding
+
+type SelectedCheck(check: Check, test: FlagTest, operands: List[registers.Operand])
+
+fn condition_of(comparison: meaning.IntegerComparison) -> encoding.Condition {
+  match comparison {
+    Equal => encoding.Condition.Equal
+    NotEqual => encoding.Condition.NotEqual
+    Less(Unsigned) => encoding.Condition.Below
+    Less(Signed) => encoding.Condition.Less
+    LessOrEqual(Unsigned) => encoding.Condition.BelowOrEqual
+    LessOrEqual(Signed) => encoding.Condition.LessOrEqual
+  }
+}
+
+fn mirrored_condition_of(comparison: meaning.IntegerComparison) -> encoding.Condition {
+  match comparison {
+    Equal => encoding.Condition.Equal
+    NotEqual => encoding.Condition.NotEqual
+    Less(Unsigned) => encoding.Condition.Above
+    Less(Signed) => encoding.Condition.Greater
+    LessOrEqual(Unsigned) => encoding.Condition.AboveOrEqual
+    LessOrEqual(Signed) => encoding.Condition.GreaterOrEqual
+  }
+}
+
+fn check_against_immediate(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  immediate: Int32,
+  condition: encoding.Condition,
+) -> Option[SelectedCheck] {
+  let operand = use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
+  let check = match operand.source {
+    Loaded(address) => Check.LoadedInteger(width, address: address.copy(), value: immediate)
+    Located | Immediate(_) => Check.Integers(width, source: Source.Immediate(immediate))
+  }
+  Some(SelectedCheck(check: check.copy(), test: FlagTest.When(condition), operands: operand.operands.copy()))
+}
+
+fn check_integers(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[SelectedCheck] {
+  if definitions.constant(right) is Some(bits) && fits_immediate(width, bits) is Some(immediate) {
+    let condition = condition_of(comparison)
+    return check_against_immediate(definitions, mut uses, mut selected, width, value: left, immediate, condition)
+  }
+  if definitions.constant(left) is Some(bits) && fits_immediate(width, bits) is Some(immediate) {
+    let condition = mirrored_condition_of(comparison)
+    return check_against_immediate(definitions, mut uses, mut selected, width, value: right, immediate, condition)
+  }
+  let first = use_value(definitions, mut uses, mut selected, left)?
+  let second = use_anywhere(definitions, mut uses, mut selected, right, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
+  Some(
+    SelectedCheck(
+      check: Check.Integers(width, source: second.source.copy()),
+      test: FlagTest.When(condition_of(comparison)),
+      operands: join_operands([reads(first)], second.operands, []),
+    ),
+  )
+}
+
+fn check_floats(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  precision: meaning.Precision,
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+  test: FlagTest,
+) -> Option[SelectedCheck] {
+  let first_register = use_value(definitions, mut uses, mut selected, first)?
+  let second_operand = use_anywhere(definitions, mut uses, mut selected, second, is_foldable: fn(bytes) {
+    bytes >= precision.width().bytes()
+  })?
+  Some(
+    SelectedCheck(
+      check: Check.Floats(precision, source: second_operand.source.copy()),
+      test,
+      operands: join_operands([reads(first_register)], second_operand.operands, []),
+    ),
+  )
+}
+
+fn check_comparison(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  comparison: meaning.Comparison,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[SelectedCheck] {
+  match comparison {
+    OfIntegers(comparison: integer_comparison, width) =>
+      check_integers(definitions, mut uses, mut selected, integer_comparison, width, left, right)
+    OfPointers(is_equal) => {
+      let integer_comparison = if is_equal {
+        meaning.IntegerComparison.Equal
+      } else {
+        meaning.IntegerComparison.NotEqual
+      }
+      check_integers(definitions, mut uses, mut selected, integer_comparison, scalar.Width.Bits64, left, right)
+    }
+    OfFloats(comparison: Equal, precision) => check_floats(
+      definitions,
+      mut uses,
+      mut selected,
+      precision,
+      first: left,
+      second: right,
+      FlagTest.WhenOrderedEqual,
+    )
+    OfFloats(comparison: Less, precision) => check_floats(
+      definitions,
+      mut uses,
+      mut selected,
+      precision,
+      first: right,
+      second: left,
+      FlagTest.When(encoding.Condition.Above),
+    )
+    OfFloats(comparison: LessOrEqual, precision) => check_floats(
+      definitions,
+      mut uses,
+      mut selected,
+      precision,
+      first: right,
+      second: left,
+      FlagTest.When(encoding.Condition.AboveOrEqual),
+    )
+  }
+}
+
+fn check_condition(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  condition: ssa.ValueId,
+) -> Option[SelectedCheck] {
+  if definitions.operation(condition) is Some(Compare(comparison, left, right)) {
+    return check_comparison(definitions, mut uses, mut selected, comparison, left, right)
+  }
+  check_against_immediate(
+    definitions,
+    mut uses,
+    mut selected,
+    scalar.Width.Bits8,
+    value: condition,
+    immediate: 0,
+    encoding.Condition.NotEqual,
+  )
+}
+
+fn select_choice(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  type: scalar.Scalar,
+  condition: ssa.ValueId,
+  yes: ssa.ValueId,
+  no: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let accepted = use_value(definitions, mut uses, mut selected, yes)?
+  let rejected = use_value(definitions, mut uses, mut selected, no)?
+  let selected_check = check_condition(definitions, mut uses, mut selected, condition)?
+  let initial = if selected_check.test is WhenOrderedEqual { accepted } else { rejected }
+  let replacement = if selected_check.test is WhenOrderedEqual { rejected } else { accepted }
+  mut selected.add(
+    Instruction.MoveIf(check: selected_check.check.copy(), test: selected_check.test, class: class_of(type)),
+    join_operands([reads(initial), reads(replacement)], selected_check.operands, [replaces(output, operand: 0)]),
+  )
+  Some(Unit)
+}

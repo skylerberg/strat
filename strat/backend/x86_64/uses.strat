@@ -1,0 +1,245 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use backend.x86_64.encoding
+
+type Position =
+  | BeforeStep(index: UInt64)
+  | AtTerminator
+
+type Point(block: ssa.BlockId, position: Position)
+
+type PendingLoad(
+  block: ssa.BlockId,
+  last_position: Position,
+  type: scalar.Scalar,
+  address: Address,
+  operands: List[registers.Operand],
+)
+
+type Uses(
+  classes: List[registers.RegisterClass],
+  assigned: Map[ssa.ValueId, registers.VirtualRegister],
+  points: Map[ssa.ValueId, Point],
+  loads: Map[ssa.ValueId, PendingLoad],
+  outgoing_bytes: UInt64,
+)
+
+type SelectedSteps(point: Point, origins: List[ssa.Origin], steps: List[MachineStep])
+
+type Operands(source: Source, operands: List[registers.Operand])
+
+fn Uses.empty() -> Uses {
+  Uses(classes: [], assigned: [:], points: [:], loads: [:], outgoing_bytes: 0)
+}
+
+fn Uses.fresh(mut self, class: registers.RegisterClass) -> registers.VirtualRegister {
+  let index = self.classes.length()
+  mut self.classes.push(class)
+  registers.VirtualRegister(index)
+}
+
+fn Uses.register_of(mut self, definitions: Definitions, value: ssa.ValueId) -> Option[registers.VirtualRegister] {
+  let root = definitions.root(value)
+  if self.assigned.get(root) is Some(register) {
+    return Some(register)
+  }
+  let register = mut self.fresh(class_of(definitions.type(root)?))
+  mut self.assigned.insert(root, register)
+  Some(register)
+}
+
+fn find_common_dominator(dominators: ssa.Dominators, first: UInt64, second: UInt64) -> UInt64
+  requires first < dominators.block_count() && second < dominators.block_count()
+  ensures result <= first && result <= second
+  decreases first + second
+{
+  if first == second {
+    first
+  } else if first < second {
+    find_common_dominator(dominators, first, second: dominators.immediate_dominator(ssa.BlockId(second)).index)
+  } else {
+    find_common_dominator(dominators, first: dominators.immediate_dominator(ssa.BlockId(first)).index, second)
+  }
+}
+
+fn join_points(dominators: ssa.Dominators, first: Point, second: Point) -> Option[Point] {
+  if first.block == second.block {
+    return Some(if first.position <= second.position { first } else { second })
+  }
+  let count = dominators.block_count()
+  if first.block.index >= count || second.block.index >= count {
+    return None
+  }
+  let block = ssa.BlockId(find_common_dominator(dominators, first.block.index, second.block.index))
+  let position = if block == first.block {
+    first.position
+  } else if block == second.block {
+    second.position
+  } else {
+    Position.AtTerminator
+  }
+  Some(Point(block, position))
+}
+
+fn Uses.demand(
+  mut self,
+  definitions: Definitions,
+  value: ssa.ValueId,
+  point: Point,
+) -> Option[registers.VirtualRegister] {
+  let root = definitions.root(value)
+  let joined = match self.points.get(root) {
+    Some(earlier) => join_points(definitions.dominators, earlier, point)?
+    None => point
+  }
+  mut self.points.insert(root, joined)
+  mut self.register_of(definitions, root)
+}
+
+fn SelectedSteps.start(point: Point, origins: List[ssa.Origin]) -> SelectedSteps {
+  SelectedSteps(point, origins: origins.copy(), steps: [])
+}
+
+fn SelectedSteps.add_clobbering(
+  mut self,
+  instruction: own Instruction,
+  operands: List[registers.Operand],
+  clobbers: List[registers.PhysicalRegister],
+) {
+  mut self.steps.push(
+    MachineStep(own instruction, operands: operands.copy(), clobbers: clobbers.copy(), origins: self.origins.copy()),
+  )
+}
+
+fn SelectedSteps.add(mut self, instruction: own Instruction, operands: List[registers.Operand]) {
+  mut self.add_clobbering(own instruction, operands, clobbers: [])
+}
+
+fn reads(register: registers.VirtualRegister) -> registers.Operand {
+  registers.Operand(register, role: registers.Role.Input, constraint: registers.Constraint.AnyRegister)
+}
+
+fn reads_anywhere(register: registers.VirtualRegister) -> registers.Operand {
+  registers.Operand(register, role: registers.Role.Input, constraint: registers.Constraint.AnyLocation)
+}
+
+fn reads_from(register: registers.VirtualRegister, physical: registers.PhysicalRegister) -> registers.Operand {
+  registers.Operand(register, role: registers.Role.Input, constraint: registers.Constraint.Fixed(physical))
+}
+
+fn writes(register: registers.VirtualRegister) -> registers.Operand {
+  registers.Operand(register, role: registers.Role.Output, constraint: registers.Constraint.AnyRegister)
+}
+
+fn writes_to(register: registers.VirtualRegister, physical: registers.PhysicalRegister) -> registers.Operand {
+  registers.Operand(register, role: registers.Role.Output, constraint: registers.Constraint.Fixed(physical))
+}
+
+fn writes_early(register: registers.VirtualRegister, constraint: registers.Constraint) -> registers.Operand {
+  registers.Operand(register, role: registers.Role.EarlyOutput, constraint)
+}
+
+fn replaces(register: registers.VirtualRegister, operand: UInt64) -> registers.Operand {
+  registers.Operand(register, role: registers.Role.Output, constraint: registers.Constraint.SameAsInput(operand))
+}
+
+fn join_operands(
+  first: own List[registers.Operand],
+  second: List[registers.Operand],
+  third: List[registers.Operand],
+) -> List[registers.Operand] {
+  var joined = own first
+  mut joined.append_items(second)
+  mut joined.append_items(third)
+  own joined
+}
+
+fn plain_address(base: own AddressBase) -> Address {
+  Address(own base, scale: None, displacement: 0)
+}
+
+fn rematerialize(operation: ssa.Operation) -> Option[Instruction] {
+  match operation {
+    Constant(type: Integer(_) | Pointer, bits) => Some(Instruction.LoadInteger(bits))
+    Constant(type: Float32, bits: 0) =>
+      Some(Instruction.LoadFloatConstant(precision: meaning.Precision.Single, bits: 0))
+    Constant(type: Float64, bits: 0) =>
+      Some(Instruction.LoadFloatConstant(precision: meaning.Precision.Double, bits: 0))
+    SlotAddress(slot) => Some(Instruction.LoadAddress(plain_address(AddressBase.SlotBase(slot.index))))
+    SymbolAddress(referent: Defined(symbol), offset) => {
+      let displacement = Int32.try_from_integer(offset).ok()?
+      let base = AddressBase.SymbolBase(symbol)
+      Some(Instruction.LoadAddress(Address(own base, scale: None, displacement)))
+    }
+    SymbolAddress(referent: Imported(symbol), offset: 0) => Some(Instruction.LoadImport(symbol.copy()))
+    _ => None
+  }
+}
+
+fn use_value(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  value: ssa.ValueId,
+) -> Option[registers.VirtualRegister] {
+  let operation = definitions.operation(value)
+  if operation is Some(operation) && rematerialize(operation) is Some(instruction) {
+    let register = mut uses.fresh(class_of(operation.result()))
+    mut selected.add(instruction.copy(), [writes(register)])
+    return Some(register)
+  }
+  mut uses.demand(definitions, value, selected.point)
+}
+
+fn load_width(type: scalar.Scalar) -> UInt64 {
+  type.bytes(scalar.PointerWidth.Bits64)
+}
+
+fn Uses.fold_load(
+  self,
+  definitions: Definitions,
+  value: ssa.ValueId,
+  point: Point,
+  is_foldable: fn(UInt64) -> Bool,
+) -> Option[Operands] {
+  let root = definitions.root(value)
+  if !(definitions.usage(root) is Once) {
+    return None
+  }
+  let load = self.loads.get(root)?.copy()
+  if load.block != point.block || load.last_position < point.position || !is_foldable(load_width(load.type)) {
+    return None
+  }
+  Some(Operands(source: Source.Loaded(load.address.copy()), operands: load.operands.copy()))
+}
+
+fn use_anywhere(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  value: ssa.ValueId,
+  is_foldable: fn(UInt64) -> Bool,
+) -> Option[Operands] {
+  if uses.fold_load(definitions, value, selected.point, is_foldable) is Some(folded) {
+    return Some(folded.copy())
+  }
+  let register = use_value(definitions, mut uses, mut selected, value)?
+  Some(Operands(source: Source.Located, operands: [reads_anywhere(register)]))
+}
+
+fn use_immediate(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  is_foldable: fn(UInt64) -> Bool,
+) -> Option[Operands] {
+  if definitions.constant(value) is Some(bits) && fits_immediate(width, bits) is Some(immediate) {
+    return Some(Operands(source: Source.Immediate(immediate), operands: []))
+  }
+  use_anywhere(definitions, mut uses, mut selected, value, is_foldable)
+}

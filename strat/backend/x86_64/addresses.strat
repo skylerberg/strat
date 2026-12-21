@@ -1,0 +1,233 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use backend.x86_64.encoding
+
+type PlannedBase =
+  | Value(value: ssa.ValueId)
+  | Slot(slot: UInt64)
+  | Symbol(symbol: symbol.Symbol)
+
+type PlannedIndex(value: ssa.ValueId, scale: encoding.Scale)
+
+type AddressPlan(base: PlannedBase, index: Option[PlannedIndex], displacement: Int32)
+
+type AddressOperands(address: Address, operands: List[registers.Operand])
+
+fn scale_of(stride: UInt64) -> Option[encoding.Scale] {
+  match stride {
+    1 => Some(encoding.Scale.One)
+    2 => Some(encoding.Scale.Two)
+    4 => Some(encoding.Scale.Four)
+    8 => Some(encoding.Scale.Eight)
+    _ => None
+  }
+}
+
+fn offset_by(displacement: Int32, bits: UInt64) -> Option[Int32] {
+  let total = Int64.from_integer(displacement).to_unsigned_bits().wrapping_add(bits)
+  Int32.try_from_integer(total.to_signed_bits()).ok()
+}
+
+type ConstantSum(value: ssa.ValueId, addend: UInt64)
+
+fn split_constant(definitions: Definitions, value: ssa.ValueId) -> ConstantSum {
+  match definitions.operation(value) {
+    Some(Binary(operator: OnIntegers(operator: Add, width: Bits64), left, right)) if definitions.constant(
+      right,
+    ) is Some(addend) => ConstantSum(value: left, addend)
+    _ => ConstantSum(value, addend: 0)
+  }
+}
+
+fn plan_address(
+  definitions: Definitions,
+  address: ssa.ValueId,
+  index: Option[PlannedIndex],
+  displacement: Int32,
+) -> AddressPlan
+  decreases address.index
+{
+  let leaf = AddressPlan(base: PlannedBase.Value(address), index, displacement)
+  match definitions.values.get(address.index) {
+    Some(Computed(ElementAddress(base, index: element, stride, offset))) => {
+      let next = definitions.root(base)
+      if next.index >= address.index {
+        return leaf.copy()
+      }
+      let Some(moved) = offset_by(displacement, offset.to_unsigned_bits()) else {
+        return leaf.copy()
+      }
+      if definitions.constant(element) is Some(position) {
+        return match offset_by(moved, position.wrapping_multiply(stride)) {
+          Some(total) => plan_address(definitions, next, index, displacement: total)
+          None => leaf.copy()
+        }
+      }
+      if index is None && scale_of(stride) is Some(scale) {
+        let sum = split_constant(definitions, element)
+        return match offset_by(moved, sum.addend.wrapping_multiply(stride)) {
+          Some(total) =>
+            plan_address(definitions, next, Some(PlannedIndex(value: sum.value, scale)), displacement: total)
+          None => plan_address(definitions, next, Some(PlannedIndex(value: element, scale)), displacement: moved)
+        }
+      }
+      leaf.copy()
+    }
+    Some(Computed(SlotAddress(slot))) => AddressPlan(base: PlannedBase.Slot(slot.index), index, displacement)
+    Some(Computed(SymbolAddress(referent: Defined(symbol), offset))) if index is None
+      && offset_by(displacement, offset) is Some(total) =>
+      AddressPlan(base: PlannedBase.Symbol(symbol), index: None, displacement: total)
+    _ => leaf.copy()
+  }
+}
+
+fn use_plan(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  plan: AddressPlan,
+) -> Option[AddressOperands] {
+  var operands: List[registers.Operand] = []
+  let base = match plan.base {
+    Value(value) => {
+      mut operands.push(reads(use_value(definitions, mut uses, mut selected, value)?))
+      AddressBase.BaseRegister
+    }
+    Slot(slot) => AddressBase.SlotBase(slot)
+    Symbol(symbol) => AddressBase.SymbolBase(symbol)
+  }
+  let scale = match plan.index {
+    Some(index) => {
+      mut operands.push(reads(use_value(definitions, mut uses, mut selected, index.value)?))
+      Some(index.scale)
+    }
+    None => None
+  }
+  Some(AddressOperands(address: Address(base, scale, displacement: plan.displacement), own operands))
+}
+
+fn use_address(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  address: ssa.ValueId,
+) -> Option[AddressOperands] {
+  let plan = plan_address(definitions, definitions.root(address), index: None, displacement: 0)
+  use_plan(definitions, mut uses, mut selected, plan)
+}
+
+type Factors(multiplier: encoding.Scale, scale: encoding.Scale)
+
+fn factor_stride(stride: UInt64) -> Option[Factors] {
+  if stride % 3 == 0 && scale_of(stride / 3) is Some(scale) {
+    return Some(Factors(multiplier: encoding.Scale.Two, scale))
+  }
+  if stride % 5 == 0 && scale_of(stride / 5) is Some(scale) {
+    return Some(Factors(multiplier: encoding.Scale.Four, scale))
+  }
+  if stride % 9 == 0 && scale_of(stride / 9) is Some(scale) {
+    return Some(Factors(multiplier: encoding.Scale.Eight, scale))
+  }
+  None
+}
+
+fn indexed_by(scale: encoding.Scale, displacement: Int32) -> Instruction {
+  Instruction.LoadAddress(Address(base: AddressBase.BaseRegister, scale: Some(scale), displacement))
+}
+
+fn load_integer(uses: mut Uses, selected: mut SelectedSteps, bits: UInt64) -> registers.VirtualRegister {
+  let constant = mut uses.fresh(registers.RegisterClass.General)
+  mut selected.add(Instruction.LoadInteger(bits), [writes(constant)])
+  constant
+}
+
+fn multiply_by(
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  register: registers.VirtualRegister,
+  factor: UInt64,
+) -> registers.VirtualRegister {
+  let product = mut uses.fresh(registers.RegisterClass.General)
+  if fits_immediate(scalar.Width.Bits64, factor) is Some(immediate) {
+    mut selected.add(
+      Instruction.MultiplyImmediate(is_wide: true, source: Source.Located, factor: immediate),
+      [reads_anywhere(register), writes(product)],
+    )
+  } else {
+    let constant = load_integer(mut uses, mut selected, bits: factor)
+    mut selected.add(
+      Instruction.Multiply(is_wide: true, source: Source.Located),
+      [reads(constant), reads_anywhere(register), replaces(product, operand: 0)],
+    )
+  }
+  product
+}
+
+fn add_constant(
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  register: registers.VirtualRegister,
+  addend: UInt64,
+  output: registers.VirtualRegister,
+) {
+  if fits_immediate(scalar.Width.Bits64, addend) is Some(immediate) {
+    mut selected.add(Instruction.Sum(Source.Immediate(immediate)), [reads(register), writes(output)])
+  } else {
+    let constant = load_integer(mut uses, mut selected, bits: addend)
+    mut selected.add(Instruction.Sum(Source.Located), [reads(register), reads(constant), writes(output)])
+  }
+}
+
+fn select_element_address(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  address: ssa.ValueId,
+  base: ssa.ValueId,
+  index: ssa.ValueId,
+  stride: UInt64,
+  offset: Int64,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let plan = plan_address(definitions, address, index: None, displacement: 0)
+  if plan.base != PlannedBase.Value(address) {
+    let planned = use_plan(definitions, mut uses, mut selected, plan)?
+    mut selected.add(
+      Instruction.LoadAddress(planned.address.copy()),
+      join_operands(planned.operands.copy(), [writes(output)], []),
+    )
+    return Some(Unit)
+  }
+  let origin = use_value(definitions, mut uses, mut selected, base)?
+  if definitions.constant(index) is Some(position) {
+    let distance = position.wrapping_multiply(stride).wrapping_add(offset.to_unsigned_bits())
+    add_constant(mut uses, mut selected, origin, addend: distance, output)
+    return Some(Unit)
+  }
+  let element = use_value(definitions, mut uses, mut selected, index)?
+  var scale = encoding.Scale.One
+  let scaled = match factor_stride(stride) {
+    Some(factors) => {
+      let multiple = mut uses.fresh(registers.RegisterClass.General)
+      mut selected.add(
+        indexed_by(factors.multiplier, displacement: 0),
+        [reads(element), reads(element), writes(multiple)],
+      )
+      scale = factors.scale
+      multiple
+    }
+    None => multiply_by(mut uses, mut selected, element, factor: stride)
+  }
+  match Int32.try_from_integer(offset) {
+    Ok(displacement) =>
+      mut selected.add(indexed_by(scale, displacement), [reads(origin), reads(scaled), writes(output)])
+    Err(_) => {
+      let sum = mut uses.fresh(registers.RegisterClass.General)
+      mut selected.add(indexed_by(scale, displacement: 0), [reads(origin), reads(scaled), writes(sum)])
+      add_constant(mut uses, mut selected, sum, addend: offset.to_unsigned_bits(), output)
+    }
+  }
+  Some(Unit)
+}

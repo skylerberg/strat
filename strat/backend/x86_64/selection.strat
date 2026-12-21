@@ -1,0 +1,405 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+fn find_homes(draft: ssa.Draft) -> Map[ssa.ValueId, UInt64] {
+  var homes: Map[ssa.ValueId, UInt64] = [:]
+  for index, block in draft.blocks.enumerate() {
+    for parameter in block.parameters {
+      mut homes.insert(parameter, index)
+    }
+    for located in block.steps {
+      for definition in located.step.definitions() {
+        mut homes.insert(definition, index)
+      }
+    }
+  }
+  for index, value in draft.values.enumerate() {
+    if value is Computed(operation) && find_latest_home(homes, operation) is Some(home) {
+      mut homes.insert(ssa.ValueId(index), home)
+    }
+  }
+  homes
+}
+
+fn find_latest_home(homes: Map[ssa.ValueId, UInt64], operation: ssa.Operation) -> Option[UInt64] {
+  var latest: UInt64 = 0
+  for operand in operation.operands() {
+    latest = latest.max(homes.get(operand.value)?)
+  }
+  Some(latest)
+}
+
+fn find_shallowest_block(
+  dominators: ssa.Dominators,
+  loop_depths: List[UInt64],
+  latest: UInt64,
+  earliest: UInt64,
+) -> UInt64
+  requires latest < dominators.block_count() && dominators.block_count() == loop_depths.length()
+{
+  var block = latest
+  var shallowest = latest
+  while block > earliest
+    invariant block < dominators.block_count() && shallowest < dominators.block_count()
+  {
+    block = dominators.immediate_dominator(ssa.BlockId(block)).index
+    if block >= earliest && loop_depths[block] < loop_depths[shallowest] {
+      shallowest = block
+    }
+  }
+  shallowest
+}
+
+fn choose_point(definitions: Definitions, home: Option[UInt64], point: Point) -> Point {
+  let latest = point.block.index
+  let Some(earliest) = home else {
+    return point
+  }
+  if latest >= definitions.dominators.block_count()
+    || definitions.dominators.block_count() != definitions.loop_depths.length()
+  {
+    return point
+  }
+  let block = find_shallowest_block(definitions.dominators, definitions.loop_depths, latest, earliest)
+  if block == latest { point } else { Point(block: ssa.BlockId(block), position: Position.AtTerminator) }
+}
+
+fn writes_memory(step: ssa.Step) -> Bool {
+  match step {
+    Refine(..) | Load(..) | Adopt(..) | Absent(_) | Discard(_) => false
+    Store(..)
+    | Copy(..)
+    | Allocate(..)
+    | Free(..)
+    | AtomicLoad(..)
+    | AtomicUpdate(..)
+    | AtomicCompareExchange(..)
+    | Call(..) => true
+  }
+}
+
+type SelectedCode(steps: Map[Point, List[MachineStep]], values: Map[Point, List[List[MachineStep]]])
+
+fn select_loads(
+  definitions: Definitions,
+  uses: mut Uses,
+  code: mut SelectedCode,
+  index: UInt64,
+  block: ssa.Block,
+) -> Option[Unit] {
+  let identifier = ssa.BlockId(index)
+  var last_position = Position.AtTerminator
+  for offset in 0..block.steps.length() {
+    let position = block.steps.length() - 1 - offset
+    let located = block.steps[position]
+    let point = Point(block: identifier, position: Position.BeforeStep(position))
+    if located.step is Load(output, address, ..) && !(definitions.usage(output) is Unused) {
+      var selected = SelectedSteps.start(point, located.origins)
+      let source = use_address(definitions, mut uses, mut selected, address)?
+      mut uses.loads.insert(
+        output,
+        PendingLoad(
+          block: identifier,
+          last_position,
+          type: definitions.type(output)?,
+          address: source.address.copy(),
+          operands: source.operands.copy(),
+        ),
+      )
+      mut code.steps.insert(point, selected.steps.copy())
+    }
+    if writes_memory(located.step) {
+      last_position = Position.BeforeStep(position)
+    }
+  }
+  Some(Unit)
+}
+
+fn select_steps(
+  definitions: Definitions,
+  uses: mut Uses,
+  code: mut SelectedCode,
+  system: System,
+  index: UInt64,
+  block: ssa.Block,
+) -> Option[Unit] {
+  for position, located in block.steps.enumerate() {
+    if located.step is Load(..) {
+      continue
+    }
+    let point = Point(block: ssa.BlockId(index), position: Position.BeforeStep(position))
+    var selected = SelectedSteps.start(point, located.origins)
+    select_step(definitions, mut uses, mut selected, system, located.step)?
+    mut code.steps.insert(point, selected.steps.copy())
+  }
+  Some(Unit)
+}
+
+fn select_values(
+  definitions: Definitions,
+  uses: mut Uses,
+  code: mut SelectedCode,
+  system: System,
+  level: Level,
+  homes: Map[ssa.ValueId, UInt64],
+) -> Option[Unit] {
+  let count = definitions.values.length()
+  for processed in 0..count {
+    let index = count - 1 - processed
+    let value = ssa.ValueId(index)
+    if definitions.values[index] is Computed(operation) && uses.points.get(value) is Some(demanded) {
+      let point = choose_point(definitions, homes.get(value).copy(), demanded)
+      var selected = SelectedSteps.start(point, origins: [])
+      select_value(definitions, mut uses, mut selected, system, level, value, operation)?
+      mut code.values.get_or_insert(point, default: []).push(selected.steps.copy())
+    }
+  }
+  Some(Unit)
+}
+
+fn finish_load(definitions: Definitions, uses: Uses, steps: mut List[MachineStep], step: ssa.Step) {
+  if step is Load(output, ..)
+    && uses.loads.get(output) is Some(load)
+    && uses.assigned.get(definitions.root(output)) is Some(register)
+  {
+    mut steps.push(
+      MachineStep(
+        instruction: load_instruction(load.type, load.address),
+        operands: join_operands(load.operands.copy(), [writes(register)], []),
+        clobbers: [],
+        origins: [],
+      ),
+    )
+  }
+}
+
+fn append_point(steps: mut List[MachineStep], code: SelectedCode, point: Point) {
+  if code.values.get(point) is Some(values) {
+    for value_steps in values.reversed() {
+      mut steps.append_items(value_steps)
+    }
+  }
+  if code.steps.get(point) is Some(selected) {
+    mut steps.append_items(selected)
+  }
+}
+
+fn arrange_steps(
+  definitions: Definitions,
+  uses: Uses,
+  code: SelectedCode,
+  index: UInt64,
+  block: ssa.Block,
+) -> List[MachineStep] {
+  var steps: List[MachineStep] = []
+  for position, located in block.steps.enumerate() {
+    append_point(mut steps, code, Point(block: ssa.BlockId(index), position: Position.BeforeStep(position)))
+    finish_load(definitions, uses, mut steps, located.step)
+  }
+  append_point(mut steps, code, Point(block: ssa.BlockId(index), position: Position.AtTerminator))
+  own steps
+}
+
+fn receive_parameters(
+  definitions: Definitions,
+  uses: mut Uses,
+  signature: ssa.Signature,
+  entry: ssa.Block,
+) -> Option[List[MachineStep]] {
+  let point = Point(block: ssa.BlockId(0), position: Position.BeforeStep(0))
+  var selected = SelectedSteps.start(point, origins: [])
+  let assignment = assign_locations(signature.parameters, argument_registers, argument_vectors)?
+  var parameters: List[ssa.ValueId] = []
+  for parameter in entry.parameters {
+    if definitions.type(parameter) is Some(_) {
+      mut parameters.push(parameter)
+    }
+  }
+  if parameters.length() != assignment.locations.length() {
+    return None
+  }
+  var received: List[registers.Operand] = []
+  for parameter, location in parameters.zip(assignment.locations) {
+    if definitions.usage(parameter) is Unused {
+      continue
+    }
+    let defined = defined_register(definitions, mut uses, parameter)?
+    match location {
+      InRegister(physical) => mut received.push(writes_to(defined.register, physical))
+      OnStack(offset) => load_incoming(mut selected, defined, AddressBase.IncomingArguments, offset)?
+    }
+  }
+  var steps = [MachineStep(instruction: Instruction.Receive, operands: own received, clobbers: [], origins: [])]
+  mut steps.append_items(selected.steps)
+  Some(own steps)
+}
+
+fn list_parameters(
+  definitions: Definitions,
+  uses: mut Uses,
+  block: ssa.Block,
+) -> Option[List[registers.VirtualRegister]] {
+  var parameters: List[registers.VirtualRegister] = []
+  for parameter in block.parameters {
+    if definitions.type(parameter) is Some(_) {
+      mut parameters.push(mut uses.register_of(definitions, parameter)?)
+    }
+  }
+  Some(own parameters)
+}
+
+fn renumber(ending: Ending, numbers: List[UInt64]) -> Option[Ending] {
+  var steps: List[MachineStep] = []
+  for step in ending.steps {
+    if step.instruction is LoadTableTarget(targets) {
+      var renumbered: List[UInt64] = []
+      for target in targets {
+        mut renumbered.push(numbers.get(target)?)
+      }
+      mut steps.push(
+        MachineStep(
+          instruction: Instruction.LoadTableTarget(own renumbered),
+          operands: step.operands.copy(),
+          clobbers: [],
+          origins: [],
+        ),
+      )
+    } else {
+      mut steps.push(step.copy())
+    }
+  }
+  let exit = match ending.exit {
+    Stop => Exit.Stop
+    Jump(target) => Exit.Jump(numbers.get(target)?)
+    Branch(test, yes, no) => Exit.Branch(test, yes: numbers.get(yes)?, no: numbers.get(no)?)
+  }
+  var successors: List[registers.Successor] = []
+  for successor in ending.successors {
+    mut successors.push(
+      registers.Successor(block: numbers.get(successor.block)?, arguments: successor.arguments.copy()),
+    )
+  }
+  Some(Ending(own steps, exit, own successors))
+}
+
+fn open_block(
+  ending: Ending,
+  parameters: List[registers.VirtualRegister],
+  loop_depth: UInt64,
+  splits_edge: Bool,
+) -> MachineBlock {
+  MachineBlock(
+    parameters: parameters.copy(),
+    steps: ending.steps.copy(),
+    exit: ending.exit,
+    successors: ending.successors.copy(),
+    loop_depth,
+    splits_edge,
+  )
+}
+
+fn number_blocks(count: UInt64, extras: ExtraBlocks) -> Option[List[UInt64]] {
+  var following: Map[UInt64, List[UInt64]] = [:]
+  for index, block in extras.blocks.enumerate() {
+    mut following.get_or_insert(block.follows, default: []).push(count.checked_add(index)?)
+  }
+  var order: List[UInt64] = []
+  for index in 0..count {
+    mut order.push(index)
+    if following.get(index) is Some(blocks) {
+      for block in blocks.reversed() {
+        mut order.push(block)
+      }
+    }
+  }
+  var numbers: List[UInt64] = List.filled(0, count: order.length())
+  for number, block in order.enumerate() {
+    if block >= numbers.length() {
+      return None
+    }
+    numbers[block] = number
+  }
+  Some(own numbers)
+}
+
+fn arrange_blocks(
+  definitions: Definitions,
+  uses: mut Uses,
+  code: SelectedCode,
+  blocks: List[ssa.Block],
+  received: List[MachineStep],
+  endings: List[Ending],
+  extras: ExtraBlocks,
+) -> Option[List[MachineBlock]] {
+  let numbers = number_blocks(blocks.length(), extras)?
+  var arranged: List[Option[MachineBlock]] = List.filled(None, count: numbers.length())
+  for index, block in blocks.enumerate() {
+    var steps: List[MachineStep] = if index == 0 { received.copy() } else { [] }
+    mut steps.append(arrange_steps(definitions, uses, code, index, block))
+    let ending = renumber(endings.get(index)?, numbers)?
+    mut steps.append_items(ending.steps)
+    let parameters: List[registers.VirtualRegister] = if index == 0 {
+      []
+    } else {
+      list_parameters(definitions, mut uses, block)?
+    }
+    let complete = Ending(own steps, exit: ending.exit, successors: ending.successors.copy())
+    let number = numbers.get(index)?
+    if number < arranged.length() {
+      arranged[number] = Some(
+        open_block(complete, parameters, loop_depth: definitions.loop_depths.get(index)?, splits_edge: false),
+      )
+    }
+  }
+  for index, extra in extras.blocks.enumerate() {
+    let ending = renumber(extra.ending, numbers)?
+    let number = numbers.get(blocks.length().checked_add(index)?)?
+    if number < arranged.length() {
+      arranged[number] = Some(
+        open_block(ending, parameters: [], loop_depth: extra.loop_depth, splits_edge: extra.splits_edge),
+      )
+    }
+  }
+  var complete: List[MachineBlock] = []
+  for block in own arranged {
+    mut complete.push(block?)
+  }
+  Some(own complete)
+}
+
+fn select(function: ssa.Function, system: System, level: Level) -> Option[Selection] {
+  let draft = function.draft()
+  let definitions = define(function)
+  let homes = find_homes(draft)
+  let entries = count_entries(draft.blocks)
+  var uses = Uses.empty()
+  var code = SelectedCode(steps: [:], values: [:])
+  var extras = ExtraBlocks(first: draft.blocks.length(), blocks: [])
+  var endings: List[Ending] = []
+  for index, block in draft.blocks.enumerate() {
+    select_loads(definitions, mut uses, mut code, index, block)?
+  }
+  for index, block in draft.blocks.enumerate() {
+    select_steps(definitions, mut uses, mut code, system, index, block)?
+    let point = Point(block: ssa.BlockId(index), position: Position.AtTerminator)
+    var selected = SelectedSteps.start(point, origins: [])
+    let ending = select_terminator(
+      definitions,
+      mut uses,
+      mut extras,
+      entries,
+      draft.signature,
+      mut selected,
+      block.terminator,
+    )?
+    mut endings.push(ending.copy())
+  }
+  select_values(definitions, mut uses, mut code, system, level, homes)?
+  let received = receive_parameters(definitions, mut uses, draft.signature, entry: draft.blocks[0])?
+  let blocks = arrange_blocks(definitions, mut uses, code, draft.blocks, received, endings, extras)?
+  Some(
+    Selection(classes: uses.classes.copy(), own blocks, slots: draft.slots.copy(), outgoing_bytes: uses.outgoing_bytes),
+  )
+}

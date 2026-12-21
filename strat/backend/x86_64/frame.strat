@@ -1,0 +1,240 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.x86_64.encoding
+
+let page_bytes: UInt64 = 4096
+let largest_unprobed_frame: UInt64 = 4080
+
+type Frame(
+  slots: Map[UInt64, UInt64],
+  first_spill: UInt64,
+  saved: List[encoding.Register],
+  bytes: UInt64,
+  alignment: UInt64,
+  has_pointer: Bool,
+)
+
+fn align_up(offset: UInt64, alignment: UInt64) -> Option[UInt64]
+  requires alignment >= 1
+{
+  let excess = offset % alignment
+  if excess == 0 { Some(offset) } else { offset.checked_add(alignment - excess) }
+}
+
+fn Source.address(self) -> Option[Address] {
+  match self {
+    Loaded(address) => Some(address.copy())
+    Located | Immediate(_) => None
+  }
+}
+
+fn Check.address(self) -> Option[Address] {
+  match self {
+    Integers(source, ..) | Floats(source, ..) => source.address()
+    LoadedInteger(address, ..) => Some(address.copy())
+  }
+}
+
+fn list_addresses(instruction: Instruction) -> List[Address] {
+  let address = match instruction {
+    LoadAddress(address)
+    | Load(address, ..)
+    | LoadFloat(address, ..)
+    | Store(address, ..)
+    | StoreImmediate(address, ..)
+    | StoreFloat(address, ..)
+    | AtomicExchange(address)
+    | AtomicAdd(address)
+    | AtomicOr(address)
+    | AtomicWrite(address, ..)
+    | CompareExchange(address) => Some(address.copy())
+    Extend(source, ..)
+    | Arithmetic(source, ..)
+    | Sum(source)
+    | Multiply(source, ..)
+    | MultiplyImmediate(source, ..)
+    | CountBits(source, ..)
+    | FloatArithmetic(source, ..)
+    | FusedMultiplyAdd(source, ..)
+    | SquareRoot(source, ..)
+    | Round(source, ..)
+    | IntegerToFloat(source, ..)
+    | FloatToInteger(source, ..)
+    | ConvertPrecision(source, ..)
+    | MoveToFloat(source, ..) => source.address()
+    SetIf(check, ..) | MoveIf(check, ..) | SetFlags(check) => check.address()
+    CopyBytes(source, target, ..) => return [source.copy(), target.copy()]
+    _ => None
+  }
+  match address {
+    Some(address) => [address.copy()]
+    None => []
+  }
+}
+
+fn register_from(physical: registers.PhysicalRegister) -> encoding.Register {
+  encoding.Register(physical.index % 16)
+}
+
+fn list_locations(proposal: registers.Proposal) -> List[registers.Location] {
+  var locations: List[registers.Location] = []
+  for block in proposal.operands {
+    for step in block {
+      mut locations.append_items(step)
+    }
+  }
+  for inserted in proposal.moves {
+    for move in inserted.moves {
+      mut locations.push(move.target)
+    }
+  }
+  locations
+}
+
+fn arrange_frame(selection: Selection, proposal: registers.Proposal) -> Option[Frame] {
+  let locations = list_locations(proposal)
+  var saved: List[encoding.Register] = []
+  for register in callee_saved {
+    if locations.contains(registers.Location.InRegister(register)) {
+      mut saved.push(register_from(register))
+    }
+  }
+  var bytes = align_up(selection.outgoing_bytes, alignment: 16)?
+  var alignment: UInt64 = 16
+  var makes_call = false
+  var slots: Map[UInt64, UInt64] = [:]
+  for block in selection.blocks
+    invariant alignment >= 1
+  {
+    for step in block.steps
+      invariant alignment >= 1
+    {
+      if step.instruction is Call(..) {
+        makes_call = true
+      }
+      for address in list_addresses(step.instruction)
+        invariant alignment >= 1
+      {
+        if address.base is IncomingArguments {
+          makes_call = true
+        }
+        if address.base is SlotBase(slot) && !slots.contains_key(slot) {
+          let reserved = selection.slots.get(slot)?
+          if reserved.alignment.count_ones() != 1 || reserved.alignment > page_bytes {
+            return None
+          }
+          alignment = alignment.max(reserved.alignment)
+          bytes = align_up(bytes, reserved.alignment)?
+          mut slots.insert(slot, bytes)
+          bytes = bytes.checked_add(reserved.bytes)?
+        }
+      }
+    }
+  }
+  let first_spill = align_up(bytes, alignment: 8)?
+  let body = first_spill.checked_add(proposal.spill_slots.checked_multiply(8)?)?
+  let saved_bytes: UInt64 = if saved.length() % 2 == 1 && alignment == 16 { 8 } else { 0 }
+  let total = align_up(body.checked_add(saved_bytes)?, alignment)?.checked_subtract(saved_bytes)?
+  Some(
+    Frame(
+      own slots,
+      first_spill,
+      saved: saved.copy(),
+      bytes: total,
+      alignment,
+      has_pointer: makes_call || total > 0 || !saved.is_empty(),
+    ),
+  )
+}
+
+fn enter_frame(frame: Frame) -> Option[encoding.Code] {
+  var code = encoding.Code.empty()
+  if !frame.has_pointer {
+    return Some(own code)
+  }
+  mut code.push_register(encoding.rbp)
+  mut code.move(encoding.rbp, encoding.rsp)
+  for register in frame.saved {
+    mut code.push_register(register)
+  }
+  if frame.alignment > 16 {
+    let mask = Int32.try_from_integer(frame.alignment).ok()?.checked_negate()?
+    mut code.arithmetic_immediate(
+      encoding.Arithmetic.And,
+      scalar.Width.Bits64,
+      encoding.Place.InRegister(encoding.rsp),
+      mask,
+    )
+  }
+  if frame.alignment > 16 || frame.bytes > largest_unprobed_frame {
+    mut code.append(probe_pages(frame.bytes)?)
+  } else if frame.bytes > 0 {
+    lower_stack(mut code, frame.bytes)?
+  }
+  Some(own code)
+}
+
+fn lower_stack(code: mut encoding.Code, bytes: UInt64) -> Option[Unit] {
+  mut code.arithmetic_immediate(
+    encoding.Arithmetic.Subtract,
+    scalar.Width.Bits64,
+    encoding.Place.InRegister(encoding.rsp),
+    Int32.try_from_integer(bytes).ok()?,
+  )
+  Some(Unit)
+}
+
+fn touch_stack(code: mut encoding.Code) {
+  mut code.arithmetic_immediate(
+    encoding.Arithmetic.Or,
+    scalar.Width.Bits32,
+    encoding.Place.InMemory(encoding.Memory.Based(base: encoding.rsp, index: None, displacement: 0)),
+    0,
+  )
+}
+
+fn probe_pages(bytes: UInt64) -> Option[encoding.Code] {
+  let pages = bytes / page_bytes
+  var code = encoding.Code.empty()
+  touch_stack(mut code)
+  if pages > 0 {
+    var page = encoding.Code.empty()
+    lower_stack(mut page, page_bytes)?
+    touch_stack(mut page)
+    mut page.arithmetic_immediate(
+      encoding.Arithmetic.Subtract,
+      scalar.Width.Bits64,
+      encoding.Place.InRegister(encoding.r11),
+      1,
+    )
+    mut code.load_immediate(encoding.r11, pages)
+    mut code.repeat_while(encoding.Condition.NotEqual, page)?
+  }
+  if bytes % page_bytes > 0 {
+    lower_stack(mut code, bytes % page_bytes)?
+  }
+  Some(own code)
+}
+
+fn leave_frame(frame: Frame) -> Option[encoding.Code] {
+  var code = encoding.Code.empty()
+  if frame.has_pointer {
+    let is_lowered = frame.bytes > 0 || frame.alignment > 16
+    if is_lowered && frame.saved.is_empty() {
+      mut code.move(encoding.rsp, encoding.rbp)
+    } else if is_lowered {
+      let saved_bytes = Int32.try_from_integer(frame.saved.length().checked_multiply(8)?).ok()?
+      mut code.load_address(
+        encoding.rsp,
+        encoding.Memory.Based(base: encoding.rbp, index: None, displacement: saved_bytes.checked_negate()?),
+      )
+    }
+    for register in frame.saved.reversed() {
+      mut code.pop_register(register)
+    }
+    mut code.pop_register(encoding.rbp)
+  }
+  mut code.return_to_caller()
+  Some(own code)
+}

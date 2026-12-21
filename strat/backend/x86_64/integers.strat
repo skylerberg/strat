@@ -1,0 +1,435 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.x86_64.encoding
+
+fn bit_count(width: scalar.Width) -> UInt64
+  ensures result == 8 * width.bytes()
+{
+  8 * width.bytes()
+}
+
+fn is_narrow(width: scalar.Width) -> Bool {
+  width is Bits8 | Bits16
+}
+
+fn register_width(width: scalar.Width) -> scalar.Width {
+  if width is Bits64 { width } else { scalar.Width.Bits32 }
+}
+
+fn general_register(uses: mut Uses) -> registers.VirtualRegister {
+  mut uses.fresh(registers.RegisterClass.General)
+}
+
+fn select_extension(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let source = use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
+  mut selected.add(
+    Instruction.Extend(signedness, width, source: source.source.copy()),
+    join_operands(source.operands.copy(), [writes(output)], []),
+  )
+  Some(Unit)
+}
+
+fn extend(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  value: ssa.ValueId,
+) -> Option[registers.VirtualRegister] {
+  let extended = general_register(mut uses)
+  select_extension(definitions, mut uses, mut selected, signedness, width, value, output: extended)?
+  Some(extended)
+}
+
+fn select_arithmetic(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: encoding.Arithmetic,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let operation_width = register_width(width)
+  let first = use_value(definitions, mut uses, mut selected, left)?
+  let second = use_immediate(definitions, mut uses, mut selected, width, right, is_foldable: fn(bytes) {
+    bytes >= operation_width.bytes()
+  })?
+  mut selected.add(
+    Instruction.Arithmetic(operator, width: operation_width, source: second.source.copy()),
+    join_operands([reads(first)], second.operands, [replaces(output, operand: 0)]),
+  )
+  Some(Unit)
+}
+
+fn select_sum(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let first = use_value(definitions, mut uses, mut selected, left)?
+  if definitions.constant(right) is Some(bits) && fits_immediate(width, bits) is Some(immediate) {
+    mut selected.add(Instruction.Sum(Source.Immediate(immediate)), [reads(first), writes(output)])
+    return Some(Unit)
+  }
+  let operation_width = register_width(width)
+  let folded = uses.fold_load(definitions, right, selected.point, is_foldable: fn(bytes) {
+    bytes >= operation_width.bytes()
+  })
+  match folded {
+    Some(loaded) => mut selected.add(
+      Instruction.Arithmetic(operator: encoding.Arithmetic.Add, width: operation_width, source: loaded.source.copy()),
+      join_operands([reads(first)], loaded.operands, [replaces(output, operand: 0)]),
+    )
+    None => {
+      let second = use_value(definitions, mut uses, mut selected, right)?
+      mut selected.add(Instruction.Sum(Source.Located), [reads(first), reads(second), writes(output)])
+    }
+  }
+  Some(Unit)
+}
+
+fn shift_by(
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: encoding.Shift,
+  width: scalar.Width,
+  value: registers.VirtualRegister,
+  amount: UInt8,
+) -> registers.VirtualRegister {
+  let shifted = general_register(mut uses)
+  mut selected.add(Instruction.ShiftImmediate(operator, width, amount), [reads(value), replaces(shifted, operand: 0)])
+  shifted
+}
+
+fn select_product(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let operation_width = register_width(width)
+  let is_wide = width is Bits64
+  if definitions.constant(right) is Some(bits) {
+    let factor = meaning.truncate(width, bits)
+    if factor.count_ones() == 1 {
+      let value = use_value(definitions, mut uses, mut selected, left)?
+      mut selected.add(
+        Instruction.ShiftImmediate(
+          operator: encoding.Shift.ShiftLeft,
+          width: operation_width,
+          amount: UInt8.try_from_integer(factor.trailing_zeros()).ok()?,
+        ),
+        [reads(value), replaces(output, operand: 0)],
+      )
+      return Some(Unit)
+    }
+    if factor_stride(factor) is Some(factors) && factors.scale is One {
+      let value = use_value(definitions, mut uses, mut selected, left)?
+      mut selected.add(indexed_by(factors.multiplier, displacement: 0), [reads(value), reads(value), writes(output)])
+      return Some(Unit)
+    }
+    if fits_immediate(width, bits) is Some(immediate) {
+      let value = use_anywhere(definitions, mut uses, mut selected, left, is_foldable: fn(bytes) {
+        bytes >= operation_width.bytes()
+      })?
+      mut selected.add(
+        Instruction.MultiplyImmediate(is_wide, source: value.source.copy(), factor: immediate),
+        join_operands(value.operands.copy(), [writes(output)], []),
+      )
+      return Some(Unit)
+    }
+  }
+  let first = use_value(definitions, mut uses, mut selected, left)?
+  let second = use_anywhere(definitions, mut uses, mut selected, right, is_foldable: fn(bytes) {
+    bytes >= operation_width.bytes()
+  })?
+  mut selected.add(
+    Instruction.Multiply(is_wide, source: second.source.copy()),
+    join_operands([reads(first)], second.operands, [replaces(output, operand: 0)]),
+  )
+  Some(Unit)
+}
+
+fn select_high_product(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  if is_narrow(width) {
+    let first = extend(definitions, mut uses, mut selected, signedness, width, left)?
+    let second = extend(definitions, mut uses, mut selected, signedness, width, right)?
+    let product = general_register(mut uses)
+    mut selected.add(
+      Instruction.Multiply(is_wide: false, source: Source.Located),
+      [reads(first), reads_anywhere(second), replaces(product, operand: 0)],
+    )
+    mut selected.add(
+      Instruction.ShiftImmediate(
+        operator: encoding.Shift.ShiftRight,
+        width: scalar.Width.Bits32,
+        amount: if width is Bits8 { 8 } else { 16 },
+      ),
+      [reads(product), replaces(output, operand: 0)],
+    )
+    return Some(Unit)
+  }
+  let first = use_value(definitions, mut uses, mut selected, left)?
+  let second = use_value(definitions, mut uses, mut selected, right)?
+  mut selected.add_clobbering(
+    Instruction.MultiplyHigh(signedness, is_wide: width is Bits64),
+    [reads_from(first, rax), reads_anywhere(second), writes_to(output, rdx)],
+    clobbers: [rax],
+  )
+  Some(Unit)
+}
+
+type DivisionResult = Quotient | Remainder
+
+fn select_division(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  wanted: DivisionResult,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let dividend = if is_narrow(width) {
+    extend(definitions, mut uses, mut selected, signedness, width, left)?
+  } else {
+    use_value(definitions, mut uses, mut selected, left)?
+  }
+  let divisor = if is_narrow(width) {
+    extend(definitions, mut uses, mut selected, signedness, width, right)?
+  } else {
+    use_value(definitions, mut uses, mut selected, right)?
+  }
+  let unused = general_register(mut uses)
+  let quotient = if wanted is Quotient { output } else { unused }
+  let remainder = if wanted is Remainder { output } else { unused }
+  mut selected.add(
+    Instruction.Divide(signedness, is_wide: width is Bits64),
+    [
+      reads_from(dividend, rax),
+      reads_anywhere(divisor),
+      writes_to(quotient, rax),
+      writes_early(remainder, registers.Constraint.Fixed(rdx)),
+    ],
+  )
+  Some(Unit)
+}
+
+fn select_shift(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  level: Level,
+  operator: encoding.Shift,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let operation_width = if operator is ShiftLeft { register_width(width) } else { width }
+  let bits = bit_count(width)
+  let value = use_value(definitions, mut uses, mut selected, left)?
+  if definitions.constant(right) is Some(amount) {
+    let amount = UInt8.try_from_integer(amount % bits).ok()?
+    if amount == 0 {
+      mut selected.add(Instruction.Copy(registers.RegisterClass.General), [reads_anywhere(value), writes(output)])
+    } else {
+      mut selected.add(
+        Instruction.ShiftImmediate(operator, width: operation_width, amount),
+        [reads(value), replaces(output, operand: 0)],
+      )
+    }
+    return Some(Unit)
+  }
+  let amount = use_value(definitions, mut uses, mut selected, right)?
+  if level.has_bit_manipulation() && !is_narrow(width) && !(operator is RotateLeft) {
+    mut selected.add(
+      Instruction.ShiftWithoutFlags(operator, is_wide: width is Bits64),
+      [reads_anywhere(value), reads(amount), writes(output)],
+    )
+    return Some(Unit)
+  }
+  let masked = if is_narrow(width) {
+    let masked = general_register(mut uses)
+    mut selected.add(
+      Instruction.Arithmetic(
+        operator: encoding.Arithmetic.And,
+        width: scalar.Width.Bits32,
+        source: Source.Immediate(if width is Bits8 { 7 } else { 15 }),
+      ),
+      [reads(amount), replaces(masked, operand: 0)],
+    )
+    masked
+  } else {
+    amount
+  }
+  mut selected.add(
+    Instruction.Shift(operator, width: operation_width),
+    [reads(value), reads_from(masked, rcx), replaces(output, operand: 0)],
+  )
+  Some(Unit)
+}
+
+fn is_commutative(operator: meaning.IntegerBinary) -> Bool {
+  operator is Add | Multiply | MultiplyHigh(_) | And | Or | ExclusiveOr
+}
+
+fn select_conjunction(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let mask: Option[scalar.Width] = match definitions.constant(right) {
+    Some(0xFF) => Some(scalar.Width.Bits8)
+    Some(0xFFFF) => Some(scalar.Width.Bits16)
+    Some(0xFFFF_FFFF) => Some(scalar.Width.Bits32)
+    _ => None
+  }
+  match mask {
+    Some(source) => select_extension(
+      definitions,
+      mut uses,
+      mut selected,
+      scalar.Signedness.Unsigned,
+      width: source,
+      value: left,
+      output,
+    )
+    None => select_arithmetic(definitions, mut uses, mut selected, encoding.Arithmetic.And, width, left, right, output)
+  }
+}
+
+fn select_transformation(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: encoding.Group,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let operand = use_value(definitions, mut uses, mut selected, value)?
+  mut selected.add(
+    Instruction.Transform(operator, width: register_width(width)),
+    [reads(operand), replaces(output, operand: 0)],
+  )
+  Some(Unit)
+}
+
+fn select_integers(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  level: Level,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let is_swapped = is_commutative(operator)
+    && definitions.constant(first) is Some(_)
+    && definitions.constant(second) is None
+  let left = if is_swapped { second } else { first }
+  let right = if is_swapped { first } else { second }
+  match operator {
+    Add => select_sum(definitions, mut uses, mut selected, width, left, right, output)
+    Subtract => {
+      if definitions.constant(left) is Some(bits) && meaning.truncate(width, bits) == 0 {
+        return select_transformation(
+          definitions,
+          mut uses,
+          mut selected,
+          encoding.Group.Negate,
+          width,
+          value: right,
+          output,
+        )
+      }
+      select_arithmetic(definitions, mut uses, mut selected, encoding.Arithmetic.Subtract, width, left, right, output)
+    }
+    Multiply => select_product(definitions, mut uses, mut selected, width, left, right, output)
+    MultiplyHigh(signedness) =>
+      select_high_product(definitions, mut uses, mut selected, signedness, width, left, right, output)
+    Divide(signedness) => select_division(
+      definitions,
+      mut uses,
+      mut selected,
+      signedness,
+      width,
+      left,
+      right,
+      DivisionResult.Quotient,
+      output,
+    )
+    Remainder(signedness) => select_division(
+      definitions,
+      mut uses,
+      mut selected,
+      signedness,
+      width,
+      left,
+      right,
+      DivisionResult.Remainder,
+      output,
+    )
+    And => select_conjunction(definitions, mut uses, mut selected, width, left, right, output)
+    Or => select_arithmetic(definitions, mut uses, mut selected, encoding.Arithmetic.Or, width, left, right, output)
+    ExclusiveOr => select_arithmetic(
+      definitions,
+      mut uses,
+      mut selected,
+      encoding.Arithmetic.ExclusiveOr,
+      width,
+      left,
+      right,
+      output,
+    )
+    ShiftLeft | ShiftRight(_) | RotateLeft => {
+      let shift = match operator {
+        ShiftLeft => encoding.Shift.ShiftLeft
+        ShiftRight(Unsigned) => encoding.Shift.ShiftRight
+        ShiftRight(Signed) => encoding.Shift.ShiftRightSigned
+        _ => encoding.Shift.RotateLeft
+      }
+      select_shift(definitions, mut uses, mut selected, level, shift, width, left, right, output)
+    }
+  }
+}
