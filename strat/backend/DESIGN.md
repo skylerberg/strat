@@ -19,7 +19,9 @@ MIR ─► lowering ─► ssa ─► optimization ─► ssa ─┬► arm64  �
    the compiler. Every other package depends on `standard` and on `backend`
    packages.
 2. No package receives a grant of `Panic` or `RunForever`, except in
-   `[test-dependencies]`. Only `interpreter` and `examples` use `Panic`, and
+   `[test-dependencies]`. `driver` grants `RunForever` to `build`, whose
+   discovery of instances has no measure: the front end rejects unbounded
+   instantiation, but no contract states the bound. Only `interpreter` and `examples` use `Panic`, and
    only tests depend on them.
 3. A public function takes exactly the values it reads. No type is named
    `Context`, `State`, or `Environment`.
@@ -192,6 +194,10 @@ rejects their incorrect variants, and the interpreter executes them.
 `build` stores the result of each stage by symbol, stage, and configuration.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
+
+A build costs work proportional to the change. Discovery starts at the changed
+instances and explores a reference only when no earlier build reached it, so an
+unchanged instance is neither read nor visited.
 
 A declared footprint comes from a signature. An inferred relation comes from a
 body. A development build uses only declared footprints, so an edit of a body
