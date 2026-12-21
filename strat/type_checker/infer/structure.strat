@@ -1,0 +1,162 @@
+use core
+use core.types
+use standard.math
+use support.language
+use support.source
+use syntax
+use type_checker.resolve
+
+fn reflected_binding(env: Scope, expression: syntax.Node[syntax.Expression]) -> Option[resolve.ReflectionBinding] {
+  match expression.syntax {
+    Parenthesized(inner) => reflected_binding(env, inner)
+    ValueName(name) | Member(name, ..) => {
+      if env.resolved.find_target(name) is Some(Reflection(binding)) { return Some(binding) }
+      None
+    }
+    _ => None
+  }
+}
+
+fn structural_members(program: ProgramView, state: BodyState, binding: resolve.ReflectionBinding) -> Option[List[Binding]]
+  uses Panic
+{
+  let Fields(node) | Variants(node) = binding else { return None }
+  let (subject, variant): (types.Type, Option[types.VariantIndex]) = match state.locals.get(node)? {
+    Subject(type) => (type.copy(), None)
+    Variant(subject, index, ..) => (subject.copy(), Some(index))
+    _ => return None
+  }
+  let Declared(definition, arguments) | VariantUnion(definition, arguments, ..) = subject else { return None }
+  let declaration = program.definitions.find_type_interface(definition)?
+  if declaration.is_opaque() { return None }
+  var members: List[Binding] = []
+  if binding is Variants(_) {
+    let Sum(variants) = declaration.shape else { return None }
+    for index, item in variants.enumerate() {
+      let tag = types.VariantIndex(index)
+      if subject is VariantUnion(variants: permitted, ..) && !permitted.contains(tag) { continue }
+      mut members.push(Binding.Variant(subject: subject.copy(), index: tag, name: item.variant_name.copy()))
+    }
+  } else if types.instantiate_fields(declaration.shape, declaration.type_generics, arguments, variant) is Some(fields) {
+    let owner = if variant is Some(tag) { narrow_to_variant(subject, tag)? } else { subject.copy() }
+    for index, field in fields.enumerate() {
+      if field.is_proof { continue }
+      let selection = ResolvedField(variant, field: types.FieldIndex(index), field_type: field.type.copy(), is_proof: false)
+      mut members.push(Binding.Field(subject: owner.copy(), own selection, name: field.field_name.copy()))
+    }
+  }
+  Some(own members)
+}
+
+fn check_structural_iteration(
+  program: ProgramView,
+  env: Scope,
+  tables: mut CheckTables,
+  state: mut BodyState,
+  origin: source.NodeId,
+  loop: syntax.Statement.For,
+  binding: resolve.ReflectionBinding,
+) -> core.StatementKind
+  uses Panic, RunForever
+{
+  if !(loop.mode is Sequential) || !loop.clauses.is_empty() || loop.annotation is Some(_) || !(loop.pattern.syntax is Binding(_)) {
+    return core.StatementKind.Evaluate(invalid_reflection(mut tables, origin, "structural iteration requires one unannotated binding and no loop clauses"))
+  }
+  let Binding(name) = loop.pattern.syntax else { unreachable }
+  let Some(items) = structural_members(program, state, binding) else {
+    return core.StatementKind.Evaluate(invalid_reflection(mut tables, origin, "structural iteration requires known fields or variants"))
+  }
+  var statements: List[core.Statement] = []
+  let site = core.Origin.Written(node_id: origin)
+  for item in own items {
+    var bounds = env.bounds.copy()
+    if item is Field(selection, ..) {
+      mut bounds.refine(resolve.reflected_parameter(env.declaration.id, name.id), selection.field_type)
+    }
+    mut state.locals.insert(name.id, own item)
+    let branch = env.copy() with (bounds)
+    mut state.loops.push(LoopScope.Structural)
+    let body, result_type = check_block(program, branch, mut tables, mut state, loop.body, Some(types.unit_type()))
+    let _ = mut state.loops.pop()
+    let step = make_expression(mut tables, site, expression_type: own result_type, kind: core.ExpressionKind.Block(own body))
+    mut statements.push(core.Statement(id: mut tables.builder.allocate_id(), origin: site, kind: core.StatementKind.Evaluate(own step)))
+  }
+  let block = core.Block(own statements, value: None)
+  core.StatementKind.Evaluate(make_expression(mut tables, site, types.unit_type(), core.ExpressionKind.Block(own block)))
+}
+
+fn metadata_index(tables: mut CheckTables, origin: source.NodeId, index: UInt64) -> core.Expression
+  uses Panic
+{
+  make_expression(
+    mut tables, core.Origin.Written(node_id: origin), types.make_primitive(language.Primitive.UInt64),
+    core.ExpressionKind.Integer(math.BigInteger.from_integer(index)),
+  )
+}
+
+fn check_reflected_member(
+  tables: mut CheckTables,
+  state: BodyState,
+  origin: source.NodeId,
+  binding: resolve.ReflectionBinding,
+  selector: String,
+) -> core.Expression
+  uses Panic
+{
+  if binding is Field(node) | Variant(node) && state.locals.get(node) is Some(item) {
+    if selector == "name" && item is Field(name, ..) | Variant(name, ..) {
+      return make_expression(
+        mut tables, core.Origin.Written(node_id: origin), types.string_type(),
+        core.ExpressionKind.Literal(language.Literal.Text(name.copy())),
+      )
+    }
+    if selector == "index" {
+      if item is Variant(index, ..) { return metadata_index(mut tables, origin, index.index) }
+      if item is Field(selection, ..) { return metadata_index(mut tables, origin, selection.field.index) }
+    }
+  }
+  invalid_reflection(mut tables, origin, "this reflection binding has no runtime member named ${selector}")
+}
+
+fn check_reflected_call(
+  program: ProgramView,
+  env: Scope,
+  tables: mut CheckTables,
+  state: mut BodyState,
+  origin: source.NodeId,
+  binding: resolve.ReflectionBinding,
+  name: syntax.Node[syntax.Name],
+  arguments: List[syntax.Argument],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  if name.syntax.text == "length" && arguments.is_empty() && structural_members(program, state, binding) is Some(items) {
+    return metadata_index(mut tables, origin, items.length())
+  }
+  let site = core.Origin.Written(node_id: origin)
+  if binding is Field(node) | Variant(node) && state.locals.get(node) is Some(item)
+    && arguments.length() == 1 && arguments[0].label is None
+  {
+    let member = item.copy()
+    let value = check_expression(program, env, mut tables, mut state, arguments[0].value, None)
+    let actual = types.strip_wrappers(value.expression_type)
+    match member {
+      Variant(subject, index, ..) if name.syntax.text == "matches"
+        && actual is Declared(..) | VariantUnion(..)
+        && try_widen_type(program.definitions, program.type_facts, env.bounds, subject, actual) => {
+        let pattern = core.Pattern.inferred(origin: site, pattern_type: value.expression_type.copy(), kind: core.PatternKind.Variant(variant: index, fields: []))
+        return make_expression(
+          mut tables, site, types.bool_type(),
+          core.ExpressionKind.Matches(value: core.Operand.from_expression(own value, mode: language.Mode.Read), own pattern),
+        )
+      }
+      Field(subject, selection, name: field_name) if name.syntax.text == "get" && actual == subject => {
+        let place = unwrap_place_for_use(own value)
+        let projection = selection.project(own place, field_name, name.id, site)
+        return make_expression(mut tables, site, selection.field_type.copy(), core.ExpressionKind.Use(own projection))
+      }
+      _ => {}
+    }
+  }
+  invalid_reflection(mut tables, origin, "invalid reflection call or operand type for ${name.syntax.text}")
+}
