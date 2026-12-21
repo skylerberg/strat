@@ -1,0 +1,248 @@
+use backend.linker
+use backend.object
+use standard.binary
+use standard.cryptography
+
+let mach_o_header_room: UInt64 = 0x4000
+
+let identifier_offset: UInt64 = 40
+
+type LoadCommands(encoder: binary.Encoder, count: UInt32)
+
+fn LoadCommands.push(mut self, kind: UInt32, body: List[UInt8]) -> Result[Unit, RenderError] {
+  let length = narrow(round_up(body.length(), 8)?)?.checked_add(8).ok_or(RenderError.TooLarge)?
+  append_half_words(mut self.encoder, [kind, length])
+  append_padded(mut self.encoder, body)
+  self.count = self.count.checked_add(1).ok_or(RenderError.TooLarge)?
+  Ok(Unit)
+}
+
+fn encode_half_words(values: List[UInt32]) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  append_half_words(mut encoder, values)
+  own encoder.finish()
+}
+
+type Extent(address: UInt64, memory_length: UInt64, offset: UInt64, length: UInt64)
+
+fn append_segment_name(encoder: mut binary.Encoder, name: String) {
+  mut encoder.bytes(name.bytes())
+  for _ in name.length()..16 {
+    mut encoder.uint8(0)
+  }
+}
+
+type SegmentStyle(name: String, section_name: String, protection: UInt32, flags: UInt32, section_flags: UInt32)
+
+fn style_segment(section: object.Section, holds_header: Bool) -> SegmentStyle {
+  match section {
+    Code => SegmentStyle(
+      name: if holds_header { "__TEXT" } else { "__TEXT_EXEC" },
+      section_name: "__text",
+      protection: 5,
+      flags: 0,
+      section_flags: 0x8000_0400,
+    )
+    ReadOnlyData => SegmentStyle(
+      name: "__DATA_CONST",
+      section_name: "__const",
+      protection: 3,
+      flags: 0x10,
+      section_flags: 0,
+    )
+    WritableData => SegmentStyle(
+      name: "__DATA",
+      section_name: "__data",
+      protection: 3,
+      flags: 0,
+      section_flags: 0,
+    )
+  }
+}
+
+fn encode_segment(
+  name: String,
+  extent: Extent,
+  protection: UInt32,
+  section_count: UInt32,
+  flags: UInt32,
+) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  append_segment_name(mut encoder, name)
+  append_words(mut encoder, [extent.address, extent.memory_length, extent.offset, extent.length])
+  append_half_words(mut encoder, [protection, protection, section_count, flags])
+  own encoder.finish()
+}
+
+fn encode_content_segment(segment: Segment, extent: Extent) -> Result[List[UInt8], RenderError] {
+  let holds_header = extent.offset == 0
+  let style = style_segment(segment.space.section, holds_header)
+  var encoder = binary.Encoder.onto(encode_segment(style.name, extent, style.protection, section_count: 1, style.flags))
+  append_segment_name(mut encoder, style.section_name)
+  append_segment_name(mut encoder, style.name)
+  append_words(mut encoder, [segment.space.start, segment.bytes.length()])
+  let offset = if holds_header { mach_o_header_room } else { extent.offset }
+  append_half_words(mut encoder, [narrow(offset)?, 4, 0, 0, style.section_flags, 0, 0, 0])
+  Ok(own encoder.finish())
+}
+
+type EncodedSymbols(entries: List[UInt8], count: UInt32, names: StringTable)
+
+fn encode_mach_o_symbols(segments: List[Segment], symbols: List[SymbolName]) -> Result[EncodedSymbols, RenderError] {
+  var encoder = binary.Encoder.new()
+  var names = StringTable.new()
+  for symbol in symbols {
+    let Some(index) = find_segment(segments, symbol.address) else {
+      return Err(RenderError.OutsideSpaces(symbol.address))
+    }
+    if index >= 0xFF {
+      return Err(RenderError.TooLarge)
+    }
+    mut encoder.uint32(mut names.insert("_", symbol.name)?, order: little)
+    mut encoder.uint8(0x0E)
+    mut encoder.uint8(UInt8.from_integer(index + 1))
+    mut encoder.uint16(0, order: little)
+    mut encoder.uint64(symbol.address, order: little)
+  }
+  Ok(EncodedSymbols(entries: own encoder.finish(), count: narrow(symbols.length())?, own names))
+}
+
+fn encode_dylib(name: String) -> Result[List[UInt8], RenderError] {
+  if name.bytes().contains(0) {
+    return Err(RenderError.InvalidName(name.copy()))
+  }
+  var bytes = encode_half_words([24, 2, 0, 0])
+  mut bytes.append_items(name.bytes())
+  mut bytes.push(0)
+  Ok(own bytes)
+}
+
+fn encode_dylinker() -> List[UInt8] {
+  var bytes = encode_half_words([12])
+  mut bytes.append_items("/usr/lib/dyld".bytes())
+  mut bytes.push(0)
+  own bytes
+}
+
+fn append_contents(file: mut List[UInt8], segments: List[Segment]) -> Result[List[Extent], RenderError]
+  ensures result is Ok(extents) ==> extents.length() == segments.length()
+{
+  var extents: List[Extent] = []
+  for segment in segments
+    invariant extents.length() == visited.length()
+  {
+    let holds_header = extents.is_empty()
+    if holds_header {
+      if segment.space.section != object.Section.Code || segment.space.start != mach_o_base + mach_o_header_room {
+        return Err(RenderError.InvalidSpace(segment.space.start))
+      }
+    } else if segment.space.start % mach_o_page != 0 {
+      return Err(RenderError.InvalidSpace(segment.space.start))
+    }
+    let offset: UInt64 = if holds_header { 0 } else { file.length() }
+    let address = if holds_header { mach_o_base } else { segment.space.start }
+    mut file.append_items(segment.bytes)
+    pad_to_multiple(mut file, mach_o_page)
+    let length = file.length() - offset
+    mut extents.push(Extent(address, memory_length: length, offset, length))
+  }
+  Ok(own extents)
+}
+
+fn render_mach_o(
+  entry: UInt64,
+  contents: own List[Segment],
+  imports: List[linker.ImportSlot],
+  pointers: List[UInt64],
+  symbols: List[SymbolName],
+) -> Result[List[UInt8], RenderError] {
+  var segments = own contents
+  let import_table = collect_imports(imports)?
+  let slots = collect_fixups(segments, imports, pointers)?
+  let fixups = encode_fixups(mut segments, slots, import_table)?
+  var file: List[UInt8] = List.filled(0, count: mach_o_header_room)
+  let extents = append_contents(mut file, segments)?
+  if segments.is_empty() || extents.is_empty() || !segments[0].contains(entry) || entry < mach_o_base {
+    return Err(RenderError.InvalidEntry(entry))
+  }
+  let last = extents[extents.length() - 1]
+  let link_address = last.address.checked_add(last.memory_length).ok_or(RenderError.TooLarge)?
+  let link_offset = file.length()
+  mut file.append_items(fixups)
+  pad_to_multiple(mut file, 8)
+  let encoded_symbols = encode_mach_o_symbols(segments, symbols)?
+  let symbols_offset = narrow(file.length())?
+  mut file.append_items(encoded_symbols.entries)
+  let names_offset = narrow(file.length())?
+  mut file.append_items(encoded_symbols.names.bytes)
+  pad_to_multiple(mut file, 16)
+  let signed_length = narrow(file.length())?
+  let signature_size = signature_length(signed_length)
+  let link_length = file.length() - link_offset + UInt64.from_integer(signature_size)
+  var commands = LoadCommands(encoder: binary.Encoder.new(), count: 0)
+  mut commands.push(0x1B, List.filled(0, count: 16))?
+  mut commands.push(0x19, encode_segment(
+    "__PAGEZERO",
+    Extent(address: 0, memory_length: mach_o_base, offset: 0, length: 0),
+    protection: 0,
+    section_count: 0,
+    flags: 0,
+  ))?
+  for segment, extent in segments.zip(extents) {
+    mut commands.push(0x19, encode_content_segment(segment, extent)?)?
+  }
+  mut commands.push(0x19, encode_segment(
+    "__LINKEDIT",
+    Extent(
+      address: link_address,
+      memory_length: round_up(link_length, mach_o_page)?,
+      offset: link_offset,
+      length: link_length,
+    ),
+    protection: 1,
+    section_count: 0,
+    flags: 0,
+  ))?
+  mut commands.push(0x8000_0034, encode_half_words([narrow(link_offset)?, narrow(fixups.length())?]))?
+  mut commands.push(0x2, encode_half_words([
+    symbols_offset,
+    encoded_symbols.count,
+    names_offset,
+    narrow(encoded_symbols.names.bytes.length())?,
+  ]))?
+  mut commands.push(0xB, encode_half_words([
+    0, encoded_symbols.count, encoded_symbols.count, 0, encoded_symbols.count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]))?
+  mut commands.push(0xE, encode_dylinker())?
+  mut commands.push(0x32, encode_half_words([1, 0xC_0000, 0xC_0000, 0]))?
+  mut commands.push(0x8000_0028, encode_half_words([narrow(entry - mach_o_base)?, 0, 0, 0]))?
+  for library in import_table.libraries {
+    mut commands.push(0xC, encode_dylib(library)?)?
+  }
+  mut commands.push(0x1D, encode_half_words([signed_length, signature_size]))?
+  let command_bytes = commands.encoder.written()
+  var header = encode_half_words([
+    0xFEED_FACF,
+    0x100_000C,
+    0,
+    2,
+    commands.count,
+    narrow(command_bytes.length())?,
+    0x20_0085,
+    0,
+  ])
+  mut header.append_items(command_bytes)
+  if header.length() > mach_o_header_room {
+    return Err(RenderError.TooLarge)
+  }
+  write_at(mut file, 0, header)
+  let draft_hashes = hash_pages(file)
+  let digest = cryptography.sha256(draft_hashes)
+  write_at(mut file, identifier_offset, digest[0..16])
+  var hashes = own draft_hashes
+  if file.length() >= hash_page {
+    write_at(mut hashes, 0, cryptography.sha256(file[0..hash_page]))
+  }
+  mut file.append_items(encode_signature(hashes, signed_length, text_length: extents[0].length))
+  Ok(own file)
+}
