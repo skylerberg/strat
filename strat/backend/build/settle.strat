@@ -26,7 +26,12 @@ type LoweredBody =
   | Code(draft: ssa.Draft)
   | Datum(layout: layout.Layout, datum: data.Datum)
 
-type LoweredUnit(body: LoweredBody, references: List[CodeUnit], positions: List[lowering.SourcePosition])
+type LoweredUnit(
+  body: LoweredBody,
+  references: List[CodeUnit],
+  dependencies: List[identity.DefinitionId],
+  positions: List[lowering.SourcePosition],
+)
 
 type UnitRecord(
   dependencies: List[identity.DefinitionId],
@@ -36,15 +41,9 @@ type UnitRecord(
   content: Option[store.Digest],
 )
 
-type LoweringInputs(
-  body: Option[store.Digest],
-  constant: Option[store.Digest],
-  interfaces: List[Option[store.Digest]],
-  type_facts: List[Option[store.Digest]],
-)
-
 fn load_bodies(
   symbols: List[symbol.Symbol],
+  contents: Map[symbol.Symbol, store.Digest],
   fresh_bodies: Map[symbol.Symbol, Body],
   configurations: ConfigurationDigests,
 ) -> Result[Map[symbol.Symbol, Body], Interruption]
@@ -62,39 +61,63 @@ fn load_bodies(
   var missing: List[symbol.Symbol] = []
   for symbol in unloaded {
     let body = match artifacts.get(symbol) {
-      Some(artifact) => binary.decode[Body](artifact.payload).ok()
-      None => None
+      Some(artifact) if contents.get(symbol) == Some(artifact.output) => binary.decode[Body](artifact.payload).ok()
+      Some(_) | None => None
     }
     match body {
       Some(present) => mut bodies.insert(symbol, present.copy())
       None => mut missing.push(symbol)
     }
   }
-  if missing.is_empty() { Ok(own bodies) } else { Err(Interruption.MissingBodies(own missing)) }
+  if missing.is_empty() { Ok(own bodies) } else { Err(Interruption.Evicted(own missing)) }
 }
 
 fn load_functions(
   symbols: List[symbol.Symbol],
+  contents: Map[symbol.Symbol, store.Digest],
   fresh_bodies: Map[symbol.Symbol, Body],
   configurations: ConfigurationDigests,
 ) -> Result[List[ssa.Function], Interruption]
   uses store.ArtifactStore
   ensures result is Ok(functions) ==> functions.length() == symbols.length()
 {
-  let bodies = load_bodies(symbols, fresh_bodies, configurations)?
+  let bodies = load_bodies(symbols, contents, fresh_bodies, configurations)?
   var functions: List[ssa.Function] = []
   for symbol in symbols
     invariant functions.length() == visited.length()
   {
     let Some(Code(draft)) = bodies.get(symbol) else {
-      return Err(Interruption.MissingBodies([symbol]))
+      return Err(Interruption.Evicted([symbol]))
     }
     match ssa.check(draft.copy()) {
       Ok(function) => mut functions.push(own function)
-      Err(_) => return Err(Interruption.MissingBodies([symbol]))
+      Err(_) => return Err(Interruption.Evicted([symbol]))
     }
   }
   Ok(own functions)
+}
+
+type LoweringInputs(
+  body: Option[store.Digest],
+  constant: Option[store.Digest],
+  declarations: List[Option[store.Digest]],
+)
+
+type DeclarationInputs(interface: store.Digest, type_facts: Option[store.Digest])
+
+fn digest_declaration(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  definition: identity.DefinitionId,
+) -> Option[store.Digest] {
+  let Some(interface) = definitions.find_interface(definition) else {
+    return None
+  }
+  let facts = match type_facts.find_type_facts(definition) {
+    Some(present) => Some(digest_of(present))
+    None => None
+  }
+  Some(digest_of(DeclarationInputs(interface: digest_of(interface), type_facts: facts)))
 }
 
 fn digest_lowering_inputs(
@@ -116,19 +139,8 @@ fn digest_lowering_inputs(
     }
     _ => None
   }
-  let interfaces = dependencies.map(fn(dependency) {
-    match definitions.find_interface(dependency) {
-      Some(interface) => Some(digest_of(interface))
-      None => None
-    }
-  })
-  let facts = dependencies.map(fn(dependency) {
-    match type_facts.find_type_facts(dependency) {
-      Some(present) => Some(digest_of(present))
-      None => None
-    }
-  })
-  digest_of(LoweringInputs(body, constant, own interfaces, type_facts: own facts))
+  let declarations = dependencies.map(fn(dependency) { digest_declaration(definitions, type_facts, dependency) })
+  digest_of(LoweringInputs(body, constant, own declarations))
 }
 
 fn find_body(mir_table: mir.MirTable, unit: CodeUnit) -> Option[view mir.Graph]
@@ -158,7 +170,7 @@ fn lower_unit(
       }
       let draft = runtime.lower_routine(routine, target)
       let references = list_runtime_units(list_referents(draft), routines_by_symbol)
-      Ok(Some(LoweredUnit(body: LoweredBody.Code(own draft), own references, positions: [])))
+      Ok(Some(LoweredUnit(body: LoweredBody.Code(own draft), own references, dependencies: [], positions: [])))
     }
     Instance(instance) => match instance {
       Function(..) | Lambda(..) => {
@@ -174,10 +186,10 @@ fn lower_unit(
           ),
         )
       }
-      FunctionAdapter(..) | Structural(..) | ProgramEntry(_) | TestEntry(_) => Ok(
+      FunctionAdapter(..) | Structural(..) | ProgramEntry(_) | TestEntry(_) | TestProgram(_) => Ok(
         Some(collect_lowered(lowering.lower_glue(definitions, type_facts, mut layouts, instance)?, routines_by_symbol)),
       )
-      ProviderTable(..) | LockedProviderTable(_) =>
+      ProviderTable(..) | LockedProviderTable(_) | TestTable(_) =>
         Ok(Some(collect_data(lowering.lower_table(definitions, type_facts, mut layouts, instance)?)))
       Constant(constant) => {
         let Some(value) = constants.get(constant) else {
@@ -201,18 +213,17 @@ fn collect_lowered(
 ) -> LoweredUnit {
   var references = lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
   mut references.append(list_runtime_units(list_referents(lowered.draft), routines_by_symbol))
-  LoweredUnit(body: LoweredBody.Code(lowered.draft.copy()), own references, positions: lowered.positions.copy())
+  LoweredUnit(body: LoweredBody.Code(lowered.draft.copy()), own references, dependencies: lowered.dependencies.copy(), positions: lowered.positions.copy())
 }
 
 fn collect_data(lowered: lowering.LoweredData) -> LoweredUnit {
   LoweredUnit(
     body: LoweredBody.Datum(layout: lowered.layout.copy(), datum: lowered.datum.copy()),
     references: lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) }),
+    dependencies: lowered.dependencies.copy(),
     positions: [],
   )
 }
-
-type LoweredResult(record: UnitRecord, body: Option[Body], inputs: store.Digest, rejection: Option[Rejection])
 
 type AcceptedBody(callees: List[symbol.Symbol], body: Result[Body, Rejection])
 
@@ -234,171 +245,131 @@ fn accept_body(
   }
 }
 
-fn find_current_record(
-  definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
-  changed: Set[identity.DefinitionId],
-  unit: CodeUnit,
-  stored: Option[store.Artifact],
-) -> Option[UnitRecord] {
-  let Some(artifact) = stored else {
-    return None
-  }
-  let record = binary.decode[UnitRecord](artifact.payload).ok()?
-  if !depends_on_change(record.dependencies, changed)
-    || digest_lowering_inputs(definitions, type_facts, mir_table, constants, unit, record.dependencies)
-      == artifact.inputs
-  {
-    Some(own record)
-  } else {
-    None
-  }
-}
 
-fn lower_and_check(
+type LoweredResult(record: UnitRecord, body: Option[Body], rejection: Option[Rejection])
+
+fn describe_lowered(
   definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
-  layouts: mut instances.Layouts,
-  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
   symbol: symbol.Symbol,
   unit: CodeUnit,
+  lowered: Option[LoweredUnit],
   render_data: fn(symbol.Symbol, String, layout.Layout, data.Datum) -> Result[List[UInt8], data.DataError],
-  system: Option[libc.System],
-) -> Result[LoweredResult, lowering.LoweringError]
-  uses RunForever
-{
-  let lowered = lower_unit(
-    definitions,
-    type_facts,
-    mir_table,
-    constants,
-    mut layouts,
-    routines_by_symbol,
-    unit,
-    system,
-  )?
+) -> LoweredResult {
   let Some(lowered_unit) = lowered else {
     let record = UnitRecord(dependencies: [], references: [], callees: [], positions: [], content: None)
-    return Ok(LoweredResult(own record, body: None, inputs: digest_of(unit), rejection: None))
+    return LoweredResult(own record, body: None, rejection: None)
   }
   let accepted = accept_body(lowered_unit.body, symbol, name_unit(definitions, unit), render_data)
-  let references = lowered_unit.references.copy()
-  let dependencies = match unit {
-    Instance(instance) => {
-      let referenced = references.filter_map(fn(reference) {
-        match reference {
-          Instance(target) => Some(target.copy())
-          Routine(_) | MachineRoutine(_) => None
-        }
-      })
-      list_dependencies(definitions, find_body(mir_table, unit), instance, referenced)
-    }
-    Routine(_) | MachineRoutine(_) => []
+  var dependencies = lowered_unit.dependencies.copy()
+  if find_body_owner(unit) is Some(owner) {
+    mut dependencies.push(owner)
   }
-  let inputs = digest_lowering_inputs(definitions, type_facts, mir_table, constants, unit, dependencies)
-  let content = match accepted.body {
-    Ok(body) => Some(digest_of(body))
-    Err(_) => None
+  let body, content, rejection = match accepted.body {
+    Ok(present) => (Some(present.copy()), Some(digest_of(present)), None)
+    Err(refused) => (None, None, Some(refused.copy()))
   }
   let record = UnitRecord(
-    own dependencies,
-    own references,
+    dependencies: dependencies.sorted_unique(),
+    references: lowered_unit.references.copy(),
     callees: accepted.callees.copy(),
     positions: lowered_unit.positions.copy(),
     content,
   )
-  match accepted.body {
-    Ok(body) => Ok(LoweredResult(own record, body: Some(body.copy()), inputs, rejection: None))
-    Err(rejection) => Ok(LoweredResult(own record, body: None, inputs, rejection: Some(rejection.copy())))
-  }
+  LoweredResult(own record, own body, own rejection)
 }
 
-type SettledUnits(
-  discovered: List[Discovered[CodeUnit]],
-  records: Map[symbol.Symbol, UnitRecord],
-  defects: List[Defect],
-  invalid_data: List[InvalidDatum],
+internal type SettledUnit(symbol: symbol.Symbol, unit: CodeUnit, record: UnitRecord, references: List[symbol.Symbol])
+
+type LoweringFailure(symbol: symbol.Symbol, error: lowering.LoweringError)
+
+type RejectedUnit(symbol: symbol.Symbol, rejection: Rejection)
+
+internal type Settlement(
+  units: List[SettledUnit],
+  failures: List[LoweringFailure],
+  rejected: List[RejectedUnit],
 )
 
-fn settle_units(
-  definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
-  roots: List[instances.Instance],
-  changed: Set[identity.DefinitionId],
-  missing: Set[symbol.Symbol],
-  layouts: mut instances.Layouts,
+internal fn settle_units(
+  starts: List[CodeUnit],
+  linked: LinkedProgram,
+  evicted: Set[symbol.Symbol],
   fresh_bodies: mut Map[symbol.Symbol, Body],
   configurations: ConfigurationDigests,
-  render_data: fn(symbol.Symbol, String, layout.Layout, data.Datum) -> Result[List[UInt8], data.DataError],
-  system: Option[libc.System],
-) -> Result[SettledUnits, Interruption]
+  symbol_of: fn(CodeUnit) -> symbol.Symbol,
+  digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest modifies captures),
+  lower: (fn(symbol.Symbol, CodeUnit) -> Result[LoweredResult, lowering.LoweringError] modifies captures),
+) -> Result[Settlement, Interruption]
   uses store.ArtifactStore, RunForever
 {
-  let routines_by_symbol = index_routines()
-  var records: Map[symbol.Symbol, UnitRecord] = [:]
-  var defects: List[Defect] = []
-  var invalid_data: List[InvalidDatum] = []
-  let discovered = discover[CodeUnit, Interruption](
-    roots.map(fn(root) { CodeUnit.Instance(root.copy()) }),
-    symbol_of_unit,
-    list_references: fn(frontier) modifies records, defects, invalid_data, layouts, fresh_bodies {
-      let symbols = frontier.map(fn(unit) { unit.symbol })
-      let stored = read_artifacts(make_keys(symbols, StageKind.RecordStage, configurations))?
-      var referenced: List[CodeUnit] = []
-      var entries: List[(store.Key, store.Artifact)] = []
-      for unit in frontier {
-        let symbol = unit.symbol
-        let is_missing = missing.contains(symbol) && !fresh_bodies.contains_key(symbol)
-        let artifact: Option[store.Artifact] = if is_missing { None } else { stored.get(symbol).copy() }
-        let current = find_current_record(definitions, type_facts, mir_table, constants, changed, unit.node, artifact)
-        if current is Some(record) {
-          mut referenced.append_items(record.references)
-          mut records.insert(symbol, record.copy())
-          continue
+  var visited: Set[symbol.Symbol] = []
+  var frontier: List[(symbol.Symbol, CodeUnit)] = []
+  for unit in starts {
+    let symbol = symbol_of(unit)
+    if mut visited.insert_new(symbol) {
+      mut frontier.push((symbol, unit.copy()))
+    }
+  }
+  var units: List[SettledUnit] = []
+  var failures: List[LoweringFailure] = []
+  var rejected: List[RejectedUnit] = []
+  while !frontier.is_empty() {
+    var readable: List[symbol.Symbol] = []
+    for (symbol, unit) in frontier {
+      let is_evicted = evicted.contains(symbol) && !fresh_bodies.contains_key(symbol)
+      if !(unit is MachineRoutine(_)) && !is_evicted {
+        mut readable.push(symbol)
+      }
+    }
+    let stored = read_artifacts(make_keys(readable, StageKind.RecordStage, configurations))?
+    var entries: List[(store.Key, store.Artifact)] = []
+    var next: List[(symbol.Symbol, CodeUnit)] = []
+    for (symbol, unit) in own frontier {
+      var current: Option[UnitRecord] = None
+      if stored.get(symbol) is Some(artifact) && binary.decode[UnitRecord](artifact.payload) is Ok(record) {
+        if digest_inputs(unit, record.dependencies) == artifact.inputs {
+          current = Some(own record)
         }
-        let lowered = match lower_and_check(
-          definitions,
-          type_facts,
-          mir_table,
-          constants,
-          mut layouts,
-          routines_by_symbol,
-          symbol,
-          unit.node,
-          render_data,
-          system,
-        ) {
-          Ok(result) => own result
-          Err(error) => return Err(Interruption.Failed(BuildError.Lowering(own error)))
+      }
+      if current is None {
+        let result = match lower(symbol, unit) {
+          Ok(lowered) => own lowered
+          Err(error) => {
+            mut failures.push(LoweringFailure(symbol, own error))
+            continue
+          }
         }
-        mut referenced.append_items(lowered.record.references)
-        mut records.insert(symbol, lowered.record.copy())
-        match lowered.rejection {
-          Some(Malformed(violation)) => mut defects.push(Defect.InvalidLowering(symbol, violation: violation.copy()))
-          Some(Unrenderable(error)) => mut invalid_data.push(InvalidDatum(symbol, error))
-          None => {}
+        if result.rejection is Some(rejection) {
+          mut rejected.push(RejectedUnit(symbol, rejection: rejection.copy()))
         }
-        if lowered.body is Some(body) {
+        if result.body is Some(body) {
+          let inputs = digest_inputs(unit, result.record.dependencies)
           for key in make_keys([symbol], StageKind.RecordStage, configurations) {
-            mut entries.push((key, make_artifact(lowered.inputs, lowered.record)))
+            mut entries.push((key, make_artifact(inputs, result.record)))
           }
           for key in make_keys([symbol], StageKind.ContentStage, configurations) {
-            mut entries.push((key, make_artifact(lowered.inputs, body)))
+            mut entries.push((key, make_artifact(inputs, body)))
           }
           mut fresh_bodies.insert(symbol, body.copy())
         }
+        current = Some(result.record.copy())
       }
-      write_artifacts(entries)?
-      Ok(own referenced)
-    },
-  )?
-  Ok(SettledUnits(own discovered, own records, own defects, own invalid_data))
+      if current is Some(record) {
+        var references: List[symbol.Symbol] = []
+        for reference in record.references {
+          let referenced = symbol_of(reference)
+          mut references.push(referenced)
+          if !linked.units.contains_key(referenced) && mut visited.insert_new(referenced) {
+            mut next.push((referenced, reference.copy()))
+          }
+        }
+        mut units.push(
+          SettledUnit(symbol, own unit, record: record.copy(), references: references.sorted_unique()),
+        )
+      }
+    }
+    write_artifacts(entries)?
+    frontier = own next
+  }
+  Ok(Settlement(own units, own failures, own rejected))
 }
-
-internal type InvalidDatum(symbol: symbol.Symbol, error: data.DataError)
