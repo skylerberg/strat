@@ -1,0 +1,149 @@
+use backend.body
+use backend.emission
+use backend.scalar
+use backend.ssa
+
+type Departure(arrival: emission.Arrival, registers: Registers)
+
+type OpenLoop(loop: emission.Loop, carried: List[body.LocalId], registers: Registers)
+
+fn list_assigned_locals(block: body.Block) -> List[body.LocalId] {
+  block.statements.filter_map(fn(located) {
+    let target: Option[body.Place] = match located.statement {
+      Assign(target, ..) | LoadAtomic(target, ..) | ExchangeAtomic(target, ..) | CompareExchangeAtomic(target, ..) =>
+        Some(target.copy())
+      Invoke(target, ..) => target.copy()
+      Allocate(..) | Free(_) | Resize(..) | CopyElements(..) => None
+    }
+    match target {
+      Some(place) => if place.root is Local(local) && place.steps.is_empty() { Some(local) } else { None }
+      None => None
+    }
+  })
+}
+
+fn find_last_repetition(blocks: List[body.Block], head: UInt64) -> Option[UInt64] {
+  var last: Option[UInt64] = None
+  for index in head..blocks.length() {
+    if blocks[index].terminator.targets().any(fn(target) { target.index == head }) {
+      last = Some(index)
+    }
+  }
+  last
+}
+
+fn list_carried_locals(
+  blocks: List[body.Block],
+  registers: Registers,
+  head: UInt64,
+  last: UInt64,
+) -> List[body.LocalId] {
+  var assigned: Set[body.LocalId] = []
+  for index, block in blocks.enumerate() {
+    if head <= index && index <= last {
+      for local in list_assigned_locals(block) {
+        mut assigned.insert(local)
+      }
+    }
+  }
+  var carried: List[body.LocalId] = []
+  for local, _ in registers.held {
+    if assigned.contains(local) {
+      mut carried.push(local)
+    }
+  }
+  carried
+}
+
+fn relate_registers(writer: mut emission.Writer, first: Held, second: Held) {
+  if first.referent is Some(place) && second.referent is Some(other) && place != other {
+    mut writer.relate(reachable_from(place), reachable_from(other))
+  }
+}
+
+fn list_types(homes: List[Home], locals: List[body.LocalId]) -> Result[List[scalar.Scalar], TranslationError] {
+  var types: List[scalar.Scalar] = []
+  for local in locals {
+    let InRegister(type) = find_home(homes, local)? else {
+      return Err(TranslationError.MismatchedLayout(local))
+    }
+    mut types.push(type)
+  }
+  Ok(own types)
+}
+
+fn read_values(registers: Registers, locals: List[body.LocalId]) -> Result[List[ssa.ValueId], TranslationError] {
+  var values: List[ssa.ValueId] = []
+  for local in locals {
+    mut values.push(registers.read(local)?.value)
+  }
+  Ok(own values)
+}
+
+fn replace_values(
+  registers: mut Registers,
+  locals: List[body.LocalId],
+  values: List[ssa.ValueId],
+) -> Result[Unit, TranslationError] {
+  for index, local in locals.enumerate() {
+    let value = values.get(index).copy().ok_or(TranslationError.UnassignedLocal(local))?
+    let referent = registers.read(local)?.referent.copy()
+    mut registers.held.insert(local, Held(value, own referent))
+  }
+  Ok(Unit)
+}
+
+fn join_departures(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  departures: List[Departure],
+) -> Result[Registers, TranslationError] {
+  var joined = Registers(held: [:])
+  var differing: List[body.LocalId] = []
+  if departures.first() is Some(first) {
+    for local, held in first.registers.held {
+      if !departures.all(fn(departure) { departure.registers.held.contains_key(local) }) {
+        continue
+      }
+      var agrees = true
+      var referent = held.referent.copy()
+      for departure in departures {
+        let other = departure.registers.read(local)?
+        referent = choose_referent(mut writer, referent, other.referent)
+        agrees = agrees && other.value == held.value
+      }
+      mut joined.held.insert(local, Held(value: held.value, own referent))
+      if !agrees {
+        mut differing.push(local)
+      }
+    }
+  }
+  var arrivals: List[emission.Arrival] = []
+  for departure in departures {
+    mut arrivals.push(
+      emission.Arrival(point: departure.arrival.point, arguments: read_values(departure.registers, differing)?),
+    )
+  }
+  let values = mut writer.join(arrivals, list_types(homes, differing)?)
+  replace_values(mut joined, differing, values)?
+  Ok(own joined)
+}
+
+fn open_loop(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: mut Registers,
+  carried: own List[body.LocalId],
+) -> Result[OpenLoop, TranslationError] {
+  let entry = mut writer.start_loop(read_values(registers, carried)?, list_types(homes, carried)?)
+  replace_values(mut registers, carried, entry.parameters)?
+  Ok(OpenLoop(loop: entry.loop, own carried, registers: registers.copy()))
+}
+
+fn repeat_loop(writer: mut emission.Writer, loop: OpenLoop, registers: Registers) -> Result[Unit, TranslationError] {
+  for local in loop.carried {
+    relate_registers(mut writer, loop.registers.read(local)?, registers.read(local)?)
+  }
+  mut writer.repeat(loop.loop, read_values(registers, loop.carried)?)
+  Ok(Unit)
+}
