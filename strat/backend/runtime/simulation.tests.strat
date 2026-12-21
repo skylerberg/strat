@@ -1,0 +1,381 @@
+use backend.data
+use backend.interpreter
+use backend.ssa
+use backend.symbol
+use standard_library.libc
+
+let output_length_cell: UInt64 = 0x10
+let live_blocks_cell: UInt64 = 0x20
+let exit_status_cell: UInt64 = 0x30
+let refuses_memory_cell: UInt64 = 0x40
+let write_limit_cell: UInt64 = 0x50
+let interruptions_cell: UInt64 = 0x60
+let errno_cell: UInt64 = 0x70
+let thread_cell: UInt64 = 0x80
+let finishes_coroutine_cell: UInt64 = 0x90
+let output_start: UInt64 = 0x100000000
+
+let test_system: libc.System = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.X8664)
+
+fn build_all(system: libc.System) -> List[ssa.Draft]
+  uses Panic
+{
+  var drafts: List[ssa.Draft] = []
+  for routine in list_routines() {
+    mut drafts.push(build_routine(routine, system).expect(routine_name(routine)))
+  }
+  for routine in list_support_routines() {
+    mut drafts.push(build_support_routine(routine, system).expect(support_name(routine)))
+  }
+  own drafts
+}
+
+type Simulation(
+  functions: Map[symbol.Symbol, ssa.Draft],
+  statics: Map[symbol.Symbol, UInt64],
+  memory: interpreter.Memory,
+)
+
+fn write_bytes(memory: mut interpreter.Memory, address: UInt64, text: String)
+  uses Panic
+{
+  for index, unit in text.bytes().enumerate() {
+    mut memory.write(address + index, word: UInt64.from_integer(unit))
+  }
+}
+
+fn bind_statics(draft: ssa.Draft, statics: Map[symbol.Symbol, UInt64]) -> ssa.Draft {
+  var bound = draft.copy()
+  bound.values = draft.values.map(fn(value) {
+    if value is Computed(SymbolAddress(referent: Defined(target), offset)) && statics.get(target) is Some(address) {
+      ssa.Value.Computed(ssa.Operation.Constant(type: pointer, bits: address.wrapping_add(offset)))
+    } else {
+      value.copy()
+    }
+  })
+  bound.blocks = draft.blocks.map(fn(block) {
+    ssa.Block(
+      parameters: block.parameters.copy(),
+      steps: block.steps.map(fn(located) { ssa.LocatedStep(step: bind_callee(located.step), origin: None) }),
+      terminator: block.terminator.copy(),
+    )
+  })
+  own bound
+}
+
+fn bind_callee(step: ssa.Step) -> ssa.Step {
+  match step {
+    Call(callee: Indirect(address), arguments, results, effects) => {
+      var passed = [address]
+      mut passed.append_items(arguments)
+      ssa.Step.Call(
+        callee: libc_callee("indirect"),
+        arguments: own passed,
+        results: results.copy(),
+        effects: effects.copy(),
+      )
+    }
+    Call(callee: Direct(Machine(routine)), arguments, results, effects) => ssa.Step.Call(
+      callee: libc_callee(match routine {
+        SwitchStack => "switch_stack"
+        StartStack => "start_stack"
+        RequireFeatures => "require_features"
+      }),
+      arguments: arguments.copy(),
+      results: results.copy(),
+      effects: effects.copy(),
+    )
+    _ => step.copy()
+  }
+}
+
+fn Simulation.create() -> Simulation
+  uses Panic
+{
+  var memory = interpreter.Memory.empty()
+  var statics: Map[symbol.Symbol, UInt64] = [:]
+  for text in list_runtime_texts() {
+    let address = mut memory.allocate(text.length())
+    write_bytes(mut memory, address, text)
+    mut statics.insert(data.text_symbol(text), address)
+  }
+  for static_object in list_static_objects() {
+    let address = mut memory.allocate(65536)
+    mut memory.write(address, word: 0)
+    mut statics.insert(static_symbol(static_object), address)
+  }
+  let drafts = build_all(test_system)
+  for index, draft in drafts.enumerate() {
+    mut statics.insert(draft.symbol, 0x200000000 + index * 16)
+  }
+  var functions: Map[symbol.Symbol, ssa.Draft] = [:]
+  for draft in drafts {
+    mut functions.insert(draft.symbol, bind_statics(draft, statics))
+  }
+  for cell in [output_length_cell, live_blocks_cell, refuses_memory_cell, write_limit_cell, interruptions_cell] {
+    mut memory.write(cell, word: 0)
+  }
+  var simulation = Simulation(own functions, own statics, own memory)
+  mut simulation.set_static(StaticObject.ReportDescriptor, 0xFFFFFFFF)
+  mut simulation.set_static(StaticObject.StackBytes, 65536)
+  mut simulation.set_static(StaticObject.StackGuard, 4096)
+  own simulation
+}
+
+fn Simulation.static(self, object: StaticObject) -> UInt64
+  uses Panic
+{
+  self.statics[static_symbol(object)]
+}
+
+fn Simulation.set_static(mut self, object: StaticObject, value: UInt64)
+  uses Panic
+{
+  mut self.memory.write(self.static(object), word: value)
+}
+
+fn Simulation.text(mut self, text: String) -> UInt64
+  uses Panic
+{
+  let address = mut self.memory.allocate(text.length() + 1)
+  write_bytes(mut self.memory, address, text)
+  mut self.memory.write(address + text.length(), word: 0)
+  address
+}
+
+fn Simulation.site(mut self) -> UInt64
+  uses Panic
+{
+  let site = mut self.memory.allocate(8)
+  let file = mut self.text("main.strat")
+  let coordinates = mut self.text(":3:7")
+  mut self.memory.write(site, word: file - site)
+  mut self.memory.write(site + 4, word: coordinates - (site + 4))
+  site
+}
+
+fn Simulation.run_symbol(
+  mut self,
+  entry: symbol.Symbol,
+  arguments: List[UInt64],
+) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  interpreter.run(self.functions, simulate_libc, mut self.memory, entry, arguments)
+}
+
+fn Simulation.run(mut self, routine: Routine, arguments: List[UInt64]) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  mut self.run_symbol(routine_symbol(routine), arguments)
+}
+
+fn Simulation.run_support(
+  mut self,
+  routine: SupportRoutine,
+  arguments: List[UInt64],
+) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  mut self.run_symbol(support_symbol(routine), arguments)
+}
+
+fn Simulation.call(mut self, routine: Routine, arguments: List[UInt64]) -> UInt64
+  uses Panic, RunForever
+{
+  match mut self.run(routine, arguments) {
+    Ok(results) => results[0]
+    Err(_) => Panic.crash("${routine_name(routine)} failed")
+  }
+}
+
+fn Simulation.cell(self, address: UInt64) -> UInt64
+  uses Panic
+{
+  self.memory.read(address).expect("the cell is written")
+}
+
+fn Simulation.output(self) -> List[UInt64]
+  uses Panic
+{
+  var units: List[UInt64] = []
+  for index in 0..self.cell(output_length_cell) {
+    mut units.push(self.cell(output_start + index))
+  }
+  own units
+}
+
+fn units_of(text: String) -> List[UInt64] {
+  text.bytes().map(fn(unit) { UInt64.from_integer(unit) })
+}
+
+fn read_cell(memory: interpreter.Memory, address: UInt64) -> UInt64
+  uses Panic
+{
+  memory.read(address).expect("the cell is written")
+}
+
+fn change_cell(memory: mut interpreter.Memory, address: UInt64, difference: UInt64)
+  uses Panic
+{
+  mut memory.write(address, word: read_cell(memory, address).wrapping_add(difference))
+}
+
+fn copy_cells(memory: mut interpreter.Memory, target: UInt64, source: UInt64, count: UInt64)
+  uses Panic
+{
+  for index in 0..count {
+    if memory.read(source + index) is Some(value) {
+      mut memory.write(target + index, word: value)
+    }
+  }
+}
+
+fn allocate_block(memory: mut interpreter.Memory, bytes: UInt64) -> UInt64
+  uses Panic
+{
+  if read_cell(memory, refuses_memory_cell) != 0 {
+    return 0
+  }
+  change_cell(mut memory, live_blocks_cell, difference: 1)
+  mut memory.allocate(bytes)
+}
+
+fn write_output(memory: mut interpreter.Memory, address: UInt64, length: UInt64) -> UInt64
+  uses Panic
+{
+  if read_cell(memory, interruptions_cell) != 0 {
+    change_cell(mut memory, interruptions_cell, difference: UInt64.maximum)
+    mut memory.write(errno_cell, word: 4)
+    return UInt64.maximum
+  }
+  let limit = read_cell(memory, write_limit_cell)
+  let written = if limit != 0 && limit < length { limit } else { length }
+  for index in 0..written {
+    if memory.read(address + index) is Some(unit) {
+      mut memory.write(output_start + read_cell(memory, output_length_cell), word: unit)
+      change_cell(mut memory, output_length_cell, difference: 1)
+    }
+  }
+  written
+}
+
+fn simulate_libc(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  match imported.name {
+    "malloc" => [allocate_block(mut memory, arguments[0])]
+    "calloc" => {
+      let block = allocate_block(mut memory, arguments[1])
+      if block != 0 {
+        for index in 0..arguments[1] / 8 {
+          mut memory.write(block + index * 8, word: 0)
+        }
+      }
+      [block]
+    }
+    "realloc" => {
+      let block = allocate_block(mut memory, arguments[1])
+      if block != 0 {
+        change_cell(mut memory, live_blocks_cell, difference: UInt64.maximum)
+        copy_cells(mut memory, target: block, source: arguments[0], count: arguments[1])
+      }
+      [block]
+    }
+    "posix_memalign" => {
+      let block = allocate_block(mut memory, arguments[1] + arguments[2])
+      if block == 0 {
+        return [12]
+      }
+      mut memory.write(arguments[0], word: (block + arguments[1] - 1) / arguments[1] * arguments[1])
+      [0]
+    }
+    "free" => {
+      change_cell(mut memory, live_blocks_cell, difference: UInt64.maximum)
+      []
+    }
+    "memcpy" => {
+      copy_cells(mut memory, target: arguments[0], source: arguments[1], count: arguments[2])
+      []
+    }
+    "strlen" => {
+      for index: UInt64 in 0..4096 {
+        if memory.read(arguments[0] + index) == Some(0) {
+          return [index]
+        }
+      }
+      Panic.crash("the text has no terminator")
+    }
+    "write" => [write_output(mut memory, arguments[1], arguments[2])]
+    "__errno_location" => [errno_cell]
+    "_exit" => {
+      mut memory.write(exit_status_cell, word: arguments[0])
+      []
+    }
+    "mmap" => [mut memory.allocate(arguments[1])]
+    "mprotect" => [0]
+    "pthread_getspecific" => [read_cell(memory, thread_cell)]
+    "pthread_self" => [77]
+    "start_stack" => {
+      mut memory.write(arguments[0] - 8, word: arguments[2])
+      [arguments[0] - 8]
+    }
+    "switch_stack" => {
+      mut memory.write(arguments[0], word: 1)
+      if memory.read(finishes_coroutine_cell) is Some(finished) {
+        mut memory.write(finished, word: 1)
+      }
+      []
+    }
+    "pthread_mutex_lock"
+    | "pthread_mutex_unlock"
+    | "pthread_mutex_trylock"
+    | "pthread_mutex_init"
+    | "pthread_mutex_destroy"
+    | "memset"
+    | "sigaction"
+    | "munmap" => []
+    _ => Panic.crash("${imported.name} is not simulated")
+  }
+}
+
+fn show_units(units: List[UInt64]) -> String {
+  var shown = ""
+  for unit in units {
+    mut shown.push("${unit} ")
+  }
+  own shown
+}
+
+fn expect_output(simulation: Simulation, expected: List[UInt64])
+  uses Panic
+{
+  let actual = simulation.output()
+  if actual != expected {
+    Panic.crash("expected output ${show_units(expected)}, got ${show_units(actual)}")
+  }
+}
+
+fn expect_failure(simulation: Simulation, text: String, status: UInt64)
+  uses Panic
+{
+  expect_output(simulation, units_of(text))
+  let actual = simulation.cell(exit_status_cell)
+  if actual != status {
+    Panic.crash("expected status ${status}, got ${actual}")
+  }
+}
+
+fn expect_unreachable(outcome: Result[List[UInt64], interpreter.Fault])
+  uses Panic
+{
+  if outcome != Err(interpreter.Fault.ReachedUnreachable) {
+    Panic.crash("expected the routine not to return")
+  }
+}
+
+fn field_address(record: UInt64, name: String, field: String) -> UInt64
+  uses Panic
+{
+  record + require_offset(test_system, name, field).expect("the field exists")
+}

@@ -1,5 +1,284 @@
 use backend.ssa
 
+fn choose_case(cases: List[ssa.SwitchCase], bits: UInt64) -> Option[ssa.Edge] {
+  match cases.find(fn(case) { case.value == bits }) {
+    Some(case) => Some(case.edge.copy())
+    None => None
+  }
+}
+
+fn fold_terminator(values: List[ssa.Value], terminator: ssa.Terminator) -> ssa.Terminator {
+  match terminator {
+    Branch(condition, yes, no) => {
+      if yes == no {
+        return ssa.Terminator.Jump(yes.copy())
+      }
+      match values.get(condition.index) {
+        Some(Computed(Constant(bits, ..))) => ssa.Terminator.Jump(if bits != 0 { yes.copy() } else { no.copy() })
+        _ => terminator.copy()
+      }
+    }
+    Switch(value, cases, otherwise) => {
+      if values.get(value.index) is Some(Computed(Constant(bits, ..))) {
+        return ssa.Terminator.Jump(match choose_case(cases, bits) {
+          Some(edge) => own edge
+          None => otherwise.copy()
+        })
+      }
+      let distinct = cases.distinct_by_key(fn(case) { case.value }).filter(fn(case) { case.edge != otherwise })
+      if distinct.is_empty() {
+        ssa.Terminator.Jump(otherwise.copy())
+      } else {
+        ssa.Terminator.Switch(value, cases: own distinct, otherwise: otherwise.copy())
+      }
+    }
+    Jump(_) | Return(..) | Unreachable(_) => terminator.copy()
+  }
+}
+
+fn fold_terminators(draft: ssa.Draft) -> ssa.Draft {
+  let folded = draft.blocks.map(fn(block) {
+    ssa.Block(
+      parameters: block.parameters.copy(),
+      steps: block.steps.copy(),
+      terminator: fold_terminator(draft.values, block.terminator),
+    )
+  })
+  replace_blocks(draft, own folded)
+}
+
+fn replace_blocks(draft: ssa.Draft, blocks: own List[ssa.Block]) -> ssa.Draft {
+  ssa.Draft(
+    symbol: draft.symbol,
+    signature: draft.signature.copy(),
+    slots: draft.slots.copy(),
+    regions: draft.regions.copy(),
+    values: draft.values.copy(),
+    own blocks,
+  )
+}
+
+fn find_only_argument(
+  parameter: ssa.ValueId,
+  arguments: List[ssa.ValueId],
+  replacements: Renaming,
+) -> Option[ssa.ValueId] {
+  var only: Option[ssa.ValueId] = None
+  for argument in arguments {
+    let current = replacements.rename(argument)
+    if current != parameter && only != Some(current) {
+      if only is Some(_) {
+        return None
+      }
+      only = Some(current)
+    }
+  }
+  only
+}
+
+fn find_redundant_parameters(blocks: List[ssa.Block]) -> Renaming {
+  let incoming = map_incoming_arguments(blocks)
+  var replacements = Renaming(identifiers: [:])
+  for index, block in blocks.enumerate() {
+    if index > 0 {
+      for parameter in block.parameters {
+        if incoming.get(parameter) is Some(arguments)
+          && find_only_argument(parameter, arguments, replacements) is Some(argument)
+        {
+          mut replacements.identifiers.insert(parameter, argument)
+        }
+      }
+    }
+  }
+  replacements
+}
+
+fn replace_redundant_parameters(draft: ssa.Draft) -> ssa.Draft {
+  let replacements = find_redundant_parameters(draft.blocks)
+  let retained = drop_parameters(draft.blocks, is_dropped: fn(value) { replacements.identifiers.contains(value) })
+  ssa.Draft(
+    symbol: draft.symbol,
+    signature: draft.signature.copy(),
+    slots: draft.slots.copy(),
+    regions: draft.regions.copy(),
+    values: draft.values.map(fn(value) { rename_value(value, rename: fn(operand) { replacements.rename(operand) }) }),
+    blocks: retained.map(fn(block) { rename_block(block, rename: fn(value) { replacements.rename(value) }) }),
+  )
+}
+
+fn find_values_used_outside_edges(draft: ssa.Draft) -> Set[ssa.ValueId] {
+  var used: Set[ssa.ValueId] = []
+  for value in draft.values {
+    if value is Computed(operation) {
+      for operand in operation.operands() {
+        mut used.insert(operand.value)
+      }
+    }
+  }
+  for block in draft.blocks {
+    for located in block.steps {
+      for value in list_step_uses(located.step) {
+        mut used.insert(value)
+      }
+    }
+    for value in list_terminator_uses(block.terminator) {
+      mut used.insert(value)
+    }
+    for edge in block.terminator.edges() {
+      for argument in edge.arguments {
+        if !block.parameters.contains(argument) {
+          mut used.insert(argument)
+        }
+      }
+    }
+  }
+  used
+}
+
+fn is_empty_jump(block: ssa.Block) -> Bool {
+  block.steps.is_empty() && block.terminator is Jump(_)
+}
+
+fn find_threaded_edge(draft: ssa.Draft, used: Set[ssa.ValueId], index: UInt64, block: ssa.Block) -> Option[ssa.Edge] {
+  if index == 0 || !block.steps.is_empty() {
+    return None
+  }
+  let Jump(edge) = block.terminator else {
+    return None
+  }
+  let target = draft.blocks.get(edge.target.index)?
+  if edge.target.index <= index && is_empty_jump(target) {
+    return None
+  }
+  let is_forwarded = block.parameters.all(fn(parameter) {
+    !used.contains(parameter) && (!is_contents(draft.values, parameter) || edge.arguments.contains(parameter))
+  })
+  if is_forwarded { Some(edge.copy()) } else { None }
+}
+
+fn compose_edges(entering: ssa.Edge, parameters: List[ssa.ValueId], leaving: ssa.Edge) -> ssa.Edge {
+  if parameters.length() != entering.arguments.length() {
+    return entering.copy()
+  }
+  var substitution = Renaming(identifiers: [:])
+  for parameter, argument in parameters.zip(entering.arguments) {
+    mut substitution.identifiers.insert(parameter, argument)
+  }
+  ssa.Edge(target: leaving.target, arguments: leaving.arguments.map(fn(argument) { substitution.rename(argument) }))
+}
+
+fn thread_jumps(draft: ssa.Draft) -> ssa.Draft {
+  let used = find_values_used_outside_edges(draft)
+  var threaded: Map[ssa.BlockId, ssa.Edge] = [:]
+  for index, block in draft.blocks.enumerate() {
+    if find_threaded_edge(draft, used, index, block) is Some(edge) {
+      mut threaded.insert(ssa.BlockId(index), own edge)
+    }
+  }
+  let thread = fn(edge: ssa.Edge) {
+    match (threaded.get(edge.target), draft.blocks.get(edge.target.index)) {
+      (Some(leaving), Some(block)) => compose_edges(edge, block.parameters, leaving)
+      _ => edge.copy()
+    }
+  }
+  replace_blocks(
+    draft,
+    draft.blocks.map(fn(block) {
+      ssa.Block(
+        parameters: block.parameters.copy(),
+        steps: block.steps.copy(),
+        terminator: map_edges(block.terminator, thread),
+      )
+    }),
+  )
+}
+
+fn map_predecessors(blocks: List[ssa.Block]) -> Map[ssa.BlockId, List[ssa.BlockId]] {
+  var predecessors: Map[ssa.BlockId, List[ssa.BlockId]] = [:]
+  for index, block in blocks.enumerate() {
+    for edge in block.terminator.edges() {
+      mut predecessors.get_or_insert(edge.target, default: []).push(ssa.BlockId(index))
+    }
+  }
+  predecessors
+}
+
+fn find_mergeable_predecessor(
+  blocks: List[ssa.Block],
+  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
+  index: UInt64,
+  block: ssa.Block,
+) -> Option[ssa.BlockId] {
+  let sources = predecessors.get(ssa.BlockId(index))?
+  let source = sources.first()?
+  let can_merge = index > 0
+    && sources.length() == 1
+    && source.index < index
+    && block.parameters.is_empty()
+    && blocks.get(source.index)?.terminator is Jump(_)
+  if can_merge { Some(source) } else { None }
+}
+
+fn merge_blocks(draft: ssa.Draft) -> ssa.Draft {
+  let predecessors = map_predecessors(draft.blocks)
+  var merged = draft.blocks.copy()
+  var hosts: Map[ssa.BlockId, ssa.BlockId] = [:]
+  for index, block in draft.blocks.enumerate() {
+    if find_mergeable_predecessor(draft.blocks, predecessors, index, block) is Some(source) {
+      let host = match hosts.get(source) {
+        Some(host) => host
+        None => source
+      }
+      if mut merged.get_mut(host.index) is Some(destination) {
+        mut destination.steps.append_items(block.steps)
+        destination.terminator = block.terminator.copy()
+        mut hosts.insert(ssa.BlockId(index), host)
+      }
+    }
+  }
+  replace_blocks(draft, own merged)
+}
+
+type Size(blocks: UInt64, parameters: UInt64, edges: UInt64)
+
+fn measure_size(draft: ssa.Draft) -> Size {
+  Size(
+    blocks: draft.blocks.length(),
+    parameters: draft.blocks.flat_map(fn(block) { block.parameters.copy() }).length(),
+    edges: draft.blocks.flat_map(fn(block) { block.terminator.edges() }).length(),
+  )
+}
+
+fn is_smaller(first: Size, second: Size) -> Bool
+  ensures result ==> first.blocks + first.parameters + first.edges < second.blocks + second.parameters + second.edges
+{
+  first.blocks <= second.blocks
+    && first.parameters <= second.parameters
+    && first.edges <= second.edges
+    && first != second
+}
+
+fn simplify_once(draft: ssa.Draft) -> ssa.Draft {
+  let folded = compact(fold_terminators(draft))
+  compact(merge_blocks(thread_jumps(replace_redundant_parameters(folded))))
+}
+
+internal fn simplify(draft: ssa.Draft) -> ssa.Draft {
+  var current = compact(draft)
+  var size = measure_size(current)
+  while true
+    decreases size.blocks + size.parameters + size.edges
+  {
+    let next = simplify_once(current)
+    let next_size = measure_size(next)
+    if !is_smaller(next_size, size) {
+      return next
+    }
+    current = own next
+    size = next_size
+  }
+}
+
 internal fn simplify_control_flow(function: ssa.Function) -> ssa.Draft {
-  todo
+  simplify(function.draft())
 }
