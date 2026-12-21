@@ -1,0 +1,180 @@
+use standard.files
+use standard.sqlite
+use standard.time
+
+let large_capacity: UInt64 = 1073741824
+let small_capacity: UInt64 = 65536
+
+fn open_at(hours: Int64, capacity_bytes: UInt64) -> SqliteArtifacts
+  uses Panic, RunForever
+{
+  SqliteArtifacts.open_memory(instant_at(hours), capacity_bytes).expect("open a store")
+}
+
+fn instant_at(hours: Int64) -> time.Instant
+  uses Panic
+{
+  time.Instant.epoch.add(time.Duration.hours(hours))
+}
+
+fn reopen_at(store: own SqliteArtifacts, hours: Int64) -> SqliteArtifacts
+  uses Panic, RunForever
+{
+  var recorded = own store
+  mut recorded.write_entries([]).expect("record the uses")
+  let capacity_bytes = recorded.capacity_bytes
+  SqliteArtifacts.from_database(own recorded.database, instant_at(hours), capacity_bytes).expect("reopen the store")
+}
+
+fn write_payload(store: mut SqliteArtifacts, low: UInt64, length: UInt64)
+  uses Panic, RunForever
+{
+  provide mut store {
+    write_all([(item_key(low), artifact_of(List.filled(7, count: length)))])
+  }
+}
+
+fn holds(store: mut SqliteArtifacts, low: UInt64) -> Bool
+  uses Panic, RunForever
+{
+  provide mut store {
+    read_one(item_key(low)) is Some(_)
+  }
+}
+
+fn change_rows(store: mut SqliteArtifacts, sql: String)
+  uses Panic, RunForever
+{
+  let changed = mut store.database.execute(sql, []).expect("change the rows")
+  if changed != 1 {
+    Panic.crash("expected one changed row, got ${changed}")
+  }
+}
+
+test "a payload that differs from its checksum reads as none" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  write_payload(mut store, low: 1, length: 3)
+  change_rows(mut store, "UPDATE artifact SET payload = X'070708'")
+  assert !holds(mut store, low: 1)
+}
+
+test "an artifact stored under the key of another reads as none" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  write_payload(mut store, low: 1, length: 3)
+  let _ = mut store.database.execute(
+    "UPDATE artifact SET key = ?1",
+    [sqlite.Value.Blob(value: encode_key(item_key(2)))],
+  ).expect("change the key")
+  assert !holds(mut store, low: 2)
+}
+
+test "an artifact with a truncated digest reads as none" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  write_payload(mut store, low: 1, length: 3)
+  change_rows(mut store, "UPDATE artifact SET inputs = X'00'")
+  assert !holds(mut store, low: 1)
+}
+
+test "a write replaces an artifact that fails its checksum" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  write_payload(mut store, low: 1, length: 3)
+  change_rows(mut store, "UPDATE artifact SET payload = X'00'")
+  write_payload(mut store, low: 1, length: 3)
+  assert holds(mut store, low: 1)
+}
+
+test "a write beyond the capacity evicts the least recently used artifact" uses Panic, RunForever {
+  var store = open_at(hours: 0, small_capacity)
+  write_payload(mut store, low: 1, length: 8000)
+  write_payload(mut store, low: 2, length: 24000)
+  store = reopen_at(own store, hours: 2)
+  assert holds(mut store, low: 1)
+  store = reopen_at(own store, hours: 4)
+  write_payload(mut store, low: 3, length: 24000)
+  assert !holds(mut store, low: 2)
+  assert holds(mut store, low: 1) && holds(mut store, low: 3)
+}
+
+test "a write leaves the store within its capacity" uses Panic, RunForever {
+  var store = open_at(hours: 0, small_capacity)
+  for low: UInt64 in 0..8 {
+    write_payload(mut store, low, length: 16000)
+    assert read_used_bytes(mut store.database).expect("read the size") <= small_capacity
+  }
+}
+
+test "an artifact larger than the capacity is evicted by its own write" uses Panic, RunForever {
+  var store = open_at(hours: 0, small_capacity)
+  write_payload(mut store, low: 1, length: 100000)
+  assert !holds(mut store, low: 1)
+}
+
+test "a read within an hour of the last use records no use" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  write_payload(mut store, low: 1, length: 3)
+  assert holds(mut store, low: 1)
+  assert store.used_keys.is_empty()
+}
+
+test "a failed statement returns an error" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  mut store.database.execute_script("DROP TABLE artifact").expect("drop the table")
+  provide mut store {
+    assert ArtifactStore.read([item_key(1)]) is Err(Unavailable(_))
+  }
+}
+
+test "a write that fails stores none of its entries" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  mut store.database
+    .execute_script("""
+      CREATE TRIGGER reject BEFORE INSERT ON artifact WHEN length(NEW.payload) = 2
+      BEGIN SELECT RAISE(ABORT, 'rejected'); END
+      """)
+    .expect("create the trigger")
+  provide mut store {
+    assert ArtifactStore.write([(item_key(1), artifact_of([1])), (item_key(2), artifact_of([1, 2]))]) is Err(_)
+    assert read_one(item_key(1)) == None
+  }
+}
+
+test "a corrupt database is marked as unusable" uses Panic, RunForever {
+  var store = open_at(hours: 0, large_capacity)
+  let error = sqlite.Error(kind: sqlite.ErrorKind.Corrupt, code: 11, message: "malformed")
+  let outcome: Result[Unit, StoreError] = mut store.settle(Err(own error))
+  assert outcome is Err(_)
+  assert read_schema_state(mut store.database).expect("read the state") == SchemaState.Unusable
+}
+
+test "a database of another version is unusable" uses Panic, RunForever {
+  var database = sqlite.Database.open_memory().expect("open a database")
+  mut database.execute_script("CREATE TABLE artifact (key BLOB); PRAGMA user_version = 1").expect(
+    "create another schema",
+  )
+  match SqliteArtifacts.from_database(own database, time.Instant.epoch, large_capacity) {
+    Ok(_) => Panic.crash("expected an error, got a store")
+    Err(error) => assert is_unusable(error)
+  }
+}
+
+test "removing a store removes its write-ahead log and keeps other files" uses Panic {
+  let directory = files.Path.new("/cache")
+  let name = name_artifact_file()
+  var disk = files.MemoryFiles.new()
+  provide mut disk {
+    files.create_directories(directory).expect("create the directory")
+    for file in [name.copy(), "${name}-wal", "${name}-shm", "other.sqlite"] {
+      FileWrite.write_text(directory.join(file), contents: "").expect("write a file")
+    }
+    assert remove_store_files(directory) == Ok(Unit)
+    let entries = FileRead.list(directory).expect("list the directory")
+    assert entries.map(fn(entry) { entry.name.copy() }) == ["other.sqlite"]
+  }
+}
+
+test "removing an absent store succeeds" uses Panic {
+  var disk = files.MemoryFiles.new()
+  provide mut disk {
+    assert remove_store_files(files.Path.new("/")) == Ok(Unit)
+  }
+}

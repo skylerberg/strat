@@ -1,0 +1,520 @@
+use backend.symbol
+use standard.binary
+use standard.capabilities
+use standard.cryptography
+use standard.files
+use standard.sqlite
+use standard.time
+
+let format_version: UInt64 = 1
+let batch_bytes: UInt64 = 67108864
+let use_resolution_seconds: Int64 = 3600
+let sqlite_mismatch_code: Int32 = 20
+let sqlite_not_a_database_code: Int32 = 26
+
+let create_schema_sql: String = """
+  CREATE TABLE artifact (
+    id INTEGER PRIMARY KEY,
+    key BLOB NOT NULL UNIQUE,
+    inputs BLOB NOT NULL,
+    output BLOB NOT NULL,
+    checksum BLOB NOT NULL,
+    last_used INTEGER NOT NULL,
+    payload BLOB NOT NULL
+  );
+  """
+
+let select_artifacts_sql: String = """
+  SELECT requested.rowid, inputs, output, checksum, last_used, payload
+  FROM strat_rows(?1) AS requested CROSS JOIN artifact ON artifact.key = requested.c0
+  """
+
+let upsert_artifacts_sql: String = """
+  INSERT INTO artifact (key, inputs, output, checksum, payload, last_used)
+  SELECT c0, c1, c2, c3, c4, ?2 FROM strat_rows(?1) WHERE true
+  ON CONFLICT (key) DO UPDATE SET
+    inputs = excluded.inputs,
+    output = excluded.output,
+    checksum = excluded.checksum,
+    payload = excluded.payload,
+    last_used = excluded.last_used
+  """
+
+let record_uses_sql: String = """
+  UPDATE artifact SET last_used = ?2
+  WHERE key IN (SELECT c0 FROM strat_rows(?1)) AND last_used < ?2
+  """
+
+let used_bytes_sql: String = """
+  SELECT (page_count - freelist_count) * page_size
+  FROM pragma_page_count, pragma_freelist_count, pragma_page_size
+  """
+
+let evict_sql: String = """
+  DELETE FROM artifact WHERE id IN (
+    SELECT id FROM (
+      SELECT id, SUM(size) OVER (ORDER BY last_used, id ROWS UNBOUNDED PRECEDING) - size AS preceding_bytes
+      FROM (
+        SELECT id, last_used,
+          length(key) + length(inputs) + length(output) + length(checksum) + length(payload) AS size
+        FROM artifact
+      )
+    )
+    WHERE preceding_bytes < ?1
+  )
+  """
+
+public opaque type SqliteArtifacts(
+  database: sqlite.Database,
+  now: Int64,
+  capacity_bytes: UInt64,
+  used_keys: List[List[UInt8]],
+)
+
+type StoredArtifact(ordinal: UInt64, checksum: Digest, last_used: Int64, artifact: Artifact)
+
+type SchemaState = Empty | Current | Unusable
+
+fn stage_code(stage: Stage) -> UInt8
+  cost time O(1)
+{
+  match stage {
+    Lowered => 1
+    InferredRelations => 2
+    Optimized => 3
+    Generated => 4
+  }
+}
+
+fn routine_code(routine: symbol.MachineRoutine) -> UInt8
+  cost time O(1)
+{
+  match routine {
+    SwitchStack => 1
+    StartStack => 2
+    RequireFeatures => 3
+  }
+}
+
+fn write_integers(encoder: mut binary.Encoder, high: UInt64, low: UInt64) {
+  mut encoder.uint64(high, order: binary.ByteOrder.BigEndian)
+  mut encoder.uint64(low, order: binary.ByteOrder.BigEndian)
+}
+
+fn encode_key(key: Key) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  mut encoder.uint8(stage_code(key.stage))
+  write_integers(mut encoder, key.configuration.high, key.configuration.low)
+  match key.symbol {
+    Item(high, low) => {
+      mut encoder.uint8(1)
+      write_integers(mut encoder, high, low)
+    }
+    Machine(routine) => {
+      mut encoder.uint8(2)
+      mut encoder.uint8(routine_code(routine))
+    }
+  }
+  own encoder.finish()
+}
+
+fn encode_digest(digest: Digest) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  write_integers(mut encoder, digest.high, digest.low)
+  own encoder.finish()
+}
+
+fn decode_digest(bytes: List[UInt8]) -> Result[Digest, binary.DecodeError] {
+  var decoder = binary.Decoder.new(bytes)
+  let high = mut decoder.uint64(order: binary.ByteOrder.BigEndian)?
+  let low = mut decoder.uint64(order: binary.ByteOrder.BigEndian)?
+  if !decoder.is_at_end() {
+    return Err(binary.DecodeError.InvalidCount)
+  }
+  Ok(Digest(high, low))
+}
+
+fn compute_checksum(encoded_key: List[UInt8], artifact: Artifact) -> Digest {
+  var hasher = cryptography.Blake3.new()
+  mut hasher.update(encoded_key)
+  mut hasher.update(encode_digest(artifact.inputs))
+  mut hasher.update(encode_digest(artifact.output))
+  mut hasher.update(artifact.payload)
+  leading_bits(own hasher.finish())
+}
+
+fn schema_digest() -> Digest {
+  var encoder = binary.Encoder.new()
+  mut encoder.uint64(format_version, order: binary.ByteOrder.BigEndian)
+  mut encoder.bytes(create_schema_sql.bytes())
+  Digest.of(own encoder.finish())
+}
+
+fn schema_stamp() -> Int64 {
+  (schema_digest().high >> 34).to_signed_bits() + 1
+}
+
+public fn name_artifact_file() -> String {
+  "artifacts-${schema_digest().high.format(radix: 16, minimum_digits: 16, uppercase: false)}.sqlite"
+}
+
+fn mismatch_error(message: String) -> sqlite.Error {
+  sqlite.Error(kind: sqlite.ErrorKind.Mismatch, code: sqlite_mismatch_code, message: message.copy())
+}
+
+fn unusable_error() -> sqlite.Error {
+  sqlite.Error(
+    kind: sqlite.ErrorKind.Other,
+    code: sqlite_not_a_database_code,
+    message: "the file is not an artifact store of this version",
+  )
+}
+
+fn is_unusable(error: sqlite.Error) -> Bool {
+  error.kind == sqlite.ErrorKind.Corrupt || (error.code & 255) == sqlite_not_a_database_code
+}
+
+fn unavailable(error: sqlite.Error) -> StoreError {
+  StoreError.Unavailable(message: error.message.copy())
+}
+
+fn query_integer(database: mut sqlite.Database, sql: String) -> Result[Int64, sqlite.Error]
+  uses RunForever
+{
+  let value = mut database.query_one(sql, arguments: [], read: fn(row) {
+    if row.column_count() == 1 { Some(row.int64(0)) } else { None }
+  })?
+  match value {
+    Some(Some(integer)) => Ok(integer)
+    _ => Err(mismatch_error("a query of one integer returned no integer"))
+  }
+}
+
+fn read_schema_state(database: mut sqlite.Database) -> Result[SchemaState, sqlite.Error]
+  uses RunForever
+{
+  let stamp = query_integer(mut database, "PRAGMA user_version")?
+  let objects = query_integer(mut database, "SELECT COUNT(*) FROM sqlite_master")?
+  if stamp == schema_stamp() && objects > 0 {
+    Ok(SchemaState.Current)
+  } else if stamp == 0 && objects == 0 {
+    Ok(SchemaState.Empty)
+  } else {
+    Ok(SchemaState.Unusable)
+  }
+}
+
+fn create_schema(database: mut sqlite.Database) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  mut database.write_transaction(fn(transaction) {
+    match read_schema_state(mut transaction)? {
+      Current => Ok(Unit)
+      Empty => mut transaction.execute_script("${create_schema_sql} PRAGMA user_version = ${schema_stamp()};")
+      Unusable => Err(unusable_error())
+    }
+  })
+}
+
+fn prepare_schema(database: mut sqlite.Database) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  match read_schema_state(mut database)? {
+    Current => Ok(Unit)
+    Empty => create_schema(mut database)
+    Unusable => Err(unusable_error())
+  }
+}
+
+fn SqliteArtifacts.from_database(
+  database: own sqlite.Database,
+  now: time.Instant,
+  capacity_bytes: UInt64,
+) -> Result[SqliteArtifacts, sqlite.Error]
+  uses RunForever
+{
+  var prepared = own database
+  match prepare_schema(mut prepared) {
+    Ok(_) => Ok(
+      SqliteArtifacts(database: own prepared, now: now.unix_seconds(), capacity_bytes: capacity_bytes, used_keys: []),
+    )
+    Err(error) => {
+      let _ = own prepared.close()
+      Err(own error)
+    }
+  }
+}
+
+fn file_failure(action: String, error: SystemError) -> StoreError {
+  var message = "could not ${action}: "
+  error.display(mut message)
+  StoreError.Unavailable(message: own message)
+}
+
+fn remove_file(path: files.Path) -> Result[Unit, StoreError]
+  uses FileWrite
+{
+  match FileWrite.remove(path) {
+    Ok(_) => Ok(Unit)
+    Err(error) => if error == capabilities.SystemError.NotFound {
+      Ok(Unit)
+    } else {
+      Err(file_failure(action: "remove an unusable artifact store", error))
+    }
+  }
+}
+
+fn remove_store_files(directory: files.Path) -> Result[Unit, StoreError]
+  uses FileWrite
+{
+  let name = name_artifact_file()
+  remove_file(directory.join("${name}-wal"))?
+  remove_file(directory.join("${name}-shm"))?
+  remove_file(directory.join(name))
+}
+
+fn open_existing(
+  directory: files.Path,
+  now: time.Instant,
+  capacity_bytes: UInt64,
+  busy_timeout_ms: UInt64,
+) -> Result[SqliteArtifacts, sqlite.Error]
+  uses FileRead, FileWrite, RunForever
+{
+  let database = sqlite.Database.open(directory.join(name_artifact_file()), busy_timeout_ms)?
+  SqliteArtifacts.from_database(own database, now, capacity_bytes)
+}
+
+public fn SqliteArtifacts.open(
+  directory: files.Path,
+  now: time.Instant,
+  capacity_bytes: UInt64,
+  busy_timeout_ms: UInt64,
+) -> Result[SqliteArtifacts, StoreError]
+  uses FileRead, FileWrite, RunForever
+{
+  if files.create_directories(directory) is Err(error) {
+    return Err(file_failure(action: "create the directory of the artifact store", error))
+  }
+  match open_existing(directory, now, capacity_bytes, busy_timeout_ms) {
+    Ok(store) => Ok(own store)
+    Err(error) => {
+      if !is_unusable(error) {
+        return Err(unavailable(error))
+      }
+      remove_store_files(directory)?
+      open_existing(directory, now, capacity_bytes, busy_timeout_ms).map_error(fn(error) { unavailable(error) })
+    }
+  }
+}
+
+public fn SqliteArtifacts.open_memory(now: time.Instant, capacity_bytes: UInt64) -> Result[SqliteArtifacts, StoreError]
+  uses RunForever
+{
+  match sqlite.Database.open_memory() {
+    Ok(database) =>
+      SqliteArtifacts.from_database(own database, now, capacity_bytes).map_error(fn(error) { unavailable(error) })
+    Err(error) => Err(unavailable(error))
+  }
+}
+
+public fn SqliteArtifacts.close(own self) -> Result[Unit, StoreError]
+  uses RunForever
+{
+  var store = own self
+  let recorded = mut store.write_entries([])
+  let closed = own store.database.close()
+  recorded?
+  (own closed).map_error(fn(error) { unavailable(error) })
+}
+
+fn encode_keys(encoded_keys: List[List[UInt8]]) -> sqlite.Value {
+  var rows = sqlite.Rows.new()
+  for encoded_key in encoded_keys {
+    mut rows.blob(encoded_key)
+    mut rows.end_row()
+  }
+  own rows.argument()
+}
+
+fn read_stored_artifact(row: sqlite.Row) -> Option[StoredArtifact] {
+  if row.column_count() != 6 {
+    return None
+  }
+  let Ok(inputs) = decode_digest(row.blob(1)) else {
+    return None
+  }
+  let Ok(output) = decode_digest(row.blob(2)) else {
+    return None
+  }
+  let Ok(checksum) = decode_digest(row.blob(3)) else {
+    return None
+  }
+  Some(
+    StoredArtifact(
+      ordinal: row.int64(0).to_unsigned_bits(),
+      checksum: checksum,
+      last_used: row.int64(4),
+      artifact: Artifact(inputs: inputs, output: output, payload: row.blob(5)),
+    ),
+  )
+}
+
+fn needs_use_record(last_used: Int64, now: Int64) -> Bool
+  cost time O(1)
+{
+  match now.checked_subtract(last_used) {
+    Some(age) => age >= use_resolution_seconds
+    None => now > last_used
+  }
+}
+
+fn SqliteArtifacts.read_keys(mut self, keys: List[Key]) -> Result[List[Option[Artifact]], sqlite.Error]
+  uses RunForever
+{
+  let encoded_keys = keys.map(encode_key)
+  let stored = mut self.database.query_all(select_artifacts_sql, [encode_keys(encoded_keys)], read_stored_artifact)?
+  var artifacts: List[Option[Artifact]] = keys.map(fn(_) { None })
+  for entry in own stored {
+    let Some(record) = own entry else {
+      continue
+    }
+    if record.ordinal >= encoded_keys.length() || record.ordinal >= artifacts.length() {
+      return Err(mismatch_error("the artifact store returned a row that was not requested"))
+    }
+    let encoded_key = encoded_keys[record.ordinal]
+    if compute_checksum(encoded_key, record.artifact) != record.checksum {
+      continue
+    }
+    if needs_use_record(record.last_used, self.now) {
+      mut self.used_keys.push(encoded_key.copy())
+    }
+    artifacts[record.ordinal] = Some(own record.artifact)
+  }
+  Ok(own artifacts)
+}
+
+fn record_uses(database: mut sqlite.Database, encoded_keys: List[List[UInt8]], now: Int64) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if encoded_keys.is_empty() {
+    return Ok(Unit)
+  }
+  let _ = mut database.execute(record_uses_sql, [encode_keys(encoded_keys), sqlite.Value.Integer(value: now)])?
+  Ok(Unit)
+}
+
+fn upsert_rows(database: mut sqlite.Database, rows: own sqlite.Rows, now: Int64) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let _ = mut database.execute(upsert_artifacts_sql, [own rows.argument(), sqlite.Value.Integer(value: now)])?
+  Ok(Unit)
+}
+
+fn upsert_artifacts(
+  database: mut sqlite.Database,
+  entries: List[(Key, Artifact)],
+  now: Int64,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  var rows = sqlite.Rows.new()
+  var remaining_bytes = batch_bytes
+  for (key, artifact) in entries {
+    let encoded_key = encode_key(key)
+    mut rows.blob(encoded_key)
+    mut rows.blob(encode_digest(artifact.inputs))
+    mut rows.blob(encode_digest(artifact.output))
+    mut rows.blob(encode_digest(compute_checksum(encoded_key, artifact)))
+    mut rows.blob(artifact.payload)
+    mut rows.end_row()
+    match remaining_bytes.checked_subtract(artifact.payload.length()) {
+      Some(bytes) => remaining_bytes = bytes
+      None => {
+        upsert_rows(mut database, own rows, now)?
+        rows = sqlite.Rows.new()
+        remaining_bytes = batch_bytes
+      }
+    }
+  }
+  if rows.is_empty() {
+    return Ok(Unit)
+  }
+  upsert_rows(mut database, own rows, now)
+}
+
+fn read_used_bytes(database: mut sqlite.Database) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let used_bytes = query_integer(mut database, used_bytes_sql)?
+  if used_bytes < 0 {
+    return Err(mismatch_error("the artifact store has a negative size"))
+  }
+  Ok(used_bytes.to_unsigned_bits())
+}
+
+fn evict_least_recently_used(database: mut sqlite.Database, capacity_bytes: UInt64) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  while true {
+    let used_bytes = read_used_bytes(mut database)?
+    if used_bytes <= capacity_bytes {
+      return Ok(Unit)
+    }
+    let excess_bytes = used_bytes - (capacity_bytes - capacity_bytes / 4)
+    let evicted = mut database.execute(evict_sql, [sqlite.Value.Integer(value: excess_bytes.to_signed_bits())])?
+    if evicted == 0 {
+      return Ok(Unit)
+    }
+  }
+}
+
+fn SqliteArtifacts.settle[Item: Storable](mut self, outcome: own Result[Item, sqlite.Error]) -> Result[Item, StoreError]
+  uses RunForever
+{
+  match own outcome {
+    Ok(item) => Ok(own item)
+    Err(error) => {
+      if is_unusable(error) {
+        let _ = mut self.database.execute_script("PRAGMA user_version = 0")
+      }
+      Err(unavailable(error))
+    }
+  }
+}
+
+fn SqliteArtifacts.write_entries(mut self, entries: List[(Key, Artifact)]) -> Result[Unit, StoreError]
+  uses RunForever
+{
+  if entries.is_empty() && self.used_keys.is_empty() {
+    return Ok(Unit)
+  }
+  let now = self.now
+  let capacity_bytes = self.capacity_bytes
+  let used_keys = self.used_keys.copy()
+  let outcome = mut self.database.write_transaction[Unit](fn(transaction) {
+    record_uses(mut transaction, used_keys, now)?
+    upsert_artifacts(mut transaction, entries, now)?
+    evict_least_recently_used(mut transaction, capacity_bytes)
+  })
+  mut self.settle(own outcome)?
+  mut self.used_keys.clear()
+  Ok(Unit)
+}
+
+impl capability ArtifactStore for SqliteArtifacts uses RunForever {
+  fn read(mut self, keys: List[Key]) -> Result[List[Option[Artifact]], StoreError] {
+    if keys.is_empty() {
+      return Ok([])
+    }
+    let outcome = mut self.read_keys(keys)
+    mut self.settle(own outcome)
+  }
+
+  fn write(mut self, entries: List[(Key, Artifact)]) -> Result[Unit, StoreError] {
+    if entries.is_empty() {
+      return Ok(Unit)
+    }
+    mut self.write_entries(entries)
+  }
+}
