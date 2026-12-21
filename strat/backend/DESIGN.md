@@ -113,6 +113,10 @@ places each pure operation at its uses.
 - **`object.Field.Relative32`** holds `target + addend - address`, where
   `address` is the address of the field itself. A generator accounts for the
   distance to the next instruction in the addend.
+- **Every part of a value that travels in registers is written.** A variant
+  without a payload has zeros in the parts that it does not use, so SSA has no
+  undefined value. This applies wherever a sum is constructed: in `lowering`,
+  `structural`, and `data`.
 - **`structural.Component`** depends on the operation. Drop ignores `Trivial`,
   `Bytes`, and `Scalar`. Copy moves the bytes of `Bytes` and `Scalar`.
   Equality, order, and hash accept `Scalar` for a scalar and reject `Bytes`,
