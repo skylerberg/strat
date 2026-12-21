@@ -1,0 +1,229 @@
+use backend.optimization.control
+use backend.ssa
+
+fn Correspondence.list_images(self, values: List[ssa.Value], contents: ssa.ValueId) -> Option[List[ssa.RegionId]] {
+  Some(self.images.get(find_region(values, contents)?)?.copy())
+}
+
+fn Correspondence.find_only_image(self, values: List[ssa.Value], contents: ssa.ValueId) -> Option[ssa.RegionId] {
+  let images = self.list_images(values, contents)?
+  if images.length() == 1 { Some(images[0]) } else { None }
+}
+
+fn Correspondence.locate_access(self, values: List[ssa.Value], word: AccessedWord) -> Option[ssa.RegionId] {
+  match self.find_only_image(values, word.contents) {
+    Some(region) => Some(region)
+    None => match self.narrowed.get(find_access(values, word)?) {
+      Some(region) => Some(region)
+      None => None
+    }
+  }
+}
+
+type RegionEffects(
+  reads: List[ssa.RegionId],
+  writes: List[ssa.RegionId],
+  consumes: List[ssa.RegionId],
+  creates: List[ssa.RegionId],
+)
+
+fn add_new(regions: mut List[ssa.RegionId], region: ssa.RegionId) {
+  if !regions.contains(region) {
+    mut regions.push(region)
+  }
+}
+
+fn translate_effects(
+  correspondence: Correspondence,
+  values: List[ssa.Value],
+  effects: ssa.MemoryEffects,
+) -> Option[RegionEffects] {
+  var writes: List[ssa.RegionId] = []
+  for write in effects.writes {
+    for region in correspondence.list_images(values, write.input)? {
+      add_new(mut writes, region)
+    }
+  }
+  var consumes: List[ssa.RegionId] = []
+  for contents in effects.consumes {
+    for region in correspondence.list_images(values, contents)? {
+      if correspondence.held.contains(region) {
+        add_new(mut writes, region)
+      } else {
+        add_new(mut consumes, region)
+      }
+    }
+  }
+  var creates: List[ssa.RegionId] = []
+  for contents in effects.creates {
+    for region in correspondence.list_images(values, contents)? {
+      if correspondence.held.contains(region) {
+        add_new(mut writes, region)
+      } else {
+        add_new(mut creates, region)
+      }
+    }
+  }
+  var reads: List[ssa.RegionId] = []
+  for contents in effects.reads {
+    for region in correspondence.list_images(values, contents)? {
+      if !writes.contains(region) {
+        add_new(mut reads, region)
+      }
+    }
+  }
+  Some(RegionEffects(own reads, own writes, own consumes, own creates))
+}
+
+fn thread_effects(
+  effects: RegionEffects,
+  values: mut List[ssa.Value],
+  chain: mut ContentsChain,
+) -> Option[ssa.MemoryEffects] {
+  let reads = chain.pass(effects.reads)?
+  var writes: List[ssa.Write] = []
+  for region in effects.writes {
+    mut writes.push(mut chain.replace(mut values, region)?)
+  }
+  var consumes: List[ssa.ValueId] = []
+  for region in effects.consumes {
+    mut consumes.push(mut chain.consume(region)?)
+  }
+  var creates: List[ssa.ValueId] = []
+  for region in effects.creates {
+    mut creates.push(mut chain.create(mut values, region)?)
+  }
+  Some(ssa.MemoryEffects(own reads, own writes, own consumes, own creates))
+}
+
+fn translate_step(
+  callee_values: List[ssa.Value],
+  step: ssa.Step,
+  correspondence: Correspondence,
+  renaming: control.Renaming,
+  values: mut List[ssa.Value],
+  chain: mut ContentsChain,
+) -> Option[List[ssa.Step]] {
+  let rename = fn(value: ssa.ValueId) { renaming.rename(value) }
+  match step {
+    Refine(..) => Some([control.rename_step(step, rename)])
+    Load(output, address, contents) => {
+      let region = correspondence.locate_access(callee_values, AccessedWord(address, value: output, contents))?
+      Some([ssa.Step.Load(output: rename(output), address: rename(address), contents: chain.read(region)?)])
+    }
+    Store(address, value, contents) => {
+      let word = AccessedWord(address, value, contents: contents.input)
+      let region = correspondence.locate_access(callee_values, word)?
+      let write = mut chain.replace(mut values, region)?
+      Some([ssa.Step.Store(address: rename(address), value: rename(value), contents: write)])
+    }
+    Copy(target, source, bytes, contents, source_contents) => {
+      let source_region = correspondence.find_only_image(callee_values, source_contents)?
+      let target_region = correspondence.find_only_image(callee_values, contents.input)?
+      let read = chain.read(source_region)?
+      let write = mut chain.replace(mut values, target_region)?
+      Some(
+        [
+          ssa.Step.Copy(
+            target: rename(target),
+            source: rename(source),
+            bytes: rename(bytes),
+            contents: write,
+            source_contents: read,
+          ),
+        ],
+      )
+    }
+    Allocate(address, bytes, alignment, contents) => {
+      let region = correspondence.find_only_image(callee_values, contents)?
+      let fresh = mut chain.create(mut values, region)?
+      Some([ssa.Step.Allocate(address: rename(address), bytes: rename(bytes), alignment, contents: fresh)])
+    }
+    Free(address, contents) => {
+      var freed: List[ssa.ValueId] = []
+      for value in contents {
+        for region in correspondence.list_images(callee_values, value)? {
+          mut freed.push(mut chain.consume(region)?)
+        }
+      }
+      Some([ssa.Step.Free(address: rename(address), contents: own freed)])
+    }
+    Adopt(output, contents) => {
+      let source_region = correspondence.find_only_image(callee_values, contents)?
+      let target_region = correspondence.find_only_image(callee_values, output)?
+      let moved = mut chain.consume(source_region)?
+      let adopted = mut chain.create(mut values, target_region)?
+      Some([ssa.Step.Adopt(output: adopted, contents: moved)])
+    }
+    Absent(contents) => {
+      var steps: List[ssa.Step] = []
+      for region in correspondence.list_images(callee_values, contents)? {
+        if !correspondence.held.contains(region) {
+          mut steps.push(ssa.Step.Absent(mut chain.create(mut values, region)?))
+        }
+      }
+      Some(own steps)
+    }
+    Discard(contents) => {
+      var steps: List[ssa.Step] = []
+      for region in correspondence.list_images(callee_values, contents)? {
+        if !correspondence.held.contains(region) {
+          mut steps.push(ssa.Step.Discard(mut chain.consume(region)?))
+        }
+      }
+      Some(own steps)
+    }
+    AtomicLoad(output, address, contents) => {
+      let word = AccessedWord(address, value: output, contents: contents.input)
+      let region = correspondence.locate_access(callee_values, word)?
+      let write = mut chain.replace(mut values, region)?
+      Some([ssa.Step.AtomicLoad(output: rename(output), address: rename(address), contents: write)])
+    }
+    AtomicUpdate(output, operator, address, value, contents) => {
+      let word = AccessedWord(address, value: output, contents: contents.input)
+      let region = correspondence.locate_access(callee_values, word)?
+      let write = mut chain.replace(mut values, region)?
+      Some(
+        [
+          ssa.Step.AtomicUpdate(
+            output: rename(output),
+            operator,
+            address: rename(address),
+            value: rename(value),
+            contents: write,
+          ),
+        ],
+      )
+    }
+    AtomicCompareExchange(output, address, expected, desired, contents) => {
+      let word = AccessedWord(address, value: output, contents: contents.input)
+      let region = correspondence.locate_access(callee_values, word)?
+      let write = mut chain.replace(mut values, region)?
+      Some(
+        [
+          ssa.Step.AtomicCompareExchange(
+            output: rename(output),
+            address: rename(address),
+            expected: rename(expected),
+            desired: rename(desired),
+            contents: write,
+          ),
+        ],
+      )
+    }
+    Call(callee, arguments, results, effects) => {
+      let translated = translate_effects(correspondence, callee_values, effects)?
+      let threaded = thread_effects(translated, mut values, mut chain)?
+      Some(
+        [
+          ssa.Step.Call(
+            callee: control.rename_callee(callee, rename),
+            arguments: arguments.map(fn(argument) { rename(argument) }),
+            results: results.map(fn(result) { rename(result) }),
+            effects: own threaded,
+          ),
+        ],
+      )
+    }
+  }
+}

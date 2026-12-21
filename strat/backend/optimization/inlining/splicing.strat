@@ -1,0 +1,346 @@
+use backend.optimization.control
+use backend.ssa
+
+type CallSite(block: UInt64, position: UInt64)
+
+fn import_values(
+  values: mut List[ssa.Value],
+  callee: ssa.Draft,
+  arguments: List[ssa.ValueId],
+  first_slot: UInt64,
+) -> Option[control.Renaming] {
+  let parameters = list_scalar_parameters(callee)
+  if parameters.length() != arguments.length() {
+    return None
+  }
+  var renaming = control.Renaming(identifiers: [:])
+  for parameter, argument in parameters.zip(arguments) {
+    mut renaming.identifiers.insert(parameter, argument)
+  }
+  for index, value in callee.values.enumerate() {
+    let identifier = ssa.ValueId(index)
+    if renaming.identifiers.contains(identifier) || find_region(callee.values, identifier) is Some(_) {
+      continue
+    }
+    let imported = match value {
+      Computed(SlotAddress(slot)) =>
+        ssa.Value.Computed(ssa.Operation.SlotAddress(ssa.SlotId(index: first_slot.checked_add(slot.index)?)))
+      _ => control.rename_value(value, rename: fn(operand) { renaming.rename(operand) })
+    }
+    mut renaming.identifiers.insert(identifier, define_value(mut values, own imported))
+  }
+  Some(own renaming)
+}
+
+type Continuation(
+  block: ssa.BlockId,
+  results: List[ssa.ValueId],
+  returned: List[ssa.RegionId],
+  ended: List[ssa.RegionId],
+  is_joined: Bool,
+)
+
+fn count_returns(blocks: List[ssa.Block]) -> UInt64 {
+  blocks.filter(fn(block) { block.terminator is Return(..) }).length()
+}
+
+fn leave_body(
+  continuation: Continuation,
+  returned_values: own List[ssa.ValueId],
+  steps: mut List[ssa.LocatedStep],
+  values: mut List[ssa.Value],
+  chain: mut ContentsChain,
+) -> Option[ssa.Terminator] {
+  if returned_values.length() != continuation.results.length() {
+    return None
+  }
+  var arguments = own returned_values
+  mut arguments.append(chain.pass(continuation.returned)?)
+  for region in continuation.ended {
+    if continuation.is_joined {
+      if chain.read(region) is None {
+        let absent = mut chain.create(mut values, region)?
+        mut steps.push(ssa.LocatedStep(step: ssa.Step.Absent(absent), origin: None))
+      }
+      mut arguments.push(chain.read(region)?)
+    } else if chain.read(region) is Some(contents) {
+      mut steps.push(ssa.LocatedStep(step: ssa.Step.Discard(contents), origin: None))
+    }
+  }
+  Some(ssa.Terminator.Jump(ssa.Edge(target: continuation.block, own arguments)))
+}
+
+fn agree_on_entry(
+  entries: mut Map[ssa.BlockId, List[ssa.RegionId]],
+  target: ssa.BlockId,
+  chain: ContentsChain,
+) -> Option[List[ssa.ValueId]] {
+  let leaving = chain.list_threaded_regions()
+  let entering = mut entries.get_or_insert(target, default: leaving.copy())
+  if entering.length() != leaving.length() {
+    return None
+  }
+  chain.pass(entering)
+}
+
+fn translate_edge(
+  callee: ssa.Draft,
+  edge: ssa.Edge,
+  host: ssa.BlockId,
+  renaming: control.Renaming,
+  entries: mut Map[ssa.BlockId, List[ssa.RegionId]],
+  chain: ContentsChain,
+) -> Option[ssa.Edge] {
+  var arguments: List[ssa.ValueId] = []
+  for argument in edge.arguments {
+    if find_region(callee.values, argument) is None {
+      mut arguments.push(renaming.rename(argument))
+    }
+  }
+  mut arguments.append(agree_on_entry(mut entries, edge.target, chain)?)
+  Some(ssa.Edge(target: ssa.BlockId(index: host.index.checked_add(edge.target.index)?), own arguments))
+}
+
+fn translate_edges(
+  callee: ssa.Draft,
+  terminator: ssa.Terminator,
+  host: ssa.BlockId,
+  renaming: control.Renaming,
+  entries: mut Map[ssa.BlockId, List[ssa.RegionId]],
+  chain: ContentsChain,
+) -> Option[ssa.Terminator] {
+  match terminator {
+    Jump(edge) => Some(ssa.Terminator.Jump(translate_edge(callee, edge, host, renaming, mut entries, chain)?))
+    Branch(condition, yes, no) => {
+      let translated_yes = translate_edge(callee, yes, host, renaming, mut entries, chain)?
+      let translated_no = translate_edge(callee, no, host, renaming, mut entries, chain)?
+      Some(ssa.Terminator.Branch(condition: renaming.rename(condition), yes: own translated_yes, no: own translated_no))
+    }
+    Switch(value, cases, otherwise) => {
+      var translated: List[ssa.SwitchCase] = []
+      for case in cases {
+        mut translated.push(
+          ssa.SwitchCase(
+            value: case.value,
+            edge: translate_edge(callee, case.edge, host, renaming, mut entries, chain)?,
+          ),
+        )
+      }
+      let translated_otherwise = translate_edge(callee, otherwise, host, renaming, mut entries, chain)?
+      Some(
+        ssa.Terminator.Switch(
+          value: renaming.rename(value),
+          cases: own translated,
+          otherwise: own translated_otherwise,
+        ),
+      )
+    }
+    Return(..) | Unreachable(_) => None
+  }
+}
+
+fn list_external(regions: List[ssa.Region], chain: ContentsChain) -> List[ssa.ValueId] {
+  var external: List[ssa.ValueId] = []
+  for region, contents in chain.current {
+    if regions.get(region.index) is Some(definition) && !is_memory(definition) {
+      mut external.push(contents)
+    }
+  }
+  external
+}
+
+fn translate_blocks(
+  callee: ssa.Draft,
+  correspondence: Correspondence,
+  renaming: control.Renaming,
+  entry_chain: own ContentsChain,
+  host: ssa.BlockId,
+  continuation: Continuation,
+  untouched_external: List[ssa.ValueId],
+  values: mut List[ssa.Value],
+) -> Option[List[ssa.Block]] {
+  var chain = own entry_chain
+  var entries: Map[ssa.BlockId, List[ssa.RegionId]] = [:]
+  var translated: List[ssa.Block] = []
+  for index, block in callee.blocks.enumerate() {
+    var parameters: List[ssa.ValueId] = []
+    if index > 0 {
+      for parameter in block.parameters {
+        if find_region(callee.values, parameter) is None {
+          mut parameters.push(renaming.rename(parameter))
+        }
+      }
+      let entering = entries.get(ssa.BlockId(index))?
+      chain = chain.enter(mut values, entering)
+      mut parameters.append(chain.pass(entering)?)
+    }
+    var steps: List[ssa.LocatedStep] = []
+    if index == 0 {
+      for region in list_entry_regions(callee) {
+        if correspondence.images.get(region) is Some(images) {
+          for image in images {
+            if correspondence.fresh.contains(image) {
+              let absent = mut chain.create(mut values, image)?
+              mut steps.push(ssa.LocatedStep(step: ssa.Step.Absent(absent), origin: None))
+            }
+          }
+        }
+      }
+    }
+    for located in block.steps {
+      for step in translate_step(callee.values, located.step, correspondence, renaming, mut values, mut chain)? {
+        mut steps.push(ssa.LocatedStep(step: step.copy(), origin: located.origin))
+      }
+    }
+    let terminator = match block.terminator {
+      Return(values: returned, ..) => {
+        let renamed = returned.map(fn(value) { renaming.rename(value) })
+        leave_body(continuation, own renamed, mut steps, mut values, mut chain)?
+      }
+      Unreachable(_) => {
+        var contents = list_external(correspondence.regions, chain)
+        mut contents.append_items(untouched_external)
+        ssa.Terminator.Unreachable(own contents)
+      }
+      _ => translate_edges(callee, block.terminator, host, renaming, mut entries, chain)?
+    }
+    mut translated.push(ssa.Block(own parameters, own steps, own terminator))
+  }
+  Some(own translated)
+}
+
+fn turn_into_parameters(values: mut List[ssa.Value], outputs: List[ssa.ValueId]) {
+  for output in outputs {
+    if mut values.get_mut(output.index) is Some(definition) && definition is Output(type) {
+      definition = ssa.Value.Parameter(type)
+    }
+  }
+}
+
+fn continue_block(
+  continuation: Continuation,
+  changed: List[ssa.ValueId],
+  rest: List[ssa.LocatedStep],
+  terminator: ssa.Terminator,
+  values: mut List[ssa.Value],
+) -> ssa.Block {
+  var parameters = continuation.results.copy()
+  mut parameters.append_items(changed)
+  turn_into_parameters(mut values, parameters)
+  var steps: List[ssa.LocatedStep] = []
+  if continuation.is_joined {
+    for region in continuation.ended {
+      let ended = define_value(mut values, ssa.Value.Parameter(ssa.ValueType.Contents(region)))
+      mut parameters.push(ended)
+      mut steps.push(ssa.LocatedStep(step: ssa.Step.Discard(ended), origin: None))
+    }
+  }
+  mut steps.append_items(rest)
+  ssa.Block(own parameters, own steps, terminator: terminator.copy())
+}
+
+fn assemble_blocks(
+  caller: List[ssa.Block],
+  site: CallSite,
+  body: List[ssa.Block],
+  continuation: own ssa.Block,
+) -> Option[List[ssa.Block]] {
+  let added = body.length()
+  let shift = fn(block: ssa.Block) {
+    ssa.Block(
+      parameters: block.parameters.copy(),
+      steps: block.steps.copy(),
+      terminator: control.map_edges(block.terminator, change: fn(edge) {
+        match edge.target.index.checked_add(added) {
+          Some(target) if edge.target.index > site.block =>
+            ssa.Edge(target: ssa.BlockId(target), arguments: edge.arguments.copy())
+          _ => edge.copy()
+        }
+      }),
+    )
+  }
+  var blocks: List[ssa.Block] = []
+  for index, block in caller.enumerate() {
+    if index != site.block {
+      mut blocks.push(shift(block))
+      continue
+    }
+    let entry = body.first()?
+    if site.position > block.steps.length() {
+      return None
+    }
+    var steps = block.steps[..site.position].copy()
+    mut steps.append_items(entry.steps)
+    mut blocks.push(ssa.Block(parameters: block.parameters.copy(), own steps, terminator: entry.terminator.copy()))
+    mut blocks.append_items(body[1..])
+    mut blocks.push(shift(continuation))
+  }
+  Some(own blocks)
+}
+
+fn splice_call(
+  caller: ssa.Draft,
+  site: CallSite,
+  callee: ssa.Draft,
+  untouched_external: List[ssa.ValueId],
+  are_disjoint: fn(ssa.Place, ssa.Place) -> Bool,
+) -> Option[ssa.Draft] {
+  let host = caller.blocks.get(site.block)?
+  let Call(arguments, results, effects, ..) = host.steps.get(site.position)?.step else {
+    return None
+  }
+  let boundary = describe_boundary(caller.values, effects)?
+  let correspondence = relate_regions(caller, callee, arguments, boundary, are_disjoint)?
+  var values = caller.values.copy()
+  let renaming = import_values(mut values, callee, arguments, first_slot: caller.slots.length())?
+  var changed = effects.writes.map(fn(write) { write.output })
+  mut changed.append_items(effects.creates)
+  var returned: List[ssa.RegionId] = []
+  for contents in changed {
+    mut returned.push(find_region(caller.values, contents)?)
+  }
+  var ended: List[ssa.RegionId] = []
+  for region in boundary.entering.keys() {
+    if !boundary.leaving.contains(region) {
+      mut ended.push(region)
+    }
+  }
+  mut ended.append_items(correspondence.fresh)
+  let continuation = Continuation(
+    block: ssa.BlockId(index: site.block.checked_add(callee.blocks.length())?),
+    results: results.copy(),
+    own returned,
+    own ended,
+    is_joined: count_returns(callee.blocks) > 1,
+  )
+  let entry_chain = ContentsChain(
+    current: boundary.entering.copy(),
+    held: correspondence.held.copy(),
+    read_only: boundary.read_only.copy(),
+  )
+  let body = translate_blocks(
+    callee,
+    correspondence,
+    renaming,
+    own entry_chain,
+    host: ssa.BlockId(site.block),
+    continuation,
+    untouched_external,
+    mut values,
+  )?
+  let rest = host.steps.split_at(site.position).second.split_first()?.rest
+  let resumed = continue_block(continuation, changed, rest, host.terminator, mut values)
+  let blocks = assemble_blocks(caller.blocks, site, body, own resumed)?
+  var slots = caller.slots.copy()
+  mut slots.append_items(callee.slots)
+  Some(
+    ssa.Draft(
+      symbol: caller.symbol,
+      signature: caller.signature.copy(),
+      own slots,
+      regions: correspondence.regions.copy(),
+      own values,
+      own blocks,
+    ),
+  )
+}
