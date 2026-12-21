@@ -6,9 +6,14 @@ use backend.regions
 use backend.runtime
 use backend.scalar
 use backend.ssa
+use backend.structural
 use backend.symbol
 use core.identity
 use core.program
+use core.types
+use standard_library.well_known
+use support.language
+use support.path
 use type_properties
 
 let exit_status: scalar.Scalar = scalar.Scalar.Integer(scalar.Width.Bits32)
@@ -19,32 +24,248 @@ fn find_exit_code(produced: layout.Layout) -> Result[scalar.Width, LoweringError
   if is_single && code.layout.form is Scalar(Integer(width)) { Ok(width) } else { Err(LoweringError.MismatchedShape) }
 }
 
-fn call_entry(cursor: mut Cursor, memory: mut Memory, plan: CallPlan) -> Result[List[ssa.ValueId], LoweringError] {
+type SystemProvider(
+  capability: identity.DefinitionId,
+  table: symbol.Symbol,
+  provider: Representation,
+  create: Option[CallPlan],
+)
+
+fn Resolution.describe_system_provider(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  capability: identity.DefinitionId,
+) -> Result[SystemProvider, LoweringError] {
+  mut self.dependencies.insert(capability)
+  let interface = definitions.find_capability_interface(capability).ok_or(LoweringError.MissingEvidence(capability))?
+  let implementation = interface.system_provider.ok_or(LoweringError.MissingEvidence(capability))?
+  mut self.dependencies.insert(implementation)
+  let provider = definitions.find_provider_interface(implementation).ok_or(LoweringError.MissingEvidence(capability))?
+  if !list_evidence_capabilities(provider.uses).is_empty() {
+    return Err(LoweringError.Unhandled(Construct.OutgoingCapabilities))
+  }
+  let no_arguments = types.Substitution.default()
+  let described = mut self.represent(definitions, type_facts, no_arguments, mut layouts, provider.for_type)?
+  mut self.reference_structural(structural.Operation.Drop, described)
+  var create: Option[CallPlan] = None
+  if described.layout.size > 0 {
+    let method = provider.default_method.ok_or(LoweringError.MissingEvidence(capability))?
+    create = Some(
+      mut self.plan_instance_call(
+        definitions,
+        type_facts,
+        mut layouts,
+        EvidenceScope.empty(),
+        instances.FunctionInstance(definition: method, arguments: []),
+      )?,
+    )
+  }
+  let table = instances.Instance.ProviderTable(implementation, arguments: [])
+  let name = instances.symbol_of(table)
+  mut self.references.insert(own table)
+  Ok(SystemProvider(capability, table: name, provider: own described, own create))
+}
+
+type ProviderSlots(value: ssa.SlotId, record: ssa.SlotId)
+
+type EntryFrame(
+  cursor: Cursor,
+  memory: Memory,
+  parameters: List[ssa.ValueId],
+  passed: List[ssa.Place],
+  provided: List[ProviderSlots],
+)
+
+fn EntryFrame.open(
+  name: symbol.Symbol,
+  signature: ssa.Signature,
+  providers: List[SystemProvider],
+) -> Result[EntryFrame, LoweringError] {
+  var cursor = Cursor.create(name, signature.copy())
+  var parameters: List[ssa.ValueId] = []
+  var passed: List[ssa.Place] = []
+  for index, type in signature.parameters.enumerate() {
+    mut parameters.push(mut cursor.add_parameter(ssa.ValueType.Scalar(type)))
+    if type is Pointer {
+      mut passed.push(reachable_from(exact_place(ssa.RegionRoot.ParameterMemory(index))))
+    }
+  }
+  var slots: List[ssa.Slot] = []
+  var provided: List[ProviderSlots] = []
+  var places = [external_place.copy(), static_place.copy()]
+  mut places.append_items(passed)
+  var ambiguities: List[regions.Ambiguity] = []
+  for described in providers {
+    let value = add_slot(mut slots, described.provider.layout)
+    let record = add_raw_slot(mut slots, words: 2)?
+    mut places.push(reachable_from(slot_place(value)))
+    mut places.push(slot_place(record))
+    mut ambiguities.push(
+      regions.Ambiguity(
+        first: reachable_from(pointee_place(slot_place(record), implementation_offset)),
+        second: reachable_from(slot_place(value)),
+      ),
+    )
+    mut provided.push(ProviderSlots(value, record))
+  }
+  for slot in slots {
+    let _ = mut cursor.add_slot(slot)
+  }
+  let memory = Memory.enter(mut cursor, regions.partition(places, ambiguities))
+  Ok(EntryFrame(own cursor, own memory, own parameters, own passed, own provided))
+}
+
+fn EntryFrame.call(
+  mut self,
+  callee: symbol.Symbol,
+  arguments: List[ssa.ValueId],
+  results: List[scalar.Scalar],
+) -> Result[List[ssa.ValueId], LoweringError] {
+  var outputs: List[ssa.ValueId] = []
+  for type in results {
+    mut outputs.push(mut self.cursor.output(type))
+  }
+  var records = [static_place.copy()]
+  var writes = [external_place.copy()]
+  mut writes.append_items(self.passed)
+  for slots in self.provided {
+    mut records.push(slot_place(slots.record))
+    mut writes.push(reachable_from(slot_place(slots.value)))
+  }
+  let effects = mut self.memory.apply_effects(mut self.cursor, records, writes)?
+  mut self.cursor.add_step(
+    ssa.Step.Call(callee: ssa.Callee.Direct(callee), arguments: arguments.copy(), results: outputs.copy(), own effects),
+    origin: None,
+  )
+  Ok(own outputs)
+}
+
+fn EntryFrame.create_provider(
+  mut self,
+  described: SystemProvider,
+  position: UInt64,
+) -> Result[ssa.ValueId, LoweringError] {
+  let slots = self.provided.get(position).copy().ok_or(LoweringError.OutsidePartition)?
+  let value_place = slot_place(slots.value)
+  let value = mut self.cursor.compute(ssa.Operation.SlotAddress(slots.value))
+  if described.create is Some(plan) {
+    let Direct(symbol: callee, ..) = plan.callee else {
+      return Err(LoweringError.UnknownCallee)
+    }
+    if plan.result != described.provider.layout || !plan.parameters.is_empty() {
+      return Err(LoweringError.MismatchedShape)
+    }
+    match convention.pass_result(plan.result) {
+      Erased => {}
+      ByAddress => {
+        let _ = mut self.call(callee, [value], results: [])?
+      }
+      InRegisters(parts) => {
+        let results = mut self.call(callee, [], list_result_scalars(plan.result))?
+        for index, part in parts.enumerate() {
+          let field = mut self.cursor.offset_address(value, part.offset)
+          let result = results.get(index).ok_or(LoweringError.MismatchedShape)?
+          mut self.memory.store(mut self.cursor, field, value_place, value: result)?
+        }
+      }
+    }
+  }
+  let record = mut self.cursor.compute(ssa.Operation.SlotAddress(slots.record))
+  let table = mut self.cursor.symbol_address(described.table)
+  write_words(mut self.cursor, mut self.memory, record, slot_place(slots.record), [value, table])?
+  Ok(record)
+}
+
+fn EntryFrame.drop_provider(mut self, described: SystemProvider, position: UInt64) -> Result[Unit, LoweringError] {
+  let Owned(drop, ..) = described.provider.ownership else {
+    return Ok(Unit)
+  }
+  let slots = self.provided.get(position).copy().ok_or(LoweringError.OutsidePartition)?
+  let value_place = slot_place(slots.value)
+  let value = mut self.cursor.compute(ssa.Operation.SlotAddress(slots.value))
+  let parameter = ParameterPlan(mode: language.Mode.Own, layout: described.provider.layout.copy())
+  var arguments = [value]
+  if parameter.passing() is InRegisters(parts) {
+    let source = Source.Stored(address: value, object: own value_place, layout: parameter.layout.copy())
+    arguments = split_parts(mut self.cursor, self.memory, source, parts)?
+  }
+  let _ = mut self.call(drop, arguments, results: [])?
+  Ok(Unit)
+}
+
+fn Resolution.describe_system_providers(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  capabilities: List[identity.DefinitionId],
+) -> Result[List[SystemProvider], LoweringError] {
+  var providers: List[SystemProvider] = []
+  for capability in capabilities {
+    mut providers.push(mut self.describe_system_provider(definitions, type_facts, mut layouts, capability)?)
+  }
+  Ok(own providers)
+}
+
+fn EntryFrame.call_provided(
+  mut self,
+  plan: CallPlan,
+  providers: List[SystemProvider],
+) -> Result[List[ssa.ValueId], LoweringError] {
   if !plan.parameters.is_empty() {
     return Err(LoweringError.Unhandled(Construct.ProgramArguments))
   }
-  var results: List[ssa.ValueId] = []
-  match convention.pass_result(plan.result) {
-    Erased => {}
-    InRegisters(parts) => {
-      for part in parts {
-        mut results.push(mut cursor.output(part.scalar))
-      }
-    }
-    ByAddress => return Err(LoweringError.MismatchedShape)
+  if convention.pass_result(plan.result) is ByAddress {
+    return Err(LoweringError.MismatchedShape)
   }
-  let Direct(symbol: callee, evidence) = plan.callee else {
+  let Direct(symbol: callee, ..) = plan.callee else {
     return Err(LoweringError.UnknownCallee)
   }
-  if !evidence.is_empty() {
-    return Err(LoweringError.Unhandled(Construct.OutgoingCapabilities))
+  var evidence: List[ssa.ValueId] = []
+  for position, described in providers.enumerate() {
+    mut evidence.push(mut self.create_provider(described, position)?)
   }
-  let effects = mut memory.apply_effects(mut cursor, reads: [static_place.copy()], writes: [external_place.copy()])?
-  mut cursor.add_step(
-    ssa.Step.Call(callee: ssa.Callee.Direct(callee), arguments: [], results: results.copy(), own effects),
-    origin: None,
-  )
+  let results = mut self.call(callee, evidence, list_result_scalars(plan.result))?
+  if plan.returns {
+    for position, described in providers.enumerate() {
+      mut self.drop_provider(described, position)?
+    }
+  }
   Ok(own results)
+}
+
+fn Resolution.plan_provided_call(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  definition: identity.DefinitionId,
+) -> Result[(CallPlan, List[SystemProvider]), LoweringError] {
+  mut self.dependencies.insert(definition)
+  let capabilities = list_evidence_capabilities(find_signature(definitions, definition)?.uses)
+  let providers = mut self.describe_system_providers(definitions, type_facts, mut layouts, capabilities)?
+  let plan = mut self.plan_instance_call(
+    definitions,
+    type_facts,
+    mut layouts,
+    EvidenceScope(incoming: own capabilities, provided: []),
+    instances.FunctionInstance(definition, arguments: []),
+  )?
+  Ok((own plan, own providers))
+}
+
+fn finish_entry(frame: own EntryFrame, resolution: Resolution) -> Result[LoweredFunction, LoweringError] {
+  Ok(
+    LoweredFunction(
+      draft: own frame.cursor.into_draft()?,
+      references: list_references(resolution.references),
+      dependencies: list_sorted(resolution.dependencies),
+      positions: [],
+      texts: [],
+    ),
+  )
 }
 
 fn lower_program_entry(
@@ -54,43 +275,94 @@ fn lower_program_entry(
   main: identity.DefinitionId,
 ) -> Result[LoweredFunction, LoweringError] {
   var resolution = Resolution.empty()
+  let plan, providers = mut resolution.plan_provided_call(definitions, type_facts, mut layouts, main)?
+  let role = runtime.ProgramFunction.RunProgram
+  var frame = EntryFrame.open(
+    runtime.program_function_symbol(role),
+    runtime.program_function_signature(role),
+    providers,
+  )?
+  let results = mut frame.call_provided(plan, providers)?
+  if !plan.returns {
+    mut frame.cursor.finish(ssa.Terminator.Unreachable(contents: frame.memory.list_escaping()?))
+    return finish_entry(own frame, resolution)
+  }
+  let status = match results.first() {
+    None => mut frame.cursor.constant(exit_status, bits: 0)
+    Some(code) => resize_integer(
+      mut frame.cursor,
+      code,
+      source: IntegerKind(signedness: scalar.Signedness.Unsigned, width: find_exit_code(plan.result)?),
+      target: scalar.Width.Bits32,
+    )
+  }
+  mut frame.cursor.finish(ssa.Terminator.Return(values: [status], contents: frame.memory.list_returned()))
+  finish_entry(own frame, resolution)
+}
+
+fn locate_program_function(
+  function: runtime.ProgramFunction.InitializeSeeds | runtime.ProgramFunction.RunScheduler | runtime.ProgramFunction.FinishTask,
+) -> identity.DefinitionId {
+  match function {
+    InitializeSeeds => identity.make_well_known_id(well_known.Item.InitializeSeed)
+    RunScheduler => identity.make_well_known_id(well_known.Item.RunScheduler)
+    FinishTask => identity.make_definition_id(path.make_standard_path(["system", "tasks"], name: "finish_task"))
+  }
+}
+
+fn forward_program_function(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  function: runtime.ProgramFunction.InitializeSeeds | runtime.ProgramFunction.RunScheduler | runtime.ProgramFunction.FinishTask,
+) -> Result[LoweredFunction, LoweringError] {
+  var resolution = Resolution.empty()
   let plan = mut resolution.plan_instance_call(
     definitions,
     type_facts,
     mut layouts,
     EvidenceScope.empty(),
-    instances.FunctionInstance(definition: main, arguments: []),
+    instances.FunctionInstance(definition: locate_program_function(function), arguments: []),
   )?
-  let role = runtime.ProgramFunction.RunProgram
-  let signature = runtime.program_function_signature(role)
-  var cursor = Cursor.create(runtime.program_function_symbol(role), signature.copy())
-  for type in signature.parameters {
-    let _ = mut cursor.add_parameter(ssa.ValueType.Scalar(type))
+  let signature = runtime.program_function_signature(function)
+  if list_passed_scalars(plan.parameters) != signature.parameters || plan.result.size > 0 {
+    return Err(LoweringError.MismatchedOperands)
   }
-  let partition = regions.partition([external_place.copy(), static_place.copy()], ambiguities: [])
-  var memory = Memory.enter(mut cursor, own partition)
-  let results = call_entry(mut cursor, mut memory, plan)?
-  if !plan.returns {
-    mut cursor.finish(ssa.Terminator.Unreachable(contents: memory.list_escaping()?))
-  } else {
-    let status = match results.first() {
-      None => mut cursor.constant(exit_status, bits: 0)
-      Some(code) => resize_integer(
-        mut cursor,
-        code,
-        source: IntegerKind(signedness: scalar.Signedness.Unsigned, width: find_exit_code(plan.result)?),
-        target: scalar.Width.Bits32,
-      )
-    }
-    mut cursor.finish(ssa.Terminator.Return(values: [status], contents: memory.list_returned()))
+  let Direct(symbol: callee, ..) = plan.callee else {
+    return Err(LoweringError.UnknownCallee)
   }
-  Ok(
-    LoweredFunction(
-      draft: own cursor.into_draft()?,
-      references: list_references(resolution.references),
-      dependencies: list_sorted(resolution.dependencies),
-      positions: [],
-      texts: [],
-    ),
+  var frame = EntryFrame.open(runtime.program_function_symbol(function), signature, providers: [])?
+  let arguments = frame.parameters.copy()
+  let _ = mut frame.call(callee, arguments, results: [])?
+  mut frame.cursor.finish(ssa.Terminator.Return(values: [], contents: frame.memory.list_returned()))
+  finish_entry(own frame, resolution)
+}
+
+fn lower_test_entry(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  test_definition: identity.DefinitionId,
+) -> Result[LoweredFunction, LoweringError] {
+  if !definitions.list_test_providers(test_definition).is_empty() {
+    return Err(LoweringError.Unhandled(Construct.Provider))
+  }
+  var resolution = Resolution.empty()
+  let plan, providers = mut resolution.plan_provided_call(definitions, type_facts, mut layouts, test_definition)?
+  let signature = ssa.Signature(
+    convention: ssa.Convention.Native,
+    parameters: [],
+    results: [],
+    footprint: ssa.Footprint(reads: [static_place.copy()], writes: [external_place.copy()], consumes: [], creates: []),
   )
+  let name = instances.symbol_of(instances.Instance.TestEntry(test_definition))
+  var frame = EntryFrame.open(name, signature, providers)?
+  let _ = mut frame.call_provided(plan, providers)?
+  let terminator = if plan.returns {
+    ssa.Terminator.Return(values: [], contents: frame.memory.list_returned())
+  } else {
+    ssa.Terminator.Unreachable(contents: frame.memory.list_escaping()?)
+  }
+  mut frame.cursor.finish(own terminator)
+  finish_entry(own frame, resolution)
 }
