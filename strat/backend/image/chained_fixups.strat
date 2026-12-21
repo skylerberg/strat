@@ -1,0 +1,162 @@
+use backend.linker
+use standard.binary
+
+let mach_o_page: UInt64 = 0x4000
+
+let mach_o_base: UInt64 = 0x1_0000_0000
+
+let system_library: String = "/usr/lib/libSystem.B.dylib"
+
+type Fixup =
+  | Bind(ordinal: UInt32)
+  | Rebase(target: UInt64)
+
+type FixupSlot(address: UInt64, fixup: Fixup)
+
+type ImportTable(libraries: List[String], entries: List[UInt32], names: StringTable)
+
+fn collect_imports(slots: List[linker.ImportSlot]) -> Result[ImportTable, RenderError] {
+  var libraries: List[String] = [system_library.copy()]
+  var entries: List[UInt32] = []
+  var names = StringTable.new()
+  for slot in slots {
+    let library: view String = match slot.symbol.library {
+      Some(name) => name
+      None => system_library
+    }
+    let index = match libraries.find_index(fn(name) { name == library }) {
+      Some(index) => index
+      None => {
+        let index = libraries.length()
+        mut libraries.push(library.copy())
+        index
+      }
+    }
+    let name_offset = mut names.insert("_", slot.symbol.name)?
+    if index >= 0xF0 || name_offset >= 0x80_0000 {
+      return Err(RenderError.TooLarge)
+    }
+    mut entries.push(UInt32.from_integer(index + 1) | (name_offset << 9))
+  }
+  Ok(ImportTable(own libraries, own entries, own names))
+}
+
+fn collect_fixups(
+  segments: List[Segment],
+  imports: List[linker.ImportSlot],
+  pointers: List[UInt64],
+) -> Result[List[FixupSlot], RenderError] {
+  var slots: List[FixupSlot] = []
+  for index in 0..imports.length() {
+    mut slots.push(FixupSlot(address: imports[index].address, fixup: Fixup.Bind(narrow(index)?)))
+  }
+  for address in pointers {
+    let Some(index) = find_segment(segments, address) else {
+      return Err(RenderError.OutsideSpaces(address))
+    }
+    let segment = segments[index]
+    let Some(target) = read_word(segment.bytes, address - segment.space.start) else {
+      return Err(RenderError.InvalidSlot(address))
+    }
+    if target < mach_o_base || segment.space.section is Code {
+      return Err(RenderError.InvalidSlot(address))
+    }
+    mut slots.push(FixupSlot(address, fixup: Fixup.Rebase(target - mach_o_base)))
+  }
+  mut slots.sort_by_key(fn(slot) { slot.address })
+  Ok(own slots)
+}
+
+fn encode_fixup(fixup: Fixup, stride: UInt64) -> Result[UInt64, RenderError] {
+  match fixup {
+    Bind(ordinal) => if ordinal < 0x100_0000 {
+      Ok(UInt64.from_integer(ordinal) | (stride << 51) | 0x8000_0000_0000_0000)
+    } else {
+      Err(RenderError.TooLarge)
+    }
+    Rebase(target) => if target < 0x10_0000_0000 { Ok(target | (stride << 51)) } else { Err(RenderError.TooLarge) }
+  }
+}
+
+fn chain_segment(segment: mut Segment, slots: List[FixupSlot]) -> Result[List[UInt16], RenderError] {
+  var page_starts: List[UInt16] = []
+  for index in 0..slots.length() {
+    let address = slots[index].address
+    if !segment.contains(address) {
+      continue
+    }
+    let offset = address - segment.space.start
+    if offset % 8 != 0 || segment.bytes.length() - offset < 8 || (index > 0 && slots[index - 1].address == address) {
+      return Err(RenderError.InvalidSlot(address))
+    }
+    let page = offset / mach_o_page
+    if page >= 0xFFFF {
+      return Err(RenderError.TooLarge)
+    }
+    while page_starts.length() < page {
+      mut page_starts.push(0xFFFF)
+    }
+    if page_starts.length() == page {
+      mut page_starts.push(UInt16.from_integer(offset % mach_o_page))
+    }
+    let stride = match slots.get(index + 1) {
+      Some(next) if next.address > address && next.address - address < mach_o_page - offset % mach_o_page =>
+        (next.address - address) / 4
+      _ => 0
+    }
+    let word = encode_fixup(slots[index].fixup, stride)?
+    write_at(mut segment.bytes, offset, word.to_little_endian_bytes())
+  }
+  Ok(own page_starts)
+}
+
+fn encode_fixups(
+  segments: mut List[Segment],
+  slots: List[FixupSlot],
+  imports: ImportTable,
+) -> Result[List[UInt8], RenderError] {
+  var starts = binary.Encoder.new()
+  var offsets: List[UInt32] = [0]
+  let table_length = narrow(segments.length())?.checked_multiply(4).ok_or(RenderError.TooLarge)?
+  let first_offset = table_length.checked_add(12).ok_or(RenderError.TooLarge)?
+  for segment in mut segments {
+    let page_starts = chain_segment(mut segment, slots)?
+    if page_starts.is_empty() {
+      mut offsets.push(0)
+      continue
+    }
+    if segment.space.start < mach_o_base || page_starts.length() >= 0xFFFF {
+      return Err(RenderError.TooLarge)
+    }
+    mut offsets.push(first_offset.checked_add(narrow(starts.length())?).ok_or(RenderError.TooLarge)?)
+    mut starts.uint32(UInt32.from_integer(22 + 2 * page_starts.length()), order: little)
+    mut starts.uint16(UInt16.from_integer(mach_o_page), order: little)
+    mut starts.uint16(6, order: little)
+    mut starts.uint64(segment.space.start - mach_o_base, order: little)
+    mut starts.uint32(0, order: little)
+    mut starts.uint16(UInt16.from_integer(page_starts.length()), order: little)
+    for page_start in page_starts {
+      mut starts.uint16(page_start, order: little)
+    }
+    if page_starts.length() % 2 == 0 {
+      mut starts.uint16(0, order: little)
+    }
+  }
+  mut offsets.push(0)
+  var body = binary.Encoder.new()
+  append_half_words(mut body, [narrow(offsets.length())?])
+  append_half_words(mut body, offsets)
+  mut body.bytes(starts.written())
+  let header_length: UInt32 = 32
+  let imports_offset = header_length.checked_add(narrow(body.length())?).ok_or(RenderError.TooLarge)?
+  append_half_words(mut body, imports.entries)
+  let names_offset = header_length.checked_add(narrow(body.length())?).ok_or(RenderError.TooLarge)?
+  mut body.bytes(imports.names.bytes)
+  var encoder = binary.Encoder.new()
+  append_half_words(
+    mut encoder,
+    [0, header_length, imports_offset, names_offset, narrow(imports.entries.length())?, 1, 0, 0],
+  )
+  mut encoder.bytes(body.written())
+  Ok(own encoder.finish())
+}
