@@ -146,7 +146,7 @@ reflect T {
   }
   Sum(variants) => {
     for variant in variants {
-      if variant.is(value) {
+      if variant.matches(value) {
         mut sink.tag(variant.index)
         for field in variant.fields {
           encode(field.get(value), mut sink)
@@ -232,6 +232,42 @@ and MIR, codec caches, and dedicated verification and dependency paths once
 ordinary library functions cover their behavior. Revisit which remaining
 structural operations can use the same mechanism. Keep primitive semantics
 and laws authoritative in one place.
+
+## Draft stack and remaining checks
+
+The stack starts with [closed operations](https://github.com/skylerberg/strat/pull/3227).
+[Collection semantics](https://github.com/skylerberg/strat/pull/3230) builds on that work.
+[Typed reflection](https://github.com/skylerberg/strat/pull/3231) supplies the language
+features for [library codecs](https://github.com/skylerberg/strat/pull/3232).
+Each draft targets its immediate predecessor.
+
+The generic codec bodies exercise the remaining reflection requirements.
+
+- A generic record arm needs a distinct field type and a fresh set of locals
+  for each iteration. Preserve the type parameter of the field and the owner
+  of the borrowed place through specialization. A single substitution for
+  the entire function cannot represent successive heterogeneous fields.
+- An operation on a variant payload requires a discriminant check for that
+  value. The index of a permitted variant remains its index in the full sum.
+  A nullary variant contributes no fields.
+- Static traversal expands one layer of a declaration. A recursive call may
+  visit a field of the same type. Preserve the origin of the field type in
+  instantiation analysis so a call that wraps it in a larger type still
+  triggers the existing check for growing recursive instantiations.
+- A binary record header can consume zero bytes before its first field.
+  Prove progress by comparing the remaining input first, then the depth of
+  inline fields. A recursive path through a variant tag or a collection
+  length must consume input before repeating. Tree readers also need a
+  descent argument for wrappers that pass the current node to a child.
+- Construction of a type with a runtime invariant needs a failure path
+  that drops the initialized fields. The prover may assume the invariant
+  only on the successful path. The existing permission to decode some
+  opaque records does not grant access to private fields in a reflection arm.
+
+Before retiring generated codecs, check both directions of compatibility
+between the released and reflected binary implementations. Include Core
+definitions with opaque identifiers and nested sums. Check the same edited
+project using a local database, a shared package and an imported archive.
 
 ## Bootstrap and release order
 
