@@ -1,0 +1,170 @@
+use backend.data
+use backend.elaboration
+use backend.instances
+use backend.lowering
+use backend.object
+use backend.scalar
+use backend.sites
+use backend.ssa
+use backend.symbol
+use core.identity
+use standard_library.libc
+
+type LoweredProgram(
+  functions: Map[symbol.Symbol, ssa.Function],
+  names: Map[symbol.Symbol, String],
+  fragments: Map[symbol.Symbol, object.Fragment],
+)
+
+fn LoweredProgram.name_of(self, unit: symbol.Symbol) -> String {
+  self.names.get(unit).copy().unwrap_or("entry")
+}
+
+fn function_instance(name: String) -> instances.Instance.Function {
+  instances.Instance.Function(instances.FunctionInstance(definition: identify_function(name), arguments: []))
+}
+
+fn name_instance(program: CheckedProgram, instance: instances.Instance) -> String {
+  match instance {
+    Function(function) => program.definitions.show(function.definition)
+    Lambda(enclosing, index) => "${program.definitions.show(enclosing.definition)} lambda ${index}"
+    Constant(constant) => program.definitions.show(constant)
+    Structural(..) => "structural operation"
+    _ => "generated function"
+  }
+}
+
+fn LoweredProgram.add_fragments(mut self, fragments: own List[object.Fragment]) {
+  for fragment in own fragments {
+    mut self.fragments.insert(fragment.symbol, own fragment)
+  }
+}
+
+fn number_positions(positions: List[lowering.SourcePosition]) -> List[sites.Position] {
+  var numbered: List[sites.Position] = []
+  for index, _ in positions.enumerate() {
+    mut numbered.push(sites.Position(file: program_name.copy(), line: index + 1, column: 1))
+  }
+  numbered
+}
+
+fn LoweredProgram.add_function(
+  mut self,
+  unit: symbol.Symbol,
+  name: String,
+  lowered: lowering.LoweredFunction,
+) -> Result[Unit, TrialError] {
+  let function = ssa.check(lowered.draft.copy()).map_error(fn(violation) {
+    TrialError.InvalidLowering(unit: name.copy(), violation)
+  })?
+  mut self.functions.insert(unit, own function)
+  mut self.names.insert(unit, name.copy())
+  mut self.add_fragments(lowered.texts.map(fn(text) { data.render_text(text) }))
+  mut self.add_fragments(sites.render_sites(unit, number_positions(lowered.positions)))
+  Ok(Unit)
+}
+
+fn lower_body(
+  program: CheckedProgram,
+  layouts: mut instances.Layouts,
+  instance: instances.Instance.Function | instances.Instance.Lambda,
+  name: String,
+  system: libc.System,
+) -> Result[lowering.LoweredFunction, TrialError]
+  uses Panic, RunForever
+{
+  let definition = match instance {
+    Function(function) | Lambda(enclosing: function, ..) => function.definition
+  }
+  let body = program.mir_table.find_body_graph(definition).ok_or(TrialError.MissingBody(name.copy()))?
+  let graph = elaboration.elaborate_drops(program.definitions, program.type_facts, body, instance).map_error(fn(_) {
+    TrialError.MissingBody(name.copy())
+  })?
+  lowering.lower_function(program.definitions, program.type_facts, graph, mut layouts, instance, system).map_error(
+    fn(error) { TrialError.Unlowered(unit: name.copy(), error: error.copy()) },
+  )
+}
+
+fn lower_constant(
+  program: CheckedProgram,
+  layouts: mut instances.Layouts,
+  constant: identity.DefinitionId,
+  name: String,
+) -> Result[lowering.LoweredData, TrialError] {
+  let value = program.constants.get(constant).ok_or(TrialError.UnevaluatedConstant(name.copy()))?
+  lowering.lower_constant(program.definitions, program.type_facts, mut layouts, constant, value).map_error(fn(error) {
+    TrialError.Unlowered(unit: name.copy(), error: error.copy())
+  })
+}
+
+fn refuse(name: String, error: lowering.LoweringError) -> TrialError {
+  TrialError.Unlowered(unit: name.copy(), error: error.copy())
+}
+
+fn LoweredProgram.add_instance(
+  mut self,
+  program: CheckedProgram,
+  layouts: mut instances.Layouts,
+  instance: instances.Instance,
+  system: libc.System,
+) -> Result[List[instances.Instance], TrialError]
+  uses Panic, RunForever
+{
+  let unit = instances.symbol_of(instance)
+  let name = name_instance(program, instance)
+  let lowered_data = match instance {
+    Function(..) | Lambda(..) => {
+      let lowered = lower_body(program, mut layouts, instance, name, system)?
+      mut self.add_function(unit, name, lowered)?
+      return Ok(lowered.references.copy())
+    }
+    Constant(constant) => lower_constant(program, mut layouts, constant, name)?
+    MethodTable(_) | ProviderTable(..) | LockedProviderTable(_) | TestTable(_) => lowering.lower_table(
+      program.definitions,
+      program.type_facts,
+      mut layouts,
+      instance,
+    ).map_error(fn(error) { refuse(name, error) })?
+    _ => {
+      let lowered = lowering.lower_glue(program.definitions, program.type_facts, mut layouts, instance).map_error(
+        fn(error) { refuse(name, error) },
+      )?
+      mut self.add_function(unit, name, lowered)?
+      return Ok(lowered.references.copy())
+    }
+  }
+  let rendered = data.render_data(
+    unit,
+    name,
+    lowered_data.layout,
+    lowered_data.datum,
+    scalar.PointerWidth.Bits64,
+  ).map_error(fn(_) { TrialError.UnrenderedConstant(name.copy()) })?
+  mut self.add_fragments(rendered.copy())
+  Ok(lowered_data.references.copy())
+}
+
+fn lower_program(program: CheckedProgram, calls: List[Call], system: libc.System) -> Result[LoweredProgram, TrialError]
+  uses Panic, RunForever
+{
+  var lowered = LoweredProgram(functions: [:], names: [:], fragments: [:])
+  var layouts = instances.Layouts.create(scalar.PointerWidth.Bits64)
+  var pending: List[instances.Instance] = []
+  for call in calls {
+    mut pending.push(function_instance(call.function))
+  }
+  var visited: Set[symbol.Symbol] = []
+  while mut pending.try_pop() is Some(instance) {
+    let unit = instances.symbol_of(instance)
+    if !visited.contains(unit) {
+      mut visited.insert(unit)
+      mut pending.append(mut lowered.add_instance(program, mut layouts, instance, system)?)
+    }
+  }
+  let entry = ssa.check(lower_entry(calls)?).map_error(fn(violation) {
+    TrialError.InvalidLowering(unit: "entry", violation)
+  })?
+  mut lowered.functions.insert(entry_symbol, own entry)
+  mut lowered.add_fragments([data.render_text(result_format)])
+  Ok(own lowered)
+}
