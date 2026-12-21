@@ -1,0 +1,162 @@
+use backend.optimization.memory.rewriting
+use backend.ssa
+use backend.symbol
+
+type NarrowedEffects(effects: ssa.MemoryEffects, unwritten: List[ssa.Write])
+
+fn effects_refer_below(effects: ssa.MemoryEffects, count: UInt64) -> Bool
+  ensures result
+    == (ssa.all_below(effects.reads, count)
+      && ssa.writes_refer_below(effects.writes, count)
+      && ssa.all_below(effects.consumes, count)
+      && ssa.all_below(effects.creates, count))
+{
+  ssa.all_below(effects.reads, count)
+    && ssa.writes_refer_below(effects.writes, count)
+    && ssa.all_below(effects.consumes, count)
+    && ssa.all_below(effects.creates, count)
+}
+
+fn list_accessed_regions(draft: ssa.Draft, effects: ssa.MemoryEffects) -> List[ssa.RegionId] {
+  var contents = effects.reads.copy()
+  mut contents.append(effects.writes.map(fn(write) { write.input }))
+  contents.filter_map(fn(value) { rewriting.region_of(draft.values, value) }).distinct()
+}
+
+fn touches(draft: ssa.Draft, touched: Set[ssa.RegionId], contents: ssa.ValueId) -> Bool {
+  match rewriting.region_of(draft.values, contents) {
+    Some(region) => touched.contains(region)
+    None => true
+  }
+}
+
+fn narrow_call(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, rewriting.Address],
+  arguments: List[ssa.ValueId],
+  effects: ssa.MemoryEffects,
+  footprint: ssa.Footprint,
+) -> NarrowedEffects
+  requires draft.blocks.length() >= 1
+  requires effects_refer_below(effects, count: draft.values.length())
+  ensures effects_refer_below(result.effects, count: draft.values.length())
+  ensures ssa.writes_refer_below(result.unwritten, count: draft.values.length())
+{
+  let count = draft.values.length()
+  let listed = list_accessed_regions(draft, effects)
+  var written_places = footprint.writes.copy()
+  mut written_places.append_items(footprint.consumes)
+  mut written_places.append_items(footprint.creates)
+  let written = find_touched_regions(draft, refined, arguments, places: written_places, listed)
+  let read = find_touched_regions(draft, refined, arguments, places: footprint.reads, listed)
+  var reads: List[ssa.ValueId] = []
+  for contents in effects.reads
+    invariant ssa.all_below(reads, count)
+  {
+    if touches(draft, read, contents) || touches(draft, written, contents) {
+      mut reads.push(contents)
+    }
+  }
+  var writes: List[ssa.Write] = []
+  var unwritten: List[ssa.Write] = []
+  for write in effects.writes
+    invariant ssa.all_below(reads, count)
+    invariant ssa.writes_refer_below(writes, count)
+    invariant ssa.writes_refer_below(unwritten, count)
+  {
+    if touches(draft, written, contents: write.input) {
+      mut writes.push(write)
+      continue
+    }
+    mut unwritten.push(write)
+    if touches(draft, read, contents: write.input) {
+      mut reads.push(write.input)
+    }
+  }
+  NarrowedEffects(
+    effects: ssa.MemoryEffects(
+      own reads,
+      own writes,
+      consumes: effects.consumes.copy(),
+      creates: effects.creates.copy(),
+    ),
+    own unwritten,
+  )
+}
+
+fn narrow_step(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, rewriting.Address],
+  footprints: Map[symbol.Symbol, ssa.Footprint],
+  step: ssa.Step,
+) -> Option[NarrowedEffects]
+  requires draft.blocks.length() >= 1
+  requires ssa.step_refers_below(step, count: draft.values.length())
+  ensures result is Some(narrowed) ==>
+    effects_refer_below(narrowed.effects, count: draft.values.length())
+      && ssa.writes_refer_below(narrowed.unwritten, count: draft.values.length())
+{
+  if step is Call(callee: Direct(symbol), arguments, effects, ..) && footprints.get(symbol) is Some(footprint) {
+    return Some(narrow_call(draft, refined, arguments, effects, footprint))
+  }
+  None
+}
+
+internal fn narrow_effects(function: ssa.Function, footprints: Map[symbol.Symbol, ssa.Footprint]) -> ssa.Draft {
+  let draft = function.draft()
+  let count = draft.values.length()
+  let refined = rewriting.locate_refinements(draft)
+  var sources = rewriting.list_parameter_sources(function)
+  for block in draft.blocks
+    invariant sources.length() == count
+    invariant rewriting.sources_refer_below(sources, count)
+  {
+    for located in block.steps
+      invariant sources.length() == count
+      invariant rewriting.sources_refer_below(sources, count)
+    {
+      if narrow_step(draft, refined, footprints, located.step) is Some(narrowed) {
+        for write in narrowed.unwritten
+          invariant sources.length() == count
+          invariant rewriting.sources_refer_below(sources, count)
+        {
+          mut sources[write.output.index].push(write.input)
+        }
+      }
+    }
+  }
+  let representatives = rewriting.find_representatives(sources)
+  let is_retained = fn(parameter: ssa.ValueId) { rewriting.is_representative(representatives, parameter) }
+  var blocks: List[rewriting.EditedBlock] = []
+  for block in draft.blocks
+    invariant forall i in 0..blocks.length() => rewriting.edited_block_refers_below(blocks[i], count)
+  {
+    let edited = rewriting.edit_parameters(block.parameters, representatives)
+    var edits = edited.edits.copy()
+    for located in block.steps
+      invariant rewriting.edits_refer_below(edits, count)
+    {
+      if located.step is Call(callee, arguments, results, ..)
+        && narrow_step(draft, refined, footprints, located.step) is Some(narrowed)
+      {
+        let call = ssa.Step.Call(
+          callee: callee.copy(),
+          arguments: arguments.copy(),
+          results: results.copy(),
+          effects: narrowed.effects.copy(),
+        )
+        mut edits.push(rewriting.Edit.Retain(ssa.LocatedStep(step: own call, origin: located.origin)))
+        for write in narrowed.unwritten
+          invariant rewriting.edits_refer_below(edits, count)
+        {
+          mut edits.push(rewriting.substitute_representative(representatives, write.output))
+        }
+      } else {
+        mut edits.push(rewriting.Edit.Retain(located.copy()))
+      }
+    }
+    let terminator = rewriting.retain_arguments(block.terminator, draft.blocks, is_retained, value_count: count)
+    mut blocks.push(rewriting.EditedBlock(parameters: edited.retained.copy(), own edits, own terminator))
+  }
+  rewriting.rebuild(draft, draft.values, blocks)
+}
