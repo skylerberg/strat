@@ -1,0 +1,495 @@
+use backend.body
+use backend.convention
+use backend.data
+use backend.foreign
+use backend.interpreter
+use backend.layout
+use backend.optimization
+use backend.routines
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use backend.translation
+use standard_library.libc
+
+let linux: libc.System = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.X8664)
+let main_symbol: symbol.Symbol = symbol.Symbol.Item(high: 9, low: 1)
+let callee_symbol: symbol.Symbol = symbol.Symbol.Item(high: 9, low: 2)
+let site: Option[body.SiteId] = Some(body.SiteId(0))
+let empty: layout.Layout = layout.Layout(size: 0, alignment: 1, form: layout.Form.Empty, spare: None)
+
+let answer_address: UInt64 = 0x100
+let error_address: UInt64 = 0x108
+let failures_address: UInt64 = 0x110
+let trace_address: UInt64 = 0x200
+
+fn lay_out_header() -> layout.Layout
+  uses Panic
+{
+  match layout.lay_out_record([lay_out(address), lay_out(word), lay_out(word)], scalar.PointerWidth.Bits64) {
+    Ok(header) => own header
+    Err(_) => Panic.crash("the header is too large")
+  }
+}
+
+fn start_function(name: symbol.Symbol, produced: layout.Layout) -> body.Builder {
+  body.Builder.create(name, body.Convention.Native, produced)
+}
+
+fn start_main(produced: scalar.Scalar) -> body.Builder {
+  start_function(main_symbol, lay_out(produced))
+}
+
+fn add_scalar(builder: mut body.Builder, type: scalar.Scalar) -> body.Operand {
+  let parameter = mut builder.add_parameter(lay_out(type), convention.Access.Read)
+  body.Operand.Read(local_place(parameter, lay_out(type)))
+}
+
+fn make_target(builder: mut body.Builder, type: scalar.Scalar) -> body.Place {
+  local_place(mut builder.add_local(lay_out(type)), lay_out(type))
+}
+
+fn describe_buffer(place: own body.Place, element: scalar.Scalar) -> Buffer {
+  Buffer(own place, fields: body.BufferFields(address: 0, length: 8, capacity: 16), element: lay_out(element))
+}
+
+fn add_buffer(builder: mut body.Builder, element: scalar.Scalar) -> Buffer
+  uses Panic
+{
+  let header = lay_out_header()
+  describe_buffer(local_place(mut builder.add_parameter(header, convention.Access.Change), header), element)
+}
+
+fn make_buffer(builder: mut body.Builder, element: scalar.Scalar) -> Buffer
+  uses Panic
+{
+  let header = lay_out_header()
+  let buffer = describe_buffer(local_place(mut builder.add_local(header), header), element)
+  make_empty(mut builder, buffer)
+  own buffer
+}
+
+fn finish(builder: own body.Builder, produced: body.Operand) -> body.Body
+  uses Panic
+{
+  var ended = own builder
+  if ended.is_open() {
+    mut ended.end(body.Terminator.Return(produced.copy()))
+  }
+  match own ended.finish() {
+    Ok(program) => own program
+    Err(_) => Panic.crash("the body is unfinished")
+  }
+}
+
+fn describe_error(error: translation.TranslationError) -> String {
+  match error {
+    Unwritten(UnfinishedBlock(_)) => "an unfinished block"
+    Unwritten(UnownedMemory(_)) => "unowned memory"
+    Unwritten(MovedMemory(_)) => "moved memory"
+    Unwritten(OutsidePartition(_)) => "a place outside the partition"
+    UnknownLocal(local) => "unknown local ${local.index}"
+    UnassignedLocal(local) => "unassigned local ${local.index}"
+    MismatchedLayout(local) => "mismatched layout of local ${local.index}"
+    MismatchedOperand => "a mismatched operand"
+    MissingSite => "a missing site"
+    TooLarge => "a size that is too large"
+  }
+}
+
+fn compile(program: body.Body) -> ssa.Function
+  uses Panic
+{
+  match translation.translate(program) {
+    Ok(draft) => match ssa.check(own draft) {
+      Ok(function) => own function
+      Err(_) => Panic.crash("the translated draft is rejected")
+    }
+    Err(error) => Panic.crash("translation reports ${describe_error(error)}")
+  }
+}
+
+fn optimize(function: ssa.Function) -> ssa.Function
+  uses Panic
+{
+  let optimized = optimization.optimize(
+    function.copy(),
+    optimization.list_passes(is_release: true),
+    footprints: [:],
+    escapes: [:],
+    result_ranges: [:],
+    inline_bodies: [:],
+  )
+  if !optimized.defects.is_empty() {
+    Panic.crash("a pass writes a draft that is rejected")
+  }
+  optimized.function.copy()
+}
+
+fn stub_routine(routine: routines.Routine) -> body.Body
+  uses Panic
+{
+  let signature = routines.routine_signature(routine)
+  let produced = signature.results.first().copy()
+  var builder = start_function(routines.routine_symbol(routine), match produced {
+    Some(type) => lay_out(type)
+    None => empty.copy()
+  })
+  var arguments: List[body.Argument] = []
+  var parameters: List[foreign.Parameter] = []
+  for type in signature.parameters {
+    mut arguments.push(pass_value(add_scalar(mut builder, type)))
+    mut parameters.push(foreign.Parameter(scalar: type, signedness: scalar.Signedness.Unsigned))
+  }
+  let function = foreign.Function(
+    symbol: symbol.Import(library: None, name: routines.routine_name(routine), version: None),
+    own parameters,
+    result: produced,
+    variadic_from: None,
+    returns: true,
+  )
+  match produced {
+    Some(type) => {
+      let returned = call_for_scalar(mut builder, function, type, arguments, site)
+      finish(own builder, returned)
+    }
+    None => {
+      call_import(mut builder, function, arguments, target: None, site)
+      finish(own builder, body.Operand.Nothing)
+    }
+  }
+}
+
+let stubbed_routines: List[routines.Routine] = [
+  routines.Routine.AllocateBuffer,
+  routines.Routine.ResizeBuffer,
+  routines.Routine.FreeBuffer,
+  routines.Routine.AllocateShared,
+  routines.Routine.StartCoroutine,
+  routines.Routine.StartTask,
+  routines.Routine.SwitchTask,
+  routines.Routine.ResumeCoroutine,
+  routines.Routine.RetainShared,
+  routines.Routine.LockShared,
+  routines.Routine.UnlockShared,
+  routines.Routine.EnterBlocking,
+  routines.Routine.LeaveBlocking,
+  routines.Routine.Echo,
+]
+
+fn trace(memory: mut interpreter.Memory, event: String) {
+  let length = memory.read(trace_address).unwrap_or(0)
+  let line = "${event};"
+  mut memory.write_bytes(trace_address.wrapping_add(8).wrapping_add(length), line.bytes())
+  mut memory.write(trace_address, word: length.wrapping_add(line.bytes().length()))
+}
+
+fn read_text(memory: interpreter.Memory, start: UInt64, length: UInt64) -> String
+  uses Panic
+{
+  match String.from_utf8(memory.read_bytes(start, count: length).expect("the bytes are written")) {
+    Ok(text) => own text
+    Err(_) => Panic.crash("the bytes are not text")
+  }
+}
+
+fn expect_trace(memory: interpreter.Memory, expected: String)
+  uses Panic
+{
+  let actual = read_text(memory, start: trace_address + 8, length: memory.read(trace_address).unwrap_or(0))
+  if actual != expected {
+    Panic.crash("expected the calls ${expected} and got ${actual}")
+  }
+}
+
+let longest_string: UInt64 = 64
+
+fn measure_string(memory: interpreter.Memory, start: UInt64) -> UInt64
+  uses Panic
+{
+  for length in 0..longest_string {
+    if memory.read_bytes(start.wrapping_add(length), count: 1) == Some([0]) {
+      return length
+    }
+  }
+  Panic.crash("the string has no terminator")
+}
+
+fn compare_memory(memory: interpreter.Memory, first: UInt64, second: UInt64, count: UInt64) -> UInt64
+  uses Panic
+{
+  let left = memory.read_bytes(first, count).expect("the first bytes are written")
+  let right = memory.read_bytes(second, count).expect("the second bytes are written")
+  for (one, other) in left.zip(right) {
+    if one != other {
+      return if one < other { 0xFFFFFFF0 } else { 7 }
+    }
+  }
+  0
+}
+
+fn search_memory(memory: interpreter.Memory, start: UInt64, sought: UInt64, count: UInt64) -> UInt64
+  uses Panic
+{
+  for index, held in memory.read_bytes(start, count).expect("the bytes are written").enumerate() {
+    if UInt64.from_integer(held) == sought {
+      return start.wrapping_add(index)
+    }
+  }
+  0
+}
+
+fn resize_memory(memory: mut interpreter.Memory, arguments: List[UInt64]) -> UInt64
+  uses Panic
+{
+  let resized = mut memory.allocate(arguments[2].wrapping_multiply(arguments[3]))
+  if arguments[1] > 0 {
+    for offset in 0..arguments[1].wrapping_multiply(arguments[3]) {
+      if memory.read_bytes(arguments[0].wrapping_add(offset), count: 1) is Some(held) {
+        mut memory.write_bytes(resized.wrapping_add(offset), held)
+      }
+    }
+    if mut memory.free(arguments[0]) is Err(_) {
+      Panic.crash("the buffer is not allocated")
+    }
+  }
+  resized
+}
+
+fn describe_contents(memory: interpreter.Memory, start: UInt64) -> String
+  uses Panic
+{
+  match memory.read(start) {
+    Some(held) => "${held}"
+    None => Panic.crash("the contents are unwritten")
+  }
+}
+
+fn run_import(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  match imported.name {
+    "allocate_buffer" | "allocate_shared" => [mut memory.allocate(arguments[0])]
+    "free_buffer" => {
+      if mut memory.free(arguments[0]) is Err(_) {
+        Panic.crash("the block is not allocated")
+      }
+      []
+    }
+    "resize_buffer" => [resize_memory(mut memory, arguments)]
+    "start_coroutine" => {
+      trace(mut memory, "coroutine ${describe_contents(memory, start: arguments[1])} ${arguments[2]}")
+      [77]
+    }
+    "retain_shared" => {
+      trace(mut memory, "retain ${describe_contents(memory, start: arguments[0])}")
+      []
+    }
+    "start_task" => {
+      trace(mut memory, "task ${arguments[0]} ${describe_contents(memory, start: arguments[2])} ${arguments[3]}")
+      [78]
+    }
+    "resume_coroutine" => {
+      trace(mut memory, "resume ${arguments[0]}")
+      [1]
+    }
+    "switch_task" => {
+      trace(mut memory, "switch ${arguments[0]}")
+      []
+    }
+    "memcmp" => [compare_memory(memory, first: arguments[0], second: arguments[1], count: arguments[2])]
+    "memchr" => [search_memory(memory, start: arguments[0], sought: arguments[1], count: arguments[2])]
+    "strlen" => [measure_string(memory, start: arguments[0])]
+    "clock_gettime" => {
+      mut memory.write(arguments[1], word: 33)
+      [0]
+    }
+    "getenv" | "sqlite3_column_blob" => [memory.read(answer_address).expect("the answer is written")]
+    "sqlite3_column_bytes" => [3]
+    "__errno_location" => [error_address]
+    "open" => {
+      trace(mut memory, "open")
+      let failures = memory.read(failures_address).unwrap_or(0)
+      if failures == 0 {
+        return [3]
+      }
+      mut memory.write(failures_address, word: failures.wrapping_subtract(1))
+      [0xFFFFFFFF]
+    }
+    "read" => {
+      trace(mut memory, "read")
+      mut memory.write_bytes(arguments[1], "xy".bytes())
+      [2]
+    }
+    _ => {
+      trace(mut memory, imported.name)
+      []
+    }
+  }
+}
+
+fn compile_all(bodies: List[body.Body], is_optimized: Bool) -> Map[symbol.Symbol, ssa.Draft]
+  uses Panic
+{
+  var functions: Map[symbol.Symbol, ssa.Draft] = [:]
+  for routine in stubbed_routines {
+    let stub = stub_routine(routine)
+    mut functions.insert(stub.symbol, compile(stub).draft().copy())
+  }
+  for program in bodies {
+    let function = compile(program)
+    mut functions.insert(program.symbol, if is_optimized { optimize(function) } else { own function }.draft().copy())
+  }
+  own functions
+}
+
+fn execute(
+  bodies: List[body.Body],
+  arrange: (fn(mut interpreter.Memory) -> List[UInt64] uses Panic),
+  examine: (fn(interpreter.Memory, List[UInt64]) uses Panic),
+)
+  uses Panic, RunForever
+{
+  for is_optimized in [false, true] {
+    let functions = compile_all(bodies, is_optimized)
+    var memory = interpreter.Memory.empty()
+    let text = mut memory.address_of(text_referent())
+    mut memory.write_bytes(text, [0])
+    let arguments = arrange(mut memory)
+    match interpreter.run(functions, run_import, mut memory, main_symbol, arguments) {
+      Ok(results) => examine(memory, results)
+      Err(fault) => Panic.crash("the program faults: ${describe_fault(fault)}")
+    }
+  }
+}
+
+fn describe_fault(fault: interpreter.Fault) -> String {
+  match fault {
+    StaleContents(value) => "stale contents ${value.index}"
+    UndefinedValue(value) => "undefined value ${value.index}"
+    FalseClaim(value) => "a false claim about ${value.index}"
+    UnwrittenAddress(start) => "unwritten address ${start}"
+    UnallocatedAddress(start) => "unallocated address ${start}"
+    UseAfterFree(start) => "use after free ${start}"
+    UnknownFunction(_) => "an unknown function"
+    ReachedUnreachable => "an unreachable terminator"
+    _ => "another fault"
+  }
+}
+
+fn text_referent() -> symbol.Referent {
+  symbol.Referent.Defined(data.text_symbol(terminator))
+}
+
+fn store_words(memory: mut interpreter.Memory, words: List[UInt64]) -> UInt64
+  uses Panic
+{
+  let start = mut memory.allocate(words.length().wrapping_multiply(8))
+  for index, held in words.enumerate() {
+    mut memory.write(start.wrapping_add(index.wrapping_multiply(8)), word: held)
+  }
+  start
+}
+
+fn store_text(memory: mut interpreter.Memory, text: String) -> UInt64
+  uses Panic
+{
+  let start = mut memory.allocate(text.bytes().length().wrapping_add(1))
+  mut memory.write_bytes(start, text.bytes())
+  start
+}
+
+fn store_string(memory: mut interpreter.Memory, text: String) -> UInt64
+  uses Panic
+{
+  store_text(mut memory, "${text}${terminator}")
+}
+
+fn store_text_buffer(memory: mut interpreter.Memory, text: String) -> UInt64
+  uses Panic
+{
+  let start = store_text(mut memory, text)
+  let length = text.bytes().length()
+  store_words(mut memory, [start, length, length])
+}
+
+fn store_word_buffer(memory: mut interpreter.Memory, words: List[UInt64], capacity: UInt64) -> UInt64
+  uses Panic
+{
+  let start = mut memory.allocate(capacity.wrapping_multiply(8))
+  for index, held in words.enumerate() {
+    mut memory.write(start.wrapping_add(index.wrapping_multiply(8)), word: held)
+  }
+  store_words(mut memory, [start, words.length(), capacity])
+}
+
+fn read_words(memory: interpreter.Memory, header: UInt64) -> List[UInt64]
+  uses Panic
+{
+  let start = memory.read(header).expect("the buffer has an address")
+  let length = memory.read(header.wrapping_add(8)).expect("the buffer has a length")
+  var words: List[UInt64] = []
+  for index in 0..length {
+    mut words.push(memory.read(start.wrapping_add(index.wrapping_multiply(8))).expect("the element is written"))
+  }
+  own words
+}
+
+fn expect(holds: Bool, claim: String)
+  uses Panic
+{
+  if !holds {
+    Panic.crash("it is false that ${claim}")
+  }
+}
+
+fn expect_words(claim: String, expected: List[UInt64], actual: List[UInt64])
+  uses Panic
+{
+  if actual != expected {
+    var shown = ""
+    for held in actual {
+      mut shown.push(" ${held}")
+    }
+    Panic.crash("${claim}: got${shown}")
+  }
+}
+
+fn expect_result(bodies: List[body.Body], arguments: List[UInt64], expected: UInt64)
+  uses Panic, RunForever
+{
+  execute(
+    bodies,
+    fn(_) { arguments.copy() },
+    fn(_, results) { expect_words("result", [expected], actual: results) },
+  )
+}
+
+fn supply_word(value: UInt64) -> Supplied {
+  Supplied.Scalar(operand: word_constant(value), type: word, signedness: scalar.Signedness.Unsigned)
+}
+
+fn supply_int(value: UInt64) -> Supplied {
+  Supplied.Scalar(operand: constant(int, bits: value), type: int, signedness: scalar.Signedness.Signed)
+}
+
+fn name_callback(callback: foreign.Callback) -> symbol.Symbol {
+  symbol.Symbol.Item(high: 1, low: callback.parameters.length())
+}
+
+fn name_table(binding: libc.Binding) -> symbol.Symbol {
+  symbol.Symbol.Item(high: 2, low: libc.describe_binding(binding).parameters.length())
+}
+
+fn expand(
+  builder: mut body.Builder,
+  operation: RuntimeOperation,
+  supplied: List[Supplied],
+  destination: Destination,
+)
+  uses Panic
+{
+  if expand_runtime(mut builder, operation, linux, supplied, name_callback, name_table, destination, site) is Err(_) {
+    Panic.crash("the operation is not expanded")
+  }
+}
