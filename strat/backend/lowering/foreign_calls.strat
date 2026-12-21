@@ -1,10 +1,12 @@
 use backend.foreign
+use backend.instances
 use backend.layout
 use backend.meaning
 use backend.regions
 use backend.runtime
 use backend.scalar
 use backend.ssa
+use backend.symbol
 use mir.mir
 use standard_library.intrinsic
 use standard_library.libc
@@ -23,6 +25,7 @@ type ForeignSource =
   | OffsetWithin(position: UInt64, buffer: UInt64)
   | Bits(bits: UInt64)
   | Text(text: String)
+  | InstanceAddress(symbol: symbol.Symbol)
 
 type ForeignOutput =
   | Returned
@@ -97,10 +100,19 @@ fn plan_libc_call(
     Text => ForeignOutput.ViewedText(is_present: position, strlen: find_import("strlen", system)?)
     Never => ForeignOutput.Ends
   }
-  Ok(ForeignCall(function: function.copy(), own sources, own output, interruption: None, is_blocking, storage: storage.copy()))
+  Ok(
+    ForeignCall(
+      function: function.copy(),
+      own sources,
+      own output,
+      interruption: None,
+      is_blocking,
+      storage: storage.copy(),
+    ),
+  )
 }
 
-fn plan_argument(argument: foreign.Argument) -> Result[ForeignSource, LoweringError] {
+fn plan_argument(binding: libc.Binding, argument: foreign.Argument) -> Result[ForeignSource, LoweringError] {
   match argument {
     Parameter(position) => Ok(ForeignSource.Value(position))
     BufferAddress(position) => Ok(ForeignSource.Buffer(position, access: StorageAccess.ReadsElements))
@@ -112,7 +124,12 @@ fn plan_argument(argument: foreign.Argument) -> Result[ForeignSource, LoweringEr
     OutputOffset(position, buffer) => Ok(ForeignSource.OffsetWithin(position, buffer))
     Constant(value) => Ok(ForeignSource.Bits(value.to_unsigned_bits()))
     Text(text) => Ok(ForeignSource.Text(text.copy()))
-    CallbackAddress(_) | TableAddress(_) => Err(LoweringError.Unhandled(Construct.IntrinsicCall))
+    CallbackAddress(callback) => Ok(
+      ForeignSource.InstanceAddress(
+        instances.symbol_of(instances.Instance.Callback(identify_callback(callback.module_name, callback.name))),
+      ),
+    )
+    TableAddress(_) => Ok(ForeignSource.InstanceAddress(instances.symbol_of(instances.Instance.MethodTable(binding))))
   }
 }
 
@@ -131,16 +148,16 @@ fn plan_interruption(
 }
 
 fn plan_described_call(
+  binding: libc.Binding,
   function: foreign.Function,
   arguments: List[foreign.Argument],
   output: foreign.CallOutput,
-  is_blocking: Bool,
   system: libc.System,
   storage: layout.Layout,
 ) -> Result[ForeignCall, LoweringError] {
   var sources: List[ForeignSource] = []
   for argument in arguments {
-    mut sources.push(plan_argument(argument)?)
+    mut sources.push(plan_argument(binding, argument)?)
   }
   Ok(
     ForeignCall(
@@ -152,7 +169,7 @@ fn plan_described_call(
         Measured(length) => ForeignOutput.CopiedBytes(length.copy())
       },
       interruption: plan_interruption(function.adjustment, system)?,
-      is_blocking,
+      is_blocking: binding.is_blocking(),
       storage: storage.copy(),
     ),
   )
@@ -281,7 +298,7 @@ fn Accesses.note_foreign_call(
         mut scratch.insert(index, add_output_slot(mut self, mut slots, count: 1, word)?)
         mut self.note_output(frame, operands, position, word)?
       }
-      Value(_) | Length(_) | Bits(_) | Text(_) => {}
+      Value(_) | Length(_) | Bits(_) | Text(_) | InstanceAddress(_) => {}
     }
   }
   if call.output is ViewedText(is_present, ..) {
@@ -434,6 +451,7 @@ fn prepare_call(
         mut reads.push(static_place.copy())
         mut cursor.text_address("${text}${terminator}")
       }
+      InstanceAddress(symbol) => mut cursor.symbol_address(symbol)
     }
     mut arguments.push(argument)
   }
@@ -550,7 +568,7 @@ fn read_outputs(
         let path = trace_referent(frame, find_operand(operands, position)?, word)?
         write_scalar(mut cursor, mut memory, mut values, checks, path, value: offset)?
       }
-      Value(_) | Buffer(..) | Room(..) | Length(_) | Bits(_) | Text(_) => {}
+      Value(_) | Buffer(..) | Room(..) | Length(_) | Bits(_) | Text(_) | InstanceAddress(_) => {}
     }
   }
   Ok(Unit)
@@ -574,12 +592,15 @@ fn measure_text(
   memory: mut Memory,
   strlen: foreign.Function,
   address: ssa.ValueId,
+  viewed: List[ssa.Place],
   origin: ssa.Origin,
 ) -> Result[MeasuredBytes, LoweringError] {
   let is_present = test_presence(mut cursor, address)
   let empty = mut cursor.text_address(terminator)
   let text = mut cursor.select(pointer, is_present, yes: address, no: empty)
-  let prepared = PreparedCall(arguments: [text], reads: [static_place.copy()], writes: [external_place.copy()])
+  var writes = [external_place.copy()]
+  mut writes.append_items(viewed)
+  let prepared = PreparedCall(arguments: [text], reads: [static_place.copy()], own writes)
   let length = call_for_value(mut cursor, mut memory, strlen, prepared, origin)?
   Ok(MeasuredBytes(address: text, length, is_present))
 }
@@ -642,6 +663,38 @@ fn copy_measured(
   result.write_header(mut cursor, mut memory, buffer, length: measured.length, capacity: measured.length)
 }
 
+fn view_text(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  strlen: foreign.Function,
+  address: ssa.ValueId,
+  is_present: mir.Operand,
+  destination: Option[PlacePath],
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let viewed = match destination {
+    Some(target) => target.list_pointees()?
+    None => []
+  }
+  let measured = measure_text(mut cursor, mut memory, strlen, address, viewed, origin)?
+  let flag = trace_referent(frame, is_present, meaning.truth)?
+  write_scalar(mut cursor, mut memory, mut values, checks, flag, value: measured.is_present)?
+  let Some(target) = destination else {
+    return Ok(Unit)
+  }
+  let result = open_result(mut cursor, mut memory, values, checks, target)?
+  result.write_header(
+    mut cursor,
+    mut memory,
+    buffer: measured.address,
+    length: measured.length,
+    capacity: measured.length,
+  )
+}
+
 fn write_returned(
   cursor: mut Cursor,
   memory: mut Memory,
@@ -667,12 +720,7 @@ fn notify_scheduler(
 ) -> Result[Unit, LoweringError] {
   let effects = mut memory.apply_effects(mut cursor, reads: [], writes: [external_place.copy()])?
   mut cursor.add_step(
-    ssa.Step.Call(
-      callee: ssa.Callee.Direct(runtime.routine_symbol(routine)),
-      arguments: [],
-      results: [],
-      own effects,
-    ),
+    ssa.Step.Call(callee: ssa.Callee.Direct(runtime.routine_symbol(routine)), arguments: [], results: [], own effects),
     origin: Some(origin),
   )
   Ok(Unit)
@@ -690,10 +738,7 @@ fn lower_foreign_call(
   destination: Option[PlacePath],
   origin: ssa.Origin,
 ) -> Result[Continuation, LoweringError] {
-  var prepared = prepare_call(mut cursor, mut memory, values, checks, frame, call, operands, scratch)?
-  if call.output is ViewedText(..) && destination is Some(target) {
-    mut prepared.writes.append(target.list_pointees()?)
-  }
+  let prepared = prepare_call(mut cursor, mut memory, values, checks, frame, call, operands, scratch)?
   if call.is_blocking {
     notify_scheduler(mut cursor, mut memory, runtime.Routine.EnterBlocking, origin)?
   }
@@ -722,22 +767,11 @@ fn lower_foreign_call(
       write_scalar(mut cursor, mut memory, mut values, checks, target, value: referent)?
     }
     ViewedText(is_present, strlen) => {
-      let measured = measure_text(mut cursor, mut memory, strlen, value, origin)?
-      let flag = trace_referent(frame, find_operand(operands, is_present)?, meaning.truth)?
-      write_scalar(mut cursor, mut memory, mut values, checks, flag, value: measured.is_present)?
-      if destination is Some(target) {
-        let result = open_result(mut cursor, mut memory, values, checks, target)?
-        result.write_header(
-          mut cursor,
-          mut memory,
-          buffer: measured.address,
-          length: measured.length,
-          capacity: measured.length,
-        )?
-      }
+      let flag = find_operand(operands, is_present)?
+      view_text(mut cursor, mut memory, mut values, checks, frame, strlen, value, flag, destination, origin)?
     }
     CopiedText(strlen) => if destination is Some(target) {
-      let measured = measure_text(mut cursor, mut memory, strlen, value, origin)?
+      let measured = measure_text(mut cursor, mut memory, strlen, value, viewed: [], origin)?
       copy_measured(mut cursor, mut memory, values, checks, measured, target, origin)?
     }
     CopiedBytes(length) => if destination is Some(target) {

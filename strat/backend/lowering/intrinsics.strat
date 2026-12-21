@@ -35,6 +35,12 @@ type IntrinsicPlan =
   | Native(access: NativeAccess)
   | Routine(routine: runtime.Routine)
   | Foreign(call: ForeignCall)
+  | Share(value: layout.Layout)
+  | Exchange(storage: layout.Layout)
+  | EnvironmentEntry(strlen: foreign.Function)
+  | Launch(routine: runtime.Routine.StartCoroutine | runtime.Routine.StartTask)
+  | UpdateShared(update: SharedUpdate)
+  | Echo(plan: EchoPlan)
 
 let byte_storage: types.Type = types.Type.Storage(types.Type.Primitive(language.Primitive.UInt8))
 let seed_part_count: UInt64 = 3
@@ -71,9 +77,31 @@ fn Resolution.plan_intrinsic(
     Runtime(ReportTestsTo) => Ok(Some(IntrinsicPlan.Static(StaticAccess.SetReportDescriptor)))
     Runtime(CoroutineResume) => Ok(Some(IntrinsicPlan.Routine(runtime.Routine.ResumeCoroutine)))
     Runtime(CoroutineSuspend) => Ok(Some(IntrinsicPlan.Routine(runtime.Routine.SuspendCoroutine)))
-    Buffer(CompareBytes | FindByte)
-    | Runtime(SystemIsOs(_) | SystemIsArchitecture(_) | LibcNumber(_) | Libc(_) | Native(_)) => {
+    Runtime(SharedNew) => {
+      let value = type_arguments.first().ok_or(LoweringError.MismatchedOperands)?
+      let represented = mut self.represent(definitions, type_facts, substitution, mut layouts, value)?
+      Ok(Some(IntrinsicPlan.Share(own represented.layout)))
+    }
+    Runtime(SharedUpdate) => {
+      let input = type_arguments.get(1).ok_or(LoweringError.MismatchedOperands)?
+      let produced = type_arguments.get(2).ok_or(LoweringError.MismatchedOperands)?
+      let received = mut self.represent(definitions, type_facts, substitution, mut layouts, input)?
+      let returned = mut self.represent(definitions, type_facts, substitution, mut layouts, produced)?
+      let parameter = ParameterPlan(mode: language.Mode.Own, layout: own received.layout)
+      Ok(Some(IntrinsicPlan.UpdateShared(SharedUpdate(input: own parameter, result: own returned.layout))))
+    }
+    Runtime(CoroutineStart) => Ok(Some(IntrinsicPlan.Launch(runtime.Routine.StartCoroutine)))
+    Runtime(TasksSpawn) => Ok(Some(IntrinsicPlan.Launch(runtime.Routine.StartTask)))
+    Runtime(ExchangeStorage) => {
       let represented = mut self.represent(definitions, type_facts, substitution, mut layouts, byte_storage)?
+      Ok(Some(IntrinsicPlan.Exchange(own represented.layout)))
+    }
+    Buffer(CompareBytes | FindByte)
+    | Runtime(EnvironmentEntry | SystemIsOs(_) | SystemIsArchitecture(_) | LibcNumber(_) | Libc(_) | Native(_)) => {
+      let represented = mut self.represent(definitions, type_facts, substitution, mut layouts, byte_storage)?
+      if operation is Runtime(Native(binding)) {
+        mut self.reference_callbacks(binding)
+      }
       Ok(Some(IntrinsicPlan.Unbound(operation, storage: own represented.layout)))
     }
     _ => Ok(None)
@@ -86,8 +114,11 @@ fn bind_libc_function(
   storage: layout.Layout,
 ) -> Result[IntrinsicPlan, LoweringError] {
   match foreign.describe_function(function, system) {
-    Imported(function: imported) =>
-      Ok(IntrinsicPlan.Foreign(plan_libc_call(imported, libc.make_signature(function), libc.is_blocking(function), system, storage)?))
+    Imported(function: imported) => Ok(
+      IntrinsicPlan.Foreign(
+        plan_libc_call(imported, libc.make_signature(function), libc.is_blocking(function), system, storage)?,
+      ),
+    )
     AtomicLoad => Ok(IntrinsicPlan.Atomic(AtomicAccess.LoadWord))
     AtomicExchange => Ok(IntrinsicPlan.Atomic(AtomicAccess.ExchangeWord))
     AtomicCompareExchange => Ok(IntrinsicPlan.Atomic(AtomicAccess.CompareExchangeWord))
@@ -103,7 +134,7 @@ fn bind_native(
 ) -> Result[IntrinsicPlan, LoweringError] {
   match foreign.describe_binding(binding, system) {
     Call(function, arguments, output) =>
-      Ok(IntrinsicPlan.Foreign(plan_described_call(function, arguments, output, binding.is_blocking(), system, storage)?))
+      Ok(IntrinsicPlan.Foreign(plan_described_call(binding, function, arguments, output, system, storage)?))
     Load(location, scalar, conversion) =>
       Ok(IntrinsicPlan.Native(NativeAccess.Load(location: location.copy(), scalar, conversion)))
     Store(location, scalar, conversion) =>
@@ -137,6 +168,7 @@ fn bind_intrinsic(
     Runtime(SystemIsArchitecture(architecture)) =>
       Ok(IntrinsicPlan.Constant(if system.architecture == architecture { 1 } else { 0 }))
     Runtime(LibcNumber(number)) => Ok(IntrinsicPlan.Constant(libc.evaluate_number(system, number).to_unsigned_bits()))
+    Runtime(EnvironmentEntry) => Ok(IntrinsicPlan.EnvironmentEntry(find_import("strlen", system)?))
     Runtime(Libc(function)) => bind_libc_function(function, system, storage)
     Runtime(Native(binding)) => bind_native(binding, system, storage)
     _ => Err(LoweringError.Unhandled(Construct.IntrinsicCall))
@@ -177,7 +209,7 @@ fn Accesses.note_intrinsic(
     mut self.note_changed(target.list_pointees()?)
   }
   match plan {
-    Unbound(..) => return Err(LoweringError.UnknownCallee)
+    Unbound(..) | Echo(_) => return Err(LoweringError.UnknownCallee)
     Constant(_)
     | Forwarded(_)
     | Static(CountLiveBlocks | ReadSeedPart)
@@ -188,6 +220,14 @@ fn Accesses.note_intrinsic(
     Bytes(operation, storage) => mut self.note_byte_operation(frame, operation, storage, operands)?
     Array(operation) => return mut self.note_array_operation(frame, operation, operands, destination, mut slots)
     Foreign(call) => return mut self.note_foreign_call(frame, call, operands, mut slots)
+    Share(value) => mut self.note_shared(frame, value, operands, destination)?
+    Launch(routine) => mut self.note_function(frame, operands, position: find_work_position(routine))?
+    UpdateShared(update) => return mut self.note_shared_update(frame, update, operands, mut slots)
+    Exchange(storage) => mut self.note_exchange(frame, storage, operands)?
+    EnvironmentEntry(_) => {
+      mut self.written.insert(external_place.copy())
+      mut self.note_output(frame, operands, position: 1, meaning.truth)?
+    }
   }
   Ok([:])
 }
@@ -445,23 +485,6 @@ fn call_routine(
   Ok(results.first().copy())
 }
 
-fn forward_scalar(
-  cursor: mut Cursor,
-  memory: mut Memory,
-  values: LocalValues,
-  checks: Checks,
-  frame: Frame,
-  operand: mir.Operand,
-  type: scalar.Scalar,
-) -> Result[ssa.ValueId, LoweringError] {
-  let expected = lay_out_word_sized(type)
-  let located = locate_argument(mut cursor, mut memory, values, checks, frame, operand, expected)?
-  match normalize(mut cursor, memory, located.source)? {
-    Value(value, ..) => Ok(value)
-    Nothing | Stored(..) => Err(LoweringError.MismatchedOperands)
-  }
-}
-
 fn lower_intrinsic(
   cursor: mut Cursor,
   memory: mut Memory,
@@ -475,7 +498,7 @@ fn lower_intrinsic(
   origin: ssa.Origin,
 ) -> Result[Continuation, LoweringError] {
   let produced: Option[ssa.ValueId] = match plan {
-    Unbound(..) => return Err(LoweringError.UnknownCallee)
+    Unbound(..) | Echo(_) => return Err(LoweringError.UnknownCallee)
     Foreign(call) => return lower_foreign_call(
       mut cursor,
       mut memory,
@@ -488,6 +511,21 @@ fn lower_intrinsic(
       destination,
       origin,
     )
+    Share(value) =>
+      Some(share_value(mut cursor, mut memory, values, checks, frame, value, operands, destination, origin)?)
+    Launch(routine) => Some(launch_work(mut cursor, mut memory, values, checks, frame, routine, operands, origin)?)
+    UpdateShared(update) => {
+      update_shared(mut cursor, mut memory, mut values, checks, frame, update, operands, scratch, destination, origin)?
+      None
+    }
+    Exchange(storage) => {
+      exchange_storage(mut cursor, mut memory, values, checks, frame, storage, operands)?
+      None
+    }
+    EnvironmentEntry(strlen) => {
+      find_environment_entry(mut cursor, mut memory, mut values, checks, frame, strlen, operands, destination, origin)?
+      None
+    }
     Array(operation) => {
       if destination is Some(target) {
         lower_array_operation(
@@ -519,7 +557,12 @@ fn lower_intrinsic(
     }
     Forwarded(type) => {
       let operand = find_operand(operands, position: 0)?
-      let forwarded = forward_scalar(mut cursor, mut memory, values, checks, frame, operand, type)?
+      let forwarded = if operand is Immediate(..) {
+        evaluate_scalar(mut cursor, mut memory, values, checks, frame, operand)?.value
+      } else {
+        let path = trace_referent(frame, operand, type)?
+        read_scalar(mut cursor, mut memory, values, checks, path, type)?
+      }
       Some(
         if type is Pointer {
           convert(mut cursor, meaning.Conversion.PointerToInteger, value: forwarded)
