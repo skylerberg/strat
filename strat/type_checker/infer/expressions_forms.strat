@@ -36,6 +36,12 @@ internal fn check_call_expression(
     Bracket(base, items) if env.resolved.find_bracket(callee) is Some(MethodBracket) => (base.copy(), Some(items.copy()))
     _ => (callee.copy(), None)
   }
+  if inner_callee.syntax is Member(base, name) && reflected_binding(env, base) is Some(binding) {
+    if method_type_args is Some(_) {
+      return invalid_reflection(mut tables, call_id, "reflection operations have no type arguments")
+    }
+    return check_reflected_call(program, env, mut tables, mut state, call_id, binding, name, arguments)
+  }
   if inner_callee.syntax is Member(base, name) | TypeMember(base, name) && env.resolved.find_target(name) is None {
     if resolve.find_head(env.resolved, base) is Some(head) {
       match head.target {
@@ -1864,6 +1870,13 @@ internal fn check_condition_expression(
     _ => {
       let checked = check_expression(program, env, mut tables, mut state, written, expected: Some(types.bool_type()))
       let coerced = coerce_expression(program.definitions, program.type_facts, env.bounds, mut tables, own checked, expected: types.bool_type(), context: MismatchContext.Standard, in_specification: in_spec)
+      if coerced.kind is Matches(value: Place(place), pattern)
+        && pattern.kind is Variant(variant, ..) && place.projections.is_empty()
+        && place.root is Local(local, value_type, ..)
+        && narrow_to_variant(value_type, variant) is Some(narrowed)
+      {
+        mut state.refinements.refine(local, own narrowed)
+      }
       if coerced.kind is Call(callee, arguments, ..) {
         let callee_id: Option[identity.DefinitionId] = match callee.target {
           Operation(_) => None
@@ -2105,7 +2118,7 @@ fn check_quantified_expression(
         )
       }
       let domain_type = check_annotation(program, env, mut tables.diagnostics, domain)
-      let local = core.Local.Declared(origin: name.id, name: name.syntax.text.copy())
+      let local = core.Local.Declared(origin: name.id, name: name.syntax.text.copy(), instance: mut tables.builder.allocate_id())
       mut state.insert_local(
         LocalBinding(
           local: local.copy(),
@@ -2353,31 +2366,40 @@ internal fn check_collection_element(
   acquire(mut tables, own coerced, implicit: !in_specification)
 }
 
-fn literal_constructor(definition: identity.DefinitionId, arguments: List[types.Type]) -> core.Callee {
-  core.Callee(
-    target: core.Target.Function(
-      callee: definition,
-      instantiation: arguments.map(fn(argument) { types.Argument.Type(argument.copy()) }),
-    ),
-    uses: types.no_capabilities(),
-  )
+fn literal_constructor(
+  program: ProgramView,
+  env: Scope,
+  tables: mut CheckTables,
+  origin: source.NodeId,
+  subject: types.Type,
+  selector: String,
+) -> Option[core.Callee]
+  uses Panic, RunForever
+{
+  if resolve_collection_function(program, env, mut tables, subject, selector) is Some(constructor) {
+    return Some(own constructor.callee)
+  }
+  mut tables.report(inference_diagnostics.InferenceDiagnostic.NoMethod(
+    origin, type_value: subject.copy(), name: selector.copy(),
+  ))
+  None
 }
 
-fn element_literal(type_value: types.Type) -> Option[(types.Type, Option[identity.DefinitionId])] {
-  if type_value is Array(element, ..) { return Some((element.copy(), None)) }
+fn element_literal(type_value: types.Type) -> Option[(types.Type, Bool)] {
+  if type_value is Array(element, ..) { return Some((element.copy(), false)) }
   let Declared(definition, arguments) = type_value else { return None }
-  if type_value.collection() is Some(List(element)) { return Some((element.copy(), None)) }
+  if type_value.collection() is Some(List(element)) { return Some((element.copy(), false)) }
   let element = if type_value.collection() is Some(Set(element)) {
     element.copy()
   } else {
     match identity.find_well_known_item(definition) {
-      Some(Sequence | FiniteSet) => return Some((arguments.get(0)?.copy(), None))
+      Some(Sequence | FiniteSet) => return Some((arguments.get(0)?.copy(), false))
       Some(Deque | SortedSet) => arguments.get(0)?.copy()
       Some(ByteQueue) => types.make_primitive(language.Primitive.UInt8)
       _ => return None
     }
   }
-  Some((own element, Some(identity.method_id(definition, "from_elements"))))
+  Some((own element, true))
 }
 
 fn check_list_expression(
@@ -2392,10 +2414,10 @@ fn check_list_expression(
   uses Panic, RunForever
 {
   let origin = core.Origin.Written(node_id: origin_id)
-  var target, element_type, constructor = match expected {
-    Some(value) if element_literal(types.strip_view(value)) is Some((element, constructor)) =>
-      (Some(types.strip_view(value)), own element, constructor)
-    _ => (None, types.Type.Hole, None)
+  var target, element_type, needs_constructor = match expected {
+    Some(value) if element_literal(types.strip_view(value)) is Some((element, needs_constructor)) =>
+      (Some(types.strip_view(value)), own element, needs_constructor)
+    _ => (None, types.Type.Hole, false)
   }
   var checked_items: List[core.Expression] = List.with_capacity(items.length())
   for item in items {
@@ -2421,8 +2443,10 @@ fn check_list_expression(
   for item in mut checked_items {
     wrap_to_view_if_needed(mut tables, mut item, element_type)
   }
-  let kind = if constructor is Some(target) && result_type is Declared(arguments, ..) {
-    let callee = literal_constructor(target, arguments)
+  let kind = if needs_constructor {
+    let Some(callee) = literal_constructor(program, env, mut tables, origin_id, result_type, "from_elements") else {
+      return make_hole_expression(mut tables, origin)
+    }
     lower_collection(program, env, mut tables, origin, own callee, element_type, own checked_items)
   } else {
     core.ExpressionKind.SequenceLiteral(elements: own checked_items)
@@ -2479,7 +2503,9 @@ fn check_map_expression(
   let kind = if owner is FiniteMap {
     core.ExpressionKind.Specification(term: core.SpecificationTerm.FiniteMapLiteral(entries: own checked_entries))
   } else {
-    let callee = literal_constructor(identity.method_id(definition, "from_entries"), arguments)
+    let Some(callee) = literal_constructor(program, env, mut tables, origin_id, map_type, "from_entries") else {
+      return make_hole_expression(mut tables, origin)
+    }
     lower_map_collection(program, env, mut tables, origin, own callee, key_type, value_type, own checked_entries)
   }
   make_expression(mut tables, origin, expression_type: own map_type, own kind)
@@ -3229,7 +3255,7 @@ fn check_match_expression(
                 let binding_mode = if !in_spec && read_mode is Read && is_copied_read_binding(program.type_facts, env.bounds, binding_type) {
                   language.Mode.Own
                 } else { read_mode }
-                let local = core.Local.Declared(origin: binding.id, name: binding.syntax.text.copy())
+                let local = core.Local.Declared(origin: binding.id, name: binding.syntax.text.copy(), instance: mut tables.builder.allocate_id())
                 mut state.insert_local(
                   LocalBinding(
                     local: local.copy(),
