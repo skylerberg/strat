@@ -1,0 +1,194 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+fn select_store(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+) {
+  let Some(type) = values.scalar(value) else {
+    return
+  }
+  let bytes = type.bytes(scalar.PointerWidth.Bits64)
+  let place = select_address(values, mut supply, mut code, address, bytes)
+  match values.operation(value) {
+    Some(Constant(bits: 0, ..)) => {
+      let integer = match type {
+        Float32 => scalar.Scalar.Integer(scalar.Width.Bits32)
+        Float64 => scalar.Scalar.Integer(scalar.Width.Bits64)
+        Integer(_) | Pointer => type
+      }
+      mut code.push(store(integer, source: None, address: place))
+    }
+    Some(Convert(conversion: TruncateInteger(..), value: wide)) => {
+      let source = use_value(values, mut supply, mut code, value: wide)
+      mut code.push(store(type, source: Some(source), address: place))
+    }
+    _ => {
+      let source = use_value(values, mut supply, mut code, value)
+      mut code.push(store(type, source: Some(source), address: place))
+    }
+  }
+}
+
+fn choose_call_packing(callee: ssa.Callee, system: System) -> StackPacking {
+  choose_packing(if callee is Foreign(..) { ssa.Convention.Foreign } else { ssa.Convention.Native }, system)
+}
+
+fn assign_arguments(
+  scalar_of: fn(ssa.ValueId) -> Option[scalar.Scalar],
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  system: System,
+) -> Option[Assignment] {
+  let first_on_stack = match callee, system {
+    Foreign(variadic_from, ..), Macos => variadic_from
+    _, _ => None
+  }
+  assign_places(arguments, scalar_of, first_on_stack, packing: choose_call_packing(callee, system))
+}
+
+fn assign_results(
+  scalar_of: fn(ssa.ValueId) -> Option[scalar.Scalar],
+  results: List[ssa.ValueId],
+) -> Option[Assignment] {
+  assign_places(results, scalar_of, first_on_stack: None, packing: StackPacking.WordSlots)
+}
+
+fn select_call(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  system: System,
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  results: List[ssa.ValueId],
+) -> Option[Unit] {
+  let scalar_of = fn(value: ssa.ValueId) { values.scalar(value) }
+  let passed = assign_arguments(scalar_of, callee, arguments, system)?
+  let returned = assign_results(scalar_of, results)?
+  let received = receive_values(
+    mut supply,
+    returned,
+    convention: if callee is Foreign(..) { ssa.Convention.Foreign } else { ssa.Convention.Native },
+    base: Base.StackPointer,
+    base_offset: 0,
+  )
+  let inputs = place_values(
+    values,
+    mut supply,
+    mut code,
+    passed,
+    packing: choose_call_packing(callee, system),
+    base: Base.StackPointer,
+    base_offset: 0,
+  )
+  match callee {
+    Direct(target) =>
+      mut code.push(call_symbol(symbol.Referent.Defined(target), inputs, outputs: received.operands))
+    Foreign(symbol: target, ..) =>
+      mut code.push(call_symbol(symbol.Referent.Imported(target.copy()), inputs, outputs: received.operands))
+    Indirect(address) => {
+      let register = use_value(values, mut supply, mut code, value: address)
+      mut code.push(call_address(address: register, inputs, outputs: received.operands))
+    }
+  }
+  mut code.append_items(received.after)
+  Some(Unit)
+}
+
+fn select_step(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  system: System,
+  features: Features,
+  step: ssa.Step,
+) -> Option[Unit] {
+  match step {
+    Refine(..) | Adopt(..) | Absent(_) | Discard(_) => {}
+    Load(output, address, ..) => {
+      if supply.demanded.contains(output) && values.scalar(output) is Some(type) {
+        let place = select_address(
+          values,
+          mut supply,
+          mut code,
+          address,
+          bytes: type.bytes(scalar.PointerWidth.Bits64),
+        )
+        mut code.push(load(type, destination: value_register(values, output), address: place))
+      }
+    }
+    Store(address, value, ..) => select_store(values, mut supply, mut code, address, value)
+    Copy(target, source, bytes, contents, source_contents) => select_copy(
+      values,
+      mut supply,
+      mut code,
+      target,
+      source,
+      bytes,
+      can_overlap: find_region(values, contents.input) == find_region(values, source_contents),
+    )
+    Allocate(address, bytes, alignment, ..) => {
+      let count = use_value(values, mut supply, mut code, value: bytes)
+      let required_alignment = load_integer(mut supply, mut code, bits: alignment)
+      let inputs = pass_integers(mut supply, mut code, [count, required_alignment])
+      mut code.push(
+        call_symbol(
+          symbol.Referent.Defined(symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate)),
+          inputs,
+          outputs: [fixed_output(value_register(values, address), place: registers.PhysicalRegister(0))],
+        ),
+      )
+    }
+    Free(address, ..) => {
+      let buffer = use_value(values, mut supply, mut code, value: address)
+      let inputs = pass_integers(mut supply, mut code, [buffer])
+      mut code.push(
+        call_symbol(
+          symbol.Referent.Defined(symbol.buffer_routine_symbol(symbol.BufferRoutine.Free)),
+          inputs,
+          outputs: [],
+        ),
+      )
+    }
+    AtomicLoad(output, address, ..) => {
+      let place = use_value(values, mut supply, mut code, value: address)
+      mut code.push(unary(load_acquire, destination: value_register(values, output), source: place))
+    }
+    AtomicUpdate(output, operator, address, value, ..) => {
+      let place = use_value(values, mut supply, mut code, value: address)
+      let operand = use_value(values, mut supply, mut code, value)
+      mut code.push(
+        atomic_update(
+          operator,
+          features.has_large_system_extensions,
+          output: value_register(values, output),
+          address: place,
+          value: operand,
+        ),
+      )
+    }
+    AtomicCompareExchange(output, address, expected, desired, ..) => {
+      let place = use_value(values, mut supply, mut code, value: address)
+      let expected_register = use_value(values, mut supply, mut code, value: expected)
+      let desired_register = use_value(values, mut supply, mut code, value: desired)
+      mut code.push(
+        atomic_compare_exchange(
+          features.has_large_system_extensions,
+          output: value_register(values, output),
+          address: place,
+          expected: expected_register,
+          desired: desired_register,
+        ),
+      )
+    }
+    Call(callee, arguments, results, ..) =>
+      select_call(values, mut supply, mut code, system, callee, arguments, results)?
+  }
+  Some(Unit)
+}

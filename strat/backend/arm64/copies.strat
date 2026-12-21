@@ -1,0 +1,179 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+let largest_inline_copy: UInt64 = 64
+
+type CopyPlace(base: Base, displacement: Int64)
+  invariant -256 <= displacement && displacement <= 192
+
+fn list_copy_registers() -> List[registers.PhysicalRegister] {
+  [
+    registers.PhysicalRegister(60),
+    registers.PhysicalRegister(61),
+    registers.PhysicalRegister(62),
+    registers.PhysicalRegister(63),
+  ]
+}
+
+fn select_copy_place(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  address: ssa.ValueId,
+) -> CopyPlace {
+  let place = find_displacement(values, address)
+  var base = Base.StackPointer
+  var displacement = place.bytes
+  if values.definition(place.base) is Some(StackAddress(slot)) && slot.alignment <= stack_alignment {
+    displacement = displacement.wrapping_add(Int64.from_integer(slot.offset))
+  } else {
+    base = Base.Value(use_value(values, mut supply, mut code, value: place.base))
+  }
+  if -256 <= displacement && displacement <= 192 {
+    return CopyPlace(base, displacement)
+  }
+  let start = mut supply.add_general()
+  add_displacement(mut supply, mut code, destination: start, base, displacement)
+  CopyPlace(base: Base.Value(start), displacement: 0)
+}
+
+fn choose_chunk(bytes: UInt64) -> UInt64
+  ensures bytes >= 1 ==> 1 <= result && result <= bytes
+  ensures result == 1 || result == 2 || result == 4 || result == 8 || result == 16
+{
+  if bytes >= 16 {
+    16
+  } else if bytes >= 8 {
+    8
+  } else if bytes >= 4 {
+    4
+  } else if bytes >= 2 {
+    2
+  } else {
+    1
+  }
+}
+
+fn encode_chunk_access(chunk: UInt64, is_load: Bool) -> UInt32 {
+  let store_bits: UInt32 = match chunk {
+    1 => 0x3C00_0000
+    2 => 0x7C00_0000
+    4 => 0xBC00_0000
+    8 => 0xFC00_0000
+    _ => 0x3C80_0000
+  }
+  if is_load { store_bits | load_access } else { store_bits }
+}
+
+fn copy_chunk(
+  place: CopyPlace,
+  fields: List[RegisterField],
+  chunk: UInt64,
+  is_load: Bool,
+  offset: UInt64,
+  index: UInt64,
+) -> Word
+  requires offset < 64 && index < 4
+{
+  let displacement = (place.displacement + Int64.from_integer(offset)).to_unsigned_bits() % 512
+  Word(
+    bits: encode_chunk_access(chunk, is_load)
+      | place.base.bits()
+      | (UInt32.from_integer(displacement) << 12)
+      | (28 + UInt32.from_integer(index)),
+    fields: fields.copy(),
+    reference: None,
+  )
+}
+
+fn list_base_fields(base: Base, operand: UInt64) -> List[RegisterField] {
+  match base {
+    StackPointer | FramePointer => []
+    Value(_) => [RegisterField(operand, shift: first_field)]
+  }
+}
+
+fn copy_inline(target: CopyPlace, source: CopyPlace, bytes: UInt64) -> Instruction
+  requires 1 <= bytes && bytes <= largest_inline_copy
+{
+  let source_parts = source.base.parts()
+  let target_parts = target.base.parts()
+  let source_fields = list_base_fields(source.base, operand: 0)
+  let target_fields = list_base_fields(target.base, operand: source_parts.length())
+  let chunk = choose_chunk(bytes)
+  var loads: List[Word] = []
+  var stores: List[Word] = []
+  for index: UInt64 in 0..4 {
+    if index * chunk < bytes {
+      let offset = (index * chunk).min(bytes - chunk)
+      mut loads.push(copy_chunk(place: source, fields: source_fields, chunk, is_load: true, offset, index))
+      mut stores.push(copy_chunk(place: target, fields: target_fields, chunk, is_load: false, offset, index))
+    }
+  }
+  mut loads.append(own stores)
+  var operands = source_parts.map(fn(part) { part.operand })
+  mut operands.append(target_parts.map(fn(part) { part.operand }))
+  Instruction(own operands, clobbers: list_copy_registers(), words: own loads)
+}
+
+fn pass_integers(
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  arguments: List[registers.VirtualRegister],
+) -> List[registers.Operand] {
+  var operands: List[registers.Operand] = []
+  for index, argument in arguments.enumerate() {
+    if index >= 8 {
+      break
+    }
+    let register = if arguments[..index].contains(argument) {
+      let duplicate = mut supply.add_general()
+      mut code.push(copy_register(destination: duplicate, source: argument))
+      duplicate
+    } else {
+      argument
+    }
+    mut operands.push(fixed_input(register, place: registers.PhysicalRegister(UInt8.from_integer(index))))
+  }
+  operands
+}
+
+fn find_region(values: Values, contents: ssa.ValueId) -> Option[ssa.RegionId] {
+  match values.definition(contents) {
+    Some(Pinned(Contents(region))) => Some(region)
+    _ => None
+  }
+}
+
+fn select_copy(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  target: ssa.ValueId,
+  source: ssa.ValueId,
+  bytes: ssa.ValueId,
+  can_overlap: Bool,
+) {
+  if values.integer_constant(bytes) is Some(count) && count <= largest_inline_copy {
+    if count > 0 {
+      let source_place = select_copy_place(values, mut supply, mut code, address: source)
+      let target_place = select_copy_place(values, mut supply, mut code, address: target)
+      mut code.push(copy_inline(target: target_place, source: source_place, bytes: count))
+    }
+    return
+  }
+  let target_register = use_value(values, mut supply, mut code, value: target)
+  let source_register = use_value(values, mut supply, mut code, value: source)
+  let count_register = use_value(values, mut supply, mut code, value: bytes)
+  let inputs = pass_integers(mut supply, mut code, [target_register, source_register, count_register])
+  let name = if can_overlap { "memmove" } else { "memcpy" }
+  mut code.push(
+    call_symbol(
+      symbol.Referent.Imported(symbol.Import(library: None, name: name.copy(), version: None)),
+      inputs,
+      outputs: [],
+    ),
+  )
+}

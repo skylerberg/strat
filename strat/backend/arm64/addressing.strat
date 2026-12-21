@@ -1,0 +1,260 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+
+type Base =
+  | StackPointer
+  | FramePointer
+  | Value(register: registers.VirtualRegister)
+
+type Address(base: Base, index: Option[registers.VirtualRegister], bits: UInt32)
+
+let add_immediate: UInt32 = 0x9100_0000
+let subtract_immediate: UInt32 = 0xD100_0000
+let add_extended: UInt32 = 0x8B20_6000
+let add_registers: UInt32 = 0x8B00_0000
+let subtract_registers: UInt32 = 0xCB00_0000
+let multiply_add: UInt32 = 0x9B00_0000
+let unsigned_offset: UInt32 = 0x0100_0000
+let register_offset: UInt32 = 0x0020_6800
+let scaled_index: UInt32 = 0x0000_1000
+
+fn Base.bits(self) -> UInt32 {
+  match self {
+    StackPointer => 31 << 5
+    FramePointer => 29 << 5
+    Value(_) => 0
+  }
+}
+
+fn Base.parts(self) -> List[Part] {
+  match self {
+    StackPointer | FramePointer => []
+    Value(register) => [reads(register, first_field)]
+  }
+}
+
+fn add_immediate_to_base(
+  bits: UInt32,
+  destination: registers.VirtualRegister,
+  base: Base,
+) -> Instruction {
+  var parts = [writes(destination)]
+  mut parts.append(base.parts())
+  encode_parts(bits | base.bits(), parts, reference: None)
+}
+
+fn add_displacement(
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  destination: registers.VirtualRegister,
+  base: Base,
+  displacement: Int64,
+) {
+  let is_negative = displacement < 0
+  let magnitude = if is_negative {
+    displacement.wrapping_negate().to_unsigned_bits()
+  } else {
+    displacement.to_unsigned_bits()
+  }
+  let operation = if is_negative { subtract_immediate } else { add_immediate }
+  if encode_arithmetic_immediate(magnitude) is Some(immediate) {
+    mut code.push(add_immediate_to_base(operation | immediate, destination, base))
+  } else if encode_arithmetic_immediate(magnitude - magnitude % 0x1000) is Some(high)
+    && encode_arithmetic_immediate(magnitude % 0x1000) is Some(low)
+  {
+    let partial = mut supply.add_general()
+    mut code.push(add_immediate_to_base(operation | high, destination: partial, base))
+    mut code.push(add_immediate_to_base(operation | low, destination, base: Base.Value(partial)))
+  } else {
+    let distance = load_integer(mut supply, mut code, displacement.to_unsigned_bits())
+    var parts = [writes(destination), reads(distance, second_field)]
+    mut parts.append(base.parts())
+    mut code.push(encode_parts(add_extended | base.bits(), parts, reference: None))
+  }
+}
+
+fn encode_shift(amount: UInt64) -> UInt32
+  requires amount < 64
+{
+  UInt32.from_integer(amount) << 10
+}
+
+fn add_scaled(
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  destination: registers.VirtualRegister,
+  base: registers.VirtualRegister,
+  index: registers.VirtualRegister,
+  stride: UInt64,
+) {
+  let shift = stride.trailing_zeros()
+  if shift >= 64 {
+    mut code.push(add_immediate_to_base(add_immediate, destination, base: Base.Value(base)))
+    return
+  }
+  let odd = stride >> shift
+  let above = odd.wrapping_subtract(1)
+  let ones = (~odd).trailing_zeros()
+  if odd == 1 {
+    mut code.push(binary(add_registers | encode_shift(shift), destination, first: base, second: index))
+  } else if above.count_ones() == 1 && above.trailing_zeros() < 64 {
+    let multiple = mut supply.add_general()
+    mut code.push(
+      binary(add_registers | encode_shift(above.trailing_zeros()), destination: multiple, first: index, second: index),
+    )
+    mut code.push(binary(add_registers | encode_shift(shift), destination, first: base, second: multiple))
+  } else if odd.wrapping_add(1).count_ones() == 1 && ones < 64 {
+    let negated = mut supply.add_general()
+    mut code.push(
+      binary(
+        subtract_registers | encode_shift(ones),
+        destination: negated,
+        first: index,
+        second: index,
+      ),
+    )
+    mut code.push(binary(subtract_registers | encode_shift(shift), destination, first: base, second: negated))
+  } else {
+    let factor = load_integer(mut supply, mut code, stride)
+    mut code.push(ternary(multiply_add, destination, first: index, second: factor, third: base))
+  }
+}
+
+fn encode_displacement(displacement: Int64, bytes: UInt64) -> Option[UInt32]
+  requires bytes > 0
+{
+  if displacement >= 0 {
+    let distance = displacement.to_unsigned_bits()
+    if distance % bytes == 0 && distance / bytes < 0x1000 {
+      return Some(unsigned_offset | (UInt32.from_integer(distance / bytes) << 10))
+    }
+  }
+  if -256 <= displacement && displacement < 256 {
+    Some(UInt32.from_integer(displacement.to_unsigned_bits() % 512) << 12)
+  } else {
+    None
+  }
+}
+
+fn displace(
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  base: Base,
+  displacement: Int64,
+  bytes: UInt64,
+) -> Address
+  requires bytes > 0
+{
+  if encode_displacement(displacement, bytes) is Some(bits) {
+    Address(base, index: None, bits)
+  } else {
+    let index = load_integer(mut supply, mut code, displacement.to_unsigned_bits())
+    Address(base, index: Some(index), bits: register_offset)
+  }
+}
+
+type Displacement(base: ssa.ValueId, bytes: Int64)
+
+fn step_to_base(values: Values, address: ssa.ValueId) -> Option[Displacement] {
+  match values.operation(address) {
+    Some(ElementAddress(base, index, stride, offset)) => {
+      let position = values.integer_constant(index)?
+      Some(Displacement(base, bytes: position.wrapping_multiply(stride).to_signed_bits().wrapping_add(offset)))
+    }
+    _ => None
+  }
+}
+
+fn find_displacement(values: Values, address: ssa.ValueId) -> Displacement {
+  var base = values.root(address)
+  var bytes: Int64 = 0
+  while step_to_base(values, base) is Some(step) && values.root(step.base).index < base.index
+    decreases base.index
+  {
+    base = values.root(step.base)
+    bytes = bytes.wrapping_add(step.bytes)
+  }
+  Displacement(base, bytes)
+}
+
+fn select_address(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  address: ssa.ValueId,
+  bytes: UInt64,
+) -> Address
+  requires bytes > 0
+{
+  let place = find_displacement(values, address)
+  if values.operation(place.base) is Some(ElementAddress(base, index, stride, offset)) {
+    let displacement = place.bytes.wrapping_add(offset)
+    if displacement == 0 && (stride == 1 || stride == bytes) {
+      return Address(
+        base: Base.Value(use_value(values, mut supply, mut code, base)),
+        index: Some(use_value(values, mut supply, mut code, index)),
+        bits: register_offset | (if stride == 1 { 0 } else { scaled_index }),
+      )
+    }
+    if values.has_one_user(place.base) {
+      let element = mut supply.add_general()
+      let start = use_value(values, mut supply, mut code, base)
+      let position = use_value(values, mut supply, mut code, index)
+      add_scaled(mut supply, mut code, destination: element, base: start, index: position, stride)
+      return displace(mut supply, mut code, base: Base.Value(element), displacement, bytes)
+    }
+  }
+  if values.definition(place.base) is Some(StackAddress(slot)) && slot.alignment <= stack_alignment {
+    return displace(
+      mut supply,
+      mut code,
+      base: Base.StackPointer,
+      displacement: place.bytes.wrapping_add(Int64.from_integer(slot.offset)),
+      bytes,
+    )
+  }
+  let base = use_value(values, mut supply, mut code, value: place.base)
+  displace(mut supply, mut code, base: Base.Value(base), displacement: place.bytes, bytes)
+}
+
+let float_access: UInt32 = 0x0400_0000
+let load_access: UInt32 = 0x0040_0000
+let zero_register: UInt32 = 31
+
+fn encode_access(type: scalar.Scalar) -> UInt32 {
+  let size: UInt32 = match type.bytes(scalar.PointerWidth.Bits64) {
+    1 => 0
+    2 => 1
+    4 => 2
+    _ => 3
+  }
+  let class: UInt32 = if register_class(type) is FloatingPoint { float_access } else { 0 }
+  0x3800_0000 | (size << 30) | class
+}
+
+fn Address.parts(self) -> List[Part] {
+  var parts = self.base.parts()
+  if self.index is Some(index) {
+    mut parts.push(reads(index, second_field))
+  }
+  parts
+}
+
+fn load(type: scalar.Scalar, destination: registers.VirtualRegister, address: Address) -> Instruction {
+  var parts = [writes(destination)]
+  mut parts.append(address.parts())
+  encode_parts(encode_access(type) | load_access | address.bits | address.base.bits(), parts, reference: None)
+}
+
+fn store(type: scalar.Scalar, source: Option[registers.VirtualRegister], address: Address) -> Instruction {
+  let bits = encode_access(type) | address.bits | address.base.bits()
+  var parts = address.parts()
+  match source {
+    Some(register) => {
+      mut parts.push(reads(register, destination_field))
+      encode_parts(bits, parts, reference: None)
+    }
+    None => encode_parts(bits | zero_register, parts, reference: None)
+  }
+}
