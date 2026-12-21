@@ -6,17 +6,45 @@ Each package's types and public functions are final enough to implement
 against. A body that is `todo` is unimplemented.
 
 ```text
-MIR ─► lowering ─► ssa ─► optimization ─► ssa ─┬► arm64  ─┐
-          │                    ▲               ├► x86_64 ─┼► object ─► linker ─► image
- instances, layout,        relations           └► wasm   ─┘
- convention, regions,
- structural, data, foreign
+MIR ─► elaboration ─► resolution ─► body ─► lowering ─► ssa ─► optimization ─► ssa
+            instances ─┘   glue ─────┘        │                                 │
+                                      primitives, regions                ┌──────┼──────┐
+                                              │                        arm64  x86_64  wasm
+                         structural, runtime ─┴─► emission               └──┬───┘
+                                                                         object ─► linker ─► image
 ```
+
+## From MIR to SSA
+
+`body` is a program format of its own: plain data with layouts, byte offsets,
+symbols, and explicit checks, and no type of the front end. It separates two
+questions. `resolution` answers what a program means: which function a call
+reaches, how a type is laid out, and where evidence and captured values are
+stored. `lowering` answers how the machine does it.
+
+| Package | Input | Output | Never imports |
+|---|---|---|---|
+| `resolution` | An elaborated MIR graph and an instance | `body.Body` | `ssa`, `emission`, `regions` |
+| `glue` | An instance without a MIR body | `body.Body` | `mir`, `ssa`, `emission` |
+| `lowering` | `body.Body` | `ssa.Draft` | `core`, `mir`, `type_properties`, `instances` |
+| `primitives` | `body.Primitive` | Steps written through `emission` | `core`, `mir`, `type_properties`, `instances` |
+| `emission` | Calls of `Writer` | `ssa.Draft` | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
+
+- **Capabilities and closures are not special after `resolution`.** Evidence is
+  a record in a local, a closure is a record of a code address and an
+  environment, and a call through either is a `body.Callee`.
+- **Decisions are in the program.** No table beside a `Body` says what a
+  statement means.
+- **`emission.Writer` is the only code that builds SSA.** `lowering`,
+  `primitives`, `structural`, and `runtime` use it. It owns the current block and
+  the current contents of each region, which change together, fork at a branch,
+  and join after it. No other package sees either.
 
 ## Rules
 
-1. Only `instances`, `elaboration`, `lowering`, `foreign`, `runtime`, and `build` import a package of
-   the compiler. Every other package depends on `standard` and on `backend`
+1. Only `instances`, `elaboration`, `resolution`, `glue`, `foreign`, `runtime`,
+   and `build` import a package of the compiler. `strat.toml` enforces this and
+   the table above. Every other package depends on `standard` and on `backend`
    packages.
 2. No package receives a grant of `Panic` or `RunForever`, except in
    `[test-dependencies]`. `driver` grants `RunForever` to `build`, whose
