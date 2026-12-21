@@ -1,0 +1,240 @@
+use backend.layout
+use backend.meaning
+use backend.ssa
+use core.types
+use mir.mir
+use standard_library.intrinsic
+
+fn lower_operation(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  expression: intrinsic.ScalarExpression[mir.Operand, types.Type],
+  target: PlacePath,
+) -> Result[ssa.ValueId, Refusal] {
+  if expression is Unary(operation: Discriminant, operand) {
+    let place = match operand {
+      Use(place, ..) | Borrow(place, ..) => place
+      Immediate(..) => return Err(Refusal.MismatchedOperands)
+    }
+    let path = frame.trace(place)?
+    if path.layout.size == 0 {
+      return Ok(mut cursor.word_constant(0))
+    }
+    let address = address_place(mut cursor, mut memory, values, checks, path)?
+    return read_variant_index(mut cursor, memory, path.layout, address, path.object)
+  }
+  let first = evaluate_scalar(mut cursor, mut memory, values, checks, frame, expression.element(0))?
+  match expression {
+    Unary(operation, ..) => {
+      let kind = kind_of(frame.representations.find(target.type)?.type)?
+      lower_unary(mut cursor, checks, memory.external()?, operation, first, target: kind)
+    }
+    Binary(operation, right, ..) => {
+      let second = evaluate_scalar(mut cursor, mut memory, values, checks, frame, right)?
+      lower_binary(mut cursor, checks, memory.external()?, operation, left: first, right: second)
+    }
+    Fits(target: fitted, ..) => {
+      let kind = kind_of(frame.representations.find(fitted)?.type)?
+      lower_fits(mut cursor, first, target: kind)
+    }
+    FusedMultiplyAdd(multiplier, addend, ..) => {
+      let second = evaluate_scalar(mut cursor, mut memory, values, checks, frame, multiplier)?
+      let third = evaluate_scalar(mut cursor, mut memory, values, checks, frame, addend)?
+      lower_fused_multiply_add(mut cursor, value: first, multiplier: second, addend: third)
+    }
+  }
+}
+
+type Component(offset: UInt64, layout: layout.Layout, source: Source)
+
+fn place_component(field: layout.Field, source: own Source) -> Component {
+  Component(offset: field.offset, layout: field.layout.copy(), own source)
+}
+
+fn require_disjoint(memory: Memory, target: ssa.Place, components: List[Component]) -> Result[Unit, Refusal] {
+  let written = memory.region_of(target)?
+  for component in components {
+    if component.source is Stored(object, ..) && memory.region_of(object)? == written {
+      return Err(Refusal.Unhandled(Construct.OverlappingConstruction))
+    }
+  }
+  Ok(Unit)
+}
+
+fn write_components(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  address: ssa.ValueId,
+  object: ssa.Place,
+  components: List[Component],
+) -> Result[Unit, Refusal] {
+  for component in components {
+    let field = mut cursor.offset_address(address, component.offset)
+    store_source(mut cursor, mut memory, field, object, component.source)?
+  }
+  Ok(Unit)
+}
+
+fn evaluate_components(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  contents: layout.Layout,
+  fields: List[mir.ConstructField],
+) -> Result[List[Component], Refusal] {
+  var components: List[Component] = []
+  for field in fields {
+    let placed = find_record_field(contents, field.field.index)?
+    let source = evaluate_operand(mut cursor, mut memory, values, checks, frame, field.value)?
+    mut components.push(place_component(placed, own source))
+  }
+  Ok(own components)
+}
+
+fn write_record(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  target: PlacePath,
+  components: List[Component],
+) -> Result[Unit, Refusal] {
+  if target.layout.size == 0 {
+    return Ok(Unit)
+  }
+  if target.register() is Some(_) {
+    return Err(Refusal.MismatchedShape)
+  }
+  require_disjoint(memory, target.object, components)?
+  let address = address_place(mut cursor, mut memory, values, checks, target)?
+  write_components(mut cursor, mut memory, address, target.object, components)
+}
+
+type BoxPointer(offset: UInt64, address: ssa.ValueId)
+
+fn construct_variant(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  target: PlacePath,
+  variant: types.VariantIndex,
+  fields: List[mir.ConstructField],
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  if target.layout.size == 0 {
+    return Ok(Unit)
+  }
+  let Sum(payloads, ..) = target.layout.form else {
+    return Err(Refusal.MismatchedShape)
+  }
+  let payload = payloads.get(variant.index).ok_or(Refusal.MismatchedShape)?
+  let boxed = frame.representations.find_box(target.type, variant).copy()
+  let contents = match payload, boxed {
+    Inline(fields: placed), _ => layout.Layout(
+      size: target.layout.size,
+      alignment: target.layout.alignment,
+      form: layout.Form.Record(placed.copy()),
+      spare: None,
+    )
+    Boxed(_), Some(box) => box.copy()
+    Boxed(_), None => return Err(Refusal.MismatchedShape)
+  }
+  let components = evaluate_components(mut cursor, mut memory, values, checks, frame, contents, fields)?
+  require_disjoint(memory, target.object, components)?
+  let box: Option[BoxPointer] = match payload {
+    Inline(_) => None
+    Boxed(offset) => {
+      let object = pointee_place(target.pointees, add_offset(target.offset, offset)?)
+      let address = mut memory.allocate(mut cursor, contents.size, contents.alignment, object, origin)?
+      write_components(mut cursor, mut memory, address, object, components)?
+      Some(BoxPointer(offset, address))
+    }
+  }
+  let address = address_place(mut cursor, mut memory, values, checks, target)?
+  clear_register_parts(mut cursor, mut memory, target.layout, address, target.object)?
+  match box {
+    None => write_components(mut cursor, mut memory, address, target.object, components)?
+    Some(box_pointer) => {
+      let field = mut cursor.offset_address(address, box_pointer.offset)
+      mut memory.store(mut cursor, field, target.object, value: box_pointer.address)?
+    }
+  }
+  write_discriminant(mut cursor, mut memory, target.layout, address, target.object, variant.index)
+}
+
+fn write_scalar(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  target: PlacePath,
+  value: ssa.ValueId,
+) -> Result[Unit, Refusal] {
+  let held = scalar_of(target.layout).ok_or(Refusal.MismatchedShape)?
+  write_path(mut cursor, mut memory, mut values, checks, target, Source.Value(value, scalar: held))
+}
+
+fn view_operand(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operand: mir.Operand,
+  view_layout: layout.Layout,
+) -> Result[Source, Refusal] {
+  let place = match operand {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => return evaluate_operand(mut cursor, mut memory, values, checks, frame, operand)
+  }
+  let path = frame.trace(place)?
+  match classify_view(view_layout, path.layout)? {
+    ByValue => read_path(mut cursor, mut memory, values, checks, path)
+    ByAddress => {
+      let address = address_place(mut cursor, mut memory, values, checks, path)?
+      Ok(Source.Value(value: address, scalar: pointer))
+    }
+  }
+}
+
+fn number_fields(elements: List[mir.Operand]) -> List[mir.ConstructField] {
+  var fields: List[mir.ConstructField] = []
+  for index, element in elements.enumerate() {
+    mut fields.push(mir.ConstructField(field: types.FieldIndex(index), value: element.copy()))
+  }
+  fields
+}
+
+fn evaluate_array(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  array: layout.Layout,
+  elements: List[mir.Operand],
+) -> Result[List[Component], Refusal] {
+  if array.size == 0 {
+    return Ok([])
+  }
+  let Array(element, count) = array.form else {
+    return Err(Refusal.MismatchedShape)
+  }
+  if count != elements.length() {
+    return Err(Refusal.MismatchedShape)
+  }
+  var components: List[Component] = []
+  for index, operand in elements.enumerate() {
+    let offset = element.size.checked_multiply(index).ok_or(Refusal.MismatchedShape)?
+    let source = evaluate_operand(mut cursor, mut memory, values, checks, frame, operand)?
+    mut components.push(Component(offset, layout: element.copy(), own source))
+  }
+  Ok(own components)
+}

@@ -15,13 +15,15 @@ MIR ─► lowering ─► ssa ─► optimization ─► ssa ─┬► arm64  �
 
 ## Rules
 
-1. Only `instances`, `lowering`, `foreign`, `runtime`, and `build` import a package of
+1. Only `instances`, `elaboration`, `lowering`, `foreign`, `runtime`, and `build` import a package of
    the compiler. Every other package depends on `standard` and on `backend`
    packages.
 2. No package receives a grant of `Panic` or `RunForever`, except in
    `[test-dependencies]`. `driver` grants `RunForever` to `build`, whose
    discovery of instances has no measure: the front end rejects unbounded
-   instantiation, but no contract states the bound. Only `interpreter` and `examples` use `Panic`, and
+   instantiation, but no contract states the bound. `elaboration` wraps the drop
+   elaboration of `mir`, which uses `Panic` and `RunForever`, so it and `build`,
+   its only caller, receive both. Only `interpreter` and `examples` use `Panic`, and
    only tests depend on them.
 3. A public function takes exactly the values it reads. No type is named
    `Context`, `State`, or `Environment`.

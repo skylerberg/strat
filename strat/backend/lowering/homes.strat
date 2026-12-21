@@ -1,0 +1,150 @@
+use backend.convention
+use backend.layout
+use backend.scalar
+use backend.ssa
+use core.types
+use mir.mir
+
+type FunctionPlan(parameters: List[ParameterPlan], result: layout.Layout, is_effectful: Bool, can_panic: Bool)
+
+type Arrival(local: UInt64, first: UInt64, passing: convention.Passing)
+
+type Homes(homes: List[Home], arrivals: List[Arrival], scalars: List[scalar.Scalar])
+
+fn add_slot(slots: mut List[ssa.Slot], value: layout.Layout) -> ssa.SlotId {
+  let slot = ssa.SlotId(slots.length())
+  mut slots.push(ssa.Slot(bytes: value.size, alignment: value.alignment))
+  slot
+}
+
+fn is_behind_pointer(place: mir.Place) -> Bool {
+  place.projections.any(fn(projection) { projection is DerefMut | DerefView | Element(..) | Range(..) })
+}
+
+fn find_storage_root(sources: Map[UInt64, UInt64], place: mir.Place) -> Option[UInt64] {
+  let Local(local) = place.root else {
+    return None
+  }
+  if is_behind_pointer(place) {
+    return None
+  }
+  Some(sources.get(local).unwrap_or(local))
+}
+
+fn note_borrowed_operand(borrowed: mut Set[UInt64], sources: Map[UInt64, UInt64], operand: mir.Operand) {
+  if operand is Borrow(place, mode: Mut, ..) && find_storage_root(sources, place) is Some(local) {
+    mut borrowed.insert(local)
+  }
+}
+
+fn list_borrowed_locals(body: mir.GraphBody) -> Set[UInt64] {
+  var borrowed: Set[UInt64] = []
+  var sources: Map[UInt64, UInt64] = [:]
+  for block in body.blocks {
+    for statement in block.statements {
+      match statement.kind {
+        Basic(Bind(local, source, ..)) => if find_storage_root(sources, source) is Some(root) {
+          mut sources.insert(local, root)
+        }
+        Basic(Assign(value, ..)) => value.visit_operands(fn(operand, _) modifies borrowed {
+          note_borrowed_operand(mut borrowed, sources, operand)
+        })
+        Basic(Call(call, ..)) => {
+          for argument in call.arguments {
+            note_borrowed_operand(mut borrowed, sources, argument.value)
+          }
+        }
+        _ => {}
+      }
+    }
+    match block.terminator {
+      Return(Some(operand)) => note_borrowed_operand(mut borrowed, sources, operand)
+      For(head) => {
+        if head.iteration is Pull(cursor, ..) && find_storage_root(sources, cursor) is Some(local) {
+          mut borrowed.insert(local)
+        }
+      }
+      _ => {}
+    }
+  }
+  borrowed
+}
+
+fn replace_home(homes: mut List[Home], local: UInt64, home: own Home) -> Result[Unit, Refusal] {
+  if local >= homes.length() {
+    return Err(Refusal.UnknownLocal(local))
+  }
+  homes[local] = own home
+  Ok(Unit)
+}
+
+fn assign_homes(
+  representations: Representations,
+  body: mir.GraphBody,
+  function: FunctionPlan,
+  slots: mut List[ssa.Slot],
+) -> Result[Homes, Refusal] {
+  if function.parameters.length() != body.parameters.length() {
+    return Err(Refusal.MismatchedOperands)
+  }
+  let borrowed = list_borrowed_locals(body)
+  var scalars: List[scalar.Scalar] = []
+  if convention.pass_result(function.result) is ByAddress {
+    mut scalars.push(pointer)
+  }
+  var arrivals: List[Arrival] = []
+  var homes: List[Home] = []
+  for local, info in body.locals.enumerate() {
+    if info.kind is Alias(..) {
+      return Err(Refusal.Unhandled(Construct.AliasLocal))
+    }
+    if info.kind is Source(storage: Proof, ..) {
+      mut homes.push(Home.Erased)
+      continue
+    }
+    let value = representations.find(info.local_type)?.layout
+    if value.size == 0 {
+      mut homes.push(Home.Erased)
+    } else if scalar_of(value) is Some(held) && !borrowed.contains(local) {
+      mut homes.push(Home.InRegister(scalar: held, pointees: exact_place(ssa.RegionRoot.Allocated(local))))
+    } else {
+      mut homes.push(Home.Unplaced)
+    }
+  }
+  for position, local in body.parameters.enumerate() {
+    let parameter = function.parameters.get(position).ok_or(Refusal.MismatchedOperands)?
+    let first = scalars.length()
+    let passing = parameter.passing()
+    let memory = exact_place(ssa.RegionRoot.ParameterMemory(first))
+    match passing {
+      Erased => {}
+      ByAddress => {
+        mut scalars.push(pointer)
+        replace_home(mut homes, local, Home.InMemory(object: memory.copy(), pointees: memory.copy()))?
+      }
+      InRegisters(parts) => {
+        for part in parts {
+          mut scalars.push(part.scalar)
+        }
+        let home = match homes.get(local) {
+          Some(InRegister(scalar: held, ..)) => Home.InRegister(scalar: held, pointees: memory.copy())
+          Some(_) => {
+            let slot = add_slot(mut slots, parameter.layout)
+            Home.InMemory(object: exact_place(ssa.RegionRoot.SlotMemory(slot)), pointees: memory.copy())
+          }
+          None => return Err(Refusal.UnknownLocal(local))
+        }
+        replace_home(mut homes, local, own home)?
+      }
+    }
+    mut arrivals.push(Arrival(local, first, passing: passing.copy()))
+  }
+  for local, info in body.locals.enumerate() {
+    if homes.get(local) is Some(Unplaced) {
+      let slot = add_slot(mut slots, representations.find(info.local_type)?.layout)
+      let object = exact_place(ssa.RegionRoot.SlotMemory(slot))
+      replace_home(mut homes, local, Home.InMemory(object: object.copy(), pointees: object.copy()))?
+    }
+  }
+  Ok(Homes(own homes, own arrivals, own scalars))
+}

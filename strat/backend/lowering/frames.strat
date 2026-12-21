@@ -1,0 +1,418 @@
+use backend.convention
+use backend.layout
+use backend.regions
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use core
+use core.identity
+use core.types
+use mir.mir
+use standard_library.well_known
+use support.language
+
+type CallSite(block: UInt64, step: UInt64)
+
+type SequenceTypes(slices: Map[UInt64, types.Type], texts: Map[String, types.Type])
+
+fn SequenceTypes.empty() -> SequenceTypes {
+  SequenceTypes(slices: [:], texts: [:])
+}
+
+type FramePlan(
+  frame: Frame,
+  slots: List[ssa.Slot],
+  scratch: Map[CallSite, Map[UInt64, ssa.SlotId]],
+  arrivals: List[Arrival],
+  scalars: List[scalar.Scalar],
+  partition: regions.Partition,
+  written: Set[ssa.RegionId],
+)
+
+fn list_written_regions(partition: regions.Partition, written: Set[ssa.Place]) -> Set[ssa.RegionId] {
+  var listed: Set[ssa.RegionId] = []
+  for place in written {
+    for region in partition.list_overlapping(place) {
+      mut listed.insert(region)
+    }
+  }
+  listed
+}
+
+fn list_call_operands(call: mir.Call) -> List[mir.Operand] {
+  mir.list_parameter_arguments(call).map(fn(argument) { argument.value.copy() })
+}
+
+fn needs_scratch(frame: Frame, parameter: ParameterPlan, operand: mir.Operand) -> Result[Bool, Refusal] {
+  if !(parameter.mode is Own && parameter.passing() is ByAddress) {
+    return Ok(false)
+  }
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => Ok(!frame.trace(place)?.is_whole_temporary(frame))
+    Immediate(..) => Ok(false)
+  }
+}
+
+fn assign_scratch(
+  frame: Frame,
+  plan: CallPlan,
+  operands: List[mir.Operand],
+  slots: mut List[ssa.Slot],
+  accesses: mut Accesses,
+) -> Result[Map[UInt64, ssa.SlotId], Refusal] {
+  var scratch: Map[UInt64, ssa.SlotId] = [:]
+  for index, parameter in plan.parameters.enumerate() {
+    let operand = operands.get(index).ok_or(Refusal.MismatchedOperands)?
+    if needs_scratch(frame, parameter, operand)? {
+      let slot = add_slot(mut slots, parameter.layout)
+      mut accesses.note_written(exact_place(ssa.RegionRoot.SlotMemory(slot)))
+      mut scratch.insert(index, slot)
+    }
+  }
+  Ok(own scratch)
+}
+
+fn pulled_option_path(slot: ssa.SlotId, option: layout.Layout, type: types.Type) -> PlacePath {
+  let object = exact_place(ssa.RegionRoot.SlotMemory(slot))
+  PlacePath(
+    base: Base.Slot(slot),
+    steps: [],
+    object: object.copy(),
+    pointees: object.copy(),
+    offset: 0,
+    type: type.copy(),
+    layout: option.copy(),
+  )
+}
+
+fn PlacePath.into_pulled_part(own self) -> Result[PlacePath, Refusal] {
+  let type = self.type.copy()
+  own self.into_variant_field(
+    types.well_known_variant_index(well_known.Variant.OptionSome),
+    types.well_known_field_index(well_known.Field.OptionSomeValue),
+    own type,
+    boxed_contents: None,
+  )
+}
+
+fn cursor_operand(cursor: mir.Place, type: types.Type, origin: core.Origin) -> mir.Operand {
+  mir.Operand.Borrow(place: cursor.copy(), operand_type: type.copy(), mode: language.Mode.Mut, origin)
+}
+
+fn find_box_offset(sum: layout.Layout, variant: UInt64) -> Option[UInt64] {
+  let Sum(payloads, ..) = sum.form else {
+    return None
+  }
+  if payloads.get(variant) is Some(Boxed(offset)) { Some(offset) } else { None }
+}
+
+fn trace_member(
+  frame: Frame,
+  container: PlacePath,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+) -> Result[PlacePath, Refusal] {
+  let type = frame.representations.find_member(container.type, variant, field)?
+  match variant {
+    None => container.copy().into_field(find_record_field(container.layout, field.index)?, own type)
+    Some(index) => {
+      let contents = frame.representations.find_box(container.type, index).copy()
+      container.copy().into_variant_field(index, field, own type, contents)
+    }
+  }
+}
+
+fn note_read(accesses: mut Accesses, frame: Frame, operand: mir.Operand) -> Result[Unit, Refusal] {
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => mut accesses.note_path(frame.trace(place)?)
+    Immediate(..) => {}
+  }
+  Ok(Unit)
+}
+
+fn note_message(accesses: mut Accesses, frame: Frame, operand: mir.Operand) -> Result[Unit, Refusal] {
+  note_read(mut accesses, frame, operand)?
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => mut accesses.note_reachable(frame.trace(place)?.list_pointees()?)
+    Immediate(..) => {}
+  }
+  mut accesses.written.insert(external_place.copy())
+  Ok(Unit)
+}
+
+fn find_defined(calls: Map[CallSite, CallTarget], site: CallSite) -> Result[CallPlan, Refusal] {
+  match calls.get(site) {
+    Some(Defined(plan)) => Ok(plan.copy())
+    Some(CompareScalars(_) | Crash) | None => Err(Refusal.UnknownCallee)
+  }
+}
+
+fn note_assignment(
+  accesses: mut Accesses,
+  frame: Frame,
+  target: mir.Place,
+  value: mir.Rvalue,
+) -> Result[Unit, Refusal] {
+  let path = frame.trace(target)?
+  mut accesses.note_target(path)
+  match value {
+    Operand(operand) => mut accesses.note_transfer(frame, path, operand)?
+    ToView(operand) => mut accesses.note_view(frame, path, operand)?
+    IsVariant(place, ..) => mut accesses.note_path(frame.trace(place)?)
+    Construct(variant, fields, ..) => {
+      if path.layout.size > 0 {
+        for field in fields {
+          mut accesses.note_transfer(frame, trace_member(frame, path, variant, field.field)?, field.value)?
+        }
+        if variant is Some(constructed) && find_box_offset(path.layout, constructed.index) is Some(offset) {
+          mut accesses.note_written(pointee_place(path.pointees, add_offset(path.offset, offset)?))
+          mut accesses.written.insert(external_place.copy())
+        }
+      }
+    }
+    Tuple(elements) => {
+      if path.layout.size > 0 {
+        for index, element in elements.enumerate() {
+          let member = trace_member(frame, path, variant: None, types.FieldIndex(index))?
+          mut accesses.note_transfer(frame, member, element)?
+        }
+      }
+    }
+    Array(elements) => {
+      if path.layout.size > 0 {
+        for index, element in elements.enumerate() {
+          let type = mir.extract_operand_type(element).copy()
+          let element_layout = frame.representations.find(type)?.layout.copy()
+          let element_path = path.copy().into_element(
+            Index.Constant(index),
+            own type,
+            own element_layout,
+            checks_bound: false,
+          )?
+          mut accesses.note_transfer(frame, element_path, element)?
+        }
+      }
+    }
+    Copy(operand) => {
+      let parameter = ParameterPlan(mode: language.Mode.Read, layout: path.layout.copy())
+      mut accesses.note_argument(frame, parameter, operand)?
+      mut accesses.written.insert(external_place.copy())
+      mut accesses.note_changed(path.list_pointees()?)
+    }
+    Operation(expression) => {
+      for index in 0..expression.count() {
+        note_read(mut accesses, frame, expression.element(index))?
+      }
+    }
+    Compare(left, right, ..) => {
+      note_read(mut accesses, frame, left)?
+      note_read(mut accesses, frame, right)?
+    }
+    Not(operand) => note_read(mut accesses, frame, operand)?
+    FunctionValue(..) => return Err(Refusal.Unhandled(Construct.FunctionValue))
+    Lambda(..) => return Err(Refusal.Unhandled(Construct.Lambda))
+  }
+  Ok(Unit)
+}
+
+fn note_returned(
+  accesses: mut Accesses,
+  frame: Frame,
+  produced: layout.Layout,
+  operand: mir.Operand,
+) -> Result[Unit, Refusal] {
+  note_read(mut accesses, frame, operand)?
+  if borrows_mutably(operand) || !(convention.pass_result(produced) is ByAddress) {
+    return Ok(Unit)
+  }
+  if operand is Use(place, ..) {
+    let path = frame.trace(place)?
+    let object = exact_place(ssa.RegionRoot.ResultMemory(0))
+    mut accesses.identify(list_pointees(path.layout, object, offset: 0)?, path.list_pointees()?)
+  }
+  Ok(Unit)
+}
+
+fn note_drop(accesses: mut Accesses, path: PlacePath) -> Result[Unit, Refusal] {
+  mut accesses.note_target(path)
+  mut accesses.note_changed(path.list_pointees()?)
+  mut accesses.written.insert(external_place.copy())
+  Ok(Unit)
+}
+
+fn bind_place(frame: mut Frame, accesses: mut Accesses, local: UInt64, source: mir.Place) -> Result[Unit, Refusal] {
+  let info = frame.locals.get(local).ok_or(Refusal.UnknownLocal(local))?
+  if info.kind is Source(storage: Proof, ..) {
+    return Ok(Unit)
+  }
+  if info.has_several_bindings {
+    return Err(Refusal.Unhandled(Construct.SeveralBindings))
+  }
+  let path = frame.trace(source)?
+  mut accesses.note_path(path)
+  mut frame.bindings.insert(local, own path)
+  Ok(Unit)
+}
+
+fn plan_frame(
+  representations: own Representations,
+  constants: own Map[identity.DefinitionId, StaticItem],
+  body: mir.GraphBody,
+  function: FunctionPlan,
+  calls: Map[CallSite, CallTarget],
+  sequences: SequenceTypes,
+) -> Result[FramePlan, Refusal] {
+  var slots: List[ssa.Slot] = []
+  let homes = assign_homes(representations, body, function, mut slots)?
+  var slices: Map[UInt64, ssa.SlotId] = [:]
+  for node, type in sequences.slices {
+    mut slices.insert(node, add_slot(mut slots, representations.find(type)?.layout))
+  }
+  var texts: Map[String, ssa.SlotId] = [:]
+  for text, type in sequences.texts {
+    mut texts.insert(text.copy(), add_slot(mut slots, representations.find(type)?.layout))
+  }
+  var frame = Frame(
+    own representations,
+    locals: body.locals.copy(),
+    homes: homes.homes.copy(),
+    bindings: [:],
+    own constants,
+    own slices,
+    own texts,
+  )
+  var accesses = Accesses.empty()
+  var scratch: Map[CallSite, Map[UInt64, ssa.SlotId]] = [:]
+  if convention.pass_result(function.result) is ByAddress {
+    mut accesses.places.insert(exact_place(ssa.RegionRoot.ResultMemory(0)))
+  }
+  for arrival in homes.arrivals {
+    mut accesses.note_path(frame.trace(mir.Place.local(arrival.local))?)
+  }
+  for block_index, block in body.blocks.enumerate() {
+    for step, statement in block.statements.enumerate() {
+      let site = CallSite(block: block_index, step)
+      match statement.kind {
+        Basic(Bind(local, source, ..)) => bind_place(mut frame, mut accesses, local, source)?
+        Basic(Assign(target, value, ..)) => note_assignment(mut accesses, frame, target, value)?
+        Basic(Call(destination, call)) => {
+          let operands = list_call_operands(call)
+          let target = match destination {
+            Some(place) => Some(frame.trace(place)?)
+            None => None
+          }
+          match calls.get(site) {
+            Some(Defined(plan)) => {
+              mut accesses.note_call(frame, plan, operands, call.result_sources, target)?
+              mut scratch.insert(site, assign_scratch(frame, plan, operands, mut slots, mut accesses)?)
+            }
+            Some(CompareScalars(_)) => {
+              for operand in operands {
+                note_read(mut accesses, frame, operand)?
+              }
+              if target is Some(path) {
+                mut accesses.note_target(path)
+              }
+            }
+            Some(Crash) => {
+              for operand in operands {
+                note_message(mut accesses, frame, operand)?
+              }
+            }
+            None => return Err(Refusal.UnknownCallee)
+          }
+        }
+        Basic(Assert(condition, ..)) => note_read(mut accesses, frame, condition)?
+        Basic(Echo(_)) => return Err(Refusal.Unhandled(Construct.Echo))
+        Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_)) | ProofWrite(..) => {}
+        ProvideStart(..) | ProvideEnd => return Err(Refusal.Unhandled(Construct.Provider))
+        Drop(place) => {
+          let path = frame.trace(place)?
+          note_drop(mut accesses, path)?
+          let plan = plan_drop(frame, path)?
+          let operands = [drop_operand(place, path.type, statement.origin)]
+          mut scratch.insert(site, assign_scratch(frame, plan, operands, mut slots, mut accesses)?)
+        }
+        DropVariantStorage(place, variant) => {
+          let path = frame.trace(place)?
+          mut accesses.note_path(path)
+          if find_box_offset(path.layout, variant.index) is Some(offset) {
+            mut accesses.note_written(pointee_place(path.pointees, add_offset(path.offset, offset)?))
+            mut accesses.written.insert(external_place.copy())
+          }
+        }
+      }
+    }
+    match block.terminator {
+      Branch(condition, ..) => note_read(mut accesses, frame, condition)?
+      Return(Some(operand)) => note_returned(mut accesses, frame, function.result, operand)?
+      For(head) => {
+        if head.loop.schedule is Concurrent(_) {
+          return Err(Refusal.Unhandled(Construct.ConcurrentLoop))
+        }
+        if head.resumption is Some(_) {
+          return Err(Refusal.Unhandled(Construct.Resumption))
+        }
+        match head.iteration {
+          Range(start, stop, ..) => {
+            note_read(mut accesses, frame, start)?
+            note_read(mut accesses, frame, stop)?
+            mut accesses.note_target(frame.trace(mir.Place.local(head.part))?)
+          }
+          Pull(cursor, ..) => {
+            let site = CallSite(block: block_index, step: block.statements.length())
+            let plan = find_defined(calls, site)?
+            let slot = add_slot(mut slots, plan.result)
+            let part_type = frame.locals.get(head.part).ok_or(Refusal.UnknownLocal(head.part))?.local_type.copy()
+            let option = pulled_option_path(slot, plan.result, part_type)
+            let operand = cursor_operand(cursor, frame.trace(cursor)?.type, block.terminator_origin)
+            mut accesses.note_call(frame, plan, [own operand], [core.ResultSource.Contents(0)], Some(option.copy()))?
+            mut frame.bindings.insert(head.part, own option.into_pulled_part()?)
+            mut scratch.insert(site, [0: slot])
+          }
+        }
+      }
+      Fork(..) | BranchEnd(_) | Cancel(..) => return Err(Refusal.Unhandled(Construct.TaskGroup))
+      Return(None) | Goto(_) | While(..) | IterationEnd(_) | Unreachable | Todo => {}
+    }
+  }
+  let partition = regions.partition(accesses.list_places(), accesses.ambiguities)
+  let written = list_written_regions(partition, accesses.written)
+  Ok(
+    FramePlan(
+      own frame,
+      own slots,
+      own scratch,
+      arrivals: homes.arrivals.copy(),
+      scalars: homes.scalars.copy(),
+      own partition,
+      own written,
+    ),
+  )
+}
+
+let empty_layout: layout.Layout = layout.Layout(size: 0, alignment: 1, form: layout.Form.Empty, spare: None)
+
+fn drop_operand(place: mir.Place, type: types.Type, origin: core.Origin) -> mir.Operand {
+  mir.Operand.Use(
+    place: place.copy(),
+    operand_type: type.copy(),
+    origin,
+    consumption: mir.Consumption.MayMove,
+  )
+}
+
+fn plan_drop(frame: Frame, path: PlacePath) -> Result[CallPlan, Refusal] {
+  match frame.representations.find(path.type)?.ownership {
+    Owned(drop, ..) => Ok(
+      CallPlan(
+        callee: drop,
+        parameters: [ParameterPlan(mode: language.Mode.Own, layout: path.layout.copy())],
+        result: empty_layout.copy(),
+        returns: true,
+        is_effectful: true,
+      ),
+    )
+    Trivial => Err(Refusal.MismatchedShape)
+  }
+}

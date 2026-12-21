@@ -1,0 +1,251 @@
+use backend.convention
+use backend.layout
+use backend.regions
+use backend.ssa
+use core
+use core.types
+use mir.mir
+
+type Accesses(
+  places: Set[ssa.Place],
+  effects: Set[ssa.Place],
+  written: Set[ssa.Place],
+  ambiguities: List[regions.Ambiguity],
+)
+
+fn Accesses.empty() -> Accesses {
+  Accesses(places: [external_place.copy(), static_place.copy()], effects: [], written: [], ambiguities: [])
+}
+
+fn Accesses.note_index(mut self, index: Index) {
+  if index is Stored(path) {
+    mut self.note_path(path)
+  }
+}
+
+fn Accesses.note_slice(mut self, viewed: List[ssa.Place], slot: ssa.SlotId, fields: BufferHeader) {
+  let header = exact_place(ssa.RegionRoot.SlotMemory(slot))
+  let elements = reachable_from(elements_place(header, fields.buffer))
+  mut self.note_written(header)
+  mut self.effects.insert(elements.copy())
+  for place in viewed {
+    mut self.effects.insert(place.copy())
+    mut self.ambiguities.push(regions.Ambiguity(first: elements.copy(), second: place.copy()))
+  }
+}
+
+fn Accesses.note_path(mut self, path: PlacePath) {
+  if path.base is Text(slot, ..) {
+    mut self.note_written(exact_place(ssa.RegionRoot.SlotMemory(slot)))
+  }
+  for step in path.steps {
+    match step {
+      FollowRegister(..) | Validate(_) => {}
+      FollowPointer(object, ..) => mut self.places.insert(object.copy())
+      IndexArray(index, ..) => mut self.note_index(index)
+      IndexBuffer(object, index, ..) => {
+        mut self.places.insert(object.copy())
+        mut self.note_index(index)
+      }
+      Slice(source, viewed, start, stop, slot, fields, ..) => {
+        if source is Buffer(object, ..) {
+          mut self.places.insert(object.copy())
+        }
+        mut self.note_index(start)
+        if stop is Some(bound) {
+          mut self.note_index(bound)
+        }
+        mut self.note_slice(viewed, slot, fields)
+      }
+    }
+  }
+  if path.register() is None {
+    mut self.places.insert(path.object.copy())
+  }
+}
+
+fn Accesses.note_changed(mut self, places: List[ssa.Place]) {
+  for place in places {
+    mut self.effects.insert(place.copy())
+    mut self.written.insert(place.copy())
+  }
+}
+
+fn Accesses.note_written(mut self, object: ssa.Place) {
+  mut self.places.insert(object.copy())
+  mut self.written.insert(object.copy())
+}
+
+fn Accesses.note_target(mut self, path: PlacePath) {
+  mut self.note_path(path)
+  if path.register() is None {
+    mut self.written.insert(path.object.copy())
+  }
+}
+
+fn Accesses.note_reachable(mut self, places: List[ssa.Place]) {
+  for place in places {
+    mut self.effects.insert(place.copy())
+  }
+}
+
+fn Accesses.identify(mut self, first: List[ssa.Place], second: List[ssa.Place]) {
+  mut self.note_reachable(first)
+  mut self.note_reachable(second)
+  if first.length() == second.length() {
+    for index, place in first.enumerate() {
+      if second.get(index) is Some(other) {
+        mut self.ambiguities.push(regions.Ambiguity(first: place.copy(), second: other.copy()))
+      }
+    }
+    return
+  }
+  for place in first {
+    for other in second {
+      mut self.ambiguities.push(regions.Ambiguity(first: place.copy(), second: other.copy()))
+    }
+  }
+}
+
+fn Accesses.note_borrow(mut self, target: PlacePath, source: PlacePath) -> Result[Unit, Refusal] {
+  mut self.places.insert(source.object.copy())
+  for place in target.list_pointees()? {
+    mut self.effects.insert(place.copy())
+    mut self.ambiguities.push(regions.Ambiguity(first: place.copy(), second: source.object.copy()))
+    for beneath in source.list_pointees()? {
+      mut self.effects.insert(beneath.copy())
+      mut self.ambiguities.push(regions.Ambiguity(first: place.copy(), second: beneath.copy()))
+    }
+  }
+  Ok(Unit)
+}
+
+fn Accesses.note_transfer(mut self, frame: Frame, target: PlacePath, operand: mir.Operand) -> Result[Unit, Refusal] {
+  mut self.note_target(target)
+  let place = match operand {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => return Ok(Unit)
+  }
+  let path = frame.trace(place)?
+  mut self.note_path(path)
+  if borrows_mutably(operand) {
+    return mut self.note_borrow(target, path)
+  }
+  mut self.identify(target.list_pointees()?, path.list_pointees()?)
+  Ok(Unit)
+}
+
+fn Accesses.note_view(mut self, frame: Frame, target: PlacePath, operand: mir.Operand) -> Result[Unit, Refusal] {
+  let place = match operand {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => return Ok(Unit)
+  }
+  let path = frame.trace(place)?
+  match classify_view(target.layout, path.layout)? {
+    ByValue => mut self.note_transfer(frame, target, operand)
+    ByAddress => {
+      mut self.note_target(target)
+      mut self.note_path(path)
+      mut self.note_borrow(target, path)
+    }
+  }
+}
+
+fn Accesses.note_passed(mut self, parameter: ParameterPlan, path: PlacePath) -> Result[Unit, Refusal] {
+  if parameter.mode is Read {
+    mut self.note_path(path)
+    mut self.note_reachable(path.list_pointees()?)
+  } else {
+    mut self.note_target(path)
+    mut self.note_changed(path.list_pointees()?)
+  }
+  Ok(Unit)
+}
+
+fn Accesses.note_argument(
+  mut self,
+  frame: Frame,
+  parameter: ParameterPlan,
+  operand: mir.Operand,
+) -> Result[Unit, Refusal] {
+  let place = match operand {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => return Ok(Unit)
+  }
+  let path = frame.trace(place)?
+  mut self.note_passed(parameter, path)?
+  if path.layout != parameter.layout && path.layout.form is Scalar(Pointer) {
+    let type = path.type.copy()
+    let referent = path.copy().into_pointee(own type, parameter.layout.copy())
+    mut self.note_passed(parameter, referent)?
+  }
+  Ok(Unit)
+}
+
+fn Accesses.note_call(
+  mut self,
+  frame: Frame,
+  plan: CallPlan,
+  operands: List[mir.Operand],
+  sources: List[core.ResultSource],
+  destination: Option[PlacePath],
+) -> Result[Unit, Refusal] {
+  for index, parameter in plan.parameters.enumerate() {
+    let operand = operands.get(index).ok_or(Refusal.MismatchedOperands)?
+    mut self.note_argument(frame, parameter, operand)?
+  }
+  if plan.is_effectful {
+    mut self.written.insert(external_place.copy())
+  }
+  let Some(target) = destination else {
+    return Ok(Unit)
+  }
+  mut self.note_target(target)
+  mut self.note_changed(target.list_pointees()?)
+  for source in sources {
+    let position = match source {
+      Storage(position) | Contents(position) => position
+      Projection(part) => part.position
+      Environment => return Err(Refusal.Unhandled(Construct.IndirectCall))
+    }
+    let parameter = plan.parameters.get(position).ok_or(Refusal.MismatchedOperands)?
+    let operand = operands.get(position).ok_or(Refusal.MismatchedOperands)?
+    if !(parameter.mode is Mut) && !holds_mutable_borrow(frame, operand) {
+      continue
+    }
+    if operand is Use(place, ..) | Borrow(place, ..) {
+      mut self.note_borrow(target, frame.trace(place)?)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn holds_mutable_borrow(frame: Frame, operand: mir.Operand) -> Bool {
+  match frame.representations.find(mir.extract_operand_type(operand)) {
+    Ok(representation) => representation.holds_mutable_borrow
+    Err(_) => true
+  }
+}
+
+fn is_beneath(place: ssa.Place, ancestor: ssa.Place) -> Bool {
+  place.root == ancestor.root && place.path.starts_with(ancestor.path)
+}
+
+fn Accesses.list_places(self) -> List[ssa.Place] {
+  var places: List[ssa.Place] = []
+  for place in self.places {
+    mut places.push(place.copy())
+  }
+  var effects: List[ssa.Place] = []
+  for place in self.effects {
+    mut effects.push(place.copy())
+  }
+  mut effects.sort_by_key(fn(place) { place.path.length() })
+  mut effects.reverse()
+  for place in effects {
+    if !places.any(fn(listed) { is_beneath(listed, ancestor: place) }) {
+      mut places.push(place.copy())
+    }
+  }
+  places
+}

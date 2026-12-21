@@ -1,0 +1,223 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+
+type LocalValues(registers: Map[UInt64, ssa.ValueId], addresses: Map[UInt64, ssa.ValueId])
+
+fn LocalValues.register(self, local: UInt64) -> Result[ssa.ValueId, Refusal] {
+  self.registers.get(local).copy().ok_or(Refusal.UnassignedLocal(local))
+}
+
+fn LocalValues.address(self, local: UInt64) -> Result[ssa.ValueId, Refusal] {
+  self.addresses.get(local).copy().ok_or(Refusal.UnassignedLocal(local))
+}
+
+fn check_index(
+  cursor: mut Cursor,
+  checks: Checks,
+  external: External,
+  index: ssa.ValueId,
+  length: ssa.ValueId,
+) {
+  if checks is Reported(..) {
+    let is_outside = mut cursor.compare_integers(
+      meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned),
+      scalar.Width.Bits64,
+      left: length,
+      right: index,
+    )
+    reject_when(mut cursor, checks, external, violation: is_outside, Failure.IndexOutOfBounds)
+  }
+}
+
+fn emit_index(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  index: Index,
+) -> Result[ssa.ValueId, Refusal]
+  decreases index
+{
+  match index {
+    Constant(value) => Ok(mut cursor.word_constant(value))
+    Stored(path) => {
+      if !(path.layout.form is Scalar(Integer(Bits64))) {
+        return Err(Refusal.MismatchedOperands)
+      }
+      read_scalar(mut cursor, mut memory, values, checks, path, word)
+    }
+  }
+}
+
+fn write_header(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  slot: ssa.SlotId,
+  fields: BufferHeader,
+  buffer: ssa.ValueId,
+  length: ssa.ValueId,
+) -> Result[ssa.ValueId, Refusal] {
+  let address = mut cursor.compute(ssa.Operation.SlotAddress(slot))
+  let object = exact_place(ssa.RegionRoot.SlotMemory(slot))
+  let buffer_field = mut cursor.offset_address(address, fields.buffer)
+  let length_field = mut cursor.offset_address(address, fields.length)
+  let capacity_field = mut cursor.offset_address(address, fields.capacity)
+  mut memory.store(mut cursor, buffer_field, object, value: buffer)?
+  mut memory.store(mut cursor, length_field, object, value: length)?
+  mut memory.store(mut cursor, capacity_field, object, value: length)?
+  Ok(address)
+}
+
+fn check_range(
+  cursor: mut Cursor,
+  checks: Checks,
+  external: External,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+  length: ssa.ValueId,
+) {
+  if checks is Reported(..) {
+    let less = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+    let is_past_end = mut cursor.compare_integers(less, scalar.Width.Bits64, left: length, right: stop)
+    reject_when(mut cursor, checks, external, violation: is_past_end, Failure.RangeOutOfBounds)
+    let is_reversed = mut cursor.compare_integers(less, scalar.Width.Bits64, left: stop, right: start)
+    reject_when(mut cursor, checks, external, violation: is_reversed, Failure.RangeOutOfBounds)
+  }
+}
+
+type SliceOrigin(buffer: ssa.ValueId, length: ssa.ValueId)
+
+fn load_slice_origin(
+  cursor: mut Cursor,
+  memory: Memory,
+  source: SliceSource,
+  address: Option[ssa.ValueId],
+) -> Result[SliceOrigin, Refusal] {
+  match source {
+    Buffer(header, object, fields) => {
+      let start = mut cursor.offset_address(address.ok_or(Refusal.MismatchedShape)?, header)
+      let length_field = mut cursor.offset_address(start, fields.length)
+      let buffer_field = mut cursor.offset_address(start, fields.buffer)
+      let length = memory.load(mut cursor, word, length_field, object)?
+      Ok(SliceOrigin(buffer: memory.load(mut cursor, pointer, buffer_field, object)?, length))
+    }
+    Inline(offset, count) => {
+      let length = mut cursor.word_constant(count)
+      let buffer = mut cursor.offset_address(address.ok_or(Refusal.MismatchedShape)?, offset)
+      Ok(SliceOrigin(buffer, length))
+    }
+  }
+}
+
+fn address_interior(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  path: PlacePath,
+) -> Result[ssa.ValueId, Refusal]
+  decreases path
+{
+  var address: Option[ssa.ValueId] = match path.base {
+    Register(_) => None
+    Object(local) | Binding(local) => Some(values.address(local)?)
+    StaticItem(item) => Some(mut cursor.symbol_address(item))
+    Slot(slot) => Some(mut cursor.compute(ssa.Operation.SlotAddress(slot)))
+    Text(text, slot, fields) => {
+      let buffer = mut cursor.text_address(text)
+      let length = mut cursor.word_constant(text.length())
+      Some(write_header(mut cursor, mut memory, slot, fields, buffer, length)?)
+    }
+  }
+  for step in path.steps {
+    let next = match step {
+      FollowRegister(local, bytes) => mut cursor.dereferenceable(values.register(local)?, bytes)
+      Validate(bytes) => mut cursor.dereferenceable(address.ok_or(Refusal.MismatchedShape)?, bytes)
+      FollowPointer(offset, object, bytes) => {
+        let base = address.ok_or(Refusal.MismatchedShape)?
+        let field = mut cursor.offset_address(base, offset)
+        let referent = memory.load(mut cursor, pointer, field, object)?
+        mut cursor.dereferenceable(referent, bytes)
+      }
+      IndexArray(offset, index, stride, count, checks_bound) => {
+        let base = address.ok_or(Refusal.MismatchedShape)?
+        let position = emit_index(mut cursor, mut memory, values, checks, index)?
+        if checks_bound {
+          let length = mut cursor.word_constant(count)
+          check_index(mut cursor, checks, memory.external()?, position, length)
+        }
+        let array = mut cursor.offset_address(base, offset)
+        let element = mut cursor.element_address(array, position, stride)
+        mut cursor.dereferenceable(element, stride)
+      }
+      IndexBuffer(header, object, index, stride, fields, checks_bound) => {
+        let base = address.ok_or(Refusal.MismatchedShape)?
+        let position = emit_index(mut cursor, mut memory, values, checks, index)?
+        let start = mut cursor.offset_address(base, header)
+        if checks_bound && checks is Reported(..) {
+          let length_field = mut cursor.offset_address(start, fields.length)
+          let length = memory.load(mut cursor, word, length_field, object)?
+          check_index(mut cursor, checks, memory.external()?, position, length)
+        }
+        let buffer_field = mut cursor.offset_address(start, fields.buffer)
+        let buffer = memory.load(mut cursor, pointer, buffer_field, object)?
+        let element = mut cursor.element_address(buffer, position, stride)
+        mut cursor.dereferenceable(element, stride)
+      }
+      Slice(source, start, stop, stride, slot, fields, ..) => {
+        let origin = load_slice_origin(mut cursor, memory, source, address)?
+        let first = emit_index(mut cursor, mut memory, values, checks, start)?
+        let last = match stop {
+          Some(bound) => emit_index(mut cursor, mut memory, values, checks, bound)?
+          None => origin.length
+        }
+        check_range(mut cursor, checks, memory.external()?, start: first, stop: last, origin.length)
+        let count = mut cursor.integer_binary(
+          meaning.IntegerBinary.Subtract,
+          scalar.Width.Bits64,
+          left: last,
+          right: first,
+        )
+        let buffer = mut cursor.element_address(origin.buffer, first, stride)
+        write_header(mut cursor, mut memory, slot, fields, buffer, length: count)?
+      }
+    }
+    address = Some(next)
+  }
+  address.ok_or(Refusal.MismatchedShape)
+}
+
+fn address_place(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  path: PlacePath,
+) -> Result[ssa.ValueId, Refusal]
+  decreases path
+{
+  let interior = address_interior(mut cursor, mut memory, values, checks, path)?
+  Ok(mut cursor.offset_address(interior, path.offset))
+}
+
+fn PlacePath.register(self) -> Option[UInt64] {
+  if self.base is Register(local) && self.steps.is_empty() { Some(local) } else { None }
+}
+
+fn read_scalar(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  path: PlacePath,
+  type: scalar.Scalar,
+) -> Result[ssa.ValueId, Refusal]
+  decreases path
+{
+  if path.register() is Some(local) {
+    return values.register(local)
+  }
+  let address = address_place(mut cursor, mut memory, values, checks, path)?
+  memory.load(mut cursor, type, address, path.object)
+}

@@ -1,0 +1,252 @@
+use backend.convention
+use backend.layout
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use mir.mir
+use support.language
+
+type ParameterPlan(mode: language.Mode, layout: layout.Layout)
+
+type CallPlan(
+  callee: symbol.Symbol,
+  parameters: List[ParameterPlan],
+  result: layout.Layout,
+  returns: Bool,
+  is_effectful: Bool,
+)
+
+type CallTarget =
+  | Defined(plan: CallPlan)
+  | CompareScalars(kind: Kind)
+  | Crash
+
+fn ParameterPlan.passing(self) -> convention.Passing {
+  convention.pass_parameter(self.layout, match self.mode {
+    Read => convention.Access.Read
+    Mut => convention.Access.Change
+    Own => convention.Access.Consume
+  })
+}
+
+type PassedArgument(values: List[ssa.ValueId], reads: List[ssa.Place], writes: List[ssa.Place])
+
+type LocatedArgument(source: Source, pointees: List[ssa.Place])
+
+fn PlacePath.is_whole_temporary(self, frame: Frame) -> Bool {
+  match self.base {
+    Register(local) | Object(local) =>
+      self.steps.is_empty() && self.offset == 0 && frame.locals.get(local) is Some(info) && info.kind is Temporary
+    Binding(_) | StaticItem(_) | Slot(_) | Text(..) => false
+  }
+}
+
+fn locate_argument(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operand: mir.Operand,
+  expected: layout.Layout,
+) -> Result[LocatedArgument, Refusal] {
+  let place: view mir.Place = match operand {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => {
+      let source = evaluate_operand(mut cursor, mut memory, values, checks, frame, operand)?
+      return Ok(LocatedArgument(own source, pointees: []))
+    }
+  }
+  let path = frame.trace(place)?
+  if path.layout == expected {
+    let source = match path.register() {
+      Some(_) => read_path(mut cursor, mut memory, values, checks, path)?
+      None => if path.layout.size == 0 {
+        Source.Nothing
+      } else {
+        let address = address_place(mut cursor, mut memory, values, checks, path)?
+        Source.Stored(address, object: path.object.copy(), layout: path.layout.copy())
+      }
+    }
+    return Ok(LocatedArgument(own source, pointees: path.list_pointees()?))
+  }
+  if !(path.layout.form is Scalar(Pointer)) {
+    return Err(Refusal.Unhandled(Construct.WrapperConversion))
+  }
+  let type = path.type.copy()
+  let referent = path.copy().into_pointee(own type, expected.copy())
+  let address = address_place(mut cursor, mut memory, values, checks, referent)?
+  Ok(
+    LocatedArgument(
+      source: Source.Stored(address, object: referent.object.copy(), layout: expected.copy()),
+      pointees: referent.list_pointees()?,
+    ),
+  )
+}
+
+fn split_parts(
+  cursor: mut Cursor,
+  memory: Memory,
+  source: Source,
+  parts: List[convention.Part],
+) -> Result[List[ssa.ValueId], Refusal] {
+  match source {
+    Nothing => Err(Refusal.MismatchedShape)
+    Value(value, scalar) => {
+      if parts.length() != 1 || parts[0].scalar != scalar {
+        return Err(Refusal.MismatchedShape)
+      }
+      Ok([value])
+    }
+    Stored(address, object, ..) => {
+      var loaded: List[ssa.ValueId] = []
+      for part in parts {
+        let field = mut cursor.offset_address(address, part.offset)
+        mut loaded.push(memory.load(mut cursor, part.scalar, field, object)?)
+      }
+      Ok(own loaded)
+    }
+  }
+}
+
+fn pass_argument(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  parameter: ParameterPlan,
+  operand: mir.Operand,
+  scratch: Option[ssa.SlotId],
+) -> Result[PassedArgument, Refusal] {
+  let passing = parameter.passing()
+  if passing is Erased {
+    return Ok(PassedArgument(values: [], reads: [], writes: []))
+  }
+  let located = locate_argument(mut cursor, mut memory, values, checks, frame, operand, parameter.layout)?
+  var effects = located.pointees.copy()
+  let passed: List[ssa.ValueId] = match passing {
+    Erased => []
+    InRegisters(parts) => split_parts(mut cursor, memory, located.source, parts)?
+    ByAddress => {
+      let Stored(address, object, ..) = located.source else {
+        return Err(Refusal.MismatchedShape)
+      }
+      if scratch is Some(slot) {
+        let copied = mut cursor.compute(ssa.Operation.SlotAddress(slot))
+        let copied_object = exact_place(ssa.RegionRoot.SlotMemory(slot))
+        store_source(mut cursor, mut memory, copied, copied_object, located.source)?
+        mut effects.push(own copied_object)
+        [copied]
+      } else {
+        mut effects.push(object.copy())
+        [address]
+      }
+    }
+  }
+  Ok(match parameter.mode {
+    Read => PassedArgument(values: own passed, reads: own effects, writes: [])
+    Mut | Own => PassedArgument(values: own passed, reads: [], writes: own effects)
+  })
+}
+
+fn emit_call(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  callee: own ssa.Callee,
+  arguments: own List[PassedArgument],
+  produced: layout.Layout,
+  destination: Option[PlacePath],
+  is_effectful: Bool,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  var passed: List[ssa.ValueId] = []
+  var reads: List[ssa.Place] = []
+  var writes: List[ssa.Place] = if is_effectful { [external_place.copy()] } else { [] }
+  let result_passing = convention.pass_result(produced)
+  if destination is Some(path) && path.layout.size > 0 {
+    if path.layout != produced {
+      return Err(Refusal.Unhandled(Construct.WrapperConversion))
+    }
+    mut writes.append(path.list_pointees()?)
+  }
+  if result_passing is ByAddress {
+    let Some(path) = destination else {
+      return Err(Refusal.MismatchedShape)
+    }
+    mut passed.push(address_place(mut cursor, mut memory, values, checks, path)?)
+    mut writes.push(path.object.copy())
+  }
+  for argument in own arguments {
+    mut passed.append(own argument.values)
+    mut reads.append(own argument.reads)
+    mut writes.append(own argument.writes)
+  }
+  var results: List[ssa.ValueId] = []
+  if result_passing is InRegisters(parts) {
+    for part in parts {
+      mut results.push(mut cursor.output(part.scalar))
+    }
+  }
+  let effects = mut memory.apply_effects(mut cursor, reads, writes)?
+  mut cursor.add_step(
+    ssa.Step.Call(own callee, arguments: own passed, results: results.copy(), own effects),
+    origin: Some(origin),
+  )
+  if result_passing is InRegisters(parts) && destination is Some(path) {
+    if path.register() is Some(local) {
+      if results.length() != 1 {
+        return Err(Refusal.MismatchedShape)
+      }
+      mut values.registers.insert(local, results[0])
+      return Ok(Unit)
+    }
+    let address = address_place(mut cursor, mut memory, values, checks, path)?
+    for index, part in parts.enumerate() {
+      let value = results.get(index).ok_or(Refusal.MismatchedShape)?
+      let field = mut cursor.offset_address(address, part.offset)
+      mut memory.store(mut cursor, field, path.object, value)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn call_function(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  plan: CallPlan,
+  operands: List[mir.Operand],
+  scratch: Map[UInt64, ssa.SlotId],
+  destination: Option[PlacePath],
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  if operands.length() != plan.parameters.length() {
+    return Err(Refusal.MismatchedOperands)
+  }
+  var arguments: List[PassedArgument] = []
+  for index, parameter in plan.parameters.enumerate() {
+    let slot = scratch.get(index).copy()
+    let operand = operands.get(index).ok_or(Refusal.MismatchedOperands)?
+    mut arguments.push(
+      pass_argument(mut cursor, mut memory, values, checks, frame, parameter, operand, slot)?,
+    )
+  }
+  let callee = ssa.Callee.Direct(plan.callee)
+  emit_call(
+    mut cursor,
+    mut memory,
+    mut values,
+    checks,
+    own callee,
+    own arguments,
+    plan.result,
+    destination,
+    plan.is_effectful,
+    origin,
+  )
+}

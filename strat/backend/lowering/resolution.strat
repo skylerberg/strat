@@ -1,0 +1,295 @@
+use backend.instances
+use backend.layout
+use backend.structural
+use core
+use core.identity
+use core.program
+use core.types
+use mir.mir
+use standard_library.intrinsic
+use support.language
+use type_properties
+
+type Resolution(
+  representations: Representations,
+  constants: Map[identity.DefinitionId, StaticItem],
+  calls: Map[CallSite, CallTarget],
+  sequences: SequenceTypes,
+  references: Set[instances.Instance],
+  dependencies: Set[identity.DefinitionId],
+)
+
+fn Resolution.empty() -> Resolution {
+  Resolution(
+    representations: Representations.empty(),
+    constants: [:],
+    calls: [:],
+    sequences: SequenceTypes.empty(),
+    references: [],
+    dependencies: [],
+  )
+}
+
+fn instance_holds_mutable(type: instances.Type) -> Bool {
+  match type {
+    Mutable(_) | Function(_) => true
+    Declared(arguments: elements, ..) | Tuple(elements) => elements.any(instance_holds_mutable)
+    Array(element, ..) | Buffer(element) | Shared(element) | View(viewed: element) => instance_holds_mutable(element)
+    Primitive(_) | Never => false
+  }
+}
+
+fn core_holds_mutable(type: types.Type) -> Bool {
+  match type {
+    Mut(_) | Function(_) => true
+    Declared(arguments: elements, ..) | VariantUnion(arguments: elements, ..) | AnonymousTuple(elements) =>
+      elements.any(core_holds_mutable)
+    Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) => core_holds_mutable(element)
+    Primitive(_) | GenericParameter(_) | Never | Integer | Hole => false
+  }
+}
+
+fn list_instance_definitions(type: instances.Type) -> List[identity.DefinitionId] {
+  match type {
+    Declared(definition, arguments) => {
+      var definitions = [definition]
+      for argument in arguments {
+        mut definitions.append(list_instance_definitions(argument))
+      }
+      definitions
+    }
+    Tuple(elements) => {
+      var definitions: List[identity.DefinitionId] = []
+      for element in elements {
+        mut definitions.append(list_instance_definitions(element))
+      }
+      definitions
+    }
+    Array(element, ..) | Buffer(element) | Shared(element) | View(viewed: element) | Mutable(target: element) =>
+      list_instance_definitions(element)
+    Function(signature) => {
+      var definitions = signature.capabilities.copy()
+      mut definitions.append(list_instance_definitions(signature.result))
+      for parameter in signature.parameters {
+        mut definitions.append(list_instance_definitions(parameter.type))
+      }
+      definitions
+    }
+    Primitive(_) | Never => []
+  }
+}
+
+type Shapes(definitions: Set[identity.DefinitionId], hold_mutable: Bool)
+
+fn close_over_fields(
+  definitions: program.Program.Typed,
+  roots: own List[identity.DefinitionId],
+) -> Result[Shapes, Refusal] {
+  var visited: Set[identity.DefinitionId] = []
+  var pending = own roots
+  var hold_mutable = false
+  for _ in 0..definitions.definitions.length() {
+    var next: List[identity.DefinitionId] = []
+    for definition in pending {
+      if visited.contains(definition) {
+        continue
+      }
+      mut visited.insert(definition)
+      if definitions.find_type_interface(definition) is Some(interface) {
+        for field_type in types.list_field_types(interface.shape, runtime_only: false) {
+          hold_mutable = hold_mutable || core_holds_mutable(field_type)
+          mut next.append(type_properties.list_named_definitions(field_type))
+        }
+      }
+    }
+    pending = own next
+    if pending.is_empty() {
+      break
+    }
+  }
+  if !pending.all(fn(definition) { visited.contains(definition) }) {
+    return Err(Refusal.UnknownType)
+  }
+  Ok(Shapes(definitions: own visited, hold_mutable))
+}
+
+fn Resolution.consult_type(
+  mut self,
+  definitions: program.Program.Typed,
+  type: instances.Type,
+) -> Result[Bool, Refusal] {
+  let shapes = close_over_fields(definitions, list_instance_definitions(type))?
+  for definition in shapes.definitions {
+    mut self.dependencies.insert(definition)
+  }
+  Ok(shapes.hold_mutable || instance_holds_mutable(type))
+}
+
+fn instantiate(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  type: types.Type,
+) -> Result[instances.Type, Refusal] {
+  match instances.instantiate(definitions, type_facts, substitution, type) {
+    Ok(instance) => Ok(own instance)
+    Err(reason) => Err(Refusal.Uninstantiable(type: type.copy(), own reason))
+  }
+}
+
+fn lay_out(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  type: instances.Type,
+) -> Result[layout.Layout, Refusal] {
+  match mut layouts.find(definitions, type_facts, type) {
+    Ok(found) => Ok(own found)
+    Err(reason) => Err(Refusal.UnlayoutableType(type: type.copy(), own reason))
+  }
+}
+
+fn describe_type_ownership(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  type: instances.Type,
+) -> Result[Ownership, Refusal] {
+  let enclosing = instances.Type.Tuple([type.copy()])
+  let subject = match instances.describe_subject(
+    definitions,
+    type_facts,
+    mut layouts,
+    structural.Operation.Drop,
+    enclosing,
+  ) {
+    Ok(described) => own described
+    Err(reason) => return Err(Refusal.UnlayoutableType(type: type.copy(), own reason))
+  }
+  if subject is Components(Record(components)) && components.any(fn(component) { component is Calls(_) }) {
+    return Ok(
+      Ownership.Owned(
+        copy: instances.symbol_of(
+          instances.Instance.Structural(operation: structural.Operation.Copy, subject: type.copy()),
+        ),
+        drop: instances.symbol_of(
+          instances.Instance.Structural(operation: structural.Operation.Drop, subject: type.copy()),
+        ),
+      ),
+    )
+  }
+  Ok(Ownership.Trivial)
+}
+
+fn Resolution.represent(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  layouts: mut instances.Layouts,
+  type: types.Type,
+) -> Result[Representation, Refusal] {
+  if self.representations.values.get(type) is Some(known) {
+    return Ok(known.copy())
+  }
+  let instance = instantiate(definitions, type_facts, substitution, type)?
+  let holds_mutable_borrow = mut self.consult_type(definitions, instance)?
+  for definition in type_properties.list_named_definitions(type) {
+    mut self.dependencies.insert(definition)
+  }
+  let value = lay_out(definitions, type_facts, mut layouts, instance)?
+  let ownership = describe_type_ownership(definitions, type_facts, mut layouts, instance)?
+  let representation = Representation(type: own instance, layout: own value, own ownership, holds_mutable_borrow)
+  mut self.representations.values.insert(type.copy(), representation.copy())
+  Ok(own representation)
+}
+
+type DeclaredFields(fields: List[types.Field], is_boxed: Bool)
+
+fn find_fields(
+  definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+  variant: Option[types.VariantIndex],
+) -> Result[DeclaredFields, Refusal] {
+  let interface = definitions.find_type_interface(definition).ok_or(Refusal.UnknownType)?
+  match interface.shape, variant {
+    Record(fields, ..), None => Ok(DeclaredFields(fields: fields.copy(), is_boxed: false))
+    Sum(variants), Some(index) => {
+      let declared = variants.get(index.index).ok_or(Refusal.UnknownType)?
+      Ok(
+        DeclaredFields(
+          fields: match declared.fields {
+            Some(fields) => fields.copy()
+            None => []
+          },
+          is_boxed: declared.is_indirect,
+        ),
+      )
+    }
+    _, _ => Err(Refusal.UnknownType)
+  }
+}
+
+fn bind_type_arguments(
+  definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+  arguments: List[types.Type],
+) -> Result[types.Substitution, Refusal] {
+  let interface = definitions.find_type_interface(definition).ok_or(Refusal.UnknownType)?
+  if interface.type_generics.length() != arguments.length() {
+    return Err(Refusal.UnknownType)
+  }
+  var substitution = types.Substitution.default()
+  for index, generic in interface.type_generics.enumerate() {
+    let argument = arguments.get(index).copy().ok_or(Refusal.UnknownType)?
+    substitution = types.bind_argument(generic.generic, types.Argument.Type(own argument), own substitution)
+  }
+  Ok(own substitution)
+}
+
+fn Resolution.resolve_member(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  layouts: mut instances.Layouts,
+  container: types.Type,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+) -> Result[types.Type, Refusal] {
+  if container is AnonymousTuple(elements) {
+    let element = elements.get(field.index).copy().ok_or(Refusal.UnknownType)?
+    let _ = mut self.represent(definitions, type_facts, substitution, mut layouts, element)?
+    return Ok(own element)
+  }
+  if self.representations.find_member(container, variant, field) is Ok(known) {
+    return Ok(own known)
+  }
+  let (definition, arguments) = match container {
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => (definition, arguments.copy())
+    _ => return Err(Refusal.UnknownType)
+  }
+  mut self.dependencies.insert(definition)
+  let declared = find_fields(definitions, definition, variant)?
+  let bound = bind_type_arguments(definitions, definition, arguments)?
+  let member = declared.fields.get(field.index).ok_or(Refusal.UnknownType)?
+  let type = types.substitute(bound, member.type)
+  if !member.is_proof {
+    let _ = mut self.represent(definitions, type_facts, substitution, mut layouts, type)?
+  }
+  if declared.is_boxed && variant is Some(index) {
+    var contents: List[instances.Type] = []
+    for held in declared.fields {
+      let held_type = types.substitute(bound, held.type)
+      mut contents.push(if held.is_proof {
+        instances.Type.Tuple([])
+      } else {
+        instantiate(definitions, type_facts, substitution, held_type)?
+      })
+    }
+    let box = lay_out(definitions, type_facts, mut layouts, instances.Type.Tuple(own contents))?
+    mut self.representations.boxes.insert(BoxedVariant(container: container.copy(), variant: index), own box)
+  }
+  mut self.representations.members.insert(Member(container: container.copy(), variant, field), type.copy())
+  Ok(own type)
+}
