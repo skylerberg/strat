@@ -1,0 +1,191 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+
+let longest_comparison_chain: UInt64 = 3
+let sparsest_table: UInt64 = 4
+let less_unsigned: IntegerOpcodes = IntegerOpcodes(narrow: 0x49, wide: 0x54)
+
+type RoutedCase(value: UInt64, depth: UInt64)
+
+type Destination =
+  | Arm(index: UInt64)
+  | Outside(depth: UInt64)
+
+type DestinationCase(value: UInt64, destination: Destination)
+
+fn deepen(depth: UInt64, levels: UInt64) -> Result[UInt64, GenerationError] {
+  depth.checked_add(levels).ok_or(GenerationError.NestingTooDeep)
+}
+
+fn Destination.depth(self, arms: UInt64) -> Result[UInt64, GenerationError] {
+  match self {
+    Arm(index) => Ok(index)
+    Outside(depth) => deepen(depth, levels: arms)
+  }
+}
+
+fn list_table_depths(cases: List[RoutedCase], first: UInt64, span: UInt64, otherwise: UInt64) -> List[UInt64] {
+  var depths: List[UInt64] = []
+  var next: UInt64 = 0
+  for offset in 0..=span {
+    if cases.get(next) is Some(case) && case.value.wrapping_subtract(first) == offset {
+      mut depths.push(case.depth)
+      if next < cases.length() {
+        next += 1
+      }
+    } else {
+      mut depths.push(otherwise)
+    }
+  }
+  depths
+}
+
+fn Body.push_comparison(mut self, selector: Local, width: scalar.Width, value: UInt64, opcodes: IntegerOpcodes)
+  modifies self.instructions
+{
+  mut self.push_all([Instruction.LocalGet(selector), constant(integer_type(width), bits: value), opcodes.select(width)])
+}
+
+fn Body.push_table(
+  mut self,
+  selector: Local,
+  width: scalar.Width,
+  cases: List[RoutedCase],
+  first: UInt64,
+  span: UInt64,
+  otherwise: UInt64,
+)
+  modifies self.instructions, self.variables
+{
+  mut self.push(Instruction.LocalGet(selector))
+  if first != 0 {
+    mut self.push_all([constant(integer_type(width), bits: first), subtract.select(width)])
+  }
+  if width is Bits64 {
+    let offset = mut self.add_variable(NumberType.Integer64)
+    mut self.push_all(
+      [
+        Instruction.LocalSet(offset),
+        Instruction.LocalGet(offset),
+        Instruction.Constant64(span),
+        Instruction.Plain(greater_unsigned.wide),
+        Instruction.BreakIf(otherwise),
+        Instruction.LocalGet(offset),
+        Instruction.Plain(wrap),
+      ],
+    )
+  }
+  mut self.push(Instruction.BreakTable(depths: list_table_depths(cases, first, span, otherwise), otherwise))
+}
+
+fn Body.select_case(
+  mut self,
+  selector: Local,
+  width: scalar.Width,
+  cases: List[RoutedCase],
+  otherwise: UInt64,
+  nesting: UInt64,
+) -> Result[Unit, GenerationError]
+  modifies self.instructions, self.variables
+  decreases cases.length()
+{
+  let default_depth = deepen(otherwise, levels: nesting)?
+  if cases.length() <= longest_comparison_chain {
+    for case in cases {
+      mut self.push_comparison(selector, width, case.value, equals)
+      mut self.push(Instruction.BreakIf(deepen(case.depth, levels: nesting)?))
+    }
+    mut self.push(Instruction.Break(default_depth))
+    return Ok(Unit)
+  }
+  let first = cases[0].value
+  let span = cases[cases.length() - 1].value.wrapping_subtract(first)
+  if span / sparsest_table < cases.length() {
+    var nested: List[RoutedCase] = []
+    for case in cases {
+      mut nested.push(RoutedCase(value: case.value, depth: deepen(case.depth, levels: nesting)?))
+    }
+    mut self.push_table(selector, width, nested, first, span, otherwise: default_depth)
+    return Ok(Unit)
+  }
+  let middle = cases.length() / 2
+  mut self.push_comparison(selector, width, cases[middle].value, less_unsigned)
+  mut self.push(Instruction.If)
+  mut self.select_case(selector, width, cases[..middle], otherwise, nesting: deepen(nesting, levels: 1)?)?
+  mut self.push(Instruction.End)
+  mut self.select_case(selector, width, cases[middle..], otherwise, nesting)
+}
+
+fn passes_values(values: List[ssa.Value], schedule: Schedule, parameters: List[ssa.ValueId]) -> Bool {
+  parameters.any(fn(parameter) { schedule.demands.contains(parameter) && type_of(values, parameter) is Some(_) })
+}
+
+fn Body.emit_switch(
+  mut self,
+  draft: ssa.Draft,
+  schedule: Schedule,
+  frame: Frame,
+  flow: ControlFlow,
+  scopes: mut List[Scope],
+  block: ssa.BlockId,
+  value: ssa.ValueId,
+  cases: List[ssa.SwitchCase],
+  otherwise: ssa.Edge,
+) -> Result[Unit, GenerationError]
+  requires is_well_referenced(draft) && has_known_slots(draft.values, frame) && describes(schedule, flow, draft)
+  requires block.index < draft.blocks.length() && value.index < draft.values.length()
+  requires otherwise.target.index < draft.blocks.length()
+  requires ssa.edge_refers_below(otherwise, count: draft.values.length())
+  requires forall i in 0..cases.length() =>
+    cases[i].edge.target.index < draft.blocks.length()
+      && ssa.edge_refers_below(cases[i].edge, count: draft.values.length())
+  requires delayed_refer_below(self.delayed, count: draft.values.length())
+  ensures delayed_refer_below(self.delayed, count: draft.values.length())
+  decreases draft.blocks.length() - block.index
+{
+  let Some(Integer(width)) = type_of(draft.values, value) else {
+    return Err(GenerationError.NotAnInteger(value))
+  }
+  var arms: List[ssa.Edge] = [otherwise.copy()]
+  var destinations: List[DestinationCase] = []
+  var seen: Set[UInt64] = []
+  for case in cases
+    invariant forall i in 0..arms.length() =>
+      arms[i].target.index < draft.blocks.length() && ssa.edge_refers_below(arms[i], count: draft.values.length())
+  {
+    if case.value > meaning.maximum_of(width) || !(mut seen.insert_new(case.value)) {
+      continue
+    }
+    let target = case.edge.target
+    if !passes_values(draft.values, schedule, draft.blocks[target.index].parameters)
+      && find_label(scopes, target) is Some(depth)
+    {
+      mut destinations.push(DestinationCase(value: case.value, destination: Destination.Outside(depth)))
+    } else {
+      mut destinations.push(DestinationCase(value: case.value, destination: Destination.Arm(arms.length())))
+      mut arms.push(case.edge.copy())
+    }
+  }
+  var routed: List[RoutedCase] = []
+  for case in destinations {
+    mut routed.push(RoutedCase(value: case.value, depth: case.destination.depth(arms.length())?))
+  }
+  mut routed.sort_by_key(fn(case) { case.value })
+  mut self.evaluate(draft.values, schedule, frame, value)
+  let selector = mut self.add_variable(integer_type(width))
+  mut self.push(Instruction.LocalSet(selector))
+  for _ in arms {
+    mut self.push(Instruction.Block)
+    mut scopes.push(Scope.Enclosing)
+  }
+  mut self.select_case(selector, width, routed, otherwise: 0, nesting: 0)?
+  for arm in arms
+    invariant delayed_refer_below(self.delayed, count: draft.values.length())
+  {
+    let _ = mut scopes.try_pop()
+    mut self.close_block()
+    mut self.follow_edge(draft, schedule, frame, flow, mut scopes, source: block, edge: arm)?
+  }
+  Ok(Unit)
+}
