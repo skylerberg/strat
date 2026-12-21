@@ -3,12 +3,12 @@ use codegen.ground
 use codegen.lowered
 use codegen.memory_layout
 use codegen.monomorphic
+use codegen.storage
 use core
 use core.identity
 use core.program
 use core.types
 use mir.mir
-use operations
 use specialization
 use standard_library.well_known
 use support.language
@@ -75,14 +75,22 @@ fn structural_cases(
   }
 }
 
+fn indexed_element(base: lowered.Place, index: own lowered.Operand, dynamic: Bool) -> lowered.Place {
+  if dynamic {
+    storage.index_element(base, own index)
+  } else {
+    lowered.project(base, lowered.Projection.Index(operand: own index))
+  }
+}
+
 fn lower_structural(
   context: LoweringContext,
   layout_env: mut memory_layout.LayoutEnvironment,
-  item: lowered.Item.Structural,
+  item: lowered.Item.Operation,
+  operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash,
 ) -> lowered.Definition
   uses Panic, RunForever
 {
-  let operation = item.operation
   let signature = structural_signature(operation, item.subject)
   var cleanups = create_cleanups()
   var builder = lowered.Builder.create(item, None)
@@ -95,7 +103,21 @@ fn lower_structural(
   let equal = types.well_known_variant_index(well_known.Variant.OrderingEqual)
   var accumulator = right.copy()
   if parameters[0].place_type is Primitive(primitive) {
-    if primitive is Unit {
+    if operation is Hash {
+      if primitive is Unit {
+        emit_structural_return(result, mut builder, lowered.make_copy(right.copy()))
+      } else {
+        let word = mut cleanups.allocate_binding(mut builder, ground.make_primitive(language.Primitive.UInt64))
+        mut builder.call_intrinsic(lowered.Intrinsic.CanonicalWord, [lowered.Operand.Copy(left.copy())], output: Some(word.copy()))
+        let write = identity.make_well_known_method_id(well_known.Method.HasherWrite)
+        let callee = lowered.Item.Code(definition: write, instantiation: [], assumed: [])
+        let writer = read_signature(context, write)
+        require_equal_lengths(writer.parameters.length(), 2)
+        let destination = find_result_place(result).expect("Missing hasher result")
+        emit_operation(mut builder, mut cleanups, mut layout_env, context, own callee, writer, [right.copy(), own word], destination)
+        mut builder.finish(make_return_terminator(result))
+      }
+    } else if primitive is Unit {
       emit_structural_return(result, mut builder, lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: true))))
     } else if operation is Equal {
       emit_structural_return(result, mut builder, lowered.Rvalue.Compare(condition: lowered.Test(
@@ -114,23 +136,34 @@ fn lower_structural(
     }
     return finish_item(cleanups, result, mut layout_env, mut builder, returns, rest: own parameter_locals)
   }
-  if parameters[0].place_type is Array(element, count) {
+  let input = parameters[0].place_type
+  if input is Array(element, ..) | Storage(element) {
+    let dynamic = input is Storage(_)
+    let length_type = ground.make_primitive(language.Primitive.UInt64)
     let current_place = if operation is Hash {
       let slot = mut cleanups.allocate_binding(mut builder, output)
-      mut builder.assign(slot.copy(), lowered.make_copy(right.copy()))
+      if dynamic {
+        lower_component(mut builder, mut cleanups, mut layout_env, context, operation, length_type, [storage.project_length(left), right.copy()], slot)
+      } else {
+        mut builder.assign(slot.copy(), lowered.make_copy(right.copy()))
+      }
       Some(own slot)
     } else {
       None
     }
-    let counted_loop = mut builder.begin_loop(
-      lowered.make_uint64_constant(count),
-      integer: memory_layout.IntegerType.UInt64,
-    )
-    let index_operand = lowered.make_local_copy(counted_loop.index)
-    let first = enter_view(mut layout_env, lowered.project(left, lowered.Projection.Index(operand: index_operand.copy())), element)
+    let limit = if input is Array(count, ..) {
+      lowered.make_uint64_constant(count)
+    } else if operation is Hash {
+      copy_storage_length(left)
+    } else {
+      lowered.make_local_copy(common_length(mut builder, left, right))
+    }
+    let counted_loop = mut builder.begin_loop(own limit, integer: memory_layout.IntegerType.UInt64)
+    let index = lowered.make_local_copy(counted_loop.index)
+    let first = enter_view(mut layout_env, indexed_element(left, index.copy(), dynamic), element)
     let second = match current_place {
       Some(slot) => slot.copy()
-      None => enter_view(mut layout_env, lowered.project(right, lowered.Projection.Index(operand: own index_operand)), element)
+      None => enter_view(mut layout_env, indexed_element(right, own index, dynamic), element)
     }
     let next = mut cleanups.allocate_binding(mut builder, output)
     lower_component(mut builder, mut cleanups, mut layout_env, context, operation, element, [own first, own second], next)
@@ -139,6 +172,11 @@ fn lower_structural(
       None => return_if_distinct(mut builder, result, operation, next)
     }
     mut builder.end_loop(counted_loop)
+    if dynamic && !(operation is Hash) {
+      let by_length = mut cleanups.allocate_binding(mut builder, output)
+      lower_component(mut builder, mut cleanups, mut layout_env, context, operation, length_type, [storage.project_length(left), storage.project_length(right)], by_length)
+      return_if_distinct(mut builder, result, operation, by_length)
+    }
     let value = match operation {
       Equal => lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: true)))
       Ordered => lowered.Rvalue.Build(type: output.copy(), variant: Some(equal), fields: [])
@@ -215,22 +253,20 @@ fn lower_structural(
   )
 }
 
-fn structural_signature(operation: types.RuntimeOperation, subject: ground.Type) -> types.Signature {
-  let semantics = types.Operation.Structural(operation)
-  let bindings = types.bind_receiver(monomorphic.convert_type(subject), semantics.bound())
-  types.substitute_signature(bindings, semantics.signature())
+fn structural_signature(operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash, subject: ground.Type) -> types.Signature {
+  types.operation_signature_for(operation, monomorphic.convert_type(subject))
 }
 
 fn lower_component(
   builder: mut lowered.Builder, cleanups: mut Cleanups, layout_env: mut memory_layout.LayoutEnvironment,
-  context: LoweringContext, operation: types.RuntimeOperation, field_type: ground.Type,
+  context: LoweringContext, operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash, field_type: ground.Type,
   arguments: List[lowered.Place], destination: lowered.Place,
 )
   uses Panic, RunForever
 {
   let signature = structural_signature(operation, field_type)
   require_equal_lengths(signature.parameters.length(), arguments.length())
-  let item = lowered.Item.Structural(operation, subject: field_type.copy())
+  let item = lowered.Item.Operation(operation, subject: field_type.copy())
   emit_operation(mut builder, mut cleanups, mut layout_env, context, own item, signature, arguments, destination)
 }
 
@@ -262,7 +298,7 @@ fn emit_operation(
 fn return_if_distinct(
   builder: mut lowered.Builder,
   result_slot: ResultSlot,
-  operation: types.RuntimeOperation,
+  operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash,
   value: lowered.Place,
 )
   uses Panic
@@ -401,8 +437,7 @@ internal fn lower_with_context(
   context: LoweringContext,
   layout_env: mut memory_layout.LayoutEnvironment,
   item: lowered.Item.Code
-    | lowered.Item.Structural
-    | lowered.Item.Codec
+    | lowered.Item.Operation
     | lowered.Item.Drop
     | lowered.Item.Copy
     | lowered.Item.Debug
@@ -413,13 +448,15 @@ internal fn lower_with_context(
   uses Panic, RunForever
 {
   match item {
-    Codec(operation, subject) => {
-      let codec = specialization.concrete_codec(operation, monomorphic.convert_type(subject))
+    Operation(operation, subject) => {
+      if operation is Equal | Ordered | Hash { return lower_structural(context, mut layout_env, item, operation) }
+      let receiver = monomorphic.convert_type(subject)
+      if !(receiver is Declared(..) | VariantUnion(..)) { Panic.crash("Expected a product or sum") }
+      let codec = core.Codec(operation, subject: own receiver)
       let Some(graph) = context.mir_table.codecs[codec].graph else { Panic.crash("Missing codec graph") }
       let code = make_unwritten_code(codec.subject_definition(), types.Substitution.default()) with (result: codec.signature().output)
       lower_graph(context, mut layout_env, item, code, graph)
     }
-    Structural as structural => lower_structural(context, mut layout_env, structural)
     Code as code_item => lower_source_code(context, mut layout_env, code_item)
     Generated(generated) => lower_generated(context, mut layout_env, generated)
     Table(table) => lower_table(context, mut layout_env, table)
