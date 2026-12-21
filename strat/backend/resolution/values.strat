@@ -1,0 +1,279 @@
+use backend.body
+use backend.instances
+use backend.layout
+use backend.meaning
+use backend.representation
+use backend.scalar
+use backend.structural
+use core.types
+use mir.mir
+use standard_library.intrinsic
+use support.language
+
+fn mentions(operand: body.Operand, local: body.LocalId) -> Bool
+  decreases operand
+{
+  match operand {
+    Read(place) | AddressOf(place) => place.root == body.Root.Local(local)
+      || place.steps.any(fn(step) { step is Element(index, ..) && mentions(index, local) })
+      || !place.steps.all(fn(step) { step is Field(_) })
+    Nothing | Constant(..) => false
+  }
+}
+
+fn may_overlap(target: body.Place, components: List[body.Component]) -> Bool {
+  let Local(local) = target.root else {
+    return true
+  }
+  !target.steps.is_empty() || components.any(fn(component) { mentions(component.value, local) })
+}
+
+fn build(output: mut Output, target: body.Place, value: body.Value, components: List[body.Component]) {
+  if !may_overlap(target, components) {
+    mut output.assign(target, value.copy())
+    return
+  }
+  let fresh = mut output.add_local(target.layout)
+  mut output.assign(fresh, value.copy())
+  mut output.assign(target, body.Value.Use(body.Operand.Read(own fresh)))
+}
+
+fn construct(
+  types: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  target: Located,
+  variant: Option[UInt64],
+  fields: List[mir.ConstructField],
+) -> Result[Unit, ResolutionError] {
+  let members = accept_type(mut types.list_members(target.type, variant))?
+  var components: List[body.Component] = []
+  for field in fields {
+    let member = members.fields.get(field.field.index).ok_or(ResolutionError.MismatchedType)?
+    let value = read_operand(mut types, scope, mut output, field.value, member.type)?
+    mut components.push(body.Component(offset: member.offset, own value))
+  }
+  let Some(index) = variant else {
+    build(mut output, target.place, body.Value.Aggregate(components.copy()), components)
+    return Ok(Unit)
+  }
+  if members.container is Some(box) {
+    let address = mut output.add_local(lay_out_scalar(pointer))
+    mut output.add(body.Statement.Allocate(target: address.copy(), contents: box.contents.copy()))
+    let contents = extend_place(address, [body.Step.Follow], box.contents)
+    mut output.assign(contents, body.Value.Aggregate(own components))
+    let held = [body.Component(offset: box.offset, value: body.Operand.Read(own address))]
+    build(mut output, target.place, body.Value.Variant(variant: index, components: held.copy()), held)
+    return Ok(Unit)
+  }
+  build(mut output, target.place, body.Value.Variant(variant: index, components: components.copy()), components)
+  Ok(Unit)
+}
+
+fn number_fields(elements: List[mir.Operand]) -> List[mir.ConstructField] {
+  var fields: List[mir.ConstructField] = []
+  for index, element in elements.enumerate() {
+    mut fields.push(mir.ConstructField(field: types.FieldIndex(index), value: element.copy()))
+  }
+  fields
+}
+
+fn construct_array(
+  types: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  target: Located,
+  elements: List[mir.Operand],
+) -> Result[Unit, ResolutionError] {
+  let Array(element, ..) = target.type else {
+    return Err(ResolutionError.MismatchedType)
+  }
+  let stride = accept_type(mut types.lay_out(element))?.size
+  var components: List[body.Component] = []
+  for index, operand in elements.enumerate() {
+    let offset = stride.checked_multiply(index).ok_or(ResolutionError.MismatchedType)?
+    mut components.push(body.Component(offset, value: read_operand(mut types, scope, mut output, operand, element)?))
+  }
+  build(mut output, target.place, body.Value.Aggregate(components.copy()), components)
+  Ok(Unit)
+}
+
+fn read_variant_index(output: mut Output, sum: body.Place) -> Result[body.Operand, ResolutionError] {
+  let (encoding, variant_count) = match sum.layout.form {
+    Sum(encoding, payloads) => (encoding, payloads.length())
+    Empty => return Ok(word_constant(0))
+    Scalar(_) | Record(_) | Array(..) => return Err(ResolutionError.MismatchedType)
+  }
+  match encoding {
+    Single => Ok(word_constant(0))
+    Tag(offset, width) => {
+      let stored = extend_place(sum, [body.Step.Field(offset)], lay_out_scalar(scalar.Scalar.Integer(width)))
+      Ok(resize_integer(mut output, body.Operand.Read(own stored), unsigned_integer(width), scalar.Width.Bits64))
+    }
+    Niche(dataful, offset, width, first_value) => {
+      if variant_count == 0 {
+        return Err(ResolutionError.MismatchedType)
+      }
+      let type = scalar.Scalar.Integer(width)
+      let stored = extend_place(sum, [body.Step.Field(offset)], lay_out_scalar(type))
+      let less = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+      let relative = mut output.integer_binary(
+        meaning.IntegerBinary.Subtract,
+        width,
+        left: body.Operand.Read(own stored),
+        right: constant(type, bits: first_value),
+      )
+      let has_no_payload = mut output.compare_integers(
+        less,
+        width,
+        left: relative,
+        right: constant(type, bits: variant_count - 1),
+      )
+      let position = resize_integer(mut output, relative, unsigned_integer(width), scalar.Width.Bits64)
+      let after = mut output.integer_binary(
+        meaning.IntegerBinary.Add,
+        scalar.Width.Bits64,
+        left: position,
+        right: word_constant(1),
+      )
+      let precedes = mut output.compare_words(less, left: position, right: word_constant(dataful))
+      let dataless = mut output.select(word, precedes, yes: position, no: after)
+      Ok(mut output.select(word, has_no_payload, yes: dataless, no: word_constant(dataful)))
+    }
+  }
+}
+
+fn unsigned_integer(width: scalar.Width) -> IntegerKind {
+  IntegerKind(signedness: scalar.Signedness.Unsigned, width)
+}
+
+fn resolve_operation(
+  types: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  expression: intrinsic.ScalarExpression[mir.Operand, types.Type],
+  target: instances.Type,
+) -> Result[body.Operand, ResolutionError] {
+  if expression is Unary(operation: Discriminant, operand) {
+    let located = locate_operand(mut types, scope, mut output, operand)?
+    let sum = located.adapt(mut types, strip_borrows(located.type))?
+    return read_variant_index(mut output, sum.place)
+  }
+  let first = read_scalar(mut types, scope, mut output, expression.element(0))?
+  match expression {
+    Unary(operation, ..) => resolve_unary(mut output, operation, first, target: kind_of(target)?)
+    Binary(operation, right, ..) => {
+      let second = read_scalar(mut types, scope, mut output, right)?
+      resolve_binary(mut output, operation, left: first, right: second)
+    }
+    Fits(target: fitted, ..) => {
+      let kind = kind_of(scope.instantiate(mut types, fitted)?)?
+      resolve_fits(mut output, first, target: kind)
+    }
+    FusedMultiplyAdd(multiplier, addend, ..) => {
+      let second = read_scalar(mut types, scope, mut output, multiplier)?
+      let third = read_scalar(mut types, scope, mut output, addend)?
+      resolve_fused_multiply_add(mut output, value: first, multiplier: second, addend: third)
+    }
+  }
+}
+
+fn copy_value(
+  types: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  target: Located,
+  operand: mir.Operand,
+) -> Result[Unit, ResolutionError] {
+  if !accept_type(mut types.describe(target.type))?.needs_drop {
+    let value = read_operand(mut types, scope, mut output, operand, target.type)?
+    mut output.assign(target.place, body.Value.Use(own value))
+    return Ok(Unit)
+  }
+  let parameter = instances.Parameter(mode: language.Mode.Read, type: target.type.copy())
+  let argument = pass_operand(mut types, scope, mut output, operand, parameter)?
+  let copy = structural.Operation.Copy
+  let callee = mut output.name(instances.Instance.Structural(operation: copy, subject: target.type.copy()))
+  let call = body.Call(
+    callee: body.Callee.Direct(callee),
+    arguments: [own argument],
+    borrowed: [],
+    retained: [],
+    reaches_external: true,
+  )
+  mut output.add(body.Statement.Invoke(target: Some(target.place.copy()), own call))
+  Ok(Unit)
+}
+
+fn drop_value(
+  types: mut representation.Types,
+  output: mut Output,
+  dropped: Located,
+) -> Result[Unit, ResolutionError] {
+  let drop = structural.Operation.Drop
+  let callee = mut output.name(instances.Instance.Structural(operation: drop, subject: dropped.type.copy()))
+  let argument = accept_type(
+    mut types.pass(body.Operand.Read(dropped.place.copy()), dropped.type, language.Mode.Own),
+  )?
+  let call = body.Call(
+    callee: body.Callee.Direct(callee),
+    arguments: [own argument],
+    borrowed: [],
+    retained: [],
+    reaches_external: true,
+  )
+  mut output.add(body.Statement.Invoke(target: None, own call))
+  Ok(Unit)
+}
+
+fn assign_value(
+  types: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  target: Located,
+  value: mir.Rvalue,
+) -> Result[Unit, ResolutionError] {
+  let assigned = match value {
+    Operand(operand) | ToView(value: operand) =>
+      body.Value.Use(read_operand(mut types, scope, mut output, operand, target.type)?)
+    Operation(expression) =>
+      body.Value.Use(resolve_operation(mut types, scope, mut output, expression, target.type)?)
+    Compare(comparison, left, right) => {
+      let first = read_scalar(mut types, scope, mut output, left)?
+      let second = read_scalar(mut types, scope, mut output, right)?
+      body.Value.Use(resolve_comparison(mut output, comparison, left: first, right: second)?)
+    }
+    Not(operand) => {
+      let condition = read_condition(mut types, scope, mut output, operand)?
+      body.Value.Use(mut output.negate_truth(condition))
+    }
+    IsVariant(place, variant) =>
+      body.Value.HasVariant(place: locate(mut types, scope, mut output, place)?.place.copy(), variant: variant.index)
+    Construct(variant, fields, ..) => {
+      let index = match variant {
+        Some(chosen) => Some(chosen.index)
+        None => None
+      }
+      return construct(mut types, scope, mut output, target, variant: index, fields)
+    }
+    Tuple(elements) =>
+      return construct(mut types, scope, mut output, target, variant: None, number_fields(elements))
+    Array(elements) => return construct_array(mut types, scope, mut output, target, elements)
+    Copy(operand) => return copy_value(mut types, scope, mut output, target, operand)
+    FunctionValue(function, instantiation) =>
+      return assign_function(mut types, scope, mut output, target, function, instantiation)
+    Lambda(body: index, captures) => return assign_lambda(mut types, scope, mut output, target, index, captures)
+  }
+  mut output.assign(target.place, own assigned)
+  Ok(Unit)
+}
+
+fn read_condition(
+  types: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operand: mir.Operand,
+) -> Result[body.Operand, ResolutionError] {
+  let condition = read_scalar(mut types, scope, mut output, operand)?
+  if condition.kind is Truth { Ok(condition.value.copy()) } else { Err(ResolutionError.MismatchedOperands) }
+}

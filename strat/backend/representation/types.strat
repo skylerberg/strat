@@ -1,0 +1,186 @@
+use backend.instances
+use backend.layout
+use backend.scalar
+use core.identity
+use core.program
+use core.types
+use type_properties
+
+public type TypeError =
+  | Unrepresentable(type: instances.Type, reason: instances.RepresentationError)
+  | Uninstantiable(reason: instances.InstantiationError)
+  | UnboundedFields(type: instances.Type)
+  | UnknownMember(type: instances.Type)
+  | TooLarge
+  | UnknownDefinition(definition: identity.DefinitionId)
+  | WrongArguments(definition: identity.DefinitionId)
+
+public type Representation(layout: layout.Layout, needs_drop: Bool, holds_mutable_borrow: Bool)
+
+public type Member(type: instances.Type, offset: UInt64)
+
+public type Box(offset: UInt64, contents: layout.Layout)
+
+public type Members(fields: List[Member], container: Option[Box])
+
+public opaque type Types(
+  definitions: view program.Program.Typed,
+  type_facts: view type_properties.Facts,
+  layouts: instances.Layouts,
+  by_type: Map[instances.Type, Representation],
+  closures: Map[instances.Type, Closure],
+  dependencies: Set[identity.DefinitionId],
+)
+
+public fn Types.create(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  pointer_width: scalar.PointerWidth,
+) -> Types
+  views definitions, type_facts
+{
+  Types(
+    definitions,
+    type_facts,
+    layouts: instances.Layouts.create(pointer_width),
+    by_type: [:],
+    closures: [:],
+    dependencies: [],
+  )
+}
+
+public fn Types.note_dependency(mut self, definition: identity.DefinitionId) {
+  mut self.dependencies.insert(definition)
+}
+
+public fn Types.take_dependencies(mut self) -> List[identity.DefinitionId] {
+  var listed: List[identity.DefinitionId] = []
+  for definition in self.dependencies {
+    mut listed.push(definition)
+  }
+  mut listed.sort()
+  self.dependencies = []
+  listed
+}
+
+public fn Types.instantiate(
+  mut self,
+  substitution: types.Substitution,
+  type: types.Type,
+) -> Result[instances.Type, TypeError] {
+  for definition in type_properties.list_named_definitions(type) {
+    mut self.dependencies.insert(definition)
+  }
+  match instances.instantiate(self.definitions, self.type_facts, substitution, type) {
+    Ok(instance) => Ok(own instance)
+    Err(reason) => Err(TypeError.Uninstantiable(own reason))
+  }
+}
+
+public fn Types.instantiate_arguments(
+  mut self,
+  substitution: types.Substitution,
+  arguments: List[types.Argument],
+) -> Result[List[instances.Argument], TypeError] {
+  var instantiated: List[instances.Argument] = []
+  for argument in arguments {
+    let instance = match instances.instantiate_argument(self.definitions, self.type_facts, substitution, argument) {
+      Ok(instance) => own instance
+      Err(reason) => return Err(TypeError.Uninstantiable(own reason))
+    }
+    match instance {
+      Type(type) => {
+        let _ = mut self.describe(type)?
+      }
+      Capabilities(capabilities) => {
+        for capability in capabilities {
+          mut self.dependencies.insert(capability)
+        }
+      }
+    }
+    mut instantiated.push(own instance)
+  }
+  Ok(own instantiated)
+}
+
+fn represent_or_fail[Value](
+  type: instances.Type,
+  outcome: own Result[Value, instances.RepresentationError],
+) -> Result[Value, TypeError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(reason) => Err(TypeError.Unrepresentable(type: type.copy(), own reason))
+  }
+}
+
+public fn Types.describe(mut self, type: instances.Type) -> Result[Representation, TypeError] {
+  if !self.by_type.contains_key(type) {
+    let closure = close_over_fields(self.definitions, type)?
+    let value = represent_or_fail(type, mut self.layouts.find(self.definitions, self.type_facts, type))?
+    let needs_drop = represent_or_fail(type, mut self.layouts.needs_drop(self.definitions, self.type_facts, type))?
+    let described = Representation(layout: own value, needs_drop, holds_mutable_borrow: closure.holds_mutable_borrow)
+    mut self.by_type.insert(type.copy(), own described)
+    mut self.closures.insert(type.copy(), own closure)
+  }
+  if self.closures.get(type) is Some(closure) {
+    for definition in closure.definitions {
+      mut self.dependencies.insert(definition)
+    }
+  }
+  self.by_type.get(type).copy().ok_or(TypeError.UnknownMember(type.copy()))
+}
+
+public fn Types.lay_out(mut self, type: instances.Type) -> Result[layout.Layout, TypeError] {
+  Ok(mut self.describe(type)?.layout)
+}
+
+fn place_members(
+  type: instances.Type,
+  fields: List[instances.Type],
+  form: layout.Form,
+) -> Result[List[Member], TypeError] {
+  match form {
+    Empty => Ok(fields.map(fn(field) { Member(type: field.copy(), offset: 0) }))
+    Record(fields: placed) if placed.length() == fields.length() => {
+      var members: List[Member] = []
+      for field, place in fields.zip(placed) {
+        mut members.push(Member(type: field.copy(), offset: place.offset))
+      }
+      Ok(own members)
+    }
+    _ => Err(TypeError.UnknownMember(type.copy()))
+  }
+}
+
+public fn Types.list_members(mut self, type: instances.Type, variant: Option[UInt64]) -> Result[Members, TypeError] {
+  let form = mut self.lay_out(type)?.form
+  if type is Tuple(elements) && variant is None {
+    return Ok(Members(fields: place_members(type, elements, form)?, container: None))
+  }
+  let Declared(definition, arguments) = type else {
+    return Err(TypeError.UnknownMember(type.copy()))
+  }
+  let shape = represent_or_fail(type, instances.read_shape(self.definitions, self.type_facts, definition, arguments))?
+  match shape, variant {
+    Record(fields), None => Ok(Members(fields: place_members(type, fields, form)?, container: None))
+    Sum(variants), Some(index) => {
+      let declared = variants.get(index).ok_or(TypeError.UnknownMember(type.copy()))?
+      let payload = match form {
+        Sum(payloads, ..) => payloads.get(index).copy().ok_or(TypeError.UnknownMember(type.copy()))?
+        _ => layout.Payload.Inline(fields: [])
+      }
+      match payload {
+        Boxed(offset) => {
+          let contents = mut self.lay_out(instances.Type.Tuple(declared.fields.copy()))?
+          let fields = place_members(type, declared.fields, contents.form)?
+          Ok(Members(own fields, container: Some(Box(offset, own contents))))
+        }
+        Inline(fields: placed) => {
+          let payload_form = if form is Empty { layout.Form.Empty } else { layout.Form.Record(placed.copy()) }
+          Ok(Members(fields: place_members(type, declared.fields, payload_form)?, container: None))
+        }
+      }
+    }
+    _, _ => Err(TypeError.UnknownMember(type.copy()))
+  }
+}
