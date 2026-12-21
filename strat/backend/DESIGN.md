@@ -51,8 +51,31 @@ stored. `translation` answers how the machine does it.
   gives each region its contents along every path, and derives the function's
   footprint. Nothing predicts an access before it is written. `relate` states
   that two places can name the same memory, as for the sources of a loan.
+- **`adopt` and `discard` move ownership.** After `adopt`, only the owner's place
+  names the memory. `discard` ends memory that the function did not allocate.
 - **Only `finish` can fail.** It reports heap memory that is neither freed nor
   reached from the result.
+
+### Rules of `body`
+
+1. The producer starts blocks in the order of MIR, and a block's index is its
+   position in that order. A jump to an equal or lower index is a back edge.
+2. A check is a comparison, a `Branch`, and a block that calls a failure routine
+   and ends in `Unreachable`. A divisor and a float converted to an integer are
+   valid where the statement stands.
+3. A place is dereferenceable for the size of its layout. A place that can lie
+   past the end, such as the start of a slice, has an empty layout.
+4. Storing an address, or copying a value that contains one, relates the memory
+   behind both. No table states loans.
+5. `Call.borrowed` lists the places that the result can point into.
+   `Call.retained` lists the places whose address the callee keeps, which are
+   then `External`.
+6. `Pointee` states what a callee does to the memory behind an argument's
+   pointers. `Consume` applies to one object, so it never covers memory that the
+   argument only views. `Change` includes freeing a part.
+7. An argument passed by address reads a place, and the callee can overwrite a
+   consumed one.
+8. The target of an `Aggregate` or `Variant` does not overlap its operands.
 
 `resolution`, `expansion`, `glue`, and `translation` replace the package
 `lowering`, which stays as the reference until they pass the same tests.
@@ -123,6 +146,8 @@ of type `Contents(region)`, so memory needs no separate analysis.
   merge memory of several owners, and a callee can free some of it. The call then
   lists the region under both `consumes` and `creates` and not under `writes`,
   because a step that only writes is dead when nothing reads the result.
+- **A function states a partial free the same way.** Its signature lists a region
+  that it frees in part under `consumes` and `creates`, for the same reason.
 - **Joining paths agree.** A block without a parameter for a region requires
   every predecessor to leave the same contents in it.
 - **Heap memory is freed or returned.** At a `Return`, the contents of memory

@@ -1,0 +1,319 @@
+use backend.regions
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+type Contents(current: Map[ssa.RegionId, ssa.ValueId], unowned: Set[ssa.RegionId], moved: List[ssa.Place])
+
+type Assembler(builder: ssa.Builder, partition: regions.Partition, block: ssa.BlockId, contents: Contents)
+  invariant block.index < builder.block_count()
+
+fn Assembler.block_count(self) -> UInt64
+  ensures result == self.builder.block_count()
+  cost time O(1)
+{
+  self.builder.block_count()
+}
+
+fn Assembler.add_step(mut self, step: own ssa.Step, origin: Option[ssa.Origin])
+  ensures self.block_count() == old(self.block_count())
+{
+  mut self.builder.add_step(self.block, own step, origin)
+}
+
+fn Assembler.locate(self, place: ssa.Place) -> Result[ssa.RegionId, EmissionError]
+  ensures result is Ok(region) ==> region.index < self.partition.regions().length()
+{
+  match self.partition.locate(place) {
+    Some(region) => Ok(region)
+    None => Err(EmissionError.OutsidePartition(place.copy()))
+  }
+}
+
+fn Assembler.define(mut self, region: ssa.RegionId) -> ssa.ValueId
+  ensures self.block_count() == old(self.block_count())
+{
+  let output = mut self.builder.output(ssa.ValueType.Contents(region))
+  mut self.contents.current.insert(region, output)
+  output
+}
+
+fn Assembler.end(mut self, region: ssa.RegionId)
+  ensures self.block_count() == old(self.block_count())
+{
+  mut self.contents.current.remove(region)
+  mut self.contents.unowned.remove(region)
+}
+
+fn Assembler.current(mut self, region: ssa.RegionId) -> ssa.ValueId
+  ensures self.block_count() == old(self.block_count())
+{
+  if self.contents.current.get(region) is Some(contents) {
+    return contents
+  }
+  let absent = mut self.define(region)
+  mut self.add_step(ssa.Step.Absent(absent), origin: None)
+  absent
+}
+
+fn Assembler.replace(mut self, region: ssa.RegionId) -> ssa.Write
+  ensures self.block_count() == old(self.block_count())
+{
+  let input = mut self.current(region)
+  ssa.Write(input, output: mut self.define(region))
+}
+
+fn Assembler.discard(mut self, region: ssa.RegionId)
+  ensures self.block_count() == old(self.block_count())
+{
+  if self.contents.current.get(region) is Some(contents) {
+    mut self.add_step(ssa.Step.Discard(contents), origin: None)
+  }
+  mut self.end(region)
+}
+
+fn Assembler.transfer(mut self, effects: ssa.Footprint) -> ssa.MemoryEffects
+  ensures self.block_count() == old(self.block_count())
+{
+  let read = list_overlapping(self.partition, effects.reads)
+  let consumed = list_overlapping(self.partition, effects.consumes)
+  var written = list_overlapping(self.partition, effects.writes)
+  mut written.append(list_overlapping(self.partition, effects.creates))
+  let held_regions = self.partition.regions().copy()
+  var transferred = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  for index, held in held_regions.enumerate()
+    invariant self.block_count() == old(self.block_count())
+  {
+    let region = ssa.RegionId(index)
+    let is_written = written.contains(region)
+    if consumed.contains(region) {
+      mut transferred.consumes.push(mut self.current(region))
+      mut self.end(region)
+      if is_written || !is_consumed_by(held, effects.consumes) {
+        mut transferred.creates.push(mut self.define(region))
+      }
+    } else if is_written {
+      if self.contents.current.get(region) is None && !read.contains(region) {
+        mut transferred.creates.push(mut self.define(region))
+      } else {
+        mut transferred.writes.push(mut self.replace(region))
+      }
+    } else if read.contains(region) {
+      mut transferred.reads.push(mut self.current(region))
+    }
+  }
+  own transferred
+}
+
+fn Assembler.call_buffer_routine(
+  mut self,
+  routine: symbol.BufferRoutine,
+  arguments: own List[ssa.ValueId],
+  results: own List[ssa.ValueId],
+  place: ssa.Place,
+  origin: Option[ssa.Origin],
+)
+  ensures self.block_count() == old(self.block_count())
+{
+  let effects = mut self.transfer(
+    ssa.Footprint(
+      reads: [static_place.copy()],
+      writes: [external_place.copy(), place.copy()],
+      consumes: [],
+      creates: [],
+    ),
+  )
+  mut self.add_step(
+    ssa.Step.Call(
+      callee: ssa.Callee.Direct(symbol.buffer_routine_symbol(routine)),
+      own arguments,
+      own results,
+      own effects,
+    ),
+    origin,
+  )
+}
+
+fn Assembler.allocate(
+  mut self,
+  memory: Memory,
+  bytes: ssa.ValueId,
+  alignment: UInt64,
+  origin: Option[ssa.Origin],
+) -> Result[Unit, EmissionError]
+  ensures self.block_count() == old(self.block_count())
+{
+  let region = self.locate(memory.place)?
+  if holds_only(self.partition.regions()[region.index], as_reachable(memory.place)) {
+    mut self.discard(region)
+    let contents = mut self.define(region)
+    mut self.add_step(ssa.Step.Allocate(address: memory.address, bytes, alignment, contents), origin)
+    mut self.contents.unowned.insert(region)
+  } else {
+    let boundary = mut self.builder.compute(
+      ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits64), bits: alignment),
+    )
+    mut self.call_buffer_routine(
+      symbol.BufferRoutine.Allocate,
+      [bytes, boundary],
+      results: [memory.address],
+      memory.place,
+      origin,
+    )
+  }
+  Ok(Unit)
+}
+
+fn Assembler.free(mut self, memory: Memory, origin: Option[ssa.Origin]) -> Result[Unit, EmissionError]
+  ensures self.block_count() == old(self.block_count())
+{
+  let region = self.locate(memory.place)?
+  if holds_only(self.partition.regions()[region.index], memory.place) {
+    let contents = mut self.current(region)
+    mut self.end(region)
+    mut self.add_step(ssa.Step.Free(address: memory.address, contents: [contents]), origin)
+  } else {
+    mut self.call_buffer_routine(symbol.BufferRoutine.Free, [memory.address], results: [], memory.place, origin)
+  }
+  Ok(Unit)
+}
+
+fn Assembler.adopt(mut self, memory: ssa.Place, owner: ssa.Place) -> Result[Unit, EmissionError]
+  ensures self.block_count() == old(self.block_count())
+{
+  let source = self.locate(memory)?
+  let target = self.locate(owner)?
+  mut self.contents.unowned.remove(source)
+  if source != target {
+    mut self.discard(target)
+    let contents = mut self.current(source)
+    mut self.end(source)
+    let output = mut self.define(target)
+    mut self.add_step(ssa.Step.Adopt(output, contents), origin: None)
+  }
+  mut self.contents.moved.push(memory.copy())
+  Ok(Unit)
+}
+
+fn Assembler.end_lifetime(mut self, place: ssa.Place) -> Result[Unit, EmissionError]
+  ensures self.block_count() == old(self.block_count())
+{
+  if place.root is Allocated(_) {
+    return Err(EmissionError.UnownedMemory(place.copy()))
+  }
+  let overlapping = list_overlapping(self.partition, [place.copy()])
+  for region in overlapping
+    invariant self.block_count() == old(self.block_count())
+  {
+    if self.partition.regions().get(region.index) is Some(held) && is_ended_by(held, place) {
+      mut self.discard(region)
+    }
+  }
+  Ok(Unit)
+}
+
+fn list_established(action: Action) -> List[ssa.Place] {
+  match action {
+    Allocate(memory, ..) => [memory.place.copy()]
+    Adopt(owner, ..) => [owner.copy()]
+    Call(effects, ..) => effects.creates.copy()
+    _ => []
+  }
+}
+
+fn list_accessed(action: Action) -> List[ssa.Place] {
+  match action {
+    Allocate(..) | Discard(_) => []
+    Adopt(memory, ..) => [memory.copy()]
+    Call(effects, ..) => {
+      var places = effects.reads.copy()
+      mut places.append_items(effects.writes)
+      mut places.append_items(effects.consumes)
+      places
+    }
+    _ => {
+      var places = list_read_places(action)
+      mut places.append(list_changed_places(action))
+      places
+    }
+  }
+}
+
+fn Assembler.require_owned(mut self, action: Action) -> Result[Unit, EmissionError]
+  ensures self.block_count() == old(self.block_count())
+{
+  if self.contents.moved.is_empty() {
+    return Ok(Unit)
+  }
+  for accessed in list_accessed(action) {
+    if self.contents.moved.any(fn(moved) { !regions.are_disjoint(moved, accessed) }) {
+      return Err(EmissionError.MovedMemory(accessed.copy()))
+    }
+  }
+  let established = list_established(action)
+  self.contents.moved = self.contents.moved.filter(fn(moved) {
+    !established.any(fn(place) { !regions.are_disjoint(moved, place) })
+  })
+  Ok(Unit)
+}
+
+fn Assembler.perform(mut self, located: LocatedAction) -> Result[Unit, EmissionError]
+  ensures self.block_count() == old(self.block_count())
+{
+  let origin = located.origin
+  mut self.require_owned(located.action)?
+  match located.action {
+    Refine(output, value, claim) => mut self.add_step(ssa.Step.Refine(output, value, claim: claim.copy()), origin)
+    Load(output, source) => {
+      let region = self.locate(source.place)?
+      let contents = mut self.current(region)
+      mut self.add_step(ssa.Step.Load(output, address: source.address, contents), origin)
+    }
+    Store(target, value) => {
+      let region = self.locate(target.place)?
+      let contents = mut self.replace(region)
+      mut self.add_step(ssa.Step.Store(address: target.address, value, contents), origin)
+    }
+    Copy(target, source, bytes) => {
+      let source_region = self.locate(source.place)?
+      let target_region = self.locate(target.place)?
+      let source_contents = mut self.current(source_region)
+      let contents = mut self.replace(target_region)
+      mut self.add_step(
+        ssa.Step.Copy(target: target.address, source: source.address, bytes, contents, source_contents),
+        origin,
+      )
+    }
+    Allocate(memory, bytes, alignment) => mut self.allocate(memory, bytes, alignment, origin)?
+    Adopt(memory, owner) => mut self.adopt(memory, owner)?
+    Free(memory) => mut self.free(memory, origin)?
+    Discard(place) => mut self.end_lifetime(place)?
+    AccessAtomically(output, target, operation) => {
+      let region = self.locate(target.place)?
+      let contents = mut self.replace(region)
+      let address = target.address
+      mut self.add_step(
+        match operation {
+          Load => ssa.Step.AtomicLoad(output, address, contents)
+          Update(operator, value) => ssa.Step.AtomicUpdate(output, operator, address, value, contents)
+          CompareExchange(expected, desired) =>
+            ssa.Step.AtomicCompareExchange(output, address, expected, desired, contents)
+        },
+        origin,
+      )
+    }
+    Call(callee, arguments, results, effects) => {
+      let transferred = mut self.transfer(effects)
+      mut self.add_step(
+        ssa.Step.Call(
+          callee: callee.copy(),
+          arguments: arguments.copy(),
+          results: results.copy(),
+          effects: own transferred,
+        ),
+        origin,
+      )
+    }
+  }
+  Ok(Unit)
+}

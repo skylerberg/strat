@@ -1,233 +1,190 @@
 use backend.convention
+use backend.emission
 use backend.layout
 use backend.meaning
 use backend.scalar
 use backend.ssa
 use backend.symbol
 
-type CopyResult(target: Operand, reaches: List[(ByteRange, ssa.RegionId)], passing: convention.Passing)
-
-fn Emitter.prepare_result(mut self, arrival: Arrival) -> CopyResult {
-  let address, bytes = if arrival.bytes is Some(place) {
-    let pointer = mut self.add_parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer))
-    let bytes_region = mut self.add_region(place)
-    (pointer, mut self.absent(bytes_region))
-  } else {
-    mut self.add_slot(arrival)
-  }
-  var reaches: List[(ByteRange, ssa.RegionId)] = []
-  for reach in arrival.reaches {
-    mut reaches.push((reach.owner, mut self.add_region(reach.place)))
-  }
-  CopyResult(
-    target: Operand(address, bytes, owned: [], is_transitive: false),
-    own reaches,
-    passing: arrival.passing.copy(),
-  )
-}
-
-fn Emitter.absent_reaches(mut self, reaches: List[(ByteRange, ssa.RegionId)]) -> List[OwnedMemory] {
-  var owned: List[OwnedMemory] = []
-  for (owner, region) in reaches {
-    mut owned.push(OwnedMemory(owner, memory: mut self.absent(region)))
-  }
-  owned
-}
-
-fn Emitter.return_copied(mut self, target: Operand, passing: convention.Passing) {
-  var contents = target.owned.map(fn(owned) { owned.memory.contents })
+fn return_copied(writer: mut emission.Writer, target: emission.Memory, passing: convention.Passing) {
   if passing is ByAddress {
-    mut contents.push(target.bytes.contents)
-    mut self.finish(ssa.Terminator.Return(values: [], own contents))
+    mut writer.return_values([])
   } else {
-    let values = mut self.pass(passing, target.address, target.bytes)
-    mut self.finish(ssa.Terminator.Return(own values, own contents))
+    let values = pass(mut writer, passing, target)
+    mut writer.return_values(values)
   }
 }
 
-fn Emitter.copy_component(
-  mut self,
+fn copy_component(
+  writer: mut emission.Writer,
   callee: Callee,
   source: Operand,
-  source_address: ssa.ValueId,
-  target: mut Operand,
-  target_address: ssa.ValueId,
+  source_component: emission.Memory,
+  target: Operand,
+  target_component: emission.Memory,
   span: Option[ByteRange],
 ) {
   var arguments: List[ssa.ValueId] = []
   if callee.result_passing is ByAddress {
-    mut arguments.push(target_address)
+    mut arguments.push(target_component.address)
   }
-  mut arguments.append(mut self.pass(callee.self_passing, source_address, source.bytes))
-  let reads = source.reads(callee.self_passing, span)
-  let writes = mut self.writes(mut target, callee.result_passing, span)
-  var results: List[ssa.ValueId] = []
-  var returned: List[(UInt64, ssa.ValueId)] = []
-  if callee.result_passing is InRegisters(parts) {
-    for part in parts {
-      let value = mut self.builder.output(ssa.ValueType.Scalar(part.scalar))
-      mut results.push(value)
-      mut returned.push((part.offset, value))
-    }
+  mut arguments.append(pass(mut writer, callee.self_passing, source_component))
+  let parts: List[convention.Part] = match callee.result_passing {
+    InRegisters(parts) => parts.copy()
+    Erased | ByAddress => []
   }
-  mut self.call(callee.symbol, own arguments, own results, own reads, own writes, replaced: [])
-  for (offset, value) in returned {
-    let address = mut self.shift(target_address, bytes: offset)
-    mut self.store(address, value, mut target.bytes)
+  let effects = ssa.Footprint(
+    reads: source.touched(callee.self_passing, span),
+    writes: target.touched(callee.result_passing, span),
+    consumes: [],
+    creates: [],
+  )
+  let results = mut writer.call(
+    ssa.Callee.Direct(callee.symbol),
+    arguments,
+    results: parts.map(fn(part) { part.scalar }),
+    own effects,
+    origin: None,
+  )
+  for part, value in parts.zip(results) {
+    store_at(mut writer, target_component, part.offset, value)
   }
 }
 
-fn Emitter.copy_range(mut self, source: Operand, target: mut Operand, start: UInt64, end: UInt64) {
+fn copy_range(
+  writer: mut emission.Writer,
+  source: emission.Memory,
+  target: emission.Memory,
+  start: UInt64,
+  end: UInt64,
+) {
   if start < end {
-    let from = mut self.shift(source.address, bytes: start)
-    let to = mut self.shift(target.address, bytes: start)
-    let length = mut self.word(end - start)
-    mut self.copy_bytes(target: to, source: from, length, mut target.bytes, source.bytes)
+    let from = memory_at(mut writer, source, offset: start)
+    let to = memory_at(mut writer, target, offset: start)
+    let length = word_constant(mut writer, end - start)
+    mut writer.copy_bytes(target: to, source: from, length)
   }
 }
 
-fn Emitter.copy_except(mut self, source: Operand, target: mut Operand, excluded: List[ByteRange], size: UInt64) {
+fn copy_except(
+  writer: mut emission.Writer,
+  source: emission.Memory,
+  target: emission.Memory,
+  excluded: List[ByteRange],
+  size: UInt64,
+) {
   var position: UInt64 = 0
   var ordered = excluded.copy()
   mut ordered.sort_by_key(fn(range) { range.start })
   for range in ordered {
-    mut self.copy_range(source, mut target, start: position, end: range.start)
+    copy_range(mut writer, source, target, start: position, end: range.start)
     position = range.end
   }
-  mut self.copy_range(source, mut target, start: position, end: size)
+  copy_range(mut writer, source, target, start: position, end: size)
 }
 
-fn Emitter.copy_members(mut self, members: List[Member], source: Operand, target: mut Operand, size: UInt64) {
-  mut self.copy_except(source, mut target, excluded: calling_ranges(members), size)
+fn copy_members(writer: mut emission.Writer, members: List[Member], source: Operand, target: Operand, size: UInt64) {
+  copy_except(mut writer, source.memory, target.memory, excluded: calling_ranges(members), size)
   for member in members {
     if member.treatment is Calls(callee) {
-      let from = mut self.shift(source.address, bytes: member.bytes.start)
-      let to = mut self.shift(target.address, bytes: member.bytes.start)
-      mut self.copy_component(
+      let from = memory_at(mut writer, source.memory, offset: member.bytes.start)
+      let to = memory_at(mut writer, target.memory, offset: member.bytes.start)
+      copy_component(
+        mut writer,
         callee,
         source,
-        source_address: from,
-        mut target,
-        target_address: to,
+        source_component: from,
+        target,
+        target_component: to,
         span: Some(member.bytes),
       )
     }
   }
 }
 
-fn Emitter.allocate(
-  mut self,
-  bytes: ssa.ValueId,
-  alignment: UInt64,
-  ordinal: UInt64,
-  extent: ssa.Extent,
-) -> (ssa.ValueId, Memory) {
-  let region = mut self.add_region(ssa.Place(root: ssa.RegionRoot.Allocated(ordinal), path: [], extent))
-  let address = mut self.builder.output(ssa.ValueType.Scalar(scalar.Scalar.Pointer))
-  let contents = mut self.builder.output(ssa.ValueType.Contents(region))
-  mut self.step(ssa.Step.Allocate(address, bytes, alignment, contents))
-  (address, Memory(region, contents))
-}
-
-fn Emitter.adopt(mut self, region: ssa.RegionId, memory: Memory) -> Memory {
-  let output = mut self.builder.output(ssa.ValueType.Contents(region))
-  mut self.step(ssa.Step.Adopt(output, contents: memory.contents))
-  Memory(region, contents: output)
-}
-
-fn Emitter.copy_box(
-  mut self,
+fn copy_box(
+  writer: mut emission.Writer,
   box: Box,
-  ordinal: UInt64,
   source: Operand,
-  target: mut Operand,
-  reaches: List[(ByteRange, ssa.RegionId)],
+  target: Operand,
   size: UInt64,
 ) -> Result[Unit, StructuralError] {
-  let boxed = mut self.open_box(box, source)?
-  mut self.copy_except(source, mut target, excluded: [box.pointer], size)
-  let bytes = mut self.word(box.contents.size)
-  let address, memory = mut self.allocate(bytes, box.contents.alignment, ordinal, extent_of(box.treatment))
-  var fresh = Operand(address, bytes: memory, owned: [], is_transitive: true)
+  let Some(reach) = target.reaches.find(fn(reach) { reach.owner.overlaps(box.pointer) }) else {
+    return Err(StructuralError.WrongShape)
+  }
+  let boxed = open_box(mut writer, box, source)?
+  copy_except(mut writer, source.memory, target.memory, excluded: [box.pointer], size)
+  let bytes = word_constant(mut writer, box.contents.size)
+  let allocated = mut writer.allocate(bytes, box.contents.alignment, origin: None)
+  let place = ssa.Place(root: allocated.place.root, path: [], extent: extent_of(box.treatment))
+  let fresh = Operand(
+    memory: emission.Memory(address: allocated.address, place: place.copy()),
+    reaches: [Reach(owner: box.pointer, place: place.copy())],
+  )
   if box.treatment is Calls(callee) {
-    mut self.copy_component(
+    copy_component(
+      mut writer,
       callee,
       source: boxed,
-      source_address: boxed.address,
-      mut fresh,
-      target_address: address,
+      source_component: boxed.memory,
+      target: fresh,
+      target_component: fresh.memory,
       span: None,
     )
   } else {
-    mut self.copy_range(boxed, mut fresh, start: 0, end: box.contents.size)
+    copy_range(mut writer, boxed.memory, fresh.memory, start: 0, end: box.contents.size)
   }
-  mut self.store_at(mut target, box.pointer.start, address)
-  var is_adopted = false
-  for (owner, region) in reaches {
-    if !is_adopted && owner.overlaps(box.pointer) {
-      is_adopted = true
-      mut target.owned.push(OwnedMemory(owner, memory: mut self.adopt(region, fresh.bytes)))
-    } else {
-      mut target.owned.push(OwnedMemory(owner, memory: mut self.absent(region)))
-    }
-  }
-  if is_adopted { Ok(Unit) } else { Err(StructuralError.WrongShape) }
+  store_at(mut writer, target.memory, box.pointer.start, allocated.address)
+  mut writer.adopt(place, owner: reach.place)
+  Ok(Unit)
 }
 
-fn Emitter.copy_elements(
-  mut self,
+fn copy_elements(
+  writer: mut emission.Writer,
   elements: Elements,
   source: Operand,
-  target: mut Operand,
+  target: Operand,
   count: ssa.ValueId,
-) -> Result[Unit, StructuralError] {
+) {
   let Calls(callee) = elements.treatment else {
-    let stride = mut self.word(elements.stride)
-    let bytes = mut self.binary(meaning.IntegerBinary.Multiply, scalar.Width.Bits64, count, right: stride)
-    mut self.copy_bytes(target.address, source.address, bytes, mut target.bytes, source.bytes)
-    return Ok(Unit)
+    let stride = word_constant(mut writer, elements.stride)
+    let bytes = combine_words(mut writer, meaning.IntegerBinary.Multiply, count, right: stride)
+    mut writer.copy_bytes(target.memory, source.memory, bytes)
+    return
   }
-  var loop = mut self.open_loop()
-  mut self.carry_operand(mut loop, mut target)?
-  var extended = target.copy()
-  mut self.enter_loop(loop, limit: count)?
-  let from = mut self.element(source.address, loop.index, elements.stride)
-  let to = mut self.element(target.address, loop.index, elements.stride)
-  mut self.copy_component(callee, source, source_address: from, mut extended, target_address: to, span: None)
-  mut self.repeat_loop(loop, carried: extended.contents())
+  let counted = count_to(mut writer, limit: count, initial: None)
+  let from = memory_of_element(mut writer, source.memory, counted.index, elements.stride)
+  let to = memory_of_element(mut writer, target.memory, counted.index, elements.stride)
+  copy_component(mut writer, callee, source, source_component: from, target, target_component: to, span: None)
+  continue_counting(mut writer, counted, carried: None)
 }
 
-fn Emitter.copy_buffer(
-  mut self,
+fn copy_buffer(
+  writer: mut emission.Writer,
   elements: Elements,
   pointer: ByteRange,
   source: BufferParts,
-  destination: CopyResult,
+  target: Operand,
+  passing: convention.Passing,
   size: UInt64,
 ) -> Result[Unit, StructuralError] {
-  var header = destination.target.copy()
-  mut self.copy_except(source.header, mut header, excluded: [pointer], size)
-  let has_buffer = mut self.is_allocated(source.capacity)
-  let allocated, unallocated = mut self.branch(has_buffer)
-  mut self.enter(unallocated)?
-  var empty = header.copy()
-  mut self.store_at(mut empty, pointer.start, source.elements.address)
-  empty.owned = mut self.absent_reaches(destination.reaches)
-  mut self.return_copied(empty, destination.passing)
-  mut self.enter(allocated)?
-  let Some((owner, elements_region)) = destination.reaches.first() else {
+  let Some(owned) = target.reaches.first() else {
     return Err(StructuralError.WrongShape)
   }
-  let stride = mut self.word(elements.stride)
-  let bytes = mut self.binary(meaning.IntegerBinary.Multiply, scalar.Width.Bits64, source.capacity, right: stride)
-  let address, memory = mut self.allocate(bytes, elements.alignment, ordinal: 0, ssa.Extent.Exact)
-  let beneath = mut self.absent_reaches(destination.reaches[1..])
-  var fresh = Operand(address, bytes: memory, owned: own beneath, is_transitive: false)
-  mut self.copy_elements(elements, source.elements, mut fresh, source.length)?
-  mut self.store_at(mut header, pointer.start, address)
-  header.owned = [OwnedMemory(owner, memory: mut self.adopt(elements_region, fresh.bytes))]
-  mut header.owned.append(fresh.owned.copy())
-  mut self.return_copied(header, destination.passing)
+  copy_except(mut writer, source.header, target.memory, excluded: [pointer], size)
+  let arms = branch_if_allocated(mut writer, source.capacity)
+  mut writer.resume(arms.no)
+  store_at(mut writer, target.memory, pointer.start, source.elements.memory.address)
+  return_copied(mut writer, target.memory, passing)
+  mut writer.resume(arms.yes)
+  let stride = word_constant(mut writer, elements.stride)
+  let bytes = combine_words(mut writer, meaning.IntegerBinary.Multiply, source.capacity, right: stride)
+  let fresh = mut writer.allocate(bytes, elements.alignment, origin: None)
+  let copied = Operand(memory: fresh.copy(), reaches: target.reaches[1..].copy())
+  copy_elements(mut writer, elements, source.elements, copied, source.length)
+  store_at(mut writer, target.memory, pointer.start, fresh.address)
+  mut writer.adopt(fresh.place, owner: owned.place)
+  return_copied(mut writer, target.memory, passing)
   Ok(Unit)
 }
 
@@ -238,17 +195,11 @@ fn lower_copy(
   pointer_width: scalar.PointerWidth,
 ) -> Result[ssa.Draft, StructuralError] {
   let size = subject_layout.size
+  let passing = convention.pass_result(subject_layout)
   var parameters: List[scalar.Scalar] = []
   var results: List[scalar.Scalar] = []
-  let produced = describe_arrival(
-    shape,
-    subject_layout,
-    convention.pass_result(subject_layout),
-    Direction.Result,
-    mut results,
-    pointer_width,
-  )?
-  if produced.passing is ByAddress {
+  let produced = describe_arrival(shape, subject_layout, passing, Direction.Result, mut results, pointer_width)?
+  if passing is ByAddress {
     parameters = own results
     results = []
   }
@@ -260,56 +211,37 @@ fn lower_copy(
     mut parameters,
     pointer_width,
   )?
-  var emitter = Emitter.start(
-    symbol,
-    ssa.Signature(
-      convention: ssa.Convention.Native,
-      own parameters,
-      own results,
-      footprint: ssa.Footprint(reads: received.places(), writes: [], consumes: [], creates: produced.places()),
-    ),
-  )
-  let result = mut emitter.prepare_result(produced)
-  let source = mut emitter.receive(received)
+  let entry = emission.enter(symbol, ssa.Convention.Native, parameters, results)
+  var writer = own entry.writer
+  var incoming = Incoming(values: entry.parameters.copy(), position: 0)
+  let target = open_operand(mut writer, mut incoming, produced)?
+  let source = receive(mut writer, mut incoming, received)?
   match shape {
     Buffer(elements, pointer, length_offset, capacity_offset) => {
-      let buffer = mut emitter.open_buffer(source, pointer, length_offset, capacity_offset)?
-      mut emitter.copy_buffer(elements, pointer, buffer, result, size)?
+      let buffer = open_buffer(mut writer, source, pointer, length_offset, capacity_offset)?
+      copy_buffer(mut writer, elements, pointer, buffer, target, passing, size)?
+      return finish_writing(own writer)
     }
-    Record(members) => {
-      var target = result.target.copy()
-      target.owned = mut emitter.absent_reaches(result.reaches)
-      mut emitter.copy_members(members, source, mut target, size)
-      mut emitter.return_copied(target, result.passing)
+    Record(members) => copy_members(mut writer, members, source, target, size)
+    FixedArray(elements, count) => if size > 0 || elements.treatment is Calls(_) {
+      let limit = word_constant(mut writer, count)
+      copy_elements(mut writer, elements, source, target, limit)
     }
-    FixedArray(elements, count) => {
-      var target = result.target.copy()
-      target.owned = mut emitter.absent_reaches(result.reaches)
-      if size > 0 || elements.treatment is Calls(_) {
-        let limit = mut emitter.word(count)
-        mut emitter.copy_elements(elements, source, mut target, limit)?
-      }
-      mut emitter.return_copied(target, result.passing)
-    }
-    Sum(encoding, variants) => if result.reaches.is_empty() && !variants.is_empty() {
-      var target = result.target.copy()
-      mut emitter.copy_range(source, mut target, start: 0, end: size)
-      mut emitter.return_copied(target, result.passing)
+    Sum(encoding, variants) => if target.reaches.is_empty() && !variants.is_empty() {
+      copy_range(mut writer, source.memory, target.memory, start: 0, end: size)
     } else {
-      let blocks = mut emitter.switch_variant(encoding, variants.length(), source)?
-      for ordinal, variant in variants.enumerate() {
-        mut emitter.enter(blocks[ordinal])?
-        var target = result.target.copy()
+      let points = switch_variant(mut writer, encoding, variants.length(), source.memory)
+      for variant, point in variants.zip(points) {
+        mut writer.resume(point)
         match variant {
-          Inline(members) => {
-            target.owned = mut emitter.absent_reaches(result.reaches)
-            mut emitter.copy_members(members, source, mut target, size)
-          }
-          Boxed(box) => mut emitter.copy_box(box, ordinal, source, mut target, result.reaches, size)?
+          Inline(members) => copy_members(mut writer, members, source, target, size)
+          Boxed(box) => copy_box(mut writer, box, source, target, size)?
         }
-        mut emitter.return_copied(target, result.passing)
+        return_copied(mut writer, target.memory, passing)
       }
+      return finish_writing(own writer)
     }
   }
-  own emitter.into_draft()
+  return_copied(mut writer, target.memory, passing)
+  finish_writing(own writer)
 }
