@@ -113,6 +113,11 @@ places each pure operation at its uses.
 - **`object.Field.Relative32`** holds `target + addend - address`, where
   `address` is the address of the field itself. A generator accounts for the
   distance to the next instruction in the addend.
+- **`structural.Component`** depends on the operation. Drop ignores `Trivial`,
+  `Bytes`, and `Scalar`. Copy moves the bytes of `Bytes` and `Scalar`.
+  Equality, order, and hash accept `Scalar` for a scalar and reject `Bytes`,
+  so a nested aggregate is `Calls`. A view, a shared value, and a handle have
+  no `Subject`, and `lowering` emits their operations.
 
 ## Control flow
 
