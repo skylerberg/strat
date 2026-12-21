@@ -1,0 +1,374 @@
+use backend.interpreter
+use backend.optimization
+use backend.optimization.memory
+use backend.ssa
+
+type CountedLoop(
+  entry: ssa.BlockId,
+  head: ssa.BlockId,
+  body: ssa.BlockId,
+  done: ssa.BlockId,
+  index: ssa.ValueId,
+  next: ssa.ValueId,
+)
+
+fn open_loop(builder: mut ssa.Builder, entry: ssa.BlockId) -> CountedLoop
+  requires entry.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count()) + 3
+  ensures result.entry == entry
+  ensures result.head.index < builder.block_count()
+  ensures result.body.index < builder.block_count()
+  ensures result.done.index < builder.block_count()
+{
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  CountedLoop(entry, head, body, done, index, next)
+}
+
+fn close_loop(
+  builder: mut ssa.Builder,
+  loop: CountedLoop,
+  limit: ssa.ValueId,
+  initial: List[ssa.ValueId],
+  repeated: List[ssa.ValueId],
+)
+  requires loop.entry.index < builder.block_count()
+  requires loop.head.index < builder.block_count()
+  requires loop.body.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  var entering = [memory.number(mut builder, bits: 0)]
+  mut entering.append_items(initial)
+  mut builder.finish_block(loop.entry, memory.jump(loop.head, entering))
+  let continues = memory.is_less(mut builder, loop.index, right: limit)
+  mut builder.finish_block(loop.head, memory.branch(continues, yes: loop.body, no: loop.done))
+  var next = [loop.next]
+  mut next.append_items(repeated)
+  mut builder.finish_block(loop.body, memory.jump(loop.head, next))
+}
+
+fn element(builder: mut ssa.Builder, base: ssa.ValueId, index: ssa.ValueId) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 8, offset: 0))
+}
+
+fn add_array_slot(builder: mut ssa.Builder, count: UInt64) -> ssa.SlotId
+  requires count * 8 <= UInt64.maximum
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.add_slot(ssa.Slot(bytes: count * 8, alignment: 8))
+}
+
+type Limit =
+  | Constant(count: UInt64)
+  | Argument
+
+fn build_array_sum(limit: Limit) -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word], results: [memory.word])
+  let slot = add_array_slot(mut builder, count: 4)
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let array = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  var contents = memory.absent(mut builder, entry, region)
+  for position: Int64 in 0..4
+    invariant entry.index < builder.block_count()
+  {
+    let address = memory.field(mut builder, base: array, offset: position * 8)
+    let bits = memory.number(mut builder, bits: UInt64.from_integer(position + 1))
+    let item = memory.add(mut builder, argument, right: bits)
+    contents = memory.store(mut builder, entry, region, address, value: item, contents)
+  }
+  let loop = open_loop(mut builder, entry)
+  let total = mut builder.add_parameter(loop.head, ssa.ValueType.Scalar(memory.word))
+  let address = element(mut builder, base: array, loop.index)
+  let item = memory.load(mut builder, loop.body, address, contents)
+  let sum = memory.add(mut builder, total, right: item)
+  let zero = memory.number(mut builder, bits: 0)
+  let stop = match limit {
+    Constant(count) => memory.number(mut builder, bits: count)
+    Argument => argument
+  }
+  close_loop(mut builder, loop, limit: stop, initial: [zero], repeated: [sum])
+  mut builder.finish_block(loop.done, ssa.Terminator.Return(values: [total], contents: []))
+  memory.finish(own builder)
+}
+
+fn optimize_for_release(function: ssa.Function) -> ssa.Function
+  uses Panic
+{
+  let optimized = optimization.optimize(
+    function.copy(),
+    optimization.list_passes(is_release: true),
+    footprints: [:],
+    escapes: [:],
+    result_ranges: [:],
+    inline_bodies: [:],
+  )
+  if !optimized.defects.is_empty() {
+    Panic.crash("the checker rejects a pass")
+  }
+  optimized.function.copy()
+}
+
+test "a sum over a small constant array has no load and no loop" uses Panic, RunForever {
+  let optimized = optimize_for_release(build_array_sum(Limit.Constant(4)))
+  assert optimized.draft().blocks.length() == 1
+  assert memory.count_loads(optimized) == 0 && memory.count_stores(optimized) == 0
+  assert memory.run(optimized, [10]) == Ok([50])
+}
+
+test "a loop with a large trip count is unchanged" uses Panic {
+  let function = build_array_sum(Limit.Constant(10_000))
+  assert unroll_loops(function) == function.draft()
+}
+
+test "a loop with an unknown trip count is unchanged" uses Panic {
+  let function = build_array_sum(Limit.Argument)
+  assert unroll_loops(function) == function.draft()
+}
+
+test "a loop whose body never runs is removed" uses Panic, RunForever {
+  let unrolled = memory.accept(unroll_loops(build_array_sum(Limit.Constant(0))))
+  assert find_loops(unrolled).is_empty() && memory.count_loads(unrolled) == 0
+  assert memory.run(unrolled, [10]) == Ok([0])
+}
+
+fn build_copied_sum(copied_bytes: UInt64) -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.pointer], results: [memory.word])
+  let slot = add_array_slot(mut builder, count: 4)
+  let static_memory = memory.add_memory(mut builder, ssa.RegionRoot.StaticData)
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let source = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let source_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(static_memory))
+  let array = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let absent = memory.absent(mut builder, entry, region)
+  let bytes = memory.number(mut builder, bits: copied_bytes)
+  let copied = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Copy(target: array, source, bytes, contents: ssa.Write(input: absent, output: copied), source_contents),
+    origin: None,
+  )
+  let second = memory.field(mut builder, base: array, offset: 8)
+  let hundred = memory.number(mut builder, bits: 100)
+  let changed = memory.store(mut builder, entry, region, address: second, value: hundred, contents: copied)
+  let loop = open_loop(mut builder, entry)
+  let total = mut builder.add_parameter(loop.head, ssa.ValueType.Scalar(memory.word))
+  let address = element(mut builder, base: array, loop.index)
+  let item = memory.load(mut builder, loop.body, address, contents: changed)
+  let sum = memory.add(mut builder, total, right: item)
+  let zero = memory.number(mut builder, bits: 0)
+  let four = memory.number(mut builder, bits: 4)
+  close_loop(mut builder, loop, limit: four, initial: [zero], repeated: [sum])
+  mut builder.finish_block(loop.done, ssa.Terminator.Return(values: [total], contents: []))
+  memory.finish(own builder)
+}
+
+fn run_copied_sum(function: ssa.Function) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var heap = interpreter.Memory.empty()
+  let source = mut heap.allocate(32)
+  for index: UInt64 in 0..4 {
+    mut heap.write(source + 8 * index, word: index + 1)
+  }
+  memory.run_in(function, mut heap, [source])
+}
+
+test "an array copied from static data reads only the elements that it uses" uses Panic, RunForever {
+  let optimized = optimize_for_release(build_copied_sum(copied_bytes: 32))
+  assert memory.count_steps(optimized, matches: fn(step) { step is Copy(..) | Store(..) }) == 0
+  assert memory.count_loads(optimized) == 3 && optimized.draft().blocks.length() == 1
+  assert run_copied_sum(optimized) == Ok([108])
+}
+
+test "an array stays in memory when a copy covers part of an element" uses Panic {
+  let optimized = optimize_for_release(build_copied_sum(copied_bytes: 28))
+  assert memory.count_steps(optimized, matches: fn(step) { step is Copy(..) }) == 1
+}
+
+fn build_repeated_update() -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word], results: [memory.word])
+  let slot = add_array_slot(mut builder, count: 2)
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let rounds = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let array = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let second = memory.field(mut builder, base: array, offset: 8)
+  let zero = memory.number(mut builder, bits: 0)
+  let two = memory.number(mut builder, bits: 2)
+  let absent = memory.absent(mut builder, entry, region)
+  let half = memory.store(mut builder, entry, region, address: array, value: zero, contents: absent)
+  let initial = memory.store(mut builder, entry, region, address: second, value: zero, contents: half)
+  let outer = open_loop(mut builder, entry)
+  let outer_contents = mut builder.add_parameter(outer.head, ssa.ValueType.Contents(region))
+  let inner = open_loop(mut builder, outer.body)
+  let contents = mut builder.add_parameter(inner.head, ssa.ValueType.Contents(region))
+  let address = element(mut builder, base: array, inner.index)
+  let item = memory.load(mut builder, inner.body, address, contents)
+  let sum = memory.add(mut builder, item, right: inner.next)
+  let stored = memory.store(mut builder, inner.body, region, address, value: sum, contents)
+  close_loop(mut builder, inner, limit: two, initial: [outer_contents], repeated: [stored])
+  mut builder.finish_block(entry, memory.jump(outer.head, [zero, initial]))
+  let continues = memory.is_less(mut builder, outer.index, right: rounds)
+  mut builder.finish_block(outer.head, memory.branch(continues, yes: outer.body, no: outer.done))
+  mut builder.finish_block(inner.done, memory.jump(outer.head, [outer.next, contents]))
+  let first_result = memory.load(mut builder, outer.done, address: array, contents: outer_contents)
+  let second_result = memory.load(mut builder, outer.done, address: second, contents: outer_contents)
+  let hundred = memory.number(mut builder, bits: 100)
+  let scaled = memory.add(mut builder, second_result, right: hundred)
+  let result = memory.add(mut builder, first_result, right: scaled)
+  mut builder.finish_block(outer.done, ssa.Terminator.Return(values: [result], contents: []))
+  memory.finish(own builder)
+}
+
+test "the elements that an inner loop updates become parameters of the outer loop" uses Panic, RunForever {
+  let function = build_repeated_update()
+  let optimized = optimize_for_release(function)
+  assert memory.count_loads(optimized) == 0 && memory.count_stores(optimized) == 0
+  assert find_loops(optimized).length() == 1
+  assert memory.run(function, [5]) == Ok([115]) && memory.run(optimized, [5]) == Ok([115])
+}
+
+fn build_search() -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let array = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let least = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let latch = mut builder.add_block()
+  let after = mut builder.add_block()
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  let one = memory.number(mut builder, bits: 1)
+  let three = memory.number(mut builder, bits: 3)
+  mut builder.finish_block(entry, memory.jump(head, [zero, initial]))
+  let continues = memory.is_less(mut builder, index, right: three)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: after))
+  let address = element(mut builder, base: array, index)
+  let item = memory.load(mut builder, body, address, contents)
+  let is_small = memory.is_less(mut builder, item, right: least)
+  mut builder.finish_block(body, memory.branch(is_small, yes: latch, no: after))
+  let next = memory.add(mut builder, index, right: one)
+  let stored = memory.store(mut builder, latch, region, address, value: zero, contents)
+  mut builder.finish_block(latch, memory.jump(head, [next, stored]))
+  mut builder.finish_block(after, ssa.Terminator.Return(values: [index], contents: [contents]))
+  memory.finish(own builder)
+}
+
+type SearchOutcome(result: Result[List[UInt64], interpreter.Fault], items: List[Option[UInt64]])
+
+fn run_search(function: ssa.Function, least: UInt64) -> SearchOutcome
+  uses Panic, RunForever
+{
+  var heap = interpreter.Memory.empty()
+  let array = mut heap.allocate(24)
+  for index: UInt64 in 0..3 {
+    mut heap.write(array + 8 * index, word: 10 * (index + 1))
+  }
+  let result = memory.run_in(function, mut heap, [array, least])
+  SearchOutcome(own result, items: [heap.read(array), heap.read(array + 8), heap.read(array + 16)])
+}
+
+test "a loop that several iterations can leave keeps its results" uses Panic, RunForever {
+  let function = build_search()
+  let unrolled = memory.accept(unroll_loops(function))
+  assert find_loops(unrolled).is_empty()
+  let bounds: List[UInt64] = [5, 15, 25, 35]
+  for least in bounds {
+    assert run_search(unrolled, least) == run_search(function, least)
+  }
+}
+
+fn build_checked_loop() -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let array = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let loop = open_loop(mut builder, entry)
+  let failure = mut builder.add_block()
+  let latch = mut builder.add_block()
+  let total = mut builder.add_parameter(loop.head, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  let four = memory.number(mut builder, bits: 4)
+  mut builder.finish_block(entry, memory.jump(loop.head, [zero, zero]))
+  let continues = memory.is_less(mut builder, loop.index, right: limit)
+  mut builder.finish_block(loop.head, memory.branch(continues, yes: loop.body, no: loop.done))
+  let is_inside = memory.is_less(mut builder, loop.index, right: four)
+  mut builder.finish_block(loop.body, memory.branch(is_inside, yes: latch, no: failure))
+  mut builder.finish_block(failure, ssa.Terminator.Unreachable([]))
+  let address = element(mut builder, base: array, loop.index)
+  let item = memory.load(mut builder, latch, address, contents)
+  let sum = memory.add(mut builder, total, right: item)
+  mut builder.finish_block(latch, memory.jump(loop.head, [loop.next, sum]))
+  mut builder.finish_block(loop.done, ssa.Terminator.Return(values: [total], contents: []))
+  memory.finish(own builder)
+}
+
+test "a bounds check does not give a loop a known trip count" uses Panic {
+  let function = build_checked_loop()
+  assert unroll_loops(function) == function.draft()
+}
+
+test "a loop that tests its condition at the bottom is unrolled" uses Panic, RunForever {
+  var builder = memory.start([memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let step = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let index = mut builder.add_parameter(body, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(body, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  let one = memory.number(mut builder, bits: 1)
+  let three = memory.number(mut builder, bits: 3)
+  mut builder.finish_block(entry, memory.jump(body, [zero, zero]))
+  let next = memory.add(mut builder, index, right: one)
+  let sum = memory.add(mut builder, total, right: step)
+  let continues = memory.is_less(mut builder, next, right: three)
+  mut builder.finish_block(
+    body,
+    ssa.Terminator.Branch(
+      condition: continues,
+      yes: ssa.Edge(target: body, arguments: [next, sum]),
+      no: ssa.Edge(target: done, arguments: []),
+    ),
+  )
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [sum], contents: []))
+  let unrolled = memory.accept(unroll_loops(memory.finish(own builder)))
+  assert find_loops(unrolled).is_empty() && memory.run(unrolled, [7]) == Ok([21])
+}
+
+test "a loop that makes a call is unchanged" uses Panic {
+  var builder = memory.start([], results: [])
+  let entry = mut builder.add_block()
+  let loop = open_loop(mut builder, entry)
+  memory.call(mut builder, loop.body, name: "work", arguments: [], memory.no_effects())
+  let two = memory.number(mut builder, bits: 2)
+  close_loop(mut builder, loop, limit: two, initial: [], repeated: [])
+  mut builder.finish_block(loop.done, ssa.Terminator.Return(values: [], contents: []))
+  let function = memory.finish(own builder)
+  assert unroll_loops(function) == function.draft()
+}
