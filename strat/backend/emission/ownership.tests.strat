@@ -1,0 +1,197 @@
+use backend.interpreter
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+fn enter_empty() -> Writer {
+  let entry = enter(main_symbol, ssa.Convention.Native, [], results: [])
+  own entry.writer
+}
+
+fn allocate_word(writer: mut Writer) -> Memory {
+  let bytes = number(mut writer, 8)
+  mut writer.allocate(bytes, alignment: 8, origin: None)
+}
+
+test "an allocation that nothing owns is reported" uses Panic {
+  var writer = enter_empty()
+  let block = allocate_word(mut writer)
+  mut writer.return_values([])
+  assert own writer.finish() == Err(EmissionError.UnownedMemory(block.place.copy()))
+}
+
+test "a discard does not end an allocation" uses Panic {
+  var writer = enter_empty()
+  let block = allocate_word(mut writer)
+  mut writer.discard(block.place)
+  mut writer.return_values([])
+  assert own writer.finish() == Err(EmissionError.UnownedMemory(block.place.copy()))
+}
+
+test "an allocation that the result adopts belongs to the caller" uses Panic {
+  let entry = enter(main_symbol, ssa.Convention.Native, [], results: [pointer])
+  var writer = own entry.writer
+  let block = allocate_word(mut writer)
+  mut writer.adopt(block.place, owner: result_place)
+  mut writer.return_values([block.address])
+  assert accept(own writer).signature.footprint.creates == [result_place.copy()]
+}
+
+test "an access through the place before an adoption is reported" uses Panic {
+  let entry = enter(main_symbol, ssa.Convention.Native, [], results: [word])
+  var writer = own entry.writer
+  let block = allocate_word(mut writer)
+  mut writer.adopt(block.place, owner: result_place)
+  let value = mut writer.load(word, block)
+  mut writer.return_values([value])
+  assert own writer.finish() == Err(EmissionError.MovedMemory(block.place.copy()))
+}
+
+test "an access after a join is reported when one path moved the memory" uses Panic {
+  let entry = enter(main_symbol, ssa.Convention.Native, [scalar.Scalar.Integer(scalar.Width.Bits8)], results: [word])
+  var writer = own entry.writer
+  let block = allocate_word(mut writer)
+  let arms = mut writer.branch(entry.parameters[0])
+  mut writer.resume(arms.yes)
+  mut writer.adopt(block.place, owner: result_place)
+  let first = writer.leave([])
+  mut writer.resume(arms.no)
+  let second = writer.leave([])
+  let _ = mut writer.join([first, second], [])
+  let value = mut writer.load(word, block)
+  mut writer.return_values([value])
+  assert own writer.finish() == Err(EmissionError.MovedMemory(block.place.copy()))
+}
+
+type SharedBlocks(writer: Writer, first: Memory, second: Memory)
+
+fn share_blocks() -> SharedBlocks {
+  var writer = enter_empty()
+  let first = allocate_word(mut writer)
+  let second = allocate_word(mut writer)
+  mut writer.relate(first.place, second.place)
+  SharedBlocks(own writer, own first, own second)
+}
+
+fn calls(step: ssa.Step, routine: symbol.BufferRoutine) -> Bool {
+  step is Call(callee: Direct(target), ..) && target == symbol.buffer_routine_symbol(routine)
+}
+
+test "a free in a region of several objects orders the loads around it" uses Panic {
+  var shared = share_blocks()
+  let _ = mut shared.writer.load(word, shared.second)
+  mut shared.writer.free(shared.first, origin: None)
+  let _ = mut shared.writer.load(word, shared.second)
+  mut shared.writer.return_values([])
+  let steps = list_steps(accept(own shared.writer))
+  let loaded = steps.filter_map(fn(step) {
+    if step is Load(contents, ..) { Some(contents) } else { None }
+  })
+  assert loaded.length() == 2 && loaded[0] != loaded[1]
+  assert steps.any(fn(step) { calls(step, symbol.BufferRoutine.Free) }) && !steps.any(fn(step) { step is Free(..) })
+}
+
+test "an allocation in a region of several objects keeps the contents of the others" uses Panic {
+  let shared = share_blocks()
+  var writer = own shared.writer
+  mut writer.return_values([])
+  let steps = list_steps(accept(own writer))
+  assert steps.filter(fn(step) { calls(step, symbol.BufferRoutine.Allocate) }).length() == 2
+  assert !steps.any(fn(step) { step is Allocate(..) })
+}
+
+test "a block of its own is allocated and freed by steps" uses Panic {
+  var writer = enter_empty()
+  let block = allocate_word(mut writer)
+  mut writer.free(block, origin: None)
+  mut writer.return_values([])
+  let steps = list_steps(accept(own writer))
+  assert steps.length() == 2 && steps[0] is Allocate(..) && steps[1] is Free(..)
+}
+
+fn replace_buffer() -> ssa.Draft
+  uses Panic
+{
+  let entry = enter(main_symbol, ssa.Convention.Native, [pointer], results: [])
+  var writer = own entry.writer
+  let header_place = ssa.Place(
+    root: ssa.RegionRoot.ParameterMemory(0),
+    path: [ssa.PathStep.Bytes(offset: 0, length: 8)],
+    extent: ssa.Extent.Exact,
+  )
+  let header = Memory(address: entry.parameters[0], place: own header_place)
+  let old = Memory(address: mut writer.load(pointer, header), place: pointee_place(0))
+  let fresh = allocate_word(mut writer)
+  let bytes = number(mut writer, 8)
+  mut writer.copy_bytes(fresh, old, bytes)
+  mut writer.free(old, origin: None)
+  mut writer.store(header, fresh.address)
+  mut writer.adopt(fresh.place, owner: old.place)
+  mut writer.return_values([])
+  accept(own writer)
+}
+
+test "an owner adopts the block that replaces its buffer" uses Panic, RunForever {
+  let draft = replace_buffer()
+  assert list_steps(draft).any(fn(step) { step is Adopt(..) })
+  var memory = interpreter.Memory.empty()
+  let old = mut memory.allocate(8)
+  let header = mut memory.allocate(8)
+  mut memory.write(old, word: 42)
+  mut memory.write(header, word: old)
+  let _ = run(draft, mut memory, [header])
+  let replaced = memory.read(header).expect("the header is written")
+  assert replaced != old && memory.read(replaced) == Some(42)
+  assert memory.live_blocks() == [header, replaced]
+}
+
+test "a loop can adopt a new block in each iteration" uses Panic, RunForever {
+  let entry = enter(main_symbol, ssa.Convention.Native, [pointer, word], results: [])
+  var writer = own entry.writer
+  let header = Memory(
+    address: entry.parameters[0],
+    place: ssa.Place(
+      root: ssa.RegionRoot.ParameterMemory(0),
+      path: [ssa.PathStep.Bytes(offset: 0, length: 8)],
+      extent: ssa.Extent.Exact,
+    ),
+  )
+  let zero = number(mut writer, 0)
+  let loop = mut writer.start_loop([zero], [word])
+  let continues = is_below(mut writer, loop.parameters[0], right: entry.parameters[1])
+  let arms = mut writer.branch(continues)
+  mut writer.resume(arms.yes)
+  let old = Memory(address: mut writer.load(pointer, header), place: pointee_place(0))
+  mut writer.free(old, origin: None)
+  let fresh = allocate_word(mut writer)
+  mut writer.store(fresh, loop.parameters[0])
+  mut writer.store(header, fresh.address)
+  mut writer.adopt(fresh.place, owner: old.place)
+  let next = increment(mut writer, loop.parameters[0])
+  mut writer.repeat(loop.loop, [next])
+  mut writer.resume(arms.no)
+  mut writer.return_values([])
+  let draft = accept(own writer)
+  var memory = interpreter.Memory.empty()
+  let first = mut memory.allocate(8)
+  let cell = mut memory.allocate(8)
+  mut memory.write(cell, word: first)
+  let _ = run(draft, mut memory, [cell, 3])
+  let last = memory.read(cell).expect("the cell is written")
+  assert memory.read(last) == Some(2) && memory.live_blocks() == [cell, last]
+}
+
+test "an access is reported when an earlier iteration of its loop moved the memory" uses Panic {
+  let entry = enter(main_symbol, ssa.Convention.Native, [scalar.Scalar.Integer(scalar.Width.Bits8)], results: [])
+  var writer = own entry.writer
+  let block = allocate_word(mut writer)
+  let loop = mut writer.start_loop([], [])
+  let _ = mut writer.load(word, block)
+  let arms = mut writer.branch(entry.parameters[0])
+  mut writer.resume(arms.yes)
+  mut writer.adopt(block.place, owner: result_place)
+  mut writer.repeat(loop.loop, [])
+  mut writer.resume(arms.no)
+  mut writer.return_values([])
+  assert own writer.finish() == Err(EmissionError.MovedMemory(block.place.copy()))
+}

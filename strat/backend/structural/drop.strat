@@ -1,92 +1,67 @@
 use backend.convention
+use backend.emission
 use backend.layout
-use backend.meaning
 use backend.scalar
 use backend.ssa
 use backend.symbol
 
-fn Emitter.drop_component(
-  mut self,
+fn drop_component(
+  writer: mut emission.Writer,
   treatment: Treatment,
-  operand: mut Operand,
-  address: ssa.ValueId,
+  operand: Operand,
+  component: emission.Memory,
   span: Option[ByteRange],
 ) {
   let Calls(callee) = treatment else {
     return
   }
-  let arguments = mut self.pass(callee.self_passing, address, operand.bytes)
-  let writes = mut self.writes(mut operand, callee.self_passing, span)
-  mut self.call(callee.symbol, own arguments, results: [], reads: [], writes: [], replaced: writes)
+  let arguments = pass(mut writer, callee.self_passing, component)
+  let effects = ssa.Footprint(reads: [], writes: operand.touched(callee.self_passing, span), consumes: [], creates: [])
+  let _ = mut writer.call(ssa.Callee.Direct(callee.symbol), arguments, results: [], own effects, origin: None)
 }
 
-fn Emitter.drop_members(mut self, members: List[Member], operand: mut Operand) {
+fn drop_members(writer: mut emission.Writer, members: List[Member], operand: Operand) {
   for member in members {
     if member.treatment is Calls(_) {
-      let address = mut self.shift(operand.address, bytes: member.bytes.start)
-      mut self.drop_component(member.treatment, mut operand, address, span: Some(member.bytes))
+      let component = memory_at(mut writer, operand.memory, offset: member.bytes.start)
+      drop_component(mut writer, member.treatment, operand, component, span: Some(member.bytes))
     }
   }
 }
 
-fn Emitter.return_dropped(mut self, operand: Operand) {
-  for contents in operand.contents() {
-    mut self.step(ssa.Step.Discard(contents))
+fn return_dropped(writer: mut emission.Writer, subject: Operand) {
+  mut writer.discard(subject.memory.place)
+  for reach in subject.reaches {
+    mut writer.discard(reach.place)
   }
-  mut self.finish(ssa.Terminator.Return(values: [], contents: []))
+  mut writer.return_values([])
 }
 
-fn Emitter.drop_box(mut self, box: Box, operand: Operand) -> Result[Unit, StructuralError] {
-  let _, remainder = split_owner(operand, box.pointer)?
-  var contents = mut self.open_box(box, operand)?
-  let address = contents.address
-  mut self.drop_component(box.treatment, mut contents, address, span: None)
-  mut self.step(ssa.Step.Free(address, contents: [contents.bytes.contents]))
-  mut self.return_dropped(remainder)
+fn drop_box(writer: mut emission.Writer, box: Box, subject: Operand) -> Result[Unit, StructuralError] {
+  let contents = open_box(mut writer, box, subject)?
+  drop_component(mut writer, box.treatment, contents, contents.memory, span: None)
+  mut writer.free(contents.memory, origin: None)
   Ok(Unit)
 }
 
-fn Emitter.drop_elements(
-  mut self,
-  elements: Elements,
-  operand: mut Operand,
-  count: ssa.ValueId,
-) -> Result[Unit, StructuralError] {
+fn drop_elements(writer: mut emission.Writer, elements: Elements, operand: Operand, count: ssa.ValueId) {
   if !(elements.treatment is Calls(_)) {
-    return Ok(Unit)
+    return
   }
-  var loop = mut self.open_loop()
-  mut self.carry_operand(mut loop, mut operand)?
-  var remaining = operand.copy()
-  mut self.enter_loop(loop, limit: count)?
-  let address = mut self.element(operand.address, loop.index, elements.stride)
-  mut self.drop_component(elements.treatment, mut remaining, address, span: None)
-  mut self.repeat_loop(loop, carried: remaining.contents())
+  let counted = count_to(mut writer, limit: count, initial: None)
+  let element = memory_of_element(mut writer, operand.memory, counted.index, elements.stride)
+  drop_component(mut writer, elements.treatment, operand, element, span: None)
+  continue_counting(mut writer, counted, carried: None)
 }
 
-fn Emitter.is_allocated(mut self, capacity: ssa.ValueId) -> ssa.ValueId {
-  let zero = mut self.word(0)
-  mut self.compare(meaning.IntegerComparison.NotEqual, scalar.Width.Bits64, capacity, right: zero)
-}
-
-fn Emitter.drop_buffer(mut self, elements: Elements, buffer: BufferParts) -> Result[Unit, StructuralError] {
-  var remaining = buffer.elements.copy()
-  mut self.drop_elements(elements, mut remaining, buffer.length)?
-  for contents in buffer.header.contents() {
-    mut self.step(ssa.Step.Discard(contents))
-  }
-  for owned in remaining.owned {
-    mut self.step(ssa.Step.Discard(owned.memory.contents))
-  }
-  let has_buffer = mut self.is_allocated(buffer.capacity)
-  let allocated, unallocated = mut self.branch(has_buffer)
-  mut self.enter(allocated)?
-  mut self.step(ssa.Step.Free(address: remaining.address, contents: [remaining.bytes.contents]))
-  mut self.finish(ssa.Terminator.Return(values: [], contents: []))
-  mut self.enter(unallocated)?
-  mut self.step(ssa.Step.Discard(remaining.bytes.contents))
-  mut self.finish(ssa.Terminator.Return(values: [], contents: []))
-  Ok(Unit)
+fn drop_buffer(writer: mut emission.Writer, elements: Elements, buffer: BufferParts, subject: Operand) {
+  drop_elements(mut writer, elements, buffer.elements, buffer.length)
+  let arms = branch_if_allocated(mut writer, buffer.capacity)
+  mut writer.resume(arms.yes)
+  mut writer.free(buffer.elements.memory, origin: None)
+  return_dropped(mut writer, subject)
+  mut writer.resume(arms.no)
+  return_dropped(mut writer, subject)
 }
 
 fn lower_drop(
@@ -98,46 +73,37 @@ fn lower_drop(
   var parameters: List[scalar.Scalar] = []
   let passing = convention.pass_parameter(subject_layout, convention.Access.Consume)
   let arrival = describe_arrival(shape, subject_layout, passing, Direction.Argument, mut parameters, pointer_width)?
-  var emitter = Emitter.start(
-    symbol,
-    ssa.Signature(
-      convention: ssa.Convention.Native,
-      own parameters,
-      results: [],
-      footprint: ssa.Footprint(reads: [], writes: [], consumes: arrival.places(), creates: []),
-    ),
-  )
-  var operand = mut emitter.receive(arrival)
+  let entry = emission.enter(symbol, ssa.Convention.Native, parameters, results: [])
+  var writer = own entry.writer
+  var incoming = Incoming(values: entry.parameters.copy(), position: 0)
+  let subject = receive(mut writer, mut incoming, arrival)?
   match shape {
     Record(members) => {
-      mut emitter.drop_members(members, mut operand)
-      mut emitter.return_dropped(operand)
+      drop_members(mut writer, members, subject)
+      return_dropped(mut writer, subject)
     }
     FixedArray(elements, count) => {
-      let limit = mut emitter.word(count)
-      mut emitter.drop_elements(elements, mut operand, limit)?
-      mut emitter.return_dropped(operand)
+      let limit = word_constant(mut writer, count)
+      drop_elements(mut writer, elements, subject, limit)
+      return_dropped(mut writer, subject)
     }
     Buffer(elements, pointer, length_offset, capacity_offset) => {
-      let buffer = mut emitter.open_buffer(operand, pointer, length_offset, capacity_offset)?
-      mut emitter.drop_buffer(elements, buffer)?
+      let buffer = open_buffer(mut writer, subject, pointer, length_offset, capacity_offset)?
+      drop_buffer(mut writer, elements, buffer, subject)
     }
-    Sum(encoding, variants) => if operand.owned.is_empty() && !variants.is_empty() {
-      mut emitter.return_dropped(operand)
+    Sum(encoding, variants) => if subject.reaches.is_empty() && !variants.is_empty() {
+      return_dropped(mut writer, subject)
     } else {
-      let blocks = mut emitter.switch_variant(encoding, variants.length(), operand)?
-      for variant, block in variants.zip(blocks) {
-        mut emitter.enter(block)?
+      let points = switch_variant(mut writer, encoding, variants.length(), subject.memory)
+      for variant, point in variants.zip(points) {
+        mut writer.resume(point)
         match variant {
-          Inline(members) => {
-            var remaining = operand.copy()
-            mut emitter.drop_members(members, mut remaining)
-            mut emitter.return_dropped(remaining)
-          }
-          Boxed(box) => mut emitter.drop_box(box, operand)?
+          Inline(members) => drop_members(mut writer, members, subject)
+          Boxed(box) => drop_box(mut writer, box, subject)?
         }
+        return_dropped(mut writer, subject)
       }
     }
   }
-  own emitter.into_draft()
+  finish_writing(own writer)
 }

@@ -1,152 +1,148 @@
 use backend.convention
+use backend.emission
 use backend.layout
 use backend.meaning
 use backend.scalar
 use backend.ssa
 use backend.symbol
 
-type PartialHash(writer: symbol.Symbol, writer_contents: List[ssa.ValueId], accumulator: ssa.ValueId)
+type HashWriter(symbol: symbol.Symbol, reads: List[ssa.Place])
 
-fn Emitter.write_hash(mut self, partial: mut PartialHash, word: ssa.ValueId) {
-  partial.accumulator = mut self.call_for_scalar(
-    partial.writer,
-    arguments: [partial.accumulator, word],
-    meaning.word,
-    reads: partial.writer_contents.copy(),
-  )
+fn write_hash(
+  writer: mut emission.Writer,
+  hash_writer: HashWriter,
+  accumulator: ssa.ValueId,
+  word: ssa.ValueId,
+) -> ssa.ValueId {
+  call_for_scalar(mut writer, hash_writer.symbol, [accumulator, word], meaning.word, reads: hash_writer.reads.copy())
 }
 
-fn Emitter.hash_component(
-  mut self,
+fn hash_component(
+  writer: mut emission.Writer,
+  hash_writer: HashWriter,
+  accumulator: ssa.ValueId,
   treatment: Treatment,
-  partial: mut PartialHash,
-  operand: Operand,
-  address: ssa.ValueId,
+  owner: Operand,
+  component: emission.Memory,
   span: Option[ByteRange],
-) {
+) -> ssa.ValueId {
   match treatment {
-    Plain => {}
+    Plain => accumulator
     Scalar(type, signedness) => {
-      let value = mut self.load(type, address, operand.bytes)
-      let word = mut self.canonical_word(type, signedness, value)
-      mut self.write_hash(mut partial, word)
+      let value = mut writer.load(type, component)
+      let word = canonical_word(mut writer, type, signedness, value)
+      write_hash(mut writer, hash_writer, accumulator, word)
     }
     Calls(callee) => {
-      var arguments = mut self.pass(callee.self_passing, address, operand.bytes)
-      mut arguments.push(partial.accumulator)
-      var reads = operand.reads(callee.self_passing, span)
-      mut reads.append_items(partial.writer_contents)
-      partial.accumulator = mut self.call_for_scalar(callee.symbol, own arguments, meaning.word, own reads)
+      var arguments = pass(mut writer, callee.self_passing, component)
+      mut arguments.push(accumulator)
+      var reads = owner.touched(callee.self_passing, span)
+      mut reads.append_items(hash_writer.reads)
+      call_for_scalar(mut writer, callee.symbol, arguments, meaning.word, own reads)
     }
   }
 }
 
-fn Emitter.hash_members(mut self, members: List[Member], partial: mut PartialHash, operand: Operand) {
+fn hash_members(
+  writer: mut emission.Writer,
+  hash_writer: HashWriter,
+  initial: ssa.ValueId,
+  members: List[Member],
+  owner: Operand,
+) -> ssa.ValueId {
+  var accumulator = initial
   for member in members {
-    let address = mut self.shift(operand.address, bytes: member.bytes.start)
-    mut self.hash_component(member.treatment, mut partial, operand, address, span: Some(member.bytes))
+    let component = memory_at(mut writer, owner.memory, offset: member.bytes.start)
+    accumulator = hash_component(
+      mut writer,
+      hash_writer,
+      accumulator,
+      member.treatment,
+      owner,
+      component,
+      span: Some(member.bytes),
+    )
   }
+  accumulator
 }
 
-fn Emitter.hash_elements(
-  mut self,
+fn hash_elements(
+  writer: mut emission.Writer,
+  hash_writer: HashWriter,
+  initial: ssa.ValueId,
   elements: Elements,
-  partial: mut PartialHash,
-  operand: Operand,
+  owner: Operand,
   count: ssa.ValueId,
-) -> Result[Unit, StructuralError] {
+) -> Result[ssa.ValueId, StructuralError] {
   if elements.treatment is Plain {
-    return Ok(Unit)
+    return Ok(initial)
   }
-  var loop = mut self.open_loop()
-  partial.accumulator = mut self.carry(mut loop, ssa.ValueType.Scalar(meaning.word), partial.accumulator)?
-  var extended = partial.copy()
-  mut self.enter_loop(loop, limit: count)?
-  let address = mut self.element(operand.address, loop.index, elements.stride)
-  mut self.hash_component(elements.treatment, mut extended, operand, address, span: None)
-  mut self.repeat_loop(loop, carried: [extended.accumulator])
+  let counted = count_to(mut writer, limit: count, initial: Some(initial))
+  let accumulator = counted.carried.ok_or(StructuralError.WrongShape)?
+  let element = memory_of_element(mut writer, owner.memory, counted.index, elements.stride)
+  let extended = hash_component(mut writer, hash_writer, accumulator, elements.treatment, owner, element, span: None)
+  continue_counting(mut writer, counted, carried: Some(extended))
+  Ok(accumulator)
 }
 
-fn Emitter.hash_variant(
-  mut self,
+fn hash_variant(
+  writer: mut emission.Writer,
+  hash_writer: HashWriter,
+  initial: ssa.ValueId,
   variant: VariantShape,
-  partial: mut PartialHash,
-  operand: Operand,
-) -> Result[Unit, StructuralError] {
+  owner: Operand,
+) -> Result[ssa.ValueId, StructuralError] {
   match variant {
-    Inline(members) => mut self.hash_members(members, mut partial, operand)
+    Inline(members) => Ok(hash_members(mut writer, hash_writer, initial, members, owner))
     Boxed(box) => {
-      let contents = mut self.open_box(box, operand)?
-      mut self.hash_component(box.treatment, mut partial, contents, contents.address, span: None)
+      let contents = open_box(mut writer, box, owner)?
+      Ok(hash_component(mut writer, hash_writer, initial, box.treatment, contents, contents.memory, span: None))
     }
   }
-  Ok(Unit)
-}
-
-fn Emitter.return_hash(mut self, partial: PartialHash) {
-  mut self.finish(ssa.Terminator.Return(values: [partial.accumulator], contents: []))
 }
 
 fn lower_shape_hash(
   symbol: symbol.Symbol,
   shape: Shape,
   subject_layout: layout.Layout,
-  writer: symbol.Symbol,
-  writer_reads: List[ssa.Place],
+  hash_writer: HashWriter,
   pointer_width: scalar.PointerWidth,
 ) -> Result[ssa.Draft, StructuralError] {
+  if !hash_writer.reads.all(fn(place) { place.root is StaticData | External }) {
+    return Err(StructuralError.WrongShape)
+  }
   var parameters: List[scalar.Scalar] = []
   let passing = convention.pass_parameter(subject_layout, convention.Access.Read)
   let arrival = describe_arrival(shape, subject_layout, passing, Direction.Argument, mut parameters, pointer_width)?
   mut parameters.push(meaning.word)
-  if !writer_reads.all(fn(place) { place.root is StaticData | External }) {
-    return Err(StructuralError.WrongShape)
-  }
-  var reads = arrival.places()
-  mut reads.append_items(writer_reads)
-  var emitter = Emitter.start(
-    symbol,
-    ssa.Signature(
-      convention: ssa.Convention.Native,
-      own parameters,
-      results: [meaning.word],
-      footprint: ssa.Footprint(own reads, writes: [], consumes: [], creates: []),
-    ),
-  )
-  let operand = mut emitter.receive(arrival)
-  let initial = mut emitter.add_parameter(ssa.ValueType.Scalar(meaning.word))
-  var writer_contents: List[ssa.ValueId] = []
-  for place in writer_reads {
-    let region = mut emitter.add_region(place)
-    mut writer_contents.push(mut emitter.add_parameter(ssa.ValueType.Contents(region)))
-  }
-  var partial = PartialHash(writer, own writer_contents, accumulator: initial)
-  match shape {
-    Record(members) => mut emitter.hash_members(members, mut partial, operand)
+  let entry = emission.enter(symbol, ssa.Convention.Native, parameters, results: [meaning.word])
+  var writer = own entry.writer
+  var incoming = Incoming(values: entry.parameters.copy(), position: 0)
+  let subject = receive(mut writer, mut incoming, arrival)?
+  let initial = mut incoming.next()?
+  let accumulator = match shape {
+    Record(members) => hash_members(mut writer, hash_writer, initial, members, subject)
     FixedArray(elements, count) => {
-      let limit = mut emitter.word(count)
-      mut emitter.hash_elements(elements, mut partial, operand, limit)?
+      let limit = word_constant(mut writer, count)
+      hash_elements(mut writer, hash_writer, initial, elements, subject, limit)?
     }
     Buffer(elements, pointer, length_offset, capacity_offset) => {
-      let buffer = mut emitter.open_buffer(operand, pointer, length_offset, capacity_offset)?
-      mut emitter.write_hash(mut partial, buffer.length)
-      mut emitter.hash_elements(elements, mut partial, buffer.elements, buffer.length)?
+      let buffer = open_buffer(mut writer, subject, pointer, length_offset, capacity_offset)?
+      let with_length = write_hash(mut writer, hash_writer, initial, buffer.length)
+      hash_elements(mut writer, hash_writer, with_length, elements, buffer.elements, buffer.length)?
     }
     Sum(encoding, variants) => {
-      if !variants.is_empty() {
-        let index = mut emitter.variant_index(encoding, variants.length(), operand)
-        mut emitter.write_hash(mut partial, index)
+      let index = variant_index(mut writer, encoding, variants.length(), subject.memory)
+      let with_index = write_hash(mut writer, hash_writer, initial, index)
+      let points = switch_variant(mut writer, encoding, variants.length(), subject.memory)
+      for variant, point in variants.zip(points) {
+        mut writer.resume(point)
+        let extended = hash_variant(mut writer, hash_writer, with_index, variant, subject)?
+        mut writer.return_values([extended])
       }
-      let blocks = mut emitter.switch_variant(encoding, variants.length(), operand)?
-      for variant, block in variants.zip(blocks) {
-        mut emitter.enter(block)?
-        var extended = partial.copy()
-        mut emitter.hash_variant(variant, mut extended, operand)?
-        mut emitter.return_hash(extended)
-      }
-      return own emitter.into_draft()
+      return finish_writing(own writer)
     }
   }
-  mut emitter.return_hash(partial)
-  own emitter.into_draft()
+  mut writer.return_values([accumulator])
+  finish_writing(own writer)
 }
