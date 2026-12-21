@@ -48,6 +48,8 @@ internal fn check_expression(
       }
       make_expression(mut tables, origin, expression_type: types.Type.Never, kind: core.ExpressionKind.Unreachable)
     }
+    Break | Continue if state.loops.last() is Some(Structural) =>
+      invalid_reflection(mut tables, written.id, "structural iteration does not support break or continue")
     Break => {
       if state.forbids_control_flow() {
         mut tables.report(
@@ -70,7 +72,7 @@ internal fn check_expression(
       }
       make_expression(mut tables, origin, expression_type: types.Type.Never, kind: core.ExpressionKind.Continue)
     }
-    SelfValue => check_self_expression(program, mut tables, mut state, written.id)
+    SelfValue => check_self_expression(program, env, mut tables, mut state, written.id)
     SelfTypeValue => {
       mut tables.report(inference_diagnostics.InferenceDiagnostic.SelfTypeAsValue(origin: written.id))
       make_hole_expression(mut tables, origin)
@@ -116,6 +118,10 @@ internal fn check_expression(
       check_lambda_expression(program, env, mut tables, mut state, written.id, lambda, expected, infer_uses: false)
     If as if_expression =>
       check_if_expression(program, env, mut tables, mut state, written.id, if_expression, expected)
+    Reflect(subject, arms) =>
+      check_reflection(program, env, mut tables, mut state, written.id, subject, arms, expected)
+    Construct(subject, body) =>
+      check_construction(program, env, mut tables, mut state, written.id, subject, body)
     Match as match_expression =>
       check_match_expression(program, env, mut tables, mut state, written.id, match_expression, expected)
     Provide(implementations, body) =>
@@ -502,10 +508,7 @@ fn check_tagged_string_literal(
     }
     _ => types.make_declared(tag_definition, [])
   }
-  let lit_list_type = types.make_declared(
-    identity.make_well_known_id(well_known.Item.List),
-    [types.make_declared(identity.make_well_known_id(well_known.Item.Literal), [])],
-  )
+  let lit_list_type = types.Type.list(types.make_declared(identity.make_well_known_id(well_known.Item.Literal), []))
   let Some((is_valid_id, is_valid_sig, is_valid_bindings)) = resolve_template_method(
     program, env, mut tables, tag_definition, tag_type, name: "is_valid_template",
   ) else {
@@ -574,18 +577,12 @@ fn check_tagged_string_literal(
     ),
   )
   let template_type = types.make_declared(identity.make_well_known_id(well_known.Item.Template), [interp_type.copy()])
-  let interp_list_type = types.make_declared(identity.make_well_known_id(well_known.Item.List), [interp_type.copy()])
-  let interp_list_kind = if state.context.is_specification() {
-    core.ExpressionKind.Specification(term: core.SpecificationTerm.SequenceLiteral(elements: own interp_exprs))
-  } else {
-    let carries_view = !types.contains_hole(interp_type) && type_properties.may_be_view(program.type_facts, env.bounds, interp_type)
-    lower_list(mut tables, origin, interp_type, own interp_exprs, carries_view)
-  }
+  let interp_list_type = types.Type.list(interp_type)
   let interp_list_expr = make_expression(
     mut tables,
     origin,
     expression_type: own interp_list_type,
-    kind: own interp_list_kind,
+    kind: core.ExpressionKind.SequenceLiteral(elements: own interp_exprs),
   )
   let template_expr = make_expression(
     mut tables,
@@ -704,6 +701,7 @@ fn BodyState.capture_self(mut self, type_facts: type_properties.Facts, tables: m
 
 fn check_self_expression(
   program: ProgramView,
+  env: Scope,
   tables: mut CheckTables,
   state: mut BodyState,
   origin_id: source.NodeId,
@@ -715,7 +713,7 @@ fn check_self_expression(
     mut tables.report(inference_diagnostics.InferenceDiagnostic.SelfOutsideMethod(origin: origin_id))
     return make_hole_expression(mut tables, origin)
   }
-  let declared_type = binding.value_type.copy()
+  let declared_type = types.substitute(env.bounds.refinements, binding.value_type)
   let local = binding.local.copy()
   let effective_type = state.effective_type(local, declared_type)
   mut state.capture_self(program.type_facts, mut tables, origin_id)
@@ -746,6 +744,14 @@ fn check_named_expression(
     return make_hole_expression(mut tables, origin)
   }
   match target {
+    Reflection(TypeName(subject)) => {
+      let Some(Subject(type)) = state.locals.get(subject) else { Panic.crash("unbound reflection subject") }
+      let kind = if program.definitions.reflected_name(type) is Some(text) {
+        core.ExpressionKind.Literal(language.Literal.Text(own text))
+      } else { core.ExpressionKind.TypeName(subject: type.copy()) }
+      make_expression(mut tables, origin, types.string_type(), own kind)
+    }
+    Reflection(_) => invalid_reflection(mut tables, origin_id, "reflection bindings cannot be used as runtime values")
     Local(binding_id) => {
       let Some(binding) = state.find_local(binding_id) else {
         return make_hole_expression(mut tables, origin)
@@ -761,7 +767,7 @@ fn check_named_expression(
       let binding_local = binding.local.copy()
       let binding_depth = binding.lambda_depth
       let binding_is_proof = binding.is_proof
-      let declared_type = binding.value_type.copy()
+      let declared_type = types.substitute(env.bounds.refinements, binding.value_type)
       let effective_type = state.effective_type(binding_local, declared_type)
       if binding_depth < state.lambda_depth() {
         state.check_capture(program.type_facts, mut tables, binding, origin_id)
@@ -816,8 +822,8 @@ fn check_named_expression(
     }
     Visited => {
       let visited_ty = match state.loops.last() {
-        Some(visited_type) => visited_type.copy().unwrap_or(types.Type.Hole)
-        None => types.Type.Hole
+        Some(For(visited_type)) => visited_type.copy()
+        _ => types.Type.Hole
       }
       make_expression(
         mut tables,
@@ -983,6 +989,9 @@ fn check_member_expression(
   uses Panic, RunForever
 {
   let origin = core.Origin.Written(node_id: origin_id)
+  if reflected_binding(env, base) is Some(binding) {
+    return check_reflected_member(mut tables, state, origin_id, binding, name.syntax.text)
+  }
   if env.resolved.find_target(name) is Some(_) {
     return check_named_expression(program, env, mut tables, mut state, origin_id, name, explicit_type_args: None, expected)
   }
@@ -1102,7 +1111,7 @@ fn check_member_expression(
     return make_hole_expression(mut tables, origin)
   }
   let base_place = unwrap_place_for_use(own checked_base)
-  let projected = field_info.project(own base_place, name, origin)
+  let projected = field_info.project(own base_place, name.syntax.text, name.id, origin)
   make_expression(
     mut tables,
     origin,
@@ -1251,25 +1260,15 @@ fn check_index_or_slice(
     if unwrapped is Hole | Never {
       return make_hole_expression(mut tables, origin)
     }
-    let slice_elem: Option[(types.Type, Bool)] = match unwrapped {
-      Declared(definition, arguments) if identity.is_well_known(well_known.Item.List, definition) && arguments.length() == 1 =>
-        Some((arguments[0].copy(), false))
-      Array(element, ..) => Some((element.copy(), false))
-      Storage(element) => Some((element.copy(), false))
-      Declared(definition, arguments) if identity.is_well_known(well_known.Item.Sequence, definition) && arguments.length() == 1 =>
-        Some((arguments[0].copy(), true))
-      _ => None
-    }
-    let Some((elem_type, is_sequence)) = own slice_elem else {
+    let Some(raw_slice_type) = types.find_slice_type(unwrapped) else {
       mut tables.report(inference_diagnostics.InferenceDiagnostic.NotSliceable(origin: origin_id, base: base_type.copy()))
       return make_hole_expression(mut tables, origin)
     }
-    let raw_slice_type = if is_sequence {
-      types.Type.sequence(elem_type)
-    } else {
-      let list = identity.make_well_known_id(well_known.Item.List)
-      if !mut tables.require_interface(program.definitions, list) { return make_hole_expression(mut tables, origin) }
-      types.make_declared(list, [elem_type.copy()])
+    let is_sequence = types.find_specification_sequence_element(raw_slice_type) is Some(_)
+    if !is_sequence && raw_slice_type is Declared(definition, ..)
+      && !mut tables.require_interface(program.definitions, definition)
+    {
+      return make_hole_expression(mut tables, origin)
     }
     let widened_base = if types.strip_wrappers(base_type) != unwrapped {
       let base_origin = checked_base.origin
@@ -1301,13 +1300,12 @@ fn check_index_or_slice(
     }
     return own use_expr
   }
-  let builtin_elem: Option[(types.Type, types.Type)] = match unwrapped {
-    Declared(definition, arguments) if identity.is_well_known(well_known.Item.List, definition) && arguments.length() == 1 =>
-      Some((arguments[0].copy(), types.make_primitive(language.Primitive.UInt64)))
-    Array(element, ..) | Storage(element) => Some((element.copy(), types.make_primitive(language.Primitive.UInt64)))
-    Declared(definition, arguments) if identity.is_well_known(well_known.Item.Sequence, definition) && arguments.length() == 1 =>
-      Some((arguments[0].copy(), types.Type.Integer))
-    _ => None
+  let builtin_elem = if types.find_sequence_element(unwrapped) is Some(element) {
+    Some((element.copy(), types.make_primitive(language.Primitive.UInt64)))
+  } else if types.find_specification_sequence_element(unwrapped) is Some(element) {
+    Some((element.copy(), types.Type.Integer))
+  } else {
+    None
   }
   if own builtin_elem is Some((raw_elem, key_type)) {
     let checked_idx = check_expression(program, env, mut tables, mut state, written: index_syntax, expected: Some(key_type.copy()))

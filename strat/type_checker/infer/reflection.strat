@@ -1,0 +1,199 @@
+use core
+use core.identity
+use core.types
+use standard_library.well_known
+use support.source
+use syntax
+use type_checker.inference_diagnostics
+use type_checker.resolve
+use type_properties
+
+fn reflected_shapes(program: ProgramView, env: Scope, subject: types.Type) -> List[types.ReflectionShape]
+  uses Panic
+{
+  if subject is GenericParameter(parameter) {
+    if types.numeric_types(env.bounds.list(parameter), include_floats: true) is Some(numeric) {
+      var shapes: List[types.ReflectionShape] = []
+      for builtin in numeric {
+        if builtin.find_primitive() is Some(primitive) {
+          mut shapes.push(types.ReflectionShape.Primitive(primitive))
+        }
+      }
+      return own shapes
+    }
+    if env.bounds.list(parameter).contains(types.Bound.Decomposable) {
+      return types.ReflectionShape.all().filter(fn(shape) { !(shape is Other) })
+    }
+    return types.ReflectionShape.all()
+  }
+  let declaration = if types.find_head(subject) is Some(owner) {
+    program.definitions.find_type_interface(owner)
+  } else { None }
+  [types.reflection_shape(subject, declaration)]
+}
+
+fn invalid_reflection(tables: mut CheckTables, origin: source.NodeId, reason: String) -> core.Expression
+  uses Panic
+{
+  mut tables.report(inference_diagnostics.InferenceDiagnostic.InvalidReflection(origin, reason: reason.copy()))
+  make_hole_expression(mut tables, core.Origin.Written(node_id: origin))
+}
+
+fn accepts_shape(pattern: syntax.ReflectionPattern, shape: types.ReflectionShape) -> Bool {
+  match pattern {
+    Wildcard => true
+    Record(_) => shape is Record
+    Sum(_) => shape is Sum
+    Shape(name, parameters) => !(shape is Record | Sum | Other)
+      && shape.show() == name.syntax.text && parameters.length() == shape.arity()
+  }
+}
+
+fn check_reflection(
+  program: ProgramView,
+  env: Scope,
+  tables: mut CheckTables,
+  state: mut BodyState,
+  origin: source.NodeId,
+  written: syntax.Node[syntax.TypeExpression],
+  arms: List[syntax.Node[syntax.ReflectionArm]],
+  expected: Option[types.Type],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let annotated = check_annotation(program, env, mut tables.diagnostics, written)
+  let subject = types.strip_view(annotated).copy()
+  if subject is Hole { return make_hole_expression(mut tables, core.Origin.Written(node_id: origin)) }
+  var remaining = reflected_shapes(program, env, subject)
+  let infer_result = expected is None || (expected is Some(hint) && types.contains_hole(hint))
+  var result_type = if expected is Some(target) && !infer_result { target.copy() } else { types.Type.Never }
+  var checked: List[core.ReflectionArm] = []
+  var borrows = false
+  var diverges = true
+  let in_specification = state.context.is_specification()
+  for arm in arms {
+    let pattern = arm.syntax.pattern
+    if remaining.is_empty() {
+      return invalid_reflection(mut tables, pattern.id, "all possible shapes are already covered")
+    }
+    let shape: Option[types.ReflectionShape] = if pattern.syntax is Wildcard {
+      remaining = []
+      None
+    } else {
+      let Some(index) = remaining.find_index(fn(shape) { accepts_shape(pattern.syntax, shape) }) else {
+        return invalid_reflection(mut tables, pattern.id, "invalid or unreachable shape pattern ${pattern.syntax.spelling()}")
+      }
+      Some(mut remaining.remove_at(index))
+    }
+    let parameters = if arm.syntax.pattern.syntax is Shape(parameters: names, ..) {
+      names.map(fn(binding) {
+        resolve.reflected_parameter(env.declaration.id, binding.id)
+      })
+    } else { [] }
+    if subject is Declared(arguments, ..) && !parameters.is_empty() && parameters.length() != arguments.length() {
+      return invalid_reflection(mut tables, arm.id, "the collection declaration has the wrong number of parameters")
+    }
+    let bounds = reflection_bounds(env.bounds, subject, shape, parameters)
+    mut state.locals.insert(written.id, Binding.Subject(subject.copy()))
+    let branch = env.copy() with (bounds)
+    let demand = match expected {
+      Some(target) if !infer_result => Some(type_properties.normalize(program.type_facts, bounds, target))
+      _ if !(result_type is Never | Hole) && arm.syntax.body.syntax is Expression(value) && needs_context(value.syntax) =>
+        Some(branch_context(result_type))
+      _ => expected.copy()
+    }
+    let checkpoint = state.refinements.mark()
+    let output = state.current_return_type.copy()
+    state.current_return_type = type_properties.normalize(program.type_facts, bounds, output)
+    let block, arm_type = check_arm_body(program, branch, mut tables, mut state, arm.syntax.body, demand)
+    state.current_return_type = own output
+    mut state.refinements.restore(checkpoint)
+    if !(arm_type is Never) {
+      diverges = false
+      if infer_result {
+        if block.value is Some(value) && is_borrowed_place_expression(state, value) { borrows = true }
+        if escapes_arm(arm_type, parameters) {
+          return invalid_reflection(mut tables, arm.id, "a reflected type parameter cannot escape its arm")
+        }
+        result_type = join_branch_types(program, env, mut tables, arm.syntax.body.id, result_type, arm_type, in_specification)
+      }
+    }
+    mut checked.push(core.ReflectionArm(own shape, own parameters, body: own block, origin: core.Origin.Written(node_id: arm.id)))
+  }
+  if remaining.first() is Some(shape) {
+    mut tables.report(inference_diagnostics.InferenceDiagnostic.NonExhaustiveReflection(origin, missing: shape.show().copy()))
+    return make_hole_expression(mut tables, core.Origin.Written(node_id: origin))
+  }
+  if diverges {
+    result_type = types.Type.Never
+  } else if infer_result {
+    result_type = branch_result(program, env, own result_type, borrows)
+    for arm in mut checked {
+      arm.body = coerce_branch_tail(program, env, mut tables, arm.body.copy(), result_type, in_specification)
+    }
+  }
+  let kind = if subject is GenericParameter(_) {
+    core.ExpressionKind.Reflect(subject: own subject, arms: own checked)
+  } else {
+    let Some(arm) = mut checked.try_pop() else { return invalid_reflection(mut tables, origin, "reflection requires an arm") }
+    core.ExpressionKind.Block(own arm.body)
+  }
+  make_expression(mut tables, origin: core.Origin.Written(node_id: origin), expression_type: own result_type, own kind)
+}
+
+fn escapes_arm(value: types.Type, parameters: List[identity.GenericParameter]) -> Bool {
+  types.type_exists(fn(part) { part is GenericParameter(parameter) && parameters.contains(parameter) }, value)
+}
+
+fn reflection_bounds(
+  outer: type_properties.Bounds,
+  subject: types.Type,
+  shape: Option[types.ReflectionShape],
+  parameters: List[identity.GenericParameter],
+) -> type_properties.Bounds {
+  var bounds = outer.copy()
+  if subject is Declared(arguments, ..) && parameters.length() == arguments.length() {
+    for binding, argument in parameters.zip(arguments) { mut bounds.refine(binding, argument) }
+    return own bounds
+  }
+  let GenericParameter(parameter) = subject else { return own bounds }
+  let Some(selected) = shape else { return own bounds }
+  var generics: List[types.Generic] = []
+  for index, binding in parameters.enumerate() {
+    var constraints = outer.list(parameter).filter(fn(bound) { bound is Decomposable | Constructible })
+    if index == 0 && selected is Map | Set { mut constraints.push(types.hash_bound.copy()) }
+    mut generics.push(types.Generic(generic: binding, bounds: own constraints))
+  }
+  let narrowed = match selected {
+    Primitive(primitive) => types.Type.Primitive(primitive)
+    String => types.string_type()
+    List | Option | Set | Map => {
+      let item = match selected {
+        List => well_known.Item.List
+        Option => well_known.Item.Option
+        Set => well_known.Item.Set
+        _ => well_known.Item.Map
+      }
+      types.make_declared(identity.make_well_known_id(item), types.list_generic_types(generics))
+    }
+    Record | Sum | Other => return own bounds
+  }
+  mut bounds.refine(parameter, narrowed)
+  type_properties.Bounds.close(generics).with_fallback(bounds)
+}
+
+fn check_construction(
+  program: ProgramView,
+  env: Scope,
+  tables: mut CheckTables,
+  state: mut BodyState,
+  origin: source.NodeId,
+  written: syntax.Node[syntax.TypeExpression],
+  body: syntax.Node[syntax.Block],
+) -> core.Expression
+  uses Panic, RunForever
+{
+  let subject = check_annotation(program, env, mut tables.diagnostics, written)
+  if subject is Hole { return make_hole_expression(mut tables, core.Origin.Written(node_id: origin)) }
+  check_field_initializers(program, env, mut tables, mut state, origin, subject, body.syntax)
+}
