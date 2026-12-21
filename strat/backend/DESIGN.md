@@ -95,6 +95,11 @@ the refined value. A division takes a refined divisor, and an indexed access
 takes a refined address. `Refine` is pinned below the branch that justifies
 it, so no dependent operation can move above that branch.
 
+`lowering` must therefore refine every address that is valid only under a
+condition, because a pass can move a load out of a loop whose body never runs.
+An address that is valid whenever its operands are defined, such as a field of
+a parameter, needs no refinement.
+
 | Operand | Claims that `ssa.check` accepts |
 |---|---|
 | Divisor of an unsigned division | A range without zero |
