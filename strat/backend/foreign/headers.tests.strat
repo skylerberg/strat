@@ -9,6 +9,7 @@ let headers: String = """
   #undef _FORTIFY_SOURCE
   #define _GNU_SOURCE
   #include <dirent.h>
+  #include <dlfcn.h>
   #include <errno.h>
   #include <fcntl.h>
   #include <limits.h>
@@ -89,31 +90,56 @@ let initializer_check: String = """
   """
 
 let shape_templates: String = """
-  template <class Type> struct code { static constexpr int value = sizeof(Type); };
-  template <class Type> struct code<Type *> { static constexpr int value = 100; };
-  template <> struct code<double> { static constexpr int value = 108; };
-  template <> struct code<void> { static constexpr int value = 0; };
+  template <class Type> struct code {
+    static constexpr int output = sizeof(Type);
+    static constexpr int input = __is_signed(Type) ? 10 + sizeof(Type) : sizeof(Type);
+  };
+  template <class Type> struct code<Type *> { static constexpr int output = 100, input = 100; };
+  template <> struct code<double> { static constexpr int output = 208, input = 208; };
+  template <> struct code<void> { static constexpr int output = 0; };
   template <int... Codes> struct codes {};
   template <class First, class Second> struct same { static constexpr bool value = false; };
   template <class Type> struct same<Type, Type> { static constexpr bool value = true; };
   template <int Output, int... Inputs, class Result, class... Parameters>
   constexpr bool is_fixed(Result (*)(Parameters...)) {
-    return same<codes<Output, Inputs...>, codes<code<Result>::value, code<Parameters>::value...>>::value;
+    return same<codes<Output, Inputs...>, codes<code<Result>::output, code<Parameters>::input...>>::value;
   }
   template <int Output, int... Inputs, class Result, class... Parameters>
   constexpr bool is_variadic(Result (*)(Parameters..., ...)) {
-    return same<codes<Output, Inputs...>, codes<code<Result>::value, code<Parameters>::value...>>::value;
+    return same<codes<Output, Inputs...>, codes<code<Result>::output, code<Parameters>::input...>>::value;
   }
+  #ifdef __linux__
+  extern "C" int __register_atfork(void (*)(void), void (*)(void), void (*)(void), void *);
+  #endif
+  """
+
+let export_check: String = """
+  static int report(const char *name) {
+    fprintf(stderr, "%s has no such export\n", name);
+    return 1;
+  }
+  #ifdef __linux__
+  static bool is_default(const char *name, const char *version) {
+    void *latest = dlsym(RTLD_DEFAULT, name);
+    return latest && dlvsym(RTLD_DEFAULT, name, version) == latest;
+  }
+  #ifdef __x86_64__
+  #define FIRST_VERSION "GLIBC_2.2.5"
+  #else
+  #define FIRST_VERSION "GLIBC_2.17"
+  #endif
+  static bool has_obsolete_version(const char *name) {
+    void *first = dlvsym(RTLD_DEFAULT, name, FIRST_VERSION);
+    void *latest = dlsym(RTLD_DEFAULT, name);
+    return !latest || (first && first != latest);
+  }
+  #endif
   """
 
 fn show_record_type(name: String) -> String {
   let is_type_definition = name.ends_with("_t")
     || ["sqlite3_vtab", "sqlite3_vtab_cursor", "sqlite3_module", "sqlite3_index_info"].contains(name)
   if is_type_definition { name.copy() } else { "struct ${name}" }
-}
-
-fn is_aggregate(record: String, field: String) -> Bool {
-  ["c_cc", "sa_mask", "sun_path", "sin6_addr", "d_name", "lock"].contains(field) && record != "strat_task"
 }
 
 fn render_records(system: libc.System) -> String {
@@ -129,9 +155,9 @@ fn render_records(system: libc.System) -> String {
       let bytes = field.scalar.bytes(scalar.PointerWidth.Bits64)
       let place = "${record.name}.${field.name}"
       mut text.push("_Static_assert(offsetof(${shown}, ${field.name}) == ${field.offset}, \"offset of ${place}\");\n")
-      if !is_aggregate(record.name, field: field.name) {
-        mut text.push("_Static_assert(sizeof(((${shown} *)0)->${field.name}) == ${bytes}, \"size of ${place}\");\n")
-      }
+      mut text.push(
+        "_Static_assert(sizeof(((${shown} *)0)->${field.name}) == ${bytes} * ${field.count}, \"size of ${place}\");\n",
+      )
     }
   }
   text
@@ -153,24 +179,47 @@ fn render_layout_check(system: libc.System) -> String {
   "${headers}\n${runtime_structures}\n${render_records(system)}${render_constants(system)}${initializer_check}\n"
 }
 
-fn encode_scalar(scalar: scalar.Scalar) -> UInt64 {
-  match scalar {
+fn encode_result(result_scalar: scalar.Scalar) -> UInt64 {
+  match result_scalar {
     Integer(width) => width.bytes()
-    Float32 => 104
-    Float64 => 108
+    Float32 => 204
+    Float64 => 208
     Pointer => 100
   }
 }
 
+fn encode_parameter(parameter: Parameter) -> UInt64 {
+  if parameter.scalar is Integer(width) && parameter.signedness is Signed {
+    10 + width.bytes()
+  } else {
+    encode_result(parameter.scalar)
+  }
+}
+
+fn show_function_name(function: Function) -> String {
+  function.symbol.name.replace("$INODE64", "")
+}
+
 fn render_shape(function: Function) -> String {
   let count = function.variadic_from.unwrap_or(function.parameters.length())
-  var codes: List[String] = [function.result.map(fn(output) { "${encode_scalar(output)}" }).unwrap_or("0")]
+  var codes: List[String] = [function.result.map(fn(output) { "${encode_result(output)}" }).unwrap_or("0")]
   for index in 0..count {
-    mut codes.push("${encode_scalar(function.parameters[index])}")
+    mut codes.push("${encode_parameter(function.parameters[index])}")
   }
   let predicate = if function.variadic_from is None { "is_fixed" } else { "is_variadic" }
-  let name = function.symbol.name.replace("$INODE64", "")
+  let name = show_function_name(function)
   "static_assert(${predicate}<${format.join(codes, separator: ", ")}>(&${name}), \"${name}\");\n"
+}
+
+fn render_export(function: Function, system: libc.System) -> String {
+  let name = function.symbol.name
+  match system.os {
+    Macos => "if (!dlsym(RTLD_DEFAULT, \"${name}\")) return report(\"${name}\");\n"
+    Linux => match function.symbol.version {
+      Some(version) => "if (!is_default(\"${name}\", \"${version}\")) return report(\"${name}\");\n"
+      None => "if (has_obsolete_version(\"${name}\")) return report(\"${name}\");\n"
+    }
+  }
 }
 
 fn list_imported_functions() -> List[libc.Function] {
@@ -238,26 +287,44 @@ fn list_imported_functions() -> List[libc.Function] {
   ]
 }
 
-fn render_function_check(system: libc.System) -> String
+fn list_all_functions(system: libc.System) -> List[Function]
   uses Panic
 {
-  var text = "${headers}\n${shape_templates}\n"
+  var functions = list_runtime_functions(system)
   for function in list_imported_functions() {
     if libc.is_available(system, function) {
       match describe_function(function, system) {
-        Imported(function: imported) => mut text.push(render_shape(imported))
+        Imported(function: imported) => mut functions.push(imported.copy())
         _ => Panic.crash("${libc.show_function(function)} is not an import")
       }
     }
   }
   for binding in libc.bindings() {
     if describe_binding(binding, system) is Call(function, output, ..) {
-      mut text.push(render_shape(function))
+      mut functions.push(function.copy())
       if output is Measured(length) {
-        mut text.push(render_shape(length))
+        mut functions.push(length.copy())
       }
     }
   }
+  own functions
+}
+
+fn render_function_check(system: libc.System) -> String
+  uses Panic
+{
+  let functions = list_all_functions(system)
+  var text = "${headers}\n${shape_templates}\n${export_check}\n"
+  for function in functions {
+    mut text.push(render_shape(function))
+  }
+  mut text.push("int main() {\n")
+  for function in functions {
+    if function.symbol.library is None {
+      mut text.push(render_export(function, system))
+    }
+  }
+  mut text.push("return 0;\n}\n")
   text
 }
 
@@ -323,7 +390,7 @@ test "the records and the constants match the headers of the host"
 test "the parameters and the results of the imports match the headers of the host"
   uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
 {
-  let text = "${render_function_check(find_host())}int main() { return 0; }\n"
+  let text = render_function_check(find_host())
   if compile_and_run(text, language: ["-w", "-std=c++17", "-x", "c++"]) is Err(message) {
     Panic.crash("the headers disagree:\n${message}")
   }
