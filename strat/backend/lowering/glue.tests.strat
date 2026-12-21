@@ -1,0 +1,194 @@
+use backend.instances
+use backend.interpreter
+use backend.meaning
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use backend.structural
+use backend.symbol
+use core.identity
+use standard_library.libc
+use standard_library.well_known
+use support.language
+use type_properties
+
+let word_instance: instances.Type = instances.Type.Primitive(language.Primitive.UInt64)
+let shared_chain: instances.Type = instances.Type.Shared(instances.Type.Declared(definition: chain_id, arguments: []))
+
+fn triple_instance() -> instances.Type {
+  instances.Type.Tuple([word_instance.copy(), word_instance.copy(), word_instance.copy()])
+}
+
+fn glue_symbol(operation: structural.Operation, subject: instances.Type) -> symbol.Symbol {
+  instances.symbol_of(instances.Instance.Structural(operation, subject: subject.copy()))
+}
+
+fn lower_operations(
+  functions: own Map[symbol.Symbol, ssa.Draft],
+  subjects: List[instances.Instance.Structural],
+) -> Map[symbol.Symbol, ssa.Draft]
+  uses Panic, RunForever
+{
+  let definitions = declare_chain_program()
+  let type_facts = type_properties.derive(definitions)
+  var layouts = instances.Layouts.create(scalar.PointerWidth.Bits64)
+  var extended = own functions
+  for instance in subjects {
+    let lowered = require_lowered(
+      lower_structural_glue(definitions, type_facts, mut layouts, instance.operation, instance.subject),
+    )
+    mut extended.insert(instances.symbol_of(instance), require_checked(lowered.draft))
+  }
+  extended
+}
+
+fn run_shared_foreign(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  if imported.name.starts_with("pthread_mutex") { [0] } else { run_allocator(imported, arguments, mut memory) }
+}
+
+fn call_function_in(
+  functions: Map[symbol.Symbol, ssa.Draft],
+  memory: mut interpreter.Memory,
+  entry: symbol.Symbol,
+  arguments: List[UInt64],
+) -> List[UInt64]
+  uses Panic, RunForever
+{
+  match interpreter.run(functions, run_shared_foreign, mut memory, entry, arguments) {
+    Ok(results) => own results
+    Err(fault) => Panic.crash("the function faults: ${describe_fault(fault)}")
+  }
+}
+
+fn lower_shared_program() -> Map[symbol.Symbol, ssa.Draft]
+  uses Panic, RunForever
+{
+  let copy = structural.Operation.Copy
+  let drop = structural.Operation.Drop
+  var functions = lower_operations(
+    lower_chain_program(),
+    [
+      instances.Instance.Structural(operation: copy, subject: shared_chain.copy()),
+      instances.Instance.Structural(operation: drop, subject: shared_chain.copy()),
+    ],
+  )
+  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.X8664)
+  for routine in [
+    runtime.Routine.AllocateShared,
+    runtime.Routine.RetainShared,
+    runtime.Routine.ReleaseShared,
+    runtime.Routine.FreeShared,
+  ] {
+    match runtime.lower_routine(routine, system, counts_blocks: false) {
+      Ok(draft) => mut functions.insert(runtime.routine_symbol(routine), own draft)
+      Err(_) => Panic.crash("the runtime rejects the routine")
+    }
+  }
+  functions
+}
+
+fn count_blocks_after_drops(functions: Map[symbol.Symbol, ssa.Draft]) -> List[UInt64]
+  uses Panic, RunForever
+{
+  let copy = structural.Operation.Copy
+  let drop = structural.Operation.Drop
+  var memory = interpreter.Memory.empty()
+  let chain = call_function_in(functions, mut memory, instances.symbol_of(function_of(build_id)), [3])[0]
+  let shared = call_function_in(functions, mut memory, runtime.routine_symbol(runtime.Routine.AllocateShared), [8, 8])[
+    0,
+  ]
+  mut memory.write(shared, word: chain)
+  let copied = call_function_in(functions, mut memory, glue_symbol(copy, shared_chain), [shared])[0]
+  if copied != shared {
+    Panic.crash("the copy is at ${copied} instead of ${shared}")
+  }
+  let before = memory.live_blocks().length()
+  let _ = call_function_in(functions, mut memory, glue_symbol(drop, shared_chain), [shared])
+  let between = memory.live_blocks().length()
+  let _ = call_function_in(functions, mut memory, glue_symbol(drop, shared_chain), [copied])
+  [before, between, memory.live_blocks().length()]
+}
+
+test "the last drop of a shared value drops its element and frees its memory" uses Panic, RunForever {
+  assert count_blocks_after_drops(lower_shared_program()) == [4, 4, 0]
+}
+
+test "the release passes keep the last drop of a shared value" uses Panic, RunForever {
+  assert count_blocks_after_drops(optimize_program(lower_shared_program())) == [4, 4, 0]
+}
+
+fn writer_symbol() -> symbol.Symbol {
+  instances.symbol_of(function_of(identity.make_well_known_method_id(well_known.Method.HasherWrite)))
+}
+
+fn lower_writer() -> ssa.Draft
+  uses Panic
+{
+  var cursor = Cursor.create(
+    writer_symbol(),
+    ssa.Signature(
+      convention: ssa.Convention.Native,
+      parameters: [word, word],
+      results: [word],
+      footprint: no_footprint(),
+    ),
+  )
+  let accumulator = mut cursor.add_parameter(ssa.ValueType.Scalar(word))
+  let written_word = mut cursor.add_parameter(ssa.ValueType.Scalar(word))
+  let factor = mut cursor.word_constant(10)
+  let scaled = mut cursor.integer_binary(
+    meaning.IntegerBinary.Multiply,
+    scalar.Width.Bits64,
+    left: accumulator,
+    right: factor,
+  )
+  let extended = add_words(mut cursor, left: scaled, right: written_word)
+  mut cursor.finish(ssa.Terminator.Return(values: [extended], contents: []))
+  finish_checked(own cursor)
+}
+
+fn write_triple(memory: mut interpreter.Memory, first: UInt64, second: UInt64, third: UInt64) -> UInt64
+  uses Panic
+{
+  let triple = mut memory.allocate(24)
+  mut memory.write(triple, word: first)
+  mut memory.write(triple + 8, word: second)
+  mut memory.write(triple + 16, word: third)
+  triple
+}
+
+fn run_on_views(operation: structural.Operation, arguments: fn(UInt64, UInt64) -> List[UInt64]) -> UInt64
+  uses Panic, RunForever
+{
+  let borrowed = instances.Type.View(triple_instance())
+  var functions = lower_operations(
+    [:],
+    [
+      instances.Instance.Structural(operation, subject: triple_instance()),
+      instances.Instance.Structural(operation, subject: borrowed.copy()),
+    ],
+  )
+  mut functions.insert(writer_symbol(), lower_writer())
+  var memory = interpreter.Memory.empty()
+  let first = write_triple(mut memory, 1, 2, 3)
+  let second = write_triple(mut memory, 1, 2, 4)
+  let entry = glue_symbol(operation, borrowed)
+  let expected = call_function_in(functions, mut memory, entry, arguments(first, second))[0]
+  if call_function_in(optimize_program(functions), mut memory, entry, arguments(first, second))[0] != expected {
+    Panic.crash("the release passes change the result")
+  }
+  expected
+}
+
+test "views compare their referents" uses Panic, RunForever {
+  assert run_on_views(structural.Operation.Equal, fn(first, _) { [first, first] }) == 1
+  assert run_on_views(structural.Operation.Equal, fn(first, second) { [first, second] }) == 0
+  assert run_on_views(structural.Operation.Compare, fn(first, second) { [first, second] }) == 0
+  assert run_on_views(structural.Operation.Compare, fn(first, second) { [second, first] }) == 2
+}
+
+test "a view hashes the words of its referent in order" uses Panic, RunForever {
+  assert run_on_views(structural.Operation.Hash, fn(first, _) { [first, 7] }) == 7123
+}
