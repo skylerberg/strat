@@ -76,6 +76,9 @@ of type `Contents(region)`, so memory needs no separate analysis.
   value, and a step can name only that one. `ssa.check` rejects a stale name.
 - **Joining paths agree.** A block without a parameter for a region requires
   every predecessor to leave the same contents in it.
+- **Heap memory is freed or returned.** At a `Return`, the contents of memory
+  behind a pointer are freed, moved by `Adopt`, or listed. When the result
+  points to it, its region has a place under `ResultMemory`.
 - **A function returns the contents that it changed.** `ssa.check` rejects a
   `Return` that omits them, because dead store elimination would delete the
   store.
@@ -235,9 +238,11 @@ A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
 The driver stores the linked program, with its references and placements, in one
-compact file that each command loads. For 25,000 units, it holds 205 bytes per
-unit in a development build and 334 in a release build, and it decodes in about
-100 ms on a loaded Apple M4.
+compact file that each command loads. `records` keeps sorted
+keys and records in the bytes of the file and decodes a record when it is looked
+up. An edit appends a checked segment, and a file that has grown by an eighth is
+rewritten. For 25,000 units, to load, edit one function, link, and write takes 4
+to 7 ms.
 
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
