@@ -1,6 +1,7 @@
 use backend.data
 use backend.instances
 use backend.interpreter
+use backend.optimization
 use backend.runtime
 use backend.scalar
 use backend.ssa
@@ -165,7 +166,14 @@ fn lower_program(program: IntrinsicProgram, system: libc.System) -> Result[Linke
       mut functions.insert(instances.symbol_of(reference), require_checked(glue.draft))
     }
   }
-  for routine in [runtime.Routine.ResizeBuffer, runtime.Routine.AllocateBuffer, runtime.Routine.FreeBuffer] {
+  for routine in [
+    runtime.Routine.ResizeBuffer,
+    runtime.Routine.AllocateBuffer,
+    runtime.Routine.FreeBuffer,
+    runtime.Routine.EnterBlocking,
+    runtime.Routine.LeaveBlocking,
+    runtime.Routine.FindThread,
+  ] {
     match runtime.lower_routine(routine, system, counts_blocks: false) {
       Ok(draft) => mut functions.insert(runtime.routine_symbol(routine), own draft)
       Err(_) => Panic.crash("the runtime rejects the routine")
@@ -184,6 +192,10 @@ fn run_program(
 {
   let linked = require_lowered(lower_program(program, system))
   mut memory.load_fragments(linked.texts.map(data.render_text))
+  match runtime.render_static_object(runtime.StaticObject.ThreadKey, system) {
+    Ok(fragment) => mut memory.load_fragments([own fragment])
+    Err(_) => Panic.crash("the thread key is not rendered")
+  }
   let entry = instances.symbol_of(function_of(intrinsic_function_id))
   match interpreter.run(linked.functions, call_foreign, mut memory, entry, []) {
     Ok(results) => {
@@ -271,6 +283,7 @@ fn run_c_library(imported: symbol.Import, arguments: List[UInt64], memory: mut i
     }
     "strlen" => [measure_terminated(memory, arguments[0])]
     "__errno_location" => [errno_address]
+    "pthread_getspecific" => [0]
     _ => run_allocator(imported, arguments, mut memory)
   }
 }
@@ -827,4 +840,90 @@ test "a seed part is chosen modulo the number of parts" uses Panic, RunForever {
     returned: 0,
   )
   assert run_program(program, tested_system, mut memory, no_foreign) == 77
+}
+
+fn list_callees(function: ssa.Draft) -> List[symbol.Referent] {
+  var callees: List[symbol.Referent] = []
+  for lowered in function.blocks {
+    for located in lowered.steps {
+      match located.step {
+        Call(callee: Direct(symbol: target), ..) => mut callees.push(symbol.Referent.Defined(target))
+        Call(callee: Foreign(symbol: imported, ..), ..) => mut callees.push(symbol.Referent.Imported(imported.copy()))
+        _ => {}
+      }
+    }
+  }
+  callees
+}
+
+test "a blocking call is enclosed by the notices of the scheduler" uses Panic, RunForever {
+  let program = IntrinsicProgram(
+    locals: [core_int32.copy()],
+    statements: [call_libc(libc.Function.Fsync, [read(integer(1, core_int32))], destination: 0)],
+    returned: 0,
+  )
+  let linked = require_lowered(lower_program(program, tested_system))
+  let entry = linked.functions[instances.symbol_of(function_of(intrinsic_function_id))]
+  assert list_callees(entry)
+    == [
+      symbol.Referent.Defined(runtime.routine_symbol(runtime.Routine.EnterBlocking)),
+      symbol.Referent.Imported(symbol.Import(library: None, name: "fsync", version: None)),
+      symbol.Referent.Defined(runtime.routine_symbol(runtime.Routine.LeaveBlocking)),
+    ]
+}
+
+fn overwrite_pointee(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  if imported.name == "sqlite3_finalize" {
+    mut memory.write(arguments[0], memory.read(arguments[0]).expect("the element is stored") + 1)
+    return [0]
+  }
+  run_c_library(imported, arguments, mut memory)
+}
+
+test "a foreign call reaches a buffer through its address after loads are forwarded" uses Panic, RunForever {
+  var statements = build_storage(0, core_uint64, capacity: 1, [5])
+  mut statements.append([
+    call_operation(
+      intrinsic.Operation.Buffer(intrinsic.Buffer.StorageAddress),
+      [core_uint64.copy()],
+      [read_local(0, storage_type())],
+      Some(1),
+    ),
+    call_sqlite(libc.SqliteCall.Finalize, [read(word_of(1))], Some(2)),
+    call_operation(
+      intrinsic.Operation.Buffer(intrinsic.Buffer.StoragePop),
+      [core_uint64.copy()],
+      [change_local(0, storage_type())],
+      Some(3),
+    ),
+    drop_local(0),
+  ])
+  let program = IntrinsicProgram(
+    locals: [storage_type(), core_uint64.copy(), core_int32.copy(), core_uint64.copy()],
+    own statements,
+    returned: 3,
+  )
+  var linked = require_lowered(lower_program(program, tested_system))
+  let entry = instances.symbol_of(function_of(intrinsic_function_id))
+  match ssa.check(linked.functions[entry].copy()) {
+    Ok(checked) => {
+      let optimized = optimization.optimize(
+        own checked,
+        [optimization.Pass.ForwardLoads, optimization.Pass.RemoveUnusedSteps],
+        footprints: [:],
+        escapes: [:],
+        result_ranges: [:],
+        inline_bodies: [:],
+      )
+      mut linked.functions.insert(entry, optimized.function.draft().copy())
+    }
+    Err(_) => Panic.crash("the draft is rejected")
+  }
+  var memory = interpreter.Memory.empty()
+  match interpreter.run(linked.functions, overwrite_pointee, mut memory, entry, []) {
+    Ok(results) => assert results == [6] && memory.live_blocks().is_empty()
+    Err(fault) => Panic.crash("the function faults: ${describe_fault(fault)}")
+  }
 }
