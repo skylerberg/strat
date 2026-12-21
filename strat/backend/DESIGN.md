@@ -7,8 +7,8 @@ against. A body that is `todo` is unimplemented.
 
 ```text
 MIR ─► elaboration ─► resolution ─► body ─► translation ─► ssa ─► optimization ─► ssa
-            instances ─┘   glue ─────┘          │                                  │
-                                            primitives                      ┌──────┼──────┐
+            instances ─┘   │  glue ───┘         │                                  │
+                           └─► expansion        │                           ┌──────┼──────┐
                                                 │                         arm64  x86_64  wasm
                            structural, runtime ─┴─► emission                └──┬───┘
                                                                             object ─► linker ─► image
@@ -27,7 +27,7 @@ stored. `translation` answers how the machine does it.
 | `resolution` | An elaborated MIR graph and an instance | `body.Body` | `ssa`, `emission`, `regions` |
 | `glue` | An instance without a MIR body | `body.Body` | `mir`, `ssa`, `emission` |
 | `translation` | `body.Body` | `ssa.Draft` | `core`, `mir`, `type_properties`, `instances` |
-| `primitives` | `body.Primitive` | Steps written through `emission` | `core`, `mir`, `type_properties`, `instances` |
+| `expansion` | One buffer or foreign operation | Statements of `body` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
 | `emission` | Calls of `Writer` | `ssa.Draft` | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
 - **Capabilities and closures are not special after `resolution`.** Evidence is
@@ -35,8 +35,16 @@ stored. `translation` answers how the machine does it.
   environment, and a call through either is a `body.Callee`.
 - **Decisions are in the program.** No table beside a `Body` says what a
   statement means.
+- **Intrinsics are ordinary statements.** `expansion` writes a push, for example,
+  as a resize when the buffer is full and two assignments. `body.Primitive` holds
+  only what statements cannot express: allocation, copying a range, and atomic
+  access.
+- **An address converted to an integer is exposed.** `translation` relates the
+  memory that it reaches to `External`, and an access through an integer address
+  is an access to `External`.
+- **An environment or provider is the first entry of `Body.parameters`.**
 - **`emission.Writer` is the only code that builds SSA.** `translation`,
-  `primitives`, `structural`, and `runtime` use it. No other package sees a
+  `structural`, and `runtime` use it. No other package sees a
   region, a contents value, or a block under construction.
 - **An access is described once.** An operation of the writer names the place
   that it touches. `finish` partitions the places that were used into regions,
@@ -46,7 +54,7 @@ stored. `translation` answers how the machine does it.
 - **Only `finish` can fail.** It reports heap memory that is neither freed nor
   reached from the result.
 
-`resolution`, `glue`, `translation`, and `primitives` replace the package
+`resolution`, `expansion`, `glue`, and `translation` replace the package
 `lowering`, which stays as the reference until they pass the same tests.
 
 ## Rules
