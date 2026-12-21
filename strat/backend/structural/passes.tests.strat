@@ -1,0 +1,209 @@
+use backend.emission
+use backend.interpreter
+use backend.layout
+use backend.optimization
+use backend.relations
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+let caller_symbol: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 6)
+let element_symbol: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 7)
+
+type Passes = Development | Release
+
+fn check_draft(draft: ssa.Draft) -> ssa.Function
+  uses Panic
+{
+  match ssa.check(draft.copy()) {
+    Ok(function) => own function
+    Err(violation) => Panic.crash("the checker reports ${name_violation(violation)}")
+  }
+}
+
+fn finish_checked(writer: own emission.Writer) -> ssa.Draft
+  uses Panic
+{
+  match own writer.finish() {
+    Ok(draft) => own draft
+    Err(_) => Panic.crash("the writer reports an error")
+  }
+}
+
+fn call_and_end(symbol: symbol.Symbol, callee: ssa.Draft) -> ssa.Draft
+  uses Panic
+{
+  let entry = emission.enter(symbol, ssa.Convention.Native, callee.signature.parameters, results: [])
+  var writer = own entry.writer
+  let effects = callee.signature.footprint.copy()
+  let _ = mut writer.call(ssa.Callee.Direct(callee.symbol), entry.parameters, [], own effects, origin: None)
+  for changed in [callee.signature.footprint.writes, callee.signature.footprint.consumes] {
+    for place in changed {
+      mut writer.discard(place)
+    }
+  }
+  mut writer.return_values([])
+  finish_checked(own writer)
+}
+
+fn optimize_group(
+  group: List[ssa.Draft],
+  passes: Passes,
+  footprints: mut Map[symbol.Symbol, ssa.Footprint],
+) -> List[ssa.Draft]
+  uses Panic
+{
+  let functions = group.map(fn(draft) { check_draft(draft) })
+  if functions.is_empty() {
+    Panic.crash("the group has no function")
+  }
+  if passes is Release {
+    for function, footprint in functions.zip(relations.infer_footprints(functions, footprints)) {
+      mut footprints.insert(function.symbol(), footprint.copy())
+    }
+  }
+  functions.map(fn(function) {
+    let optimized = optimization.optimize(
+      function.copy(),
+      optimization.list_passes(is_release: passes is Release),
+      footprints,
+      escapes: [:],
+      result_ranges: [:],
+      inline_bodies: [:],
+    )
+    if !optimized.defects.is_empty() {
+      Panic.crash("a pass produced a function that is not well formed")
+    }
+    optimized.function.draft().copy()
+  })
+}
+
+fn run_optimized(groups: List[List[ssa.Draft]], passes: Passes, memory: mut interpreter.Memory, arguments: List[UInt64])
+  uses Panic, RunForever
+{
+  var footprints: Map[symbol.Symbol, ssa.Footprint] = [:]
+  var functions: Map[symbol.Symbol, ssa.Draft] = [:]
+  for group in groups {
+    for draft in optimize_group(group, passes, mut footprints) {
+      mut functions.insert(draft.symbol, draft.copy())
+    }
+  }
+  if interpreter.run(functions, no_foreign, mut memory, caller_symbol, arguments) is Err(_) {
+    Panic.crash("the optimized program faults")
+  }
+}
+
+fn drop_plain_buffer(symbol: symbol.Symbol) -> ssa.Draft
+  uses Panic
+{
+  let plain = Subject.Buffer(element: Component.Bytes, element_layout: word_layout())
+  lower(symbol, Operation.Drop, plain, buffer_layout())
+}
+
+fn write_rows(memory: mut interpreter.Memory) -> UInt64
+  uses Panic
+{
+  let first = write_words(mut memory, [1, 2])
+  let second = write_words(mut memory, [3])
+  let elements = write_words(mut memory, [first, 2, 2, second, 1, 1])
+  write_words(mut memory, [elements, 2, 2])
+}
+
+fn live_after_dropping_rows(passes: Passes) -> Bool
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let subject = write_rows(mut memory)
+  let rows = Subject.Buffer(element: Component.Calls(component_symbol), element_layout: buffer_layout())
+  let drop = lower(subject_symbol, Operation.Drop, rows, buffer_layout())
+  let caller = call_and_end(caller_symbol, drop)
+  run_optimized([[drop_plain_buffer(component_symbol)], [own drop], [own caller]], passes, mut memory, [subject])
+  memory.live_blocks() == [subject]
+}
+
+test "the passes keep the drop of a list of lists" uses Panic, RunForever {
+  assert live_after_dropping_rows(Passes.Development) && live_after_dropping_rows(Passes.Release)
+}
+
+fn live_after_dropping_box_record(passes: Passes) -> Bool
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let boxed = write_words(mut memory, [4, 5])
+  let subject = write_words(mut memory, [1, boxed, 2])
+  let contents = record_layout([word_layout(), word_layout()])
+  let box_layout = sum_layout([layout.VariantFields.Boxed])
+  let box = Subject.Sum([Variant.Boxed(contents: own contents, component: Component.Bytes)])
+  let record = Subject.Record([Component.Bytes, Component.Calls(component_symbol), Component.Bytes])
+  let record_of_box = record_layout([word_layout(), box_layout.copy(), word_layout()])
+  let drop_box_value = lower(component_symbol, Operation.Drop, box, box_layout)
+  let drop = lower(subject_symbol, Operation.Drop, record, record_of_box)
+  let caller = call_and_end(caller_symbol, drop)
+  run_optimized([[own drop_box_value], [own drop], [own caller]], passes, mut memory, [subject])
+  memory.live_blocks() == [subject]
+}
+
+test "the passes keep the drop of a record that holds a box" uses Panic, RunForever {
+  assert live_after_dropping_box_record(Passes.Development) && live_after_dropping_box_record(Passes.Release)
+}
+
+fn live_after_dropping_chain(passes: Passes) -> Bool
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let last = write_words(mut memory, [8, 0])
+  let first = write_words(mut memory, [7, last])
+  let chain = sum_layout([layout.VariantFields.Inline([]), layout.VariantFields.Boxed])
+  let node_layout = record_layout([word_layout(), chain.copy()])
+  let variants = [
+    Variant.Inline([]),
+    Variant.Boxed(contents: node_layout.copy(), component: Component.Calls(component_symbol)),
+  ]
+  let node = Subject.Record([Component.Bytes, Component.Calls(subject_symbol)])
+  let drop_chain = lower(subject_symbol, Operation.Drop, Subject.Sum(own variants), chain)
+  let drop_node = lower(component_symbol, Operation.Drop, node, node_layout)
+  let caller = call_and_end(caller_symbol, drop_chain)
+  run_optimized([[own drop_chain, own drop_node], [own caller]], passes, mut memory, [first])
+  memory.live_blocks().is_empty()
+}
+
+test "the passes keep the drop of a recursive sum" uses Panic, RunForever {
+  assert live_after_dropping_chain(Passes.Development) && live_after_dropping_chain(Passes.Release)
+}
+
+fn drop_first_element(symbol: symbol.Symbol) -> ssa.Draft
+  uses Panic
+{
+  let header = ssa.PathStep.Bytes(offset: 0, length: 8)
+  let elements_path = [header, ssa.PathStep.Pointee, ssa.PathStep.Elements]
+  var owned_path = elements_path.copy()
+  mut owned_path.push(ssa.PathStep.Bytes(offset: 0, length: 8))
+  mut owned_path.push(ssa.PathStep.Pointee)
+  let root = ssa.RegionRoot.ParameterMemory(0)
+  let elements = ssa.Place(root, path: own elements_path, extent: ssa.Extent.Exact)
+  let owned = ssa.Place(root, path: own owned_path, extent: ssa.Extent.Reachable)
+  let entry = emission.enter(symbol, ssa.Convention.Native, [scalar.Scalar.Pointer], results: [])
+  var writer = own entry.writer
+  let place = ssa.Place(root, path: [header], extent: ssa.Extent.Exact)
+  let address = mut writer.load(scalar.Scalar.Pointer, emission.Memory(address: entry.parameters[0], place: own place))
+  let effects = ssa.Footprint(reads: [], writes: [], consumes: [own elements, own owned], creates: [])
+  let _ = mut writer.call(ssa.Callee.Direct(element_symbol), [address], [], own effects, origin: None)
+  mut writer.return_values([])
+  finish_checked(own writer)
+}
+
+fn live_after_dropping_first_row(passes: Passes) -> Bool
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let subject = write_rows(mut memory)
+  let before = memory.live_blocks()
+  let drop_first = drop_first_element(subject_symbol)
+  let caller = call_and_end(caller_symbol, drop_first)
+  run_optimized([[drop_plain_buffer(element_symbol)], [own drop_first], [own caller]], passes, mut memory, [subject])
+  memory.live_blocks() == before[1..]
+}
+
+test "the passes keep a call of a function that frees one element" uses Panic, RunForever {
+  assert live_after_dropping_first_row(Passes.Development) && live_after_dropping_first_row(Passes.Release)
+}
