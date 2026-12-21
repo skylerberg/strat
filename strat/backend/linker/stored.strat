@@ -1,0 +1,640 @@
+use backend.object
+use backend.records
+use backend.symbol
+use standard.binary
+
+let placement_table: UInt64 = 0
+let content_table: UInt64 = 1
+let direct_table: UInt64 = 2
+let slot_referrer_table: UInt64 = 3
+let call_slot_table: UInt64 = 4
+let row_index_table: UInt64 = 5
+let table_count: UInt64 = 6
+
+let item_namespace: UInt32 = 0
+let machine_namespace: UInt32 = 1
+
+public opaque type StoredPlacements(records: records.Records)
+
+type StoredBlock(section: object.Section, capacity: UInt64, alignment: UInt64, address: UInt64)
+
+type StoredTarget =
+  | Defined(id: UInt64)
+  | Imported(index: UInt64)
+
+type StoredSite(
+  offset: UInt64,
+  field: object.Field,
+  target: StoredTarget,
+  addend: Int64,
+  word: UInt64,
+  route: Route,
+)
+
+type StoredPlacement(block: StoredBlock, sites: List[StoredSite])
+
+type StoredCallSlot(block: StoredBlock, branch: Branch)
+
+type StoredExtent(section: object.Section, start: UInt64, length: UInt64, next: UInt64)
+
+type StoredRelease(section: object.Section, capacity: UInt64, alignment: UInt64, addresses: List[UInt64])
+
+type StoredImport(symbol: symbol.Import, slot: UInt64, stub: Option[UInt64])
+
+type StoredRow(function: UInt64, address: UInt64, length: UInt64, entries: UInt64, entry_count: UInt64)
+
+type StoredMetadata(
+  extents: List[StoredExtent],
+  released: List[StoredRelease],
+  imports: List[StoredImport],
+  vacancies: List[UInt64],
+  rows: List[Option[StoredRow]],
+)
+
+fn read_record[Value: Storable](outcome: own Result[Value, records.RecordError]) -> Result[Value, LinkError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(_) => Err(LinkError.DamagedPlacements)
+  }
+}
+
+fn symbol_key(symbol: symbol.Symbol) -> records.Key {
+  match symbol {
+    Item(high, low) => records.Key(namespace: item_namespace, high, low)
+    Machine(routine) => records.Key(namespace: machine_namespace, high: 0, low: match routine {
+      SwitchStack => 0
+      StartStack => 1
+      RequireFeatures => 2
+      ReadFramePointer => 3
+    })
+  }
+}
+
+fn key_symbol(key: records.Key) -> Result[symbol.Symbol, LinkError] {
+  if key.namespace == item_namespace {
+    return Ok(symbol.Symbol.Item(high: key.high, low: key.low))
+  }
+  if key.namespace != machine_namespace {
+    return Err(LinkError.DamagedPlacements)
+  }
+  match key.low {
+    0 => Ok(symbol.Symbol.Machine(symbol.MachineRoutine.SwitchStack))
+    1 => Ok(symbol.Symbol.Machine(symbol.MachineRoutine.StartStack))
+    2 => Ok(symbol.Symbol.Machine(symbol.MachineRoutine.RequireFeatures))
+    3 => Ok(symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer))
+    _ => Err(LinkError.DamagedPlacements)
+  }
+}
+
+fn StoredBlock.restore(self) -> Result[Block, LinkError]
+  ensures result is Ok(block) ==> block.class.capacity == self.capacity && block.class.alignment == self.alignment
+{
+  if self.alignment == 0
+    || self.address > UInt64.maximum - self.capacity
+    || self.address % self.alignment != 0
+  {
+    return Err(LinkError.DamagedPlacements)
+  }
+  let class = BlockClass(section: self.section, capacity: self.capacity, alignment: self.alignment)
+  Ok(Block(class, address: self.address))
+}
+
+fn store_block(block: Block) -> StoredBlock {
+  StoredBlock(
+    section: block.class.section,
+    capacity: block.class.capacity,
+    alignment: block.class.alignment,
+    address: block.address,
+  )
+}
+
+fn StoredPlacements.symbol_of(self, id: UInt64) -> Result[symbol.Symbol, LinkError] {
+  key_symbol(read_record(self.records.key_of(id))?)
+}
+
+fn StoredPlacements.find[Value: binary.Decodable](
+  self,
+  table: UInt64,
+  symbol: symbol.Symbol,
+) -> Result[Option[Value], LinkError] {
+  let Some(id) = read_record(self.records.find_id(symbol_key(symbol)))? else {
+    return Ok(None)
+  }
+  let contents = match self.records.read(table, id) {
+    Ok(bytes) => bytes
+    Err(_) => return Err(LinkError.DamagedPlacements)
+  }
+  if contents.is_empty() {
+    return Ok(None)
+  }
+  match binary.decode[Value](contents) {
+    Ok(value) => Ok(Some(own value))
+    Err(_) => Err(LinkError.DamagedPlacements)
+  }
+}
+
+fn StoredPlacements.metadata(self) -> Result[StoredMetadata, LinkError] {
+  match self.records.metadata() {
+    Ok(contents) => match binary.decode[StoredMetadata](contents) {
+      Ok(metadata) => Ok(own metadata)
+      Err(_) => Err(LinkError.DamagedPlacements)
+    }
+    Err(_) => Err(LinkError.DamagedPlacements)
+  }
+}
+
+type Loading(
+  placements: Map[symbol.Symbol, Placement],
+  contents: Map[symbol.Symbol, ContentDigest],
+  referrers: Map[Dependence, Set[symbol.Symbol]],
+  calls: Map[symbol.Symbol, CallSlot],
+  imports: List[symbol.Import],
+  loaded: Set[symbol.Symbol],
+)
+
+fn StoredPlacements.restore_site(self, stored: StoredSite, imports: List[symbol.Import]) -> Result[Site, LinkError]
+  ensures result is Ok(site) ==> site.offset == stored.offset && site.field == stored.field
+{
+  let target = match stored.target {
+    Defined(id) => symbol.Referent.Defined(self.symbol_of(id)?)
+    Imported(index) => match imports.get(index) {
+      Some(import) => symbol.Referent.Imported(import.copy())
+      None => return Err(LinkError.DamagedPlacements)
+    }
+  }
+  Ok(
+    Site(
+      offset: stored.offset,
+      field: stored.field,
+      own target,
+      addend: stored.addend,
+      word: stored.word,
+      route: stored.route,
+    ),
+  )
+}
+
+fn StoredPlacements.restore_placement(
+  self,
+  stored: StoredPlacement,
+  imports: List[symbol.Import],
+) -> Result[Placement, LinkError] {
+  let block = stored.block.restore()?
+  var sites: List[Site] = List.with_capacity(stored.sites.length())
+  for stored_site in stored.sites
+    invariant forall i in 0..sites.length() => sites[i].offset + sites[i].field.width() <= block.class.capacity
+  {
+    let site = self.restore_site(stored_site, imports)?
+    let width = site.field.width()
+    if width > block.class.capacity || site.offset > block.class.capacity - width {
+      return Err(LinkError.DamagedPlacements)
+    }
+    mut sites.push(own site)
+  }
+  Ok(Placement(block, own sites))
+}
+
+fn StoredPlacements.load_referrers(
+  self,
+  loading: mut Loading,
+  target: symbol.Symbol,
+  route: Route,
+) -> Result[Unit, LinkError] {
+  let table = match route {
+    Direct => direct_table
+    ThroughSlot => slot_referrer_table
+  }
+  if self.find[List[UInt64]](table, target)? is Some(ids) {
+    var referring: Set[symbol.Symbol] = Set.with_capacity(ids.length())
+    for id in ids {
+      mut referring.insert(self.symbol_of(id)?)
+    }
+    mut loading.referrers.insert(Dependence(target, route), own referring)
+  }
+  Ok(Unit)
+}
+
+fn StoredPlacements.load_symbol(self, loading: mut Loading, symbol: symbol.Symbol) -> Result[Unit, LinkError] {
+  if !mut loading.loaded.insert_new(symbol) {
+    return Ok(Unit)
+  }
+  if self.find[StoredPlacement](placement_table, symbol)? is Some(stored) {
+    let placement = self.restore_placement(stored, loading.imports)?
+    mut loading.placements.insert(symbol, own placement)
+  }
+  if self.find[ContentDigest](content_table, symbol)? is Some(content) {
+    mut loading.contents.insert(symbol, content)
+  }
+  if self.find[StoredCallSlot](call_slot_table, symbol)? is Some(stored) {
+    let block = stored.block.restore()?
+    if block.address % 8 != 0 {
+      return Err(LinkError.DamagedPlacements)
+    }
+    mut loading.calls.insert(symbol, CallSlot(block, branch: stored.branch))
+  }
+  self.load_referrers(mut loading, symbol, Route.Direct)?
+  self.load_referrers(mut loading, symbol, Route.ThroughSlot)
+}
+
+fn list_site_targets(placement: Placement) -> List[symbol.Symbol] {
+  placement.sites.filter_map(fn(site) {
+    match site.target {
+      Defined(target) => Some(target)
+      Imported(_) => None
+    }
+  })
+}
+
+fn StoredPlacements.load_with_targets(self, loading: mut Loading, symbol: symbol.Symbol) -> Result[Unit, LinkError] {
+  self.load_symbol(mut loading, symbol)?
+  let targets = match loading.placements.get(symbol) {
+    Some(placement) => list_site_targets(placement)
+    None => []
+  }
+  for target in targets {
+    self.load_symbol(mut loading, target)?
+  }
+  Ok(Unit)
+}
+
+fn StoredPlacements.load_all_referrers(
+  self,
+  loading: mut Loading,
+  target: symbol.Symbol,
+) -> Result[Unit, LinkError] {
+  for route in [Route.Direct, Route.ThroughSlot] {
+    let referring = match loading.referrers.get(Dependence(target, route)) {
+      Some(symbols) => symbols.map(fn(referrer) { referrer })
+      None => []
+    }
+    for referrer in referring {
+      self.load_with_targets(mut loading, referrer)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn keeps_block(loading: Loading, fragment: object.Fragment) -> Bool {
+  match loading.placements.get(fragment.symbol) {
+    Some(placement) => placement.block.can_hold(fragment)
+    None => true
+  }
+}
+
+fn restore_free_space(metadata: StoredMetadata) -> Result[FreeSpace, LinkError] {
+  var extents: List[Extent] = []
+  for stored in metadata.extents {
+    if stored.length > UInt64.maximum - stored.start
+      || stored.next < stored.start
+      || stored.next - stored.start > stored.length
+    {
+      return Err(LinkError.DamagedPlacements)
+    }
+    let space = Space(section: stored.section, start: stored.start, length: stored.length)
+    mut extents.push(Extent(space, next: stored.next))
+  }
+  var released: Map[BlockClass, List[UInt64]] = [:]
+  for stored in metadata.released {
+    if stored.alignment == 0 {
+      return Err(LinkError.DamagedPlacements)
+    }
+    let class = BlockClass(section: stored.section, capacity: stored.capacity, alignment: stored.alignment)
+    mut released.insert(class, stored.addresses.copy())
+  }
+  Ok(FreeSpace(own extents, own released))
+}
+
+fn StoredPlacements.restore_functions(
+  self,
+  metadata: StoredMetadata,
+  loaded: Set[symbol.Symbol],
+) -> Result[FunctionTable, LinkError] {
+  var rows: List[Option[FunctionRow]] = List.with_capacity(metadata.rows.length())
+  for stored in metadata.rows
+    invariant rows.length() == visited.length()
+  {
+    mut rows.push(match stored {
+      Some(row) => Some(
+        FunctionRow(
+          function: self.symbol_of(row.function)?,
+          address: row.address,
+          length: row.length,
+          entries: row.entries,
+          entry_count: row.entry_count,
+        ),
+      )
+      None => None
+    })
+  }
+  let row_count = rows.length()
+  var vacancies: List[UInt64] = []
+  for vacancy in metadata.vacancies
+    invariant forall i in 0..vacancies.length() => vacancies[i] < row_count
+  {
+    if vacancy >= row_count {
+      return Err(LinkError.DamagedPlacements)
+    }
+    mut vacancies.push(vacancy)
+  }
+  var indices: Map[symbol.Symbol, UInt64] = [:]
+  for function in loaded
+    invariant forall function: symbol.Symbol =>
+      !indices.model().contains_key(function) || indices.model().get(function) < row_count
+  {
+    if self.find[UInt64](row_index_table, function)? is Some(index) {
+      if index >= row_count {
+        return Err(LinkError.DamagedPlacements)
+      }
+      mut indices.insert(function, index)
+    }
+  }
+  Ok(FunctionTable(own rows, own indices, own vacancies))
+}
+
+type LoadedPlacements(placements: Placements, loaded: Set[symbol.Symbol])
+
+fn StoredPlacements.load(self, change: Change) -> Result[LoadedPlacements, LinkError] {
+  let metadata = self.metadata()?
+  let imports = metadata.imports.map(fn(stored) { stored.symbol.copy() })
+  var loading = Loading(placements: [:], contents: [:], referrers: [:], calls: [:], own imports, loaded: [])
+  self.load_with_targets(mut loading, function_table_symbol())?
+  self.load_with_targets(mut loading, function_rows_symbol())?
+  self.load_all_referrers(mut loading, function_rows_symbol())?
+  for removed in change.removed {
+    for symbol in [removed, line_entries_symbol(removed)] {
+      self.load_with_targets(mut loading, symbol)?
+      self.load_all_referrers(mut loading, symbol)?
+    }
+  }
+  for fragment in change.placed {
+    self.load_with_targets(mut loading, fragment.symbol)?
+    self.load_with_targets(mut loading, line_entries_symbol(fragment.symbol))?
+    for reference in fragment.references {
+      if reference.target is Defined(target) {
+        self.load_symbol(mut loading, target)?
+      }
+    }
+    for line in fragment.lines {
+      self.load_symbol(mut loading, line.sites)?
+    }
+    if !keeps_block(loading, fragment) {
+      self.load_all_referrers(mut loading, fragment.symbol)?
+    }
+  }
+  var slots = Slots(calls: own loading.calls, imports: [:], import_stubs: [:])
+  for stored in metadata.imports {
+    mut slots.imports.insert(stored.symbol.copy(), stored.slot)
+    if stored.stub is Some(stub) {
+      mut slots.import_stubs.insert(stored.symbol.copy(), stub)
+    }
+  }
+  let functions = self.restore_functions(metadata, loading.loaded)?
+  Ok(
+    LoadedPlacements(
+      placements: Placements(
+        free: restore_free_space(metadata)?,
+        placements: own loading.placements,
+        contents: own loading.contents,
+        own slots,
+        dependents: Dependents(referrers: own loading.referrers),
+        own functions,
+      ),
+      loaded: own loading.loaded,
+    ),
+  )
+}
+
+fn StoredPlacements.identify(
+  self,
+  revision: mut records.Revision,
+  symbol: symbol.Symbol,
+) -> Result[UInt64, LinkError] {
+  read_record(mut revision.identify(self.records, symbol_key(symbol)))
+}
+
+fn StoredPlacements.store_placement(
+  self,
+  revision: mut records.Revision,
+  placement: Placement,
+  import_indexes: Map[symbol.Import, UInt64],
+) -> Result[StoredPlacement, LinkError] {
+  var sites: List[StoredSite] = List.with_capacity(placement.sites.length())
+  for site in placement.sites {
+    let target = match site.target {
+      Defined(symbol) => StoredTarget.Defined(self.identify(mut revision, symbol)?)
+      Imported(import) => match import_indexes.get(import) {
+        Some(index) => StoredTarget.Imported(index)
+        None => return Err(LinkError.DamagedPlacements)
+      }
+    }
+    mut sites.push(
+      StoredSite(offset: site.offset, field: site.field, target, addend: site.addend, word: site.word, route: site.route),
+    )
+  }
+  Ok(StoredPlacement(block: store_block(placement.block), own sites))
+}
+
+fn StoredPlacements.revise(
+  self,
+  revision: mut records.Revision,
+  table: UInt64,
+  symbol: symbol.Symbol,
+  contents: own List[UInt8],
+) -> Result[Unit, LinkError] {
+  let id = self.identify(mut revision, symbol)?
+  if id < self.records.key_count() {
+    match self.records.read(table, id) {
+      Ok(stored) => if stored == contents {
+        return Ok(Unit)
+      }
+      Err(_) => return Err(LinkError.DamagedPlacements)
+    }
+  }
+  mut revision.replace(table, id, own contents)
+  Ok(Unit)
+}
+
+fn StoredPlacements.store_referrers(
+  self,
+  revision: mut records.Revision,
+  dependents: Dependents,
+  target: symbol.Symbol,
+  route: Route,
+) -> Result[List[UInt8], LinkError] {
+  let Some(referring) = dependents.referrers.get(Dependence(target, route)) else {
+    return Ok([])
+  }
+  var ids: List[UInt64] = List.with_capacity(referring.length())
+  for referrer in referring {
+    mut ids.push(self.identify(mut revision, referrer)?)
+  }
+  Ok(binary.encode(ids))
+}
+
+fn list_kept_symbols(placements: Placements, loaded: Set[symbol.Symbol]) -> Set[symbol.Symbol] {
+  var symbols = loaded.copy()
+  for symbol in placements.placements.keys() {
+    mut symbols.insert(symbol)
+  }
+  for dependence in placements.dependents.referrers.keys() {
+    mut symbols.insert(dependence.target)
+  }
+  for symbol in placements.slots.calls.keys() {
+    mut symbols.insert(symbol)
+  }
+  symbols
+}
+
+fn StoredPlacements.store_symbol(
+  self,
+  revision: mut records.Revision,
+  placements: Placements,
+  import_indexes: Map[symbol.Import, UInt64],
+  symbol: symbol.Symbol,
+) -> Result[Unit, LinkError] {
+  let placement: List[UInt8] = match placements.placements.get(symbol) {
+    Some(present) => binary.encode(self.store_placement(mut revision, present, import_indexes)?)
+    None => []
+  }
+  self.revise(mut revision, placement_table, symbol, own placement)?
+  let content: List[UInt8] = match placements.contents.get(symbol) {
+    Some(present) => binary.encode(present)
+    None => []
+  }
+  self.revise(mut revision, content_table, symbol, own content)?
+  let call_slot: List[UInt8] = match placements.slots.calls.get(symbol) {
+    Some(slot) => binary.encode(StoredCallSlot(block: store_block(slot.block), branch: slot.branch))
+    None => []
+  }
+  self.revise(mut revision, call_slot_table, symbol, own call_slot)?
+  let row_index: List[UInt8] = match placements.functions.indices.get(symbol) {
+    Some(index) => binary.encode(index)
+    None => []
+  }
+  self.revise(mut revision, row_index_table, symbol, own row_index)?
+  let direct = self.store_referrers(mut revision, placements.dependents, symbol, Route.Direct)?
+  self.revise(mut revision, direct_table, symbol, own direct)?
+  let through_slot = self.store_referrers(mut revision, placements.dependents, symbol, Route.ThroughSlot)?
+  self.revise(mut revision, slot_referrer_table, symbol, own through_slot)
+}
+
+fn StoredPlacements.store_metadata(
+  self,
+  revision: mut records.Revision,
+  placements: Placements,
+) -> Result[List[UInt8], LinkError] {
+  var imports: List[StoredImport] = []
+  for import, slot in placements.slots.imports {
+    mut imports.push(
+      StoredImport(symbol: import.copy(), slot, stub: placements.slots.import_stubs.get(import).copy()),
+    )
+  }
+  var released: List[StoredRelease] = []
+  for class, addresses in placements.free.released {
+    if !addresses.is_empty() {
+      mut released.push(
+        StoredRelease(
+          section: class.section,
+          capacity: class.capacity,
+          alignment: class.alignment,
+          addresses: addresses.copy(),
+        ),
+      )
+    }
+  }
+  var rows: List[Option[StoredRow]] = List.with_capacity(placements.functions.rows.length())
+  for row in placements.functions.rows {
+    mut rows.push(match row {
+      Some(present) => Some(
+        StoredRow(
+          function: self.identify(mut revision, present.function)?,
+          address: present.address,
+          length: present.length,
+          entries: present.entries,
+          entry_count: present.entry_count,
+        ),
+      )
+      None => None
+    })
+  }
+  Ok(
+    binary.encode(
+      StoredMetadata(
+        extents: placements.free.extents.map(fn(extent) {
+          StoredExtent(
+            section: extent.space.section,
+            start: extent.space.start,
+            length: extent.space.length,
+            next: extent.next,
+          )
+        }),
+        own released,
+        own imports,
+        vacancies: placements.functions.vacancies.copy(),
+        own rows,
+      ),
+    ),
+  )
+}
+
+type FormatInputs(name: String, high: UInt64, low: UInt64)
+
+fn digest_format(format_high: UInt64, format_low: UInt64) -> ContentDigest {
+  digest_content(binary.encode(FormatInputs(name: "placements", high: format_high, low: format_low)))
+}
+
+fn StoredPlacements.save(
+  self,
+  updated: LoadedPlacements,
+  format_high: UInt64,
+  format_low: UInt64,
+) -> Result[List[UInt8], LinkError] {
+  let placements = updated.placements
+  var import_indexes: Map[symbol.Import, UInt64] = [:]
+  for import in placements.slots.imports.keys() {
+    mut import_indexes.insert(import.copy(), import_indexes.length())
+  }
+  var revision = records.Revision.empty()
+  for symbol in list_kept_symbols(placements, updated.loaded) {
+    self.store_symbol(mut revision, placements, import_indexes, symbol)?
+  }
+  let metadata = self.store_metadata(mut revision, placements)?
+  let format = digest_format(format_high, format_low)
+  read_record(self.records.revise(revision, metadata, format.high, format.low))
+}
+
+public fn Placements.encode(self, format_high: UInt64, format_low: UInt64) -> Result[List[UInt8], LinkError] {
+  let nothing = StoredPlacements(records.Records.empty(table_count))
+  nothing.save(LoadedPlacements(placements: self.copy(), loaded: []), format_high, format_low)
+}
+
+public fn StoredPlacements.open(
+  bytes: own List[UInt8],
+  format_high: UInt64,
+  format_low: UInt64,
+) -> Option[StoredPlacements] {
+  let format = digest_format(format_high, format_low)
+  Some(StoredPlacements(records.Records.open(own bytes, format.high, format.low, table_count).ok()?))
+}
+
+public type StoredUpdate(update: Update, file: List[UInt8])
+
+public fn StoredPlacements.link(
+  self,
+  change: own Change,
+  format_high: UInt64,
+  format_low: UInt64,
+) -> Result[StoredUpdate, LinkError]
+  ensures result is Ok(linked) ==> linked.update.has_aligned_slots()
+{
+  var loaded = self.load(change)?
+  let update = mut loaded.placements.link(own change)?
+  Ok(StoredUpdate(own update, file: self.save(loaded, format_high, format_low)?))
+}
+
+public fn StoredPlacements.address_of(self, symbol: symbol.Symbol) -> Result[Option[UInt64], LinkError] {
+  match self.find[StoredPlacement](placement_table, symbol)? {
+    Some(stored) => Ok(Some(stored.block.address))
+    None => Ok(None)
+  }
+}

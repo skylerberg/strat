@@ -1,0 +1,162 @@
+use standard.checksum
+
+public opaque type Revision(keys: List[Key], ids: Map[Key, UInt64], records: Map[Slot, List[UInt8]])
+
+public type FileChange =
+  | Append(bytes: List[UInt8])
+  | Replace(bytes: List[UInt8])
+
+let segment_share: UInt64 = 8
+
+public fn Revision.empty() -> Revision {
+  Revision(keys: [], ids: [:], records: [:])
+}
+
+public fn Revision.identify(mut self, records: Records, key: Key) -> Result[UInt64, RecordError] {
+  if records.find_id(key)? is Some(id) {
+    return Ok(id)
+  }
+  if self.ids.get(key) is Some(id) {
+    return Ok(id)
+  }
+  let id = add_lengths(records.key_count(), self.keys.length())?
+  mut self.keys.push(key)
+  mut self.ids.insert(key, id)
+  Ok(id)
+}
+
+public fn Revision.replace(mut self, table: UInt64, id: UInt64, contents: own List[UInt8]) {
+  mut self.records.insert(Slot(table, id), own contents)
+}
+
+fn append_key(bytes: mut List[UInt8], key: Key) {
+  mut bytes.append_items(key.namespace.to_little_endian_bytes())
+  mut bytes.append_items(key.high.to_little_endian_bytes())
+  mut bytes.append_items(key.low.to_little_endian_bytes())
+}
+
+fn Revision.encode_segment(self, metadata: List[UInt8]) -> Result[List[UInt8], RecordError] {
+  var contents = word_bytes(self.keys.length())?
+  mut contents.append(word_bytes(self.records.length())?)
+  mut contents.append(word_bytes(metadata.length())?)
+  for key in self.keys {
+    append_key(mut contents, key)
+  }
+  for slot, record in self.records {
+    mut contents.append(word_bytes(slot.table)?)
+    mut contents.append(word_bytes(slot.id)?)
+    mut contents.append(word_bytes(record.length())?)
+    mut contents.append_items(record)
+  }
+  mut contents.append_items(metadata)
+  var segment: List[UInt8] = []
+  mut segment.append_items(contents.length().to_little_endian_bytes())
+  mut segment.append_items(checksum.xxh64(contents).to_little_endian_bytes())
+  mut segment.append(own contents)
+  Ok(own segment)
+}
+
+type NumberedKey(key: Key, id: UInt64)
+
+fn Records.list_keys(self, revision: Revision) -> Result[List[NumberedKey], RecordError] {
+  var keys: List[NumberedKey] = []
+  for id in 0..self.key_count() {
+    mut keys.push(NumberedKey(key: self.key_of(id)?, id))
+  }
+  for index, key in revision.keys.enumerate() {
+    mut keys.push(NumberedKey(key, id: add_lengths(self.key_count(), index)?))
+  }
+  Ok(own keys)
+}
+
+type Heap(bytes: List[UInt8], extents: List[UInt8])
+
+fn Heap.store(mut self, contents: List[UInt8]) -> Result[Unit, RecordError] {
+  mut self.extents.append(word_bytes(self.bytes.length())?)
+  mut self.extents.append(word_bytes(contents.length())?)
+  mut self.bytes.append_items(contents)
+  Ok(Unit)
+}
+
+fn Records.collect_heap(self, revision: Revision, key_count: UInt64) -> Result[Heap, RecordError] {
+  var heap = Heap(bytes: List.with_capacity(self.bytes.length()), extents: [])
+  for table in 0..self.base.table_count {
+    for id in 0..key_count {
+      match revision.records.get(Slot(table, id)) {
+        Some(contents) => mut heap.store(contents)?
+        None if id < self.key_count() => mut heap.store(self.read(table, id)?)?
+        None => mut heap.store([])?
+      }
+    }
+  }
+  Ok(own heap)
+}
+
+fn Records.encode_base(
+  self,
+  revision: Revision,
+  metadata: List[UInt8],
+  format_high: UInt64,
+  format_low: UInt64,
+) -> Result[List[UInt8], RecordError] {
+  let keys = self.list_keys(revision)?
+  let heap = self.collect_heap(revision, keys.length())?
+  let layout = arrange_layout(
+    key_count: keys.length(),
+    self.base.table_count,
+    heap_length: heap.bytes.length(),
+    metadata_length: metadata.length(),
+  )?
+  var bytes: List[UInt8] = List.with_capacity(layout.length)
+  mut bytes.append_items(format_high.to_little_endian_bytes())
+  mut bytes.append_items(format_low.to_little_endian_bytes())
+  mut bytes.append(List.filled(0, count: 8))
+  mut bytes.append_items(layout.length.to_little_endian_bytes())
+  mut bytes.append(word_bytes(layout.key_count)?)
+  mut bytes.append(word_bytes(layout.table_count)?)
+  mut bytes.append_items(heap.bytes.length().to_little_endian_bytes())
+  mut bytes.append_items(metadata.length().to_little_endian_bytes())
+  mut bytes.append(List.filled(0, count: 8))
+  for numbered in keys {
+    append_key(mut bytes, numbered.key)
+  }
+  for numbered in keys.sorted() {
+    mut bytes.append(word_bytes(numbered.id)?)
+  }
+  mut bytes.append_items(heap.extents)
+  mut bytes.append_items(heap.bytes)
+  mut bytes.append_items(metadata)
+  if bytes.length() < checked_start {
+    return Err(RecordError.Damaged)
+  }
+  let digest = checksum.xxh64(bytes[checked_start..])
+  write_bytes(mut bytes, position: 16, digest.to_little_endian_bytes())?
+  Ok(own bytes)
+}
+
+public fn Records.revise(
+  self,
+  revision: Revision,
+  metadata: List[UInt8],
+  format_high: UInt64,
+  format_low: UInt64,
+) -> Result[FileChange, RecordError] {
+  let segment = revision.encode_segment(metadata)?
+  let segments_length = add_lengths(self.bytes.length() - self.base.length, segment.length())?
+  if segments_length <= self.base.length / segment_share {
+    Ok(FileChange.Append(own segment))
+  } else {
+    Ok(FileChange.Replace(self.encode_base(revision, metadata, format_high, format_low)?))
+  }
+}
+
+public fn FileChange.apply(own self, bytes: own List[UInt8]) -> List[UInt8] {
+  match own self {
+    Append(segment) => {
+      var extended = own bytes
+      mut extended.append(own segment)
+      own extended
+    }
+    Replace(replacement) => own replacement
+  }
+}
