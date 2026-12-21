@@ -1,0 +1,604 @@
+use backend.instances
+use backend.sites
+use backend.ssa
+use core
+use core.identity
+use core.program
+use core.types
+use mir.mir
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.source
+use type_properties
+
+type DebugBody(
+  locals: List[mir.LocalInfo],
+  blocks: List[mir.BasicBlock],
+  statements: List[mir.GraphStatement],
+  calls: Map[CallSite, CallTarget],
+  texts: Map[String, types.Type],
+  origin: core.Origin,
+)
+
+let stand_in_callee: identity.DefinitionId = identity.make_well_known_id(well_known.Item.WritingAppend)
+let debug_value: UInt64 = 0
+let debug_output: UInt64 = 1
+let debug_uint64: types.Type = types.Type.Primitive(language.Primitive.UInt64)
+let debug_int64: types.Type = types.Type.Primitive(language.Primitive.Int64)
+let debug_bool: types.Type = types.Type.Primitive(language.Primitive.Bool)
+
+fn DebugBody.create(value: types.Type) -> DebugBody {
+  var positions = source.Positions.create(base: 0)
+  let origin = core.Origin.Written(mut positions.allocate(source.make_zero_width(0)))
+  var body = DebugBody(locals: [], blocks: [], statements: [], calls: [:], texts: [:], origin)
+  let _ = mut body.add_local(value)
+  let _ = mut body.add_local(byte_storage)
+  body
+}
+
+fn DebugBody.add_local(mut self, type: types.Type) -> UInt64 {
+  let local = self.locals.length()
+  mut self.locals.push(
+    mir.LocalInfo(
+      kind: mir.LocalKind.Temporary,
+      local_type: type.copy(),
+      origin: self.origin,
+      has_several_bindings: false,
+    ),
+  )
+  local
+}
+
+fn DebugBody.finish_block(mut self, terminator: own mir.Terminator) {
+  mut self.blocks.push(
+    mir.BasicBlock(
+      statements: self.statements.copy(),
+      own terminator,
+      terminator_origin: self.origin,
+      region: mir.RegionId(entry: mir.entry_block),
+      points: [],
+    ),
+  )
+  self.statements = []
+}
+
+fn DebugBody.next_block(self) -> UInt64 {
+  self.blocks.length()
+}
+
+fn DebugBody.assign(mut self, local: UInt64, value: own mir.Rvalue) {
+  mut self.statements.push(
+    mir.GraphStatement(
+      kind: mir.GraphStatementKind.Basic(
+        mir.Basic.Assign(target: mir.Place.local(local), own value, is_initialization: false),
+      ),
+      origin: self.origin,
+    ),
+  )
+}
+
+fn DebugBody.borrow(self, place: mir.Place, type: types.Type, mode: language.Mode) -> mir.Operand.Borrow {
+  mir.Operand.Borrow(place: place.copy(), operand_type: type.copy(), mode, origin: self.origin)
+}
+
+fn DebugBody.call(
+  mut self,
+  target: own CallTarget,
+  arguments: List[(mir.Operand.Borrow, language.Mode)],
+  destination: Option[UInt64],
+) {
+  let site = CallSite(block: self.blocks.length(), step: self.statements.length())
+  mut self.calls.insert(site, own target)
+  var passed: List[mir.Argument] = []
+  for (operand, mode) in arguments {
+    mut passed.push(mir.Argument(mode, value: operand.copy(), is_borrowed_capture: false))
+  }
+  mut self.statements.push(
+    mir.GraphStatement(
+      kind: mir.GraphStatementKind.Basic(
+        mir.Basic.Call(
+          destination: match destination {
+            Some(local) => Some(mir.Place.local(local))
+            None => None
+          },
+          call: mir.Call(
+            result_sources: [],
+            callee: mir.Callee(
+              target: core.Target.Function(callee: stand_in_callee, instantiation: []),
+              uses: types.make_capability_set([]),
+            ),
+            arguments: own passed,
+            origin: self.origin,
+          ),
+        ),
+      ),
+      origin: self.origin,
+    ),
+  )
+}
+
+fn extend(place: mir.Place, projection: own mir.Projection) -> mir.Place {
+  var projections = place.projections.copy()
+  mut projections.push(own projection)
+  mir.Place(root: place.root.copy(), own projections)
+}
+
+fn describe_number(value: UInt64) -> mir.Operand {
+  mir.Operand.Immediate(
+    value: mir.Constant.Integer(math.BigInteger.from_integer(value)),
+    operand_type: debug_uint64.copy(),
+  )
+}
+
+fn plan_debug_call(value: Representation, output: Representation) -> CallPlan {
+  let instance = instances.Instance.Debug(value.type.copy())
+  CallPlan(
+    callee: CalleePlan.Direct(symbol: instances.symbol_of(instance), evidence: []),
+    parameters: [
+      ParameterPlan(mode: language.Mode.Read, layout: value.layout.copy()),
+      ParameterPlan(mode: language.Mode.Mut, layout: output.layout.copy()),
+    ],
+    result: empty_layout.copy(),
+    returns: true,
+    is_effectful: true,
+  )
+}
+
+fn DebugBody.write_value(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  writer: well_known.Item,
+  value: mir.Operand.Borrow,
+) -> Result[Unit, LoweringError] {
+  let function = instances.FunctionInstance(definition: identity.make_well_known_id(writer), arguments: [])
+  let plan = mut resolution.plan_instance_call(
+    definitions,
+    type_facts,
+    mut layouts,
+    EvidenceScope.empty(),
+    own function,
+  )?
+  let output = self.borrow(mir.Place.local(debug_output), byte_storage, language.Mode.Mut)
+  mut self.call(
+    CallTarget.Defined(own plan),
+    [(own output, language.Mode.Mut), (value.copy(), language.Mode.Read)],
+    destination: None,
+  )
+  Ok(Unit)
+}
+
+fn DebugBody.write_text(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  text: String,
+) -> Result[Unit, LoweringError] {
+  if text.is_empty() {
+    return Ok(Unit)
+  }
+  mut self.texts.insert(text.copy(), byte_storage.copy())
+  let literal = mir.Place(
+    root: mir.Root.Literal(value: language.Literal.Text(text.copy()), literal_type: byte_storage.copy()),
+    projections: [],
+  )
+  let bytes = self.borrow(literal, byte_storage, language.Mode.Read)
+  mut self.write_value(mut resolution, definitions, type_facts, mut layouts, well_known.Item.WritingAppend, bytes)
+}
+
+fn DebugBody.write_debug(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  place: mir.Place,
+  type: types.Type,
+) -> Result[Unit, LoweringError] {
+  let no_substitution = types.Substitution.default()
+  let value = mut resolution.represent(definitions, type_facts, no_substitution, mut layouts, type)?
+  let output = mut resolution.represent(definitions, type_facts, no_substitution, mut layouts, byte_storage)?
+  mut resolution.references.insert(instances.Instance.Debug(value.type.copy()))
+  mut self.call(
+    CallTarget.Defined(plan_debug_call(value, output)),
+    [
+      (self.borrow(place, type, language.Mode.Read), language.Mode.Read),
+      (self.borrow(mir.Place.local(debug_output), byte_storage, language.Mode.Mut), language.Mode.Mut),
+    ],
+    destination: None,
+  )
+  Ok(Unit)
+}
+
+type DebugField(name: String, place: mir.Place, type: types.Type)
+
+fn DebugBody.write_fields(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  name: String,
+  fields: List[DebugField],
+  has_labels: Bool,
+) -> Result[Unit, LoweringError] {
+  mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "${name}(")?
+  for index, field in fields.enumerate() {
+    let separator = if index == 0 { "" } else { ", " }
+    let label = if has_labels { "${field.name}: " } else { "" }
+    mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "${separator}${label}")?
+    mut self.write_debug(mut resolution, definitions, type_facts, mut layouts, field.place, field.type)?
+  }
+  mut self.write_text(mut resolution, definitions, type_facts, mut layouts, ")")
+}
+
+fn DebugBody.compare(mut self, comparison: language.Comparison, left: mir.Operand, right: mir.Operand) -> mir.Operand {
+  let condition = mut self.add_local(debug_bool)
+  mut self.assign(condition, mir.Rvalue.Compare(comparison, left: left.copy(), right: right.copy()))
+  self.borrow(mir.Place.local(condition), debug_bool, language.Mode.Read)
+}
+
+fn DebugBody.write_elements(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  sequence: mir.Place,
+  sequence_type: types.Type,
+  element: types.Type,
+  count: mir.Operand,
+) -> Result[Unit, LoweringError] {
+  mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "[")?
+  let index = mut self.add_local(debug_uint64)
+  mut self.assign(index, mir.Rvalue.Operand(describe_number(0)))
+  let position: mir.Operand = self.borrow(mir.Place.local(index), debug_uint64, language.Mode.Read)
+  let header = add_offset(self.next_block(), 1)?
+  let after_comma = add_offset(header, 3)?
+  let done = add_offset(header, 4)?
+  mut self.finish_block(mir.Terminator.Goto(header))
+  let has_next = mut self.compare(language.Comparison.Less, position, count)
+  mut self.finish_block(mir.Terminator.Branch(condition: own has_next, yes: add_offset(header, 1)?, no: done))
+  let is_first = mut self.compare(language.Comparison.Equal, position, describe_number(0))
+  mut self.finish_block(mir.Terminator.Branch(condition: own is_first, yes: after_comma, no: add_offset(header, 2)?))
+  mut self.write_text(mut resolution, definitions, type_facts, mut layouts, ", ")?
+  mut self.finish_block(mir.Terminator.Goto(after_comma))
+  let place = extend(
+    sequence,
+    mir.Projection.Element(
+      selection: mir.Selection.Index(0),
+      index: position.copy(),
+      sequence: sequence_type.copy(),
+      origin: self.origin,
+    ),
+  )
+  mut self.write_debug(mut resolution, definitions, type_facts, mut layouts, place, element)?
+  mut self.assign(
+    index,
+    mir.Rvalue.Operation(
+      intrinsic.ScalarExpression.Binary(
+        operation: intrinsic.Scalar.Add,
+        left: position.copy(),
+        right: describe_number(1),
+      ),
+    ),
+  )
+  mut self.finish_block(mir.Terminator.Goto(header))
+  mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "]")
+}
+
+fn DebugBody.write_storage(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  storage: mir.Place,
+  element: types.Type,
+) -> Result[Unit, LoweringError] {
+  let no_substitution = types.Substitution.default()
+  let storage_type = types.Type.Storage(element.copy())
+  let header = mut resolution.represent(definitions, type_facts, no_substitution, mut layouts, storage_type)?
+  let held = mut resolution.represent(definitions, type_facts, no_substitution, mut layouts, element)?
+  let length = mut self.add_local(debug_uint64)
+  mut self.call(
+    CallTarget.Buffer(
+      BufferPlan(operation: intrinsic.Buffer.StorageLength, storage: own header.layout, element: own held.layout),
+    ),
+    [(self.borrow(storage, storage_type, language.Mode.Read), language.Mode.Read)],
+    Some(length),
+  )
+  let sequence_type = types.Type.Declared(
+    definition: identity.make_well_known_id(well_known.Item.List),
+    arguments: [element.copy()],
+  )
+  let count = self.borrow(mir.Place.local(length), debug_uint64, language.Mode.Read)
+  mut self.write_elements(mut resolution, definitions, type_facts, mut layouts, storage, sequence_type, element, count)
+}
+
+fn DebugBody.write_primitive(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  primitive: language.Primitive,
+) -> Result[Unit, LoweringError] {
+  let value = mir.Place.local(debug_value)
+  let held = self.borrow(value, types.Type.Primitive(primitive), language.Mode.Read)
+  let writer = match primitive {
+    Unit => return mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "Unit")
+    Handle => return mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "Handle")
+    Int8 | Int16 | Int32 | Int64 => well_known.Item.WritingSigned
+    UInt8 | UInt16 | UInt32 | UInt64 => well_known.Item.WritingUnsigned
+    Float32 => well_known.Item.FloatTextWriteShortestFloat32
+    Float64 => well_known.Item.FloatTextWriteShortestFloat64
+    Bool => well_known.Item.WritingBoolean
+    Character => well_known.Item.WritingQuotedCharacter
+  }
+  if !(writer is WritingSigned | WritingUnsigned) {
+    return mut self.write_value(mut resolution, definitions, type_facts, mut layouts, writer, held)
+  }
+  let wide = if writer is WritingSigned { debug_int64.copy() } else { debug_uint64.copy() }
+  let _ = mut resolution.represent(definitions, type_facts, types.Substitution.default(), mut layouts, wide)?
+  let widened = mut self.add_local(wide)
+  mut self.assign(
+    widened,
+    mir.Rvalue.Operation(intrinsic.ScalarExpression.Unary(operation: intrinsic.Scalar.Convert, operand: own held)),
+  )
+  let argument = self.borrow(mir.Place.local(widened), wide, language.Mode.Read)
+  mut self.write_value(mut resolution, definitions, type_facts, mut layouts, writer, argument)
+}
+
+fn list_debug_fields(
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  type: types.Type,
+  definition: identity.DefinitionId,
+  variant: Option[types.VariantIndex],
+) -> Result[List[DebugField], LoweringError] {
+  var fields: List[DebugField] = []
+  for index, field in find_fields(definitions, definition, variant)?.fields.enumerate() {
+    if field.is_proof {
+      continue
+    }
+    let position = types.FieldIndex(index)
+    let member = mut resolution.resolve_member(
+      definitions,
+      type_facts,
+      types.Substitution.default(),
+      mut layouts,
+      type,
+      variant,
+      position,
+    )?
+    let projection = match variant {
+      Some(tested) => mir.Projection.VariantField(variant: tested, field: position)
+      None => mir.Projection.Field(position)
+    }
+    mut fields.push(
+      DebugField(
+        name: field.field_name.copy(),
+        place: extend(mir.Place.local(debug_value), own projection),
+        type: own member,
+      ),
+    )
+  }
+  Ok(own fields)
+}
+
+fn DebugBody.write_declared(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  type: types.Type,
+  definition: identity.DefinitionId,
+) -> Result[Unit, LoweringError] {
+  let interface = definitions.find_type_interface(definition).ok_or(LoweringError.UnknownType)?
+  match interface.shape {
+    Record(..) => {
+      let fields = list_debug_fields(
+        mut resolution,
+        definitions,
+        type_facts,
+        mut layouts,
+        type,
+        definition,
+        variant: None,
+      )?
+      if fields.length() == 1 && fields[0].type is Storage(element) {
+        if identity.is_well_known(well_known.Item.String, definition) {
+          let text = self.borrow(fields[0].place, fields[0].type, language.Mode.Read)
+          return mut self.write_value(
+            mut resolution,
+            definitions,
+            type_facts,
+            mut layouts,
+            well_known.Item.WritingQuotedText,
+            text,
+          )
+        }
+        if identity.is_well_known(well_known.Item.List, definition) {
+          return mut self.write_storage(mut resolution, definitions, type_facts, mut layouts, fields[0].place, element)
+        }
+      }
+      let has_labels = fields.length() > 1
+      let name = definitions.show_name(definition)
+      mut self.write_fields(mut resolution, definitions, type_facts, mut layouts, name, fields, has_labels)
+    }
+    Sum(variants) => {
+      for index, declared in variants.enumerate() {
+        let variant = types.VariantIndex(index)
+        if index + 1 < variants.length() {
+          let is_active = mut self.add_local(debug_bool)
+          mut self.assign(is_active, mir.Rvalue.IsVariant(place: mir.Place.local(debug_value), variant))
+          let written = add_offset(self.next_block(), 1)?
+          let condition = self.borrow(mir.Place.local(is_active), debug_bool, language.Mode.Read)
+          mut self.finish_block(
+            mir.Terminator.Branch(condition: own condition, yes: written, no: add_offset(written, 1)?),
+          )
+        }
+        let fields = list_debug_fields(
+          mut resolution,
+          definitions,
+          type_facts,
+          mut layouts,
+          type,
+          definition,
+          Some(variant),
+        )?
+        if fields.is_empty() {
+          mut self.write_text(mut resolution, definitions, type_facts, mut layouts, declared.variant_name)?
+        } else {
+          let has_labels = fields.length() > 1
+          mut self.write_fields(
+            mut resolution,
+            definitions,
+            type_facts,
+            mut layouts,
+            declared.variant_name,
+            fields,
+            has_labels,
+          )?
+        }
+        if index + 1 < variants.length() {
+          mut self.finish_block(mir.Terminator.Return(None))
+        }
+      }
+      Ok(Unit)
+    }
+    Refinement(_) | TodoType => Err(LoweringError.UnknownType)
+  }
+}
+
+fn DebugBody.write_subject(
+  mut self,
+  resolution: mut Resolution,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  type: types.Type,
+) -> Result[Unit, LoweringError] {
+  let value = mir.Place.local(debug_value)
+  match type {
+    Primitive(primitive) => mut self.write_primitive(mut resolution, definitions, type_facts, mut layouts, primitive)
+    Shared(_) => mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "Shared")
+    Function(_) => mut self.write_text(mut resolution, definitions, type_facts, mut layouts, "fn")
+    View(viewed) => {
+      let referent = extend(value, mir.Projection.DerefView)
+      mut self.write_debug(mut resolution, definitions, type_facts, mut layouts, referent, viewed)
+    }
+    Mut(target) => {
+      let referent = extend(value, mir.Projection.DerefMut)
+      mut self.write_debug(mut resolution, definitions, type_facts, mut layouts, referent, target)
+    }
+    AnonymousTuple(elements) => {
+      var fields: List[DebugField] = []
+      for index, element in elements.enumerate() {
+        let place = extend(value, mir.Projection.TupleElement(index))
+        mut fields.push(DebugField(name: "", own place, type: element.copy()))
+      }
+      mut self.write_fields(mut resolution, definitions, type_facts, mut layouts, "", fields, has_labels: false)
+    }
+    Array(element, count) => mut self.write_elements(
+      mut resolution,
+      definitions,
+      type_facts,
+      mut layouts,
+      value,
+      type,
+      element,
+      describe_number(count),
+    )
+    Storage(element) => mut self.write_storage(mut resolution, definitions, type_facts, mut layouts, value, element)
+    Declared(definition, ..) =>
+      mut self.write_declared(mut resolution, definitions, type_facts, mut layouts, type, definition)
+    Never => Ok(Unit)
+    VariantUnion(..) | GenericParameter(_) | Integer | Hole => Err(LoweringError.UnknownType)
+  }
+}
+
+fn DebugBody.build(self) -> Result[mir.GraphBody, LoweringError] {
+  let parameters = [debug_value, debug_output]
+  if self.blocks.is_empty()
+    || !(forall i in 0..self.blocks.length() => self.blocks[i].region.entry == mir.entry_block)
+    || !(forall i in 0..parameters.length() => parameters[i] < self.locals.length())
+  {
+    return Err(LoweringError.MismatchedShape)
+  }
+  Ok(mir.GraphBody(own parameters, locals: self.locals.copy(), blocks: self.blocks.copy()))
+}
+
+fn remove_origins(draft: ssa.Draft) -> ssa.Draft {
+  let blocks = draft.blocks.map(fn(block) {
+    ssa.Block(
+      parameters: block.parameters.copy(),
+      steps: block.steps.map(fn(located) { ssa.LocatedStep(step: located.step.copy(), origins: []) }),
+      terminator: block.terminator.copy(),
+    )
+  })
+  draft.with_body(draft.values.copy(), own blocks)
+}
+
+fn lower_debug_glue(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  subject: instances.Type,
+) -> Result[LoweredFunction, LoweringError] {
+  let type = instances.to_core_type(subject)
+  let no_substitution = types.Substitution.default()
+  var resolution = Resolution.empty()
+  let value = mut resolution.represent(definitions, type_facts, no_substitution, mut layouts, type)?
+  let output = mut resolution.represent(definitions, type_facts, no_substitution, mut layouts, byte_storage)?
+  for used in [debug_uint64.copy(), debug_bool.copy()] {
+    let _ = mut resolution.represent(definitions, type_facts, no_substitution, mut layouts, used)?
+  }
+  var body = DebugBody.create(type)
+  mut body.write_subject(mut resolution, definitions, type_facts, mut layouts, type)?
+  mut body.finish_block(mir.Terminator.Return(None))
+  let graph = body.build()?
+  let call = plan_debug_call(value, output)
+  let plan = FunctionPlan(
+    parameters: own call.parameters,
+    result: own call.result,
+    is_effectful: true,
+    can_panic: false,
+    entry: EntryForm.Direct([]),
+  )
+  let frame = plan_frame(
+    resolution.representations.copy(),
+    constants: [:],
+    graph,
+    plan,
+    body.calls,
+    SequenceTypes(slices: [:], texts: body.texts.copy()),
+    provisions: [:],
+  )?
+  let name = instances.symbol_of(instances.Instance.Debug(subject.copy()))
+  let lowered = lower_body(name, sites.sites_symbol(name), graph, plan, body.calls, provisions: [:], frame)?
+  var texts: List[String] = []
+  for text in lowered.texts {
+    mut texts.push(text.copy())
+  }
+  mut texts.sort()
+  Ok(
+    LoweredFunction(
+      draft: remove_origins(lowered.draft),
+      references: list_references(resolution.references),
+      dependencies: list_sorted(resolution.dependencies),
+      positions: [],
+      own texts,
+    ),
+  )
+}

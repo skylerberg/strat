@@ -1,0 +1,183 @@
+use backend.layout
+use backend.runtime
+use backend.ssa
+use mir.mir
+use support.language
+
+type SharedUpdate(input: ParameterPlan, result: layout.Layout)
+
+type FunctionWords(code: ssa.ValueId, environment: ssa.ValueId, reached: ssa.Place)
+
+fn trace_function(frame: Frame, operands: List[mir.Operand], position: UInt64) -> Result[PlacePath, LoweringError] {
+  match find_operand(operands, position)? {
+    Use(place, ..) | Borrow(place, ..) => frame.trace(place)
+    Immediate(..) => Err(LoweringError.MismatchedOperands)
+  }
+}
+
+fn load_function(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operands: List[mir.Operand],
+  position: UInt64,
+) -> Result[FunctionWords, LoweringError] {
+  let path = trace_function(frame, operands, position)?
+  let fields = find_function_fields(path.layout).ok_or(LoweringError.MismatchedShape)?
+  let address = address_place(mut cursor, mut memory, values, checks, path)?
+  let code_field = mut cursor.offset_address(address, fields.code)
+  let environment_field = mut cursor.offset_address(address, fields.environment)
+  Ok(
+    FunctionWords(
+      code: memory.load(mut cursor, pointer, code_field, path.object)?,
+      environment: memory.load(mut cursor, pointer, environment_field, path.object)?,
+      reached: environment_place(path, fields)?,
+    ),
+  )
+}
+
+fn Accesses.note_function(
+  mut self,
+  frame: Frame,
+  operands: List[mir.Operand],
+  position: UInt64,
+) -> Result[Unit, LoweringError] {
+  let path = trace_function(frame, operands, position)?
+  let fields = find_function_fields(path.layout).ok_or(LoweringError.MismatchedShape)?
+  let reached = environment_place(path, fields)?
+  mut self.written.insert(external_place.copy())
+  mut self.note_changed([reached.copy()])
+  mut self.expose(reached)
+  Ok(Unit)
+}
+
+fn find_work_position(routine: runtime.Routine.StartCoroutine | runtime.Routine.StartTask) -> UInt64 {
+  match routine {
+    StartCoroutine => 0
+    StartTask => 1
+  }
+}
+
+fn launch_work(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  routine: runtime.Routine.StartCoroutine | runtime.Routine.StartTask,
+  operands: List[mir.Operand],
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, LoweringError] {
+  let position = find_work_position(routine)
+  var arguments: List[ssa.ValueId] = []
+  if routine is StartTask {
+    mut arguments.push(evaluate_word(mut cursor, mut memory, values, checks, frame, operands, position: 0)?)
+  }
+  let work = load_function(mut cursor, mut memory, values, checks, frame, operands, position)?
+  mut arguments.append([work.code, work.environment])
+  let item_position = add_offset(position, 1)?
+  mut arguments.push(evaluate_word(mut cursor, mut memory, values, checks, frame, operands, item_position)?)
+  let handle = mut cursor.output(word)
+  let effects = mut memory.apply_effects(
+    mut cursor,
+    reads: [static_place.copy()],
+    writes: [external_place.copy(), work.reached.copy()],
+  )?
+  mut cursor.add_step(
+    ssa.Step.Call(
+      callee: ssa.Callee.Direct(runtime.routine_symbol(routine)),
+      own arguments,
+      results: [handle],
+      own effects,
+    ),
+    origin: Some(origin),
+  )
+  Ok(handle)
+}
+
+fn Accesses.note_shared_update(
+  mut self,
+  frame: Frame,
+  update: SharedUpdate,
+  operands: List[mir.Operand],
+  slots: mut List[ssa.Slot],
+) -> Result[Map[UInt64, ssa.SlotId], LoweringError] {
+  mut self.note_function(frame, operands, position: 2)?
+  let input = find_operand(operands, position: 1)?
+  mut self.note_argument(frame, update.input, input)?
+  if !needs_scratch(frame, update.input, input)? {
+    return Ok([:])
+  }
+  let slot = add_slot(mut slots, update.input.layout)
+  mut self.note_written(slot_place(slot))
+  Ok([1: slot])
+}
+
+fn call_lock(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  routine: runtime.Routine.LockShared | runtime.Routine.UnlockShared,
+  shared: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let effects = mut memory.apply_effects(mut cursor, reads: [], writes: [external_place.copy()])?
+  mut cursor.add_step(
+    ssa.Step.Call(
+      callee: ssa.Callee.Direct(runtime.routine_symbol(routine)),
+      arguments: [shared],
+      results: [],
+      own effects,
+    ),
+    origin: Some(origin),
+  )
+  Ok(Unit)
+}
+
+fn update_shared(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  update: SharedUpdate,
+  operands: List[mir.Operand],
+  scratch: Map[UInt64, ssa.SlotId],
+  destination: Option[PlacePath],
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let path = trace_referent(frame, find_operand(operands, position: 0)?, pointer)?
+  let shared = read_scalar(mut cursor, mut memory, values, checks, path, pointer)?
+  let input = pass_argument(
+    mut cursor,
+    mut memory,
+    values,
+    checks,
+    frame,
+    update.input,
+    find_operand(operands, position: 1)?,
+    scratch.get(1).copy(),
+  )?
+  let change = load_function(mut cursor, mut memory, values, checks, frame, operands, position: 2)?
+  let no_capabilities = mut cursor.constant(pointer, bits: 0)
+  call_lock(mut cursor, mut memory, runtime.Routine.LockShared, shared, origin)?
+  emit_call(
+    mut cursor,
+    mut memory,
+    mut values,
+    checks,
+    ssa.Callee.Indirect(change.code),
+    leading: [change.environment],
+    [
+      PassedArgument(values: [shared], reads: [], writes: [change.reached.copy()], consumes: []),
+      own input,
+      PassedArgument(values: [no_capabilities], reads: [], writes: [], consumes: []),
+    ],
+    update.result,
+    destination,
+    is_effectful: true,
+    origin,
+  )?
+  call_lock(mut cursor, mut memory, runtime.Routine.UnlockShared, shared, origin)
+}

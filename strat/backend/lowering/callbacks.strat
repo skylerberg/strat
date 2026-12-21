@@ -1,0 +1,140 @@
+use backend.convention
+use backend.data
+use backend.foreign
+use backend.instances
+use backend.layout
+use backend.regions
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use core.identity
+use core.program
+use standard_library.libc
+use support.path
+use type_properties
+
+fn identify_callback(module_name: String, name: String) -> identity.DefinitionId {
+  let modules = module_name.split(".").map(fn(part) { part.copy() })
+  identity.make_definition_id(path.make_standard_path(own modules, name: name.copy()))
+}
+
+fn Resolution.reference_callbacks(mut self, binding: libc.Binding) {
+  for parameter in libc.describe_binding(binding).parameters {
+    match parameter {
+      Callback(callback) =>
+        mut self.references.insert(instances.Instance.Callback(identify_callback(callback.module_name, callback.name)))
+      Table(..) => mut self.references.insert(instances.Instance.MethodTable(binding))
+      _ => {}
+    }
+  }
+}
+
+fn list_register_scalars(passing: convention.Passing) -> Result[List[scalar.Scalar], LoweringError] {
+  match passing {
+    Erased => Ok([])
+    InRegisters(parts) => Ok(parts.map(fn(part) { part.scalar }))
+    ByAddress => Err(LoweringError.MismatchedShape)
+  }
+}
+
+fn lower_callback(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  function: identity.DefinitionId,
+) -> Result[LoweredFunction, LoweringError] {
+  var resolution = Resolution.empty()
+  let plan = mut resolution.plan_instance_call(
+    definitions,
+    type_facts,
+    mut layouts,
+    EvidenceScope.empty(),
+    instances.FunctionInstance(definition: function, arguments: []),
+  )?
+  let Direct(symbol: callee, ..) = plan.callee else {
+    return Err(LoweringError.UnknownCallee)
+  }
+  var parameters: List[scalar.Scalar] = []
+  for parameter in plan.parameters {
+    mut parameters.append(list_register_scalars(parameter.passing())?)
+  }
+  let results = list_register_scalars(convention.pass_result(plan.result))?
+  var cursor = Cursor.create(
+    instances.symbol_of(instances.Instance.Callback(function)),
+    ssa.Signature(
+      convention: ssa.Convention.Foreign,
+      parameters: parameters.copy(),
+      results: results.copy(),
+      footprint: ssa.Footprint(
+        reads: [static_place.copy()],
+        writes: [external_place.copy()],
+        consumes: [],
+        creates: [],
+      ),
+    ),
+  )
+  var arguments: List[ssa.ValueId] = []
+  for type in parameters {
+    mut arguments.push(mut cursor.add_parameter(ssa.ValueType.Scalar(type)))
+  }
+  let partition = regions.partition([external_place.copy(), static_place.copy()], ambiguities: [])
+  var memory = Memory.enter(mut cursor, own partition)
+  var returned: List[ssa.ValueId] = []
+  for type in results {
+    mut returned.push(mut cursor.output(type))
+  }
+  let effects = mut memory.apply_effects(mut cursor, reads: [static_place.copy()], writes: [external_place.copy()])?
+  mut cursor.add_step(
+    ssa.Step.Call(callee: ssa.Callee.Direct(callee), own arguments, results: returned.copy(), own effects),
+    origin: None,
+  )
+  if plan.returns {
+    mut cursor.finish(ssa.Terminator.Return(values: own returned, contents: memory.list_returned()))
+  } else {
+    mut cursor.finish(ssa.Terminator.Unreachable(contents: memory.list_escaping()?))
+  }
+  Ok(
+    LoweredFunction(
+      draft: own cursor.into_draft()?,
+      references: list_references(resolution.references),
+      dependencies: list_sorted(resolution.dependencies),
+      positions: [],
+      texts: [],
+    ),
+  )
+}
+
+fn lower_method_table(binding: libc.Binding) -> Result[LoweredData, LoweringError] {
+  let table = foreign.find_method_table(binding).ok_or(LoweringError.UnknownCallee)?
+  var fields: List[layout.Field] = []
+  var values: List[data.Datum] = []
+  var references: List[instances.Instance] = []
+  for entry in table.entries {
+    match entry {
+      Number(offset, scalar, value) => {
+        mut fields.push(layout.Field(offset, layout: lay_out_word_sized(scalar)))
+        mut values.push(data.Datum.Bits(scalar, bits: value.to_unsigned_bits()))
+      }
+      Code(offset, callback) => {
+        let instance = instances.Instance.Callback(identify_callback(callback.module_name, callback.name))
+        let referent = symbol.Referent.Defined(instances.symbol_of(instance))
+        mut fields.push(layout.Field(offset, layout: lay_out_word_sized(pointer)))
+        mut values.push(data.Datum.Address(own referent, offset: 0))
+        mut references.push(own instance)
+      }
+    }
+  }
+  Ok(
+    LoweredData(
+      layout: layout.Layout(
+        size: table.size,
+        alignment: table.alignment,
+        form: layout.Form.Record(own fields),
+        spare: None,
+      ),
+      datum: data.Datum.Record(own values),
+      own references,
+      dependencies: [],
+    ),
+  )
+}

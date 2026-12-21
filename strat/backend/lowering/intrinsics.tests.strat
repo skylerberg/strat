@@ -1,6 +1,8 @@
 use backend.data
+use backend.foreign
 use backend.instances
 use backend.interpreter
+use backend.optimization
 use backend.runtime
 use backend.scalar
 use backend.ssa
@@ -165,7 +167,14 @@ fn lower_program(program: IntrinsicProgram, system: libc.System) -> Result[Linke
       mut functions.insert(instances.symbol_of(reference), require_checked(glue.draft))
     }
   }
-  for routine in [runtime.Routine.ResizeBuffer, runtime.Routine.AllocateBuffer, runtime.Routine.FreeBuffer] {
+  for routine in [
+    runtime.Routine.ResizeBuffer,
+    runtime.Routine.AllocateBuffer,
+    runtime.Routine.FreeBuffer,
+    runtime.Routine.EnterBlocking,
+    runtime.Routine.LeaveBlocking,
+    runtime.Routine.FindThread,
+  ] {
     match runtime.lower_routine(routine, system, counts_blocks: false) {
       Ok(draft) => mut functions.insert(runtime.routine_symbol(routine), own draft)
       Err(_) => Panic.crash("the runtime rejects the routine")
@@ -184,6 +193,10 @@ fn run_intrinsic_program(
 {
   let linked = require_lowered(lower_program(program, system))
   mut memory.load_fragments(linked.texts.map(data.render_text))
+  match runtime.render_static_object(runtime.StaticObject.ThreadKey, system) {
+    Ok(fragment) => mut memory.load_fragments([own fragment])
+    Err(_) => Panic.crash("the thread key is not rendered")
+  }
   let entry = instances.symbol_of(function_of(intrinsic_function_id))
   match interpreter.run(linked.functions, call_foreign, mut memory, entry, []) {
     Ok(results) => {
@@ -201,6 +214,13 @@ fn evaluate_program(program: IntrinsicProgram) -> UInt64
 {
   var memory = interpreter.Memory.empty()
   run_intrinsic_program(program, tested_system, mut memory, run_c_library)
+}
+
+fn evaluate_on(program: IntrinsicProgram, system: libc.System) -> UInt64
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  run_intrinsic_program(program, system, mut memory, no_foreign)
 }
 
 fn compare_memory(memory: interpreter.Memory, arguments: List[UInt64]) -> UInt64
@@ -271,6 +291,7 @@ fn run_c_library(imported: symbol.Import, arguments: List[UInt64], memory: mut i
     }
     "strlen" => [measure_terminated(memory, arguments[0])]
     "__errno_location" => [errno_address]
+    "pthread_getspecific" => [0]
     _ => run_allocator(imported, arguments, mut memory)
   }
 }
@@ -519,7 +540,12 @@ fn read_variable(first_byte: Int64, returned: UInt64) -> UInt64
   )
   var memory = interpreter.Memory.empty()
   let locals = [bytes_type.copy(), core_bool.copy(), own text_view, core_uint64.copy()]
-  run_intrinsic_program(IntrinsicProgram(own locals, own statements, returned), tested_system, mut memory, run_c_library)
+  run_intrinsic_program(
+    IntrinsicProgram(own locals, own statements, returned),
+    tested_system,
+    mut memory,
+    run_c_library,
+  )
 }
 
 test "a text result is viewed up to its terminator" uses Panic, RunForever {
@@ -552,9 +578,8 @@ test "a number has the value of the system" uses Panic, RunForever {
     statements: [call_runtime(intrinsic.Runtime.LibcNumber(libc.Number.ONonblock), [], Some(0))],
     returned: 0,
   )
-  var memory = interpreter.Memory.empty()
-  assert run_intrinsic_program(program, tested_system, mut memory, no_foreign) == 2048
-  assert run_intrinsic_program(program, macos_system, mut memory, no_foreign) == 4
+  assert evaluate_on(program, tested_system) == 2048
+  assert evaluate_on(program, macos_system) == 4
 }
 
 test "a test of the system is a constant" uses Panic, RunForever {
@@ -563,9 +588,8 @@ test "a test of the system is a constant" uses Panic, RunForever {
     statements: [call_runtime(intrinsic.Runtime.SystemIsOs(libc.Os.Linux), [], Some(0))],
     returned: 0,
   )
-  var memory = interpreter.Memory.empty()
-  assert run_intrinsic_program(program, tested_system, mut memory, no_foreign) == 1
-  assert run_intrinsic_program(program, macos_system, mut memory, no_foreign) == 0
+  assert evaluate_on(program, tested_system) == 1
+  assert evaluate_on(program, macos_system) == 0
 }
 
 fn exchange_word(expected: UInt64) -> (UInt64, Option[UInt64])
@@ -792,7 +816,7 @@ test "a call that returns a view writes the memory that the view reaches" uses P
   let entry = linked.functions[instances.symbol_of(function_of(intrinsic_function_id))]
   var written_roots: List[ssa.RegionRoot] = []
   for located in entry.blocks.flat_map(fn(lowered) { lowered.steps.copy() }) {
-    if located.step is Call(callee: Foreign(symbol: imported, ..), effects, ..) && imported.name == "getenv" {
+    if located.step is Call(callee: Foreign(symbol: imported, ..), effects, ..) && imported.name == "strlen" {
       for contents in effects.writes {
         if entry.values[contents.output.index] is Output(Contents(region)) {
           mut written_roots.append(entry.regions[region.index].places.map(fn(place) { place.root }))
@@ -827,4 +851,232 @@ test "a seed part is chosen modulo the number of parts" uses Panic, RunForever {
     returned: 0,
   )
   assert run_intrinsic_program(program, tested_system, mut memory, no_foreign) == 77
+}
+
+fn list_callees(function: ssa.Draft) -> List[symbol.Referent] {
+  var callees: List[symbol.Referent] = []
+  for lowered in function.blocks {
+    for located in lowered.steps {
+      match located.step {
+        Call(callee: Direct(symbol: target), ..) => mut callees.push(symbol.Referent.Defined(target))
+        Call(callee: Foreign(symbol: imported, ..), ..) => mut callees.push(symbol.Referent.Imported(imported.copy()))
+        _ => {}
+      }
+    }
+  }
+  callees
+}
+
+test "a blocking call is enclosed by the notices of the scheduler" uses Panic, RunForever {
+  let program = IntrinsicProgram(
+    locals: [core_int32.copy()],
+    statements: [call_libc(libc.Function.Fsync, [read(integer(1, core_int32))], destination: 0)],
+    returned: 0,
+  )
+  let linked = require_lowered(lower_program(program, tested_system))
+  let entry = linked.functions[instances.symbol_of(function_of(intrinsic_function_id))]
+  assert list_callees(entry)
+    == [
+      symbol.Referent.Defined(runtime.routine_symbol(runtime.Routine.EnterBlocking)),
+      symbol.Referent.Imported(symbol.Import(library: None, name: "fsync", version: None)),
+      symbol.Referent.Defined(runtime.routine_symbol(runtime.Routine.LeaveBlocking)),
+    ]
+}
+
+fn overwrite_pointee(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  if imported.name == "sqlite3_finalize" {
+    mut memory.write(arguments[0], memory.read(arguments[0]).expect("the element is stored") + 1)
+    return [0]
+  }
+  run_c_library(imported, arguments, mut memory)
+}
+
+fn view_first(destination: UInt64) -> mir.GraphStatement
+  uses Panic
+{
+  call_operation(
+    intrinsic.Operation.Buffer(intrinsic.Buffer.StorageAt),
+    [core_uint64.copy()],
+    [read_local(0, storage_type()), read(number(0))],
+    Some(destination),
+  )
+}
+
+fn viewed_word(local: UInt64) -> mir.Operand {
+  use_place(project(mir.Place.local(local), mir.Projection.DerefView), core_uint64)
+}
+
+test "a foreign call reaches a buffer through its address after loads are forwarded" uses Panic, RunForever {
+  var statements = build_storage(0, core_uint64, capacity: 1, [5])
+  mut statements.append(
+    [
+      view_first(destination: 4),
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StorageAddress),
+        [core_uint64.copy()],
+        [read_local(0, storage_type())],
+        Some(1),
+      ),
+      call_sqlite(libc.SqliteCall.Finalize, [read(word_of(1))], Some(2)),
+      view_first(destination: 5),
+      assign_local(3, add(viewed_word(4), viewed_word(5))),
+      drop_local(0),
+    ],
+  )
+  let program = IntrinsicProgram(
+    locals: [
+      storage_type(),
+      core_uint64.copy(),
+      core_int32.copy(),
+      core_uint64.copy(),
+      types.Type.View(core_uint64.copy()),
+      types.Type.View(core_uint64.copy()),
+    ],
+    own statements,
+    returned: 3,
+  )
+  var linked = require_lowered(lower_program(program, tested_system))
+  let entry = instances.symbol_of(function_of(intrinsic_function_id))
+  match ssa.check(linked.functions[entry].copy()) {
+    Ok(checked) => {
+      let optimized = optimization.optimize(
+        own checked,
+        [optimization.Pass.ForwardLoads, optimization.Pass.RemoveUnusedSteps],
+        footprints: [:],
+        escapes: [:],
+        result_ranges: [:],
+        inline_bodies: [:],
+      )
+      mut linked.functions.insert(entry, optimized.function.draft().copy())
+    }
+    Err(_) => Panic.crash("the draft is rejected")
+  }
+  var memory = interpreter.Memory.empty()
+  match interpreter.run(linked.functions, overwrite_pointee, mut memory, entry, []) {
+    Ok(results) => assert results == [11] && memory.live_blocks().is_empty()
+    Err(fault) => Panic.crash("the function faults: ${describe_fault(fault)}")
+  }
+}
+
+fn read_environment(index: UInt64, returned: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let variable = mut memory.address_of(symbol.Referent.Imported(foreign.environment_variable()))
+  mut memory.write(variable, 0x600)
+  mut memory.write(0x600, 0x640)
+  mut memory.write(0x608, foreign_text)
+  mut memory.write(0x610, 0)
+  mut memory.write_bytes(0x640, [65, 0])
+  mut memory.write_bytes(foreign_text, [66, 61, 67, 0])
+  let program = IntrinsicProgram(
+    locals: [core_bool.copy(), types.Type.View(bytes_type.copy()), core_uint64.copy()],
+    statements: [
+      assign_local(0, mir.Rvalue.Operand(boolean(false))),
+      call_runtime(intrinsic.Runtime.EnvironmentEntry, [read(number(index)), change_local(0, core_bool)], Some(1)),
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StorageLength),
+        [core_uint8.copy()],
+        [read(use_place(project(mir.Place.local(1), mir.Projection.DerefView), bytes_type))],
+        Some(2),
+      ),
+    ],
+    returned,
+  )
+  run_intrinsic_program(program, tested_system, mut memory, run_c_library)
+}
+
+test "an environment entry is found by its position" uses Panic, RunForever {
+  assert read_environment(index: 1, returned: 0) == 1
+  assert read_environment(index: 1, returned: 2) == 3
+}
+
+test "an environment entry past the last one is absent" uses Panic, RunForever {
+  assert read_environment(index: 2, returned: 0) == 0
+  assert read_environment(index: 9, returned: 0) == 0
+}
+
+test "an exchanged storage leaves its elements in the slot" uses Panic, RunForever {
+  var memory = interpreter.Memory.empty()
+  let parked = mut memory.allocate(8)
+  mut memory.write(parked, 30)
+  mut memory.write(record_address, parked)
+  mut memory.write(record_address + 8, 1)
+  mut memory.write(record_address + 16, 1)
+  var statements = build_storage(0, core_uint64, capacity: 2, [20, 21])
+  mut statements.append(
+    [
+      call_operation(
+        intrinsic.Operation.Runtime(intrinsic.Runtime.ExchangeStorage),
+        [core_uint64.copy()],
+        [change_local(0, storage_type()), read(number(record_address))],
+        destination: None,
+      ),
+      call_operation(
+        intrinsic.Operation.Buffer(intrinsic.Buffer.StoragePop),
+        [core_uint64.copy()],
+        [change_local(0, storage_type())],
+        Some(1),
+      ),
+      drop_local(0),
+    ],
+  )
+  let linked = require_lowered(
+    lower_program(
+      IntrinsicProgram(locals: [storage_type(), core_uint64.copy()], own statements, returned: 1),
+      tested_system,
+    ),
+  )
+  let entry = instances.symbol_of(function_of(intrinsic_function_id))
+  match interpreter.run(linked.functions, run_c_library, mut memory, entry, []) {
+    Ok(results) => assert results == [30]
+    Err(fault) => Panic.crash("the function faults: ${describe_fault(fault)}")
+  }
+  let held = memory.read(record_address).expect("the slot is written")
+  assert memory.live_blocks() == [held]
+  assert memory.read(held + 8) == Some(21) && memory.read(record_address + 8) == Some(2)
+}
+
+fn allocate_shared(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  if imported.name == "pthread_mutex_init" {
+    return [0]
+  }
+  run_c_library(imported, arguments, mut memory)
+}
+
+test "a shared value is stored in the block that its key addresses" uses Panic, RunForever {
+  let shared = types.Type.Shared(core_uint64.copy())
+  let program = IntrinsicProgram(
+    locals: [own shared, core_uint64.copy()],
+    statements: [
+      call_operation(
+        intrinsic.Operation.Runtime(intrinsic.Runtime.SharedNew),
+        [core_uint64.copy()],
+        [mir.Argument(mode: language.Mode.Own, value: number(44), is_borrowed_capture: false)],
+        Some(0),
+      ),
+      call_operation(
+        intrinsic.Operation.Runtime(intrinsic.Runtime.SharedKey),
+        [core_uint64.copy()],
+        [read_local(0, types.Type.Shared(core_uint64.copy()))],
+        Some(1),
+      ),
+    ],
+    returned: 1,
+  )
+  var linked = require_lowered(lower_program(program, tested_system))
+  match runtime.lower_routine(runtime.Routine.AllocateShared, tested_system, counts_blocks: false) {
+    Ok(draft) => mut linked.functions.insert(runtime.routine_symbol(runtime.Routine.AllocateShared), own draft)
+    Err(_) => Panic.crash("the runtime rejects the routine")
+  }
+  var memory = interpreter.Memory.empty()
+  let entry = instances.symbol_of(function_of(intrinsic_function_id))
+  match interpreter.run(linked.functions, allocate_shared, mut memory, entry, []) {
+    Ok(results) => assert memory.read(results[0]) == Some(44)
+    Err(fault) => Panic.crash("the function faults: ${describe_fault(fault)}")
+  }
 }
