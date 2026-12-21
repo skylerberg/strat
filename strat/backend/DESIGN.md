@@ -108,6 +108,33 @@ stored. `translation` answers how the machine does it.
    `Allocation`. A rejected result is replaced by a correct slower one and
    reported as a `Defect`.
 
+## Information between layers
+
+A layer never reconstructs what an earlier layer knew. A reconstruction can
+disagree with its original, and nothing reports it. When a package has to infer
+such a fact, recognize a pattern, or follow a rule that only prose states, the
+type between the two layers is wrong, and the type is what changes.
+
+1. **A type carries the fact.** The fact is stored where it is first known, in the
+   value that it describes, and every later layer reads it there.
+2. **An invalid value has no representation.** Two facts that must agree are one
+   field. A contract proves what a type cannot express. A runtime check is for
+   input from outside the compiler, and for the result of a search whose
+   correctness is not proven.
+3. **A checker is a fallback.** A pass whose postcondition proves its result valid
+   needs no check of it.
+
+| Fact | Known in | Lost in | Reconstructed by |
+|---|---|---|---|
+| The variants that a `match` selects among | MIR | `body` | `FormSwitches` |
+| Which operation a check guards | MIR | `body` | The check patterns of `SimplifyExpressions` |
+| The places that a view borrows from | The ownership checker | MIR | `translation` and `regions`, from stored addresses |
+| The fields of a buffer's header | `layout` | `layout.Layout` | `representation.find_buffer_fields` |
+| Which static objects a program changes | `runtime` | `body.Root.Static` | `expansion`, which exposes their addresses |
+| Proven ranges, orders, and disjointness | The prover | The prover's stored result | `SimplifyExpressions`, in part |
+
+Each row is a defect to remove.
+
 ## Memory in SSA
 
 A function partitions the memory that it accesses into regions. Two distinct
