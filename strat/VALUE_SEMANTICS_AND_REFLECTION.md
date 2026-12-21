@@ -165,20 +165,21 @@ reflect T {
 2. Refine the subject in each arm. In the Bool arm the value has type Bool.
    In the List arm the element type is in scope. Iteration over list elements
    remains an ordinary runtime loop.
-3. Bind typed structural information in the record and sum arms. Each field
-   has a declaration index, name, type and typed projection. A field iteration
-   checks the body for each field type. It does not coerce heterogeneous
-   fields into a common runtime type. Borrowing a field preserves the place,
-   lifetime and access rights of the original value.
+3. Check a field loop or initializer once. Bind a fresh type parameter for
+   the field and propagate the subject's structural bounds. A homogeneous
+   declaration can refine the parameter to its common field type. Core
+   retains the binding on the place projection so a borrow has the same
+   lifetime and owner as the original place.
 4. Distinguish the set of variants from the active variant. Variant names
    and indices are static. The discriminant of a runtime value determines
    which payload may be accessed. A variant union permits only its declared
    subset and preserves the parent sum's tag numbers.
 5. Preserve resolved binders and typed operations in Core. Specialization
-   substitutes the type arguments, selects the arm and expands field traversal
-   using Core shape information. MIR receives ordinary projections, branches,
-   calls and constructors. No runtime type descriptors or frontend callbacks
-   are required. The evaluator and generated code must agree.
+   selects the arm, substitutes each field type in its own scope, and lowers
+   public representations to direct calls. Ownership and proof analysis
+   treat a symbolic traversal as a finite loop. Executable MIR contains the
+   concrete projections, branches, calls and constructors. Evaluation,
+   call graph construction and code generation use the same expansion.
 6. Record the actual shape, field names or indices consumed and the ordinary
    callees reached. A reflected name change can affect JSON while a private
    method edit cannot. Do not expand every member of the reflected type.
@@ -255,19 +256,12 @@ The compiler uses ordinary binary library functions for persistence.
 
 ## Remaining checks
 
-The generic codec bodies exercise the remaining reflection requirements.
+The codec tests exercise heterogeneous records, sum tags, checked
+construction, and partial initialization. The compiler's persistence
+types still require public representations before self-hosting can pass.
 
-- A generic record arm needs a distinct field type and a fresh set of locals
-  for each iteration. Preserve the type parameter of the field and the owner
-  of the borrowed place through specialization. A single substitution for
-  the entire function cannot represent successive heterogeneous fields.
-- An operation on a variant payload requires a discriminant check for that
-  value. The index of a permitted variant remains its index in the full sum.
-  A nullary variant contributes no fields.
-- Static traversal expands one layer of a declaration. A recursive call may
-  visit a field of the same type. Preserve the origin of the field type in
-  instantiation analysis so a call that wraps it in a larger type still
-  triggers the existing check for growing recursive instantiations.
+- Check recursive instantiations where a reflected field is wrapped in a
+  larger type. A view alone is idempotent. A list of views can still grow.
 - A binary record header can consume zero bytes before its first field.
   Prove progress by comparing the remaining input first, then the depth of
   inline fields. A recursive path through a variant tag or a collection
