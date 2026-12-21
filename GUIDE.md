@@ -1778,6 +1778,11 @@ Clauses, invariants, and proofs use Strat's specification language.
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
 
+Collection equality agrees with equality of the models. A `Sequence` compares
+elements in order. A `FiniteSet` compares elements regardless of order. A
+`FiniteMap` compares both keys and mapped values regardless of insertion order.
+Use `identical` when a proof needs identity instead of logical equality.
+
 Arithmetic in specifications uses exact `Integer` (no overflow, mixed integer
 comparisons allowed). Only `proof fn` declarations and pure terminating
 functions (or capability-polymorphic functions given a pure callback) may appear
