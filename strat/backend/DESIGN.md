@@ -172,14 +172,20 @@ An optimization answers a cause of slow code, not a slow program.
 
 1. The cause appears in many functions of the corpus: the compiler, the standard
    library, and the tools. A single benchmark is not evidence.
-2. The corpus has a held-out part. An optimization must help it, and no one
-   tunes against it.
+2. The corpus has a held-out part: every module whose path has a SHA-256 digest
+   with a first byte divisible by 4, and every added program whose name does. An
+   optimization must help it, and no one tunes against it. The native trials and
+   the six programs of the first measurements are never held out.
 3. A profitability decision uses the cost model: the target's costs, the number
    of live values, block frequency, and code size. A constant that a pass picks
    for itself is a defect. The budgets of `UnrollLoops` and `InlineCalls` and the
    free strides of `ReduceStrength` are such defects.
 4. A legality decision uses no chosen number, except a search limit that can
    only keep code as it was.
+
+Executed instructions, counted by cause, are the evidence. Times only confirm it:
+the order of functions alone changes the time of a program by up to 9%, so a
+time is a median over random orders.
 
 ## Proven facts in SSA
 
@@ -279,6 +285,11 @@ divides into three parts:
 
 Native code keeps a frame pointer in every function that makes a call, so that a
 panic can walk the stack.
+
+A frame can begin after the entry, but always before the first call.
+`registers.place_frames` decides where, from an accepted allocation, and proves
+that every block that uses a spill slot or a preserved register has one. A
+generator names only the blocks that call or address the stack.
 
 A generator implements `Allocate` and `Free` as calls of
 `symbol.buffer_routine_symbol`, with the size and alignment or with the address.
