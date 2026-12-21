@@ -208,6 +208,8 @@ looks up each return address, so only a panic pays for its trace.
   never returns, so its call can be the last instruction: a return address can
   equal the end of its function, and an entry's offset can equal its length. An update patches only
   the rows of the functions that it places. A panic scans the rows.
+- A function that calls `ReadFramePointer` is never inlined, and its call is
+  never a tail call, because the walk would lose a caller.
 - A walk ends at a zero frame pointer. It can end early at a foreign frame that
   keeps no frame pointer.
 
