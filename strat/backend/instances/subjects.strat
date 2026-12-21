@@ -1,0 +1,176 @@
+use backend.layout
+use backend.scalar
+use backend.structural
+use backend.symbol
+use core.identity
+use core.program
+use core.types
+use support.language
+use type_properties
+
+fn describe_scalar(primitive: language.Primitive) -> structural.Component {
+  match primitive {
+    Unit => structural.Component.Trivial
+    Int8 | Int16 | Int32 | Int64 => structural.Component.Scalar(scalar.Signedness.Signed)
+    UInt8 | UInt16 | UInt32 | UInt64 | Bool | Character | Handle | Float32 | Float64 =>
+      structural.Component.Scalar(scalar.Signedness.Unsigned)
+  }
+}
+
+fn find_algorithm(
+  definitions: program.Program.Typed,
+  operation: structural.Operation,
+  definition: identity.DefinitionId,
+) -> Option[identity.DefinitionId] {
+  let model = definitions.find_type_interface(definition)?.value_model?
+  match operation {
+    Equal => Some(model.equal)
+    Compare => model.compare
+    Hash => model.hashing.map(fn(hashing) { hashing.hash })
+    Drop | Copy => None
+  }
+}
+
+fn call_operation(operation: structural.Operation, type: Type) -> structural.Component {
+  structural.Component.Calls(symbol_of(Instance.Structural(operation, subject: type.copy())))
+}
+
+fn describe_ownership(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut Layouts,
+  operation: structural.Operation.Drop | structural.Operation.Copy,
+  type: Type,
+) -> Result[structural.Component, RepresentationError] {
+  let representation = mut layouts.represent(definitions, type_facts, enclosing: [], type)?
+  if representation.needs_drop {
+    return Ok(call_operation(operation, type))
+  }
+  if operation is Drop || representation.layout.size == 0 {
+    return Ok(structural.Component.Trivial)
+  }
+  Ok(if type is Primitive(primitive) { describe_scalar(primitive) } else { structural.Component.Bytes })
+}
+
+fn describe_value(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut Layouts,
+  operation: structural.Operation.Equal | structural.Operation.Compare | structural.Operation.Hash,
+  type: Type,
+) -> Result[structural.Component, RepresentationError] {
+  match type {
+    Primitive(Handle) | Shared(_) | Mutable(_) | Function(_) =>
+      Err(RepresentationError.NoStructuralSubject(operation, type: type.copy()))
+    Primitive(primitive) => Ok(describe_scalar(primitive))
+    Declared(definition, arguments) if find_algorithm(definitions, operation, definition) is Some(algorithm) => Ok(
+      structural.Component.Calls(
+        symbol_of(
+          Instance.Function(
+            FunctionInstance(
+              definition: algorithm,
+              arguments: arguments.map(fn(argument) { Argument.Type(argument.copy()) }),
+            ),
+          ),
+        ),
+      ),
+    )
+    Declared(..) | Tuple(_) | Array(..) | Buffer(_) | View(_) | Never => {
+      let size = mut layouts.represent(definitions, type_facts, enclosing: [], type)?.layout.size
+      Ok(if size == 0 && !(operation is Hash) { structural.Component.Trivial } else { call_operation(operation, type) })
+    }
+  }
+}
+
+fn describe_component(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut Layouts,
+  operation: structural.Operation,
+  type: Type,
+) -> Result[structural.Component, RepresentationError] {
+  match operation {
+    Drop | Copy => describe_ownership(definitions, type_facts, mut layouts, operation, type)
+    Equal | Compare | Hash => describe_value(definitions, type_facts, mut layouts, operation, type)
+  }
+}
+
+fn describe_components(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut Layouts,
+  operation: structural.Operation,
+  fields: List[Type],
+) -> Result[List[structural.Component], RepresentationError] {
+  var components: List[structural.Component] = List.with_capacity(fields.length())
+  for field in fields {
+    mut components.push(describe_component(definitions, type_facts, mut layouts, operation, field)?)
+  }
+  Ok(own components)
+}
+
+fn describe_variant(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut Layouts,
+  operation: structural.Operation,
+  variant: own VariantShape,
+) -> Result[structural.Variant, RepresentationError] {
+  if variant.is_boxed {
+    let contents = Type.Tuple(own variant.fields)
+    return Ok(
+      structural.Variant.Boxed(
+        contents: mut layouts.find(definitions, type_facts, contents)?,
+        component: describe_component(definitions, type_facts, mut layouts, operation, contents)?,
+      ),
+    )
+  }
+  Ok(structural.Variant.Inline(describe_components(definitions, type_facts, mut layouts, operation, variant.fields)?))
+}
+
+public type OperationSubject =
+  | Components(subject: structural.Subject)
+  | View(viewed: Type)
+  | Shared(element: Type)
+  | Handle
+
+public fn describe_subject(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut Layouts,
+  operation: structural.Operation,
+  type: Type,
+) -> Result[OperationSubject, RepresentationError] {
+  let subject = match type {
+    View(viewed) => return Ok(OperationSubject.View(viewed.copy()))
+    Shared(element) if operation is Drop | Copy => return Ok(OperationSubject.Shared(element.copy()))
+    Primitive(Handle) if operation is Drop => return Ok(OperationSubject.Handle)
+    Declared(definition, ..) if find_algorithm(definitions, operation, definition) is Some(_) =>
+      return Err(RepresentationError.NoStructuralSubject(operation, type: type.copy()))
+    Primitive(_) | Shared(_) | Mutable(_) | Function(_) =>
+      return Err(RepresentationError.NoStructuralSubject(operation, type: type.copy()))
+    Never => structural.Subject.Sum([])
+    Tuple(elements) =>
+      structural.Subject.Record(describe_components(definitions, type_facts, mut layouts, operation, elements)?)
+    Array(element, count) => structural.Subject.FixedArray(
+      element: describe_component(definitions, type_facts, mut layouts, operation, element)?,
+      count,
+    )
+    Buffer(element) => structural.Subject.Buffer(
+      element: describe_component(definitions, type_facts, mut layouts, operation, element)?,
+      element_layout: mut layouts.find(definitions, type_facts, element)?,
+    )
+    Declared(definition, arguments) => match read_shape(definitions, type_facts, definition, arguments)? {
+      Record(fields) =>
+        structural.Subject.Record(describe_components(definitions, type_facts, mut layouts, operation, fields)?)
+      Sum(variants) => {
+        var described: List[structural.Variant] = List.with_capacity(variants.length())
+        for variant in own variants {
+          mut described.push(describe_variant(definitions, type_facts, mut layouts, operation, own variant)?)
+        }
+        structural.Subject.Sum(own described)
+      }
+    }
+  }
+  Ok(OperationSubject.Components(own subject))
+}
