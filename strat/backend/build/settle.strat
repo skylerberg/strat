@@ -2,6 +2,7 @@ use backend.data
 use backend.instances
 use backend.layout
 use backend.lowering
+use backend.object
 use backend.runtime
 use backend.ssa
 use backend.store
@@ -25,6 +26,7 @@ type Rejection =
 type LoweredBody =
   | Code(draft: ssa.Draft)
   | Datum(layout: layout.Layout, datum: data.Datum)
+  | Rendered(rendered: List[UInt8])
 
 type LoweredUnit(
   body: LoweredBody,
@@ -101,6 +103,7 @@ type LoweringInputs(
   body: Option[store.Digest],
   constant: Option[store.Digest],
   declarations: List[Option[store.Digest]],
+  counts_blocks: Bool,
 )
 
 type DeclarationInputs(interface: store.Digest, type_facts: Option[store.Digest])
@@ -127,6 +130,7 @@ fn digest_lowering_inputs(
   constants: Map[identity.DefinitionId, constant_value.ConstantValue],
   unit: CodeUnit,
   dependencies: List[identity.DefinitionId],
+  counts_blocks: Bool,
 ) -> store.Digest {
   let body = match find_body(mir_table, unit) {
     Some(graph) => Some(digest_of(graph))
@@ -140,7 +144,7 @@ fn digest_lowering_inputs(
     _ => None
   }
   let declarations = dependencies.map(fn(dependency) { digest_declaration(definitions, type_facts, dependency) })
-  digest_of(LoweringInputs(body, constant, own declarations))
+  digest_of(LoweringInputs(body, constant, own declarations, counts_blocks: unit is Routine(_) && counts_blocks))
 }
 
 fn find_body(mir_table: mir.MirTable, unit: CodeUnit) -> Option[view mir.Graph]
@@ -158,47 +162,88 @@ fn lower_unit(
   mir_table: mir.MirTable,
   constants: Map[identity.DefinitionId, constant_value.ConstantValue],
   layouts: mut instances.Layouts,
-  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
   unit: CodeUnit,
   system: Option[libc.System],
-) -> Result[Option[LoweredUnit], lowering.LoweringError] {
+  counts_blocks: Bool,
+) -> Result[Option[LoweredUnit], BuildError] {
   match unit {
     MachineRoutine(_) => Ok(None)
+    RuntimeText(text) => Ok(Some(collect_rendered([data.render_text(text)])))
+    RuntimeObject(static_object) => {
+      let Some(target) = system else {
+        return Ok(None)
+      }
+      let rendered = runtime.render_static_object(static_object, target).map_error(fn(error) { refuse_routine(error) })?
+      Ok(Some(collect_rendered([own rendered])))
+    }
     Routine(routine) => {
       let Some(target) = system else {
         return Ok(None)
       }
-      let draft = runtime.lower_routine(routine, target)
-      let references = list_runtime_units(list_referents(draft), routines_by_symbol)
-      Ok(Some(LoweredUnit(body: LoweredBody.Code(own draft), own references, dependencies: [], positions: [])))
+      let draft = runtime.lower_routine(routine, target, counts_blocks).map_error(fn(error) { refuse_routine(error) })?
+      Ok(Some(LoweredUnit(body: LoweredBody.Code(own draft), references: [], dependencies: [], positions: [])))
     }
     Instance(instance) => match instance {
       Function(..) | Lambda(..) => {
         let Some(graph) = find_body(mir_table, unit) else {
-          return Err(lowering.LoweringError.MissingBody(definition: find_owner(instance)))
+          return Err(BuildError.Lowering(lowering.LoweringError.MissingBody(definition: find_owner(instance))))
         }
         Ok(
           Some(
             collect_lowered(
-              lowering.lower_function(definitions, type_facts, graph, mut layouts, instance)?,
-              routines_by_symbol,
+              lowering.lower_function(definitions, type_facts, graph, mut layouts, instance).map_error(fn(error) {
+                refuse_lowering(error)
+              })?,
             ),
           ),
         )
       }
       FunctionAdapter(..) | Structural(..) | ProgramEntry(_) | TestEntry(_) | TestProgram(_) => Ok(
-        Some(collect_lowered(lowering.lower_glue(definitions, type_facts, mut layouts, instance)?, routines_by_symbol)),
+        Some(
+          collect_lowered(
+            lowering.lower_glue(definitions, type_facts, mut layouts, instance).map_error(fn(error) {
+              refuse_lowering(error)
+            })?,
+          ),
+        ),
       )
-      ProviderTable(..) | LockedProviderTable(_) | TestTable(_) =>
-        Ok(Some(collect_data(lowering.lower_table(definitions, type_facts, mut layouts, instance)?)))
+      ProviderTable(..) | LockedProviderTable(_) | TestTable(_) => Ok(
+        Some(
+          collect_data(
+            lowering.lower_table(definitions, type_facts, mut layouts, instance).map_error(fn(error) {
+              refuse_lowering(error)
+            })?,
+          ),
+        ),
+      )
       Constant(constant) => {
         let Some(value) = constants.get(constant) else {
-          return Err(lowering.LoweringError.MissingBody(definition: constant))
+          return Err(BuildError.Lowering(lowering.LoweringError.MissingBody(definition: constant)))
         }
-        Ok(Some(collect_data(lowering.lower_constant(definitions, type_facts, mut layouts, constant, value)?)))
+        Ok(
+          Some(
+            collect_data(
+              lowering.lower_constant(definitions, type_facts, mut layouts, constant, value).map_error(fn(error) {
+                refuse_lowering(error)
+              })?,
+            ),
+          ),
+        )
       }
     }
   }
+}
+
+fn refuse_lowering(error: lowering.LoweringError) -> BuildError {
+  BuildError.Lowering(error.copy())
+}
+
+fn refuse_routine(error: runtime.RoutineError) -> BuildError {
+  BuildError.LoweringRuntime(error.copy())
+}
+
+fn collect_rendered(fragments: List[object.Fragment]) -> LoweredUnit {
+  LoweredUnit(body: LoweredBody.Rendered(encode_fragments(fragments)), references: [], dependencies: [], positions: [])
 }
 
 fn find_owner(instance: instances.Instance.Function | instances.Instance.Lambda) -> identity.DefinitionId {
@@ -207,13 +252,14 @@ fn find_owner(instance: instances.Instance.Function | instances.Instance.Lambda)
   }
 }
 
-fn collect_lowered(
-  lowered: lowering.LoweredFunction,
-  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
-) -> LoweredUnit {
-  var references = lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
-  mut references.append(list_runtime_units(list_referents(lowered.draft), routines_by_symbol))
-  LoweredUnit(body: LoweredBody.Code(lowered.draft.copy()), own references, dependencies: lowered.dependencies.copy(), positions: lowered.positions.copy())
+fn collect_lowered(lowered: lowering.LoweredFunction) -> LoweredUnit {
+  let references = lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
+  LoweredUnit(
+    body: LoweredBody.Code(lowered.draft.copy()),
+    own references,
+    dependencies: lowered.dependencies.copy(),
+    positions: lowered.positions.copy(),
+  )
 }
 
 fn collect_data(lowered: lowering.LoweredData) -> LoweredUnit {
@@ -238,13 +284,13 @@ fn accept_body(
       Ok(_) => Ok(Body.Code(draft.copy()))
       Err(violation) => Err(Rejection.Malformed(own violation))
     })
+    Rendered(rendered) => AcceptedBody(callees: [], body: Ok(Body.Data(rendered.copy())))
     Datum(layout, datum) => AcceptedBody(callees: [], body: match render_data(symbol, name, layout, datum) {
       Ok(rendered) => Ok(Body.Data(rendered.copy()))
       Err(error) => Err(Rejection.Unrenderable(error))
     })
   }
 }
-
 
 type LoweredResult(record: UnitRecord, body: Option[Body], rejection: Option[Rejection])
 
@@ -258,7 +304,7 @@ fn describe_lowered(
   let Some(lowered_unit) = lowered else {
     let content = match unit {
       MachineRoutine(routine) => Some(digest_of(routine))
-      Instance(_) | Routine(_) => None
+      Instance(_) | Routine(_) | RuntimeObject(_) | RuntimeText(_) => None
     }
     let record = UnitRecord(dependencies: [], references: [], callees: [], positions: [], content)
     return LoweredResult(own record, body: None, rejection: None)
@@ -286,15 +332,11 @@ fn describe_lowered(
 
 internal type SettledUnit(symbol: symbol.Symbol, unit: CodeUnit, record: UnitRecord, references: List[symbol.Symbol])
 
-type LoweringFailure(symbol: symbol.Symbol, error: lowering.LoweringError)
+type LoweringFailure(symbol: symbol.Symbol, error: BuildError)
 
 type RejectedUnit(symbol: symbol.Symbol, rejection: Rejection)
 
-internal type Settlement(
-  units: List[SettledUnit],
-  failures: List[LoweringFailure],
-  rejected: List[RejectedUnit],
-)
+internal type Settlement(units: List[SettledUnit], failures: List[LoweringFailure], rejected: List[RejectedUnit])
 
 internal fn settle_units(
   starts: List[CodeUnit],
@@ -304,7 +346,7 @@ internal fn settle_units(
   configurations: ConfigurationDigests,
   symbol_of: fn(CodeUnit) -> symbol.Symbol,
   digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest modifies captures),
-  lower: (fn(symbol.Symbol, CodeUnit) -> Result[LoweredResult, lowering.LoweringError] modifies captures),
+  lower: (fn(symbol.Symbol, CodeUnit) -> Result[LoweredResult, BuildError] modifies captures),
 ) -> Result[Settlement, Interruption]
   uses store.ArtifactStore, RunForever
 {
@@ -369,9 +411,7 @@ internal fn settle_units(
             mut next.push((referenced, reference.copy()))
           }
         }
-        mut units.push(
-          SettledUnit(symbol, own unit, record: record.copy(), references: references.sorted_unique()),
-        )
+        mut units.push(SettledUnit(symbol, own unit, record: record.copy(), references: references.sorted_unique()))
       }
     }
     write_artifacts(entries)?
