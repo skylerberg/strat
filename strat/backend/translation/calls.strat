@@ -1,0 +1,377 @@
+use backend.body
+use backend.convention
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.routines
+use backend.scalar
+use backend.sites
+use backend.ssa
+
+type Passed(values: List[ssa.ValueId], position: Option[Position])
+
+fn no_effects() -> ssa.Footprint {
+  ssa.Footprint(reads: [], writes: [], consumes: [], creates: [])
+}
+
+fn add_effect(effects: mut ssa.Footprint, access: convention.Access, place: own ssa.Place) {
+  match access {
+    Read => mut effects.reads.push(own place)
+    Change => mut effects.writes.push(own place)
+    Consume => mut effects.consumes.push(own place)
+  }
+}
+
+fn pass_source(
+  writer: mut emission.Writer,
+  source: Source,
+  passing: convention.Passing,
+  access: convention.Access,
+  effects: mut ssa.Footprint,
+) -> Result[Passed, TranslationError] {
+  match passing {
+    Erased => Ok(Passed(values: [], position: None))
+    InRegisters(parts) => {
+      let position = if source is Stored(location, ..) { Some(location.position.copy()) } else { None }
+      Ok(Passed(values: split_parts(mut writer, source, parts)?, own position))
+    }
+    ByAddress => {
+      let Stored(location, layout: value) = source else {
+        return Err(TranslationError.MismatchedOperand)
+      }
+      var passed = location.copy()
+      if access is Consume {
+        passed = locate_memory(mut writer.reserve(ssa.Slot(bytes: value.size, alignment: value.alignment)))
+        write_location(mut writer, passed, source)?
+      }
+      let memory = passed.access(mut writer, value.size)?
+      add_effect(mut effects, if access is Read { access } else { convention.Access.Change }, memory.place.copy())
+      Ok(Passed(values: [memory.address], position: Some(passed.position.copy())))
+    }
+  }
+}
+
+fn find_hop_start(passed: Passed, source: Source, path: List[body.Hop]) -> Result[Position, TranslationError] {
+  if passed.position is Some(position) {
+    return position.follow_hops(path)
+  }
+  let Value(held, ..) = source else {
+    return Err(TranslationError.MismatchedOperand)
+  }
+  let referent = held.referent.copy().ok_or(TranslationError.MismatchedOperand)?
+  let start = match path.first() {
+    Some(Pointee(offset: 0)) => Position.start(referent)
+    Some(PointedElements(offset: 0)) =>
+      Position(object: extend_place(referent, [ssa.PathStep.Elements]), extent: Extent.At(0))
+    _ => return Err(TranslationError.MismatchedOperand)
+  }
+  start.follow_hops(path[1..])
+}
+
+fn add_pointee(
+  effects: mut ssa.Footprint,
+  passed: Passed,
+  source: Source,
+  pointee: body.Pointee,
+) -> Result[Unit, TranslationError] {
+  match pointee {
+    Object(path, access) => add_effect(mut effects, access, find_hop_start(passed, source, path)?.object.copy())
+    Reachable(path, access) =>
+      add_effect(mut effects, access, reachable_from(find_hop_start(passed, source, path)?.object))
+  }
+  Ok(Unit)
+}
+
+fn pass_argument(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: Registers,
+  argument: body.Argument,
+  effects: mut ssa.Footprint,
+) -> Result[List[ssa.ValueId], TranslationError] {
+  let passing = pass_operand(argument.value, argument.access)
+  if passing is Erased {
+    return Ok([])
+  }
+  let source = if passing is ByAddress && argument.value is Read(place) {
+    Source.Stored(location: locate_place(mut writer, homes, registers, place)?, layout: place.layout.copy())
+  } else {
+    read_operand(mut writer, homes, registers, argument.value)?
+  }
+  let passed = pass_source(mut writer, source, passing, argument.access, mut effects)?
+  for pointee in argument.pointees {
+    add_pointee(mut effects, passed, source, pointee)?
+  }
+  Ok(passed.values.copy())
+}
+
+fn pass_operand(operand: body.Operand, access: convention.Access) -> convention.Passing {
+  match operand {
+    Nothing => convention.Passing.Erased
+    Constant(type, ..) => pass_scalar(type)
+    AddressOf(_) => pass_scalar(pointer)
+    Read(place) => convention.pass_parameter(place.layout, access)
+  }
+}
+
+fn pass_scalar(type: scalar.Scalar) -> convention.Passing {
+  convention.Passing.InRegisters(parts: [convention.Part(offset: 0, scalar: type)])
+}
+
+fn relate_borrowed(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: Registers,
+  results: List[ssa.Place],
+  borrowed: List[body.Place],
+) -> Result[Unit, TranslationError] {
+  for place in borrowed {
+    let source = address_of(mut writer, homes, registers, place)?
+    if source.referent is Some(referent) {
+      for result in results {
+        mut writer.relate(result, reachable_from(referent))
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn resolve_callee(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: Registers,
+  callee: body.Callee,
+) -> Result[ssa.Callee, TranslationError] {
+  match callee {
+    Direct(symbol) => Ok(ssa.Callee.Direct(symbol))
+    Indirect(code) => Ok(ssa.Callee.Indirect(read_scalar(mut writer, homes, registers, code, pointer)?.value))
+    Foreign(function) => Ok(ssa.Callee.Foreign(symbol: function.symbol.copy(), variadic_from: function.variadic_from))
+  }
+}
+
+fn invoke(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: mut Registers,
+  target: Option[body.Place],
+  call: body.Call,
+  origin: Option[ssa.Origin],
+) -> Result[Unit, TranslationError] {
+  var effects = no_effects()
+  if call.reaches_external {
+    mut effects.writes.push(external_memory.copy())
+  }
+  let callee = resolve_callee(mut writer, homes, registers, call.callee)?
+  var arguments: List[List[ssa.ValueId]] = []
+  for argument in call.arguments {
+    mut arguments.push(pass_argument(mut writer, homes, registers, argument, mut effects)?)
+  }
+  for place in call.retained {
+    if address_of(mut writer, homes, registers, place)?.referent is Some(referent) {
+      mut writer.relate(reachable_from(referent), external_memory)
+    }
+  }
+  let Some(place) = target else {
+    let _ = mut writer.call(callee, convention.order_arguments(None, arguments), [], own effects, origin)
+    return Ok(Unit)
+  }
+  let returned = convention.pass_result(place.layout)
+  if find_register(homes, place)? is Some(local) {
+    let results = mut writer.call(
+      callee,
+      convention.order_arguments(None, arguments),
+      returned.scalars(),
+      own effects,
+      origin,
+    )
+    let value = results.first().copy().ok_or(TranslationError.MismatchedLayout(local))?
+    mut registers.held.insert(local, Held(value, referent: None))
+    return Ok(Unit)
+  }
+  if returned is Erased {
+    let _ = mut writer.call(callee, convention.order_arguments(None, arguments), [], own effects, origin)
+    return Ok(Unit)
+  }
+  let location = locate_place(mut writer, homes, registers, place)?
+  let pointees = list_pointees(place.layout, location.position)?
+  relate_borrowed(mut writer, homes, registers, pointees, call.borrowed)?
+  mut effects.creates.append_items(pointees)
+  match returned {
+    Erased => Ok(Unit)
+    ByAddress => {
+      let memory = location.access(mut writer, place.layout.size)?
+      mut effects.writes.push(memory.place.copy())
+      let _ = mut writer.call(
+        callee,
+        convention.order_arguments(Some(memory.address), arguments),
+        [],
+        own effects,
+        origin,
+      )
+      Ok(Unit)
+    }
+    InRegisters(parts) => {
+      let results = mut writer.call(
+        callee,
+        convention.order_arguments(None, arguments),
+        returned.scalars(),
+        own effects,
+        origin,
+      )
+      store_parts(mut writer, location, parts, results)
+    }
+  }
+}
+
+fn allocate(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: Registers,
+  target: body.Place,
+  contents: layout.Layout,
+  origin: Option[ssa.Origin],
+) -> Result[Unit, TranslationError] {
+  let bytes = make_word(mut writer, contents.size)
+  let memory = mut writer.allocate(bytes, contents.alignment, origin)
+  let location = locate_place(mut writer, homes, registers, target)?
+  location.store(mut writer, pointer, Held(value: memory.address, referent: None))?
+  mut writer.adopt(memory.place, location.position.pointee())
+  Ok(Unit)
+}
+
+fn address_site(writer: mut emission.Writer, origin: ssa.Origin) -> ssa.ValueId {
+  let table = symbol_address(mut writer, origin.sites)
+  let index = make_word(mut writer, origin.index)
+  element_address(mut writer, base: table, index, stride: sites.site_size)
+}
+
+fn resize_buffer(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: Registers,
+  buffer: body.Place,
+  fields: body.BufferFields,
+  element: layout.Layout,
+  capacity: body.Operand,
+  origin: Option[ssa.Origin],
+) -> Result[Unit, TranslationError] {
+  let site = origin.ok_or(TranslationError.MissingSite)?
+  let header = locate_place(mut writer, homes, registers, buffer)?
+  let address_field = header.field(fields.address)?
+  let capacity_field = header.field(fields.capacity)?
+  let elements = address_field.position.pointed_elements().object.copy()
+  let new_capacity = read_scalar(mut writer, homes, registers, capacity, word)?.value
+  let arguments = [
+    address_field.load(mut writer, pointer)?.value,
+    capacity_field.load(mut writer, word)?.value,
+    new_capacity,
+    make_word(mut writer, element.size),
+    make_word(mut writer, element.alignment),
+    address_site(mut writer, site),
+  ]
+  var effects = no_effects()
+  mut effects.reads.push(static_memory.copy())
+  mut effects.writes.push(external_memory.copy())
+  mut effects.writes.push(own elements)
+  let results = mut writer.call(
+    ssa.Callee.Direct(routines.routine_symbol(routines.Routine.ResizeBuffer)),
+    arguments,
+    [pointer],
+    own effects,
+    origin,
+  )
+  let resized = results.first().copy().ok_or(TranslationError.MismatchedOperand)?
+  address_field.store(mut writer, pointer, Held(value: resized, referent: None))?
+  capacity_field.store(mut writer, word, Held(value: new_capacity, referent: None))
+}
+
+fn copy_elements(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: Registers,
+  target: body.Place,
+  source: body.Place,
+  count: body.Operand,
+  stride: UInt64,
+) -> Result[Unit, TranslationError] {
+  let quantity = read_scalar(mut writer, homes, registers, count, word)?.value
+  let size = make_word(mut writer, stride)
+  let bytes = combine_integers(
+    mut writer,
+    meaning.IntegerBinary.Multiply,
+    scalar.Width.Bits64,
+    left: quantity,
+    right: size,
+  )
+  let written = locate_place(mut writer, homes, registers, target)?
+  let read = locate_place(mut writer, homes, registers, source)?
+  let target_memory = emission.Memory(address: written.address(mut writer), place: written.position.name(stride))
+  let source_memory = emission.Memory(address: read.address(mut writer), place: read.position.name(stride))
+  mut writer.copy_bytes(target_memory, source_memory, bytes)
+  relate_pointees(
+    mut writer,
+    list_pointees(target.layout, written.position)?,
+    list_pointees(source.layout, read.position)?,
+  )
+  Ok(Unit)
+}
+
+fn access_atomically(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: mut Registers,
+  target: body.Place,
+  accessed: body.Place,
+  operation: emission.AtomicOperation,
+  origin: Option[ssa.Origin],
+) -> Result[Unit, TranslationError] {
+  let memory = locate_place(mut writer, homes, registers, accessed)?.access(mut writer, pointer_bytes)?
+  let output = mut writer.access_atomically(memory, operation, origin)
+  write_place(
+    mut writer,
+    homes,
+    mut registers,
+    target,
+    Source.Value(held: Held(value: output, referent: None), type: word),
+  )
+}
+
+fn translate_statement(
+  writer: mut emission.Writer,
+  homes: List[Home],
+  registers: mut Registers,
+  statement: body.Statement,
+  origin: Option[ssa.Origin],
+) -> Result[Unit, TranslationError] {
+  match statement {
+    Assign(target, value) => assign(mut writer, homes, mut registers, target, value)
+    Invoke(target, call) => invoke(mut writer, homes, mut registers, target, call, origin)
+    Allocate(target, contents) => allocate(mut writer, homes, registers, target, contents, origin)
+    Free(pointer: freed) => {
+      let held = read_scalar(mut writer, homes, registers, body.Operand.Read(freed.copy()), pointer)?
+      let place = held.referent.copy().ok_or(TranslationError.MismatchedOperand)?
+      mut writer.free(emission.Memory(address: held.value, own place), origin)
+      Ok(Unit)
+    }
+    Resize(buffer, fields, element, capacity) =>
+      resize_buffer(mut writer, homes, registers, buffer, fields, element, capacity, origin)
+    CopyElements(target, source, count, stride) =>
+      copy_elements(mut writer, homes, registers, target, source, count, stride)
+    LoadAtomic(target, word: accessed) =>
+      access_atomically(mut writer, homes, mut registers, target, accessed, emission.AtomicOperation.Load, origin)
+    ExchangeAtomic(target, word: accessed, value) => {
+      let operation = emission.AtomicOperation.Update(
+        operator: ssa.AtomicOperator.Exchange,
+        value: read_scalar(mut writer, homes, registers, value, word)?.value,
+      )
+      access_atomically(mut writer, homes, mut registers, target, accessed, operation, origin)
+    }
+    CompareExchangeAtomic(target, word: accessed, expected, desired) => {
+      let operation = emission.AtomicOperation.CompareExchange(
+        expected: read_scalar(mut writer, homes, registers, expected, word)?.value,
+        desired: read_scalar(mut writer, homes, registers, desired, word)?.value,
+      )
+      access_atomically(mut writer, homes, mut registers, target, accessed, operation, origin)
+    }
+  }
+}
