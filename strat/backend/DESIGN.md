@@ -286,6 +286,11 @@ divides into three parts:
 Native code keeps a frame pointer in every function that makes a call, so that a
 panic can walk the stack.
 
+A frame can begin after the entry, but always before the first call.
+`registers.place_frames` decides where, from an accepted allocation, and proves
+that every block that uses a spill slot or a preserved register has one. A
+generator names only the blocks that call or address the stack.
+
 A generator implements `Allocate` and `Free` as calls of
 `symbol.buffer_routine_symbol`, with the size and alignment or with the address.
 
