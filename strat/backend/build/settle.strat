@@ -1,0 +1,406 @@
+use backend.data
+use backend.instances
+use backend.layout
+use backend.lowering
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use backend.store
+use backend.symbol
+use constant_value
+use core.identity
+use core.program
+use mir.mir
+use standard.binary
+use standard_library.libc
+use type_properties
+
+type Body =
+  | Code(draft: ssa.Draft)
+  | Data(fragments: List[StoredFragment])
+
+type Rejection =
+  | Malformed(violation: ssa.Violation)
+  | Unrenderable(error: data.DataError)
+
+type LoweredBody =
+  | Code(draft: ssa.Draft)
+  | Datum(layout: layout.Layout, datum: data.Datum)
+
+type LoweredUnit(body: LoweredBody, references: List[CodeUnit], positions: List[lowering.SourcePosition])
+
+type UnitRecord(
+  dependencies: List[identity.DefinitionId],
+  references: List[CodeUnit],
+  callees: List[symbol.Symbol],
+  positions: List[lowering.SourcePosition],
+  content: Option[store.Digest],
+)
+
+type LoweringInputs(
+  body: Option[store.Digest],
+  constant: Option[store.Digest],
+  interfaces: List[Option[store.Digest]],
+  type_facts: List[Option[store.Digest]],
+)
+
+fn load_bodies(
+  symbols: List[symbol.Symbol],
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+) -> Result[Map[symbol.Symbol, Body], Interruption]
+  uses store.ArtifactStore
+{
+  var bodies: Map[symbol.Symbol, Body] = [:]
+  var unloaded: List[symbol.Symbol] = []
+  for symbol in symbols {
+    match fresh_bodies.get(symbol) {
+      Some(body) => mut bodies.insert(symbol, body.copy())
+      None => mut unloaded.push(symbol)
+    }
+  }
+  let artifacts = read_artifacts(make_keys(unloaded, StageKind.ContentStage, configurations))?
+  var missing: List[symbol.Symbol] = []
+  for symbol in unloaded {
+    let body = match artifacts.get(symbol) {
+      Some(artifact) => binary.decode[Body](artifact.payload).ok()
+      None => None
+    }
+    match body {
+      Some(present) => mut bodies.insert(symbol, present.copy())
+      None => mut missing.push(symbol)
+    }
+  }
+  if missing.is_empty() { Ok(own bodies) } else { Err(Interruption.MissingBodies(own missing)) }
+}
+
+fn load_functions(
+  symbols: List[symbol.Symbol],
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+) -> Result[List[ssa.Function], Interruption]
+  uses store.ArtifactStore
+  ensures result is Ok(functions) ==> functions.length() == symbols.length()
+{
+  let bodies = load_bodies(symbols, fresh_bodies, configurations)?
+  var functions: List[ssa.Function] = []
+  for symbol in symbols
+    invariant functions.length() == visited.length()
+  {
+    let Some(Code(draft)) = bodies.get(symbol) else {
+      return Err(Interruption.MissingBodies([symbol]))
+    }
+    match ssa.check(draft.copy()) {
+      Ok(function) => mut functions.push(own function)
+      Err(_) => return Err(Interruption.MissingBodies([symbol]))
+    }
+  }
+  Ok(own functions)
+}
+
+fn digest_lowering_inputs(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.MirTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  unit: CodeUnit,
+  dependencies: List[identity.DefinitionId],
+) -> store.Digest {
+  let body = match find_body(mir_table, unit) {
+    Some(graph) => Some(digest_of(graph))
+    None => None
+  }
+  let constant = match unit {
+    Instance(Constant(definition)) => match constants.get(definition) {
+      Some(value) => Some(digest_of(value))
+      None => None
+    }
+    _ => None
+  }
+  let interfaces = dependencies.map(fn(dependency) {
+    match definitions.find_interface(dependency) {
+      Some(interface) => Some(digest_of(interface))
+      None => None
+    }
+  })
+  let facts = dependencies.map(fn(dependency) {
+    match type_facts.find_type_facts(dependency) {
+      Some(present) => Some(digest_of(present))
+      None => None
+    }
+  })
+  digest_of(LoweringInputs(body, constant, own interfaces, type_facts: own facts))
+}
+
+fn find_body(mir_table: mir.MirTable, unit: CodeUnit) -> Option[view mir.Graph]
+  views mir_table
+{
+  match unit {
+    Instance(Function(function) | Lambda(enclosing: function, ..)) => mir_table.find_body_graph(function.definition)
+    _ => None
+  }
+}
+
+fn lower_unit(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.MirTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  layouts: mut instances.Layouts,
+  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
+  unit: CodeUnit,
+  system: Option[libc.System],
+) -> Result[Option[LoweredUnit], lowering.LoweringError] {
+  match unit {
+    MachineRoutine(_) => Ok(None)
+    Routine(routine) => {
+      let Some(target) = system else {
+        return Ok(None)
+      }
+      let draft = runtime.lower_routine(routine, target)
+      let references = list_runtime_units(list_referents(draft), routines_by_symbol)
+      Ok(Some(LoweredUnit(body: LoweredBody.Code(own draft), own references, positions: [])))
+    }
+    Instance(instance) => match instance {
+      Function(..) | Lambda(..) => {
+        let Some(graph) = find_body(mir_table, unit) else {
+          return Err(lowering.LoweringError.MissingBody(definition: find_owner(instance)))
+        }
+        Ok(
+          Some(
+            collect_lowered(
+              lowering.lower_function(definitions, type_facts, graph, mut layouts, instance)?,
+              routines_by_symbol,
+            ),
+          ),
+        )
+      }
+      FunctionAdapter(..) | Structural(..) | ProgramEntry(_) | TestEntry(_) => Ok(
+        Some(collect_lowered(lowering.lower_glue(definitions, type_facts, mut layouts, instance)?, routines_by_symbol)),
+      )
+      ProviderTable(..) | LockedProviderTable(_) =>
+        Ok(Some(collect_data(lowering.lower_table(definitions, type_facts, mut layouts, instance)?)))
+      Constant(constant) => {
+        let Some(value) = constants.get(constant) else {
+          return Err(lowering.LoweringError.MissingBody(definition: constant))
+        }
+        Ok(Some(collect_data(lowering.lower_constant(definitions, type_facts, mut layouts, constant, value)?)))
+      }
+    }
+  }
+}
+
+fn find_owner(instance: instances.Instance.Function | instances.Instance.Lambda) -> identity.DefinitionId {
+  match instance {
+    Function(function) | Lambda(enclosing: function, ..) => function.definition
+  }
+}
+
+fn collect_lowered(
+  lowered: lowering.LoweredFunction,
+  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
+) -> LoweredUnit {
+  var references = lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
+  mut references.append(list_runtime_units(list_referents(lowered.draft), routines_by_symbol))
+  LoweredUnit(body: LoweredBody.Code(lowered.draft.copy()), own references, positions: lowered.positions.copy())
+}
+
+fn collect_data(lowered: lowering.LoweredData) -> LoweredUnit {
+  LoweredUnit(
+    body: LoweredBody.Datum(layout: lowered.layout.copy(), datum: lowered.datum.copy()),
+    references: lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) }),
+    positions: [],
+  )
+}
+
+type LoweredResult(record: UnitRecord, body: Option[Body], inputs: store.Digest, rejection: Option[Rejection])
+
+type AcceptedBody(callees: List[symbol.Symbol], body: Result[Body, Rejection])
+
+fn accept_body(
+  lowered: LoweredBody,
+  symbol: symbol.Symbol,
+  name: String,
+  pointer_width: scalar.PointerWidth,
+) -> AcceptedBody {
+  match lowered {
+    Code(draft) => AcceptedBody(callees: list_direct_callees(draft), body: match ssa.check(draft.copy()) {
+      Ok(_) => Ok(Body.Code(draft.copy()))
+      Err(violation) => Err(Rejection.Malformed(own violation))
+    })
+    Datum(layout, datum) =>
+      AcceptedBody(callees: [], body: match data.render_data(symbol, name, layout, datum, pointer_width) {
+        Ok(fragments) => Ok(Body.Data(store_fragments(fragments)))
+        Err(error) => Err(Rejection.Unrenderable(error))
+      })
+  }
+}
+
+fn find_current_record(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.MirTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  changed: Set[identity.DefinitionId],
+  unit: CodeUnit,
+  stored: Option[store.Artifact],
+) -> Option[UnitRecord] {
+  let Some(artifact) = stored else {
+    return None
+  }
+  let record = binary.decode[UnitRecord](artifact.payload).ok()?
+  if !depends_on_change(record.dependencies, changed)
+    || digest_lowering_inputs(definitions, type_facts, mir_table, constants, unit, record.dependencies)
+      == artifact.inputs
+  {
+    Some(own record)
+  } else {
+    None
+  }
+}
+
+fn lower_and_check(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.MirTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  layouts: mut instances.Layouts,
+  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
+  symbol: symbol.Symbol,
+  unit: CodeUnit,
+  pointer_width: scalar.PointerWidth,
+  system: Option[libc.System],
+) -> Result[LoweredResult, lowering.LoweringError]
+  uses RunForever
+{
+  let lowered = lower_unit(
+    definitions,
+    type_facts,
+    mir_table,
+    constants,
+    mut layouts,
+    routines_by_symbol,
+    unit,
+    system,
+  )?
+  let Some(lowered_unit) = lowered else {
+    let record = UnitRecord(dependencies: [], references: [], callees: [], positions: [], content: None)
+    return Ok(LoweredResult(own record, body: None, inputs: digest_of(unit), rejection: None))
+  }
+  let accepted = accept_body(lowered_unit.body, symbol, name_unit(definitions, unit), pointer_width)
+  let references = lowered_unit.references.copy()
+  let dependencies = match unit {
+    Instance(instance) => {
+      let referenced = references.filter_map(fn(reference) {
+        match reference {
+          Instance(target) => Some(target.copy())
+          Routine(_) | MachineRoutine(_) => None
+        }
+      })
+      list_dependencies(definitions, find_body(mir_table, unit), instance, referenced)
+    }
+    Routine(_) | MachineRoutine(_) => []
+  }
+  let inputs = digest_lowering_inputs(definitions, type_facts, mir_table, constants, unit, dependencies)
+  let content = match accepted.body {
+    Ok(body) => Some(digest_of(body))
+    Err(_) => None
+  }
+  let record = UnitRecord(
+    own dependencies,
+    own references,
+    callees: accepted.callees.copy(),
+    positions: lowered_unit.positions.copy(),
+    content,
+  )
+  match accepted.body {
+    Ok(body) => Ok(LoweredResult(own record, body: Some(body.copy()), inputs, rejection: None))
+    Err(rejection) => Ok(LoweredResult(own record, body: None, inputs, rejection: Some(rejection.copy())))
+  }
+}
+
+type SettledUnits(
+  discovered: List[Discovered[CodeUnit]],
+  records: Map[symbol.Symbol, UnitRecord],
+  defects: List[Defect],
+  invalid_data: List[InvalidDatum],
+)
+
+fn settle_units(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.MirTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  roots: List[instances.Instance],
+  changed: Set[identity.DefinitionId],
+  missing: Set[symbol.Symbol],
+  layouts: mut instances.Layouts,
+  fresh_bodies: mut Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+  pointer_width: scalar.PointerWidth,
+  system: Option[libc.System],
+) -> Result[SettledUnits, Interruption]
+  uses store.ArtifactStore, RunForever
+{
+  let routines_by_symbol = index_routines()
+  var records: Map[symbol.Symbol, UnitRecord] = [:]
+  var defects: List[Defect] = []
+  var invalid_data: List[InvalidDatum] = []
+  let discovered = discover[CodeUnit, Interruption](
+    roots.map(fn(root) { CodeUnit.Instance(root.copy()) }),
+    symbol_of_unit,
+    list_references: fn(frontier) modifies records, defects, invalid_data, layouts, fresh_bodies {
+      let symbols = frontier.map(fn(unit) { unit.symbol })
+      let stored = read_artifacts(make_keys(symbols, StageKind.RecordStage, configurations))?
+      var referenced: List[CodeUnit] = []
+      var entries: List[(store.Key, store.Artifact)] = []
+      for unit in frontier {
+        let symbol = unit.symbol
+        let is_missing = missing.contains(symbol) && !fresh_bodies.contains_key(symbol)
+        let artifact: Option[store.Artifact] = if is_missing { None } else { stored.get(symbol).copy() }
+        let current = find_current_record(definitions, type_facts, mir_table, constants, changed, unit.node, artifact)
+        if current is Some(record) {
+          mut referenced.append_items(record.references)
+          mut records.insert(symbol, record.copy())
+          continue
+        }
+        let lowered = match lower_and_check(
+          definitions,
+          type_facts,
+          mir_table,
+          constants,
+          mut layouts,
+          routines_by_symbol,
+          symbol,
+          unit.node,
+          pointer_width,
+          system,
+        ) {
+          Ok(result) => own result
+          Err(error) => return Err(Interruption.Failed(BuildError.Lowering(own error)))
+        }
+        mut referenced.append_items(lowered.record.references)
+        mut records.insert(symbol, lowered.record.copy())
+        match lowered.rejection {
+          Some(Malformed(violation)) => mut defects.push(Defect.InvalidLowering(symbol, violation: violation.copy()))
+          Some(Unrenderable(error)) => mut invalid_data.push(InvalidDatum(symbol, error))
+          None => {}
+        }
+        if lowered.body is Some(body) {
+          for key in make_keys([symbol], StageKind.RecordStage, configurations) {
+            mut entries.push((key, make_artifact(lowered.inputs, lowered.record)))
+          }
+          for key in make_keys([symbol], StageKind.ContentStage, configurations) {
+            mut entries.push((key, make_artifact(lowered.inputs, body)))
+          }
+          mut fresh_bodies.insert(symbol, body.copy())
+        }
+      }
+      write_artifacts(entries)?
+      Ok(own referenced)
+    },
+  )?
+  Ok(SettledUnits(own discovered, own records, own defects, own invalid_data))
+}
+
+internal type InvalidDatum(symbol: symbol.Symbol, error: data.DataError)

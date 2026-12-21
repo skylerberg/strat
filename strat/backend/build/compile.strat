@@ -1,715 +1,202 @@
-use backend.arm64
-use backend.data
 use backend.instances
-use backend.layout
 use backend.lowering
-use backend.object
-use backend.optimization
-use backend.relations
-use backend.runtime
-use backend.scalar
-use backend.schedule
 use backend.sites
-use backend.ssa
 use backend.store
 use backend.symbol
-use backend.x86_64
 use constant_value
 use core.identity
 use core.program
 use mir.mir
-use standard.binary
-use standard_library.libc
 use type_properties
 
-type Body =
-  | Code(draft: ssa.Draft)
-  | Data(layout: layout.Layout, datum: data.Datum)
+internal type Compilation(relinked: Relinked, defects: List[Defect], invalid_data: List[InvalidDatum])
 
-type LoweredUnit(body: Body, references: List[CodeUnit], positions: List[lowering.SourcePosition])
+type DataTask(symbol: symbol.Symbol, linked_inputs: store.Digest)
 
-type UnitRecord(
-  dependencies: List[identity.DefinitionId],
-  references: List[CodeUnit],
-  callees: List[symbol.Symbol],
-  positions: List[lowering.SourcePosition],
-  content: Option[store.Digest],
-)
-
-type LoweringInputs(
-  body: Option[store.Digest],
-  constant: Option[store.Digest],
-  interfaces: List[Option[store.Digest]],
-  type_facts: List[Option[store.Digest]],
-)
-
-type StageKind =
-  | RecordStage
-  | ContentStage
-  | FootprintStage
-  | EscapeStage
-  | RangeStage
-  | InlineStage
-  | OptimizedStage
-  | GeneratedStage
-
-type TargetConfiguration =
-  | Arm64(system: arm64.System, features: arm64.Features)
-  | X8664(system: x86_64.System, level: x86_64.Level)
-  | WasmStackSwitching
-  | WasmStateMachine(suspending: List[symbol.Symbol])
-
-type LoweringConfiguration(compiler: store.Digest, pointer_width: scalar.PointerWidth, system: Option[libc.System])
-
-type CodeConfiguration(compiler: store.Digest, target: TargetConfiguration, profile: Profile)
-
-type StageConfiguration(kind: StageKind, shared: store.Digest)
-
-type ConfigurationDigests(lowering: store.Digest, code: store.Digest)
-
-fn describe_target(generator: Generator) -> TargetConfiguration {
-  match generator {
-    Arm64(system, features) => TargetConfiguration.Arm64(system, features)
-    X8664(system, level) => TargetConfiguration.X8664(system, level)
-    Wasm(StackSwitching) => TargetConfiguration.WasmStackSwitching
-    Wasm(StateMachine(suspending)) =>
-      TargetConfiguration.WasmStateMachine(suspending: suspending.map(fn(symbol) { symbol }).sorted())
-  }
-}
-
-fn digest_configurations(compiler: store.Digest, generator: Generator, profile: Profile) -> ConfigurationDigests {
-  ConfigurationDigests(
-    lowering: digest_of(
-      LoweringConfiguration(compiler, pointer_width: generator.pointer_width(), system: generator.system()),
-    ),
-    code: digest_of(CodeConfiguration(compiler, target: describe_target(generator), profile)),
-  )
-}
-
-fn make_keys(symbols: List[symbol.Symbol], kind: StageKind, configurations: ConfigurationDigests) -> List[store.Key]
-  ensures result.length() == symbols.length()
-{
-  let stage = match kind {
-    RecordStage | ContentStage => store.Stage.Lowered
-    FootprintStage | EscapeStage | RangeStage | InlineStage => store.Stage.InferredRelations
-    OptimizedStage => store.Stage.Optimized
-    GeneratedStage => store.Stage.Generated
-  }
-  let shared = match kind {
-    RecordStage | ContentStage | FootprintStage | EscapeStage | RangeStage | InlineStage => configurations.lowering
-    OptimizedStage | GeneratedStage => configurations.code
-  }
-  let configuration = digest_of(StageConfiguration(kind, shared))
-  symbols.map(fn(symbol) { store.Key(symbol, stage, configuration) })
-}
-
-fn load_bodies(
-  symbols: List[symbol.Symbol],
+fn load_data_units(
+  tasks: List[DataTask],
   fresh_bodies: Map[symbol.Symbol, Body],
   configurations: ConfigurationDigests,
-) -> Result[Map[symbol.Symbol, Body], Interruption]
-  uses store.ArtifactStore
-{
-  var bodies: Map[symbol.Symbol, Body] = [:]
-  var unloaded: List[symbol.Symbol] = []
-  for symbol in symbols {
-    match fresh_bodies.get(symbol) {
-      Some(body) => mut bodies.insert(symbol, body.copy())
-      None => mut unloaded.push(symbol)
-    }
-  }
-  let artifacts = read_artifacts(make_keys(unloaded, StageKind.ContentStage, configurations))?
-  var missing: List[symbol.Symbol] = []
-  for symbol in unloaded {
-    let body = match artifacts.get(symbol) {
-      Some(artifact) => binary.decode[Body](artifact.payload).ok()
-      None => None
-    }
-    match body {
-      Some(present) => mut bodies.insert(symbol, present.copy())
-      None => mut missing.push(symbol)
-    }
-  }
-  if missing.is_empty() { Ok(own bodies) } else { Err(Interruption.MissingBodies(own missing)) }
-}
-
-fn load_functions(
-  symbols: List[symbol.Symbol],
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-) -> Result[List[ssa.Function], Interruption]
-  uses store.ArtifactStore
-  ensures result is Ok(functions) ==> functions.length() == symbols.length()
-{
-  let bodies = load_bodies(symbols, fresh_bodies, configurations)?
-  var functions: List[ssa.Function] = []
-  for symbol in symbols
-    invariant functions.length() == visited.length()
-  {
-    let Some(Code(draft)) = bodies.get(symbol) else {
-      return Err(Interruption.MissingBodies([symbol]))
-    }
-    match ssa.check(draft.copy()) {
-      Ok(function) => mut functions.push(own function)
-      Err(_) => return Err(Interruption.MissingBodies([symbol]))
-    }
-  }
-  Ok(own functions)
-}
-
-fn digest_lowering_inputs(
-  definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
-  unit: CodeUnit,
-  dependencies: List[identity.DefinitionId],
-) -> store.Digest {
-  let body = match find_body(mir_table, unit) {
-    Some(graph) => Some(digest_of(graph))
-    None => None
-  }
-  let constant = match unit {
-    Instance(Constant(definition)) => match constants.get(definition) {
-      Some(value) => Some(digest_of(value))
-      None => None
-    }
-    _ => None
-  }
-  let interfaces = dependencies.map(fn(dependency) {
-    match definitions.find_interface(dependency) {
-      Some(interface) => Some(digest_of(interface))
-      None => None
-    }
-  })
-  let facts = dependencies.map(fn(dependency) {
-    match type_facts.find_type_facts(dependency) {
-      Some(present) => Some(digest_of(present))
-      None => None
-    }
-  })
-  digest_of(LoweringInputs(body, constant, own interfaces, type_facts: own facts))
-}
-
-fn find_body(mir_table: mir.MirTable, unit: CodeUnit) -> Option[view mir.Graph]
-  views mir_table
-{
-  match unit {
-    Instance(Function(function) | Lambda(enclosing: function, ..)) => mir_table.find_body_graph(function.definition)
-    _ => None
-  }
-}
-
-fn lower_unit(
-  definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
-  layouts: mut instances.Layouts,
-  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
-  unit: CodeUnit,
-  system: Option[libc.System],
-) -> Result[Option[LoweredUnit], lowering.LoweringError] {
-  match unit {
-    MachineRoutine(_) => Ok(None)
-    Routine(routine) => {
-      let Some(target) = system else {
-        return Ok(None)
-      }
-      let draft = runtime.lower_routine(routine, target)
-      let references = list_runtime_units(list_referents(draft), routines_by_symbol)
-      Ok(Some(LoweredUnit(body: Body.Code(own draft), own references, positions: [])))
-    }
-    Instance(instance) => match instance {
-      Function(..) | Lambda(..) => {
-        let Some(graph) = find_body(mir_table, unit) else {
-          return Err(lowering.LoweringError.MissingBody(definition: find_owner(instance)))
-        }
-        Ok(Some(collect_lowered(lowering.lower_function(definitions, type_facts, graph, mut layouts, instance)?, routines_by_symbol)))
-      }
-      FunctionAdapter(..) | Structural(..) | ProgramEntry(_) | TestEntry(_) =>
-        Ok(Some(collect_lowered(lowering.lower_glue(definitions, type_facts, mut layouts, instance)?, routines_by_symbol)))
-      ProviderTable(..) | LockedProviderTable(_) =>
-        Ok(Some(collect_data(lowering.lower_table(definitions, type_facts, mut layouts, instance)?)))
-      Constant(constant) => {
-        let Some(value) = constants.get(constant) else {
-          return Err(lowering.LoweringError.MissingBody(definition: constant))
-        }
-        Ok(Some(collect_data(lowering.lower_constant(definitions, type_facts, mut layouts, constant, value)?)))
-      }
-    }
-  }
-}
-
-fn find_owner(instance: instances.Instance.Function | instances.Instance.Lambda) -> identity.DefinitionId {
-  match instance {
-    Function(function) | Lambda(enclosing: function, ..) => function.definition
-  }
-}
-
-fn collect_lowered(
-  lowered: lowering.LoweredFunction,
-  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
-) -> LoweredUnit {
-  var references = lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
-  mut references.append(list_runtime_units(list_referents(lowered.draft), routines_by_symbol))
-  LoweredUnit(body: Body.Code(lowered.draft.copy()), own references, positions: lowered.positions.copy())
-}
-
-fn collect_data(lowered: lowering.LoweredData) -> LoweredUnit {
-  LoweredUnit(
-    body: Body.Data(layout: lowered.layout.copy(), datum: lowered.datum.copy()),
-    references: lowered.references.map(fn(reference) { CodeUnit.Instance(reference.copy()) }),
-    positions: [],
-  )
-}
-
-type LoweredResult(record: UnitRecord, body: Option[Body], inputs: store.Digest, violation: Option[ssa.Violation])
-
-fn find_current_record(
-  definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
-  changed: Set[identity.DefinitionId],
-  unit: CodeUnit,
-  stored: Option[store.Artifact],
-) -> Option[UnitRecord] {
-  let Some(artifact) = stored else {
-    return None
-  }
-  let record = binary.decode[UnitRecord](artifact.payload).ok()?
-  if !depends_on_change(record.dependencies, changed)
-    || digest_lowering_inputs(definitions, type_facts, mir_table, constants, unit, record.dependencies) == artifact.inputs {
-    Some(own record)
-  } else {
-    None
-  }
-}
-
-fn lower_and_check(
-  definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
-  layouts: mut instances.Layouts,
-  routines_by_symbol: Map[symbol.Symbol, runtime.Routine],
-  unit: CodeUnit,
-  system: Option[libc.System],
-) -> Result[LoweredResult, lowering.LoweringError]
-  uses RunForever
-{
-  let lowered = lower_unit(definitions, type_facts, mir_table, constants, mut layouts, routines_by_symbol, unit, system)?
-  let Some(lowered_unit) = lowered else {
-    let record = UnitRecord(dependencies: [], references: [], callees: [], positions: [], content: None)
-    return Ok(LoweredResult(own record, body: None, inputs: digest_of(unit), violation: None))
-  }
-  let body = lowered_unit.body.copy()
-  let references = lowered_unit.references.copy()
-  let dependencies = match unit {
-    Instance(instance) => {
-      let referenced = references.filter_map(fn(reference) {
-        match reference {
-          Instance(target) => Some(target.copy())
-          Routine(_) | MachineRoutine(_) => None
-        }
-      })
-      list_dependencies(definitions, find_body(mir_table, unit), instance, referenced)
-    }
-    Routine(_) | MachineRoutine(_) => []
-  }
-  let inputs = digest_lowering_inputs(definitions, type_facts, mir_table, constants, unit, dependencies)
-  let callees, violation = match body {
-    Code(draft) => (list_direct_callees(draft), ssa.check(draft.copy()).err())
-    Data(..) => ([], None)
-  }
-  let content = if violation is None { Some(digest_of(body)) } else { None }
-  let record = UnitRecord(
-    own dependencies,
-    own references,
-    own callees,
-    positions: lowered_unit.positions.copy(),
-    content,
-  )
-  Ok(LoweredResult(own record, body: Some(own body), inputs, own violation))
-}
-
-type VisibleRelation(
-  symbol: symbol.Symbol,
-  footprint: Option[store.Digest],
-  escapes: Option[store.Digest],
-  result_ranges: Option[store.Digest],
-  inline_body: Option[store.Digest],
-)
-
-type InferredRelations(
-  footprints: Map[symbol.Symbol, Produced[ssa.Footprint]],
-  escapes: Map[symbol.Symbol, Produced[relations.Escapes]],
-  result_ranges: Map[symbol.Symbol, Produced[relations.ResultRanges]],
-  inline_bodies: Map[symbol.Symbol, Produced[Option[relations.InlineBody]]],
-)
-
-fn InferredRelations.none() -> InferredRelations {
-  InferredRelations(footprints: [:], escapes: [:], result_ranges: [:], inline_bodies: [:])
-}
-
-fn find_digest[Relation](
-  inferred: Map[symbol.Symbol, Produced[Relation]],
-  symbol: symbol.Symbol,
-) -> Option[store.Digest] {
-  match inferred.get(symbol) {
-    Some(produced) => Some(produced.digest)
-    None => None
-  }
-}
-
-fn InferredRelations.digest_visible(self, callee: symbol.Symbol) -> VisibleRelation {
-  VisibleRelation(
-    symbol: callee,
-    footprint: find_digest(self.footprints, callee),
-    escapes: find_digest(self.escapes, callee),
-    result_ranges: find_digest(self.result_ranges, callee),
-    inline_body: find_digest(self.inline_bodies, callee),
-  )
-}
-
-fn select_relations[Relation: Copyable + Storable](
-  inferred: Map[symbol.Symbol, Produced[Relation]],
-  symbols: List[symbol.Symbol],
-) -> Map[symbol.Symbol, Relation] {
-  var selected: Map[symbol.Symbol, Relation] = [:]
-  for symbol in symbols {
-    if inferred.get(symbol) is Some(produced) {
-      mut selected.insert(symbol, produced.output.copy())
-    }
-  }
-  selected
-}
-
-fn infer_members[Relation: Storable](
-  members: List[symbol.Symbol],
-  callee_relations: Map[symbol.Symbol, Relation],
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-  infer: (
-    fn(group: relations.Group, callee_relations: Map[symbol.Symbol, Relation]) -> List[Relation]
-      ensures result.length() == group.length()
-  ),
-) -> Result[List[Relation], Interruption]
-  uses store.ArtifactStore
-  ensures result is Ok(inferred) ==> inferred.length() == members.length()
-{
-  let functions = load_functions(members, fresh_bodies, configurations)?
-  if functions.is_empty() {
-    return Ok([])
-  }
-  let group: relations.Group = own functions
-  Ok(infer(group, callee_relations))
-}
-
-fn infer_relation[Relation: binary.Encodable + binary.Decodable + Copyable + Storable](
-  kind: StageKind,
-  groups: List[List[symbol.Symbol]],
-  contents: Map[symbol.Symbol, store.Digest],
-  callees: Map[symbol.Symbol, List[symbol.Symbol]],
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-  infer: (
-    fn(group: relations.Group, callee_relations: Map[symbol.Symbol, Relation]) -> List[Relation]
-      ensures result.length() == group.length()
-  ),
-) -> Result[Map[symbol.Symbol, Produced[Relation]], Interruption]
-  uses store.ArtifactStore
-{
-  var symbols: List[symbol.Symbol] = []
-  for group in groups {
-    mut symbols.append_items(group)
-  }
-  let stored = read_artifacts(make_keys(symbols, kind, configurations))?
-  let inferred = infer_by_group[Relation, Interruption](
-    groups,
-    contents,
-    callees,
-    stored,
-    infer: fn(group: List[symbol.Symbol], callee_relations: Map[symbol.Symbol, Relation]) {
-      infer_members(group, callee_relations, fresh_bodies, configurations, infer)
-    },
-  )?
-  let keys = make_keys(inferred.fresh.map(fn(entry) { entry.symbol }), kind, configurations)
-  var entries: List[(store.Key, store.Artifact)] = []
-  for key, entry in keys.zip(inferred.fresh) {
-    mut entries.push((key, entry.artifact.copy()))
-  }
-  write_artifacts(entries)?
-  Ok(inferred.relations.copy())
-}
-
-fn infer_relations(
-  code: List[Discovered[UnitRecord]],
-  contents: Map[symbol.Symbol, store.Digest],
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-) -> Result[InferredRelations, Interruption]
-  uses store.ArtifactStore
-{
-  var callees: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
-  var nodes: List[schedule.Node] = []
-  for unit in code {
-    let present = unit.node.callees.filter(fn(callee) { contents.contains_key(callee) })
-    mut callees.insert(unit.symbol, present.copy())
-    mut nodes.push(schedule.Node(symbol: unit.symbol, callees: own present))
-  }
-  let groups = schedule.order_groups(nodes)
-  let footprints = infer_relation(
-    StageKind.FootprintStage,
-    groups,
-    contents,
-    callees,
-    fresh_bodies,
-    configurations,
-    infer: relations.infer_footprints,
-  )?
-  let escapes = infer_relation(
-    StageKind.EscapeStage,
-    groups,
-    contents,
-    callees,
-    fresh_bodies,
-    configurations,
-    infer: relations.infer_escapes,
-  )?
-  let result_ranges = infer_relation(
-    StageKind.RangeStage,
-    groups,
-    contents,
-    callees,
-    fresh_bodies,
-    configurations,
-    infer: relations.infer_result_ranges,
-  )?
-  let inline_bodies = infer_relation[Option[relations.InlineBody]](
-    StageKind.InlineStage,
-    groups: code.map(fn(unit) { [unit.symbol] }),
-    contents,
-    callees: [:],
-    fresh_bodies,
-    configurations,
-    infer: fn(group: relations.Group, _: Map[symbol.Symbol, Option[relations.InlineBody]]) { group.map(relations.select_inline_body) },
-  )?
-  Ok(InferredRelations(own footprints, own escapes, own result_ranges, own inline_bodies))
-}
-
-type OptimizationInputs(content: store.Digest, visible: List[VisibleRelation], configuration: store.Digest)
-
-type GenerationInputs(name: String, content: store.Digest, configuration: store.Digest)
-
-type OptimizedCode(function: ssa.Function, defects: List[optimization.Defect])
-
-type StoredOptimization(draft: ssa.Draft, defects: List[optimization.Defect])
-
-fn encode_optimized_code(optimized: OptimizedCode) -> List[UInt8] {
-  binary.encode(StoredOptimization(draft: optimized.function.draft().copy(), defects: optimized.defects.copy()))
-}
-
-fn decode_optimized_code(payload: List[UInt8]) -> Option[OptimizedCode] {
-  let stored = binary.decode[StoredOptimization](payload).ok()?
-  let function = ssa.check(stored.draft.copy()).ok()?
-  Some(OptimizedCode(own function, defects: stored.defects.copy()))
-}
-
-type OptimizationJob(
-  function: ssa.Function,
-  footprints: Map[symbol.Symbol, ssa.Footprint],
-  escapes: Map[symbol.Symbol, relations.Escapes],
-  result_ranges: Map[symbol.Symbol, relations.ResultRanges],
-  inline_bodies: Map[symbol.Symbol, relations.InlineBody],
-)
-
-type GenerationJob(function: ssa.Function, name: String)
-
-type CodeTask(
-  symbol: symbol.Symbol,
-  name: String,
-  visible: List[symbol.Symbol],
-  optimization_inputs: store.Digest,
-  linked_inputs: store.Digest,
-)
-
-fn select_inline_bodies(
-  inferred: Map[symbol.Symbol, Produced[Option[relations.InlineBody]]],
-  symbols: List[symbol.Symbol],
-) -> Map[symbol.Symbol, relations.InlineBody] {
-  var selected: Map[symbol.Symbol, relations.InlineBody] = [:]
-  for symbol in symbols {
-    if inferred.get(symbol) is Some(produced) && produced.output is Some(body) {
-      mut selected.insert(symbol, body.copy())
-    }
-  }
-  selected
-}
-
-fn list_inlined_callees(
-  inferred: Map[symbol.Symbol, Produced[Option[relations.InlineBody]]],
-) -> Map[symbol.Symbol, List[symbol.Symbol]] {
-  var callees: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
-  for symbol, produced in inferred {
-    if produced.output is Some(body) {
-      mut callees.insert(symbol, list_direct_callees(body.draft))
-    }
-  }
-  callees
-}
-
-fn load_optimization_jobs(
-  symbols: List[symbol.Symbol],
-  tasks: Map[symbol.Symbol, CodeTask],
-  inferred: InferredRelations,
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-) -> Result[List[OptimizationJob], Interruption]
-  uses store.ArtifactStore
-  ensures result is Ok(jobs) ==> jobs.length() == symbols.length()
-{
-  let functions = load_functions(symbols, fresh_bodies, configurations)?
-  var jobs: List[OptimizationJob] = []
-  for symbol, function in symbols.zip(functions)
-    invariant jobs.length() == visited.length()
-  {
-    let visible = match tasks.get(symbol) {
-      Some(task) => task.visible.copy()
-      None => []
-    }
-    mut jobs.push(
-      OptimizationJob(
-        function: function.copy(),
-        footprints: select_relations(inferred.footprints, visible),
-        escapes: select_relations(inferred.escapes, visible),
-        result_ranges: select_relations(inferred.result_ranges, visible),
-        inline_bodies: select_inline_bodies(inferred.inline_bodies, visible),
-      ),
-    )
-  }
-  Ok(own jobs)
-}
-
-fn load_generation_jobs(
-  symbols: List[symbol.Symbol],
-  tasks: Map[symbol.Symbol, CodeTask],
-  functions: Map[symbol.Symbol, ssa.Function],
-) -> Result[List[GenerationJob], Interruption]
-  ensures result is Ok(jobs) ==> jobs.length() == symbols.length()
-{
-  var jobs: List[GenerationJob] = []
-  for symbol in symbols
-    invariant jobs.length() == visited.length()
-  {
-    let Some(function) = functions.get(symbol) else {
-      return Err(Interruption.MissingBodies([symbol]))
-    }
-    let Some(task) = tasks.get(symbol) else {
-      return Err(Interruption.MissingBodies([symbol]))
-    }
-    mut jobs.push(GenerationJob(function: function.copy(), name: task.name.copy()))
-  }
-  Ok(own jobs)
-}
-
-fn compile_code(
-  tasks: List[CodeTask],
-  inferred: InferredRelations,
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-  generator: Generator,
-  profile: Profile,
-  defects: mut List[Defect],
 ) -> Result[List[GeneratedUnit], Interruption]
-  uses store.ArtifactStore, Tasks
+  uses store.ArtifactStore
 {
-  var by_symbol: Map[symbol.Symbol, CodeTask] = [:]
-  for task in tasks {
-    mut by_symbol.insert(task.symbol, task.copy())
-  }
-  let symbols = tasks.map(fn(task) { task.symbol })
-  var optimization_tasks: List[StageTask] = []
-  for key, task in make_keys(symbols, StageKind.OptimizedStage, configurations).zip(tasks) {
-    mut optimization_tasks.push(StageTask(key, inputs: task.optimization_inputs))
-  }
-  let passes = optimization.list_passes(is_release: profile is Release)
-  let optimized = run_cached(
-    optimization_tasks,
-    load: fn(stale) {
-      load_optimization_jobs(stale, by_symbol, inferred, fresh_bodies, configurations)
-    },
-    run: fn(job: OptimizationJob) {
-      let result = optimization.optimize(
-        job.function.copy(),
-        passes,
-        job.footprints,
-        job.escapes,
-        job.result_ranges,
-        job.inline_bodies,
-      )
-      OptimizedCode(function: result.function.copy(), defects: result.defects.copy())
-    },
-    encode: encode_optimized_code,
-    decode: decode_optimized_code,
-  )?
-  var functions: Map[symbol.Symbol, ssa.Function] = [:]
-  var generation_tasks: List[StageTask] = []
-  let optimized_symbols = optimized.map(fn(result) { result.symbol })
-  for key, result in make_keys(optimized_symbols, StageKind.GeneratedStage, configurations).zip(optimized) {
-    for defect in result.produced.output.defects {
-      mut defects.push(Defect.InvalidPass(symbol: result.symbol, defect: defect.copy()))
-    }
-    mut functions.insert(result.symbol, result.produced.output.function.copy())
-    if by_symbol.get(result.symbol) is Some(task) {
-      let inputs = digest_of(
-        GenerationInputs(name: task.name.copy(), content: result.produced.digest, configuration: configurations.code),
-      )
-      mut generation_tasks.push(StageTask(key, inputs))
-    }
-  }
-  let generated = run_cached(
-    generation_tasks,
-    load: fn(stale) { load_generation_jobs(stale, by_symbol, functions) },
-    run: fn(job: GenerationJob) { generate(generator, job.function, job.name, profile) },
-    encode: encode_generated_code,
-    decode: decode_generated_code,
-  )?
+  let bodies = load_bodies(tasks.map(fn(task) { task.symbol }), fresh_bodies, configurations)?
   var units: List[GeneratedUnit] = []
-  for result in generated {
-    if result.produced.output.defect is Some(violation) {
-      mut defects.push(Defect.InvalidAllocation(symbol: result.symbol, violation: violation.copy()))
+  for task in tasks {
+    let fragments = match bodies.get(task.symbol) {
+      Some(Data(stored)) => restore_fragments(stored)
+      Some(Code(_)) | None => None
     }
-    if by_symbol.get(result.symbol) is Some(task) {
-      mut units.push(
-        GeneratedUnit(
-          symbol: result.symbol,
-          inputs: task.linked_inputs,
-          fragments: result.produced.output.fragments.copy(),
-        ),
-      )
+    match own fragments {
+      Some(restored) =>
+        mut units.push(GeneratedUnit(symbol: task.symbol, inputs: task.linked_inputs, fragments: own restored))
+      None => return Err(Interruption.MissingBodies([task.symbol]))
     }
   }
   Ok(own units)
 }
 
-fn generate_machine_routine(generator: Generator, routine: symbol.MachineRoutine) -> List[object.Fragment] {
-  match generator {
-    Arm64(system, features) => arm64.generate_machine_routine(routine, system, features)
-    X8664(system, level) => x86_64.generate_machine_routine(routine, system, level)
-    Wasm(_) => []
+fn compile_units(
+  definitions: program.Program.Typed,
+  settled: SettledUnits,
+  relocated: Set[identity.DefinitionId],
+  previous: LinkedProgram,
+  resolve_position: (fn(lowering.SourcePosition) -> sites.Position uses generic Granted),
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+  generator: Generator,
+  profile: Profile,
+) -> Result[Compilation, Interruption]
+  uses store.ArtifactStore, Tasks, RunForever, generic Granted
+{
+  var defects = settled.defects.copy()
+  var unchanged: List[symbol.Symbol] = []
+  var generated: List[GeneratedUnit] = []
+  var code: List[Discovered[NamedRecord]] = []
+  var contents: Map[symbol.Symbol, store.Digest] = [:]
+  var data_tasks: List[DataTask] = []
+  var site_owners: List[Discovered[List[lowering.SourcePosition]]] = []
+  for unit in settled.discovered {
+    let symbol = unit.symbol
+    let name = name_unit(definitions, unit.node)
+    if unit.node is MachineRoutine(routine) {
+      let inputs = digest_of(
+        GenerationInputs(own name, content: digest_of(routine), configuration: configurations.code),
+      )
+      if previous.find_current(symbol, inputs) is Some(_) {
+        mut unchanged.push(symbol)
+      } else {
+        mut generated.push(GeneratedUnit(symbol, inputs, fragments: generate_machine_routine(generator, routine)))
+      }
+      continue
+    }
+    let Some(record) = settled.records.get(symbol) else {
+      continue
+    }
+    let Some(content) = record.content else {
+      continue
+    }
+    if unit.node is Instance(Constant(_) | ProviderTable(..) | LockedProviderTable(_)) {
+      let linked_inputs = digest_of(GenerationInputs(name: name.copy(), content, configuration: configurations.code))
+      if previous.find_current(symbol, linked_inputs) is Some(_) {
+        mut unchanged.push(symbol)
+      } else {
+        mut data_tasks.push(DataTask(symbol, linked_inputs))
+      }
+      continue
+    }
+    mut contents.insert(symbol, content)
+    mut code.push(Discovered(symbol, node: NamedRecord(own name, record: record.copy())))
+    mut site_owners.push(Discovered(symbol, node: record.positions.copy()))
   }
+  let inferred = match profile {
+    Release => infer_relations(code, contents, fresh_bodies, configurations)?
+    Development => InferredRelations.none()
+  }
+  let inlined_callees = list_inlined_callees(inferred.inline_bodies)
+  var code_tasks: List[CodeTask] = []
+  for unit in code {
+    let Some(content) = contents.get(unit.symbol) else {
+      continue
+    }
+    let visible = match profile {
+      Release => list_visible_callees(unit.node.record.callees, inlined_callees)
+      Development => []
+    }
+    let optimization_inputs = digest_of(
+      OptimizationInputs(
+        content,
+        visible: visible.map(fn(callee) { inferred.digest_visible(callee) }),
+        configuration: configurations.code,
+      ),
+    )
+    let linked_inputs = digest_of(
+      GenerationInputs(name: unit.node.name.copy(), content: optimization_inputs, configuration: configurations.code),
+    )
+    if previous.find_current(unit.symbol, linked_inputs) is Some(_) {
+      mut unchanged.push(unit.symbol)
+    } else {
+      mut code_tasks.push(
+        CodeTask(symbol: unit.symbol, name: unit.node.name.copy(), own visible, optimization_inputs, linked_inputs),
+      )
+    }
+  }
+  mut generated.append(
+    compile_code(code_tasks, inferred, fresh_bodies, configurations, generator, profile, mut defects)?,
+  )
+  mut generated.append(load_data_units(data_tasks, fresh_bodies, configurations)?)
+  let site_plan = plan_sites(site_owners, relocated, previous, resolve_position)
+  mut unchanged.append_items(site_plan.unchanged)
+  mut generated.append(site_plan.generated.copy())
+  Ok(
+    Compilation(
+      relinked: relink(previous, unchanged, own generated),
+      own defects,
+      invalid_data: settled.invalid_data.copy(),
+    ),
+  )
 }
 
-internal type InvalidDatum(symbol: symbol.Symbol, error: data.DataError)
-
-internal type Compilation(relinked: Relinked, defects: List[Defect], invalid_data: List[InvalidDatum])
-
-type Round(
-  records: List[Discovered[UnitRecord]],
-  names: Map[symbol.Symbol, String],
-  data_symbols: Set[symbol.Symbol],
-  machine_routines: Map[symbol.Symbol, symbol.MachineRoutine],
-  defects: List[Defect],
-)
+internal fn compile_program(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.MirTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  roots: List[instances.Instance],
+  changed: Set[identity.DefinitionId],
+  relocated: Set[identity.DefinitionId],
+  previous: LinkedProgram,
+  resolve_position: (fn(lowering.SourcePosition) -> sites.Position uses generic Granted),
+  compiler: store.Digest,
+  generator: Generator,
+  profile: Profile,
+) -> Result[Compilation, BuildError]
+  uses store.ArtifactStore, Tasks, RunForever, generic Granted
+{
+  let configurations = digest_configurations(compiler, generator, profile)
+  var layouts = instances.Layouts.create(generator.pointer_width())
+  var fresh_bodies: Map[symbol.Symbol, Body] = [:]
+  var missing: Set[symbol.Symbol] = []
+  while true {
+    let settled = match settle_units(
+      definitions,
+      type_facts,
+      mir_table,
+      constants,
+      roots,
+      changed,
+      missing,
+      mut layouts,
+      mut fresh_bodies,
+      configurations,
+      generator.pointer_width(),
+      generator.system(),
+    ) {
+      Ok(units) => own units
+      Err(Failed(error)) => return Err(own error)
+      Err(MissingBodies(symbols)) => {
+        for symbol in symbols {
+          mut missing.insert(symbol)
+        }
+        continue
+      }
+    }
+    match compile_units(
+      definitions,
+      settled,
+      relocated,
+      previous,
+      resolve_position,
+      fresh_bodies,
+      configurations,
+      generator,
+      profile,
+    ) {
+      Ok(compilation) => return Ok(own compilation)
+      Err(Failed(error)) => return Err(own error)
+      Err(MissingBodies(symbols)) => for symbol in symbols {
+        mut missing.insert(symbol)
+      }
+    }
+  }
+}
