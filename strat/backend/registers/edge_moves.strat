@@ -1,0 +1,234 @@
+type Edge(source: UInt64, successor: UInt64)
+
+type SlotWrite(bundle: UInt64, cells: StepCells)
+
+type EdgeMoves(
+  at_entry: List[List[Move]],
+  before_branch: List[List[Move]],
+  at_exit: List[List[Move]],
+  slot_writes: List[SlotWrite],
+  arrival_count: UInt64,
+)
+
+type ValueLocations(assignment: Assignment, coalescing: Coalescing, spilled: Set[VirtualRegister])
+
+fn ValueLocations.locate(self, value: VirtualRegister, cell: UInt64) -> Option[Location] {
+  Some(self.assignment.location_at(self.coalescing.bundle_of.get(value.index)?, cell))
+}
+
+fn ValueLocations.home_of(self, value: VirtualRegister) -> Option[Location] {
+  Some(home_of_bundle(self.coalescing.bundle_of.get(value.index)?))
+}
+
+fn ValueLocations.read(mut self, value: VirtualRegister, cell: UInt64) -> Option[Location] {
+  let location = self.locate(value, cell)?
+  if location is InSpillSlot(_) {
+    mut self.spilled.insert(value)
+  }
+  Some(location)
+}
+
+fn ValueLocations.reserve_before_branch(
+  mut self,
+  location: Location,
+  cells: StepCells,
+  value: VirtualRegister,
+) -> Option[Bool] {
+  match location {
+    InRegister(register) => {
+      let masks = masks_during(self.assignment.busy, cells)?
+      if !masks.is_free(Occupancy(early: true, late: true), register) {
+        return Some(false)
+      }
+      reserve(mut self.assignment.busy, cells.early, register)?
+      reserve(mut self.assignment.busy, cells.late, register)?
+      Some(true)
+    }
+    InSpillSlot(bundle) => {
+      let spans = self.coalescing.bundles.get(bundle)?.spans
+      let start = search(spans, fn(span) { span.last < cells.early })
+      Some(spans[start..].all(fn(span) { span.first > cells.late || span.register == value }))
+    }
+  }
+}
+
+fn list_entering_edges(blocks: List[Block]) -> List[List[Edge]] {
+  var entering: List[List[Edge]] = List.filled([], count: blocks.length())
+  for index, block in blocks.enumerate() {
+    for position, successor in block.successors.enumerate() {
+      if mut entering.get_mut(successor.block) is Some(edges) {
+        mut edges.push(Edge(source: index, successor: position))
+      }
+    }
+  }
+  entering
+}
+
+fn append_at(groups: mut List[List[Move]], index: UInt64, move: Move) -> Option[Unit] {
+  let group = mut groups.get_mut(index)?
+  mut group.push(move)
+  Some(Unit)
+}
+
+type EdgeKind =
+  | Exit
+  | SoleEntry
+  | Critical(branch: StepCells)
+
+fn classify_edge(
+  problem: Problem,
+  numbered: List[BlockCells],
+  entering: List[Edge],
+  source: UInt64,
+) -> Option[EdgeKind] {
+  if problem.blocks.get(source)?.successors.length() == 1 {
+    Some(EdgeKind.Exit)
+  } else if entering.length() == 1 {
+    Some(EdgeKind.SoleEntry)
+  } else {
+    Some(EdgeKind.Critical(branch: numbered.get(source)?.steps.last()?))
+  }
+}
+
+fn EdgeMoves.add(
+  mut self,
+  values: mut ValueLocations,
+  kind: EdgeKind,
+  edge: Edge,
+  target: UInt64,
+  value: VirtualRegister,
+  source_last: UInt64,
+  destination: Location,
+  class: RegisterClass,
+) -> Option[Unit] {
+  match kind {
+    Exit => {
+      let source = mut values.read(value, source_last)?
+      append_at(mut self.at_exit, edge.source, Move(source, target: destination, class))
+    }
+    SoleEntry => {
+      let source = mut values.read(value, source_last)?
+      append_at(mut self.at_entry, target, Move(source, target: destination, class))
+    }
+    Critical(branch) => {
+      if mut values.read(value, source_last)? == destination {
+        return Some(Unit)
+      }
+      if destination is InSpillSlot(bundle) {
+        mut self.slot_writes.push(SlotWrite(bundle, cells: branch))
+      }
+      let source = mut values.read(value, branch.early)?
+      append_at(mut self.before_branch, edge.source, Move(source, target: destination, class))
+    }
+  }
+}
+
+fn accepts_early_write(
+  values: mut ValueLocations,
+  kind: EdgeKind,
+  value: VirtualRegister,
+  source_last: UInt64,
+  destination: Location,
+) -> Option[Bool] {
+  match kind {
+    Critical(branch) if values.locate(value, source_last)? != destination =>
+      mut values.reserve_before_branch(destination, branch, value)
+    _ => Some(true)
+  }
+}
+
+fn EdgeMoves.carry_live_value(
+  mut self,
+  problem: Problem,
+  numbered: List[BlockCells],
+  values: mut ValueLocations,
+  entering: List[Edge],
+  target: UInt64,
+  value: VirtualRegister,
+) -> Option[Unit] {
+  let class = class_of(problem, value)?
+  let destination = values.locate(value, numbered.get(target)?.entry)?
+  if destination is InSpillSlot(_) {
+    return Some(Unit)
+  }
+  var needs_reload = false
+  for edge in entering {
+    let kind = classify_edge(problem, numbered, entering, edge.source)?
+    if !accepts_early_write(mut values, kind, value, numbered.get(edge.source)?.last, destination)? {
+      needs_reload = true
+    }
+  }
+  if needs_reload {
+    mut values.spilled.insert(value)
+    return append_at(mut self.at_entry, target, Move(source: values.home_of(value)?, target: destination, class))
+  }
+  for edge in entering {
+    let kind = classify_edge(problem, numbered, entering, edge.source)?
+    let source_last = numbered.get(edge.source)?.last
+    if values.locate(value, source_last)? != destination {
+      mut self.add(mut values, kind, edge, target, value, source_last, destination, class)?
+    }
+  }
+  Some(Unit)
+}
+
+fn EdgeMoves.carry_argument(
+  mut self,
+  problem: Problem,
+  numbered: List[BlockCells],
+  values: mut ValueLocations,
+  entering: List[Edge],
+  target: UInt64,
+  position: UInt64,
+  parameter: VirtualRegister,
+) -> Option[Unit] {
+  let class = class_of(problem, parameter)?
+  let destination = values.locate(parameter, numbered.get(target)?.entry)?
+  var needs_arrival_slot = false
+  for edge in entering {
+    let kind = classify_edge(problem, numbered, entering, edge.source)?
+    let argument = problem.blocks.get(edge.source)?.successors.get(edge.successor)?.arguments.get(position)?
+    if !accepts_early_write(mut values, kind, argument, numbered.get(edge.source)?.last, destination)? {
+      needs_arrival_slot = true
+    }
+  }
+  var arrival = destination
+  if needs_arrival_slot {
+    arrival = home_of_bundle(values.coalescing.bundles.length().checked_add(self.arrival_count)?)
+    self.arrival_count = self.arrival_count.checked_add(1)?
+    append_at(mut self.at_entry, target, Move(source: arrival, target: destination, class))?
+  }
+  for edge in entering {
+    let kind = classify_edge(problem, numbered, entering, edge.source)?
+    let argument = problem.blocks.get(edge.source)?.successors.get(edge.successor)?.arguments.get(position)?
+    mut self.add(mut values, kind, edge, target, argument, numbered.get(edge.source)?.last, arrival, class)?
+  }
+  Some(Unit)
+}
+
+fn resolve_edges(
+  problem: Problem,
+  numbered: List[BlockCells],
+  live: List[List[VirtualRegister]],
+  values: mut ValueLocations,
+) -> Option[EdgeMoves] {
+  let count = problem.blocks.length()
+  let entering = list_entering_edges(problem.blocks)
+  var moves = EdgeMoves(
+    at_entry: List.filled([], count),
+    before_branch: List.filled([], count),
+    at_exit: List.filled([], count),
+    slot_writes: [],
+    arrival_count: 0,
+  )
+  for index, block in problem.blocks.enumerate() {
+    let edges = entering.get(index)?
+    for value in live.get(index)? {
+      mut moves.carry_live_value(problem, numbered, mut values, edges, index, value)?
+    }
+    for position, parameter in block.parameters.enumerate() {
+      mut moves.carry_argument(problem, numbered, mut values, edges, index, position, parameter)?
+    }
+  }
+  Some(own moves)
+}
