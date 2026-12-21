@@ -130,6 +130,7 @@ type between the two layers is wrong, and the type is what changes.
 | Which operation a check guards | MIR | `body` | The check patterns of `SimplifyExpressions` |
 | The places that a view borrows from | The ownership checker | MIR | `translation` and `regions`, from stored addresses |
 | The fields of a buffer's header | `layout` | `layout.Layout` | `representation.find_buffer_fields` |
+| Which static objects a program changes | `runtime` | `body.Root.Static` | `expansion`, which exposes their addresses |
 | Proven ranges, orders, and disjointness | The prover | The prover's stored result | `SimplifyExpressions`, in part |
 
 Each row is a defect to remove.
