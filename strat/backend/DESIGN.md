@@ -231,8 +231,9 @@ A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
 The driver stores the linked program, with its references and placements, in one
-compact file that each command loads. Its size grows with the program, so its
-load time is to be measured before anything more complex replaces it.
+compact file that each command loads. For 25,000 units, it holds 205 bytes per
+unit in a development build and 334 in a release build, and it decodes in about
+100 ms on a loaded Apple M4.
 
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
