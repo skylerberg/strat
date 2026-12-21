@@ -1,0 +1,272 @@
+use backend.layout
+use backend.ssa
+use backend.symbol
+use core.identity
+use core.program
+use core.types
+use mir.mir
+
+type EvidenceSource =
+  | Incoming(position: UInt64)
+  | Provided(site: CallSite, ordinal: UInt64)
+
+type ScopedEvidence(capability: identity.DefinitionId, source: EvidenceSource)
+
+type EvidenceScope(incoming: List[identity.DefinitionId], provided: List[List[ScopedEvidence]])
+
+fn EvidenceScope.empty() -> EvidenceScope {
+  EvidenceScope(incoming: [], provided: [])
+}
+
+fn EvidenceScope.find(self, capability: identity.DefinitionId) -> Option[EvidenceSource] {
+  for provided in self.provided.reversed() {
+    if provided.find(fn(scoped) { scoped.capability == capability }) is Some(scoped) {
+      return Some(scoped.source)
+    }
+  }
+  match self.incoming.index_of(capability) {
+    Some(position) => Some(EvidenceSource.Incoming(position))
+    None => None
+  }
+}
+
+fn EvidenceScope.require(
+  self,
+  capabilities: List[identity.DefinitionId],
+) -> Result[List[EvidenceSource], LoweringError] {
+  var sources: List[EvidenceSource] = []
+  for capability in capabilities {
+    mut sources.push(self.find(capability).ok_or(LoweringError.MissingEvidence(capability))?)
+  }
+  Ok(own sources)
+}
+
+type RecordPlan(
+  operand: mir.Operand,
+  table: symbol.Symbol,
+  captured: List[EvidenceSource],
+  ordinal: UInt64,
+  changes_provider: Bool,
+)
+
+type EvidenceRecord(object: ssa.Place, slot: Option[ssa.SlotId], reads: List[ssa.Place], writes: List[ssa.Place])
+
+type EntryForm =
+  | Direct(capabilities: List[identity.DefinitionId])
+  | Closure(captures: List[UInt64], capabilities: List[identity.DefinitionId])
+
+fn EntryForm.capabilities(self) -> view List[identity.DefinitionId]
+  views self
+{
+  match self {
+    Direct(capabilities) | Closure(capabilities, ..) => capabilities
+  }
+}
+
+let implementation_offset: UInt64 = 0
+let table_offset: UInt64 = 8
+let captured_offset: UInt64 = 16
+let word_bytes: UInt64 = 8
+
+fn find_method_slot(
+  definitions: program.Program.Typed,
+  capability: identity.DefinitionId,
+  method: identity.DefinitionId,
+) -> Result[UInt64, LoweringError] {
+  let interface = definitions.find_capability_interface(capability).ok_or(LoweringError.MissingEvidence(capability))?
+  interface.methods.find_index(fn(declared) { declared.method_definition == method }).ok_or(LoweringError.UnknownCallee)
+}
+
+fn is_evidence_capability(capability: identity.DefinitionId) -> Bool {
+  identity.find_builtin_capability(capability) is None
+}
+
+fn list_evidence_capabilities(uses: types.CapabilitySet) -> List[identity.DefinitionId] {
+  var capabilities: List[identity.DefinitionId] = []
+  for member in types.list_uses(uses) {
+    if member.base is Capability(definition) {
+      mut capabilities.push(definition)
+    }
+  }
+  mut capabilities.sort_unique()
+  capabilities
+}
+
+fn add_raw_slot(slots: mut List[ssa.Slot], words: UInt64) -> Result[ssa.SlotId, LoweringError] {
+  let bytes = words.checked_multiply(word_bytes).ok_or(LoweringError.MismatchedShape)?
+  let slot = ssa.SlotId(slots.length())
+  mut slots.push(ssa.Slot(bytes, alignment: word_bytes))
+  Ok(slot)
+}
+
+fn Frame.find_record(self, source: EvidenceSource) -> Result[view EvidenceRecord, LoweringError]
+  views self
+{
+  match self.records.get(source) {
+    Some(record) => Ok(record)
+    None => Err(LoweringError.UnknownCallee)
+  }
+}
+
+fn address_evidence(
+  cursor: mut Cursor,
+  values: LocalValues,
+  frame: Frame,
+  source: EvidenceSource,
+) -> Result[ssa.ValueId, LoweringError] {
+  match source {
+    Incoming(position) => values.evidence.get(position).copy().ok_or(LoweringError.UnknownCallee)
+    Provided(..) => {
+      let slot = frame.find_record(source)?.slot.ok_or(LoweringError.UnknownCallee)?
+      Ok(mut cursor.compute(ssa.Operation.SlotAddress(slot)))
+    }
+  }
+}
+
+fn pass_evidence(
+  cursor: mut Cursor,
+  values: LocalValues,
+  frame: Frame,
+  source: EvidenceSource,
+) -> Result[PassedArgument, LoweringError] {
+  let record = frame.find_record(source)?
+  Ok(
+    PassedArgument(
+      values: [address_evidence(mut cursor, values, frame, source)?],
+      reads: record.reads.copy(),
+      writes: record.writes.copy(),
+    ),
+  )
+}
+
+fn load_method(
+  cursor: mut Cursor,
+  memory: Memory,
+  evidence: ssa.ValueId,
+  object: ssa.Place,
+  slot: UInt64,
+) -> Result[ssa.ValueId, LoweringError] {
+  let table_field = mut cursor.offset_address(evidence, table_offset)
+  let table = memory.load(mut cursor, pointer, table_field, object)?
+  let index = mut cursor.word_constant(slot)
+  let entry = mut cursor.element_address(table, index, stride: word_bytes)
+  let valid_entry = mut cursor.dereferenceable(entry, word_bytes)
+  memory.load(mut cursor, pointer, valid_entry, static_place)
+}
+
+fn trace_provider(frame: Frame, operand: mir.Operand) -> Result[PlacePath, LoweringError] {
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => frame.trace(place)
+    Immediate(..) => Err(LoweringError.MismatchedOperands)
+  }
+}
+
+fn plan_record(
+  frame: mut Frame,
+  accesses: mut Accesses,
+  slots: mut List[ssa.Slot],
+  site: CallSite,
+  record: RecordPlan,
+) -> Result[Unit, LoweringError] {
+  let path = trace_provider(frame, record.operand)?
+  mut accesses.note_path(path)
+  let slot = add_raw_slot(mut slots, words: add_offset(record.captured.length(), 2)?)?
+  let object = exact_place(ssa.RegionRoot.SlotMemory(slot))
+  mut accesses.note_written(object)
+  var reads = [object.copy()]
+  var writes: List[ssa.Place] = []
+  if path.layout.size > 0 {
+    var reached = path.list_pointees()?
+    mut reached.push(path.object.copy())
+    if record.changes_provider {
+      mut writes.append(own reached)
+    } else {
+      mut reads.append(own reached)
+    }
+  }
+  for source in record.captured {
+    let captured = frame.find_record(source)?
+    mut reads.append_items(captured.reads)
+    mut writes.append_items(captured.writes)
+  }
+  mut frame.records.insert(
+    EvidenceSource.Provided(site, ordinal: record.ordinal),
+    EvidenceRecord(own object, slot: Some(slot), own reads, own writes),
+  )
+  Ok(Unit)
+}
+
+fn write_evidence_record(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  site: CallSite,
+  record: RecordPlan,
+) -> Result[Unit, LoweringError] {
+  let source = EvidenceSource.Provided(site, ordinal: record.ordinal)
+  let object = frame.find_record(source)?.object.copy()
+  let path = trace_provider(frame, record.operand)?
+  let implementation = if path.layout.size == 0 {
+    mut cursor.constant(pointer, bits: word_bytes)
+  } else {
+    address_place(mut cursor, mut memory, values, checks, path)?
+  }
+  var fields = [implementation, mut cursor.symbol_address(record.table)]
+  for captured in record.captured {
+    mut fields.push(address_evidence(mut cursor, values, frame, captured)?)
+  }
+  let address = address_evidence(mut cursor, values, frame, source)?
+  write_words(mut cursor, mut memory, address, object, fields)
+}
+
+fn write_words(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  address: ssa.ValueId,
+  object: ssa.Place,
+  words: List[ssa.ValueId],
+) -> Result[Unit, LoweringError] {
+  for index, value in words.enumerate() {
+    let position = mut cursor.word_constant(index)
+    let field = mut cursor.element_address(address, position, stride: word_bytes)
+    mut memory.store(mut cursor, field, object, value)?
+  }
+  Ok(Unit)
+}
+
+fn pass_capability_table(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  frame: Frame,
+  capabilities: List[identity.DefinitionId],
+  evidence: List[EvidenceSource],
+  slot: Option[ssa.SlotId],
+) -> Result[PassedArgument, LoweringError] {
+  if capabilities.is_empty() {
+    return Ok(PassedArgument(values: [mut cursor.constant(pointer, bits: 0)], reads: [], writes: []))
+  }
+  let table = slot.ok_or(LoweringError.UnknownCallee)?
+  let object = exact_place(ssa.RegionRoot.SlotMemory(table))
+  var reads = [object.copy()]
+  var writes: List[ssa.Place] = []
+  var words: List[ssa.ValueId] = []
+  for index, capability in capabilities.enumerate() {
+    let source = evidence.get(index).ok_or(LoweringError.MissingEvidence(capability))?
+    let passed = pass_evidence(mut cursor, values, frame, source)?
+    mut words.push(address_capability(mut cursor, capability))
+    mut words.append(own passed.values)
+    mut reads.append(own passed.reads)
+    mut writes.append(own passed.writes)
+  }
+  mut words.push(mut cursor.constant(pointer, bits: 0))
+  let address = mut cursor.compute(ssa.Operation.SlotAddress(table))
+  write_words(mut cursor, mut memory, address, object, words)?
+  Ok(PassedArgument(values: [address], own reads, own writes))
+}
+
+fn address_capability(cursor: mut Cursor, capability: identity.DefinitionId) -> ssa.ValueId {
+  mut cursor.text_address(capability.to_string())
+}

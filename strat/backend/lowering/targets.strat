@@ -1,10 +1,13 @@
 use backend.instances
 use backend.structural
+use backend.symbol
+use core
 use core.identity
 use core.program
 use core.types
 use mir.mir
 use standard_library.intrinsic
+use standard_library.well_known
 use support.language
 use type_properties
 
@@ -201,8 +204,7 @@ fn Resolution.resolve_value(
       }
       Ok(Unit)
     }
-    FunctionValue(..) => Err(LoweringError.Unhandled(Construct.FunctionValue))
-    Lambda(..) => Err(LoweringError.Unhandled(Construct.Lambda))
+    FunctionValue(..) | Lambda(..) => Err(LoweringError.UnknownCallee)
   }
 }
 
@@ -242,12 +244,13 @@ fn Resolution.resolve_callee(
   type_facts: type_properties.Facts,
   substitution: types.Substitution,
   layouts: mut instances.Layouts,
+  scope: EvidenceScope,
   callee: mir.Callee,
 ) -> Result[CallTarget, LoweringError] {
   match callee.target {
     Function(callee: definition, instantiation) => Ok(
       CallTarget.Defined(
-        mut self.plan_function_call(definitions, type_facts, substitution, mut layouts, definition, instantiation)?,
+        mut self.plan_function_call(definitions, type_facts, substitution, mut layouts, scope, definition, instantiation)?,
       ),
     )
     Operation(called) => mut self.plan_structural_call(
@@ -255,17 +258,19 @@ fn Resolution.resolve_callee(
       type_facts,
       substitution,
       mut layouts,
+      scope,
       called.operation,
       called.subject,
     )
-    CapabilityMethod(capability, ..) => if capability == panic_capability {
+    CapabilityMethod(capability, slot, ..) => if capability == panic_capability {
       Ok(CallTarget.Crash)
     } else {
-      Err(LoweringError.Unhandled(Construct.CapabilityCall))
+      mut self.plan_method_call(definitions, type_facts, mut layouts, scope, capability, slot)
     }
     Intrinsic(operation, type_arguments) =>
       mut self.resolve_intrinsic(definitions, type_facts, substitution, mut layouts, operation, type_arguments)
-    Indirect(_) => Err(LoweringError.Unhandled(Construct.IndirectCall))
+    Indirect(value) =>
+      mut self.plan_closure_call(definitions, type_facts, substitution, mut layouts, scope, value)
   }
 }
 
@@ -276,6 +281,7 @@ fn Resolution.resolve_statement(
   substitution: types.Substitution,
   layouts: mut instances.Layouts,
   locals: List[mir.LocalInfo],
+  scope: EvidenceScope,
   site: CallSite,
   statement: mir.GraphStatement,
 ) -> Result[Unit, LoweringError] {
@@ -287,26 +293,45 @@ fn Resolution.resolve_statement(
     }
     Basic(Assign(target, value, ..)) => {
       let type = mut self.resolve_place(definitions, type_facts, substitution, mut layouts, locals, target)?
-      mut self.resolve_value(definitions, type_facts, substitution, mut layouts, locals, type, value)?
+      match value {
+        FunctionValue(function, instantiation) => {
+          let code = mut self.resolve_function_value(
+            definitions,
+            type_facts,
+            substitution,
+            type,
+            function,
+            instantiation,
+          )?
+          mut self.calls.insert(site, CallTarget.FunctionCode(code))
+        }
+        Lambda(body, captures) => {
+          for capture in captures {
+            let _ = mut self.resolve_place(definitions, type_facts, substitution, mut layouts, locals, capture.place)?
+          }
+          mut self.calls.insert(site, CallTarget.FunctionCode(mut self.resolve_lambda(body)?))
+        }
+        _ => mut self.resolve_value(definitions, type_facts, substitution, mut layouts, locals, type, value)?
+      }
     }
     Basic(Call(destination, call: called)) => {
       if destination is Some(target) {
         let _ = mut self.resolve_place(definitions, type_facts, substitution, mut layouts, locals, target)?
       }
       for argument in called.arguments {
-        if argument.is_borrowed_capture {
-          return Err(LoweringError.Unhandled(Construct.IndirectCall))
-        }
         mut self.resolve_operand(definitions, type_facts, substitution, mut layouts, locals, argument.value)?
       }
-      let target = mut self.resolve_callee(definitions, type_facts, substitution, mut layouts, called.callee)?
+      if called.callee.target is Indirect(value) {
+        mut self.resolve_operand(definitions, type_facts, substitution, mut layouts, locals, value)?
+      }
+      let target = mut self.resolve_callee(definitions, type_facts, substitution, mut layouts, scope, called.callee)?
       mut self.calls.insert(site, own target)
     }
     Basic(Assert(condition, ..)) =>
       mut self.resolve_operand(definitions, type_facts, substitution, mut layouts, locals, condition)?
     Basic(Echo(_)) => return Err(LoweringError.Unhandled(Construct.Echo))
     Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_)) | ProofWrite(..) => {}
-    ProvideStart(..) | ProvideEnd => return Err(LoweringError.Unhandled(Construct.Provider))
+    ProvideStart(..) | ProvideEnd => {}
     Drop(place) => {
       let type = mut self.resolve_place(definitions, type_facts, substitution, mut layouts, locals, place)?
       let dropped = mut self.represent(definitions, type_facts, substitution, mut layouts, type)?
@@ -319,23 +344,209 @@ fn Resolution.resolve_statement(
   Ok(Unit)
 }
 
+fn list_forward_targets(terminator: mir.Terminator) -> List[UInt64] {
+  match terminator {
+    Goto(target) => [target]
+    While(header, ..) => [header.entry]
+    Branch(yes, no, ..) => [yes, no]
+    For(head) => [head.body.entry, head.after]
+    Fork(branches, join, ..) => {
+      var targets = branches.map(fn(branch) { branch.entry })
+      if join is Some(block) {
+        mut targets.push(block)
+      }
+      targets
+    }
+    BranchEnd(_) | IterationEnd(_) | Return(_) | Cancel(..) | Unreachable | Todo => []
+  }
+}
+
+fn Resolution.resolve_function_value(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  target_type: types.Type,
+  function: identity.DefinitionId,
+  instantiation: List[types.Argument],
+) -> Result[symbol.Symbol, LoweringError] {
+  let target = instantiate(definitions, type_facts, substitution, target_type)?
+  let Function(signature) = target else {
+    return Err(LoweringError.MismatchedShape)
+  }
+  mut self.dependencies.insert(function)
+  var arguments: List[instances.Argument] = []
+  for argument in instantiation {
+    match instances.instantiate_argument(definitions, type_facts, substitution, argument) {
+      Ok(instance) => mut arguments.push(own instance)
+      Err(reason) => return Err(LoweringError.UninstantiableArgument(own reason))
+    }
+  }
+  let adapter = instances.Instance.FunctionAdapter(
+    function: instances.FunctionInstance(definition: function, own arguments),
+    signature: signature.copy(),
+  )
+  let name = instances.symbol_of(adapter)
+  mut self.references.insert(own adapter)
+  Ok(name)
+}
+
+fn Resolution.resolve_lambda(mut self, index: UInt64) -> Result[symbol.Symbol, LoweringError] {
+  let enclosing = self.enclosing.copy().ok_or(LoweringError.UnknownCallee)?
+  let lambda = instances.Instance.Lambda(own enclosing, index)
+  let name = instances.symbol_of(lambda)
+  mut self.references.insert(own lambda)
+  Ok(name)
+}
+
+fn Resolution.resolve_provision(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  layouts: mut instances.Layouts,
+  locals: List[mir.LocalInfo],
+  scope: EvidenceScope,
+  site: CallSite,
+  provided: List[mir.Provided],
+  can_use_tasks: Bool,
+) -> Result[List[ScopedEvidence], LoweringError] {
+  var records: List[RecordPlan] = []
+  var added: List[ScopedEvidence] = []
+  var lockable: List[UInt64] = []
+  for provider in provided {
+    mut self.resolve_operand(definitions, type_facts, substitution, mut layouts, locals, provider.value)?
+    for binding in provider.provides {
+      let ordinal = records.length()
+      let implemented = mut self.resolve_implementation(definitions, type_facts, substitution, binding)?
+      mut records.push(
+        RecordPlan(
+          operand: provider.value.copy(),
+          table: implemented.table,
+          captured: scope.require(implemented.captured)?,
+          ordinal,
+          changes_provider: provider.receiver is Mutable(_),
+        ),
+      )
+      mut added.push(ScopedEvidence(capability: binding.capability, source: EvidenceSource.Provided(site, ordinal)))
+      if can_use_tasks && provider.requires_lock() {
+        mut lockable.push(ordinal)
+      }
+    }
+  }
+  let tasks = identity.make_well_known_id(well_known.Item.Tasks)
+  let tasks_source = match added.find(fn(scoped) { scoped.capability == tasks }) {
+    Some(scoped) => Some(scoped.source)
+    None => scope.find(tasks)
+  }
+  if tasks_source is Some(tasks_evidence) {
+    for wrapped in lockable {
+      let inner = records.get(wrapped).copy().ok_or(LoweringError.UnknownCallee)?
+      let scoped = added.get(wrapped).copy().ok_or(LoweringError.UnknownCallee)?
+      let ordinal = records.length()
+      let table = instances.Instance.LockedProviderTable(scoped.capability)
+      mut records.push(
+        RecordPlan(
+          operand: own inner.operand,
+          table: instances.symbol_of(table),
+          captured: [scoped.source, tasks_evidence],
+          ordinal,
+          changes_provider: true,
+        ),
+      )
+      mut self.references.insert(own table)
+      if wrapped < added.length() {
+        added[wrapped].source = EvidenceSource.Provided(site, ordinal)
+      }
+    }
+  }
+  mut self.provisions.insert(site, own records)
+  Ok(own added)
+}
+
+type Implemented(table: symbol.Symbol, captured: List[identity.DefinitionId])
+
+fn Resolution.resolve_implementation(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  binding: core.Provided,
+) -> Result[Implemented, LoweringError] {
+  mut self.dependencies.insert(binding.capability)
+  mut self.dependencies.insert(binding.impl)
+  let provider = definitions.find_provider_interface(binding.impl).ok_or(
+    LoweringError.MissingEvidence(binding.capability),
+  )?
+  var arguments: List[instances.Type] = []
+  for generic in provider.provider_generics {
+    let Some(Type(value)) = types.find_argument(generic.generic, binding.arguments) else {
+      return Err(LoweringError.UnknownType)
+    }
+    mut arguments.push(instantiate(definitions, type_facts, substitution, value)?)
+  }
+  let table = instances.Instance.ProviderTable(implementation: binding.impl, own arguments)
+  let name = instances.symbol_of(table)
+  mut self.references.insert(own table)
+  Ok(Implemented(table: name, captured: list_evidence_capabilities(provider.uses)))
+}
+
 fn Resolution.resolve_body(
   mut self,
   definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
   substitution: types.Substitution,
   layouts: mut instances.Layouts,
+  incoming: List[identity.DefinitionId],
   body: mir.GraphBody,
 ) -> Result[Unit, LoweringError] {
+  var scopes: Map[UInt64, EvidenceScope] = [:]
+  mut scopes.insert(mir.entry_block, EvidenceScope(incoming: incoming.copy(), provided: []))
   for info in body.locals {
     if !(info.kind is Source(storage: Proof, ..)) {
       let _ = mut self.represent(definitions, type_facts, substitution, mut layouts, info.local_type)?
     }
   }
   for block_index, block in body.blocks.enumerate() {
+    var scope = scopes.get(block_index).copy().ok_or(LoweringError.UnknownBlock(block_index))?
     for step, statement in block.statements.enumerate() {
       let site = CallSite(block: block_index, step)
-      mut self.resolve_statement(definitions, type_facts, substitution, mut layouts, body.locals, site, statement)?
+      match statement.kind {
+        ProvideStart(provided, can_use_tasks, ..) => {
+          let added = mut self.resolve_provision(
+            definitions,
+            type_facts,
+            substitution,
+            mut layouts,
+            body.locals,
+            scope,
+            site,
+            provided,
+            can_use_tasks,
+          )?
+          mut scope.provided.push(own added)
+        }
+        ProvideEnd => {
+          if mut scope.provided.try_pop() is None {
+            return Err(LoweringError.UnknownNode)
+          }
+        }
+        _ => mut self.resolve_statement(
+          definitions,
+          type_facts,
+          substitution,
+          mut layouts,
+          body.locals,
+          scope,
+          site,
+          statement,
+        )?
+      }
+    }
+    for target in list_forward_targets(block.terminator) {
+      if !scopes.contains(target) {
+        mut scopes.insert(target, scope.copy())
+      }
     }
     match block.terminator {
       Branch(condition: operand, ..) | Return(Some(operand)) =>
@@ -348,7 +559,7 @@ fn Resolution.resolve_body(
         Pull(cursor, next, ..) => {
           let _ = mut self.resolve_place(definitions, type_facts, substitution, mut layouts, body.locals, cursor)?
           let site = CallSite(block: block_index, step: block.statements.length())
-          let target = mut self.resolve_callee(definitions, type_facts, substitution, mut layouts, next)?
+          let target = mut self.resolve_callee(definitions, type_facts, substitution, mut layouts, scope, next)?
           mut self.calls.insert(site, own target)
         }
       }
