@@ -166,6 +166,21 @@ of type `Contents(region)`, so memory needs no separate analysis.
   over parameters. The caller expands it to its own regions with
   `Partition.list_overlapping`, because the two partitions can differ.
 
+## Choosing optimizations
+
+An optimization answers a cause of slow code, not a slow program.
+
+1. The cause appears in many functions of the corpus: the compiler, the standard
+   library, and the tools. A single benchmark is not evidence.
+2. The corpus has a held-out part. An optimization must help it, and no one
+   tunes against it.
+3. A profitability decision uses the cost model: the target's costs, the number
+   of live values, block frequency, and code size. A constant that a pass picks
+   for itself is a defect. The budgets of `UnrollLoops` and `InlineCalls` and the
+   free strides of `ReduceStrength` are such defects.
+4. A legality decision uses no chosen number, except a search limit that can
+   only keep code as it was.
+
 ## Proven facts in SSA
 
 `Refine` defines a new value equal to its input with a narrower range or a
