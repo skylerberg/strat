@@ -1,0 +1,203 @@
+use backend.body
+use backend.convention
+use backend.instances
+use backend.layout
+use backend.representation
+use backend.routines
+use backend.scalar
+use core.identity
+use core.types
+use mir.mir
+
+let null: body.Operand = body.Operand.Constant(type: scalar.Scalar.Pointer, bits: 0)
+
+fn lay_out_words(count: UInt64) -> Result[layout.Layout, ResolutionError] {
+  let fields = List.filled(lay_out_scalar(pointer), count)
+  match layout.lay_out_record(fields, scalar.PointerWidth.Bits64) {
+    Ok(words) => Ok(own words)
+    Err(_) => Err(ResolutionError.MismatchedType)
+  }
+}
+
+fn Output.write_words(mut self, words: List[body.Operand]) -> Result[body.Place, ResolutionError] {
+  let record = mut self.add_local(lay_out_words(words.length())?)
+  var components: List[body.Component] = []
+  for index, value in words.enumerate() {
+    let offset = index.checked_multiply(representation.word_bytes).ok_or(ResolutionError.MismatchedType)?
+    mut components.push(body.Component(offset, value: value.copy()))
+  }
+  mut self.assign(record, body.Value.Aggregate(own components))
+  Ok(own record)
+}
+
+fn assign_code(output: mut Output, target: Located, code: body.Operand, environment: body.Operand) {
+  let components = [
+    body.Component(offset: representation.code_offset, value: code.copy()),
+    body.Component(offset: representation.environment_offset, value: environment.copy()),
+  ]
+  mut output.assign(target.place, body.Value.Aggregate(own components))
+}
+
+fn assign_function(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  target: Located,
+  function: identity.DefinitionId,
+  instantiation: List[types.Argument],
+) -> Result[Unit, ResolutionError] {
+  let Function(signature) = target.type else {
+    return Err(ResolutionError.MismatchedType)
+  }
+  mut typing.note_dependency(function)
+  let arguments = accept_type(mut typing.instantiate_arguments(scope.substitution, instantiation))?
+  let adapter = instances.Instance.FunctionAdapter(
+    function: instances.FunctionInstance(definition: function, own arguments),
+    signature: signature.copy(),
+  )
+  assign_code(mut output, target, code: static_address(mut output.name(own adapter)), environment: null)
+  Ok(Unit)
+}
+
+fn assign_lambda(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  target: Located,
+  index: UInt64,
+  captures: List[mir.Capture],
+) -> Result[Unit, ResolutionError] {
+  let lambda = instances.Instance.Lambda(enclosing: scope.enclosing.copy(), index)
+  let code = static_address(mut output.name(own lambda))
+  if captures.is_empty() {
+    assign_code(mut output, target, code, environment: null)
+    return Ok(Unit)
+  }
+  var addresses: List[body.Operand] = []
+  for capture in captures {
+    mut addresses.push(body.Operand.AddressOf(locate(mut typing, scope, mut output, capture.place)?.place.copy()))
+  }
+  let environment = mut output.write_words(addresses)?
+  assign_code(mut output, target, code, environment: body.Operand.AddressOf(own environment))
+  Ok(Unit)
+}
+
+fn pass_table(
+  scope: Scope,
+  output: mut Output,
+  capabilities: List[identity.DefinitionId],
+) -> Result[body.Argument, ResolutionError] {
+  if capabilities.is_empty() {
+    return Ok(body.Argument(value: null.copy(), access: convention.Access.Read, pointees: []))
+  }
+  var words: List[body.Operand] = []
+  for capability in capabilities {
+    mut words.push(address_key(capability))
+    mut words.push(scope.find_evidence(capability)?)
+  }
+  mut words.push(null.copy())
+  let table = mut output.write_words(words)?
+  Ok(representation.pass_reached(body.Operand.AddressOf(own table)))
+}
+
+fn address_key(capability: identity.DefinitionId) -> body.Operand {
+  body.Operand.AddressOf(
+    body.Place(
+      root: body.Root.Text(representation.capability_key(capability)),
+      steps: [],
+      layout: lay_out_scalar(byte),
+    ),
+  )
+}
+
+type FunctionValue(signature: instances.FunctionType, code: body.Operand, environment: body.Operand)
+
+fn open_function(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  value: mir.Operand,
+) -> Result[FunctionValue, ResolutionError] {
+  let located = locate_operand(mut typing, scope, mut output, value)?
+  let function = located.adapt(mut typing, strip_borrows(located.type))?
+  let Function(signature) = function.type else {
+    return Err(ResolutionError.UnknownCallee)
+  }
+  let field = fn(offset: UInt64) {
+    body.Operand.Read(extend_place(function.place, [body.Step.Field(offset)], lay_out_scalar(pointer)))
+  }
+  Ok(
+    FunctionValue(
+      signature: signature.copy(),
+      code: field(representation.code_offset),
+      environment: field(representation.environment_offset),
+    ),
+  )
+}
+
+fn call_closure(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  value: mir.Operand,
+) -> Result[Callable, ResolutionError] {
+  let function = open_function(mut typing, scope, mut output, value)?
+  let Function(declared) = types.strip_view(mir.extract_operand_type(value)) else {
+    return Err(ResolutionError.UnknownCallee)
+  }
+  let described = mut typing.describe_function_type(function.signature)
+  let table = pass_table(scope, mut output, described.capabilities)?
+  Ok(
+    Callable(
+      callee: body.Callee.Indirect(function.code.copy()),
+      leading: [representation.pass_reached(function.environment)],
+      signature: own described with (reaches_external: !types.list_uses(declared.uses).is_empty()),
+      trailing: [own table],
+    ),
+  )
+}
+
+fn receive_captures(
+  typing: mut representation.Types,
+  scope: mut Scope,
+  output: mut Output,
+  environment: body.Place,
+  body_graph: mir.GraphBody,
+  captures: List[UInt64],
+) -> Result[Unit, ResolutionError] {
+  for index, local in captures.enumerate() {
+    let info = body_graph.locals.get(local).ok_or(ResolutionError.UnknownLocal(local))?
+    let type = scope.instantiate(mut typing, info.local_type)?
+    let value = accept_type(mut typing.lay_out(type))?
+    let offset = index.checked_multiply(representation.word_bytes).ok_or(ResolutionError.MismatchedType)?
+    let held = mut output.add_local(lay_out_scalar(pointer))
+    let field = extend_place(environment, [body.Step.Follow, body.Step.Field(offset)], lay_out_scalar(pointer))
+    mut output.assign(held, body.Value.Use(body.Operand.Read(own field)))
+    mut scope.locals.insert(local, Located(place: extend_place(held, [body.Step.Follow], value), own type))
+  }
+  Ok(Unit)
+}
+
+fn find_table_evidence(
+  output: mut Output,
+  table: body.Place,
+  capability: identity.DefinitionId,
+) -> Result[Evidence, ResolutionError] {
+  let read = convention.Access.Read
+  let entries = body.Argument(
+    value: body.Operand.Read(table.copy()),
+    access: read,
+    pointees: [body.Pointee.Object(path: [body.Hop.PointedElements(0)], access: read)],
+  )
+  let key = body.Argument(value: address_key(capability), access: read, pointees: [])
+  let record = mut output.add_local(lay_out_scalar(pointer))
+  let call = body.Call(
+    callee: body.Callee.Direct(routines.routine_symbol(routines.Routine.FindCapability)),
+    arguments: [own entries, own key],
+    borrowed: [extend_place(table, [body.Step.FollowElements], lay_out_words(2)?)],
+    retained: [],
+    reaches_external: true,
+  )
+  mut output.add(body.Statement.Invoke(target: Some(record.copy()), own call))
+  Ok(Evidence(capability, record: body.Operand.Read(own record)))
+}

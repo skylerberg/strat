@@ -1,0 +1,293 @@
+use backend.body
+use backend.expansion
+use backend.instances
+use backend.representation
+use backend.routines
+use backend.structural
+use core
+use core.identity
+use core.types
+use mir.mir
+use standard_library.well_known
+use support.language
+
+type Callable(
+  callee: body.Callee,
+  leading: List[body.Argument],
+  signature: representation.Signature,
+  trailing: List[body.Argument],
+)
+
+fn root_local(place: body.Place) -> Option[body.LocalId] {
+  if place.root is Local(local) { Some(local) } else { None }
+}
+
+fn list_borrowed(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  signature: representation.Signature,
+  operands: List[mir.Operand],
+  sources: List[core.ResultSource],
+) -> Result[List[body.Place], ResolutionError] {
+  var borrowed: List[body.Place] = []
+  for source in sources {
+    let position = match source {
+      Storage(position) | Contents(position) => position
+      Projection(part) => part.position
+      Environment => continue
+    }
+    let parameter = signature.parameters.get(position).ok_or(ResolutionError.MismatchedOperands)?
+    let holds_mutable_borrow = accept_type(mut typing.describe(parameter.type))?.holds_mutable_borrow
+    if !(parameter.mode is Mut) && !holds_mutable_borrow {
+      continue
+    }
+    if find_operand(operands, position)? is Use(place, ..) | Borrow(place, ..) {
+      let located = locate(mut typing, scope, mut output, place)?
+      mut borrowed.push(located.adapt(mut typing, strip_borrows(located.type))?.place.copy())
+    }
+  }
+  Ok(own borrowed)
+}
+
+fn invoke(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  callable: Callable,
+  operands: List[mir.Operand],
+  sources: List[core.ResultSource],
+  destination: Option[Located],
+) -> Result[Unit, ResolutionError] {
+  let signature = callable.signature
+  if signature.parameters.length() != operands.length() {
+    return Err(ResolutionError.MismatchedOperands)
+  }
+  var arguments = callable.leading.copy()
+  for parameter, operand in signature.parameters.zip(operands) {
+    mut arguments.push(pass_operand(mut typing, scope, mut output, operand, parameter)?)
+  }
+  mut arguments.append_items(callable.trailing)
+  let borrowed = list_borrowed(mut typing, scope, mut output, signature, operands, sources)?
+  let produced = accept_type(mut typing.lay_out(signature.result))?
+  let is_mentioned = destination is Some(target)
+    && (root_local(target.place) is None
+      || (root_local(target.place) is Some(local) && arguments.any(fn(argument) { mentions(argument.value, local) })))
+  let direct: Option[body.Place] = match destination {
+    Some(target) if !is_mentioned && target.place.layout == produced => Some(target.place.copy())
+    _ => if produced.size > 0 { Some(mut output.add_local(produced)) } else { None }
+  }
+  let call = body.Call(
+    callee: callable.callee.copy(),
+    own arguments,
+    own borrowed,
+    retained: [],
+    reaches_external: signature.reaches_external,
+  )
+  mut output.add(body.Statement.Invoke(target: direct.copy(), own call))
+  if !signature.returns() {
+    mut output.builder.end(body.Terminator.Unreachable)
+    return Ok(Unit)
+  }
+  if destination is Some(target) && direct is Some(held) && target.place != held {
+    let returned = Located(place: held.copy(), type: signature.result.copy())
+    let value = returned.read_as(mut typing, target.type)?
+    mut output.assign(target.place, body.Value.Use(own value))
+  }
+  Ok(Unit)
+}
+
+fn call_instance(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  function: own instances.FunctionInstance,
+) -> Result[Callable, ResolutionError] {
+  let signature = accept_type(mut typing.describe_function(function))?
+  var trailing: List[body.Argument] = []
+  for capability in signature.capabilities {
+    mut trailing.push(representation.pass_reached(scope.find_evidence(capability)?))
+  }
+  let callee = body.Callee.Direct(mut output.name(instances.Instance.Function(own function)))
+  Ok(Callable(own callee, leading: [], own signature, own trailing))
+}
+
+fn call_method(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  capability: identity.DefinitionId,
+  slot: UInt64,
+) -> Result[Callable, ResolutionError] {
+  let signature = accept_type(mut typing.describe_method(capability, slot))?
+  let record = scope.find_evidence(capability)?
+  let held = mut output.add_local(lay_out_scalar(pointer))
+  mut output.assign(held, body.Value.Use(record.copy()))
+  let offset = slot.checked_multiply(representation.word_bytes).ok_or(ResolutionError.MismatchedOperands)?
+  let steps = [
+    body.Step.Follow,
+    body.Step.Field(representation.table_offset),
+    body.Step.Follow,
+    body.Step.Field(offset),
+  ]
+  let code = body.Operand.Read(extend_place(held, steps, lay_out_scalar(pointer)))
+  Ok(
+    Callable(
+      callee: body.Callee.Indirect(own code),
+      leading: [representation.pass_reached(record)],
+      own signature,
+      trailing: [],
+    ),
+  )
+}
+
+fn find_scalar_kind(type: instances.Type) -> Option[Kind] {
+  match type {
+    Primitive(primitive) => classify_primitive(primitive)
+    _ => None
+  }
+}
+
+fn compare_scalars(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operation: types.Operation,
+  kind: Kind,
+  operands: List[mir.Operand],
+  target: Located,
+) -> Result[Unit, ResolutionError] {
+  let first = read_scalar(mut typing, scope, mut output, find_operand(operands, position: 0)?)?
+  let second = read_scalar(mut typing, scope, mut output, find_operand(operands, position: 1)?)?
+  if operation is Equal {
+    let is_equal = compare_in_order(mut output, OrderComparison.Equal, kind, left: first.value, right: second.value)?
+    mut output.assign(target.place, body.Value.Use(own is_equal))
+    return Ok(Unit)
+  }
+  let Sum(encoding: Tag(offset, width: Bits8), payloads) = target.place.layout.form else {
+    return Err(ResolutionError.MismatchedType)
+  }
+  if payloads.length() != 3 {
+    return Err(ResolutionError.MismatchedType)
+  }
+  let ordering = order_scalars(mut output, kind, left: first.value, right: second.value)?
+  let discriminant = extend_place(target.place, [body.Step.Field(offset)], lay_out_scalar(byte))
+  mut output.assign(discriminant, body.Value.Use(own ordering))
+  Ok(Unit)
+}
+
+fn call_structural(
+  typing: mut representation.Types,
+  output: mut Output,
+  operation: types.Operation,
+  subject: instances.Type,
+) -> Result[Callable, ResolutionError] {
+  let compared = match operation {
+    Equal => structural.Operation.Equal
+    Ordered => structural.Operation.Compare
+    Hash => structural.Operation.Hash
+    _ => return Err(ResolutionError.Unhandled(Construct.OperationCall))
+  }
+  let read = instances.Parameter(mode: language.Mode.Read, type: subject.copy())
+  let hasher = instances.Type.Declared(definition: identity.make_well_known_id(well_known.Item.Hasher), arguments: [])
+  let (second, produced) = match operation {
+    Equal => (read.copy(), instances.Type.Primitive(language.Primitive.Bool))
+    Hash => (instances.Parameter(mode: language.Mode.Read, type: hasher.copy()), own hasher)
+    _ => (
+      read.copy(),
+      instances.Type.Declared(definition: identity.make_well_known_id(well_known.Item.Ordering), arguments: []),
+    )
+  }
+  let callee = accept_type(mut typing.name_operation(compared, subject))?
+  let signature = representation.Signature(
+    parameters: [own read, own second],
+    result: own produced,
+    capabilities: [],
+    can_panic: false,
+    reaches_external: false,
+  )
+  Ok(Callable(callee: body.Callee.Direct(mut output.name(own callee)), leading: [], own signature, trailing: []))
+}
+
+fn resolve_operation_call(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operation: types.Operation,
+  subject: types.Type,
+  operands: List[mir.Operand],
+  destination: Option[Located],
+) -> Result[Unit, ResolutionError] {
+  let type = strip_borrows(scope.instantiate(mut typing, subject)?)
+  if find_scalar_kind(type) is Some(kind) && operation is Equal | Ordered {
+    let Some(target) = destination else {
+      return Ok(Unit)
+    }
+    return compare_scalars(mut typing, scope, mut output, operation, kind, operands, target)
+  }
+  let callable = match accept_type(mut typing.find_algorithm(type, operation))? {
+    Some(algorithm) => call_instance(mut typing, scope, mut output, own algorithm)?
+    None => call_structural(mut typing, mut output, operation, type)?
+  }
+  invoke(mut typing, scope, mut output, callable, operands, sources: [], destination)
+}
+
+fn crash(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  message: mir.Operand,
+) -> Result[Unit, ResolutionError] {
+  let located = locate_operand(mut typing, scope, mut output, message)?
+  let text = located.adapt(mut typing, strip_borrows(located.type))?
+  let location = output.location()?
+  expansion.report(
+    mut output.builder,
+    routines.Routine.Panic,
+    as_buffer(text.place, lay_out_scalar(byte))?,
+    location,
+    output.site(),
+  )
+  Ok(Unit)
+}
+
+fn list_call_operands(call: mir.Call) -> List[mir.Operand] {
+  mir.list_parameter_arguments(call).map(fn(argument) { argument.value.copy() })
+}
+
+fn resolve_call(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  call: mir.Call,
+  destination: Option[Located],
+) -> Result[Unit, ResolutionError] {
+  let operands = list_call_operands(call)
+  let callable = match call.callee.target {
+    Function(callee: definition, instantiation) => {
+      let arguments = accept_type(mut typing.instantiate_arguments(scope.substitution, instantiation))?
+      call_instance(mut typing, scope, mut output, instances.FunctionInstance(definition, own arguments))?
+    }
+    Operation(called) => return resolve_operation_call(
+      mut typing,
+      scope,
+      mut output,
+      called.operation,
+      called.subject,
+      operands,
+      destination,
+    )
+    CapabilityMethod(capability, slot, ..) => {
+      if identity.find_builtin_capability(capability) is Some(Panic) {
+        return crash(mut typing, scope, mut output, find_operand(operands, position: 0)?)
+      }
+      call_method(mut typing, scope, mut output, capability, slot)?
+    }
+    Intrinsic(operation: Runtime(Crash), ..) =>
+      return crash(mut typing, scope, mut output, find_operand(operands, position: 0)?)
+    Intrinsic(operation, type_arguments) =>
+      return resolve_intrinsic(mut typing, scope, mut output, operation, type_arguments, operands, destination)
+    Indirect(value) => call_closure(mut typing, scope, mut output, value)?
+  }
+  invoke(mut typing, scope, mut output, callable, operands, call.result_sources, destination)
+}
