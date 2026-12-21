@@ -12,36 +12,22 @@ use standard_library.intrinsic
 use standard_library.libc
 use support.language
 
-type StorageAccess = ReadsElements | WritesElements
-
-type InitialOutput = Zero | Current
-
 type ForeignSource =
   | Value(position: UInt64)
-  | Buffer(position: UInt64, access: StorageAccess)
+  | Buffer(position: UInt64, access: foreign.BufferAccess)
   | Room(position: UInt64, stride: UInt64)
   | Length(position: UInt64)
-  | Outputs(first: UInt64, count: UInt64, scalar: scalar.Scalar, initial: InitialOutput)
+  | Outputs(first: UInt64, count: UInt64, scalar: scalar.Scalar, initial: foreign.InitialOutput)
   | OffsetWithin(position: UInt64, buffer: UInt64)
   | Bits(bits: UInt64)
   | Text(text: String)
   | InstanceAddress(symbol: symbol.Symbol)
 
-type ForeignOutput =
-  | Returned
-  | Dereferenced(scalar: scalar.Scalar)
-  | ViewedText(is_present: UInt64, strlen: foreign.Function)
-  | CopiedText(strlen: foreign.Function)
-  | CopiedBytes(length: foreign.Function)
-  | Ends
-
-type Interruption(errno: foreign.Function, code: UInt64)
-
 type ForeignCall(
   function: foreign.Function,
   sources: List[ForeignSource],
-  output: ForeignOutput,
-  interruption: Option[Interruption],
+  output: foreign.CallOutput,
+  interruption: Option[foreign.Interruption],
   is_blocking: Bool,
   storage: layout.Layout,
 )
@@ -52,76 +38,14 @@ fn lay_out_word_sized(type: scalar.Scalar) -> layout.Layout {
   layout.lay_out_scalar(type, scalar.PointerWidth.Bits64)
 }
 
-fn convert_scalar(type: libc.Scalar) -> scalar.Scalar {
-  match type {
-    UInt8 => scalar.Scalar.Integer(scalar.Width.Bits8)
-    Int32 | UInt32 => scalar.Scalar.Integer(scalar.Width.Bits32)
-    Int64 | UInt64 => scalar.Scalar.Integer(scalar.Width.Bits64)
-    Float32 => scalar.Scalar.Float32
-    Float64 => scalar.Scalar.Float64
-  }
-}
-
-fn plan_libc_call(
-  function: foreign.Function,
-  signature: libc.Signature,
-  is_blocking: Bool,
-  system: libc.System,
-  storage: layout.Layout,
-) -> Result[ForeignCall, LoweringError] {
-  var sources: List[ForeignSource] = []
-  var position: UInt64 = 0
-  for parameter in signature.parameters {
-    let source = match parameter.passes {
-      Value(_) => ForeignSource.Value(position)
-      Elements(..) => ForeignSource.Buffer(position, access: StorageAccess.ReadsElements)
-      ElementsToChange(..) => ForeignSource.Buffer(position, access: StorageAccess.WritesElements)
-      Room(scalar: written, ..) =>
-        ForeignSource.Room(position, stride: convert_scalar(written).bytes(scalar.PointerWidth.Bits64))
-      Written(scalar, names) => ForeignSource.Outputs(
-        first: position,
-        count: names.length(),
-        scalar: convert_scalar(scalar),
-        initial: InitialOutput.Current,
-      )
-      Always(value) => ForeignSource.Bits(value.to_unsigned_bits())
-      Fixed(number) => ForeignSource.Bits(libc.evaluate_number(system, number).to_unsigned_bits())
-    }
-    position = position.wrapping_add(match parameter.passes {
-      Value(_) | Elements(..) | ElementsToChange(..) | Room(..) => 1
-      Written(names, ..) => names.length()
-      Always(_) | Fixed(_) => 0
-    })
-    mut sources.push(own source)
-  }
-  let output = match signature.result {
-    Returns(_) | Count(..) => ForeignOutput.Returned
-    PointsAt(scalar) => ForeignOutput.Dereferenced(convert_scalar(scalar))
-    Text => ForeignOutput.ViewedText(is_present: position, strlen: find_import("strlen", system)?)
-    Never => ForeignOutput.Ends
-  }
-  Ok(
-    ForeignCall(
-      function: function.copy(),
-      own sources,
-      own output,
-      interruption: None,
-      is_blocking,
-      storage: storage.copy(),
-    ),
-  )
-}
-
-fn plan_argument(binding: libc.Binding, argument: foreign.Argument) -> Result[ForeignSource, LoweringError] {
+fn plan_argument(binding: Option[libc.Binding], argument: foreign.Argument) -> Result[ForeignSource, LoweringError] {
   match argument {
     Parameter(position) => Ok(ForeignSource.Value(position))
-    BufferAddress(position) => Ok(ForeignSource.Buffer(position, access: StorageAccess.ReadsElements))
+    BufferAddress(position, access) => Ok(ForeignSource.Buffer(position, access))
+    BufferEnd(position, stride) => Ok(ForeignSource.Room(position, stride))
     BufferLength(position) => Ok(ForeignSource.Length(position))
-    WrittenAddress(position) =>
-      Ok(ForeignSource.Outputs(first: position, count: 1, scalar: word, initial: InitialOutput.Current))
-    OutputPointer(position) =>
-      Ok(ForeignSource.Outputs(first: position, count: 1, scalar: word, initial: InitialOutput.Zero))
-    OutputOffset(position, buffer) => Ok(ForeignSource.OffsetWithin(position, buffer))
+    Outputs(first, count, scalar, initial) => Ok(ForeignSource.Outputs(first, count, scalar, initial))
+    OffsetWithin(position, buffer) => Ok(ForeignSource.OffsetWithin(position, buffer))
     Constant(value) => Ok(ForeignSource.Bits(value.to_unsigned_bits()))
     Text(text) => Ok(ForeignSource.Text(text.copy()))
     CallbackAddress(callback) => Ok(
@@ -129,47 +53,30 @@ fn plan_argument(binding: libc.Binding, argument: foreign.Argument) -> Result[Fo
         instances.symbol_of(instances.Instance.Callback(identify_callback(callback.module_name, callback.name))),
       ),
     )
-    TableAddress(_) => Ok(ForeignSource.InstanceAddress(instances.symbol_of(instances.Instance.MethodTable(binding))))
+    TableAddress(_) => match binding {
+      Some(passed) =>
+        Ok(ForeignSource.InstanceAddress(instances.symbol_of(instances.Instance.MethodTable(passed))))
+      None => Err(LoweringError.UnknownCallee)
+    }
   }
-}
-
-fn plan_interruption(
-  adjustment: foreign.Adjustment,
-  system: libc.System,
-) -> Result[Option[Interruption], LoweringError] {
-  if adjustment is Unchanged {
-    return Ok(None)
-  }
-  let Imported(errno) = foreign.describe_function(libc.Function.Errno, system) else {
-    return Err(LoweringError.UnknownCallee)
-  }
-  let code = libc.evaluate_number(system, libc.Number.Eintr).to_unsigned_bits()
-  Ok(Some(Interruption(errno: errno.copy(), code)))
 }
 
 fn plan_described_call(
-  binding: libc.Binding,
-  function: foreign.Function,
-  arguments: List[foreign.Argument],
-  output: foreign.CallOutput,
-  system: libc.System,
+  binding: Option[libc.Binding],
+  described: foreign.Operation.Call,
   storage: layout.Layout,
 ) -> Result[ForeignCall, LoweringError] {
   var sources: List[ForeignSource] = []
-  for argument in arguments {
+  for argument in described.arguments {
     mut sources.push(plan_argument(binding, argument)?)
   }
   Ok(
     ForeignCall(
-      function: function.copy(),
+      function: described.function.copy(),
       own sources,
-      output: match output {
-        Unmeasured => ForeignOutput.Returned
-        ThroughZero => ForeignOutput.CopiedText(find_import("strlen", system)?)
-        Measured(length) => ForeignOutput.CopiedBytes(length.copy())
-      },
-      interruption: plan_interruption(function.adjustment, system)?,
-      is_blocking: binding.is_blocking(),
+      output: described.output.copy(),
+      interruption: described.interruption.copy(),
+      is_blocking: described.is_blocking,
       storage: storage.copy(),
     ),
   )
@@ -500,7 +407,7 @@ fn call_until_uninterrupted(
   memory: mut Memory,
   function: foreign.Function,
   prepared: PreparedCall,
-  interruption: Interruption,
+  interruption: foreign.Interruption,
   origin: ssa.Origin,
 ) -> Result[ssa.ValueId, LoweringError] {
   let Some(Integer(width)) = function.result else {
@@ -750,7 +657,7 @@ fn lower_foreign_call(
   if call.is_blocking {
     notify_scheduler(mut cursor, mut memory, runtime.Routine.LeaveBlocking, origin)?
   }
-  if call.output is Ends {
+  if !call.function.returns {
     mut cursor.finish(ssa.Terminator.Unreachable(contents: memory.list_escaping()?))
     return Ok(Continuation.Ends)
   }
@@ -778,7 +685,6 @@ fn lower_foreign_call(
       let measured = measure_bytes(mut cursor, mut memory, length, prepared.arguments, value, origin)?
       copy_measured(mut cursor, mut memory, values, checks, measured, target, origin)?
     }
-    Ends => {}
   }
   Ok(Continuation.Continues)
 }
