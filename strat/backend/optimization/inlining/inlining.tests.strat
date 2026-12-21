@@ -10,32 +10,6 @@ let word: scalar.Scalar = meaning.word
 let pointer: scalar.Scalar = scalar.Scalar.Pointer
 let callee_symbol: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 2)
 
-fn ranges_are_apart(offset: UInt64, length: UInt64, second_offset: UInt64, second_length: UInt64) -> Bool {
-  if offset <= second_offset { second_offset - offset >= length } else { offset - second_offset >= second_length }
-}
-
-fn are_apart(first: ssa.Place, second: ssa.Place) -> Bool {
-  if first.root != second.root {
-    return true
-  }
-  for index, step in first.path.enumerate() {
-    let Some(other) = second.path.get(index) else {
-      return second.extent is Exact && first.path[index..].contains(ssa.PathStep.Pointee)
-    }
-    match step, other {
-      Bytes(offset, length), Bytes(offset: second_offset, length: second_length) => {
-        if ranges_are_apart(offset, length, second_offset, second_length) {
-          return true
-        }
-      }
-      _, _ => {}
-    }
-  }
-  second.path.length() > first.path.length()
-    && first.extent is Exact
-    && second.path[first.path.length()..].contains(ssa.PathStep.Pointee)
-}
-
 fn at(parameter: UInt64, path: List[ssa.PathStep]) -> ssa.Place {
   ssa.Place(root: ssa.RegionRoot.ParameterMemory(parameter), path: path.copy(), extent: ssa.Extent.Exact)
 }
@@ -168,6 +142,30 @@ fn call(
   )
 }
 
+fn call_foreign(
+  builder: mut ssa.Builder,
+  block: ssa.BlockId,
+  arguments: List[ssa.ValueId],
+  memory: own ssa.MemoryEffects,
+)
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  append_step(
+    mut builder,
+    block,
+    ssa.Step.Call(
+      callee: ssa.Callee.Foreign(
+        symbol: symbol.Import(library: None, name: "touch", version: None),
+        variadic_from: None,
+      ),
+      arguments: arguments.copy(),
+      results: [],
+      effects: own memory,
+    ),
+  )
+}
+
 fn give_back(values: List[ssa.ValueId], contents: List[ssa.ValueId]) -> ssa.Terminator {
   ssa.Terminator.Return(values: values.copy(), contents: contents.copy())
 }
@@ -205,11 +203,20 @@ fn as_callee(draft: ssa.Draft) -> ssa.Function
   )
 }
 
+fn inline_body(caller: ssa.Function, body: own relations.InlineBody) -> ssa.Draft
+  uses Panic
+{
+  let callee = body.draft.symbol
+  accept(inline_calls(caller, [callee: own body])).draft().copy()
+}
+
 fn inline_into(caller: ssa.Function, callee: ssa.Function) -> ssa.Draft
   uses Panic
 {
-  let body = relations.InlineBody(draft: callee.draft().copy(), step_count: 1)
-  accept(inline_disjoint(caller, [callee.symbol(): own body], step_limit: 10, are_apart)).draft().copy()
+  let Some(body) = relations.select_inline_body(callee) else {
+    Panic.crash("the callee has no inline body")
+  }
+  inline_body(caller, body.copy())
 }
 
 fn count_calls(draft: ssa.Draft) -> UInt64 {
@@ -272,7 +279,8 @@ test "each call becomes the blocks of its callee" uses Panic, RunForever {
 
 test "a recursive call remains a call" uses Panic {
   let recursive = divide_twice(callee_symbol)
-  assert count_calls(inline_into(recursive, recursive)) == 2
+  let body = relations.InlineBody(draft: recursive.draft().copy(), step_count: 2)
+  assert count_calls(inline_body(recursive, own body)) == 2
 }
 
 test "calls are inlined in program order until their steps reach the limit" uses Panic {
@@ -545,34 +553,41 @@ test "memory that a lock of the callee guards gets a region of its own" uses Pan
   assert run_with(inlined, callee, mut memory, [address]) == [6]
 }
 
-test "a callee that never returns ends the block of its call" uses Panic {
-  let external = ssa.Place(root: ssa.RegionRoot.External, path: [], extent: ssa.Extent.Exact)
-  var body = declare(callee_symbol, [], results: [], writing([]))
-  let only = mut body.add_block()
-  mut body.finish_block(only, ssa.Terminator.Unreachable([]))
-  var builder = declare(examples.entry_symbol, [], results: [], writing([external.copy()]))
-  let region = add_region(mut builder, own external)
+fn return_zero_or_fail() -> ssa.Function
+  uses Panic
+{
+  var builder = declare(callee_symbol, [word], results: [], writing([]))
   let entry = mut builder.add_block()
-  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
-  let printed = next_contents(mut builder, region)
-  append_step(
-    mut builder,
+  let returning = mut builder.add_block()
+  let failing = mut builder.add_block()
+  let argument = add_scalar(mut builder, entry, word)
+  mut builder.finish_block(
     entry,
-    ssa.Step.Call(
-      callee: ssa.Callee.Foreign(
-        symbol: symbol.Import(library: None, name: "print", version: None),
-        variadic_from: None,
-      ),
-      arguments: [],
-      results: [],
-      effects: effects([ssa.Write(input: initial, output: printed)]),
+    ssa.Terminator.Switch(
+      value: argument,
+      cases: [ssa.SwitchCase(value: 0, edge: ssa.Edge(target: returning, arguments: []))],
+      otherwise: ssa.Edge(target: failing, arguments: []),
     ),
   )
-  call(mut builder, entry, [], [], effects([]))
+  mut builder.finish_block(returning, give_back([], []))
+  mut builder.finish_block(failing, ssa.Terminator.Unreachable([]))
+  finish(own builder)
+}
+
+test "an unreachable end of the callee keeps the output that the caller wrote before the call" uses Panic {
+  let external = ssa.Place(root: ssa.RegionRoot.External, path: [], extent: ssa.Extent.Exact)
+  var builder = declare(examples.entry_symbol, [word], results: [], writing([external.copy()]))
+  let region = add_region(mut builder, own external)
+  let entry = mut builder.add_block()
+  let argument = add_scalar(mut builder, entry, word)
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let printed = next_contents(mut builder, region)
+  call_foreign(mut builder, entry, [], effects([ssa.Write(input: initial, output: printed)]))
+  call(mut builder, entry, [argument], [], effects([]))
   mut builder.finish_block(entry, give_back([], [printed]))
-  let inlined = inline_into(finish(own builder), finish(own body))
-  assert inlined.blocks.length() == 1 && inlined.blocks[0].steps.length() == 1
-  assert inlined.blocks[0].terminator is Unreachable(contents) && contents.length() == 1
+  let inlined = inline_into(finish(own builder), return_zero_or_fail())
+  let ends = inlined.blocks.filter(fn(block) { block.terminator is Unreachable(contents) && contents.length() == 1 })
+  assert count_calls(inlined) == 1 && ends.length() == 1
 }
 
 fn site(index: UInt64) -> ssa.Origin {
@@ -630,4 +645,270 @@ test "a step inlined twice keeps its own site and then each call site, innermost
   let outer = call_load_at(symbol.Symbol.Item(high: 0, low: 3), site(3))
   let inlined = inline_into(outer, as_callee(middle))
   assert inlined.blocks[0].steps[0].origins == [site(1), site(2), site(3)]
+}
+
+fn overwrite_and_read() -> ssa.Function
+  uses Panic
+{
+  let target = at(0, [bytes(0, length: 8)])
+  let source = at(1, [bytes(0, length: 8)])
+  var builder = declare(
+    callee_symbol,
+    [pointer, pointer],
+    results: [word],
+    ssa.Footprint(reads: [source.copy()], writes: [target.copy()], consumes: [], creates: []),
+  )
+  let target_memory = add_region(mut builder, own target)
+  let source_memory = add_region(mut builder, own source)
+  let entry = mut builder.add_block()
+  let target_address = add_scalar(mut builder, entry, pointer)
+  let source_address = add_scalar(mut builder, entry, pointer)
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let read = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let seven = constant(mut builder, bits: 7)
+  let written = store(mut builder, entry, target_memory, target_address, seven, initial)
+  let loaded = load(mut builder, entry, source_address, read)
+  mut builder.finish_block(entry, give_back([loaded], [written]))
+  finish(own builder)
+}
+
+fn call_after_store(stored_offset: Option[Int64]) -> ssa.Function
+  uses Panic
+{
+  let header = at(0, [bytes(0, length: 16)])
+  let item = at(0, [bytes(0, length: 8), ssa.PathStep.Pointee, bytes(0, length: 8)])
+  var builder = declare(
+    examples.entry_symbol,
+    [pointer, pointer],
+    results: [word],
+    writing([header.copy(), item.copy()]),
+  )
+  let header_memory = add_region(mut builder, own header)
+  let item_memory = add_region(mut builder, own item)
+  let entry = mut builder.add_block()
+  let owner = add_scalar(mut builder, entry, pointer)
+  let other = add_scalar(mut builder, entry, pointer)
+  var header_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(header_memory))
+  let item_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(item_memory))
+  let loaded = mut builder.output(ssa.ValueType.Scalar(pointer))
+  append_step(mut builder, entry, ssa.Step.Load(output: loaded, address: owner, contents: header_contents))
+  if stored_offset is Some(offset) {
+    let address = field(mut builder, owner, offset)
+    header_contents = store(mut builder, entry, header_memory, address, other, header_contents)
+  }
+  let item_written = next_contents(mut builder, item_memory)
+  let result = mut builder.output(ssa.ValueType.Scalar(word))
+  let memory = ssa.MemoryEffects(
+    reads: [header_contents],
+    writes: [ssa.Write(input: item_contents, output: item_written)],
+    consumes: [],
+    creates: [],
+  )
+  call(mut builder, entry, [loaded, owner], [result], own memory)
+  mut builder.finish_block(entry, give_back([result], [header_contents, item_written]))
+  finish(own builder)
+}
+
+test "a call remains when a store replaces the field that its pointer was loaded from" uses Panic {
+  assert count_calls(inline_into(call_after_store(None), overwrite_and_read())) == 0
+  assert count_calls(inline_into(call_after_store(Some(0)), overwrite_and_read())) == 1
+}
+
+test "a store to another field leaves a loaded pointer valid" uses Panic {
+  assert count_calls(inline_into(call_after_store(Some(8)), overwrite_and_read())) == 0
+}
+
+fn update_atomically() -> ssa.Function
+  uses Panic
+{
+  let cell = at(0, [bytes(0, length: 8)])
+  var builder = declare(callee_symbol, [pointer, word], results: [word], writing([cell.copy()]))
+  let memory = add_region(mut builder, own cell)
+  let entry = mut builder.add_block()
+  let address = add_scalar(mut builder, entry, pointer)
+  let item = add_scalar(mut builder, entry, word)
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory))
+  let loaded_contents = next_contents(mut builder, memory)
+  let loaded = mut builder.output(ssa.ValueType.Scalar(word))
+  append_step(
+    mut builder,
+    entry,
+    ssa.Step.AtomicLoad(output: loaded, address, contents: ssa.Write(input: initial, output: loaded_contents)),
+  )
+  let added_contents = next_contents(mut builder, memory)
+  let previous = mut builder.output(ssa.ValueType.Scalar(word))
+  append_step(
+    mut builder,
+    entry,
+    ssa.Step.AtomicUpdate(
+      output: previous,
+      operator: ssa.AtomicOperator.Add,
+      address,
+      value: item,
+      contents: ssa.Write(input: loaded_contents, output: added_contents),
+    ),
+  )
+  let sum = add(mut builder, loaded, right: item)
+  let exchanged_contents = next_contents(mut builder, memory)
+  let observed = mut builder.output(ssa.ValueType.Scalar(word))
+  append_step(
+    mut builder,
+    entry,
+    ssa.Step.AtomicCompareExchange(
+      output: observed,
+      address,
+      expected: sum,
+      desired: previous,
+      contents: ssa.Write(input: added_contents, output: exchanged_contents),
+    ),
+  )
+  mut builder.finish_block(entry, give_back([observed], [exchanged_contents]))
+  finish(own builder)
+}
+
+fn run_on_pair(caller: ssa.Draft, callee: ssa.Function, first: UInt64, second: UInt64) -> List[UInt64]
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let address = mut memory.allocate(16)
+  mut memory.write(address, word: first)
+  mut memory.write(address + 8, word: second)
+  var observed = run_with(caller, callee, mut memory, [address, 5])
+  mut observed.push(memory.read(address).expect("the first word is written"))
+  mut observed.push(memory.read(address + 8).expect("the second word is written"))
+  observed
+}
+
+test "atomic steps of the callee keep their order and their values" uses Panic, RunForever {
+  let callee = update_atomically()
+  let inlined = inline_into(call_store_pair([at(0, [bytes(0, length: 8)])]), callee)
+  assert count_calls(inlined) == 0 && inlined.blocks[0].steps.length() == 3
+  assert run_on_pair(inlined, callee, first: 30, second: 0) == [35, 30, 0]
+}
+
+fn copy_within_pair() -> ssa.Function
+  uses Panic
+{
+  let first = at(0, [bytes(0, length: 8)])
+  let second = at(0, [bytes(8, length: 8)])
+  var builder = declare(
+    callee_symbol,
+    [pointer, word],
+    results: [word],
+    ssa.Footprint(reads: [second.copy()], writes: [first.copy()], consumes: [], creates: []),
+  )
+  let target_memory = add_region(mut builder, own first)
+  let source_memory = add_region(mut builder, own second)
+  let entry = mut builder.add_block()
+  let target = add_scalar(mut builder, entry, pointer)
+  let item = add_scalar(mut builder, entry, word)
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let read = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let source = field(mut builder, target, offset: 8)
+  let eight = constant(mut builder, bits: 8)
+  let copied = next_contents(mut builder, target_memory)
+  let step = ssa.Step.Copy(
+    target,
+    source,
+    bytes: eight,
+    contents: ssa.Write(input: initial, output: copied),
+    source_contents: read,
+  )
+  append_step(mut builder, entry, own step)
+  mut builder.finish_block(entry, give_back([item], [copied]))
+  finish(own builder)
+}
+
+test "a copy between callee regions that share a caller region has one chain" uses Panic, RunForever {
+  let callee = copy_within_pair()
+  let inlined = inline_into(call_store_pair([at(0, [bytes(0, length: 16)])]), callee)
+  assert inlined.blocks[0].steps[0].step is Copy(contents, source_contents, ..) && contents.input == source_contents
+  assert run_on_pair(inlined, callee, first: 1, second: 2) == [5, 2, 2]
+}
+
+fn touch_both_regions() -> ssa.Function
+  uses Panic
+{
+  let first = at(0, [bytes(0, length: 8)])
+  let second = at(0, [bytes(8, length: 8)])
+  var builder = declare(callee_symbol, [pointer, word], results: [word], writing([first.copy(), second.copy()]))
+  let first_memory = add_region(mut builder, own first)
+  let second_memory = add_region(mut builder, own second)
+  let entry = mut builder.add_block()
+  let address = add_scalar(mut builder, entry, pointer)
+  let item = add_scalar(mut builder, entry, word)
+  let first_initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(first_memory))
+  let second_initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(second_memory))
+  let first_written = next_contents(mut builder, first_memory)
+  let second_written = next_contents(mut builder, second_memory)
+  let writes = [
+    ssa.Write(input: first_initial, output: first_written),
+    ssa.Write(input: second_initial, output: second_written),
+  ]
+  call_foreign(mut builder, entry, [address], effects(writes))
+  let released = ssa.MemoryEffects(reads: [first_written], writes: [], consumes: [second_written], creates: [])
+  call_foreign(mut builder, entry, [address], own released)
+  let returned = next_contents(mut builder, second_memory)
+  let restored = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [returned])
+  call_foreign(mut builder, entry, [address], own restored)
+  mut builder.finish_block(entry, give_back([item], [first_written, returned]))
+  finish(own builder)
+}
+
+test "each call of the callee that touches a shared region writes it once" uses Panic {
+  let inlined = inline_into(call_store_pair([at(0, [bytes(0, length: 16)])]), touch_both_regions())
+  var latest = inlined.blocks[0].parameters[2]
+  for located in inlined.blocks[0].steps {
+    let Call(effects: touched, ..) = located.step else {
+      Panic.crash("the callee only calls")
+    }
+    assert touched.writes.length() == 1
+    assert touched.writes[0].input == latest
+    assert touched.reads.is_empty() && touched.consumes.is_empty() && touched.creates.is_empty()
+    latest = touched.writes[0].output
+  }
+  assert count_calls(inlined) == 3 && inlined.blocks[0].terminator == give_back([ssa.ValueId(1)], [latest])
+}
+
+fn allocate_word() -> ssa.Function
+  uses Panic
+{
+  let returned = ssa.Place(root: ssa.RegionRoot.ResultMemory(0), path: [], extent: ssa.Extent.Exact)
+  let allocated = ssa.Place(root: ssa.RegionRoot.Allocated(0), path: [], extent: ssa.Extent.Exact)
+  var builder = declare(
+    callee_symbol,
+    [word],
+    results: [pointer],
+    ssa.Footprint(reads: [], writes: [], consumes: [], creates: [returned.copy()]),
+  )
+  let fresh_memory = add_region(mut builder, own allocated)
+  let result_memory = add_region(mut builder, own returned)
+  let entry = mut builder.add_block()
+  let item = add_scalar(mut builder, entry, word)
+  let eight = constant(mut builder, bits: 8)
+  let address = mut builder.output(ssa.ValueType.Scalar(pointer))
+  let fresh = next_contents(mut builder, fresh_memory)
+  append_step(mut builder, entry, ssa.Step.Allocate(address, bytes: eight, alignment: 8, contents: fresh))
+  let filled = store(mut builder, entry, fresh_memory, address, item, fresh)
+  let adopted = next_contents(mut builder, result_memory)
+  append_step(mut builder, entry, ssa.Step.Adopt(output: adopted, contents: filled))
+  mut builder.finish_block(entry, give_back([address], [adopted]))
+  finish(own builder)
+}
+
+test "memory that the callee returns becomes the region that the call creates" uses Panic, RunForever {
+  var builder = declare(examples.entry_symbol, [word], results: [word], writing([]))
+  let memory = add_region(mut builder, ssa.Place(root: ssa.RegionRoot.Allocated(0), path: [], extent: ssa.Extent.Exact))
+  let entry = mut builder.add_block()
+  let item = add_scalar(mut builder, entry, word)
+  let address = mut builder.output(ssa.ValueType.Scalar(pointer))
+  let created = next_contents(mut builder, memory)
+  let effect = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [created])
+  call(mut builder, entry, [item], [address], own effect)
+  let loaded = load(mut builder, entry, address, created)
+  append_step(mut builder, entry, ssa.Step.Free(address, contents: [created]))
+  mut builder.finish_block(entry, give_back([loaded], []))
+  let callee = allocate_word()
+  let inlined = inline_into(finish(own builder), callee)
+  assert count_calls(inlined) == 0 && evaluate(inlined, callee, [8]) == [8]
 }
