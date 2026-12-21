@@ -1,0 +1,330 @@
+use backend.scalar
+use standard.environment
+use standard.files
+use standard.processes
+use standard_library.libc
+use support.format
+
+let headers: String = """
+  #undef _FORTIFY_SOURCE
+  #define _GNU_SOURCE
+  #include <dirent.h>
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <limits.h>
+  #include <netdb.h>
+  #include <netinet/in.h>
+  #include <poll.h>
+  #include <pthread.h>
+  #include <sched.h>
+  #include <signal.h>
+  #include <spawn.h>
+  #include <sqlite3.h>
+  #include <stddef.h>
+  #include <stdint.h>
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <sys/ioctl.h>
+  #include <sys/mman.h>
+  #include <sys/random.h>
+  #include <sys/resource.h>
+  #include <sys/socket.h>
+  #include <sys/stat.h>
+  #include <sys/time.h>
+  #include <sys/un.h>
+  #include <sys/wait.h>
+  #include <termios.h>
+  #include <time.h>
+  #include <unistd.h>
+  #ifdef __linux__
+  #include <sys/epoll.h>
+  #include <sys/timerfd.h>
+  #else
+  #include <libproc.h>
+  #include <sys/attr.h>
+  #include <sys/event.h>
+  #endif
+  """
+
+let runtime_structures: String = """
+  struct strat_storage { void *buffer; uint64_t length, capacity; };
+  struct strat_rows_cursor { sqlite3_vtab_cursor base; struct strat_storage scan; sqlite3_int64 ordinal; };
+  struct strat_hooks { void *finish_task, *start_pool, *blocking_begin, *blocking_end, *monitor, *poller; };
+  struct strat_task {
+    void *context, *stack, *group, *code, *environment;
+    uint64_t item;
+    void *next, *cancellable, *sibling;
+    pthread_t thread;
+    uint64_t blocking, timer_position, state;
+    int finished;
+    void *coroutine;
+  };
+  struct strat_group {
+    uint64_t cancelled;
+    pthread_mutex_t lock;
+    uint64_t ended;
+    void *parent, *tasks, *children, *next, *joiner, *interrupted;
+  };
+  struct strat_caller { uint64_t since; void *next; };
+  struct strat_wait_slot { pthread_mutex_t lock; uint64_t wakes; struct strat_storage parked; };
+  """
+
+let initializer_check: String = """
+  static int starts_with(const void *bytes, size_t size, uint64_t first_word) {
+    uint64_t words[16] = {0};
+    uint64_t expected[16] = {first_word};
+    memcpy(words, bytes, size);
+    return size <= sizeof words && memcmp(words, expected, sizeof words) == 0;
+  }
+
+  int main(void) {
+    static const pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    static const pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
+    static const pthread_once_t once = PTHREAD_ONCE_INIT;
+    return !(starts_with(&mutex, sizeof mutex, PTHREAD_MUTEX_INITIALIZER_FIRST_WORD)
+          && starts_with(&condition, sizeof condition, PTHREAD_COND_INITIALIZER_FIRST_WORD)
+          && starts_with(&once, sizeof once, PTHREAD_ONCE_INIT_FIRST_WORD));
+  }
+  """
+
+let shape_templates: String = """
+  template <class Type> struct code { static constexpr int value = sizeof(Type); };
+  template <class Type> struct code<Type *> { static constexpr int value = 100; };
+  template <> struct code<double> { static constexpr int value = 108; };
+  template <> struct code<void> { static constexpr int value = 0; };
+  template <int... Codes> struct codes {};
+  template <class First, class Second> struct same { static constexpr bool value = false; };
+  template <class Type> struct same<Type, Type> { static constexpr bool value = true; };
+  template <int Output, int... Inputs, class Result, class... Parameters>
+  constexpr bool is_fixed(Result (*)(Parameters...)) {
+    return same<codes<Output, Inputs...>, codes<code<Result>::value, code<Parameters>::value...>>::value;
+  }
+  template <int Output, int... Inputs, class Result, class... Parameters>
+  constexpr bool is_variadic(Result (*)(Parameters..., ...)) {
+    return same<codes<Output, Inputs...>, codes<code<Result>::value, code<Parameters>::value...>>::value;
+  }
+  """
+
+fn show_record_type(name: String) -> String {
+  let is_type_definition = name.ends_with("_t")
+    || ["sqlite3_vtab", "sqlite3_vtab_cursor", "sqlite3_module", "sqlite3_index_info"].contains(name)
+  if is_type_definition { name.copy() } else { "struct ${name}" }
+}
+
+fn is_aggregate(record: String, field: String) -> Bool {
+  ["c_cc", "sa_mask", "sun_path", "sin6_addr", "d_name", "lock"].contains(field) && record != "strat_task"
+}
+
+fn render_records(system: libc.System) -> String {
+  var text = ""
+  for record in list_records(system) {
+    let shown = show_record_type(record.name)
+    let comparison = if record.name == "sqlite3_module" { ">=" } else { "==" }
+    mut text.push("_Static_assert(sizeof(${shown}) ${comparison} ${record.layout.size}, \"size of ${record.name}\");\n")
+    mut text.push(
+      "_Static_assert(_Alignof(${shown}) == ${record.layout.alignment}, \"alignment of ${record.name}\");\n",
+    )
+    for field in record.layout.fields {
+      let bytes = field.scalar.bytes(scalar.PointerWidth.Bits64)
+      let place = "${record.name}.${field.name}"
+      mut text.push("_Static_assert(offsetof(${shown}, ${field.name}) == ${field.offset}, \"offset of ${place}\");\n")
+      if !is_aggregate(record.name, field: field.name) {
+        mut text.push("_Static_assert(sizeof(((${shown} *)0)->${field.name}) == ${bytes}, \"size of ${place}\");\n")
+      }
+    }
+  }
+  text
+}
+
+fn render_constants(system: libc.System) -> String {
+  var text = ""
+  for constant in list_constants(system) {
+    if constant.name.ends_with("_FIRST_WORD") {
+      mut text.push("#define ${constant.name} ${constant.value}\n")
+    } else {
+      mut text.push("_Static_assert((long long)${constant.name} == ${constant.value}, \"${constant.name}\");\n")
+    }
+  }
+  text
+}
+
+fn render_layout_check(system: libc.System) -> String {
+  "${headers}\n${runtime_structures}\n${render_records(system)}${render_constants(system)}${initializer_check}\n"
+}
+
+fn encode_scalar(scalar: scalar.Scalar) -> UInt64 {
+  match scalar {
+    Integer(width) => width.bytes()
+    Float32 => 104
+    Float64 => 108
+    Pointer => 100
+  }
+}
+
+fn render_shape(function: Function) -> String {
+  let count = function.variadic_from.unwrap_or(function.parameters.length())
+  var codes: List[String] = [function.result.map(fn(output) { "${encode_scalar(output)}" }).unwrap_or("0")]
+  for index in 0..count {
+    mut codes.push("${encode_scalar(function.parameters[index])}")
+  }
+  let predicate = if function.variadic_from is None { "is_fixed" } else { "is_variadic" }
+  let name = function.symbol.name.replace("$INODE64", "")
+  "static_assert(${predicate}<${format.join(codes, separator: ", ")}>(&${name}), \"${name}\");\n"
+}
+
+fn list_imported_functions() -> List[libc.Function] {
+  [
+    libc.Function.Write,
+    libc.Function.Read,
+    libc.Function.Open,
+    libc.Function.Errno,
+    libc.Function.ClockGettime,
+    libc.Function.Getentropy,
+    libc.Function.Getenv,
+    libc.Function.Waitpid,
+    libc.Function.Fork,
+    libc.Function.Pipe,
+    libc.Function.Poll,
+    libc.Function.Kill,
+    libc.Function.Sysconf,
+    libc.Function.Exit,
+    libc.Function.Pread,
+    libc.Function.Pwrite,
+    libc.Function.Lseek,
+    libc.Function.Ftruncate,
+    libc.Function.Fsync,
+    libc.Function.Fstat,
+    libc.Function.Stat,
+    libc.Function.Lstat,
+    libc.Function.Mkdir,
+    libc.Function.Remove,
+    libc.Function.Rename,
+    libc.Function.Symlink,
+    libc.Function.Link,
+    libc.Function.Chmod,
+    libc.Function.Utimensat,
+    libc.Function.Readlink,
+    libc.Function.Realpath,
+    libc.Function.Getcwd,
+    libc.Function.Gethostname,
+    libc.Function.Getpid,
+    libc.Function.FcntlDupfdCloexec,
+    libc.Function.FcntlSetfdCloexec,
+    libc.Function.PosixSpawnFileActionsInit,
+    libc.Function.PosixSpawnFileActionsDestroy,
+    libc.Function.PosixSpawnFileActionsAdddup2,
+    libc.Function.PosixSpawnFileActionsAddopen,
+    libc.Function.PosixSpawnFileActionsAddchdir,
+    libc.Function.IoctlTiocgwinsz,
+    libc.Function.Tcgetattr,
+    libc.Function.Tcsetattr,
+    libc.Function.Socket,
+    libc.Function.Bind,
+    libc.Function.Connect,
+    libc.Function.Listen,
+    libc.Function.Accept,
+    libc.Function.Getsockname,
+    libc.Function.Shutdown,
+    libc.Function.Setsockopt,
+    libc.Function.Getsockopt,
+    libc.Function.Sendto,
+    libc.Function.Recvfrom,
+    libc.Function.FcntlGetfl,
+    libc.Function.FcntlSetfl,
+    libc.Function.Getdents64,
+    libc.Function.ProcPidpath,
+    libc.Function.Getattrlistbulk,
+  ]
+}
+
+fn render_function_check(system: libc.System) -> String
+  uses Panic
+{
+  var text = "${headers}\n${shape_templates}\n"
+  for function in list_imported_functions() {
+    if libc.is_available(system, function) {
+      match describe_function(function, system) {
+        Imported(function: imported) => mut text.push(render_shape(imported))
+        _ => Panic.crash("${libc.show_function(function)} is not an import")
+      }
+    }
+  }
+  for binding in libc.bindings() {
+    if describe_binding(binding, system) is Call(function, output, ..) {
+      mut text.push(render_shape(function))
+      if output is Measured(length) {
+        mut text.push(render_shape(length))
+      }
+    }
+  }
+  text
+}
+
+fn find_host() -> libc.System
+  uses Environment, Panic
+{
+  match libc.from_platform(Environment.platform()) {
+    Ok(system) => own system
+    Err(message) => Panic.crash(message)
+  }
+}
+
+fn run_command(command: own processes.Command) -> Result[Unit, String]
+  uses Panic, Processes, RunForever
+{
+  match Processes.run(own command.output(processes.Redirect.Capture).error_output(processes.Redirect.Capture)) {
+    Ok(output) => if output.status.is_success() { Ok(Unit) } else { Err(String.from_utf8_lossy(output.error_output)) }
+    Err(error) => Panic.crash("a command did not run: ${format.system_error(error)}")
+  }
+}
+
+fn compile_and_run(text: String, language: List[String]) -> Result[Unit, String]
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let compiler = match Environment.variable("STRAT_CC") {
+    Some(command) if !command.is_empty() => own command
+    _ => "clang".copy()
+  }
+  var arguments = language.copy()
+  if Environment.variable("STRAT_CFLAGS") is Some(flags) {
+    for flag in flags.split(" ") {
+      if !flag.is_empty() {
+        mut arguments.push(flag.copy())
+      }
+    }
+  }
+  let outcome = files.with_temporary_directory[Result[Unit, String]](fn(directory) {
+    let source = directory.join("check")
+    if FileWrite.write_text(source, text) is Err(error) {
+      Panic.crash("cannot write the check: ${format.system_error(error)}")
+    }
+    let program = directory.join("program").text().unwrap_or("").copy()
+    let path_arguments = ["-o", program.copy(), source.text().unwrap_or("").copy()]
+    match run_command(processes.Command.new(compiler).arguments(arguments).arguments(path_arguments)) {
+      Ok(_) => run_command(processes.Command.new(program))
+      Err(message) => Err(own message)
+    }
+  })
+  match own outcome {
+    Ok(value) => own value
+    Err(error) => Panic.crash("no temporary directory: ${format.system_error(error)}")
+  }
+}
+
+test "the records and the constants match the headers of the host"
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  if compile_and_run(render_layout_check(find_host()), language: ["-w", "-x", "c"]) is Err(message) {
+    Panic.crash("the headers disagree:\n${message}")
+  }
+}
+
+test "the parameters and the results of the imports match the headers of the host"
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let text = "${render_function_check(find_host())}int main() { return 0; }\n"
+  if compile_and_run(text, language: ["-w", "-std=c++17", "-x", "c++"]) is Err(message) {
+    Panic.crash("the headers disagree:\n${message}")
+  }
+}

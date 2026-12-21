@@ -25,9 +25,12 @@ MIR ─► lowering ─► ssa ─► optimization ─► ssa ─┬► arm64  �
    `Context`, `State`, or `Environment`.
 4. A target is a value that `build` matches once. A package other than
    `build`, a generator, `image`, and `foreign` never names an architecture.
-5. The backend assumes that every contract is proven. A program built with
+5. Wasm shares nothing below SSA. `wasm` defines its own fragments and
+   assembles its own modules, so `object`, `linker`, and `image` contain nothing
+   about Wasm.
+6. The backend assumes that every contract is proven. A program built with
    `--skip-proofs` whose contracts are false has no defined behavior.
-6. A search is untrusted and its checker is trusted. A pass returns an
+7. A search is untrusted and its checker is trusted. A pass returns an
    `ssa.Draft`, and only `ssa.check` constructs an `ssa.Function`. The register
    allocator returns a `Proposal`, and only `registers.check` constructs an
    `Allocation`. A rejected result is replaced by a correct slower one and
