@@ -1,0 +1,416 @@
+use backend.relations
+use backend.schedule
+use backend.ssa
+use backend.store
+use backend.symbol
+use standard.binary
+use standard.graph
+
+type SymbolDigest(symbol: symbol.Symbol, digest: Option[store.Digest])
+
+type GroupInputs(members: List[SymbolDigest], callees: List[SymbolDigest])
+
+internal type RelationTable[Relation](
+  digests: Map[symbol.Symbol, LinkedRelation],
+  values: Map[symbol.Symbol, Relation],
+)
+
+fn RelationTable[Relation].empty() -> RelationTable[Relation] {
+  RelationTable(digests: [:], values: [:])
+}
+
+fn RelationTable[Relation].find_digest(
+  self,
+  symbol: symbol.Symbol,
+  previous: Map[symbol.Symbol, LinkedRelation],
+) -> Option[store.Digest] {
+  match self.digests.get(symbol) {
+    Some(relation) => Some(relation.output)
+    None => match previous.get(symbol) {
+      Some(relation) => Some(relation.output)
+      None => None
+    }
+  }
+}
+
+fn list_external_callees(
+  group: List[symbol.Symbol],
+  callees: Map[symbol.Symbol, List[symbol.Symbol]],
+) -> List[symbol.Symbol] {
+  var external: List[symbol.Symbol] = []
+  for member in group {
+    if callees.get(member) is Some(called) {
+      for callee in called {
+        if !group.contains(callee) {
+          mut external.push(callee)
+        }
+      }
+    }
+  }
+  external.sorted_unique()
+}
+
+internal fn arrange_levels(
+  groups: List[List[symbol.Symbol]],
+  callees: Map[symbol.Symbol, List[symbol.Symbol]],
+) -> List[List[List[symbol.Symbol]]] {
+  var level_of: Map[symbol.Symbol, UInt64] = [:]
+  var levels: List[List[List[symbol.Symbol]]] = []
+  for group in groups
+    invariant forall symbol: symbol.Symbol =>
+      level_of.model().contains_key(symbol) ==> level_of.model().get(symbol) < levels.length()
+  {
+    var level: UInt64 = 0
+    for callee in list_external_callees(group, callees)
+      invariant level <= levels.length()
+    {
+      if level_of.get(callee) is Some(callee_level) && callee_level >= level {
+        level = callee_level + 1
+      }
+    }
+    if level == levels.length() {
+      mut levels.push([])
+    }
+    mut levels[level].push(group.copy())
+    for member in group
+      invariant forall symbol: symbol.Symbol =>
+        level_of.model().contains_key(symbol) ==> level_of.model().get(symbol) < levels.length()
+    {
+      mut level_of.insert(member, level)
+    }
+  }
+  levels
+}
+
+fn load_relation_values[Relation: binary.Decodable + Copyable + Storable](
+  kind: StageKind,
+  symbols: List[symbol.Symbol],
+  table: RelationTable[Relation],
+  previous: Map[symbol.Symbol, LinkedRelation],
+  configurations: ConfigurationDigests,
+) -> Result[Map[symbol.Symbol, Relation], Interruption]
+  uses store.ArtifactStore
+{
+  var values: Map[symbol.Symbol, Relation] = [:]
+  var unloaded: List[symbol.Symbol] = []
+  for symbol in symbols.sorted_unique() {
+    match table.values.get(symbol) {
+      Some(value) => mut values.insert(symbol, value.copy())
+      None => if table.find_digest(symbol, previous) is Some(_) {
+        mut unloaded.push(symbol)
+      }
+    }
+  }
+  let artifacts = read_artifacts(make_keys(unloaded, kind, configurations))?
+  var evicted: List[symbol.Symbol] = []
+  for symbol in unloaded {
+    let value = match artifacts.get(symbol) {
+      Some(artifact) if table.find_digest(symbol, previous) == Some(artifact.output) =>
+        binary.decode[Relation](artifact.payload).ok()
+      Some(_) | None => None
+    }
+    match value {
+      Some(present) => mut values.insert(symbol, present.copy())
+      None => mut evicted.push(symbol)
+    }
+  }
+  if evicted.is_empty() { Ok(own values) } else { Err(Interruption.Evicted(own evicted)) }
+}
+
+fn is_group_current(
+  group: List[symbol.Symbol],
+  inputs: store.Digest,
+  previous: Map[symbol.Symbol, LinkedRelation],
+  evicted: Set[symbol.Symbol],
+) -> Bool {
+  group.all(fn(member) {
+    match previous.get(member) {
+      Some(relation) => relation.inputs == inputs && !evicted.contains(member)
+      None => false
+    }
+  })
+}
+
+type StaleGroup(members: List[symbol.Symbol], inputs: store.Digest)
+
+internal fn infer_by_level[Relation: binary.Encodable + binary.Decodable + Copyable + Storable](
+  kind: StageKind,
+  levels: List[List[List[symbol.Symbol]]],
+  contents: Map[symbol.Symbol, store.Digest],
+  callees: Map[symbol.Symbol, List[symbol.Symbol]],
+  previous: Map[symbol.Symbol, LinkedRelation],
+  evicted: Set[symbol.Symbol],
+  configurations: ConfigurationDigests,
+  infer: (fn(List[List[symbol.Symbol]], Map[symbol.Symbol, Relation]) -> Result[Map[symbol.Symbol, Relation], Interruption]
+    views nothing
+    uses generic Granted modifies captures),
+) -> Result[RelationTable[Relation], Interruption]
+  uses store.ArtifactStore, generic Granted
+{
+  var table: RelationTable[Relation] = RelationTable.empty()
+  for level in levels {
+    var stale: List[StaleGroup] = []
+    var stale_symbols: List[symbol.Symbol] = []
+    for group in level {
+      let inputs = digest_of(
+        GroupInputs(
+          members: group.map(fn(member) { SymbolDigest(symbol: member, digest: contents.get(member).copy()) }),
+          callees: list_external_callees(group, callees).map(fn(callee) {
+            SymbolDigest(symbol: callee, digest: table.find_digest(callee, previous))
+          }),
+        ),
+      )
+      if is_group_current(group, inputs, previous, evicted) {
+        for member in group {
+          if previous.get(member) is Some(relation) {
+            mut table.digests.insert(member, relation)
+          }
+        }
+      } else {
+        mut stale_symbols.append_items(group)
+        mut stale.push(StaleGroup(members: group.copy(), inputs))
+      }
+    }
+    let artifacts = read_artifacts(make_keys(stale_symbols, kind, configurations))?
+    var uninferred: List[StaleGroup] = []
+    var external: List[symbol.Symbol] = []
+    for group in own stale {
+      var reused: List[(symbol.Symbol, Produced[Relation])] = []
+      for member in group.members {
+        if reuse[Relation](artifacts.get(member).copy(), group.inputs) is Some(produced) {
+          mut reused.push((member, produced.copy()))
+        }
+      }
+      if reused.length() == group.members.length() {
+        for (member, produced) in reused {
+          mut table.digests.insert(member, LinkedRelation(inputs: group.inputs, output: produced.digest))
+          mut table.values.insert(member, produced.output.copy())
+        }
+      } else {
+        mut external.append(list_external_callees(group.members, callees))
+        mut uninferred.push(own group)
+      }
+    }
+    if uninferred.is_empty() {
+      continue
+    }
+    let callee_relations = load_relation_values(kind, external, table, previous, configurations)?
+    let inferred = infer(uninferred.map(fn(group) { group.members.copy() }), callee_relations)?
+    var inferred_symbols: List[symbol.Symbol] = []
+    var artifacts_by_symbol: Map[symbol.Symbol, store.Artifact] = [:]
+    for group in uninferred {
+      for member in group.members {
+        let Some(relation) = inferred.get(member) else {
+          return Err(Interruption.Evicted([member]))
+        }
+        let artifact = make_artifact(group.inputs, relation)
+        mut table.digests.insert(member, LinkedRelation(inputs: group.inputs, output: artifact.output))
+        mut table.values.insert(member, relation.copy())
+        mut inferred_symbols.push(member)
+        mut artifacts_by_symbol.insert(member, own artifact)
+      }
+    }
+    var entries: List[(store.Key, store.Artifact)] = []
+    for key in make_keys(inferred_symbols, kind, configurations) {
+      if artifacts_by_symbol.get(key.symbol) is Some(artifact) {
+        mut entries.push((key, artifact.copy()))
+      }
+    }
+    write_artifacts(entries)?
+  }
+  Ok(own table)
+}
+
+fn infer_loaded_groups[Relation: Copyable + Storable](
+  groups: List[List[symbol.Symbol]],
+  callee_relations: Map[symbol.Symbol, Relation],
+  contents: Map[symbol.Symbol, store.Digest],
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+  infer: (fn(group: relations.Group, callee_relations: Map[symbol.Symbol, Relation]) -> List[Relation]
+    ensures result.length() == group.length()),
+) -> Result[Map[symbol.Symbol, Relation], Interruption]
+  uses store.ArtifactStore
+{
+  var symbols: List[symbol.Symbol] = []
+  for group in groups {
+    mut symbols.append_items(group)
+  }
+  var functions: Map[symbol.Symbol, ssa.Function] = [:]
+  for function in load_functions(symbols, contents, fresh_bodies, configurations)? {
+    mut functions.insert(function.symbol(), own function)
+  }
+  var inferred: Map[symbol.Symbol, Relation] = [:]
+  for group in groups {
+    let members = group.filter_map(fn(member) { functions.get(member).copy() })
+    if members.is_empty() {
+      continue
+    }
+    let loaded: relations.Group = members.copy()
+    for member, relation in members.zip(infer(loaded, callee_relations)) {
+      mut inferred.insert(member.symbol(), relation.copy())
+    }
+  }
+  Ok(own inferred)
+}
+
+type RegionUnit(name: String, callees: List[symbol.Symbol], content: store.Digest)
+
+type InferredRelations(
+  footprints: RelationTable[ssa.Footprint],
+  escapes: RelationTable[relations.Escapes],
+  result_ranges: RelationTable[relations.ResultRanges],
+  inline_bodies: RelationTable[Option[relations.InlineBody]],
+)
+
+fn InferredRelations.none() -> InferredRelations {
+  InferredRelations(
+    footprints: RelationTable.empty(),
+    escapes: RelationTable.empty(),
+    result_ranges: RelationTable.empty(),
+    inline_bodies: RelationTable.empty(),
+  )
+}
+
+fn InferredRelations.find(self, symbol: symbol.Symbol, linked: LinkedProgram) -> Option[LinkedRelations] {
+  let previous = match linked.units.get(symbol) {
+    Some(unit) => unit.relations.copy()
+    None => None
+  }
+  let Some(footprint) = self.footprints.digests.get(symbol) else {
+    return own previous
+  }
+  let escapes = self.escapes.digests.get(symbol)?
+  let result_ranges = self.result_ranges.digests.get(symbol)?
+  let inline_body = self.inline_bodies.digests.get(symbol)?
+  let inlined_callees = match self.inline_bodies.values.get(symbol) {
+    Some(Some(body)) => list_direct_callees(body.draft)
+    Some(None) => []
+    None => match previous {
+      Some(retained) => retained.inlined_callees.copy()
+      None => []
+    }
+  }
+  Some(LinkedRelations(footprint, escapes, result_ranges, inline_body, own inlined_callees))
+}
+
+fn select_previous(
+  symbols: List[symbol.Symbol],
+  linked: LinkedProgram,
+  select: fn(LinkedRelations) -> LinkedRelation,
+) -> Map[symbol.Symbol, LinkedRelation] {
+  var previous: Map[symbol.Symbol, LinkedRelation] = [:]
+  for symbol in symbols {
+    if linked.units.get(symbol) is Some(unit) && unit.relations is Some(relations) {
+      mut previous.insert(symbol, select(relations))
+    }
+  }
+  previous
+}
+
+fn infer_relations(
+  region: Map[symbol.Symbol, RegionUnit],
+  linked: LinkedProgram,
+  evicted: Set[symbol.Symbol],
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+) -> Result[InferredRelations, Interruption]
+  uses store.ArtifactStore
+{
+  var contents: Map[symbol.Symbol, store.Digest] = [:]
+  var callees: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
+  var nodes: List[schedule.Node] = []
+  var mentioned: List[symbol.Symbol] = []
+  for symbol, unit in region {
+    mut contents.insert(symbol, unit.content)
+    mut callees.insert(symbol, unit.callees.copy())
+    mut nodes.push(
+      schedule.Node(symbol, callees: unit.callees.filter(fn(callee) { region.contains_key(callee) }).map(fn(callee) { callee })),
+    )
+    mut mentioned.push(symbol)
+    mut mentioned.append_items(unit.callees)
+  }
+  let levels = arrange_levels(schedule.order_groups(nodes), callees)
+  let footprints = infer_by_level[ssa.Footprint](
+    StageKind.FootprintStage,
+    levels,
+    contents,
+    callees,
+    select_previous(mentioned, linked, fn(relations) { relations.footprint }),
+    evicted,
+    configurations,
+    infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, ssa.Footprint]) {
+      infer_loaded_groups(groups, callee_relations, contents, fresh_bodies, configurations, relations.infer_footprints)
+    },
+  )?
+  let escapes = infer_by_level[relations.Escapes](
+    StageKind.EscapeStage,
+    levels,
+    contents,
+    callees,
+    select_previous(mentioned, linked, fn(relations) { relations.escapes }),
+    evicted,
+    configurations,
+    infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, relations.Escapes]) {
+      infer_loaded_groups(groups, callee_relations, contents, fresh_bodies, configurations, relations.infer_escapes)
+    },
+  )?
+  let result_ranges = infer_by_level[relations.ResultRanges](
+    StageKind.RangeStage,
+    levels,
+    contents,
+    callees,
+    select_previous(mentioned, linked, fn(relations) { relations.result_ranges }),
+    evicted,
+    configurations,
+    infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, relations.ResultRanges]) {
+      infer_loaded_groups(groups, callee_relations, contents, fresh_bodies, configurations, relations.infer_result_ranges)
+    },
+  )?
+  var singletons: List[List[symbol.Symbol]] = []
+  for symbol in region.keys() {
+    mut singletons.push([symbol])
+  }
+  let inline_bodies = infer_by_level[Option[relations.InlineBody]](
+    StageKind.InlineStage,
+    levels: [own singletons],
+    contents,
+    callees: [:],
+    select_previous(mentioned, linked, fn(relations) { relations.inline_body }),
+    evicted,
+    configurations,
+    infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, Option[relations.InlineBody]]) {
+      infer_loaded_groups(
+        groups,
+        callee_relations,
+        contents,
+        fresh_bodies,
+        configurations,
+        infer: fn(group: relations.Group, _: Map[symbol.Symbol, Option[relations.InlineBody]]) {
+          group.map(relations.select_inline_body)
+        },
+      )
+    },
+  )?
+  Ok(InferredRelations(own footprints, own escapes, own result_ranges, own inline_bodies))
+}
+
+fn list_visible_callees(
+  callees: List[symbol.Symbol],
+  inferred: InferredRelations,
+  linked: LinkedProgram,
+) -> List[symbol.Symbol]
+  uses RunForever
+{
+  graph.reachable(
+    callees,
+    successors: fn(callee: symbol.Symbol) {
+      match inferred.find(callee, linked) {
+        Some(relations) => relations.inlined_callees.copy()
+        None => []
+      }
+    },
+  )
+    .map(fn(callee) { callee })
+    .sorted()
+}
