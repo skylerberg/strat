@@ -2,70 +2,427 @@ use backend.linker
 use backend.object
 use backend.store
 use backend.symbol
+use core.identity
+use standard.binary
+use standard.graph
 
-internal type LinkedFragment(symbol: symbol.Symbol, digest: store.Digest)
+type LinkedArtifact(inputs: store.Digest, fragments: List[symbol.Symbol])
 
-internal type LinkedUnit(inputs: store.Digest, fragments: List[LinkedFragment])
+type LinkedRelation(inputs: store.Digest, output: store.Digest)
 
-internal type LinkedProgram(units: Map[symbol.Symbol, LinkedUnit])
+type LinkedRelations(
+  footprint: LinkedRelation,
+  escapes: LinkedRelation,
+  result_ranges: LinkedRelation,
+  inline_body: LinkedRelation,
+  inlined_callees: List[symbol.Symbol],
+)
 
-internal fn LinkedProgram.empty() -> LinkedProgram {
-  LinkedProgram(units: [:])
+type LinkedUnit(
+  unit: CodeUnit,
+  dependencies: List[identity.DefinitionId],
+  positioned: List[identity.DefinitionId],
+  references: List[symbol.Symbol],
+  callees: List[symbol.Symbol],
+  content: Option[store.Digest],
+  relations: Option[LinkedRelations],
+  code: Option[LinkedArtifact],
+  sites: Option[LinkedArtifact],
+)
+
+type LinkedDefinition(
+  declaration: Option[store.Digest],
+  bodies: Set[symbol.Symbol],
+  readers: Set[symbol.Symbol],
+  positioned: Set[symbol.Symbol],
+)
+
+fn LinkedDefinition.is_unused(self) -> Bool {
+  self.bodies.is_empty() && self.readers.is_empty() && self.positioned.is_empty()
 }
 
-internal fn LinkedProgram.find_current(self, symbol: symbol.Symbol, inputs: store.Digest) -> Option[view LinkedUnit] {
+type LinkedFragment(digest: store.Digest, owners: Set[symbol.Symbol])
+
+public opaque type LinkedProgram(
+  configuration: Option[store.Digest],
+  roots: Set[symbol.Symbol],
+  units: Map[symbol.Symbol, LinkedUnit],
+  incomplete: Set[symbol.Symbol],
+  definitions: Map[identity.DefinitionId, LinkedDefinition],
+  referrers: Map[symbol.Symbol, Set[symbol.Symbol]],
+  fragments: Map[symbol.Symbol, LinkedFragment],
+)
+
+public fn LinkedProgram.empty() -> LinkedProgram {
+  LinkedProgram(
+    configuration: None,
+    roots: [],
+    units: [:],
+    incomplete: [],
+    definitions: [:],
+    referrers: [:],
+    fragments: [:],
+  )
+}
+
+type StoredUnit(symbol: symbol.Symbol, unit: LinkedUnit)
+
+type StoredDeclaration(definition: identity.DefinitionId, digest: Option[store.Digest])
+
+type StoredFragmentDigest(symbol: symbol.Symbol, digest: store.Digest)
+
+type StoredProgram(
+  configuration: Option[store.Digest],
+  roots: List[symbol.Symbol],
+  units: List[StoredUnit],
+  declarations: List[StoredDeclaration],
+  fragments: List[StoredFragmentDigest],
+)
+
+public fn LinkedProgram.encode(self) -> List[UInt8] {
+  var units: List[StoredUnit] = []
+  for symbol, unit in self.units {
+    mut units.push(StoredUnit(symbol, unit: unit.copy()))
+  }
+  var declarations: List[StoredDeclaration] = []
+  for definition, entry in self.definitions {
+    mut declarations.push(StoredDeclaration(definition, digest: entry.declaration))
+  }
+  var fragments: List[StoredFragmentDigest] = []
+  for symbol, fragment in self.fragments {
+    mut fragments.push(StoredFragmentDigest(symbol, digest: fragment.digest))
+  }
+  binary.encode(
+    StoredProgram(
+      configuration: self.configuration,
+      roots: self.roots.map(fn(root) { root }),
+      own units,
+      own declarations,
+      own fragments,
+    ),
+  )
+}
+
+public fn LinkedProgram.decode(bytes: List[UInt8]) -> Result[LinkedProgram, binary.DecodeError] {
+  let stored = binary.decode[StoredProgram](bytes)?
+  var program = LinkedProgram.empty()
+  program.configuration = stored.configuration
+  program.roots = Set.from_elements(stored.roots.copy())
+  for fragment in stored.fragments {
+    mut program.fragments.insert(fragment.symbol, LinkedFragment(digest: fragment.digest, owners: []))
+  }
+  for entry in stored.units {
+    mut program.index_unit(entry.symbol, entry.unit)
+    for fragment in list_fragments(entry.unit) {
+      if mut program.fragments.get_mut(fragment) is Some(linked) {
+        mut linked.owners.insert(entry.symbol)
+      }
+    }
+    mut program.units.insert(entry.symbol, entry.unit.copy())
+  }
+  for entry in stored.declarations {
+    mut program.declare(entry.definition, entry.digest)
+  }
+  Ok(own program)
+}
+
+fn list_fragments(unit: LinkedUnit) -> List[symbol.Symbol] {
+  var fragments: List[symbol.Symbol] = []
+  if unit.code is Some(code) {
+    mut fragments.append_items(code.fragments)
+  }
+  if unit.sites is Some(sites) {
+    mut fragments.append_items(sites.fragments)
+  }
+  fragments
+}
+
+fn unused_definition() -> LinkedDefinition {
+  LinkedDefinition(declaration: None, bodies: [], readers: [], positioned: [])
+}
+
+fn LinkedProgram.index_unit(mut self, symbol: symbol.Symbol, unit: LinkedUnit) {
+  if find_body_owner(unit.unit) is Some(owner) {
+    mut self.definitions.get_or_insert(owner, default: unused_definition()).bodies.insert(symbol)
+  }
+  for dependency in unit.dependencies {
+    mut self.definitions.get_or_insert(dependency, default: unused_definition()).readers.insert(symbol)
+  }
+  for definition in unit.positioned {
+    mut self.definitions.get_or_insert(definition, default: unused_definition()).positioned.insert(symbol)
+  }
+  for referenced in unit.references {
+    if referenced != symbol {
+      mut self.referrers.get_or_insert(referenced, default: []).insert(symbol)
+    }
+  }
+  if unit.content is None {
+    mut self.incomplete.insert(symbol)
+  }
+}
+
+fn LinkedProgram.discard_if_unused(mut self, definition: identity.DefinitionId) {
+  if self.definitions.get(definition) is Some(entry) && entry.is_unused() {
+    mut self.definitions.remove(definition)
+  }
+}
+
+fn LinkedProgram.unindex_unit(mut self, symbol: symbol.Symbol, unit: LinkedUnit) {
+  if find_body_owner(unit.unit) is Some(owner) {
+    if mut self.definitions.get_mut(owner) is Some(entry) {
+      mut entry.bodies.remove(symbol)
+    }
+    mut self.discard_if_unused(owner)
+  }
+  for dependency in unit.dependencies {
+    if mut self.definitions.get_mut(dependency) is Some(entry) {
+      mut entry.readers.remove(symbol)
+    }
+    mut self.discard_if_unused(dependency)
+  }
+  for definition in unit.positioned {
+    if mut self.definitions.get_mut(definition) is Some(entry) {
+      mut entry.positioned.remove(symbol)
+    }
+    mut self.discard_if_unused(definition)
+  }
+  for referenced in unit.references {
+    if mut self.referrers.get_mut(referenced) is Some(referring) {
+      mut referring.remove(symbol)
+    }
+    if self.referrers.get(referenced) is Some(referring) && referring.is_empty() {
+      mut self.referrers.remove(referenced)
+    }
+  }
+  mut self.incomplete.remove(symbol)
+}
+
+fn LinkedProgram.declare(mut self, definition: identity.DefinitionId, digest: Option[store.Digest]) {
+  if mut self.definitions.get_mut(definition) is Some(entry) {
+    entry.declaration = digest
+  }
+}
+
+fn LinkedProgram.list_references(self, symbol: symbol.Symbol) -> List[symbol.Symbol] {
   match self.units.get(symbol) {
-    Some(unit) if unit.inputs == inputs => Some(unit)
-    Some(_) | None => None
+    Some(unit) => unit.references.copy()
+    None => []
   }
 }
 
-fn LinkedProgram.fragment_digests(self) -> Map[symbol.Symbol, store.Digest] {
-  var digests: Map[symbol.Symbol, store.Digest] = [:]
-  for unit in self.units.values() {
-    for fragment in unit.fragments {
-      mut digests.insert(fragment.symbol, fragment.digest)
+internal fn LinkedProgram.list_affected(
+  self,
+  changed: Set[identity.DefinitionId],
+  relocated: Set[identity.DefinitionId],
+  digest_declaration: fn(identity.DefinitionId) -> Option[store.Digest],
+) -> List[symbol.Symbol] {
+  var affected = self.incomplete.map(fn(symbol) { symbol })
+  for definition in changed {
+    if self.definitions.get(definition) is Some(entry) {
+      for symbol in entry.bodies {
+        mut affected.push(symbol)
+      }
+      if digest_declaration(definition) != entry.declaration {
+        for symbol in entry.readers {
+          mut affected.push(symbol)
+        }
+      }
     }
   }
-  digests
+  for definition in relocated {
+    if self.definitions.get(definition) is Some(entry) {
+      for symbol in entry.positioned {
+        mut affected.push(symbol)
+      }
+    }
+  }
+  affected.sorted_unique()
 }
 
-internal type GeneratedUnit(symbol: symbol.Symbol, inputs: store.Digest, fragments: List[object.Fragment])
-
-internal type Relinked(change: linker.Change, linked: LinkedProgram)
-
-internal fn relink(
-  previous: LinkedProgram,
-  unchanged: List[symbol.Symbol],
-  generated: own List[GeneratedUnit],
-) -> Relinked {
-  let previous_digests = previous.fragment_digests()
-  var units: Map[symbol.Symbol, LinkedUnit] = [:]
-  for symbol in unchanged {
-    if previous.units.get(symbol) is Some(unit) {
-      mut units.insert(symbol, unit.copy())
+internal fn LinkedProgram.list_unreached(
+  self,
+  updates: Map[symbol.Symbol, List[symbol.Symbol]],
+  roots: Set[symbol.Symbol],
+) -> Set[symbol.Symbol]
+  uses RunForever
+{
+  var gained: Map[symbol.Symbol, Set[symbol.Symbol]] = [:]
+  var lost: Map[symbol.Symbol, Set[symbol.Symbol]] = [:]
+  var candidates: List[symbol.Symbol] = self.roots.map(fn(root) { root })
+  for symbol, references in updates {
+    let current = Set.from_elements(references.copy())
+    let previous = Set.from_elements(self.list_references(symbol))
+    for referenced in current {
+      if referenced != symbol && !previous.contains(referenced) {
+        mut gained.get_or_insert(referenced, default: []).insert(symbol)
+      }
+    }
+    for referenced in previous {
+      if referenced != symbol && !current.contains(referenced) {
+        mut lost.get_or_insert(referenced, default: []).insert(symbol)
+        mut candidates.push(referenced)
+      }
+    }
+    if !self.units.contains_key(symbol) {
+      mut candidates.push(symbol)
     }
   }
+  var unreached: Set[symbol.Symbol] = []
+  while mut candidates.pop() is Some(candidate) {
+    let is_known = self.units.contains_key(candidate) || updates.contains_key(candidate)
+    if !is_known || roots.contains(candidate) || unreached.contains(candidate) {
+      continue
+    }
+    let has_gained = match gained.get(candidate) {
+      Some(referring) => !referring.is_empty()
+      None => false
+    }
+    let has_retained = match self.referrers.get(candidate), lost.get(candidate) {
+      Some(referring), Some(removed) => referring.length() > removed.length()
+      Some(referring), None => !referring.is_empty()
+      None, _ => false
+    }
+    if has_gained || has_retained {
+      continue
+    }
+    mut unreached.insert(candidate)
+    let references = match updates.get(candidate) {
+      Some(updated) => updated.copy()
+      None => self.list_references(candidate)
+    }
+    for referenced in references {
+      if referenced == candidate {
+        continue
+      }
+      let was_gained = match gained.get(referenced) {
+        Some(referring) => referring.contains(candidate)
+        None => false
+      }
+      if was_gained {
+        if mut gained.get_mut(referenced) is Some(referring) {
+          mut referring.remove(candidate)
+        }
+      } else {
+        mut lost.get_or_insert(referenced, default: []).insert(candidate)
+      }
+      mut candidates.push(referenced)
+    }
+  }
+  unreached
+}
+
+internal fn LinkedProgram.list_unreachable(
+  self,
+  updates: Map[symbol.Symbol, List[symbol.Symbol]],
+  roots: Set[symbol.Symbol],
+) -> Set[symbol.Symbol]
+  uses RunForever
+{
+  let reachable = graph.reachable(
+    roots.map(fn(root) { root }),
+    successors: fn(symbol: symbol.Symbol) {
+      match updates.get(symbol) {
+        Some(references) => references.copy()
+        None => self.list_references(symbol)
+      }
+    },
+  )
+  var unreachable: Set[symbol.Symbol] = []
+  for symbol in self.units.keys() {
+    if !reachable.contains(symbol) {
+      mut unreachable.insert(symbol)
+    }
+  }
+  for symbol in updates.keys() {
+    if !reachable.contains(symbol) {
+      mut unreachable.insert(symbol)
+    }
+  }
+  unreachable
+}
+
+type UnitUpdate(symbol: symbol.Symbol, unit: LinkedUnit, fragments: List[object.Fragment])
+
+internal fn LinkedProgram.apply(
+  mut self,
+  configuration: store.Digest,
+  roots: Set[symbol.Symbol],
+  updates: own List[UnitUpdate],
+  unreached: Set[symbol.Symbol],
+  declarations: Map[identity.DefinitionId, Option[store.Digest]],
+) -> linker.Change {
   var placed: List[object.Fragment] = []
-  var placed_symbols: Set[symbol.Symbol] = []
-  for unit in own generated {
-    var fragments: List[LinkedFragment] = []
-    for fragment in own unit.fragments {
+  var released: List[(symbol.Symbol, symbol.Symbol)] = []
+  for update in own updates {
+    let symbol = update.symbol
+    let retained = Set.from_elements(list_fragments(update.unit))
+    if mut self.units.take(symbol) is Some(previous) {
+      mut self.unindex_unit(symbol, previous)
+      for fragment in list_fragments(previous) {
+        if !retained.contains(fragment) {
+          mut released.push((fragment, symbol))
+        }
+      }
+    }
+    mut self.index_unit(symbol, update.unit)
+    mut self.units.insert(symbol, update.unit.copy())
+    for fragment in own update.fragments {
       let digest = digest_of(fragment)
-      mut fragments.push(LinkedFragment(symbol: fragment.symbol, digest))
-      if previous_digests.get(fragment.symbol) != Some(digest) && mut placed_symbols.insert_new(fragment.symbol) {
+      let is_placed = match self.fragments.get(fragment.symbol) {
+        Some(linked) => linked.digest == digest
+        None => false
+      }
+      let linked = mut self.fragments.get_or_insert(fragment.symbol, default: LinkedFragment(digest, owners: []))
+      linked.digest = digest
+      if !is_placed {
         mut placed.push(own fragment)
       }
     }
-    mut units.insert(unit.symbol, LinkedUnit(inputs: unit.inputs, own fragments))
+    for fragment in retained {
+      if mut self.fragments.get_mut(fragment) is Some(linked) {
+        mut linked.owners.insert(symbol)
+      }
+    }
   }
-  let linked = LinkedProgram(own units)
-  let current_digests = linked.fragment_digests()
+  for symbol in unreached {
+    if mut self.units.take(symbol) is Some(previous) {
+      mut self.unindex_unit(symbol, previous)
+      for fragment in list_fragments(previous) {
+        mut released.push((fragment, symbol))
+      }
+    }
+  }
   var removed: List[symbol.Symbol] = []
-  for symbol in previous_digests.keys() {
-    if !current_digests.contains_key(symbol) {
+  for (fragment, owner) in released {
+    if mut self.fragments.get_mut(fragment) is Some(linked) {
+      mut linked.owners.remove(owner)
+    }
+    if self.fragments.get(fragment) is Some(linked) && linked.owners.is_empty() {
+      mut self.fragments.remove(fragment)
+      mut removed.push(fragment)
+    }
+  }
+  for definition, digest in declarations {
+    mut self.declare(definition, digest)
+  }
+  self.configuration = Some(configuration)
+  self.roots = roots.copy()
+  linker.Change(own placed, own removed)
+}
+
+internal fn LinkedProgram.replace(mut self, rebuilt: own LinkedProgram, change: linker.Change) -> linker.Change {
+  let placed = change.placed.filter(fn(fragment) {
+    match self.fragments.get(fragment.symbol), rebuilt.fragments.get(fragment.symbol) {
+      Some(previous), Some(current) => previous.digest != current.digest
+      _, _ => true
+    }
+  })
+  var removed: List[symbol.Symbol] = []
+  for symbol in self.fragments.keys() {
+    if !rebuilt.fragments.contains_key(symbol) {
       mut removed.push(symbol)
     }
   }
-  Relinked(change: linker.Change(own placed, own removed), own linked)
+  self = own rebuilt
+  linker.Change(placed: placed.map(fn(fragment) { fragment.copy() }), own removed)
 }
