@@ -175,8 +175,7 @@ reflect T {
    which payload may be accessed. A variant union permits only its declared
    subset and preserves the parent sum's tag numbers.
 5. Preserve resolved binders and typed operations in Core. Specialization
-   selects the arm, substitutes each field type in its own scope, and lowers
-   public representations to direct calls. Ownership and proof analysis
+   selects the arm and substitutes each field type in its own scope. Ownership and proof analysis
    treat a symbolic traversal as a finite loop. Executable MIR contains the
    concrete projections, branches, calls and constructors. Evaluation,
    call graph construction and code generation use the same expansion.
@@ -208,36 +207,21 @@ Each successful path initializes every required field exactly once. A sum
 decoder selects one permitted variant before initializing its payload.
 Reject unknown tags and invalid payloads. On failure release initialized
 owned fields and prevent partially constructed values from escaping. Enforce
-the same visibility, ownership and invariant rules as ordinary construction.
+the same ownership and invariant rules as ordinary construction.
 A decoded value cannot borrow temporary decoder storage. Proof fields
 require proof evidence. Specification-only invariants cannot silently become
 unchecked runtime conditions.
 
-### Public representations
+### Opacity
 
-An opaque declaration can export a representation without exposing its
-fields. A representation is independent of the proof projection in a
-value model. For example, BigInteger uses signed magnitude for interchange
-and an integer for its mathematical value.
+Opacity restricts ordinary field access, patterns and constructors outside
+the declaring package. Reflection traverses the same fields in every package.
+A codec can expose the storage of an opaque type. A type that needs a stable
+external format can provide ordinary encoding and decoding functions.
 
-```text
-public opaque type BigInteger(negative: Bool, magnitude: List[UInt64])
-  representation signed_magnitude restore from_signed_magnitude
-
-reflect T {
-  Representation[R](conversion) => write_value(conversion.project(value), sink: mut sink)
-  ...
-}
-```
-
-The projection accepts T by read and returns an owned R. The constructor
-consumes R and returns Option[T]. Both functions are pure and total.
-A public type cannot expose a private R. The representation clause fixes
-the two definition IDs. The arm binds the instantiated result type of the
-projection to R. A use of project or restore calls just that function.
-A decoder must propagate rejection. A projection does not imply that
-its result is smaller than the input, or that conversion is an inverse.
-Neither property may be assumed by the prover.
+BigInteger stores a sign and unsigned magnitude limbs. Its runtime invariants
+reject negative zero and redundant high zero limbs during construction.
+Its mathematical value still determines equality and ordering.
 
 ## 4. Move serialization into libraries
 
@@ -257,8 +241,7 @@ The compiler uses ordinary binary library functions for persistence.
 ## Remaining checks
 
 The codec tests exercise heterogeneous records, sum tags, checked
-construction, and partial initialization. The compiler's persistence
-types still require public representations before self-hosting can pass.
+construction, opaque fields and partial initialization.
 
 - Check recursive instantiations where a reflected field is wrapped in a
   larger type. A view alone is idempotent. A list of views can still grow.
@@ -269,8 +252,7 @@ types still require public representations before self-hosting can pass.
   descent argument for wrappers that pass the current node to a child.
 - Construction of a type with a runtime invariant needs a failure path
   that drops the initialized fields. The prover may assume the invariant
-  only on the successful path. The existing permission to decode some
-  opaque records does not grant access to private fields in a reflection arm.
+  only on the successful path.
 
 Before merging the library codecs, check both directions of compatibility
 between the released and reflected binary implementations. Include Core
@@ -284,10 +266,3 @@ reads the checkout's standard library and builds stage 2. A compiler feature
 can therefore land with a library implementation that uses it while compiler
 sources remain compatible with the bootstrap release. Check tools that pair
 the bootstrap compiler with checkout sources separately.
-
-The installed release can parse reflection. A representation clause in
-the compiler itself needs a release with public representations. Keep
-the stage-one bootstrap independent of new syntax until that release.
-Migrate opaque IDs, substitutions and capability sets before relying on
-an archive built with the new codecs. Merge and release only with explicit
-approval.

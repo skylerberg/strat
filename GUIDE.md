@@ -1246,7 +1246,7 @@ test "custom and narrowing capability" {
 | *(none)* | Current module (all files in directory); unused private definitions warn |
 | `internal` | Entire package |
 | `public` | All packages |
-| `public opaque` | All packages can name the type, but only its package can see, construct, or match its fields |
+| `public opaque` | All packages can name the type. Only its package can use ordinary field access, constructors and patterns |
 
 Public signatures cannot mention private or internal types.
 
@@ -1533,6 +1533,10 @@ Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
 
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
+
+Reflection visits the runtime fields of opaque types across package boundaries.
+Opacity does not keep field names or values secret. Reflected construction
+checks the declared runtime invariants in every package.
 
 Binary, JSON, and TOML codecs use reflection. They visit record fields in
 declaration order. A binary sum tag is a variant index. A tree format uses
