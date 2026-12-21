@@ -1,0 +1,259 @@
+use backend.ssa
+
+type Demand = OnStack | InLocal
+
+type Lifetime(first: UInt64, last: UInt64)
+
+type Schedule(
+  demands: Map[ssa.ValueId, Demand],
+  settled: List[List[ssa.ValueId]],
+  lifetimes: Map[ssa.ValueId, Lifetime],
+  extents: Map[ssa.ValueId, UInt64],
+)
+
+type Usage(is_shared: Bool, block: UInt64, last: UInt64)
+
+type Usages(block_count: UInt64, entries: List[Option[Usage]])
+  invariant forall i in 0..entries.length() =>
+    match entries[i] {
+      Some(usage) => usage.block < block_count
+      None => true
+    }
+
+fn find_common_dominator(dominators: ssa.Dominators, first: UInt64, second: UInt64) -> UInt64
+  requires first < dominators.block_count() && second < dominators.block_count()
+  ensures result <= first && result <= second
+  decreases first + second
+{
+  if first == second {
+    first
+  } else if first < second {
+    find_common_dominator(dominators, first, second: dominators.immediate_dominator(ssa.BlockId(second)).index)
+  } else {
+    find_common_dominator(dominators, first: dominators.immediate_dominator(ssa.BlockId(first)).index, second)
+  }
+}
+
+fn Usages.record(mut self, dominators: ssa.Dominators, value: ssa.ValueId, block: UInt64)
+  requires self.block_count == dominators.block_count()
+  requires block < self.block_count && value.index < self.entries.length()
+  ensures self.block_count == old(self.block_count) && self.entries.length() == old(self.entries.length())
+{
+  self.entries[value.index] = Some(match self.entries[value.index] {
+    None => Usage(is_shared: false, block, last: block)
+    Some(usage) => Usage(
+      is_shared: true,
+      block: find_common_dominator(dominators, first: usage.block, second: block),
+      last: usage.last.max(block),
+    )
+  })
+}
+
+fn Usages.record_all(mut self, dominators: ssa.Dominators, values: List[ssa.ValueId], block: UInt64)
+  requires self.block_count == dominators.block_count()
+  requires block < self.block_count && ssa.all_below(values, count: self.entries.length())
+  ensures self.block_count == old(self.block_count) && self.entries.length() == old(self.entries.length())
+{
+  for value in values
+    invariant self.block_count == old(self.block_count) && self.entries.length() == old(self.entries.length())
+  {
+    mut self.record(dominators, value, block)
+  }
+}
+
+fn list_operands(operation: ssa.Operation, count: UInt64) -> List[ssa.ValueId]
+  requires ssa.operation_refers_below(operation, count)
+  ensures ssa.all_below(result, count)
+{
+  match operation {
+    Constant(..) | SymbolAddress(..) | SlotAddress(_) => []
+    Unary(value, ..) | Convert(value, ..) => [value]
+    Binary(left, right, ..) | Compare(left, right, ..) => [left, right]
+    FusedMultiplyAdd(first, second, addend, ..) => [first, second, addend]
+    Select(condition, yes, no, ..) => [condition, yes, no]
+    ElementAddress(base, index, ..) => [base, index]
+  }
+}
+
+fn list_step_operands(step: ssa.Step, count: UInt64) -> List[ssa.ValueId]
+  requires ssa.step_refers_below(step, count)
+  ensures ssa.all_below(result, count)
+{
+  match step {
+    Refine(value, ..) => [value]
+    Load(address, ..) | Free(address, ..) | AtomicLoad(address, ..) => [address]
+    Store(address, value, ..) | AtomicUpdate(address, value, ..) => [address, value]
+    Copy(target, source, bytes, ..) => [target, source, bytes]
+    Allocate(bytes, ..) => [bytes]
+    Adopt(..) | Absent(_) | Discard(_) => []
+    AtomicCompareExchange(address, expected, desired, ..) => [address, expected, desired]
+    Call(callee, arguments, ..) => {
+      var operands = arguments.copy()
+      if callee is Indirect(address) {
+        mut operands.push(address)
+      }
+      operands
+    }
+  }
+}
+
+fn list_terminator_operands(terminator: ssa.Terminator, count: UInt64) -> List[ssa.ValueId]
+  requires ssa.terminator_refers_below(terminator, count)
+  ensures ssa.all_below(result, count)
+{
+  match terminator {
+    Jump(edge) => edge.arguments.copy()
+    Branch(condition, yes, no) => {
+      var operands = [condition]
+      mut operands.append_items(yes.arguments)
+      mut operands.append_items(no.arguments)
+      operands
+    }
+    Switch(value, cases, otherwise) => {
+      var operands = [value]
+      mut operands.append_items(otherwise.arguments)
+      for case in cases
+        invariant ssa.all_below(operands, count)
+      {
+        mut operands.append_items(case.edge.arguments)
+      }
+      operands
+    }
+    Return(values, ..) => values.copy()
+    Unreachable(_) => []
+  }
+}
+
+fn is_rematerialized(operation: ssa.Operation) -> Bool {
+  operation is Constant(..) | SymbolAddress(..) | SlotAddress(_)
+}
+
+fn record_pinned_uses(draft: ssa.Draft, dominators: ssa.Dominators) -> Usages
+  requires dominators.block_count() == draft.blocks.length()
+  requires forall i in 0..draft.blocks.length() => ssa.block_refers_below(draft.blocks[i], count: draft.values.length())
+  ensures result.block_count == dominators.block_count() && result.entries.length() == draft.values.length()
+{
+  let count = draft.values.length()
+  var usages = Usages(block_count: dominators.block_count(), entries: List.filled(None, count))
+  for index, block in draft.blocks.enumerate()
+    invariant usages.block_count == dominators.block_count() && usages.entries.length() == count
+  {
+    for located in block.steps
+      invariant usages.block_count == dominators.block_count() && usages.entries.length() == count
+    {
+      mut usages.record_all(dominators, list_step_operands(located.step, count), block: index)
+    }
+    mut usages.record_all(dominators, list_terminator_operands(block.terminator, count), block: index)
+  }
+  usages
+}
+
+fn find_first_blocks(draft: ssa.Draft) -> List[UInt64]
+  requires ssa.values_are_ordered(draft.values)
+  ensures result.length() == draft.values.length()
+{
+  let count = draft.values.length()
+  var first_blocks: List[UInt64] = List.filled(0, count)
+  for index, block in draft.blocks.enumerate()
+    invariant first_blocks.length() == count
+  {
+    var definitions = block.parameters.copy()
+    for located in block.steps {
+      mut definitions.append(located.step.definitions())
+    }
+    for definition in definitions
+      invariant first_blocks.length() == count
+    {
+      if definition.index < count {
+        first_blocks[definition.index] = index
+      }
+    }
+  }
+  for index, value in draft.values.enumerate()
+    invariant first_blocks.length() == count
+  {
+    if value is Computed(operation) {
+      for operand in list_operands(operation, count: index)
+        invariant first_blocks.length() == count
+      {
+        first_blocks[index] = first_blocks[index].max(first_blocks[operand.index])
+      }
+    }
+  }
+  first_blocks
+}
+
+fn choose_block(dominators: ssa.Dominators, loop_depths: List[UInt64], first: UInt64, last: UInt64) -> UInt64
+  requires last < dominators.block_count() && loop_depths.length() == dominators.block_count()
+  ensures result <= last
+{
+  var chosen = last
+  var candidate = last
+  while candidate > first
+    invariant candidate <= last && chosen <= last
+    decreases candidate
+  {
+    candidate = dominators.immediate_dominator(ssa.BlockId(candidate)).index
+    if candidate >= first && loop_depths[candidate] < loop_depths[chosen] {
+      chosen = candidate
+    }
+  }
+  chosen
+}
+
+fn find_extents(draft: ssa.Draft) -> Map[ssa.ValueId, UInt64] {
+  var extents: Map[ssa.ValueId, UInt64] = [:]
+  for block in draft.blocks {
+    for located in block.steps {
+      match located.step {
+        Refine(output, claim: Dereferenceable(bytes), ..) => mut extents.insert(output, bytes)
+        Allocate(address, bytes, ..) => if draft.values.get(bytes.index) is Some(Computed(Constant(bits, ..))) {
+          mut extents.insert(address, bits)
+        }
+        _ => {}
+      }
+    }
+  }
+  extents
+}
+
+fn plan_schedule(draft: ssa.Draft, dominators: ssa.Dominators, loop_depths: List[UInt64]) -> Schedule
+  requires ssa.values_are_ordered(draft.values)
+  requires dominators.block_count() == draft.blocks.length() && loop_depths.length() == draft.blocks.length()
+  requires forall i in 0..draft.blocks.length() => ssa.block_refers_below(draft.blocks[i], count: draft.values.length())
+  ensures result.settled.length() == draft.blocks.length()
+  ensures forall i in 0..result.settled.length() => ssa.all_below(result.settled[i], count: draft.values.length())
+{
+  let count = draft.values.length()
+  let first_blocks = find_first_blocks(draft)
+  var usages = record_pinned_uses(draft, dominators)
+  var demands: Map[ssa.ValueId, Demand] = [:]
+  var lifetimes: Map[ssa.ValueId, Lifetime] = [:]
+  var settled: List[List[ssa.ValueId]] = List.filled([], count: draft.blocks.length())
+  for distance in 0..count
+    invariant usages.block_count == dominators.block_count() && usages.entries.length() == count
+    invariant settled.length() == draft.blocks.length()
+    invariant forall i in 0..settled.length() => ssa.all_below(settled[i], count)
+  {
+    let index = count - 1 - distance
+    let value = ssa.ValueId(index)
+    let Some(usage) = usages.entries[index] else {
+      continue
+    }
+    var first = first_blocks[index]
+    if draft.values[index] is Computed(operation) {
+      if is_rematerialized(operation) {
+        continue
+      }
+      first = choose_block(dominators, loop_depths, first, last: usage.block)
+      mut usages.record_all(dominators, list_operands(operation, count: index), block: first)
+    }
+    let demand = if usage.is_shared || first != usage.block { Demand.InLocal } else { Demand.OnStack }
+    if demand is InLocal && draft.values[index] is Computed(_) {
+      mut settled[first].push(value)
+    }
+    mut demands.insert(value, demand)
+    mut lifetimes.insert(value, Lifetime(first, last: usage.last))
+  }
+  Schedule(own demands, own settled, own lifetimes, extents: find_extents(draft))
+}

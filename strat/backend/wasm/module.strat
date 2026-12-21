@@ -1,0 +1,389 @@
+use backend.object
+use backend.symbol
+
+public type AssemblyError =
+  | Undefined(symbol: symbol.Symbol, referrer: symbol.Symbol)
+  | DefinedTwice(symbol: symbol.Symbol)
+  | UntypedImport(import: symbol.Import, referrer: symbol.Symbol)
+  | UnsupportedField(symbol: symbol.Symbol)
+  | NotData(symbol: symbol.Symbol)
+  | NotAFunction(symbol: symbol.Symbol)
+  | TooLarge
+
+let page_bytes: UInt64 = 0x1_0000
+let shadow_stack_bytes: UInt64 = 0x10_0000
+let default_import_module: String = "env"
+let end_of_expression: UInt8 = 0x0B
+
+type Location =
+  | Function(index: UInt64)
+  | Data(address: UInt64)
+
+type ImportedFunction(symbol: symbol.Import, type: FunctionType)
+
+type Numbering(
+  types: Map[FunctionType, UInt64],
+  imports: Map[ImportedFunction, UInt64],
+  locations: Map[symbol.Symbol, Location],
+)
+
+type PlacedData(fragment: object.Fragment, address: UInt64)
+
+type DataLayout(placed: List[PlacedData], end: UInt64)
+  invariant end < address_space
+  invariant forall i in 0..placed.length() => placed[i].address < address_space
+
+fn Numbering.type_index(mut self, type: FunctionType) -> UInt64
+  modifies self.types
+{
+  let next = self.types.length()
+  mut self.types.get_or_insert(type.copy(), default: next)
+}
+
+fn Numbering.number_imports(mut self, references: List[Reference]) {
+  for reference in references {
+    if reference.target is Function(callee: Imported(symbol), type) {
+      let next = self.imports.length()
+      let _ = mut self.imports.get_or_insert(ImportedFunction(symbol: symbol.copy(), type: type.copy()), default: next)
+    }
+  }
+}
+
+fn Numbering.locate(mut self, symbol: symbol.Symbol, location: Location) -> Result[Unit, AssemblyError] {
+  if self.locations.contains(symbol) {
+    return Err(AssemblyError.DefinedTwice(symbol))
+  }
+  mut self.locations.insert(symbol, location)
+  Ok(Unit)
+}
+
+fn place_data(fragments: List[object.Fragment]) -> Result[DataLayout, AssemblyError] {
+  var placed: List[PlacedData] = []
+  var end = shadow_stack_bytes
+  for fragment in fragments
+    invariant end < address_space
+    invariant forall i in 0..placed.length() => placed[i].address < address_space
+  {
+    if fragment.section is Code {
+      return Err(AssemblyError.NotData(fragment.symbol))
+    }
+    let Some(address) = align_up(end, fragment.alignment) else {
+      return Err(AssemblyError.TooLarge)
+    }
+    let Some(next) = address.checked_add(fragment.bytes.length()) else {
+      return Err(AssemblyError.TooLarge)
+    }
+    if next >= address_space {
+      return Err(AssemblyError.TooLarge)
+    }
+    mut placed.push(PlacedData(fragment: fragment.copy(), address))
+    end = next
+  }
+  Ok(DataLayout(own placed, end))
+}
+
+fn number_module(functions: List[Fragment], data: DataLayout) -> Result[Numbering, AssemblyError] {
+  var numbering = Numbering(types: [:], imports: [:], locations: [:])
+  for function in functions {
+    mut numbering.number_imports(function.references)
+  }
+  let imported = numbering.imports.length()
+  for ordinal, function in functions.enumerate() {
+    let Some(index) = imported.checked_add(ordinal) else {
+      return Err(AssemblyError.TooLarge)
+    }
+    mut numbering.locate(function.symbol, Location.Function(index))?
+  }
+  for placed in data.placed {
+    mut numbering.locate(placed.fragment.symbol, Location.Data(placed.address))?
+  }
+  Ok(own numbering)
+}
+
+fn Numbering.resolve_address(
+  self,
+  referent: symbol.Referent,
+  addend: Int64,
+  referrer: symbol.Symbol,
+) -> Result[UInt64, AssemblyError]
+  ensures result is Ok(address) ==> address < address_space
+{
+  match referent {
+    Imported(import) => Err(AssemblyError.UntypedImport(import: import.copy(), referrer))
+    Defined(symbol) => {
+      let base = match self.locations.get(symbol) {
+        Some(Function(index)) => index.checked_add(1).ok_or(AssemblyError.TooLarge)?
+        Some(Data(address)) => address
+        None => return Err(AssemblyError.Undefined(symbol, referrer))
+      }
+      Ok(base.wrapping_add(addend.to_unsigned_bits()) % address_space)
+    }
+  }
+}
+
+fn Numbering.resolve_callee(
+  self,
+  callee: symbol.Referent,
+  type: FunctionType,
+  referrer: symbol.Symbol,
+) -> Result[UInt64, AssemblyError] {
+  match callee {
+    Imported(import) => match self.imports.get(ImportedFunction(symbol: import.copy(), type: type.copy())) {
+      Some(index) => Ok(index)
+      None => Err(AssemblyError.UntypedImport(import: import.copy(), referrer))
+    }
+    Defined(symbol) => match self.locations.get(symbol) {
+      Some(Function(index)) => Ok(index)
+      Some(Data(_)) => Err(AssemblyError.NotAFunction(symbol))
+      None => Err(AssemblyError.Undefined(symbol, referrer))
+    }
+  }
+}
+
+fn encode_padded(value: UInt64, sign: UInt8) -> List[UInt8]
+  requires value < address_space && sign <= 0x70
+  ensures result.length() == reference_bytes
+{
+  [
+    encode_digit(value % 0x80, is_complemented: false) + 0x80,
+    encode_digit(value / 0x80 % 0x80, is_complemented: false) + 0x80,
+    encode_digit(value / 0x4000 % 0x80, is_complemented: false) + 0x80,
+    encode_digit(value / 0x20_0000 % 0x80, is_complemented: false) + 0x80,
+    encode_digit(value / 0x1000_0000, is_complemented: false) + sign,
+  ]
+}
+
+fn encode_index(index: UInt64) -> Result[List[UInt8], AssemblyError]
+  ensures result is Ok(bytes) ==> bytes.length() == reference_bytes
+{
+  if index < address_space { Ok(encode_padded(index, sign: 0)) } else { Err(AssemblyError.TooLarge) }
+}
+
+fn encode_address(address: UInt64) -> List[UInt8]
+  requires address < address_space
+  ensures result.length() == reference_bytes
+{
+  encode_padded(address, sign: if address >= address_space / 2 { 0x70 } else { 0 })
+}
+
+fn Numbering.encode_reference(mut self, target: Target, referrer: symbol.Symbol) -> Result[List[UInt8], AssemblyError]
+  ensures result is Ok(bytes) ==> bytes.length() == reference_bytes
+{
+  match target {
+    Function(callee, type) => encode_index(self.resolve_callee(callee, type, referrer)?)
+    Type(type) => encode_index(mut self.type_index(type))
+    Address(referent, addend) => Ok(encode_address(self.resolve_address(referent, addend, referrer)?))
+  }
+}
+
+fn Numbering.link_function(mut self, function: Fragment) -> Result[List[UInt8], AssemblyError] {
+  var body = function.body.copy()
+  for reference in function.references
+    invariant body.length() == function.body.length()
+  {
+    let encoded = mut self.encode_reference(reference.target, referrer: function.symbol)?
+    for index in 0..reference_bytes
+      invariant body.length() == function.body.length()
+    {
+      body[reference.offset + index] = encoded[index]
+    }
+  }
+  Ok(own body)
+}
+
+fn Numbering.link_data(self, fragment: object.Fragment) -> Result[List[UInt8], AssemblyError] {
+  var bytes = fragment.bytes.copy()
+  for reference in fragment.references
+    invariant bytes.length() == fragment.bytes.length()
+  {
+    if !(reference.field is Absolute32) {
+      return Err(AssemblyError.UnsupportedField(fragment.symbol))
+    }
+    let address = self.resolve_address(reference.target, reference.addend, referrer: fragment.symbol)?
+    let encoded = UInt32.from_integer(address).to_little_endian_bytes()
+    for index: UInt64 in 0..4
+      invariant bytes.length() == fragment.bytes.length()
+    {
+      bytes[reference.offset + index] = encoded[index]
+    }
+  }
+  Ok(own bytes)
+}
+
+fn append_name(bytes: mut List[UInt8], name: String) {
+  append_unsigned(mut bytes, name.length())
+  mut bytes.append_items(name.bytes())
+}
+
+fn append_section(module: mut List[UInt8], identifier: UInt8, contents: List[UInt8]) {
+  mut module.push(identifier)
+  append_unsigned(mut module, contents.length())
+  mut module.append_items(contents)
+}
+
+fn append_vector(module: mut List[UInt8], identifier: UInt8, count: UInt64, entries: List[UInt8]) {
+  if count > 0 {
+    var contents: List[UInt8] = []
+    append_unsigned(mut contents, count)
+    mut contents.append_items(entries)
+    append_section(mut module, identifier, contents)
+  }
+}
+
+fn append_number_types(bytes: mut List[UInt8], types: List[NumberType]) {
+  append_unsigned(mut bytes, types.length())
+  for type in types {
+    mut bytes.push(encode_number_type(type))
+  }
+}
+
+fn encode_types(types: Map[FunctionType, UInt64]) -> List[UInt8] {
+  var entries: List[UInt8] = []
+  for type in types.keys() {
+    mut entries.push(0x60)
+    append_number_types(mut entries, type.parameters)
+    append_number_types(mut entries, type.results)
+  }
+  entries
+}
+
+fn Numbering.encode_imports(mut self) -> List[UInt8] {
+  var entries: List[UInt8] = []
+  for imported in self.imports.copy().keys() {
+    append_name(mut entries, match imported.symbol.library {
+      Some(library) => library
+      None => default_import_module
+    })
+    append_name(mut entries, imported.symbol.name)
+    mut entries.push(0)
+    append_unsigned(mut entries, mut self.type_index(imported.type))
+  }
+  entries
+}
+
+fn append_address_constant(bytes: mut List[UInt8], address: UInt64)
+  requires address < address_space
+{
+  mut bytes.push(0x41)
+  append_signed(mut bytes, Int64.from_integer(word_bits(address).to_signed_bits()))
+  mut bytes.push(end_of_expression)
+}
+
+fn encode_globals(heap_base: UInt64) -> List[UInt8]
+  requires heap_base < address_space
+{
+  var entries: List[UInt8] = [0x7F, 1]
+  append_address_constant(mut entries, shadow_stack_bytes)
+  mut entries.append_items([0x7F, 1])
+  append_address_constant(mut entries, 0)
+  mut entries.append_items([0x7F, 0])
+  append_address_constant(mut entries, heap_base)
+  entries
+}
+
+type ExportKind = Function | Table | Memory | Global
+
+fn append_export(bytes: mut List[UInt8], name: String, kind: ExportKind, index: UInt64) {
+  append_name(mut bytes, name)
+  mut bytes.push(match kind {
+    Function => 0
+    Table => 1
+    Memory => 2
+    Global => 3
+  })
+  append_unsigned(mut bytes, index)
+}
+
+fn encode_exports(entry: UInt64) -> List[UInt8] {
+  var entries: List[UInt8] = []
+  append_export(mut entries, "_start", ExportKind.Function, index: entry)
+  append_export(mut entries, "__indirect_function_table", ExportKind.Table, index: 0)
+  append_export(mut entries, "memory", ExportKind.Memory, index: 0)
+  append_export(mut entries, "__stack_pointer", ExportKind.Global, index: 0)
+  append_export(mut entries, "suspension_phase", ExportKind.Global, index: 1)
+  append_export(mut entries, "__heap_base", ExportKind.Global, index: 2)
+  entries
+}
+
+fn encode_table_elements(count: UInt64) -> List[UInt8] {
+  var entries: List[UInt8] = [0]
+  append_address_constant(mut entries, 1)
+  append_unsigned(mut entries, count)
+  for index in 0..count {
+    append_unsigned(mut entries, index)
+  }
+  entries
+}
+
+fn encode_function_names(imports: Map[ImportedFunction, UInt64], functions: List[Fragment]) -> List[UInt8] {
+  var names: List[String] = []
+  for imported in imports.keys() {
+    mut names.push(imported.symbol.name.copy())
+  }
+  for function in functions {
+    mut names.push(function.name.copy())
+  }
+  var entries: List[UInt8] = []
+  append_unsigned(mut entries, names.length())
+  for index, name in names.enumerate() {
+    append_unsigned(mut entries, index)
+    append_name(mut entries, name)
+  }
+  var contents: List[UInt8] = []
+  append_name(mut contents, "name")
+  append_section(mut contents, identifier: 1, entries)
+  contents
+}
+
+public fn assemble(
+  functions: List[Fragment],
+  data: List[object.Fragment],
+  entry: symbol.Symbol,
+) -> Result[List[UInt8], AssemblyError] {
+  let layout = place_data(data)?
+  var numbering = number_module(functions, layout)?
+  let Some(Function(entry_index)) = numbering.locations.get(entry) else {
+    return Err(AssemblyError.NotAFunction(entry))
+  }
+  let started = entry_index
+  let Some(function_count) = numbering.imports.length().checked_add(functions.length()) else {
+    return Err(AssemblyError.TooLarge)
+  }
+  if function_count >= address_space - 1 {
+    return Err(AssemblyError.TooLarge)
+  }
+  let imports = mut numbering.encode_imports()
+  var function_types: List[UInt8] = []
+  var code: List[UInt8] = []
+  for function in functions {
+    append_unsigned(mut function_types, mut numbering.type_index(function.type))
+    let body = mut numbering.link_function(function)?
+    append_unsigned(mut code, body.length())
+    mut code.append_items(body)
+  }
+  var segments: List[UInt8] = []
+  for placed in layout.placed {
+    let bytes = numbering.link_data(placed.fragment)?
+    mut segments.push(0)
+    append_address_constant(mut segments, placed.address)
+    append_unsigned(mut segments, bytes.length())
+    mut segments.append_items(bytes)
+  }
+  var table: List[UInt8] = [0x70, 0]
+  append_unsigned(mut table, function_count + 1)
+  var memory: List[UInt8] = [0]
+  append_unsigned(mut memory, layout.end / page_bytes + 1)
+  var module: List[UInt8] = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  append_vector(mut module, identifier: 1, count: numbering.types.length(), encode_types(numbering.types))
+  append_vector(mut module, identifier: 2, count: numbering.imports.length(), imports)
+  append_vector(mut module, identifier: 3, count: functions.length(), function_types)
+  append_vector(mut module, identifier: 4, count: 1, table)
+  append_vector(mut module, identifier: 5, count: 1, memory)
+  append_vector(mut module, identifier: 6, count: 3, encode_globals(heap_base: layout.end))
+  append_vector(mut module, identifier: 7, count: 6, encode_exports(started))
+  append_vector(mut module, identifier: 9, count: 1, encode_table_elements(function_count))
+  append_vector(mut module, identifier: 10, count: functions.length(), code)
+  append_vector(mut module, identifier: 11, count: layout.placed.length(), segments)
+  append_section(mut module, identifier: 0, encode_function_names(numbering.imports, functions))
+  Ok(own module)
+}

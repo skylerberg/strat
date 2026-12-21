@@ -181,6 +181,7 @@ divides into three parts:
 | `SwitchStack(save, restore)` | Stores the stack pointer at the address `save` and loads it from the address `restore`. It preserves every register that the native convention preserves. |
 | `StartStack(top, entry, argument)` | Returns a stack pointer. Switching to it calls `entry(argument)` with the native convention. The first frame has a frame pointer of zero, which ends a walk of the stack. |
 | `RequireFeatures()` | Ends the program with status 126 when the processor lacks a feature that the code assumes. It exists on every target and uses only the baseline instructions. |
+| `ReadFramePointer()` | Returns the frame pointer of its caller, and sets up no frame of its own. |
 
 Native code keeps a frame pointer in every function that makes a call, so that a
 panic can walk the stack.
@@ -203,7 +204,9 @@ looks up each return address, so only a panic pays for its trace.
 - A generator adds one `LineEntry` for each of them at the offset that follows a
   call, which is the return address.
 - The linker keeps one row for each function that has line entries, with its
-  address, its length, and the address of its entries. An update patches only
+  address, its length, the number of its entries, and their address. A panic
+  never returns, so its call can be the last instruction: a return address can
+  equal the end of its function, and an entry's offset can equal its length. An update patches only
   the rows of the functions that it places. A panic scans the rows.
 - A walk ends at a zero frame pointer. It can end early at a foreign frame that
   keeps no frame pointer.
