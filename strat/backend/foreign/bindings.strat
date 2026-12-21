@@ -1,3 +1,4 @@
+use backend.routines
 use backend.scalar
 use backend.symbol
 use standard_library.libc
@@ -27,14 +28,18 @@ public type Argument =
   | CallbackAddress(callback: Callback)
   | TableAddress(table: Table)
 
-public type CallOutput =
-  | Returned
-  | Dereferenced(scalar: scalar.Scalar)
-  | ViewedText(is_present: UInt64, strlen: Function)
-  | CopiedText(strlen: Function)
-  | CopiedBytes(length: Function)
+public type PassedArgument(parameter: Parameter, source: Argument)
 
 public type Interruption(errno: Function, code: UInt64)
+
+public type CallOutput =
+  | Nothing
+  | Never
+  | Returned(scalar: scalar.Scalar, interruption: Option[Interruption])
+  | Dereferenced(scalar: scalar.Scalar)
+  | ViewedText(is_present: UInt64)
+  | CopiedText
+  | CopiedBytes(length: symbol.Import)
 
 public type Location =
   | Field(offset: UInt64)
@@ -48,10 +53,10 @@ public type Conversion =
 
 public type Operation =
   | Call(
-    function: Function,
-    arguments: List[Argument],
+    symbol: symbol.Import,
+    arguments: List[PassedArgument],
+    variable_arguments: List[PassedArgument],
     output: CallOutput,
-    interruption: Option[Interruption],
     is_blocking: Bool,
   )
   | Load(location: Location, scalar: scalar.Scalar, conversion: Conversion)
@@ -62,12 +67,15 @@ public type Operation =
   | AtomicLoad
   | AtomicExchange
   | AtomicCompareExchange
+  | RunningTask
+  | ThreadCaller
 
 public type Description =
   | Operation(operation: Operation)
-  | RuntimeVariable(size: UInt64, alignment: UInt64, first_word: Int64)
-  | RuntimeRoutine
-  | RoutineAddress
+  | RuntimeVariable(object: routines.StaticObject, size: UInt64, alignment: UInt64, first_word: Int64)
+  | RuntimeRoutine(routine: routines.Routine.ResumeTask | routines.Routine.SwitchTask)
+  | RoutineAddress(routine: routines.Routine)
+  | Undescribed
   | Unavailable
 
 let poller_events_size: UInt64 = 2048
@@ -78,14 +86,93 @@ let constraint_stride: UInt64 = 12
 let constraint_usages_offset: UInt64 = 32
 let constraint_usage_stride: UInt64 = 8
 
-fn make_call(function: Function, arguments: List[Argument], output: CallOutput) -> Operation {
+public fn find_result(output: CallOutput) -> Option[scalar.Scalar] {
+  match output {
+    Nothing | Never => None
+    Returned(scalar: returned, ..) => Some(returned)
+    Dereferenced(_) | ViewedText(_) | CopiedText | CopiedBytes(_) => Some(address)
+  }
+}
+
+public fn find_interruption(output: CallOutput) -> Option[Interruption] {
+  match output {
+    Returned(interruption, ..) => interruption.copy()
+    _ => None
+  }
+}
+
+public fn list_arguments(call: Operation.Call) -> List[PassedArgument] {
+  var arguments = call.arguments.copy()
+  mut arguments.append_items(call.variable_arguments)
+  own arguments
+}
+
+public fn describe_callee(call: Operation.Call) -> Function {
+  var parameters: List[Parameter] = []
+  for argument in call.arguments {
+    mut parameters.push(argument.parameter)
+  }
+  let fixed_count = parameters.length()
+  for argument in call.variable_arguments
+    invariant parameters.length() >= fixed_count
+  {
+    mut parameters.push(argument.parameter)
+  }
+  Function(
+    symbol: call.symbol.copy(),
+    own parameters,
+    result: find_result(call.output),
+    variadic_from: if call.variable_arguments.is_empty() { None } else { Some(fixed_count) },
+    returns: !(call.output is Never),
+  )
+}
+
+public fn measure_call(measured: Function, length: symbol.Import) -> Function {
+  Function(
+    symbol: length.copy(),
+    parameters: measured.parameters.copy(),
+    result: Some(bits32),
+    variadic_from: None,
+    returns: true,
+  )
+}
+
+fn make_call(symbol: own symbol.Import, arguments: List[PassedArgument], output: CallOutput) -> Operation {
   Operation.Call(
-    function: function.copy(),
+    own symbol,
     arguments: arguments.copy(),
+    variable_arguments: [],
     output: output.copy(),
-    interruption: None,
     is_blocking: false,
   )
+}
+
+fn pass(parameter: Parameter, source: own Argument) -> PassedArgument {
+  PassedArgument(parameter, own source)
+}
+
+fn pass_operand(parameter: Parameter, position: UInt64) -> PassedArgument {
+  pass(parameter, Argument.Parameter(position))
+}
+
+fn pass_operands(parameters: List[Parameter]) -> List[PassedArgument] {
+  var arguments: List[PassedArgument] = []
+  for position, parameter in parameters.enumerate() {
+    mut arguments.push(pass_operand(parameter, position))
+  }
+  own arguments
+}
+
+fn return_scalar(type: scalar.Scalar) -> CallOutput {
+  CallOutput.Returned(scalar: type, interruption: None)
+}
+
+fn sqlite_symbol(name: String) -> symbol.Import {
+  symbol.Import(library: Some("sqlite3"), name: name.copy(), version: None)
+}
+
+fn libc_symbol(name: String) -> symbol.Import {
+  symbol.Import(library: None, name: name.copy(), version: None)
 }
 
 fn read_buffer(position: UInt64) -> Argument {
@@ -96,51 +183,28 @@ fn receive_word(position: UInt64) -> Argument {
   Argument.Outputs(first: position, count: 1, scalar: bits64, initial: InitialOutput.Zero)
 }
 
-fn make_sqlite_import(name: String, parameters: List[Parameter], output: Option[scalar.Scalar]) -> Function
-  ensures result.parameters.length() == parameters.length()
-{
-  Function(
-    symbol: symbol.Import(library: Some("sqlite3"), name: name.copy(), version: None),
-    parameters: parameters.copy(),
-    result: output,
-    variadic_from: None,
-    returns: true,
-  )
+fn call_sqlite(name: String, arguments: List[PassedArgument], output: CallOutput) -> Operation {
+  make_call(sqlite_symbol(name), arguments, output)
 }
 
-fn call_on_parameters(name: String, parameters: List[Parameter], output: Option[scalar.Scalar]) -> Operation {
-  make_call(
-    function: make_sqlite_import(name, parameters, output),
-    arguments: List.generate(parameters.length(), fn(position) { Argument.Parameter(position) }),
-    output: CallOutput.Returned,
-  )
+fn call_on_operands(name: String, parameters: List[Parameter], output: CallOutput) -> Operation {
+  call_sqlite(name, pass_operands(parameters), output)
 }
 
 fn read_bytes(name: String, length_name: String, parameters: List[Parameter]) -> Operation {
-  make_call(
-    function: make_sqlite_import(name, parameters, output: Some(address)),
-    arguments: List.generate(parameters.length(), fn(position) { Argument.Parameter(position) }),
-    output: CallOutput.CopiedBytes(make_sqlite_import(length_name, parameters, output: Some(bits32))),
-  )
-}
-
-fn read_text(name: String, parameter: Parameter) -> Operation {
-  make_call(
-    function: make_sqlite_import(name, parameters: [parameter], output: Some(address)),
-    arguments: [Argument.Parameter(0)],
-    output: CallOutput.CopiedText(strlen()),
-  )
+  call_on_operands(name, parameters, CallOutput.CopiedBytes(sqlite_symbol(length_name)))
 }
 
 fn open_database(path: own Argument, database: UInt64, flags: Int64) -> Operation {
-  make_call(
-    function: make_sqlite_import(
-      "sqlite3_open_v2",
-      parameters: [pointer, pointer, signed32, pointer],
-      output: Some(bits32),
-    ),
-    arguments: [own path, receive_word(database), Argument.Constant(flags), Argument.Constant(0)],
-    output: CallOutput.Returned,
+  call_sqlite(
+    "sqlite3_open_v2",
+    [
+      pass(pointer, own path),
+      pass(pointer, receive_word(database)),
+      pass(signed32, Argument.Constant(flags)),
+      pass(pointer, Argument.Constant(0)),
+    ],
+    output: return_scalar(bits32),
   )
 }
 
@@ -195,147 +259,136 @@ fn make_hook_table() -> Table {
 }
 
 fn describe_sqlite_call(call: libc.SqliteCall) -> Operation {
-  let status = Some(bits32)
+  let status = return_scalar(bits32)
   match call {
     Open => open_database(path: read_buffer(0), database: 1, flags: 0x10006)
     OpenReadOnly => open_database(path: read_buffer(0), database: 1, flags: 0x10001)
     OpenMemory => open_database(path: Argument.Text(":memory:"), database: 0, flags: 0x10086)
-    Close => call_on_parameters("sqlite3_close_v2", parameters: [pointer], output: status)
-    BusyTimeout => call_on_parameters("sqlite3_busy_timeout", parameters: [pointer, signed32], output: status)
-    Prepare => make_call(
-      function: make_sqlite_import(
-        "sqlite3_prepare_v2",
-        parameters: [pointer, pointer, signed32, pointer, pointer],
-        output: status,
-      ),
-      arguments: [
-        Argument.Parameter(0),
-        read_buffer(1),
-        Argument.BufferLength(1),
-        receive_word(2),
-        Argument.OffsetWithin(position: 3, buffer: 1),
+    Close => call_on_operands("sqlite3_close_v2", parameters: [pointer], output: status)
+    BusyTimeout => call_on_operands("sqlite3_busy_timeout", parameters: [pointer, signed32], output: status)
+    Prepare => call_sqlite(
+      "sqlite3_prepare_v2",
+      [
+        pass_operand(pointer, position: 0),
+        pass(pointer, read_buffer(1)),
+        pass(signed32, Argument.BufferLength(1)),
+        pass(pointer, receive_word(2)),
+        pass(pointer, Argument.OffsetWithin(position: 3, buffer: 1)),
       ],
-      output: CallOutput.Returned,
+      output: status,
     )
-    Finalize => call_on_parameters("sqlite3_finalize", parameters: [pointer], output: status)
-    Reset => call_on_parameters("sqlite3_reset", parameters: [pointer], output: status)
-    ClearBindings => call_on_parameters("sqlite3_clear_bindings", parameters: [pointer], output: status)
-    ColumnCount => call_on_parameters("sqlite3_column_count", parameters: [pointer], output: status)
-    Step => call_on_parameters("sqlite3_step", parameters: [pointer], output: status)
-    BindNull => call_on_parameters("sqlite3_bind_null", parameters: [pointer, signed32], output: status)
-    ResultNull => call_on_parameters("sqlite3_result_null", parameters: [pointer], output: None)
-    BindInt64 => call_on_parameters("sqlite3_bind_int64", parameters: [pointer, signed32, signed64], output: status)
-    ResultInt64 => call_on_parameters("sqlite3_result_int64", parameters: [pointer, signed64], output: None)
-    BindFloat64 => call_on_parameters("sqlite3_bind_double", parameters: [pointer, signed32, float64], output: status)
-    BindText => make_call(
-      function: make_sqlite_import(
-        "sqlite3_bind_text64",
-        parameters: [pointer, signed32, pointer, unsigned64, pointer, unsigned8],
-        output: status,
-      ),
-      arguments: [
-        Argument.Parameter(0),
-        Argument.Parameter(1),
-        read_buffer(2),
-        Argument.BufferLength(2),
-        Argument.Constant(-1),
-        Argument.Constant(1),
+    Finalize => call_on_operands("sqlite3_finalize", parameters: [pointer], output: status)
+    Reset => call_on_operands("sqlite3_reset", parameters: [pointer], output: status)
+    ClearBindings => call_on_operands("sqlite3_clear_bindings", parameters: [pointer], output: status)
+    ColumnCount => call_on_operands("sqlite3_column_count", parameters: [pointer], output: status)
+    Step => call_on_operands("sqlite3_step", parameters: [pointer], output: status)
+    BindNull => call_on_operands("sqlite3_bind_null", parameters: [pointer, signed32], output: status)
+    ResultNull => call_on_operands("sqlite3_result_null", parameters: [pointer], output: CallOutput.Nothing)
+    BindInt64 => call_on_operands("sqlite3_bind_int64", parameters: [pointer, signed32, signed64], output: status)
+    ResultInt64 => call_on_operands("sqlite3_result_int64", parameters: [pointer, signed64], output: CallOutput.Nothing)
+    BindFloat64 => call_on_operands("sqlite3_bind_double", parameters: [pointer, signed32, float64], output: status)
+    BindText => call_sqlite(
+      "sqlite3_bind_text64",
+      [
+        pass_operand(pointer, position: 0),
+        pass_operand(signed32, position: 1),
+        pass(pointer, read_buffer(2)),
+        pass(unsigned64, Argument.BufferLength(2)),
+        pass(pointer, Argument.Constant(-1)),
+        pass(unsigned8, Argument.Constant(1)),
       ],
-      output: CallOutput.Returned,
+      output: status,
     )
-    BindBlob => make_call(
-      function: make_sqlite_import(
-        "sqlite3_bind_blob64",
-        parameters: [pointer, signed32, pointer, unsigned64, pointer],
-        output: status,
-      ),
-      arguments: [
-        Argument.Parameter(0),
-        Argument.Parameter(1),
-        read_buffer(2),
-        Argument.BufferLength(2),
-        Argument.Constant(-1),
+    BindBlob => call_sqlite(
+      "sqlite3_bind_blob64",
+      [
+        pass_operand(pointer, position: 0),
+        pass_operand(signed32, position: 1),
+        pass(pointer, read_buffer(2)),
+        pass(unsigned64, Argument.BufferLength(2)),
+        pass(pointer, Argument.Constant(-1)),
       ],
-      output: CallOutput.Returned,
+      output: status,
     )
-    ResultBlob => make_call(
-      function: make_sqlite_import(
-        "sqlite3_result_blob64",
-        parameters: [pointer, pointer, unsigned64, pointer],
-        output: None,
-      ),
-      arguments: [Argument.Parameter(0), read_buffer(1), Argument.BufferLength(1), Argument.Constant(-1)],
-      output: CallOutput.Returned,
+    ResultBlob => call_sqlite(
+      "sqlite3_result_blob64",
+      [
+        pass_operand(pointer, position: 0),
+        pass(pointer, read_buffer(1)),
+        pass(unsigned64, Argument.BufferLength(1)),
+        pass(pointer, Argument.Constant(-1)),
+      ],
+      output: CallOutput.Nothing,
     )
-    ColumnType => call_on_parameters("sqlite3_column_type", parameters: [pointer, signed32], output: status)
-    ColumnInt64 => call_on_parameters("sqlite3_column_int64", parameters: [pointer, signed32], output: Some(bits64))
-    ColumnFloat64 =>
-      call_on_parameters("sqlite3_column_double", parameters: [pointer, signed32], output: Some(scalar.Scalar.Float64))
+    ColumnType => call_on_operands("sqlite3_column_type", parameters: [pointer, signed32], output: status)
+    ColumnInt64 =>
+      call_on_operands("sqlite3_column_int64", parameters: [pointer, signed32], output: return_scalar(bits64))
+    ColumnFloat64 => call_on_operands(
+      "sqlite3_column_double",
+      parameters: [pointer, signed32],
+      output: return_scalar(scalar.Scalar.Float64),
+    )
     ColumnText =>
       read_bytes("sqlite3_column_text", length_name: "sqlite3_column_bytes", parameters: [pointer, signed32])
     ColumnBlob =>
       read_bytes("sqlite3_column_blob", length_name: "sqlite3_column_bytes", parameters: [pointer, signed32])
     ValueBlob => read_bytes("sqlite3_value_blob", length_name: "sqlite3_value_bytes", parameters: [pointer])
-    ValueType => call_on_parameters("sqlite3_value_type", parameters: [pointer], output: status)
-    Changes => call_on_parameters("sqlite3_changes64", parameters: [pointer], output: Some(bits64))
-    LastInsertRowid => call_on_parameters("sqlite3_last_insert_rowid", parameters: [pointer], output: Some(bits64))
-    Errcode => call_on_parameters("sqlite3_errcode", parameters: [pointer], output: status)
-    Errmsg => read_text("sqlite3_errmsg", parameter: pointer)
-    Errstr => read_text("sqlite3_errstr", parameter: signed32)
-    Exec => make_call(
-      function: make_sqlite_import(
-        "sqlite3_exec",
-        parameters: [pointer, pointer, pointer, pointer, pointer],
-        output: status,
-      ),
-      arguments: [
-        Argument.Parameter(0),
-        read_buffer(1),
-        Argument.Constant(0),
-        Argument.Constant(0),
-        Argument.Constant(0),
+    ValueType => call_on_operands("sqlite3_value_type", parameters: [pointer], output: status)
+    Changes => call_on_operands("sqlite3_changes64", parameters: [pointer], output: return_scalar(bits64))
+    LastInsertRowid =>
+      call_on_operands("sqlite3_last_insert_rowid", parameters: [pointer], output: return_scalar(bits64))
+    Errcode => call_on_operands("sqlite3_errcode", parameters: [pointer], output: status)
+    Errmsg => call_on_operands("sqlite3_errmsg", parameters: [pointer], output: CallOutput.CopiedText)
+    Errstr => call_on_operands("sqlite3_errstr", parameters: [signed32], output: CallOutput.CopiedText)
+    Exec => call_sqlite(
+      "sqlite3_exec",
+      [
+        pass_operand(pointer, position: 0),
+        pass(pointer, read_buffer(1)),
+        pass(pointer, Argument.Constant(0)),
+        pass(pointer, Argument.Constant(0)),
+        pass(pointer, Argument.Constant(0)),
       ],
-      output: CallOutput.Returned,
+      output: status,
     )
-    SetAuthorizer => make_call(
-      function: make_sqlite_import("sqlite3_set_authorizer", parameters: [pointer, pointer, pointer], output: status),
-      arguments: [
-        Argument.Parameter(0),
-        Argument.CallbackAddress(
-          Callback(
-            module_name: "sqlite",
-            name: "authorize",
-            parameters: [address, bits32, address, address, address, address],
-            output: status,
+    SetAuthorizer => call_sqlite(
+      "sqlite3_set_authorizer",
+      [
+        pass_operand(pointer, position: 0),
+        pass(
+          pointer,
+          Argument.CallbackAddress(
+            Callback(
+              module_name: "sqlite",
+              name: "authorize",
+              parameters: [address, bits32, address, address, address, address],
+              output: Some(bits32),
+            ),
           ),
         ),
-        Argument.Parameter(1),
+        pass_operand(pointer, position: 1),
       ],
-      output: CallOutput.Returned,
+      output: status,
     )
-    Stricmp => make_call(
-      function: make_sqlite_import("sqlite3_stricmp", parameters: [pointer, pointer], output: status),
-      arguments: [Argument.Parameter(0), read_buffer(1)],
-      output: CallOutput.Returned,
+    Stricmp => call_sqlite(
+      "sqlite3_stricmp",
+      [pass_operand(pointer, position: 0), pass(pointer, read_buffer(1))],
+      output: status,
     )
-    CreateModule => make_call(
-      function: make_sqlite_import(
-        "sqlite3_create_module",
-        parameters: [pointer, pointer, pointer, pointer],
-        output: status,
-      ),
-      arguments: [
-        Argument.Parameter(0),
-        read_buffer(1),
-        Argument.TableAddress(make_module_table()),
-        Argument.Constant(0),
+    CreateModule => call_sqlite(
+      "sqlite3_create_module",
+      [
+        pass_operand(pointer, position: 0),
+        pass(pointer, read_buffer(1)),
+        pass(pointer, Argument.TableAddress(make_module_table())),
+        pass(pointer, Argument.Constant(0)),
       ],
-      output: CallOutput.Returned,
+      output: status,
     )
-    DeclareVtab => make_call(
-      function: make_sqlite_import("sqlite3_declare_vtab", parameters: [pointer, pointer], output: status),
-      arguments: [Argument.Parameter(0), read_buffer(1)],
-      output: CallOutput.Returned,
+    DeclareVtab => call_sqlite(
+      "sqlite3_declare_vtab",
+      [pass_operand(pointer, position: 0), pass(pointer, read_buffer(1))],
+      output: status,
     )
     AllocateTable => allocate_zeroed(24)
     AllocateCursor => allocate_zeroed(40)
@@ -366,18 +419,14 @@ fn describe_sqlite_call(call: libc.SqliteCall) -> Operation {
 }
 
 fn release_allocation() -> Operation {
-  make_call(
-    function: make_import("free", parameters: [pointer], output: None),
-    arguments: [Argument.Parameter(0)],
-    output: CallOutput.Returned,
-  )
+  make_call(libc_symbol("free"), pass_operands([pointer]), output: CallOutput.Nothing)
 }
 
 fn allocate_zeroed(size: Int64) -> Operation {
   make_call(
-    function: make_import("calloc", parameters: [unsigned64, unsigned64], output: Some(address)),
-    arguments: [Argument.Constant(1), Argument.Constant(size)],
-    output: CallOutput.Returned,
+    libc_symbol("calloc"),
+    [pass(unsigned64, Argument.Constant(1)), pass(unsigned64, Argument.Constant(size))],
+    output: return_scalar(address),
   )
 }
 
@@ -405,98 +454,117 @@ fn store_constraint_usage(offset: UInt64, scalar: scalar.Scalar, conversion: Con
   )
 }
 
-fn call_synchronization(name: String, arity: UInt64, system: libc.System) -> Operation {
-  make_call(
-    function: select_version(make_import(name, parameters: List.filled(pointer, arity), output: Some(bits32)), system),
-    arguments: List.generate(arity, fn(position) { Argument.Parameter(position) }),
-    output: CallOutput.Returned,
-  )
+fn call_threads(name: String, arguments: List[PassedArgument], system: libc.System) -> Operation {
+  make_call(select_version(libc_symbol(name), system), arguments, output: return_scalar(bits32))
 }
 
-fn count_variable(initial: Int64) -> Description {
-  Description.RuntimeVariable(size: 8, alignment: 8, first_word: initial)
+fn call_synchronization(name: String, arity: UInt64, system: libc.System) -> Operation {
+  call_threads(name, pass_operands(List.filled(pointer, arity)), system)
+}
+
+fn describe_variable(object: routines.StaticObject, size: UInt64, first_word: Int64) -> Description {
+  Description.RuntimeVariable(object, size, alignment: 8, first_word)
+}
+
+fn describe_count(object: routines.StaticObject, initial: Int64) -> Description {
+  describe_variable(object, size: 8, first_word: initial)
+}
+
+fn describe_lock(object: routines.StaticObject, system: libc.System) -> Description {
+  describe_variable(object, size: mutex_size(system), first_word: match system.os {
+    Linux => 0
+    Macos => 0x32AAABA7
+  })
+}
+
+fn describe_condition(object: routines.StaticObject, system: libc.System) -> Description {
+  describe_variable(object, size: 48, first_word: match system.os {
+    Linux => 0
+    Macos => 0x3CB0B1BB
+  })
 }
 
 fn describe_runtime_binding(binding: libc.RuntimeBinding, system: libc.System) -> Description {
   let mutex = mutex_size(system)
-  let lock = Description.RuntimeVariable(size: mutex, alignment: 8, first_word: match system.os {
-    Linux => 0
-    Macos => 0x32AAABA7
-  })
-  let condition = Description.RuntimeVariable(size: 48, alignment: 8, first_word: match system.os {
-    Linux => 0
-    Macos => 0x3CB0B1BB
-  })
   match binding {
     PthreadMutexLock => Description.Operation(call_synchronization("pthread_mutex_lock", arity: 1, system))
     PthreadMutexUnlock => Description.Operation(call_synchronization("pthread_mutex_unlock", arity: 1, system))
     PthreadCondWait => Description.Operation(call_synchronization("pthread_cond_wait", arity: 2, system))
     PthreadCondSignal => Description.Operation(call_synchronization("pthread_cond_signal", arity: 1, system))
     PthreadMutexInit => Description.Operation(
-      make_call(
-        function: make_import("pthread_mutex_init", parameters: [pointer, pointer], output: Some(bits32)),
-        arguments: [Argument.Parameter(0), Argument.Constant(0)],
-        output: CallOutput.Returned,
+      call_threads(
+        "pthread_mutex_init",
+        [pass_operand(pointer, position: 0), pass(pointer, Argument.Constant(0))],
+        system,
       ),
     )
     PthreadMutexDestroy => Description.Operation(call_synchronization("pthread_mutex_destroy", arity: 1, system))
     PthreadCreate => Description.Operation(
-      make_call(
-        function: select_version(
-          make_import("pthread_create", parameters: [pointer, pointer, pointer, pointer], output: Some(bits32)),
-          system,
-        ),
-        arguments: [Argument.Parameter(0), Argument.Constant(0), Argument.Parameter(1), Argument.Parameter(2)],
-        output: CallOutput.Returned,
+      call_threads(
+        "pthread_create",
+        [
+          pass_operand(pointer, position: 0),
+          pass(pointer, Argument.Constant(0)),
+          pass_operand(pointer, position: 1),
+          pass_operand(pointer, position: 2),
+        ],
+        system,
       ),
     )
     Calloc => Description.Operation(
-      make_call(
-        function: make_import("calloc", parameters: [unsigned64, unsigned64], output: Some(address)),
-        arguments: [Argument.Parameter(0), Argument.Parameter(1)],
-        output: CallOutput.Returned,
-      ),
+      make_call(libc_symbol("calloc"), pass_operands([unsigned64, unsigned64]), output: return_scalar(address)),
     )
     Free => Description.Operation(release_allocation())
-    InstallHooks | ThreadCaller | SwitchTask => Description.RuntimeRoutine
-    ThreadEntry | InterruptHandler | SignalsHandler => Description.RoutineAddress
+    InstallHooks => Description.Undescribed
+    ThreadCaller => Description.Operation(Operation.ThreadCaller)
+    SwitchTask => Description.RuntimeRoutine(routines.Routine.SwitchTask)
+    ThreadEntry => Description.RoutineAddress(routines.Routine.StartThread)
+    InterruptHandler => Description.RoutineAddress(routines.Routine.HandleInterrupt)
+    SignalsHandler => Description.RoutineAddress(routines.Routine.HandleSignal)
     WorkerCode => Description.Operation(Operation.CallbackAddress(scheduler_callback("worker")))
     MonitorCode => Description.Operation(Operation.CallbackAddress(scheduler_callback("monitor")))
     PollerCode => Description.Operation(Operation.CallbackAddress(scheduler_callback("poller")))
-    PoolLock | MonitorLock | InterrupterLock | PollerLock | TimerLock | SignalsLock | ThreadLock => own lock
-    PoolWake | MonitorWake => own condition
-    PoolWorkers | Threads | Active | MonitorAsleep | Tick => count_variable(1)
-    PollerEvents => Description.RuntimeVariable(size: poller_events_size, alignment: 8, first_word: 0)
-    SignalsMask => Description.RuntimeVariable(size: signals_mask_size, alignment: 8, first_word: 0)
-    WaitSlots => Description.RuntimeVariable(size: wait_slot_count * (32 + mutex), alignment: 8, first_word: 0)
+    PoolLock => describe_lock(routines.StaticObject.PoolLock, system)
+    MonitorLock => describe_lock(routines.StaticObject.MonitorLock, system)
+    InterrupterLock => describe_lock(routines.StaticObject.InterrupterLock, system)
+    PollerLock => describe_lock(routines.StaticObject.PollerLock, system)
+    TimerLock => describe_lock(routines.StaticObject.TimerLock, system)
+    SignalsLock => describe_lock(routines.StaticObject.SignalsLock, system)
+    ThreadLock => describe_lock(routines.StaticObject.ThreadLock, system)
+    PoolWake => describe_condition(routines.StaticObject.PoolWake, system)
+    MonitorWake => describe_condition(routines.StaticObject.MonitorWake, system)
+    PoolWorkers => describe_count(routines.StaticObject.PoolWorkers, initial: 1)
+    Threads => describe_count(routines.StaticObject.Threads, initial: 1)
+    Active => describe_count(routines.StaticObject.Active, initial: 1)
+    MonitorAsleep => describe_count(routines.StaticObject.MonitorAsleep, initial: 1)
+    Tick => describe_count(routines.StaticObject.Tick, initial: 1)
+    PollerEvents => describe_variable(routines.StaticObject.PollerEvents, size: poller_events_size, first_word: 0)
+    SignalsMask => describe_variable(routines.StaticObject.SignalsMask, size: signals_mask_size, first_word: 0)
+    WaitSlots => describe_variable(routines.StaticObject.WaitSlots, size: wait_slot_count * (32 + mutex), first_word: 0)
     LoadByte => Description.Operation(load_field(0, bits8))
     FreeAddresses => Description.Operation(
-      make_call(
-        function: make_import("freeaddrinfo", parameters: [pointer], output: None),
-        arguments: [Argument.Parameter(0)],
-        output: CallOutput.Returned,
-      ),
+      make_call(libc_symbol("freeaddrinfo"), pass_operands([pointer]), output: CallOutput.Nothing),
     )
-    Testing
-    | CreatedThread
-    | PoolStarted
-    | MonitorStarted
-    | SignalsStarted
-    | SignalsReader
-    | SignalsWriter
-    | PollerStarted
-    | PollerDescriptor
-    | TimerDescriptor
-    | Blocked
-    | First
-    | Last
-    | Runnable
-    | Callers
-    | InterrupterGroups
-    | InterruptPending
-    | SignalsPending
-    | SignalsHandled => count_variable(0)
-    Timers => Description.RuntimeVariable(size: 24, alignment: 8, first_word: 0)
+    Testing => describe_count(routines.StaticObject.Testing, initial: 0)
+    CreatedThread => describe_count(routines.StaticObject.CreatedThread, initial: 0)
+    PoolStarted => describe_count(routines.StaticObject.PoolStarted, initial: 0)
+    MonitorStarted => describe_count(routines.StaticObject.MonitorStarted, initial: 0)
+    SignalsStarted => describe_count(routines.StaticObject.SignalsStarted, initial: 0)
+    SignalsReader => describe_count(routines.StaticObject.SignalsReader, initial: 0)
+    SignalsWriter => describe_count(routines.StaticObject.SignalsWriter, initial: 0)
+    PollerStarted => describe_count(routines.StaticObject.PollerStarted, initial: 0)
+    PollerDescriptor => describe_count(routines.StaticObject.PollerDescriptor, initial: 0)
+    TimerDescriptor => describe_count(routines.StaticObject.TimerDescriptor, initial: 0)
+    Blocked => describe_count(routines.StaticObject.Blocked, initial: 0)
+    First => describe_count(routines.StaticObject.First, initial: 0)
+    Last => describe_count(routines.StaticObject.Last, initial: 0)
+    Runnable => describe_count(routines.StaticObject.Runnable, initial: 0)
+    Callers => describe_count(routines.StaticObject.Callers, initial: 0)
+    InterrupterGroups => describe_count(routines.StaticObject.InterrupterGroups, initial: 0)
+    InterruptPending => describe_count(routines.StaticObject.InterruptPending, initial: 0)
+    SignalsPending => describe_count(routines.StaticObject.SignalsPending, initial: 0)
+    SignalsHandled => describe_count(routines.StaticObject.SignalsHandled, initial: 0)
+    Timers => describe_variable(routines.StaticObject.Timers, size: 24, first_word: 0)
     TaskGroup => Description.Operation(Operation.FieldAddress(16))
     TaskNext => Description.Operation(Operation.FieldAddress(48))
     TaskCancellable => Description.Operation(Operation.FieldAddress(56))
@@ -529,28 +597,27 @@ fn open_query_log(system: libc.System) -> Operation {
     | libc.evaluate_number(system, libc.Number.OCreat)
     | libc.evaluate_number(system, libc.Number.OAppend)
     | libc.evaluate_number(system, libc.Number.OCloexec)
+  let interruption = Interruption(
+    errno: make_errno_import(system),
+    code: libc.evaluate_number(system, libc.Number.Eintr).to_unsigned_bits(),
+  )
   Operation.Call(
-    function: make_variadic_import("open", fixed: [pointer, signed32], variable: signed32, output: Some(bits32)),
-    arguments: [read_buffer(0), Argument.Constant(flags), Argument.Constant(0x1A4)],
-    output: CallOutput.Returned,
-    interruption: Some(
-      Interruption(
-        errno: make_errno_import(system),
-        code: libc.evaluate_number(system, libc.Number.Eintr).to_unsigned_bits(),
-      ),
-    ),
+    symbol: libc_symbol("open"),
+    arguments: [pass(pointer, read_buffer(0)), pass(signed32, Argument.Constant(flags))],
+    variable_arguments: [pass(signed32, Argument.Constant(0x1A4))],
+    output: CallOutput.Returned(scalar: bits32, interruption: Some(own interruption)),
     is_blocking: false,
   )
 }
 
 fn describe_call(binding: libc.Binding, operation: Operation) -> Description {
   match operation {
-    Call(function, arguments, output, interruption, ..) => Description.Operation(
+    Call(symbol: callee, arguments, variable_arguments, output, ..) => Description.Operation(
       Operation.Call(
-        function: function.copy(),
+        symbol: callee.copy(),
         arguments: arguments.copy(),
+        variable_arguments: variable_arguments.copy(),
         output: output.copy(),
-        interruption: interruption.copy(),
         is_blocking: binding.is_blocking(),
       ),
     )
@@ -563,7 +630,7 @@ public fn describe_binding(binding: libc.Binding, system: libc.System) -> Descri
     Runtime(primitive) => describe_runtime_binding(primitive, system)
     Sqlite(call) => describe_call(binding, describe_sqlite_call(call))
     SqliteLogQueries => describe_call(binding, open_query_log(system))
-    SqliteLogTime | SqliteWriteLog => Description.RuntimeRoutine
+    SqliteLogTime | SqliteWriteLog => Description.Undescribed
   }
 }
 
