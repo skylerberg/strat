@@ -1,0 +1,177 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use core.types
+use mir.mir
+use standard_library.well_known
+
+type OpenLoop =
+  | Counting(index: ssa.ValueId, stop: ssa.ValueId, kind: Kind, is_inclusive: Bool)
+  | Pulling
+
+fn advance_index(cursor: mut Cursor, index: ssa.ValueId, kind: Kind) -> Result[ssa.ValueId, Refusal] {
+  let width = require_integer(kind)?.width
+  let type = kind.scalar()
+  let one = mut cursor.constant(type, bits: 1)
+  let next = mut cursor.integer_binary(meaning.IntegerBinary.Add, width, left: index, right: one)
+  if !(kind is CodePoint) {
+    return Ok(next)
+  }
+  let first_surrogate = mut cursor.constant(type, bits: 0xD800)
+  let after_surrogates = mut cursor.constant(type, bits: 0xE000)
+  let is_surrogate = mut cursor.compare_integers(
+    meaning.IntegerComparison.Equal,
+    width,
+    left: next,
+    right: first_surrogate,
+  )
+  Ok(mut cursor.select(type, condition: is_surrogate, yes: after_surrogates, no: next))
+}
+
+fn end_iteration(cursor: mut Cursor, loop: OpenLoop, header: Node) -> Result[Exit, Refusal] {
+  let Counting(index, stop, kind, is_inclusive) = loop else {
+    return Ok(Exit.Jump(transfer_to(header)))
+  }
+  var arguments = [advance_index(mut cursor, index, kind)?]
+  if is_inclusive {
+    let width = require_integer(kind)?.width
+    mut arguments.push(
+      mut cursor.compare_integers(meaning.IntegerComparison.Equal, width, left: index, right: stop),
+    )
+  }
+  Ok(Exit.Jump(Transfer(node: header, own arguments)))
+}
+
+type StartedLoop(entry: NodeEntry, loop: OpenLoop, exit: Exit)
+
+fn start_counting(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  departures: mut List[Departure],
+  variation: Variation,
+  start: mir.Operand,
+  stop: mir.Operand,
+  is_inclusive: Bool,
+  head: mir.LoopHead,
+  header: Node,
+) -> Result[StartedLoop, Refusal] {
+  let first = evaluate_scalar(mut cursor, mut memory, values, checks, frame, start)?
+  let last = evaluate_scalar(mut cursor, mut memory, values, checks, frame, stop)?
+  let kind = first.kind
+  if kind != last.kind {
+    return Err(Refusal.MismatchedOperands)
+  }
+  let integer = require_integer(kind)?
+  var arguments = [first.value]
+  if is_inclusive {
+    mut arguments.push(mut cursor.constant(meaning.truth, bits: 0))
+  }
+  let departure = depart(cursor, memory, values, Exit.Jump(Transfer(node: header, own arguments)))
+  let _ = mut cursor.start_block()
+  let index = mut cursor.add_parameter(ssa.ValueType.Scalar(kind.scalar()))
+  let is_after_last: Option[ssa.ValueId] = if is_inclusive {
+    Some(mut cursor.add_parameter(ssa.ValueType.Scalar(meaning.truth)))
+  } else {
+    None
+  }
+  let entry = join_values(
+    mut cursor,
+    mut memory,
+    mut values,
+    frame.homes,
+    [departure.copy()],
+    is_loop_header: true,
+    variation,
+  )?
+  mut departures.push(own departure)
+  let comparison = if is_inclusive {
+    meaning.IntegerComparison.LessOrEqual(integer.signedness)
+  } else {
+    meaning.IntegerComparison.Less(integer.signedness)
+  }
+  let is_in_range = mut cursor.compare_integers(comparison, integer.width, left: index, right: last.value)
+  let continues = match is_after_last {
+    Some(finished) => {
+      let is_unfinished = mut cursor.negate_truth(finished)
+      mut cursor.both(is_in_range, is_unfinished)
+    }
+    None => is_in_range
+  }
+  let part = frame.trace(mir.Place.local(head.part))?
+  write_scalar(mut cursor, mut memory, mut values, checks, part, value: index)?
+  Ok(
+    StartedLoop(
+      own entry,
+      loop: OpenLoop.Counting(index, stop: last.value, kind, is_inclusive),
+      exit: Exit.Branch(
+        condition: continues,
+        yes: transfer_to(Node.MirBlock(head.body.entry)),
+        no: transfer_to(Node.MirBlock(head.after)),
+      ),
+    ),
+  )
+}
+
+fn start_pulling(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  departures: mut List[Departure],
+  variation: Variation,
+  pulled: mir.Place,
+  next: CallPlan,
+  slot: ssa.SlotId,
+  head: mir.LoopHead,
+  header: Node,
+  origin: ssa.Origin,
+) -> Result[StartedLoop, Refusal] {
+  let departure = depart(cursor, memory, values, Exit.Jump(transfer_to(header)))
+  let _ = mut cursor.start_block()
+  let entry = join_values(
+    mut cursor,
+    mut memory,
+    mut values,
+    frame.homes,
+    [departure.copy()],
+    is_loop_header: true,
+    variation,
+  )?
+  mut departures.push(own departure)
+  let part_type = frame.locals.get(head.part).ok_or(Refusal.UnknownLocal(head.part))?.local_type.copy()
+  let option = pulled_option_path(slot, next.result, part_type)
+  let operand = cursor_operand(pulled, frame.trace(pulled)?.type, head.loop.origin)
+  call_function(
+    mut cursor,
+    mut memory,
+    mut values,
+    checks,
+    frame,
+    next,
+    [own operand],
+    scratch: [:],
+    destination: Some(option.copy()),
+    origin,
+  )?
+  let address = address_place(mut cursor, mut memory, values, checks, option)?
+  let some = types.well_known_variant_index(well_known.Variant.OptionSome).index
+  let holds = test_variant(mut cursor, memory, option.layout, address, option.object, some)?
+  let split = mut cursor.branch(holds)
+  mut cursor.resume(split.no)
+  mut departures.push(
+    depart(cursor, memory, values, Exit.Jump(transfer_to(Node.MirBlock(head.after)))),
+  )
+  mut cursor.resume(split.yes)
+  bind_address(mut cursor, mut memory, mut values, checks, frame, head.part)?
+  Ok(
+    StartedLoop(
+      own entry,
+      loop: OpenLoop.Pulling,
+      exit: Exit.Jump(transfer_to(Node.MirBlock(head.body.entry))),
+    ),
+  )
+}

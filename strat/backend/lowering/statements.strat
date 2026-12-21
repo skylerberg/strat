@@ -1,0 +1,385 @@
+use backend.meaning
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use mir.mir
+use support.language
+use support.source
+
+fn record_position(positions: mut List[source.NodeId], sites: symbol.Symbol, node: source.NodeId) -> ssa.Origin {
+  if positions.last() is Some(last) && last == node {
+    return ssa.Origin(sites, index: positions.length() - 1)
+  }
+  let index = positions.length()
+  mut positions.push(node)
+  ssa.Origin(sites, index)
+}
+
+fn make_checks(can_panic: Bool, origin: ssa.Origin) -> Checks {
+  if can_panic {
+    Checks.Reported(panic: runtime.routine_symbol(runtime.Routine.Panic), origin)
+  } else {
+    Checks.Proven
+  }
+}
+
+fn bind_address(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  local: UInt64,
+) -> Result[Unit, Refusal] {
+  let Some(path) = frame.bindings.get(local) else {
+    return Ok(Unit)
+  }
+  if !path.steps.is_empty() && path.layout.size > 0 {
+    let address = address_interior(mut cursor, mut memory, values, checks, path)?
+    mut values.addresses.insert(local, address)
+  }
+  Ok(Unit)
+}
+
+fn copy_value(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  target: PlacePath,
+  operand: mir.Operand,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  match frame.representations.find(target.type)?.ownership {
+    Trivial => {
+      let parameter = ParameterPlan(mode: language.Mode.Read, layout: target.layout.copy())
+      let located = locate_argument(mut cursor, mut memory, values, checks, frame, operand, parameter.layout)?
+      write_path(mut cursor, mut memory, mut values, checks, target, normalize(mut cursor, memory, located.source)?)
+    }
+    Owned(copy, ..) => {
+      let plan = CallPlan(
+        callee: copy,
+        parameters: [ParameterPlan(mode: language.Mode.Read, layout: target.layout.copy())],
+        result: target.layout.copy(),
+        returns: true,
+        is_effectful: true,
+      )
+      call_function(
+        mut cursor,
+        mut memory,
+        mut values,
+        checks,
+        frame,
+        plan,
+        [operand.copy()],
+        scratch: [:],
+        destination: Some(target.copy()),
+        origin,
+      )
+    }
+  }
+}
+
+fn normalize(cursor: mut Cursor, memory: Memory, source: Source) -> Result[Source, Refusal] {
+  if source is Stored(address, object, layout: stored_layout) && scalar_of(stored_layout) is Some(scalar) {
+    let value = memory.load(mut cursor, scalar, address, object)?
+    return Ok(Source.Value(value, scalar))
+  }
+  Ok(source.copy())
+}
+
+fn lower_assignment(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  target: mir.Place,
+  value: mir.Rvalue,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  let path = frame.trace(target)?
+  match value {
+    Operand(operand) => {
+      let source = evaluate_operand(mut cursor, mut memory, values, checks, frame, operand)?
+      write_path(mut cursor, mut memory, mut values, checks, path, source)
+    }
+    Operation(expression) => {
+      let computed = lower_operation(mut cursor, mut memory, values, checks, frame, expression, path)?
+      write_scalar(mut cursor, mut memory, mut values, checks, path, value: computed)
+    }
+    Compare(comparison, left, right) => {
+      let first = evaluate_scalar(mut cursor, mut memory, values, checks, frame, left)?
+      let second = evaluate_scalar(mut cursor, mut memory, values, checks, frame, right)?
+      let holds = lower_comparison(mut cursor, comparison, left: first, right: second)?
+      write_scalar(mut cursor, mut memory, mut values, checks, path, value: holds)
+    }
+    Not(operand) => {
+      let condition = evaluate_condition(mut cursor, mut memory, values, checks, frame, operand)?
+      let negated = mut cursor.negate_truth(condition)
+      write_scalar(mut cursor, mut memory, mut values, checks, path, value: negated)
+    }
+    IsVariant(place, variant) => {
+      let tested = frame.trace(place)?
+      let holds = if tested.layout.size == 0 {
+        mut cursor.constant(meaning.truth, bits: if variant.index == 0 { 1 } else { 0 })
+      } else {
+        let address = address_place(mut cursor, mut memory, values, checks, tested)?
+        test_variant(mut cursor, memory, tested.layout, address, tested.object, variant.index)?
+      }
+      write_scalar(mut cursor, mut memory, mut values, checks, path, value: holds)
+    }
+    Construct(variant: None, fields, ..) => {
+      let components = evaluate_components(mut cursor, mut memory, values, checks, frame, path.layout, fields)?
+      write_record(mut cursor, mut memory, values, checks, path, components)
+    }
+    Construct(variant: Some(variant), fields, ..) => construct_variant(
+      mut cursor,
+      mut memory,
+      values,
+      checks,
+      frame,
+      path,
+      variant,
+      fields,
+      origin,
+    )
+    Tuple(elements) => {
+      let fields = number_fields(elements)
+      let components = evaluate_components(mut cursor, mut memory, values, checks, frame, path.layout, fields)?
+      write_record(mut cursor, mut memory, values, checks, path, components)
+    }
+    Array(elements) => {
+      let components = evaluate_array(mut cursor, mut memory, values, checks, frame, path.layout, elements)?
+      write_record(mut cursor, mut memory, values, checks, path, components)
+    }
+    ToView(operand) => {
+      let source = view_operand(mut cursor, mut memory, values, checks, frame, operand, path.layout)?
+      write_path(mut cursor, mut memory, mut values, checks, path, source)
+    }
+    Copy(operand) => copy_value(mut cursor, mut memory, mut values, checks, frame, path, operand, origin)
+    FunctionValue(..) => Err(Refusal.Unhandled(Construct.FunctionValue))
+    Lambda(..) => Err(Refusal.Unhandled(Construct.Lambda))
+  }
+}
+
+fn evaluate_condition(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  operand: mir.Operand,
+) -> Result[ssa.ValueId, Refusal] {
+  let condition = evaluate_scalar(mut cursor, mut memory, values, checks, frame, operand)?
+  if condition.kind is Truth { Ok(condition.value) } else { Err(Refusal.MismatchedOperands) }
+}
+
+fn fail_with_message(
+  cursor: mut Cursor,
+  memory: Memory,
+  routine: runtime.Routine,
+  message: String,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal]
+  ensures cursor.block_count() == old(cursor.block_count())
+{
+  let address = mut cursor.text_address(message)
+  let length = mut cursor.word_constant(message.length())
+  let site = address_site(mut cursor, origin)
+  end_with_call(
+    mut cursor,
+    memory.external()?,
+    callee: runtime.routine_symbol(routine),
+    [address, length, site],
+    origin,
+  )
+  Ok(Unit)
+}
+
+fn free_box(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  path: PlacePath,
+  offset: UInt64,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  let address = address_place(mut cursor, mut memory, values, checks, path)?
+  let field = mut cursor.offset_address(address, offset)
+  let box = memory.load(mut cursor, pointer, field, path.object)?
+  let object = pointee_place(path.pointees, add_offset(path.offset, offset)?)
+  mut memory.free(mut cursor, address: box, object, origin)
+}
+
+fn crash_with(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: LocalValues,
+  checks: Checks,
+  frame: Frame,
+  message: mir.Operand,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  let place = match message {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => return Err(Refusal.MismatchedOperands)
+  }
+  let path = frame.trace(place)?
+  let header = find_buffer_header(path.layout).ok_or(Refusal.MismatchedShape)?
+  let address = address_place(mut cursor, mut memory, values, checks, path)?
+  let buffer_field = mut cursor.offset_address(address, header.buffer)
+  let length_field = mut cursor.offset_address(address, header.length)
+  let buffer = memory.load(mut cursor, pointer, buffer_field, path.object)?
+  let length = memory.load(mut cursor, word, length_field, path.object)?
+  let site = address_site(mut cursor, origin)
+  let effects = mut memory.apply_effects(
+    mut cursor,
+    reads: path.list_pointees()?,
+    writes: [external_place.copy()],
+  )?
+  mut cursor.add_step(
+    ssa.Step.Call(
+      callee: ssa.Callee.Direct(runtime.routine_symbol(runtime.Routine.Panic)),
+      arguments: [buffer, length, site],
+      results: [],
+      own effects,
+    ),
+    origin: Some(origin),
+  )
+  mut cursor.finish(ssa.Terminator.Unreachable(contents: memory.list_escaping()?))
+  Ok(Unit)
+}
+
+type Continuation = Continues | Ends
+
+fn lower_call(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  call_target: Option[CallTarget],
+  operands: List[mir.Operand],
+  scratch: Map[UInt64, ssa.SlotId],
+  destination: Option[PlacePath],
+  origin: ssa.Origin,
+) -> Result[Continuation, Refusal] {
+  match call_target {
+    Some(Defined(plan)) => {
+      call_function(
+        mut cursor,
+        mut memory,
+        mut values,
+        checks,
+        frame,
+        plan,
+        operands,
+        scratch,
+        destination,
+        origin,
+      )?
+      if !plan.returns {
+        mut cursor.finish(ssa.Terminator.Unreachable(contents: memory.list_escaping()?))
+        return Ok(Continuation.Ends)
+      }
+      Ok(Continuation.Continues)
+    }
+    Some(CompareScalars(kind)) => {
+      if operands.length() != 2 {
+        return Err(Refusal.MismatchedOperands)
+      }
+      let first = evaluate_scalar(mut cursor, mut memory, values, checks, frame, operands[0])?
+      let second = evaluate_scalar(mut cursor, mut memory, values, checks, frame, operands[1])?
+      let is_equal = compare_in_order(
+        mut cursor,
+        OrderComparison.Equal,
+        kind,
+        left: first.value,
+        right: second.value,
+      )?
+      if destination is Some(path) {
+        write_scalar(mut cursor, mut memory, mut values, checks, path, value: is_equal)?
+      }
+      Ok(Continuation.Continues)
+    }
+    Some(Crash) => {
+      let message = operands.first().ok_or(Refusal.MismatchedOperands)?
+      crash_with(mut cursor, mut memory, values, checks, frame, message, origin)?
+      Ok(Continuation.Ends)
+    }
+    None => Err(Refusal.UnknownCallee)
+  }
+}
+
+fn lower_statement(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  checks: Checks,
+  frame: Frame,
+  statement: mir.GraphStatement,
+  call_target: Option[CallTarget],
+  scratch: Map[UInt64, ssa.SlotId],
+  origin: ssa.Origin,
+) -> Result[Continuation, Refusal] {
+  match statement.kind {
+    Basic(Bind(local, ..)) => bind_address(mut cursor, mut memory, mut values, checks, frame, local)?
+    Basic(Assign(target, value, ..)) =>
+      lower_assignment(mut cursor, mut memory, mut values, checks, frame, target, value, origin)?
+    Basic(Call(destination, call)) => {
+      let target = match destination {
+        Some(place) => Some(frame.trace(place)?)
+        None => None
+      }
+      return lower_call(
+        mut cursor,
+        mut memory,
+        mut values,
+        checks,
+        frame,
+        call_target,
+        list_call_operands(call),
+        scratch,
+        target,
+        origin,
+      )
+    }
+    Basic(Assert(condition, message)) => {
+      let holds = evaluate_condition(mut cursor, mut memory, values, checks, frame, condition)?
+      let split = mut cursor.branch(holds)
+      mut cursor.resume(split.no)
+      fail_with_message(mut cursor, memory, runtime.Routine.FailAssertion, message, origin)?
+      mut cursor.resume(split.yes)
+    }
+    Basic(Echo(_)) => return Err(Refusal.Unhandled(Construct.Echo))
+    Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_)) | ProofWrite(..) => {}
+    ProvideStart(..) | ProvideEnd => return Err(Refusal.Unhandled(Construct.Provider))
+    Drop(place) => {
+      let path = frame.trace(place)?
+      let operand = drop_operand(place, path.type, statement.origin)
+      call_function(
+        mut cursor,
+        mut memory,
+        mut values,
+        checks,
+        frame,
+        plan_drop(frame, path)?,
+        [own operand],
+        scratch,
+        destination: None,
+        origin,
+      )?
+    }
+    DropVariantStorage(place, variant) => {
+      let path = frame.trace(place)?
+      if find_box_offset(path.layout, variant.index) is Some(offset) {
+        free_box(mut cursor, mut memory, values, checks, path, offset, origin)?
+      }
+    }
+  }
+  Ok(Continuation.Continues)
+}

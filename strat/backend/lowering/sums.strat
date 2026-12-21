@@ -1,0 +1,184 @@
+use backend.convention
+use backend.layout
+use backend.meaning
+use backend.scalar
+use backend.ssa
+
+type SumParts(encoding: layout.Encoding, variant_count: UInt64)
+
+fn read_sum_parts(value: layout.Layout) -> Result[SumParts, Refusal] {
+  match value.form {
+    Sum(encoding, payloads) => Ok(SumParts(encoding, variant_count: payloads.length()))
+    Empty => Ok(SumParts(encoding: layout.Encoding.Single, variant_count: 1))
+    Scalar(_) | Record(_) | Array(..) => Err(Refusal.MismatchedShape)
+  }
+}
+
+fn find_discriminant(encoding: layout.Encoding, variant: UInt64) -> Result[Option[UInt64], Refusal] {
+  if encoding is Niche(first_value, ..) && variant > UInt64.maximum - first_value {
+    return Err(Refusal.MismatchedShape)
+  }
+  Ok(layout.discriminant_of(encoding, variant))
+}
+
+fn load_discriminant(
+  cursor: mut Cursor,
+  memory: Memory,
+  encoding: layout.Encoding.Tag | layout.Encoding.Niche,
+  address: ssa.ValueId,
+  object: ssa.Place,
+) -> Result[ssa.ValueId, Refusal] {
+  match encoding {
+    Tag(offset, width) | Niche(offset, width, ..) => {
+      let field = mut cursor.offset_address(address, offset)
+      memory.load(mut cursor, scalar.Scalar.Integer(width), field, object)
+    }
+  }
+}
+
+fn count_from_niche(
+  cursor: mut Cursor,
+  width: scalar.Width,
+  stored: ssa.ValueId,
+  first_value: UInt64,
+) -> ssa.ValueId {
+  let first = mut cursor.constant(scalar.Scalar.Integer(width), bits: first_value)
+  mut cursor.integer_binary(meaning.IntegerBinary.Subtract, width, left: stored, right: first)
+}
+
+fn is_dataless(
+  cursor: mut Cursor,
+  width: scalar.Width,
+  relative: ssa.ValueId,
+  dataless_count: UInt64,
+) -> ssa.ValueId {
+  let count = mut cursor.constant(scalar.Scalar.Integer(width), bits: dataless_count)
+  mut cursor.compare_integers(
+    meaning.IntegerComparison.Less(scalar.Signedness.Unsigned),
+    width,
+    left: relative,
+    right: count,
+  )
+}
+
+fn test_variant(
+  cursor: mut Cursor,
+  memory: Memory,
+  sum: layout.Layout,
+  address: ssa.ValueId,
+  object: ssa.Place,
+  variant: UInt64,
+) -> Result[ssa.ValueId, Refusal] {
+  let parts = read_sum_parts(sum)?
+  let encoding = parts.encoding
+  if encoding is Single {
+    return Ok(mut cursor.constant(meaning.truth, bits: if variant == 0 { 1 } else { 0 }))
+  }
+  let stored = load_discriminant(mut cursor, memory, encoding, address, object)?
+  match find_discriminant(encoding, variant)?, encoding {
+    Some(value), Tag(width, ..) | Niche(width, ..) => {
+      let expected = mut cursor.constant(scalar.Scalar.Integer(width), bits: value)
+      Ok(mut cursor.compare_integers(meaning.IntegerComparison.Equal, width, left: stored, right: expected))
+    }
+    None, Niche(width, first_value, ..) if parts.variant_count > 0 => {
+      let relative = count_from_niche(mut cursor, width, stored, first_value)
+      let is_other = is_dataless(mut cursor, width, relative, dataless_count: parts.variant_count - 1)
+      Ok(mut cursor.negate_truth(is_other))
+    }
+    _, _ => Err(Refusal.MismatchedShape)
+  }
+}
+
+fn read_variant_index(
+  cursor: mut Cursor,
+  memory: Memory,
+  sum: layout.Layout,
+  address: ssa.ValueId,
+  object: ssa.Place,
+) -> Result[ssa.ValueId, Refusal] {
+  let parts = read_sum_parts(sum)?
+  let encoding = parts.encoding
+  if encoding is Single {
+    return Ok(mut cursor.word_constant(0))
+  }
+  let stored = load_discriminant(mut cursor, memory, encoding, address, object)?
+  match encoding {
+    Tag(width, ..) => Ok(
+      resize_integer(
+        mut cursor,
+        stored,
+        source: IntegerKind(signedness: scalar.Signedness.Unsigned, width),
+        target: scalar.Width.Bits64,
+      ),
+    )
+    Niche(dataful, width, first_value, ..) => {
+      if parts.variant_count == 0 {
+        return Err(Refusal.MismatchedShape)
+      }
+      let relative = count_from_niche(mut cursor, width, stored, first_value)
+      let has_no_payload = is_dataless(mut cursor, width, relative, dataless_count: parts.variant_count - 1)
+      let position = resize_integer(
+        mut cursor,
+        relative,
+        source: IntegerKind(signedness: scalar.Signedness.Unsigned, width),
+        target: scalar.Width.Bits64,
+      )
+      let dataful_index = mut cursor.word_constant(dataful)
+      let one = mut cursor.word_constant(1)
+      let after = mut cursor.integer_binary(
+        meaning.IntegerBinary.Add,
+        scalar.Width.Bits64,
+        left: position,
+        right: one,
+      )
+      let precedes_dataful = mut cursor.compare_integers(
+        meaning.IntegerComparison.Less(scalar.Signedness.Unsigned),
+        scalar.Width.Bits64,
+        left: position,
+        right: dataful_index,
+      )
+      let dataless_index = mut cursor.select(word, precedes_dataful, yes: position, no: after)
+      Ok(mut cursor.select(word, has_no_payload, yes: dataless_index, no: dataful_index))
+    }
+    Single => Err(Refusal.MismatchedShape)
+  }
+}
+
+fn clear_register_parts(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  sum: layout.Layout,
+  address: ssa.ValueId,
+  object: ssa.Place,
+) -> Result[Unit, Refusal] {
+  if convention.pass_result(sum) is InRegisters(parts) {
+    for part in parts {
+      let zero = mut cursor.constant(part.scalar, bits: 0)
+      let target = mut cursor.offset_address(address, part.offset)
+      mut memory.store(mut cursor, target, object, zero)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn write_discriminant(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  sum: layout.Layout,
+  address: ssa.ValueId,
+  object: ssa.Place,
+  variant: UInt64,
+) -> Result[Unit, Refusal] {
+  let parts = read_sum_parts(sum)?
+  if variant >= parts.variant_count {
+    return Err(Refusal.MismatchedShape)
+  }
+  match find_discriminant(parts.encoding, variant)?, parts.encoding {
+    Some(value), Tag(offset, width) | Niche(offset, width, ..) => {
+      let bits = mut cursor.constant(scalar.Scalar.Integer(width), bits: value)
+      let field = mut cursor.offset_address(address, offset)
+      mut memory.store(mut cursor, field, object, value: bits)
+    }
+    _, _ => Ok(Unit)
+  }
+}

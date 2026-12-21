@@ -1,0 +1,246 @@
+use backend.regions
+use backend.runtime
+use backend.scalar
+use backend.ssa
+
+let external_place: ssa.Place = ssa.Place(root: ssa.RegionRoot.External, path: [], extent: ssa.Extent.Exact)
+
+type Memory(partition: regions.Partition, contents: List[ssa.ValueId])
+
+fn is_caller_visible(region: ssa.Region) -> Bool {
+  region.places.any(fn(place) {
+    match place.root {
+      External | StaticData | ParameterMemory(_) | ResultMemory(_) => true
+      SlotMemory(_) | Allocated(_) => false
+    }
+  })
+}
+
+fn is_initialized_by_caller(region: ssa.Region) -> Bool {
+  region.places.any(fn(place) { place.root is External | StaticData | ParameterMemory(_) })
+}
+
+fn Memory.enter(cursor: mut Cursor, partition: own regions.Partition) -> Memory {
+  for region in partition.regions() {
+    let _ = mut cursor.add_region(region)
+  }
+  var contents: List[ssa.ValueId] = []
+  for index, region in partition.regions().enumerate() {
+    let identifier = ssa.RegionId(index)
+    if is_initialized_by_caller(region) {
+      mut contents.push(mut cursor.add_parameter(ssa.ValueType.Contents(identifier)))
+    } else {
+      let absent = mut cursor.contents_output(identifier)
+      mut cursor.add_step(ssa.Step.Absent(contents: absent), origin: None)
+      mut contents.push(absent)
+    }
+  }
+  Memory(own partition, own contents)
+}
+
+fn Memory.region_of(self, object: ssa.Place) -> Result[ssa.RegionId, Refusal] {
+  self.partition.locate(object).ok_or(Refusal.OutsidePartition)
+}
+
+fn Memory.contents_of(self, region: ssa.RegionId) -> Result[ssa.ValueId, Refusal] {
+  self.contents.get(region.index).copy().ok_or(Refusal.OutsidePartition)
+}
+
+fn Memory.external(self) -> Result[External, Refusal] {
+  let region = self.region_of(external_place)?
+  Ok(External(region, contents: self.contents_of(region)?))
+}
+
+fn Memory.replace(mut self, cursor: mut Cursor, region: ssa.RegionId) -> Result[ssa.Write, Refusal] {
+  if region.index >= self.contents.length() {
+    return Err(Refusal.OutsidePartition)
+  }
+  let input = self.contents[region.index]
+  let output = mut cursor.contents_output(region)
+  self.contents[region.index] = output
+  Ok(ssa.Write(input, output))
+}
+
+fn Memory.load(
+  self,
+  cursor: mut Cursor,
+  type: scalar.Scalar,
+  address: ssa.ValueId,
+  object: ssa.Place,
+) -> Result[ssa.ValueId, Refusal] {
+  let contents = self.contents_of(self.region_of(object)?)?
+  let output = mut cursor.output(type)
+  mut cursor.add_step(ssa.Step.Load(output, address, contents), origin: None)
+  Ok(output)
+}
+
+fn Memory.store(
+  mut self,
+  cursor: mut Cursor,
+  address: ssa.ValueId,
+  object: ssa.Place,
+  value: ssa.ValueId,
+) -> Result[Unit, Refusal] {
+  let region = self.region_of(object)?
+  let contents = mut self.replace(mut cursor, region)?
+  mut cursor.add_step(ssa.Step.Store(address, value, own contents), origin: None)
+  Ok(Unit)
+}
+
+fn Memory.copy_bytes(
+  mut self,
+  cursor: mut Cursor,
+  target: ssa.ValueId,
+  target_object: ssa.Place,
+  source: ssa.ValueId,
+  source_object: ssa.Place,
+  bytes: ssa.ValueId,
+) -> Result[Unit, Refusal] {
+  let source_contents = self.contents_of(self.region_of(source_object)?)?
+  let region = self.region_of(target_object)?
+  let contents = mut self.replace(mut cursor, region)?
+  mut cursor.add_step(ssa.Step.Copy(target, source, bytes, own contents, source_contents), origin: None)
+  Ok(Unit)
+}
+
+fn Memory.list_regions(self, places: List[ssa.Place]) -> List[ssa.RegionId] {
+  var overlapping: List[ssa.RegionId] = []
+  for place in places {
+    for region in self.partition.list_overlapping(place) {
+      if !overlapping.contains(region) {
+        mut overlapping.push(region)
+      }
+    }
+  }
+  overlapping
+}
+
+fn Memory.apply_effects(
+  mut self,
+  cursor: mut Cursor,
+  reads: List[ssa.Place],
+  writes: List[ssa.Place],
+) -> Result[ssa.MemoryEffects, Refusal] {
+  let written = self.list_regions(writes)
+  var read_contents: List[ssa.ValueId] = []
+  for region in self.list_regions(reads) {
+    if !written.contains(region) {
+      mut read_contents.push(self.contents_of(region)?)
+    }
+  }
+  var replaced: List[ssa.Write] = []
+  for region in written {
+    mut replaced.push(mut self.replace(mut cursor, region)?)
+  }
+  Ok(ssa.MemoryEffects(reads: own read_contents, writes: own replaced, consumes: [], creates: []))
+}
+
+fn Memory.list_escaping(self) -> Result[List[ssa.ValueId], Refusal] {
+  Ok([self.external()?.contents])
+}
+
+fn Memory.list_returned(self) -> List[ssa.ValueId] {
+  var returned: List[ssa.ValueId] = []
+  for index, region in self.partition.regions().enumerate() {
+    if is_caller_visible(region) && self.contents.get(index) is Some(contents) {
+      mut returned.push(contents)
+    }
+  }
+  returned
+}
+
+fn is_single_object(region: ssa.Region) -> Bool {
+  region.places.length() == 1 && region.places[0].extent is Exact
+}
+
+fn Memory.holds_single_object(self, region: ssa.RegionId) -> Bool {
+  self.partition.regions().get(region.index) is Some(held) && is_single_object(held)
+}
+
+fn Memory.define(mut self, region: ssa.RegionId, contents: ssa.ValueId) -> Result[Unit, Refusal] {
+  if region.index >= self.contents.length() {
+    return Err(Refusal.OutsidePartition)
+  }
+  self.contents[region.index] = contents
+  Ok(Unit)
+}
+
+fn Memory.call_allocator(
+  mut self,
+  cursor: mut Cursor,
+  routine: runtime.Routine,
+  arguments: List[ssa.ValueId],
+  results: List[ssa.ValueId],
+  object: ssa.Place,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  let effects = mut self.apply_effects(
+    mut cursor,
+    reads: [static_place.copy()],
+    writes: [external_place.copy(), object.copy()],
+  )?
+  mut cursor.add_step(
+    ssa.Step.Call(
+      callee: ssa.Callee.Direct(runtime.routine_symbol(routine)),
+      arguments: arguments.copy(),
+      results: results.copy(),
+      own effects,
+    ),
+    origin: Some(origin),
+  )
+  Ok(Unit)
+}
+
+fn Memory.allocate(
+  mut self,
+  cursor: mut Cursor,
+  size: UInt64,
+  alignment: UInt64,
+  object: ssa.Place,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, Refusal] {
+  let bytes = mut cursor.word_constant(size)
+  let address = mut cursor.output(pointer)
+  let region = self.region_of(object)?
+  if self.holds_single_object(region) {
+    let contents = mut cursor.contents_output(region)
+    mut cursor.add_step(ssa.Step.Discard(self.contents_of(region)?), origin: None)
+    mut cursor.add_step(ssa.Step.Allocate(address, bytes, alignment, contents), origin: Some(origin))
+    mut self.define(region, contents)?
+  } else {
+    let boundary = mut cursor.word_constant(alignment)
+    mut self.call_allocator(
+      mut cursor,
+      runtime.Routine.AllocateBuffer,
+      [bytes, boundary],
+      results: [address],
+      object,
+      origin,
+    )?
+  }
+  Ok(address)
+}
+
+fn Memory.free(
+  mut self,
+  cursor: mut Cursor,
+  address: ssa.ValueId,
+  object: ssa.Place,
+  origin: ssa.Origin,
+) -> Result[Unit, Refusal] {
+  let region = self.region_of(object)?
+  if !self.holds_single_object(region) {
+    return mut self.call_allocator(
+      mut cursor,
+      runtime.Routine.FreeBuffer,
+      [address],
+      results: [],
+      object,
+      origin,
+    )
+  }
+  mut cursor.add_step(ssa.Step.Free(address, contents: [self.contents_of(region)?]), origin: Some(origin))
+  let contents = mut cursor.contents_output(region)
+  mut cursor.add_step(ssa.Step.Absent(contents), origin: None)
+  mut self.define(region, contents)
+}

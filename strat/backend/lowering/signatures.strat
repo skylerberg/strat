@@ -1,0 +1,229 @@
+use backend.instances
+use backend.layout
+use backend.structural
+use core
+use core.identity
+use core.program
+use core.types
+use standard_library.well_known
+use support.language
+use type_properties
+
+type SignaturePlan(
+  parameters: List[ParameterPlan],
+  result: layout.Layout,
+  returns: Bool,
+  is_effectful: Bool,
+  can_panic: Bool,
+)
+
+fn find_signature(
+  definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+) -> Result[types.Signature, Refusal] {
+  match definitions.find_interface(definition) {
+    Some(
+      FunctionInterface(signature, ..) | TestInterface(signature, ..) | TestProvideInterface(signature, ..),
+    ) => Ok(signature.copy())
+    _ => Err(Refusal.MissingBody(definition))
+  }
+}
+
+fn passes_evidence(member: types.CapabilityUse) -> Bool {
+  !(member.base is BuiltIn(Panic | RunForever))
+}
+
+fn may_panic(member: types.CapabilityUse) -> Bool {
+  member.base is BuiltIn(Panic)
+}
+
+fn Resolution.represent_instance(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  type: instances.Type,
+) -> Result[layout.Layout, Refusal] {
+  let _ = mut self.consult_type(definitions, type)?
+  lay_out(definitions, type_facts, mut layouts, type)
+}
+
+fn Resolution.plan_signature(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  function: instances.FunctionInstance,
+) -> Result[SignaturePlan, Refusal] {
+  mut self.dependencies.insert(function.definition)
+  let signature = find_signature(definitions, function.definition)?
+  let substitution = instances.bind_arguments(signature, function.arguments).ok_or(Refusal.UnknownCallee)?
+  var parameters: List[ParameterPlan] = []
+  for parameter in signature.parameters {
+    let type = instantiate(definitions, type_facts, substitution, parameter.type)?
+    let value = mut self.represent_instance(definitions, type_facts, mut layouts, type)?
+    mut parameters.push(ParameterPlan(mode: parameter.mode, layout: own value))
+  }
+  let output = instantiate(definitions, type_facts, substitution, signature.output)?
+  let produced = mut self.represent_instance(definitions, type_facts, mut layouts, output)?
+  let capabilities = types.substitute_capabilities(substitution, signature.uses)
+  let uses = types.list_uses(capabilities)
+  for member in uses {
+    if member.base is Capability(definition) {
+      mut self.dependencies.insert(definition)
+    }
+  }
+  if uses.any(passes_evidence) {
+    return Err(Refusal.Unhandled(Construct.OutgoingCapabilities))
+  }
+  Ok(
+    SignaturePlan(
+      own parameters,
+      result: own produced,
+      returns: !(output is Never),
+      is_effectful: !uses.is_empty(),
+      can_panic: uses.any(may_panic),
+    ),
+  )
+}
+
+fn Resolution.plan_function_call(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  layouts: mut instances.Layouts,
+  callee: identity.DefinitionId,
+  instantiation: List[types.Argument],
+) -> Result[CallPlan, Refusal] {
+  var arguments: List[instances.Argument] = []
+  for argument in instantiation {
+    match instances.instantiate_argument(definitions, type_facts, substitution, argument) {
+      Ok(instance) => mut arguments.push(own instance)
+      Err(reason) => return Err(Refusal.UninstantiableArgument(own reason))
+    }
+    if argument is Type(type) {
+      for definition in type_properties.list_named_definitions(type) {
+        mut self.dependencies.insert(definition)
+      }
+    }
+  }
+  for argument in arguments {
+    match argument {
+      Type(type) => {
+        let _ = mut self.consult_type(definitions, type)?
+      }
+      Capabilities(capabilities) => {
+        for capability in capabilities {
+          mut self.dependencies.insert(capability)
+        }
+      }
+    }
+  }
+  mut self.plan_instance_call(
+    definitions,
+    type_facts,
+    mut layouts,
+    instances.FunctionInstance(definition: callee, own arguments),
+  )
+}
+
+fn Resolution.plan_instance_call(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  layouts: mut instances.Layouts,
+  function: own instances.FunctionInstance,
+) -> Result[CallPlan, Refusal] {
+  let signature = mut self.plan_signature(definitions, type_facts, mut layouts, function)?
+  let instance = instances.Instance.Function(own function)
+  let name = instances.symbol_of(instance)
+  mut self.references.insert(own instance)
+  Ok(
+    CallPlan(
+      callee: name,
+      parameters: own signature.parameters,
+      result: own signature.result,
+      returns: signature.returns,
+      is_effectful: signature.is_effectful,
+    ),
+  )
+}
+
+fn find_algorithm(
+  definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+  operation: types.Operation,
+) -> Option[identity.DefinitionId] {
+  let model = definitions.find_type_interface(definition)?.value_model?
+  match operation {
+    Equal => Some(model.equal)
+    Ordered => model.compare
+    _ => None
+  }
+}
+
+fn Resolution.plan_structural_call(
+  mut self,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  layouts: mut instances.Layouts,
+  operation: types.Operation,
+  subject: types.Type,
+) -> Result[CallTarget, Refusal] {
+  let _ = mut self.represent(definitions, type_facts, substitution, mut layouts, subject)?
+  let instantiated = instantiate(definitions, type_facts, substitution, subject)?
+  let type = if instantiated is View(viewed) { viewed.copy() } else { own instantiated }
+  let value = mut self.represent_instance(definitions, type_facts, mut layouts, type)?
+  if type is Primitive(primitive) && operation is Equal {
+    return Ok(CallTarget.CompareScalars(classify_primitive(primitive).ok_or(Refusal.Unhandled(Construct.OperationCall))?))
+  }
+  if type is Declared(definition, arguments) && find_algorithm(definitions, definition, operation) is Some(algorithm) {
+    return Ok(
+      CallTarget.Defined(
+        mut self.plan_instance_call(
+          definitions,
+          type_facts,
+          mut layouts,
+          instances.FunctionInstance(
+            definition: algorithm,
+            arguments: arguments.map(fn(argument) { instances.Argument.Type(argument.copy()) }),
+          ),
+        )?,
+      ),
+    )
+  }
+  let structural_operation = match operation {
+    Equal => structural.Operation.Equal
+    Ordered => structural.Operation.Compare
+    _ => return Err(Refusal.Unhandled(Construct.OperationCall))
+  }
+  match instances.describe_subject(definitions, type_facts, mut layouts, structural_operation, type) {
+    Ok(_) => {}
+    Err(_) => return Err(Refusal.Unhandled(Construct.OperationCall))
+  }
+  let instance = instances.Instance.Structural(operation: structural_operation, subject: own type)
+  let name = instances.symbol_of(instance)
+  mut self.references.insert(own instance)
+  let parameter = ParameterPlan(mode: language.Mode.Read, layout: own value)
+  let truth = lay_out(definitions, type_facts, mut layouts, instances.Type.Primitive(language.Primitive.Bool))?
+  let output = if operation is Equal {
+    own truth
+  } else {
+    let ordering = types.Type.Declared(
+      definition: identity.make_well_known_id(well_known.Item.Ordering),
+      arguments: [],
+    )
+    mut self.represent(definitions, type_facts, substitution, mut layouts, ordering)?.layout.copy()
+  }
+  Ok(
+    CallTarget.Defined(CallPlan(
+      callee: name,
+      parameters: [parameter.copy(), parameter.copy()],
+      result: own output,
+      returns: true,
+      is_effectful: false,
+    )),
+  )
+}

@@ -1,0 +1,188 @@
+use backend.scalar
+use backend.ssa
+use mir.mir
+
+type Node =
+  | MirBlock(block: UInt64)
+  | LoopHeader(block: UInt64)
+
+type Transfer(node: Node, arguments: List[ssa.ValueId])
+
+type Exit =
+  | Jump(transfer: Transfer)
+  | Branch(condition: ssa.ValueId, yes: Transfer, no: Transfer)
+
+type Departure(
+  block: ssa.BlockId,
+  exit: Exit,
+  registers: Map[UInt64, ssa.ValueId],
+  contents: List[ssa.ValueId],
+)
+
+type NodeEntry(block: ssa.BlockId, registers: List[UInt64], regions: List[ssa.RegionId])
+
+type Variation(reassigned: Set[UInt64], written: Set[ssa.RegionId])
+
+fn transfer_to(node: Node) -> Transfer {
+  Transfer(node, arguments: [])
+}
+
+fn depart(cursor: Cursor, memory: Memory, values: LocalValues, exit: own Exit) -> Departure {
+  Departure(
+    block: cursor.block(),
+    own exit,
+    registers: values.registers.copy(),
+    contents: memory.contents.copy(),
+  )
+}
+
+fn Exit.reaches(self, node: Node) -> Bool {
+  match self {
+    Jump(transfer) => transfer.node == node
+    Branch(yes, no, ..) => yes.node == node || no.node == node
+  }
+}
+
+fn list_arrivals(departures: List[Departure], node: Node) -> List[Departure] {
+  departures.filter(fn(departure) { departure.exit.reaches(node) })
+}
+
+fn list_loop_headers(blocks: List[mir.BasicBlock]) -> Set[UInt64] {
+  var headers: Set[UInt64] = []
+  for index, block in blocks.enumerate() {
+    let targets = match block.terminator {
+      Goto(target) => [target]
+      Branch(yes, no, ..) => [yes, no]
+      _ => []
+    }
+    for target in targets {
+      if target <= index {
+        mut headers.insert(target)
+      }
+    }
+  }
+  headers
+}
+
+fn note_assigned(once: mut Set[UInt64], several: mut Set[UInt64], place: mir.Place) {
+  if place.root is Local(local) {
+    if once.contains(local) {
+      mut several.insert(local)
+    } else {
+      mut once.insert(local)
+    }
+  }
+}
+
+fn list_reassigned_locals(body: mir.GraphBody) -> Set[UInt64] {
+  var once: Set[UInt64] = []
+  var several: Set[UInt64] = []
+  for parameter in body.parameters {
+    mut once.insert(parameter)
+  }
+  for block in body.blocks {
+    for statement in block.statements {
+      match statement.kind {
+        Basic(Assign(target, ..)) => note_assigned(mut once, mut several, target)
+        Basic(Call(destination: Some(target), ..)) => note_assigned(mut once, mut several, target)
+        _ => {}
+      }
+    }
+    if block.terminator is For(head) {
+      note_assigned(mut once, mut several, mir.Place.local(head.part))
+    }
+  }
+  several
+}
+
+fn list_common_registers(arrivals: List[Departure]) -> List[UInt64] {
+  let Some(first) = arrivals.first() else {
+    return []
+  }
+  var common: List[UInt64] = []
+  for local, _ in first.registers {
+    if arrivals.all(fn(departure) { departure.registers.contains(local) }) {
+      mut common.push(local)
+    }
+  }
+  common
+}
+
+fn join_values(
+  cursor: mut Cursor,
+  memory: mut Memory,
+  values: mut LocalValues,
+  homes: List[Home],
+  arrivals: List[Departure],
+  is_loop_header: Bool,
+  variation: Variation,
+) -> Result[NodeEntry, Refusal] {
+  let Some(first) = arrivals.first() else {
+    return Err(Refusal.MismatchedShape)
+  }
+  var registers: Map[UInt64, ssa.ValueId] = [:]
+  var register_parameters: List[UInt64] = []
+  for local in list_common_registers(arrivals) {
+    let value = first.registers.get(local).copy().ok_or(Refusal.UnassignedLocal(local))?
+    let agrees = arrivals.all(fn(departure) { departure.registers.get(local) == Some(value) })
+    if agrees && !(is_loop_header && variation.reassigned.contains(local)) {
+      mut registers.insert(local, value)
+      continue
+    }
+    let Some(InRegister(scalar: held, ..)) = homes.get(local) else {
+      return Err(Refusal.UnknownLocal(local))
+    }
+    mut registers.insert(local, mut cursor.add_parameter(ssa.ValueType.Scalar(held)))
+    mut register_parameters.push(local)
+  }
+  var contents: List[ssa.ValueId] = []
+  var region_parameters: List[ssa.RegionId] = []
+  for index, value in first.contents.enumerate() {
+    let region = ssa.RegionId(index)
+    let agrees = arrivals.all(fn(departure) { departure.contents.get(index) == Some(value) })
+    if agrees && !(is_loop_header && variation.written.contains(region)) {
+      mut contents.push(value)
+      continue
+    }
+    mut contents.push(mut cursor.add_parameter(ssa.ValueType.Contents(region)))
+    mut region_parameters.push(region)
+  }
+  values.registers = own registers
+  memory.contents = own contents
+  Ok(NodeEntry(block: cursor.block(), registers: own register_parameters, regions: own region_parameters))
+}
+
+fn make_edge(
+  entries: Map[Node, NodeEntry],
+  departure: Departure,
+  transfer: Transfer,
+) -> Result[ssa.Edge, Refusal] {
+  let entry = entries.get(transfer.node).ok_or(Refusal.UnknownNode)?
+  var arguments = transfer.arguments.copy()
+  for local in entry.registers {
+    mut arguments.push(departure.registers.get(local).copy().ok_or(Refusal.UnassignedLocal(local))?)
+  }
+  for region in entry.regions {
+    mut arguments.push(departure.contents.get(region.index).copy().ok_or(Refusal.OutsidePartition)?)
+  }
+  Ok(ssa.Edge(target: entry.block, own arguments))
+}
+
+fn finish_departures(
+  cursor: mut Cursor,
+  entries: Map[Node, NodeEntry],
+  departures: List[Departure],
+) -> Result[Unit, Refusal] {
+  for departure in departures {
+    let terminator = match departure.exit {
+      Jump(transfer) => ssa.Terminator.Jump(make_edge(entries, departure, transfer)?)
+      Branch(condition, yes, no) => ssa.Terminator.Branch(
+        condition,
+        yes: make_edge(entries, departure, yes)?,
+        no: make_edge(entries, departure, no)?,
+      )
+    }
+    mut cursor.finish_block(departure.block, own terminator)?
+  }
+  Ok(Unit)
+}
