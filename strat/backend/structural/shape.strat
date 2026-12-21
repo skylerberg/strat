@@ -1,0 +1,258 @@
+use backend.convention
+use backend.layout
+use backend.meaning
+use backend.scalar
+use backend.symbol
+
+type ByteRange(start: UInt64, end: UInt64)
+  invariant start <= end
+
+fn ByteRange.of_length(start: UInt64, length: UInt64) -> Result[ByteRange, StructuralError] {
+  match start.checked_add(length) {
+    Some(end) => Ok(ByteRange(start, end))
+    None => Err(StructuralError.WrongShape)
+  }
+}
+
+fn ByteRange.length(self) -> UInt64 {
+  self.end - self.start
+}
+
+fn ByteRange.overlaps(self, other: ByteRange) -> Bool {
+  self.start < other.end && other.start < self.end
+}
+
+type Callee(symbol: symbol.Symbol, self_passing: convention.Passing, result_passing: convention.Passing)
+
+type Treatment =
+  | Plain
+  | Scalar(type: ComparableScalar, signedness: scalar.Signedness)
+  | Calls(callee: Callee)
+
+type Member(bytes: ByteRange, treatment: Treatment)
+
+type Box(pointer: ByteRange, contents: layout.Layout, treatment: Treatment)
+
+type VariantShape =
+  | Inline(members: List[Member])
+  | Boxed(box: Box)
+
+type Elements(stride: UInt64, alignment: UInt64, treatment: Treatment)
+
+type Shape =
+  | Record(members: List[Member])
+  | Sum(encoding: layout.Encoding, variants: List[VariantShape])
+  | FixedArray(elements: Elements, count: UInt64)
+  | Buffer(elements: Elements, pointer: ByteRange, length_offset: UInt64, capacity_offset: UInt64)
+  invariant match self {
+    Sum(encoding, variants) => encodes(encoding, variant_count: variants.length())
+    Record(_) | FixedArray(..) | Buffer(..) => true
+  }
+
+fn access_of(operation: Operation) -> convention.Access {
+  if operation is Drop { convention.Access.Consume } else { convention.Access.Read }
+}
+
+fn describe_component(
+  operation: Operation,
+  component: Component,
+  layout: layout.Layout,
+) -> Result[Treatment, StructuralError] {
+  if component is Calls(symbol) {
+    return Ok(
+      Treatment.Calls(
+        Callee(
+          symbol,
+          self_passing: convention.pass_parameter(layout, access_of(operation)),
+          result_passing: convention.pass_result(layout),
+        ),
+      ),
+    )
+  }
+  if operation is Drop | Copy || layout.size == 0 {
+    return Ok(Treatment.Plain)
+  }
+  match component, layout.form {
+    Scalar(signedness), Scalar(scalar: Integer(width)) =>
+      Ok(Treatment.Scalar(type: scalar.Scalar.Integer(width), signedness))
+    Scalar(signedness), Scalar(scalar: Float32) => Ok(Treatment.Scalar(type: scalar.Scalar.Float32, signedness))
+    Scalar(signedness), Scalar(scalar: Float64) => Ok(Treatment.Scalar(type: scalar.Scalar.Float64, signedness))
+    _, _ => Err(StructuralError.WrongShape)
+  }
+}
+
+fn describe_members(
+  operation: Operation,
+  components: List[Component],
+  fields: List[layout.Field],
+) -> Result[List[Member], StructuralError] {
+  if components.length() != fields.length() {
+    return Err(StructuralError.WrongShape)
+  }
+  var members: List[Member] = []
+  for component, field in components.zip(fields) {
+    let bytes = ByteRange.of_length(field.offset, field.layout.size)?
+    let treatment = describe_component(operation, component, field.layout)?
+    mut members.push(Member(bytes, own treatment))
+  }
+  Ok(own members)
+}
+
+let empty_layout: layout.Layout = layout.Layout(size: 0, alignment: 1, form: layout.Form.Empty, spare: None)
+
+fn place_empty_fields(components: List[Component]) -> List[layout.Field] {
+  components.map(fn(_) { layout.Field(offset: 0, layout: empty_layout.copy()) })
+}
+
+fn describe_elements(
+  operation: Operation,
+  component: Component,
+  layout: layout.Layout,
+) -> Result[Elements, StructuralError] {
+  let treatment = describe_component(operation, component, layout)?
+  Ok(Elements(stride: layout.size, alignment: layout.alignment, own treatment))
+}
+
+fn describe_variant(
+  operation: Operation,
+  variant: Variant,
+  payload: layout.Payload,
+  pointer_width: scalar.PointerWidth,
+) -> Result[VariantShape, StructuralError] {
+  match variant, payload {
+    Inline(components), Inline(fields) => Ok(VariantShape.Inline(describe_members(operation, components, fields)?))
+    Boxed(contents, component), Boxed(offset) => {
+      let pointer = ByteRange.of_length(offset, length: scalar.Scalar.Pointer.bytes(pointer_width))?
+      let treatment = describe_component(operation, component, contents)?
+      Ok(VariantShape.Boxed(Box(pointer, contents: contents.copy(), own treatment)))
+    }
+    _, _ => Err(StructuralError.WrongShape)
+  }
+}
+
+fn encodes(encoding: layout.Encoding, variant_count: UInt64) -> Bool
+  ensures result
+    == (match encoding {
+      Single => variant_count <= 1
+      Tag(..) => variant_count >= 1
+      Niche(dataful, ..) => dataful < variant_count
+    })
+{
+  match encoding {
+    Single => variant_count <= 1
+    Tag(..) => variant_count >= 1
+    Niche(dataful, ..) => dataful < variant_count
+  }
+}
+
+fn describe_empty_variants(operation: Operation, variants: List[Variant]) -> Result[List[VariantShape], StructuralError]
+  ensures result is Ok(shapes) ==> shapes.length() <= 1
+{
+  if variants.length() > 1 {
+    return Err(StructuralError.WrongShape)
+  }
+  var shapes: List[VariantShape] = []
+  for variant in variants
+    invariant shapes.length() == visited.length()
+  {
+    let Inline(components) = variant else {
+      return Err(StructuralError.WrongShape)
+    }
+    mut shapes.push(VariantShape.Inline(describe_members(operation, components, place_empty_fields(components))?))
+  }
+  Ok(own shapes)
+}
+
+fn describe_buffer(elements: own Elements, fields: List[layout.Field]) -> Result[Shape, StructuralError] {
+  if fields.length() != 3 {
+    return Err(StructuralError.WrongShape)
+  }
+  let pointer = fields[0]
+  let length = fields[1]
+  let capacity = fields[2]
+  if pointer.layout.form != layout.Form.Scalar(scalar.Scalar.Pointer)
+    || length.layout.form != layout.Form.Scalar(meaning.word)
+    || capacity.layout.form != layout.Form.Scalar(meaning.word)
+  {
+    return Err(StructuralError.WrongShape)
+  }
+  Ok(
+    Shape.Buffer(
+      own elements,
+      pointer: ByteRange.of_length(pointer.offset, length: pointer.layout.size)?,
+      length_offset: length.offset,
+      capacity_offset: capacity.offset,
+    ),
+  )
+}
+
+fn describe_shape(
+  operation: Operation,
+  subject: Subject,
+  subject_layout: layout.Layout,
+  pointer_width: scalar.PointerWidth,
+) -> Result[Shape, StructuralError] {
+  match subject, subject_layout.form {
+    Record(components), Empty =>
+      Ok(Shape.Record(describe_members(operation, components, place_empty_fields(components))?))
+    Sum(variants), Empty =>
+      Ok(Shape.Sum(encoding: layout.Encoding.Single, variants: describe_empty_variants(operation, variants)?))
+    FixedArray(element, count), Empty =>
+      Ok(Shape.FixedArray(elements: describe_elements(operation, element, empty_layout)?, count))
+    Record(components), Record(fields) => Ok(Shape.Record(describe_members(operation, components, fields)?))
+    Sum(variants), Sum(encoding, payloads) => {
+      if variants.length() != payloads.length() || !encodes(encoding, variants.length()) {
+        return Err(StructuralError.WrongShape)
+      }
+      var shapes: List[VariantShape] = []
+      for variant, payload in variants.zip(payloads)
+        invariant shapes.length() == visited.length()
+      {
+        mut shapes.push(describe_variant(operation, variant, payload, pointer_width)?)
+      }
+      Ok(Shape.Sum(encoding, variants: own shapes))
+    }
+    FixedArray(element, count), Array(element: element_layout, count: layout_count) if count == layout_count =>
+      Ok(Shape.FixedArray(elements: describe_elements(operation, element, element_layout)?, count))
+    Buffer(element, element_layout), Record(fields) => {
+      let elements = describe_elements(operation, element, element_layout)?
+      describe_buffer(own elements, fields)
+    }
+    _, _ => Err(StructuralError.WrongShape)
+  }
+}
+
+fn calling_ranges(members: List[Member]) -> List[ByteRange] {
+  members.filter(fn(member) { member.treatment is Calls(_) }).map(fn(member) { member.bytes })
+}
+
+fn VariantShape.owning_ranges(self) -> List[ByteRange] {
+  match self {
+    Inline(members) => calling_ranges(members)
+    Boxed(box) => [box.pointer]
+  }
+}
+
+fn VariantShape.calls(self) -> Bool {
+  match self {
+    Inline(members) => members.any(fn(member) { member.treatment is Calls(_) })
+    Boxed(box) => box.treatment is Calls(_)
+  }
+}
+
+fn Shape.calls(self) -> Bool {
+  match self {
+    Record(members) => members.any(fn(member) { member.treatment is Calls(_) })
+    Sum(variants, ..) => variants.any(fn(variant) { variant.calls() })
+    FixedArray(elements, ..) | Buffer(elements, ..) => elements.treatment is Calls(_)
+  }
+}
+
+fn Shape.owning_ranges(self, size: UInt64) -> List[ByteRange] {
+  match self {
+    Record(members) => calling_ranges(members)
+    Sum(variants, ..) => variants.flat_map(fn(variant) { variant.owning_ranges() })
+    FixedArray(elements, ..) => if elements.treatment is Calls(_) { [ByteRange(start: 0, end: size)] } else { [] }
+    Buffer(..) => []
+  }
+}
