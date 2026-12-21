@@ -11,10 +11,17 @@ type Accesses(
   effects: Set[ssa.Place],
   written: Set[ssa.Place],
   ambiguities: List[regions.Ambiguity],
+  returned: List[regions.Ambiguity],
 )
 
 fn Accesses.empty() -> Accesses {
-  Accesses(places: [external_place.copy(), static_place.copy()], effects: [], written: [], ambiguities: [])
+  Accesses(
+    places: [external_place.copy(), static_place.copy()],
+    effects: [],
+    written: [],
+    ambiguities: [],
+    returned: [],
+  )
 }
 
 fn Accesses.note_index(mut self, index: Index) {
@@ -187,6 +194,37 @@ fn Accesses.note_argument(
   Ok(Unit)
 }
 
+fn Accesses.note_evidence(mut self, frame: Frame, source: EvidenceSource) -> Result[Unit, LoweringError] {
+  let record = frame.find_record(source)?
+  mut self.note_reachable(record.reads)
+  mut self.note_changed(record.writes)
+  Ok(Unit)
+}
+
+fn Accesses.note_callee(mut self, frame: Frame, callee: CalleePlan) -> Result[Unit, LoweringError] {
+  match callee {
+    Direct(evidence, ..) => {
+      for source in evidence {
+        mut self.note_evidence(frame, source)?
+      }
+    }
+    Method(evidence, ..) => {
+      mut self.places.insert(frame.find_record(evidence)?.object.copy())
+      mut self.note_evidence(frame, evidence)?
+    }
+    Closure(value, evidence, ..) => {
+      let path = trace_provider(frame, value)?
+      let fields = find_function_fields(path.layout).ok_or(LoweringError.MismatchedShape)?
+      mut self.note_path(path)
+      mut self.note_changed([environment_place(path, fields)?])
+      for source in evidence {
+        mut self.note_evidence(frame, source)?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
 fn Accesses.note_call(
   mut self,
   frame: Frame,
@@ -202,6 +240,7 @@ fn Accesses.note_call(
   if plan.is_effectful {
     mut self.written.insert(external_place.copy())
   }
+  mut self.note_callee(frame, plan.callee)?
   let Some(target) = destination else {
     return Ok(Unit)
   }
@@ -211,7 +250,12 @@ fn Accesses.note_call(
     let position = match source {
       Storage(position) | Contents(position) => position
       Projection(part) => part.position
-      Environment => return Err(LoweringError.Unhandled(Construct.IndirectCall))
+      Environment => {
+        if plan.callee is Closure(value, ..) {
+          mut self.note_borrow(target, trace_provider(frame, value)?)?
+        }
+        continue
+      }
     }
     let parameter = plan.parameters.get(position).ok_or(LoweringError.MismatchedOperands)?
     let operand = operands.get(position).ok_or(LoweringError.MismatchedOperands)?
@@ -230,6 +274,56 @@ fn holds_mutable_borrow(frame: Frame, operand: mir.Operand) -> Bool {
     Ok(representation) => representation.holds_mutable_borrow
     Err(_) => true
   }
+}
+
+let result_place: ssa.Place = ssa.Place(root: ssa.RegionRoot.ResultMemory(0), path: [], extent: ssa.Extent.Exact)
+
+fn Accesses.note_returned(
+  mut self,
+  frame: Frame,
+  produced: layout.Layout,
+  operand: mir.Operand,
+) -> Result[Unit, LoweringError] {
+  let place = match operand {
+    Use(place, ..) | Borrow(place, ..) => place
+    Immediate(..) => return Ok(Unit)
+  }
+  let path = frame.trace(place)?
+  mut self.note_path(path)
+  let results = list_pointees(produced, result_place, offset: 0)?
+  let sources = if borrows_mutably(operand) { [reachable_from(path.object)] } else { path.list_pointees()? }
+  for produced_place in results {
+    mut self.written.insert(produced_place.copy())
+  }
+  mut self.note_reachable(sources)
+  for produced_place in results {
+    if results.length() == sources.length() {
+      continue
+    }
+    for source in sources {
+      mut self.returned.push(regions.Ambiguity(first: source.copy(), second: produced_place.copy()))
+    }
+  }
+  if results.length() == sources.length() {
+    for index, produced_place in results.enumerate() {
+      let source = sources.get(index).ok_or(LoweringError.MismatchedShape)?
+      mut self.returned.push(regions.Ambiguity(first: source.copy(), second: produced_place.copy()))
+    }
+  }
+  if borrows_mutably(operand) {
+    for beneath in path.list_pointees()? {
+      mut self.identify(results, [beneath.copy()])
+    }
+  }
+  Ok(Unit)
+}
+
+fn rebase_place(place: ssa.Place, source: ssa.Place, target: ssa.Place) -> ssa.Place {
+  var path = target.path.copy()
+  if source.path.length() <= place.path.length() {
+    mut path.append_items(place.path[source.path.length()..])
+  }
+  ssa.Place(root: target.root, own path, extent: place.extent)
 }
 
 fn is_beneath(place: ssa.Place, ancestor: ssa.Place) -> Bool {
@@ -253,4 +347,67 @@ fn Accesses.list_places(self) -> List[ssa.Place] {
     }
   }
   places
+}
+
+fn Accesses.link_results(mut self, places: List[ssa.Place]) {
+  for returned in self.returned.copy() {
+    var has_linked = false
+    for place in places {
+      if is_beneath(place, ancestor: returned.first) {
+        has_linked = true
+        let rebased = rebase_place(place, source: returned.first, target: returned.second)
+        mut self.ambiguities.push(regions.Ambiguity(first: place.copy(), second: own rebased))
+      }
+    }
+    if !has_linked {
+      mut self.ambiguities.push(returned.copy())
+    }
+  }
+}
+
+fn is_caller_place(place: ssa.Place) -> Bool {
+  match place.root {
+    External | StaticData | ParameterMemory(_) => true
+    SlotMemory(_) | Allocated(_) | ResultMemory(_) => false
+  }
+}
+
+fn Accesses.describe_footprint(self, partition: regions.Partition, written: Set[ssa.RegionId]) -> ssa.Footprint {
+  var reads: Set[ssa.Place] = []
+  var writes: Set[ssa.Place] = []
+  var creates: Set[ssa.Place] = []
+  for index, region in partition.regions().enumerate() {
+    let is_written = written.contains(ssa.RegionId(index))
+    let is_borrowed = region.places.any(is_caller_place)
+    for place in region.places {
+      if place.root is ResultMemory(_) && !is_borrowed {
+        mut creates.insert(place.copy())
+      } else if is_caller_place(place) && is_written {
+        mut writes.insert(place.copy())
+      } else if is_caller_place(place) {
+        mut reads.insert(place.copy())
+      }
+    }
+  }
+  for place in self.written {
+    if is_caller_place(place) {
+      mut writes.insert(place.copy())
+    } else if place.root is ResultMemory(_) {
+      mut creates.insert(place.copy())
+    }
+  }
+  for place in self.effects {
+    if is_caller_place(place) && !writes.contains(place) {
+      mut reads.insert(place.copy())
+    }
+  }
+  ssa.Footprint(reads: list_set(reads), writes: list_set(writes), consumes: [], creates: list_set(creates))
+}
+
+fn list_set(places: Set[ssa.Place]) -> List[ssa.Place] {
+  var listed: List[ssa.Place] = []
+  for place in places {
+    mut listed.push(place.copy())
+  }
+  listed
 }

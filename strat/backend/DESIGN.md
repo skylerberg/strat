@@ -74,6 +74,10 @@ of type `Contents(region)`, so memory needs no separate analysis.
   that outlive the function. Dead store elimination is this rule.
 - **Contents are linear.** At each point a region has one current contents
   value, and a step can name only that one. `ssa.check` rejects a stale name.
+- **A call that frees part of a region consumes and creates it.** A region can
+  merge memory of several owners, and a callee can free some of it. The call then
+  lists the region under both `consumes` and `creates` and not under `writes`,
+  because a step that only writes is dead when nothing reads the result.
 - **Joining paths agree.** A block without a parameter for a region requires
   every predecessor to leave the same contents in it.
 - **Heap memory is freed or returned.** At a `Return`, the contents of memory
