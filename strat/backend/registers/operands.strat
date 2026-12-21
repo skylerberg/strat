@@ -1,0 +1,206 @@
+type StepMasks(early: UInt64, late: UInt64)
+
+fn home_of_bundle(bundle: UInt64) -> Location {
+  Location.InSpillSlot(bundle)
+}
+
+fn find_placement(placements: List[Placement], cell: UInt64) -> Option[Placement] {
+  let placement = placements.get(search(placements, fn(placement) { placement.last < cell }))?
+  if placement.first <= cell { Some(placement) } else { None }
+}
+
+fn Assignment.register_during(self, bundle: UInt64, cells: StepCells) -> Option[PhysicalRegister] {
+  let placement = find_placement(self.placements.get(bundle)?, cells.early)?
+  if placement.last >= cells.late { Some(placement.register) } else { None }
+}
+
+fn Assignment.location_at(self, bundle: UInt64, cell: UInt64) -> Location {
+  match self.placements.get(bundle) {
+    Some(placements) if find_placement(placements, cell) is Some(placement) => Location.InRegister(placement.register)
+    _ => home_of_bundle(bundle)
+  }
+}
+
+fn cells_of(step_cells: StepCells, occupancy: Occupancy) -> StepCells {
+  StepCells(
+    early: if occupancy.early { step_cells.early } else { step_cells.late },
+    late: if occupancy.late { step_cells.late } else { step_cells.early },
+  )
+}
+
+fn masks_during(busy: List[UInt64], cells: StepCells) -> Option[StepMasks] {
+  Some(StepMasks(early: busy.get(cells.early)?, late: busy.get(cells.late)?))
+}
+
+fn StepMasks.is_free(self, occupancy: Occupancy, register: PhysicalRegister) -> Bool {
+  !(occupancy.early && has_register(self.early, register)) && !(occupancy.late && has_register(self.late, register))
+}
+
+fn StepMasks.pin(mut self, occupancy: Occupancy, register: PhysicalRegister) {
+  if occupancy.early {
+    self.early = self.early | mask_of(register)
+  }
+  if occupancy.late {
+    self.late = self.late | mask_of(register)
+  }
+}
+
+fn is_live_at(bundle: Bundle, cell: UInt64) -> Bool {
+  bundle.spans.get(search(bundle.spans, fn(span) { span.last < cell })) is Some(span) && span.first <= cell
+}
+
+fn remove_step(placement: Placement, cells: StepCells) -> Option[List[Placement]] {
+  var remaining: List[Placement] = []
+  if placement.first < cells.early {
+    mut remaining.push(Placement(first: placement.first, last: cells.early - 1, register: placement.register))
+  }
+  if placement.last > cells.late {
+    mut remaining.push(Placement(first: cells.late.checked_add(1)?, last: placement.last, register: placement.register))
+  }
+  Some(own remaining)
+}
+
+fn Assignment.evict(
+  mut self,
+  bundles: List[Bundle],
+  register: PhysicalRegister,
+  step_cells: StepCells,
+  occupancy: Occupancy,
+) -> Option[Unit] {
+  let needed = cells_of(step_cells, occupancy)
+  for index, bundle in bundles.enumerate() {
+    for cell in [needed.early, needed.late] {
+      let placement = find_placement(self.placements.get(index)?, cell)
+      if placement is Some(evicted) && evicted.register == register && is_live_at(bundle, cell) {
+        let placements = mut self.placements.get_mut(index)?
+        mut placements.retain(fn(other) { other != evicted })
+        mut placements.append(remove_step(evicted, step_cells)?)
+        mut placements.sort()
+        for freed in [step_cells.early, step_cells.late] {
+          if evicted.first <= freed && freed <= evicted.last && is_live_at(bundle, freed) {
+            release(mut self.busy, freed, register)?
+          }
+        }
+      }
+    }
+  }
+  Some(Unit)
+}
+
+fn Assignment.borrow_register(
+  mut self,
+  bundles: List[Bundle],
+  registers: List[PhysicalRegister],
+  pinned: StepMasks,
+  step_cells: StepCells,
+  occupancy: Occupancy,
+) -> Option[PhysicalRegister] {
+  let occupied = masks_during(self.busy, step_cells)?
+  let unoccupied = registers.find(fn(register) { occupied.is_free(occupancy, register) })
+  let register = match unoccupied {
+    Some(register) => register
+    None => {
+      let evictable = registers.find(fn(register) { pinned.is_free(occupancy, register) })?
+      mut self.evict(bundles, evictable, step_cells, occupancy)?
+      evictable
+    }
+  }
+  if occupancy.early {
+    reserve(mut self.busy, step_cells.early, register)?
+  }
+  if occupancy.late {
+    reserve(mut self.busy, step_cells.late, register)?
+  }
+  Some(register)
+}
+
+fn find_assigned(
+  assignment: Assignment,
+  bundle_of: List[UInt64],
+  step: Step,
+  step_cells: StepCells,
+  index: UInt64,
+  operand: Operand,
+) -> Option[Location] {
+  if operand.constraint is Fixed(register) {
+    return Some(Location.InRegister(register))
+  }
+  let occupant = match find_tied_output(step, index) {
+    Some(output) => output
+    None => operand.register
+  }
+  let bundle = bundle_of.get(occupant.index)?
+  match assignment.register_during(bundle, cells_of(step_cells, occupancy_of(step, index, operand))) {
+    Some(register) => Some(Location.InRegister(register))
+    None if operand.constraint is AnyLocation && !is_tied(step, index) => Some(home_of_bundle(bundle))
+    None => None
+  }
+}
+
+fn place_step(
+  problem: Problem,
+  assignment: mut Assignment,
+  coalescing: Coalescing,
+  reserved: List[UInt64],
+  step: Step,
+  step_cells: StepCells,
+) -> Option[List[Location]] {
+  var pinned = masks_during(reserved, step_cells)?
+  var locations: List[Option[Location]] = []
+  for index, operand in step.operands.enumerate() {
+    let location: Option[Location] = if operand.constraint is SameAsInput(_) {
+      None
+    } else {
+      find_assigned(assignment, coalescing.bundle_of, step, step_cells, index, operand)
+    }
+    if location is Some(InRegister(register)) {
+      mut pinned.pin(occupancy_of(step, index, operand), register)
+    }
+    mut locations.push(location)
+  }
+  for wanted in [
+    Occupancy(early: true, late: true),
+    Occupancy(early: true, late: false),
+    Occupancy(early: false, late: true),
+  ] {
+    for index, operand in step.operands.enumerate() {
+      let occupancy = occupancy_of(step, index, operand)
+      if operand.constraint is SameAsInput(_) || occupancy != wanted || locations.get(index) != Some(None) {
+        continue
+      }
+      let location = match find_shared_input(step, locations, index, operand) {
+        Some(shared) => shared
+        None => {
+          let registers = list_registers(problem, class_of(problem, operand.register)?)
+          let register = mut assignment.borrow_register(coalescing.bundles, registers, pinned, step_cells, occupancy)?
+          mut pinned.pin(occupancy, register)
+          Location.InRegister(register)
+        }
+      }
+      if index < locations.length() {
+        locations[index] = Some(location)
+      }
+    }
+  }
+  resolve_ties(step, locations)
+}
+
+fn place_every_step(
+  problem: Problem,
+  assignment: mut Assignment,
+  coalescing: Coalescing,
+  reserved: List[UInt64],
+  numbered: List[BlockCells],
+) -> Option[List[List[List[Location]]]] {
+  var operands: List[List[List[Location]]] = []
+  for index, block in problem.blocks.enumerate() {
+    let cells = numbered.get(index)?
+    var placed: List[List[Location]] = []
+    for step_index, step in block.steps.enumerate() {
+      let step_cells = cells.steps.get(step_index)?
+      mut placed.push(place_step(problem, mut assignment, coalescing, reserved, step, step_cells)?)
+    }
+    mut operands.push(own placed)
+  }
+  Some(own operands)
+}

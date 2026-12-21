@@ -1,0 +1,351 @@
+type SpillSlots(frame: Frame, homes: Map[VirtualRegister, UInt64])
+
+fn SpillSlots.home_of(mut self, register: VirtualRegister) -> Option[Location] {
+  if self.homes.get(register) is Some(slot) {
+    return Some(Location.InSpillSlot(slot))
+  }
+  let slot = mut self.frame.add_slot()?
+  mut self.homes.insert(register, value: slot)
+  Some(Location.InSpillSlot(slot))
+}
+
+type Bindings(registers: Map[PhysicalRegister, VirtualRegister])
+
+fn Bindings.register_of(self, value: VirtualRegister) -> Option[PhysicalRegister] {
+  for entry in self.registers {
+    if entry.value == value {
+      return Some(entry.key)
+    }
+  }
+  None
+}
+
+fn Bindings.bind(mut self, register: PhysicalRegister, value: VirtualRegister) {
+  mut self.registers.remove(register)
+  mut self.registers.insert(register, value)
+}
+
+fn Bindings.list_unbound(self, problem: Problem) -> List[PhysicalRegister] {
+  list_all_registers(problem).filter(fn(register) { !self.registers.contains(register) })
+}
+
+fn choose_register(
+  registers: List[PhysicalRegister],
+  bindings: Bindings,
+  occupied: OccupiedRegisters,
+  occupancy: Occupancy,
+  preferred: Option[PhysicalRegister],
+) -> Option[PhysicalRegister] {
+  if preferred is Some(register) && registers.contains(register) && occupied.is_free(register, occupancy) {
+    return Some(register)
+  }
+  let unbound = registers.find(fn(register) {
+    !bindings.registers.contains(register) && occupied.is_free(register, occupancy)
+  })
+  if unbound is Some(register) {
+    return Some(register)
+  }
+  for entry in bindings.registers {
+    if registers.contains(entry.key) && occupied.is_free(entry.key, occupancy) {
+      return Some(entry.key)
+    }
+  }
+  None
+}
+
+fn find_tied_output(step: Step, index: UInt64) -> Option[VirtualRegister] {
+  match step.operands.find(fn(operand) { operand.constraint == Constraint.SameAsInput(index) }) {
+    Some(operand) => Some(operand.register)
+    None => None
+  }
+}
+
+fn place_near_bindings(
+  problem: Problem,
+  step: Step,
+  bindings: Bindings,
+  slots: mut SpillSlots,
+) -> Option[List[Location]] {
+  var occupied = collect_fixed(step)
+  var locations: List[Option[Location]] = step.operands.map(fn(operand) {
+    match operand.constraint {
+      Fixed(register) => Some(Location.InRegister(register))
+      _ => None
+    }
+  })
+  for wanted in [
+    Occupancy(early: true, late: true),
+    Occupancy(early: true, late: false),
+    Occupancy(early: false, late: true),
+  ] {
+    for index, operand in step.operands.enumerate() {
+      let occupancy = occupancy_of(step, index, operand)
+      if operand.constraint is SameAsInput(_) || occupancy != wanted || locations.get(index) != Some(None) {
+        continue
+      }
+      let shared = find_shared_input(step, locations, index, operand)
+      let tied = find_tied_output(step, index)
+      let preferred = match tied {
+        Some(output) => bindings.register_of(output)
+        None => bindings.register_of(operand.register)
+      }
+      let is_bound = preferred is Some(register) && occupied.is_free(register, occupancy)
+      let location = if shared is Some(location) {
+        location
+      } else if operand.constraint is AnyLocation && tied is None && !is_bound {
+        mut slots.home_of(operand.register)?
+      } else {
+        let registers = list_registers(problem, problem.classes.get(operand.register.index)?)
+        let register = choose_register(registers, bindings, occupied, occupancy, preferred)?
+        mut occupied.occupy(register, occupancy)
+        Location.InRegister(register)
+      }
+      if index < locations.length() {
+        locations[index] = Some(location)
+      }
+    }
+  }
+  resolve_ties(step, locations)
+}
+
+fn is_disturbed(step: Step, locations: List[Location], register: PhysicalRegister, value: VirtualRegister) -> Bool {
+  if step.clobbers.contains(register) {
+    return true
+  }
+  for index, operand in step.operands.enumerate() {
+    if locations.get(index) == Some(Location.InRegister(register))
+      && (is_defined(operand.role) || operand.register != value)
+    {
+      return true
+    }
+  }
+  false
+}
+
+type FastBlock(operands: List[List[Location]], insertions: List[InsertedMoves])
+
+fn class_of(problem: Problem, register: VirtualRegister) -> Option[RegisterClass] {
+  match problem.classes.get(register.index) {
+    Some(class) => Some(class)
+    None => None
+  }
+}
+
+fn restore_after_step(
+  problem: Problem,
+  step: Step,
+  locations: List[Location],
+  bindings: mut Bindings,
+  slots: mut SpillSlots,
+  crossing: Set[VirtualRegister],
+) -> Option[List[Move]] {
+  var moves: List[Move] = []
+  let needed = bindings.copy()
+  for index, operand in step.operands.enumerate() {
+    if is_defined(operand.role) {
+      let value = operand.register
+      let class = class_of(problem, value)?
+      let source = locations.get(index)?
+      if needed.register_of(value) is Some(register) {
+        mut moves.push(Move(source, target: Location.InRegister(register), class))
+        mut bindings.registers.remove(register)
+      }
+      if crossing.contains(value) || slots.homes.contains(value) {
+        mut moves.push(Move(source, target: mut slots.home_of(value)?, class))
+      }
+    }
+  }
+  for entry in needed.registers {
+    if bindings.registers.contains(entry.key) && is_disturbed(step, locations, entry.key, entry.value) {
+      mut moves.push(
+        Move(
+          source: mut slots.home_of(entry.value)?,
+          target: Location.InRegister(entry.key),
+          class: class_of(problem, entry.value)?,
+        ),
+      )
+      mut bindings.registers.remove(entry.key)
+    }
+  }
+  Some(own moves)
+}
+
+fn supply_inputs(
+  problem: Problem,
+  step: Step,
+  locations: List[Location],
+  bindings: mut Bindings,
+) -> Option[List[Move]] {
+  var moves: List[Move] = []
+  for index, operand in step.operands.enumerate() {
+    if !is_defined(operand.role) && locations.get(index) is Some(InRegister(register)) {
+      match bindings.register_of(operand.register) {
+        None => mut bindings.bind(register, operand.register)
+        Some(bound) => {
+          mut bindings.bind(bound, operand.register)
+          mut moves.push(
+            Move(
+              source: Location.InRegister(bound),
+              target: Location.InRegister(register),
+              class: class_of(problem, operand.register)?,
+            ),
+          )
+        }
+      }
+    }
+  }
+  Some(own moves)
+}
+
+fn choose_arrivals(problem: Problem, slots: mut SpillSlots) -> Option[List[List[Location]]] {
+  var has_conditional_entry = List.filled(false, count: problem.blocks.length())
+  for block in problem.blocks {
+    if block.successors.length() != 1 {
+      for successor in block.successors {
+        if successor.block < has_conditional_entry.length() {
+          has_conditional_entry[successor.block] = true
+        }
+      }
+    }
+  }
+  var arrivals: List[List[Location]] = []
+  for index, block in problem.blocks.enumerate() {
+    var received: List[Location] = []
+    for parameter in block.parameters {
+      mut received.push(
+        if has_conditional_entry.get(index) == Some(false) {
+          mut slots.home_of(parameter)?
+        } else {
+          Location.InSpillSlot(mut slots.frame.add_slot()?)
+        },
+      )
+    }
+    mut arrivals.push(own received)
+  }
+  Some(own arrivals)
+}
+
+fn pass_bound_arguments(
+  problem: Problem,
+  block: Block,
+  arrivals: List[List[Location]],
+  bindings: mut Bindings,
+  slots: mut SpillSlots,
+) -> Option[List[Move]] {
+  var moves: List[Move] = []
+  for successor in block.successors {
+    let targets = arrivals.get(successor.block)?
+    for position, argument in successor.arguments.enumerate() {
+      let target = targets.get(position)?
+      let class = class_of(problem, argument)?
+      let bound = bindings.register_of(argument)
+      let unbound = list_registers(problem, class).find(fn(register) { !bindings.registers.contains(register) })
+      let source = match bound, unbound {
+        Some(register), _ => Location.InRegister(register)
+        None, Some(register) => {
+          mut bindings.bind(register, argument)
+          Location.InRegister(register)
+        }
+        None, None => mut slots.home_of(argument)?
+      }
+      mut moves.push(Move(source, target, class))
+    }
+  }
+  Some(own moves)
+}
+
+fn receive_bound_parameters(
+  problem: Problem,
+  block: Block,
+  arrivals: List[Location],
+  bindings: Bindings,
+  slots: mut SpillSlots,
+  crossing: Set[VirtualRegister],
+) -> Option[List[Move]] {
+  var moves: List[Move] = []
+  for index, parameter in block.parameters.enumerate() {
+    if crossing.contains(parameter) || slots.homes.contains(parameter) {
+      mut moves.push(
+        Move(source: arrivals.get(index)?, target: mut slots.home_of(parameter)?, class: class_of(problem, parameter)?),
+      )
+    }
+  }
+  for entry in bindings.registers {
+    let source = match block.parameters.index_of(entry.value) {
+      Some(index) => arrivals.get(index)?
+      None => mut slots.home_of(entry.value)?
+    }
+    mut moves.push(Move(source, target: Location.InRegister(entry.key), class: class_of(problem, entry.value)?))
+  }
+  Some(own moves)
+}
+
+fn allocate_block(
+  problem: Problem,
+  slots: mut SpillSlots,
+  arrivals: List[List[Location]],
+  crossing: Set[VirtualRegister],
+  index: UInt64,
+  block: Block,
+) -> Option[FastBlock] {
+  let exit = find_exit_point(index, block)
+  let end = block.steps.length()
+  var bindings = Bindings(registers: [:])
+  var operands: List[List[Location]] = []
+  var insertions: List[InsertedMoves] = []
+  if exit == Some(MovePoint(block: index, before_step: end)) {
+    let parallel = pass_bound_arguments(problem, block, arrivals, mut bindings, mut slots)?
+    let moves = sequence_moves(problem, mut slots.frame, parallel, bindings.list_unbound(problem))?
+    mut insertions.push(InsertedMoves(point: MovePoint(block: index, before_step: end), own moves))
+  }
+  for distance in 0..end {
+    let step_index = end - 1 - distance
+    let step = block.steps[step_index]
+    let before = MovePoint(block: index, before_step: step_index)
+    let after = MovePoint(block: index, before_step: step_index + 1)
+    let locations = place_near_bindings(problem, step, bindings, mut slots)?
+    let unbound_after = bindings.list_unbound(problem)
+    let restored = restore_after_step(problem, step, locations, mut bindings, mut slots, crossing)?
+    let restoring = sequence_moves(problem, mut slots.frame, restored, unbound_after)?
+    mut insertions.push(InsertedMoves(point: after, moves: own restoring))
+    let supplied = supply_inputs(problem, step, locations, mut bindings)?
+    let supplying = sequence_moves(problem, mut slots.frame, supplied, bindings.list_unbound(problem))?
+    mut insertions.push(InsertedMoves(point: before, moves: own supplying))
+    if exit == Some(before) {
+      let parallel = pass_bound_arguments(problem, block, arrivals, mut bindings, mut slots)?
+      let moves = sequence_moves(problem, mut slots.frame, parallel, bindings.list_unbound(problem))?
+      mut insertions.push(InsertedMoves(point: before, own moves))
+    }
+    mut operands.push(own locations)
+  }
+  let received = receive_bound_parameters(problem, block, arrivals.get(index)?, bindings, mut slots, crossing)?
+  let receiving = sequence_moves(problem, mut slots.frame, received, bindings.list_unbound(problem))?
+  mut insertions.push(InsertedMoves(point: MovePoint(block: index, before_step: 0), moves: own receiving))
+  mut operands.reverse()
+  mut insertions.reverse()
+  Some(FastBlock(own operands, own insertions))
+}
+
+fn list_crossing(problem: Problem) -> Set[VirtualRegister] {
+  var crossing: Set[VirtualRegister] = []
+  for index, appearances in list_appearances(problem).enumerate() {
+    if !appearances.exposed_uses.is_empty() {
+      mut crossing.insert(VirtualRegister(index))
+    }
+  }
+  crossing
+}
+
+fn propose_fast(problem: Problem) -> Option[Proposal] {
+  let crossing = list_crossing(problem)
+  var slots = SpillSlots(frame: Frame.new(0), homes: [:])
+  let arrivals = choose_arrivals(problem, mut slots)?
+  var operands: List[List[List[Location]]] = []
+  var insertions: List[InsertedMoves] = []
+  for index, block in problem.blocks.enumerate() {
+    let allocated = allocate_block(problem, mut slots, arrivals, crossing, index, block)?
+    mut operands.push(own allocated.operands)
+    mut insertions.append(own allocated.insertions)
+  }
+  Some(Proposal(own operands, moves: merge_insertions(own insertions), spill_slots: slots.frame.slots))
+}

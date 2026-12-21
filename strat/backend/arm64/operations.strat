@@ -1,0 +1,235 @@
+use backend.object
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+let page_address: UInt32 = 0x9000_0000
+let load_word64: UInt32 = 0xF940_0000
+let conditional_select: UInt32 = 0x1A80_0000
+let word64_shift: UInt8 = 3
+
+fn encode_page_pair(
+  destination: registers.VirtualRegister,
+  target: symbol.Referent,
+  addend: Int64,
+  low_bits: UInt32,
+  scale: UInt8,
+) -> Instruction {
+  Instruction(
+    operands: [writes(destination).operand],
+    clobbers: [],
+    words: [
+      Word(
+        bits: page_address,
+        fields: [RegisterField(operand: 0, shift: destination_field)],
+        reference: Some(WordReference(field: object.Field.Arm64PageHigh21, target: target.copy(), addend)),
+      ),
+      Word(
+        bits: low_bits,
+        fields: [
+          RegisterField(operand: 0, shift: destination_field),
+          RegisterField(operand: 0, shift: first_field),
+        ],
+        reference: Some(WordReference(field: object.Field.Arm64PageLow12(scale), target: target.copy(), addend)),
+      ),
+    ],
+  )
+}
+
+fn select_symbol_address(
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  destination: registers.VirtualRegister,
+  target: symbol.Referent,
+  offset: UInt64,
+) {
+  if target is Defined(_) {
+    mut code.push(
+      encode_page_pair(destination, target, addend: offset.to_signed_bits(), low_bits: add_immediate, scale: 0),
+    )
+    return
+  }
+  let start = if offset == 0 { destination } else { mut supply.add_general() }
+  mut code.push(
+    encode_page_pair(destination: start, target, addend: 0, low_bits: load_word64, scale: word64_shift),
+  )
+  if offset != 0 {
+    add_displacement(
+      mut supply,
+      mut code,
+      destination,
+      base: Base.Value(start),
+      displacement: offset.to_signed_bits(),
+    )
+  }
+}
+
+fn select_choice(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  type: scalar.Scalar,
+  destination: registers.VirtualRegister,
+  condition: ssa.ValueId,
+  yes: ssa.ValueId,
+  no: ssa.ValueId,
+) {
+  let bits = match type {
+    Float32 => float_select
+    Float64 => double_precision | float_select
+    Integer(_) | Pointer => OperandSize.Word64.bits() | conditional_select
+  }
+  var parts = [writes(destination)]
+  var zeros: UInt32 = 0
+  if values.integer_constant(yes) == Some(0) {
+    zeros = zeros | (zero_register << first_field)
+  } else {
+    mut parts.push(reads(use_value(values, mut supply, mut code, yes), first_field))
+  }
+  if values.integer_constant(no) == Some(0) {
+    zeros = zeros | (zero_register << second_field)
+  } else {
+    mut parts.push(reads(use_value(values, mut supply, mut code, no), second_field))
+  }
+  let chosen = select_condition(values, mut supply, mut code, condition)
+  mut code.push(encode_parts(bits | zeros | (chosen.code << 12), parts, reference: None))
+}
+
+fn select_element_address(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  destination: registers.VirtualRegister,
+  base: ssa.ValueId,
+  index: ssa.ValueId,
+  stride: UInt64,
+  offset: Int64,
+) {
+  if values.integer_constant(index) is Some(position) {
+    let place = find_displacement(values, base)
+    let displacement = position.wrapping_multiply(stride).to_signed_bits().wrapping_add(offset).wrapping_add(place.bytes)
+    let origin = select_origin(values, mut supply, mut code, address: place.base)
+    add_displacement(
+      mut supply,
+      mut code,
+      destination,
+      origin.base,
+      displacement: displacement.wrapping_add(origin.displacement),
+    )
+    return
+  }
+  let start = use_value(values, mut supply, mut code, value: base)
+  let position = use_value(values, mut supply, mut code, value: index)
+  let element = if offset == 0 { destination } else { mut supply.add_general() }
+  add_scaled(mut supply, mut code, destination: element, base: start, index: position, stride)
+  if offset != 0 {
+    add_displacement(mut supply, mut code, destination, base: Base.Value(element), displacement: offset)
+  }
+}
+
+fn select_operation(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  destination: registers.VirtualRegister,
+  operation: ssa.Operation,
+)
+  requires !(operation is SlotAddress(_))
+{
+  match operation {
+    Constant(type, bits) => select_constant(mut supply, mut code, destination, type, bits)
+    SymbolAddress(referent, offset) =>
+      select_symbol_address(mut supply, mut code, destination, target: referent, offset)
+    SlotAddress(_) => unreachable
+    Unary(operator: OnInteger(operator, width), value) =>
+      select_integer_unary(values, mut supply, mut code, operator, width, destination, value)
+    Unary(operator: OnFloat(operator, precision), value) => {
+      let source = use_value(values, mut supply, mut code, value)
+      select_float_unary(mut code, operator, precision, destination, source)
+    }
+    Binary(operator: OnIntegers(operator, width), left, right) =>
+      select_integers(values, mut supply, mut code, operator, width, destination, first: left, second: right)
+    Binary(operator: OnFloats(operator, precision), left, right) => {
+      let first = use_value(values, mut supply, mut code, left)
+      let second = use_value(values, mut supply, mut code, right)
+      select_floats(mut supply, mut code, operator, precision, destination, first, second)
+    }
+    FusedMultiplyAdd(precision, first, second, addend) => {
+      let first_register = use_value(values, mut supply, mut code, value: first)
+      let second_register = use_value(values, mut supply, mut code, value: second)
+      let third_register = use_value(values, mut supply, mut code, value: addend)
+      mut code.push(
+        ternary(
+          encode_precision(precision) | float_multiply_add,
+          destination,
+          first: first_register,
+          second: second_register,
+          third: third_register,
+        ),
+      )
+    }
+    Compare(comparison, left, right) => {
+      let condition = select_comparison(values, mut supply, mut code, comparison, left, right)
+      mut code.push(encode_sequence(destination, [set_condition | (condition.inverted().code << 12)]))
+    }
+    Convert(conversion, value) => select_conversion(values, mut supply, mut code, conversion, destination, value)
+    Select(type, condition, yes, no) =>
+      select_choice(values, mut supply, mut code, type, destination, condition, yes, no)
+    ElementAddress(base, index, stride, offset) =>
+      select_element_address(values, mut supply, mut code, destination, base, index, stride, offset)
+  }
+}
+
+fn select_definition(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  value: ssa.ValueId,
+) {
+  let destination = registers.VirtualRegister(value.index)
+  match values.definition(value) {
+    Some(Pure(operation)) => select_operation(values, mut supply, mut code, destination, operation)
+    Some(StackAddress(place)) => select_stack_address(mut supply, mut code, destination, place)
+    Some(Pinned(_)) | None => {}
+  }
+}
+
+fn select_stack_address(
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  destination: registers.VirtualRegister,
+  place: SlotPlace,
+) {
+  let padding = place.padding()
+  let start = if padding == 0 { destination } else { mut supply.add_general() }
+  add_displacement(
+    mut supply,
+    mut code,
+    destination: start,
+    base: Base.StackPointer,
+    displacement: Int64.from_integer(place.offset + padding),
+  )
+  if padding != 0 {
+    let mask = find_twos_complement(place.alignment)
+    if encode_logical_immediate(mask, OperandSize.Word64) is Some(immediate) {
+      mut code.push(
+        unary(OperandSize.Word64.bits() | and_immediate | immediate, destination, source: start),
+      )
+    } else {
+      let factor = load_integer(mut supply, mut code, bits: place.alignment)
+      let quotient = mut supply.add_general()
+      mut code.push(
+        binary(
+          OperandSize.Word64.bits() | divide_unsigned,
+          destination: quotient,
+          first: start,
+          second: factor,
+        ),
+      )
+      mut code.push(
+        binary(OperandSize.Word64.bits() | multiply, destination, first: quotient, second: factor),
+      )
+    }
+  }
+}

@@ -1,0 +1,360 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+use standard.core
+
+type Program(
+  classes: List[registers.RegisterClass],
+  blocks: List[MachineBlock],
+  order: List[UInt64],
+  depths: List[UInt64],
+  stack_bytes: UInt64,
+  passes_on_stack: Bool,
+)
+  invariant stack_bytes <= 2 * largest_frame
+  invariant depths.length() == blocks.length()
+  invariant forall i in 0..blocks.length() => exit_targets_below(blocks[i].exit, count: blocks.length())
+  invariant forall i in 0..order.length() => order[i] < blocks.length()
+
+fn scalar_of(values: List[ssa.Value], value: ssa.ValueId) -> Option[scalar.Scalar] {
+  match values.get(value.index)? {
+    Computed(operation) => Some(operation.result())
+    Parameter(Scalar(type)) | Output(Scalar(type)) => Some(type)
+    Parameter(Contents(_)) | Output(Contents(_)) => None
+  }
+}
+
+fn measure_outgoing(draft: ssa.Draft, system: System) -> Option[UInt64]
+  ensures result is Some(bytes) ==> bytes <= largest_frame + 8
+{
+  let type_of = fn(value: ssa.ValueId) { scalar_of(draft.values, value) }
+  var bytes: UInt64 = 0
+  for block in draft.blocks
+    invariant bytes <= largest_frame + 8
+  {
+    for located in block.steps
+      invariant bytes <= largest_frame + 8
+    {
+      if located.step is Call(callee, arguments, results, ..) {
+        let passed = assign_arguments(type_of, callee, arguments, system)?
+        let returned = assign_results(type_of, results)?
+        bytes = bytes.max(passed.stack_bytes).max(returned.stack_bytes)
+      }
+    }
+  }
+  Some(bytes)
+}
+
+fn passes_on_stack(draft: ssa.Draft, system: System) -> Option[Bool] {
+  let type_of = fn(value: ssa.ValueId) { scalar_of(draft.values, value) }
+  if draft.blocks.first() is Some(entry) {
+    let packing = choose_packing(draft.signature.convention, system)
+    let received = assign_places(entry.parameters, type_of, first_on_stack: None, packing)?
+    if received.stack_bytes > 0 {
+      return Some(true)
+    }
+  }
+  for block in draft.blocks {
+    if block.terminator is Return(values, ..) && assign_results(type_of, values)?.stack_bytes > 0 {
+      return Some(true)
+    }
+  }
+  Some(false)
+}
+
+fn count_users(values: mut Values, draft: ssa.Draft, schedule: List[List[Scheduled]])
+  requires ssa.values_are_ordered(draft.values)
+  requires forall i in 0..draft.blocks.length() =>
+    ssa.block_refers_below(draft.blocks[i], count: draft.values.length())
+{
+  for block in draft.blocks {
+    for located in block.steps {
+      if located.step is Refine(..) {
+        continue
+      }
+      for operand in list_register_operands(located.step, count: draft.values.length()) {
+        mut values.record_user(operand, needs_register: true)
+      }
+    }
+    if block.terminator is Branch(condition, ..) {
+      mut values.record_user(condition, needs_register: false)
+    }
+    for operand in list_register_uses(block.terminator) {
+      mut values.record_user(operand, needs_register: true)
+    }
+  }
+  for scheduled in schedule.flat_map(fn(block) { block.copy() }) {
+    if draft.values.get(scheduled.value.index) is Some(Computed(operation)) && find_alias(operation) is None {
+      if operation is Select(condition, yes, no, ..) {
+        mut values.record_user(condition, needs_register: false)
+        mut values.record_user(yes, needs_register: true)
+        mut values.record_user(no, needs_register: true)
+      } else {
+        for operand in operation.operands() {
+          mut values.record_user(operand.value, needs_register: true)
+        }
+      }
+    }
+  }
+}
+
+fn list_register_uses(terminator: ssa.Terminator) -> List[ssa.ValueId] {
+  match terminator {
+    Branch(yes, no, ..) => {
+      var operands = yes.arguments.copy()
+      mut operands.append_items(no.arguments)
+      operands
+    }
+    Jump(edge) => edge.arguments.copy()
+    Switch(value, cases, otherwise) => {
+      var operands = [value]
+      mut operands.append_items(otherwise.arguments)
+      for case in cases {
+        mut operands.append_items(case.edge.arguments)
+      }
+      operands
+    }
+    Return(values, ..) => values.copy()
+    Unreachable(_) => []
+  }
+}
+
+fn find_shared_targets(successors: List[List[UInt64]]) -> Set[UInt64] {
+  var reached: Set[UInt64] = []
+  var shared: Set[UInt64] = []
+  for targets in successors {
+    for target in targets {
+      if reached.contains(target) {
+        mut shared.insert(target)
+      }
+      mut reached.insert(target)
+    }
+  }
+  shared
+}
+
+fn locate(code: List[Instruction], origins: List[ssa.Origin]) -> List[LocatedInstruction] {
+  code.map(fn(instruction) { LocatedInstruction(instruction: instruction.copy(), origins: origins.copy()) })
+}
+
+fn select_parameters(
+  supply: mut RegisterSupply,
+  signature: ssa.Signature,
+  parameters: List[ssa.ValueId],
+  values: Values,
+  system: System,
+) -> Option[List[Instruction]] {
+  let assignment = assign_places(
+    parameters,
+    scalar_of: fn(value) { values.scalar(value) },
+    first_on_stack: None,
+    packing: choose_packing(signature.convention, system),
+  )?
+  let received = receive_values(
+    mut supply,
+    assignment,
+    convention: signature.convention,
+    base: Base.FramePointer,
+    base_offset: frame_record_bytes,
+  )
+  if received.operands.is_empty() {
+    return Some(received.after.copy())
+  }
+  var code = [Instruction(operands: received.operands.copy(), clobbers: [], words: [])]
+  mut code.append_items(received.after)
+  Some(own code)
+}
+
+fn select_steps(
+  values: Values,
+  supply: mut RegisterSupply,
+  pieces: mut List[List[LocatedInstruction]],
+  steps: List[ssa.LocatedStep],
+  schedule: List[Scheduled],
+  system: System,
+  features: Features,
+) -> Option[Unit] {
+  var latest_first = schedule.copy()
+  mut latest_first.sort_by_stable(fn(first, second) { second.position.compare(first.position) })
+  var next: UInt64 = 0
+  var position = steps.length()
+  while true
+    invariant position <= steps.length() && next <= latest_first.length()
+    decreases position
+  {
+    while next < latest_first.length()
+      invariant next <= latest_first.length()
+    {
+      let scheduled = latest_first[next]
+      if scheduled.position < position {
+        break
+      }
+      next += 1
+      if supply.demanded.contains(scheduled.value) {
+        var code: List[Instruction] = []
+        select_definition(values, mut supply, mut code, scheduled.value)
+        mut pieces.push(locate(code, origins: []))
+      }
+    }
+    if position == 0 {
+      break
+    }
+    position -= 1
+    let located = steps[position]
+    var code: List[Instruction] = []
+    select_step(values, mut supply, mut code, system, features, located.step)?
+    mut pieces.push(locate(code, located.origins))
+  }
+  Some(Unit)
+}
+
+fn join_reversed(pieces: List[List[LocatedInstruction]]) -> List[LocatedInstruction] {
+  var code: List[LocatedInstruction] = []
+  for piece in pieces.reversed() {
+    mut code.append_items(piece)
+  }
+  code
+}
+
+fn order_blocks(blocks: List[MachineBlock], source_count: UInt64) -> List[UInt64]
+  ensures forall i in 0..result.length() => result[i] < blocks.length()
+{
+  var groups: List[List[UInt64]] = List.filled([], count: source_count)
+  for index, block in blocks.enumerate()
+    invariant groups.length() == source_count
+    invariant forall i in 0..groups.length() => forall j in 0..groups[i].length() => groups[i][j] < blocks.length()
+  {
+    if block.source < groups.length() {
+      mut groups[block.source].push(index)
+    }
+  }
+  var order: List[UInt64] = []
+  for group in groups
+    invariant forall i in 0..order.length() => order[i] < blocks.length()
+  {
+    if group.is_empty() {
+      continue
+    }
+    mut order.push(group[0])
+    var position = group.length()
+    while position > 1
+      invariant position <= group.length()
+      invariant forall i in 0..order.length() => order[i] < blocks.length()
+    {
+      position -= 1
+      mut order.push(group[position])
+    }
+  }
+  order
+}
+
+fn find_block_depths(blocks: List[MachineBlock], depths: List[UInt64]) -> List[UInt64]
+  ensures result.length() == blocks.length()
+{
+  var block_depths: List[UInt64] = []
+  for index, block in blocks.enumerate()
+    invariant block_depths.length() == visited.length()
+  {
+    let source_depth = depths.get(block.source).copy().unwrap_or(0)
+    let target_depth = match block.exit {
+      Goto(target, ..) if index >= depths.length() => depths.get(target).copy().unwrap_or(source_depth)
+      _ => source_depth
+    }
+    mut block_depths.push(source_depth.min(target_depth))
+  }
+  block_depths
+}
+
+fn select_program(function: ssa.Function, system: System, features: Features) -> Option[Program] {
+  let draft = function.draft()
+  let count = draft.blocks.length()
+  var successors: List[List[UInt64]] = []
+  for index in 0..count
+    invariant successors.length() == index
+  {
+    mut successors.push(list_targets(draft.blocks[index].terminator, count))
+  }
+  let depths = find_loop_depths(successors)
+  let shared_targets = find_shared_targets(successors)
+  let schedule = schedule_operations(draft, function.dominators(), depths)
+  let slots = place_slots(
+    draft.slots,
+    used: find_used_slots(draft.values, schedule),
+    start: measure_outgoing(draft, system)?,
+  )?
+  var values = define_values(draft, slots.places)?
+  count_users(mut values, draft, schedule)
+  var supply = RegisterSupply(
+    classes: draft.values.map(fn(value) {
+      match value {
+        Computed(operation) => register_class(operation.result())
+        Parameter(Scalar(type)) | Output(Scalar(type)) => register_class(type)
+        Parameter(Contents(_)) | Output(Contents(_)) => registers.RegisterClass.General
+      }
+    }),
+    demanded: [],
+  )
+  var added = AddedBlocks(blocks: [], first: count)
+  var reversed_blocks: List[MachineBlock] = []
+  var index = count
+  while index > 0
+    invariant index <= count && added.first == count && reversed_blocks.length() + index == count
+    invariant forall i in 0..reversed_blocks.length() =>
+      exit_targets_below(reversed_blocks[i].exit, count: added.end())
+  {
+    index -= 1
+    let block = draft.blocks[index]
+    var ending: List[Instruction] = []
+    let exit = select_exit(
+      values,
+      mut supply,
+      code: mut ending,
+      mut added,
+      source: index,
+      block.terminator,
+      shared_targets,
+    )?
+    var pieces = [locate(ending, origins: [])]
+    select_steps(values, mut supply, mut pieces, block.steps, schedule[index], system, features)?
+    var parameters: List[registers.VirtualRegister] = []
+    if index == 0 {
+      let entry = select_parameters(mut supply, draft.signature, block.parameters, values, system)?
+      mut pieces.push(locate(entry, origins: []))
+    } else {
+      for parameter in block.parameters {
+        if values.scalar(parameter) is Some(_) {
+          mut parameters.push(registers.VirtualRegister(parameter.index))
+        }
+      }
+    }
+    mut reversed_blocks.push(
+      MachineBlock(source: index, own parameters, code: join_reversed(pieces), own exit),
+    )
+  }
+  let total = added.end()
+  var blocks: List[MachineBlock] = []
+  while mut reversed_blocks.try_pop() is Some(block)
+    invariant blocks.length() + reversed_blocks.length() == count
+    invariant forall i in 0..blocks.length() => exit_targets_below(blocks[i].exit, count: total)
+    invariant forall i in 0..reversed_blocks.length() => exit_targets_below(reversed_blocks[i].exit, count: total)
+    decreases reversed_blocks.length()
+  {
+    mut blocks.push(own block)
+  }
+  for block in added.blocks
+    invariant blocks.length() == count + visited.length()
+    invariant forall i in 0..blocks.length() => exit_targets_below(blocks[i].exit, count: total)
+  {
+    mut blocks.push(block.copy())
+  }
+  Some(
+    Program(
+      classes: own supply.classes,
+      order: order_blocks(blocks, source_count: count),
+      depths: find_block_depths(blocks, depths),
+      own blocks,
+      stack_bytes: slots.end,
+      passes_on_stack: passes_on_stack(draft, system)?,
+    ),
+  )
+}
