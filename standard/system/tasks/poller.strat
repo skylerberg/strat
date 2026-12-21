@@ -1,0 +1,245 @@
+use standard.capabilities
+use standard.intrinsic
+use standard.system.calls
+
+let timer_event: UInt64 = 1
+let signal_event: UInt64 = 2
+let readable: UInt64 = 1
+let writable: UInt64 = 2
+let event_capacity: Int32 = 64
+
+fn load_descriptor(address: UInt64) -> Int32
+  uses capabilities.System
+{
+  let descriptor = load(address)
+  if descriptor > 2147483647 {
+    intrinsic.crash("invalid scheduler descriptor")
+  }
+  intrinsic.convert(descriptor)
+}
+
+fn store_descriptor(address: UInt64, descriptor: Int32)
+  uses capabilities.System
+{
+  if descriptor < 0 {
+    intrinsic.crash("cannot start the event poller")
+  }
+  store(address, intrinsic.convert(descriptor))
+}
+
+internal fn ensure_poller()
+  uses capabilities.System
+{
+  let started = intrinsic.runtime_poller_started()
+  if load(started) != 0 {
+    return
+  }
+  let mutex = intrinsic.runtime_poller_lock()
+  acquire(mutex)
+  if load(started) == 0 {
+    open_poller()
+    if intrinsic.runtime_start_poller() == 0 {
+      intrinsic.crash("cannot start the event poller")
+    }
+    store(started, 1)
+  }
+  release(mutex)
+}
+
+fn open_poller()
+  uses capabilities.System
+{
+  let poller_address = intrinsic.runtime_poller_descriptor()
+  if intrinsic.system_is_macos() {
+    let poller = intrinsic.libc_kqueue()
+    store_descriptor(poller_address, poller)
+    let _ = intrinsic.libc_fcntl_setfd_cloexec(poller)
+    return
+  }
+  store_descriptor(poller_address, intrinsic.libc_epoll_create1(intrinsic.libc_epoll_cloexec()))
+  let timer = intrinsic.libc_timerfd_create(
+    intrinsic.libc_clock_monotonic(),
+    flags: intrinsic.libc_tfd_cloexec() | intrinsic.libc_tfd_nonblock(),
+  )
+  store_descriptor(intrinsic.runtime_timer_descriptor(), timer)
+  let event = epoll_event(intrinsic.libc_epollin() | intrinsic.libc_epollet(), key: timer_event)
+  if control_epoll(intrinsic.libc_epoll_ctl_add(), timer, event) != 0 {
+    intrinsic.crash("cannot start the event poller")
+  }
+}
+
+fn epoll_event(events: UInt64, key: UInt64) -> intrinsic.Storage[UInt8]
+  ensures intrinsic.storage_length(result) >= intrinsic.libc_epoll_event_size()
+{
+  let data_offset = intrinsic.libc_epoll_event_data_offset()
+  if data_offset > 8 {
+    intrinsic.crash("invalid layout of an epoll event")
+  }
+  var event: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(16)
+  calls.add_number(mut event, number: events, size: data_offset)
+  calls.add_number(mut event, number: key, size: 8)
+  if intrinsic.storage_length(event) < intrinsic.libc_epoll_event_size() {
+    intrinsic.crash("invalid layout of an epoll event")
+  }
+  event
+}
+
+fn control_epoll(operation: Int32, descriptor: Int32, event: intrinsic.Storage[UInt8]) -> Int32
+  requires intrinsic.storage_length(event) >= intrinsic.libc_epoll_event_size()
+  uses capabilities.System
+{
+  intrinsic.libc_epoll_ctl(
+    load_descriptor(intrinsic.runtime_poller_descriptor()),
+    operation: operation,
+    descriptor: descriptor,
+    event: event,
+  )
+}
+
+fn change_kqueue(
+  identifier: UInt64,
+  filter: UInt64,
+  flags: UInt64,
+  filter_flags: UInt64,
+  data: UInt64,
+  key: UInt64,
+) -> Int32
+  uses capabilities.System
+{
+  var changed_identifier = identifier
+  var action = filter | (flags << 16) | (filter_flags << 32)
+  var changed_data = data
+  var changed_key = key
+  intrinsic.libc_kevent_change(
+    load_descriptor(intrinsic.runtime_poller_descriptor()),
+    identifier: mut changed_identifier,
+    action: mut action,
+    data: mut changed_data,
+    key: mut changed_key,
+  )
+}
+
+internal fn register_descriptor(descriptor: Int32, key: UInt64, writing: Bool) -> Bool
+  uses capabilities.System
+{
+  if descriptor < 0 {
+    return false
+  }
+  ensure_poller()
+  if intrinsic.system_is_macos() {
+    let filter = if writing { intrinsic.libc_evfilt_write() } else { intrinsic.libc_evfilt_read() }
+    let flags = intrinsic.libc_ev_add() | intrinsic.libc_ev_clear()
+    return change_kqueue(intrinsic.convert(descriptor), filter, flags, filter_flags: 0, data: 0, key) == 0
+  }
+  let events = intrinsic.libc_epollin()
+    | intrinsic.libc_epollout()
+    | intrinsic.libc_epollrdhup()
+    | intrinsic.libc_epollet()
+  let event = epoll_event(events, key)
+  if control_epoll(intrinsic.libc_epoll_ctl_add(), descriptor, event) == 0 {
+    return true
+  }
+  if intrinsic.libc_errno() != intrinsic.libc_eexist() {
+    return false
+  }
+  let is_shared = (key >> 63) != 0
+  is_shared || control_epoll(intrinsic.libc_epoll_ctl_mod(), descriptor, event) == 0
+}
+
+fn arm_timer(deadline: UInt64)
+  uses capabilities.System
+{
+  let outcome = if intrinsic.system_is_macos() {
+    let now = monotonic_time()
+    change_kqueue(
+      timer_event,
+      filter: intrinsic.libc_evfilt_timer(),
+      flags: intrinsic.libc_ev_add() | intrinsic.libc_ev_oneshot(),
+      filter_flags: intrinsic.libc_note_nseconds(),
+      data: if deadline > now { deadline - now } else { 1 },
+      key: timer_event,
+    )
+  } else {
+    set_timer_descriptor(if deadline == 0 { 1 } else { deadline })
+  }
+  if outcome != 0 {
+    intrinsic.crash("cannot arm the scheduler timer")
+  }
+}
+
+fn set_timer_descriptor(deadline: UInt64) -> Int32
+  uses capabilities.System
+{
+  var interval_seconds: Int64 = 0
+  var interval_nanoseconds: Int64 = 0
+  var seconds: Int64 = intrinsic.convert(deadline / 1000000000)
+  var nanoseconds: Int64 = intrinsic.convert(deadline % 1000000000)
+  intrinsic.libc_timerfd_settime(
+    load_descriptor(intrinsic.runtime_timer_descriptor()),
+    flags: intrinsic.libc_tfd_timer_abstime(),
+    interval_seconds: mut interval_seconds,
+    interval_nanoseconds: mut interval_nanoseconds,
+    seconds: mut seconds,
+    nanoseconds: mut nanoseconds,
+  )
+}
+
+fn wait_for_events() -> UInt64
+  uses capabilities.System, RunForever
+{
+  let poller = load_descriptor(intrinsic.runtime_poller_descriptor())
+  let events = intrinsic.runtime_poller_events()
+  while true {
+    let count = if intrinsic.system_is_macos() {
+      intrinsic.libc_kevent_wait(poller, events: events, count: event_capacity)
+    } else {
+      intrinsic.libc_epoll_wait(poller, events: events, count: event_capacity, timeout: -1)
+    }
+    if count >= 0 {
+      return intrinsic.convert(count)
+    }
+    if intrinsic.libc_errno() != intrinsic.libc_eintr() {
+      intrinsic.crash("cannot wait for scheduler events")
+    }
+  }
+}
+
+fn load_number(address: UInt64, size: UInt64) -> UInt64
+  uses capabilities.System
+{
+  var value: UInt64 = 0
+  for index in 0..size {
+    let byte: UInt64 = intrinsic.convert(intrinsic.runtime_load_byte(address.wrapping_add(size - 1 - index)))
+    value = (value << 8) | byte
+  }
+  value
+}
+
+type Event(key: UInt64, readiness: UInt64)
+
+fn load_event(index: UInt64) -> Event
+  uses capabilities.System
+{
+  let events = intrinsic.runtime_poller_events()
+  if intrinsic.system_is_macos() {
+    let event = events.wrapping_add(index.wrapping_multiply(32))
+    let filter = load_number(event.wrapping_add(8), size: 2)
+    Event(
+      key: load_number(event.wrapping_add(24), size: 8),
+      readiness: if filter == intrinsic.libc_evfilt_write() { writable } else { readable },
+    )
+  } else {
+    let event = events.wrapping_add(index.wrapping_multiply(intrinsic.libc_epoll_event_size()))
+    Event(
+      key: load_number(event.wrapping_add(intrinsic.libc_epoll_event_data_offset()), size: 8),
+      readiness: epoll_readiness(load_number(event, size: 4)),
+    )
+  }
+}
+
+fn epoll_readiness(events: UInt64) -> UInt64 {
+  let closed = intrinsic.libc_epollhup() | intrinsic.libc_epollerr()
+  let read_events = intrinsic.libc_epollin() | intrinsic.libc_epollrdhup() | closed
+  let write_events = intrinsic.libc_epollout() | closed
+  (if (events & read_events) != 0 { readable } else { 0 }) | (if (events & write_events) != 0 { writable } else { 0 })
+}
