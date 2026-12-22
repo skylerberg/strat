@@ -240,12 +240,13 @@ The form decides what the types hold:
   function's id, or the address and the id of its interface.
 - **An item is an entry of the procedure.** What a unit references is the list in the
   head, and no walk over the statements finds it.
-- **A list of operands belongs to the procedure**, not to its statement, which holds
-  where its operands start and how many there are. A record of ten fields does not set
-  the size of an addition.
+- **A wide statement stands behind one indirection**, with its operands. A record of ten
+  fields does not set the size of an addition.
 
-This is the form that the types change to. Callees have it. Today a place, a value,
-and an element hold a whole layout, and a step holds an offset.
+This is the form that the types change to. Callees and places have it. A place that a
+statement holds is the id of its entry and its layout, and an operand that moves a value
+names the value, not a place. Today a place, a value, and an element hold a whole
+layout, items stand in the operations, and a wide statement has no indirection.
 
 ## Rules
 
@@ -431,7 +432,9 @@ Each row is a defect to remove.
 ## Memory in SSA
 
 A function partitions the memory that it accesses into regions. Two distinct
-regions of a function are disjoint. The contents of a region are an SSA value
+regions of a function are disjoint, unless the function writes neither: `f(x, x)`
+passes one value as two parameters that `f` reads through two regions. An order
+of reads is never observable, so no pass needs an alias for them. The contents of a region are an SSA value
 of type `Contents(region)`, so memory needs no separate analysis.
 
 | Step | Contents |
