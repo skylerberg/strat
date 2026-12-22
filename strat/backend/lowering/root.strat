@@ -19,6 +19,7 @@ use backend.type_layouts
 use backend.values
 use core.types
 use standard.numbers.integers
+use standard.specification
 use standard_library.libc
 use standard_library.well_known
 use support.language
@@ -1222,7 +1223,7 @@ fn receive_parameter(
     return Ok(Unit)
   }
   let contents = typed(names.types.find(names.find_local(local)?.type))?
-  let location = mut storage.reserve(mut writer, local, contents)
+  let location = mut storage.reserve(mut writer, local, contents, is_discardable: true)
   accept(values.write_value(names.types.layouts(), mut writer, location, value, is_move: false))
 }
 
@@ -1231,14 +1232,22 @@ fn declare_locals(
   writer: mut emission.Writer,
   storage: mut Storage,
   visible: List[executable.LocalId],
+  coalesced: Coalescing,
 ) -> Result[Unit, LoweringError] {
   for local in visible {
     let Some(declared) = names.locals.get(local.index) else {
       return Err(LoweringError.UnknownName)
     }
-    if !storage.locations.contains_key(local.index) && !(declared.kind is Bound) {
-      let _ = mut storage.reserve(mut writer, local, typed(names.types.find(declared.type))?)
+    if !storage.locations.contains_key(local.index)
+      && !(declared.kind is Bound)
+      && !coalesced.aliases.contains_key(local.index)
+    {
+      let is_discardable = !coalesced.shared_slots.contains(local.index)
+      let _ = mut storage.reserve(mut writer, local, typed(names.types.find(declared.type))?, is_discardable)
     }
+  }
+  for alias, canonical in coalesced.aliases {
+    mut storage.bind_alias(alias, canonical)?
   }
   for local in visible {
     relate_local(names, mut writer, storage, local)?
@@ -1343,15 +1352,19 @@ fn find_root_local(head: executable.Head, place: executable.PlaceId) -> Option[e
   }
 }
 
+fn find_direct_place_local(head: executable.Head, place: executable.PlaceId) -> Option[executable.LocalId] {
+  match head.places().find(place)?.source {
+    Root(Local(local)) => Some(local)
+    Root(Constant(_) | Literal(_)) | Selected(..) => None
+  }
+}
+
 fn find_direct_local(head: executable.Head, operand: executable.Operand) -> Option[executable.LocalId] {
   let place = match operand {
     Move(place) | Copy(place) => place
     Empty | Constant(_) | View(_) | Borrow(_) => return None
   }
-  match head.places().find(place)?.source {
-    Root(Local(local)) => Some(local)
-    Root(Constant(_) | Literal(_)) | Selected(..) => None
-  }
+  find_direct_place_local(head, place)
 }
 
 fn find_returned_local(
@@ -1403,6 +1416,1026 @@ fn find_returned_local(
   Some(local)
 }
 
+type Coalescing(
+  aliases: Map[UInt64, UInt64],
+  shared_slots: Set[UInt64],
+)
+
+fn Coalescing.empty() -> Coalescing {
+  Coalescing(aliases: [:], shared_slots: [])
+}
+
+type MoveEdge(source: UInt64, destination: UInt64)
+
+type BlockAccess(uses: Set[UInt64], kills: Set[UInt64])
+
+type StatementAccess(
+  full_defs: Set[UInt64],
+  partial_defs: Set[UInt64],
+  uses: Set[UInt64],
+)
+
+type CoalesceGroup(
+  members: Set[UInt64],
+  interferes: Set[UInt64],
+  prebound: Option[UInt64],
+  is_returned: Bool,
+  has_drop: Bool,
+)
+
+fn is_same_storage(
+  head: executable.Head,
+  storage: Storage,
+  target: executable.PlaceId,
+  source: executable.PlaceId,
+) -> Bool {
+  let Some(destination) = find_direct_place_local(head, target) else {
+    return false
+  }
+  let Some(origin) = find_direct_place_local(head, source) else {
+    return false
+  }
+  storage.canonical(destination) == storage.canonical(origin)
+}
+
+fn collect_place_locals(head: executable.Head, place: executable.PlaceId, locals: mut Set[UInt64])
+  decreases place.order()
+{
+  let Some(entry) = head.places().find(place) else {
+    return
+  }
+  match entry.source {
+    Root(Local(local)) => mut locals.insert(local.index)
+    Root(Constant(_) | Literal(_)) => {}
+    Selected(base, step) => {
+      collect_place_locals(head, base, mut locals)
+      match step {
+        Element(index, ..) => if index.value.source is Read(index_place) {
+          collect_place_locals(head, index_place, mut locals)
+        }
+        Range(start, stop, ..) => {
+          if start.value.source is Read(start_place) {
+            collect_place_locals(head, start_place, mut locals)
+          }
+          if stop is Some(bound) && bound.value.source is Read(stop_place) {
+            collect_place_locals(head, stop_place, mut locals)
+          }
+        }
+        Field(_) | VariantField(..) | DereferenceMutable | DereferenceView => {}
+      }
+    }
+  }
+}
+
+fn collect_scalar_operand_locals(head: executable.Head, operand: executable.ScalarOperand, locals: mut Set[UInt64]) {
+  if operand.source is Read(place) {
+    collect_place_locals(head, place, mut locals)
+  }
+}
+
+fn collect_operand_locals(head: executable.Head, operand: executable.Operand, locals: mut Set[UInt64]) {
+  match operand {
+    Empty | Constant(_) => {}
+    Copy(place) | Move(place) | View(place) | Borrow(place) => collect_place_locals(head, place, mut locals)
+  }
+}
+
+fn collect_callee_locals(head: executable.Head, callee: executable.CalleeId, locals: mut Set[UInt64]) {
+  let Some(described) = head.find_callee(callee) else {
+    return
+  }
+  match described.target {
+    Instance(_) | Method(..) => {}
+    Closure(function) => collect_place_locals(head, function, mut locals)
+    Test(index: operand) | TestGroup(number: operand) => collect_scalar_operand_locals(head, operand.value, mut locals)
+  }
+}
+
+fn collect_passing_locals(
+  head: executable.Head,
+  arguments: List[executable.Passing],
+  uses: mut Set[UInt64],
+  partial_defs: mut Set[UInt64],
+) {
+  for argument in arguments {
+    match argument {
+      Passed(operand) => collect_operand_locals(head, operand, mut uses)
+      Viewed(place) => collect_place_locals(head, place, mut uses)
+      Mutable(place) => {
+        collect_place_locals(head, place, mut uses)
+        if find_root_local(head, place) is Some(root) {
+          mut partial_defs.insert(root.index)
+        }
+      }
+    }
+  }
+}
+
+fn collect_scalar_expression_locals(
+  head: executable.Head,
+  expression: executable.ScalarExpression,
+  locals: mut Set[UInt64],
+) {
+  match expression {
+    IntegerUnary(operand, ..) | CountBits(operand, ..) | FloatFromBits(operand, ..) =>
+      collect_scalar_operand_locals(head, operand.value, mut locals)
+    IntegerBinary(left, right, ..) | TestIntegers(left, right, ..) => {
+      collect_scalar_operand_locals(head, left.value, mut locals)
+      collect_scalar_operand_locals(head, right.value, mut locals)
+    }
+    Shift(value, amount, ..) => {
+      collect_scalar_operand_locals(head, value.value, mut locals)
+      collect_scalar_operand_locals(head, amount.value, mut locals)
+    }
+    FloatUnary(operand, ..) | IsNan(operand) | FloatBits(operand) =>
+      collect_scalar_operand_locals(head, operand.value, mut locals)
+    FloatBinary(left, right, ..) | TestFloats(left, right, ..) => {
+      collect_scalar_operand_locals(head, left.value, mut locals)
+      collect_scalar_operand_locals(head, right.value, mut locals)
+    }
+    FusedMultiplyAdd(value, multiplier, addend) => {
+      collect_scalar_operand_locals(head, value.value, mut locals)
+      collect_scalar_operand_locals(head, multiplier.value, mut locals)
+      collect_scalar_operand_locals(head, addend.value, mut locals)
+    }
+    Convert(operand, ..) | Fits(operand, ..) => collect_scalar_operand_locals(head, operand, mut locals)
+    Not(condition) => collect_scalar_operand_locals(head, condition.value, mut locals)
+    Discriminant(sum) => collect_place_locals(head, sum, mut locals)
+  }
+}
+
+fn collect_value_locals(head: executable.Head, value: executable.Value, locals: mut Set[UInt64]) {
+  match value {
+    Use(operand) => collect_operand_locals(head, operand, mut locals)
+    Scalar(expression) => collect_scalar_expression_locals(head, expression, mut locals)
+    Record(fields, ..) | Variant(fields, ..) => for field in fields {
+      collect_operand_locals(head, field.value, mut locals)
+    }
+    Array(elements, ..) => for item in elements {
+      collect_operand_locals(head, item, mut locals)
+    }
+    Clone(place) | ConvertView(place, ..) | ConvertClone(place, ..) => collect_place_locals(head, place, mut locals)
+    Function(_) => {}
+    Lambda(captures, ..) => for place in captures {
+      collect_place_locals(head, place, mut locals)
+    }
+    Order(left, right, ..) => {
+      collect_scalar_operand_locals(head, left, mut locals)
+      collect_scalar_operand_locals(head, right, mut locals)
+    }
+    EqualValues(left, right) | OrderValues(left, right, ..) => {
+      collect_place_locals(head, left, mut locals)
+      collect_place_locals(head, right, mut locals)
+    }
+    HashValue(place, hasher, writer) => {
+      collect_place_locals(head, place, mut locals)
+      collect_place_locals(head, hasher, mut locals)
+      collect_callee_locals(head, writer, mut locals)
+    }
+  }
+}
+
+fn collect_buffer_value_locals(
+  head: executable.Head,
+  value: executable.BufferValue,
+  uses: mut Set[UInt64],
+  partial_defs: mut Set[UInt64],
+) {
+  match value {
+    CompareBytes(left, right) => {
+      collect_place_locals(head, left, mut uses)
+      collect_place_locals(head, right, mut uses)
+    }
+    FindByte(bytes, byte) => {
+      collect_place_locals(head, bytes, mut uses)
+      collect_scalar_operand_locals(head, byte.value, mut uses)
+    }
+    Create(capacity: Some(count), ..) => collect_scalar_operand_locals(head, count.value, mut uses)
+    Create(capacity: None, ..) => {}
+    Length(buffer) | Capacity(buffer) | Address(buffer) | FromArray(array: buffer) | Reinterpret(buffer, ..) =>
+      collect_place_locals(head, buffer, mut uses)
+    Pop(buffer) => {
+      collect_place_locals(head, buffer, mut uses)
+      if find_root_local(head, buffer) is Some(root) {
+        mut partial_defs.insert(root.index)
+      }
+    }
+    Remove(buffer, index) => {
+      collect_place_locals(head, buffer, mut uses)
+      collect_scalar_operand_locals(head, index.value, mut uses)
+      if find_root_local(head, buffer) is Some(root) {
+        mut partial_defs.insert(root.index)
+      }
+    }
+    FillArray(source: Repeated(operand), ..) => collect_operand_locals(head, operand, mut uses)
+    FillArray(source: Cloned(place), ..) => collect_place_locals(head, place, mut uses)
+    Slice(buffer, start, stop) => {
+      collect_place_locals(head, buffer, mut uses)
+      collect_scalar_operand_locals(head, start.value, mut uses)
+      collect_scalar_operand_locals(head, stop.value, mut uses)
+    }
+    ViewElement(buffer, index) => {
+      collect_place_locals(head, buffer, mut uses)
+      collect_scalar_operand_locals(head, index.value, mut uses)
+    }
+  }
+}
+
+fn collect_runtime_value_locals(
+  head: executable.Head,
+  value: executable.RuntimeValue,
+  uses: mut Set[UInt64],
+  partial_defs: mut Set[UInt64],
+) {
+  match value {
+    HandleFrom(descriptor) | ResumeCoroutine(coroutine: descriptor) | TestGroup(index: descriptor) =>
+      collect_scalar_operand_locals(head, descriptor.value, mut uses)
+    HandleDescriptor(handle) => collect_scalar_operand_locals(head, handle, mut uses)
+    HandleRelease(handle) | Share(value: handle, ..) => collect_operand_locals(head, handle, mut uses)
+    SharedKey(shared) => collect_place_locals(head, shared, mut uses)
+    UpdateShared(shared, input, change) => {
+      collect_place_locals(head, shared, mut uses)
+      collect_operand_locals(head, input, mut uses)
+      collect_callee_locals(head, change, mut uses)
+    }
+    StartCoroutine(work, item) => {
+      collect_place_locals(head, work, mut uses)
+      collect_scalar_operand_locals(head, item.value, mut uses)
+    }
+    SpawnTask(group, work, item) => {
+      collect_scalar_operand_locals(head, group.value, mut uses)
+      collect_place_locals(head, work, mut uses)
+      collect_scalar_operand_locals(head, item.value, mut uses)
+    }
+    EnvironmentEntry(index, is_present) => {
+      collect_scalar_operand_locals(head, index.value, mut uses)
+      collect_place_locals(head, is_present, mut uses)
+      if find_root_local(head, is_present) is Some(root) {
+        mut partial_defs.insert(root.index)
+      }
+    }
+    ProgramArgument(vector, index) => {
+      collect_scalar_operand_locals(head, vector.value, mut uses)
+      collect_scalar_operand_locals(head, index.value, mut uses)
+    }
+    SeedPart(part) => collect_scalar_operand_locals(head, part.value, mut uses)
+    ReceiverKey | LiveBlocks | LibcNumber(..) => {}
+    CallForeign(call) => for argument in call.arguments {
+      match argument {
+        Value(operand, ..) => collect_scalar_operand_locals(head, operand, mut uses)
+        Elements(buffer, is_changed, ..) => {
+          collect_place_locals(head, buffer, mut uses)
+          if is_changed && find_root_local(head, buffer) is Some(root) {
+            mut partial_defs.insert(root.index)
+          }
+        }
+        Output(place, ..) | Presence(place) => {
+          collect_place_locals(head, place, mut uses)
+          if find_root_local(head, place) is Some(root) {
+            mut partial_defs.insert(root.index)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn collect_buffer_effect_locals(
+  head: executable.Head,
+  effect: executable.BufferEffect,
+  uses: mut Set[UInt64],
+  partial_defs: mut Set[UInt64],
+) {
+  let buffer = match effect {
+    SetCapacity(buffer, capacity) | Lengthen(buffer, by: capacity) | Shorten(buffer, length: capacity) | Exchange(buffer, slot: capacity) => {
+      collect_scalar_operand_locals(head, capacity.value, mut uses)
+      buffer
+    }
+    Push(buffer, value) => {
+      collect_operand_locals(head, value, mut uses)
+      buffer
+    }
+    Insert(buffer, index, value) => {
+      collect_scalar_operand_locals(head, index.value, mut uses)
+      collect_operand_locals(head, value, mut uses)
+      buffer
+    }
+    Swap(buffer, first, second) => {
+      collect_scalar_operand_locals(head, first.value, mut uses)
+      collect_scalar_operand_locals(head, second.value, mut uses)
+      buffer
+    }
+  }
+  collect_place_locals(head, buffer, mut uses)
+  if find_root_local(head, buffer) is Some(root) {
+    mut partial_defs.insert(root.index)
+  }
+}
+
+fn collect_target_access(
+  head: executable.Head,
+  target: executable.PlaceId,
+  full_defs: mut Set[UInt64],
+  partial_defs: mut Set[UInt64],
+  uses: mut Set[UInt64],
+) {
+  match find_direct_place_local(head, target) {
+    Some(local) => mut full_defs.insert(local.index)
+    None => {
+      collect_place_locals(head, target, mut uses)
+      if find_root_local(head, target) is Some(root) {
+        mut partial_defs.insert(root.index)
+      }
+    }
+  }
+}
+
+fn collect_statement_access(
+  head: executable.Head,
+  statement: executable.StatementKind,
+) -> StatementAccess {
+  var full_defs: Set[UInt64] = []
+  var partial_defs: Set[UInt64] = []
+  var uses: Set[UInt64] = []
+  match statement {
+    Assign(target, value) => {
+      collect_target_access(head, target, mut full_defs, mut partial_defs, mut uses)
+      collect_value_locals(head, value, mut uses)
+    }
+    Operate(target, operation) => {
+      if target is Some(place) {
+        collect_target_access(head, place, mut full_defs, mut partial_defs, mut uses)
+      }
+      match operation {
+        Buffer(value) => collect_buffer_value_locals(head, value, mut uses, mut partial_defs)
+        Runtime(value) => collect_runtime_value_locals(head, value, mut uses, mut partial_defs)
+      }
+    }
+    Call(target, callee, arguments) => {
+      if target is Some(place) {
+        collect_target_access(head, place, mut full_defs, mut partial_defs, mut uses)
+      }
+      collect_callee_locals(head, callee, mut uses)
+      collect_passing_locals(head, arguments, mut uses, mut partial_defs)
+    }
+    Bind(source, ..) => collect_place_locals(head, source, mut uses)
+    BindReceiver(_) | EndStorage(_) => {}
+    CheckIndex(sequence, index) => {
+      collect_place_locals(head, sequence, mut uses)
+      collect_scalar_operand_locals(head, index.value, mut uses)
+    }
+    CheckRange(sequence, start, stop) => {
+      collect_place_locals(head, sequence, mut uses)
+      collect_scalar_operand_locals(head, start.value, mut uses)
+      if stop is Some(bound) {
+        collect_scalar_operand_locals(head, bound.value, mut uses)
+      }
+    }
+    ChangeBuffer(effect) => collect_buffer_effect_locals(head, effect, mut uses, mut partial_defs)
+    ChangeRuntime(effect) => match effect {
+      SuspendCoroutine => {}
+      RunRoot(work, item) => {
+        collect_place_locals(head, work, mut uses)
+        collect_scalar_operand_locals(head, item.value, mut uses)
+      }
+      ReportTestsTo(descriptor) => collect_scalar_operand_locals(head, descriptor.value, mut uses)
+    }
+    Provide(provision, ..) => if provision.value is Some(place) {
+      collect_place_locals(head, place, mut uses)
+    }
+    Assert(condition, ..) => collect_scalar_operand_locals(head, condition.value, mut uses)
+    Echo(text) => collect_place_locals(head, text, mut uses)
+    Drop(place) | FreeBox(sum: place, ..) => {
+      collect_place_locals(head, place, mut uses)
+      if find_root_local(head, place) is Some(root) {
+        mut partial_defs.insert(root.index)
+      }
+    }
+  }
+  StatementAccess(own full_defs, own partial_defs, own uses)
+}
+
+fn collect_iteration_uses(head: executable.Head, iteration: executable.Iteration, uses: mut Set[UInt64]) {
+  match iteration {
+    Range(counting) => {
+      collect_scalar_operand_locals(head, counting.start.value, mut uses)
+      collect_scalar_operand_locals(head, counting.stop.value, mut uses)
+    }
+    Pull(cursor, next) => {
+      collect_place_locals(head, cursor, mut uses)
+      collect_callee_locals(head, next, mut uses)
+    }
+  }
+}
+
+fn collect_terminator_uses(
+  head: executable.Head,
+  terminator: executable.Terminator[executable.FunctionEnd],
+) -> Set[UInt64] {
+  var uses: Set[UInt64] = []
+  var ignored_defs: Set[UInt64] = []
+  match terminator {
+    Goto(_) | EnterLoop(_) | ContinueLoop(_) | Todo(_) | Unreachable => {}
+    Branch(condition, ..) => collect_scalar_operand_locals(head, condition.value, mut uses)
+    SwitchVariant(choice) => collect_place_locals(head, choice.sum, mut uses)
+    SwitchInteger(choice) => collect_scalar_operand_locals(head, choice.subject.value, mut uses)
+    Loop(iteration, ..) => collect_iteration_uses(head, iteration, mut uses)
+    RunGroup(group, ..) => if group.work is Iterations(iteration, ..) {
+      collect_iteration_uses(head, iteration, mut uses)
+    }
+    CallWithoutReturn(callee, arguments) => {
+      collect_callee_locals(head, callee, mut uses)
+      collect_passing_locals(head, arguments, mut uses, mut ignored_defs)
+    }
+    Panic(message) => collect_place_locals(head, message, mut uses)
+    Leave(Return(value)) => collect_operand_locals(head, value, mut uses)
+  }
+  uses
+}
+
+fn mark_escaped_operand(head: executable.Head, operand: executable.Operand, escaped: mut Set[UInt64]) {
+  if operand is View(place) | Borrow(place) && find_root_local(head, place) is Some(root) {
+    mut escaped.insert(root.index)
+  }
+}
+
+fn collect_escaped_and_dropped(
+  body: executable.Body,
+  escaped: mut Set[UInt64],
+  dropped: mut Set[UInt64],
+) {
+  for local in body.locals {
+    for dependencies in [local.dependencies.held, local.dependencies.behind] {
+      for dependency in dependencies {
+        if dependency.origin.root is Storage(origin) | Incoming(origin) {
+          mut escaped.insert(origin.index)
+        }
+      }
+    }
+  }
+  for block in body.region.blocks() {
+    match block.terminator {
+      Loop(part, ..) => mut escaped.insert(part.index)
+      CallWithoutReturn(arguments, ..) => for argument in arguments {
+        if argument is Passed(operand) {
+          mark_escaped_operand(body.head, operand, mut escaped)
+        }
+      }
+      Leave(Return(operand)) => mark_escaped_operand(body.head, operand, mut escaped)
+      _ => {}
+    }
+    for statement in block.statements {
+      match statement.kind {
+        Bind(local, source) => {
+          mut escaped.insert(local.index)
+          if find_root_local(body.head, source) is Some(root) {
+            mut escaped.insert(root.index)
+          }
+        }
+        BindReceiver(local) => mut escaped.insert(local.index)
+        Provide(provision, ..) =>
+          if provision.value is Some(place) && find_root_local(body.head, place) is Some(root) {
+            mut escaped.insert(root.index)
+          }
+        Assign(value, ..) => match value {
+          Use(operand) => mark_escaped_operand(body.head, operand, mut escaped)
+          Record(fields, ..) | Variant(fields, ..) => for field in fields {
+            mark_escaped_operand(body.head, field.value, mut escaped)
+          }
+          Array(elements, ..) => for item in elements {
+            mark_escaped_operand(body.head, item, mut escaped)
+          }
+          ConvertView(place, ..) => if find_root_local(body.head, place) is Some(root) {
+            mut escaped.insert(root.index)
+          }
+          Lambda(captures, ..) => for place in captures {
+            if find_root_local(body.head, place) is Some(root) {
+              mut escaped.insert(root.index)
+            }
+          }
+          _ => {}
+        }
+        Operate(operation, ..) => match operation {
+          Buffer(FillArray(source: Repeated(operand), ..)) => mark_escaped_operand(body.head, operand, mut escaped)
+          Buffer(ViewElement(buffer, ..) | Slice(buffer, ..) | Reinterpret(buffer, ..)) =>
+            if find_root_local(body.head, buffer) is Some(root) {
+              mut escaped.insert(root.index)
+            }
+          Runtime(HandleRelease(operand) | Share(value: operand, ..) | UpdateShared(input: operand, ..)) =>
+            mark_escaped_operand(body.head, operand, mut escaped)
+          _ => {}
+        }
+        ChangeBuffer(Push(value: operand, ..) | Insert(value: operand, ..)) =>
+          mark_escaped_operand(body.head, operand, mut escaped)
+        Call(arguments, ..) => for argument in arguments {
+          if argument is Passed(operand) {
+            mark_escaped_operand(body.head, operand, mut escaped)
+          }
+        }
+        Drop(place) | FreeBox(sum: place, ..) => if find_root_local(body.head, place) is Some(root) {
+          mut dropped.insert(root.index)
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+fn find_move_edge(
+  head: executable.Head,
+  statement: executable.StatementKind,
+  candidates: Set[UInt64],
+) -> Option[MoveEdge] {
+  let Assign(target, value: Use(Move(source))) = statement else {
+    return None
+  }
+  let destination = find_direct_place_local(head, target)?
+  let origin = find_direct_place_local(head, source)?
+  if origin.index == destination.index
+    || !candidates.contains(origin.index)
+    || !candidates.contains(destination.index)
+  {
+    return None
+  }
+  Some(MoveEdge(source: origin.index, destination: destination.index))
+}
+
+fn list_block_predecessors(blocks: List[executable.Block[executable.FunctionEnd]]) -> List[List[UInt64]]
+  ensures result.length() == blocks.length()
+{
+  let count = blocks.length()
+  var predecessors: List[List[UInt64]] = List.filled([], count)
+  for index, block in blocks.enumerate()
+    invariant predecessors.length() == count
+  {
+    let targets = match block.terminator {
+      ContinueLoop(head) => [head]
+      _ => block.terminator.list_targets()
+    }
+    for target in targets
+      invariant predecessors.length() == count
+    {
+      if target.index < count {
+        mut predecessors[target.index].push(index)
+      }
+    }
+  }
+  predecessors
+}
+
+fn summarize_block_access(
+  head: executable.Head,
+  block: executable.Block[executable.FunctionEnd],
+  candidates: Set[UInt64],
+) -> BlockAccess {
+  var uses: Set[UInt64] = []
+  var kills: Set[UInt64] = []
+  for local in collect_terminator_uses(head, block.terminator) {
+    if candidates.contains(local) {
+      mut uses.insert(local)
+    }
+  }
+  var step = block.statements.length()
+  while step > 0
+    invariant step <= block.statements.length()
+    decreases step
+  {
+    step -= 1
+    let statement = block.statements[step].kind
+    match find_move_edge(head, statement, candidates) {
+      Some(edge) => {
+        mut uses.remove(edge.destination)
+        mut kills.insert(edge.destination)
+        mut uses.insert(edge.source)
+      }
+      None => {
+        let access = collect_statement_access(head, statement)
+        for defined in access.full_defs {
+          if candidates.contains(defined) {
+            mut uses.remove(defined)
+            mut kills.insert(defined)
+          }
+        }
+        for modified in access.partial_defs {
+          if candidates.contains(modified) {
+            mut uses.insert(modified)
+          }
+        }
+        for read in access.uses {
+          if candidates.contains(read) {
+            mut uses.insert(read)
+          }
+        }
+      }
+    }
+  }
+  BlockAccess(own uses, own kills)
+}
+
+transparent proof fn count_unmarked(marks: Sequence[Bool]) -> Integer {
+  marks.sum(fn(marked) {
+    if marked { 0 } else { 1 }
+  })
+}
+
+type Liveness(
+  live_in_entry: Set[UInt64],
+  live_out: List[Set[UInt64]],
+)
+
+fn compute_candidate_liveness(
+  head: executable.Head,
+  blocks: List[executable.Block[executable.FunctionEnd]],
+  candidates: Set[UInt64],
+) -> Liveness {
+  let count = blocks.length()
+  let predecessors = list_block_predecessors(blocks)
+  var summaries: List[BlockAccess] = List.with_capacity(count)
+  for block in blocks
+    invariant summaries.length() == visited.length()
+  {
+    mut summaries.push(summarize_block_access(head, block, candidates))
+  }
+  var live_in_entry: Set[UInt64] = []
+  var live_out: List[Set[UInt64]] = List.filled([], count)
+  for candidate in candidates
+    invariant live_out.length() == count
+  {
+    var in_block = List.filled(false, count)
+    var out_block = List.filled(false, count)
+    var pending: List[UInt64] = []
+    for index in 0..count
+      invariant in_block.length() == count && out_block.length() == count
+    {
+      if summaries[index].uses.contains(candidate) {
+        in_block[index] = true
+        mut pending.push(index)
+      }
+    }
+    while mut pending.try_pop() is Some(block)
+      invariant in_block.length() == count && out_block.length() == count
+      decreases count_unmarked(in_block.model()) + pending.length()
+    {
+      proof {
+        specification.sum_is_at_least_zero(in_block.model(), measure: fn(marked) {
+          if marked { 0 } else { 1 }
+        })
+      }
+      if block >= count {
+        continue
+      }
+      proof let remaining = count_unmarked(in_block.model()) + pending.length()
+      for predecessor in predecessors[block]
+        invariant in_block.length() == count && out_block.length() == count
+        invariant count_unmarked(in_block.model()) + pending.length() == remaining
+      {
+        if predecessor < count && !out_block[predecessor] {
+          out_block[predecessor] = true
+          if !summaries[predecessor].kills.contains(candidate) && !in_block[predecessor] {
+            in_block[predecessor] = true
+            mut pending.push(predecessor)
+          }
+        }
+      }
+    }
+    if count > 0 && in_block[0] {
+      mut live_in_entry.insert(candidate)
+    }
+    for index in 0..count
+      invariant live_out.length() == count
+    {
+      if out_block[index] {
+        mut live_out[index].insert(candidate)
+      }
+    }
+  }
+  Liveness(own live_in_entry, own live_out)
+}
+
+fn add_interference(interference: mut Map[UInt64, Set[UInt64]], first: UInt64, second: UInt64) {
+  if first == second {
+    return
+  }
+  mut interference.get_or_insert(first, default: []).insert(second)
+  mut interference.get_or_insert(second, default: []).insert(first)
+}
+
+fn build_interference_graph(
+  head: executable.Head,
+  blocks: List[executable.Block[executable.FunctionEnd]],
+  candidates: Set[UInt64],
+  own_parameters: Set[UInt64],
+  liveness: Liveness,
+) -> Map[UInt64, Set[UInt64]] {
+  var interference: Map[UInt64, Set[UInt64]] = [:]
+  for parameter in own_parameters {
+    if !candidates.contains(parameter) {
+      continue
+    }
+    for live in liveness.live_in_entry {
+      add_interference(mut interference, parameter, live)
+    }
+    for other in own_parameters {
+      if candidates.contains(other) {
+        add_interference(mut interference, parameter, other)
+      }
+    }
+  }
+  for index, block in blocks.enumerate() {
+    var live = copy liveness.live_out.get(index).unwrap_or([])
+    for read in collect_terminator_uses(head, block.terminator) {
+      if candidates.contains(read) {
+        mut live.insert(read)
+      }
+    }
+    var step = block.statements.length()
+    while step > 0
+      invariant step <= block.statements.length()
+      decreases step
+    {
+      step -= 1
+      let statement = block.statements[step].kind
+      match find_move_edge(head, statement, candidates) {
+        Some(edge) => {
+          for active in live {
+            add_interference(mut interference, edge.destination, active)
+          }
+          mut live.remove(edge.destination)
+          mut live.insert(edge.source)
+        }
+        None => {
+          let access = collect_statement_access(head, statement)
+          for defined in access.full_defs {
+            if !candidates.contains(defined) {
+              continue
+            }
+            for active in live {
+              add_interference(mut interference, defined, active)
+            }
+            for read in access.uses {
+              if candidates.contains(read) {
+                add_interference(mut interference, defined, read)
+              }
+            }
+            for modified in access.partial_defs {
+              if candidates.contains(modified) {
+                add_interference(mut interference, defined, modified)
+              }
+            }
+          }
+          for modified in access.partial_defs {
+            if !candidates.contains(modified) {
+              continue
+            }
+            for active in live {
+              add_interference(mut interference, modified, active)
+            }
+            for read in access.uses {
+              if candidates.contains(read) {
+                add_interference(mut interference, modified, read)
+              }
+            }
+          }
+          for defined in access.full_defs {
+            if candidates.contains(defined) {
+              mut live.remove(defined)
+            }
+          }
+          for modified in access.partial_defs {
+            if candidates.contains(modified) {
+              mut live.insert(modified)
+            }
+          }
+          for read in access.uses {
+            if candidates.contains(read) {
+              mut live.insert(read)
+            }
+          }
+        }
+      }
+    }
+  }
+  interference
+}
+
+fn is_coalescable_local(
+  types: type_layouts.Types,
+  body: executable.Body,
+  owned_set: Set[UInt64],
+  environment_set: Set[UInt64],
+  task_captured: Set[UInt64],
+  non_own_parameters: Set[UInt64],
+  escaped: Set[UInt64],
+  local: executable.LocalId,
+) -> Result[Bool, LoweringError] {
+  if !owned_set.contains(local.index)
+    || environment_set.contains(local.index)
+    || task_captured.contains(local.index)
+    || non_own_parameters.contains(local.index)
+    || escaped.contains(local.index)
+  {
+    return Ok(false)
+  }
+  let Some(declared) = body.locals.get(local.index) else {
+    return Ok(false)
+  }
+  if !(declared.kind is Stored) {
+    return Ok(false)
+  }
+  let contents = typed(types.find(declared.type))?
+  Ok(contents.size > 0 && contents.scalar() is None)
+}
+
+fn coalesce_moved_locals(
+  types: type_layouts.Types,
+  body: executable.Body,
+  signature: compilation_input.Signature,
+  environment: List[executable.LocalId],
+  owned: List[executable.LocalId],
+  task_captured: Set[UInt64],
+  returned: Option[executable.LocalId],
+) -> Result[Coalescing, LoweringError] {
+  var owned_set: Set[UInt64] = []
+  for local in owned {
+    mut owned_set.insert(local.index)
+  }
+  var environment_set: Set[UInt64] = []
+  for local in environment {
+    mut environment_set.insert(local.index)
+  }
+  var own_parameters: Set[UInt64] = []
+  var non_own_parameters: Set[UInt64] = []
+  for index, local in body.parameters.enumerate() {
+    if signature.parameters.get(index) is Some(parameter) && parameter.mode is Own {
+      mut own_parameters.insert(local.index)
+    } else {
+      mut non_own_parameters.insert(local.index)
+    }
+  }
+  var escaped: Set[UInt64] = []
+  var dropped: Set[UInt64] = []
+  collect_escaped_and_dropped(body, mut escaped, mut dropped)
+  var moves: List[MoveEdge] = []
+  var candidates: Set[UInt64] = []
+  for block in body.region.blocks() {
+    for statement in block.statements {
+      let Assign(target, value: Use(Move(source))) = statement.kind else {
+        continue
+      }
+      let Some(destination) = find_direct_place_local(body.head, target) else {
+        continue
+      }
+      let Some(origin) = find_direct_place_local(body.head, source) else {
+        continue
+      }
+      if origin.index == destination.index {
+        continue
+      }
+      let Some(origin_local) = body.locals.get(origin.index) else {
+        continue
+      }
+      let Some(destination_local) = body.locals.get(destination.index) else {
+        continue
+      }
+      if origin_local.type != destination_local.type {
+        continue
+      }
+      if !is_coalescable_local(
+        types,
+        body,
+        owned_set,
+        environment_set,
+        task_captured,
+        non_own_parameters,
+        escaped,
+        origin,
+      )?
+        || !is_coalescable_local(
+          types,
+          body,
+          owned_set,
+          environment_set,
+          task_captured,
+          non_own_parameters,
+          escaped,
+          destination,
+        )?
+      {
+        continue
+      }
+      mut moves.push(MoveEdge(source: origin.index, destination: destination.index))
+      mut candidates.insert(origin.index)
+      mut candidates.insert(destination.index)
+    }
+  }
+  if moves.is_empty() {
+    return Ok(Coalescing.empty())
+  }
+  let blocks = body.region.blocks()
+  let liveness = compute_candidate_liveness(body.head, blocks, candidates)
+  let interference = build_interference_graph(body.head, blocks, candidates, own_parameters, liveness)
+  var group_of: Map[UInt64, UInt64] = [:]
+  var groups: Map[UInt64, CoalesceGroup] = [:]
+  for candidate in candidates {
+    let is_returned = returned == Some(executable.LocalId(candidate))
+    let prebound: Option[UInt64] = if is_returned || own_parameters.contains(candidate) {
+      Some(candidate)
+    } else {
+      None
+    }
+    mut group_of.insert(candidate, candidate)
+    mut groups.insert(
+      candidate,
+      CoalesceGroup(
+        members: [candidate],
+        interferes: copy interference.get(candidate).unwrap_or([]),
+        prebound,
+        is_returned,
+        has_drop: dropped.contains(candidate),
+      ),
+    )
+  }
+  for edge in moves {
+    let Some(left_id) = copy group_of.get(edge.source) else {
+      continue
+    }
+    let Some(right_id) = copy group_of.get(edge.destination) else {
+      continue
+    }
+    if left_id == right_id {
+      continue
+    }
+    let Some(left) = copy groups.get(left_id) else {
+      continue
+    }
+    let Some(right) = copy groups.get(right_id) else {
+      continue
+    }
+    if right.members.any(fn(member) { left.interferes.contains(member) }) {
+      continue
+    }
+    if left.prebound is Some(_) && right.prebound is Some(_) {
+      continue
+    }
+    if (left.is_returned && right.has_drop) || (right.is_returned && left.has_drop) {
+      continue
+    }
+    var members = copy left.members
+    for member in right.members {
+      mut members.insert(member)
+      mut group_of.insert(member, left_id)
+    }
+    var interferes = copy left.interferes
+    for conflict in right.interferes {
+      mut interferes.insert(conflict)
+    }
+    let prebound = match left.prebound {
+      Some(fixed) => Some(fixed)
+      None => right.prebound
+    }
+    mut groups.insert(
+      left_id,
+      CoalesceGroup(
+        own members,
+        own interferes,
+        prebound,
+        is_returned: left.is_returned || right.is_returned,
+        has_drop: left.has_drop || right.has_drop,
+      ),
+    )
+    let _ = mut groups.take(right_id)
+  }
+  var aliases: Map[UInt64, UInt64] = [:]
+  var shared_slots: Set[UInt64] = []
+  for _, group in groups {
+    if group.members.length() < 2 {
+      continue
+    }
+    let canonical = match group.prebound {
+      Some(fixed) => fixed
+      None => {
+        var smallest: Option[UInt64] = None
+        for member in group.members {
+          if smallest is None || (smallest is Some(current) && member < current) {
+            smallest = Some(member)
+          }
+        }
+        let Some(chosen) = smallest else {
+          continue
+        }
+        chosen
+      }
+    }
+    for member in group.members {
+      mut shared_slots.insert(member)
+      if member != canonical {
+        mut aliases.insert(member, canonical)
+      }
+    }
+  }
+  Ok(Coalescing(own aliases, own shared_slots))
+}
+
 fn lower_body(
   names: Names,
   item: symbol.Symbol,
@@ -1451,7 +2484,16 @@ fn lower_body(
     let return_location = values.locate_memory(mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), address))
     mut storage.bind_returned(local, return_location)
   }
-  declare_locals(names, mut writer, mut storage, owned)?
+  let coalesced = coalesce_moved_locals(
+    names.types,
+    body,
+    signature,
+    environment,
+    owned,
+    task_captured,
+    storage.returned,
+  )?
+  declare_locals(names, mut writer, mut storage, owned, coalesced)?
   var failures = expansion.Failures.create(are_checked: signature.can_panic)
   var texts = expansion.Texts.empty()
   lower_region(
@@ -1503,7 +2545,7 @@ fn enter_task(
       }
     }
   }
-  declare_locals(names, mut writer, mut storage, visible)?
+  declare_locals(names, mut writer, mut storage, visible, Coalescing.empty())?
   Ok(handle)
 }
 
@@ -1721,6 +2763,9 @@ fn assign_value(
   let type = names.find_place(target)?.type
   match value {
     Use(operand) => {
+      if operand is Move(source) && is_same_storage(names.head, storage, target, source) {
+        return Ok(Unit)
+      }
       let component = consume(names, mut writer, storage, operand, expected: type)?
       assign(names, mut writer, storage, target, component)
     }
@@ -3360,9 +4405,7 @@ fn is_direct_local_place(
   let entry = names.find_place(place)?
   match entry.source {
     Root(Local(local)) => {
-      if names.find_local(local)?.kind is Stored
-        && (storage.slots.contains_key(local.index) || storage.returned == Some(local))
-      {
+      if names.find_local(local)?.kind is Stored && storage.direct_locals.contains(local.index) {
         Ok(Some(local))
       } else {
         Ok(None)
@@ -3470,16 +4513,33 @@ fn lower_statement(
 type Storage(
   locations: Map[UInt64, values.Location],
   slots: Map[UInt64, emission.PlaceId],
+  direct_locals: Set[UInt64],
+  aliases: Map[UInt64, UInt64],
   returned: Option[executable.LocalId],
 )
 
 fn Storage.empty() -> Storage {
-  Storage(locations: [:], slots: [:], returned: None)
+  Storage(locations: [:], slots: [:], direct_locals: [], aliases: [:], returned: None)
 }
 
 fn Storage.bind_returned(mut self, local: executable.LocalId, location: values.Location) {
   mut self.locations.insert(local.index, location)
+  mut self.direct_locals.insert(local.index)
   self.returned = Some(local)
+}
+
+fn Storage.bind_alias(mut self, alias: UInt64, canonical: UInt64) -> Result[Unit, LoweringError] {
+  let location = known(copy self.locations.get(canonical))?
+  mut self.locations.insert(alias, location)
+  if self.direct_locals.contains(canonical) {
+    mut self.direct_locals.insert(alias)
+  }
+  mut self.aliases.insert(alias, canonical)
+  Ok(Unit)
+}
+
+fn Storage.canonical(self, local: executable.LocalId) -> UInt64 {
+  self.aliases.get(local.index).unwrap_or(local.index)
 }
 
 fn Storage.reserve(
@@ -3487,10 +4547,14 @@ fn Storage.reserve(
   writer: mut emission.Writer,
   local: executable.LocalId,
   contents: layout.Layout,
+  is_discardable: Bool,
 ) -> values.Location {
   let location = if contents.size > 0 {
     let memory = mut writer.reserve(ssa.Slot(bytes: contents.size, alignment: contents.alignment))
-    mut self.slots.insert(local.index, memory.place())
+    mut self.direct_locals.insert(local.index)
+    if is_discardable {
+      mut self.slots.insert(local.index, memory.place())
+    }
     values.locate_memory(memory)
   } else {
     let address = numbers.make_constant(mut writer, scalar.Scalar.Pointer, bits: contents.alignment)

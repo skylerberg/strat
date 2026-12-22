@@ -503,11 +503,16 @@ fn atomic_compare_exchange(
 
 type LocatedInstruction(instruction: Instruction, call_sites: List[ssa.Origin])
 
+type TailCallTarget =
+  | Symbol(target: symbol.Referent)
+  | Indirect
+
 type Exit =
   | Goto(target: UInt64, arguments: List[registers.VirtualRegister])
   | Conditional(test: Test[registers.VirtualRegister], yes: UInt64, no: UInt64)
   | Table(index: registers.VirtualRegister, targets: List[UInt64])
   | Leave(operands: List[registers.FixedOperand])
+  | TailCall(target: TailCallTarget, operands: List[registers.FixedOperand])
   | Stop
 
 fn exit_targets_below(exit: Exit, count: UInt64) -> Bool
@@ -516,14 +521,14 @@ fn exit_targets_below(exit: Exit, count: UInt64) -> Bool
       Goto(target, ..) => target < count
       Conditional(yes, no, ..) => yes < count && no < count
       Table(targets, ..) => forall i in 0..targets.length() => targets[i] < count
-      Leave(_) | Stop => true
+      Leave(_) | TailCall(..) | Stop => true
     })
 {
   match exit {
     Goto(target, ..) => target < count
     Conditional(yes, no, ..) => yes < count && no < count
     Table(targets, ..) => forall i in 0..targets.length() => targets[i] < count
-    Leave(_) | Stop => true
+    Leave(_) | TailCall(..) | Stop => true
   }
 }
 
@@ -755,14 +760,17 @@ fn select_exit(
   code: mut List[Instruction],
   added: mut AddedBlocks,
   source: UInt64,
-  convention: signature.Convention,
+  header: ssa.Header,
+  system: System,
   terminator: ssa.Terminator,
   shared_targets: Set[UInt64],
 ) -> Result[Exit, FrameError]
-  requires source < added.first && ssa.edges_target_below(terminator, count: added.first)
+  requires source < added.first
+  requires ssa.edges_target_below(terminator, count: added.first) && ssa.terminator_is_declared(header, terminator)
   ensures added.first == old(added.first) && added.end() >= old(added.end())
   ensures result is Ok(exit) ==> exit_targets_below(exit, count: added.end())
 {
+  let convention = header.function.signature.convention()
   match terminator {
     Jump(edge) => {
       let arguments = use_arguments(values, mut supply, mut code, edge.arguments)
@@ -802,9 +810,40 @@ fn select_exit(
       )
       Ok(Exit.Leave(own operands))
     }
+    TailCall(callee, arguments, ..) => {
+      let called_convention = header.signature(callee).convention()
+      let assignment = assign_arguments(fn(value) { values.scalar(value) }, called_convention, arguments, system)?
+      if assignment.stack_bytes != 0 {
+        return Err(FrameError.LargerThanStack)
+      }
+      var operands = place_values(
+        values,
+        mut supply,
+        mut code,
+        assignment,
+        packing: choose_packing(called_convention, system),
+        base: Base.StackPointer,
+        base_offset: 0,
+      )
+      let target = match callee {
+        Declared(function) => TailCallTarget.Symbol(match header.function(function) {
+          Defined(symbol: defined, ..) => symbol.Referent.Defined(defined)
+          Imported(symbol: imported, ..) => symbol.Referent.Imported(copy imported)
+        })
+        Address(address, ..) => {
+          let register = use_value(values, mut supply, mut code, value: address)
+          mut operands.push(fixed_input(register, tail_call_register))
+          TailCallTarget.Indirect
+        }
+      }
+      Ok(Exit.TailCall(own target, own operands))
+    }
     Unreachable(_) => Ok(Exit.Stop)
   }
 }
+
+let tail_call_register: registers.PhysicalRegister = registers.PhysicalRegister(15)
+let branch_to_tail_register: UInt32 = 0xD61F_01E0
 
 let branch_with_link: UInt32 = 0x9400_0000
 let branch_with_link_to_register: UInt32 = 0xD63F_0000
@@ -1703,7 +1742,8 @@ fn list_exit_reads(exit: Exit) -> registers.Reads {
   match exit {
     Conditional(test: OnZero(register, ..) | OnBit(register, ..), ..) | Table(index: register, ..) =>
       registers.Reads(registers: [register], places: [])
-    Goto(..) | Leave(_) | Stop | Conditional(test: OnFlags(_), ..) => registers.Reads(registers: [], places: [])
+    Goto(..) | Leave(_) | TailCall(..) | Stop | Conditional(test: OnFlags(_), ..) =>
+      registers.Reads(registers: [], places: [])
   }
 }
 
@@ -1714,6 +1754,7 @@ type CodeExit =
   | Conditional(test: Test[Unit], yes: UInt64, no: UInt64)
   | Table(targets: List[UInt64])
   | Leave
+  | TailCall(target: TailCallTarget, is_long: Bool)
   | Stop
 
 type CodeBlock(steps: List[CodeStep], exit: CodeExit)
@@ -1787,6 +1828,10 @@ fn separate_block(block: own MachineBlock, ranks: List[UInt64], rank: UInt64, lo
     Leave(operands) => {
       mut steps.push(registers.Step(registers: [], places: [], fixed: own operands, clobbers: []))
       (registers.Block.leave(own parameters, own steps, loop_depth), CodeExit.Leave)
+    }
+    TailCall(target, operands) => {
+      mut steps.push(registers.Step(registers: [], places: [], fixed: own operands, clobbers: []))
+      (registers.Block.leave(own parameters, own steps, loop_depth), CodeExit.TailCall(own target, is_long: false))
     }
     Stop => (registers.Block.leave(own parameters, own steps, loop_depth), CodeExit.Stop)
   }
@@ -1874,7 +1919,7 @@ fn render_steps(
 fn CodeExit.reads_register(self) -> Bool {
   match self {
     Conditional(test: OnZero(..) | OnBit(..), ..) | Table(_) => true
-    Conditional(test: OnFlags(_), ..) | Goto(_) | Leave | Stop => false
+    Conditional(test: OnFlags(_), ..) | Goto(_) | Leave | TailCall(..) | Stop => false
   }
 }
 
@@ -2112,6 +2157,7 @@ fn Assembly.push_ending(
   let position = self.bytes.length() / 4
   match ending {
     Fixed(bits) => mut self.push(bits)
+    Reference(bits, reference) => mut self.push_reference(bits, reference)
     Branch(bits, field, target) => {
       let distance = integers.wrapping_add(starts.get(target)?, find_twos_complement(position))
       mut self.push(bits | field.encode(distance))
@@ -2221,6 +2267,7 @@ type BranchField = Wide | Medium | Short
 
 type Ending =
   | Fixed(bits: UInt32)
+  | Reference(bits: UInt32, reference: WordReference)
   | Branch(bits: UInt32, field: BranchField, target: UInt64)
   | PageHigh(target: UInt64)
   | PageLow(target: UInt64)
@@ -2340,6 +2387,42 @@ fn expand_exit(
       endings
     }
     Leave => epilogue.map(fn(bits) { Ending.Fixed(bits) })
+    TailCall(target, is_long) => {
+      let restore_count = if epilogue.last() == Some(return_to_caller) {
+        epilogue.length() - 1
+      } else {
+        epilogue.length()
+      }
+      var endings = epilogue[..restore_count].map(fn(bits) { Ending.Fixed(bits) })
+      match target {
+        Symbol(referent) if !is_long => mut endings.push(
+          Ending.Reference(
+            bits: branch,
+            reference: WordReference(field: object.Field.Arm64Branch26, target: copy referent, addend: 0),
+          ),
+        )
+        Symbol(referent) => {
+          let is_defined = referent is Defined(_)
+          let low_bits = if is_defined { add_immediate } else { load_word64 }
+          let scale: UInt8 = if is_defined { 0 } else { word64_shift }
+          mut endings.push(
+            Ending.Reference(
+              bits: page_address | address_scratch,
+              reference: WordReference(field: object.Field.Arm64PageHigh21, target: copy referent, addend: 0),
+            ),
+          )
+          mut endings.push(
+            Ending.Reference(
+              bits: low_bits | (address_scratch << first_field) | address_scratch,
+              reference: WordReference(field: object.Field.Arm64PageLow12(scale), target: copy referent, addend: 0),
+            ),
+          )
+          mut endings.push(Ending.Fixed(branch_to_scratch))
+        }
+        Indirect => mut endings.push(Ending.Fixed(branch_to_tail_register))
+      }
+      endings
+    }
     Stop => [Ending.Fixed(break_point)]
   }
 }
@@ -2411,7 +2494,11 @@ fn reach_callees(rendered: own List[RenderedBlock], epilogue: List[UInt32], limi
   for (words, exit, exit_register) in own rendered
     invariant reaching.length() == visited.length()
   {
-    mut reaching.push(RenderedBlock(words: lengthen_calls(own words), own exit, exit_register))
+    let lengthened_exit = match own exit {
+      TailCall(target, ..) => CodeExit.TailCall(own target, is_long: true)
+      other => own other
+    }
+    mut reaching.push(RenderedBlock(words: lengthen_calls(own words), exit: own lengthened_exit, exit_register))
   }
   reaching
 }
@@ -2770,12 +2857,18 @@ fn encode_prologue(frame: Frame) -> List[UInt32] {
   words
 }
 
-fn encode_epilogue(frame: Frame) -> List[UInt32] {
+fn encode_restore_frame(frame: Frame) -> List[UInt32] {
   var words = encode_saved_slots(frame.saved, is_load: true)
   if frame.bytes > 0 {
     mut words.push(restore_stack_pointer)
   }
-  mut words.append_items([load_frame_record, return_to_caller])
+  mut words.push(load_frame_record)
+  words
+}
+
+fn encode_epilogue(frame: Frame) -> List[UInt32] {
+  var words = encode_restore_frame(frame)
+  mut words.push(return_to_caller)
   words
 }
 
@@ -4017,6 +4110,13 @@ fn list_passed_values(terminator: ssa.Terminator, count: UInt64) -> List[ssa.Val
       passed
     }
     Return(values, ..) => copy values
+    TailCall(callee, arguments, ..) => {
+      var passed = copy arguments
+      if callee is Address(address, ..) {
+        mut passed.push(address)
+      }
+      passed
+    }
     Unreachable(_) => []
   }
 }
@@ -4974,7 +5074,8 @@ fn select_program(
       code: mut ending,
       mut added,
       source: index,
-      convention: header.function.signature.convention(),
+      header,
+      system,
       block.terminator,
       shared_targets,
     )?
