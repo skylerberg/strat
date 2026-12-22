@@ -1,0 +1,136 @@
+use backend.compilation_input
+use backend.emission
+use backend.executable
+use backend.expansion
+use backend.layout
+use backend.numbers
+use backend.scalar
+use backend.sites
+use backend.ssa
+use backend.symbol
+use backend.values
+use support.source
+
+public type LoweredFunction(body: emission.Body, texts: expansion.Texts, positions: List[source.NodeId])
+
+fn list_task_locals(graph: executable.Graph, body: executable.EnclosingBody) -> Set[UInt64] {
+  var owned: Set[UInt64] = []
+  for part in graph.list_parts() {
+    if part is Task(body: enclosing, ..) && enclosing == body && graph.find_entry(part) is Some(Task(enclosed)) {
+      for local in enclosed.task.locals {
+        mut owned.insert(local.index)
+      }
+    }
+  }
+  owned
+}
+
+fn reserve_local(writer: mut emission.Writer, contents: layout.Layout) -> values.Location {
+  if contents.size > 0 {
+    return values.reserve_storage(mut writer, contents)
+  }
+  let address = numbers.make_constant(mut writer, scalar.Scalar.Pointer, bits: contents.alignment)
+  values.locate_memory(emission.Memory(address, place: mut writer.name_root(ssa.RegionRoot.StaticData)))
+}
+
+fn receive_parameter(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  local: executable.LocalId,
+  value: values.Value,
+) -> Result[Unit, LoweringError] {
+  match value {
+    Stored(location, ..) => {
+      mut bindings.storage.insert(local.index, location)
+      return Ok(Unit)
+    }
+    Scalar(held, ..) if names.find_scalar(local)? is Some(_) => {
+      mut bindings.registers.insert(local.index, held)
+      return Ok(Unit)
+    }
+    Scalar(..) | Nothing => {}
+  }
+  let location = reserve_local(mut writer, names.types.find(names.find_local(local)?.type)?)
+  mut bindings.storage.insert(local.index, location)
+  accept(values.write_value(names.types.layouts(), mut writer, location, value, is_move: false))
+}
+
+fn declare_locals(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  elsewhere: Set[UInt64],
+) -> Result[Unit, LoweringError] {
+  for index, declared in names.locals.enumerate() {
+    let is_received = bindings.storage.contains_key(index) || bindings.registers.contains_key(index)
+    if is_received || elsewhere.contains(index) || declared.kind is Bound {
+      continue
+    }
+    if names.find_scalar(executable.LocalId(index))? is None {
+      mut bindings.storage.insert(index, reserve_local(mut writer, names.types.find(declared.type)?))
+    }
+  }
+  for index in 0..names.locals.length() {
+    if !elsewhere.contains(index) {
+      relate_local(names, mut writer, mut bindings, executable.LocalId(index))?
+    }
+  }
+  Ok(Unit)
+}
+
+public fn lower_root(
+  types: Types,
+  data: List[compilation_input.Data],
+  graph: executable.Graph,
+  function: symbol.Symbol,
+) -> Result[LoweredFunction, LoweringError] {
+  let layouts = types.layouts()
+  let signature = graph.signature
+  let names = Names(
+    types,
+    head: graph.root.head,
+    locals: graph.root.locals,
+    data,
+    function,
+    body: executable.EnclosingBody.Root,
+  )
+  let interface = describe_interface(types, signature)?
+  let opened = accept(values.open_function(layouts, function, interface))?
+  let returned = opened.returned
+  let result_address = opened.result_address
+  let parameters = own opened.parameters
+  var writer = own opened.writer
+  var bindings = Bindings.create()
+  for index, value in parameters.enumerate() {
+    match graph.root.parameters.get(index), value {
+      Some(local), _ => receive_parameter(names, mut writer, mut bindings, local, value)?
+      None, Scalar(held, ..) => mut bindings.received.push(held)
+      None, _ => return Err(LoweringError.MismatchedForm)
+    }
+  }
+  declare_locals(names, mut writer, mut bindings, elsewhere: list_task_locals(graph, names.body))?
+  var failures = expansion.Failures.create(are_checked: signature.can_panic)
+  var texts = expansion.Texts.empty()
+  var positions = Sites(owner: sites.sites_symbol(function), nodes: [])
+  lower_region(
+    names,
+    mut writer,
+    mut texts,
+    mut bindings,
+    mut failures,
+    mut positions,
+    graph.root.region,
+    fn(writer, bindings, failures, sites, end) {
+      let Return(value) = end
+      let contents = returned.ok_or(LoweringError.MismatchedForm)?
+      let result = consume(names, mut writer, bindings, mut failures, mut sites, value, expected: signature.result)?
+      accept(values.return_value(layouts, mut writer, contents, result_address, result.value))
+    },
+  )?
+  accept(expansion.write_failures(layouts, mut writer, mut texts, own failures))?
+  match own writer.finish() {
+    Ok(body) => Ok(LoweredFunction(own body, own texts, positions: own positions.nodes))
+    Err(error) => Err(LoweringError.Unfinished(own error))
+  }
+}
