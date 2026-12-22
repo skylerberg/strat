@@ -513,9 +513,9 @@ type facts, and gives no access to either except through accessors that take a
 `elaboration` pass a `Reads` along, and `representation.Types` holds one for
 `resolution` and `glue`. A `Memo` keeps the reads that computed each value and
 records them again on a hit, so a cached layout has the dependencies of a computed
-one. The digest of a type covers its type facts, which are derived from the types of
-its fields. A build therefore adds to the changed definitions every type that holds a
-changed type, and those whose digest is the stored one invalidate nothing. The expansion of the MIR belongs to the front end and lists its own reads.
+one. The digest of a type covers its type facts. The front end reports a type as
+changed when its facts change, also when only the type of a field was edited. The
+expansion of the MIR belongs to the front end and lists its own reads.
 
 A function is lowered together with its lambdas and tasks, from one elaboration.
 Discovery works in rounds. A round reads the stored records of its units, lowers
