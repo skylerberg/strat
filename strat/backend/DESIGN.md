@@ -62,6 +62,21 @@ that it mentions, and `type_properties`.
 - **A name stands for the same thing on both sides.** The list and the graph make a symbol
   from the same `specialization.Named`.
 
+## The data of a program
+
+`compilation_input.StaticData` states what a program stores in read-only memory: a
+constant, a table of words, a key, or the tests. `data.render_entry` writes it as
+fragments, from the layouts that `type_layouts` makes of the entry's types. Rendering
+has no error, because an entry that cannot be written cannot be made:
+
+- **A `Constant` fits its type.** Only `TypeDeclarations.state_constant` makes one, and
+  it compares the value with the form of the type.
+- **A table is a list of words.** No entry has an offset that could lie outside it.
+- **A test names the entry of its group.** `data` numbers the groups.
+- **Every other symbol follows from the entry.** The symbol of a buffer, a box, or what a
+  view points to derives from the symbol and the offset that hold its address. A text
+  has the symbol of its bytes.
+
 ## From a graph to SSA
 
 A function is lowered in one pass. `lowering` reads the executable graph of the
@@ -681,10 +696,10 @@ places each pure operation at its uses.
   without a payload has zeros in the parts that it does not use, so SSA has no
   undefined value. This applies wherever a sum is constructed: in `values`,
   `structural`, and `data`.
-- **`structural.Component`** depends on the operation. Drop ignores `Trivial`,
-  `Bytes`, and `Scalar`. Copy moves the bytes of `Bytes` and `Scalar`.
-  Equality, order, and hash accept `Scalar` for a scalar and reject `Bytes`,
-  so a nested aggregate is `Calls`.
+- **`structural.Component`** depends on the operation. Drop ignores `Plain` and
+  `Scalar`, and copy moves their bytes. Equality, order, and hash reject `Plain`. The
+  parts of a value that lie in it are written in place, and a buffer or a box is the
+  call of a routine. A copy of a shared value is `Retains`, and its drop is `Releases`.
 
 ## Control flow
 
