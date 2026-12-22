@@ -61,8 +61,7 @@ out, and where evidence and captured values are stored. `translation` answers ho
   that makes it.
 - **A routine names memory of the runtime `External`.** The records of threads,
   tasks, and coroutines, and the slots whose addresses C receives, are one
-  region. An access through a parameter names the parameter, so `finish`
-  compares it with the signature. `RunRoot` never accesses its environment
+  region. An access through a parameter names the parameter. `RunRoot` never accesses its environment
   itself, and relates it to `External`, because the task that it runs does.
 - **An access is described once.** An operation of the writer names the place
   that it touches. `thread` partitions the places that were used into regions
@@ -76,20 +75,13 @@ out, and where evidence and captured values are stored. `translation` answers ho
 - **A call has the effects that its signature declares.** No fact about the body of a
   callee enters the function that calls it, except by inlining the body. No address is
   analyzed to find where an argument points.
-- **`finish` compares the body with its signature.** The two are written by
-  different code. An access through a parameter's own place must lie inside a
-  place whose declared access permits it, and otherwise `finish` returns
-  `UndeclaredEffect`. The effects describe a value that passes by address
-  in pieces: its bytes, and the memory behind each pointer. `Signature.readable`
-  states that the pieces add up to all that the parameter reaches, so the function
-  can pass it to a callee that reads everything. It is not an effect, because an
-  effect on everything would join the value and its heap memory in each caller.
-- **The comparison is incomplete.** For a pointer that the function loaded from
-  its own memory, `finish` knows only the region that it reaches. If the function
-  also put memory of its own into that region, an access counts as an access to
-  that memory, and an undeclared write to a parameter is not reported. `finish`
-  cannot detect a false signature that the body does not contradict, or a missing
-  `relate`. Only a run after the release passes finds those.
+- **Nothing here compares a body with its signature.** Ownership and effects come
+  from the executable graph, for which the front end proved them. The interpreter
+  compares each access with the declared effects as it runs, and finds what a
+  comparison of the body cannot, such as a missing `relate`.
+- **A signature describes a value that passes by address in pieces:** its bytes, and
+  the memory behind each pointer. An effect on everything would join the value and
+  its heap memory in each caller.
 - **`adopt` and `discard` move ownership.** After `adopt`, only the owner's place
   names the memory. `discard` ends memory that the function did not allocate.
 - **A step names its places and nothing else about memory.** The writer records a
@@ -97,8 +89,7 @@ out, and where evidence and captured values are stored. `translation` answers ho
   each may point to, and the places of its results. Its effects are derived from
   them and from the callee's signature, and are not stored.
 - **`finish` returns a body, and `thread` turns it into SSA with memory.** `finish`
-  checks the ownership of memory and the declared effects. `thread` divides the
-  memory into regions and gives every region its contents along every path. It is a
+  closes the blocks and analyzes nothing. `thread` divides the memory into regions and gives every region its contents along every path. It is a
   total function: a doubt about an alias makes a region larger and is never an
   error.
 - **An access can name several places.** They are the alternatives that it may
@@ -143,9 +134,7 @@ out, and where evidence and captured values are stored. `translation` answers ho
   2.04 times as large before optimization.
 - **A runtime routine is inlined by the same policy.** Only `Panic` has no body
   and always remains a call.
-- **Only `finish` can fail.** It reports a block without an end, heap memory that
-  is neither freed nor reached from the result, an access to memory that `adopt`
-  moved, and an undeclared effect.
+- **Only `finish` can fail,** when a block has no end.
 
 ## The printed form of a procedure
 
