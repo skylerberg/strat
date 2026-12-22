@@ -13,7 +13,6 @@ use pipeline.body_dependencies as body_dependencies_module
 use pipeline.codegen_database
 use pipeline.frontend as frontend_module
 use pipeline.frontend_database
-use pipeline.ghost_state
 use pipeline.runtime_behavior
 use prover
 use prover.core as prover_core
@@ -40,7 +39,7 @@ type FullDatabaseCheckResult(
   mir_table: mir.MirTable,
   proof_graph: compilation.ProofGraph,
   frontend_stats: frontend_database.DatabaseStats,
-  proof_stats: compilation.ProofDatabaseStats,
+  proof_stats: frontend_database.DatabaseStats,
   reported: List[workspace.Reported],
   package_ids: Map[path.Package, UInt64],
 )
@@ -60,7 +59,7 @@ internal fn run_mir_database_check(
     database_context,
     report_progress: fn(_) {},
   ) {
-    Checked as output => (frontend_database.frontend_stats_for_test(output), copy output.prepared.session, own output)
+    Checked as output => (frontend_database.frontend_stats_for_test(mut store, output), copy output.prepared.session, own output)
     Failed(errors) => {
       let details: List[String] = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
       Panic.crash("unexpected frontend failure: ${format.join(details, separator: "; ")}")
@@ -71,7 +70,7 @@ internal fn run_mir_database_check(
     mut frontend.stages.definitions, mut frontend.stages.type_facts,
     mut frontend.prepared.file_table.sources, frontend.reported.is_empty(),
     libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
-    checked_count: frontend.prepared.checked_count, proves: true, run: None,
+    proves: true, run: None,
     mut store,
     session,
     report_progress: fn(_) {},
@@ -107,27 +106,32 @@ fn prove_in_database(
   var mir_table = own checked.lowered.mir_table
   var evaluations = own checked.lowered.evaluations
   let solver_instance = solver.create(worker_count: Environment.platform().processor_count)
-  let proof_outcome = provide solver.SolveProof from solver_instance {
-    compilation.prove(
-      mut frontend.stages.definitions, mut frontend.stages.type_facts,
-      mut frontend.prepared.file_table.sources,
-      mut mir_table,
-      own checked.lowered.ownership_facts,
-      mut evaluations,
-      mut store,
-      checked.session,
-      frontend.prepared.checked_count,
-      needs_reliance,
-      includes: fn(_, _) { true },
-      report_progress: fn(_) {},
-    )
+  var log = frontend_database.ProgressLog.empty()
+  let proof_outcome = provide frontend_database.RecordedProgress from mut log {
+    provide solver.SolveProof from solver_instance {
+      compilation.prove(
+        mut frontend.stages.definitions, mut frontend.stages.type_facts,
+        mut frontend.prepared.file_table.sources,
+        mut mir_table,
+        own checked.lowered.ownership_facts,
+        mut evaluations,
+        mut store,
+        checked.session,
+        needs_reliance,
+        includes: fn(_, _) { true },
+        report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
+      )
+    }
   }
   solver.stop(solver_instance)
-  let proved, proof_stats = match own proof_outcome {
-    ProvedInDatabase(proved, stats) => (own proved, stats)
+  let proved = match own proof_outcome {
+    ProvedInDatabase(proved) => own proved
     ProofFailed(message) => Panic.crash("unexpected proof runner error: ${message}")
     ProofStoreError(error) => Panic.crash("unexpected proof store error: ${format.sqlite_error(error)}")
   }
+  let computed = frontend_database.find_last_step(log, "proving").expect("proof progress").total
+  let total = checked.frontend_stats.computed + checked.frontend_stats.reused
+  let proof_stats = frontend_database.DatabaseStats(computed, reused: total - computed)
   mut reported.append(own proved.reported)
   FullDatabaseCheckResult(
     own frontend,
@@ -336,7 +340,7 @@ test "a warm check defers lowering and preserves core and ownership facts"
   let database_context = frontend_database.make_database_context("/workspace/mir-warm")
 
   let first = run_mir_database_check(mut store, packages, target: "app", database_context: database_context)
-  let checked_count = first.frontend.prepared.checked_count
+  let checked_count = first.frontend_stats.computed + first.frontend_stats.reused
   assert checked_count == 2
   assert first.frontend_stats.reused == 0
   assert first.frontend_stats.computed == checked_count
@@ -352,7 +356,7 @@ test "a warm check defers lowering and preserves core and ownership facts"
   assert second.frontend_stats.reused == checked_count
   assert second.frontend_stats.computed == 0
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second.lowered.diagnostics, package: "app"))
-  assert second.frontend.prepared.checked_count == checked_count
+  assert second.frontend_stats.computed + second.frontend_stats.reused == checked_count
   assert !second.frontend.stages.resolutions.contains(swap_id_first)
   assert second.lowered.mir_table.find_body_part(swap_id_first) is None
   assert second.frontend.stages.definitions.find_body_part(swap_id_first) is None
@@ -463,12 +467,12 @@ test "body formatting edit with unchanged core preserves stored proof without re
     frontend_module.make_source_package("app", text: source_v1),
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
-  let checked_count = first.frontend.prepared.checked_count
+  let checked_count = first.frontend_stats.computed + first.frontend_stats.reused
   assert checked_count == 2
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
   assert first.frontend_stats.reused == 0
   assert first.frontend_stats.computed == checked_count
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: checked_count)
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
@@ -478,7 +482,7 @@ test "body formatting edit with unchanged core preserves stored proof without re
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second.reported, package: "app"))
   assert second.frontend_stats.reused == checked_count - 1
   assert second.frontend_stats.computed == 1
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: checked_count, proof_computed: 0)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: checked_count, computed: 0)
   let _ = own store.close()
 }
 
@@ -536,10 +540,10 @@ test "body edit changing core re-proves only the edited function while callers s
     frontend_module.make_source_package("app", text: source_v1),
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
-  let checked_count = first.frontend.prepared.checked_count
+  let checked_count = first.frontend_stats.computed + first.frontend_stats.reused
   assert checked_count == 3
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: checked_count)
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
@@ -549,7 +553,7 @@ test "body edit changing core re-proves only the edited function while callers s
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second.reported, package: "app"))
   assert second.frontend_stats.reused == checked_count - 1
   assert second.frontend_stats.computed == 1
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: checked_count - 1, proof_computed: 1)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: checked_count - 1, computed: 1)
   let _ = own store.close()
 }
 
@@ -607,10 +611,10 @@ test "contract edit invalidates caller proof and reports postcondition failure"
     frontend_module.make_source_package("app", text: source_v1),
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
-  let checked_count = first.frontend.prepared.checked_count
+  let checked_count = first.frontend_stats.computed + first.frontend_stats.reused
   assert checked_count == 3
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: checked_count)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: checked_count)
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
@@ -620,7 +624,7 @@ test "contract edit invalidates caller proof and reports postcondition failure"
   if second.frontend_stats.computed != 1 {
     Panic.crash("expected only the callee to be checked, got ${second.frontend_stats.computed} definitions")
   }
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 1, proof_computed: 2)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 1, computed: 2)
   testing.expect_codes(
     frontend_module.list_package_diagnostics(second.reported, package: "app"),
     expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
@@ -653,7 +657,7 @@ test "failing proof is never stored and still fails on subsequent check"
   let database_context = frontend_database.make_database_context("/workspace/failing-proof")
 
   let first = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 2)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 2)
   testing.expect_codes(
     frontend_module.list_package_diagnostics(first.reported, package: "app"),
     expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
@@ -662,7 +666,7 @@ test "failing proof is never stored and still fails on subsequent check"
   let second = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
   assert second.frontend_stats.reused == 2
   assert second.frontend_stats.computed == 0
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 1, proof_computed: 1)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 1, computed: 1)
   testing.expect_codes(
     frontend_module.list_package_diagnostics(second.reported, package: "app"),
     expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
@@ -692,7 +696,7 @@ test "passing proof with todo hole reloads from database with updated line numbe
   let first_checked = run_mir_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   let first = prove_in_database(mut store, own first_checked, needs_reliance: true)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 1)
   let unfinished_v1 = find_definition_by_path(first.frontend, shown: "app.unfinished")
   let node_v1 = first.proof_graph.nodes[unfinished_v1]
   let Some(hole_v1) = node_v1.holes.first() else {
@@ -711,7 +715,7 @@ test "passing proof with todo hole reloads from database with updated line numbe
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second.reported, package: "app"))
   assert second.frontend_stats.reused == 1
   assert second.frontend_stats.computed == 0
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 1, proof_computed: 0)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 1, computed: 0)
   let unfinished_v2 = find_definition_by_path(second.frontend, shown: "app.unfinished")
   let node_v2 = second.proof_graph.nodes[unfinished_v2]
   let Some(hole_v2) = node_v2.holes.first() else {
@@ -774,7 +778,7 @@ test "mutual recursion body edit invalidates recursion peer proof through body d
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 3)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 3)
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
@@ -783,7 +787,7 @@ test "mutual recursion body edit invalidates recursion peer proof through body d
   let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
   assert second.frontend_stats.reused == 2
   assert second.frontend_stats.computed == 1
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 1, proof_computed: 2)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 1, computed: 2)
   testing.expect_codes(
     frontend_module.list_package_diagnostics(second.reported, package: "app"),
     expected: [
@@ -848,7 +852,7 @@ test "non-target package body edit invalidates target proof through stale body d
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 1)
 
   let packages_v2 = [
     frontend_module.make_source_package("standard", text: standard_v2),
@@ -857,7 +861,7 @@ test "non-target package body edit invalidates target proof through stale body d
   let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
   assert second.frontend_stats.reused == 1
   assert second.frontend_stats.computed == 0
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 1)
   testing.expect_codes(
     frontend_module.list_package_diagnostics(second.reported, package: "app"),
     expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
@@ -865,11 +869,11 @@ test "non-target package body edit invalidates target proof through stale body d
 
   let third = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(third.reported, package: "app"))
-  assert third.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 1)
+  assert third.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 1)
 
   let fourth = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(fourth.reported, package: "app"))
-  assert fourth.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 1, proof_computed: 0)
+  assert fourth.proof_stats == frontend_database.DatabaseStats(reused: 1, computed: 0)
   let _ = own store.close()
 }
 
@@ -1040,7 +1044,7 @@ test "callee becoming aborting invalidates caller proof without signature change
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 2)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 2)
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
@@ -1049,7 +1053,7 @@ test "callee becoming aborting invalidates caller proof without signature change
   let second = run_full_database_check(mut store, packages_v2, target: "app", database_context: database_context)
   assert second.frontend_stats.reused == 1
   assert second.frontend_stats.computed == 1
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 2)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 2)
   testing.expect_codes(
     frontend_module.list_package_diagnostics(second.reported, package: "app"),
     expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
@@ -1356,7 +1360,7 @@ test "a statement inserted before the calls of a callee keeps the stored proof o
   ]
   let first = run_full_database_check(mut store, packages_v1, target: "app", database_context: database_context)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(first.reported, package: "app"))
-  assert first.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 0, proof_computed: 3)
+  assert first.proof_stats == frontend_database.DatabaseStats(reused: 0, computed: 3)
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
@@ -1366,7 +1370,7 @@ test "a statement inserted before the calls of a callee keeps the stored proof o
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second.reported, package: "app"))
   assert second.frontend_stats.reused == 2
   assert second.frontend_stats.computed == 1
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 2, proof_computed: 1)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 2, computed: 1)
   let _ = own store.close()
 }
 
@@ -1416,8 +1420,8 @@ test "editing an unrelated equal function preserves the proof of allocation-free
     target: "app", database_context: context,
   )
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second.reported, package: "app"))
-  if second.proof_stats.proof_computed != 0 {
-    Panic.crash("Expected no proofs to be recomputed, got ${second.proof_stats.proof_computed}")
+  if second.proof_stats.computed != 0 {
+    Panic.crash("Expected no proofs to be recomputed, got ${second.proof_stats.computed}")
   }
   own store.close().expect("close store")
 }
@@ -1496,7 +1500,7 @@ fn run_mir_and_proof_with_progress(
       mut frontend.stages.definitions, mut frontend.stages.type_facts,
       mut frontend.prepared.file_table.sources, frontend.reported.is_empty(),
       libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
-      checked_count: frontend.prepared.checked_count, proves: true, run: None,
+      proves: true, run: None,
       mut store,
       session,
       report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
@@ -1516,7 +1520,6 @@ fn run_mir_and_proof_with_progress(
         mut evaluations,
         mut store,
         session,
-        frontend.prepared.checked_count,
         needs_reliance: false,
         includes: fn(_, _) { true },
         report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
@@ -1531,7 +1534,7 @@ fn run_mir_and_proof_with_progress(
   log
 }
 
-test "MIR, ownership, and proving report computed and stored counts on cold, warm, and partial runs"
+test "MIR, ownership, and proving report work performed on cold, warm, and partial runs"
   uses Environment, Handles, Panic, Processes, RunForever, Tasks
 {
   var store = frontend_database.open_memory_store()
@@ -1583,11 +1586,11 @@ test "MIR, ownership, and proving report computed and stored counts on cold, war
     database_context: database_context,
   )
   assert frontend_database.find_last_step(cold_log, activity: "building MIR")
-    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 2, total: 2, stored: Some(0)))
+    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 2, total: 2, stored: None))
   assert frontend_database.find_last_step(cold_log, activity: "checking ownership")
-    == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 2, total: 2, stored: Some(0)))
+    == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 2, total: 2, stored: None))
   assert frontend_database.find_last_step(cold_log, activity: "proving")
-    == Some(frontend_database.RecordedStep(activity: "proving", completed: 2, total: 2, stored: Some(0)))
+    == Some(frontend_database.RecordedStep(activity: "proving", completed: 2, total: 2, stored: None))
 
   let warm_log = run_mir_and_proof_with_progress(
     mut store,
@@ -1595,11 +1598,11 @@ test "MIR, ownership, and proving report computed and stored counts on cold, war
     database_context: database_context,
   )
   assert frontend_database.find_last_step(warm_log, activity: "building MIR")
-    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 0, total: 0, stored: Some(2)))
+    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 0, total: 0, stored: None))
   assert frontend_database.find_last_step(warm_log, activity: "checking ownership")
-    == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 0, total: 0, stored: Some(2)))
+    == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 0, total: 0, stored: None))
   assert frontend_database.find_last_step(warm_log, activity: "proving")
-    == Some(frontend_database.RecordedStep(activity: "proving", completed: 0, total: 0, stored: Some(2)))
+    == Some(frontend_database.RecordedStep(activity: "proving", completed: 0, total: 0, stored: None))
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
@@ -1611,11 +1614,11 @@ test "MIR, ownership, and proving report computed and stored counts on cold, war
     database_context: database_context,
   )
   assert frontend_database.find_last_step(partial_log, activity: "building MIR")
-    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 1, total: 1, stored: Some(1)))
+    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 1, total: 1, stored: None))
   assert frontend_database.find_last_step(partial_log, activity: "checking ownership")
-    == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 1, total: 1, stored: Some(1)))
+    == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 1, total: 1, stored: None))
   assert frontend_database.find_last_step(partial_log, activity: "proving")
-    == Some(frontend_database.RecordedStep(activity: "proving", completed: 1, total: 1, stored: Some(1)))
+    == Some(frontend_database.RecordedStep(activity: "proving", completed: 1, total: 1, stored: None))
   let _ = own store.close()
 }
 
@@ -1701,7 +1704,7 @@ fn run_frontend_and_mir_with_progress(
       database_context,
       report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
     ) {
-      Checked as output => (frontend_database.frontend_stats_for_test(output), copy output.prepared.session, own output)
+      Checked as output => (frontend_database.frontend_stats_for_test(mut store, output), copy output.prepared.session, own output)
       Failed(errors) => {
         let details: List[String] = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
         Panic.crash("unexpected frontend failure: ${format.join(details, separator: "; ")}")
@@ -1712,7 +1715,7 @@ fn run_frontend_and_mir_with_progress(
       mut frontend.stages.definitions, mut frontend.stages.type_facts,
       mut frontend.prepared.file_table.sources, frontend.reported.is_empty(),
       libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
-      checked_count: frontend.prepared.checked_count, proves: true, run: None,
+      proves: true, run: None,
       mut store,
       session,
       report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
@@ -1768,7 +1771,7 @@ test "body edit only infers and usage checks the edited definition while clean p
   assert cold.frontend_stats.reused == 0
   assert cold.frontend_stats.computed == 3
   assert frontend_database.find_last_step(cold.log, activity: "checking bodies")
-    == Some(frontend_database.RecordedStep(activity: "checking bodies", completed: 4, total: 4, stored: Some(0)))
+    == Some(frontend_database.RecordedStep(activity: "checking bodies", completed: 4, total: 4, stored: None))
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(cold.frontend.reported, package: "app"))
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(cold.lowered.diagnostics, package: "app"))
 
@@ -1776,7 +1779,7 @@ test "body edit only infers and usage checks the edited definition while clean p
   assert warm.frontend_stats.reused == 3
   assert warm.frontend_stats.computed == 0
   assert frontend_database.find_last_step(warm.log, activity: "checking bodies")
-    == Some(frontend_database.RecordedStep(activity: "checking bodies", completed: 0, total: 0, stored: Some(4)))
+    == Some(frontend_database.RecordedStep(activity: "checking bodies", completed: 0, total: 0, stored: None))
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(warm.frontend.reported, package: "app"))
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(warm.lowered.diagnostics, package: "app"))
 
@@ -1788,7 +1791,7 @@ test "body edit only infers and usage checks the edited definition while clean p
   assert partial.frontend_stats.reused == 2
   assert partial.frontend_stats.computed == 1
   assert frontend_database.find_last_step(partial.log, activity: "checking bodies")
-    == Some(frontend_database.RecordedStep(activity: "checking bodies", completed: 1, total: 1, stored: Some(3)))
+    == Some(frontend_database.RecordedStep(activity: "checking bodies", completed: 1, total: 1, stored: None))
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(partial.frontend.reported, package: "app"))
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(partial.lowered.diagnostics, package: "app"))
   let _ = own store.close()
@@ -2245,8 +2248,8 @@ test "proving follows newly reachable transitive dependencies"
     database_context: app_context,
   )
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(warm.reported, package: "app"))
-  assert warm.proof_stats.proof_loaded == 1
-  assert warm.proof_stats.proof_computed == 0
+  assert warm.proof_stats.reused == 1
+  assert warm.proof_stats.computed == 0
   let _ = own store.close()
 }
 
@@ -2521,8 +2524,8 @@ test "closure-scoped declaration loading skips unused modules of a prebuilt stan
     database_context: consumer_context,
   )
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second_proved.reported, package: "app"))
-  assert second_proved.proof_stats.proof_computed == 0
-  assert second_proved.proof_stats.proof_loaded >= 1
+  assert second_proved.proof_stats.computed == 0
+  assert second_proved.proof_stats.reused >= 1
 
   let _ = own consumer_store.close()
 }
@@ -3192,7 +3195,7 @@ test "concurrent block checks uses Tasks unless condition"
     """
   let database_context = frontend_database.make_database_context("/workspace/concurrent-tasks-unless-fail")
   let packages = [
-    ghost_state.make_standard_with_tasks(),
+    codegen_database.make_minimal_runnable_standard_package(),
     frontend_module.make_source_package("app", text: bad_concurrent),
   ]
   let outcome = run_full_database_check(mut store, packages, target: "app", database_context: database_context)
@@ -3910,11 +3913,11 @@ test "the database stores the evaluated assertion"
 test "an evaluated constant reuses its Core after its callee body changes" uses Panic, RunForever {
   var store = frontend_database.open_memory_store()
   let context = frontend_database.make_database_context("/workspace/evaluate-stored-core")
-  let constant = frontend_module.ModuleFileSource(modules: [], name: "constant", text: "public let selected: Bool = flag()\n")
-  let flag = frontend_module.ModuleFileSource(modules: [], name: "flag", text: "fn flag() -> Bool { true }\n")
+  let constant = frontend_module.ModuleFileSource(modules: [], name: "root", text: "use app.flags\npublic let selected: Bool = flags.flag()\n")
+  let flag = frontend_module.ModuleFileSource(modules: ["flags"], name: "flags", text: "public fn flag() -> Bool { true }\n")
   let original = frontend_module.make_multi_file_package("app", [copy constant, copy flag])
   let initial = run_mir_database_check(mut store, [frontend_module.make_clean_standard_package(), own original], target: "app", database_context: context)
-  let edited = frontend_module.make_multi_file_package("app", [own constant, own flag with (text: "fn flag() -> Bool { false }\n")])
+  let edited = frontend_module.make_multi_file_package("app", [own constant, own flag with (text: "public fn flag() -> Bool { false }\n")])
   let checked = run_mir_database_check(mut store, [frontend_module.make_clean_standard_package(), own edited], target: "app", database_context: context)
   let owner = find_definition_by_path(initial.frontend, shown: "app.selected")
   if checked.frontend.prepared.file_table.find_definition(owner) is Some(_) {
@@ -4058,7 +4061,7 @@ test "a caller with a cost bound retains its proof across a callee value change"
     frontend_module.make_source_package("app", text: after),
   ], target: "app", database_context: database_context)
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(second.reported, package: "app"))
-  assert second.proof_stats == compilation.ProofDatabaseStats(proof_loaded: 1, proof_computed: 1)
+  assert second.proof_stats == frontend_database.DatabaseStats(reused: 1, computed: 1)
   let _ = own store.close()
 }
 
