@@ -1816,6 +1816,10 @@ test "concurrent reads and channels" uses Panic, RunForever {
 ### Specifications
 
 Clauses, invariants, and proofs use Strat's specification language.
+In specifications, the built-in functions `log`, `power`, and `potential` take
+precedence over module declarations. Local bindings still take precedence
+over these functions except in the callee position of a cost bound.
+Executable code resolves these names as ordinary values.
 
 | Form | Meaning |
 |---|---|
