@@ -1,35 +1,40 @@
+use backend.convention
 use backend.declarations
 use backend.instances
 use backend.layout
 use backend.scalar
+use backend.symbol
+use backend.type_table
 use core.identity
 use core.program
 use core.types
 use type_properties
 
 public type TypeError =
-  | Unrepresentable(type: instances.Type, reason: instances.RepresentationError)
+  | Unrepresentable(reason: instances.RepresentationError)
   | Uninstantiable(reason: instances.InstantiationError)
-  | UnknownMember(type: instances.Type)
-  | MismatchedConstant(type: instances.Type)
+  | UnknownType
+  | UnknownMember
+  | MismatchedConstant
   | UnknownDefinition(definition: identity.DefinitionId)
   | WrongArguments(definition: identity.DefinitionId)
   | HoldsRawPointer
-  | NoStructuralSubject(operation: instances.StructuralOperation, type: instances.Type)
+  | NoOwnSignature
+  | NoStructuralSubject(operation: instances.StructuralOperation)
 
-public type Representation(layout: layout.Layout, needs_drop: Bool)
-
-public type Member(type: instances.Type, offset: UInt64)
-
-public type Box(pointer: layout.Field, contents: layout.Layout)
-
-public type Members(fields: List[Member], container: Option[Box])
+public type Representation(layout: layout.Layout, needs_drop: Bool, is_moved: Bool)
 
 public opaque type Types(
   program: declarations.Declarations,
   reads: declarations.ReadLog,
-  layouts: instances.Layouts,
-  representations: declarations.Memo[instances.Type, Representation],
+  table: type_table.TypeTable,
+  layouts: layout.Layouts,
+  names: instances.Names,
+  cache: instances.LayoutCache,
+  representations: declarations.Memo[type_table.Type, Representation],
+  shapes: declarations.Memo[type_table.Type, instances.DeclaredShape],
+  copied: declarations.Memo[type_table.Type, Bool],
+  interfaces: declarations.Memo[symbol.Symbol, convention.Interface],
 )
 
 public fn Types.create(
@@ -42,13 +47,80 @@ public fn Types.create(
   Types(
     program: declarations.Declarations.create(definitions, type_facts),
     reads: declarations.ReadLog.empty(),
-    layouts: instances.Layouts.create(pointer_width),
+    table: type_table.TypeTable.create(),
+    layouts: layout.Layouts.create(pointer_width),
+    names: instances.Names.empty(),
+    cache: instances.LayoutCache.empty(),
     representations: declarations.Memo.empty(),
+    shapes: declarations.Memo.empty(),
+    copied: declarations.Memo.empty(),
+    interfaces: declarations.Memo.empty(),
   )
 }
 
 public fn Types.take_reads(mut self) -> declarations.Reads {
   mut self.reads.take()
+}
+
+public fn Types.table(self) -> view type_table.TypeTable
+  views self
+  cost time O(1)
+{
+  self.table
+}
+
+public fn Types.layouts(self) -> view layout.Layouts
+  views self
+  cost time O(1)
+{
+  self.layouts
+}
+
+public fn Types.layouts_to_change(mut self) -> mut layout.Layouts
+  cost time O(1)
+{
+  mut self.layouts
+}
+
+fn accept_known[Value](known: own Option[Value]) -> Result[Value, TypeError]
+  ensures result is Ok(value) ==> known is Some(present) && identical(value, present)
+{
+  match own known {
+    Some(value) => Ok(own value)
+    None => Err(TypeError.UnknownType)
+  }
+}
+
+fn accept_instance[Value](outcome: own Result[Value, instances.InstantiationError]) -> Result[Value, TypeError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(reason) => Err(TypeError.Uninstantiable(own reason))
+  }
+}
+
+fn accept_represented[Value](outcome: own Result[Value, instances.RepresentationError]) -> Result[Value, TypeError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(reason) => Err(TypeError.Unrepresentable(own reason))
+  }
+}
+
+public fn Types.name(mut self, instance: own instances.Instance) -> Result[symbol.Symbol, TypeError] {
+  accept_known(mut self.names.name(self.table, own instance))
+}
+
+public fn Types.find_named(self, name: symbol.Symbol) -> Option[view instances.Instance]
+  views self
+{
+  self.names.find(name)
+}
+
+public fn Types.describe_named(self, name: symbol.Symbol) -> Option[instances.Description] {
+  instances.describe(self.table, self.names.find(name)?)
+}
+
+public fn Types.adopt(mut self, described: instances.Description) -> Result[instances.Instance, TypeError] {
+  accept_known(described.adopt(mut self.table))
 }
 
 public fn Types.find_type_interface(mut self, definition: identity.DefinitionId) -> Option[view types.TypeInterface]
@@ -98,22 +170,16 @@ public fn Types.instantiate(
   mut self,
   substitution: types.Substitution,
   type: types.Type,
-) -> Result[instances.Type, TypeError] {
-  match instances.instantiate(self.program, mut self.reads, substitution, type) {
-    Ok(instance) => Ok(own instance)
-    Err(reason) => Err(TypeError.Uninstantiable(own reason))
-  }
+) -> Result[type_table.Type, TypeError] {
+  accept_instance(instances.instantiate(self.program, mut self.reads, mut self.table, substitution, type))
 }
 
 public fn Types.instantiate_refined(
   mut self,
   substitution: types.Substitution,
   type: types.Type,
-) -> Result[instances.RefinedType, TypeError] {
-  match instances.instantiate_refined(self.program, mut self.reads, substitution, type) {
-    Ok(instance) => Ok(own instance)
-    Err(reason) => Err(TypeError.Uninstantiable(own reason))
-  }
+) -> Result[type_table.RefinedType, TypeError] {
+  accept_instance(instances.instantiate_refined(self.program, mut self.reads, mut self.table, substitution, type))
 }
 
 public fn Types.instantiate_arguments(
@@ -121,153 +187,91 @@ public fn Types.instantiate_arguments(
   substitution: types.Substitution,
   arguments: List[types.Argument],
 ) -> Result[List[instances.Argument], TypeError] {
-  var instantiated: List[instances.Argument] = []
+  var instantiated: List[instances.Argument] = List.with_capacity(arguments.length())
   for argument in arguments {
-    let instance = match instances.instantiate_argument(self.program, mut self.reads, substitution, argument) {
-      Ok(instance) => own instance
-      Err(reason) => return Err(TypeError.Uninstantiable(own reason))
-    }
-    match instance {
-      Type(type) => {
-        let _ = mut self.describe(type.erase())?
-      }
-      Capabilities(_) => {}
+    let instance = accept_instance(
+      instances.instantiate_argument(self.program, mut self.reads, mut self.table, substitution, argument),
+    )?
+    if instance is Type(refined) {
+      let type = accept_known(mut self.table.erase(refined))?
+      let _ = mut self.describe(type)?
     }
     mut instantiated.push(own instance)
   }
   Ok(own instantiated)
 }
 
-fn represent_or_fail[Value](
-  type: instances.Type,
-  outcome: own Result[Value, instances.RepresentationError],
-) -> Result[Value, TypeError] {
-  match own outcome {
-    Ok(value) => Ok(own value)
-    Err(reason) => Err(TypeError.Unrepresentable(type: copy type, own reason))
+public fn Types.bind_arguments(
+  self,
+  signature: types.Signature,
+  arguments: List[instances.Argument],
+) -> Option[types.Substitution] {
+  instances.bind_arguments(self.table, signature, arguments)
+}
+
+public fn Types.describe(mut self, type: type_table.Type) -> Result[Representation, TypeError] {
+  if self.representations.find(type, mut self.reads) is Some(known) {
+    return Ok(known)
   }
+  let caller = mut self.reads.start()
+  let outcome = mut self.compute_representation(type)
+  let computation = mut self.reads.finish(own caller)
+  let representation = (own outcome)?
+  mut self.representations.insert(type, representation, computation)
+  Ok(representation)
 }
 
-public fn Types.describe(mut self, type: instances.Type) -> Result[view Representation, TypeError]
-  views self
-{
-  if !self.representations.contains(type) {
-    let enclosing = mut self.reads.start()
-    let outcome = mut self.compute_representation(type)
-    let computation = mut self.reads.finish(own enclosing)
-    mut self.representations.insert(copy type, (own outcome)?, computation)
-  }
-  self.representations.find(type, mut self.reads).ok_or(TypeError.UnknownMember(copy type))
+fn Types.compute_representation(mut self, type: type_table.Type) -> Result[Representation, TypeError] {
+  let represented = accept_represented(
+    mut self.cache.find(self.program, mut self.reads, mut self.table, mut self.layouts, type),
+  )?
+  let needs_drop = accept_represented(instances.needs_drop(self.program, mut self.reads, mut self.table, type))?
+  let is_moved = needs_drop
+    || accept_represented(instances.is_moved(self.program, mut self.reads, mut self.table, type))?
+  Ok(Representation(layout: represented, needs_drop, is_moved))
 }
 
-fn Types.compute_representation(mut self, type: instances.Type) -> Result[Representation, TypeError] {
-  let value = represent_or_fail(type, mut self.layouts.find(self.program, mut self.reads, type))?
-  let needs_drop = represent_or_fail(type, instances.needs_drop(self.program, mut self.reads, type))?
-  Ok(Representation(layout: own value, needs_drop))
-}
-
-public fn Types.lay_out(mut self, type: instances.Type) -> Result[view layout.Layout, TypeError]
-  views self
-{
+public fn Types.lay_out(mut self, type: type_table.Type) -> Result[layout.Layout, TypeError] {
   Ok(mut self.describe(type)?.layout)
 }
 
-public fn Types.find_view(mut self, viewed: instances.Type) -> Result[instances.ViewLayout, TypeError] {
-  let _ = mut self.describe(viewed)?
-  represent_or_fail(viewed, mut self.layouts.find_view(self.program, mut self.reads, viewed))
+public fn Types.needs_drop(mut self, type: type_table.Type) -> Result[Bool, TypeError] {
+  Ok(mut self.describe(type)?.needs_drop)
 }
 
-fn place_members(
-  type: instances.Type,
-  fields: List[instances.Type],
-  placed: List[layout.Field],
-) -> Result[List[Member], TypeError] {
-  if placed.length() != fields.length() {
-    return Err(TypeError.UnknownMember(copy type))
-  }
-  var members: List[Member] = []
-  for field, place in fields.zip(placed) {
-    mut members.push(Member(type: copy field, offset: place.offset))
-  }
-  Ok(own members)
+public fn Types.is_moved(mut self, type: type_table.Type) -> Result[Bool, TypeError] {
+  Ok(mut self.describe(type)?.is_moved)
 }
 
-fn list_fields(type: instances.Type, form: layout.Form) -> Result[List[layout.Field], TypeError] {
-  match form {
-    Record(fields) => Ok(copy fields)
-    _ => Err(TypeError.UnknownMember(copy type))
+public fn Types.is_copied_when_read(mut self, type: type_table.Type) -> Result[Bool, TypeError] {
+  if self.copied.find(type, mut self.reads) is Some(known) {
+    return Ok(known)
   }
+  let caller = mut self.reads.start()
+  let outcome = instances.is_copied_when_read(self.program, mut self.reads, mut self.table, type)
+  let computation = mut self.reads.finish(own caller)
+  let is_copied = accept_instance(own outcome)?
+  mut self.copied.insert(type, is_copied, computation)
+  Ok(is_copied)
 }
 
-public fn Types.list_members(mut self, type: instances.Type, variant: Option[UInt64]) -> Result[Members, TypeError] {
-  if type is Tuple(elements) && variant is None {
-    let form = mut self.lay_out(type)?.form
-    return Ok(Members(fields: place_members(type, elements, list_fields(type, form)?)?, container: None))
-  }
-  let Declared(definition, arguments) = type else {
-    return Err(TypeError.UnknownMember(copy type))
-  }
-  let shape = represent_or_fail(type, instances.read_shape(self.program, mut self.reads, definition, arguments))?
-  let form = mut self.lay_out(type)?.form
-  match shape, variant {
-    Record(fields), None => Ok(Members(fields: place_members(type, fields, list_fields(type, form)?)?, container: None))
-    Sum(variants), Some(index) => {
-      let declared = variants.get(index).ok_or(TypeError.UnknownMember(copy type))?
-      let payload = match form {
-        Sum(payloads, ..) => (copy payloads.get(index)).ok_or(TypeError.UnknownMember(copy type))?
-        _ => return Err(TypeError.UnknownMember(copy type))
-      }
-      match payload {
-        Boxed(pointer) => {
-          let contents = mut self.lay_out(instances.Type.Tuple(copy declared.fields))?
-          let fields = place_members(type, declared.fields, list_fields(type, contents.form)?)?
-          Ok(Members(own fields, container: Some(Box(pointer: copy pointer, contents: copy contents))))
-        }
-        Inline(fields: placed) => Ok(Members(fields: place_members(type, declared.fields, placed)?, container: None))
-      }
+public fn Types.find_view(mut self, viewed: type_table.Type) -> Result[instances.ViewLayout, TypeError] {
+  accept_represented(
+    mut self.cache.find_view(self.program, mut self.reads, mut self.table, mut self.layouts, viewed),
+  )
+}
+
+fn Types.read_shape(mut self, type: type_table.Type) -> Result[view instances.DeclaredShape, TypeError]
+  views self
+{
+  if !self.shapes.contains(type) {
+    let Declared(definition, arguments) = copy self.parts(type)? else {
+      return Err(TypeError.UnknownMember)
     }
-    _, _ => Err(TypeError.UnknownMember(copy type))
+    let caller = mut self.reads.start()
+    let outcome = instances.read_shape(self.program, mut self.reads, mut self.table, definition, arguments)
+    let computation = mut self.reads.finish(own caller)
+    mut self.shapes.insert(type, accept_represented(own outcome)?, computation)
   }
-}
-
-public type DeclaredFields(types: List[instances.Type], is_boxed: Bool)
-
-public fn Types.needs_drop(mut self, type: instances.Type) -> Result[Bool, TypeError] {
-  represent_or_fail(type, instances.needs_drop(self.program, mut self.reads, type))
-}
-
-public fn Types.is_moved(mut self, type: instances.Type) -> Result[Bool, TypeError] {
-  represent_or_fail(type, instances.is_moved(self.program, mut self.reads, type))
-}
-
-public fn Types.list_field_types(
-  mut self,
-  type: instances.Type,
-  variant: Option[UInt64],
-) -> Result[DeclaredFields, TypeError] {
-  if type is Tuple(elements) && variant is None {
-    return Ok(DeclaredFields(types: copy elements, is_boxed: false))
-  }
-  let Declared(definition, arguments) = type else {
-    return Err(TypeError.UnknownMember(copy type))
-  }
-  let shape = represent_or_fail(type, instances.read_shape(self.program, mut self.reads, definition, arguments))?
-  match shape, variant {
-    Record(fields), None => Ok(DeclaredFields(types: copy fields, is_boxed: false))
-    Sum(variants), Some(index) => {
-      let declared = variants.get(index).ok_or(TypeError.UnknownMember(copy type))?
-      Ok(DeclaredFields(types: copy declared.fields, is_boxed: declared.is_boxed))
-    }
-    _, _ => Err(TypeError.UnknownMember(copy type))
-  }
-}
-
-public fn Types.count_variants(mut self, type: instances.Type) -> Result[UInt64, TypeError] {
-  let Declared(definition, arguments) = type else {
-    return Err(TypeError.UnknownMember(copy type))
-  }
-  match represent_or_fail(type, instances.read_shape(self.program, mut self.reads, definition, arguments))? {
-    Sum(variants) => Ok(variants.length())
-    Record(_) => Err(TypeError.UnknownMember(copy type))
-  }
+  self.shapes.find(type, mut self.reads).ok_or(TypeError.UnknownMember)
 }
