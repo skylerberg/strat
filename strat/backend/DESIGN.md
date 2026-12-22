@@ -379,9 +379,14 @@ therefore follow from one pass, and `ssa.check` rejects any other graph.
 
 `ssa.check` establishes that each value has one definition that dominates its
 uses, that types match, that guarded operands are proven, and that contents
-are linear. The checker is tested for these properties and does not state them
-as postconditions. `Function.draft` does state that every reference is in
-range, so a pass can index a checked function without `Panic`.
+are linear. `Function.draft` states that every reference is in range, so a pass
+can index a checked function without `Panic`. `Function.homes` gives the point
+where each value becomes available. The theorem `uses_are_available` states for a
+block that the home of each scalar operand precedes its use in a step, a
+terminator, or an edge. A proof names it where it needs the fact, so the
+quantifiers stay out of the context of every other proof. A computed value
+that nothing uses can have no home. The checker is tested for the other
+properties and does not state them as postconditions.
 
 `ssa.check` cannot see that two regions name the same memory, because an
 address carries no region. Disjointness is a claim of the partition, and each
@@ -620,8 +625,6 @@ A copy costs work proportional to the image. On ext4, only this step of a patch 
 
 ## Open decisions
 
-- **Dominance queries.** `Dominators.dominates` walks the dominator tree, so
-  a query costs its depth. A large function may need a constant-time query.
 - **Element disjointness.** All elements of a buffer share one region. The
   proof that two indices differ is not yet represented.
 - **Vectors.** SSA has no vector type.
