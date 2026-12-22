@@ -1463,7 +1463,8 @@ test "tagged templates" {
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
   is expected. `standard.collections` also provides `Deque`, `Heap`,
   `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`. Compare the elements of
-  two `Deque`s or two `Heap`s with `has_same_elements`, not with `==`.
+  two `Deque`s with `has_same_elements`, and those of two `Heap`s through
+  `to_sorted_list`, not with `==`.
 
 ```strat
 use standard.collections
@@ -1563,7 +1564,7 @@ For them, `==` compares the representations, and a method compares the values:
 | `math.Decimal` | The scale: `1.0` and `1.00` | `is_same_number`, `compare` |
 | `math.BigInteger` | None, so `==` compares the numbers. The order of the fields is not the order of the numbers | `compare` |
 | `collections.Deque` | The split into two halves | `has_same_elements` |
-| `collections.Heap` | The arrangement of the elements | `has_same_elements` |
+| `collections.Heap` | The arrangement of the elements | `==` on the lists of `to_sorted_list`, for two heaps with the same order |
 
 Do not use `<`, `sort`, or `SortedMap` on `Decimal` or `BigInteger` where the
 numerical order matters. Pass `compare` to `sort_by` instead.
