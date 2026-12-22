@@ -1,9 +1,11 @@
+use mir.callee
 use core
 use core.identity
 use mir.mir
 use mir.moves
 use pipeline
-use specialization.interface
+use core.program
+use type_properties
 use support.path
 use support.source
 
@@ -11,7 +13,7 @@ type OwnParameter(local: UInt64, origin: source.NodeId, name: String)
 
 fn list_own_parameters(body: mir.GraphBody) -> List[OwnParameter] {
   body.parameters.filter_map(fn(local) {
-    if body.locals[local].kind is Source(local: Declared(origin, name), mode, ..)
+    if body.locals[local].kind is Source(local: Declared(origin, name, ..), mode, ..)
       && mode is Own {
       Some(OwnParameter(local, origin, name: name.copy()))
     } else {
@@ -21,17 +23,17 @@ fn list_own_parameters(body: mir.GraphBody) -> List[OwnParameter] {
 }
 
 fn list_resource_parameters(
-  interface_table: interface.Analysis,
-  bounds: interface.Bounds,
+  type_facts: type_properties.Facts,
+  bounds: type_properties.Bounds,
   form: core.Definition,
 ) -> List[source.NodeId]
-  uses Panic, RunForever
+  uses Panic
 {
   let Function((parameters, ..)) = form.contract_part() else {
     return []
   }
   parameters.filter_map(fn(parameter) {
-    if parameter.local is Declared(origin, ..) && !interface.is_copyable(interface_table, bounds, parameter.type) {
+    if parameter.local is Declared(origin, ..) && !type_properties.is_copyable(type_facts, bounds, parameter.type) {
       Some(origin)
     } else {
       None
@@ -46,80 +48,38 @@ fn find_root_local(place: mir.Place) -> Option[UInt64] {
   }
 }
 
-fn mark_uses(place_uses: List[moves.Use], used_locals: mut Set[UInt64], owning_locals: mut Set[UInt64]) {
-  for place_use in place_uses {
-    if find_root_local(place_use.place) is Some(local) {
-      mut used_locals.insert(local)
-      let is_owning = place_use.move_type is Some(_)
-        || place_use.passed is Some(Mut | Own)
-        || place_use.kind is Borrow(Mut)
-      if is_owning {
-        mut owning_locals.insert(local)
-      }
-    }
-  }
-}
-
-fn mark_written(place: mir.Place, owning_locals: mut Set[UInt64]) {
-  if find_root_local(place) is Some(local) {
-    mut owning_locals.insert(local)
-  }
-}
-
-fn mark_statement_writes(statement: mir.GraphStatement, owning_locals: mut Set[UInt64]) {
-  match statement.kind {
-    Basic(Assign(target, value, ..)) => {
-      mark_written(target, mut owning_locals)
-      if value is Lambda(captures, ..) {
-        for capture in captures {
-          if capture.access.is_mutable() {
-            mark_written(capture.place, mut owning_locals)
-          }
-        }
-      }
-    }
-    Basic(Call(destination: Some(target), ..)) => mark_written(target, mut owning_locals)
-    _ => {}
-  }
-}
-
-fn mark_terminator_writes(basic: mir.BasicBlock, owning_locals: mut Set[UInt64]) {
-  if basic.terminator is For(head) {
-    if head.iteration is Pull(cursor, ..) {
-      mark_written(cursor, mut owning_locals)
-    }
-    if head.elements is Some(elements)
-      && elements.element is SequenceElement(mode, ..)
-      && !(mode is Read)
-    {
-      mark_written(elements.collection, mut owning_locals)
-    }
-  }
-}
-
 fn list_needless_own_parameters(
+  definitions: program.Program.Typed,
   analysis: moves.Analysis,
   body: mir.GraphBody,
   own_parameters: List[OwnParameter],
 ) -> List[OwnParameter]
   uses Panic
 {
-  var used_locals: Set[UInt64] = Set.with_capacity(8)
-  var owning_locals: Set[UInt64] = Set.with_capacity(8)
-  for block, basic in body.blocks.enumerate() {
+  var used_locals: Set[UInt64] = []
+  var owning_locals: Set[UInt64] = []
+  for block in 0..body.blocks.length() {
     let effects = analysis.effects_in(block)
-    for statement, effect in basic.statements.zip(effects.statements) {
-      mark_uses(effect.operands, mut used_locals, mut owning_locals)
-      mark_statement_writes(statement, mut owning_locals)
+    var place_uses = effects.statements.flat_map(fn(effect) { effect.operands.copy() })
+    mut place_uses.append_items(effects.terminator)
+    for place_use in place_uses {
+      if find_root_local(place_use.place) is Some(local) {
+        mut used_locals.insert(local)
+        if place_use.kind is Move { mut owning_locals.insert(local) }
+      }
     }
-    mark_uses(effects.terminator, mut used_locals, mut owning_locals)
-    mark_terminator_writes(basic, mut owning_locals)
+  }
+  let changed_places = mir.list_graph_changed_places(body, list_modified: fn(called, position) {
+    callee.contract(definitions, called).modified(position)
+  })
+  for changed in changed_places {
+    if find_root_local(changed.place) is Some(local) { mut owning_locals.insert(local) }
   }
   own_parameters.filter(fn(parameter) { used_locals.contains(parameter.local) && !owning_locals.contains(parameter.local) })
 }
 
 public fn check_needless_own(
-  frontend: pipeline.FrontendOutput,
+  frontend: pipeline.AnalyzedSources,
   mir_table: mut mir.MirTable,
   packages: List[path.Package],
 ) -> List[Finding]
@@ -128,11 +88,11 @@ public fn check_needless_own(
   let function_values = list_function_values(frontend.file_table, frontend.inferences)
   var candidates: List[identity.DefinitionId] = []
   for function in list_written_definitions(frontend.declaration_table, packages) {
-    let declaration = frontend.declaration_table.read_declaration(function)
+    let declaration = frontend.declaration_table.program.read_declaration(function)
     if
       !is_function_kind(declaration.kind)
         || has_fixed_parameters(function_values, declaration)
-        || core.is_specification(frontend.interface_table.read_interface(function))
+        || core.is_specification(frontend.definitions.read_interface(function))
     {
       continue
     }
@@ -147,15 +107,15 @@ public fn check_needless_own(
   var findings: List[Finding] = []
   for function in candidates {
     if mir_table.find_body_part(function) is Some(Body(code)) && code.graph is Some(graph) {
-      let bounds = frontend.interface_table.effective_bounds(function)
-      let resource_parameters = list_resource_parameters(frontend.interface_table, bounds, frontend.inferences.read_checked(function).definition)
+      let bounds = type_properties.effective_bounds(frontend.definitions, function)
+      let resource_parameters = list_resource_parameters(frontend.type_facts, bounds, frontend.inferences.read_checked(function).definition)
       let own_parameters = list_own_parameters(graph.root).filter(fn(parameter) { !resource_parameters.contains(parameter.origin) })
       if own_parameters.is_empty() || graph_has_todo(graph) {
         continue
       }
-      let analysis = moves.analyse(graph.root, captures: [], graph.root.dataflow_successors(), frontend.interface_table, bounds)
-      let function_name = frontend.declaration_table.show(function)
-      for parameter in list_needless_own_parameters(analysis, graph.root, own_parameters) {
+      let analysis = moves.analyse(graph.root, captures: [], graph.root.dataflow_successors(), frontend.type_facts, bounds)
+      let function_name = frontend.declaration_table.program.show(function)
+      for parameter in list_needless_own_parameters(frontend.definitions, analysis, graph.root, own_parameters) {
         mut findings.push(
           Finding(
             lint: Lint.NeedlessOwn,

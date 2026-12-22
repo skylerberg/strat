@@ -5,7 +5,9 @@ use ownership
 use packages.project
 use pipeline
 use support.path
+use support.source
 use type_checker.parsed
+use workspace
 
 let largest_greedy_round_count: UInt64 = 3
 
@@ -62,31 +64,81 @@ fn rewrite_packages(
   rewritten
 }
 
-fn has_error_in(rewritten: pipeline.FrontendOutput, definition: identity.DefinitionId) -> Bool
+fn locate_in_original(edits: List[Edit], rewritten: source.Span) -> source.Span
   uses Panic
 {
-  let program_file = rewritten.file_table.sources.read_file_of(rewritten.declaration_table.program, definition)
-  let definition_span = rewritten.file_table.sources.locate_definition(definition)
-  rewritten.diagnostics.any(fn(item) {
-    item.file == program_file.file_path
-      && definition_span.start <= item.diagnostic.span.start
-      && item.diagnostic.span.stop <= definition_span.stop
+  var sorted = edits.copy()
+  mut sorted.sort_by_key_stable(fn(edit) { edit.span.start })
+  var start = rewritten.start
+  var stop = rewritten.stop
+  for edit in sorted {
+    let removed = (edit.span.stop - edit.span.start) - edit.replacement.length()
+    if edit.span.start <= start { start += removed }
+    if edit.span.start < stop { stop += removed }
+  }
+  source.make_span(start, stop)
+}
+
+fn list_rejected_definitions(
+  frontend: pipeline.AnalyzedSources,
+  trials: List[CopyCandidate],
+  reported: List[workspace.Reported],
+) -> List[identity.DefinitionId]
+  uses Panic
+{
+  list_candidate_definitions(trials).filter(fn(definition) {
+    let program_file = frontend.file_table.sources.read_file_of(frontend.declaration_table.program, definition)
+    let edits = trials.flat_map(fn(trial) {
+      if trial.finding.source_path == program_file.file_source.path { trial.finding.edits.copy() } else { [] }
+    })
+    let definition_span = frontend.file_table.sources.locate_definition(definition)
+    reported.any(fn(item) {
+      let reported_start = locate_in_original(edits, item.diagnostic.span).start
+      item.file == program_file.file_path && definition_span.start <= reported_start && reported_start < definition_span.stop
+    })
   })
 }
 
+type AcceptedTrials(sources: pipeline.AnalyzedSources, definitions: List[identity.DefinitionId])
+
+fn analyze_accepted_trials(
+  frontend: pipeline.AnalyzedSources,
+  packages: List[project.Package],
+  target_packages: List[path.Package],
+  trials: List[CopyCandidate],
+  store: mut database.Store,
+  database_context: pipeline.DatabaseContext,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Option[AcceptedTrials]
+  uses Panic, RunForever, generic Granted
+{
+  var remaining = trials.copy()
+  while !remaining.is_empty() {
+    match pipeline.analyze_sources(
+      rewrite_packages(packages, frontend.file_table, remaining), target_packages, mut store, database_context, report_progress,
+    ) {
+      Analyzed(sources) => return Some(AcceptedTrials(own sources, definitions: list_candidate_definitions(remaining)))
+      AnalysisFailed(errors) => {
+        let rejected = list_rejected_definitions(frontend, remaining, errors.diagnostics)
+        if rejected.is_empty() { return None }
+        mut remaining.retain(fn(trial) { !rejected.contains(trial.definition) })
+      }
+      AnalysisStoreError(_) => return None
+    }
+  }
+  None
+}
+
 fn passes_checks(
-  frontend: pipeline.FrontendOutput,
-  rewritten: pipeline.FrontendOutput,
+  frontend: pipeline.AnalyzedSources,
+  rewritten: pipeline.AnalyzedSources,
   definition: identity.DefinitionId,
   baseline: Map[identity.DefinitionId, ownership.OwnershipResult],
   results: Map[identity.DefinitionId, ownership.OwnershipResult],
 ) -> Bool
-  uses Panic
+  
 {
-  if rewritten.declaration_table.find_path(definition) != frontend.declaration_table.find_path(definition) {
-    return false
-  }
-  if has_error_in(rewritten, definition) {
+  if rewritten.declaration_table.program.find_path(definition) != frontend.declaration_table.program.find_path(definition) {
     return false
   }
   let Some(original_result) = baseline.get(definition) else {
@@ -124,7 +176,7 @@ fn list_greedy_trials(greedy: List[GreedyTrial], candidates: List[CopyCandidate]
 }
 
 fn check_ownership_of(
-  frontend: pipeline.FrontendOutput,
+  frontend: pipeline.AnalyzedSources,
   mir_table: mut mir.MirTable,
   definition_ids: List[identity.DefinitionId],
 ) -> Map[identity.DefinitionId, ownership.OwnershipResult]
@@ -134,7 +186,7 @@ fn check_ownership_of(
   var results: Map[identity.DefinitionId, ownership.OwnershipResult] = Map.with_capacity(definition_ids.length())
   for definition_id in definition_ids {
     if mir_table.find_body_part(definition_id) is Some(part) {
-      let result = ownership.check(frontend.interface_table, part, definition_id)
+      let result = ownership.check(frontend.definitions, frontend.type_facts, part, definition_id)
       mut results.insert(definition_id, own result)
     }
   }
@@ -142,12 +194,12 @@ fn check_ownership_of(
 }
 
 fn confirm_copies(
-  frontend: pipeline.FrontendOutput,
+  frontend: pipeline.AnalyzedSources,
   mir_table: mut mir.MirTable,
   packages: List[project.Package],
   target_packages: List[path.Package],
   candidates: List[CopyCandidate],
-  report_progress: (fn(pipeline.Progress) uses generic Granted),
+  report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> List[Finding]
   uses Panic, RunForever, generic Granted
 {
@@ -173,19 +225,13 @@ fn confirm_copies(
       break
     }
     let trial_definitions = list_candidate_definitions(trials)
-    let rewritten_packages = rewrite_packages(packages, frontend.file_table, trials)
-    let Checked(output: rewritten, ..) = pipeline.check_frontend(
-      rewritten_packages,
-      target_packages,
-      mut trial_store,
-      trial_context,
-      report_progress,
-      additional_roots: [],
+    let Some((sources: rewritten, definitions: accepted_definitions)) = analyze_accepted_trials(
+      frontend, packages, target_packages, trials, mut trial_store, trial_context, report_progress,
     ) else {
       break
     }
     var rewritten_mir_table = mir.MirTable.default()
-    let results = check_ownership_of(rewritten, mut rewritten_mir_table, trial_definitions)
+    let results = check_ownership_of(rewritten, mut rewritten_mir_table, accepted_definitions)
     if round == 0 {
       for definition in trial_definitions {
         if passes_checks(frontend, rewritten, definition, baseline, results) {
