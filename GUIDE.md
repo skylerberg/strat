@@ -154,7 +154,9 @@ Strat has no mutable globals: `var` is local to functions.
 ### Primitive types and conversions
 
 Integer literals default to `Int64` unless given an expected type, as in
-`let small: UInt8 = 3`. An empty collection requires an expected type, as in
+`let small: UInt8 = 3`. At an expected float type, as in
+`let half_turn: Float64 = 180`, the literal must have an exact value in that
+type. An empty collection requires an expected type, as in
 `var names: List[String] = []`.
 
 | Type | Notes |
@@ -1745,11 +1747,11 @@ test "cent amounts support addition and structural ordering" {
 - Clauses on function types go inside parentheses; a function type with no
   `uses` accepts only pure terminating functions. Named functions pass as
   values wherever their signature fits.
-
-| Function type | Accepts |
 - A function type may name its parameters, as in `fn(index: UInt64) -> Bool`.
   Its clauses refer to parameters by name, and the names are not part of the
   type.
+
+| Function type | Accepts |
 |---|---|
 | `fn(Int64) -> Int64` | Pure, terminating function |
 | `(fn(String) uses Console)` | Function using `Console` |
