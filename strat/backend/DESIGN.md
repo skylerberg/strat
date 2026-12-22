@@ -70,7 +70,9 @@ out, and where evidence and captured values are stored. `translation` answers ho
   places can name the same memory, as for the sources of a loan.
 - **A call takes its effects from the callee's signature.** `Writer.call` takes
   the callee, the arguments, and the places that each argument may point to, and
-  no effects. An effect through an argument without a place is an error.
+  no effects. It requires `emission.accepts`: if the signature names memory behind a
+  parameter, in an effect, an alias, or the source of a result, then the argument
+  names memory too.
 - **An inferred footprint narrows the declared effects.** `thread` takes the
   footprints of the callees. It cuts each declared effect down to the places that the
   callee's footprint names, in the callee's own names, and then replaces them by the
@@ -127,7 +129,7 @@ out, and where evidence and captured values are stored. `translation` answers ho
   and always remains a call.
 - **Only `finish` can fail.** It reports a block without an end, heap memory that
   is neither freed nor reached from the result, an access to memory that `adopt`
-  moved, an effect without a place, and an undeclared effect.
+  moved, and an undeclared effect.
 
 ## Rules
 
