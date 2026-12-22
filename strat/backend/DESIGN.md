@@ -85,7 +85,11 @@ out, and where evidence and captured values are stored. `translation` answers ho
 - **`finish` compares the body with its signature.** The two are written by
   different code. An access through a parameter's own place must lie inside a
   place whose declared access permits it, and otherwise `finish` returns
-  `UndeclaredEffect`.
+  `UndeclaredEffect`. The effects describe a value that passes by address
+  in pieces: its bytes, and the memory behind each pointer. `Signature.readable`
+  states that the pieces add up to all that the parameter reaches, so the function
+  can pass it to a callee that reads everything. It is not an effect, because an
+  effect on everything would join the value and its heap memory in each caller.
 - **The comparison is incomplete.** For a pointer that the function loaded from
   its own memory, `finish` knows only the region that it reaches. If the function
   also put memory of its own into that region, an access counts as an access to
