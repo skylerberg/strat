@@ -62,6 +62,9 @@ lists what a checked definition names, written over its own type parameters:
 | Type | A declared type of a local or an expression |
 | Mention | A declaration that the typed definition does not show, such as a capability method |
 
+A literal that becomes an owned value is a copy of its type. A literal that is
+only read is a place in static data and names no copy.
+
 A name belongs to the compiled code or only to contracts and proofs. A name
 inside a `provide` holds the capabilities that it provides, and a name inside a
 lambda holds the capabilities of the lambda's type, which hide those around it.
