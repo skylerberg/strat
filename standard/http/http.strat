@@ -1,7 +1,10 @@
 use standard.base64
+use standard.collections
 use standard.compression
 use standard.compression.brotli
 use standard.compression.zstd
+use standard.cryptography
+use standard.files
 use standard.html
 use standard.http.date
 use standard.http.flow
@@ -10,9 +13,11 @@ use standard.http.two
 use standard.http.websocket
 use standard.intrinsic
 use standard.json
+use standard.log
 use standard.map
 use standard.network
 use standard.numbers.integers
+use standard.ordering
 use standard.processes
 use standard.random
 use standard.streams
@@ -3735,5 +3740,1835 @@ public fn Client.websocket[Output: Storable](
     }
     Secure(connection, inbox) => run_websocket(connection, inbox: own inbox, request: request, key: key, protocols: options.protocols, limits: self.options.limits, message_limit: options.message_limit, is_deflate_offered: options.compresses, seed: seed, session: session)
     Multiplexed(..) => Err(Error.Unsupported(message: "a WebSocket over HTTP/2"))
+  }
+}
+
+public type SameSite = Strict | Lax | Cross
+
+public type Cookie(
+  name: String,
+  value: String,
+  path: Option[String],
+  domain: Option[String],
+  max_age_seconds: Option[Int64],
+  expires: Option[Instant],
+  is_secure: Bool,
+  is_http_only: Bool,
+  same_site: SameSite,
+)
+
+public fn Cookie.new(name: String, value: String) -> Cookie {
+  Cookie(
+    name: copy name,
+    value: copy value,
+    path: Some("/"),
+    domain: None,
+    max_age_seconds: None,
+    expires: None,
+    is_secure: true,
+    is_http_only: true,
+    same_site: SameSite.Lax,
+  )
+}
+
+public type CookiePair(name: String, value: String)
+
+fn is_cookie_byte(byte: UInt8) -> Bool {
+  byte == 33 || (byte >= 35 && byte <= 43) || (byte >= 45 && byte <= 58) || (byte >= 60 && byte <= 91) || (byte >= 93 && byte <= 126)
+}
+
+fn is_cookie_value(value: String) -> Bool {
+  for byte in value.bytes() {
+    if !is_cookie_byte(byte) {
+      return false
+    }
+  }
+  true
+}
+
+public fn Cookie.header(self) -> Result[String, Error] {
+  if !is_token(self.name) {
+    return Err(malformed("a cookie name that is not a token"))
+  }
+  if !is_cookie_value(self.value) {
+    return Err(malformed("a cookie value with a byte that cookies cannot carry"))
+  }
+  var text = copy self.name
+  mut text.push("=")
+  mut text.push(self.value)
+  match self.path {
+    Some(path) => {
+      mut text.push("; Path=")
+      mut text.push(path)
+    }
+    None => {}
+  }
+  match self.domain {
+    Some(domain) => {
+      mut text.push("; Domain=")
+      mut text.push(domain)
+    }
+    None => {}
+  }
+  match self.max_age_seconds {
+    Some(seconds) => mut text.push("; Max-Age=${seconds}")
+    None => {}
+  }
+  match self.expires {
+    Some(instant) => {
+      mut text.push("; Expires=")
+      mut text.push(format_date(instant))
+    }
+    None => {}
+  }
+  if self.is_secure || self.same_site == SameSite.Cross {
+    mut text.push("; Secure")
+  }
+  if self.is_http_only {
+    mut text.push("; HttpOnly")
+  }
+  mut text.push(match self.same_site {
+    Strict => "; SameSite=Strict"
+    Lax => "; SameSite=Lax"
+    Cross => "; SameSite=None"
+  })
+  Ok(own text)
+}
+
+public fn Cookie.removal(name: String) -> Cookie {
+  Cookie.new(name, value: "") with (max_age_seconds: Some(0))
+}
+
+public fn Request.cookies(self) -> List[CookiePair] {
+  var pairs: List[CookiePair] = []
+  for entry in self.headers.entries() {
+    if entry.name.equal_ignoring_ascii_case("Cookie") {
+      for piece in entry.value.split(";") {
+        let part = piece.trim()
+        match part.find("=") {
+          Some(at) => {
+            var value = part.part(at + 1, to: part.length()).trim()
+            if value.length() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+              value = value.part(1, to: value.length() - 1)
+            }
+            mut pairs.push(CookiePair(name: copy part.part(0, to: at).trim(), value: copy value))
+          }
+          None => {}
+        }
+      }
+    }
+  }
+  pairs
+}
+
+public fn Request.cookie(self, name: String) -> Option[String] {
+  for pair in self.cookies() {
+    if pair.name == name {
+      return Some(copy pair.value)
+    }
+  }
+  None
+}
+
+public fn Response.with_cookie(own self, cookie: Cookie) -> Result[Response, Error] {
+  var response = own self
+  let header = cookie.header()?
+  mut response.headers.add("Set-Cookie", value: header)
+  Ok(own response)
+}
+
+public opaque type CookieKey(signing: List[UInt8], sealing: cryptography.SecretKey)
+
+public fn CookieKey.new(secret: List[UInt8]) -> Option[CookieKey] {
+  if secret.length() < 32 {
+    return None
+  }
+  let signing = cryptography.hkdf_sha256(secret, salt: [], information: "strat cookie signing".bytes(), length: 32)
+  let sealing = cryptography.hkdf_sha256(secret, salt: [], information: "strat cookie sealing".bytes(), length: 32)
+  var bytes: Array[UInt8, 32] = Array.filled(0)
+  let width: UInt64 = 32
+  for index in 0..width {
+    if index < sealing.length() {
+      bytes[index] = sealing[index]
+    }
+  }
+  Some(CookieKey(signing: own signing, sealing: cryptography.SecretKey.from_bytes(bytes)))
+}
+
+public fn CookieKey.generate() -> CookieKey
+  uses Random
+{
+  var secret: List[UInt8] = []
+  let words: UInt64 = 4
+  for _ in 0..words {
+    let word = Random.next()
+    let width: UInt64 = 8
+    for index in 0..width {
+      mut secret.push(intrinsic.convert((word >> (8 * index)) & 255))
+    }
+  }
+  match CookieKey.new(secret) {
+    Some(key) => own key
+    None => CookieKey(signing: own secret, sealing: cryptography.SecretKey.generate())
+  }
+}
+
+fn signature_of(key: CookieKey, name: String, value: String) -> String {
+  var message = copy name
+  mut message.push("=")
+  mut message.push(value)
+  let code = cryptography.hmac_sha256(key.signing, message: message.bytes())
+  base64.encode_url_safe(code[..])
+}
+
+public fn CookieKey.sign(self, cookie: own Cookie) -> Cookie {
+  var signed = own cookie
+  let encoded = base64.encode_url_safe(signed.value.bytes())
+  let signature = signature_of(self, name: signed.name, value: encoded)
+  var value = own encoded
+  mut value.push(".")
+  mut value.push(signature)
+  signed.value = own value
+  signed
+}
+
+fn verify_with(key: CookieKey, name: String, value: String) -> Option[String] {
+  let dot = value.find_last(".")?
+  let encoded = value.part(0, to: dot)
+  let signature = value.part(dot + 1, to: value.length())
+  let expected = signature_of(key, name: name, value: encoded)
+  if !cryptography.constant_time_equal(expected.bytes(), second: signature.bytes()) {
+    return None
+  }
+  let bytes = base64.decode_url_safe(encoded).ok()?
+  String.from_utf8(own bytes).ok()
+}
+
+public fn verify_cookie(keys: List[CookieKey], name: String, value: String) -> Option[String] {
+  for key in keys {
+    match verify_with(key, name: name, value: value) {
+      Some(plain) => return Some(own plain)
+      None => {}
+    }
+  }
+  None
+}
+
+public fn CookieKey.seal(self, cookie: own Cookie) -> Cookie
+  uses Random
+{
+  var sealed = own cookie
+  let nonce = cryptography.Nonce.generate()
+  let ciphertext = cryptography.seal(self.sealing, nonce: nonce, plaintext: sealed.value.bytes(), associated_data: sealed.name.bytes(), cipher: cryptography.Cipher.ChaCha20Poly1305)
+  var bytes = copy nonce.bytes[..]
+  mut bytes.append(own ciphertext)
+  sealed.value = base64.encode_url_safe(bytes)
+  sealed
+}
+
+fn open_with(key: CookieKey, name: String, value: String) -> Option[String] {
+  let bytes = base64.decode_url_safe(value).ok()?
+  if bytes.length() < 28 {
+    return None
+  }
+  var nonce: Array[UInt8, 12] = Array.filled(0)
+  let width: UInt64 = 12
+  for index in 0..width {
+    nonce[index] = bytes[index]
+  }
+  let plain = cryptography.open(key.sealing, nonce: cryptography.Nonce(bytes: nonce), sealed: bytes[12..], associated_data: name.bytes(), cipher: cryptography.Cipher.ChaCha20Poly1305).ok()?
+  String.from_utf8(own plain).ok()
+}
+
+public fn open_cookie(keys: List[CookieKey], name: String, value: String) -> Option[String] {
+  for key in keys {
+    match open_with(key, name: name, value: value) {
+      Some(plain) => return Some(own plain)
+      None => {}
+    }
+  }
+  None
+}
+
+public fn Request.signed_cookie(self, keys: List[CookieKey], name: String) -> Option[String] {
+  let value = self.cookie(name)?
+  verify_cookie(keys, name: name, value: value)
+}
+
+public fn Request.sealed_cookie(self, keys: List[CookieKey], name: String) -> Option[String] {
+  let value = self.cookie(name)?
+  open_cookie(keys, name: name, value: value)
+}
+
+public type SessionOptions(name: String, max_age_seconds: Int64)
+
+public fn SessionOptions.default() -> SessionOptions
+{
+  SessionOptions(name: "session", max_age_seconds: 1209600)
+}
+
+public opaque type Session(values: Form, is_changed: Bool, issued: Instant, options: SessionOptions)
+
+public fn Session.new(options: SessionOptions) -> Session
+  uses Clock
+{
+  Session(values: Form.new(), is_changed: false, issued: Clock.now(), options: copy options)
+}
+
+public fn Session.load(request: Request, keys: List[CookieKey], options: SessionOptions) -> Session
+  uses Clock
+{
+  let now = Clock.now()
+  let opened = match request.sealed_cookie(keys, name: options.name) {
+    Some(text) => own text
+    None => return Session.new(options)
+  }
+  let newline = match opened.find("\n") {
+    Some(at) => at
+    None => return Session.new(options)
+  }
+  let issued_seconds = match Int64.parse(opened.part(0, to: newline)) {
+    Ok(seconds) => seconds
+    Err(_) => return Session.new(options)
+  }
+  if now.unix_seconds() < issued_seconds || integers.saturating_subtract(now.unix_seconds(), issued_seconds) > options.max_age_seconds {
+    return Session.new(options)
+  }
+  let issued = match Instant.from_unix_seconds(issued_seconds) {
+    Some(issued) => issued
+    None => return Session.new(options)
+  }
+  match Form.parse(opened.part(newline + 1, to: opened.length())) {
+    Ok(values) => Session(values: own values, is_changed: false, issued: issued, options: copy options)
+    Err(_) => Session.new(options)
+  }
+}
+
+public fn Session.get(self, name: String) -> Option[view String]
+  views self
+{
+  self.values.get(name)
+}
+
+public fn Session.set(mut self, name: String, value: String) {
+  var kept = Form.new()
+  for field in self.values.entries() {
+    if field.name != name {
+      mut kept.add(field.name, value: field.value)
+    }
+  }
+  mut kept.add(name, value: value)
+  self.values = own kept
+  self.is_changed = true
+}
+
+public fn Session.remove(mut self, name: String) {
+  var kept = Form.new()
+  for field in self.values.entries() {
+    if field.name != name {
+      mut kept.add(field.name, value: field.value)
+    }
+  }
+  self.values = own kept
+  self.is_changed = true
+}
+
+public fn Session.clear(mut self) {
+  self.values = Form.new()
+  self.is_changed = true
+}
+
+public fn Session.is_changed(self) -> Bool {
+  self.is_changed
+}
+
+public fn Session.cookie(self, key: CookieKey) -> Cookie
+  uses Random
+{
+  var payload = "${self.issued.unix_seconds()}\n"
+  mut payload.push(self.values.encode())
+  key.seal(Cookie.new(self.options.name, value: payload) with (max_age_seconds: Some(self.options.max_age_seconds)))
+}
+
+public opaque type Form(fields: List[url.Parameter])
+
+public fn Form.new() -> Form {
+  Form(fields: [])
+}
+
+public fn Form.parse(text: String) -> Result[Form, Error] {
+  match url.decode_query(text) {
+    Ok(fields) => Ok(Form(fields: own fields))
+    Err(_) => Err(malformed("a form whose percent-encoding is not valid"))
+  }
+}
+
+public fn Form.get(self, name: String) -> Option[view String]
+  views self
+{
+  for field in self.fields {
+    if field.name == name {
+      return Some(field.value)
+    }
+  }
+  None
+}
+
+public fn Form.all(self, name: String) -> List[view String]
+  views self
+{
+  var values: List[view String] = []
+  for field in self.fields {
+    if field.name == name {
+      mut values.push(field.value)
+    }
+  }
+  values
+}
+
+public fn Form.entries(self) -> view List[url.Parameter] {
+  self.fields
+}
+
+public fn Form.add(mut self, name: String, value: String) {
+  mut self.fields.push(url.Parameter(name: copy name, value: copy value))
+}
+
+public fn Form.encode(self) -> String {
+  url.encode_query(self.fields)
+}
+
+fn media_type(headers: Headers) -> String {
+  match headers.get("Content-Type") {
+    Some(value) => {
+      let essence = match value.find(";") {
+        Some(at) => value.part(0, to: at)
+        None => value
+      }
+      essence.trim().to_ascii_lowercase()
+    }
+    None => ""
+  }
+}
+
+public fn Request.form(own self) -> Result[Form, Error]
+  uses Handles, Tasks, RunForever
+{
+  if media_type(self.headers) != "application/x-www-form-urlencoded" {
+    return Err(Error.Unsupported(message: "a body that is not application/x-www-form-urlencoded"))
+  }
+  let text = own self.text()?
+  Form.parse(text)
+}
+
+fn parameter_of(value: String, name: String) -> Option[view String]
+  views value
+{
+  for piece in value.split(";") {
+    let part = piece.trim()
+    match part.find("=") {
+      Some(at) => {
+        if part.part(0, to: at).trim().to_ascii_lowercase() == name.to_ascii_lowercase() {
+          let raw = part.part(at + 1, to: part.length()).trim()
+          if raw.length() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+            return Some(raw.part(1, to: raw.length() - 1))
+          }
+          return Some(raw)
+        }
+      }
+      None => {}
+    }
+  }
+  None
+}
+
+public type Part(name: String, filename: Option[String], content_type: Option[String], headers: Headers)
+
+type Section = Preamble | Between | Body | Finished
+
+public opaque type Multipart(
+  body: Body,
+  delimiter: List[UInt8],
+  buffer: streams.ByteQueue,
+  section: Section,
+)
+
+let part_header_limit: UInt64 = 16384
+
+public fn Request.multipart(own self) -> Result[Multipart, Error] {
+  if media_type(self.headers) != "multipart/form-data" {
+    return Err(Error.Unsupported(message: "a body that is not multipart/form-data"))
+  }
+  let boundary = match parameter_of(self.headers.get("Content-Type").unwrap_or(""), name: "boundary") {
+    Some(boundary) => boundary
+    None => return Err(malformed("a multipart body with no boundary"))
+  }
+  if boundary.is_empty() || boundary.length() > 70 {
+    return Err(malformed("a multipart boundary that is empty or longer than 70 characters"))
+  }
+  var delimiter: List[UInt8] = [13, 10, 45, 45]
+  mut delimiter.append_items(boundary.bytes())
+  Ok(Multipart(body: own self.body, delimiter: own delimiter, buffer: [13, 10], section: Section.Preamble))
+}
+
+fn index_of(haystack: List[UInt8], needle: List[UInt8]) -> Option[UInt64]
+  ensures !(result is Some(at) && (at > haystack.length() || haystack.length() - at < needle.length()))
+{
+  if needle.is_empty() || haystack.length() < needle.length() {
+    return None
+  }
+  let last = haystack.length() - needle.length()
+  var at: UInt64 = 0
+  while at <= last {
+    var is_match = true
+    for offset in 0..needle.length() {
+      if haystack[at + offset] != needle[offset] {
+        is_match = false
+        break
+      }
+    }
+    if is_match {
+      return Some(at)
+    }
+    at += 1
+  }
+  None
+}
+
+fn fill_buffer(multipart: mut Multipart) -> Result[UInt64, Error]
+  uses Handles, Tasks, RunForever
+  ensures !(result is Ok(count) && multipart.buffer.length() != old(multipart.buffer.length()) + count)
+{
+  mut multipart.body.read_into(mut multipart.buffer)
+}
+
+fn content_piece(multipart: mut Multipart, limit: UInt64) -> Result[Option[List[UInt8]], Error]
+  uses Handles, Tasks, RunForever
+{
+  while true {
+    match index_of(multipart.buffer.bytes(), needle: multipart.delimiter) {
+      Some(at) => {
+        if at > 0 {
+          return Ok(Some(mut multipart.buffer.take(if at < limit { at } else { limit })))
+        }
+        while multipart.buffer.length() < multipart.delimiter.length() + 2 {
+          if fill_buffer(mut multipart)? == 0 {
+            return Err(Error.Closed)
+          }
+        }
+        mut multipart.buffer.skip(multipart.delimiter.length())
+        let suffix = multipart.buffer.bytes()
+        let is_last = suffix[0] == 45 && suffix[1] == 45
+        let is_line_end = suffix[0] == 13 && suffix[1] == 10
+        mut multipart.buffer.skip(2)
+        if is_last {
+          multipart.section = Section.Finished
+          mut multipart.buffer.clear()
+        } else if is_line_end {
+          multipart.section = Section.Between
+        } else {
+          return Err(malformed("a multipart boundary followed by neither a line break nor --"))
+        }
+        return Ok(None)
+      }
+      None => {
+        let reserve = integers.saturating_subtract(multipart.delimiter.length(), 1)
+        if multipart.buffer.length() > reserve {
+          let safe = multipart.buffer.length() - reserve
+          return Ok(Some(mut multipart.buffer.take(if safe < limit { safe } else { limit })))
+        }
+        if fill_buffer(mut multipart)? == 0 {
+          return Err(Error.Closed)
+        }
+      }
+    }
+  }
+}
+
+fn read_part_headers(multipart: mut Multipart) -> Result[Headers, Error]
+  uses Handles, Tasks, RunForever
+{
+  let ending: List[UInt8] = [13, 10, 13, 10]
+  var searched: UInt64 = 0
+  while true
+    invariant searched <= multipart.buffer.length()
+  {
+    let unread = multipart.buffer.bytes()
+    if unread.length() >= 2 && unread[0] == 13 && unread[1] == 10 {
+      mut multipart.buffer.skip(2)
+      return Ok(Headers.new())
+    }
+    match index_of(unread[searched..], needle: ending) {
+      Some(offset) => {
+        let block = mut multipart.buffer.take(searched + offset)
+        mut multipart.buffer.skip(4)
+        let text = match String.from_utf8(own block) {
+          Ok(text) => own text
+          Err(_) => return Err(malformed("part headers that are not UTF-8"))
+        }
+        var headers = Headers.new()
+        for line in text.split("\r\n") {
+          match line.find(":") {
+            Some(colon) => mut headers.add(line.part(0, to: colon).trim(), value: line.part(colon + 1, to: line.length()).trim())
+            None => return Err(malformed("a part header line without a colon"))
+          }
+        }
+        return Ok(own headers)
+      }
+      None => {
+        searched = if unread.length() > 3 { unread.length() - 3 } else { 0 }
+        if multipart.buffer.length() > part_header_limit {
+          return Err(Error.HeadTooLarge)
+        }
+        if fill_buffer(mut multipart)? == 0 {
+          return Err(Error.Closed)
+        }
+      }
+    }
+  }
+}
+
+public fn Multipart.next_part(mut self) -> Result[Option[Part], Error]
+  uses Handles, Tasks, RunForever
+{
+  while self.section == Section.Preamble || self.section == Section.Body {
+    let _ = content_piece(mut self, limit: 65536)?
+  }
+  if self.section == Section.Finished {
+    return Ok(None)
+  }
+  let headers = read_part_headers(mut self)?
+  let disposition = headers.get("Content-Disposition").unwrap_or("")
+  let name = match parameter_of(disposition, name: "name") {
+    Some(name) => copy name
+    None => return Err(malformed("a form-data part with no name"))
+  }
+  let filename = copy parameter_of(disposition, name: "filename")
+  let content_type = match headers.get("Content-Type") {
+    Some(value) => Some(copy value)
+    None => None
+  }
+  self.section = Section.Body
+  Ok(Some(Part(name: own name, filename: own filename, content_type: own content_type, headers: own headers)))
+}
+
+public fn Multipart.read(mut self, buffer: mut List[UInt8], limit: UInt64) -> Result[UInt64, Error]
+  uses Handles, Tasks, RunForever
+{
+  if self.section != Section.Body || limit == 0 {
+    return Ok(0)
+  }
+  match content_piece(mut self, limit: limit)? {
+    Some(piece) => {
+      let count = piece.length()
+      mut buffer.append(own piece)
+      Ok(count)
+    }
+    None => Ok(0)
+  }
+}
+
+public fn Multipart.read_all(mut self) -> Result[List[UInt8], Error]
+  uses Handles, Tasks, RunForever
+{
+  var bytes: List[UInt8] = []
+  while self.section == Section.Body {
+    match content_piece(mut self, limit: 65536)? {
+      Some(piece) => mut bytes.append(own piece)
+      None => {}
+    }
+  }
+  Ok(own bytes)
+}
+
+public fn Multipart.copy_to(mut self, sink: mut streams.Writer) -> Result[UInt64, Error]
+  uses Handles, Tasks, RunForever
+{
+  var copied: UInt64 = 0
+  while self.section == Section.Body {
+    match content_piece(mut self, limit: 65536)? {
+      Some(piece) => {
+        system(mut sink.write_all(piece))?
+        copied = integers.saturating_add(copied, piece.length())
+      }
+      None => {}
+    }
+  }
+  Ok(copied)
+}
+
+public type FilePart(name: String, filename: String, content_type: String, bytes: List[UInt8])
+
+public type Encoded(content_type: String, body: List[UInt8])
+
+fn quoted(text: String) -> String {
+  let without_quotes = text.replace("\"", replacement: "%22")
+  let without_returns = without_quotes.replace("\r", replacement: "%0D")
+  without_returns.replace("\n", replacement: "%0A")
+}
+
+public fn encode_multipart(fields: Form, files: List[FilePart]) -> Encoded
+  uses Random
+{
+  let boundary = "strat-${integers.format(Random.next(), radix: 16, minimum_digits: 16, uppercase: false)}${integers.format(Random.next(), radix: 16, minimum_digits: 16, uppercase: false)}"
+  var body: List[UInt8] = []
+  for field in fields.entries() {
+    push_text(mut body, text: "--${boundary}\r\nContent-Disposition: form-data; name=\"${quoted(field.name)}\"\r\n\r\n")
+    push_text(mut body, text: field.value)
+    push_text(mut body, text: "\r\n")
+  }
+  for file in files {
+    push_text(mut body, text: "--${boundary}\r\nContent-Disposition: form-data; name=\"${quoted(file.name)}\"; filename=\"${quoted(file.filename)}\"\r\nContent-Type: ${file.content_type}\r\n\r\n")
+    mut body.append_items(file.bytes)
+    push_text(mut body, text: "\r\n")
+  }
+  push_text(mut body, text: "--${boundary}--\r\n")
+  Encoded(content_type: "multipart/form-data; boundary=${boundary}", body: own body)
+}
+
+fn trimmed(text: String) -> view String {
+  text.trim()
+}
+
+type Attribute(key: view String, argument: view String)
+
+fn split_attribute(text: String) -> Attribute {
+  match text.find("=") {
+    Some(index) => {
+      let halves = text.split_at(index)
+      Attribute(key: trimmed(halves.first), argument: trimmed(halves.second.strip_prefix("=").unwrap_or(halves.second)))
+    }
+    None => Attribute(key: trimmed(text), argument: "")
+  }
+}
+
+public fn Cookie.parse(set_cookie: String) -> Result[Cookie, Error] {
+  var parts: List[view String] = []
+  for part in set_cookie.split(";") {
+    mut parts.push(part)
+  }
+  if parts.is_empty() {
+    return Err(malformed("an empty Set-Cookie"))
+  }
+  if !parts[0].contains("=") {
+    return Err(malformed("a Set-Cookie without a name and value"))
+  }
+  let pair = split_attribute(parts[0])
+  let name = pair.key
+  let value = pair.argument
+  if name.is_empty() {
+    return Err(malformed("a Set-Cookie with an empty name"))
+  }
+  var cookie = Cookie(
+    name: copy name,
+    value: copy value,
+    path: None,
+    domain: None,
+    max_age_seconds: None,
+    expires: None,
+    is_secure: false,
+    is_http_only: false,
+    same_site: SameSite.Lax,
+  )
+  for index in 1..parts.length() {
+    let attribute = split_attribute(parts[index])
+    let key = attribute.key
+    let argument = attribute.argument
+    if key.equal_ignoring_ascii_case("Expires") {
+      cookie.expires = parse_date(argument)
+    } else if key.equal_ignoring_ascii_case("Max-Age") {
+      match Int64.parse(argument) {
+        Ok(seconds) => cookie.max_age_seconds = Some(seconds)
+        Err(_) => {}
+      }
+    } else if key.equal_ignoring_ascii_case("Domain") {
+      let domain = argument.strip_prefix(".").unwrap_or(argument)
+      if !domain.is_empty() {
+        cookie.domain = Some(domain.to_ascii_lowercase())
+      }
+    } else if key.equal_ignoring_ascii_case("Path") {
+      if argument.starts_with("/") {
+        cookie.path = Some(copy argument)
+      }
+    } else if key.equal_ignoring_ascii_case("Secure") {
+      cookie.is_secure = true
+    } else if key.equal_ignoring_ascii_case("HttpOnly") {
+      cookie.is_http_only = true
+    } else if key.equal_ignoring_ascii_case("SameSite") {
+      if argument.equal_ignoring_ascii_case("Strict") {
+        cookie.same_site = SameSite.Strict
+      } else if argument.equal_ignoring_ascii_case("None") {
+        cookie.same_site = SameSite.Cross
+      }
+    }
+  }
+  Ok(own cookie)
+}
+
+type Stored(
+  name: String,
+  value: String,
+  domain: String,
+  is_host_only: Bool,
+  path: String,
+  is_secure: Bool,
+  expires_at: Option[Int64],
+  sequence: UInt64,
+)
+
+internal type CookieJar(cookies: List[Stored], sequence: UInt64)
+
+let jar_limit: UInt64 = 3000
+
+internal fn CookieJar.new() -> CookieJar {
+  CookieJar(cookies: [], sequence: 0)
+}
+
+fn is_address(host: String) -> Bool {
+  if host.contains(":") || host.starts_with("[") {
+    return true
+  }
+  for byte in host.bytes() {
+    if byte != 46 && (byte < 48 || byte > 57) {
+      return false
+    }
+  }
+  true
+}
+
+fn domain_matches(host: String, domain: String) -> Bool {
+  if host == domain {
+    return true
+  }
+  !is_address(host) && host.length() > domain.length() && host.ends_with(domain)
+    && host.bytes()[host.length() - domain.length() - 1] == 46
+}
+
+fn default_path(path: String) -> String {
+  if !path.starts_with("/") {
+    return "/"
+  }
+  match path.find_last("/") {
+    Some(index) => if index == 0 { "/" } else { copy path.split_at(index).first }
+    None => "/"
+  }
+}
+
+fn path_matches(request_path: String, cookie_path: String) -> Bool {
+  if request_path == cookie_path {
+    return true
+  }
+  request_path.length() > cookie_path.length() && request_path.starts_with(cookie_path)
+    && (cookie_path.ends_with("/") || request_path.bytes()[cookie_path.length()] == 47)
+}
+
+fn host_of(address: url.Url) -> String {
+  match address.host() {
+    Some(host) => {
+      var text = ""
+      host.display(mut text)
+      text.to_ascii_lowercase()
+    }
+    None => ""
+  }
+}
+
+fn request_path(address: url.Url) -> view String {
+  let path = address.path()
+  if path.is_empty() { "/" } else { path }
+}
+
+internal fn CookieJar.store(mut self, address: url.Url, set_cookie: String, now: Int64) {
+  let cookie = match Cookie.parse(set_cookie) {
+    Ok(cookie) => own cookie
+    Err(_) => return
+  }
+  let host = host_of(address)
+  let is_https = address.scheme() == "https"
+  if cookie.is_secure && !is_https {
+    return
+  }
+  let is_host_only = cookie.domain == None
+  let domain = match cookie.domain {
+    Some(domain) => {
+      if !domain.contains(".") && domain != host {
+        return
+      }
+      if !domain_matches(host, domain: domain) {
+        return
+      }
+      copy domain
+    }
+    None => copy host
+  }
+  let path = match cookie.path {
+    Some(path) => copy path
+    None => default_path(request_path(address))
+  }
+  let expires_at = match cookie.max_age_seconds {
+    Some(seconds) => Some(if seconds <= 0 { integers.saturating_subtract(now, 1) } else { integers.saturating_add(now, seconds) })
+    None => match cookie.expires {
+      Some(instant) => Some(instant.unix_seconds())
+      None => None
+    }
+  }
+  var index: UInt64 = 0
+  while index < self.cookies.length() {
+    let stored = self.cookies[index]
+    if stored.name == cookie.name && stored.domain == domain && stored.path == path {
+      let _ = mut self.cookies.remove_at(index)
+    } else {
+      index += 1
+    }
+  }
+  if expires_at is Some(moment) && moment <= now {
+    return
+  }
+  if self.cookies.length() >= jar_limit {
+    let _ = mut self.cookies.remove_at(0)
+  }
+  self.sequence = integers.saturating_add(self.sequence, 1)
+  mut self.cookies.push(Stored(
+    name: copy cookie.name,
+    value: copy cookie.value,
+    domain: own domain,
+    is_host_only: is_host_only,
+    path: own path,
+    is_secure: cookie.is_secure,
+    expires_at: expires_at,
+    sequence: self.sequence,
+  ))
+}
+
+internal fn CookieJar.header_for(mut self, address: url.Url, now: Int64) -> Option[String] {
+  var index: UInt64 = 0
+  while index < self.cookies.length() {
+    if self.cookies[index].expires_at is Some(moment) && moment <= now {
+      let _ = mut self.cookies.remove_at(index)
+    } else {
+      index += 1
+    }
+  }
+  let host = host_of(address)
+  let path = request_path(address)
+  let is_https = address.scheme() == "https"
+  var matching: List[Stored] = []
+  for stored in self.cookies {
+    let is_domain_match = if stored.is_host_only { stored.domain == host } else { domain_matches(host, domain: stored.domain) }
+    if is_domain_match && path_matches(path, cookie_path: stored.path) && (is_https || !stored.is_secure) {
+      mut matching.push(copy stored)
+    }
+  }
+  if matching.is_empty() {
+    return None
+  }
+  mut matching.sort_by(fn(first, second) {
+    if first.path.length() != second.path.length() {
+      ordering.compare(second.path.length(), first.path.length())
+    } else {
+      ordering.compare(first.sequence, second.sequence)
+    }
+  })
+  var header = ""
+  for stored in matching {
+    if !header.is_empty() {
+      mut header.push("; ")
+    }
+    mut header.push(stored.name)
+    mut header.push("=")
+    mut header.push(stored.value)
+  }
+  Some(own header)
+}
+
+public type CorsPolicy(
+  origins: List[String],
+  methods: List[Method],
+  headers: List[String],
+  exposed: List[String],
+  allow_credentials: Bool,
+  max_age_seconds: Int64,
+)
+
+public fn CorsPolicy.default() -> CorsPolicy
+{
+  CorsPolicy(
+    origins: ["*"],
+    methods: [Method.Get, Method.Head, Method.Post, Method.Put, Method.Patch, Method.Delete],
+    headers: ["content-type", "authorization"],
+    exposed: [],
+    allow_credentials: false,
+    max_age_seconds: 600,
+  )
+}
+
+fn allowed_origin(policy: CorsPolicy, origin: String) -> Option[String] {
+  for allowed in policy.origins {
+    if allowed == "*" && !policy.allow_credentials {
+      return Some("*")
+    }
+    if allowed == origin {
+      return Some(copy origin)
+    }
+  }
+  None
+}
+
+fn joined(parts: List[String]) -> String {
+  var text = ""
+  for part in parts {
+    if !text.is_empty() {
+      mut text.push(", ")
+    }
+    mut text.push(part)
+  }
+  text
+}
+
+public fn cors(
+  request: own Request,
+  responder: mut Responder,
+  policy: CorsPolicy,
+  next: (fn(own Request, mut Responder) uses generic Granted),
+)
+  uses Tasks, generic Granted, RunForever
+{
+  let origin = match request.header("Origin") {
+    Some(origin) => copy origin
+    None => {
+      next(own request, mut responder)
+      return
+    }
+  }
+  mut responder.add_header("Vary", value: "Origin")
+  let allowed = allowed_origin(policy, origin: origin)
+  let is_preflight = request.method == Method.Options && request.header("Access-Control-Request-Method") is Some(_)
+  match allowed {
+    Some(value) => {
+      mut responder.set_header("Access-Control-Allow-Origin", value: value)
+      if policy.allow_credentials {
+        mut responder.set_header("Access-Control-Allow-Credentials", value: "true")
+      }
+      if is_preflight {
+        var methods: List[String] = []
+        for method in policy.methods {
+          var text = ""
+          method.display(mut text)
+          mut methods.push(own text)
+        }
+        mut responder.set_header("Access-Control-Allow-Methods", value: joined(methods))
+        mut responder.set_header("Access-Control-Allow-Headers", value: joined(policy.headers))
+        mut responder.set_header("Access-Control-Max-Age", value: "${policy.max_age_seconds}")
+        let _ = mut responder.send(Response.empty(Status.no_content))
+        return
+      }
+      if !policy.exposed.is_empty() {
+        mut responder.set_header("Access-Control-Expose-Headers", value: joined(policy.exposed))
+      }
+    }
+    None => {
+      if is_preflight {
+        let _ = mut responder.send(Response.empty(Status.no_content))
+        return
+      }
+    }
+  }
+  next(own request, mut responder)
+}
+
+public type SecurityPolicy(
+  content_security_policy: Option[String],
+  frame_options: Option[String],
+  referrer_policy: Option[String],
+  transport_security_seconds: Option[Int64],
+  opener_policy: Option[String],
+)
+
+public fn SecurityPolicy.default() -> SecurityPolicy
+{
+  SecurityPolicy(
+    content_security_policy: Some("default-src 'self'"),
+    frame_options: Some("DENY"),
+    referrer_policy: Some("strict-origin-when-cross-origin"),
+    transport_security_seconds: Some(31536000),
+    opener_policy: Some("same-origin"),
+  )
+}
+
+public fn secure_headers(
+  request: own Request,
+  responder: mut Responder,
+  policy: SecurityPolicy,
+  next: (fn(own Request, mut Responder) uses generic Granted),
+)
+  uses generic Granted
+{
+  mut responder.set_header("X-Content-Type-Options", value: "nosniff")
+  match policy.content_security_policy {
+    Some(value) => mut responder.set_header("Content-Security-Policy", value: value)
+    None => {}
+  }
+  match policy.frame_options {
+    Some(value) => mut responder.set_header("X-Frame-Options", value: value)
+    None => {}
+  }
+  match policy.referrer_policy {
+    Some(value) => mut responder.set_header("Referrer-Policy", value: value)
+    None => {}
+  }
+  match policy.transport_security_seconds {
+    Some(seconds) => mut responder.set_header("Strict-Transport-Security", value: "max-age=${seconds}; includeSubDomains")
+    None => {}
+  }
+  match policy.opener_policy {
+    Some(value) => mut responder.set_header("Cross-Origin-Opener-Policy", value: value)
+    None => {}
+  }
+  next(own request, mut responder)
+}
+
+fn is_request_id(text: String) -> Bool {
+  if text.is_empty() || text.length() > 128 {
+    return false
+  }
+  for byte in text.bytes() {
+    let is_allowed = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95 || byte == 46
+    if !is_allowed {
+      return false
+    }
+  }
+  true
+}
+
+public fn request_id(
+  request: own Request,
+  responder: mut Responder,
+  next: (fn(own Request, mut Responder) uses generic Granted),
+)
+  uses Random, generic Granted
+{
+  var incoming = own request
+  let id = match incoming.header("X-Request-ID") {
+    Some(given) => if is_request_id(given) { copy given } else { integers.format(Random.next(), radix: 16, minimum_digits: 16, uppercase: false) }
+    None => integers.format(Random.next(), radix: 16, minimum_digits: 16, uppercase: false)
+  }
+  mut incoming.headers.set("X-Request-ID", value: id)
+  mut responder.set_header("X-Request-ID", value: id)
+  next(own incoming, mut responder)
+}
+
+public fn log_requests(
+  request: own Request,
+  responder: mut Responder,
+  next: (fn(own Request, mut Responder) uses generic Granted),
+)
+  uses Clock, Log, generic Granted
+{
+  let started = Clock.monotonic()
+  var method = ""
+  request.method.display(mut method)
+  let path = copy request.path()
+  let id = match request.header("X-Request-ID") {
+    Some(given) => copy given
+    None => ""
+  }
+  next(own request, mut responder)
+  let elapsed = Clock.monotonic().subtract(started)
+  let code: Int64 = match responder.status() {
+    Some(status) => intrinsic.convert(status.code)
+    None => 200
+  }
+  var fields: List[log.Field] = [
+    log.Field.string("method", value: method),
+    log.Field.string("path", value: path),
+    log.Field.integer("status", value: code),
+    log.Field.integer("bytes", value: intrinsic.convert(responder.bytes_sent() & 9223372036854775807)),
+    log.Field.duration("duration", value: elapsed),
+  ]
+  if !id.is_empty() {
+    mut fields.push(log.Field.string("request_id", value: id))
+  }
+  log.information("request", fields: own fields)
+}
+
+public fn Request.with_body_limit(own self, bytes: UInt64) -> Request {
+  var limited = own self
+  if bytes < limited.body.limit {
+    limited.body.limit = bytes
+  }
+  limited
+}
+
+public type RateLimit(requests: UInt64, per_seconds: Int64, burst: UInt64, keys: UInt64)
+
+public fn RateLimit.new(requests: UInt64, per_seconds: Int64) -> RateLimit {
+  RateLimit(requests: requests, per_seconds: per_seconds, burst: requests, keys: 10000)
+}
+
+type Rates(milli_capacity: Int64, requests: Int64, per_seconds: Int64)
+
+fn saturate_to_int64(count: UInt64) -> Int64
+  ensures count <= Int64.maximum ==> result == count
+  ensures count > Int64.maximum ==> result == Int64.maximum
+{
+  if intrinsic.fits[UInt64, Int64](count) { intrinsic.convert(count) } else { Int64.maximum }
+}
+
+fn rates_of(policy: RateLimit) -> Rates
+  ensures result.requests >= 1
+  ensures result.per_seconds >= 1
+  ensures result.milli_capacity >= 1000
+{
+  let requests: Int64 = if policy.requests < 1 { 1 } else { saturate_to_int64(policy.requests) }
+  let per_seconds: Int64 = if policy.per_seconds < 1 { 1 } else { policy.per_seconds }
+  let burst: Int64 = if policy.burst < 1 { 1 } else { saturate_to_int64(policy.burst) }
+  Rates(milli_capacity: integers.saturating_multiply(burst, 1000), requests: requests, per_seconds: per_seconds)
+}
+
+type Bucket(milli_tokens: Int64, updated_milliseconds: Int64)
+
+public type Decision =
+  | Allowed(remaining: UInt64)
+  | Limited(retry_after_seconds: Int64)
+
+public opaque type RateLimiter(policy: RateLimit, buckets: tasks.Cell[collections.LruCache[String, Bucket]])
+
+public fn RateLimiter.new(policy: RateLimit) -> RateLimiter {
+  let keys: UInt64 = if policy.keys < 1 { 1 } else { policy.keys }
+  RateLimiter(policy: policy, buckets: tasks.Cell.new(collections.LruCache[String, Bucket].new(keys)))
+}
+
+public fn RateLimiter.copy(self) -> RateLimiter {
+  RateLimiter(policy: self.policy, buckets: copy self.buckets)
+}
+
+fn refilled(bucket: Bucket, policy: RateLimit, now: Int64) -> Bucket {
+  let rates = rates_of(policy)
+  let elapsed = if now > bucket.updated_milliseconds { integers.saturating_subtract(now, bucket.updated_milliseconds) } else { 0 }
+  let gained = integers.saturating_multiply(elapsed, rates.requests) / rates.per_seconds
+  let tokens = integers.saturating_add(bucket.milli_tokens, gained)
+  Bucket(milli_tokens: if tokens > rates.milli_capacity { rates.milli_capacity } else { tokens }, updated_milliseconds: now)
+}
+
+fn full(policy: RateLimit, now: Int64) -> Bucket {
+  Bucket(milli_tokens: rates_of(policy).milli_capacity, updated_milliseconds: now)
+}
+
+fn wait_seconds(milli_tokens: Int64, policy: RateLimit) -> Int64 {
+  let rates = rates_of(policy)
+  let missing = if milli_tokens >= 1000 { 0 } else if milli_tokens <= 0 { 1000 } else { 1000 - milli_tokens }
+  let wait_milliseconds = integers.saturating_add(integers.saturating_multiply(missing, rates.per_seconds), rates.requests - 1) / rates.requests
+  integers.saturating_add(wait_milliseconds, 999) / 1000
+}
+
+public fn RateLimiter.take(self, key: String) -> Decision
+  uses Tasks, Clock
+{
+  let now = Clock.monotonic().total_milliseconds()
+  let policy = self.policy
+  let name = copy key
+  self.buckets.update(fn(buckets) {
+    let current = match mut buckets.get(copy name) {
+      Some(bucket) => refilled(bucket, policy: policy, now: now)
+      None => full(policy, now: now)
+    }
+    if current.milli_tokens >= 1000 {
+      let left = current.milli_tokens - 1000
+      let _ = mut buckets.insert(copy name, value: Bucket(milli_tokens: left, updated_milliseconds: now))
+      let whole: UInt64 = intrinsic.convert(left / 1000)
+      Decision.Allowed(remaining: whole)
+    } else {
+      let _ = mut buckets.insert(copy name, value: current)
+      Decision.Limited(retry_after_seconds: wait_seconds(current.milli_tokens, policy: policy))
+    }
+  })
+}
+
+public fn peer_key(request: Request) -> String {
+  match request.client {
+    Some(client) => {
+      var text = ""
+      client.display(mut text)
+      own text
+    }
+    None => match request.peer {
+      Some(peer) => {
+        var text = ""
+        peer.address.display(mut text)
+        own text
+      }
+      None => ""
+    }
+  }
+}
+
+public fn rate_limit(
+  request: own Request,
+  responder: mut Responder,
+  limiter: RateLimiter,
+  key: fn(Request) -> String,
+  next: (fn(own Request, mut Responder) uses generic Granted),
+)
+  uses Tasks, Clock, generic Granted, RunForever
+{
+  match limiter.take(key(request)) {
+    Allowed(_) => next(own request, mut responder)
+    Limited(retry_after_seconds) => {
+      var response = Response.text(Status.too_many_requests.reason(), status: Status.too_many_requests)
+      mut response.headers.set("Retry-After", value: "${retry_after_seconds}")
+      let _ = mut responder.send(own response)
+    }
+  }
+}
+
+fn is_safe_method(method: Method) -> Bool {
+  method == Method.Get || method == Method.Head || method == Method.Options
+}
+
+fn is_trusted_origin(trusted_origins: List[String], origin: String) -> Bool {
+  for trusted in trusted_origins {
+    if trusted.equal_ignoring_ascii_case(origin) {
+      return true
+    }
+  }
+  false
+}
+
+fn host_of_origin(origin: String) -> Option[view String] {
+  let rest = match origin.find("://") {
+    Some(at) => origin.split_at(at).second.strip_prefix("://").unwrap_or("")
+    None => return None
+  }
+  if rest.is_empty() || rest.contains("/") { None } else { Some(rest) }
+}
+
+fn is_cross_origin(request: Request, trusted_origins: List[String]) -> Bool {
+  if is_safe_method(request.method) {
+    return false
+  }
+  match request.header("Sec-Fetch-Site") {
+    Some(site) => {
+      if site.equal_ignoring_ascii_case("same-origin") || site.equal_ignoring_ascii_case("none") {
+        return false
+      }
+      return match request.header("Origin") {
+        Some(origin) => !is_trusted_origin(trusted_origins, origin: origin)
+        None => true
+      }
+    }
+    None => {}
+  }
+  let origin = match request.header("Origin") {
+    Some(origin) => origin
+    None => return false
+  }
+  if is_trusted_origin(trusted_origins, origin: origin) {
+    return false
+  }
+  match host_of_origin(origin), request.header("Host") {
+    Some(origin_host), Some(host) => !origin_host.equal_ignoring_ascii_case(host)
+    _, _ => true
+  }
+}
+
+public fn csrf(
+  request: own Request,
+  responder: mut Responder,
+  trusted_origins: List[String],
+  next: (fn(own Request, mut Responder) uses generic Granted),
+)
+  uses Tasks, generic Granted, RunForever
+{
+  if is_cross_origin(request, trusted_origins: trusted_origins) {
+    let _ = mut responder.send(Response.text("cross-origin request refused", status: Status.forbidden))
+    return
+  }
+  next(own request, mut responder)
+}
+
+type Preference(name: String, quality: UInt16)
+
+fn quality_value(text: String) -> Option[UInt16] {
+  let bytes = text.bytes()
+  if bytes.is_empty() || bytes.length() > 5 || (bytes[0] != 48 && bytes[0] != 49) {
+    return None
+  }
+  var value: UInt16 = if bytes[0] == 49 { 1000 } else { 0 }
+  if bytes.length() == 1 {
+    return Some(value)
+  }
+  if bytes[1] != 46 {
+    return None
+  }
+  var scale: UInt16 = 100
+  for index in 2..bytes.length()
+    invariant value + 10 * scale <= 2000
+  {
+    let digit = bytes[index]
+    if digit < 48 || digit > 57 || scale == 0 {
+      return None
+    }
+    let amount: UInt16 = intrinsic.convert(digit - 48)
+    value = value + amount * scale
+    scale = scale / 10
+  }
+  if value > 1000 { None } else { Some(value) }
+}
+
+fn preferences(header: String) -> List[Preference] {
+  var listed: List[Preference] = []
+  for element in header.split(",") {
+    var parameters: List[view String] = []
+    for parameter in element.split(";") {
+      mut parameters.push(parameter.trim())
+    }
+    if parameters.is_empty() || parameters[0].is_empty() {
+      continue
+    }
+    var quality: UInt16 = 1000
+    var is_valid = true
+    for index in 1..parameters.length() {
+      let parameter = parameters[index]
+      if parameter.starts_with("q=") || parameter.starts_with("Q=") {
+        match quality_value(parameter.strip_prefix("q=").unwrap_or(parameter.strip_prefix("Q=").unwrap_or(parameter))) {
+          Some(value) => quality = value
+          None => is_valid = false
+        }
+      }
+    }
+    if is_valid {
+      mut listed.push(Preference(name: parameters[0].to_ascii_lowercase(), quality: quality))
+    }
+  }
+  listed
+}
+
+fn media_specificity(range: String, offered_type: String) -> Option[UInt8] {
+  let offered = match offered_type.find(";") {
+    Some(at) => offered_type.split_at(at).first.trim()
+    None => offered_type
+  }
+  if range == "*/*" {
+    return Some(0)
+  }
+  if range.ends_with("/*") {
+    let prefix = range.strip_suffix("*").unwrap_or(range)
+    return if offered.starts_with(prefix) { Some(1) } else { None }
+  }
+  if range == offered { Some(2) } else { None }
+}
+
+fn language_specificity(range: String, offered: String) -> Option[UInt8] {
+  if range == "*" {
+    return Some(0)
+  }
+  if range == offered {
+    return Some(255)
+  }
+  if offered.starts_with(range) && offered.length() > range.length() && offered.bytes()[range.length()] == 45 {
+    let length = range.length()
+    return Some(if length >= 254 { 254 } else { intrinsic.convert(length) })
+  }
+  None
+}
+
+fn coding_specificity(range: String, offered: String) -> Option[UInt8] {
+  if range == "*" {
+    Some(0)
+  } else if range == offered {
+    Some(1)
+  } else {
+    None
+  }
+}
+
+fn quality_for(listed: List[Preference], offered: String, specificity: fn(String, String) -> Option[UInt8]) -> Option[UInt16] {
+  var best: Option[UInt8] = None
+  var quality: Option[UInt16] = None
+  for preference in listed {
+    match specificity(preference.name, offered) {
+      Some(level) => {
+        let is_better = match best {
+          Some(current) => level > current
+          None => true
+        }
+        if is_better {
+          best = Some(level)
+          quality = Some(preference.quality)
+        }
+      }
+      None => {}
+    }
+  }
+  quality
+}
+
+fn chosen(header: Option[String], offered: List[String], specificity: fn(String, String) -> Option[UInt8], unlisted: UInt16) -> Option[String] {
+  let listed = match header {
+    Some(value) => preferences(value)
+    None => return if offered.is_empty() { None } else { Some(copy offered[0]) }
+  }
+  var winner: Option[String] = None
+  var winning: UInt16 = 0
+  for option in offered {
+    let name = option.to_ascii_lowercase()
+    let quality = quality_for(listed, offered: name, specificity: specificity).unwrap_or(unlisted)
+    if quality > winning {
+      winning = quality
+      winner = Some(copy option)
+    }
+  }
+  winner
+}
+
+fn identity_quality(listed: List[Preference]) -> UInt16 {
+  quality_for(listed, offered: "identity", specificity: coding_specificity).unwrap_or(1)
+}
+
+public fn Request.preferred_type(self, offered: List[String]) -> Option[String] {
+  chosen(self.headers.get("Accept"), offered: offered, specificity: media_specificity, unlisted: 0)
+}
+
+public fn Request.preferred_language(self, offered: List[String]) -> Option[String] {
+  chosen(self.headers.get("Accept-Language"), offered: offered, specificity: language_specificity, unlisted: 0)
+}
+
+public fn Request.preferred_encoding(self, offered: List[String]) -> Option[String] {
+  let header = self.headers.get("Accept-Encoding")
+  match header {
+    Some(value) => {
+      let listed = preferences(value)
+      var winner: Option[String] = None
+      var winning: UInt16 = 0
+      for option in offered {
+        let name = option.to_ascii_lowercase()
+        let quality = if name == "identity" {
+          identity_quality(listed)
+        } else {
+          quality_for(listed, offered: name, specificity: coding_specificity).unwrap_or(0)
+        }
+        if quality > winning {
+          winning = quality
+          winner = Some(copy option)
+        }
+      }
+      winner
+    }
+    None => {
+      for option in offered {
+        if option.to_ascii_lowercase() == "identity" {
+          return Some(copy option)
+        }
+      }
+      if offered.is_empty() { None } else { Some(copy offered[0]) }
+    }
+  }
+}
+
+public type StaticOptions(index: String, max_age_seconds: Int64, compress: Bool)
+
+public fn StaticOptions.default() -> StaticOptions
+{
+  StaticOptions(index: "index.html", max_age_seconds: 0, compress: true)
+}
+
+let extensions: Array[String, 34] = ["html", "htm", "css", "js", "mjs", "json", "map", "txt", "md", "csv", "xml", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "wasm", "pdf", "zip", "gz", "mp4", "webm", "mp3", "ogg", "wav", "woff", "woff2", "ttf", "otf", "yaml", "toml"]
+
+let media_types: Array[String, 34] = [
+  "text/html; charset=utf-8",
+  "text/html; charset=utf-8",
+  "text/css; charset=utf-8",
+  "text/javascript; charset=utf-8",
+  "text/javascript; charset=utf-8",
+  "application/json",
+  "application/json",
+  "text/plain; charset=utf-8",
+  "text/markdown; charset=utf-8",
+  "text/csv; charset=utf-8",
+  "application/xml",
+  "image/svg+xml",
+  "image/png",
+  "image/jpeg",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/x-icon",
+  "application/wasm",
+  "application/pdf",
+  "application/zip",
+  "application/gzip",
+  "video/mp4",
+  "video/webm",
+  "audio/mpeg",
+  "audio/ogg",
+  "audio/wav",
+  "font/woff",
+  "font/woff2",
+  "font/ttf",
+  "font/otf",
+  "application/yaml",
+  "application/toml",
+]
+
+public fn media_type_of(file: files.Path) -> view String
+  views nothing
+{
+  let extension = match file.extension() {
+    Some(extension) => extension.to_ascii_lowercase()
+    None => return "application/octet-stream"
+  }
+  let count: UInt64 = 34
+  for index in 0..count {
+    if extensions[index] == extension {
+      return media_types[index]
+    }
+  }
+  "application/octet-stream"
+}
+
+let sibling_codings: Array[String, 3] = ["br", "zstd", "gzip"]
+
+fn sibling_of(file: files.Path, coding: String) -> files.Path {
+  let suffix = if coding == "br" { ".br" } else if coding == "zstd" { ".zst" } else { ".gz" }
+  var text = ""
+  file.display(mut text)
+  mut text.push(suffix)
+  files.Path.new(text)
+}
+
+fn is_compressible_type(media_type: String) -> Bool {
+  media_type.starts_with("text/") || media_type.starts_with("application/json") || media_type.starts_with("application/xml")
+    || media_type.starts_with("image/svg+xml") || media_type.starts_with("application/wasm")
+    || media_type.starts_with("application/yaml") || media_type.starts_with("application/toml")
+}
+
+type Span(start: UInt64, end: UInt64, length: UInt64)
+
+type Ranged = Whole | Part(span: Span) | Unsatisfiable
+
+fn range_of(header: Option[String], length: UInt64) -> Ranged {
+  let value = match header {
+    Some(value) => value.trim()
+    None => return Ranged.Whole
+  }
+  if !value.starts_with("bytes=") || value.contains(",") {
+    return Ranged.Whole
+  }
+  let spec = value.part(6, to: value.length()).trim()
+  let dash = match spec.find("-") {
+    Some(at) => at
+    None => return Ranged.Whole
+  }
+  let first = spec.part(0, to: dash).trim()
+  let last = spec.part(dash + 1, to: spec.length()).trim()
+  if first.is_empty() {
+    let suffix = match UInt64.parse(last) {
+      Ok(suffix) => suffix
+      Err(_) => return Ranged.Whole
+    }
+    if suffix == 0 || length == 0 {
+      return Ranged.Unsatisfiable
+    }
+    let size = if suffix > length { length } else { suffix }
+    return Ranged.Part(span: Span(start: length - size, end: length - 1, length: size))
+  }
+  let start = match UInt64.parse(first) {
+    Ok(start) => start
+    Err(_) => return Ranged.Whole
+  }
+  if start >= length {
+    return Ranged.Unsatisfiable
+  }
+  let end = if last.is_empty() {
+    length - 1
+  } else {
+    match UInt64.parse(last) {
+      Ok(end) => if end >= length { length - 1 } else { end }
+      Err(_) => return Ranged.Whole
+    }
+  }
+  if end < start {
+    return Ranged.Whole
+  }
+  Ranged.Part(span: Span(start: start, end: end, length: end - start + 1))
+}
+
+fn not_found() -> Response {
+  Response.text("not found", status: Status.not_found)
+}
+
+fn matches_tag(header: String, tag: String) -> Bool {
+  for part in header.split(",") {
+    let candidate = part.trim()
+    let bare = if candidate.starts_with("W/") { candidate.part(2, to: candidate.length()) } else { candidate }
+    if candidate == "*" || bare == tag {
+      return true
+    }
+  }
+  false
+}
+
+fn is_unchanged(request: Request, tag: String, modified: Instant) -> Bool {
+  match request.headers.get("If-None-Match") {
+    Some(header) => return matches_tag(header, tag: tag)
+    None => {}
+  }
+  match request.headers.get("If-Modified-Since") {
+    Some(header) => match parse_date(header) {
+      Some(since) => modified.unix_seconds() <= since.unix_seconds()
+      None => false
+    }
+    None => false
+  }
+}
+
+public fn serve_file(request: Request, responder: mut Responder, file: files.Path, options: StaticOptions) -> Result[Unit, Error]
+  uses FileRead, Handles, Tasks, RunForever
+{
+  let metadata = match FileRead.metadata(file) {
+    Ok(metadata) => metadata
+    Err(_) => return mut responder.send(not_found())
+  }
+  if !metadata.is_file() {
+    return mut responder.send(not_found())
+  }
+  let length = metadata.length
+  let tag = "\"${integers.format(length, radix: 16, minimum_digits: 1, uppercase: false)}-${integers.format(metadata.modified.unix_seconds(), radix: 16, minimum_digits: 1, uppercase: false)}\""
+  var headers = Headers.new()
+  mut headers.add("ETag", value: tag)
+  mut headers.add("Last-Modified", value: format_date(metadata.modified))
+  mut headers.add("Cache-Control", value: if options.max_age_seconds > 0 { "public, max-age=${options.max_age_seconds}" } else { "no-cache" })
+  if is_unchanged(request, tag: tag, modified: metadata.modified) {
+    return mut responder.send(Response(status: Status.not_modified, headers: own headers, body: []))
+  }
+  let media_type = media_type_of(file)
+  mut headers.add("Content-Type", value: media_type)
+  mut headers.add("Accept-Ranges", value: "bytes")
+  let is_range_allowed = match request.headers.get("If-Range") {
+    Some(condition) => condition.trim() == tag
+    None => true
+  }
+  let ranged = if is_range_allowed { range_of(request.headers.get("Range"), length: length) } else { Ranged.Whole }
+  match ranged {
+    Unsatisfiable => {
+      mut headers.add("Content-Range", value: "bytes */${length}")
+      return mut responder.send(Response(status: Status.range_not_satisfiable, headers: own headers, body: []))
+    }
+    Part(span) => {
+      mut headers.add("Content-Range", value: "bytes ${span.start}-${span.end}/${length}")
+      mut headers.add("Content-Length", value: "${span.length}")
+      var reader = system(FileRead.open(file))?
+      let _ = system(mut reader.seek(streams.Position.FromStart(offset: span.start)))?
+      var limited = streams.Limited.new(
+        streams.Reader.new(fn(buffer, limit) modifies reader { mut reader.read(mut buffer, limit) }),
+        limit: span.length,
+      )
+      var input = streams.Reader.new(fn(buffer, limit) modifies limited { mut limited.read(mut buffer, limit) })
+      return mut responder.stream(mut input, status: Status.partial_content, headers: headers)
+    }
+    Whole => {}
+  }
+  if options.compress && is_compressible_type(media_type) {
+    mut headers.add("Vary", value: "Accept-Encoding")
+    if request.headers.contains("Accept-Encoding") {
+      var precompressed: List[String] = []
+      for coding in sibling_codings {
+        match FileRead.metadata(sibling_of(file, coding: coding)) {
+          Ok(sibling) => {
+            if sibling.is_file() {
+              mut precompressed.push(copy coding)
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      match request.preferred_encoding(precompressed) {
+        Some(coding) => {
+          let sibling = sibling_of(file, coding: coding)
+          let sibling_length = system(FileRead.metadata(sibling))?.length
+          mut headers.add("Content-Encoding", value: coding)
+          mut headers.add("Content-Length", value: "${sibling_length}")
+          var reader = system(FileRead.open(sibling))?
+          var input = streams.Reader.new(fn(buffer, limit) modifies reader { mut reader.read(mut buffer, limit) })
+          return mut responder.stream(mut input, status: Status.ok, headers: headers)
+        }
+        None => {}
+      }
+    }
+    if length <= 1048576 {
+      match coding_on_the_fly(request) {
+        Some(coding) => {
+          let plain = system(FileRead.read(file))?
+          mut headers.add("Content-Encoding", value: coding)
+          return mut responder.send(Response(status: Status.ok, headers: own headers, body: encoded_body(plain, coding: coding)))
+        }
+        None => {}
+      }
+    }
+  }
+  mut headers.add("Content-Length", value: "${length}")
+  var reader = system(FileRead.open(file))?
+  var input = streams.Reader.new(fn(buffer, limit) modifies reader { mut reader.read(mut buffer, limit) })
+  mut responder.stream(mut input, status: Status.ok, headers: headers)
+}
+
+fn requested_path(root: files.Path, path: String, prefix: String) -> Option[files.Path]
+  uses RunForever
+{
+  let relative = path.strip_prefix(prefix)?
+  let decoded = url.decode_component(relative).ok()?
+  if decoded.contains("\u{0}") {
+    return None
+  }
+  var trimmed: view String = decoded
+  while trimmed.starts_with("/") {
+    trimmed = trimmed.part(1, to: trimmed.length())
+  }
+  if trimmed.is_empty() {
+    return Some(copy root)
+  }
+  root.join_confined(files.Path.new(trimmed)).ok()
+}
+
+public fn serve_directory(
+  request: Request,
+  responder: mut Responder,
+  root: files.Path,
+  prefix: String,
+  options: StaticOptions,
+) -> Result[Unit, Error]
+  uses FileRead, Handles, Tasks, RunForever
+{
+  if request.method != Method.Get && request.method != Method.Head {
+    let refused = Response.text("only GET and HEAD are allowed", status: Status.method_not_allowed).with_header("Allow", value: "GET, HEAD")
+    return mut responder.send(own refused)
+  }
+  let path = request.path()
+  let target = match requested_path(root, path: path, prefix: prefix) {
+    Some(target) => own target
+    None => return mut responder.send(not_found())
+  }
+  match FileRead.metadata(target) {
+    Ok(metadata) => {
+      if metadata.is_directory() {
+        if !path.ends_with("/") {
+          var location = copy path
+          mut location.push("/")
+          match request.query() {
+            Some(query) => {
+              mut location.push("?")
+              mut location.push(query)
+            }
+            None => {}
+          }
+          let moved = Response.empty(Status.moved_permanently).with_header("Location", value: location)
+          return mut responder.send(own moved)
+        }
+        return serve_file(request, responder: mut responder, file: target.join(options.index), options: options)
+      }
+      serve_file(request, responder: mut responder, file: target, options: options)
+    }
+    Err(_) => mut responder.send(not_found())
   }
 }
