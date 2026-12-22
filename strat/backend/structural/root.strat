@@ -95,7 +95,7 @@ fn call_copy[Callee](
   requires layouts.holds(value)
 {
   let declared = find(callee).ok_or(StructuralError.MismatchedCall)?
-  let returned = convention.pass_result(layouts, value)
+  let returned = convention.pass_result(layouts, declared.function.signature.convention(), value)
   var arguments: List[emission.Argument] = []
   let parts = match returned {
     InRegisters(parts) => parts
@@ -875,13 +875,28 @@ public type Routine[Callee](declaration: Declaration, algorithm: Algorithm[Calle
 
 let header_size: UInt64 = 24
 
-type OpenBuffer(
-  header: emission.Memory,
-  block: emission.Memory,
-  elements: emission.Memory,
+type OpenBuffer(block: emission.Memory, elements: emission.Memory, length: ssa.ValueId, capacity: ssa.ValueId)
+
+type BufferIndices(address: UInt64, length: UInt64, capacity: UInt64)
+
+fn buffer_register_indices(pointer_width: scalar.PointerWidth) -> BufferIndices {
+  match pointer_width {
+    Bits64 => BufferIndices(address: 0, length: 1, capacity: 2)
+    Bits32 => BufferIndices(address: 2, length: 0, capacity: 1)
+  }
+}
+
+fn return_buffer_values(
+  pointer_width: scalar.PointerWidth,
+  address: ssa.ValueId,
   length: ssa.ValueId,
   capacity: ssa.ValueId,
-)
+) -> List[ssa.ValueId] {
+  match pointer_width {
+    Bits64 => [address, length, capacity]
+    Bits32 => [length, capacity, address]
+  }
+}
 
 fn address_range(pointer_width: scalar.PointerWidth) -> ByteRange {
   let start = layout.header_of(pointer_width).address
@@ -923,16 +938,6 @@ fn HeapPart[Callee].path(self) -> List[signature.PathStep] {
   }
 }
 
-fn HeapPart[Callee].receive(
-  self,
-  writer: mut emission.Writer,
-  parameters: List[ssa.ValueId],
-  arrangement: convention.Arrangement,
-  index: UInt64,
-) -> Result[emission.Memory, StructuralError] {
-  receive_pointee(mut writer, parameters, arrangement, index, self.path())
-}
-
 fn open_buffer(
   writer: mut emission.Writer,
   header: own emission.Memory,
@@ -944,7 +949,61 @@ fn open_buffer(
   let length = load_at(mut writer, meaning.word, header, fields.length)
   let capacity = load_at(mut writer, meaning.word, header, fields.capacity)
   let elements = elements_of(mut writer, block)
-  OpenBuffer(own header, own block, own elements, length, capacity)
+  OpenBuffer(own block, own elements, length, capacity)
+}
+
+fn receive_buffer(
+  writer: mut emission.Writer,
+  parameters: List[ssa.ValueId],
+  arrangement: convention.Arrangement,
+  index: UInt64,
+  pointer_width: scalar.PointerWidth,
+) -> Result[OpenBuffer, StructuralError] {
+  let parameter = find_parameter(arrangement, index)?
+  match parameter.passing {
+    ByAddress => {
+      let header = receive_pointee(
+        mut writer,
+        parameters,
+        arrangement,
+        index,
+        path: [signature.PathStep.Bytes(offset: 0, length: header_size)],
+      )?
+      Ok(open_buffer(mut writer, own header, pointer_width))
+    }
+    InRegisters(_) => {
+      let offsets = buffer_register_indices(pointer_width)
+      let address_index = integers.checked_add(parameter.first, offsets.address).ok_or(StructuralError.MismatchedCall)?
+      let length_index = integers.checked_add(parameter.first, offsets.length).ok_or(StructuralError.MismatchedCall)?
+      let capacity_index =
+        integers.checked_add(parameter.first, offsets.capacity).ok_or(StructuralError.MismatchedCall)?
+      let address = (copy parameters.get(address_index)).ok_or(StructuralError.MismatchedCall)?
+      let length = (copy parameters.get(length_index)).ok_or(StructuralError.MismatchedCall)?
+      let capacity = (copy parameters.get(capacity_index)).ok_or(StructuralError.MismatchedCall)?
+      let block = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(address_index), address)
+      let elements = elements_of(mut writer, block)
+      Ok(OpenBuffer(own block, own elements, length, capacity))
+    }
+    Erased => Err(StructuralError.MismatchedCall)
+  }
+}
+
+type ReceivedPart =
+  | Box(memory: emission.Memory)
+  | Buffer(buffer: OpenBuffer)
+
+fn HeapPart[Callee].receive(
+  self,
+  writer: mut emission.Writer,
+  parameters: List[ssa.ValueId],
+  arrangement: convention.Arrangement,
+  index: UInt64,
+  pointer_width: scalar.PointerWidth,
+) -> Result[ReceivedPart, StructuralError] {
+  match self {
+    Box(..) => Ok(ReceivedPart.Box(receive_pointee(mut writer, parameters, arrangement, index, path: [])?))
+    Buffer(..) => Ok(ReceivedPart.Buffer(receive_buffer(mut writer, parameters, arrangement, index, pointer_width)?))
+  }
 }
 
 fn branch_if_allocated(writer: mut emission.Writer, capacity: ssa.ValueId) -> emission.Arms {
@@ -966,17 +1025,16 @@ fn write_drop_of_part[Callee](
   writer: mut emission.Writer,
   find: fn(Callee) -> Option[view Declaration],
   part: HeapPart[Callee],
-  subject: own emission.Memory,
+  subject: own ReceivedPart,
   consumed: List[emission.PlaceId],
 ) -> Result[Unit, StructuralError] {
-  match part {
-    Box(component, contents) => {
-      drop_component(layouts, mut writer, find, component, contents, subject)?
-      mut writer.free(subject, origin: None)
+  match part, own subject {
+    Box(component, contents), Box(memory) => {
+      drop_component(layouts, mut writer, find, component, contents, memory)?
+      mut writer.free(memory, origin: None)
       return_dropped(mut writer, consumed)
     }
-    Buffer(element, contents) => {
-      let buffer = open_buffer(mut writer, own subject, layouts.pointer_width())
+    Buffer(element, contents), Buffer(buffer) => {
       if !is_bitwise(element) {
         let counted = count_to(mut writer, limit: buffer.length, initial: None)
         let item = mut writer.step(buffer.elements, counted.index, contents.size)
@@ -990,6 +1048,7 @@ fn write_drop_of_part[Callee](
       mut writer.resume(arms.no)
       return_dropped(mut writer, consumed)
     }
+    _, _ => return Err(StructuralError.MismatchedLayout)
   }
   Ok(Unit)
 }
@@ -1023,26 +1082,46 @@ fn write_copy_of_buffer[Callee](
   find: fn(Callee) -> Option[view Declaration],
   element: Component[Callee],
   contents: layout.Layout,
-  subject: own emission.Memory,
-  target: emission.Memory,
+  source: own OpenBuffer,
+  target: Option[emission.Memory],
 ) -> Result[Unit, StructuralError] {
-  let pointer = address_range(layouts.pointer_width())
-  let owner = mut writer.extend(target.place(), [bytes_step(pointer), signature.PathStep.Pointee])
-  let source = open_buffer(mut writer, own subject, layouts.pointer_width())
-  copy_except(mut writer, source.header, target, excluded: [pointer], size: header_size)
+  let pointer_width = layouts.pointer_width()
+  let fields = layout.header_of(pointer_width)
+  let pointer = address_range(pointer_width)
   let arms = branch_if_allocated(mut writer, source.capacity)
   mut writer.resume(arms.no)
-  store_at(mut writer, target, pointer.start, source.block.address())
-  mut writer.return_values([])
+  match target {
+    Some(memory) => {
+      store_at(mut writer, memory, fields.address, source.block.address())
+      store_at(mut writer, memory, fields.length, source.length)
+      store_at(mut writer, memory, fields.capacity, source.capacity)
+      mut writer.return_values([])
+    }
+    None => mut writer.return_values(
+      return_buffer_values(pointer_width, source.block.address(), source.length, source.capacity),
+    )
+  }
   mut writer.resume(arms.yes)
   let stride = word_constant(mut writer, contents.size)
   let bytes = combine_words(mut writer, meaning.IntegerBinary.Multiply, source.capacity, right: stride)
   let block = mut writer.allocate(bytes, contents.alignment, origin: None)
   let fresh = elements_of(mut writer, block)
   copy_elements(layouts, mut writer, find, element, contents, source, fresh)?
-  store_at(mut writer, target, pointer.start, block.address())
-  mut writer.adopt(block.place(), owner)
-  mut writer.return_values([])
+  match target {
+    Some(memory) => {
+      let owner = mut writer.extend(memory.place(), [bytes_step(pointer), signature.PathStep.Pointee])
+      store_at(mut writer, memory, fields.address, block.address())
+      store_at(mut writer, memory, fields.length, source.length)
+      store_at(mut writer, memory, fields.capacity, source.capacity)
+      mut writer.adopt(block.place(), owner)
+      mut writer.return_values([])
+    }
+    None => {
+      let address_index = buffer_register_indices(pointer_width).address
+      mut writer.adopt(block.place(), owner: mut writer.name_root(ssa.RegionRoot.ResultMemory(address_index)))
+      mut writer.return_values(return_buffer_values(pointer_width, block.address(), source.length, source.capacity))
+    }
+  }
   Ok(Unit)
 }
 
@@ -1068,16 +1147,22 @@ fn write_relation_of_part[Callee](
   find: fn(Callee) -> Option[view Declaration],
   relation: Relation,
   part: HeapPart[Callee],
-  left: own emission.Memory,
-  right: own emission.Memory,
+  left: own ReceivedPart,
+  right: own ReceivedPart,
 ) -> Result[Unit, StructuralError] {
   var exits = Exits(arrivals: [])
-  match part {
-    Box(component, contents) =>
-      compare(layouts, mut writer, find, relation, component, contents, mut exits, Pair(own left, own right))?
-    Buffer(element, contents) => {
-      let first = open_buffer(mut writer, own left, layouts.pointer_width())
-      let second = open_buffer(mut writer, own right, layouts.pointer_width())
+  match part, own left, own right {
+    Box(component, contents), Box(left_memory), Box(right_memory) => compare(
+      layouts,
+      mut writer,
+      find,
+      relation,
+      component,
+      contents,
+      mut exits,
+      Pair(left: own left_memory, right: own right_memory),
+    )?
+    Buffer(element, contents), Buffer(first), Buffer(second) => {
       if relation is Equality {
         compare_words(mut writer, relation, mut exits, first.length, second.length)
       }
@@ -1092,6 +1177,7 @@ fn write_relation_of_part[Callee](
         compare_words(mut writer, relation, mut exits, first.length, second.length)
       }
     }
+    _, _, _ => return Err(StructuralError.MismatchedLayout)
   }
   let value = mut exits.join(mut writer, relation)?
   mut writer.return_values([value])
@@ -1104,14 +1190,13 @@ fn write_hash_of_part[Callee](
   find: fn(Callee) -> Option[view Declaration],
   word_writer: Option[Callee],
   part: HeapPart[Callee],
-  subject: own emission.Memory,
+  subject: own ReceivedPart,
   state: ssa.ValueId,
 ) -> Result[Unit, StructuralError] {
-  let hashed = match part {
-    Box(component, contents) =>
-      hash_component(layouts, mut writer, find, word_writer, component, contents, subject, state)?
-    Buffer(element, contents) => {
-      let buffer = open_buffer(mut writer, own subject, layouts.pointer_width())
+  let hashed = match part, own subject {
+    Box(component, contents), Box(memory) =>
+      hash_component(layouts, mut writer, find, word_writer, component, contents, memory, state)?
+    Buffer(element, contents), Buffer(buffer) => {
       let with_length = write_word(mut writer, find, word_writer, state, buffer.length)?
       let counted = count_to(mut writer, limit: buffer.length, initial: Some(with_length))
       let accumulated = counted.carried.ok_or(StructuralError.MismatchedLayout)?
@@ -1120,6 +1205,7 @@ fn write_hash_of_part[Callee](
       continue_counting(mut writer, counted, carried: Some(extended))
       accumulated
     }
+    _, _ => return Err(StructuralError.MismatchedLayout)
   }
   mut writer.return_values([hashed])
   Ok(Unit)
@@ -1137,23 +1223,29 @@ public fn lower_routine[Callee](
   let parameters = own entry.parameters
   var writer = own entry.writer
   let consumed = name_consumed(mut writer, described)
-  let subject = part.receive(mut writer, parameters, arrangement, index: 0)?
+  let pointer_width = layouts.pointer_width()
+  let subject = part.receive(mut writer, parameters, arrangement, index: 0, pointer_width)?
   match algorithm {
     Drop => write_drop_of_part(layouts, mut writer, find, part, own subject, consumed)?
-    Copy => match part {
-      Box(component, contents) => write_copy_of_box(layouts, mut writer, find, component, contents, subject)?
-      Buffer(element, contents) => {
-        let position = arrangement.result_address.ok_or(StructuralError.MismatchedCall)?
-        let Some(address) = parameters.get(position) else {
-          return Err(StructuralError.MismatchedCall)
+    Copy => match part, own subject {
+      Box(component, contents), Box(memory) => write_copy_of_box(layouts, mut writer, find, component, contents, memory)?
+      Buffer(element, contents), Buffer(buffer) => {
+        let target: Option[emission.Memory] = match arrangement.result_address {
+          Some(position) => {
+            let Some(address) = parameters.get(position) else {
+              return Err(StructuralError.MismatchedCall)
+            }
+            Some(enter_pointee(mut writer, position, address, part.path()))
+          }
+          None => None
         }
-        let target = enter_pointee(mut writer, position, address, part.path())
-        write_copy_of_buffer(layouts, mut writer, find, element, contents, own subject, target)?
+        write_copy_of_buffer(layouts, mut writer, find, element, contents, own buffer, target)?
       }
+      _, _ => return Err(StructuralError.MismatchedLayout)
     }
     Equal | Compare => {
       let relation = if algorithm is Equal { Relation.Equality } else { Relation.Order }
-      let other = part.receive(mut writer, parameters, arrangement, index: 1)?
+      let other = part.receive(mut writer, parameters, arrangement, index: 1, pointer_width)?
       write_relation_of_part(layouts, mut writer, find, relation, part, own subject, own other)?
     }
     Hash(word_writer) => {
@@ -1173,12 +1265,28 @@ public fn lower_byte_hash[Callee](
   let entry = emission.enter(own function)
   let parameters = own entry.parameters
   var writer = own entry.writer
-  let header = [signature.PathStep.Bytes(offset: 0, length: header_size)]
-  let subject = receive_pointee(mut writer, parameters, arrangement, index: 0, path: header)?
   let state = (copy parameters.last()).ok_or(StructuralError.MismatchedCall)?
   let called = find(bytes_writer).ok_or(StructuralError.MismatchedCall)?
   var arguments = [emission.Argument.Plain(state)]
-  mut arguments.append(pass(mut writer, find_parameter(called.arrangement, index: 1)?.passing, subject))
+  let parameter = find_parameter(arrangement, index: 0)?
+  match parameter.passing {
+    ByAddress => {
+      let header = [signature.PathStep.Bytes(offset: 0, length: header_size)]
+      let subject = receive_pointee(mut writer, parameters, arrangement, index: 0, path: header)?
+      mut arguments.append(pass(mut writer, find_parameter(called.arrangement, index: 1)?.passing, subject))
+    }
+    InRegisters(parts) => for offset, part in parts.enumerate() {
+      let scalar_index = integers.checked_add(parameter.first, offset).ok_or(StructuralError.MismatchedCall)?
+      let value = (copy parameters.get(scalar_index)).ok_or(StructuralError.MismatchedCall)?
+      if part.pointers.is_empty() {
+        mut arguments.push(emission.Argument.Plain(value))
+      } else {
+        let memory = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(scalar_index), value)
+        mut arguments.push(emission.Argument.Pointing(value, referents: [emission.Referent.Start(memory.place())]))
+      }
+    }
+    Erased => return Err(StructuralError.MismatchedCall)
+  }
   let hashed = call_for_scalar(mut writer, called.function, own arguments)?
   mut writer.return_values([hashed])
   finish_writing(own writer)
