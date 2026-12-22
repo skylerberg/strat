@@ -485,6 +485,15 @@ rejects their incorrect variants, and the interpreter executes them.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
+The key of a lowered unit is the digest of the unit, of the checked MIR of its
+enclosing function, and of the declarations that its lowering read. Elaboration,
+resolution, and the expansion of the MIR each record the definitions that they
+read. A key needs no elaboration.
+
+A function is lowered together with its lambdas and tasks, from one elaboration.
+Discovery works in rounds. A round reads the stored records of its units, lowers
+the stale ones, and records the results in the order of the units.
+
 Lowering stores the body that `emission` returns. A release then
 works from the callees upwards. For each group of functions that call each other it
 inlines the bodies that the callees offer, threads the result with the callees'
