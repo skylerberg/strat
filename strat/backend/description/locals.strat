@@ -1,0 +1,175 @@
+use backend.compilation_input
+use backend.executable
+use core.identity
+use core.types
+use mir.mir
+use support.language
+
+type DraftLocal(local: executable.Local, lent: List[executable.Dependency])
+
+type BodyDraft(head: executable.Head, locals: List[DraftLocal])
+
+type DescribedLocals(scope: Scope, body: BodyDraft)
+
+fn list_bound_modes(body: mir.GraphBody) -> Map[UInt64, language.Mode] {
+  var modes: Map[UInt64, language.Mode] = [:]
+  for block in body.blocks {
+    for statement in block.statements {
+      if statement.kind is Basic(Bind(local, mode, ..)) && copy modes.get(local) != Some(language.Mode.Mut) {
+        mut modes.insert(local, mode)
+      }
+    }
+  }
+  modes
+}
+
+fn FunctionDraft.know_local(
+  mut self,
+  declared: Declared,
+  id: executable.LocalId,
+  written: types.Type,
+  mode: Option[language.Mode],
+  is_rebound: Bool,
+) -> KnownLocal
+  uses Panic, RunForever
+{
+  let (type, holding) = match mode {
+    None => (copy written, Holding.Value)
+    Some(_) if !is_rebound => (copy written, Holding.Place)
+    Some(Mut) => (types.Type.Mut(copy written), Holding.Borrow)
+    Some(_) if types.is_view(written) => (copy written, Holding.Value)
+    Some(_) => (types.Type.View(copy written), Holding.Borrow)
+  }
+  KnownLocal(id, type: mut self.types.open(declared, type), holding)
+}
+
+fn FunctionDraft.find_contents(
+  mut self,
+  declared: Declared,
+  known: KnownLocal,
+) -> Result[compilation_input.TypeId, Inconsistency]
+  uses Panic, RunForever
+{
+  match mut self.types.read_form(declared, known.type)? {
+    View(contents) | Mutable(target: contents) if known.holding is Borrow => Ok(contents)
+    _ => Ok(known.type)
+  }
+}
+
+fn FunctionDraft.find_reach(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  scope: Scope,
+  bound: KnownLocal,
+  source: mir.Place,
+) -> Result[Reach, Inconsistency]
+  uses Panic, RunForever
+{
+  let Local(root) = source.root else {
+    return Ok(Reach(root: None, dereferences: 0))
+  }
+  let located = mut self.locate(declared, mut head, scope, source)?
+  let contents = mut self.find_contents(declared, bound)?
+  let fitted = mut self.fit(declared, mut head, located, contents)?
+  let dereferences = count_dereferences(head.places(), fitted.place)
+  let is_own_pointer = scope.find_local(root)?.holding is Borrow
+  let written = if is_own_pointer { require(dereferences.checked_subtract(1))? } else { dereferences }
+  Ok(Reach(root: Some(root), dereferences: written))
+}
+
+fn FunctionDraft.list_bindings(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  scope: Scope,
+  body: mir.GraphBody,
+) -> Result[Map[UInt64, List[Reach]], Inconsistency]
+  uses Panic, RunForever
+{
+  var bindings: Map[UInt64, List[Reach]] = [:]
+  for block in body.blocks {
+    for statement in block.statements {
+      if statement.kind is Basic(Bind(local, source, ..)) && scope.locals.get(local) is Some(bound) {
+        let reach = mut self.find_reach(declared, mut head, scope, bound, source)?
+        mut bindings.get_or_insert(local, default: []).push(own reach)
+      }
+    }
+  }
+  Ok(own bindings)
+}
+
+fn FunctionDraft.describe_local(
+  mut self,
+  declared: Declared,
+  scope: Scope,
+  origins: Origins,
+  index: UInt64,
+  known: KnownLocal,
+) -> Result[DraftLocal, Inconsistency]
+  uses Panic, RunForever
+{
+  let recorded = require(copy origins.recorded.locals.get(index))?
+  let contents = mut self.find_contents(declared, known)?
+  let is_changed = mut self.types.read_form(declared, known.type)? is Mutable(_)
+  let place = mir.Dependency(
+    path: [],
+    source: mir.Source(root: mir.SourceRoot.Storage(index), path: []),
+    access: if is_changed { mir.SourceAccess.Mut } else { mir.SourceAccess.Read },
+  )
+  let held = mut self.translate(declared, scope, origins, contents, recorded.held)?
+  var behind = mut self.translate(declared, scope, origins, contents, recorded.behind)?
+  var lent = mut self.translate(declared, scope, origins, contents, [own place])?
+  for dependencies in [held, behind] {
+    for dependency in dependencies {
+      include_dependency(mut lent, (copy dependency) with (path: []))
+    }
+  }
+  let dependencies = match known.holding {
+    Value | Place => executable.Dependencies(own held, own behind)
+    Borrow => {
+      for dependency in held {
+        include_dependency(mut behind, copy dependency)
+      }
+      executable.Dependencies(held: copy lent, own behind)
+    }
+  }
+  let local = executable.Local(
+    kind: if known.holding is Place { executable.LocalKind.Bound } else { executable.LocalKind.Stored },
+    addressing: executable.Addressing.Unaddressed,
+    type: known.type,
+    own dependencies,
+  )
+  Ok(DraftLocal(own local, own lent))
+}
+
+fn FunctionDraft.describe_locals(
+  mut self,
+  declared: Declared,
+  substitution: types.Substitution,
+  absent: List[identity.DefinitionId],
+  final: FinalBody,
+  exported: Set[UInt64],
+) -> Result[DescribedLocals, Inconsistency]
+  uses Panic, RunForever
+{
+  let modes = list_bound_modes(final.body)
+  var scope = Scope(substitution: copy substitution, locals: [:], absent: copy absent)
+  for index, info in final.body.locals.enumerate() {
+    if !is_proof(info) {
+      let id = executable.LocalId(scope.locals.length())
+      let written = declared.instantiate(substitution, info.local_type)
+      let is_rebound = info.has_several_bindings || exported.contains(index)
+      let known = mut self.know_local(declared, id, written, mode: copy modes.get(index), is_rebound)
+      mut scope.locals.insert(index, known)
+    }
+  }
+  var head = executable.Head.empty()
+  let bindings = mut self.list_bindings(declared, mut head, scope, final.body)?
+  let origins = Origins(own bindings, recorded: copy final.dependencies)
+  var locals: List[DraftLocal] = List.with_capacity(scope.locals.length())
+  for index, known in scope.locals {
+    mut locals.push(mut self.describe_local(declared, scope, origins, index, known)?)
+  }
+  Ok(DescribedLocals(own scope, body: BodyDraft(own head, own locals)))
+}

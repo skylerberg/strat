@@ -2,44 +2,73 @@
 
 This tree compiles MIR to machine code without a C compiler. It shares no
 code with `codegen`, so either tree can be deleted without editing the other.
-Each package's types and public functions are final enough to implement
-against. A body that is `todo` is unimplemented.
+
+A function is compiled on its own:
 
 ```text
-MIR ─► elaboration ─► executable ─► resolution ─► procedure ─► translation ─► ssa ─► optimization ─► ssa
-            instances ─┘                 │  glue ───┘              │                                  │
-                                         ├─► expansion             │                           ┌──────┼──────┐
-                                         └─► evidence              │                         arm64  x86_64  wasm
-                                              structural, runtime ─┴─► emission                └──┬───┘
-                                                                                               object ─► linker ─► image
+checked MIR ─► description ─► compilation_input, executable ─► emission ─► ssa ─► optimization ─► arm64, x86_64 ─► object ─► linker ─► image
+   program ───────┘
 ```
 
-## From MIR to SSA
+- `description` runs in front of compilation. It alone reads the program, and it writes
+  down everything that the compilation of one function needs.
+- What follows reads that input and nothing else. It asks no earlier layer, and keeps
+  nothing for the next function.
+- The list of the functions to compile is complete before the first one is compiled. It
+  comes from the front end, and nothing in this tree adds to it.
 
-`procedure` is a program format of its own: values with layouts, places, and
-operations that name their failures, with no type of the front end. It separates
-two questions. `elaboration` states in an `ExecutableGraph` which function a call
-reaches and which evidence it passes. `resolution` answers how each type is laid
-out, and where evidence and captured values are stored. `translation` answers how the machine does it.
+## The input of a function
+
+`compilation_input` holds data. None of its types holds the program or MIR, so what is
+compiled from it cannot read them.
+
+| Type | States |
+|---|---|
+| `TypeDeclaration` | The facts of a type, and its form only where the function stores a value of the type or looks inside it |
+| `Signature` | The runtime parameters and the result, what the result may borrow from, and the capabilities that are passed as evidence |
+| `Data` | What the function addresses and does not call: a constant, the table of a provider, the code of an adapter |
+
+- **The input is the list of dependencies.** A change of something that is not in it does
+  not compile the function again.
+- **A type behind a pointer is named without a form.** Its facts are there, because they
+  say what lies beneath the pointer.
+- **A type is deeper than the types that it stores.** So a computation over the parts of
+  a type ends, also for a type that contains itself in a box or a buffer.
+- **A type is its base type.** Refinements and proof parameters do not exist in the
+  input.
+
+## How the input is made
+
+`description` makes the input from the checked body of an instance, the declarations
+that it mentions, and `type_properties`.
+
+1. It places the final drops and completes the dependencies of each local
+   (`derive_final_bodies`).
+2. It names the types and opens those that the body looks inside (`TypeDescriber`).
+3. It gives each local its storage, and says where its pointers lead (`describe_locals`).
+4. It finds the place, the callee, and the evidence of each operand and call.
+
+- **A fact that MIR does not state is derived by one function that is named after it,**
+  such as `derive_drops`. When the front end states the fact, that function is deleted
+  and nothing behind `description` changes.
+- **Dependencies come from the ownership check,** which collects them at every statement
+  that writes a local. A store that MIR does not have adds its own dependency in the
+  function that writes it. A source without a name is `External`. A gap therefore
+  weakens an alias claim and never makes a wrong one.
+- **A name stands for the same thing on both sides.** The list and the graph make a symbol
+  from the same `specialization.Named`.
+
+## From a graph to SSA
+
+One pass over the graph will write `emission` directly. It replaces `procedure`,
+`translation`, `expansion`, and `evidence`, and the points about them below go with them.
 
 | Package | Input | Output | Never imports |
 |---|---|---|---|
-| `resolution` | An `ExecutableGraph`, and the body of it to resolve | `procedure.Procedure` | `ssa`, `emission`, `regions` |
-| `glue` | An instance without a MIR body | `procedure.Procedure`, or a `Datum` for a table | `mir`, `ssa`, `emission` |
-| `expansion` | One foreign or runtime operation | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
-| `evidence` | The parts of an evidence record or a capability table | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
-| `translation` | `procedure.Procedure` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
 | `emission` | Calls of `Writer` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
-- **Capabilities and closures are not special after `resolution`.** Evidence is
-  a record in a local, a closure is a record of a code address and an
-  environment, and a call through either is a `procedure.Callee`.
 - **Decisions are in the program.** No table beside a `Procedure` says what an
   operation means.
-- **A procedure names items, not symbols.** An `Item` is an instance, a text, a
-  literal, or a part of the runtime. `Procedure.list_items` and
-  `Datum.list_instances` derive what a unit references, so a unit cannot name
-  what it does not reference.
 - **A check belongs to its operation.** `Checked` holds an operation with the block
   that it continues at when it fails, or states that it is proven not to fail.
 - **A local declares what it depends on.** `Dependencies` lists the origins of the
@@ -262,27 +291,18 @@ layout, items stand in the operations, and a wide statement has no indirection.
 
 ## Rules
 
-1. Only `instances`, `elaboration`, `resolution`, `glue`, `foreign`, `runtime`,
-   and `build` import a package of the compiler. `strat.toml` enforces this and
-   the table above. Every other package depends on `standard` and on `backend`
-   packages.
+1. Only `description` imports `core.program`, `type_properties`, or `mir`.
 2. No package receives a grant of `Panic` or `RunForever`, except in
-   `[test-dependencies]`. `driver` grants `RunForever` to `build`, whose
-   discovery of instances has no measure: the front end rejects unbounded
-   instantiation, but no contract states the bound. `elaboration` wraps the drop
-   elaboration of `mir`, which uses `Panic` and `RunForever`, so it and `build`,
-   its only caller, receive both. Only `interpreter` and `examples` use `Panic`, and
-   only tests depend on them.
+   `[test-dependencies]`. `description` is the exception, because the functions of the
+   front end that it calls use both. Only `interpreter` and `examples` use `Panic`
+   besides, and only tests depend on them.
 3. A public function takes exactly the values it reads. No type is named
    `Context`, `State`, or `Environment`.
 4. A target is a value that `build` matches once. A package other than
    `build`, a generator, `image`, and `foreign` never names an architecture.
-5. Wasm shares nothing below SSA. `wasm` defines its own fragments and
-   assembles its own modules, so `object`, `linker`, and `image` contain nothing
-   about Wasm.
-6. The backend assumes that every contract is proven. A program built with
+5. The backend assumes that every contract is proven. A program built with
    `--skip-proofs` whose contracts are false has no defined behavior.
-7. A search is untrusted and its checker is trusted. A pass returns an
+6. A search is untrusted and its checker is trusted. A pass returns an
    `ssa.Draft`, and only `ssa.check` constructs an `ssa.Function`. The register
    allocator returns a `Proposal`, and only `registers.check` constructs an
    `Allocation`. A rejected result is replaced by a correct slower one and
@@ -318,13 +338,10 @@ none.
 
 ## The printed form of an executable graph
 
-A graph has a printed form, one line for each statement. The head of a function
-names what several lines use: types, evidence, callees, and locals. What a line does
-not say, its statement does not hold.
-
-`backend.description` makes the graph from checked MIR, in front of the compilation of a
-function. The graph and the declarations of its types in `backend.compilation_input` are
-all that the later passes read. They see neither MIR nor the program.
+`executable` is the body of a function with every fact stated: it has the control flow of
+MIR, and each operand, callee, and evidence by id. It has a printed form, one line for
+each statement. The head of a function names what several lines use: types, evidence,
+callees, and locals. What a line does not say, its statement does not hold.
 
 ```text
 fn measure(message: Message, path: Path) -> Result[UInt64, SystemError]
@@ -745,8 +762,7 @@ places each pure operation at its uses.
 - **`structural.Component`** depends on the operation. Drop ignores `Trivial`,
   `Bytes`, and `Scalar`. Copy moves the bytes of `Bytes` and `Scalar`.
   Equality, order, and hash accept `Scalar` for a scalar and reject `Bytes`,
-  so a nested aggregate is `Calls`. A view, a shared value, and a handle have
-  no `Subject`, and `glue` writes their operations.
+  so a nested aggregate is `Calls`.
 
 ## Control flow
 
@@ -870,51 +886,9 @@ rejects their incorrect variants, and the interpreter executes them.
 
 ## Incremental builds
 
-The caller drives a build in batches. `Discovery.start` finds the units to examine,
-`next_request` names the code of the next batch, and `lower` compiles or stores each
-function of the batch and finds the units that it references. The caller drops the
-batch before it loads the next one. `compile_change` then needs nothing of the front
-end. No table of the program's code exists: a function is in memory while one job
-works on it, and in the artifact store otherwise.
-
-The key of a lowered unit is the digest of the unit, of the checked MIR of its
-enclosing function, and of the declarations that its lowering read. A key needs no
-elaboration.
-
-A read of a declaration records itself. `declarations` holds the program and the
-type facts, and gives no access to either except through accessors that take a
-`mut Reads`. An accessor records the definition that it looks up. `instances` and
-`elaboration` pass a `Reads` along, and `representation.Types` holds one for
-`resolution` and `glue`. `build` takes it after each unit, so no pass returns a list
-of dependencies. A `Memo` keeps the reads that computed each value and
-records them again on a hit, so a cached layout has the dependencies of a computed
-one. The digest of a type covers its type facts. The front end reports a type as
-changed when its facts change, also when only the type of a field was edited. The
-expansion of the MIR belongs to the front end and lists its own reads.
-
-A function is lowered together with its lambdas and tasks, from one elaboration. A
-stage runs workers that take one function at a time from a queue, so no function waits
-for others that a worker holds. A worker of the lowering keeps a cache of the types
-that it describes. The cache is a memo and does not change the dependencies that a
-function records, and a stage returns its results in the order of its input, so the
-results do not depend on the schedule. A worker also settles what it lowers: it makes
-the record of the unit, its key, and its sites.
-
-In development the same job threads, optimizes, and generates each function, and
-stores only its machine code. In a release the job stores the lowered body. A walk
-from the callees upwards then visits each group of functions that call each other: it
-inlines the bodies that the callees offer, threads the result with the callees'
-footprints, and infers the footprints, escapes, and result ranges of the group. A
-recursive group is threaded a second time with its own footprints. The published
-relations of a function are these three and the body that it offers, with the
-relations of the functions that this body calls. A caller depends on the published
-relations of its callees and on nothing else, so an edit that leaves them unchanged
-does not visit the callers. At the end each function whose code or callees changed is
-optimized and generated by itself.
-
-A build that misses a stored body of an unchanged function reports `EvictedCode` and
-leaves the state as it was. The caller then builds with `Changes.Unknown`, which
-examines every unit and lowers what the store lacks.
+The front end says what changed and gives the complete list of functions to compile.
+Each is described and compiled on its own, and its references are relocations for the
+linker.
 
 `stored_program` keeps what the next build needs in one SQLite file beside the
 program: a row for each placed fragment, a row for each referrer of a fragment, the
@@ -976,9 +950,8 @@ cost space, an edit selects them like any other unit, and a new reference to one
 therefore finds current code. A release lists the whole program and holds none. A test
 that compares an incremental image with a clean one compares what is reachable.
 
-A development build costs work proportional to the change. Discovery starts at the changed
-instances and explores a reference only when no earlier build reached it, so an
-unchanged instance is neither read nor visited.
+A development build costs work proportional to the change, because the list holds only the
+functions that the change affects.
 
 A relocated definition moves in its file and keeps its body. The linked unit names
 the record of its lowering by digest. The build reads the positions from that
