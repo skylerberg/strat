@@ -67,8 +67,17 @@ stored. `translation` answers how the machine does it.
   `relate`. Only a run after the release passes finds those.
 - **`adopt` and `discard` move ownership.** After `adopt`, only the owner's place
   names the memory. `discard` ends memory that the function did not allocate.
-- **Only `finish` can fail.** It reports heap memory that is neither freed nor
-  reached from the result, an effect without a place, and an undeclared effect.
+- **A step names its places and nothing else about memory.** The writer records a
+  body without regions and contents. A call keeps its arguments, the places that
+  each may point to, and the places of its results. Its effects are derived from
+  them and from the callee's signature, and are not stored.
+- **`finish` checks the body and then threads it.** The checks are of ownership
+  and of the declared effects. Threading gives every region its contents along
+  every path. The ownership check computes no contents, and threading reports no
+  mistake of the producer.
+- **Only `finish` can fail.** It reports a block without an end, heap memory that
+  is neither freed nor reached from the result, an access to memory that `adopt`
+  moved, an effect without a place, and an undeclared effect.
 
 ### Rules of `body`
 
