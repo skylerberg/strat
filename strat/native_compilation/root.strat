@@ -27,7 +27,9 @@ use standard.binary
 use standard.files
 use standard.json
 use standard.numbers.integers
+use standard.ordering
 use standard.sqlite
+use standard.tasks
 use standard_library.libc
 use standard_library.well_known
 use support.format
@@ -47,6 +49,95 @@ public type CompiledEntry(
 let inline_callee_step_limit: UInt64 = 24
 let inline_callee_block_limit: UInt64 = 6
 let inline_caller_growth_limit: UInt64 = 256
+let parallel_chunk_size: UInt64 = 16
+
+type IndexRange(start: UInt64, end: UInt64)
+
+type OutputChunk[Output: Storable](start: UInt64, outputs: List[Output])
+
+fn parallel_map[Input: Storable, Output: Storable](
+  items: List[Input],
+  worker_count: UInt64,
+  work: (fn(Input) -> Output uses Panic, RunForever),
+) -> List[Output]
+  uses Panic, RunForever, Tasks
+{
+  let total = items.length()
+  if total == 0 {
+    return []
+  }
+  if total == 1 || worker_count <= 1 {
+    var sequential: List[Output] = List.with_capacity(total)
+    for item in items {
+      mut sequential.push(work(item))
+    }
+    return own sequential
+  }
+  let workers = ordering.min(worker_count, total)
+  let chunk_size = ordering.min(parallel_chunk_size, ordering.max((total / workers) / 4, 1))
+  let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
+  let channel_depth_per_worker: UInt64 = 2
+  let completed = tasks.Channel[OutputChunk[Output]].new(
+    capacity: ordering.min(workers, 1024) * channel_depth_per_worker,
+  )
+  var worker_slots: List[UInt64] = List.with_capacity(workers)
+  for worker in 0..workers {
+    mut worker_slots.push(worker)
+  }
+  var ordered: List[Option[Output]] = List.with_capacity(total)
+  for _ in 0..total {
+    mut ordered.push(None)
+  }
+  concurrent {
+    {
+      concurrent for _ in worker_slots {
+        while true {
+          let range = next_index.update(fn(cursor: mut UInt64) {
+            let start = cursor
+            if start >= total {
+              IndexRange(start: total, end: total)
+            } else {
+              let step = ordering.min(chunk_size, total - start)
+              let end = start + step
+              cursor = end
+              IndexRange(start, end)
+            }
+          })
+          if range.start >= range.end || range.end > total {
+            break
+          }
+          var outputs: List[Output] = List.with_capacity(range.end - range.start)
+          for index in range.start..range.end {
+            mut outputs.push(work(items[index]))
+          }
+          if completed.send(OutputChunk(start: range.start, own outputs)) is Err(_) {
+            Panic.crash("compiler bug: the parallel compilation channel closed before finishing")
+          }
+        }
+      }
+      completed.close()
+    }
+    {
+      while completed.receive() is Some(chunk) {
+        var index = chunk.start
+        for output in own chunk.outputs {
+          if index < ordered.length() {
+            ordered[index] = Some(own output)
+            index += 1
+          }
+        }
+      }
+    }
+  }
+  var results: List[Output] = List.with_capacity(total)
+  for slot in own ordered {
+    match own slot {
+      Some(output) => mut results.push(own output)
+      None => Panic.crash("compiler bug: parallel compilation ended without producing a result")
+    }
+  }
+  own results
+}
 
 fn generate_body(target: build.Target, name: String, body: own emission.Body, is_release: Bool) -> object.Fragment
   uses Panic
@@ -228,7 +319,7 @@ public fn compile_entry(
   }
 }
 
-type LoweredCode(name: String, is_written: Bool, body: emission.Body)
+type LoweredCode(name: String, is_written: Bool, is_inline_candidate: Bool, body: emission.Body)
 
 type LoweredEntry(
   codes: List[LoweredCode],
@@ -237,19 +328,11 @@ type LoweredEntry(
   sites: List[PartSites],
 )
 
-fn record_offer(offers: mut Map[symbol.Symbol, emission.Body], body: emission.Body) {
-  let function_symbol = body.function().symbol
-  if is_inline_candidate(function_symbol, body) {
-    mut offers.insert(function_symbol, copy body)
-  }
-}
-
 fn lower_entry_for_release(
   target: build.Target,
   definitions: program.Program.Typed,
   named: specialization.Named,
   described: description.Description,
-  offer_bodies: mut Map[symbol.Symbol, emission.Body],
 ) -> LoweredEntry
   uses Panic
 {
@@ -271,8 +354,10 @@ fn lower_entry_for_release(
           Ok(accepted) => own accepted
           Err(error) => Panic.crash("compiler bug: ${part_name} cannot be lowered: ${json.encode(error)}")
         }
-        record_offer(mut offer_bodies, body)
-        mut codes.push(LoweredCode(name: copy part_name, is_written: named is Function(_), own body))
+        let inline_candidate = is_inline_candidate(body.function().symbol, body)
+        mut codes.push(
+          LoweredCode(name: copy part_name, is_written: named is Function(_), is_inline_candidate: inline_candidate, own body),
+        )
         render_literals(function, part_name, types, graph, part, mut owned, mut shared)
         for text in texts.contents() {
           mut shared.push(data.render_text(text))
@@ -283,8 +368,13 @@ fn lower_entry_for_release(
     }
     Routine(routine) => match lowering.lower_routine(types, routine) {
       Ok(body) => {
-        record_offer(mut offer_bodies, body)
-        LoweredEntry(codes: [LoweredCode(own name, is_written: true, own body)], owned: [], shared: [], sites: [])
+        let inline_candidate = is_inline_candidate(body.function().symbol, body)
+        LoweredEntry(
+          codes: [LoweredCode(own name, is_written: true, is_inline_candidate: inline_candidate, own body)],
+          owned: [],
+          shared: [],
+          sites: [],
+        )
       }
       Err(error) => Panic.crash("compiler bug: ${name} cannot be lowered: ${json.encode(error)}")
     }
@@ -302,8 +392,9 @@ fn compile_release_batch(
   goal: Goal,
   definitions: program.Program.Typed,
   items: List[DescribedItem],
+  worker_count: UInt64,
 ) -> List[CompiledEntry]
-  uses Panic
+  uses Panic, RunForever, Tasks
 {
   var offer_bodies: Map[symbol.Symbol, emission.Body] = [:]
   for function_symbol, body in build.lower_runtime_bodies(target, goal.describe_build()) {
@@ -311,24 +402,36 @@ fn compile_release_batch(
       mut offer_bodies.insert(function_symbol, copy body)
     }
   }
-  var lowered: List[LoweredEntry] = List.with_capacity(items.length())
-  for item in items {
-    mut lowered.push(
-      lower_entry_for_release(target, definitions, item.listed.named, item.description, mut offer_bodies),
-    )
+  let lowered = parallel_map(items, worker_count, work: fn(item) {
+    lower_entry_for_release(target, definitions, item.listed.named, item.description)
+  })
+  for entry in lowered {
+    for code in entry.codes {
+      if code.is_inline_candidate {
+        mut offer_bodies.insert(code.body.function().symbol, copy code.body)
+      }
+    }
   }
   var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
   for function_symbol, body in offer_bodies {
     mut offers.insert(function_symbol, body)
   }
+  var compiled_codes = parallel_map(lowered, worker_count, work: fn(entry) {
+    var fragments: List[object.Fragment] = List.with_capacity(entry.codes.length())
+    for code in entry.codes {
+      let inlined = inline_body(copy code.body, offers)
+      let fragment = generate_body(target, code.name, own inlined, is_release: true)
+      mut fragments.push(if code.is_written { own fragment } else { own fragment with (lines: []) })
+    }
+    own fragments
+  })
+  mut compiled_codes.reverse()
   var compiled: List[CompiledEntry] = List.with_capacity(lowered.length())
   for entry in own lowered {
-    var owned: List[object.Fragment] = List.with_capacity(entry.codes.length() + entry.owned.length())
-    for (name, is_written, body) in own entry.codes {
-      let inlined = inline_body(own body, offers)
-      let code = generate_body(target, name, own inlined, is_release: true)
-      mut owned.push(if is_written { own code } else { own code with (lines: []) })
+    if compiled_codes.is_empty() {
+      Panic.crash("compiler bug: release compilation produced fewer entries than lowered")
     }
+    var owned = mut compiled_codes.pop()
     mut owned.append(own entry.owned)
     mut compiled.push(CompiledEntry(own owned, shared: own entry.shared, sites: own entry.sites))
   }
@@ -858,11 +961,12 @@ fn compile_program_batch(
   previous: Option[List[UInt8]],
   stored: mut stored_program.StoredProgram,
   is_release: Bool,
+  worker_count: UInt64,
   compile_batch: (fn(program.Program.Typed, List[DescribedItem]) -> List[CompiledEntry]
     uses generic Compiling
     modifies captures),
 ) -> Result[Option[build.CompiledChange], sqlite.Error]
-  uses Panic, RunForever, generic Compiling
+  uses Panic, RunForever, Tasks, generic Compiling
 {
   let main = goal.main()
   let known_baseline = decode_baseline(previous, main)?
@@ -942,9 +1046,16 @@ fn compile_program_batch(
     system,
     listed,
   )?
+  var described_entries = parallel_map(listed, worker_count, work: fn(entry) {
+    describe_entry(core_definitions, type_facts, bodies, evaluations, system, goal, entry.named)
+  })
+  mut described_entries.reverse()
   var items: List[DescribedItem] = []
   for entry in own listed {
-    if describe_entry(core_definitions, type_facts, bodies, evaluations, system, goal, entry.named) is Some(described) {
+    if described_entries.is_empty() {
+      Panic.crash("compiler bug: parallel description produced fewer entries than listed")
+    }
+    if mut described_entries.pop() is Some(described) {
       mut items.push(DescribedItem(listed: own entry, description: own described.description, origin: described.origin))
     }
   }
@@ -1008,7 +1119,7 @@ public fn compile_program(
     uses generic Compiling
     modifies captures),
 ) -> Result[Option[build.CompiledChange], sqlite.Error]
-  uses Panic, RunForever, generic Compiling
+  uses Panic, RunForever, Tasks, generic Compiling
 {
   compile_program_batch(
     mut store,
@@ -1022,6 +1133,7 @@ public fn compile_program(
     previous,
     mut stored,
     is_release: false,
+    worker_count: 1,
     compile_batch: fn(definitions, items) modifies compile {
       var compiled: List[CompiledEntry] = List.with_capacity(items.length())
       for item in items {
@@ -1063,9 +1175,10 @@ public fn build_program(
   evaluations: mut compilation.Evaluations,
   goal: Goal,
   is_release: Bool,
+  worker_count: UInt64,
   clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Cloning),
 ) -> Result[stored_program.Publication, stored_program.BuildFailure[sqlite.Error]]
-  uses FileRead, FileWrite, Handles, Panic, Random, RunForever, generic Cloning
+  uses FileRead, FileWrite, Handles, Panic, Random, RunForever, Tasks, generic Cloning
 {
   build.build[sqlite.Error](
     directory,
@@ -1087,8 +1200,11 @@ public fn build_program(
         Some(copy previous),
         mut stored,
         is_release,
+        worker_count,
         compile_batch: fn(definitions, items) {
-          items.map(fn(item) { compile_entry(target, definitions, item.listed.named, item.description, is_release) })
+          parallel_map(items, worker_count, work: fn(item) {
+            compile_entry(target, definitions, item.listed.named, item.description, is_release)
+          })
         },
       )
     },
@@ -1105,11 +1221,14 @@ public fn build_program(
         None,
         mut stored,
         is_release,
+        worker_count,
         compile_batch: fn(definitions, items) {
           if is_release {
-            compile_release_batch(target, goal, definitions, items)
+            compile_release_batch(target, goal, definitions, items, worker_count)
           } else {
-            items.map(fn(item) { compile_entry(target, definitions, item.listed.named, item.description, is_release: false) })
+            parallel_map(items, worker_count, work: fn(item) {
+              compile_entry(target, definitions, item.listed.named, item.description, is_release: false)
+            })
           }
         },
       )?
