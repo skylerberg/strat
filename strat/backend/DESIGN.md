@@ -378,6 +378,7 @@ b3:
 | `convert view l1 as t8` | A view of a wrapper, stored as a wrapper of views |
 | `view l1`, `mut l1` | An argument that is passed in place, or a borrow |
 | `s0` | A literal, which the head lists |
+| `end l3, l4` | The storage of `l3` and `l4` has no contents from here to their next write |
 | `@12` | The node of the source that the statement comes from |
 
 The form decides what the types hold:
@@ -409,6 +410,35 @@ The form decides what the types hold:
   follow the order of the operands, and those of an assignment's target come last, so a
   program reports the same first failure as in the C backend.
   Two reads of one element are one place, and each has its own check.
+
+### The end of a local
+
+`end l3` stands where MIR ends the scope of `l3` with `Dead`. Behind it, another local can
+have the same bytes. Three rules keep that sound:
+
+- **No borrow outlives the end.** The ownership check rejects a `Dead` of a local whose
+  storage a live local borrows. A local that is bound to a view copies the view, because
+  the check records no borrow of the storage that held it. A local that is bound to any
+  other place is an alias of that place, has no storage, and is not in the list.
+- **The end clears the drop flags of its local.** Two contracts state it. The ranges of
+  `MovePaths.local_ranges` hold every move path of each ended local, and after the writes
+  of `DropFlags.write_effects` every flag of a path in `effects.ended` is `false`. The
+  same ranges empty the ownership state from which the plan decides whether a drop needs a
+  flag, so an unflagged drop never follows an end without a write between them. No
+  contract states that `resolve_block` takes the ranges from the locals of the `Dead`, or
+  that the flags are cleared before the next statement and its drops.
+- **A flagged drop can follow the end of its local, and its flag keeps it from running.**
+  In a loop, one turn writes a local and ends it, and the next turn reaches the drop
+  without the write, as for a temporary in the second operand of `&&`. With a wrong flag
+  the drop would free what another local wrote into the same bytes, so nothing may leave a
+  flag set at an end.
+
+`ssa.check` cannot reject the read of such a drop. The same drop is reached in the first
+turn with a local that was never written.
+
+These paths have no `end`: one that stops the program, and any path for a parameter, a
+captured local, a drop flag, or a temporary that `description` adds. Their storage lasts as
+long as the function, which costs bytes and is never wrong.
 
 ## Information between layers
 
