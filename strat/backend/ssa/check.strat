@@ -1,6 +1,5 @@
 use backend.meaning
 use backend.scalar
-use backend.signature
 
 fn check_claim(values: List[Value], value: ValueId, type: scalar.Scalar, claim: Claim) -> Result[Unit, Violation]
   ensures result is Ok(_) ==> (claim is DivisorOf(dividend, ..) ==> has_type(values, dividend, type))
@@ -21,6 +20,9 @@ fn check_claim(values: List[Value], value: ValueId, type: scalar.Scalar, claim: 
 fn check_step(values: List[Value], contents: mut Contents, step: Step) -> Result[Unit, Violation]
   ensures contents.current.length() == old(contents.current.length())
   ensures result is Ok(_) ==> step_is_typed(values, step)
+  ensures result is Ok(_) ==>
+    step_is_linear(values, old(contents.current).model(), step)
+      && identical(contents.current.model(), after_step(values, old(contents.current).model(), step))
 {
   let pointer = scalar.Scalar.Pointer
   match step {
@@ -91,24 +93,30 @@ fn check_step(values: List[Value], contents: mut Contents, step: Step) -> Result
   Ok(Unit)
 }
 
-fn is_heap_place(place: Place) -> Bool {
-  place.root is Allocated(_) || place.path.contains(signature.PathStep.Pointee)
-}
-
 fn check_outgoing_contents(
   draft: Draft,
   initial: Contents,
   contents: Contents,
   listed: List[ValueId],
-  outlives: fn(Region) -> Bool,
+  returns: Bool,
 ) -> Result[Unit, Violation]
-  ensures result is Ok(_) ==> are_contents(draft.values, listed)
+  requires initial.current.length() == draft.regions.length() && contents.current.length() == draft.regions.length()
+  ensures result is Ok(_) ==>
+    are_contents(draft.values, listed)
+      && are_current(draft.values, contents.current.model(), listed)
+      && lists_changes(initial.current.model(), contents.current.model(), draft.regions, listed, returns)
 {
   contents.require_each(draft.values, listed)?
-  for index, region in draft.regions.enumerate() {
-    if outlives(region)
-      && contents.current.get(index) is Some(Some(current))
-      && initial.current.get(index) != Some(Some(current))
+  for index in 0..draft.regions.length()
+    invariant forall i in 0..index =>
+      survives(draft.regions[i], returns)
+        && contents.current[i] is Some(current)
+        && initial.current[i] != Some(current) ==>
+        listed.model().contains(current)
+  {
+    if survives(draft.regions[index], returns)
+      && contents.current[index] is Some(current)
+      && initial.current[index] != Some(current)
       && !listed.contains(current)
     {
       return Err(Violation.UnreturnedContents(region: RegionId(index), block: contents.user))
@@ -124,7 +132,10 @@ fn check_terminator(
   terminator: Terminator,
   user: BlockId,
 ) -> Result[Unit, Violation]
+  requires initial.current.length() == draft.regions.length() && contents.current.length() == draft.regions.length()
   ensures result is Ok(_) ==> terminator_is_typed(draft.values, terminator, draft.signature().results())
+  ensures result is Ok(_) ==>
+    exit_is_linear(draft.values, initial.current.model(), contents.current.model(), draft.regions, terminator)
 {
   match terminator {
     Jump(_) => {}
@@ -140,14 +151,9 @@ fn check_terminator(
         return Err(Violation.WrongArity(block: user))
       }
       require_types(draft.values, values, types)?
-      check_outgoing_contents(draft, initial, contents, listed, outlives: fn(region) {
-        region.places.any(fn(place) { place.root is External | StaticData | ParameterMemory(_) | ResultMemory(_) })
-          || region.places.all(is_heap_place)
-      })?
+      check_outgoing_contents(draft, initial, contents, listed, returns: true)?
     }
-    Unreachable(contents: listed) => check_outgoing_contents(draft, initial, contents, listed, outlives: fn(region) {
-      region.places.any(fn(place) { place.root is External })
-    })?
+    Unreachable(contents: listed) => check_outgoing_contents(draft, initial, contents, listed, returns: false)?
   }
   Ok(Unit)
 }
@@ -160,6 +166,8 @@ fn check_edge(
   edge: Edge,
   user: Point,
 ) -> Result[Unit, Violation]
+  requires leaving.current.length() == draft.regions.length() && entering.current.length() == draft.regions.length()
+  ensures result is Ok(_) ==> edge_is_linear(draft.values, leaving.current.model(), entering.current.model(), edge)
   ensures result is Ok(_) ==> arguments_are_available(placement.homes, placement.dominators, draft.values, edge, user)
   ensures result is Ok(_) ==> edge_is_typed(draft.values, draft.blocks, edge)
 {
@@ -173,6 +181,11 @@ fn check_edge(
   var passed: Set[RegionId] = []
   for index in 0..edge.arguments.length()
     invariant forall i in 0..index => have_same_type(draft.values, target.parameters[i], edge.arguments[i])
+    invariant forall i in 0..index =>
+      find_region(draft.values, edge.arguments[i]) is Some(_) ==>
+        is_current(draft.values, leaving.current.model(), edge.arguments[i])
+    invariant forall region in 0..draft.regions.length() =>
+      passed.contains(RegionId(region)) ==> passes_region(draft.values, edge, region)
   {
     let parameter = target.parameters[index]
     let argument = edge.arguments[index]
@@ -184,9 +197,12 @@ fn check_edge(
       mut passed.insert(region)
     }
   }
-  for index in 0..draft.regions.length() {
+  for index in 0..draft.regions.length()
+    invariant forall i in 0..index =>
+      passes_region(draft.values, edge, region: i) || leaving.current[i] == entering.current[i]
+  {
     let region = RegionId(index)
-    if !passed.contains(region) && leaving.current.get(index) != entering.current.get(index) {
+    if !passed.contains(region) && leaving.current[index] != entering.current[index] {
       return Err(Violation.DisagreeingContents(region, source: user.block, target: edge.target))
     }
   }
@@ -208,69 +224,120 @@ fn check_entry(draft: Draft) -> Result[Unit, Violation]
   }
 }
 
-fn check_blocks(draft: Draft, placement: Placement) -> Result[Unit, Violation]
-  requires placement.dominators.block_count() == draft.blocks.length()
+fn trace_block(draft: Draft, placement: Placement, inherited: own Contents, index: UInt64) -> Result[Passage, Violation]
+  requires index < draft.blocks.length() && inherited.current.length() == draft.regions.length()
+  ensures result is Ok(passage) ==>
+    identical(passage.inherited, old(inherited).current.model()) && records(draft, passage, index)
+  ensures result is Ok(_) ==>
+    has_available_operands(placement.homes, placement.dominators, draft.blocks[index], identifier: BlockId(index))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks[index].steps.length() =>
+      step_is_typed(draft.values, draft.blocks[index].steps[i].step))
+{
+  let block = draft.blocks[index]
+  let identifier = BlockId(index)
+  proof let start = inherited.current.model()
+  var contents = own inherited
+  mut contents.enter(draft.values, block.parameters)?
+  let entered = contents.copy()
+  for step_index, located in block.steps.enumerate()
+    invariant contents.current.length() == draft.regions.length()
+    invariant forall i in 0..visited.length() => step_is_typed(draft.values, block.steps[i].step)
+    invariant forall i in 0..visited.length() =>
+      are_available(
+        placement.homes,
+        placement.dominators,
+        block.steps[i].step.operands(),
+        user: Point(block: identifier, position: i),
+      )
+    invariant forall i in 0..visited.length() =>
+      step_is_linear(
+        draft.values,
+        contents_before(draft.values, entered.current.model(), block.steps, count: i),
+        block.steps[i].step,
+      )
+    invariant identical(
+      contents.current.model(),
+      contents_before(draft.values, entered.current.model(), block.steps, visited.length()),
+    )
+  {
+    placement.require_available(located.step.operands(), user: Point(block: identifier, position: step_index))?
+    check_step(draft.values, mut contents, located.step)?
+  }
+  placement.require_available(
+    block.terminator.operands(),
+    user: Point(block: identifier, position: block.steps.length()),
+  )?
+  Ok(Passage(inherited: start, own entered, left: own contents))
+}
+
+fn trace_blocks(draft: Draft, placement: Placement) -> Result[List[Passage], Violation]
+  requires draft.blocks.length() >= 1
+  ensures result is Ok(passages) ==>
+    passages.length() == draft.blocks.length()
+      && (forall region in 0..passages[0].inherited.length() => passages[0].inherited[region] is None)
+      && (forall i in 0..draft.blocks.length() => records(draft, passages[i], block: i))
+      && (forall i in 0..draft.blocks.length() => exits_linearly(draft, passages[0], passages[i], block: i))
   ensures result is Ok(_) ==>
     (forall i in 0..draft.blocks.length() =>
-      has_available_operands(placement.homes, placement.dominators, draft.blocks[i], identifier: BlockId(i))
-        && has_available_arguments(
-          placement.homes,
-          placement.dominators,
-          draft.values,
-          draft.blocks[i],
-          identifier: BlockId(i),
-        ))
+      has_available_operands(placement.homes, placement.dominators, draft.blocks[i], identifier: BlockId(i)))
   ensures result is Ok(_) ==>
     (forall i in 0..draft.blocks.length() => block_is_typed(draft.values, draft.blocks[i], draft.signature().results()))
-  ensures result is Ok(_) ==>
-    (forall i in 0..draft.blocks.length() => edges_are_typed(draft.values, draft.blocks, draft.blocks[i]))
 {
   let predecessors = list_forward_predecessors(draft.blocks)?
-  var entries: List[Contents] = []
-  var exits: List[Contents] = []
-  for index, block in draft.blocks.enumerate()
-    invariant entries.length() == visited.length() && exits.length() == visited.length()
-    invariant forall i in 0..visited.length() =>
+  var passages: List[Passage] = []
+  for index in 0..draft.blocks.length()
+    invariant passages.length() == index
+    invariant index > 0 ==>
+      (forall region in 0..passages[0].inherited.length() => passages[0].inherited[region] is None)
+    invariant forall i in 0..index => records(draft, passages[i], block: i)
+    invariant forall i in 0..index => exits_linearly(draft, passages[0], passages[i], block: i)
+    invariant forall i in 0..index =>
       has_available_operands(placement.homes, placement.dominators, draft.blocks[i], identifier: BlockId(i))
-    invariant forall i in 0..visited.length() =>
-      block_is_typed(draft.values, draft.blocks[i], draft.signature().results())
+    invariant forall i in 0..index => block_is_typed(draft.values, draft.blocks[i], draft.signature().results())
   {
-    let identifier = BlockId(index)
-    let inherited: List[Option[ValueId]] = if index == 0 {
+    let start: List[Option[ValueId]] = if index == 0 {
       List.filled(None, count: draft.regions.length())
     } else {
       match predecessors[index].first() {
-        Some(predecessor) => exits[predecessor].current.copy()
-        None => return Err(Violation.NoEarlierPredecessor(block: identifier))
+        Some(predecessor) => passages[predecessor].left.current.copy()
+        None => return Err(Violation.NoEarlierPredecessor(block: BlockId(index)))
       }
     }
-    var contents = Contents(current: own inherited, user: identifier)
-    mut contents.enter(draft.values, block.parameters)?
-    mut entries.push(contents.copy())
-    for step_index, located in block.steps.enumerate()
-      invariant forall i in 0..visited.length() => step_is_typed(draft.values, block.steps[i].step)
-      invariant forall i in 0..visited.length() =>
-        are_available(
-          placement.homes,
-          placement.dominators,
-          block.steps[i].step.operands(),
-          user: Point(block: identifier, position: i),
-        )
-    {
-      placement.require_available(located.step.operands(), user: Point(block: identifier, position: step_index))?
-      check_step(draft.values, mut contents, located.step)?
-    }
-    placement.require_available(
-      block.terminator.operands(),
-      user: Point(block: identifier, position: block.steps.length()),
+    let inherited = Contents(current: own start, user: BlockId(index))
+    mut passages.push(trace_block(draft, placement, own inherited, index)?)
+    check_terminator(
+      draft,
+      passages[0].entered,
+      passages[index].left,
+      draft.blocks[index].terminator,
+      user: BlockId(index),
     )?
-    check_terminator(draft, entries[0], contents, block.terminator, user: identifier)?
-    mut exits.push(own contents)
   }
-  for index, block in draft.blocks.enumerate()
-    invariant entries.length() == draft.blocks.length() && exits.length() == draft.blocks.length()
-    invariant forall i in 0..visited.length() => edges_are_typed(draft.values, draft.blocks, draft.blocks[i])
-    invariant forall i in 0..visited.length() =>
+  Ok(own passages)
+}
+
+fn check_edges(draft: Draft, placement: Placement, passages: List[Passage]) -> Result[Unit, Violation]
+  requires passages.length() == draft.blocks.length()
+  requires forall i in 0..draft.blocks.length() => records(draft, passages[i], block: i)
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks.length() => edges_are_linear(draft, passages.model(), block: i))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks.length() => edges_are_typed(draft.values, draft.blocks, draft.blocks[i]))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks.length() =>
+      has_available_arguments(
+        placement.homes,
+        placement.dominators,
+        draft.values,
+        draft.blocks[i],
+        identifier: BlockId(i),
+      ))
+{
+  for index in 0..draft.blocks.length()
+    invariant forall i in 0..index => edges_are_linear(draft, passages.model(), block: i)
+    invariant forall i in 0..index => edges_are_typed(draft.values, draft.blocks, draft.blocks[i])
+    invariant forall i in 0..index =>
       has_available_arguments(
         placement.homes,
         placement.dominators,
@@ -279,17 +346,19 @@ fn check_blocks(draft: Draft, placement: Placement) -> Result[Unit, Violation]
         identifier: BlockId(i),
       )
   {
-    let user = Point(block: BlockId(index), position: block.steps.length())
-    for edge in block.terminator.edges()
+    let edges = draft.blocks[index].terminator.edges()
+    let user = Point(block: BlockId(index), position: draft.blocks[index].steps.length())
+    for edge in edges
+      invariant forall i in 0..visited.length() => joins_linearly(draft, passages.model(), index, edges[i])
+      invariant forall i in 0..visited.length() => edge_is_typed(draft.values, draft.blocks, edges[i])
       invariant forall i in 0..visited.length() =>
-        edge_is_typed(draft.values, draft.blocks, block.terminator.edges()[i])
-      invariant forall i in 0..visited.length() =>
-        arguments_are_available(placement.homes, placement.dominators, draft.values, block.terminator.edges()[i], user)
+        arguments_are_available(placement.homes, placement.dominators, draft.values, edges[i], user)
     {
-      let Some(entering) = entries.get(edge.target.index) else {
+      let target = edge.target.index
+      if target >= passages.length() {
         return Err(Violation.UnknownTarget(source: BlockId(index)))
       }
-      check_edge(draft, placement, exits[index], entering, edge, user)?
+      check_edge(draft, placement, passages[index].left, passages[target].entered, edge, user)?
     }
   }
   Ok(Unit)
