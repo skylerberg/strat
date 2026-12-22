@@ -64,9 +64,10 @@ keyed by definition ID. Each variant of `core.Definition` starts
 with its declaration. Resolution reads the variant tag and declaration
 without decoding the remaining fields.
 A function owns its parameters, contract and optional body. A type owns its
-shape and invariants. A capability declares its operations. The compiler
-projects the signature, body and contract from the definition. A parameter
-retains its declared type and mode when they differ from its binding.
+shape and invariants. A capability declares its operations. Compiler passes
+read the variants directly. The database hashes bodies and contracts
+independently. A parameter retains its declared type and mode when they
+differ from its binding.
 
 The checker resolves each member to its owner and each implementation
 method to its capability method. The implementing type and capability
