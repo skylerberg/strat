@@ -12,11 +12,6 @@ use mir.mir
 use standard.binary
 use type_properties
 
-type Body =
-  | Written(body: emission.Body)
-  | Routine(draft: ssa.Draft)
-  | Data(rendered: List[UInt8])
-
 type UnitRecord(
   dependencies: List[identity.DefinitionId],
   references: List[CodeUnit],
@@ -25,37 +20,6 @@ type UnitRecord(
   links: UnitLinks,
   content: Option[store.Digest],
 )
-
-fn load_bodies(
-  symbols: List[symbol.Symbol],
-  contents: Map[symbol.Symbol, store.Digest],
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-) -> Result[Map[symbol.Symbol, Body], Interruption]
-  uses store.ArtifactStore
-{
-  var bodies: Map[symbol.Symbol, Body] = [:]
-  var unloaded: List[symbol.Symbol] = []
-  for symbol in symbols {
-    match fresh_bodies.get(symbol) {
-      Some(body) => mut bodies.insert(symbol, body.copy())
-      None => mut unloaded.push(symbol)
-    }
-  }
-  let artifacts = read_artifacts(make_keys(unloaded, StageKind.ContentStage, configurations))?
-  var missing: List[symbol.Symbol] = []
-  for symbol in unloaded {
-    let body = match artifacts.get(symbol) {
-      Some(artifact) if contents.get(symbol) == Some(artifact.output) => binary.decode[Body](artifact.payload).ok()
-      Some(_) | None => None
-    }
-    match body {
-      Some(present) => mut bodies.insert(symbol, present.copy())
-      None => mut missing.push(symbol)
-    }
-  }
-  if missing.is_empty() { Ok(own bodies) } else { Err(Interruption.Evicted(own missing)) }
-}
 
 type LoweringInputs(
   unit: CodeUnit,
@@ -173,6 +137,7 @@ fn accept_body(
   match own lowered {
     Written(body) => AcceptedBody(callees: body.list_callees(), body: Ok(Body.Written(own body)))
     Routine(draft) => AcceptedBody(callees: list_direct_callees(draft), body: Ok(Body.Routine(own draft)))
+    Machine(routine) => AcceptedBody(callees: [], body: Ok(Body.Machine(routine)))
     Rendered(rendered) => AcceptedBody(callees: [], body: Ok(Body.Data(own rendered)))
     Datum(layout, datum) => AcceptedBody(
       callees: [],
@@ -181,78 +146,137 @@ fn accept_body(
   }
 }
 
-type EncodedBody(body: Body, payload: List[UInt8], digest: store.Digest)
-
-fn EncodedBody.create(body: own Body) -> EncodedBody {
-  let payload = binary.encode(body)
-  EncodedBody(own body, digest: store.Digest.of(payload), own payload)
-}
-
-type LoweredResult(record: UnitRecord, body: Option[EncodedBody], rejection: Option[data.DataError])
+type LoweredResult(record: UnitRecord, body: Result[Body, data.DataError])
 
 type Unlowered =
   | Unloaded
   | Unevaluated(site: Option[SourcePosition])
   | Failing(failure: LoweringFailure)
 
-type LoweredPart(symbol: symbol.Symbol, outcome: Result[LoweredResult, Unlowered])
+type LoweredPart(symbol: symbol.Symbol, name: String, outcome: Result[LoweredResult, Unlowered])
 
 fn describe_lowered(
-  definitions: program.Program.Typed,
   symbol: symbol.Symbol,
+  name: String,
   unit: CodeUnit,
-  lowered: own Option[LoweredUnit],
+  lowered: own LoweredUnit,
   reads: own declarations.Reads,
   render_data: fn(symbol.Symbol, String, layout.Layout, data.Datum) -> Result[List[UInt8], data.DataError],
 ) -> LoweredResult {
-  let Some(lowered_unit) = own lowered else {
-    let content = match unit {
-      MachineRoutine(routine) => Some(digest_of(routine))
-      Instance(_)
-      | Routine(_)
-      | RuntimeObject(_)
-      | Text(_)
-      | Literal(..)
-      | InitializeSeeds
-      | RunScheduler
-      | FinishTask
-      | BeginBlocking
-      | EndBlocking => None
-    }
-    let record = UnitRecord(
-      dependencies: [],
-      references: [],
-      callees: [],
-      positions: [],
-      links: unlinked.copy(),
-      content,
-    )
-    return LoweredResult(own record, body: None, rejection: None)
-  }
-  let accepted = accept_body(own lowered_unit.body, symbol, name_unit(definitions, unit), render_data)
+  let accepted = accept_body(own lowered.body, symbol, name, render_data)
   var dependencies = own reads
   if find_body_owner(unit) is Some(owner) {
     mut dependencies.record(owner)
   }
-  var body: Option[EncodedBody] = None
-  var rejection: Option[data.DataError] = None
-  match own accepted.body {
-    Ok(present) => body = Some(EncodedBody.create(own present))
-    Err(error) => rejection = Some(own error)
-  }
-  let content = match body {
-    Some(encoded) => Some(encoded.digest)
-    None => None
-  }
   let record = UnitRecord(
     dependencies: dependencies.list(),
-    references: own lowered_unit.references,
+    references: own lowered.references,
     callees: own accepted.callees,
-    positions: own lowered_unit.positions,
-    links: own lowered_unit.links,
-    content,
+    positions: own lowered.positions,
+    links: own lowered.links,
+    content: None,
   )
-  LoweredResult(own record, own body, own rejection)
+  LoweredResult(own record, body: own accepted.body)
+}
+
+type FinishedUnit(record: UnitRecord, code: Option[CompiledCode], rejection: Option[data.DataError])
+
+type FinishedPart(symbol: symbol.Symbol, outcome: Result[FinishedUnit, Unlowered])
+
+type NamedBody(name: String, body: Body)
+
+fn is_compiled_alone(body: Body, profile: Profile) -> Bool {
+  profile is Development || body is Data(_) | Machine(_)
+}
+
+fn finish_lowered(
+  symbol: symbol.Symbol,
+  name: String,
+  lowered: own LoweredResult,
+  configuration: Configuration,
+  configurations: ConfigurationDigests,
+  has_code: fn(symbol.Symbol, store.Digest) -> Bool,
+  entries: mut List[KeyedArtifact],
+) -> Result[FinishedUnit, Interruption]
+  uses Panic
+{
+  let body = match own lowered.body {
+    Ok(present) => own present
+    Err(error) => return Ok(FinishedUnit(record: own lowered.record, code: None, rejection: Some(own error)))
+  }
+  if !is_compiled_alone(body, configuration.profile) {
+    let artifact = make_artifact(configurations.lowering, NamedBody(name: name.copy(), own body))
+    let record = own lowered.record with (content: Some(artifact.output))
+    mut entries.push(
+      KeyedArtifact(key: make_key(symbol, StageKind.ContentStage, configurations), own artifact),
+    )
+    return Ok(FinishedUnit(own record, code: None, rejection: None))
+  }
+  let content = digest_of(body)
+  let record = own lowered.record with (content: Some(content))
+  let inputs = digest_separate_code(name, content, configurations)
+  if has_code(symbol, inputs) {
+    return Ok(FinishedUnit(own record, code: None, rejection: None))
+  }
+  let compiled = CompiledCode(inputs, code: compile_separately(symbol, name, own body, configuration)?)
+  mut entries.push(compiled.store(symbol, configurations))
+  Ok(FinishedUnit(own record, code: Some(own compiled), rejection: None))
+}
+
+let functions_per_chunk: UInt64 = 32
+
+type LoweringChunk(work: List[LoweringWork])
+
+type FinishedChunk(parts: List[FinishedPart], failure: Option[Interruption])
+
+fn lower_units(
+  units: List[CodeUnit],
+  configuration: Configuration,
+  configurations: ConfigurationDigests,
+  has_code: fn(symbol.Symbol, store.Digest) -> Bool,
+  lower: (fn(List[LoweringWork], (fn(own LoweredPart) uses Panic modifies captures)) uses Panic, RunForever),
+) -> Result[List[FinishedPart], Interruption]
+  uses store.ArtifactStore, Tasks, Panic, RunForever
+{
+  var chunks: List[LoweringChunk] = []
+  for work in split_into_chunks(group_by_function(units), functions_per_chunk) {
+    mut chunks.push(LoweringChunk(own work))
+  }
+  let finished = run_in_parallel(own chunks, run: fn(chunk) {
+    var parts: List[FinishedPart] = []
+    var entries: List[KeyedArtifact] = []
+    var failure: Option[Interruption] = None
+    lower(chunk.work, fn(part: own LoweredPart) modifies parts, entries, failure {
+      let (symbol, name, outcome) = own part
+      match own outcome {
+        Ok(lowered) => match finish_lowered(
+          symbol,
+          name,
+          own lowered,
+          configuration,
+          configurations,
+          has_code,
+          mut entries,
+        ) {
+          Ok(unit) => mut parts.push(FinishedPart(symbol, outcome: Ok(own unit)))
+          Err(error) => failure = Some(own error)
+        }
+        Err(cause) => mut parts.push(FinishedPart(symbol, outcome: Err(own cause)))
+      }
+    })
+    if failure is None && write_keyed(own entries) is Err(error) {
+      failure = Some(own error)
+    }
+    FinishedChunk(own parts, own failure)
+  })
+  var parts: List[FinishedPart] = []
+  for (parts: chunk_parts, failure) in own finished {
+    if own failure is Some(error) {
+      return Err(own error)
+    }
+    mut parts.append(own chunk_parts)
+  }
+  Ok(own parts)
 }
 
 internal type SettledUnit(
@@ -267,34 +291,34 @@ type UnloweredUnit(symbol: symbol.Symbol, unit: CodeUnit, cause: Unlowered)
 
 type RejectedUnit(symbol: symbol.Symbol, rejection: data.DataError)
 
-internal type Settlement(units: List[SettledUnit], failures: List[UnloweredUnit], rejected: List[RejectedUnit])
+internal type Settlement(
+  units: List[SettledUnit],
+  code: Map[symbol.Symbol, CompiledCode],
+  failures: List[UnloweredUnit],
+  rejected: List[RejectedUnit],
+)
 
-type RelocatedUnits(units: Map[symbol.Symbol, SettledUnit], unmatched: List[symbol.Symbol])
+type RelocatedUnit(symbol: symbol.Symbol, record: UnitRecord)
+
+type RelocatedUnits(units: List[RelocatedUnit], unmatched: List[symbol.Symbol])
 
 fn load_relocated(
   symbols: List[symbol.Symbol],
-  linked: LinkedProgram,
+  dependencies: DependencyIndex,
   configurations: ConfigurationDigests,
 ) -> Result[RelocatedUnits, Interruption]
   uses store.ArtifactStore
 {
   let artifacts = read_artifacts(make_keys(symbols, StageKind.RecordStage, configurations))?
-  var units: Map[symbol.Symbol, SettledUnit] = [:]
+  var units: List[RelocatedUnit] = []
   var unmatched: List[symbol.Symbol] = []
   for symbol in symbols {
-    if linked.find_unit(symbol)? is Some(previous)
+    if dependencies.find_edges(symbol)? is Some(edges)
       && artifacts.get(symbol) is Some(artifact)
-      && artifact.output == previous.record
+      && artifact.output == edges.record
       && binary.decode[UnitRecord](artifact.payload) is Ok(record)
     {
-      let settled = SettledUnit(
-        symbol,
-        unit: previous.unit.copy(),
-        record: record.copy(),
-        record_digest: previous.record,
-        references: previous.references.copy(),
-      )
-      mut units.insert(symbol, own settled)
+      mut units.push(RelocatedUnit(symbol, own record))
     } else {
       mut unmatched.push(symbol)
     }
@@ -302,19 +326,60 @@ fn load_relocated(
   Ok(RelocatedUnits(own units, own unmatched))
 }
 
+type SeparateUnit(symbol: symbol.Symbol, inputs: store.Digest)
+
+type RestoredUnit(symbol: symbol.Symbol, code: Option[CompiledCode])
+
+fn restore_separate_chunk(
+  units: List[SeparateUnit],
+  configurations: ConfigurationDigests,
+) -> Result[List[RestoredUnit], Interruption]
+  uses store.ArtifactStore
+{
+  let keys = make_keys(units.map(fn(unit) { unit.symbol }), StageKind.GeneratedStage, configurations)
+  var artifacts = read_artifacts(keys)?
+  var restored: List[RestoredUnit] = []
+  for (symbol, inputs) in units {
+    mut restored.push(RestoredUnit(symbol, code: restore_code(mut artifacts.take(symbol), inputs)))
+  }
+  Ok(own restored)
+}
+
+fn restore_separate_units(
+  units: own List[SeparateUnit],
+  configurations: ConfigurationDigests,
+) -> Result[List[RestoredUnit], Interruption]
+  uses store.ArtifactStore, Tasks
+{
+  let restored = run_in_parallel(split_into_chunks(own units, functions_per_chunk), run: fn(chunk) {
+    restore_separate_chunk(chunk, configurations)
+  })
+  var collected: List[RestoredUnit] = []
+  for chunk in own restored {
+    mut collected.append((own chunk)?)
+  }
+  Ok(own collected)
+}
+
+fn is_separate_unit(unit: CodeUnit, profile: Profile) -> Bool {
+  profile is Development || is_data_unit(unit) || unit is MachineRoutine(_)
+}
+
 internal fn settle_units(
   starts: List[CodeUnit],
-  linked: LinkedProgram,
-  evicted: Set[symbol.Symbol],
-  fresh_bodies: mut Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
+  dependencies: DependencyIndex,
+  linked: LinkedCode,
+  configuration: Configuration,
   symbol_of: fn(CodeUnit) -> symbol.Symbol,
+  name_of: fn(CodeUnit) -> String,
   is_declared: fn(identity.DefinitionId) -> Bool,
   digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever modifies captures),
-  lower: (fn(List[CodeUnit]) -> List[LoweredPart] uses Tasks, Panic, RunForever modifies captures),
+  lower: (fn(List[LoweringWork], (fn(own LoweredPart) uses Panic modifies captures)) uses Panic, RunForever),
 ) -> Result[Settlement, Interruption]
   uses store.ArtifactStore, Tasks, Panic, RunForever
 {
+  let configurations = configuration.digest_stages()
+  let is_linked = fn(symbol: symbol.Symbol, inputs: store.Digest) { has_code(linked, symbol, inputs) is Ok(true) }
   var visited: Set[symbol.Symbol] = []
   var frontier: List[(symbol.Symbol, CodeUnit)] = []
   for unit in starts {
@@ -324,77 +389,90 @@ internal fn settle_units(
     }
   }
   var units: List[SettledUnit] = []
+  var code: Map[symbol.Symbol, CompiledCode] = [:]
   var failures: List[UnloweredUnit] = []
   var rejected: List[RejectedUnit] = []
-  var lowered: Map[symbol.Symbol, Result[LoweredResult, Unlowered]] = [:]
+  var lowered: Map[symbol.Symbol, Result[FinishedUnit, Unlowered]] = [:]
   while !frontier.is_empty() {
-    var readable: List[symbol.Symbol] = []
-    for (symbol, unit) in frontier {
-      let is_evicted = evicted.contains(symbol) && !fresh_bodies.contains_key(symbol)
-      if !(unit is MachineRoutine(_)) && !is_evicted {
-        mut readable.push(symbol)
-      }
-    }
-    let stored = read_artifacts(make_keys(readable, StageKind.RecordStage, configurations))?
+    let stored = read_artifacts(
+      make_keys(
+        frontier.map(fn(entry) {
+          let (symbol, _) = entry
+          symbol
+        }),
+        StageKind.RecordStage,
+        configurations,
+      ),
+    )?
     var records: Map[symbol.Symbol, UnitRecord] = [:]
-    var stale: List[CodeUnit] = []
+    var separate: List[SeparateUnit] = []
     for (symbol, unit) in frontier {
       if stored.get(symbol) is Some(artifact)
         && binary.decode[UnitRecord](artifact.payload) is Ok(record)
         && digest_inputs(unit, record.dependencies) == artifact.inputs
       {
-        mut records.insert(symbol, own record)
-      } else if !lowered.contains_key(symbol) {
-        if linked.find_unit(symbol)? is Some(previous) && !previous.dependencies.all(is_declared) {
-          mut lowered.insert(symbol, Err(Unlowered.Unloaded))
-        } else {
-          mut stale.push(unit.copy())
+        if is_separate_unit(unit, configuration.profile) && record.content is Some(content) {
+          let inputs = digest_separate_code(name_of(unit), content, configurations)
+          if !is_linked(symbol, inputs) {
+            mut separate.push(SeparateUnit(symbol, inputs))
+          }
         }
+        mut records.insert(symbol, own record)
       }
     }
-    if !stale.is_empty() {
-      for part in own lower(stale) {
-        mut lowered.insert(part.symbol, own part.outcome)
+    for (symbol, code: restored) in own restore_separate_units(own separate, configurations)? {
+      match own restored {
+        Some(compiled) => mut code.insert(symbol, own compiled)
+        None => mut records.remove(symbol)
       }
+    }
+    var stale: List[CodeUnit] = []
+    for (symbol, unit) in frontier {
+      if records.contains_key(symbol) || lowered.contains_key(symbol) {
+        continue
+      }
+      if dependencies.find_edges(symbol)? is Some(edges) && !edges.dependencies.all(is_declared) {
+        mut lowered.insert(symbol, Err(Unlowered.Unloaded))
+      } else {
+        mut stale.push(unit.copy())
+      }
+    }
+    for part in own lower_units(stale, configuration, configurations, is_linked, lower)? {
+      mut lowered.insert(part.symbol, own part.outcome)
     }
     var entries: List[(store.Key, store.Artifact)] = []
     var next: List[(symbol.Symbol, CodeUnit)] = []
     for (symbol, unit) in own frontier {
       let record = match mut records.take(symbol) {
         Some(current) => own current
-        None => {
-          let result = match mut lowered.take(symbol) {
-            Some(Ok(completed)) => own completed
-            Some(Err(cause)) => {
-              mut failures.push(UnloweredUnit(symbol, own unit, own cause))
-              continue
+        None => match mut lowered.take(symbol) {
+          Some(Ok(finished)) => {
+            if own finished.code is Some(compiled) {
+              mut code.insert(symbol, own compiled)
             }
-            None => return Err(Interruption.Failed(BuildError.Unrecoverable(symbols: [symbol])))
+            match own finished.rejection {
+              Some(rejection) => mut rejected.push(RejectedUnit(symbol, own rejection))
+              None => {
+                let inputs = digest_inputs(unit, finished.record.dependencies)
+                mut entries.push(
+                  (make_key(symbol, StageKind.RecordStage, configurations), make_artifact(inputs, finished.record)),
+                )
+              }
+            }
+            own finished.record
           }
-          if own result.rejection is Some(rejection) {
-            mut rejected.push(RejectedUnit(symbol, own rejection))
+          Some(Err(cause)) => {
+            mut failures.push(UnloweredUnit(symbol, own unit, own cause))
+            continue
           }
-          if own result.body is Some((body, payload, digest)) {
-            let inputs = digest_inputs(unit, result.record.dependencies)
-            mut entries.push(
-              (make_key(symbol, StageKind.RecordStage, configurations), make_artifact(inputs, result.record)),
-            )
-            mut entries.push(
-              (
-                make_key(symbol, StageKind.ContentStage, configurations),
-                store.Artifact(inputs, output: digest, own payload),
-              ),
-            )
-            mut fresh_bodies.insert(symbol, own body)
-          }
-          own result.record
+          None => return Err(Interruption.Failed(BuildError.Unrecoverable(symbols: [symbol])))
         }
       }
       var references: List[symbol.Symbol] = []
       for reference in record.references {
         let referenced = symbol_of(reference)
         mut references.push(referenced)
-        if !linked.has_unit(referenced)? && mut visited.insert_new(referenced) {
+        if !dependencies.has_unit(referenced)? && mut visited.insert_new(referenced) {
           mut next.push((referenced, reference.copy()))
         }
       }
@@ -411,5 +489,5 @@ internal fn settle_units(
     write_artifacts(entries)?
     frontier = own next
   }
-  Ok(Settlement(own units, own failures, own rejected))
+  Ok(Settlement(own units, own code, own failures, own rejected))
 }

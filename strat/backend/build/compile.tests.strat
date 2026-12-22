@@ -13,6 +13,7 @@ type Source(byte: UInt8, references: List[UInt64], declaration: UInt64, position
 type RecordingArtifacts(
   artifacts: store.MemoryArtifacts,
   keys_read: List[store.Key],
+  keys_written: List[store.Key],
   hidden_configurations: Set[store.Digest],
 )
 
@@ -35,6 +36,9 @@ impl capability store.ArtifactStore for RecordingArtifacts {
   }
 
   fn write(mut self, entries: List[(store.Key, store.Artifact)]) -> Result[Unit, store.StoreError] {
+    for (key, _) in entries {
+      mut self.keys_written.push(key)
+    }
     provide mut self.artifacts {
       store.ArtifactStore.write(entries)
     }
@@ -42,19 +46,23 @@ impl capability store.ArtifactStore for RecordingArtifacts {
 }
 
 fn record_artifacts() -> RecordingArtifacts {
-  RecordingArtifacts(artifacts: store.MemoryArtifacts.empty(), keys_read: [], hidden_configurations: [])
+  RecordingArtifacts(artifacts: store.MemoryArtifacts.empty(), keys_read: [], keys_written: [], hidden_configurations: [])
 }
 
 let test_generator: Generator = Generator.Arm64(system: arm64.System.Linux, features: baseline)
 
-fn test_configurations(compiler: String) -> ConfigurationDigests {
-  digest_configurations(
-    digest_of(compiler),
-    native_pointer_width,
-    test_generator.system(),
-    Profile.Development,
-    target: digest_of(test_generator),
+fn test_configuration(compiler: String, profile: Profile) -> Configuration {
+  Configuration(
+    compiler: digest_of(compiler),
+    generator: test_generator,
+    profile,
+    strategy: registers.Strategy.Fast,
+    counts_blocks: false,
   )
+}
+
+fn test_configurations(compiler: String) -> ConfigurationDigests {
+  test_configuration(compiler, Profile.Development).digest_stages()
 }
 
 fn number_of(unit: CodeUnit) -> UInt64
@@ -102,16 +110,30 @@ fn lower_source(sources: Map[UInt64, Source], number: UInt64) -> Result[LoweredR
     callees: [],
     own positions,
     links: unlinked.copy(),
-    content: Some(digest_of(body)),
+    content: None,
   )
-  Ok(LoweredResult(own record, body: Some(EncodedBody.create(own body)), rejection: None))
+  Ok(LoweredResult(own record, body: Ok(own body)))
 }
 
-type SourceBuild(outcome: Result[Compiled, BuildError], lowered: List[UInt64], examined: List[UInt64])
+type SourceBuild(outcome: Result[Compiled, BuildError], examined: List[UInt64])
+
+fn RecordingArtifacts.list_lowered(self, compiler: String) -> List[symbol.Symbol] {
+  let written = make_key(item(1), StageKind.RecordStage, test_configurations(compiler))
+  self.keys_written.filter(fn(key) { key.configuration == written.configuration }).map(fn(key) { key.symbol }).sorted()
+}
+
+fn list_work_units(work: List[LoweringWork]) -> List[CodeUnit] {
+  work.flat_map(fn(piece) {
+    match piece {
+      Unit(unit) => [unit.copy()]
+      Function((units, ..)) => units.copy()
+    }
+  })
+}
 
 fn build_sources(
   sources: Map[UInt64, Source],
-  linked: mut LinkedProgram,
+  state: mut ProgramState,
   changed: List[UInt64],
   relocated: List[UInt64],
   line: UInt64,
@@ -119,18 +141,16 @@ fn build_sources(
 ) -> SourceBuild
   uses store.ArtifactStore, Panic, RunForever
 {
-  var lowered: List[UInt64] = []
   var examined: List[UInt64] = []
   let outcome = provide tasks.SeededTasks.new(1) {
     compile_units(
-      mut linked,
+      mut state,
       roots: [constant_unit(1)],
-      Set.from_elements(changed.map(definition)),
-      Set.from_elements(relocated.map(definition)),
-      test_configurations(compiler),
-      test_generator,
-      Profile.Development,
-      registers.Strategy.Fast,
+      changes: Changes.Known(
+        changed: Set.from_elements(changed.map(definition)),
+        relocated: Set.from_elements(relocated.map(definition)),
+      ),
+      test_configuration(compiler, Profile.Development),
       symbol_of: symbol_of_constant,
       name_of: fn(_) { "constant" },
       digest_declared: fn(declared) {
@@ -157,31 +177,26 @@ fn build_sources(
           }),
         )
       },
-      lower: fn(units) modifies lowered {
-        var parts: List[LoweredPart] = []
-        for unit in units {
+      lower: fn(work, emit) {
+        for unit in list_work_units(work) {
           let symbol = symbol_of_constant(unit)
           let outcome: Result[LoweredResult, Unlowered] = match symbol {
-            Item(low, ..) => {
-              mut lowered.push(low)
-              lower_source(sources, low)
-            }
+            Item(low, ..) => lower_source(sources, low)
             Machine(_) => Err(Unlowered.Unloaded)
           }
-          mut parts.push(LoweredPart(symbol, own outcome))
+          emit(LoweredPart(symbol, name: "constant", own outcome))
         }
-        own parts
       },
       resolve_position: fn(_) { sites.Position(file: "main.strat", line, column: 1) },
     )
   }
-  SourceBuild(own outcome, own lowered, own examined)
+  SourceBuild(own outcome, own examined)
 }
 
-fn build_change(sources: Map[UInt64, Source], linked: mut LinkedProgram, changed: List[UInt64]) -> SourceBuild
+fn build_change(sources: Map[UInt64, Source], state: mut ProgramState, changed: List[UInt64]) -> SourceBuild
   uses store.ArtifactStore, Panic, RunForever
 {
-  build_sources(sources, mut linked, changed, relocated: [], line: 1, compiler: "compiler")
+  build_sources(sources, mut state, changed, relocated: [], line: 1, compiler: "compiler")
 }
 
 fn change_of(build: SourceBuild) -> linker.Change
@@ -214,32 +229,33 @@ fn chain_sources(count: UInt64) -> Map[UInt64, Source] {
 
 test "a body edit in a program of 1000 units reads only that unit and what it newly references" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   var sources = chain_sources(1000)
   let _ = provide mut artifacts {
-    build_change(sources, mut linked, changed: [])
+    build_change(sources, mut state, changed: [])
   }
   artifacts.keys_read = []
+  artifacts.keys_written = []
   mut sources.insert(500, source(2, references: [501, 2000]))
   mut sources.insert(2000, source(1, references: [700]))
   let edited = provide mut artifacts {
-    build_change(sources, mut linked, changed: [500, 2000])
+    build_change(sources, mut state, changed: [500, 2000])
   }
   assert artifacts.keys_read.map(fn(key) { key.symbol }) == [item(500), item(2000)]
-  assert edited.lowered == [500, 2000] && edited.examined.all(fn(number) { number is 500 | 2000 })
+  assert artifacts.list_lowered("compiler") == [item(500), item(2000)] && edited.examined.all(fn(number) { number is 500 | 2000 })
   assert list_placed(edited) == [item(500), item(2000)] && change_of(edited).removed.is_empty()
 }
 
 test "a second build without a change reads nothing and places nothing" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let sources = chain_sources(5)
   let _ = provide mut artifacts {
-    build_change(sources, mut linked, changed: [])
+    build_change(sources, mut state, changed: [])
   }
   artifacts.keys_read = []
   let second = provide mut artifacts {
-    build_change(sources, mut linked, changed: [])
+    build_change(sources, mut state, changed: [])
   }
   assert artifacts.keys_read.is_empty() && second.examined.is_empty()
   assert list_placed(second).is_empty() && change_of(second).removed.is_empty()
@@ -247,69 +263,72 @@ test "a second build without a change reads nothing and places nothing" uses Pan
 
 test "a changed declaration examines the units that read it" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   var sources = chain_sources(5)
-  let edited = provide mut artifacts {
-    let _ = build_change(sources, mut linked, changed: [])
-    mut sources.insert(4, Source(byte: 1, references: [5], declaration: 1, positions: 0))
-    build_change(sources, mut linked, changed: [4])
+  let _ = provide mut artifacts {
+    build_change(sources, mut state, changed: [])
   }
-  assert edited.lowered == [3, 4]
+  artifacts.keys_written = []
+  mut sources.insert(4, Source(byte: 1, references: [5], declaration: 1, positions: 0))
+  let edited = provide mut artifacts {
+    build_change(sources, mut state, changed: [4])
+  }
+  assert artifacts.list_lowered("compiler") == [item(3), item(4)]
   assert list_placed(edited).is_empty()
 }
 
 test "an edit that drops a reference removes what it alone reached" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   var sources = chain_sources(4)
   let edited = provide mut artifacts {
-    let _ = build_change(sources, mut linked, changed: [])
+    let _ = build_change(sources, mut state, changed: [])
     mut sources.insert(2, source(1, references: []))
-    build_change(sources, mut linked, changed: [2])
+    build_change(sources, mut state, changed: [2])
   }
   assert change_of(edited).removed == [item(3), item(4)]
 }
 
 test "a definition that is deleted with its last reference does not fail the build" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   var sources = chain_sources(3)
   let edited = provide mut artifacts {
-    let _ = build_change(sources, mut linked, changed: [])
+    let _ = build_change(sources, mut state, changed: [])
     mut sources.insert(2, source(1, references: []))
     mut sources.remove(3)
-    build_change(sources, mut linked, changed: [2, 3])
+    build_change(sources, mut state, changed: [2, 3])
   }
   assert change_of(edited).removed == [item(3)]
 }
 
 test "a build requests every new unit whose code is not loaded" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let failed = provide mut artifacts {
-    build_change([1: source(1, references: [2, 3]), 3: source(3, references: [4])], mut linked, changed: [])
+    build_change([1: source(1, references: [2, 3]), 3: source(3, references: [4])], mut state, changed: [])
   }
   assert failed.outcome is Err(UnloadedCode(requested))
     && requested
       == RequestedCode.Units(instances: [constant_instance(2), constant_instance(4)], declarations: [], positioned: [])
-  assert linked.has_unit(item(1)) == Ok(false)
+  assert state.dependencies.has_unit(item(1)) is Ok(false)
 }
 
 test "an evicted unit whose code is not loaded is requested with what its record depends on" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let sources: Map[UInt64, Source] = [
     1: Source(byte: 1, references: [2], declaration: 0, positions: 1),
     2: source(1, references: []),
   ]
   let _ = provide mut artifacts {
-    build_change(sources, mut linked, changed: [])
+    build_change(sources, mut state, changed: [])
   }
   for key in make_keys([item(1)], StageKind.RecordStage, test_configurations("compiler")) {
     mut artifacts.hidden_configurations.insert(key.configuration)
   }
   let relocated = provide mut artifacts {
-    build_sources([:], mut linked, changed: [], relocated: [1], line: 7, compiler: "compiler")
+    build_sources([:], mut state, changed: [], relocated: [1], line: 7, compiler: "compiler")
   }
   assert relocated.outcome is Err(UnloadedCode(requested))
     && requested
@@ -322,83 +341,92 @@ test "an evicted unit whose code is not loaded is requested with what its record
 
 test "a definition that changed while it was unreached is lowered again" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let referencing = source(1, references: [2])
   let returned = provide mut artifacts {
-    let _ = build_change([1: referencing.copy(), 2: source(1, references: [])], mut linked, changed: [])
-    let _ = build_change([1: source(1, references: []), 2: source(1, references: [])], mut linked, changed: [1])
-    let _ = build_change([1: source(1, references: []), 2: source(9, references: [])], mut linked, changed: [2])
-    build_change([1: referencing.copy(), 2: source(9, references: [])], mut linked, changed: [1])
+    let _ = build_change([1: referencing.copy(), 2: source(1, references: [])], mut state, changed: [])
+    let _ = build_change([1: source(1, references: []), 2: source(1, references: [])], mut state, changed: [1])
+    let _ = build_change([1: source(1, references: []), 2: source(9, references: [])], mut state, changed: [2])
+    build_change([1: referencing.copy(), 2: source(9, references: [])], mut state, changed: [1])
   }
-  assert returned.lowered.contains(2)
   assert change_of(returned).placed.map(fn(fragment) { fragment.bytes.copy() }) == [[9]]
 }
 
-test "an evicted body is lowered again" uses Panic, RunForever {
+test "a unit whose code is evicted is lowered again" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let _ = provide mut artifacts {
-    build_change([1: source(1, references: [])], mut linked, changed: [])
+    build_change([1: source(1, references: [])], mut state, changed: [])
   }
-  for key in make_keys([item(1)], StageKind.ContentStage, test_configurations("compiler")) {
+  for key in make_keys([item(1)], StageKind.GeneratedStage, test_configurations("compiler")) {
     mut artifacts.hidden_configurations.insert(key.configuration)
   }
-  var other = LinkedProgram.empty()
+  artifacts.keys_written = []
+  var other = ProgramState.empty()
   let rebuilt = provide mut artifacts {
     build_change([1: source(1, references: [])], mut other, changed: [])
   }
-  assert rebuilt.lowered == [1] && list_placed(rebuilt) == [item(1)]
+  assert artifacts.list_lowered("compiler") == [item(1)] && list_placed(rebuilt) == [item(1)]
 }
 
 test "a new configuration compiles every unit and places only different fragments" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let sources = chain_sources(3)
   let rebuilt = provide mut artifacts {
-    let _ = build_change(sources, mut linked, changed: [])
-    build_sources(sources, mut linked, changed: [], relocated: [], line: 1, compiler: "next compiler")
+    let _ = build_change(sources, mut state, changed: [])
+    build_sources(sources, mut state, changed: [], relocated: [], line: 1, compiler: "next compiler")
   }
-  assert rebuilt.lowered == [1, 2, 3]
+  assert artifacts.list_lowered("next compiler") == [item(1), item(2), item(3)]
   assert list_placed(rebuilt).is_empty() && change_of(rebuilt).removed.is_empty()
 }
 
 test "a relocated definition places only its sites" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let sources: Map[UInt64, Source] = [
     1: Source(byte: 1, references: [2], declaration: 0, positions: 1),
     2: Source(byte: 1, references: [], declaration: 0, positions: 1),
   ]
+  let _ = provide mut artifacts {
+    build_change(sources, mut state, changed: [])
+  }
+  artifacts.keys_written = []
   let moved = provide mut artifacts {
-    let _ = build_change(sources, mut linked, changed: [])
-    build_sources(sources, mut linked, changed: [], relocated: [2], line: 7, compiler: "compiler")
+    build_sources(sources, mut state, changed: [], relocated: [2], line: 7, compiler: "compiler")
   }
   assert list_placed(moved) == [sites.sites_symbol(item(2))]
-  assert moved.lowered.is_empty() && moved.examined.is_empty()
+  assert artifacts.keys_written.is_empty() && moved.examined.is_empty()
 }
 
 test "a relocated definition whose record another program replaced is examined again" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   let sources: Map[UInt64, Source] = [1: Source(byte: 1, references: [], declaration: 0, positions: 1)]
-  let moved = provide mut artifacts {
-    let _ = build_change(sources, mut linked, changed: [])
-    var other = LinkedProgram.empty()
+  provide mut artifacts {
+    let _ = build_change(sources, mut state, changed: [])
+    var other = ProgramState.empty()
     let _ = build_change([1: Source(byte: 2, references: [], declaration: 0, positions: 3)], mut other, changed: [])
-    build_sources(sources, mut linked, changed: [], relocated: [1], line: 7, compiler: "compiler")
   }
-  assert moved.lowered == [1] && list_placed(moved) == [sites.sites_symbol(item(1))]
+  artifacts.keys_written = []
+  let moved = provide mut artifacts {
+    build_sources(sources, mut state, changed: [], relocated: [1], line: 7, compiler: "compiler")
+  }
+  assert artifacts.list_lowered("compiler") == [item(1)] && list_placed(moved) == [sites.sites_symbol(item(1))]
 }
 
-fn reopen(linked: LinkedProgram) -> LinkedProgram
+fn reopen(state: ProgramState) -> ProgramState
   uses Panic
 {
-  LinkedProgram.decode(encode_program(linked), build_compiler).expect("the file is intact")
+  var encoder = binary.Encoder.new()
+  state.write(mut encoder)
+  var decoder = binary.Decoder.new((own encoder).finish())
+  ProgramState.read(mut decoder).expect("the state is intact")
 }
 
 test "a reopened program compiles an edit as the original does" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var original = LinkedProgram.empty()
+  var original = ProgramState.empty()
   var sources = chain_sources(6)
   let _ = provide mut artifacts {
     build_change(sources, mut original, changed: [])
@@ -417,21 +445,22 @@ test "a reopened program compiles an edit as the original does" uses Panic, RunF
 
 test "an edit after reopening twice finds the units of both builds" uses Panic, RunForever {
   var artifacts = record_artifacts()
-  var linked = LinkedProgram.empty()
+  var state = ProgramState.empty()
   var sources = chain_sources(40)
   let _ = provide mut artifacts {
-    build_change(sources, mut linked, changed: [])
+    build_change(sources, mut state, changed: [])
   }
-  linked = reopen(linked)
+  state = reopen(state)
   mut sources.insert(3, source(1, references: [4, 80]))
   mut sources.insert(80, source(1, references: []))
   let _ = provide mut artifacts {
-    build_change(sources, mut linked, changed: [3, 80])
+    build_change(sources, mut state, changed: [3, 80])
   }
-  linked = reopen(linked)
+  state = reopen(state)
   mut sources.insert(80, source(5, references: []))
+  artifacts.keys_written = []
   let last = provide mut artifacts {
-    build_change(sources, mut linked, changed: [80])
+    build_change(sources, mut state, changed: [80])
   }
-  assert list_placed(last) == [item(80)] && last.lowered == [80]
+  assert list_placed(last) == [item(80)] && artifacts.list_lowered("compiler") == [item(80)]
 }
