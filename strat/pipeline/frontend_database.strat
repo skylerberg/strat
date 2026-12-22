@@ -1,8 +1,5 @@
-use standard.numbers.integers
-use standard.ordering
-use standard_library.well_known
-use support.format
 use core
+use core.core_walk
 use core.identity
 use core.program
 use core.types
@@ -12,12 +9,20 @@ use diagnostics.locations
 use packages.manifest
 use packages.project
 use parser
+use pipeline
+use pipeline.declaration_database
+use pipeline.frontend
+use pipeline.inference
+use pipeline.schedule
 use standard.binary
-use standard.cryptography
 use standard.graph
 use standard.hex
+use standard.numbers.integers
+use standard.ordering
 use standard.sqlite
+use standard_library.well_known
 use support.diagnostic
+use support.format
 use support.grant
 use support.path
 use support.source
@@ -34,12 +39,110 @@ use type_checker.visibility
 use type_properties
 use workspace
 
-public type DatabaseContext(
-  workspace_root: String,
-  compiler_version: String,
-  prebuilt_packages: Map[path.Package, UInt64],
-  now: Int64,
-)
+fn TypeReferences.collect_instantiation(mut self, instantiation: List[types.Argument]) {
+  for argument in instantiation {
+    mut self.collect_argument(argument)
+  }
+}
+
+fn TypeReferences.collect_substitution(mut self, substitution: types.Substitution) {
+  for binding in types.list_arguments(substitution) {
+    mut self.definitions.insert(binding.parameter.owner)
+    mut self.collect_argument(binding.argument)
+  }
+}
+
+internal fn TypeReferences.collect_resource(mut self, resource: core.Resource) {
+  match resource {
+    Calls(Capability(id)) => mut self.definitions.insert(id)
+    Calls(CapabilityMethod(capability, method)) => {
+      mut self.definitions.insert(capability)
+      mut self.definitions.insert(method)
+    }
+    Calls(FunctionParameter(_)) | Metric(_) => {}
+  }
+}
+
+internal fn TypeReferences.visit_body(mut self, definitions: program.Program.Typed, node: core_walk.Part) uses Panic {
+  match node {
+    Callee(callee, origin) => {
+      mut self.collect_uses(callee.uses)
+      match callee.target {
+        Function(callee: id, instantiation) => {
+          mut self.definitions.insert(id)
+          mut self.collect_instantiation(instantiation)
+        }
+        Operation(call) => {
+          mut self.collect_type(call.subject)
+          if call.operation is Hash {
+            mut self.definitions.insert(identity.make_well_known_method_id(well_known.Method.HasherWrite))
+            mut self.definitions.insert(identity.make_well_known_method_id(well_known.Method.HasherWriteStorage))
+          }
+        }
+        CapabilityMethod(capability, slot, instantiation) => {
+          let method = definitions.capability_method(capability, slot)
+          mut self.definitions.insert(capability)
+          mut self.definitions.insert(method)
+          mut self.collect_instantiation(instantiation)
+        }
+        Intrinsic(type_arguments, ..) => for argument in type_arguments {
+          mut self.collect_type(argument)
+        }
+        Indirect(_) => {}
+      }
+    }
+    Pattern(pattern) => {
+      mut self.collect_type(pattern.pattern_type)
+      if pattern.annotation is Adjusted(declared, ..) {
+        mut self.collect_type(declared)
+      }
+      core_walk.collect_pattern_constants(pattern, mut self.definitions)
+      match pattern.kind {
+        VariantBinding(binding_type, ..) =>
+          mut self.collect_type(binding_type)
+        _ => {}
+      }
+    }
+    Place(place) => {
+      if place.root is Constant(constant, ..) {
+        mut self.definitions.insert(constant)
+      }
+      mut self.collect_type(place.root.value_type())
+      for projection in place.projections {
+        mut self.collect_type(projection.value_type())
+      }
+    }
+    LoopClause(clause) => {
+      if clause is Cost(cost) {
+        mut self.collect_resource(cost.resource)
+      }
+    }
+    Expression(expression) => {
+      mut self.collect_type(expression.expression_type)
+      match expression.kind {
+        FunctionValue(function, instantiation, ..) => {
+          mut self.definitions.insert(function)
+          mut self.collect_instantiation(instantiation)
+        }
+        Lambda(captures, ..) => for capture in captures {
+          mut self.collect_type(capture.value_type)
+        }
+        Specification(TypeQuantified(value_type, ..) | SubtermQuantified(value_type, ..)) => mut self.collect_type(value_type)
+        Specification(BoundCost(self_type, ..)) => mut self.collect_type(self_type)
+        Provide(implementations, ..) => for implementation in implementations {
+          mut self.collect_type(implementation.value_type)
+          for provided in implementation.provides {
+            mut self.definitions.insert(provided.capability)
+            mut self.definitions.insert(provided.impl)
+            mut self.collect_substitution(provided.arguments)
+          }
+        }
+        _ => {}
+      }
+    }
+    _ => {}
+  }
+}
 
 type InterfaceFingerprint(
   interface: view program.Forward,
@@ -53,7 +156,7 @@ type ProjectFileEntry(
   source_hash: List[UInt8],
 )
 
-type PrepareDatabaseOutcome =
+internal type PrepareDatabaseOutcome =
   | Prepared(
     symbol_table: resolve.SymbolTable,
     package_graph: visibility.PackageGraph,
@@ -66,10 +169,10 @@ type PrepareDatabaseOutcome =
     synced_ids: List[UInt64],
     pending: List[identity.DefinitionId],
   )
-  | PrepareFailed(errors: FrontendErrors)
+  | PrepareFailed(errors: pipeline.FrontendErrors)
   | PrepareStoreError(error: sqlite.Error)
 
-type DatabaseStagesOutcome =
+internal type DatabaseStagesOutcome =
   | Ready(
     resolutions: resolve.ResolutionTable,
     grants: checking.Grants,
@@ -78,7 +181,7 @@ type DatabaseStagesOutcome =
     inferences: infer.InferenceTable,
     inputs: List[SignatureInputs],
   )
-  | StageFailed(errors: FrontendErrors)
+  | StageFailed(errors: pipeline.FrontendErrors)
   | StageStoreError(error: sqlite.Error)
 
 fn write_grants(encoder: mut binary.Encoder, capabilities: List[grant.Capability]) {
@@ -407,7 +510,7 @@ fn collect_symbol_paths(
 fn attach_syntax_for_files(
   symbols: mut resolve.SymbolTable,
   store: mut database.Store,
-  prefetched: mut PrefetchedCore,
+  prefetched: mut declaration_database.PrefetchedCore,
   session: workspace.DatabaseSession,
   file_table: mut parsed.Files,
   file_ids: List[identity.FileId],
@@ -437,7 +540,7 @@ fn attach_syntax_for_files(
       if !parameters.is_empty() { mut declaration_table.capability_parameters.insert(id, own parameters) }
     }
   }
-  load_stored_symbols(mut store, mut prefetched, session, mut symbols, mut file_table, mut declaration_table, paths, replaced: [])
+  declaration_database.load_stored_symbols(mut store, mut prefetched, session, mut symbols, mut file_table, mut declaration_table, paths, replaced: [])
 }
 
 fn check_retained_names(
@@ -511,17 +614,17 @@ fn report_import_diagnostics(
   }
 }
 
-fn prepare_and_sync_frontend(
+internal fn prepare_and_sync_frontend(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
   store: mut database.Store,
-  prefetched: mut PrefetchedCore,
-  database_context: DatabaseContext,
+  prefetched: mut declaration_database.PrefetchedCore,
+  database_context: pipeline.DatabaseContext,
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> PrepareDatabaseOutcome
   uses Panic, RunForever, generic Granted
 {
-  let package_graph = make_package_graph(all_packages)
+  let package_graph = frontend.make_package_graph(all_packages)
   let checked_packages = graph.Graph.from_successors(package_graph.dependencies_by_package).reachable(target_packages)
   var reported_packages: Set[path.Package] = Set.with_capacity(checked_packages.length())
   for checked_package in checked_packages {
@@ -671,7 +774,7 @@ fn prepare_and_sync_frontend(
       mut declaration_table.members.stored_packages.insert(copy root)
       let prebuilt_file_count = match prebuilt_modules.get(prebuilt_package_id) {
         Some(modules) => {
-          if install_stored_package_modules(root, modules.names, mut symbol_table) is Err(error) {
+          if declaration_database.install_stored_package_modules(root, modules.names, mut symbol_table) is Err(error) {
             return PrepareDatabaseOutcome.PrepareStoreError(own error)
           }
           modules.file_count
@@ -816,7 +919,7 @@ fn prepare_and_sync_frontend(
     if !module_inputs.is_empty() && !declaration_table.members.stored_packages.is_empty() {
       var paths: Set[path.ItemPath] = []
       for file in module_inputs { collect_symbol_paths(mut paths, file.parsed, file.imports) }
-      if load_stored_symbols(
+      if declaration_database.load_stored_symbols(
         mut store, mut prefetched, session, mut symbol_table, mut file_table, mut declaration_table, paths, replaced,
       ) is Err(error) { return PrepareDatabaseOutcome.PrepareStoreError(own error) }
     }
@@ -841,7 +944,7 @@ fn prepare_and_sync_frontend(
     ) is Err(error) { return PrepareDatabaseOutcome.PrepareStoreError(own error) }
     if !rejected.is_empty() { continue }
 
-    if load_stored_declarations(
+    if declaration_database.load_stored_declarations(
       mut store, mut prefetched, session, mut file_table, mut declaration_table, provider_targets, replaced,
     ) is Err(error) {
       return PrepareDatabaseOutcome.PrepareStoreError(own error)
@@ -881,7 +984,7 @@ fn prepare_and_sync_frontend(
     report_progress(workspace.Progress.StageEnded)
     mut unparsed_sources.append(workspace.list_reported_sources(file_table.sources, rejected))
     return PrepareDatabaseOutcome.PrepareFailed(
-      FrontendErrors(diagnostics: own rejected, sources: own unparsed_sources),
+      pipeline.FrontendErrors(diagnostics: own rejected, sources: own unparsed_sources),
     )
   }
 
@@ -959,9 +1062,9 @@ fn list_signature_dependencies(
   dependencies.filter_map(fn(id) { if identity.find_builtin_bound(id) is None { Some(id) } else { None } })
 }
 
-type TypeReferences(definitions: Set[identity.DefinitionId])
+internal type TypeReferences(definitions: Set[identity.DefinitionId])
 
-fn TypeReferences.default() -> TypeReferences {
+internal fn TypeReferences.default() -> TypeReferences {
   TypeReferences(definitions: Set.default())
 }
 
@@ -1018,7 +1121,7 @@ fn TypeReferences.collect_applications(mut self, applications: List[elaborator.A
   }
 }
 
-fn TypeReferences.collect_type(mut self, type_value: types.Type) {
+internal fn TypeReferences.collect_type(mut self, type_value: types.Type) {
   types.walk_type(type_value, fn(part) modifies self { mut self.collect_part(part) })
 }
 
@@ -1100,9 +1203,9 @@ fn TypeReferences.collect_equality(mut self, definition_id: identity.DefinitionI
   }
 }
 
-fn load_dependency_definitions(
+internal fn load_dependency_definitions(
   store: mut database.Store,
-  prefetched: mut PrefetchedCore,
+  prefetched: mut declaration_database.PrefetchedCore,
   session: workspace.DatabaseSession,
   file_table: mut parsed.Files,
   declaration_table: mut names.DeclarationTable,
@@ -1130,7 +1233,7 @@ fn load_dependency_definitions(
   }
   let stored = workspace.load_definitions(mut store, session.active_package_ids, missing)?
   let ids = stored.map(fn(entry) { entry.declaration.id })
-  load_declaration_files(mut store, session.active_package_ids, mut file_table, ids, replaced: [])?
+  declaration_database.load_declaration_files(mut store, session.active_package_ids, mut file_table, ids, replaced: [])?
   for entry in stored {
     if !declaration_table.program.is_declared(entry.declaration.id) {
       let _ = names.install_header(mut file_table.sources, mut declaration_table, copy entry.declaration)
@@ -1249,21 +1352,21 @@ fn signature_inputs(
   Ok(own interface_writes)
 }
 
-fn make_frontend_errors(file_table: parsed.Files, reported: List[workspace.Reported]) -> FrontendErrors {
-  FrontendErrors(diagnostics: copy reported, sources: workspace.list_reported_sources(file_table.sources, reported))
+internal fn make_frontend_errors(file_table: parsed.Files, reported: List[workspace.Reported]) -> pipeline.FrontendErrors {
+  pipeline.FrontendErrors(diagnostics: copy reported, sources: workspace.list_reported_sources(file_table.sources, reported))
 }
 
 type ElaborateInterfacesOutcome =
   | ElaboratedInterfaces(writes: List[SignatureInputs])
   | ResolutionFailed
   | ElaborateFailed(failures: List[checking.InterfaceFailure])
-  | InvariantFailed(diagnostics: List[InferenceDiagnostics])
+  | InvariantFailed(diagnostics: List[inference.InferenceDiagnostics])
   | ElaborateStoreError(error: sqlite.Error)
 
 fn elaborate_interfaces(
   store: mut database.Store,
-  prefetched: mut PrefetchedCore,
-  plan: InterfacePlan,
+  prefetched: mut declaration_database.PrefetchedCore,
+  plan: schedule.InterfacePlan,
   synced_ids: List[UInt64],
   session: workspace.DatabaseSession,
   file_table: mut parsed.Files,
@@ -1285,7 +1388,7 @@ fn elaborate_interfaces(
   var writes: List[SignatureInputs] = []
   var invariants: List[identity.DefinitionId] = []
   var batches = copy plan.batches
-  mut batches.push(InterfaceBatch(required: [], conditional: []))
+  mut batches.push(schedule.InterfaceBatch(required: [], conditional: []))
   for index, batch in batches.enumerate() {
     var dirty_ids = batch.select(changed)
     if index == plan.batches.length() {
@@ -1302,7 +1405,7 @@ fn elaborate_interfaces(
     }
     if dirty_ids.is_empty() { continue }
     let unresolved = dirty_ids.filter(fn(id) { !resolutions.contains(id) })
-    if load_stored_declarations(mut store, mut prefetched, session, mut file_table, mut declaration_table, unresolved, replaced: []) is Err(error) {
+    if declaration_database.load_stored_declarations(mut store, mut prefetched, session, mut file_table, mut declaration_table, unresolved, replaced: []) is Err(error) {
       return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
     for id in dirty_ids { mut prefetched.rows.remove(id) }
@@ -1310,7 +1413,7 @@ fn elaborate_interfaces(
     if attach_syntax_for_files(mut symbol_table, mut store, mut prefetched, session, mut file_table, files, package_graph, mut declaration_table) is Err(error) {
       return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
-    match resolve_definitions_into(
+    match frontend.resolve_definitions_into(
       mut store, mut prefetched, session, mut resolutions, symbol_table, package_graph, mut file_table, mut declaration_table, unresolved, mut reported,
       report_progress: fn(_) {},
     ) {
@@ -1384,7 +1487,7 @@ fn elaborate_interfaces(
     return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
   }
   if !invariants.is_empty() {
-    match check_bodies(
+    match inference.check_bodies(
       mut store, mut prefetched, session, mut inferences, grants, package_graph, mut file_table, mut declaration_table, resolutions,
       mut definitions, mut type_facts, definition_ids: invariants, report_progress: fn(_, _, _) {},
     ) {
@@ -1422,11 +1525,11 @@ fn elaborate_interfaces(
   ElaborateInterfacesOutcome.ElaboratedInterfaces(writes: own writes)
 }
 
-fn run_resolve_and_interfaces_in_database(
+internal fn run_resolve_and_interfaces_in_database(
   pending: List[identity.DefinitionId],
   declaration_count: UInt64,
   store: mut database.Store,
-  prefetched: mut PrefetchedCore,
+  prefetched: mut declaration_database.PrefetchedCore,
   synced_ids: List[UInt64],
   session: workspace.DatabaseSession,
   symbol_table: mut resolve.SymbolTable,
@@ -1450,11 +1553,11 @@ fn run_resolve_and_interfaces_in_database(
     )
   }
   report_progress(workspace.Progress.Activity(text: "loading declarations"))
-  if load_stored_symbols(
+  if declaration_database.load_stored_symbols(
     mut store, mut prefetched, session, mut symbol_table, mut file_table, mut declaration_table,
-    grant_paths(package_graph, package_grants), replaced: [],
+    declaration_database.grant_paths(package_graph, package_grants), replaced: [],
   ) is Err(error) { return DatabaseStagesOutcome.StageStoreError(own error) }
-  if load_stored_declarations(mut store, mut prefetched, session, mut file_table, mut declaration_table, pending, replaced: []) is Err(error) {
+  if declaration_database.load_stored_declarations(mut store, mut prefetched, session, mut file_table, mut declaration_table, pending, replaced: []) is Err(error) {
     return DatabaseStagesOutcome.StageStoreError(own error)
   }
   for definition_id in pending {
@@ -1470,7 +1573,7 @@ fn run_resolve_and_interfaces_in_database(
   if attach_syntax_for_files(mut symbol_table, mut store, mut prefetched, session, mut file_table, files, package_graph, mut declaration_table) is Err(error) {
     return DatabaseStagesOutcome.StageStoreError(own error)
   }
-  match resolve_definitions_into(
+  match frontend.resolve_definitions_into(
     mut store, mut prefetched, session, mut resolutions, symbol_table, package_graph, mut file_table, mut declaration_table, pending, mut reported, report_progress,
   ) {
     Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
@@ -1482,7 +1585,7 @@ fn run_resolve_and_interfaces_in_database(
     Ok((edges, stored)) => {
       var hashes: Map[identity.DefinitionId, List[UInt8]] = [:]
       for entry in own stored { mut hashes.insert(entry.definition_id, own entry.blob) }
-      schedule_interfaces(pending, add_resolved_signature_edges(declaration_table.program, resolutions, pending, own edges), own hashes)
+      schedule.schedule_interfaces(pending, add_resolved_signature_edges(declaration_table.program, resolutions, pending, own edges), own hashes)
     }
     Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
   }
@@ -1515,7 +1618,7 @@ fn run_resolve_and_interfaces_in_database(
   ) {
     ElaboratedInterfaces(encoded) => own encoded
     InvariantFailed(diagnostics) => return DatabaseStagesOutcome.StageFailed(
-      fail_inference(mut reported, file_table, declaration_table.program, diagnostics, report_progress),
+      frontend.fail_inference(mut reported, file_table, declaration_table.program, diagnostics, report_progress),
     )
     ElaborateStoreError(error) => return DatabaseStagesOutcome.StageStoreError(own error)
     ResolutionFailed => return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))

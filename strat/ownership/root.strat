@@ -1,0 +1,1825 @@
+use core
+use core.identity
+use core.program
+use core.types
+use diagnostics.front_diagnostics
+use diagnostics.type_display
+use mir.callee
+use mir.drops
+use mir.mir
+use mir.moves
+use ownership_kernel.kernel
+use specialization
+use standard.collections
+use standard.numbers.integers
+use standard.set
+use standard.specification
+use support.diagnostic
+use support.format
+use support.language
+use support.source
+use type_properties
+
+type Access(effect: kernel.Effect, origin: core.Origin)
+
+fn indices(parts: List[kernel.Part]) -> List[UInt64]
+  requires forall i in 0..parts.length() => parts[i] is Element(_) | Slice(_)
+  ensures result.length() == parts.length()
+  ensures forall i in 0..parts.length() => parts[i] is Element(node) | Slice(node) ==> result[i] == node
+  cost time O(parts.length())
+{
+  var nodes: List[UInt64] = []
+  for index in 0..parts.length()
+    invariant nodes.length() == index
+    invariant forall i in 0..index => parts[i] is Element(node) | Slice(node) ==> nodes[i] == node
+  {
+    let Element(node) | Slice(node) = parts[index] else { unreachable }
+    mut nodes.push(node)
+  }
+  nodes
+}
+
+fn separation(first: List[kernel.Part], second: List[kernel.Part]) -> core.DisjointPair
+  requires !first.is_empty() && !second.is_empty()
+  requires forall i in 0..first.length() => first[i] is Element(_) | Slice(_)
+  requires forall i in 0..second.length() => second[i] is Element(_) | Slice(_)
+{
+  core.DisjointPair.ordered(indices(first), indices(second))
+}
+
+transparent proof fn recorded(pairs: List[core.DisjointPair], decision: kernel.Decision) -> Bool {
+  match decision {
+    Permit => true
+    Conflict => false
+    Prove(first, second) => pairs.contains(separation(first, second))
+  }
+}
+
+theorem retain_pair(before: List[core.DisjointPair], after: List[core.DisjointPair], condition: kernel.Decision)
+  requires forall pair: core.DisjointPair => before.contains(pair) ==> after.contains(pair)
+  ensures recorded(before, condition) ==> recorded(after, condition)
+{
+  if condition is Prove(first, second) {
+    let pair = separation(first, second)
+    assert before.contains(pair) ==> after.contains(pair)
+  }
+}
+
+fn OwnershipResult.conflict(mut self, decision: kernel.Decision) -> Bool
+  ensures forall prior: kernel.Decision => recorded(old(self.facts.disjoint_pairs), prior) ==> recorded(self.facts.disjoint_pairs, prior)
+  ensures result == (decision is Conflict)
+  ensures !result ==> recorded(self.facts.disjoint_pairs, decision)
+  ensures forall pair: core.DisjointPair =>
+    old(self.facts.disjoint_pairs.contains(pair)) ==> self.facts.disjoint_pairs.contains(pair)
+{
+  match decision {
+    Permit => false
+    Conflict => true
+    Prove(first, second) => {
+      let pair = separation(first, second)
+      if !self.facts.disjoint_pairs.contains(pair) { mut self.facts.disjoint_pairs.push(own pair) }
+      proof {
+        assert forall pair: core.DisjointPair =>
+          old(self.facts.disjoint_pairs.contains(pair)) ==> self.facts.disjoint_pairs.contains(pair)
+        assert forall prior: kernel.Decision => {
+          retain_pair(old(self.facts.disjoint_pairs), self.facts.disjoint_pairs, prior)
+          recorded(old(self.facts.disjoint_pairs), prior) ==> recorded(self.facts.disjoint_pairs, prior)
+        }
+      }
+      false
+    }
+  }
+}
+
+type Boundary(after: view collections.BitSet, block: UInt64, step: UInt64)
+
+transparent proof fn accounted(
+  flow: kernel.Flow, loans: kernel.Active, action: kernel.Action, place: kernel.Place,
+  admission: kernel.Admission, pairs: List[core.DisjointPair],
+) -> Bool {
+  admission is Granted || (admission is Conditional &&
+    forall i in 0..flow.count() => loans.contains(flow.holder(i)) ==>
+      forall j in 0..flow.value(i).count() => {
+        let decision = flow.value(i).at(j).check(action, place)
+        decision is Prove(..) ==> recorded(pairs, decision)
+      })
+}
+
+fn OwnershipResult.admit(
+  mut self, flow: kernel.Flow, loans: kernel.Active, operation: kernel.Operation, origin: core.Origin, availability: kernel.Availability,
+  previous: Option[core.Origin],
+) -> Bool
+  ensures result == (flow.admit(loans, availability, operation) is Granted | Conditional)
+  ensures !result ==> !self.diagnostics.is_empty()
+  ensures self.diagnostics.is_empty() ==> !(availability is Untracked)
+  ensures self.diagnostics.is_empty() ==> operation.action is Write || !(availability is MaybeVacant)
+  ensures self.diagnostics.is_empty() ==>
+    accounted(flow, loans, operation.action, operation.address.place,
+      flow.admit(loans, availability, operation), self.facts.disjoint_pairs)
+{
+  let admission = flow.admit(loans, availability, operation)
+  match admission {
+    InvalidResize | InvalidAuthority | InvalidStorage | Denied(_) => mut self.denied(admission, origin, previous)
+    Granted => {}
+    Conditional => for index in 0..flow.count()
+      invariant forall i in 0..index => loans.contains(flow.holder(i)) ==>
+        forall j in 0..flow.value(i).count() => {
+          let decision = flow.value(i).at(j).check(operation.action, operation.address.place)
+          decision is Prove(..) ==> recorded(self.facts.disjoint_pairs, decision)
+        }
+    {
+      if !loans.contains(flow.holder(index)) { continue }
+      let value = flow.value(index)
+      for edge in 0..value.count()
+        invariant forall i in 0..index => loans.contains(flow.holder(i)) ==>
+          forall j in 0..flow.value(i).count() => {
+            let decision = flow.value(i).at(j).check(operation.action, operation.address.place)
+            decision is Prove(..) ==> recorded(self.facts.disjoint_pairs, decision)
+          }
+        invariant forall j in 0..edge => {
+          let decision = value.at(j).check(operation.action, operation.address.place)
+          decision is Prove(..) ==> recorded(self.facts.disjoint_pairs, decision)
+        }
+      {
+        let decision = value.at(edge).check(operation.action, operation.address.place)
+        if decision is Prove(..) { let _ = mut self.conflict(decision) }
+      }
+    }
+  }
+  admission is Granted | Conditional
+}
+
+fn OwnershipResult.compare(mut self, first: Access, second: Access, schedule: kernel.Schedule) {
+  let decision = first.effect.compare(second.effect, schedule)
+  if mut self.conflict(decision) { mut self.report_conflict(first, second, schedule) }
+}
+
+fn OwnershipResult.activate(
+  mut self, flow: kernel.Flow, loans: kernel.Active, operation: kernel.Operation, origin: core.Origin,
+  simultaneous: mut List[Access], accesses: mut Option[List[Access]],
+) {
+  let effects = operation.activate(flow,
+    check: fn(decision) modifies self {
+      if mut self.conflict(decision) { mut self.reject(diagnostic.OwnershipCode.ConflictingLoan, origin) }
+    },
+    access: fn(request) modifies self {
+      let _ = mut self.admit(flow, loans, request, origin, kernel.Availability.Initialized, None)
+    },
+  )
+  for effect in own effects {
+    let access = Access(own effect, origin)
+    if operation.action is InvokeMut && mut accesses is Some(events) { mut events.push(copy access) }
+    mut simultaneous.push(own access)
+  }
+}
+
+fn OwnershipResult.arguments(
+  mut self, flow: kernel.Flow, origin: core.Origin, invocation: Invocation, loans: kernel.Active,
+  accesses: mut Option[List[Access]],
+) {
+  var simultaneous: List[Access] = []
+  if invocation.indirect is Some(operation) {
+    mut self.activate(flow, loans, operation, origin, mut simultaneous, mut accesses)
+  }
+  let callee_count = simultaneous.length()
+  let scoped = invocation.result is Some(output) && output.destination is Scope(_)
+  for actual in invocation.arguments {
+    let prior = simultaneous.length()
+    mut self.activate(flow, loans, actual.access, actual.origin, mut simultaneous, mut accesses)
+    if scoped && actual.mode is Mut {
+      let loan = kernel.Operation(action: kernel.Action.Lend, address: copy actual.access.address)
+      record_effects(mut simultaneous, flow, loan, actual.origin)
+    }
+    for write in actual.writes {
+      let _ = mut self.admit(flow, loans, write.operation, origin, kernel.Availability.Initialized, None)
+      observe_access(mut accesses, flow, write.operation, actual.origin)
+      record_effects(mut simultaneous, flow, write.operation, actual.origin)
+    }
+    for i in 0..prior {
+      for j in prior..simultaneous.length() {
+        let first = simultaneous[i]
+        let second = simultaneous[j]
+        let schedule = if i < callee_count || scoped { kernel.Schedule.Nested } else { kernel.Schedule.SiblingArguments }
+        mut self.compare(first, second, schedule)
+      }
+    }
+  }
+}
+
+type Input(
+  position: UInt64, origin: core.Origin, mode: language.Mode, type: view types.Type,
+  access: kernel.Operation, carriers: List[type_properties.Carrier], lends: type_properties.Dependence,
+)
+  invariant !(access.action is InvokeMut) ==> lends is Independent
+
+type Sources(arguments: view List[Input], environment: view Option[kernel.Operation])
+
+type Modification(operation: kernel.Operation, transfers: List[kernel.Transfer])
+  invariant operation.action is Modify(_)
+
+type Argument(origin: core.Origin, mode: language.Mode, access: kernel.Operation, writes: List[Modification])
+
+type Destination = Result(local: UInt64) | Scope(loan: UInt64)
+
+type Output(destination: Destination, slots: List[SlotTransfer])
+
+type SlotTransfer(path: List[kernel.Part], transfers: List[kernel.Transfer])
+
+fn Output.resolve(self, flow: kernel.Flow) -> kernel.Value {
+  var value = kernel.Value.empty()
+  for slot in self.slots { mut value.embed(slot.path, flow.transfer(slot.transfers)) }
+  own value
+}
+
+type Invocation(arguments: List[Argument], indirect: Option[kernel.Operation], result: Option[Output])
+
+fn dependencies(carriers: List[type_properties.Carrier]) -> type_properties.Dependence {
+  if carriers.any(fn(target) { target is Reference | Unknown | Parameter(_) }) { type_properties.Dependence.Shared }
+  else { type_properties.Dependence.Independent }
+}
+
+fn captures(
+  transfers: mut List[kernel.Transfer], operation: kernel.Operation, requested: type_properties.Dependence, extent: kernel.Extent,
+) {
+  if !(operation.action is InvokeMut) || requested is Independent { return }
+  let relation = if requested is Exclusive { kernel.Relation.Exclusive } else { kernel.Relation.Shared }
+  mut transfers.push(kernel.Transfer.Captures(operation: copy operation, relation, extent))
+}
+
+fn Input.lend(self, transfers: mut List[kernel.Transfer], requested: type_properties.Dependence, extent: kernel.Extent) {
+  if self.lends is Exclusive || (self.lends is Shared && requested is Shared) {
+    captures(mut transfers, self.access, requested, extent)
+  }
+}
+
+fn Input.contents(self, address: kernel.Address) -> kernel.Transfer {
+  if types.is_view(self.type) {
+    kernel.Transfer.Contents(kernel.Address(place: copy address.place, through: kernel.Route.Direct))
+  } else { kernel.Transfer.Contents(copy address) }
+}
+
+fn transfer_environment(
+  transfers: mut List[kernel.Transfer], operation: kernel.Operation, requested: type_properties.Dependence, extent: kernel.Extent,
+) {
+  if !(requested is Exclusive) { mut transfers.push(kernel.Transfer.Contents(copy operation.address)) }
+  captures(mut transfers, operation, requested, extent)
+}
+
+fn Sources.transfers(self, destination: List[type_properties.Carrier]) -> List[kernel.Transfer] {
+  if destination.is_empty() { return [] }
+  let requested = dependencies(destination)
+  var transfers: List[kernel.Transfer] = []
+  if self.environment is Some(operation) {
+    transfer_environment(mut transfers, operation, requested, kernel.Extent.Whole)
+  }
+  for input in self.arguments {
+    if input.carriers.any(fn(source) { type_properties.may_transfer(destination, source) }) {
+      input.lend(mut transfers, requested, kernel.Extent.Whole)
+      mut transfers.push(input.contents(input.access.address))
+    }
+  }
+  own transfers
+}
+
+fn Properties.writes(
+  self, parts: Option[List[types.Modified]], sources: Sources, base: kernel.Address, input: types.Type,
+) -> List[Modification] uses Panic {
+  var writes: List[Modification] = []
+  if parts is Some(entries) {
+    if entries.is_empty() { return [] }
+    for part in entries {
+      let Some((path, target)) = self.project(input, part.field_path) else {
+        writes = []
+        break
+      }
+      let address = kernel.Address(place: base.place.project(path), through: base.through)
+      let operation = kernel.Operation(action: kernel.Action.Modify(elements_only: part.is_elements), own address)
+      mut writes.push(Modification(own operation, transfers: sources.transfers(self.carriers(target))))
+    }
+  }
+  if writes.is_empty() {
+    let operation = kernel.Operation(action: kernel.Action.Modify(false), address: copy base)
+    mut writes.push(Modification(own operation, transfers: sources.transfers(self.carriers(input))))
+  }
+  own writes
+}
+
+fn Properties.result_transfers(
+  self, transfers: mut List[kernel.Transfer], input: Input, writes: List[Modification],
+  source: core.ResultSource, requested: type_properties.Dependence, extent: kernel.Extent,
+) uses Panic {
+  let base = input.access.address
+  let projection = if source is Projection(part) { self.project(input.type, part.field_path) } else { None }
+  let path = if projection is Some((parts, _)) { copy parts } else { [] }
+  let address = kernel.Address(place: base.place.project(path), through: base.through)
+  let storage = source.borrows(input.position)
+  if !(requested is Exclusive) {
+    if storage {
+      mut transfers.push(kernel.Transfer.Borrow(address: copy address, relation: kernel.Relation.Shared))
+    } else if self.carries(input.type) { mut transfers.push(input.contents(address)) }
+  } else if storage {
+    for write in writes {
+      let target = if projection is Some(_) { kernel.LoanTarget.Exact(address) }
+        else if write.operation.action is Modify(true) && extent is Whole { kernel.LoanTarget.Element }
+        else { kernel.LoanTarget.Summary(extent) }
+      if write.operation.delegation(target) is Some(transfer) { mut transfers.push(own transfer) }
+    }
+    if source is Projection(_) { return }
+  }
+  input.lend(mut transfers, requested, extent)
+  if requested is Exclusive && self.contains_borrows(input.type) {
+    mut transfers.push(if input.mode is Own { kernel.Transfer.Contents(own address) } else { kernel.Transfer.Reborrow(own address) })
+  }
+}
+
+fn invocations(properties: Properties, body: mir.GraphBody, analysis: moves.Analysis, kind: BodyKind) -> Map[(UInt64, UInt64), Invocation]
+  uses Panic, RunForever
+{
+  var calls: Map[(UInt64, UInt64), Invocation] = [:]
+  for block, basic in body.blocks.enumerate() {
+    for step, statement in basic.statements.enumerate() {
+      if statement.kind is Basic(Call(call, destination)) {
+        let output: Option[UInt64] = match destination {
+          None => None
+          Some(target) => {
+            let Local(local) = target.root else { unreachable }
+            Some(local)
+          }
+        }
+        mut calls.insert((block, step), invocation(properties, body, call, output, analysis.effects_in(block).statement(step).operands, kind))
+      } else if statement.kind is ProvideStart(provided, loan, ..) {
+        mut calls.insert((block, step), acquisition(properties, body, provided, loan))
+      }
+    }
+  }
+  calls
+}
+
+fn acquisition(properties: Properties, body: mir.GraphBody, provided: List[mir.Provided], loan: UInt64) -> Invocation
+  uses Panic
+{
+  var arguments: List[Argument] = []
+  var transfers: List[kernel.Transfer] = []
+  for provider in provided {
+    let Use(place, ..) | Borrow(place, ..) = provider.value else { continue }
+    let address = properties.address(body, place)
+    let input = mir.extract_operand_type(provider.value)
+    let writes = if provider.receiver is Mutable(parts) {
+      properties.writes(Some(copy parts), Sources(arguments: [], environment: None), address, input)
+    } else { [] }
+    let action = if type_properties.may_invoke_mut(properties.carriers(input)) { kernel.Action.InvokeMut } else { kernel.Action.Read }
+    let access = kernel.Operation(action, own address)
+    let relation = if provider.mode is Mut { kernel.Relation.Exclusive } else { kernel.Relation.Shared }
+    mut transfers.push(kernel.Transfer.Borrow(address: copy access.address, relation))
+    captures(mut transfers, access, type_properties.Dependence.Exclusive, kernel.Extent.Whole)
+    mut arguments.push(Argument(origin: provider.origin, mode: provider.mode, own access, own writes))
+  }
+  Invocation(own arguments, indirect: None, result: Some(Output(destination: Destination.Scope(loan), slots: [SlotTransfer(path: [], own transfers)])))
+}
+
+fn invocation(
+  properties: Properties, body: mir.GraphBody, call: mir.Call, destination: Option[UInt64],
+  operands: List[moves.Use], kind: BodyKind,
+) -> Invocation
+  uses Panic, RunForever
+{
+  let contract = callee.contract(properties.core_definitions, call.callee)
+  var arguments: List[Argument] = []
+  var inputs: List[Input] = []
+  for operand in operands {
+    let Some(position) = operand.argument else { continue }
+    let argument = call.arguments[position]
+    if argument.is_borrowed_capture { continue }
+    let base = properties.address(body, operand.place)
+    let input = mir.extract_operand_type(argument.value)
+    var carriers = properties.carriers(input)
+    if !carriers.is_empty() && contract is Named(definition, signature) {
+      let formal = signature.parameters[position]
+      if !type_properties.may_be_view(properties.type_facts, type_properties.effective_bounds(properties.core_definitions, definition), formal.type) { carriers = [] }
+    }
+    let (action, lends) = match type_properties.mutation(carriers) {
+      Some(result) => (kernel.Action.InvokeMut, result)
+      None => (operation(operand, kind), type_properties.Dependence.Independent)
+    }
+    let access = kernel.Operation(action, address: own base)
+    mut inputs.push(Input(position, origin: operand.origin, mode: argument.mode, type: input, own access, own carriers, lends))
+  }
+  let indirect = if contract is Indirect(signature, place) {
+    let action = if signature.may_modify_captures { kernel.Action.InvokeMut } else { kernel.Action.Read }
+    Some(kernel.Operation(action, address: properties.address(body, place)))
+  } else { None }
+  let sources = Sources(arguments: inputs, environment: indirect)
+  for input in inputs {
+    let writes = if input.mode is Mut {
+      properties.writes(contract.modified(input.position), sources, input.access.address, input.type)
+    } else { [] }
+    mut arguments.push(Argument(origin: input.origin, mode: input.mode, access: copy input.access, own writes))
+  }
+  let result = if destination is Some(local) {
+    var components: List[Slot] = []
+    let output = body.locals[local].local_type
+    let from_callback = inputs.any(fn(input) {
+      input.lends is Exclusive && call.result_sources.any(fn(source) { source.includes(input.position) })
+    })
+    if properties.contains_borrows(output) && contract is Named(signature, ..) && !from_callback {
+      properties.slots(Position.DeclaredResult, signature.output, [], mut components)
+    } else { properties.slots(Position.Supplied, output, [], mut components) }
+    var slots: List[SlotTransfer] = []
+    for slot in own components {
+      let requested = match slot.component {
+        Borrow(_) => type_properties.Dependence.Exclusive
+        Contents(carriers) => dependencies(carriers)
+      }
+      let extent = match slot.component {
+        Borrow(restriction) => restriction
+        Contents(_) => kernel.Extent.Whole
+      }
+      var transfers: List[kernel.Transfer] = []
+      if !(requested is Exclusive) { mut transfers.push(kernel.Transfer.External) }
+      for input, argument in inputs.zip(arguments) {
+        for source in call.result_sources {
+          if source.includes(input.position) {
+            properties.result_transfers(mut transfers, input, argument.writes, source, requested, extent)
+          }
+        }
+      }
+      if call.result_sources.contains(core.ResultSource.Environment) && indirect is Some(operation) {
+        transfer_environment(mut transfers, operation, requested, extent)
+      }
+      mut slots.push(SlotTransfer(path: own slot.path, own transfers))
+    }
+    Some(Output(destination: Destination.Result(local), own slots))
+  } else { None }
+  Invocation(own arguments, own indirect, own result)
+}
+
+fn Invocation.updates(self, before: kernel.Flow) -> List[(List[kernel.Place], kernel.Value)] {
+  var updates: List[(List[kernel.Place], kernel.Value)] = []
+  for destination in self.arguments {
+    for write in destination.writes {
+      if write.transfers.is_empty() { continue }
+      let value = before.transfer(write.transfers)
+      if value.count() > 0 { mut updates.push((write.operation.address.destinations(before), own value)) }
+    }
+  }
+  updates
+}
+
+type Observation =
+  | Invoke(before: view kernel.Flow, origin: core.Origin, invocation: view Invocation)
+  | Store(target: Option[view kernel.Place], value: view kernel.Value)
+
+fn assign(
+  flow: mut kernel.Flow, targets: List[kernel.Place], value: own kernel.Value, update: kernel.Update,
+  observe: (fn(Observation) modifies captures uses generic Granted),
+) uses generic Granted {
+  if targets.is_empty() { observe(Observation.Store(target: None, value)) }
+  for destination in targets {
+    if !(destination.root is Local(_) | Carried(_) | Environment(_)) {
+      observe(Observation.Store(target: None, value))
+      continue
+    }
+    observe(Observation.Store(target: Some(destination), value))
+    if targets.length() == 1 {
+      mut flow.store(destination, own value, update)
+      return
+    }
+    mut flow.store(destination, copy value, kernel.Update.Accumulate)
+  }
+}
+
+fn apply_invocation(
+  flow: mut kernel.Flow, prepared: Option[view Invocation], origin: core.Origin,
+  observe: (fn(Observation) modifies captures uses generic Granted),
+) uses Panic, generic Granted {
+  let Some(effects) = prepared else { Panic.crash("missing ownership contract for MIR invocation") }
+  observe(Observation.Invoke(before: flow, origin, invocation: effects))
+  let updates = effects.updates(flow)
+  if effects.result is Some(output) {
+    let value = output.resolve(flow)
+    match output.destination {
+      Result(local) => assign(mut flow, [kernel.Place.local(local)], own value, kernel.Update.Replace, observe)
+      Scope(loan) => mut flow.bind(kernel.Holder.Scope(loan), own value)
+    }
+  }
+  for targets, value in own updates {
+    assign(mut flow, targets, own value, kernel.Update.Accumulate, observe)
+  }
+}
+
+fn execute(
+  properties: Properties,
+  body: mir.GraphBody,
+  flow: mut kernel.Flow,
+  statement: mir.GraphStatement,
+  prepared: Option[view Invocation],
+  observe: (fn(Observation) modifies captures uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  match statement.kind {
+    ProvideStart(..) => apply_invocation(mut flow, prepared, statement.origin, observe)
+    ProofWrite(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+    Basic(instruction) => match instruction {
+      Assert(..) | Echo(_) => {}
+      Live(local) => mut flow.end(kernel.Holder.Binding(local))
+      Dead(locals) => for local in locals {
+        mut flow.end(kernel.Holder.Binding(local))
+      }
+      LoanEnd(loans) => for id in loans {
+        mut flow.end(kernel.Holder.Scope(id))
+      }
+      LoanStart(loan, borrowed: operand, mode, ..) => {
+        let value = match operand {
+          Borrow(place, ..) => properties.address(body, place).borrowed(
+            flow,
+            if mode is Mut { kernel.Relation.Exclusive } else { kernel.Relation.Shared },
+          )
+          Use(..) | Immediate(..) => operand_value(properties, body, flow, operand)
+        }
+        mut flow.bind(kernel.Holder.Scope(id: loan), own value)
+      }
+      Bind(local, source, mode, operand_type, ..) => {
+        let value = if mode is Read && !types.is_view(operand_type) {
+          properties.address(body, source).borrowed(flow, kernel.Relation.Shared)
+        } else { read_value(properties, body, flow, source, mode, operand_type) }
+        mut flow.bind(kernel.Holder.Binding(local), own value)
+      }
+      Assign(target, value, is_initialization) => {
+        let contents = if target.root is Local(local) && target.projections.is_empty()
+          && !properties.carries(body.locals[local].local_type) {
+          kernel.Value.empty()
+        } else { aggregate(properties, body, flow, value) }
+        let address = properties.address(body, target)
+        let targets = if is_initialization { [own address.place] } else { address.destinations(flow) }
+        assign(mut flow, targets, own contents, kernel.Update.Replace, observe)
+      }
+      Call(call, ..) => apply_invocation(mut flow, prepared, call.origin, observe)
+    }
+  }
+}
+
+fn projection_depth(body: mir.GraphBody) -> UInt64 uses Panic {
+  var depth: UInt64 = 0
+  mir.visit_accessed_places(body, fn(place) modifies depth {
+    depth += place.projections.length()
+  })
+  depth
+}
+
+fn entries(
+  properties: Properties,
+  body: mir.GraphBody,
+  entry: own kernel.Flow,
+  calls: Map[(UInt64, UInt64), Invocation],
+  edges: mir.BlockSuccessors,
+  depth: UInt64,
+) -> List[Option[kernel.Flow]]
+  requires edges.block_count() == body.blocks.length()
+  ensures result.length() == body.blocks.length()
+  ensures result[mir.entry_block] is Some(_)
+  ensures forall i in 0..result.length() => result[i] is Some(state) ==> state.bounded(depth)
+  uses Panic
+{
+  solve(edges, depth, own entry, fn(block, outgoing: mut kernel.Flow) {
+    let basic = body.blocks[block]
+    for step, statement in basic.statements.enumerate() {
+      execute(properties, body, mut outgoing, statement, calls.get((block, step)), fn(_) {})
+    }
+    finish_block(properties, body, basic.terminator, mut outgoing)
+  })
+}
+
+transparent proof fn facts(state: Option[kernel.Flow]) -> Integer {
+  match state {
+    None => 0
+    Some(flow) => 1 + flow.size()
+  }
+}
+
+transparent proof fn fact_count(states: Sequence[Option[kernel.Flow]]) -> Integer {
+  states.sum(fn(state) { facts(state) })
+}
+
+theorem finite(states: Sequence[Option[kernel.Flow]], depth: UInt64)
+  requires forall i in 0..states.length() => states[i] is Some(flow) ==> flow.bounded(depth)
+  ensures fact_count(states) <= states.length() * (1 + integers.maximum_value[UInt64]() * integers.maximum_value[UInt64]())
+  decreases states.length()
+{
+  if states.length() > 0 {
+    assert identical(states, states[..states.length() - 1].append(states[states.length() - 1]))
+    finite(states[..states.length() - 1], depth)
+    let last = states[states.length() - 1]
+    if last is Some(flow) {
+      kernel.finite_flow(flow, depth)
+      let size = flow.size()
+      assert size <= integers.maximum_value[UInt64]() * integers.maximum_value[UInt64]()
+    }
+  }
+}
+
+fn solve(
+  edges: mir.BlockSuccessors,
+  depth: UInt64,
+  entry: own kernel.Flow,
+  transfer: (fn(UInt64, mut kernel.Flow) uses generic Granted),
+) -> List[Option[kernel.Flow]]
+  ensures result.length() == edges.block_count()
+  ensures result[mir.entry_block] is Some(_)
+  ensures forall i in 0..result.length() => result[i] is Some(state) ==> state.bounded(depth)
+  cost calls(transfer) <= fact_count(result.model())
+  uses generic Granted
+{
+  let count = edges.block_count()
+  var incoming_states: List[Option[kernel.Flow]] = List.filled(None, count)
+  var initial_flow = own entry
+  mut initial_flow.limit(depth)
+  incoming_states[mir.entry_block] = Some(own initial_flow)
+  var work = edges.forward_worklist()
+  proof {
+    assert initial_flow.size() >= 0
+    assert forall i in 0..count => facts(incoming_states[i]) >= 0
+    specification.sum_is_positive(incoming_states.model(), measure: fn(state) { facts(state) }, index: mir.entry_block)
+    assert fact_count(incoming_states.model()) >= work.length()
+  }
+  while work.length() > 0
+    invariant incoming_states[mir.entry_block] is Some(_)
+    invariant forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+    invariant work.block_count() == count
+    invariant incoming_states.length() == count
+    invariant forall i in 0..count => work.contains(i) ==> incoming_states[i] is Some(_)
+    invariant fact_count(incoming_states.model()) >= work.length()
+    decreases count * (1 + integers.maximum_value[UInt64]() * integers.maximum_value[UInt64]()) - fact_count(incoming_states.model()) + work.length()
+    cost calls(transfer) <= fact_count(incoming_states.model()) - work.length()
+  {
+    proof { finite(incoming_states.model(), depth) }
+    proof let start = fact_count(incoming_states.model()) - work.length()
+    let Some(block) = mut work.pop() else { unreachable }
+    let Some(initial) = incoming_states[block] else { unreachable }
+    var outgoing = initial.duplicate()
+    transfer(block, mut outgoing)
+    mut outgoing.limit(depth)
+    propagate(mut incoming_states, mut work, edges.of(block), outgoing, depth)
+    proof {
+      assert fact_count(incoming_states.model()) - work.length() > start
+      finite(incoming_states.model(), depth)
+    }
+  }
+  incoming_states
+}
+
+fn finish_block(properties: Properties, body: mir.GraphBody, terminator: mir.Terminator, outgoing: mut kernel.Flow) uses Panic {
+  if terminator is Cancel(returned: Some(exit), ..) {
+    let value = operand_value(properties, body, outgoing, exit.value)
+    mut outgoing.bind(kernel.Holder.Binding(exit.local), own value)
+  }
+  if terminator is For(head) && head.iteration is Pull(cursor, ..) {
+    let item = outgoing.contents(storage(body.locals, cursor)).summary([])
+    mut outgoing.bind(kernel.Holder.Binding(local: head.part), own item)
+  }
+}
+
+fn verify_edges(states: List[Option[kernel.Flow]], targets: List[UInt64], outgoing: kernel.Flow)
+  requires forall i in 0..targets.length() => targets[i] < states.length()
+  ensures forall i in 0..targets.length() =>
+    states[targets[i]] is Some(entry) && entry.includes(outgoing)
+  uses Panic
+{
+  for index in 0..targets.length()
+    invariant forall i in 0..index =>
+      states[targets[i]] is Some(entry) && entry.includes(outgoing)
+  {
+    let Some(entry) = states[targets[index]] else { Panic.crash("reachable successor has no entry state") }
+    if !entry.includes(outgoing) { Panic.crash("successor omits a reaching dependency") }
+  }
+}
+
+fn propagate(
+  incoming_states: mut List[Option[kernel.Flow]], work: mut mir.BlockWorklist,
+  targets: List[UInt64], outgoing: kernel.Flow, depth: UInt64,
+)
+  requires outgoing.bounded(depth)
+  requires forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+  requires work.block_count() == incoming_states.length()
+  requires mir.entry_block < incoming_states.length() && incoming_states[mir.entry_block] is Some(_)
+  requires forall i in 0..targets.length() => targets[i] < incoming_states.length()
+  requires forall i in 0..incoming_states.length() => work.contains(i) ==> incoming_states[i] is Some(_)
+  ensures forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+  ensures incoming_states.length() == old(incoming_states.length())
+  ensures work.block_count() == incoming_states.length()
+  ensures incoming_states[mir.entry_block] is Some(_)
+  ensures forall i in 0..incoming_states.length() => work.contains(i) ==> incoming_states[i] is Some(_)
+  ensures fact_count(incoming_states.model()) - work.length() >= old(fact_count(incoming_states.model())) - old(work.length())
+{
+  let count = incoming_states.length()
+  proof let budget = fact_count(incoming_states.model()) - work.length()
+  for next in targets
+    invariant fact_count(incoming_states.model()) - work.length() >= budget
+    invariant incoming_states[mir.entry_block] is Some(_)
+    invariant forall i in 0..incoming_states.length() => incoming_states[i] is Some(state) ==> state.bounded(depth)
+    invariant work.block_count() == count
+    invariant incoming_states.length() == count
+    invariant forall i in 0..count => work.contains(i) ==> incoming_states[i] is Some(_)
+  {
+    if mut incoming_states[next] is Some(existing) {
+      if mut existing.join(outgoing) { mut work.enqueue(next) }
+    } else {
+      incoming_states[next] = Some(outgoing.duplicate())
+      mut work.enqueue(next)
+    }
+  }
+}
+
+fn source_path(path: List[kernel.Part]) -> List[mir.PlacePart] {
+  var parts: List[mir.PlacePart] = []
+  var follows_slice = false
+  for part in path {
+    match part {
+      Field(index) => mut parts.push(mir.PlacePart.Field(types.FieldIndex(index)))
+      Tuple(index) => mut parts.push(mir.PlacePart.TupleElement(index))
+      Payload(variant, index) =>
+        mut parts.push(mir.PlacePart.VariantField(variant: types.VariantIndex(variant), field: types.FieldIndex(index)))
+      Element(_) | Iteration(_) | AnyElement => if !follows_slice { mut parts.push(mir.PlacePart.Elements) }
+      Slice(_) | WholeSlice => if !follows_slice { mut parts.push(mir.PlacePart.Elements) }
+      Summary(_) => break
+    }
+    follows_slice = part is Slice(_) | WholeSlice
+  }
+  parts
+}
+
+fn held_path(path: List[kernel.Part]) -> List[mir.PlacePart] {
+  let parts = source_path(path)
+  match parts.find_index(fn(part) { part is Elements }) {
+    Some(first) => copy parts[..first]
+    None => parts
+  }
+}
+
+fn dependency_of(edge: kernel.Dependency) -> Option[mir.Dependency] {
+  let access = match edge.relation {
+    Shared | Capture | Lifetime | Inherited => mir.SourceAccess.Read
+    Exclusive | MutCapture | Forward => mir.SourceAccess.Mut
+    Frozen | Suspended => return None
+  }
+  let root = match edge.source.root {
+    Local(index) => mir.SourceRoot.Storage(index)
+    Carried(index) | Environment(index) => mir.SourceRoot.Incoming(index)
+    Static(Constant) => mir.SourceRoot.Static
+    Static(External) => mir.SourceRoot.External
+    Frame => return None
+  }
+  Some(mir.Dependency(
+    path: held_path(edge.path),
+    source: mir.Source(root, path: source_path(edge.source.path)),
+    access,
+  ))
+}
+
+type Holders(locals: List[mir.LocalDependencies])
+
+fn Holders.create(count: UInt64) -> Holders {
+  Holders(locals: List.filled(mir.LocalDependencies(held: [], behind: []), count))
+}
+
+fn Holders.collect(mut self, flow: kernel.Flow, holder: kernel.Root) {
+  let Local(local) | Carried(local) = holder else { return }
+  let Some(dependencies) = mut self.locals.get_mut(local) else { return }
+  let value = flow.contents(kernel.Place(root: holder, path: []))
+  for index in 0..value.count() {
+    if dependency_of(value.at(index)) is Some(dependency) {
+      match holder {
+        Local(_) => mir.include_dependency(mut dependencies.held, own dependency)
+        _ => mir.include_dependency(mut dependencies.behind, own dependency)
+      }
+    }
+  }
+}
+
+fn Properties.needs_drop(self, value: types.Type) -> Bool
+  uses Panic
+{
+  !types.is_mut(value) && types.find_proof_only_type(value) is None
+    && !type_properties.is_plain(self.type_facts, self.bounds, value)
+}
+
+fn Properties.find_part_type(self, whole: types.Type, step: moves.PlaceProjection) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  if step is DerefMut {
+    return Some(copy types.strip_mut(whole))
+  }
+  if type_properties.refinement_base(self.core_definitions, whole) is Some(base) {
+    return self.find_part_type(base, step)
+  }
+  match step, whole {
+    TupleElement(index), AnonymousTuple(elements) => copy elements.get(index)
+    Field(field), Declared(definition, arguments) | VariantUnion(definition, arguments, ..) =>
+      Some(copy type_properties.find_fields(self.core_definitions, definition, arguments, None)?.get(field.index)?.type)
+    VariantField(variant, field), Declared(definition, arguments) | VariantUnion(definition, arguments, ..) =>
+      Some(copy type_properties.find_fields(self.core_definitions, definition, arguments, Some(variant))?.get(field.index)?.type)
+    _, _ => None
+  }
+}
+
+fn list_runtime_fields(fields: List[types.Field]) -> List[types.FieldIndex] {
+  var indices: List[types.FieldIndex] = []
+  for index, field in fields.enumerate() {
+    if !field.is_proof {
+      mut indices.push(types.FieldIndex(index))
+    }
+  }
+  indices
+}
+
+fn Properties.list_parts(self, value: types.Type) -> drops.Parts
+  uses Panic, RunForever
+{
+  if type_properties.refinement_base(self.core_definitions, value) is Some(base) {
+    return self.list_parts(base)
+  }
+  match value {
+    AnonymousTuple(elements) => drops.Parts.Tuple(arity: elements.length())
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      if type_properties.find_variants(self.core_definitions, definition, arguments) is Some(variants) {
+        var described: List[drops.SumVariant] = List.with_capacity(variants.length())
+        for index, variant in variants.enumerate() {
+          let fields = match variant.fields {
+            Some(fields) => list_runtime_fields(fields)
+            None => []
+          }
+          mut described.push(drops.SumVariant(variant: types.VariantIndex(index), own fields))
+        }
+        return drops.Parts.Sum(own described)
+      }
+      match type_properties.find_fields(self.core_definitions, definition, arguments, None) {
+        Some(fields) => drops.Parts.Record(fields: list_runtime_fields(fields))
+        None => drops.Parts.Whole
+      }
+    }
+    _ => drops.Parts.Whole
+  }
+}
+
+fn Properties.find_dropped_type(self, body: mir.GraphBody, path: moves.PlacePath) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  var part_type = copy body.locals[path.local].local_type
+  for step in path.projections {
+    if step is DerefView {
+      return None
+    }
+    part_type = match self.find_part_type(part_type, step) {
+      Some(step_type) => own step_type
+      None => Panic.crash("compiler bug in ownership: a path of local ${path.local} projects a value without that part")
+    }
+  }
+  if self.needs_drop(part_type) { Some(own part_type) } else { None }
+}
+
+fn Properties.plan_drops(self, analysis: moves.Analysis, body: mir.GraphBody) -> mir.BodyDrops
+  requires analysis.block_count() == body.blocks.length()
+  uses Panic, RunForever
+{
+  drops.plan(
+    analysis,
+    body,
+    find_dropped_type: fn(path) { self.find_dropped_type(body, path) },
+    list_parts: fn(value) { self.list_parts(value) },
+    needs_drop: fn(value) { self.needs_drop(value) },
+  )
+}
+
+type BodyKind = Runtime | Initializer | Capability
+
+type Contract(modifies: view List[types.Modified], views: view Option[List[types.Viewed]], kind: BodyKind)
+
+fn OwnershipResult.changes(mut self, properties: Properties, body: mir.GraphBody, contract: Contract)
+  uses Panic, RunForever
+{
+  if contract.modifies.is_empty() { return }
+  let changes = mir.list_graph_changed_places(body, fn(function, position) {
+    callee.contract(properties.core_definitions, function).modified(position)
+  })
+  for change in changes {
+    let Some(position) = parameter(body, storage(body.locals, change.place).root) else { continue }
+    let part = mir.classify_changed_part(change)
+    let parameter_type = body.locals[body.parameters[position]].local_type
+    let path: List[types.FieldIndex] = if part.is_elements && types.find_sequence_element(parameter_type) is Some(_) {
+      []
+    } else { own part.fields }
+    let modified = types.Modified(position, field_path: own path, is_elements: part.is_elements)
+    if !contract.modifies.any(fn(container) { types.is_part_within(container, modified) }) {
+      mut self.reject(diagnostic.OwnershipCode.UndeclaredChange, change.origin)
+    }
+  }
+}
+
+fn Properties.permits(self, input: types.Type, part: types.Viewed, position: UInt64, edge: kernel.Dependency) -> Bool uses Panic {
+  if part.position != position { return false }
+  let Some((path, _)) = self.project(input, part.field_path) else { return false }
+  if part.carried_only { return edge.carried() && edge.source.path.starts_with(path) }
+  if edge.relation is Exclusive { return !edge.carried() && edge.source.path == path }
+  edge.source.path.starts_with(path)
+}
+
+fn OwnershipResult.escape(
+  mut self, body: mir.GraphBody, edge: kernel.Dependency, origin: core.Origin,
+) uses Panic {
+  let code = if edge.relation is Exclusive { diagnostic.OwnershipCode.BorrowEscapes }
+    else if edge.source.root is Local(index) && body.locals[index].kind is Temporary {
+      diagnostic.OwnershipCode.ViewsTemporary
+    } else { diagnostic.OwnershipCode.ViewEscapes }
+  mut self.reject(code, origin)
+}
+
+fn OwnershipResult.returned(
+  mut self, properties: Properties, body: mir.GraphBody, captures: List[UInt64], contract: Contract, value: kernel.Value, origin: core.Origin,
+) uses Panic {
+  for index in 0..value.count() {
+    let edge = value.at(index)
+    if edge.relation is Frozen | Suspended { continue }
+    if edge.source.root is Static(_) { continue }
+    if edge.source.root is Local(local) | Carried(local) | Environment(local) && captures.contains(local) {
+      if contract.views is Some(_) {
+        mut self.reject(diagnostic.OwnershipCode.UndeclaredView, origin)
+      } else if edge.relation is Exclusive && !(body.locals[local].kind is Source(mode: Mut, ..)) {
+        mut self.escape(body, edge, origin)
+      }
+      continue
+    }
+    let Some(position) = parameter(body, edge.source.root) else {
+      mut self.escape(body, edge, origin)
+      continue
+    }
+    let info = body.locals[body.parameters[position]]
+    if !edge.carried() && (info.kind is Source(mode: Own, ..)
+      || (edge.relation is Exclusive && !(info.kind is Source(mode: Mut, ..)))) {
+      mut self.escape(body, edge, origin)
+    } else if contract.kind is Capability && info.kind is Source(local: SelfLocal, ..) {
+      mut self.reject(diagnostic.OwnershipCode.ViewCrossesCapability, origin)
+    } else if contract.views is Some(parts) && !parts.any(fn(part) { properties.permits(info.local_type, part, position, edge) }) {
+      mut self.reject(diagnostic.OwnershipCode.UndeclaredView, origin)
+    }
+  }
+}
+
+fn OwnershipResult.stored(
+  mut self, body: mir.GraphBody, captures: List[UInt64], capability: Bool, destination: kernel.Place, value: kernel.Value, origin: core.Origin,
+) uses Panic {
+  let Local(local) | Carried(local) | Environment(local) = destination.root else { return }
+  let info = body.locals[local]
+  let external = captures.contains(local) || destination.root is Carried(_) | Environment(_) || (body.parameters.contains(local) && info.kind is Source(mode: Mut, ..))
+  if value.has_exclusive() && (external || info.kind is Source(is_var: true, ..)
+    || destination.path.any(fn(part) { part is Element(_) | Iteration(_) | AnyElement | Slice(_) | WholeSlice })) {
+    mut self.reject(diagnostic.OwnershipCode.BorrowEscapes, origin)
+  }
+  for index in 0..value.count() {
+    let edge = value.at(index)
+    if edge.relation is Frozen | Suspended { continue }
+    if edge.source.root == destination.root && !edge.carried() {
+      mut self.reject(diagnostic.OwnershipCode.SelfReferential, origin)
+    } else if external && !(edge.source.root is Static(_)) {
+      if captures.contains(local) && parameter(body, edge.source.root) is Some(_) {
+        mut self.escape(body, edge, origin)
+      } else if capability && parameter(body, edge.source.root) is Some(position)
+        && (body.locals[body.parameters[position]].kind is Source(local: SelfLocal, ..)) != (info.kind is Source(local: SelfLocal, ..)) {
+        mut self.reject(diagnostic.OwnershipCode.ViewCrossesCapability, origin)
+      } else if !edge.carried() {
+        mut self.escape(body, edge, origin)
+      }
+    }
+  }
+}
+
+fn OwnershipResult.end_local(
+  mut self, body: mir.GraphBody, flow: kernel.Flow, loans: kernel.Active, local: UInt64,
+) uses Panic {
+  for index in 0..flow.count() {
+    let holder = flow.holder(index)
+    let Binding(other) = holder else { continue }
+    if !loans.contains(holder) { continue }
+    let value = flow.value(index)
+    for part in 0..value.count() {
+      let edge = value.at(part)
+      if edge.source.root == kernel.Root.Local(index: local) && !(edge.relation is Inherited | Frozen | Suspended) {
+        mut self.escape(body, edge, body.locals[other].origin)
+      }
+    }
+  }
+}
+
+fn OwnershipResult.restore(
+  mut self, analysis: moves.Analysis, initialized: moves.State, local: UInt64,
+) uses Panic {
+  if analysis.unrestored(initialized, local) is Some(origin) {
+    mut self.reject(diagnostic.OwnershipCode.NotReinitialized, origin)
+  }
+}
+
+fn OwnershipResult.resolve(
+  mut self, body: mir.GraphBody, flow: kernel.Flow, analysis: moves.Analysis, initialized: moves.State, live: moves.Liveness, boundary: Boundary, point: mut UInt64, resolved: mut Set[UInt64],
+) uses Panic {
+  let points = body.blocks[boundary.block].points
+  while point < points.length() && points[point].step == boundary.step
+    decreases points.length() - point
+  {
+    let location = points[point]
+    point += 1
+    let loans = flow.active(live.live_at(boundary.block, boundary.step), None, None)
+    var sources: Set[UInt64] = []
+    for index in 0..flow.count() {
+      if !loans.contains(flow.holder(index)) { continue }
+      let value = flow.value(index)
+      for part in 0..value.count() {
+        let edge = value.at(part)
+        if edge.source.root is Local(local) && !edge.carried() { mut sources.insert(local) }
+      }
+    }
+    for index in 0..flow.count() {
+      let Binding(local) = flow.holder(index) else { continue }
+      if resolved.contains(local) || !flow.value(index).has_exclusive() { continue }
+      let Source(local: name, ..) = body.locals[local].kind else { continue }
+      if loans.contains(kernel.Holder.Binding(local)) { continue }
+      if !sources.contains(local) {
+        mut resolved.insert(local)
+        mut self.facts.borrow_resolutions.push(mir.BorrowResolution(
+          point: location.point, local: copy name, transferred: analysis.transferred(initialized, local),
+        ))
+      }
+    }
+  }
+}
+
+fn operation(operand: moves.Use, kind: BodyKind) -> kernel.Action.Read | kernel.Action.Lend | kernel.Action.Move
+  ensures (result is Move) == (operand.kind is Move && !(kind is Initializer && operand.place.root is Constant(_)))
+  ensures (result is Lend) == (operand.kind is Lend)
+{
+  match operand.kind {
+    Move => if kind is Initializer && operand.place.root is Constant(_) { kernel.Action.Read } else { kernel.Action.Move }
+    Lend => kernel.Action.Lend
+    Read | Copy | MissingOwn => kernel.Action.Read
+  }
+}
+
+fn OwnershipResult.use_place(
+  mut self, flow: kernel.Flow, loans: kernel.Active, request: kernel.Operation, origin: core.Origin,
+  missing: Option[moves.EmptyPath], effect: moves.PathEffect,
+) -> Bool
+  ensures !result ==> !self.diagnostics.is_empty()
+  ensures self.diagnostics.is_empty() ==> missing is None && (!(request.action is Move) || effect is Move(..))
+  ensures self.diagnostics.is_empty() ==>
+    accounted(flow, loans, request.action, request.address.place,
+      flow.admit(loans, kernel.Availability.Initialized, request), self.facts.disjoint_pairs)
+  requires request.action is Read | Lend | Move
+{
+  let availability = if request.action is Move && !(effect is Move(..)) { kernel.Availability.Untracked }
+    else if missing is Some(_) { kernel.Availability.MaybeVacant }
+    else { kernel.Availability.Initialized }
+  mut self.admit(flow, loans, request, origin, availability, if missing is Some(empty) { empty.first_move } else { None })
+}
+
+fn OwnershipResult.operands(
+  mut self, properties: Properties, body: mir.GraphBody, analysis: moves.Analysis,
+  initialized: mut moves.State, flow: kernel.Flow, loans: kernel.Active,
+  operands: List[moves.Use], kind: BodyKind, accesses: mut Option[List[Access]],
+)
+  ensures old(accesses) is Some(prior) ==> accesses is Some(after) && after.length() >= prior.length()
+  uses Panic
+{
+  for operand in operands
+    invariant old(accesses) is Some(prior) ==> accesses is Some(after) && after.length() >= prior.length()
+  {
+    let request = kernel.Operation(action: operation(operand, kind), address: properties.address(body, operand.place))
+    let admitted = mut self.use_place(flow, loans, request, operand.origin, analysis.use_conflict(initialized, operand), operand.effect)
+    observe_access(mut accesses, flow, request, operand.origin)
+    if admitted && operand.kind is MissingOwn { mut self.missing_own(analysis, operand) }
+    if admitted { mut initialized.apply_move(operand) }
+  }
+}
+
+type Partition(element: view mir.Place, loan: UInt64)
+
+fn partitions(body: mir.GraphBody) -> Map[UInt64, Partition] {
+  var by_region: Map[UInt64, Partition] = [:]
+  for block in body.blocks {
+    let For(head) = block.terminator else { continue }
+    let Some(iteration) = head.elements else { continue }
+    let SequenceElement(place, ..) = iteration.element else { continue }
+    let Some(entry_block) = body.blocks.get(head.body.entry) else { continue }
+    for statement in entry_block.statements {
+      if statement.kind is Basic(LoanStart(loan, duration: LoopBody, borrowed: Borrow(place: collection, ..), ..))
+        && collection == iteration.collection {
+        mut by_region.insert(head.body.entry, Partition(element: place, loan))
+        break
+      }
+    }
+  }
+  own by_region
+}
+
+fn iteration_parent(partition: Option[view Partition], statement: mir.GraphStatement) -> Option[UInt64] {
+  if partition is Some(part) && statement.kind is Basic(Bind(source, ..))
+    && source.root == part.element.root && source.projections.starts_with(part.element.projections) {
+    Some(part.loan)
+  } else { None }
+}
+
+fn OwnershipResult.statement(
+  mut self, properties: Properties, body: mir.GraphBody,
+  analysis: moves.Analysis, captures: List[UInt64], initialized: mut moves.State, flow: mut kernel.Flow,
+  boundary: Boundary, statement: mir.GraphStatement, prepared: Option[view Invocation], kind: BodyKind, element: Option[view Partition], accesses: mut Option[List[Access]], holders: mut Holders,
+) uses Panic {
+  let effect = analysis.effects_in(boundary.block).statement(boundary.step)
+  let destination = moves.destination(statement)
+  let output = if destination is Some(place) && place.root is Local(local)
+    && place.projections.is_empty() && (statement.kind is Basic(Bind(..) | Call(..) | Assign(is_initialization: true, ..))
+      || properties.address(body, place).through is Direct) { Some(local) } else { None }
+  let loans = flow.active(boundary.after, output, parent: iteration_parent(element, statement))
+  mut self.operands(properties, body, analysis, mut initialized, flow, loans, effect.operands, kind, mut accesses)
+  if analysis.assignment_conflict(initialized, effect) is Some(empty) {
+    mut self.unavailable(statement.origin, empty.first_move)
+  }
+  match statement.kind {
+    Basic(Dead(locals)) => for local in locals {
+      mut self.end_local(body, flow, loans, local)
+      mut self.restore(analysis, initialized, local)
+    }
+    Basic(Assign(..) | Bind(..) | Call(..) | Assert(..) | Echo(_) | Live(_) | LoanStart(..) | LoanEnd(_))
+    | ProvideStart(..) | ProofWrite(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+  }
+  if destination is Some(target) {
+    let action = if statement.kind is Basic(Assign(is_initialization: true, ..) | Bind(..)) {
+      kernel.Action.Initialize
+    } else { kernel.Action.Write }
+    let address = if statement.kind is Basic(Bind(local, ..)) {
+      kernel.Address(place: kernel.Place.local(local), through: kernel.Route.Direct)
+    } else if action is Initialize || statement.kind is Basic(Call(..)) {
+      kernel.Address(place: storage(body.locals, target), through: kernel.Route.Direct)
+    } else { properties.address(body, target) }
+    let request = kernel.Operation(action, own address)
+    let _ = mut self.admit(flow, loans, request, statement.origin, if action is Initialize { kernel.Availability.Vacant } else { kernel.Availability.MaybeVacant }, None)
+    observe_access(mut accesses, flow, request, statement.origin)
+  }
+  mut initialized.apply_writes(effect)
+  var changed: List[kernel.Root] = if statement.kind is Basic(Bind(local, ..)) { [kernel.Root.Local(local)] } else { [] }
+  execute(properties, body, mut flow, statement, prepared, fn(observation) modifies self, accesses, changed {
+    match observation {
+      Invoke(before, origin, invocation) => mut self.arguments(before, origin, invocation, loans, mut accesses)
+      Store(target: Some(destination), value) => {
+        mut changed.push(destination.root)
+        mut self.stored(body, captures, kind is Capability, destination, value, statement.origin)
+      }
+      Store(target: None, ..) => mut self.reject(diagnostic.OwnershipCode.NotOwned, statement.origin)
+    }
+  })
+  for holder in changed { mut holders.collect(flow, holder) }
+}
+
+fn OwnershipResult.body(
+  mut self, properties: Properties, body: mir.GraphBody,
+  captures: List[UInt64], contract: Contract,
+) -> mir.BodyOwnership
+  requires forall i in 0..captures.length() => captures[i] < body.locals.length()
+  uses Panic, RunForever
+{
+  mut self.changes(properties, body, contract)
+  let edges = body.dataflow_successors()
+  let analysis = moves.analyse(body, captures, edges, properties.type_facts, properties.bounds)
+  let live = moves.compute_liveness(analysis, body, edges)
+  let depth = projection_depth(body)
+  let calls = invocations(properties, body, analysis, contract.kind)
+  var initial = incoming(properties, body, captures)
+  var holders = Holders.create(body.locals.length())
+  for index in 0..body.locals.length() {
+    mut holders.collect(initial, kernel.Root.Local(index))
+  }
+  mut initial.limit(depth)
+  let states = entries(properties, body, initial.duplicate(), calls, edges, depth)
+  verify_edges(states, [mir.entry_block], initial)
+  let elements = partitions(body)
+  let parallel = has_tasks(body)
+  var events: List[Events] = if parallel { List.filled(Events(accesses: [], terminator: 0), body.blocks.length()) } else { [] }
+  for block in 0..body.blocks.length() {
+    let basic = body.blocks[block]
+    let element = elements.get(basic.region.entry)
+    let Some(entry) = states[block] else { continue }
+    var accesses: Option[List[Access]] = if parallel { Some([]) } else { None }
+    var flow = entry.duplicate()
+    var initialized = copy moves.entry_state(analysis, block)
+    var resolved: Set[UInt64] = []
+    var point: UInt64 = 0
+    for step, statement in basic.statements.enumerate() {
+      let boundary = Boundary(after: live.live_after(block, step), block, step)
+      mut self.resolve(body, flow, analysis, initialized, live, boundary, mut point, mut resolved)
+      mut self.statement(properties, body, analysis, captures, mut initialized, mut flow, boundary, statement, calls.get((block, step)), contract.kind, element, mut accesses, mut holders)
+    }
+    let boundary = Boundary(after: live.live_after(block, basic.statements.length()), block, step: basic.statements.length())
+    mut self.resolve(body, flow, analysis, initialized, live, boundary, mut point, mut resolved)
+    let start = if accesses is Some(records) { records.length() } else { 0 }
+    mut self.operands(properties, body, analysis, mut initialized, flow, flow.active(boundary.after, output: None, parent: None),
+      analysis.effects_in(block).terminator, contract.kind, mut accesses)
+    match basic.terminator {
+      Return(value) => {
+        for local in body.parameters { mut self.restore(analysis, initialized, local) }
+        for local in captures { mut self.restore(analysis, initialized, local) }
+        if value is Some(operand) {
+          mut self.returned(properties, body, captures, contract, operand_value(properties, body, flow, operand), basic.terminator_origin)
+        }
+      }
+      Cancel(..) | For(_) | Fork(..) | Branch(..) | Switch(_) | SwitchInteger(_) | BranchEnd(_) | IterationEnd(_)
+      | While(..) | Goto(_) | Unreachable | Todo(_) => {}
+    }
+    if own accesses is Some(records) {
+      events[block] = Events(accesses: own records, terminator: start)
+    }
+    finish_block(properties, body, basic.terminator, mut flow)
+    match basic.terminator {
+      Cancel(returned: Some(exit), ..) => mut holders.collect(flow, kernel.Root.Local(exit.local))
+      For(head) => mut holders.collect(flow, kernel.Root.Local(head.part))
+      _ => {}
+    }
+    mut flow.limit(depth)
+    verify_edges(states, edges.of(block), flow)
+  }
+  if parallel { mut self.tasks(properties, body, events) }
+  let drops = if self.diagnostics.is_empty() { properties.plan_drops(analysis, body) } else { mir.BodyDrops.none() }
+  mir.BodyOwnership(dependencies: mir.BodyDependencies(locals: own holders.locals), own drops)
+}
+
+fn OwnershipResult.graph(
+  mut self, properties: Properties, graph: mir.Graph, contract: Contract,
+) -> mir.GraphOwnership uses Panic, RunForever {
+  let root = mut self.body(properties, graph.root, [], contract)
+  var lambdas: List[mir.BodyOwnership] = []
+  for lambda in graph.lambdas {
+    let kind = if contract.kind is Initializer { BodyKind.Initializer } else { BodyKind.Runtime }
+    mut lambdas.push(mut self.body(properties, lambda.body, lambda.captures,
+      Contract(modifies: lambda.function_type.modifies, views: lambda.function_type.views, kind)))
+  }
+  mir.GraphOwnership(own root, own lambdas)
+}
+
+public fn check(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  body_part: mir.BodyPart,
+  definition_id: identity.DefinitionId,
+) -> OwnershipResult uses Panic, RunForever {
+  var checked = OwnershipResult(diagnostics: [], facts: mir.OwnershipFacts.default())
+  let code, kind = match body_part {
+    Body(code) => (code, BodyKind.Runtime)
+    Initializer(code) => (code, BodyKind.Initializer)
+    NoCode => return own checked
+  }
+  let bounds = type_properties.effective_bounds(core_definitions, definition_id)
+  let properties = Properties(core_definitions, type_facts, bounds)
+  let empty: List[types.Modified] = []
+  let unrestricted: Option[List[types.Viewed]] = None
+  if code.graph is Some(graph) && !core_definitions.is_proof_only(definition_id) {
+    let body_kind = if core_definitions.find_declaration(definition_id) is Some(declaration)
+      && declaration.capability_method() is Some(_) { BodyKind.Capability } else { kind }
+    let contract = match core_definitions.find_signature(definition_id) {
+      Some(signature) => Contract(modifies: signature.modifies, views: signature.views, kind: body_kind)
+      None => Contract(modifies: empty, views: unrestricted, kind)
+    }
+    let ownership = mut checked.graph(properties, graph, contract)
+    if body_part is Body(_) && !code.reflects {
+      checked.facts.graph = Some(own ownership)
+    }
+  }
+  for assertion in code.evaluated_asserts {
+    let _ = mut checked.graph(properties, assertion.graph, Contract(modifies: empty, views: unrestricted, kind: BodyKind.Runtime))
+  }
+  mut checked.select_diagnostics()
+  mut checked.facts.disjoint_pairs.sort_unique()
+  own checked
+}
+
+public fn check_instance(
+  definitions: program.Program.Typed, facts: type_properties.Facts, instance: specialization.Instance, graph: own mir.Graph,
+) -> mir.CheckedGraph uses Panic, RunForever {
+  let properties = Properties(core_definitions: definitions, type_facts: facts, bounds: type_properties.Bounds.none())
+  let signature = definitions.read_signature(instance.definition)
+  let contract = Contract(modifies: signature.modifies, views: signature.views, kind: BodyKind.Runtime)
+  var checked = OwnershipResult(diagnostics: [], facts: mir.OwnershipFacts.default())
+  let ownership = mut checked.graph(properties, graph, contract)
+  for finding in checked.diagnostics {
+    let arguments = format.join(
+      instance.arguments.map(fn(argument) { type_display.show_argument(definitions, argument) }), separator: ", ",
+    )
+    Panic.crash(
+      "compiler bug in ownership: the expanded body of ${definitions.show(instance.definition)}[${arguments}] is rejected at node ${finding.site.number()}: ${message(finding.code)}",
+    )
+  }
+  own graph.with_ownership(own ownership).expect("the ownership checker visits every local of an instance")
+}
+
+public type OwnershipResult(diagnostics: Set[Finding], facts: mir.OwnershipFacts)
+
+public type Witness = Move(origin: core.Origin) | Access(origin: core.Origin) | Callback(origin: core.Origin)
+
+public type Finding(code: diagnostic.OwnershipCode, site: source.NodeId, witness: Option[Witness])
+
+fn OwnershipResult.select_diagnostics(mut self) {
+  var denied: Set[source.NodeId] = []
+  for finding in self.diagnostics {
+    if finding.witness is None && finding.code is ConflictingLoan | MutatedWhileViewed {
+      mut denied.insert(finding.site)
+    }
+  }
+  mut self.diagnostics.retain(fn(finding) {
+    if finding.code is ConflictingLoan | MutatedWhileViewed && finding.witness is Some(Access(origin)) {
+      return !denied.contains(finding.site) && !denied.contains(origin.node())
+    }
+    true
+  })
+}
+
+fn OwnershipResult.report_conflict(mut self, first: Access, second: Access, schedule: kernel.Schedule) {
+  let parallel = schedule is Parallel
+  if parallel && (first.effect.action is InvokeMut || second.effect.action is InvokeMut) {
+    if first.effect.action is InvokeMut { mut self.callback_race(first.origin, second.origin) }
+    if second.effect.action is InvokeMut { mut self.callback_race(second.origin, first.origin) }
+    return
+  }
+  let code = if parallel { diagnostic.OwnershipCode.DataRace }
+    else if !first.effect.action.exclusive() && first.effect.via is None && second.effect.via is Some(_) { diagnostic.OwnershipCode.MutatedWhileViewed }
+    else { diagnostic.OwnershipCode.ConflictingLoan }
+  mut self.record(Finding(code, site: second.origin.node(), witness: Some(Witness.Access(origin: first.origin))))
+}
+
+fn OwnershipResult.callback_race(mut self, invocation: core.Origin, other: core.Origin) {
+  let site = invocation.node()
+  if self.diagnostics.any(fn(finding) { finding.site == site && finding.witness is Some(Callback(_)) }) { return }
+  mut self.record(Finding(code: diagnostic.OwnershipCode.DataRace, site, witness: Some(Witness.Callback(origin: other))))
+}
+
+fn OwnershipResult.denied(
+  mut self,
+  admission: kernel.Admission.InvalidResize | kernel.Admission.InvalidAuthority | kernel.Admission.InvalidStorage | kernel.Admission.Denied,
+  origin: core.Origin,
+  previous: Option[core.Origin],
+)
+  ensures !self.diagnostics.is_empty()
+{
+  match admission {
+    InvalidResize => mut self.reject(diagnostic.OwnershipCode.ResizedRange, origin)
+    InvalidAuthority => mut self.reject(diagnostic.OwnershipCode.NotOwned, origin)
+    InvalidStorage => mut self.unavailable(origin, previous)
+    Denied(loan) => {
+      let code = if loan is Lend { diagnostic.OwnershipCode.ConflictingLoan }
+        else { diagnostic.OwnershipCode.MutatedWhileViewed }
+      mut self.reject(code, origin)
+    }
+  }
+}
+
+fn OwnershipResult.missing_own(mut self, analysis: moves.Analysis, operand: moves.Use)
+  ensures !self.diagnostics.is_empty()
+  uses Panic
+{
+  let movable = operand.place.root is Local(local) && !(analysis.ownership_of(local) is Untracked)
+    && !mir.is_in_sequence(operand.place)
+  mut self.reject(if movable { diagnostic.OwnershipCode.NeedsOwned } else { diagnostic.OwnershipCode.NotOwned }, operand.origin)
+}
+
+fn OwnershipResult.unavailable(mut self, origin: core.Origin, previous: Option[core.Origin])
+  ensures !self.diagnostics.is_empty()
+{
+  let witness = previous.map(fn(site) { Witness.Move(origin: site) })
+  mut self.record(Finding(code: diagnostic.OwnershipCode.UseAfterMove, site: origin.node(), witness))
+}
+
+fn OwnershipResult.record(mut self, finding: Finding)
+  ensures !self.diagnostics.is_empty()
+{
+  mut self.diagnostics.insert(finding)
+  proof {
+    set.every_member_is_an_element(self.diagnostics)
+    assert self.diagnostics.contains(finding)
+  }
+}
+
+fn OwnershipResult.reject(mut self, code: diagnostic.OwnershipCode, origin: core.Origin)
+  ensures !self.diagnostics.is_empty()
+{
+  mut self.record(Finding(code, site: origin.node(), witness: None))
+}
+
+fn message(code: diagnostic.OwnershipCode) -> String {
+  match code {
+    ViewsTemporary => "this view outlives a temporary"
+    UseAfterMove => "this place may have been moved and has not been reinitialized"
+    NotOwned => "cannot move out of this place"
+    NotReinitialized => "a mutable borrow must be reinitialized before it ends"
+    ConflictingLoan => "this access conflicts with an exclusive borrow"
+    MutatedWhileViewed => "this place is still viewed"
+    ViewEscapes => "this view outlives its owner"
+    SelfReferential => "this assignment would make a value borrow itself"
+    ViewCrossesCapability => "a view cannot escape through a capability"
+    NeedsOwned => "write `own` to move this value"
+    DataRace => "concurrent accesses to this place may conflict"
+    BorrowEscapes => "this mutable borrow escapes its owner"
+    UndeclaredChange => "the modifies clause does not permit this change"
+    UndeclaredView => "the views clause does not permit this dependency"
+    ResizedRange => "a mutable slice must retain its length"
+  }
+}
+
+fn location(site: source.NodeId) -> diagnostic.Location[front_diagnostics.Node] {
+  diagnostic.Location.At(node: front_diagnostics.Node.Node(origin: site))
+}
+
+public fn Finding.describe(self) -> diagnostic.Description[front_diagnostics.Node] {
+  var notes: List[diagnostic.DescriptionNote[front_diagnostics.Node]] = []
+  if self.witness is Some(witness) {
+    let (origin, note) = match witness {
+      Move(site) => (site, "value moved here")
+      Access(site) => (site, "conflicting access here")
+      Callback(site) => (site, "conflicting access to the callback here")
+    }
+    mut notes.push(diagnostic.DescriptionNote(
+      location: location(origin.node()), message: [diagnostic.Piece.Text(text: copy note)],
+    ))
+  }
+  let headline = if self.code is DataRace && self.witness is Some(Callback(_)) {
+    copy "this callback may modify its captures while accessed in another branch"
+  } else { message(self.code) }
+  diagnostic.Description(
+    code: diagnostic.Code.Ownership(code: self.code),
+    location: location(self.site),
+    message: [diagnostic.Piece.Text(text: own headline)],
+    own notes,
+  )
+}
+
+type Events(accesses: List[Access], terminator: UInt64)
+  invariant terminator <= accesses.length()
+
+fn has_tasks(body: mir.GraphBody) -> Bool {
+  body.blocks.any(fn(block) { block.terminator is Fork(..)
+    || (block.terminator is For(head) && head.loop.schedule is Concurrent(..)) })
+}
+
+fn record_effects(records: mut List[Access], flow: kernel.Flow, operation: kernel.Operation, origin: core.Origin)
+  ensures records.length() >= old(records.length())
+{
+  let effects = operation.effects(flow)
+  for effect in own effects
+    invariant records.length() >= old(records.length())
+  {
+    mut records.push(Access(own effect, origin))
+  }
+}
+
+fn observe_access(events: mut Option[List[Access]], flow: kernel.Flow, operation: kernel.Operation, origin: core.Origin)
+  ensures old(events) is Some(prior) ==> events is Some(after) && after.length() >= prior.length()
+{
+  if mut events is Some(records) { record_effects(mut records, flow, operation, origin) }
+}
+
+fn OwnershipResult.tasks(mut self, properties: Properties, body: mir.GraphBody, events: List[Events]) uses Panic {
+  let tree = body.region_tree()
+  for index, basic in body.blocks.enumerate() {
+    match basic.terminator {
+      Fork(branches, ..) => {
+        var prior: Map[Option[kernel.Holder], List[view Access]] = [:]
+        for branch in branches {
+          let blocks = tree.list_blocks(branch)
+          for block in blocks {
+            for access in events[block].accesses {
+              if prior.get(access.effect.place.resource()) is Some(siblings) {
+                for sibling in siblings { mut self.compare(sibling, access, kernel.Schedule.Parallel) }
+              }
+            }
+          }
+          for block in blocks {
+            for access in events[block].accesses {
+              mut prior.get_or_insert(access.effect.place.resource(), default: []).push(access)
+            }
+          }
+        }
+      }
+      For(head) if head.loop.schedule is Concurrent(..) => {
+        let blocks = tree.list_blocks(head.body)
+        if head.iteration is Pull(..) {
+          if properties.contains_borrows(body.locals[head.part].local_type) {
+            mut self.reject(diagnostic.OwnershipCode.DataRace, head.loop.origin)
+          }
+          let header = events[index]
+          for producer in header.accesses[header.terminator..] {
+            for block in blocks {
+              for access in events[block].accesses { mut self.compare(producer, access, kernel.Schedule.Parallel) }
+            }
+          }
+        }
+        let element = if head.elements is Some(iteration) && iteration.element is SequenceElement(place, ..)
+          && place.projections.last() is Some(Element(selection: Iteration(node), ..)) {
+          Some(kernel.Part.Iteration(node))
+        } else { None }
+        var partitioned: List[view Access] = []
+        var shared: List[view Access] = []
+        for block in blocks {
+          for access in events[block].accesses {
+            if access.effect.place.root is Local(local) && head.owns_local(local) { continue }
+            if element is Some(part) && access.effect.place.path.contains(part) {
+              mut partitioned.push(access)
+            } else if access.effect.action.exclusive() {
+              mut self.compare(access, access, kernel.Schedule.Parallel)
+            } else if element is Some(_) {
+              mut shared.push(access)
+            }
+          }
+        }
+        for indexed in partitioned {
+          for read in shared {
+            if indexed.effect.place.resource() == read.effect.place.resource() {
+              mut self.compare(indexed, read, kernel.Schedule.Parallel)
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+type Properties(core_definitions: view program.Program.Typed, type_facts: view type_properties.Facts, bounds: view type_properties.Bounds)
+
+fn Properties.contains_views(self, value: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.may_be_view(self.type_facts, self.bounds, value)
+}
+
+fn Properties.contains_borrows(self, value: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.holds_mut(self.type_facts, self.bounds, value)
+}
+
+fn Properties.carriers(self, value: types.Type) -> List[type_properties.Carrier] uses Panic {
+  if self.contains_views(value) { type_properties.carriers(self.type_facts, value) } else { [] }
+}
+
+fn storage(locals: List[mir.LocalInfo], operand: mir.Place) -> kernel.Place {
+  let address = resolve(locals, operand)
+  own address.place
+}
+
+fn Properties.address(self, body: mir.GraphBody, operand: mir.Place) -> kernel.Address uses Panic {
+  let address = resolve(body.locals, operand)
+  if address.through is Direct && address.place.root is Local(local) {
+    let through = match body.access_mode(local) {
+      Own => kernel.Route.Direct
+      Mut => kernel.Route.Delegate(0)
+      Read => kernel.Route.View(0)
+    }
+    return kernel.Address(place: own address.place, through)
+  }
+  own address
+}
+
+fn resolve(locals: List[mir.LocalInfo], operand: mir.Place) -> kernel.Address {
+  let resolved = mir.resolve_alias_place(locals, operand)
+  let root = match resolved.root {
+    Local(local) => kernel.Root.Local(index: local)
+    Literal(..) | Constant(_) => kernel.Root.Static(kernel.StaticOrigin.Constant)
+  }
+  var path: List[kernel.Part] = []
+  var through = kernel.Route.Direct
+  for index, projection in resolved.projections.enumerate()
+    invariant through is View(offset) | Delegate(offset) ==> offset <= path.length()
+  {
+    match projection {
+      Field(field) => mut path.push(kernel.Part.Field(index: field.index))
+      TupleElement(index) => mut path.push(kernel.Part.Tuple(index))
+      FixedField(variant, field) | SelectedField(variant, field) => mut path.push(kernel.Part.Payload(variant: variant.index, index: field.index))
+      Element(selection, ..) => mut path.push(match selection {
+        Index(node) => kernel.Part.Element(node)
+        Iteration(node) => kernel.Part.Iteration(node)
+      })
+      Range(start: Immediate(value: Integer(value), ..), stop: None, ..) if value.is_zero() => {
+        if index + 1 == resolved.projections.length() || !(resolved.projections[index + 1] is Element(..) | Range(..)) {
+          mut path.push(kernel.Part.WholeSlice)
+        }
+      }
+      Range(node, ..) => mut path.push(kernel.Part.Slice(node))
+      DerefView => through = kernel.Route.View(path.length())
+      DerefMut => if !(through is View(_)) { through = kernel.Route.Delegate(path.length()) }
+    }
+  }
+  kernel.Address(place: kernel.Place(root, own path), through)
+}
+
+fn Properties.project(self, input: types.Type, fields: List[types.FieldIndex]) -> Option[(List[kernel.Part], types.Type)]
+  uses Panic
+{
+  var path: List[kernel.Part] = []
+  var current = copy input
+  for field in fields {
+    let receiver = types.strip_wrappers(current)
+    let member = type_properties.project_field(self.core_definitions, receiver, field)?
+    mut path.push(match receiver.singleton_variant() {
+      Some(variant) => kernel.Part.Payload(variant: variant.index, index: field.index)
+      None => kernel.Part.Field(index: field.index)
+    })
+    current = own member.type
+  }
+  Some((own path, own current))
+}
+
+fn parameter(body: mir.GraphBody, root: kernel.Root) -> Option[UInt64] {
+  if root is Local(index) | Carried(index) | Environment(index) { body.parameters.find_index(fn(id) { id == index }) }
+  else { None }
+}
+
+fn Properties.carries(self, value: types.Type) -> Bool uses Panic {
+  self.contains_views(value) || self.contains_borrows(value)
+}
+
+type Position = Supplied | DeclaredResult
+
+type Component =
+  | Borrow(extent: kernel.Extent)
+  | Contents(carriers: List[type_properties.Carrier])
+
+type Slot(path: List[kernel.Part], component: Component)
+
+fn component_path(path: List[kernel.Part], part: kernel.Part) -> List[kernel.Part] {
+  var nested = copy path
+  mut nested.push(part)
+  own nested
+}
+
+fn Properties.slots(self, position: Position, input: types.Type, path: List[kernel.Part], slots: mut List[Slot])
+  uses Panic, RunForever
+{
+  if input is Mut(inner) {
+    let restricted = type_properties.may_be_slice(inner) && !(position is DeclaredResult && inner is GenericParameter(_))
+    let extent = if restricted { kernel.Extent.Fixed } else { kernel.Extent.Whole }
+    mut slots.push(Slot(path: copy path, component: Component.Borrow(extent)))
+    return
+  }
+  if self.contains_borrows(input) {
+    if input is AnonymousTuple(elements) {
+      for index, element in elements.enumerate() {
+        self.slots(position, element, component_path(path, kernel.Part.Tuple(index)), mut slots)
+      }
+      return
+    }
+    if input is Declared(definition, arguments) | VariantUnion(definition, arguments, ..) {
+      if type_properties.find_fields(self.core_definitions, definition, arguments, None) is Some(members) {
+        for index, member in members.enumerate() {
+          self.slots(position, member.type, component_path(path, kernel.Part.Field(index)), mut slots)
+        }
+        return
+      }
+      if type_properties.find_variants(self.core_definitions, definition, arguments) is Some(variants) {
+        for tag, variant in variants.enumerate() {
+          let Some(members) = variant.fields else { continue }
+          for index, member in members.enumerate() {
+            self.slots(position, member.type, component_path(path, kernel.Part.Payload(variant: tag, index)), mut slots)
+          }
+        }
+        return
+      }
+    }
+    mut slots.push(Slot(path: copy path, component: Component.Borrow(kernel.Extent.Fixed)))
+  }
+  if self.contains_views(input) {
+    mut slots.push(Slot(path: copy path, component: Component.Contents(self.carriers(input))))
+  }
+}
+
+fn input_value(properties: Properties, body: mir.GraphBody, local: UInt64) -> kernel.Value
+  uses Panic, RunForever
+{
+  let info = body.locals[local]
+  let frozen = info.kind is Source(storage: CapturedSlot | CapturedLoan, mode: Read, ..)
+  var slots: List[Slot] = []
+  if info.kind is Source(storage: CapturedLoan, ..) && !types.is_mut(info.local_type) {
+    properties.slots(Position.Supplied, types.make_mut(info.local_type), [], mut slots)
+  } else { properties.slots(Position.Supplied, info.local_type, [], mut slots) }
+  var value = kernel.Value.empty()
+  for slot in slots {
+    let source = kernel.Place(root: kernel.Root.Carried(index: local), path: copy slot.path)
+    match slot.component {
+      Borrow(extent) => {
+        let target = if extent is Fixed { source.project([kernel.Part.Summary(extent)]) } else { copy source }
+        mut value.embed(slot.path, kernel.Value.single(own target, if frozen { kernel.Relation.Shared } else { kernel.Relation.Exclusive }))
+      }
+      Contents(carriers) => {
+        if type_properties.may_invoke_mut(carriers) {
+          mut value.embed(slot.path, kernel.Value.single(copy source, kernel.Relation.MutCapture))
+        }
+        if carriers.is_empty() || carriers.any(fn(carrier) { !(carrier is Function(modifies: true, ..)) }) {
+          mut value.embed(slot.path, kernel.Value.single(copy source, kernel.Relation.Inherited))
+        }
+      }
+    }
+  }
+  own value
+}
+
+fn incoming(properties: Properties, body: mir.GraphBody, captures: List[UInt64]) -> kernel.Flow
+  uses Panic, RunForever
+{
+  var flow = kernel.Flow.empty()
+  for local in body.parameters {
+    mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
+  }
+  for local in captures {
+    mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
+  }
+  flow
+}
+
+fn read_value(
+  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, place: mir.Place,
+  mode: language.Mode, value_type: types.Type,
+) -> kernel.Value uses Panic {
+  let transfer = if mode is Mut {
+    kernel.Transfer.Borrow(address: properties.address(body, place), relation: kernel.Relation.Exclusive)
+  } else {
+    match type_properties.read_effect(properties.type_facts, properties.bounds, value_type) {
+      Borrow => kernel.Transfer.Borrow(address: properties.address(body, place), relation: kernel.Relation.Shared)
+      Reborrow => kernel.Transfer.Reborrow(properties.address(body, place))
+      Copy => return value_dependencies(properties, body, flow, place, value_type)
+    }
+  }
+  transfer.resolve(flow)
+}
+
+fn value_dependencies(
+  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, place: mir.Place, value_type: types.Type,
+) -> kernel.Value uses Panic {
+  if !properties.carries(value_type) { return kernel.Value.empty() }
+  let transfer = if place.projections.last() is Some(Range(..)) {
+    kernel.Transfer.Borrow(address: properties.address(body, place), relation: kernel.Relation.Shared)
+  } else { kernel.Transfer.Contents(resolve(body.locals, place)) }
+  transfer.resolve(flow)
+}
+
+fn operand_value(
+  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, operand: mir.Operand,
+) -> kernel.Value uses Panic {
+  match operand {
+    Immediate(..) => kernel.Value.empty()
+    Borrow(place, operand_type, mode, ..) => read_value(properties, body, flow, place, mode, operand_type)
+    Use(place, operand_type, ..) => value_dependencies(properties, body, flow, place, operand_type)
+  }
+}
+
+fn aggregate(
+  properties: Properties,
+  body: mir.GraphBody,
+  flow: kernel.Flow,
+  value: mir.Rvalue,
+) -> kernel.Value
+  uses Panic
+{
+  var result_value = kernel.Value.empty()
+  match value {
+    Operand(operand) | ToView(operand) => return operand_value(properties, body, flow, operand)
+    Copy(operand) => if operand is Use(place, ..) | Borrow(place, ..) {
+      if !properties.contains_views(types.strip_wrappers(mir.extract_operand_type(operand))) { return kernel.Value.empty() }
+      return properties.address(body, place).carried(flow)
+    }
+    Construct(constructed_type: View(_), fields: members, ..) if members.is_empty() => return kernel.Value.immutable(kernel.StaticOrigin.Constant)
+    Construct(variant, fields: members, ..) => for member in members {
+      let part = if variant is Some(tag) {
+        kernel.Part.Payload(variant: tag.index, index: member.field.index)
+      } else { kernel.Part.Field(index: member.field.index) }
+      mut result_value.embed([part], operand_value(properties, body, flow, member.value))
+    }
+    Tuple(elements) => for index, operand in elements.enumerate() {
+      mut result_value.embed([kernel.Part.Tuple(index)], operand_value(properties, body, flow, operand))
+    }
+    Array(elements) => for operand in elements {
+      let _ = mut result_value.join(operand_value(properties, body, flow, operand).summary([]))
+    }
+    Lambda(captures, ..) => {
+      if !captures.is_empty() {
+        result_value = kernel.Value.single(kernel.Place(root: kernel.Root.Frame, path: []), kernel.Relation.Lifetime)
+      }
+      for capture in captures {
+        let binding = storage(body.locals, capture.place)
+        let relation = match capture.access {
+          Read => kernel.Relation.Lifetime
+          Forward => kernel.Relation.Forward
+          Modifies | Written => kernel.Relation.MutCapture
+        }
+        let _ = mut result_value.join(kernel.Value.single(own binding, relation))
+        if !(capture.access is Read) { continue }
+        for part in capture.borrowed_places {
+          let source = properties.address(body, part)
+          let _ = mut result_value.join(source.borrowed(flow, kernel.Relation.Capture))
+        }
+      }
+    }
+    Operation(..) | Compare(..) | Not(_) | FunctionValue(..) => {}
+  }
+  result_value
+}

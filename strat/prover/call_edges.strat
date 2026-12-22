@@ -1,0 +1,967 @@
+use core
+use core.core_walk
+use core.identity
+use core.program
+use core.types
+use diagnostics.type_display
+use operations
+use specialization
+use specialization.instantiation
+use standard_library.intrinsic
+use standard_library.well_known
+use type_properties
+
+internal type DependencyKind =
+  | Read
+  | DirectCall
+  | FunctionValue
+  | Handler
+
+internal type Dependency(
+  definition: identity.DefinitionId,
+  kind: DependencyKind,
+  origin: core.Origin,
+)
+
+internal type InstanceUse(used: TypeUse, dependencies: List[identity.DefinitionId])
+
+internal type NodeFacts(
+  code_dependencies: List[Dependency],
+  contract_dependencies: List[Dependency],
+  inherited_contract_dependencies: List[Dependency],
+  invariant_dependencies: List[Dependency],
+  potential_dependencies: List[Dependency],
+  instance_uses: List[InstanceUse],
+  used_package_types: List[identity.DefinitionId],
+  contract_targets: List[identity.DefinitionId],
+)
+
+internal type RunSite =
+  | Call(target: core.Target[types.Type], creates_empty_storage: Bool)
+  | FunctionValue(function: identity.DefinitionId, instantiation: List[types.Argument])
+  | Provide(provides: List[core.Provided])
+
+internal type RunFacts(callees: List[identity.DefinitionId], has_abort_site: Bool)
+
+type CollectorState(
+  dependencies: List[Dependency],
+  contract_targets: List[identity.DefinitionId],
+)
+
+fn empty_collector_state() -> CollectorState
+  cost time O(1)
+{
+  CollectorState(dependencies: [], contract_targets: [])
+}
+
+fn list_definitions(dependencies: List[Dependency]) -> List[identity.DefinitionId] {
+  dependencies.map(fn(dependency) { dependency.definition })
+}
+
+fn list_declared_parts(type_value: types.Type) -> List[types.Type] {
+  var parts: List[types.Type] = []
+  types.walk_type(type_value, fn(part) modifies parts {
+    if part is Type(node) && node is Declared(..) | VariantUnion(..) {
+      mut parts.push(copy node)
+    }
+    types.Descent.VisitParts
+  })
+  own parts
+}
+
+fn project_target(target: core.Target[core.Operand]) -> core.Target[types.Type] {
+  match target {
+    Function(callee: function, instantiation) =>
+      core.Target.Function(callee: function, instantiation: copy instantiation)
+    Operation(call) => core.Target.Operation(call: copy call)
+    CapabilityMethod(capability, slot, instantiation) =>
+      core.Target.CapabilityMethod(capability, slot, instantiation: copy instantiation)
+    Intrinsic(operation, type_arguments) => core.Target.Intrinsic(operation, type_arguments: copy type_arguments)
+    Indirect(value: called) => core.Target.Indirect(value: copy called.value_type())
+  }
+}
+
+fn creates_empty_storage(callee: core.Callee, arguments: List[core.Argument]) -> Bool
+  cost time O(1)
+{
+  callee.target is Intrinsic(operation: Buffer(StorageWithCapacity), ..)
+    && arguments.length() == 1
+    && arguments[0].value is Value(expression)
+    && expression.kind is Integer(capacity)
+    && capacity.is_zero()
+}
+
+fn project_run_site(site: EdgeSite) -> RunSite {
+  match site {
+    CallSite(callee: call_target, form, ..) =>
+      RunSite.Call(target: project_target(call_target.target), creates_empty_storage: form is Explicit(creates_empty_storage: true))
+    FunctionValueSite(function, instantiation, ..) =>
+      RunSite.FunctionValue(function, instantiation: copy instantiation)
+    ProvideSite(implementations, ..) =>
+      RunSite.Provide(provides: implementations.flat_map(fn(implementation) { copy implementation.provides }))
+  }
+}
+
+internal fn list_run_sites(part: core.BodyPart) -> List[RunSite] {
+  list_body_part_edge_sites(part, reach: core_walk.Reach.Run).map(project_run_site)
+}
+
+internal fn locate_edge_site(site: EdgeSite) -> core.Origin
+  cost time O(1)
+{
+  match site {
+    CallSite(origin, ..)
+    | FunctionValueSite(origin, ..)
+    | ProvideSite(origin, ..) => origin
+  }
+}
+
+internal fn call_targets(
+  definitions: program.Program.Typed,
+  target: core.Target[core.Operand],
+) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  match target {
+    Function(callee, ..) => [callee]
+    Intrinsic(operation, ..) if intrinsic.has_contract(operation) && definitions.find_intrinsic_contract(operation) is Some(contract) => [contract]
+    Operation(_) | CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => []
+  }
+}
+
+internal fn list_site_dependencies(
+  core_definitions: program.Program.Typed,
+  site: EdgeSite,
+) -> List[Dependency]
+  uses Panic, RunForever
+{
+  dependencies_at(core_definitions, site, core_walk.Reach.Everything)
+}
+
+fn algorithm_dependencies(
+  definitions: program.Program.Typed, reach: core_walk.Reach, origin: core.Origin,
+  target: identity.DefinitionId, arguments: List[types.Argument],
+) -> List[Dependency]
+  uses Panic, RunForever
+{
+  let algorithms, _ = instantiation.collect_algorithms(definitions, reach, target, arguments)
+  algorithms.map(fn(algorithm) {
+    Dependency(definition: algorithm.callee, kind: DependencyKind.DirectCall, origin)
+  })
+}
+
+fn dependencies_at(
+  core_definitions: program.Program.Typed, site: EdgeSite, reach: core_walk.Reach,
+) -> List[Dependency]
+  uses Panic, RunForever
+{
+  let origin = locate_edge_site(site)
+  match site {
+    CallSite(callee: called, ..) => {
+      if called.target is Operation(call) {
+        var algorithms: List[Dependency] = []
+        for target in operations.calls(core_definitions, call) {
+          if target is Function(callee, instantiation) {
+            mut algorithms.push(Dependency(definition: callee, kind: DependencyKind.DirectCall, origin))
+            mut algorithms.append(algorithm_dependencies(core_definitions, reach, origin, callee, instantiation))
+          }
+        }
+        if reach is Everything && call.operation is Hash {
+          mut algorithms.push(Dependency(
+            definition: identity.make_well_known_method_id(well_known.Method.HasherAfterWords), kind: DependencyKind.Read, origin,
+          ))
+        }
+        if reach is Everything && call.operation is Equal {
+          for definition in operations.list_compared_models(core_definitions, call.subject) {
+            mut algorithms.push(Dependency(definition, kind: DependencyKind.Read, origin))
+          }
+        }
+        return own algorithms
+      }
+      var direct = call_targets(core_definitions, called.target).map(fn(definition) {
+        Dependency(definition, kind: DependencyKind.DirectCall, origin)
+      })
+      if called.target is Function(callee, instantiation) {
+        mut direct.append(algorithm_dependencies(core_definitions, reach, origin, callee, instantiation))
+      }
+      own direct
+    }
+    FunctionValueSite(function, instantiation, ..) => {
+      var values = [Dependency(definition: function, kind: DependencyKind.FunctionValue, origin)]
+      mut values.append(algorithm_dependencies(core_definitions, reach, origin, function, instantiation))
+      own values
+    }
+    ProvideSite(implementations: handlers, ..) => {
+      var dependencies: List[Dependency] = []
+      for handler in handlers {
+        for provided in handler.provides {
+          for definition in core_definitions.read_provider_interface(provided.impl).slots {
+            mut dependencies.push(Dependency(definition, kind: DependencyKind.Handler, origin))
+          }
+        }
+      }
+      own dependencies
+    }
+  }
+}
+
+fn intrinsic_may_abort(operation: intrinsic.Operation, creates_empty_storage: Bool) -> Bool {
+  !creates_empty_storage && intrinsic.may_abort(operation)
+}
+
+internal fn list_run_facts(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  definition: identity.DefinitionId,
+) -> RunFacts
+  uses Panic, RunForever
+{
+  if identity.find_contracted_operation(definition) is Some(operation) {
+    return RunFacts(callees: [], has_abort_site: intrinsic.may_abort(operation))
+  }
+  let instance = types.Substitution.default()
+  let Some(body_part) = core_definitions.find_body_part(definition) else {
+    return RunFacts(callees: [], has_abort_site: false)
+  }
+  var callees: List[identity.DefinitionId] = []
+  var has_abort_site = false
+  for site in list_body_part_edge_sites(body_part, reach: core_walk.Reach.Run) {
+    if site is CallSite(callee: called, form, ..) {
+      match called.target {
+        Intrinsic(operation, ..) => {
+          has_abort_site = has_abort_site || intrinsic_may_abort(operation, form is Explicit(creates_empty_storage: true))
+        }
+        Indirect(value) => {
+          let called_type = specialization.substitute_type(type_facts, instance, value.value_type())
+          let Function(signature) = called_type else {
+            Panic.crash("a call through a value of type `${type_display.show_unnamed(called_type)}`")
+          }
+          has_abort_site = has_abort_site || !types.never_allocates(signature)
+        }
+        Function(..) | Operation(_) | CapabilityMethod(..) => {}
+      }
+      if !(called.target is Function(..) | Operation(_)) { continue }
+    }
+    for edge in dependencies_at(core_definitions, site, core_walk.Reach.Run) {
+      mut callees.push(edge.definition)
+    }
+  }
+  mut callees.sort_unique()
+  RunFacts(own callees, has_abort_site)
+}
+
+fn list_signature_types(
+  core_definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+) -> List[types.Type] {
+  match core_definitions.find_content(definition) {
+    Some(Function(signature, ..) | Test(signature, ..)) => {
+      var signature_types: List[types.Type] = List.with_capacity(signature.parameters.length() + 1)
+      for parameter in signature.parameters {
+        mut signature_types.push(copy parameter.type)
+      }
+      mut signature_types.push(copy signature.output)
+      signature_types
+    }
+    Some(Constant(constant: constant_interface, ..)) => [copy constant_interface.type]
+    Some(Type(shape: type_interface, ..)) => types.list_field_types(type_interface.shape, runtime_only: false)
+    Some(Capability(_) | Provider(_)) | None => []
+  }
+}
+
+fn note_type_use(
+  type_facts: type_properties.Facts,
+  instance: types.Substitution,
+  origin: Option[core.Origin],
+  type_value: types.Type,
+  seen: mut Set[types.Type],
+  ordered: mut List[TypeUse],
+)
+  uses Panic, RunForever
+{
+  let substituted = specialization.substitute_type(type_facts, instance, type_value)
+  let parts = list_declared_parts(substituted)
+  for part in own parts {
+    if mut seen.insert_new(copy part) {
+      mut ordered.push(TypeUse(type_value: own part, origin))
+    }
+  }
+}
+
+fn visit_edge_site(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  instance: types.Substitution,
+  site: EdgeSite,
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  let origin = locate_edge_site(site)
+  if site is CallSite(callee: call_target, ..) {
+    match call_target.target {
+      CapabilityMethod(capability, slot, ..) => {
+        mut state.contract_targets.push(capability)
+        mut state.contract_targets.push(core_definitions.capability_method(capability, slot))
+      }
+      Operation(_) | Function(..) | Intrinsic(..) | Indirect(_) => {}
+    }
+  }
+  mut state.dependencies.append(list_site_dependencies(core_definitions, site))
+
+}
+
+fn visit_code_sites(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  instance: types.Substitution,
+  sites: List[CodeSite],
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  for site in sites {
+    match site {
+      ConstantRead(origin, constant) =>
+        mut state.dependencies.push(Dependency(definition: constant, kind: DependencyKind.Read, origin))
+      Edge(site: edge_site) => visit_edge_site(core_definitions, type_facts, instance, edge_site, mut state)
+    }
+  }
+}
+
+fn visit_expression_facts(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  instance: types.Substitution,
+  expression: core.Expression,
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  visit_code_sites(core_definitions, type_facts, instance, list_expression_code_sites(expression), mut state)
+}
+
+fn visit_function_contract_facts(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  instance: types.Substitution,
+  function_contract: core.FunctionContract,
+  state: mut CollectorState,
+)
+  uses Panic, RunForever
+{
+  let contract = function_contract.contract
+  for conditional in contract.conditional_uses {
+    for unless_expr in conditional.unless {
+      visit_expression_facts(core_definitions, type_facts, instance, unless_expr, mut state)
+    }
+  }
+  for precondition in contract.preconditions {
+    visit_expression_facts(core_definitions, type_facts, instance, precondition, mut state)
+  }
+  for postcondition in contract.postconditions {
+    visit_expression_facts(core_definitions, type_facts, instance, postcondition, mut state)
+  }
+  if contract.defining_equation is Some(equation) {
+    visit_expression_facts(core_definitions, type_facts, instance, equation, mut state)
+  }
+  for measure in contract.decreases {
+    visit_expression_facts(core_definitions, type_facts, instance, measure, mut state)
+  }
+  for cost_entry in contract.costs {
+    visit_expression_facts(core_definitions, type_facts, instance, cost_entry.bound.expression(), mut state)
+  }
+  for parameter in function_contract.parameters {
+    if parameter.callback_contract is Some(callback) {
+      for precondition in callback.preconditions {
+        visit_expression_facts(core_definitions, type_facts, instance, precondition, mut state)
+      }
+      for postcondition in callback.postconditions {
+        visit_expression_facts(core_definitions, type_facts, instance, postcondition, mut state)
+      }
+    }
+  }
+}
+
+fn collect_inherited_contracts(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  definition: identity.DefinitionId,
+  dependencies: mut List[Dependency],
+  contract_targets: mut List[identity.DefinitionId],
+)
+  uses Panic, RunForever
+{
+  if core_definitions.find_method_contract(definition) is Some(implemented)
+  {
+    mut contract_targets.push(implemented.method)
+    if core_definitions.find_function_contract(implemented.method) is Some(contract) {
+      var state = empty_collector_state()
+      visit_function_contract_facts(core_definitions, type_facts, implemented.substitution, contract, mut state)
+      mut dependencies.append(own state.dependencies)
+      mut contract_targets.append(own state.contract_targets)
+    }
+  }
+}
+
+fn collect_instance_dependencies(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  enclosing: List[identity.DefinitionId],
+  type_value: types.Type,
+  entered: mut Set[types.Type],
+) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  let Declared(definition, arguments) | VariantUnion(definition, arguments, ..) = type_value else {
+    return []
+  }
+  if arguments.is_empty() || !mut entered.insert_new(copy type_value) {
+    return []
+  }
+  let type_interface = core_definitions.read_type_interface(definition)
+  let substitution = types.make_type_substitution(type_interface.type_generics, arguments)
+  var clause_state = empty_collector_state()
+  if core_definitions.find_type_clauses(definition) is Some(type_clauses) {
+    for requirement in type_clauses.invariants {
+      visit_expression_facts(core_definitions, type_facts, substitution, requirement, mut clause_state)
+    }
+    if type_clauses.potential is Some(potential) {
+      visit_expression_facts(core_definitions, type_facts, substitution, potential, mut clause_state)
+    }
+  }
+  var dependencies = list_definitions(clause_state.dependencies)
+  if enclosing.contains(definition) { return own dependencies }
+  var next_enclosing = copy enclosing
+  mut next_enclosing.push(definition)
+  for field_type in types.list_field_types(type_interface.shape, runtime_only: false) {
+    let substituted = specialization.substitute_type(type_facts, substitution, field_type)
+    let parts = list_declared_parts(substituted)
+    for part in own parts {
+      mut dependencies.append(collect_instance_dependencies(core_definitions, type_facts, next_enclosing, type_value: part, entered: mut entered))
+    }
+  }
+  dependencies
+}
+
+internal fn collect_facts(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  definition: identity.DefinitionId,
+) -> NodeFacts
+  uses Panic, RunForever
+{
+  let instance = types.Substitution.default()
+  var code_state = empty_collector_state()
+  var raw_type_uses: List[TypeUse] = []
+  if core_definitions.find_body_part(definition) is Some(body_part) {
+    let sites, type_uses = collect_body_sites(body_part)
+    visit_code_sites(core_definitions, type_facts, instance, sites, mut code_state)
+    raw_type_uses = own type_uses
+  }
+  var contract_state = empty_collector_state()
+  if core_definitions.find_function_contract(definition) is Some(contract) {
+    visit_function_contract_facts(core_definitions, type_facts, instance, contract, mut contract_state)
+    mut raw_type_uses.append(list_function_contract_type_uses(contract))
+  }
+  for signature_type in list_signature_types(core_definitions, definition) {
+    mut raw_type_uses.push(TypeUse(type_value: own signature_type, origin: None))
+  }
+  var seen_types: Set[types.Type] = Set.with_capacity(raw_type_uses.length())
+  var ordered_types: List[TypeUse] = []
+  for raw_use in raw_type_uses {
+    note_type_use(type_facts, instance, raw_use.origin, raw_use.type_value, mut seen_types, mut ordered_types)
+  }
+  var inherited_dependencies: List[Dependency] = []
+  var contract_targets: List[identity.DefinitionId] = []
+  mut contract_targets.append(own code_state.contract_targets)
+  mut contract_targets.append(own contract_state.contract_targets)
+  collect_inherited_contracts(
+    core_definitions, type_facts,
+    definition,
+    mut inherited_dependencies,
+    mut contract_targets,
+  )
+  var invariant_state = empty_collector_state()
+  var potential_state = empty_collector_state()
+  if core_definitions.find_type_clauses(definition) is Some(type_clauses) {
+    for requirement in type_clauses.invariants {
+      visit_expression_facts(core_definitions, type_facts, types.Substitution.default(), requirement, mut invariant_state)
+    }
+    if type_clauses.potential is Some(potential_expr) {
+      visit_expression_facts(core_definitions, type_facts, types.Substitution.default(), potential_expr, mut potential_state)
+    }
+  }
+  mut contract_targets.append(own invariant_state.contract_targets)
+  mut contract_targets.append(own potential_state.contract_targets)
+  let package = core_definitions.locate_package(definition)
+  var instance_uses: List[InstanceUse] = []
+  var used_package_types: List[identity.DefinitionId] = []
+  for used in ordered_types {
+    mut contract_targets.append(type_properties.list_named_definitions(used.type_value))
+    if used.type_value is Declared(definition: head, ..) | VariantUnion(definition: head, ..)
+      && core_definitions.locate_package(head) == package
+      && core_definitions.find_type_interface(head) is Some(type_interface)
+      && type_interface.shape is Record(..) | Refinement(_) | Sum(_)
+    {
+      mut used_package_types.push(head)
+    }
+    var entered: Set[types.Type] = Set.with_capacity(8)
+    let dependencies = collect_instance_dependencies(core_definitions, type_facts, enclosing: [], type_value: used.type_value, entered: mut entered)
+    if !dependencies.is_empty() {
+      mut instance_uses.push(InstanceUse(used: copy used, dependencies: own dependencies))
+    }
+  }
+  mut contract_targets.sort_unique()
+  NodeFacts(
+    code_dependencies: own code_state.dependencies,
+    contract_dependencies: own contract_state.dependencies,
+    inherited_contract_dependencies: own inherited_dependencies,
+    invariant_dependencies: own invariant_state.dependencies,
+    potential_dependencies: own potential_state.dependencies,
+    instance_uses: own instance_uses,
+    used_package_types: own used_package_types,
+    contract_targets: own contract_targets,
+  )
+}
+
+internal fn NodeFacts.list_references(self) -> List[identity.DefinitionId] {
+  var references = list_definitions(self.code_dependencies)
+  mut references.sort_unique()
+  references
+}
+
+internal fn NodeFacts.list_contract_dependencies(self) -> List[identity.DefinitionId] {
+  var assumed = list_definitions(self.contract_dependencies)
+  mut assumed.append(list_definitions(self.inherited_contract_dependencies))
+  mut assumed.append(list_definitions(self.invariant_dependencies))
+  mut assumed.append(list_definitions(self.potential_dependencies))
+  mut assumed.append_items(self.used_package_types)
+  for instance_use in self.instance_uses {
+    mut assumed.append_items(instance_use.dependencies)
+  }
+  mut assumed.sort_unique()
+  assumed
+}
+
+internal fn NodeFacts.list_relied_on(self) -> List[identity.DefinitionId] {
+  var relied_on = self.list_contract_dependencies()
+  mut relied_on.append(list_definitions(self.code_dependencies))
+  mut relied_on.sort_unique()
+  relied_on
+}
+
+internal fn find_constant_initializer(
+  core_table: view program.Program.Typed,
+  constant: identity.DefinitionId,
+) -> Option[view core.Expression]
+  views core_table
+  cost time O(1)
+{
+  match core_table.find_body_part(constant) {
+    Some(Initializer(value, ..)) => Some(value)
+    Some(Function(..) | NoBody) | None => None
+  }
+}
+
+internal type CallForm =
+  | Explicit(creates_empty_storage: Bool)
+  | Implicit
+
+internal type EdgeSite =
+  | CallSite(origin: core.Origin, callee: core.Callee, form: CallForm)
+  | FunctionValueSite(origin: core.Origin, function: identity.DefinitionId, instantiation: List[types.Argument])
+  | ProvideSite(origin: core.Origin, implementations: List[core.Implementation])
+
+internal type CodeSite =
+  | ConstantRead(origin: core.Origin, constant: identity.DefinitionId)
+  | Edge(site: EdgeSite)
+
+internal type TypeUse(type_value: types.Type, origin: Option[core.Origin])
+
+internal fn find_operand_place(operand: view core.Operand) -> Option[view core.Place]
+  cost time O(1)
+{
+  match operand {
+    Place(place) => Some(place)
+    Value(expression) => match expression.kind {
+      Use(place) | BorrowMut(place) => Some(place)
+      _ => None
+    }
+  }
+}
+
+fn pattern_has_mut_binding(pattern: core.Pattern) -> Bool
+{
+  match pattern.kind {
+    Bind(mode, ..) | VariantBinding(mode, ..) => mode is Mut
+    Variant(fields, ..) | Record(fields) => fields.any(fn(field_pat) { pattern_has_mut_binding(field_pat.pattern) })
+    Tuple(elements) | Alternatives(patterns: elements) => elements.any(fn(elem) { pattern_has_mut_binding(elem) })
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) => false
+  }
+}
+
+internal fn mutable_pattern_place(operand: view core.Operand, pattern: core.Pattern) -> Option[view core.Place] {
+  if pattern_has_mut_binding(pattern) { find_operand_place(operand) } else { None }
+}
+
+internal fn list_mut_provided_places(implementations: List[core.Implementation]) -> List[core.Place] {
+  var places: List[core.Place] = []
+  for implementation in implementations {
+    if implementation.mode is Mut {
+      if find_operand_place(implementation.value) is Some(place) {
+        mut places.push(copy place)
+      }
+    }
+  }
+  places
+}
+
+internal fn walk_body_part(reach: core_walk.Reach, visit: (fn(core_walk.Part) uses generic Granted modifies captures), part: core.BodyPart)
+  uses generic Granted
+{
+  match part {
+    Function(body, ..) => core_walk.walk_block(reach, visit, body)
+    Initializer(value, ..) => core_walk.walk_expression(reach, visit, value)
+    NoBody => {}
+  }
+}
+
+fn find_expression_edge_site(expression: core.Expression) -> Option[EdgeSite] {
+  match expression.kind {
+    CheckedConstruct(predicate, ..) =>
+      Some(EdgeSite.CallSite(origin: expression.origin, callee: copy predicate, form: CallForm.Implicit))
+    Call(callee, arguments, ..) => Some(EdgeSite.CallSite(
+      origin: expression.origin,
+      callee: copy callee,
+      form: CallForm.Explicit(creates_empty_storage: creates_empty_storage(callee, arguments)),
+    ))
+    FunctionValue(function, instantiation, ..) =>
+      Some(EdgeSite.FunctionValueSite(origin: expression.origin, function, instantiation: copy instantiation))
+    Provide(implementations, ..) =>
+      Some(EdgeSite.ProvideSite(origin: expression.origin, implementations: copy implementations))
+    _ => None
+  }
+}
+
+fn find_statement_edge_site(statement: core.Statement) -> Option[EdgeSite] {
+  match statement.kind {
+    For(iteration: Cursor(next, next_origin, ..), ..) =>
+      Some(EdgeSite.CallSite(origin: next_origin, callee: copy next, form: CallForm.Implicit))
+    _ => None
+  }
+}
+
+type EdgeSiteCollector(sites: List[EdgeSite])
+
+fn EdgeSiteCollector.visit(mut self, node: core_walk.Part) {
+  match node {
+    Expression(expression) => {
+      if find_expression_edge_site(expression) is Some(site) {
+        mut self.sites.push(own site)
+      }
+    }
+    Pattern(_) => {}
+    Statement(statement) => {
+      if find_statement_edge_site(statement) is Some(site) {
+        mut self.sites.push(own site)
+      }
+      if statement.kind is For(iteration: Cursor(next, next_origin, ..), ..)
+        && next.target is Function(callee, instantiation)
+        && identity.find_pull_iterator_remaining(callee) is Some(remaining)
+      {
+        let remaining_callee = core.Callee(
+          target: core.Target.Function(callee: remaining, instantiation: copy instantiation),
+          uses: types.no_capabilities(),
+        )
+        mut self.sites.push(EdgeSite.CallSite(origin: next_origin, callee: own remaining_callee, form: CallForm.Implicit))
+      }
+    }
+    _ => {}
+  }
+}
+
+internal fn list_body_part_edge_sites(part: core.BodyPart, reach: core_walk.Reach) -> List[EdgeSite] {
+  var collector = EdgeSiteCollector([])
+  walk_body_part(reach, fn(node) modifies collector { mut collector.visit(node) }, part)
+  collector.sites
+}
+
+internal fn list_block_edge_sites(block: core.Block, reach: core_walk.Reach) -> List[EdgeSite] {
+  var collector = EdgeSiteCollector([])
+  core_walk.walk_block(reach, fn(node) modifies collector { mut collector.visit(node) }, block)
+  collector.sites
+}
+
+internal fn list_expression_edge_sites(expression: core.Expression) -> List[EdgeSite] {
+  var collector = EdgeSiteCollector([])
+  core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, expression)
+  collector.sites
+}
+
+type CodeSiteCollector(sites: List[CodeSite])
+
+fn CodeSiteCollector.note_named_constant(mut self, origin: core.Origin, constant: identity.DefinitionId)
+  cost time O(1)
+{
+  mut self.sites.push(CodeSite.ConstantRead(origin, constant))
+}
+
+fn CodeSiteCollector.visit(mut self, node: core_walk.Part) {
+  match node {
+    Expression(expression) => {
+      if find_expression_edge_site(expression) is Some(site) {
+        mut self.sites.push(CodeSite.Edge(own site))
+      }
+    }
+    Pattern(pattern) => {
+      match pattern.kind {
+        Literal(constant: NamedConstant(constant)) | EqualTo(value: NamedConstant(constant), ..) =>
+          mut self.note_named_constant(pattern.origin, constant)
+        Range(start, stop, ..) => {
+          if start is ConstantBound(constant) {
+            mut self.note_named_constant(pattern.origin, constant)
+          }
+          if stop is ConstantBound(constant) {
+            mut self.note_named_constant(pattern.origin, constant)
+          }
+        }
+        _ => {}
+      }
+    }
+    Statement(statement) => {
+      if find_statement_edge_site(statement) is Some(site) {
+        mut self.sites.push(CodeSite.Edge(own site))
+      }
+    }
+    Place(place) => {
+      if place.root is Constant(constant, ..) {
+        mut self.sites.push(CodeSite.ConstantRead(origin: place.origin(), constant))
+      }
+    }
+    _ => {}
+  }
+}
+
+internal fn list_block_code_sites(block: core.Block) -> List[CodeSite] {
+  var collector = CodeSiteCollector(sites: [])
+  core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, block)
+  collector.sites
+}
+
+internal fn list_expression_code_sites(expression: core.Expression) -> List[CodeSite] {
+  var collector = CodeSiteCollector(sites: [])
+  core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, expression)
+  collector.sites
+}
+
+type TypeUseCollector(seen: Set[types.Type], uses: List[TypeUse])
+
+fn TypeUseCollector.create() -> TypeUseCollector
+  cost time O(1)
+{
+  TypeUseCollector(seen: Set.with_capacity(16), uses: [])
+}
+
+fn TypeUseCollector.note(mut self, origin: Option[core.Origin], value_type: types.Type) {
+  if mut self.seen.insert_new(copy value_type) {
+    mut self.uses.push(TypeUse(type_value: copy value_type, origin))
+  }
+}
+
+fn TypeUseCollector.collect_function_contract(mut self, function_contract: core.FunctionContract) {
+  let contract = function_contract.contract
+  for conditional in contract.conditional_uses {
+    for unless_expr in conditional.unless {
+      core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, unless_expr)
+    }
+  }
+  for precondition in contract.preconditions {
+    core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, precondition)
+  }
+  for postcondition in contract.postconditions {
+    core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, postcondition)
+  }
+  if contract.defining_equation is Some(equation) {
+    core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, equation)
+  }
+  for measure in contract.decreases {
+    core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, measure)
+  }
+  for cost_entry in contract.costs {
+    core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, cost_entry.bound.expression())
+  }
+  for parameter in function_contract.parameters {
+    mut self.note(None, parameter.type)
+    if parameter.callback_contract is Some(callback) {
+      for precondition in callback.preconditions {
+        core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, precondition)
+      }
+      for postcondition in callback.postconditions {
+        core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies self { mut self.visit(node) }, postcondition)
+      }
+    }
+  }
+}
+
+fn TypeUseCollector.visit(mut self, node: core_walk.Part) {
+  match node {
+    Expression(expression) => {
+      mut self.note(Some(expression.origin), expression.expression_type)
+      match expression.kind {
+        Lambda(captures, ..) => for capture in captures {
+          mut self.note(Some(expression.origin), capture.value_type)
+        }
+        Specification(TypeQuantified(value_type, ..) | SubtermQuantified(value_type, ..)) => mut self.note(Some(expression.origin), value_type)
+        Provide(implementations, ..) => for implementation in implementations {
+          mut self.note(Some(implementation.origin), implementation.value_type)
+        }
+        _ => {}
+      }
+    }
+    Pattern(pattern) => {
+      mut self.note(Some(pattern.origin), pattern.pattern_type)
+      if pattern.kind is VariantBinding(binding_type, binding_origin, ..) {
+        mut self.note(Some(binding_origin), binding_type)
+      }
+    }
+    Place(place) => {
+      mut self.note(Some(place.origin()), place.root.value_type())
+      for projection in place.projections {
+        mut self.note(Some(projection.origin()), projection.value_type())
+      }
+    }
+    _ => {}
+  }
+}
+
+fn collect_body_sites(part: core.BodyPart) -> (List[CodeSite], List[TypeUse]) {
+  var types_used = TypeUseCollector.create()
+  var code = CodeSiteCollector(sites: [])
+  if part is Function(parameters, origin, ..) {
+    for parameter in parameters {
+      mut types_used.note(Some(origin), parameter.type)
+    }
+  }
+  walk_body_part(core_walk.Reach.Everything, fn(node) modifies code, types_used {
+    mut code.visit(node)
+    mut types_used.visit(node)
+  }, part)
+  (own code.sites, own types_used.uses)
+}
+
+internal fn list_function_contract_type_uses(function_contract: core.FunctionContract) -> List[TypeUse] {
+  var collector = TypeUseCollector.create()
+  mut collector.collect_function_contract(function_contract)
+  collector.uses
+}
+
+type WriteCollector(places: List[core.Place])
+
+fn WriteCollector.record(mut self, place: core.Place) {
+  if place.root is Local(..) {
+    mut self.places.push(copy place)
+  }
+}
+
+fn WriteCollector.visit(mut self, node: core_walk.Part)
+  uses Panic
+{
+  match node {
+    Statement(statement) => {
+      match statement.kind {
+        Let(pattern, value, ..) => if mutable_pattern_place(value, pattern) is Some(place) {
+          mut self.record(place)
+        }
+        Assign(target, ..) => mut self.record(target)
+        For(iteration: Cursor(cursor, ..), ..) => mut self.record(cursor)
+        For(iteration: Elements(elements), ..) if elements.mode is Mut => mut self.record(elements.collection)
+        _ => {}
+      }
+    }
+    Expression(expression) => {
+      match expression.kind {
+        BorrowMut(place) => mut self.record(place)
+        Matches(value, pattern) => if mutable_pattern_place(value, pattern) is Some(place) {
+          mut self.record(place)
+        }
+        Match(scrutinees, arms) => for arm in arms {
+          if arm.patterns.length() != scrutinees.length() {
+            Panic.crash("Call edges: a match arm of ${arm.patterns.length()} patterns for ${scrutinees.length()} scrutinees")
+          }
+          for index in 0..scrutinees.length() {
+            if mutable_pattern_place(scrutinees[index], arm.patterns[index]) is Some(place) {
+              mut self.record(place)
+            }
+          }
+        }
+        Call(arguments, ..) => for argument in arguments {
+          if argument.mode is Mut && find_operand_place(argument.value) is Some(place) {
+            mut self.record(place)
+          }
+        }
+        Provide(implementations, ..) => for place in list_mut_provided_places(implementations) {
+          mut self.record(place)
+        }
+        _ => {}
+      }
+    }
+    _ => {}
+  }
+}
+
+internal fn list_written_locals(statement: core.Statement, reach: core_walk.Reach) -> List[core.Local]
+  uses Panic
+{
+  var collector = WriteCollector([])
+  core_walk.walk_statement(reach, fn(node) modifies collector { mut collector.visit(node) }, statement)
+  collector.places.filter_map(fn(place) {
+    match place.root {
+      Local(local, ..) => Some(copy local)
+      _ => None
+    }
+  })
+}
+
+internal fn list_block_writes(block: core.Block) -> List[core.Place]
+  uses Panic
+{
+  var collector = WriteCollector([])
+  core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, block)
+  collector.places
+}
+
+internal fn has_cost_clauses(core_table: program.Program.Typed, definition_id: identity.DefinitionId) -> Bool {
+  if core_table.find_contract_part(definition_id) is Some(Function(function_contract))
+    && !function_contract.contract.costs.is_empty()
+  {
+    return true
+  }
+  let Some(body_part) = core_table.find_body_part(definition_id) else {
+    return false
+  }
+  var has_cost: Bool = false
+  walk_body_part(core_walk.Reach.Everything, fn(node) modifies has_cost {
+    match node {
+      Statement(statement) => {
+        match statement.kind {
+          While(clauses, ..) | For(clauses, ..) =>
+            if clauses.any(fn(clause) { clause is Cost(_) }) {
+              has_cost = true
+            }
+          _ => {}
+        }
+      }
+      Expression(expression) => {
+        match expression.kind {
+          Specification(BoundCost(..) | Apply(function: CallbackCost(_), ..)) => {
+            has_cost = true
+          }
+          _ => {}
+        }
+      }
+      _ => {}
+    }
+  }, body_part)
+  has_cost
+}

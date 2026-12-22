@@ -1,0 +1,392 @@
+use core.core_walk
+use core.identity
+use core.program
+use declarations.names
+use packages.manifest
+use packages.project
+use standard.numbers.integers
+use strat_lint.lints
+use support.path
+use support.source
+use type_checker.infer
+use type_checker.parsed
+use type_checker.resolve
+use workspace
+
+let largest_round_count: UInt64 = 10
+
+public type ProjectSources(packages: List[project.Package], manifests: List[lints.ManifestSource])
+
+public type FixedFile(path: String, text: String, fixed_count: UInt64, changed: List[source.Span])
+
+public type WrittenFile(path: String, text: String)
+
+public type FixOutcome(
+  sources: ProjectSources,
+  file_findings: List[lints.FileFindings],
+  fixed_files: List[WrittenFile],
+  fixed_count: UInt64,
+  failure: Option[String],
+)
+
+fn overlaps_any(accepted: List[lints.Edit], edit: lints.Edit) -> Bool {
+  for other in accepted {
+    let is_same_start = other.span.start == edit.span.start
+    let is_overlapping = other.span.start < edit.span.stop && edit.span.start < other.span.stop
+    if is_same_start || is_overlapping {
+      return true
+    }
+  }
+  false
+}
+
+fn list_changed_regions(edits: List[lints.Edit]) -> List[source.Span]
+  uses Panic
+{
+  var sorted = copy edits
+  mut sorted.sort_by_key_stable(fn(edit) { edit.span.start })
+  var regions: List[source.Span] = []
+  var removed: UInt64 = 0
+  var inserted: UInt64 = 0
+  for edit in sorted {
+    let start = edit.span.start - removed + inserted
+    mut regions.push(source.make_span(start, stop: start + edit.replacement.length()))
+    removed += edit.span.stop - edit.span.start
+    inserted += edit.replacement.length()
+  }
+  regions
+}
+
+public fn fix_files(file_findings: List[lints.FileFindings]) -> List[FixedFile]
+  uses Panic
+{
+  var fixed_files: List[FixedFile] = []
+  for file in file_findings {
+    var accepted: List[lints.Edit] = []
+    var fixed_count: UInt64 = 0
+    for finding in file.findings {
+      var finding_edits: List[lints.Edit] = []
+      var is_applicable = finding.is_fixable()
+      for edit in finding.edits {
+        if overlaps_any(accepted, edit) || overlaps_any(finding_edits, edit) {
+          is_applicable = false
+        }
+        mut finding_edits.push(copy edit)
+      }
+      if is_applicable {
+        mut accepted.append(own finding_edits)
+        fixed_count = integers.saturating_add(fixed_count, 1)
+      }
+    }
+    if fixed_count > 0 {
+      mut fixed_files.push(
+        FixedFile(
+          path: copy file.file_source.path,
+          text: lints.apply_edits(file.file_source.text, accepted),
+          fixed_count,
+          changed: list_changed_regions(accepted),
+        ),
+      )
+    }
+  }
+  fixed_files
+}
+
+fn find_manifest_package(manifests: List[lints.ManifestSource], manifest_path: String) -> Option[path.Package] {
+  for manifest_source in manifests {
+    if manifest_source.file_source.path == manifest_path {
+      return Some(copy manifest_source.package)
+    }
+  }
+  None
+}
+
+fn parse_package_manifest(fixed_file: FixedFile) -> Result[manifest.Package, String]
+{
+  match manifest.parse(fixed_file.text) {
+    Ok(parsed) => match parsed.package {
+      Some(package_manifest) => Ok(copy package_manifest)
+      None => Err("the fixes remove the `[package]` table of `${fixed_file.path}`")
+    }
+    Err(malformed) => Err("the fixes leave `${fixed_file.path}` malformed at line ${malformed.line}")
+  }
+}
+
+fn replace_manifest(
+  packages: mut List[project.Package],
+  manifests: mut List[lints.ManifestSource],
+  package_name: path.Package,
+  package_manifest: manifest.Package,
+  fixed_file: FixedFile,
+) {
+  for package in mut packages {
+    if package.name == package_name {
+      package.dependencies = copy package_manifest.dependencies
+      package.strat = copy package_manifest.strat
+    }
+  }
+  for manifest_source in mut manifests {
+    if manifest_source.file_source.path == fixed_file.path {
+      manifest_source.file_source = source.Source.create(fixed_file.path, text: copy fixed_file.text)
+    }
+  }
+}
+
+public fn ProjectSources.apply(self, fixed_files: List[FixedFile]) -> Result[ProjectSources, String]
+  uses Panic
+{
+  var packages = copy self.packages
+  var manifests = copy self.manifests
+  for fixed_file in fixed_files {
+    if lints.replace_package_file(mut packages, source_path: fixed_file.path, text: fixed_file.text) {
+      continue
+    }
+    let Some(package_name) = find_manifest_package(manifests, manifest_path: fixed_file.path) else {
+      Panic.crash("a fix of `${fixed_file.path}`, which is neither a source file nor a manifest of the project")
+    }
+    let package_manifest = parse_package_manifest(fixed_file)?
+    replace_manifest(mut packages, mut manifests, package_name, package_manifest, fixed_file)
+  }
+  Ok(ProjectSources(own packages, own manifests))
+}
+
+public fn ProjectSources.find_contents(self, source_path: String) -> Option[List[UInt8]] {
+  for package in self.packages {
+    for package_file in package.files {
+      if package_file.path == source_path {
+        return Some(copy package_file.bytes)
+      }
+    }
+  }
+  for manifest_source in self.manifests {
+    if manifest_source.file_source.path == source_path {
+      return Some(manifest_source.file_source.text.to_bytes())
+    }
+  }
+  None
+}
+
+fn record_fixed_files(written: mut List[WrittenFile], fixed_files: List[FixedFile]) {
+  for fixed_file in fixed_files {
+    var updated = false
+    for entry in mut written {
+      if entry.path == fixed_file.path {
+        entry.text = copy fixed_file.text
+        updated = true
+        break
+      }
+    }
+    if !updated {
+      mut written.push(WrittenFile(path: copy fixed_file.path, text: copy fixed_file.text))
+    }
+  }
+}
+
+fn count_fixed(fixed_files: List[FixedFile]) -> UInt64 {
+  var fixed_count: UInt64 = 0
+  for fixed_file in fixed_files {
+    fixed_count = integers.saturating_add(fixed_count, fixed_file.fixed_count)
+  }
+  fixed_count
+}
+
+public fn fix_repeatedly(
+  sources: own ProjectSources,
+  file_findings: own List[lints.FileFindings],
+  lint: (fn(ProjectSources, ProjectSources, List[FixedFile]) -> Result[List[lints.FileFindings], String] uses generic Granted),
+) -> FixOutcome
+  uses Panic, generic Granted
+{
+  var current_sources = own sources
+  var current_findings = own file_findings
+  var written: List[WrittenFile] = []
+  var fixed_count: UInt64 = 0
+  for _ in 0..largest_round_count {
+    let fixed_files = fix_files(current_findings)
+    if fixed_files.is_empty() {
+      return FixOutcome(sources: own current_sources, file_findings: own current_findings, fixed_files: own written, fixed_count, failure: None)
+    }
+    let fixed_sources = match current_sources.apply(fixed_files) {
+      Ok(applied) => own applied
+      Err(message) => return FixOutcome(
+        sources: own current_sources,
+        file_findings: own current_findings,
+        fixed_files: own written,
+        fixed_count,
+        failure: Some(own message),
+      )
+    }
+    match lint(fixed_sources, current_sources, fixed_files) {
+      Ok(next_findings) => {
+        current_sources = own fixed_sources
+        current_findings = own next_findings
+        record_fixed_files(mut written, fixed_files)
+        fixed_count = integers.saturating_add(fixed_count, count_fixed(fixed_files))
+      }
+      Err(errors) => return FixOutcome(
+        sources: own current_sources,
+        file_findings: own current_findings,
+        fixed_files: own written,
+        fixed_count,
+        failure: Some("a round of fixes leaves these errors:\n${errors}"),
+      )
+    }
+  }
+  FixOutcome(
+    sources: own current_sources,
+    file_findings: own current_findings,
+    fixed_files: own written,
+    fixed_count,
+    failure: Some("the findings still had fixes after ${largest_round_count} rounds of fixes"),
+  )
+}
+
+fn touches(region: source.Span, span: source.Span) -> Bool {
+  region.start <= span.stop && span.start <= region.stop
+}
+
+fn list_contract_spans(file_table: parsed.Files, definition_id: identity.DefinitionId) -> List[source.Span]
+  uses Panic
+{
+  let clause_ids: List[source.NodeId] = match file_table.read_definition(definition_id).syntax {
+    Function(definition: function_definition, ..) => function_definition.signature.clauses.map(fn(clause) { clause.id })
+    MethodDeclaration(signature, ..) => signature.clauses.map(fn(clause) { clause.id })
+    Theorem(clauses, ..) => clauses.map(fn(clause) { clause.id })
+    TypeDefinition(clauses, ..) => clauses.map(fn(clause) { clause.id })
+    Constant(..) => return [file_table.sources.locate_definition(definition_id)]
+    _ => []
+  }
+  clause_ids.map(fn(clause_id) { file_table.sources.locate(definition_id, node: clause_id) })
+}
+
+type ReferenceCollector(referenced: List[identity.DefinitionId])
+
+fn ReferenceCollector.visit(mut self, definitions: program.Program.Typed, node: core_walk.Part)
+  uses Panic
+{
+  match node {
+    Callee(callee, origin) => {
+      match callee.target {
+        Function(callee: target, ..) => mut self.referenced.push(target)
+        CapabilityMethod(capability, slot, ..) => mut self.referenced.push(definitions.capability_method(capability, slot))
+        Operation(_) | Intrinsic(..) | Indirect(_) => {}
+      }
+    }
+    Expression(expression) => {
+      if expression.kind is FunctionValue(function, ..) {
+        mut self.referenced.push(function)
+      }
+    }
+    Place(place) => {
+      if place.root is Constant(constant, ..) {
+        mut self.referenced.push(constant)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn list_referenced_definitions(
+  resolutions: resolve.ResolutionTable,
+  definitions: program.Program.Typed,
+  inferences: infer.InferenceTable,
+  definition_id: identity.DefinitionId,
+) -> List[identity.DefinitionId]
+  uses Panic
+{
+  var collector = ReferenceCollector(referenced: [])
+  if inferences.find_checked(definition_id) is Some(checked) {
+    core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(definitions, node) }, checked.definition)
+  }
+  if resolutions.contains(definition_id) {
+    for target in resolutions.read_resolved(definition_id).names {
+      match target {
+        Some(Definition(definition, ..)) | Some(Variant(type_definition: definition, ..)) => mut collector.referenced.push(definition)
+        _ => {}
+      }
+    }
+  }
+  own collector.referenced
+}
+
+public fn list_changed_definitions(
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+  definitions: program.Program.Typed,
+  inferences: infer.InferenceTable,
+  checked_ids: List[identity.DefinitionId],
+  fixed_files: List[FixedFile],
+) -> List[identity.DefinitionId]
+  uses Panic
+{
+  var changed: List[identity.DefinitionId] = []
+  var changed_contracts: List[identity.DefinitionId] = []
+  for definition_id in checked_ids {
+    let source_path = file_table.sources.read_file_of(declaration_table.program, definition_id).file_source.path
+    let Some(fixed_file) = fixed_files.find(fn(candidate) { candidate.path == source_path }) else {
+      continue
+    }
+    let definition_span = file_table.sources.locate_definition(definition_id)
+    let regions = fixed_file.changed.filter(fn(region) { touches(region, span: definition_span) })
+    if regions.is_empty() {
+      continue
+    }
+    mut changed.push(definition_id)
+    let contract_spans = list_contract_spans(file_table, definition_id)
+    if regions.any(fn(region) { contract_spans.any(fn(contract_span) { touches(region, span: contract_span) }) }) {
+      mut changed_contracts.push(definition_id)
+    }
+  }
+  if changed_contracts.is_empty() {
+    return changed
+  }
+  for definition_id in checked_ids {
+    if !changed.contains(definition_id)
+      && list_referenced_definitions(resolutions, definitions, inferences, definition_id).any(fn(referenced) { changed_contracts.contains(referenced) })
+    {
+      mut changed.push(definition_id)
+    }
+  }
+  changed
+}
+
+fn is_reported_in(
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  definition_id: identity.DefinitionId,
+  item: workspace.Reported,
+) -> Bool
+  uses Panic
+{
+  let definition_span = file_table.sources.locate_definition(definition_id)
+  item.file == file_table.sources.read_file_of(declaration_table.program, definition_id).file_path
+    && definition_span.start <= item.diagnostic.span.start
+    && item.diagnostic.span.stop <= definition_span.stop
+}
+
+public fn list_unproved_definitions(
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  definitions: List[identity.DefinitionId],
+  reported: List[workspace.Reported],
+) -> List[identity.DefinitionId]
+  uses Panic
+{
+  definitions.filter(fn(definition_id) {
+    reported.any(fn(item) { is_reported_in(file_table, declaration_table, definition_id, item) })
+  })
+}
+
+public fn list_reported_in(
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  definitions: List[identity.DefinitionId],
+  reported: List[workspace.Reported],
+) -> List[workspace.Reported]
+  uses Panic
+{
+  reported.filter(fn(item) {
+    definitions.any(fn(definition_id) { is_reported_in(file_table, declaration_table, definition_id, item) })
+  })
+}

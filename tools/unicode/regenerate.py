@@ -5,14 +5,13 @@ from pathlib import Path
 
 here = Path(__file__).resolve().parent
 repository = here.parents[1]
-library_table_path = repository / "standard" / "text" / "unicode_data" / "unicode_data.strat"
+library_table_path = repository / "standard" / "text" / "unicode_data.strat"
 forbidden_characters_path = repository / "strat" / "lexer" / "forbidden_characters.strat"
 
 grapheme_break_names = ["CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T"]
 conjunct_break_names = ["Consonant", "Extend", "Linker"]
 alias_kinds = ["correction", "control", "figment"]
 table_row_length = 12
-forbidden_row_length = 3
 
 
 def download(data):
@@ -341,12 +340,14 @@ def list_forbidden_names(database, forbidden):
 
 def render_forbidden_characters(database):
     forbidden = list_forbidden_ranges(database)
-    ranges = [f"CodeRange(start: 0x{first:04X}, stop: 0x{last:04X})" for first, last in forbidden]
-    lines = ["type CodeRange(start: UInt32, stop: UInt32)", ""]
-    lines.append(f"let forbidden_ranges: Array[CodeRange, {len(ranges)}] = [")
-    for start in range(0, len(ranges), forbidden_row_length):
-        lines.append("  " + ", ".join(ranges[start : start + forbidden_row_length]) + ",")
-    lines += ["]", "", "fn find_forbidden_name(code: UInt32) -> Option[view String] {", "  match code {"]
+    lines = [
+        "internal fn find_forbidden_name(code: UInt32) -> Option[view String]",
+        "  ensures result is Some(name) ==> name.length() <= 40",
+        "  cost time O(1)",
+        "  cost allocations == 0",
+        "{",
+        "  match code {",
+    ]
     lines += [f'    0x{code:04X} => Some("{name}")' for code, name in list_forbidden_names(database, forbidden)]
     lines += ["    _ => None", "  }", "}"]
     return "\n".join(lines) + "\n"

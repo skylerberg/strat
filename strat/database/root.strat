@@ -1,0 +1,1208 @@
+use core.identity
+use database.archive
+use database.revisions
+use database.schema
+use database.statements
+use database.store
+use database.sync
+use database.writes as writes_module
+use standard.binary
+use standard.files
+use standard.numbers.integers
+use standard.sqlite
+use support.language
+use support.profile
+
+public type ImportedPackage(
+  name: String,
+  package_id: UInt64,
+)
+
+public fn Store.export_package(
+  mut self,
+  package_id: UInt64,
+  output_path: files.Path,
+) -> Result[Unit, sqlite.Error]
+  uses FileRead, FileWrite, RunForever
+{
+  let source_row = mut self.database.read_transaction(fn(transaction) {
+    archive.read_source_package(mut transaction, package_id)
+  })?
+  if files.is_present(output_path) {
+    let _ = FileWrite.remove(output_path)
+  }
+  var target_store = Store.open(output_path, busy_timeout_ms: default_busy_timeout_ms)?
+  let copy_result = archive.copy_package_closure_from_database(
+    mut self.database,
+    mut target_store.database,
+    root_package_ids: Some([package_id]),
+    compiler_version: source_row.compiler_version,
+    now: 0,
+  )
+  let finalize_result = match own copy_result {
+    Ok(_) => mut target_store.database.execute_script("PRAGMA journal_mode = DELETE;")
+    Err(error) => Err(own error)
+  }
+  let close_result = own target_store.close()
+  finalize_result?
+  close_result
+}
+
+public fn Store.import_package(
+  mut self,
+  archive_path: files.Path,
+  compiler_version: String,
+  now: Int64,
+) -> Result[List[ImportedPackage], sqlite.Error]
+  uses FileRead, RunForever
+{
+  var archive_database = sqlite.Database.open_read_only(archive_path, busy_timeout_ms: default_busy_timeout_ms)?
+  let import_result = archive.copy_package_closure_from_database(
+    mut archive_database,
+    mut self.database,
+    root_package_ids: None,
+    compiler_version: compiler_version,
+    now: now,
+  )
+  let close_result = own archive_database.close()
+  let imported = import_result?
+  close_result?
+  Ok(own imported)
+}
+
+public type Revision(database: List[UInt8], value: UInt64)
+
+public type CodeBaseline(revision: Revision, package_ids: List[UInt64])
+
+public type CodeChanges =
+  | Unknown
+  | Known(
+      changed: List[identity.DefinitionId],
+      changed_interfaces: List[identity.DefinitionId],
+      relocated: List[identity.DefinitionId],
+    )
+
+public type CodeUpdate(baseline: CodeBaseline, changes: CodeChanges)
+
+public fn Store.advance_code_baseline(
+  mut self,
+  previous: Option[CodeBaseline],
+  package_ids: List[UInt64],
+) -> Result[CodeUpdate, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.write_transaction(fn(transaction) {
+    let baseline = CodeBaseline(revision: revisions.advance_revision(mut transaction)?, package_ids: copy package_ids)
+    let Some(known) = previous else {
+      return Ok(CodeUpdate(own baseline, changes: CodeChanges.Unknown))
+    }
+    if known.revision.database != baseline.revision.database || !revisions.has_packages(mut transaction, known.package_ids)? {
+      return Ok(CodeUpdate(own baseline, changes: CodeChanges.Unknown))
+    }
+    let arguments = [
+      store.package_ids_value(known.package_ids),
+      store.package_ids_value(package_ids),
+      sqlite.Value.Integer(value: known.revision.value.to_signed_bits()),
+    ]
+    let changes = provide statements.Sql from statements.Connection(database: mut transaction) {
+      CodeChanges.Known(
+        changed: statements.Sql.identifiers(revisions.changed_definitions_sql, arguments)?,
+        changed_interfaces: statements.Sql.identifiers(revisions.changed_interfaces_sql, arguments)?,
+        relocated: statements.Sql.identifiers(revisions.relocated_definitions_sql, arguments)?,
+      )
+    }
+    Ok(CodeUpdate(own baseline, own changes))
+  })
+}
+
+public type PackageDependency(
+  dependency_id: UInt64,
+  grants: List[UInt8],
+)
+
+public fn corrupt_row_error(message: String) -> sqlite.Error {
+  sqlite.Error(kind: sqlite.ErrorKind.Corrupt, code: schema.sqlite_corrupt_code, message: copy message)
+}
+
+public fn name_database_file() -> String {
+  let digest = schema.schema_digest()
+  var name = "code-"
+  for index: UInt64 in 0..8 {
+    if index < digest.length() {
+      mut name.push(integers.format(digest[index], radix: 16, minimum_digits: 2, uppercase: false))
+    }
+  }
+  mut name.push(".sqlite")
+  name
+}
+
+fn Store.read_batch[Item: Storable](
+  mut self,
+  read: (fn() -> Result[Item, sqlite.Error] uses statements.Sql),
+) -> Result[Item, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    provide statements.Sql from statements.Connection(database: mut transaction) { read() }
+  })
+}
+
+fn Store.write_batch[Item: Storable](
+  mut self,
+  write: (fn() -> Result[Item, sqlite.Error] uses statements.Sql),
+) -> Result[Item, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.write_transaction(fn(transaction) {
+    provide statements.Sql from statements.Connection(database: mut transaction) { write() }
+  })
+}
+
+public opaque type Store(database: sqlite.Database)
+
+public type PackageDeclaration(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+)
+
+public type PackageContentIdentity(
+  version: String,
+  source_hash: List[UInt8],
+  content_key: List[UInt8],
+)
+
+public type PackageSource(
+  name: String,
+  source_hash: List[UInt8],
+  source_hash_by_path: Map[String, List[UInt8]],
+  dependencies: List[SourceDependency],
+)
+
+public type SourceDependency(package: PackageReference, grants: List[UInt8])
+
+public type PackageReference =
+  | Stored(package_id: UInt64)
+  | Synced(name: String)
+
+public type PackageLink =
+  | Reused
+  | Shared
+  | Kept(has_content_key: Bool)
+  | Relinked
+  | Created
+
+public type PackageSyncResult(
+  package_id: UInt64,
+  content_key: List[UInt8],
+  link: PackageLink,
+)
+
+public fn PackageSyncResult.has_content_key(self) -> Bool
+  cost time O(1)
+{
+  match self.link {
+    Reused | Shared => true
+    Kept(has_content_key) => has_content_key
+    Relinked | Created => false
+  }
+}
+
+public type FileRecord(
+  file_id: identity.FileId,
+  module: String,
+  path: String,
+  source_hash: List[UInt8],
+  source: String,
+  source_index: List[UInt8],
+)
+
+public type LoweredItem(
+  item_hash: List[UInt8],
+  metadata: List[UInt8],
+  payload: List[UInt8],
+)
+
+public type FileMetaRow(
+  file_id: identity.FileId,
+  path: String,
+  source_index: List[UInt8],
+)
+
+public type FileStamp(file_id: identity.FileId, source_hash: List[UInt8], complete: Bool)
+
+public type FileSourceRow(
+  file_id: identity.FileId,
+  path: String,
+  source: String,
+  source_index: List[UInt8],
+)
+
+public type DeclarationStampRecord(
+  definition_id: identity.DefinitionId,
+  interface_hash: Option[List[UInt8]],
+  text_hash: List[UInt8],
+)
+
+public type AnalysisRecord(
+  definition_id: identity.DefinitionId,
+  body_hash: List[UInt8],
+  contract: List[UInt8],
+)
+
+public type StageBlob(
+  definition_id: identity.DefinitionId,
+  blob: List[UInt8],
+)
+
+public type NameKind = Call | FunctionValue | Constant | Operation | Provide | Foreign | Type | Mention | Invariant | CapabilityMethod
+
+public type NameWrite(kind: NameKind, target: identity.DefinitionId, detail: List[UInt8])
+
+public type CoreWrite(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  definition: List[UInt8],
+  interface_hash: List[UInt8],
+  signature_inputs: List[identity.DefinitionId],
+  names: List[NameWrite],
+)
+
+public type AnalysisWrite(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  body_hash: List[UInt8],
+  contract: List[UInt8],
+  ownership_facts: Option[List[UInt8]],
+  instantiations: Option[List[UInt8]],
+  evaluations: Option[List[UInt8]],
+  run_sites_hash: Option[List[UInt8]],
+  exports_body_cost: Bool,
+  evaluated_calls: List[identity.DefinitionId],
+)
+
+public type ProofWrite(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  proof_bytes: List[UInt8],
+  comparisons: Option[List[UInt8]],
+  contracts: List[identity.DefinitionId],
+  bodies: List[identity.DefinitionId],
+  evaluation_roots: List[identity.DefinitionId],
+  cost_roots: List[identity.DefinitionId],
+  non_aborting_roots: List[identity.DefinitionId],
+)
+
+public type ProfileArtifactWrite(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  profile: profile.Profile,
+  lowered: List[UInt8],
+  items: List[LoweredItem],
+)
+
+public type TestResultWrite(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  profile: profile.Profile,
+  test_result: List[UInt8],
+  uses_positions: Bool,
+)
+
+public type CallGraphWrite(
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  references: List[identity.DefinitionId],
+  non_aborting_calls: List[identity.DefinitionId],
+)
+
+fn Store.from_database(database: own sqlite.Database) -> Result[Store, sqlite.Error]
+  uses RunForever
+{
+  var owned_database = own database
+  match store.prepare_store_database(mut owned_database) {
+    Ok(_) => Ok(Store(database: own owned_database))
+    Err(error) => {
+      let _ = own owned_database.close()
+      Err(own error)
+    }
+  }
+}
+
+public let default_busy_timeout_ms: UInt64 = 5000
+
+public fn Store.open(
+  path: files.Path,
+  busy_timeout_ms: UInt64,
+) -> Result[Store, sqlite.Error]
+  uses FileRead, FileWrite, RunForever
+{
+  var database = sqlite.Database.open(path, busy_timeout_ms)?
+  if schema.read_schema_state(mut database)? is Outdated {
+    let _ = own database.close()
+    store.remove_database_files(path)
+    database = sqlite.Database.open(path, busy_timeout_ms)?
+  }
+  Store.from_database(own database)
+}
+
+public fn Store.open_memory() -> Result[Store, sqlite.Error]
+  uses RunForever
+{
+  let database = sqlite.Database.open_memory()?
+  Store.from_database(own database)
+}
+
+public fn Store.close(own self) -> Result[Unit, sqlite.Error] {
+  own self.database.close()
+}
+
+public fn Store.log_queries(mut self, file: files.Path) -> Result[Unit, sqlite.Error]
+  uses Clock, FileWrite
+{
+  mut self.database.log_queries(file)
+}
+
+public fn Store.sync_packages(
+  mut self,
+  compiler_version: String,
+  workspace_root: String,
+  packages: List[PackageSource],
+  now: Int64,
+) -> Result[List[PackageSyncResult], sqlite.Error]
+  uses RunForever
+{
+  let result = mut self.database.read_transaction(fn(transaction) {
+    provide statements.Sql from statements.Connection(database: mut transaction) { store.link_packages(compiler_version, workspace_root, packages, now) }
+  })
+  if result is Err(error) && error.kind is Busy {
+    return mut self.database.write_transaction(fn(transaction) {
+      provide statements.Sql from statements.Connection(database: mut transaction) { store.link_packages(compiler_version, workspace_root, packages, now) }
+    })
+  }
+  own result
+}
+
+public fn Store.read_file_sources(
+  mut self,
+  active_package_ids: List[UInt64],
+  file_ids: List[identity.FileId],
+) -> Result[List[FileSourceRow], sqlite.Error]
+  uses RunForever
+{
+  if active_package_ids.is_empty() || file_ids.is_empty() {
+    return Ok([])
+  }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.sources(store.file_sources_sql, [store.file_ids_value(file_ids), store.package_ids_value(active_package_ids)])
+  }
+}
+
+public fn Store.file_indexes(
+  mut self,
+  package_id: UInt64,
+  files: List[identity.FileId],
+) -> Result[List[FileMetaRow], sqlite.Error]
+  uses RunForever
+{
+  if files.is_empty() { return Ok([]) }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.file_metadata(
+      """
+      SELECT file_id, path, source_index FROM stored_file
+      WHERE package_id = ?1 AND file_id IN (SELECT c0 FROM strat_rows(?2))
+      """,
+      [sqlite.Value.Integer(value: package_id.to_signed_bits()), store.file_ids_value(files)],
+    )
+  }
+}
+
+public fn Store.declaration_count(mut self, package_ids: List[UInt64]) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  match schema.query_one_checked(
+    mut self.database,
+    sql: "SELECT count(*) FROM declaration WHERE package_id IN (SELECT c0 FROM strat_rows(?1))",
+    arguments: [store.package_ids_value(package_ids)],
+    read: fn(row) { schema.row_uint64(row, column: 0) },
+  )? {
+    Some(count) => Ok(count)
+    None => Err(corrupt_row_error("Missing declaration count"))
+  }
+}
+
+public fn Store.test_ids(mut self, package_ids: List[UInt64]) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.identifiers(
+      "SELECT def_id FROM declaration WHERE package_id IN (SELECT c0 FROM strat_rows(?1)) AND kind = ${schema.definition_kind_code(language.DefinitionKind.Test)}",
+      [store.package_ids_value(package_ids)],
+    )
+  }
+}
+
+public fn Store.file_stamps(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[Map[UInt64, List[FileStamp]], sqlite.Error]
+  uses RunForever
+{
+  var snapshots: Map[UInt64, List[FileStamp]] = Map.with_capacity(package_ids.length())
+  for package_id in package_ids {
+    mut snapshots.insert(package_id, [])
+  }
+  let files = provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.file_stamps(
+      """
+      SELECT package_id, file_id, source_hash, NOT EXISTS (
+        SELECT 1 FROM declaration d
+        WHERE d.package_id = file.package_id AND d.file_id = file.file_id AND (d.invalid OR d.core_id IS NULL)
+      ) FROM file WHERE package_id IN (SELECT c0 FROM strat_rows(?1))
+      """,
+      [store.package_ids_value(package_ids)],
+    )
+  }?
+  for row in own files {
+    let package_id, stamp = own row
+    if mut snapshots.get_mut(package_id) is Some(snapshot) {
+      mut snapshot.push(own stamp)
+    }
+  }
+  Ok(own snapshots)
+}
+
+public fn Store.list_invalid_definitions(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  if package_ids.is_empty() {
+    return Ok([])
+  }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.identifiers(store.invalid_definitions_sql, [store.package_ids_value(package_ids)])
+  }
+}
+
+public fn Store.signature_dependencies(
+  mut self,
+  package_ids: List[UInt64],
+  roots: List[identity.DefinitionId],
+) -> Result[(List[(identity.DefinitionId, identity.DefinitionId)], List[StageBlob]), sqlite.Error]
+  uses RunForever
+{
+  if roots.is_empty() { return Ok(([], [])) }
+  mut self.read_batch(fn() { store.load_interface_edges(package_ids, roots) })
+}
+
+public fn Store.proof_reports(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[List[(identity.DefinitionId, Option[List[UInt8]])], sqlite.Error]
+  uses RunForever
+{
+  schema.query_all_checked(mut self.database, store.proof_reports_sql, [store.package_ids_value(package_ids)], fn(row) {
+    let id = schema.row_definition_id(row, column: 0)?
+    let report = schema.row_optional_blob(row, column: 1)?
+    Ok((id, own report))
+  })
+}
+
+public fn Store.list_pending_proofs(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.declarations(store.pending_proofs_sql, [store.package_ids_value(package_ids)])
+  }
+}
+
+public type PendingAnalysis(
+  checked: List[identity.DefinitionId],
+  external: Set[identity.DefinitionId],
+  roots: List[identity.DefinitionId],
+)
+
+public fn Store.pending_analysis(
+  mut self,
+  package_ids: List[UInt64],
+  checked_packages: List[UInt64],
+  implicit_roots: List[identity.DefinitionId],
+) -> Result[PendingAnalysis, sqlite.Error]
+  uses RunForever
+{
+  let rows = provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.unchecked(
+      sql: store.unchecked_sql,
+      arguments: [
+        store.package_ids_value(package_ids),
+        store.package_ids_value(checked_packages),
+        store.definition_ids_value(implicit_roots),
+      ],
+    )
+  }?
+  var roots: List[identity.DefinitionId] = []
+  var checked: List[identity.DefinitionId] = []
+  var external: Set[identity.DefinitionId] = []
+  for row in own rows {
+    match own row {
+      Root(id) => mut roots.push(id)
+      Body(definition_id, checked: is_checked) => {
+        if is_checked {
+          mut checked.push(definition_id)
+        } else {
+          mut external.insert(definition_id)
+        }
+      }
+    }
+  }
+  Ok(PendingAnalysis(own checked, own external, own roots))
+}
+
+public fn Store.list_body_dependents(
+  mut self,
+  package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[(identity.DefinitionId, identity.DefinitionId)], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.dependency_pairs(
+      """
+      ${store.selected_definitions}
+      SELECT DISTINCT edge.dependent_def_id, seed.def_id
+      FROM seed
+      CROSS JOIN reverse_dependency edge ON edge.target_def_id = seed.def_id
+      WHERE edge.dependent_package_id IN (SELECT c0 FROM strat_rows(?2))
+        AND edge.input_kind IN (${schema.dependency_codes(schema.name_kinds)})
+      ORDER BY seed.def_id
+      """,
+      [store.definition_ids_value(definition_ids), store.package_ids_value(package_ids)],
+    )
+  }
+}
+
+public fn Store.list_names(
+  mut self,
+  package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    store.load_blobs(package_ids, definition_ids, store.names_sql)
+  }
+}
+
+public fn Store.load_instantiations(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[Map[UInt64, Map[identity.DefinitionId, List[UInt8]]], sqlite.Error]
+  uses RunForever
+{
+  let rows = provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.package_blobs(
+      """
+      SELECT package_id, def_id, instantiations FROM declaration_analysis
+      WHERE package_id IN (SELECT c0 FROM strat_rows(?1)) AND is_checked = 1 AND instantiations IS NOT NULL
+      """,
+      [store.package_ids_value(package_ids)],
+    )
+  }?
+  var by_package: Map[UInt64, Map[identity.DefinitionId, List[UInt8]]] = [:]
+  for row in own rows {
+    let declaration, blob = own row
+    mut by_package.get_or_insert(declaration.package_id, default: [:]).insert(declaration.definition_id, own blob)
+  }
+  Ok(own by_package)
+}
+
+public fn Store.list_previous_instantiations(
+  mut self,
+  package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) { store.load_blobs(package_ids, definition_ids, store.instantiations_sql) }
+}
+
+public fn Store.list_ownership_facts(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    store.load_blobs(active_package_ids, definition_ids, store.ownership_sql)
+  }
+}
+
+public fn Store.list_analysis_for_ids(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[AnalysisRecord], sqlite.Error]
+  uses RunForever
+{
+  if active_package_ids.is_empty() || definition_ids.is_empty() {
+    return Ok([])
+  }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.core(store.analysis_sql, [store.definition_ids_value(definition_ids), store.package_ids_value(active_package_ids)])
+  }
+}
+
+public fn Store.list_comparisons(
+  mut self,
+  requested: List[PackageDeclaration],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  if requested.is_empty() {
+    return Ok([])
+  }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.blobs(
+      """
+      SELECT stored.def_id, stored.comparisons
+      FROM strat_rows(?1) seed
+      CROSS JOIN declaration_proof stored ON stored.package_id = seed.c0 AND stored.def_id = seed.c1
+      WHERE stored.comparisons IS NOT NULL
+      """,
+      [store.declarations_value(requested)],
+    )
+  }
+}
+
+public fn Store.list_positions_for_ids(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    store.load_blobs(active_package_ids, definition_ids, store.positions_sql)
+  }
+}
+
+public fn Store.list_clean_evaluations_for_ids(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    store.load_blobs(active_package_ids, definition_ids, store.evaluations_sql)
+  }
+}
+
+public fn Store.load_declaration_sources(
+  mut self,
+  package_ids: List[UInt64],
+  ids: List[identity.DefinitionId],
+  replaced: List[identity.FileId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  if ids.is_empty() || package_ids.is_empty() { return Ok([]) }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.blobs(store.declaration_sources_sql, [store.definition_ids_value(ids), store.package_ids_value(package_ids), store.file_ids_value(replaced)])
+  }
+}
+
+public fn Store.load_definitions(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    store.load_blobs(active_package_ids, definition_ids, store.definitions_sql)
+  }
+}
+
+public fn Store.list_declaration_stamps(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[List[DeclarationStampRecord], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.stamps(
+      """
+      SELECT def_id, interface_hash, text_hash FROM declaration
+      LEFT JOIN core_result ON id = core_id
+      WHERE package_id IN (SELECT c0 FROM strat_rows(?1))
+      ORDER BY def_id
+      """,
+      [store.package_ids_value(package_ids)],
+    )
+  }
+}
+
+public fn Store.list_clean_lowered_items(
+  mut self,
+  package_ids: List[UInt64],
+  reachable: List[identity.DefinitionId],
+  profile: profile.Profile,
+  target: List[UInt8],
+  accepts: fn(List[UInt8]) -> Bool,
+) -> Result[List[List[UInt8]], sqlite.Error]
+  uses RunForever
+{
+  let rows = provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.items(
+      """
+      SELECT i.metadata, i.payload
+      FROM profile_artifact pa
+      JOIN declaration d USING (package_id, def_id)
+      JOIN lowered_item i USING (item_set_id)
+      WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1)) AND pa.profile = ?2 AND pa.lowered = ?3
+        AND pa.def_id IN (SELECT c0 FROM strat_rows(?4)) AND d.analysis_status = 0
+      """,
+      [
+        store.package_ids_value(package_ids),
+        sqlite.Value.Integer(value: schema.profile_code(profile)),
+        sqlite.Value.Blob(value: copy target),
+        store.definition_ids_value(reachable),
+      ],
+      accepts,
+    )
+  }?
+  var items: List[List[UInt8]] = List.with_capacity(rows.length())
+  for row in own rows {
+    if own row is Some(item) {
+      mut items.push(own item)
+    }
+  }
+  Ok(own items)
+}
+
+public fn Store.list_profile_test_results(
+  mut self,
+  package_ids: List[UInt64],
+  profile: profile.Profile,
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.blobs(
+      """
+      SELECT pa.def_id, pa.test_result
+      FROM profile_artifact pa
+      JOIN declaration d USING (package_id, def_id)
+      WHERE pa.package_id IN (SELECT c0 FROM strat_rows(?1))
+        AND pa.profile = ?2 AND pa.test_result IS NOT NULL
+        AND d.analysis_status = 0
+      ORDER BY pa.def_id ASC
+      """,
+      [store.package_ids_value(package_ids), sqlite.Value.Integer(value: schema.profile_code(profile))],
+    )
+  }
+}
+
+public fn Store.write_core(mut self, writes: List[CoreWrite]) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if writes.is_empty() { return Ok(Unit) }
+  mut self.write_batch(fn() { writes_module.persist_core(writes) })
+}
+
+public fn Store.write_analysis(
+  mut self,
+  writes: List[AnalysisWrite],
+  ownership_failures: List[PackageDeclaration],
+) -> Result[List[PackageDeclaration], sqlite.Error]
+  uses RunForever
+{
+  if writes.is_empty() && ownership_failures.is_empty() {
+    return Ok([])
+  }
+  mut self.write_batch(fn() { writes_module.persist_analysis(writes, ownership_failures) })
+}
+
+public fn Store.write_proof(
+  mut self,
+  writes: List[ProofWrite],
+  call_graph_dependencies: List[CallGraphWrite],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if writes.is_empty() && call_graph_dependencies.is_empty() {
+    return Ok(Unit)
+  }
+  mut self.write_batch(fn() { writes_module.persist_proofs(writes, call_graph_dependencies) })
+}
+
+public fn Store.write_profile_artifact(
+  mut self,
+  writes: List[ProfileArtifactWrite],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if writes.is_empty() {
+    return Ok(Unit)
+  }
+  mut self.write_batch(fn() { writes_module.persist_artifacts(writes) })
+}
+
+public fn Store.write_test_result(
+  mut self,
+  writes: List[TestResultWrite],
+  volatile: List[PackageDeclaration],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if writes.is_empty() {
+    return Ok(Unit)
+  }
+  mut self.write_batch(fn() { writes_module.persist_test_results(writes, volatile) })
+}
+
+fn Store.delete_unreferenced_packages(
+  mut self,
+  condition_sql: String,
+  arguments: List[sqlite.Value],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.execute(
+      """
+      WITH RECURSIVE retained(id) AS (
+        SELECT id FROM package WHERE (${condition_sql}) IS NOT TRUE
+        UNION
+        SELECT dependency_id FROM retained JOIN package_dependency ON package_id = retained.id
+      )
+      DELETE FROM package WHERE id NOT IN (SELECT id FROM retained)
+      """,
+      arguments,
+    )
+  }
+}
+
+public fn Store.reclaim_free_pages(mut self) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let page_count = store.query_page_count(mut self.database, pragma: "page_count")?
+  let free_page_count = store.query_page_count(mut self.database, pragma: "freelist_count")?
+  if store.exceeds_vacuum_threshold(page_count, free_page_count) {
+    mut self.database.execute_script("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?
+  }
+  Ok(Unit)
+}
+
+internal fn Store.prune_unused_packages(
+  mut self,
+  cutoff_timestamp: Int64,
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  mut self.delete_unreferenced_packages(
+    condition_sql: "last_used_at < ?1",
+    arguments: [sqlite.Value.Integer(value: cutoff_timestamp)],
+  )
+}
+
+public fn Store.list_compiler_versions(mut self) -> Result[List[String], sqlite.Error]
+  uses RunForever
+{
+  schema.query_all_checked(
+    mut self.database,
+    sql: "SELECT DISTINCT compiler_version FROM package ORDER BY compiler_version",
+    arguments: [],
+    read: fn(row) { schema.row_text(row, column: 0) },
+  )
+}
+
+public fn Store.list_workspace_roots(mut self) -> Result[List[String], sqlite.Error]
+  uses RunForever
+{
+  schema.query_all_checked(
+    mut self.database,
+    sql: "SELECT DISTINCT workspace_root FROM package WHERE workspace_root IS NOT NULL ORDER BY workspace_root",
+    arguments: [],
+    read: fn(row) { schema.row_text(row, column: 0) },
+  )
+}
+
+public fn Store.prune_dead_packages(
+  mut self,
+  compiler_versions: List[String],
+  workspace_roots: List[String],
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  if compiler_versions.is_empty() && workspace_roots.is_empty() {
+    return Ok(0)
+  }
+  mut self.delete_unreferenced_packages(
+    "compiler_version IN (SELECT CAST(c0 AS TEXT) FROM strat_rows(?1)) OR workspace_root IN (SELECT CAST(c0 AS TEXT) FROM strat_rows(?2))",
+    [store.strings_value(compiler_versions), store.strings_value(workspace_roots)],
+  )
+}
+
+public fn Store.maybe_prune_unused_packages(mut self, now: Int64) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let stored_last_gc = schema.query_one_checked(
+    mut self.database,
+    sql: "SELECT value FROM meta WHERE key = ?1",
+    arguments: [sqlite.Value.Text(value: copy schema.meta_last_gc_at_key)],
+    read: fn(row) { schema.row_blob(row, column: 0) },
+  )?
+  let last_gc_at: Option[Int64] = match stored_last_gc {
+    Some(bytes) => binary.decode[Int64](bytes).ok()
+    None => None
+  }
+  if last_gc_at is Some(previous_gc) {
+    if now < previous_gc {
+      return Ok(0)
+    }
+    if integers.checked_subtract(now, previous_gc) is Some(elapsed) && elapsed < store.gc_interval_seconds {
+      return Ok(0)
+    }
+  }
+  let cutoff_timestamp = match integers.checked_subtract(now, store.gc_retention_seconds) {
+    Some(cutoff) => cutoff
+    None => Int64.minimum
+  }
+  let deleted_count = mut self.prune_unused_packages(cutoff_timestamp)?
+  mut self.database.write_transaction[Unit](fn(transaction) {
+    let _ = mut transaction.execute(
+      "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      arguments: [
+        sqlite.Value.Text(value: copy schema.meta_last_gc_at_key),
+        sqlite.Value.Blob(value: binary.encode(now)),
+      ],
+    )?
+    Ok(Unit)
+  })?
+  Ok(deleted_count)
+}
+
+public fn Store.delete_workspace(
+  mut self,
+  compiler_version: String,
+  workspace_root: String,
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let has_packages: Bool = mut self.database.read_transaction(fn(transaction) {
+    let existing = schema.query_one_checked(
+      mut transaction,
+      sql: "SELECT id FROM package WHERE compiler_version = ?1 AND workspace_root = ?2 LIMIT 1",
+      arguments: [
+        sqlite.Value.Text(value: copy compiler_version),
+        sqlite.Value.Text(value: copy workspace_root),
+      ],
+      read: fn(row) { schema.row_uint64(row, column: 0) },
+    )?
+    Ok(existing is Some(_))
+  })?
+  if !has_packages {
+    return Ok(0)
+  }
+  mut self.write_batch(fn() { store.delete_workspace_packages(compiler_version, workspace_root) })
+}
+
+public fn Store.is_package_seeded(
+  mut self,
+  key: String,
+  digest: List[UInt8],
+) -> Result[Bool, sqlite.Error]
+  uses RunForever
+{
+  let meta_key = "${schema.meta_seeded_prefix}${key}"
+  mut self.database.read_transaction(fn(transaction) {
+    let stored = schema.query_one_checked(
+      mut transaction,
+      sql: "SELECT value FROM meta WHERE key = ?1",
+      arguments: [sqlite.Value.Text(value: copy meta_key)],
+      read: fn(row) { schema.row_blob(row, column: 0) },
+    )?
+    Ok(stored.contains(digest))
+  })
+}
+
+public type PackageModules(names: List[String], file_count: UInt64)
+
+public fn Store.list_package_modules(
+  mut self,
+  package_ids: List[UInt64],
+) -> Result[Map[UInt64, PackageModules], sqlite.Error]
+  uses RunForever
+{
+  var packages: Map[UInt64, PackageModules] = Map.with_capacity(package_ids.length())
+  if package_ids.is_empty() {
+    return Ok(own packages)
+  }
+  let modules = provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.modules(
+      """
+      SELECT DISTINCT package_id, module, count(*) OVER (PARTITION BY package_id)
+      FROM file WHERE package_id IN (SELECT c0 FROM strat_rows(?1))
+      ORDER BY package_id, module
+      """,
+      [store.package_ids_value(package_ids)],
+    )
+  }?
+  for row in own modules {
+    let package_id, module, file_count = own row
+    let package = mut packages.get_or_insert(package_id, default: PackageModules(names: [], file_count))
+    mut package.names.push(own module)
+  }
+  Ok(own packages)
+}
+
+public fn Store.declaration_files(
+  mut self,
+  active_package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+  replaced: List[identity.FileId],
+) -> Result[List[FileMetaRow], sqlite.Error]
+  uses RunForever
+{
+  if active_package_ids.is_empty() || definition_ids.is_empty() { return Ok([]) }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.file_metadata(
+      store.declaration_files_sql,
+      [store.definition_ids_value(definition_ids), store.package_ids_value(active_package_ids), store.file_ids_value(replaced)],
+    )
+  }
+}
+
+public fn Store.list_interface_inputs(
+  mut self,
+  definition_ids: List[identity.DefinitionId],
+  active_package_ids: List[UInt64],
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.identifiers(
+      store.interface_inputs_sql,
+      [store.definition_ids_value(definition_ids), store.package_ids_value(active_package_ids)],
+    )
+  }
+}
+
+public fn Store.list_body_inputs(
+  mut self,
+  definition_ids: List[identity.DefinitionId],
+  active_package_ids: List[UInt64],
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.identifiers(
+      store.body_inputs_sql,
+      [store.definition_ids_value(definition_ids), store.package_ids_value(active_package_ids)],
+    )
+  }
+}
+
+public fn Store.extend_declaration_closure(
+  mut self,
+  reached: mut Set[identity.DefinitionId],
+  seed_ids: List[identity.DefinitionId],
+  active_package_ids: List[UInt64],
+  includes_body_edges: Bool,
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  if seed_ids.is_empty() || active_package_ids.is_empty() {
+    return Ok([])
+  }
+  let fresh = seed_ids.filter(fn(id) { !reached.contains(id) })
+  if fresh.is_empty() { return Ok([]) }
+  let existing = reached.map(fn(id) { id })
+  let added = provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.identifiers(
+      store.declaration_closure_sql(includes_body_edges),
+      [store.package_ids_value(active_package_ids), store.definition_ids_value(fresh), store.definition_ids_value(existing)],
+    )
+  }?
+  for id in added {
+    mut reached.insert(id)
+  }
+  Ok(own added)
+}
+
+public fn Store.list_declaration_closure(
+  mut self,
+  seed_ids: List[identity.DefinitionId],
+  active_package_ids: List[UInt64],
+  includes_body_edges: Bool,
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  if seed_ids.is_empty() || active_package_ids.is_empty() {
+    return Ok([])
+  }
+  var reached: Set[identity.DefinitionId] = Set.with_capacity(seed_ids.length())
+  mut self.extend_declaration_closure(mut reached, seed_ids, active_package_ids, includes_body_edges)
+}
+
+public fn Store.mark_package_seeded(
+  mut self,
+  key: String,
+  digest: List[UInt8],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let meta_key = "${schema.meta_seeded_prefix}${key}"
+  mut self.database.write_transaction(fn(transaction) {
+    let _ = mut transaction.execute(
+      "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      arguments: [
+        sqlite.Value.Text(value: copy meta_key),
+        sqlite.Value.Blob(value: copy digest),
+      ],
+    )?
+    Ok(Unit)
+  })
+}
+
+public type DeclarationInput(
+  definition_id: identity.DefinitionId,
+  kind: language.DefinitionKind,
+  visibility: language.Visibility,
+  text_hash: List[UInt8],
+  positions: List[UInt8],
+)
+
+public type FileInput(
+  file_id: identity.FileId,
+  module: String,
+  path: String,
+  source_hash: List[UInt8],
+  source: String,
+  source_index: List[UInt8],
+  declarations: List[DeclarationInput],
+)
+
+public type FileChanges(files: List[FileInput], retained_files: List[identity.FileId])
+
+public type PackageUpdate(
+  package_id: UInt64,
+  content_identity: PackageContentIdentity,
+  changes: Option[FileChanges],
+)
+
+public fn Store.sync_package_files(mut self, updates: List[PackageUpdate]) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if updates.is_empty() {
+    return Ok(Unit)
+  }
+  mut self.write_batch(fn() { sync.sync_files_in_transaction(updates) })
+}

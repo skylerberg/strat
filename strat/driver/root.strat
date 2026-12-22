@@ -1,0 +1,1255 @@
+use compilation
+use core.identity
+use core.program
+use database
+use diagnostics.locations
+use driver.code_database
+use driver.codegen_pass
+use driver.diagnostics as diagnostics_module
+use driver.native_pass
+use driver.new_command
+use driver.shown_path
+use driver.status_line as status_line_module
+use mir.mir
+use native_compilation
+use packages.project
+use packages.standard_sources
+use pipeline
+use prover.solver
+use standard.arguments
+use standard.files
+use standard.numbers.integers
+use standard.ordering
+use standard.time
+use standard_library.libc
+use support.format
+use support.path
+use support.profile
+use support.x86_64_level
+use type_properties
+use workspace
+
+internal let exit_cannot_run: ExitCode = ExitCode(2)
+
+type CliCommand =
+  | NewCommand(name: String)
+  | PrebuiltTestsCommand(binary: String, share: Option[Share])
+  | ProjectCommand(command: CheckedCommand, program_file: Option[String])
+
+internal type Share(index: UInt64, count: UInt64)
+  invariant index < count
+
+type Backend = C(build_profile: profile.Profile) | Native
+
+type CheckedCommand =
+  | CheckCommand(is_standard: Bool, share: Option[Share], export_package: Option[String])
+  | BuildCommand(output: Option[String], backend: Backend)
+  | RunCommand(backend: Backend, program_arguments: List[String])
+  | TestCommand(
+      name_filter: Option[String],
+      written_paths: List[String],
+      is_standard: Bool,
+      share: Option[Share],
+      backend: Backend,
+      output: Option[String],
+    )
+  | InstallCommand(package_directory: Option[String], root: Option[String], binary_name: Option[String])
+
+internal type CommandOutcome =
+  | Exit(code: ExitCode)
+  | RunProgram(program: files.Path, arguments: List[String])
+
+type CliOptions(
+  directory: Option[String],
+  is_json: Bool,
+  skip_proofs: Bool,
+  command: CliCommand,
+)
+
+fn add_directory_option(parser: own arguments.Parser) -> arguments.Parser {
+  own parser.with_option(
+    arguments.OptionSpec.new(name: "directory", help: "Run as if from this directory.").short(Character"C"),
+  )
+}
+
+fn add_shared_options(parser: own arguments.Parser) -> arguments.Parser {
+  add_directory_option(own parser)
+    .flag(
+      name: "json",
+      help: "Write one JSON document to standard output.",
+    )
+    .flag(
+      name: "skip-proofs",
+      help: "Skip the prover pass instead of proving the packages.",
+    )
+}
+
+fn add_native_flag(parser: own arguments.Parser) -> arguments.Parser {
+  own parser.flag(
+    name: "native",
+    help: "Compile with the native backend instead of the C compiler. It has only the development profile.",
+  )
+}
+
+fn build_cli_parser() -> arguments.Parser {
+  let check_cmd = add_shared_options(
+    arguments.Parser.new(
+      name: "check",
+      about: "Check the packages and, once they have no error, prove them.",
+    ),
+  )
+    .positional(
+      name: "file",
+      help: "Check this .strat file as a program by itself instead of the project.",
+      required: false,
+    )
+    .flag(
+      name: "standard",
+      help: "Check and prove the standard library instead of a project.",
+    )
+    .with_option(arguments.OptionSpec.new(name: "share", help: "Prove only definitions in share INDEX/COUNT."))
+    .with_option(
+      arguments.OptionSpec.new(
+        name: "export-package",
+        help: "Export the checked package as a pre-built SQLite archive at this path.",
+      ),
+    )
+  let build_cmd = add_native_flag(
+    add_shared_options(
+      arguments.Parser.new(
+        name: "build",
+        about: "Check the package and build its release executable.",
+      ),
+    ),
+  )
+    .positional(
+      name: "file",
+      help: "Build this .strat file as a program by itself instead of the package, named after the file.",
+      required: false,
+    )
+    .flag(
+      name: "dev",
+      help: "Build with the development profile instead of the release profile.",
+    )
+    .with_option(arguments.OptionSpec.new(name: "output", help: "Write the executable to this path.").short(Character"o"))
+  let run_cmd = add_native_flag(
+    add_shared_options(
+      arguments.Parser.new(
+        name: "run",
+        about: "Check, build, and run the package's executable, or the program of a .strat file named before any --.",
+      ),
+    ),
+  )
+    .flag(
+      name: "release",
+      help: "Build with the release profile before running.",
+    )
+    .rest(
+      name: "arguments",
+      help: "Arguments passed to the program, after the .strat file that is the program, if one is named.",
+    )
+  let test_cmd = add_native_flag(
+    add_shared_options(
+      arguments.Parser.new(
+        name: "test",
+        about: "Check the packages and run their tests.",
+      ),
+    ),
+  )
+    .flag(
+      name: "release",
+      help: "Build tests with the release profile before running.",
+    )
+    .flag(
+      name: "standard",
+      help: "Check and test the standard library instead of a project.",
+    )
+    .with_option(arguments.OptionSpec.new(name: "share", help: "Run only tests in share INDEX/COUNT."))
+    .with_option(arguments.OptionSpec.new(name: "match", help: "Run only tests whose names contain this text."))
+    .with_option(
+      arguments.OptionSpec.new(
+        name: "output",
+        help: "Build the test executable to this path without running it.",
+      ).short(Character"o"),
+    )
+    .with_option(arguments.OptionSpec.new(name: "run-binary", help: "Run a prebuilt test executable without compiling."))
+    .rest(
+      name: "paths",
+      help: "Select only tests in these files or directories. A .strat file outside the project is a program by itself.",
+    )
+  let install_cmd = add_shared_options(
+    arguments.Parser.new(
+      name: "install",
+      about: "Check the package, build its program for release, and install it into --root/bin, else STRAT_HOME/bin, else ~/.strat/bin.",
+    ),
+  )
+    .positional(
+      name: "path",
+      help: "Install the package in this directory, or the program of this .strat file, named after the file, instead of the package in the current directory.",
+      required: false,
+    )
+    .with_option(
+      arguments.OptionSpec.new(
+        name: "root",
+        help: "Install the program into this directory's bin instead of STRAT_HOME/bin or ~/.strat/bin.",
+      ),
+    )
+    .with_option(
+      arguments.OptionSpec.new(
+        name: "name",
+        help: "Install the program under this name instead of the package's name with underscores replaced by hyphens.",
+      ),
+    )
+  let new_cmd = add_directory_option(
+    arguments.Parser.new(
+      name: "new",
+      about: "Create a package in a directory named NAME.",
+    ),
+  )
+    .positional(
+      name: "name",
+      help: "The package's name: one or more lower_snake_case parts joined by dots, such as weather or acme.weather. The directory is named after the last part.",
+      required: true,
+    )
+  add_shared_options(
+    arguments.Parser.new(
+      name: "strat",
+      about: "The Strat batch compiler.",
+    ),
+  )
+    .command(own check_cmd)
+    .command(own build_cmd)
+    .command(own run_cmd)
+    .command(own test_cmd)
+    .command(own install_cmd)
+    .command(own new_cmd)
+}
+
+fn Share.parse(written: String) -> Result[Share, String] {
+  let Some(parts) = written.split_once("/") else {
+    return Err("invalid share `${written}`; expected INDEX/COUNT")
+  }
+  let Ok(index) = UInt64.parse(parts.first) else {
+    return Err("invalid share index `${parts.first}`; expected INDEX/COUNT")
+  }
+  let Ok(count) = UInt64.parse(parts.second) else {
+    return Err("invalid share count `${parts.second}`; expected INDEX/COUNT")
+  }
+  if index >= count {
+    return Err("share `${written}` requires 0 <= INDEX < COUNT")
+  }
+  Ok(Share(index: index, count: count))
+}
+
+fn select_release_profile(parsed: arguments.Parsed) -> profile.Profile {
+  if parsed.flag("release") { profile.Profile.Release } else { profile.Profile.Development }
+}
+
+fn select_backend(parsed: arguments.Parsed, build_profile: profile.Profile, remedy: String) -> Result[Backend, ExitCode]
+  uses Console
+{
+  if !parsed.flag("native") {
+    return Ok(Backend.C(build_profile))
+  }
+  if build_profile is Release {
+    Console.print_error("error: the native backend has no release build; ${remedy}\n")
+    return Err(exit_cannot_run)
+  }
+  Ok(Backend.Native)
+}
+
+fn parse_optional_share(parsed: arguments.Parsed) -> Result[Option[Share], ExitCode]
+  uses Console
+{
+  let Some(written) = parsed.value("share") else {
+    return Ok(None)
+  }
+  let share = Share.parse(written).map_error(fn(message) {
+    Console.print_error("error: ${message}\n")
+    exit_cannot_run
+  })?
+  Ok(Some(share))
+}
+
+fn hash_share_key(text: String) -> UInt64
+  cost time O(text.length())
+{
+  var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+  for index in 0..text.length() {
+    let byte = integers.from_integer[UInt64, UInt8](text.byte(index))
+    hash = integers.wrapping_multiply((hash ^ byte), 0x0000_0100_0000_01b3)
+  }
+  hash
+}
+
+fn Share.contains(self, key: String) -> Bool {
+  hash_share_key(key) % self.count == self.index
+}
+
+fn in_share(share: Option[Share], declarations: program.Program, id: identity.DefinitionId) -> Bool {
+  match share {
+    None => true
+    Some(selected) => selected.contains(declarations.show(id))
+  }
+}
+
+fn is_program_file(written: String) -> Bool {
+  written.ends_with(".strat")
+}
+
+fn count_arguments_after_separator(user_arguments: List[String]) -> UInt64 {
+  for index in 0..user_arguments.length() {
+    if user_arguments[index] == "--" {
+      return user_arguments.length() - index - 1
+    }
+  }
+  0
+}
+
+fn split_run_arguments(run_arguments: List[String], literal_count: UInt64) -> (Option[String], List[String]) {
+  if literal_count < run_arguments.length() && is_program_file(run_arguments[0]) {
+    (Some(copy run_arguments[0]), copy run_arguments[1..])
+  } else {
+    (None, copy run_arguments)
+  }
+}
+
+fn parse_cli(cli_arguments: List[String]) -> Result[CliOptions, ExitCode]
+  uses Console
+{
+  let parser = build_cli_parser()
+  let user_arguments = cli_arguments[ordering.min(cli_arguments.length(), 1)..]
+  let parsed = match parser.parse(user_arguments) {
+    Ok(value) => own value
+    Err(HelpRequested) => {
+      Console.print(parser.help())
+      return Err(ExitCode.success)
+    }
+    Err(error) => {
+      Console.print_error("error: ${format.arguments_error(error)}\n")
+      Console.print_error("${parser.usage()}\n")
+      return Err(exit_cannot_run)
+    }
+  }
+  let Some(command_name) = parsed.command_name() else {
+    Console.print(parser.help())
+    return Err(ExitCode.success)
+  }
+  let Some(sub_parsed) = parsed.command() else {
+    Console.print(parser.help())
+    return Err(ExitCode.success)
+  }
+  let directory = copy sub_parsed.value("directory").or(parsed.value("directory"))
+  let is_json = parsed.flag("json") || sub_parsed.flag("json")
+  let skip_proofs = parsed.flag("skip-proofs") || sub_parsed.flag("skip-proofs")
+  let command = if command_name == "new" {
+    let Some(name) = copy sub_parsed.value("name") else {
+      Console.print_error("error: `new` needs a name\n")
+      Console.print_error("${parser.usage()}\n")
+      return Err(exit_cannot_run)
+    }
+    CliCommand.NewCommand(own name)
+  } else if command_name == "test" && sub_parsed.value("run-binary") is Some(binary) {
+    CliCommand.PrebuiltTestsCommand(binary: copy binary, share: parse_optional_share(sub_parsed)?)
+  } else {
+    let checked_command, program_file = if command_name == "check" {
+      let is_standard = sub_parsed.flag("standard")
+      let program_file = copy sub_parsed.value("file")
+      if is_standard && program_file is Some(_) {
+        Console.print_error("error: `--standard` checks the standard library, not a file\n")
+        return Err(exit_cannot_run)
+      }
+      (
+        CheckedCommand.CheckCommand(
+          is_standard: is_standard,
+          share: parse_optional_share(sub_parsed)?,
+          export_package: copy sub_parsed.value("export-package"),
+        ),
+        own program_file,
+      )
+    } else if command_name == "build" {
+      (
+        CheckedCommand.BuildCommand(
+          output: copy sub_parsed.value("output"),
+          backend: select_backend(
+            sub_parsed,
+            build_profile: if sub_parsed.flag("dev") { profile.Profile.Development } else { profile.Profile.Release },
+            remedy: "add `--dev`",
+          )?,
+        ),
+        copy sub_parsed.value("file"),
+      )
+    } else if command_name == "run" {
+      let program_file, program_arguments = split_run_arguments(
+        sub_parsed.values("arguments"),
+        literal_count: count_arguments_after_separator(user_arguments),
+      )
+      (
+        CheckedCommand.RunCommand(
+          backend: select_backend(sub_parsed, select_release_profile(sub_parsed), remedy: "leave out `--release`")?,
+          own program_arguments,
+        ),
+        own program_file,
+      )
+    } else if command_name == "test" {
+      let backend = select_backend(sub_parsed, select_release_profile(sub_parsed), remedy: "leave out `--release`")?
+      if backend is Native && sub_parsed.value("output") is Some(_) {
+        Console.print_error("error: `--native` runs the tests; it cannot write their executable with `--output`\n")
+        return Err(exit_cannot_run)
+      }
+      (
+        CheckedCommand.TestCommand(
+          name_filter: copy sub_parsed.value("match"),
+          written_paths: copy sub_parsed.values("paths"),
+          is_standard: sub_parsed.flag("standard"),
+          share: parse_optional_share(sub_parsed)?,
+          own backend,
+          output: copy sub_parsed.value("output"),
+        ),
+        None,
+      )
+    } else if command_name == "install" {
+      let binary_name = copy sub_parsed.value("name")
+      if binary_name is Some(written) && codegen_pass.validate_binary_name(written) is Err(message) {
+        Console.print_error("error: ${message}\n")
+        return Err(exit_cannot_run)
+      }
+      let (package_directory, program_file): (Option[String], Option[String]) = match sub_parsed.value("path") {
+        Some(written) if is_program_file(written) => (None, Some(copy written))
+        written_path => (copy written_path, None)
+      }
+      (
+        CheckedCommand.InstallCommand(
+          own package_directory,
+          root: copy sub_parsed.value("root"),
+          binary_name: own binary_name,
+        ),
+        own program_file,
+      )
+    } else {
+      Console.print_error("error: unknown command `${command_name}`\n")
+      return Err(exit_cannot_run)
+    }
+    CliCommand.ProjectCommand(command: own checked_command, own program_file)
+  }
+  Ok(CliOptions(
+    directory: own directory,
+    is_json: is_json,
+    skip_proofs: skip_proofs,
+    command: own command,
+  ))
+}
+
+fn resolve_working_directory(directory_option: Option[String]) -> Result[files.Path, String]
+  uses Environment, FileRead
+{
+  let base = Environment.current_directory().map_error(fn(error) { "could not determine current directory: ${format.system_error(error)}" })?
+  match directory_option {
+    Some(requested) => Ok(shown_path.resolve_written_path(base, written: requested))
+    None => Ok(shown_path.resolve_real_path(base))
+  }
+}
+
+fn compute_relative_directory(project_root: files.Path, requested: files.Path) -> String {
+  match requested.relative_to(project_root) {
+    Some(relative) => match relative.text() {
+      Some(text) => if text == "." { copy "" } else { copy text }
+      None => copy ""
+    }
+    None => copy ""
+  }
+}
+
+type EntryPoint(definition_id: identity.DefinitionId, package: path.Package)
+
+fn find_single_entry_point(
+  definitions: program.Program,
+  entries: pipeline.EntryPoints,
+) -> Result[EntryPoint, String]
+  uses Panic
+{
+  let Some(definition_id) = entries.mains.first() else {
+    return Err("no `main` function found in the target package")
+  }
+  if entries.mains.length() > 1 {
+    return Err("multiple target packages define `main`; run from one package directory")
+  }
+  Ok(EntryPoint(definition_id, package: copy definitions.locate_package(definition_id)))
+}
+
+fn resolve_present_path(working_directory: files.Path, written: String) -> Result[files.Path, String]
+  uses FileRead
+{
+  let placed = shown_path.place_path(working_directory, written)
+  if !files.is_present(placed) {
+    return Err("${shown_path.show_path(working_directory, placed)} does not exist.")
+  }
+  Ok(shown_path.resolve_real_path(placed))
+}
+
+fn resolve_selected_paths(working_directory: files.Path, written_paths: List[String]) -> Result[List[files.Path], String]
+  uses FileRead
+{
+  var selected_paths: List[files.Path] = []
+  for written in written_paths {
+    let selected = resolve_present_path(working_directory, written)?
+    mut selected_paths.push(own selected)
+  }
+  Ok(own selected_paths)
+}
+
+fn is_test_selected(
+  name: String,
+  file_path: files.Path,
+  name_filter: Option[String],
+  selected_paths: List[files.Path],
+) -> Bool {
+  let is_name_matched = match name_filter {
+    Some(pattern) => name.contains(pattern)
+    None => true
+  }
+  is_name_matched && (selected_paths.is_empty() || selected_paths.any(fn(selected) { file_path.starts_with(selected) }))
+}
+
+fn narrow_target_packages_for_paths(
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  project_root: files.Path,
+  selected_paths: List[files.Path],
+) -> List[path.Package] {
+  if selected_paths.is_empty() {
+    return copy target_packages
+  }
+  var package_directories: Map[path.Package, files.Path] = Map.with_capacity(all_packages.length())
+  for package in all_packages {
+    let directory = if package.directory.is_empty() {
+      project_root.normalized()
+    } else {
+      shown_path.place_path(project_root, package.directory).normalized()
+    }
+    mut package_directories.insert(copy package.name, value: own directory)
+  }
+  var narrowed: List[path.Package] = []
+  for package_name in target_packages {
+    let matches_selected = match package_directories.get(package_name) {
+      Some(package_directory) => selected_paths.any(fn(selected) {
+        package_directory.starts_with(selected) || selected.starts_with(package_directory)
+      })
+      None => true
+    }
+    if matches_selected {
+      mut narrowed.push(copy package_name)
+    }
+  }
+  narrowed
+}
+
+fn collect_tests(
+  file_table: locations.SourceMap,
+  definitions: program.Program,
+  entries: pipeline.EntryPoints,
+  name_filter: Option[String],
+  project_root: files.Path,
+  selected_paths: List[files.Path],
+) -> List[identity.DefinitionId]
+  uses Panic
+{
+  var tests = entries.tests.filter(fn(id) {
+    let declaration = definitions.read_declaration(id)
+    let Test(name, ..) = declaration.item_path else { Panic.crash("Expected a test entry point") }
+    let file_path = project_root.join(file_table.read_file(declaration.file).file_source.path).normalized()
+    is_test_selected(name, file_path, name_filter, selected_paths)
+  })
+  mut tests.sort_unique()
+  tests
+}
+
+internal fn report_cannot_run(message: String) -> CommandOutcome
+  uses Console, status_line_module.StatusLine
+{
+  status_line_module.StatusLine.end_table()
+  Console.print_error("error: ${message}\n")
+  CommandOutcome.Exit(exit_cannot_run)
+}
+
+fn locate_package_directory(command: CheckedCommand, working_directory: files.Path) -> Result[files.Path, String]
+  uses FileRead
+{
+  match command {
+    InstallCommand(package_directory: Some(written), ..) =>
+      resolve_present_path(working_directory, written)
+    _ => Ok(copy working_directory)
+  }
+}
+
+fn find_test_program_file(
+  command: CheckedCommand,
+  working_directory: files.Path,
+  enclosing: Option[project.Project],
+) -> Option[String]
+  uses FileRead
+{
+  let TestCommand(written_paths, ..) = command else {
+    return None
+  }
+  if written_paths.length() != 1 || !is_program_file(written_paths[0]) {
+    return None
+  }
+  let written = written_paths[0]
+  let is_in_project = match enclosing {
+    Some(loaded) => shown_path.resolve_written_path(working_directory, written).starts_with(loaded.root)
+    None => false
+  }
+  if is_in_project { None } else { Some(copy written) }
+}
+
+fn load_program_file(working_directory: files.Path, written: String) -> Result[project.Project, String]
+  uses FileRead
+{
+  let file_path = resolve_present_path(working_directory, written)?
+  project.load_single_file(file_path).map_error(fn(error) {
+    "could not read ${shown_path.show_path(working_directory, file_path)}: ${format.system_error(error)}"
+  })
+}
+
+fn name_program_file(written: String) -> String {
+  let file_path = files.Path.new(written)
+  let file_name = file_path.file_name().unwrap_or(written)
+  copy file_name.strip_suffix(".strat").unwrap_or(file_name)
+}
+
+fn list_target_package_names(
+  loaded: project.Project,
+  root: files.Path,
+  package_directory: files.Path,
+) -> List[path.Package]
+  uses RunForever
+{
+  let requested_directory = compute_relative_directory(root, requested: package_directory)
+  project.list_target_packages(loaded, requested_directory).map(fn(manifest_entry) {
+    copy manifest_entry.package.name
+  })
+}
+
+type CheckedProgram(
+  file_table: locations.SourceMap,
+  entries: pipeline.EntryPoints,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  reported: List[workspace.Reported],
+  mir_table: mir.MirTable,
+  proof_graph: compilation.ProofGraph,
+)
+
+type CheckedStagesOutcome =
+  | ReadyProgram(program: CheckedProgram, session: workspace.DatabaseSession, evaluations: compilation.Evaluations)
+  | FrontendFailed(errors: pipeline.FrontendErrors)
+  | CannotRun(message: String)
+
+fn import_standard_archive(
+  store: mut database.Store,
+  archive_path: files.Path,
+  compiler_version: String,
+  now: Int64,
+) -> Result[Map[path.Package, UInt64], String]
+  uses FileRead, RunForever
+{
+  let imported = match mut store.import_package(archive_path, compiler_version, now) {
+    Ok(packages) => own packages
+    Err(error) => return Err("could not import standard package archive `${format.path(archive_path)}`: ${format.sqlite_error(error)}")
+  }
+  var prebuilt: Map[path.Package, UInt64] = Map.with_capacity(imported.length())
+  for entry in imported {
+    if entry.name == "${path.standard_package().to_string()}" {
+      mut prebuilt.insert(copy path.standard_package(), value: entry.package_id)
+    }
+  }
+  if !prebuilt.contains(path.standard_package()) {
+    return Err("standard package archive `${format.path(archive_path)}` does not contain `standard`")
+  }
+  Ok(own prebuilt)
+}
+
+type EntryKind = Main | Test
+
+fn run_checked_stages(
+  store: mut database.Store,
+  compiler_version: String,
+  project_root: files.Path,
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  skip_proofs: Bool,
+  proof_share: Option[Share],
+  needs_reliance: Bool,
+  needs_prover_roots: Bool,
+  entry_kind: Option[EntryKind],
+  standard_archive: Option[files.Path],
+) -> CheckedStagesOutcome
+  uses Clock, Environment, FileRead, Handles, Panic, Processes, RunForever, status_line_module.StatusLine, Tasks
+{
+  let workspace_root = match project_root.text() {
+    Some(text) => copy text
+    None => "${format.path(project_root)}"
+  }
+  let now = Clock.now().unix_seconds()
+  let prebuilt_packages = match standard_archive {
+    Some(archive_path) => match import_standard_archive(mut store, archive_path, compiler_version, now) {
+      Ok(packages) => own packages
+      Err(message) => return CheckedStagesOutcome.CannotRun(own message)
+    }
+    None => Map.with_capacity(0)
+  }
+  let database_context = pipeline.DatabaseContext(
+    own workspace_root,
+    compiler_version: copy compiler_version,
+    prebuilt_packages: own prebuilt_packages,
+    now: now,
+  )
+  var file_table, checked_count, session, entries, core_definitions = match pipeline.check_program(
+    all_packages,
+    target_packages,
+    mut store,
+    database_context,
+    report_progress: fn(progress) { status_line_module.show_pipeline_progress(progress) },
+  ) {
+    Checked(definitions, sources, entries, checked_count, session) =>
+      (own sources, checked_count, own session, own entries, own definitions)
+    Failed(errors) => return CheckedStagesOutcome.FrontendFailed(own errors)
+    StoreError(error) => return CheckedStagesOutcome.CannotRun("code database error: ${format.sqlite_error(error)}")
+  }
+  let system = match libc.from_platform(Environment.platform()) {
+    Ok(system) => system
+    Err(message) => return CheckedStagesOutcome.CannotRun(own message)
+  }
+  var type_facts = type_properties.derive(core_definitions)
+  let run = match entry_kind {
+    Some(Main) => Some(compilation.RunTarget(entries: copy entries.mains, includes_tests: false))
+    Some(Test) => Some(compilation.RunTarget(entries: copy entries.tests, includes_tests: true))
+    None => None
+  }
+  var lowered = match compilation.lower_and_check(
+    mut core_definitions, mut type_facts,
+    mut file_table, can_publish: true,
+    system,
+    checked_count, proves: needs_prover_roots, run,
+    mut store,
+    session,
+    report_progress: fn(progress) { status_line_module.show_pipeline_progress(progress) },
+  ) {
+    LoweredInDatabase(lowered) => own lowered
+    MirStoreError(error) => return CheckedStagesOutcome.CannotRun("code database error: ${format.sqlite_error(error)}")
+  }
+  var reported = own lowered.diagnostics
+  var mir_table = own lowered.mir_table
+  var evaluations = own lowered.evaluations
+  var proof_graph = compilation.ProofGraph.default()
+  if !skip_proofs && reported.is_empty() {
+    let solver_instance = solver.create(worker_count: Environment.platform().processor_count)
+    let proof_outcome = provide solver.SolveProof from solver_instance {
+      compilation.prove(
+        mut core_definitions, mut type_facts,
+        mut file_table,
+        mut mir_table,
+        own lowered.ownership_facts,
+        mut evaluations,
+        mut store,
+        session,
+        checked_count,
+        needs_reliance,
+        includes: fn(declarations, id) { in_share(proof_share, declarations, id) },
+        report_progress: fn(progress) { status_line_module.show_pipeline_progress(progress) },
+      )
+    }
+    solver.stop(solver_instance)
+    match own proof_outcome {
+      ProvedInDatabase(proved, ..) => {
+        mut reported.append(own proved.reported)
+        proof_graph = own proved.proof_graph
+      }
+      ProofFailed(message) => {
+        status_line_module.StatusLine.abandon_stage()
+        return CheckedStagesOutcome.CannotRun(own message)
+      }
+      ProofStoreError(error) => {
+        status_line_module.StatusLine.abandon_stage()
+        return CheckedStagesOutcome.CannotRun("code database error: ${format.sqlite_error(error)}")
+      }
+    }
+  }
+
+  CheckedStagesOutcome.ReadyProgram(
+    program: CheckedProgram(
+      own file_table,
+      own entries,
+      own core_definitions, own type_facts,
+      own reported,
+      own mir_table,
+      own proof_graph,
+    ),
+    own session,
+    own evaluations,
+  )
+}
+
+type CheckedTarget(
+  working_directory: files.Path,
+  project_root: files.Path,
+  x86_64: x86_64_level.Level,
+  time_limit_ms: UInt64,
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  standard_archive: Option[files.Path],
+  program_name: Option[String],
+)
+
+fn CheckedTarget.name_program(self, entry: EntryPoint) -> String {
+  match self.program_name {
+    Some(name) => copy name
+    None => "${entry.package.to_string()}"
+  }
+}
+
+fn resolve_standard_project_root(standard_root: files.Path) -> files.Path {
+  if standard_root.file_name() == Some("standard") {
+    if standard_root.parent() is Some(parent) {
+      return own parent
+    }
+  }
+  copy standard_root
+}
+
+let standard_test_time_limit_ms: UInt64 = 10000
+
+fn run_command(options: CliOptions, is_colored: Bool) -> CommandOutcome
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, status_line_module.StatusLine, Tasks
+{
+  let working_directory = match resolve_working_directory(options.directory) {
+    Ok(directory) => own directory
+    Err(message) => return report_cannot_run(message)
+  }
+  let command, written_program_file = match options.command {
+    NewCommand(name) => return new_command.report_new_package(working_directory, name)
+    PrebuiltTestsCommand(binary, share) => return CommandOutcome.Exit(
+      codegen_pass.run_prebuilt_tests_command(shown_path.place_path(working_directory, binary), share, is_json: options.is_json),
+    )
+    ProjectCommand(command, program_file) => (copy command, copy program_file)
+  }
+  status_line_module.StatusLine.show_activity("loading packages")
+  if command is CheckCommand(is_standard: true, ..) | TestCommand(is_standard: true, ..) {
+    let loaded_standard = if command is TestCommand(..) {
+      standard_sources.load_standard_package_with_tests()
+    } else {
+      standard_sources.load_standard_package()
+    }
+    let standard_package = match own loaded_standard {
+      Ok(loaded) => own loaded
+      Err(message) => return report_cannot_run(message)
+    }
+    let standard_root = shown_path.resolve_real_path(files.Path.new(standard_package.directory))
+    let project_root = resolve_standard_project_root(standard_root)
+    return run_checked_target(
+      options,
+      command,
+      CheckedTarget(
+        own working_directory,
+        own project_root,
+        x86_64: x86_64_level.default,
+        time_limit_ms: standard_test_time_limit_ms,
+        all_packages: [own standard_package],
+        target_packages: [copy path.standard_package()],
+        standard_archive: None,
+        program_name: None,
+      ),
+      is_colored,
+    )
+  }
+  let package_directory = match locate_package_directory(command, working_directory) {
+    Ok(directory) => own directory
+    Err(message) => return report_cannot_run(message)
+  }
+  let enclosing: Option[project.Project] = if written_program_file is Some(_) {
+    None
+  } else {
+    match project.discover_project(package_directory) {
+      Ok(discovered) => own discovered
+      Err(error) => return report_cannot_run("could not load project: ${format.system_error(error)}")
+    }
+  }
+  let program_file = (own written_program_file).or_else(fn() { find_test_program_file(command, working_directory, enclosing) })
+  let loaded_project, target_directory, program_name = match program_file {
+    Some(written) => {
+      let loaded = match load_program_file(working_directory, written) {
+        Ok(loaded) => own loaded
+        Err(message) => return report_cannot_run(message)
+      }
+      let root = copy loaded.root
+      (own loaded, own root, Some(name_program_file(written)))
+    }
+    None => match own enclosing {
+      Some(discovered) => (own discovered, own package_directory, None)
+      None => return report_cannot_run("no `strat.toml` found in this directory or any parent")
+    }
+  }
+  let project_root = copy loaded_project.root
+  let (standard_package, standard_archive) = match standard_sources.locate_standard_archive() {
+    Ok(Some(archive_path)) => (standard_sources.make_prebuilt_standard_package(), Some(own archive_path))
+    Ok(None) => match standard_sources.load_standard_package() {
+      Ok(loaded) => (own loaded, None)
+      Err(message) => return report_cannot_run(message)
+    }
+    Err(message) => return report_cannot_run(message)
+  }
+  diagnostics_module.print_problems(loaded_project.problems)
+  if project.has_errors(loaded_project) {
+    return CommandOutcome.Exit(ExitCode.failure)
+  }
+  var all_packages: List[project.Package] = [own standard_package]
+  mut all_packages.append_items(loaded_project.packages)
+  let target_packages = list_target_package_names(loaded_project, project_root, package_directory: target_directory)
+  run_checked_target(
+    options,
+    command,
+    CheckedTarget(
+      own working_directory,
+      own project_root,
+      x86_64: loaded_project.x86_64_level,
+      time_limit_ms: loaded_project.time_limit_ms,
+      own all_packages,
+      own target_packages,
+      own standard_archive,
+      own program_name,
+    ),
+    is_colored,
+  )
+}
+
+fn run_checked_target(
+  options: CliOptions,
+  command: CheckedCommand,
+  target: CheckedTarget,
+  is_colored: Bool,
+) -> CommandOutcome
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, status_line_module.StatusLine, Tasks
+{
+  if target.target_packages.is_empty() {
+    return report_cannot_run("no target packages found")
+  }
+  status_line_module.StatusLine.show_activity("opening code database")
+  let (opened_store, compiler_version) = match code_database.open_database_for_command(target.working_directory) {
+    Ok(opened) => own opened
+    Err(message) => return report_cannot_run(message)
+  }
+  var store = own opened_store
+  let outcome = execute_checked_command(
+    options,
+    command,
+    target,
+    is_colored,
+    mut store,
+    compiler_version,
+  )
+  code_database.close_database_with_gc(own store)
+  outcome
+}
+
+fn execute_checked_command(
+  options: CliOptions,
+  command: CheckedCommand,
+  target: CheckedTarget,
+  is_colored: Bool,
+  store: mut database.Store,
+  compiler_version: String,
+) -> CommandOutcome
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, status_line_module.StatusLine, Tasks
+{
+  let project_root = target.project_root
+  let working_directory = target.working_directory
+  let x86_64 = target.x86_64
+  let all_packages = target.all_packages
+  let selected_paths = match command {
+    TestCommand(written_paths, ..) => match resolve_selected_paths(working_directory, written_paths) {
+      Ok(resolved) => own resolved
+      Err(message) => return report_cannot_run(message)
+    }
+    _ => []
+  }
+  let target_packages = narrow_target_packages_for_paths(
+    all_packages,
+    target.target_packages,
+    project_root: shown_path.resolve_real_path(project_root),
+    selected_paths: selected_paths,
+  )
+
+  let proof_share = match command {
+    CheckCommand(share, ..) => share
+    _ => None
+  }
+  let export_package_path = match command {
+    CheckCommand(export_package, ..) => copy export_package
+    _ => None
+  }
+  if export_package_path is Some(_) && target_packages.length() != 1 {
+    return report_cannot_run("--export-package requires a single target package")
+  }
+  let entry_kind: Option[EntryKind] = match command {
+    CheckCommand(..) => None
+    TestCommand(..) => Some(EntryKind.Test)
+    _ => Some(EntryKind.Main)
+  }
+  let checked_stages = run_checked_stages(
+    mut store,
+    compiler_version,
+    project_root,
+    all_packages,
+    target_packages,
+    skip_proofs: options.skip_proofs,
+    proof_share: proof_share,
+    needs_reliance: !(command is CheckCommand(..)),
+    needs_prover_roots: !options.skip_proofs || export_package_path is Some(_),
+    entry_kind,
+    standard_archive: target.standard_archive,
+  )
+  var program, session, evaluations = match own checked_stages {
+    ReadyProgram(program, session, evaluations) => (own program, own session, own evaluations)
+    FrontendFailed(frontend_errors) => {
+      diagnostics_module.print_report(
+        sources: frontend_errors.sources,
+        reported: own frontend_errors.diagnostics,
+        is_colored: is_colored,
+        is_json: options.is_json,
+      )
+      return CommandOutcome.Exit(ExitCode.failure)
+    }
+    CannotRun(message) => return report_cannot_run(message)
+  }
+
+  if !program.reported.is_empty() {
+    let sources = workspace.list_reported_sources(program.file_table, program.reported)
+    diagnostics_module.print_report(sources, own program.reported, is_colored, is_json: options.is_json)
+    return CommandOutcome.Exit(ExitCode.failure)
+  }
+  if options.is_json && !(command is TestCommand(output: None, ..)) {
+    diagnostics_module.print_report(sources: [], reported: [], is_colored: is_colored, is_json: true)
+  }
+
+  match command {
+    CheckCommand(export_package: Some(written_path), ..) => {
+      let Some(exported_package) = target_packages.first() else {
+        return report_cannot_run("--export-package requires a single target package")
+      }
+      let Some(package_id) = session.package_ids.get(exported_package) else {
+        return report_cannot_run("exported package `${exported_package.to_string()}` was not recorded in the code database")
+      }
+      let output_path = shown_path.place_path(working_directory, written_path)
+      if output_path.parent() is Some(parent_directory) {
+        if files.create_directories(parent_directory) is Err(error) {
+          return report_cannot_run("could not create archive directory `${format.path(parent_directory)}`: ${format.system_error(error)}")
+        }
+      }
+      match mut store.export_package(package_id, output_path) {
+        Ok(_) => CommandOutcome.Exit(ExitCode.success)
+        Err(error) => report_cannot_run("could not export package archive `${format.path(output_path)}`: ${format.sqlite_error(error)}")
+      }
+    }
+    CheckCommand(..) => CommandOutcome.Exit(ExitCode.success)
+    BuildCommand(output, backend) => {
+      let entry = match find_single_entry_point(program.core_definitions, program.entries) {
+        Ok(entry_point) => own entry_point
+        Err(message) => return report_cannot_run(message)
+      }
+      let output_path = match output {
+        Some(written) => shown_path.place_path(working_directory, written)
+        None => working_directory.join(target.name_program(entry))
+      }
+      let code = match backend {
+        C(build_profile) => {
+          let built = codegen_pass.build_main(
+            project_root,
+            x86_64,
+            mut program.core_definitions, mut program.type_facts,
+            mut program.file_table,
+            own program.mir_table,
+            own evaluations,
+            mut store,
+            session,
+            entry.definition_id,
+            program.proof_graph,
+            build_profile,
+            output_path: Some(own output_path),
+            is_kept: true,
+          )
+          if built is Err(code) { code } else { ExitCode.success }
+        }
+        Native => {
+          let built = native_pass.build_natively(
+            project_root,
+            compiler_version,
+            x86_64,
+            mut program.core_definitions, mut program.type_facts,
+            mut program.file_table,
+            mut evaluations,
+            mut store,
+            session,
+            native_compilation.Goal.Program(entry.definition_id),
+            destination: output_path,
+          )
+          if built is Err(code) { code } else { ExitCode.success }
+        }
+      }
+      CommandOutcome.Exit(code)
+    }
+    RunCommand(backend, program_arguments) => {
+      let entry = match find_single_entry_point(program.core_definitions, program.entries) {
+        Ok(entry_point) => own entry_point
+        Err(message) => return report_cannot_run(message)
+      }
+      let built = match backend {
+        C(build_profile) => codegen_pass.build_main(
+          project_root,
+          x86_64,
+          mut program.core_definitions, mut program.type_facts,
+          mut program.file_table,
+          own program.mir_table,
+          own evaluations,
+          mut store,
+          session,
+          entry.definition_id,
+          program.proof_graph,
+          build_profile,
+          output_path: None,
+          is_kept: false,
+        )
+        Native => native_pass.build_temporary_natively(
+          project_root,
+          compiler_version,
+          x86_64,
+          mut program.core_definitions, mut program.type_facts,
+          mut program.file_table,
+          mut evaluations,
+          mut store,
+          session,
+          native_compilation.Goal.Program(entry.definition_id),
+        )
+      }
+      match own built {
+        Ok(program_path) => CommandOutcome.RunProgram(
+          program: own program_path,
+          arguments: copy program_arguments,
+        )
+        Err(code) => CommandOutcome.Exit(code)
+      }
+    }
+    TestCommand(name_filter, share, backend, output, ..) => {
+      var tests = collect_tests(
+        program.file_table,
+        program.core_definitions,
+        program.entries,
+        name_filter,
+        project_root,
+        selected_paths,
+      )
+      mut tests.retain(fn(id) { in_share(share, program.core_definitions, id) })
+      let build_profile = match backend {
+        C(build_profile) => build_profile
+        Native => return CommandOutcome.Exit(
+          native_pass.run_tests_natively(
+            project_root,
+            compiler_version,
+            x86_64,
+            target.time_limit_ms,
+            mut program.core_definitions, mut program.type_facts,
+            mut program.file_table,
+            mut evaluations,
+            mut store,
+            session,
+            tests,
+            is_json: options.is_json,
+          ),
+        )
+      }
+      match output {
+        Some(written_output) => CommandOutcome.Exit(
+          codegen_pass.build_tests_command(
+            project_root,
+            x86_64,
+            target.time_limit_ms,
+            mut program.core_definitions, mut program.type_facts,
+            mut program.file_table,
+            own program.mir_table,
+            own evaluations,
+            mut store,
+            session,
+            tests,
+            output_path: shown_path.place_path(working_directory, written_output),
+            build_profile: build_profile,
+          ),
+        )
+        None => CommandOutcome.Exit(
+          codegen_pass.run_tests_command(
+            project_root,
+            x86_64,
+            target.time_limit_ms,
+            mut program.core_definitions, mut program.type_facts,
+            mut program.file_table,
+            own program.mir_table,
+            own evaluations,
+            mut store,
+            session,
+            tests,
+            build_profile,
+            is_json: options.is_json,
+          ),
+        )
+      }
+    }
+    InstallCommand(root, binary_name, ..) => {
+      let entry = match find_single_entry_point(program.core_definitions, program.entries) {
+        Ok(entry_point) => own entry_point
+        Err(message) => return report_cannot_run(message)
+      }
+      let bin_directory = match codegen_pass.resolve_install_bin_directory(working_directory, root) {
+        Ok(directory) => own directory
+        Err(message) => return report_cannot_run(message)
+      }
+      let installed_name = codegen_pass.name_installed_program(target.name_program(entry), binary_name)
+      CommandOutcome.Exit(
+        codegen_pass.run_install_command(
+          project_root,
+          x86_64,
+          mut program.core_definitions, mut program.type_facts,
+          mut program.file_table,
+          own program.mir_table,
+          own evaluations,
+          mut store,
+          session,
+          entry.definition_id,
+          program.proof_graph,
+          bin_directory,
+          binary_name: installed_name,
+          is_json: options.is_json,
+        ),
+      )
+    }
+  }
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  let started = time.Stopwatch.start()
+  let options = match parse_cli(arguments) {
+    Ok(parsed) => own parsed
+    Err(code) => return code
+  }
+  let output = status_line_module.choose_status_output(options.is_json)
+  let is_colored = output is Redrawn
+  var status_line = status_line_module.ConsoleStatusLine.create(output, width: status_line_module.measure_width(Environment.variable("COLUMNS")))
+  let outcome = provide status_line_module.StatusLine from mut status_line {
+    run_command(options, is_colored: is_colored)
+  }
+  mut status_line.show_total(started)
+  match own outcome {
+    Exit(code) => code
+    RunProgram(program, arguments: program_arguments) => codegen_pass.run_program(program, program_arguments)
+  }
+}
