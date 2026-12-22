@@ -74,17 +74,15 @@ fn reserve_fixed(problem: Problem, numbered: List[BlockCells], coalescing: Coale
       for register in step.clobbers {
         reserve(mut reservations.busy, step_cells.late, register)?
       }
-      for operand in step.operands {
-        if find_hint(operand) is Some(register) {
-          let occupancy = occupancy_of(operand)
-          if occupancy.early {
-            let bundle = coalescing.bundle_of.get(find_early_occupant(operand).index)?
-            mut reservations.assign(bundle, step_cells.early, register)?
-          }
-          if occupancy.late {
-            let bundle = coalescing.bundle_of.get(find_late_occupant(operand).index)?
-            mut reservations.assign(bundle, step_cells.late, register)?
-          }
+      for fixed in step.fixed {
+        let occupancy = occupancy_of(fixed.operand)
+        if occupancy.early {
+          let bundle = coalescing.bundle_of.get(find_early_occupant(fixed.operand).index)?
+          mut reservations.assign(bundle, step_cells.early, fixed.register)?
+        }
+        if occupancy.late {
+          let bundle = coalescing.bundle_of.get(find_late_occupant(fixed.operand).index)?
+          mut reservations.assign(bundle, step_cells.late, fixed.register)?
         }
       }
     }
@@ -275,34 +273,88 @@ fn find_hull(bundle: UInt64, accesses: List[Access]) -> Option[Piece] {
   Some(Piece(bundle, first, last))
 }
 
-fn split(problem: Problem, numbered: List[BlockCells], bundle: Bundle, piece: Piece, conflict: UInt64) -> List[Piece] {
+type Run(first: UInt64, last: UInt64)
+
+fn list_free_runs(
+  busy: List[UInt64],
+  spans: List[Span],
+  owned: List[Reservation],
+  piece: Piece,
+  registers: UInt64,
+) -> Option[List[Run]] {
+  var runs: List[Run] = []
+  var available = registers
+  var start = piece.first
+  var next_owned = search(owned, fn(reservation) { reservation.cell < piece.first })
+  for span in spans[search(spans, fn(span) { span.last < piece.first })..] {
+    if span.first > piece.last {
+      break
+    }
+    for cell in Ordered.max(span.first, piece.first)..=Ordered.min(span.last, piece.last) {
+      var occupied = busy.get(cell)?
+      while owned.get(next_owned) is Some(reservation) && reservation.cell <= cell
+        decreases owned.length() - next_owned
+      {
+        if reservation.cell == cell {
+          occupied = occupied & ~mask_of(reservation.register)
+        }
+        next_owned += 1
+      }
+      if (available & ~occupied) == 0 {
+        if start < cell {
+          mut runs.push(Run(first: start, last: cell - 1))
+        }
+        available = registers
+        start = if (registers & ~occupied) == 0 { cell.checked_add(1)? } else { cell }
+      }
+      if (registers & ~occupied) != 0 {
+        available = available & ~occupied
+      }
+    }
+  }
+  if start <= piece.last {
+    mut runs.push(Run(first: start, last: piece.last))
+  }
+  Some(own runs)
+}
+
+fn split(
+  problem: Problem,
+  numbered: List[BlockCells],
+  bundle: Bundle,
+  owned: List[Reservation],
+  busy: List[UInt64],
+  piece: Piece,
+) -> Option[List[Piece]] {
   let accesses = list_accesses(bundle, piece)
   if find_deepest_run(problem, numbered, accesses, piece) is Some(run) {
-    return surround(piece, inner: run)
+    return Some(surround(piece, inner: run))
   }
   let Some(hull) = find_hull(piece.bundle, accesses) else {
-    return []
+    return Some([])
   }
   if hull != piece {
-    return [hull]
+    return Some([hull])
   }
-  let before = find_hull(piece.bundle, accesses.filter(fn(access) { access.last < conflict }))
-  let after = find_hull(piece.bundle, accesses.filter(fn(access) { access.first > conflict }))
+  let registers = mask_of_all(list_registers(problem, bundle.class))
   var pieces: List[Piece] = []
-  if before is Some(part) {
-    mut pieces.push(part)
+  for run in list_free_runs(busy, bundle.spans, owned, piece, registers)? {
+    if run.first <= run.last {
+      let within_run = Piece(bundle: piece.bundle, first: run.first, last: run.last)
+      if find_hull(piece.bundle, list_accesses(bundle, within_run)) is Some(part) {
+        mut pieces.push(part)
+      }
+    }
   }
-  if after is Some(part) {
-    mut pieces.push(part)
-  }
-  pieces
+  Some(own pieces)
 }
+
+type Attraction(cell: UInt64, weight: Float64, partner: UInt64)
 
 fn score_registers(
   bundle: Bundle,
   piece: Piece,
-  affinities: List[Affinity],
-  bundle_of: List[UInt64],
+  attractions: List[Attraction],
   latest: List[Option[PhysicalRegister]],
 ) -> Map[PhysicalRegister, Float64] {
   var scores: Map[PhysicalRegister, Float64] = [:]
@@ -312,13 +364,13 @@ fn score_registers(
       score += access.weight
     }
   }
-  for affinity in affinities {
-    let first = bundle_of.get(affinity.first.index)
-    let second = bundle_of.get(affinity.second.index)
-    let partner = if first == Some(piece.bundle) { second } else { first }
-    if partner is Some(index) && latest.get(index) is Some(Some(register)) {
+  for attraction in attractions[search(attractions, fn(attraction) { attraction.cell < piece.first })..] {
+    if attraction.cell > piece.last {
+      break
+    }
+    if latest.get(attraction.partner) is Some(Some(register)) {
       let score = mut scores.get_or_insert(register, default: 0.0)
-      score += affinity.weight
+      score += attraction.weight
     }
   }
   if latest.get(piece.bundle) is Some(Some(register)) {
@@ -396,34 +448,37 @@ fn RegisterTable.displace(mut self, bundles: List[Bundle], placed: UInt64) -> Op
   Some(displaced.candidate with (stage: Stage.Displaced))
 }
 
-fn RegisterTable.list_overlapping(self, spans: List[Span], register: PhysicalRegister) -> Set[UInt64] {
-  var overlapping: Set[UInt64] = []
+type Overlap(highest: Float64, placed: Set[UInt64])
+
+fn RegisterTable.add_occupant(self, overlap: mut Overlap, occupant: Occupant, limit: Float64) -> Option[Unit] {
+  if mut overlap.placed.insert_new(occupant.placed) {
+    let candidate = self.placed.get(occupant.placed)??.candidate
+    if candidate.stage is Displaced || candidate.priority >= limit {
+      return None
+    }
+    overlap.highest = Ordered.max(overlap.highest, candidate.priority)
+  }
+  Some(Unit)
+}
+
+fn RegisterTable.find_overlap(self, spans: List[Span], register: PhysicalRegister, limit: Float64) -> Option[Overlap] {
+  var overlap = Overlap(highest: 0.0, placed: [])
   if self.occupants.get(register) is Some(occupants) {
     for span in spans {
       if occupants.at_or_before(span.first) is Some(entry) && entry.value.last >= span.first {
-        mut overlapping.insert(entry.value.placed)
+        self.add_occupant(mut overlap, entry.value, limit)?
       }
-      for entry in occupants.in_range(span.first..span.last) {
-        mut overlapping.insert(entry.value.placed)
-      }
-      if occupants.get(span.last) is Some(occupant) {
-        mut overlapping.insert(occupant.placed)
+      if span.first < span.last {
+        for entry in occupants.in_range(span.first + 1..span.last) {
+          self.add_occupant(mut overlap, entry.value, limit)?
+        }
+        if occupants.get(span.last) is Some(occupant) {
+          self.add_occupant(mut overlap, occupant, limit)?
+        }
       }
     }
   }
-  overlapping
-}
-
-fn RegisterTable.find_highest_priority(self, placed: Set[UInt64]) -> Option[Float64] {
-  var highest = 0.0
-  for index in placed {
-    let candidate = self.placed.get(index)??.candidate
-    if candidate.stage is Displaced {
-      return None
-    }
-    highest = Ordered.max(highest, candidate.priority)
-  }
-  Some(highest)
+  Some(own overlap)
 }
 
 type Displacement(register: PhysicalRegister, placed: Set[UInt64])
@@ -439,23 +494,27 @@ fn RegisterTable.find_displacement(
   var limit = candidate.priority
   for register in registers {
     if has_register(available, register) {
-      let overlapping = self.list_overlapping(spans, register)
-      if self.find_highest_priority(overlapping) is Some(highest) && highest < limit {
-        limit = highest
-        best = Some(Displacement(register, placed: own overlapping))
+      if self.find_overlap(spans, register, limit) is Some(overlap) {
+        limit = overlap.highest
+        best = Some(Displacement(register, placed: overlap.placed.copy()))
       }
     }
   }
   best
 }
 
-fn group_affinities(coalescing: Coalescing) -> Option[List[List[Affinity]]] {
-  var groups: List[List[Affinity]] = List.filled([], count: coalescing.bundles.length())
+fn group_attractions(coalescing: Coalescing) -> Option[List[List[Attraction]]] {
+  var groups: List[List[Attraction]] = List.filled([], count: coalescing.bundles.length())
   for affinity in coalescing.unmerged {
-    for register in [affinity.first, affinity.second] {
-      let group = mut groups.get_mut(coalescing.bundle_of.get(register.index)?)?
-      mut group.push(affinity)
-    }
+    let first = coalescing.bundle_of.get(affinity.first.index)?
+    let second = coalescing.bundle_of.get(affinity.second.index)?
+    let first_group = mut groups.get_mut(first)?
+    mut first_group.push(Attraction(cell: affinity.first_cell, weight: affinity.weight, partner: second))
+    let second_group = mut groups.get_mut(second)?
+    mut second_group.push(Attraction(cell: affinity.second_cell, weight: affinity.weight, partner: first))
+  }
+  for group in mut groups {
+    mut group.sort_by_key_stable(fn(attraction) { attraction.cell })
   }
   Some(own groups)
 }
@@ -467,7 +526,7 @@ fn assign_pieces(
   reservations: Reservations,
 ) -> Option[Assignment] {
   let bundles = coalescing.bundles
-  let affinities = group_affinities(coalescing)?
+  let attractions = group_attractions(coalescing)?
   var table = RegisterTable(
     busy: reservations.busy.copy(),
     reserved: reservations.busy.copy(),
@@ -486,9 +545,18 @@ fn assign_pieces(
       }
     }
   }
+  var pops: UInt64 = 0
+  var scanned: UInt64 = 0
+  var tried: UInt64 = 0
+  var moved: UInt64 = 0
   while mut queue.pop() is Some(candidate)
     decreases potential
   {
+    pops = pops.wrapping_add(1)
+    scanned = scanned.wrapping_add(clip(bundles.get(candidate.piece.bundle)?, candidate.piece).length())
+    if candidate.stage is Fresh {
+      tried = tried.wrapping_add(1)
+    }
     let piece = candidate.piece
     let bundle = bundles.get(piece.bundle)?
     let owned = reservations.owned.get(piece.bundle)?
@@ -498,7 +566,7 @@ fn assign_pieces(
     let scan = scan_piece(table.busy, bundle.spans, owned, piece, registers: all)?
     var chosen: Option[PhysicalRegister] = None
     if scan.conflict is None {
-      let scores = score_registers(bundle, piece, affinities.get(piece.bundle)?, coalescing.bundle_of, latest)
+      let scores = score_registers(bundle, piece, attractions.get(piece.bundle)?, latest)
       chosen = choose_scored(registers, scan.available, scores)
     } else if candidate.stage is Fresh {
       let unreserved = scan_piece(table.reserved, bundle.spans, owned, piece, registers: all)?
@@ -511,6 +579,7 @@ fn assign_pieces(
         ) is Some(displacement)
       {
         for placed in displacement.placed {
+          moved = moved.wrapping_add(1)
           let displaced = mut table.displace(bundles, placed)?
           remaining = remaining.checked_subtract(potential_when_placed(displaced with (stage: Stage.Fresh))?)?
           remaining = remaining.checked_add(potential_when_queued(displaced)?)?
@@ -526,8 +595,8 @@ fn assign_pieces(
         let newest = mut latest.get_mut(piece.bundle)?
         newest = Some(register)
       }
-      None, Some(conflict) => {
-        for part in split(problem, numbered, bundle, piece, conflict) {
+      None, Some(_) => {
+        for part in split(problem, numbered, bundle, owned, table.busy, piece)? {
           if find_candidate(problem, numbered, bundle, part, candidate.stage) is Some(smaller) {
             remaining = remaining.checked_add(potential_when_queued(smaller)?)?
             mut queue.push(smaller)
@@ -541,6 +610,7 @@ fn assign_pieces(
     }
     potential = remaining
   }
+  let _ = echo (pops, scanned, tried, moved, bundles.length(), table.placed.length())
   Some(list_placements(own table, count: bundles.length())?)
 }
 
