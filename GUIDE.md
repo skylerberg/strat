@@ -1747,6 +1747,9 @@ test "cent amounts support addition and structural ordering" {
   values wherever their signature fits.
 
 | Function type | Accepts |
+- A function type may name its parameters, as in `fn(index: UInt64) -> Bool`.
+  Its clauses refer to parameters by name, and the names are not part of the
+  type.
 |---|---|
 | `fn(Int64) -> Int64` | Pure, terminating function |
 | `(fn(String) uses Console)` | Function using `Console` |
