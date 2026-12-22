@@ -3,11 +3,24 @@ use backend.ssa
 use backend.symbol
 use standard.collections
 
-type Analysis(blocks: List[TracedBlock], flow: List[BlockFlow], owned: OwnedRegions, touched: List[Touched])
+type Analysis(
+  blocks: List[TracedBlock],
+  flow: List[BlockFlow],
+  order: BlockOrder,
+  owned: OwnedRegions,
+  touched: List[Touched],
+  uses: RegionUses,
+)
   invariant flow.length() == blocks.length() && touched.length() == blocks.length()
   invariant blocks_are_covered(owned.partition, blocks)
 
-type RegionParameters(by_block: List[List[ssa.RegionId]])
+type RegionParameters(by_block: List[List[ssa.RegionId]], dropped: List[List[ssa.RegionId]])
+
+fn RegionParameters.drop(mut self, source: UInt64, region: ssa.RegionId) {
+  if mut self.dropped.get_mut(source) is Some(regions) {
+    mut regions.push(region)
+  }
+}
 
 fn Writer.into_body(own self) -> Result[Body, EmissionError] {
   if own self.failure is Some(error) {
@@ -48,50 +61,83 @@ fn analyze(
 {
   let flow = trace_flow(blocks)
   let outputs = list_output_parameters(described)
-  let owned = make_partition(places, blocks, flow, relations, outputs)
-  let touched = list_touched(owned, blocks, flow)
-  Analysis(own blocks, own flow, own owned, own touched)
+  let order = order_blocks(blocks, flow)
+  let owned = make_partition(places, blocks, order, relations, outputs)
+  let touched_by = list_touched_in_blocks(owned, blocks)
+  let touched = list_touched_in_loops(touched_by, flow)
+  let uses = list_last_uses(owned.facts, touched_by)
+  Analysis(own blocks, own flow, own order, own owned, own touched, own uses)
 }
 
-fn Assembler.list_joined_regions(self, sources: List[UInt64], parent: UInt64, touched: Touched) -> List[ssa.RegionId]
-  requires parent < self.states.block_count()
+fn Assembler.find_dominator(self, sources: List[UInt64]) -> UInt64
+  requires self.states.block_count() > 0
+  ensures result < self.states.block_count()
 {
-  var joined: List[ssa.RegionId] = []
+  var dominator: Option[UInt64] = None
+  for source in sources
+    invariant dominator is Some(block) ==> block < self.states.block_count()
+  {
+    if source < self.states.block_count() {
+      dominator = match dominator {
+        Some(block) => Some(self.states.find_common_dominator(block, source))
+        None => Some(source)
+      }
+    }
+  }
+  match dominator {
+    Some(block) => block
+    None => 0
+  }
+}
+
+fn Assembler.list_changed_in_loop(self, touched: Touched) -> List[ssa.RegionId] {
+  var changed: List[ssa.RegionId] = []
   for region in touched.changes {
-    mut joined.push(region)
+    mut changed.push(region)
   }
   for region in touched.reads {
     if self.states.get(region) is None {
-      mut joined.push(region)
+      mut changed.push(region)
     }
   }
-  for source in sources {
-    if source != parent && source < self.states.block_count() {
-      mut joined.append(self.states.list_differing_regions(parent, source))
-    }
-  }
-  sort_regions([joined])
+  own changed
 }
 
-fn Assembler.enter_block(mut self, sources: List[UInt64], touched: Touched) -> List[ssa.RegionId]
+fn Assembler.enter_block(
+  mut self,
+  sources: List[UInt64],
+  touched: Touched,
+  uses: RegionUses,
+  order: BlockOrder,
+  parameters: mut RegionParameters,
+)
   requires self.states.block_count() > 0
   ensures self.block_count() == old(self.block_count())
   ensures self.states.block_count() == old(self.states.block_count())
 {
-  let parent = match sources.first() {
-    Some(source) if source < self.states.block_count() => source
-    _ => 0
+  let dominator = self.find_dominator(sources)
+  mut self.states.revisit(dominator)
+  var joined = self.list_changed_in_loop(touched)
+  for source in sources {
+    if source < self.states.block_count() {
+      for region in self.states.list_differing_regions(dominator, source) {
+        if self.states.get(region) is Some(_) || uses.is_used_from(region, self.block.index, order) {
+          mut joined.push(region)
+        } else {
+          mut parameters.drop(source, region)
+        }
+      }
+    }
   }
-  mut self.states.revisit(parent)
-  let joined = self.list_joined_regions(sources, parent, touched)
-  for region in joined
+  let passed = sort_regions([joined])
+  for region in passed
     invariant self.block_count() == old(self.block_count())
     invariant self.states.block_count() == old(self.states.block_count())
   {
     let value = mut self.builder.add_parameter(self.block, ssa.ValueType.Contents(region))
     mut self.states.set(region, Some(value))
   }
-  own joined
+  mut parameters.by_block.push(own passed)
 }
 
 fn Assembler.enter_function(mut self, regions: List[RegionFacts])
@@ -206,6 +252,16 @@ fn Assembler.leave_block(
 {
   match ending {
     Jump(target, arguments) => {
+      let dropped: List[ssa.RegionId] = match parameters.dropped.get(self.block.index) {
+        Some(listed) => copy listed
+        None => []
+      }
+      for region in dropped
+        invariant self.block_count() == old(self.block_count())
+        invariant self.states.block_count() == old(self.states.block_count())
+      {
+        mut self.discard(region)
+      }
       var passed = copy arguments
       let joined: List[ssa.RegionId] = match parameters.by_block.get(target.index) {
         Some(listed) => copy listed
@@ -262,7 +318,7 @@ public fn thread(body: own Body, footprints: Map[symbol.Symbol, ssa.Footprint]) 
   mut assembler.enter_function(facts)
   let initial = list_visible_contents(assembler.states, roles.visible)
   var changed = ChangedRegions(returned: [], replaced: [])
-  var parameters = RegionParameters(by_block: [])
+  var parameters = RegionParameters(by_block: [], dropped: analysis.blocks.map(fn(_) { [] }))
   for index in 0..block_count
     invariant assembler.block_count() == block_count
     invariant assembler.states.block_count() == index
@@ -271,7 +327,13 @@ public fn thread(body: own Body, footprints: Map[symbol.Symbol, ssa.Footprint]) 
     if index == 0 {
       mut parameters.by_block.push([])
     } else {
-      mut parameters.by_block.push(mut assembler.enter_block(analysis.flow[index].sources, analysis.touched[index]))
+      mut assembler.enter_block(
+        analysis.flow[index].sources,
+        analysis.touched[index],
+        analysis.uses,
+        analysis.order,
+        mut parameters,
+      )
     }
     mut assembler.perform_block(analysis.owned, analysis.blocks[index])
     mut changed.include_exit(assembler.states, initial, analysis.blocks[index].ending)

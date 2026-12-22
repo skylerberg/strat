@@ -471,6 +471,11 @@ of type `Contents(region)`, so memory needs no separate analysis.
 - **Disjointness follows from the cells.** The cells are pairwise apart, and a
   region is a set of cells, so two regions never overlap, whatever is joined.
   `ssa.check` tests the regions of a draft the same way, one root at a time.
+- **A join takes the contents that a later step can use.** Its state starts from the
+  nearest common dominator of its predecessors. A region that has no contents there
+  and no later use is discarded at the end of each predecessor that defined it. The
+  number of parameters therefore does not grow with the memory that each arm of a
+  match uses by itself.
 - **`External` is a region.** Input and output, a panic, and divergence write
   its contents. No instruction carries an effect flag.
 - **One rule decides liveness.** A step is dead when nothing uses its outputs
