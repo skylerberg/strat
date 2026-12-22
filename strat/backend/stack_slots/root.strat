@@ -147,10 +147,9 @@ fn find_slot_spans(draft: ssa.Draft) -> List[Option[Span]] {
 public type Placement(offsets: List[UInt64], bytes: UInt64)
   invariant bytes <= ssa.greatest_stack_bytes
 
-type Placed(offset: UInt64, end: UInt64, last: Point)
-  invariant offset <= ssa.greatest_stack_bytes
-
 type Request(slot: UInt64, span: Span)
+
+type Expiry(slot: UInt64, last: Point)
 
 fn align_up(offset: UInt64, alignment: UInt64) -> UInt64
   requires alignment >= 1 && offset + alignment <= UInt64.maximum
@@ -174,44 +173,119 @@ fn list_requests(draft: ssa.Draft) -> List[Request] {
   own requests
 }
 
-fn find_gap(alive: List[Placed], slot: ssa.Slot) -> Option[UInt64]
+fn bucket_of(size: UInt64) -> UInt64
+  ensures result < 64
+{
+  var remaining = size
+  var bucket: UInt64 = 0
+  while remaining > 1 && bucket < 63
+    invariant bucket < 64
+    decreases 63 - bucket
+  {
+    remaining /= 2
+    bucket += 1
+  }
+  bucket
+}
+
+type FreePool(
+  high_water: UInt64,
+  free_by_start: Map[UInt64, UInt64],
+  free_by_end: Map[UInt64, UInt64],
+  buckets: List[List[UInt64]],
+)
+  invariant high_water <= ssa.greatest_stack_bytes
+  invariant buckets.length() == 64
+
+fn FreePool.empty() -> FreePool {
+  FreePool(high_water: 0, free_by_start: [:], free_by_end: [:], buckets: List.filled([], count: 64))
+}
+
+fn FreePool.insert_gap(mut self, start: UInt64, end: UInt64) {
+  if start >= end {
+    return
+  }
+  mut self.free_by_start.insert(start, end)
+  mut self.free_by_end.insert(end, start)
+  let bucket = bucket_of(end - start)
+  mut self.buckets[bucket].push(start)
+}
+
+fn FreePool.release(mut self, offset: UInt64, end: UInt64) {
+  if offset >= end {
+    return
+  }
+  var start = offset
+  var stop = end
+  if self.free_by_end.get(start) is Some(previous_start) {
+    mut self.free_by_end.remove(start)
+    mut self.free_by_start.remove(previous_start)
+    if previous_start < start {
+      start = previous_start
+    }
+  }
+  if self.free_by_start.get(stop) is Some(next_end) {
+    mut self.free_by_start.remove(stop)
+    mut self.free_by_end.remove(next_end)
+    if next_end > stop {
+      stop = next_end
+    }
+  }
+  if stop == self.high_water && start <= ssa.greatest_stack_bytes {
+    self.high_water = start
+  } else {
+    mut self.insert_gap(start, end: stop)
+  }
+}
+
+fn FreePool.allocate(mut self, slot: ssa.Slot) -> Option[UInt64]
   ensures result is Some(offset) ==>
     offset % slot.alignment == 0
       && offset <= ssa.greatest_stack_bytes
       && slot.bytes <= ssa.greatest_stack_bytes - offset
 {
-  var candidate: UInt64 = 0
-  for placed in alive
-    invariant candidate % slot.alignment == 0
-  {
-    if candidate <= placed.offset && slot.bytes <= placed.offset - candidate {
-      return Some(candidate)
-    }
-    if placed.end > candidate {
-      if placed.end > ssa.greatest_stack_bytes {
-        return None
+  if slot.bytes == 0 {
+    return Some(0)
+  }
+  let start_bucket = bucket_of(slot.bytes)
+  for bucket in start_bucket..64 {
+    var popped: Option[UInt64] = None
+    while mut self.buckets[bucket].try_pop() is Some(start)
+      decreases self.buckets[bucket].length()
+    {
+      let Some(end) = self.free_by_start.get(start) else {
+        continue
       }
-      candidate = align_up(placed.end, slot.alignment)
+      if end <= start || bucket_of(end - start) != bucket {
+        continue
+      }
+      if start <= ssa.greatest_stack_bytes && end <= ssa.greatest_stack_bytes {
+        let aligned = align_up(start, slot.alignment)
+        if aligned <= end && slot.bytes <= end - aligned {
+          mut self.free_by_start.remove(start)
+          mut self.free_by_end.remove(end)
+          mut self.insert_gap(start, end: aligned)
+          mut self.insert_gap(start: aligned + slot.bytes, end)
+          return Some(aligned)
+        }
+      }
+      popped = Some(start)
+      break
+    }
+    if popped is Some(start) {
+      mut self.buckets[bucket].push(start)
     }
   }
-  if candidate <= ssa.greatest_stack_bytes && slot.bytes <= ssa.greatest_stack_bytes - candidate {
-    Some(candidate)
-  } else {
-    None
+  let aligned = align_up(self.high_water, slot.alignment)
+  if aligned > ssa.greatest_stack_bytes || slot.bytes > ssa.greatest_stack_bytes - aligned {
+    return None
   }
-}
-
-fn insert_placed(alive: mut List[Placed], entry: Placed) {
-  mut alive.push(copy entry)
-  var index = alive.length() - 1
-  while index > 0 && alive[index - 1].offset > entry.offset
-    invariant index < alive.length()
-    decreases index
-  {
-    alive[index] = copy alive[index - 1]
-    index -= 1
+  let previous = self.high_water
+  self.high_water = aligned + slot.bytes
+  if previous < aligned {
+    mut self.insert_gap(start: previous, end: aligned)
   }
-  alive[index] = copy entry
+  Some(aligned)
 }
 
 public fn place_slots(draft: ssa.Draft) -> Option[Placement]
@@ -220,26 +294,48 @@ public fn place_slots(draft: ssa.Draft) -> Option[Placement]
       && (forall i in 0..draft.header.slots.length() =>
         placement.offsets[i] <= placement.bytes && placement.offsets[i] % draft.header.slots[i].alignment == 0)
 {
-  var offsets: List[UInt64] = List.filled(0, count: draft.header.slots.length())
-  var alive: List[Placed] = []
+  let slot_count = draft.header.slots.length()
+  let requests = list_requests(draft)
+  var expiries: List[Expiry] = List.with_capacity(requests.length())
+  for request in requests {
+    mut expiries.push(Expiry(slot: request.slot, last: copy request.span.last))
+  }
+  mut expiries.sort_by_key(fn(expiry) { copy expiry.last })
+  var offsets: List[UInt64] = List.filled(0, count: slot_count)
+  var ends: List[UInt64] = List.filled(0, count: slot_count)
+  var placed: List[Bool] = List.filled(false, count: slot_count)
+  var pool = FreePool.empty()
+  var next_expiry: UInt64 = 0
   var bytes: UInt64 = 0
-  for request in list_requests(draft)
+  for request in requests
     invariant bytes <= ssa.greatest_stack_bytes
-    invariant offsets.length() == draft.header.slots.length()
-    invariant forall i in 0..draft.header.slots.length() =>
+    invariant offsets.length() == slot_count && ends.length() == slot_count && placed.length() == slot_count
+    invariant next_expiry <= expiries.length()
+    invariant forall i in 0..slot_count =>
       offsets[i] <= bytes && offsets[i] % draft.header.slots[i].alignment == 0
   {
+    while next_expiry < expiries.length() && expiries[next_expiry].last < request.span.first
+      invariant next_expiry <= expiries.length()
+      decreases expiries.length() - next_expiry
+    {
+      let expired_slot = expiries[next_expiry].slot
+      if expired_slot < slot_count && placed[expired_slot] {
+        mut pool.release(offsets[expired_slot], end: ends[expired_slot])
+        placed[expired_slot] = false
+      }
+      next_expiry += 1
+    }
     let slot = draft.header.slots.get(request.slot)?
-    mut alive.retain(fn(placed) { placed.last >= request.span.first })
-    let offset = find_gap(alive, slot)?
+    let offset = mut pool.allocate(slot)?
     let end = offset + slot.bytes
     if end > bytes {
       bytes = end
     }
-    if mut offsets.get_mut(request.slot) is Some(chosen) {
-      chosen = offset
+    if request.slot < slot_count {
+      offsets[request.slot] = offset
+      ends[request.slot] = end
+      placed[request.slot] = true
     }
-    insert_placed(mut alive, Placed(offset, end, last: copy request.span.last))
   }
   Some(Placement(own offsets, bytes))
 }
