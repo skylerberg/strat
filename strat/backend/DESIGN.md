@@ -197,6 +197,108 @@ A program that the C backend compiles and this one does not is a defect.
 The error types that are left are a debt. Each change removes some and adds
 none.
 
+## The printed form of an executable graph
+
+A graph has a printed form, one line for each statement. The head of a function
+names what several lines use: types, evidence, callees, and locals. What a line does
+not say, its statement does not hold.
+
+```text
+fn measure(message: Message, path: Path) -> Result[UInt64, SystemError]
+  uses Tasks, FileRead
+{
+  concurrent {
+    let text = FileRead.read_text(path)?
+    let size = match message {
+      Text(body) => body.length()
+      Number(value) => value
+      Stop => 0
+    }
+  }
+  Ok(text.length().wrapping_add(size))
+}
+```
+
+```text
+fn measure (l0: read t3, l1: read t4) -> t5
+  types     t0 = UInt64, t1 = String, t2 = SystemError, t3 = Message, t4 = Path,
+            t5 = Result[t0, t2], t6 = Result[t1, t2], t7 = UInt32
+  evidence  e0 = received 0: Tasks
+            e1 = received 1: FileRead
+  callees   c0 = method e1.2 (read t4) -> t6
+            c1 = String.length (read t1) -> t0
+  locals    l2: t6
+            l3: t1
+            l4: t0
+            l5: t5
+            l6: t7
+            l7: bound t1  holds l0.v0.0
+            l8: t0
+            l9: t5
+b0:
+  group g0 using e0, winner l6                              @1
+    task 0: owns l2, captures l1, exports l3, evidence e1
+    b0:
+      l2 = call c0 (view l1)                                @2
+      match l2 [0: b1, 1: b2]                               @2
+    b1:
+      l3 = move l2.v0.0                                     @2
+      finish                                                @2
+    b2:
+      l5 = variant 1 (move l2.v1.0)                         @2
+      cancel to exit 0                                      @2
+    task 1: owns l7, captures l0, exports l4
+    b0:
+      match l0 [0: b1, 1: b2, 2: b3]                        @4
+    b1:
+      bind l7 = l0.v0.0                                     @5
+      l4 = call c1 (view l7)                                @6
+      finish                                                @4
+    b2:
+      l4 = copy l0.v1.0                                     @7
+      finish                                                @4
+    b3:
+      l4 = 0                                                @8
+      finish                                                @4
+  join b1, exits [b2]
+b1:
+  l8 = call c1 (view l3)                                    @9
+  l8 = wrapping_add (copy l8, copy l4)                      @9
+  l9 = variant 0 (copy l8)                                  @10
+  drop l3                                                   @1
+  return move l9                                            @10
+b2:
+  return move l5                                            @2
+```
+
+| Written | Meaning |
+|---|---|
+| `l2.v1.0` | Field 0 of variant 1 of the place `l2` |
+| `l2.*` | What the pointer in `l2` points at |
+| `l2[l4]`, `l2[l4]!@12` | An element whose index is proven in range, and one whose index is checked at node 12 |
+| `copy l1`, `move l1` | An operand of the type of its place |
+| `copy l1 as t8` | An operand whose type is interchangeable with the type of its place |
+| `view l1`, `mut l1` | An argument that is passed in place, or a borrow |
+| `s0` | A literal, which the head lists |
+| `@12` | The node of the source that the statement comes from |
+
+The form decides what the types hold:
+
+- **A place is an entry of its body.** `Body.places` holds each place once, as a root or
+  as a step from an earlier place, with the id of its type. A statement holds the id of
+  the place, and the printed form writes the path out.
+- **An operand holds no type.** It has the type of its place. A conversion is a case of
+  its own, because it is rare.
+- **An argument holds only how it is passed.** Its mode and its type are those of the
+  callee's parameter.
+- **A callee is an entry of the graph.** It holds the instance, the signature, and the
+  evidence that it receives. A call holds the callee's id and the arguments.
+- **Evidence is an entry of its body.** A callee, a provision, and a task hold its id.
+- **A task ends with an exit, not with its group.** The winner's local and the evidence
+  of `Tasks` are written once, at the group.
+- **A step holds a source position only if it is checked.** A step that is proven in
+  range cannot fail there.
+
 ## Information between layers
 
 A layer never reconstructs what an earlier layer knew. A reconstruction can
