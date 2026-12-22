@@ -1,127 +1,233 @@
-use backend.body
-use backend.convention
 use backend.instances
 use backend.layout
+use backend.procedure
 use backend.representation
+use core.identity
 use core.types
 use mir.mir
 use standard_library.libc
+use support.language
+use support.source
 
-fn place_locals(
+public type ResolvedProcedure(
+  procedure: procedure.Procedure,
+  dependencies: List[identity.DefinitionId],
+  positions: List[Option[source.NodeId]],
+)
+
+type DeclaredLocals(
+  numbers: LocalNumbers,
+  parameters: Map[UInt64, procedure.Declaration],
+  locals: List[procedure.Declaration],
+  types: Map[UInt64, instances.Type],
+)
+
+fn declare_locals(
   typing: mut representation.Types,
-  scope: mut Scope,
-  output: mut Output,
-  graph: mir.GraphBody,
-) -> Result[Unit, ResolutionError] {
-  for local, info in graph.locals.enumerate() {
-    if info.kind is Source(storage: Proof, ..) || scope.locals.contains_key(local) {
+  scope: Scope,
+  body: mir.GraphBody,
+  recorded: mir.BodyDependencies,
+  modes: Map[UInt64, language.Mode],
+  bindings: Bindings,
+  numbers: own LocalNumbers,
+  captured: Map[UInt64, procedure.Home],
+  addressed: List[UInt64],
+) -> Result[DeclaredLocals, ResolutionError] {
+  let borrows = list_borrows(body, addressed)
+  var parameters: Map[UInt64, procedure.Declaration] = [:]
+  var locals: List[procedure.Declaration] = []
+  var described: Map[UInt64, instances.Type] = [:]
+  for local, info in body.locals.enumerate() {
+    let Some(number) = numbers.numbers.get(local) else {
       continue
     }
     let type = scope.instantiate(mut typing, info.local_type)?
     let value = accept_type(mut typing.lay_out(type))?
-    mut scope.locals.insert(local, Located(place: mut output.add_local(value), own type))
+    let known = recorded.locals.get(local).ok_or(ResolutionError.UnknownLocal(local))?
+    let declaration = if info.has_several_bindings {
+      procedure.Declaration(
+        home: if captured.get(local) is Some(home) {
+          home
+        } else if addressed.contains(local) {
+          procedure.Home.Memory
+        } else {
+          procedure.Home.Register
+        },
+        layout: bindings.lay_out_pointer(local),
+        dependencies: procedure.Dependencies(held: numbers.list_bound_origins(bindings, recorded, local)?, behind: []),
+      )
+    } else {
+      procedure.Declaration(
+        home: if captured.get(local) is Some(home) {
+          home
+        } else if number is Parameter(index) && modes.get(index) is Some(Mut) {
+          procedure.Home.Memory
+        } else {
+          borrows.choose_home(local, value)
+        },
+        layout: own value,
+        dependencies: procedure.Dependencies(
+          held: numbers.map_dependencies(mut typing, scope, body, bindings, recorded, type, known.held)?,
+          behind: numbers.map_dependencies(mut typing, scope, body, bindings, recorded, type, known.behind)?,
+        ),
+      )
+    }
+    mut described.insert(local, own type)
+    match number {
+      Parameter(index) => mut parameters.insert(index, own declaration)
+      Local(_) => mut locals.push(own declaration)
+    }
   }
-  Ok(Unit)
+  Ok(DeclaredLocals(own numbers, own parameters, own locals, types: own described))
 }
 
-fn receive_parameters(
+fn list_parameters(
+  declared: Map[UInt64, procedure.Declaration],
+) -> Result[List[procedure.Declaration], ResolutionError] {
+  var parameters: List[procedure.Declaration] = []
+  for index in 0..declared.length() {
+    mut parameters.push(declared.get(index).copy().ok_or(ResolutionError.UnknownLocal(index))?)
+  }
+  Ok(own parameters)
+}
+
+fn finish(
   typing: mut representation.Types,
-  scope: mut Scope,
-  output: mut Output,
-  locals: List[UInt64],
-  signature: representation.Signature,
-) -> Result[Unit, ResolutionError] {
-  if locals.length() != signature.parameters.length() {
-    return Err(ResolutionError.MismatchedOperands)
+  output: own Output,
+  last: own procedure.Terminator,
+) -> Result[ResolvedProcedure, ResolutionError] {
+  var open = own output
+  let failures = own open.failures
+  open.failures = []
+  var terminator = own last
+  for pending in own failures {
+    let site = pending.site
+    let report = pending.report.copy()
+    accept(mut open.writer.continue_at(own terminator, own pending.label))?
+    terminator = mut open.fail(report.routine, report.message, site)?
   }
-  for local, parameter in locals.zip(signature.parameters) {
-    let value = accept_type(mut typing.lay_out(parameter.type))?
-    let received = mut output.builder.add_parameter(value, representation.access_of(parameter.mode))
-    mut scope.locals.insert(local, Located(place: local_place(received, value), type: parameter.type.copy()))
-  }
-  Ok(Unit)
-}
-
-fn receive_pointer(output: mut Output, kind: layout.PointerKind) -> body.Place {
-  let address = lay_out_pointer(kind)
-  local_place(mut output.builder.add_parameter(address, convention.Access.Read), address)
-}
-
-fn finish(typing: mut representation.Types, output: own Output) -> Result[representation.Resolved, ResolutionError] {
-  let program = match own output.builder.finish() {
-    Ok(finished) => own finished
-    Err(error) => return Err(ResolutionError.Unbuilt(own error))
-  }
-  var references: List[instances.Instance] = []
-  for reference in output.references {
-    mut references.push(reference.copy())
-  }
-  let texts = program.list_texts()
+  let builder = accept(own open.writer.end(own terminator))?
+  let program = accept(own builder.finish())?
   Ok(
-    representation.Resolved(
-      body: own program,
-      own references,
+    ResolvedProcedure(
+      procedure: own program,
       dependencies: mut typing.take_dependencies(),
-      positions: own output.positions,
-      own texts,
+      positions: own open.positions,
     ),
   )
 }
 
+fn declare_hidden(value: layout.Layout, index: UInt64) -> procedure.Declaration {
+  let received = procedure.Dependency(
+    path: [],
+    origin: procedure.Origin.Incoming(procedure.LocalId.Parameter(index)),
+    origin_path: [],
+    access: procedure.SourceAccess.Change,
+  )
+  procedure.Declaration(
+    home: procedure.Home.Register,
+    layout: value.copy(),
+    dependencies: procedure.Dependencies(held: [own received], behind: []),
+  )
+}
+
+fn list_modes(signature: representation.Signature, first_parameter: UInt64) -> Map[UInt64, language.Mode] {
+  var modes: Map[UInt64, language.Mode] = [:]
+  for position, parameter in signature.parameters.enumerate() {
+    mut modes.insert(first_parameter.wrapping_add(position), parameter.mode)
+  }
+  modes
+}
+
+fn start_output(
+  typing: mut representation.Types,
+  scope: mut Scope,
+  instance: instances.Instance,
+  signature: representation.Signature,
+  body: mir.GraphBody,
+  declared: DeclaredLocals,
+) -> Result[Output, ResolutionError] {
+  let name = instances.symbol_of(instance)
+  let interface = accept_type(mut typing.describe_interface(signature))?
+  let parameters = list_parameters(declared.parameters)?
+  let writer = accept(procedure.Writer.create(name, interface, parameters, declared.locals))?
+  for local, type in declared.types {
+    let number = declared.numbers.numbers.get(local).ok_or(ResolutionError.UnknownLocal(local))?
+    let place = writer.local_place(number).ok_or(ResolutionError.UnknownLocal(local))?
+    if body.locals.get(local) is Some(info) && info.has_several_bindings {
+      let contents = accept_type(mut typing.lay_out(type))?
+      mut scope.pointers.insert(local, BoundPointer(pointer: own place, own contents, type: type.copy()))
+    } else {
+      mut scope.locals.insert(local, Located(own place, type: type.copy()))
+    }
+  }
+  Ok(Output.create(own writer, signature.can_panic))
+}
+
+fn find_parameter(output: Output, index: UInt64) -> Result[procedure.Place, ResolutionError] {
+  output.writer.local_place(procedure.LocalId.Parameter(index)).ok_or(ResolutionError.UnknownLocal(index))
+}
+
+type HiddenParameter(capability: identity.DefinitionId, index: UInt64)
+
+fn DeclaredLocals.add_evidence(mut self, capabilities: List[identity.DefinitionId]) -> List[HiddenParameter] {
+  var hidden: List[HiddenParameter] = []
+  for capability in capabilities {
+    let index = self.parameters.length()
+    mut self.parameters.insert(index, declare_hidden(environment_layout, index))
+    mut hidden.push(HiddenParameter(capability, index))
+  }
+  hidden
+}
+
 public fn resolve(
   typing: mut representation.Types,
-  graph: mir.Graph,
+  graph: mir.CheckedGraph,
   substitution: types.Substitution,
-  instance: instances.Instance.Function | instances.Instance.Lambda,
+  function: instances.FunctionInstance,
   system: libc.System,
-) -> Result[representation.Resolved, ResolutionError] {
+) -> Result[ResolvedProcedure, ResolutionError] {
   let _ = mut typing.take_dependencies()
-  let function = match instance {
-    Function(function) => function
-    Lambda(enclosing, ..) => enclosing
-  }
   mut typing.note_dependency(function.definition)
-  var scope = Scope(enclosing: function.copy(), substitution: substitution.copy(), locals: [:], evidence: [], system)
-  let signature = match instance {
-    Function(_) => accept_type(mut typing.describe_function(function))?
-    Lambda(index, ..) => {
-      let lambda = graph.lambdas.get(index).ok_or(ResolutionError.UnknownLambda(index))?
-      let written_type = types.Type.Function(lambda.function_type.copy())
-      let Function(signature) = scope.instantiate(mut typing, written_type)? else {
-        return Err(ResolutionError.MismatchedType)
-      }
-      mut typing.describe_function_type(signature)
-    }
+  let signature = accept_type(mut typing.describe_function(function))?
+  let root = graph.graph().root
+  let recorded = graph.dependencies().root
+  var scope = Scope.create(function, substitution, system)
+  let provision = find_own_provision(mut typing, function, signature.capabilities, root)
+  let tasks = list_body_tasks(graph.graph(), BodyOwner.Root, list_visible(signature.capabilities, provision))?
+  let body = export_bindings(root, tasks)
+  let bindings = list_bindings(body)
+  let modes = list_modes(signature, first_parameter: 0)
+  let numbers = LocalNumbers.create(body, bindings, first_parameter: 0)?
+  var addressed = list_captured(tasks)
+  if provision is Some(own_provision) {
+    mut addressed.push(own_provision.receiver)
   }
-  let produced = accept_type(mut typing.lay_out(signature.result))?
-  var output = Output.create(instances.symbol_of(instance), produced, signature.can_panic)
-  let body_graph: view mir.GraphBody = match instance {
-    Function(_) => {
-      receive_parameters(mut typing, mut scope, mut output, graph.root.parameters, signature)?
-      var incoming: List[Evidence] = []
-      for capability in signature.capabilities {
-        mut incoming.push(
-          Evidence(capability, record: body.Operand.Read(receive_pointer(mut output, layout.PointerKind.Environment))),
-        )
-      }
-      mut scope.evidence.push(own incoming)
-      graph.root
-    }
-    Lambda(index, ..) => {
-      let lambda = graph.lambdas.get(index).ok_or(ResolutionError.UnknownLambda(index))?
-      let environment = receive_pointer(mut output, layout.PointerKind.Environment)
-      receive_parameters(mut typing, mut scope, mut output, lambda.body.parameters, signature)?
-      let table = receive_pointer(mut output, capability_table)
-      receive_captures(mut typing, mut scope, mut output, environment, lambda.body, lambda.captures)?
-      var incoming: List[Evidence] = []
-      for capability in signature.capabilities {
-        mut incoming.push(find_table_evidence(mut output, table, capability)?)
-      }
-      mut scope.evidence.push(own incoming)
-      lambda.body
-    }
+  var declared = declare_locals(
+    mut typing,
+    scope,
+    body,
+    recorded,
+    modes,
+    bindings,
+    own numbers,
+    captured: [:],
+    addressed,
+  )?
+  let hidden = mut declared.add_evidence(signature.capabilities)
+  let instance = instances.Instance.Function(function.copy())
+  var output = start_output(mut typing, mut scope, instance, signature, body, declared)?
+  var received: List[Evidence] = []
+  for parameter in hidden {
+    let record = procedure.Operand.Copy(find_parameter(output, parameter.index)?)
+    mut received.push(Evidence(capability: parameter.capability, own record))
   }
-  place_locals(mut typing, mut scope, mut output, body_graph)?
-  resolve_graph(mut typing, mut scope, mut output, body_graph, signature.result)?
-  finish(mut typing, own output)
+  mut scope.evidence.push(own received)
+  if provision is Some(own_provision) {
+    let evidence = write_own_evidence(mut typing, scope, mut output, body, own_provision)?
+    mut scope.evidence.push([own evidence])
+  }
+  let frame = Frame(entry: mir.entry_block, own tasks, group: None)
+  let last = resolve_graph(mut typing, mut scope, mut output, body, frame, signature.result)?
+  finish(mut typing, own output, own last)
 }

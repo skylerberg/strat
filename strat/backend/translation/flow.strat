@@ -1,132 +1,168 @@
-use backend.body
 use backend.emission
+use backend.procedure
 use backend.scalar
 use backend.ssa
 
 type Departure(arrival: emission.Arrival, registers: Registers)
 
-type OpenLoop(loop: emission.Loop, carried: List[body.LocalId], registers: Registers)
+type OpenLoop(loop: emission.Loop, carried: List[procedure.LocalId], referents: List[Option[ssa.Place]])
 
-fn list_assigned_locals(block: body.Block) -> List[body.LocalId] {
-  block.statements.filter_map(fn(located) {
-    let target: Option[body.Place] = match located.statement {
-      Assign(target, ..) | LoadAtomic(target, ..) | ExchangeAtomic(target, ..) | CompareExchangeAtomic(target, ..) =>
-        Some(target.copy())
-      Invoke(target, ..) => target.copy()
-      Allocate(..) | Free(_) | Resize(..) | CopyElements(..) => None
-    }
-    match target {
-      Some(place) => if place.root is Local(local) && place.steps.is_empty() { Some(local) } else { None }
-      None => None
-    }
-  })
-}
+type Flow(departures: Map[procedure.BlockId, List[Departure]], loops: Map[procedure.BlockId, OpenLoop])
 
-fn list_carried_locals(repeated: List[body.Block], registers: Registers) -> List[body.LocalId] {
-  var assigned: Set[body.LocalId] = []
-  for block in repeated {
-    for local in list_assigned_locals(block) {
-      mut assigned.insert(local)
-    }
-  }
-  var carried: List[body.LocalId] = []
-  for local, _ in registers.held {
-    if assigned.contains(local) {
-      mut carried.push(local)
-    }
-  }
-  carried
-}
-
-fn relate_registers(writer: mut emission.Writer, first: Held, second: Held) {
-  if first.referent is Some(place) && second.referent is Some(other) && place != other {
-    mut writer.relate(reachable_from(place), reachable_from(other))
+fn find_declaration(program: procedure.Procedure, local: procedure.LocalId) -> Option[view procedure.Declaration]
+  views program
+{
+  match local {
+    Parameter(index) => program.entry.parameters.get(index)
+    Local(index) => program.locals.get(index)
   }
 }
 
-fn list_types(homes: List[Home], locals: List[body.LocalId]) -> Result[List[scalar.Scalar], TranslationError] {
+fn list_types(
+  program: procedure.Procedure,
+  locals: List[procedure.LocalId],
+) -> Result[List[scalar.Scalar], TranslationError]
+  ensures result is Ok(types) ==> types.length() == locals.length()
+{
   var types: List[scalar.Scalar] = []
-  for local in locals {
-    let InRegister(type) = find_home(homes, local)? else {
-      return Err(TranslationError.MismatchedLayout(local))
-    }
-    mut types.push(type)
+  for local in locals
+    invariant types.length() == visited.length()
+  {
+    let declaration = find_declaration(program, local).ok_or(TranslationError.UnassignedLocal(local))?
+    mut types.push(declaration.layout.scalar().ok_or(TranslationError.MismatchedOperand)?)
   }
   Ok(own types)
 }
 
-fn read_values(registers: Registers, locals: List[body.LocalId]) -> Result[List[ssa.ValueId], TranslationError] {
+fn list_stored_registers(block: procedure.Block) -> List[procedure.LocalId] {
+  block.statements.filter_map(fn(statement) {
+    if statement is Perform(Store(target, ..)) && target.root() is Variable(local) { Some(local) } else { None }
+  })
+}
+
+fn list_loop_stores(program: procedure.Procedure) -> Map[procedure.LoopId, Set[procedure.LocalId]] {
+  var stores: Map[procedure.LoopId, Set[procedure.LocalId]] = [:]
+  for block in program.blocks {
+    let stored = list_stored_registers(block)
+    for loop in procedure.list_enclosing_loops(program.loops, block.innermost) {
+      for local in stored {
+        mut stores.get_or_insert(loop, default: []).insert(local)
+      }
+    }
+  }
+  stores
+}
+
+fn map_loop_heads(loops: List[procedure.Loop]) -> Map[procedure.BlockId, procedure.LoopId] {
+  var heads: Map[procedure.BlockId, procedure.LoopId] = [:]
+  for loop in loops {
+    mut heads.insert(loop.head, loop.id)
+  }
+  heads
+}
+
+fn Registers.read_all(self, locals: List[procedure.LocalId]) -> Result[List[ssa.ValueId], TranslationError] {
   var values: List[ssa.ValueId] = []
   for local in locals {
-    mut values.push(registers.read(local)?.value)
+    mut values.push(self.read(local)?.value)
   }
   Ok(own values)
 }
 
-fn replace_values(
-  registers: mut Registers,
-  locals: List[body.LocalId],
-  values: List[ssa.ValueId],
-) -> Result[Unit, TranslationError] {
-  for index, local in locals.enumerate() {
-    let value = values.get(index).copy().ok_or(TranslationError.UnassignedLocal(local))?
-    let referent = registers.read(local)?.referent.copy()
-    mut registers.held.insert(local, Held(value, own referent))
+fn Registers.replace(mut self, locals: List[procedure.LocalId], values: List[ssa.ValueId])
+  requires locals.length() == values.length()
+{
+  for local, value in locals.zip(values) {
+    if mut self.held.get_mut(local) is Some(held) {
+      held.value = value
+    }
   }
+}
+
+fn OpenLoop.relate_carried(self, writer: mut emission.Writer, registers: Registers) -> Result[Unit, TranslationError] {
+  for index, local in self.carried.enumerate() {
+    let Some(arriving) = registers.read(local)?.referent.copy() else {
+      continue
+    }
+    let Some(Some(entered)) = self.referents.get(index) else {
+      return Err(TranslationError.UnnamedReferent)
+    }
+    if arriving != entered {
+      mut writer.relate(reachable_from(entered), reachable_from(arriving))
+    }
+  }
+  Ok(Unit)
+}
+
+fn Flow.jump(
+  mut self,
+  writer: mut emission.Writer,
+  registers: Registers,
+  target: procedure.BlockId,
+) -> Result[Unit, TranslationError] {
+  if self.loops.get(target) is Some(loop) {
+    loop.relate_carried(mut writer, registers)?
+    mut writer.repeat(loop.loop, registers.read_all(loop.carried)?)
+    return Ok(Unit)
+  }
+  let departure = Departure(arrival: writer.leave([]), registers: registers.copy())
+  mut self.departures.get_or_insert(target, default: []).push(own departure)
   Ok(Unit)
 }
 
 fn join_departures(
   writer: mut emission.Writer,
-  homes: List[Home],
+  program: procedure.Procedure,
   departures: List[Departure],
 ) -> Result[Registers, TranslationError] {
   var joined = Registers(held: [:])
-  var differing: List[body.LocalId] = []
+  var differing: List[procedure.LocalId] = []
   if departures.first() is Some(first) {
     for local, held in first.registers.held {
-      if !departures.all(fn(departure) { departure.registers.held.contains_key(local) }) {
+      var referent = held.referent.copy()
+      var is_assigned = true
+      var is_equal = true
+      for departure in departures {
+        let Some(other) = departure.registers.held.get(local) else {
+          is_assigned = false
+          break
+        }
+        is_equal = is_equal && other.value == held.value
+        referent = choose_referent(mut writer, referent, other.referent)
+      }
+      if !is_assigned {
         continue
       }
-      var agrees = true
-      var referent = held.referent.copy()
-      for departure in departures {
-        let other = departure.registers.read(local)?
-        referent = choose_referent(mut writer, referent, other.referent)
-        agrees = agrees && other.value == held.value
-      }
       mut joined.held.insert(local, Held(value: held.value, own referent))
-      if !agrees {
+      if !is_equal {
         mut differing.push(local)
       }
     }
   }
   var arrivals: List[emission.Arrival] = []
   for departure in departures {
-    mut arrivals.push(
-      emission.Arrival(point: departure.arrival.point, arguments: read_values(departure.registers, differing)?),
-    )
+    let arguments = departure.registers.read_all(differing)?
+    mut arrivals.push(emission.Arrival(point: departure.arrival.point, own arguments))
   }
-  let values = mut writer.join(arrivals, list_types(homes, differing)?)
-  replace_values(mut joined, differing, values)?
+  let parameters = mut writer.join(arrivals, list_types(program, differing)?)
+  mut joined.replace(differing, parameters)
   Ok(own joined)
 }
 
 fn open_loop(
   writer: mut emission.Writer,
-  homes: List[Home],
+  program: procedure.Procedure,
   registers: mut Registers,
-  carried: own List[body.LocalId],
+  stored: Set[procedure.LocalId],
 ) -> Result[OpenLoop, TranslationError] {
-  let entry = mut writer.start_loop(read_values(registers, carried)?, list_types(homes, carried)?)
-  replace_values(mut registers, carried, entry.parameters)?
-  Ok(OpenLoop(loop: entry.loop, own carried, registers: registers.copy()))
-}
-
-fn repeat_loop(writer: mut emission.Writer, loop: OpenLoop, registers: Registers) -> Result[Unit, TranslationError] {
-  for local in loop.carried {
-    relate_registers(mut writer, loop.registers.read(local)?, registers.read(local)?)
+  var carried: List[procedure.LocalId] = []
+  for local, _ in registers.held {
+    if stored.contains(local) {
+      mut carried.push(local)
+    }
   }
-  mut writer.repeat(loop.loop, read_values(registers, loop.carried)?)
-  Ok(Unit)
+  let entry = mut writer.start_loop(registers.read_all(carried)?, list_types(program, carried)?)
+  mut registers.replace(carried, entry.parameters)
+  let referents = carried.filter_map(fn(local) { registers.held.get(local) }).map(fn(held) { held.referent.copy() })
+  Ok(OpenLoop(loop: entry.loop, own carried, own referents))
 }

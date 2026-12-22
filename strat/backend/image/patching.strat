@@ -1,0 +1,381 @@
+use backend.linker
+use backend.object
+use backend.store
+use standard.binary
+use standard.cryptography
+
+public let header_length: UInt64 = 0x1000
+
+public type ImageHeader(stamp: store.Digest, record: Option[ByteRange])
+
+fn read_magic(bytes: List[UInt8]) -> Option[UInt32] {
+  var decoder = binary.Decoder.new(bytes)
+  mut decoder.uint32(little).ok()
+}
+
+fn read_note(bytes: List[UInt8], offset: UInt64, kind: UInt32, skipped: UInt64) -> Option[ByteRange] {
+  if offset > bytes.length() {
+    return None
+  }
+  var decoder = binary.Decoder.new(bytes[offset..])
+  if mut decoder.uint32(little).ok()? != kind {
+    return None
+  }
+  mut decoder.skip(skipped).ok()?
+  let position = mut decoder.uint64(little).ok()?
+  let length = mut decoder.uint64(little).ok()?
+  Some(ByteRange(offset: position, length))
+}
+
+public fn read_header(bytes: List[UInt8]) -> Option[ImageHeader] {
+  match read_magic(bytes)? {
+    0xFEED_FACF => {
+      if read_word(bytes, 32)? != 0x18_0000_001B {
+        return None
+      }
+      Some(
+        ImageHeader(
+          stamp: read_stamp(bytes, mach_o_stamp_offset)?,
+          record: read_note(bytes, offset: 56, kind: 0x31, skipped: 20),
+        ),
+      )
+    }
+    0x464C_457F => {
+      if read_word(bytes, elf_note_offset)? != 0x10_0000_0004 {
+        return None
+      }
+      Some(
+        ImageHeader(
+          stamp: read_stamp(bytes, elf_stamp_offset)?,
+          record: read_note(bytes, offset: elf_stamp_offset + 16, kind: 6, skipped: 16),
+        ),
+      )
+    }
+    _ => None
+  }
+}
+
+public opaque type PatchableImage(stamp: store.Digest, map: ImageMap)
+
+public fn ImageHeader.open(self, record: List[UInt8]) -> Option[PatchableImage] {
+  let map = decode_map(record)?
+  Some(PatchableImage(stamp: self.stamp, own map))
+}
+
+type ContentPage(space: linker.Space, range: ByteRange)
+
+type PatchMethod =
+  | WritePages(pages: List[ContentPage])
+  | WriteBytes(machine: ElfMachine)
+  | Replace
+
+public opaque type PatchPlan(
+  stamp: store.Digest,
+  previous: ImageMap,
+  revised: ImageMap,
+  update: linker.Update,
+  method: PatchMethod,
+)
+
+public type ImageRevision =
+  | Patched(stamp: store.Digest, writes: List[Write])
+  | Replaced(stamp: store.Digest, bytes: List[UInt8])
+
+fn PatchableImage.fits_room(self, revised: ImageMap) -> Result[Bool, RenderError] {
+  let Reserved(length) = revised.room else {
+    return Ok(false)
+  }
+  let record = revised.encode().length()
+  let tables = match revised.format {
+    Elf(machine) =>
+      encode_dynamic_tables(describe_machine(machine), check_elf(revised)?, revised.imports)?.bytes.length()
+    MachO => bound_fixups(revised.segments, collect_imports(revised.imports)?).ok_or(RenderError.TooLarge)?
+  }
+  Ok(tables.checked_add(8 + record).ok_or(RenderError.TooLarge)? <= length)
+}
+
+fn is_mapped(segments: List[MappedSegment], address: UInt64, length: UInt64) -> Bool {
+  length == 0 || (find_mapped(segments, address) is Some(index) && length <= segments[index].end() - address)
+}
+
+fn insert_pages(pages: mut Set[UInt64], address: UInt64, length: UInt64) -> Result[Unit, RenderError] {
+  if length == 0 {
+    return Ok(Unit)
+  }
+  let last = address.checked_add(length - 1).ok_or(RenderError.TooLarge)? / mach_o_page
+  for page in address / mach_o_page..last + 1 {
+    mut pages.insert(page)
+  }
+  Ok(Unit)
+}
+
+fn list_pages(map: ImageMap, update: linker.Update) -> Result[List[ContentPage], RenderError] {
+  var numbers: Set[UInt64] = []
+  for patch in update.patches {
+    insert_pages(mut numbers, patch.address, patch.bytes.length())?
+  }
+  for slot in update.imports {
+    insert_pages(mut numbers, slot.address, empty_slot.length())?
+  }
+  var pages: List[ContentPage] = List.with_capacity(numbers.length())
+  for number in numbers.map(fn(number) { number }).sorted() {
+    let start = number.checked_multiply(mach_o_page).ok_or(RenderError.TooLarge)?
+    let index = find_mapped(map.segments, start).ok_or(RenderError.OutsideSpaces(start))?
+    let segment = map.segments[index]
+    let rest = segment.end() - start
+    let length = if rest < mach_o_page { rest } else { mach_o_page }
+    let offset = segment.offset.checked_add(start - segment.space.start).ok_or(RenderError.TooLarge)?
+    mut pages.push(
+      ContentPage(space: linker.Space(section: segment.space.section, start, length), range: ByteRange(offset, length)),
+    )
+  }
+  Ok(own pages)
+}
+
+public fn PatchableImage.plan(self, entry: UInt64, update: linker.Update) -> Result[Option[PatchPlan], RenderError] {
+  if entry == self.map.entry && update.patches.is_empty() && update.imports.is_empty() {
+    return Ok(None)
+  }
+  var imports = self.map.imports.copy()
+  mut imports.append_items(update.imports)
+  let revised = self.map.copy() with (entry, own imports)
+  let segments = revised.segments
+  let fits = update.patches.all(fn(patch) { is_mapped(segments, patch.address, patch.bytes.length()) })
+    && update.imports.all(fn(slot) { is_mapped(segments, slot.address, empty_slot.length()) })
+    && self.fits_room(revised)?
+  let method = if !fits {
+    PatchMethod.Replace
+  } else {
+    match self.map.format {
+      MachO => PatchMethod.WritePages(list_pages(revised, update)?)
+      Elf(machine) => PatchMethod.WriteBytes(machine)
+    }
+  }
+  Ok(Some(PatchPlan(stamp: self.stamp, previous: self.map.copy(), own revised, update: update.copy(), own method)))
+}
+
+fn PatchPlan.list_room_ranges(self) -> Result[List[ByteRange], RenderError] {
+  if self.previous.format is MachO && self.previous.room is Reserved(length) {
+    Ok([ByteRange(offset: self.previous.room_offset()?, length)])
+  } else {
+    Ok([])
+  }
+}
+
+public fn PatchPlan.list_ranges(self) -> Result[List[ByteRange], RenderError] {
+  var ranges = self.list_room_ranges()?
+  match self.method {
+    WriteBytes(_) => {}
+    WritePages(pages) => for page in pages {
+      mut ranges.push(page.range)
+    }
+    Replace => for segment in self.previous.segments {
+      mut ranges.push(ByteRange(offset: segment.offset, length: segment.length))
+    }
+  }
+  Ok(own ranges)
+}
+
+fn derive_stamp(previous: store.Digest, writes: List[Write]) -> store.Digest {
+  var encoder = binary.Encoder.new()
+  mut encoder.bytes(encode_stamp(previous))
+  for write in writes {
+    append_words(mut encoder, [write.offset, write.bytes.length()])
+    mut encoder.bytes(write.bytes)
+  }
+  store.Digest.of(encoder.written())
+}
+
+fn locate_write(map: ImageMap, address: UInt64, bytes: List[UInt8]) -> Result[Write, RenderError] {
+  let index = find_mapped(map.segments, address).ok_or(RenderError.OutsideSpaces(address))?
+  let segment = map.segments[index]
+  let offset = segment.offset.checked_add(address - segment.space.start).ok_or(RenderError.TooLarge)?
+  Ok(Write(offset, bytes: bytes.copy()))
+}
+
+fn PatchPlan.patch_bytes(self, machine: ElfMachine) -> Result[ImageRevision, RenderError] {
+  let frame = frame_elf(self.revised, machine, symbols: [])?
+  let room_offset = self.revised.room_offset()?
+  let sections_offset = room_offset.checked_add(frame.room.length()).ok_or(RenderError.TooLarge)?
+  var writes = [
+    Write(offset: room_offset, bytes: frame.room.copy()),
+    Write(offset: sections_offset, bytes: frame.sections.copy()),
+  ]
+  for patch in self.update.patches {
+    if !patch.bytes.is_empty() {
+      mut writes.push(locate_write(self.revised, patch.address, patch.bytes)?)
+    }
+  }
+  for slot in self.update.imports {
+    mut writes.push(locate_write(self.revised, slot.address, empty_slot)?)
+  }
+  mut writes.push(Write(offset: 0, bytes: frame.header.copy()))
+  let stamp = derive_stamp(self.stamp, writes)
+  mut writes.push(Write(offset: elf_stamp_offset, bytes: encode_stamp(stamp)))
+  Ok(ImageRevision.Patched(stamp, own writes))
+}
+
+fn split_patches(update: linker.Update) -> Result[linker.Update, RenderError] {
+  var patches: List[linker.Patch] = List.with_capacity(update.patches.length())
+  for patch in update.patches {
+    var position: UInt64 = 0
+    while position < patch.bytes.length()
+      invariant position <= patch.bytes.length()
+      decreases patch.bytes.length() - position
+    {
+      let address = patch.address.checked_add(position).ok_or(RenderError.TooLarge)?
+      let rest = patch.bytes.length() - position
+      let page_rest = mach_o_page - address % mach_o_page
+      let end = position + (if rest < page_rest { rest } else { page_rest })
+      mut patches.push(linker.Patch(address, bytes: patch.bytes[position..end].copy()))
+      position = end
+    }
+  }
+  Ok(update.copy() with (own patches))
+}
+
+fn hash_range(offset: UInt64, bytes: List[UInt8], hashes_offset: UInt64) -> Result[Write, RenderError] {
+  let position = (offset / hash_page).checked_multiply(32).ok_or(RenderError.TooLarge)?
+  Ok(Write(offset: hashes_offset.checked_add(position).ok_or(RenderError.TooLarge)?, bytes: hash_pages(bytes)))
+}
+
+fn PatchPlan.patch_pages(
+  self,
+  pages: List[ContentPage],
+  contents: List[List[UInt8]],
+) -> Result[ImageRevision, RenderError] {
+  let Some(fixups) = contents.first() else {
+    return Err(RenderError.DamagedImage)
+  }
+  let mapped = self.revised.segments
+  var page_starts = read_page_starts(fixups, segment_count: mapped.length()).ok_or(RenderError.DamagedImage)?
+  var segments: List[Segment] = List.with_capacity(pages.length())
+  var slots: Map[UInt64, Fixup] = [:]
+  for page, bytes in pages.zip(contents[1..]) {
+    if bytes.length() != page.space.length {
+      return Err(RenderError.DamagedImage)
+    }
+    let segment = Segment(space: page.space.copy(), bytes: bytes.copy())
+    let start = find_page_start(mapped, page_starts, page.space.start)
+    read_chain(segment, page_offset: 0, start, mut slots).ok_or(RenderError.DamagedImage)?
+    mut segments.push(own segment)
+  }
+  let update = split_patches(self.update)?
+  place_update(mut segments, update)?
+  let revised = revise_slots(
+    self.revised.format,
+    segments,
+    first_ordinal: self.previous.imports.length(),
+    update,
+    own slots,
+  )?
+  let chained = chain_segments(mut segments, revised)?
+  for segment, starts in segments.zip(chained) {
+    replace_page_start(mapped, mut page_starts, segment.space.start, starts)
+  }
+  let imports = collect_imports(self.revised.imports)?
+  let linking = encode_link_edit(self.revised, page_starts, imports, symbols: [])?
+  var header = encode_mach_o_header(self.revised, imports, linking)?
+  var writes: List[Write] = List.with_capacity(pages.length())
+  for page, segment in pages.zip(segments) {
+    mut writes.push(Write(offset: page.range.offset, bytes: segment.bytes.copy()))
+  }
+  mut writes.push(Write(offset: linking.offset, bytes: linking.bytes.copy()))
+  mut writes.push(Write(offset: 0, bytes: header.copy()))
+  let stamp = derive_stamp(self.stamp, writes)
+  write_at(mut header, mach_o_stamp_offset, encode_stamp(stamp))
+  let _ = mut writes.try_pop()
+  mut writes.push(Write(offset: 0, bytes: own header))
+  let signature = UInt64.from_integer(linking.signed_length()?)
+  let hashes_offset = signature.checked_add(hashes_start).ok_or(RenderError.TooLarge)?
+  var hashes: List[Write] = List.with_capacity(writes.length())
+  for write in writes {
+    mut hashes.push(hash_range(write.offset, write.bytes, hashes_offset)?)
+  }
+  mut writes.append(own hashes)
+  Ok(ImageRevision.Patched(stamp, own writes))
+}
+
+fn find_page_start(segments: List[MappedSegment], page_starts: List[List[UInt16]], address: UInt64) -> UInt16 {
+  let Some(index) = find_mapped(segments, address) else {
+    return 0xFFFF
+  }
+  let Some(starts) = page_starts.get(index) else {
+    return 0xFFFF
+  }
+  starts.get((address - segments[index].space.start) / mach_o_page).copy().unwrap_or(0xFFFF)
+}
+
+fn replace_page_start(
+  segments: List[MappedSegment],
+  page_starts: mut List[List[UInt16]],
+  address: UInt64,
+  chained: List[UInt16],
+) {
+  let Some(index) = find_mapped(segments, address) else {
+    return
+  }
+  if index >= page_starts.length() {
+    return
+  }
+  let page = (address - segments[index].space.start) / mach_o_page
+  match chained.first() {
+    Some(start) => {
+      while page_starts[index].length() <= page
+        decreases page + 1 - page_starts[index].length()
+      {
+        mut page_starts[index].push(0xFFFF)
+      }
+      page_starts[index][page] = start
+    }
+    None => if page < page_starts[index].length() {
+      page_starts[index][page] = 0xFFFF
+    }
+  }
+}
+
+fn PatchPlan.replace_image(self, contents: List[List[UInt8]]) -> Result[ImageRevision, RenderError] {
+  let mapped = self.previous.segments
+  let is_mach_o = self.previous.format is MachO
+  let first_segment: UInt64 = if is_mach_o { 1 } else { 0 }
+  if contents.length() != mapped.length().checked_add(first_segment).ok_or(RenderError.TooLarge)? {
+    return Err(RenderError.DamagedImage)
+  }
+  var segments: List[Segment] = List.with_capacity(mapped.length())
+  for segment, bytes in mapped.zip(contents[first_segment..]) {
+    if bytes.length() != segment.length {
+      return Err(RenderError.DamagedImage)
+    }
+    mut segments.push(Segment(space: segment.space.copy(), bytes: bytes.copy()))
+  }
+  var slots: Map[UInt64, Fixup] = [:]
+  if is_mach_o {
+    let page_starts = read_page_starts(contents[0], segment_count: mapped.length()).ok_or(RenderError.DamagedImage)?
+    for segment, starts in segments.zip(page_starts) {
+      var page_offset: UInt64 = 0
+      for start in starts {
+        read_chain(segment, page_offset, start, mut slots).ok_or(RenderError.DamagedImage)?
+        page_offset = page_offset.checked_add(mach_o_page).ok_or(RenderError.DamagedImage)?
+      }
+    }
+  }
+  place_update(mut segments, self.update)?
+  let revised = revise_slots(
+    self.revised.format,
+    segments,
+    first_ordinal: self.previous.imports.length(),
+    self.update,
+    own slots,
+  )?
+  let bytes = render_reserved(self.revised.format, self.revised.entry, own segments, revised, self.revised.imports)?
+  let stamp = read_header(bytes).ok_or(RenderError.DamagedImage)?.stamp
+  Ok(ImageRevision.Replaced(stamp, own bytes))
+}
+
+public fn PatchPlan.revise(self, contents: List[List[UInt8]]) -> Result[ImageRevision, RenderError] {
+  match self.method {
+    WritePages(pages) => self.patch_pages(pages, contents)
+    WriteBytes(machine) => self.patch_bytes(machine)
+    Replace => self.replace_image(contents)
+  }
+}
