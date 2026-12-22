@@ -1,9 +1,11 @@
 use backend.build
 use backend.image
 use backend.linker
+use backend.object
 use backend.routines
 use backend.store
 use backend.stored_program
+use backend.symbol
 use core.identity
 use database
 use packages.project
@@ -56,7 +58,6 @@ let rebuilds: List[Rebuild] = [
 ]
 
 let measured_compiler: store.Digest = store.Digest(high: 7, low: 7)
-let measured_image: files.Path = files.Path.new("measured")
 let measured_stamp: store.Digest = store.Digest(high: 8, low: 8)
 
 type Stopwatch(started: Duration, times: List[StageTime])
@@ -136,6 +137,15 @@ fn list_relocated(before: CheckedProgram, after: CheckedProgram) -> Set[identity
   relocated
 }
 
+fn arrange_program(
+  target: Target,
+  fragments: own List[object.Fragment],
+  entry: symbol.Symbol,
+) -> Result[linker.StoredUpdate, linker.LinkError] {
+  let (placements, linked) = linker.arrange(image.describe_addresses(target.format()), own fragments, entry)?
+  Ok(linker.StoredUpdate(own linked, changes: placements.store()?))
+}
+
 fn measure_build(
   name: String,
   program: CheckedProgram,
@@ -144,21 +154,20 @@ fn measure_build(
   profile: build.Profile,
   changed: own Set[identity.DefinitionId],
   relocated: own Set[identity.DefinitionId],
-  stored: mut files.MemoryFiles,
+  stored: mut stored_program.ProgramRows,
   artifacts: mut MeasuredArtifacts,
 ) -> Result[BuildMeasurement, TrialError]
-  uses Clock, Panic, Random, RunForever, Tasks
+  uses Clock, Panic, RunForever, Tasks
 {
   var stopwatch = Stopwatch.start()
-  let loaded = provide FileRead, Handles from mut stored {
-    stored_program.StoredProgram.load(measured_image, measured_compiler, measured_stamp)
+  if !(mut stored.begin()) {
+    return Err(TrialError.InvalidEntry)
   }
-  var state = build.ProgramState.empty()
-  var previous: Option[linker.StoredPlacements] = None
-  if (own loaded).map_error(TrialError.Unread)? is Some(program) {
-    let (state: stored_state, placements, ..) = own program
-    state = own stored_state
-    previous = Some(own placements)
+  let loaded = mut stored.read_program(measured_compiler, measured_stamp)
+  let is_change = loaded is Some(_)
+  var state = match own loaded {
+    Some(program) => own program.state
+    None => build.ProgramState.empty()
   }
   mut stopwatch.record("load the program")
   let outcome = provide store.ArtifactStore from mut artifacts {
@@ -180,37 +189,27 @@ fn measure_build(
   mut stopwatch.record("compile the change")
   let change = own compiled.change
   let entry = routines.program_function_symbol(routines.ProgramFunction.RunProgram)
-  let relinked = match previous {
-    Some(placements) => stored_program.link_change(placements, copy change, entry, measured_compiler)
-    None => {
-      let arranged = stored_program.link_program(
-        image.describe_addresses(target.format()),
-        copy change.placed,
-        entry,
-        measured_compiler,
-      )
-      (own arranged).map(fn(linked) { Some(copy linked) })
-    }
+  let relinked = if is_change {
+    mut stored.link_change(copy change, entry)
+  } else {
+    arrange_program(target, copy change.placed, entry)
   }
-  let linked_change = (own relinked).map_error(fn(error) { TrialError.Unlinked(copy error) })?.ok_or(
-    TrialError.InvalidEntry,
-  )?
+  let (linked, changes: linked_changes) = (own relinked).map_error(fn(error) { TrialError.Unlinked(copy error) })?
   mut stopwatch.record("link")
-  let baseline: List[UInt8] = []
-  let contents = stored_program.ProgramContents(state, placements: linked_change.placements, baseline)
-  let replaced = provide FileRead, FileWrite, Handles from mut stored {
-    stored_program.replace_program(measured_image, contents, measured_compiler, measured_stamp, replace_image: fn() {
-      Ok(Unit)
-    })
+  var changes = own linked_changes
+  stored_program.include_parts(mut changes, state, baseline: [])
+  let is_written = mut stored.write(own changes)
+  let finished = mut stored.finish(measured_compiler, measured_stamp, publish: fn() { Ok(Unit) })
+  if !is_written || !finished.map_error(TrialError.Unwritten)? {
+    return Err(TrialError.InvalidEntry)
   }
-  (own replaced).map_error(TrialError.Unwritten)?
   mut stopwatch.record("store the program")
   var fragment_bytes: UInt64 = 0
   for fragment in change.placed {
     fragment_bytes = fragment_bytes.wrapping_add(fragment.bytes.length())
   }
   var patch_bytes: UInt64 = 0
-  let patches = copy linked_change.linked.update.patches
+  let patches = own linked.update.patches
   for patch in patches {
     patch_bytes = patch_bytes.wrapping_add(patch.bytes.length())
   }
@@ -243,26 +242,22 @@ fn check_rebuild(
   check_packages(mut store, name, packages, target.system(), list_roots: fn(entries) { copy entries.mains })
 }
 
-fn measure_rebuild(
-  store: mut database.Store,
-  standard: project.Package,
-  rebuild: Rebuild,
+fn measure_builds(
+  directory: files.Path,
+  label: String,
+  before: CheckedProgram,
+  after: CheckedProgram,
+  roots: ProgramRoots,
   target: Target,
   profile: build.Profile,
 ) -> Result[List[BuildMeasurement], TrialError]
-  uses Clock, FileRead, Panic, Random, RunForever, Tasks
+  uses Clock, FileRead, FileWrite, Panic, RunForever, Tasks
 {
-  let directory = files.Path.new(standard.directory).join("..").join(rebuild.directory)
-  let written = load_packages(SurveyedProgram(name: copy rebuild.directory, location: own directory))?
-  let before = check_rebuild(mut store, standard, rebuild.directory, written, target)?
-  let after = check_rebuild(mut store, standard, rebuild.directory, rebuild.edit(written), target)?
-  let main = before.entries.mains.first().ok_or(TrialError.InvalidEntry)?
-  let roots = ProgramRoots.EntersMain(main)
+  let opened = stored_program.ProgramRows.open(directory.join("measured"))
+  var stored = (own opened).ok_or(TrialError.InvalidEntry)?
+  var artifacts = MeasuredArtifacts.create()
   let changed = list_changed(before, after)
   let relocated = list_relocated(before, after)
-  var stored = files.MemoryFiles.new()
-  var artifacts = MeasuredArtifacts.create()
-  let label = "${rebuild.directory}, ${describe_profile(profile)}"
   let first = measure_build("${label}, first build", before, roots, target, profile, [], [], mut stored, mut artifacts)?
   let unchanged = measure_build("${label}, no edit", before, roots, target, profile, [], [], mut stored, mut artifacts)?
   let edited = measure_build(
@@ -277,4 +272,28 @@ fn measure_rebuild(
     mut artifacts,
   )?
   Ok([own first, own unchanged, own edited])
+}
+
+fn measure_rebuild(
+  store: mut database.Store,
+  standard: project.Package,
+  rebuild: Rebuild,
+  target: Target,
+  profile: build.Profile,
+) -> Result[List[BuildMeasurement], TrialError]
+  uses Clock, Environment, FileRead, FileWrite, Panic, Random, RunForever, Tasks
+{
+  let source = files.Path.new(standard.directory).join("..").join(rebuild.directory)
+  let written = load_packages(SurveyedProgram(name: copy rebuild.directory, location: own source))?
+  let before = check_rebuild(mut store, standard, rebuild.directory, written, target)?
+  let after = check_rebuild(mut store, standard, rebuild.directory, rebuild.edit(written), target)?
+  let main = before.entries.mains.first().ok_or(TrialError.InvalidEntry)?
+  let label = "${rebuild.directory}, ${describe_profile(profile)}"
+  let outcome = files.with_temporary_directory(work: fn(directory) {
+    measure_builds(directory, label, before, after, ProgramRoots.EntersMain(main), target, profile)
+  })
+  match own outcome {
+    Ok(measured) => own measured
+    Err(error) => Err(TrialError.Unwritten(error))
+  }
 }

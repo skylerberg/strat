@@ -916,42 +916,42 @@ A build that misses a stored body of an unchanged function reports `EvictedCode`
 leaves the state as it was. The caller then builds with `Changes.Unknown`, which
 examines every unit and lowers what the store lacks.
 
-`stored_program` keeps what the next build needs in one file for each program:
-the linked program with its units and references, the placements with the
-addresses, and the baseline. The baseline names the revision of the code database
-that the program was built from. The backend stores its bytes and does not read
-them. The next build passes the baseline to the front end, which answers with the
-changed and the relocated definitions.
+`stored_program` keeps what the next build needs in one SQLite file beside the
+program: a row for each placed fragment, a row for each referrer of a fragment, the
+rows of the function table, the layout of the regions, the parts of `build`, and the
+baseline. The baseline names the revision of the code database that the program was
+built from. The backend stores its bytes and does not read them. The next build
+passes the baseline to the front end, which answers with the changed and the
+relocated definitions.
 
-The linked program and the placements are two sections, and each package defines
-its own format with `records`. `records` keeps sorted keys and records in the
-bytes of a section and decodes a record when it is looked up. A small edit extends
-a section by a checked segment, and a section that has grown by an eighth is
-encoded again.
+`rows` holds the types of a row, of an edge, and of the changes to a table. A package
+that owns rows defines their keys and values and does not query. The linker names the
+fragments that a change needs, takes their rows, names the fragments that move, takes
+the rows of their referrers, and links. A referrer of a fragment that moved relinks
+only its sites of that fragment, so an edit reads the rows of what it changes and of
+the referrers of what it moves.
 
-The image carries a stamp, and the file has the stamp in its name and in the digest
-of its format. The image alone therefore selects the program that describes it. A
-build goes through these steps:
+The image carries a stamp, and the file names the stamp and the compiler that its rows
+belong to. A build goes through these steps:
 
-1. It reads the stamp of the image and loads the program stored for it.
-2. It compiles the change and links it, which yields an update of the image and the
-   new placements.
-3. It writes the new image to a temporary file. The old image does not change.
-4. `replace_program` writes the program for the new stamp, renames the new image
-   over the old one, and removes the programs of other stamps.
+1. It opens a transaction that holds the write lock of the file until the end.
+2. It reads the stamp of the image. The rows count only if they name this stamp.
+3. It compiles the change, links it, and writes the changed rows.
+4. It writes the new image to a temporary file. The old image does not change.
+5. It writes the new stamp, renames the new image over the old one, and commits.
 
-The rename of the image is the only commit point. Before it, the old image names
-the old program, which still exists. After it, the new image names the new
-program. A build that changes no byte of the image keeps the stamp and replaces
-the program by a rename.
+A build that stops before the rename leaves the old image and, since the transaction
+rolls back, the old rows. A build that stops between the rename and the commit leaves
+the new image with the old rows. Their stamps differ, so the next build is a full one.
+The same holds after a loss of power, because SQLite does not sync each commit.
 
-The program is written without a sync. A loss of power can lose its bytes, and the
-checksums of the header and the sections then reject the file, so the next build is
-a full one.
+A second build of the same program waits for the lock and then reads the rows that
+the first build stored. If SQLite cannot open or write the file, the build publishes
+its image without rows, and the next build is a full one.
 
-If the image has no stamp, or no intact program of the same compiler is stored for
-it, the build starts from an empty program. It reuses the artifacts of `store` and
-links the whole image.
+If the image has no stamp, or the rows do not belong to it, the build starts from an
+empty program. It reuses the artifacts of `store`, links the whole image, and replaces
+every row.
 
 `publish_build` does these steps. It takes the compilation as a function, which it
 calls again with an empty program when the linked program, the placements, or the
@@ -1034,8 +1034,8 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
   of each region and no address. The first region is code by its type, and begins
   with the stub of the entry. `image` derives the addresses, the file offsets, and the
   entry from it.
-- **Damaged placements are `None`.** The caller links the whole program again from an
-  empty `LinkedProgram`.
+- **Damaged rows are `DamagedPlacements`.** The caller links the whole program again
+  from an empty `ProgramState`.
 
 ## The image of a development build
 

@@ -1,0 +1,441 @@
+use backend.build
+use backend.linker
+use backend.rows
+use backend.store
+use backend.symbol
+use standard.binary
+use standard.files
+use standard.sqlite
+
+let program_suffix: String = ".program"
+let longest_wait_ms: UInt64 = 2_147_483_647
+let rows_per_statement: UInt64 = 8192
+let sqlite_not_a_database: Int32 = 26
+let sqlite_mismatch: Int32 = 20
+
+let part_table: rows.Table = rows.Table("program_part")
+
+fn list_row_tables() -> List[rows.Table] {
+  [copy part_table, copy linker.fragment_table, copy linker.function_row_table, copy linker.layout_table]
+}
+
+fn list_edge_tables() -> List[rows.EdgeTable] {
+  [copy linker.direct_referrers, copy linker.slot_referrers]
+}
+
+public opaque type ProgramRows(database: sqlite.Database)
+
+public type Program(state: build.ProgramState, baseline: List[UInt8])
+
+type Statement(sql: String, arguments: List[sqlite.Value])
+
+type IdentityInputs(name: String, compiler: store.Digest, stamp: store.Digest)
+
+type Identity(bytes: List[UInt8])
+
+fn identify(compiler: store.Digest, stamp: store.Digest) -> Identity {
+  let digest = store.Digest.of(binary.encode(IdentityInputs(name: "program rows", compiler, stamp)))
+  Identity(binary.encode(digest))
+}
+
+fn list_schema() -> List[String] {
+  var statements = [
+    "CREATE TABLE IF NOT EXISTS program (id INTEGER PRIMARY KEY CHECK (id = 0), identity BLOB NOT NULL);",
+  ]
+  for table in list_row_tables() {
+    mut statements.push(
+      "CREATE TABLE IF NOT EXISTS ${table.name} (key BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;",
+    )
+  }
+  for table in list_edge_tables() {
+    mut statements.push(
+      "CREATE TABLE IF NOT EXISTS ${table.name} (target BLOB, source BLOB, PRIMARY KEY (target, source)) WITHOUT ROWID;",
+    )
+  }
+  statements
+}
+
+fn ProgramRows.from_database(database: own sqlite.Database) -> Result[ProgramRows, sqlite.Error]
+  uses RunForever
+{
+  var opened = own database
+  mut opened.write_transaction[Unit](fn(transaction) {
+    for statement in list_schema() {
+      mut transaction.execute_script(statement)?
+    }
+    Ok(Unit)
+  })?
+  Ok(ProgramRows(own opened))
+}
+
+public fn ProgramRows.open_memory() -> Option[ProgramRows]
+  uses RunForever
+{
+  let opened = sqlite.Database.open_memory()
+  match own opened {
+    Ok(database) => ProgramRows.from_database(own database).ok()
+    Err(_) => None
+  }
+}
+
+fn open_file(path: files.Path, busy_timeout_ms: UInt64) -> Result[ProgramRows, sqlite.Error]
+  uses FileRead, FileWrite, RunForever
+{
+  ProgramRows.from_database(sqlite.Database.open(path, busy_timeout_ms)?)
+}
+
+fn is_unusable(error: sqlite.Error) -> Bool {
+  error.kind == sqlite.ErrorKind.Corrupt || (error.code & 255) == sqlite_not_a_database
+}
+
+public fn ProgramRows.open(executable: files.Path) -> Option[ProgramRows]
+  uses FileRead, FileWrite, RunForever
+{
+  let name = "${executable.file_name()?}${program_suffix}"
+  let outcome = open_file(executable.with_file_name(name), longest_wait_ms)
+  match own outcome {
+    Ok(opened) => Some(own opened)
+    Err(error) => {
+      if !is_unusable(error) {
+        return None
+      }
+      for suffix in ["-wal", "-shm", ""] {
+        let _ = FileWrite.remove(executable.with_file_name("${name}${suffix}"))
+      }
+      open_file(executable.with_file_name(name), longest_wait_ms).ok()
+    }
+  }
+}
+
+public fn ProgramRows.begin(mut self) -> Bool
+  uses RunForever
+{
+  mut self.database.execute_script("BEGIN IMMEDIATE") is Ok(_)
+}
+
+public fn ProgramRows.abandon(mut self)
+  uses RunForever
+{
+  let _ = mut self.database.execute_script("ROLLBACK")
+}
+
+public fn ProgramRows.close(own self)
+  uses RunForever
+{
+  let _ = own self.database.close()
+}
+
+fn ProgramRows.holds(mut self, identity: Identity) -> Bool
+  uses RunForever
+{
+  let stored = mut self.database.query_one[Option[List[UInt8]]]("SELECT identity FROM program", [], fn(row) {
+    if row.column_count() == 1 { Some(row.blob(0)) } else { None }
+  })
+  stored is Ok(Some(Some(bytes))) && bytes == identity.bytes
+}
+
+fn read_row(row: sqlite.Row) -> Option[rows.Row] {
+  if row.column_count() == 2 { Some(rows.Row(key: row.blob(0), value: row.blob(1))) } else { None }
+}
+
+fn read_edge(row: sqlite.Row) -> Option[rows.Edge] {
+  if row.column_count() == 2 { Some(rows.Edge(target: row.blob(0), source: row.blob(1))) } else { None }
+}
+
+fn require_columns[Item: Storable](listed: own List[Option[Item]]) -> Result[List[Item], sqlite.Error] {
+  var items: List[Item] = []
+  for entry in own listed {
+    match own entry {
+      Some(item) => mut items.push(own item)
+      None => return Err(
+        sqlite.Error(
+          kind: sqlite.ErrorKind.Mismatch,
+          code: sqlite_mismatch,
+          message: "a query of two columns returned another count",
+        ),
+      )
+    }
+  }
+  Ok(own items)
+}
+
+fn list_keys(keys: List[List[UInt8]]) -> sqlite.Value {
+  var listed = sqlite.Rows.new()
+  for key in keys {
+    mut listed.blob(key)
+    mut listed.end_row()
+  }
+  own listed.argument()
+}
+
+fn find_rows(
+  database: mut sqlite.Database,
+  table: rows.Table,
+  keys: List[List[UInt8]],
+) -> Result[List[rows.Row], sqlite.Error]
+  uses RunForever
+{
+  let listed = mut database.query_all[Option[rows.Row]](
+    """
+      SELECT stored.key, stored.value
+      FROM strat_rows(?1) AS requested CROSS JOIN ${table.name} AS stored ON stored.key = requested.c0
+      """,
+    [list_keys(keys)],
+    read_row,
+  )?
+  require_columns(own listed)
+}
+
+fn list_rows(database: mut sqlite.Database, table: rows.Table) -> Result[List[rows.Row], sqlite.Error]
+  uses RunForever
+{
+  let listed = mut database.query_all[Option[rows.Row]]("SELECT key, value FROM ${table.name}", [], read_row)?
+  require_columns(own listed)
+}
+
+fn list_edges(
+  database: mut sqlite.Database,
+  table: rows.EdgeTable,
+  targets: List[List[UInt8]],
+) -> Result[List[rows.Edge], sqlite.Error]
+  uses RunForever
+{
+  let listed = mut database.query_all[Option[rows.Edge]](
+    """
+      SELECT stored.target, stored.source
+      FROM strat_rows(?1) AS requested CROSS JOIN ${table.name} AS stored ON stored.target = requested.c0
+      """,
+    [list_keys(targets)],
+    read_edge,
+  )?
+  require_columns(own listed)
+}
+
+fn take_part(parts: mut Map[List[UInt8], List[UInt8]], name: String) -> List[UInt8] {
+  (mut parts.take(name.bytes())).unwrap_or([])
+}
+
+public fn ProgramRows.read_program(mut self, compiler: store.Digest, stamp: store.Digest) -> Option[Program]
+  uses RunForever
+{
+  if !(mut self.holds(identify(compiler, stamp))) {
+    return None
+  }
+  let selected = list_rows(mut self.database, part_table)
+  let Ok(stored) = own selected else {
+    return None
+  }
+  var parts: Map[List[UInt8], List[UInt8]] = [:]
+  for (key, value) in own stored {
+    mut parts.insert(own key, own value)
+  }
+  let state = build.ProgramState.open(
+    dependencies: take_part(mut parts, "dependencies"),
+    relations: take_part(mut parts, "relations"),
+    code: take_part(mut parts, "code"),
+  )?
+  Some(Program(own state, baseline: take_part(mut parts, "baseline")))
+}
+
+fn select_named(database: mut sqlite.Database, keys: List[List[UInt8]]) -> Result[linker.NamedRows, sqlite.Error]
+  uses RunForever
+{
+  Ok(
+    linker.NamedRows(
+      layout: list_rows(mut database, linker.layout_table)?,
+      fragments: find_rows(mut database, linker.fragment_table, keys)?,
+      function_rows: find_rows(mut database, linker.function_row_table, keys)?,
+    ),
+  )
+}
+
+fn select_referring(
+  database: mut sqlite.Database,
+  displaced: List[List[UInt8]],
+  moves_function_rows: Bool,
+) -> Result[linker.ReferringRows, sqlite.Error]
+  uses RunForever
+{
+  let direct = list_edges(mut database, linker.direct_referrers, displaced)?
+  let through_slots = list_edges(mut database, linker.slot_referrers, displaced)?
+  var referrers = direct.map(fn(edge) { copy edge.source })
+  mut referrers.append(through_slots.map(fn(edge) { copy edge.source }))
+  let function_rows: List[rows.Row] = if moves_function_rows {
+    list_rows(mut database, linker.function_row_table)?
+  } else {
+    []
+  }
+  Ok(
+    linker.ReferringRows(
+      own direct,
+      own through_slots,
+      fragments: find_rows(mut database, linker.fragment_table, referrers)?,
+      own function_rows,
+    ),
+  )
+}
+
+fn accept_rows[Value: Storable](outcome: own Result[Value, sqlite.Error]) -> Result[Value, linker.LinkError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(_) => Err(linker.LinkError.DamagedPlacements)
+  }
+}
+
+public fn ProgramRows.link_change(
+  mut self,
+  change: own linker.Change,
+  entry: symbol.Symbol,
+) -> Result[linker.StoredUpdate, linker.LinkError]
+  uses RunForever
+{
+  let start = linker.StoredLink.start(own change, entry)
+  let named = accept_rows(select_named(mut self.database, start.list_named()))?
+  let displacing = (own start).include_named(named)?
+  let displaced = displacing.list_displaced()
+  let referring = accept_rows(select_referring(mut self.database, displaced, displacing.moves_function_rows()))?
+  (own displacing).link(referring)
+}
+
+fn push_statement(statements: mut List[Statement], sql: own String, listed: own sqlite.Rows) {
+  if !listed.is_empty() {
+    mut statements.push(Statement(own sql, arguments: [own listed.argument()]))
+  }
+}
+
+fn describe_rows(statements: mut List[Statement], table: rows.Table, changes: List[rows.RowChange]) {
+  for chunk in changes.chunks(rows_per_statement) {
+    var written = sqlite.Rows.new()
+    var erased = sqlite.Rows.new()
+    for change in chunk {
+      match change.value {
+        Some(value) => {
+          mut written.blob(change.key)
+          mut written.blob(value)
+          mut written.end_row()
+        }
+        None => {
+          mut erased.blob(change.key)
+          mut erased.end_row()
+        }
+      }
+    }
+    push_statement(
+      mut statements,
+      """
+        INSERT INTO ${table.name} (key, value) SELECT c0, c1 FROM strat_rows(?1) WHERE true
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value
+        """,
+      own written,
+    )
+    push_statement(mut statements, "DELETE FROM ${table.name} WHERE key IN (SELECT c0 FROM strat_rows(?1))", own erased)
+  }
+}
+
+fn describe_edges(statements: mut List[Statement], table: rows.EdgeTable, changes: List[rows.EdgeChange]) {
+  for chunk in changes.chunks(rows_per_statement) {
+    var added = sqlite.Rows.new()
+    var removed = sqlite.Rows.new()
+    for change in chunk {
+      if change.is_present {
+        mut added.blob(change.edge.target)
+        mut added.blob(change.edge.source)
+        mut added.end_row()
+      } else {
+        mut removed.blob(change.edge.target)
+        mut removed.blob(change.edge.source)
+        mut removed.end_row()
+      }
+    }
+    push_statement(
+      mut statements,
+      """
+        INSERT INTO ${table.name} (target, source) SELECT c0, c1 FROM strat_rows(?1) WHERE true
+        ON CONFLICT DO NOTHING
+        """,
+      own added,
+    )
+    push_statement(
+      mut statements,
+      "DELETE FROM ${table.name} WHERE (target, source) IN (SELECT c0, c1 FROM strat_rows(?1))",
+      own removed,
+    )
+  }
+}
+
+fn describe_changes(changes: own rows.RowChanges) -> List[Statement] {
+  var remaining = own changes
+  var statements: List[Statement] = []
+  for table in list_row_tables() {
+    describe_rows(mut statements, table, mut remaining.take_rows(table))
+  }
+  for table in list_edge_tables() {
+    describe_edges(mut statements, table, mut remaining.take_edges(table))
+  }
+  statements
+}
+
+fn describe_removal() -> List[Statement] {
+  var statements: List[Statement] = []
+  for table in list_row_tables() {
+    mut statements.push(Statement(sql: "DELETE FROM ${table.name}", arguments: []))
+  }
+  for table in list_edge_tables() {
+    mut statements.push(Statement(sql: "DELETE FROM ${table.name}", arguments: []))
+  }
+  statements
+}
+
+public fn include_parts(changes: mut rows.RowChanges, state: build.ProgramState, baseline: List[UInt8]) {
+  let contents = state.contents()
+  mut changes.write(part_table, "dependencies".to_bytes(), copy contents.dependencies)
+  mut changes.write(part_table, "relations".to_bytes(), copy contents.relations)
+  mut changes.write(part_table, "code".to_bytes(), copy contents.code)
+  mut changes.write(part_table, "baseline".to_bytes(), copy baseline)
+}
+
+fn ProgramRows.run(mut self, statements: List[Statement]) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  for statement in statements {
+    let _ = mut self.database.execute(statement.sql, statement.arguments)?
+  }
+  Ok(Unit)
+}
+
+public fn ProgramRows.erase(mut self) -> Bool
+  uses RunForever
+{
+  mut self.run(describe_removal()) is Ok(_)
+}
+
+public fn ProgramRows.write(mut self, changes: own rows.RowChanges) -> Bool
+  uses RunForever
+{
+  mut self.run(describe_changes(own changes)) is Ok(_)
+}
+
+public fn ProgramRows.finish(
+  mut self,
+  compiler: store.Digest,
+  stamp: store.Digest,
+  publish: (fn() -> Result[Unit, SystemError] uses generic Granted),
+) -> Result[Bool, SystemError]
+  uses RunForever, generic Granted
+{
+  let (bytes: identity) = identify(compiler, stamp)
+  let named = Statement(
+    sql: "INSERT OR REPLACE INTO program (id, identity) VALUES (0, ?1)",
+    arguments: [sqlite.Value.Blob(own identity)],
+  )
+  let is_written = mut self.run([own named]) is Ok(_)
+  if publish() is Err(error) {
+    mut self.abandon()
+    return Err(error)
+  }
+  if is_written && mut self.database.execute_script("COMMIT") is Ok(_) {
+    return Ok(true)
+  }
+  mut self.abandon()
+  Ok(false)
+}
