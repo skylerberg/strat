@@ -206,8 +206,16 @@ of type `Contents(region)`, so memory needs no separate analysis.
   any point that its address and contents dominate, which needs no alias
   analysis. Loop-invariant loads follow from the same rule.
 - **Locks and tasks need no construct.** A lock creates the contents of the
-  shared region and an unlock consumes them. Opening a task group consumes
-  the contents that its tasks write, and the join creates them.
+  shared region and an unlock consumes them. A task is a procedure, and its
+  group is a series of calls that write `External`. The callee is reached
+  through evidence, so its signature cannot name the captured locals.
+- **A consumed function value may be kept.** Whatever keeps it can run it
+  later, so an entry alias relates what its environment reaches to `External`.
+  The locals that a task captures therefore share a region with `External` in
+  the whole enclosing function.
+- **An alias states when it holds.** An entry alias of a `Signature` holds
+  while the body runs, and a return alias holds once the function has returned.
+  A body begins with its entry aliases, and a call relates both.
 - **Calls cross partitions by signature.** A `Signature` states its effects and
   aliases over parameters and results. `emission` replaces each parameter by the
   places that the argument may point to, and expands them to the caller's regions
