@@ -4,80 +4,185 @@ use backend.store
 use backend.symbol
 use standard.binary
 
-type ThreadingJob(symbol: symbol.Symbol, content: store.Digest, body: Body.Written | Body.Routine)
+type ThreadingInputs(content: store.Digest, offers: List[SymbolDigest])
 
-fn accept_code(body: Body.Written | Body.Routine) -> Result[ssa.Function, ssa.Violation] {
-  match body {
-    Written(written) => ssa.check(emission.thread(written))
-    Routine(draft) => ssa.check(draft.copy())
+type ThreadingJob(body: Body, offered: Map[symbol.Symbol, Option[emission.Body]])
+
+type Threading(
+  relations: Map[symbol.Symbol, LinkedRelation],
+  callees: Map[symbol.Symbol, List[symbol.Symbol]],
+  functions: Map[symbol.Symbol, ssa.Function],
+)
+
+type ThreadedCode =
+  | Accepted(function: ssa.Function)
+  | Rejected(violation: ssa.Violation)
+  | WithoutCode
+
+fn thread_job(job: ThreadingJob) -> ThreadedCode {
+  let draft = match job.body {
+    Written(body) => emission.thread(inline_offered(body, job.offered))
+    Routine(draft) => draft.copy()
+    Data(_) => return ThreadedCode.WithoutCode
+  }
+  match ssa.check(own draft) {
+    Ok(function) => ThreadedCode.Accepted(own function)
+    Err(violation) => ThreadedCode.Rejected(own violation)
   }
 }
 
-fn thread_fresh_bodies(
-  settled: Map[symbol.Symbol, SettledUnit],
-  unreached: Set[symbol.Symbol],
+fn encode_threaded(code: ThreadedCode) -> List[UInt8] {
+  match code {
+    Accepted(function) => binary.encode(function.draft())
+    Rejected(_) | WithoutCode => []
+  }
+}
+
+fn decode_threaded(payload: List[UInt8]) -> Option[ThreadedCode] {
+  let draft = binary.decode[ssa.Draft](payload).ok()?
+  Some(ThreadedCode.Accepted(ssa.check(own draft).ok()?))
+}
+
+fn load_threading_jobs(
+  symbols: List[symbol.Symbol],
+  region: Map[symbol.Symbol, RegionUnit],
+  offers: Offers,
   fresh_bodies: Map[symbol.Symbol, Body],
   configurations: ConfigurationDigests,
-) -> Result[Map[symbol.Symbol, ssa.Function], Interruption]
-  uses store.ArtifactStore, Tasks
+) -> Result[List[ThreadingJob], Interruption]
+  uses store.ArtifactStore
+  ensures result is Ok(jobs) ==> jobs.length() == symbols.length()
 {
+  var contents: Map[symbol.Symbol, store.Digest] = [:]
+  var called: List[symbol.Symbol] = []
+  for symbol in symbols {
+    if region.get(symbol) is Some(unit) {
+      mut contents.insert(symbol, unit.content)
+      mut called.append_items(unit.callees)
+    }
+  }
+  let bodies = load_bodies(symbols, contents, fresh_bodies, configurations)?
+  let offered = load_relation_values(StageKind.InlineStage, called, offers.table, offers.previous, configurations)?
   var jobs: List[ThreadingJob] = []
-  for symbol, unit in settled {
-    if !unreached.contains(symbol)
-      && unit.record.content is Some(content)
-      && fresh_bodies.get(symbol) is Some(body)
-      && body is Written(_) | Routine(_)
-    {
-      mut jobs.push(ThreadingJob(symbol, content, body: body.copy()))
+  for symbol in symbols
+    invariant jobs.length() == visited.length()
+  {
+    let Some(body) = bodies.get(symbol) else {
+      return Err(Interruption.Evicted([symbol]))
     }
-  }
-  let outcomes = run_in_parallel(jobs.copy(), run: fn(job: ThreadingJob) { accept_code(job.body) })
-  var threaded: Map[symbol.Symbol, ssa.Function] = [:]
-  var entries: List[(store.Key, store.Artifact)] = []
-  for job, outcome in jobs.zip(outcomes) {
-    match outcome {
-      Ok(function) => {
-        for key in make_keys([job.symbol], StageKind.ThreadedStage, configurations) {
-          mut entries.push((key, make_artifact(inputs: job.content, function.draft())))
-        }
-        mut threaded.insert(job.symbol, function.copy())
-      }
-      Err(violation) =>
-        return Err(Interruption.Failed(BuildError.InvalidLowering(symbol: job.symbol, violation: violation.copy())))
+    let callees = match region.get(symbol) {
+      Some(unit) => unit.callees.copy()
+      None => []
     }
+    mut jobs.push(ThreadingJob(body: body.copy(), offered: select_values(offered, callees)))
   }
-  write_artifacts(entries)?
-  Ok(own threaded)
+  Ok(own jobs)
 }
 
-fn restore_function(stored: store.Artifact, content: Option[store.Digest]) -> Option[ssa.Function] {
-  if content != Some(stored.inputs) {
+fn Threading.retain(mut self, symbol: symbol.Symbol, relations: LinkedRelations) {
+  mut self.relations.insert(symbol, relations.threaded)
+  mut self.callees.insert(symbol, relations.threaded_callees.copy())
+}
+
+fn thread_region(
+  region: Map[symbol.Symbol, RegionUnit],
+  offers: Offers,
+  linked: LinkedProgram,
+  evicted: Set[symbol.Symbol],
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+) -> Result[Threading, Interruption]
+  uses store.ArtifactStore, Tasks
+{
+  var threading = Threading(relations: [:], callees: [:], functions: [:])
+  var inputs_by_symbol: Map[symbol.Symbol, store.Digest] = [:]
+  var tasks: List[StageTask] = []
+  for symbol, unit in region {
+    let inputs = digest_of(
+      ThreadingInputs(
+        content: unit.content,
+        offers: unit.callees.sorted_unique().map(fn(callee) {
+          SymbolDigest(symbol: callee, digest: offers.table.find_digest(callee, offers.previous))
+        }),
+      ),
+    )
+    if !evicted.contains(symbol)
+      && linked.find_unit(symbol)? is Some(previous)
+      && previous.relations is Some(relations)
+      && relations.threaded.inputs == inputs
+    {
+      mut threading.retain(symbol, relations)
+      continue
+    }
+    mut inputs_by_symbol.insert(symbol, inputs)
+    for key in make_keys([symbol], StageKind.ThreadedStage, configurations) {
+      mut tasks.push(StageTask(key, inputs))
+    }
+  }
+  let results = run_cached(
+    tasks,
+    load: fn(stale) { load_threading_jobs(stale, region, offers, fresh_bodies, configurations) },
+    run: thread_job,
+    encode: encode_threaded,
+    decode: decode_threaded,
+  )?
+  for result in results {
+    match result.produced.output {
+      Accepted(function) => {
+        if inputs_by_symbol.get(result.symbol) is Some(inputs) {
+          mut threading.relations.insert(result.symbol, LinkedRelation(inputs, output: result.produced.digest))
+        }
+        mut threading.callees.insert(result.symbol, list_direct_callees(function.draft()))
+        mut threading.functions.insert(result.symbol, function.copy())
+      }
+      Rejected(violation) =>
+        return Err(Interruption.Failed(BuildError.InvalidLowering(symbol: result.symbol, violation: violation.copy())))
+      WithoutCode => return Err(Interruption.Evicted([result.symbol]))
+    }
+  }
+  Ok(own threading)
+}
+
+fn Threading.describe_region(self, region: Map[symbol.Symbol, RegionUnit]) -> Map[symbol.Symbol, RegionUnit] {
+  var described: Map[symbol.Symbol, RegionUnit] = [:]
+  for symbol, unit in region {
+    if self.relations.get(symbol) is Some(relation) && self.callees.get(symbol) is Some(callees) {
+      mut described.insert(
+        symbol,
+        RegionUnit(name: unit.name.copy(), callees: callees.copy(), content: relation.output),
+      )
+    }
+  }
+  described
+}
+
+fn restore_function(stored: store.Artifact, relation: LinkedRelation) -> Option[ssa.Function] {
+  if stored.output != relation.output {
     return None
   }
   ssa.check(binary.decode[ssa.Draft](stored.payload).ok()?).ok()
 }
 
-fn load_functions(
+fn Threading.load_functions(
+  self,
   symbols: List[symbol.Symbol],
-  contents: Map[symbol.Symbol, store.Digest],
-  threaded: Map[symbol.Symbol, ssa.Function],
   configurations: ConfigurationDigests,
 ) -> Result[List[ssa.Function], Interruption]
   uses store.ArtifactStore
   ensures result is Ok(functions) ==> functions.length() == symbols.length()
 {
-  let unloaded = symbols.filter(fn(symbol) { !threaded.contains_key(symbol) })
+  let unloaded = symbols.filter(fn(symbol) { !self.functions.contains_key(symbol) })
   let artifacts = read_artifacts(make_keys(unloaded, StageKind.ThreadedStage, configurations))?
   var functions: List[ssa.Function] = []
   var missing: List[symbol.Symbol] = []
   for symbol in symbols
     invariant functions.length() + missing.length() == visited.length()
   {
-    let function = match threaded.get(symbol) {
+    let function = match self.functions.get(symbol) {
       Some(present) => Some(present.copy())
-      None => match artifacts.get(symbol) {
-        Some(artifact) => restore_function(artifact, contents.get(symbol).copy())
-        None => None
+      None => match artifacts.get(symbol), self.relations.get(symbol) {
+        Some(artifact), Some(relation) => restore_function(artifact, relation)
+        _, _ => None
       }
     }
     match own function {

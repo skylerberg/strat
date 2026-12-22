@@ -1,0 +1,167 @@
+use backend.regions
+use backend.signature
+use backend.ssa
+
+type Substitution(
+  values: ssa.Renaming,
+  slots: Map[ssa.SlotId, ssa.SlotId],
+  arguments: List[Argument],
+  results: List[Produced],
+)
+
+type Followed(place: ssa.Place, is_exact: Bool)
+
+fn follow_exactly(referent: ssa.Referent, place: signature.Place) -> Followed {
+  Followed(place: referent.follow(place), is_exact: referent is Start(named) && named.extent is Exact)
+}
+
+fn rebase_place(place: ssa.Place, root: ssa.RegionRoot) -> Followed {
+  Followed(place: ssa.Place(root, path: place.path.copy(), extent: place.extent), is_exact: true)
+}
+
+fn Substitution.name_slot(self, slot: ssa.SlotId) -> ssa.SlotId {
+  match self.slots.get(slot) {
+    Some(imported) => imported
+    None => slot
+  }
+}
+
+fn Substitution.follow(self, place: ssa.Place) -> List[Followed] {
+  match place.root {
+    External | StaticData => [rebase_place(place, place.root)]
+    SlotMemory(slot) => [rebase_place(place, ssa.RegionRoot.SlotMemory(self.name_slot(slot)))]
+    Allocated(address) =>
+      [rebase_place(place, ssa.RegionRoot.Allocated(self.values.rename(ssa.ValueId(address)).index))]
+    ParameterMemory(index) => {
+      let named = signature.Place(root: signature.Root.Parameter(index), path: place.path.copy(), extent: place.extent)
+      match self.arguments.get(index) {
+        Some(Pointing(referents, ..)) => referents.map(fn(referent) { follow_exactly(referent, named) })
+        Some(Plain(_)) | None => []
+      }
+    }
+    ResultMemory(index) => {
+      let named = signature.Place(root: signature.Root.Result(index), path: place.path.copy(), extent: place.extent)
+      match self.results.get(index) {
+        Some(produced) => produced.places.map(fn(held) { follow_exactly(ssa.Referent.Start(held.copy()), named) })
+        None => []
+      }
+    }
+  }
+}
+
+fn Substitution.follow_each(self, places: List[ssa.Place]) -> List[ssa.Place] {
+  places.flat_map(fn(place) { self.follow(place).map(fn(followed) { followed.place.copy() }) }).distinct()
+}
+
+fn Substitution.find_location(self, location: Location, is_changed: Bool) -> Option[Location] {
+  let followed = location.places.flat_map(fn(place) { self.follow(place) })
+  let places = followed
+    .map(fn(alternative) { alternative.place.copy() })
+    .filter(fn(place) { !(is_changed && place.root is StaticData) })
+    .distinct()
+  if places.is_empty() {
+    return None
+  }
+  let is_certain = location.is_certain
+    && followed.length() == 1
+    && followed.all(fn(alternative) { alternative.is_exact })
+  Some(Location(own places, is_certain))
+}
+
+fn Substitution.access(self, memory: Access, is_changed: Bool) -> Access {
+  let address = self.values.rename(memory.address)
+  let location = match self.find_location(memory.location, is_changed) {
+    Some(found) => own found
+    None => at_place(ssa.Place(root: ssa.RegionRoot.Allocated(address.index), path: [], extent: signature.Extent.Exact))
+  }
+  Access(address, own location)
+}
+
+fn Substitution.name_referent(self, referent: ssa.Referent) -> List[ssa.Referent] {
+  self.follow(referent.place()).map(fn(followed) {
+    if referent is Start(_) && followed.is_exact {
+      ssa.Referent.Start(followed.place.copy())
+    } else {
+      ssa.Referent.Inside(followed.place.copy())
+    }
+  })
+}
+
+fn Substitution.pass_argument(self, argument: Argument) -> Argument {
+  match argument {
+    Plain(value) => Argument.Plain(self.values.rename(value))
+    Pointing(value, referents) => Argument.Pointing(
+      value: self.values.rename(value),
+      referents: referents.flat_map(fn(referent) { self.name_referent(referent) }),
+    )
+  }
+}
+
+fn Substitution.name_operation(self, operation: AtomicOperation) -> AtomicOperation {
+  match operation {
+    Load => AtomicOperation.Load
+    Update(operator, value) => AtomicOperation.Update(operator, value: self.values.rename(value))
+    CompareExchange(expected, desired) =>
+      AtomicOperation.CompareExchange(expected: self.values.rename(expected), desired: self.values.rename(desired))
+  }
+}
+
+fn Substitution.name_step(self, step: Step) -> Option[Step] {
+  let rename = fn(value: ssa.ValueId) { self.values.rename(value) }
+  match step {
+    Refine(output, value, claim) =>
+      Some(Step.Refine(output: rename(output), value: rename(value), claim: ssa.rename_claim(claim, rename)))
+    Load(output, source) => Some(Step.Load(output: rename(output), source: self.access(source, is_changed: false)))
+    Store(target, value) => Some(Step.Store(target: self.access(target, is_changed: true), value: rename(value)))
+    Copy(target, source, bytes) => Some(
+      Step.Copy(
+        target: self.access(target, is_changed: true),
+        source: self.access(source, is_changed: false),
+        bytes: rename(bytes),
+      ),
+    )
+    Allocate(memory, bytes, alignment) =>
+      Some(Step.Allocate(memory: self.access(memory, is_changed: true), bytes: rename(bytes), alignment))
+    Free(memory) => Some(Step.Free(self.access(memory, is_changed: true)))
+    Adopt(memory, owner) =>
+      match self.find_location(memory, is_changed: true), self.find_location(owner, is_changed: true) {
+        Some(moved), Some(adopting) => Some(Step.Adopt(memory: moved.copy(), owner: adopting.copy()))
+        _, _ => None
+      }
+    Discard(memory) => match self.find_location(memory, is_changed: true) {
+      Some(discarded) => Some(Step.Discard(discarded.copy()))
+      None => None
+    }
+    AccessAtomically(output, target, operation) => Some(
+      Step.AccessAtomically(
+        output: rename(output),
+        target: self.access(target, is_changed: true),
+        operation: self.name_operation(operation),
+      ),
+    )
+    Call(callee, arguments, results) => Some(
+      Step.Call(
+        callee: ssa.rename_callee(callee, rename),
+        arguments: arguments.map(fn(argument) { self.pass_argument(argument) }),
+        results: results.map(fn(result) {
+          Produced(value: rename(result.value), places: self.follow_each(result.places))
+        }),
+      ),
+    )
+  }
+}
+
+fn Substitution.relate(self, relation: regions.Ambiguity) -> List[regions.Ambiguity] {
+  var related: List[regions.Ambiguity] = []
+  relate_each(mut related, self.follow_each([relation.first.copy()]), self.follow_each([relation.second.copy()]))
+  related
+}
+
+fn Substitution.name_value(self, value: Value) -> Value {
+  match value {
+    Computed(SlotAddress(slot)) => Value.Computed(ssa.Operation.SlotAddress(self.name_slot(slot)))
+    Computed(operation) =>
+      Value.Computed(ssa.rename_operation(operation, rename: fn(operand) { self.values.rename(operand) }))
+    Parameter(_) | Output(_) => value.copy()
+  }
+}

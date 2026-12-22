@@ -1,0 +1,277 @@
+use backend.regions
+use backend.signature
+use backend.ssa
+
+type CallSite(block: UInt64, position: UInt64)
+
+type Label =
+  | Written(block: UInt64)
+  | Inlined(site: CallSite, block: UInt64)
+  | Resumed(site: CallSite)
+
+fn label_blocks(blocks: List[Block], chosen: Map[CallSite, Body]) -> Map[Label, ssa.BlockId] {
+  var labels: List[Label] = []
+  for index, block in blocks.enumerate() {
+    mut labels.push(Label.Written(index))
+    for position in 0..block.steps.length() {
+      let site = CallSite(block: index, position)
+      if chosen.get(site) is Some(callee) {
+        for inner in 1..callee.blocks.length() {
+          mut labels.push(Label.Inlined(site, block: inner))
+        }
+        mut labels.push(Label.Resumed(site))
+      }
+    }
+  }
+  var identifiers: Map[Label, ssa.BlockId] = [:]
+  for index, label in labels.enumerate() {
+    mut identifiers.insert(label, ssa.BlockId(index))
+  }
+  identifiers
+}
+
+fn Ending.redirect(self, target_of: fn(ssa.BlockId) -> ssa.BlockId, rename: fn(ssa.ValueId) -> ssa.ValueId) -> Ending {
+  match self {
+    Jump(target, arguments) =>
+      Ending.Jump(target: target_of(target), arguments: arguments.map(fn(argument) { rename(argument) }))
+    Branch(condition, yes, no) => Ending.Branch(condition: rename(condition), yes: target_of(yes), no: target_of(no))
+    Switch(value, cases, otherwise) => Ending.Switch(
+      value: rename(value),
+      cases: cases.map(fn(case) { SwitchTarget(value: case.value, target: target_of(case.target)) }),
+      otherwise: target_of(otherwise),
+    )
+    Return(values) => Ending.Return(values.map(fn(value) { rename(value) }))
+    Unreachable => Ending.Unreachable
+  }
+}
+
+type Splicer(
+  labels: Map[Label, ssa.BlockId],
+  slots: List[ssa.Slot],
+  relations: List[regions.Ambiguity],
+  values: List[Value],
+  blocks: List[Block],
+  parameters: List[ssa.ValueId],
+  steps: List[LocatedStep],
+)
+
+fn Splicer.block_count(self) -> UInt64
+  ensures result == self.blocks.length()
+{
+  self.blocks.length()
+}
+
+fn Splicer.find_label(self, label: Label, original: ssa.BlockId) -> ssa.BlockId {
+  match self.labels.get(label) {
+    Some(identifier) => identifier
+    None => original
+  }
+}
+
+fn Splicer.finish_block(mut self, ending: own Ending)
+  ensures self.block_count() == old(self.block_count()) + 1
+{
+  mut self.blocks.push(Block(parameters: self.parameters.copy(), steps: self.steps.copy(), own ending))
+  self.parameters = []
+  self.steps = []
+}
+
+fn Splicer.import_callee(mut self, callee: Body, arguments: List[Argument], results: List[Produced]) -> Substitution
+  ensures self.block_count() == old(self.block_count())
+{
+  var slots: Map[ssa.SlotId, ssa.SlotId] = [:]
+  for index, slot in callee.slots.enumerate() {
+    mut slots.insert(ssa.SlotId(index), ssa.SlotId(self.slots.length()))
+    mut self.slots.push(slot)
+  }
+  var substitution = Substitution(
+    values: ssa.Renaming.empty(),
+    own slots,
+    arguments: arguments.copy(),
+    results: results.copy(),
+  )
+  for parameter, argument in callee.blocks[0].parameters.zip(arguments) {
+    mut substitution.values.insert(parameter, argument.value())
+  }
+  for index, value in callee.values.enumerate() {
+    let identifier = ssa.ValueId(index)
+    if !substitution.values.contains(identifier) {
+      let imported = substitution.name_value(value)
+      mut substitution.values.insert(identifier, ssa.ValueId(self.values.length()))
+      mut self.values.push(own imported)
+    }
+  }
+  for relation in callee.relations {
+    mut self.relations.append(substitution.relate(relation))
+  }
+  substitution
+}
+
+fn Splicer.receive_results(mut self, results: List[Produced])
+  ensures self.block_count() == old(self.block_count())
+{
+  for result in results {
+    if mut self.values.get_mut(result.value.index) is Some(definition) && definition is Output(type) {
+      definition = Value.Parameter(type)
+    }
+    mut self.parameters.push(result.value)
+  }
+}
+
+fn Splicer.end_slots(mut self, callee: Body, substitution: Substitution)
+  ensures self.block_count() == old(self.block_count())
+{
+  for index in 0..callee.slots.length() {
+    let root = ssa.RegionRoot.SlotMemory(substitution.name_slot(ssa.SlotId(index)))
+    let slot_place = ssa.Place(root, path: [], extent: signature.Extent.Exact)
+    mut self.steps.push(LocatedStep(step: Step.Discard(at_place(slot_place)), origins: []))
+  }
+}
+
+fn Splicer.inline_call(
+  mut self,
+  site: CallSite,
+  callee: Body,
+  arguments: List[Argument],
+  results: List[Produced],
+  origins: List[ssa.Origin],
+)
+  ensures self.block_count() >= old(self.block_count())
+{
+  let substitution = mut self.import_callee(callee, arguments, results)
+  let rename = fn(value: ssa.ValueId) { substitution.values.rename(value) }
+  for index, block in callee.blocks.enumerate()
+    invariant self.block_count() >= old(self.block_count())
+  {
+    if index > 0 {
+      self.parameters = block.parameters.map(fn(parameter) { rename(parameter) })
+    }
+    for located in block.steps
+      invariant self.block_count() >= old(self.block_count())
+    {
+      if substitution.name_step(located.step) is Some(step) {
+        var inlined_origins = located.origins.copy()
+        mut inlined_origins.append_items(origins)
+        mut self.steps.push(LocatedStep(step: step.copy(), origins: own inlined_origins))
+      }
+    }
+    if block.ending is Return(values) {
+      mut self.end_slots(callee, substitution)
+      let resumed = self.find_label(Label.Resumed(site), original: ssa.BlockId(site.block))
+      mut self.finish_block(Ending.Jump(target: resumed, arguments: values.map(fn(value) { rename(value) })))
+    } else {
+      let target_of = fn(target: ssa.BlockId) {
+        self.find_label(Label.Inlined(site, block: target.index), original: target)
+      }
+      let redirected = block.ending.redirect(target_of, rename)
+      mut self.finish_block(own redirected)
+    }
+  }
+  mut self.receive_results(results)
+}
+
+fn choose_bodies(
+  blocks: List[Block],
+  choose: (fn(callee: signature.Function.Defined) -> Option[Body]
+    uses generic Granted
+    ensures result is Some(chosen) ==> chosen.function() == callee
+    modifies captures),
+) -> Map[CallSite, Body]
+  uses generic Granted
+{
+  var chosen: Map[CallSite, Body] = [:]
+  for index, block in blocks.enumerate() {
+    for position, located in block.steps.enumerate() {
+      if located.step is Call(callee: Declared(called), ..) && called is Defined(..) && choose(called) is Some(body) {
+        mut chosen.insert(CallSite(block: index, position), body.copy())
+      }
+    }
+  }
+  chosen
+}
+
+fn drop_unreachable_blocks(blocks: List[Block]) -> List[Block]
+  requires !blocks.is_empty()
+  ensures !result.is_empty()
+{
+  var reached: Set[UInt64] = [0]
+  for index, block in blocks.enumerate() {
+    if reached.contains(index) {
+      for target in block.ending.successors() {
+        mut reached.insert(target)
+      }
+    }
+  }
+  var identifiers: Map[ssa.BlockId, ssa.BlockId] = [:]
+  var retained: List[Block] = []
+  for index, block in blocks.enumerate()
+    invariant visited.length() > 0 ==> !retained.is_empty()
+  {
+    if index == 0 || reached.contains(index) {
+      mut identifiers.insert(ssa.BlockId(index), ssa.BlockId(retained.length()))
+      mut retained.push(block.copy())
+    }
+  }
+  let target_of = fn(target: ssa.BlockId) {
+    match identifiers.get(target) {
+      Some(identifier) => identifier
+      None => target
+    }
+  }
+  retained.map(fn(block) {
+    Block(
+      parameters: block.parameters.copy(),
+      steps: block.steps.copy(),
+      ending: block.ending.redirect(target_of, rename: fn(value) { value }),
+    )
+  })
+}
+
+public fn inline(
+  body: Body,
+  choose: (fn(callee: signature.Function.Defined) -> Option[Body]
+    uses generic Granted
+    ensures result is Some(chosen) ==> chosen.function() == callee
+    modifies captures),
+) -> Body
+  uses generic Granted
+{
+  let chosen = choose_bodies(body.blocks, choose)
+  if chosen.is_empty() {
+    return body.copy()
+  }
+  var splicer = Splicer(
+    labels: label_blocks(body.blocks, chosen),
+    slots: body.slots.copy(),
+    relations: body.relations.copy(),
+    values: body.values.copy(),
+    blocks: [],
+    parameters: [],
+    steps: [],
+  )
+  for index, block in body.blocks.enumerate()
+    invariant splicer.block_count() >= visited.length()
+  {
+    splicer.parameters = block.parameters.copy()
+    for position, located in block.steps.enumerate()
+      invariant splicer.block_count() >= index
+    {
+      let site = CallSite(block: index, position)
+      if located.step is Call(arguments, results, ..) && chosen.get(site) is Some(callee) {
+        mut splicer.inline_call(site, callee, arguments, results, located.origins)
+      } else {
+        mut splicer.steps.push(located.copy())
+      }
+    }
+    let target_of = fn(target: ssa.BlockId) { splicer.find_label(Label.Written(target.index), original: target) }
+    let redirected = block.ending.redirect(target_of, rename: fn(value) { value })
+    mut splicer.finish_block(own redirected)
+  }
+  Body(
+    function: body.function.copy(),
+    slots: splicer.slots.copy(),
+    relations: splicer.relations.copy(),
+    values: splicer.values.copy(),
+    blocks: drop_unreachable_blocks(splicer.blocks),
+  )
+}
