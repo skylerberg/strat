@@ -3,6 +3,8 @@ use codegen.c_compiler
 use codegen.emit_c
 use codegen.lowered
 use codegen.lowering
+use codegen.monomorphic
+use codegen.optimization
 use constant_value
 use core.identity
 use core.program
@@ -11,6 +13,7 @@ use database
 use diagnostics.locations
 use specialization
 use mir.mir
+use ownership
 use prover
 use standard.binary
 use standard.files
@@ -74,7 +77,7 @@ public opaque type LoadedLoweredState(
   loaded_items: Set[lowered.Item],
 )
 
-public fn list_codegen_roots(includes_tests: Bool) -> List[identity.DefinitionId] {
+fn list_codegen_roots(includes_tests: Bool) -> List[identity.DefinitionId] {
   var item_paths = lowering.list_standard_paths(includes_tests)
   mut item_paths.append(list_intrinsic_contract_paths())
   item_paths.map(identity.make_definition_id)
@@ -170,7 +173,6 @@ fn collect_signature_type_definitions(signature: types.Signature, targets: mut S
 
 fn collect_owner_direct_type_definitions(
   core_definitions: program.Program.Typed,
-  mir_table: mir.MirTable,
   owner_id: identity.DefinitionId,
   targets: mut Set[identity.DefinitionId],
 )
@@ -188,13 +190,14 @@ fn collect_owner_direct_type_definitions(
       TypeInterface(_) | CapabilityInterface(_) => {}
     }
   }
-  if mir_table.find_body_part(owner_id) is Some(Body(code) | Initializer(code)) && code.graph is Some(graph) {
-    graph.visit_bodies(fn(body) modifies targets {
-      for local in body.locals {
-        collect_type_definitions(local.local_type, mut targets)
-      }
-    })
-  }
+}
+
+fn collect_local_type_definitions(graph: mir.Graph, targets: mut Set[identity.DefinitionId]) {
+  graph.visit_bodies(fn(body) modifies targets {
+    for local in body.locals {
+      collect_type_definitions(local.local_type, mut targets)
+    }
+  })
 }
 
 fn build_type_field_graph(
@@ -256,15 +259,11 @@ fn collect_constant_functions(value: constant_value.ConstantValue, functions: mu
   }
 }
 
-public fn load_run_closure(
-  core_definitions: mut program.Program.Typed,
-  type_facts: mut type_properties.Facts,
-  file_table: mut locations.SourceMap,
-  mir_table: mut mir.MirTable,
-  evaluations: mut Evaluations,
-  system: libc.System,
+fn load_run_roots(
   store: mut database.Store,
   session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
   entries: List[identity.DefinitionId],
   includes_tests: Bool,
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
@@ -281,6 +280,52 @@ public fn load_run_closure(
     mut roots.append_items(provider.slots)
     if provider.default_method is Some(method) { mut roots.push(method) }
   }
+  Ok(own roots)
+}
+
+fn load_analysis_roots(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  entries: List[identity.DefinitionId],
+  includes_tests: Bool,
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var roots = load_run_roots(mut store, session, mut core_definitions, mut type_facts, entries, includes_tests)?
+  mut roots.append(list_codegen_roots(includes_tests))
+  mut roots.retain(fn(id) {
+    !(session.find_declaration_package_id(core_definitions, id) is Some(package_id)
+      && session.checked_package_ids.contains(package_id))
+  })
+  Ok(own roots)
+}
+
+public type RunClosure(
+  definitions: List[identity.DefinitionId],
+  instances: Set[specialization.Instance],
+  mir_table: mir.MirTable,
+)
+
+public type CheckedClosure(mir_table: mir.CheckedTable, wrappers: optimization.Wrappers)
+
+public fn load_run_closure(
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  mir_table: own mir.MirTable,
+  evaluations: mut Evaluations,
+  system: libc.System,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  entries: List[identity.DefinitionId],
+  includes_tests: Bool,
+) -> Result[RunClosure, sqlite.Error]
+  uses Panic, RunForever
+{
+  var reached_table = own mir_table
+  let roots = load_run_roots(mut store, session, mut core_definitions, mut type_facts, entries, includes_tests)?
   var run_roots = roots.map(specialization.root)
   if evaluations.system != system {
     evaluations = Evaluations.empty(system)
@@ -291,7 +336,7 @@ public fn load_run_closure(
   while !run_roots.is_empty() {
     let reached = load_mir_closure(
       mut core_definitions, mut type_facts,
-      mut mir_table,
+      mut reached_table,
       mut store, session, seeds: run_roots, seen_closure: mut visited,
       mut expanded_definitions, for_evaluation: false,
     )?
@@ -307,7 +352,7 @@ public fn load_run_closure(
     }
     let _ = evaluate_batch(
       mut core_definitions, mut type_facts,
-      mut mir_table,
+      mut reached_table,
       mut store, session, constants, mut evaluations,
       fresh: [], report_progress: fn(_) {},
     )?
@@ -328,23 +373,81 @@ public fn load_run_closure(
   for id in own expanded_definitions {
     mut definitions.push(id)
   }
-  Ok(own definitions)
+  Ok(RunClosure(own definitions, instances: own visited, mir_table: own reached_table))
 }
 
-public fn prepare_lowerer(
+fn list_stored_instances(
+  core_definitions: program.Program.Typed,
+  stored: Map[lowered.Item, emit_c.Fragment],
+) -> Set[specialization.Instance]
+  uses Panic
+{
+  var instances: Set[specialization.Instance] = Set.with_capacity(stored.length())
+  for item, _ in stored {
+    if item is Code(definition, instantiation, ..)
+      && !types.list_uses(core_definitions.read_signature(definition).uses).any(fn(item) { item.condition is UnlessValues })
+    {
+      mut instances.insert(monomorphic.make_instance(definition, instantiation))
+    }
+  }
+  instances
+}
+
+public fn RunClosure.check(
+  own self,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  lowerer: mut backend.Lowerer,
+  stored: Map[lowered.Item, emit_c.Fragment],
+) -> Result[CheckedClosure, sqlite.Error]
+  uses Panic, RunForever
+{
+  var reached_table = own self.mir_table
+  let wrappers = optimization.summarize(reached_table)
+  let stored_instances = list_stored_instances(core_definitions, stored)
+  var definitions: List[identity.DefinitionId] = []
+  var instances: Map[specialization.Instance, mir.CheckedExpansion] = [:]
+  for instance in own self.instances {
+    if stored_instances.contains(instance) { continue }
+    if mut reached_table.instances.take(instance) is Some(expanded) {
+      let checked = ownership.check_instance(core_definitions, type_facts, instance, own expanded.graph)
+      mut instances.insert(own instance, mir.CheckedExpansion(own checked, dependencies: own expanded.dependencies))
+    } else if reached_table.find_body(instance.definition) is Some(code) && !code.reflects && code.graph is Some(_) {
+      mut definitions.push(instance.definition)
+    }
+  }
+  mut definitions.sort_unique()
+  var facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(definitions.length())
+  load_ownership_facts(mut store, session.active_package_ids, definitions, mut facts)?
+  var dependencies: Map[identity.DefinitionId, mir.GraphDependencies] = Map.with_capacity(facts.length())
+  for entry in own facts {
+    let definition = entry.key
+    if own entry.value.dependencies is Some(recorded) { mut dependencies.insert(definition, own recorded) }
+  }
+  match own reached_table.into_checked(definitions, own dependencies, own instances) {
+    Ok(checked) => Ok(CheckedClosure(mir_table: own checked, own wrappers))
+    Err(missing) => Err(database.corrupt_row_error(
+      "Missing or mismatched dependencies for ${core_definitions.show(missing.definition)}",
+    ))
+  }
+}
+
+public type StoredCode(state: LoadedLoweredState, fragments: Map[lowered.Item, emit_c.Fragment])
+
+public fn load_stored_code(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  system: libc.System,
   reachable: List[identity.DefinitionId],
   build_profile: profile.Profile,
   x86_64: x86_64_level.Level,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[LoadedLoweredState, sqlite.Error]
+) -> Result[StoredCode, sqlite.Error]
   uses RunForever, generic Granted
-  ensures lowerer.system == old(lowerer.system)
 {
   report_progress(workspace.Progress.Activity(text: "loading lowered code"))
-  let target_fingerprint = binary.encode(LoweredTargetFingerprint(system: lowerer.system, x86_64))
+  let target_fingerprint = binary.encode(LoweredTargetFingerprint(system, x86_64))
 
   var interface_hashes: Map[identity.DefinitionId, List[UInt8]] = Map.with_capacity(256)
   var source_text_hashes: Map[identity.DefinitionId, List[UInt8]] = Map.with_capacity(256)
@@ -356,6 +459,7 @@ public fn prepare_lowerer(
   }
 
   var loaded_items: Set[lowered.Item] = Set.with_capacity(256)
+  var fragments: Map[lowered.Item, emit_c.Fragment] = Map.with_capacity(256)
 
   let items = mut store.list_clean_lowered_items(
     session.active_package_ids,
@@ -368,32 +472,29 @@ public fn prepare_lowerer(
         && compute_dependencies_interface_hash(metadata.dependency_definitions, interface_hashes) == Some(own metadata.dependencies_interface_hash)
     },
   )?
-  for payload in own items
-    invariant lowerer.system == old(lowerer.system)
-  {
+  for payload in own items {
     if binary.decode[emit_c.Fragment](payload) is Ok(fragment) {
       mut loaded_items.insert(fragment.item().copy())
-      mut lowerer.insert_preloaded(fragment.item().copy(), own fragment)
+      mut fragments.insert(fragment.item().copy(), own fragment)
     }
   }
 
   report_progress(workspace.Progress.StageEnded)
-  Ok(
-    LoadedLoweredState(
-      build_profile,
-      own target_fingerprint,
-      own interface_hashes,
-      own source_text_hashes,
-      own loaded_items,
-    ),
+  let state = LoadedLoweredState(
+    build_profile,
+    own target_fingerprint,
+    own interface_hashes,
+    own source_text_hashes,
+    own loaded_items,
   )
+  Ok(StoredCode(own state, own fragments))
 }
 
 public fn persist_lowered(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   core_definitions: program.Program.Typed,
-  mir_table: mir.MirTable,
+  mir_table: mir.CheckedTable,
   lowerer: backend.Lowerer,
   loaded_state: LoadedLoweredState,
   report_progress: (fn(workspace.Progress) uses generic Granted),
@@ -451,7 +552,16 @@ public fn persist_lowered(
     for site in site_definitions {
       mut seed_definitions.insert(site)
     }
-    collect_owner_direct_type_definitions(core_definitions, mir_table, owner_id, mut seed_definitions)
+    collect_owner_direct_type_definitions(core_definitions, owner_id, mut seed_definitions)
+    if entry.key is Code(definition, instantiation, ..) {
+      let instance = monomorphic.make_instance(definition, instantiation)
+      if mir_table.find_instance_body(instance) is Some(checked) {
+        collect_local_type_definitions(checked.graph(), mut seed_definitions)
+      }
+      if mir_table.instances.get(instance) is Some(expansion) {
+        for dependency in expansion.dependencies { mut seed_definitions.insert(dependency) }
+      }
+    }
     let expanded_defs = match type_field_graph {
       Some(type_graph) => expand_transitive_type_definitions(type_graph, seeds: seed_definitions)
       None => {
@@ -599,25 +709,28 @@ public fn run_tests(
     report_progress(workspace.Progress.Step(activity: "running tests", completed: 0, total: 0, stored: Some(tests_loaded)))
     report_progress(workspace.Progress.StageEnded)
   } else {
-    var run_mir = own mir_table
     var run_evaluations = own evaluations
-    let reachable = match load_run_closure(
+    let closure = match load_run_closure(
       mut core_definitions, mut type_facts, mut file_table,
-      mut run_mir, mut run_evaluations, compiler.system, mut store, session, pending, includes_tests: true,
+      own mir_table, mut run_evaluations, compiler.system, mut store, session, pending, includes_tests: true,
     ) {
       Ok(definitions) => own definitions
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
     }
-    let constants = own run_evaluations.into_constants(core_definitions)
-    var lowerer = backend.Lowerer.create(
-      compiler.system, core_definitions, type_facts, run_mir, constants,
-    )
-    let loaded_state = match prepare_lowerer(
-      mut store, session, mut lowerer, reachable, build_profile, compiler.x86_64_level, report_progress,
+    let stored = match load_stored_code(
+      mut store, session, compiler.system, closure.definitions, build_profile, compiler.x86_64_level, report_progress,
     ) {
-      Ok(state) => own state
+      Ok(code) => own code
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
     }
+    let checked = match own closure.check(core_definitions, type_facts, mut store, session, stored.fragments) {
+      Ok(result) => own result
+      Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
+    }
+    let constants = own run_evaluations.into_constants(core_definitions)
+    var lowerer = backend.Lowerer.create(
+      compiler.system, core_definitions, type_facts, checked.mir_table, checked.wrappers, constants, stored: own stored.fragments,
+    )
     let fresh_records = match backend.run_tests(
       mut lowerer,
       fn(site) { resolve_position(core_definitions, file_table, site) },
@@ -640,7 +753,7 @@ public fn run_tests(
     }
     lowered_stats = match persist_lowered(
       mut store, session, core_definitions,
-      run_mir, lowerer, loaded_state, report_progress,
+      checked.mir_table, lowerer, stored.state, report_progress,
     ) {
       Ok(stats) => stats
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)

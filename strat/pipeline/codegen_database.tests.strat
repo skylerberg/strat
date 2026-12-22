@@ -446,11 +446,13 @@ fn check_and_lower_for_codegen(
     StoreError(error) => Panic.crash("unexpected frontend store error: ${format.sqlite_error(error)}")
   }
   var type_facts = type_properties.derive(core_definitions)
+  var run_entries = entries.mains.copy()
+  mut run_entries.append_items(entries.tests)
   let lowered = match compilation.lower_and_check(
     mut core_definitions, mut type_facts,
     mut sources, true,
     libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
-    checked_count, additional_roots: compilation.list_codegen_roots(includes_tests: true),
+    checked_count, proves: false, run: Some(compilation.RunTarget(entries: own run_entries, includes_tests: true)),
     mut store,
     session,
     report_progress: fn(_) {},
@@ -492,13 +494,13 @@ fn lower_checked_entries(
   store: mut database.Store,
   checked: mut CheckedCodegenState,
   entries: List[identity.DefinitionId],
-) -> List[identity.DefinitionId]
+) -> compilation.RunClosure
   uses Panic, RunForever
 {
   match compilation.load_run_closure(
     mut checked.core_definitions, mut checked.type_facts,
     mut checked.sources,
-    mut checked.mir_table,
+    checked.mir_table.copy(),
     mut checked.evaluations,
     libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
     mut store,
@@ -506,7 +508,7 @@ fn lower_checked_entries(
     entries,
     includes_tests: true,
   ) {
-    Ok(definitions) => own definitions
+    Ok(closure) => own closure
     Err(error) => Panic.crash("unexpected store error in compilation.load_run_closure: ${format.sqlite_error(error)}")
   }
 }
@@ -530,34 +532,30 @@ fn lower_main_with_database(
 {
   var checked = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
   let main_id = checked.entries.mains.first().expect("expected app.main")
-  let reachable = lower_checked_entries(mut store, mut checked, [main_id])
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
+  let stored = compilation.load_stored_code(
+    mut store, checked.session, system, closure.definitions, build_profile, x86_64_level.default, report_progress: fn(_) {},
+  ).expect("stored code")
+  let compiled = own closure.check(checked.core_definitions, checked.type_facts, mut store, checked.session, stored.fragments)
+    .expect("a checked closure")
   let constants = own checked.evaluations.into_constants(checked.core_definitions)
   var lowerer = backend.Lowerer.create(
-    system: libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
+    system,
     checked.core_definitions, checked.type_facts,
-    checked.mir_table,
+    compiled.mir_table,
+    compiled.wrappers,
     constants: constants,
+    stored: own stored.fragments,
   )
-  let loaded_state = match compilation.prepare_lowerer(
-    mut store,
-    checked.session,
-    mut lowerer,
-    reachable,
-    build_profile,
-    x86_64_level.default,
-    report_progress: fn(_) {},
-  ) {
-    Ok(state) => own state
-    Err(error) => Panic.crash("compilation.prepare_lowerer failed: ${format.sqlite_error(error)}")
-  }
   let _ = mut lowerer.link_program(main_id, fn(_) {})
   let stats = match compilation.persist_lowered(
     mut store,
     checked.session,
     checked.core_definitions,
-    checked.mir_table,
+    compiled.mir_table,
     lowerer,
-    loaded_state,
+    stored.state,
     report_progress: fn(_) {},
   ) {
     Ok(persisted_stats) => persisted_stats
@@ -1111,12 +1109,11 @@ capability RecordedBuilding {
 
 type BuildingLog(
   lowerings: List[RecordedLowering],
-  summaries: UInt64,
   optimized: UInt64,
 )
 
 fn BuildingLog.empty() -> BuildingLog {
-  BuildingLog(lowerings: [], summaries: 0, optimized: 0)
+  BuildingLog(lowerings: [], optimized: 0)
 }
 
 impl capability RecordedBuilding for BuildingLog
@@ -1124,7 +1121,6 @@ impl capability RecordedBuilding for BuildingLog
 {
   fn record_building(mut self, progress: backend.Progress) {
     match progress {
-      Generating(Summarizing) => self.summaries += 1
       Generating(Optimizing) => self.optimized += 1
       Lowered(lowered, reused) => mut self.lowerings.push(RecordedLowering(lowered, reused))
       _ => {}
@@ -1270,11 +1266,6 @@ test "running tests in database reports computed and stored counts for lowering 
   }
   assert partial_lowering.lowered >= partial_run.stats.lowered_computed
   assert partial_lowering.reused == partial_run.stats.lowered_loaded
-  testing.expect_strings(
-    "only runs with pending tests summarize wrappers",
-    expected: ["1", "0", "1"],
-    actual: ["${cold_building.summaries}", "${warm_building.summaries}", "${partial_building.summaries}"],
-  )
   testing.expect_strings(
     "only newly lowered definitions enter optimization",
     expected: ["${cold_lowering.lowered}", "0", "${partial_lowering.lowered}"],
@@ -1446,8 +1437,8 @@ test "a warm build loads MIR only for the called method of a type"
   let _ = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
   var warm = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
   let main_id = warm.entries.mains.first().expect("expected app.main")
-  let _ = lower_checked_entries(mut store, mut warm, [main_id])
-  let methods = loaded_bodies(warm, ["app.Counter.read", "app.Counter.unused"])
+  let closure = lower_checked_entries(mut store, mut warm, [main_id])
+  let methods = loaded_bodies(warm, closure, ["app.Counter.read", "app.Counter.unused"])
   testing.expect_strings("methods with MIR", expected: ["app.Counter.read"], actual: methods)
   let _ = own store.close()
 }
@@ -1970,13 +1961,13 @@ test "a warm build restores the computed constant reachable from main"
   let _ = own store.close()
 }
 
-fn loaded_bodies(checked: CheckedCodegenState, paths: List[String]) -> List[String]
+fn loaded_bodies(checked: CheckedCodegenState, closure: compilation.RunClosure, paths: List[String]) -> List[String]
   uses Panic
 {
   var loaded: Set[String] = []
-  for id, _ in checked.core_definitions.definitions {
-    if checked.mir_table.find_body_part(id) is Some(_) {
-      mut loaded.insert(checked.core_definitions.show(id))
+  for instance in closure.instances {
+    if closure.mir_table.find_body(instance.definition) is Some(_) {
+      mut loaded.insert(checked.core_definitions.show(instance.definition))
     }
   }
   paths.filter(fn(name) { loaded.contains(name) })
@@ -2002,8 +1993,8 @@ test "a warm build loads the function stored in a record without loading its ini
   let _ = check_and_lower_for_codegen(mut store, packages, database_context: context)
   var warm = check_and_lower_for_codegen(mut store, packages, database_context: context)
   let main_id = warm.entries.mains.first().expect("expected app.main")
-  let _ = lower_checked_entries(mut store, mut warm, [main_id])
-  let bodies = loaded_bodies(warm, ["app.handler", "app.select", "app.status"])
+  let closure = lower_checked_entries(mut store, mut warm, [main_id])
+  let bodies = loaded_bodies(warm, closure, ["app.handler", "app.select", "app.status"])
   testing.expect_strings("runtime MIR", expected: ["app.status"], actual: bodies)
   let _ = own store.close()
 }
@@ -2027,8 +2018,8 @@ test "a fresh evaluation supplies the runtime value without loading the initiali
   )
   let main_id = checked.entries.mains.first().expect("expected app.main")
   checked.mir_table = mir.MirTable.default()
-  let _ = lower_checked_entries(mut store, mut checked, [main_id])
-  testing.expect_strings("runtime MIR", expected: ["app.main"], actual: loaded_bodies(checked, ["app.code", "app.main", "app.status"]))
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  testing.expect_strings("runtime MIR", expected: ["app.main"], actual: loaded_bodies(checked, closure, ["app.code", "app.main", "app.status"]))
   let _ = own store.close()
 }
 
@@ -2110,4 +2101,119 @@ test "a prebuilt test runner loads the system provider for its own capability" u
     Panic.crash("The test runner did not load its system Clock provider")
   }
   own store.close().expect("close store")
+}
+
+fn list_compiled_bodies(store: mut database.Store, source: String) -> List[String]
+  uses Panic, RunForever
+{
+  let packages = [make_minimal_runnable_standard_package(), make_source_package("app", text: source)]
+  var checked = check_and_lower_for_codegen(mut store, packages, make_database_context("/workspace/compiled-bodies"))
+  let main_id = checked.entries.mains.first().expect("expected app.main")
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let stored = compilation.load_stored_code(
+    mut store, checked.session, libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64), closure.definitions,
+    profile.Profile.Development, x86_64_level.default, report_progress: fn(_) {},
+  ).expect("stored code")
+  let compiled = own closure.check(checked.core_definitions, checked.type_facts, mut store, checked.session, stored.fragments)
+    .expect("a checked closure")
+  var names: List[String] = []
+  for id, _ in compiled.mir_table.bodies {
+    let name = checked.core_definitions.show(id)
+    if name.starts_with("app.") { mut names.push(own name) }
+  }
+  mut names.sort()
+  own names
+}
+
+test "a body whose code is stored is left out of the compiled bodies" uses Panic, RunForever {
+  var store = open_memory_store()
+  let original = """
+    fn status() -> UInt8 { 7 }
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: status()) }
+    """
+  let edited = """
+    fn status() -> UInt8 { 7 }
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: status() + 1) }
+    """
+  let packages = [make_minimal_runnable_standard_package(), make_source_package("app", text: original)]
+  let _ = lower_main_with_database(
+    mut store, packages, make_database_context("/workspace/compiled-bodies"), build_profile: profile.Profile.Development,
+  )
+  testing.expect_strings("bodies after no edit", expected: [], actual: list_compiled_bodies(mut store, original))
+  testing.expect_strings("bodies after an edit of main", expected: ["app.main"], actual: list_compiled_bodies(mut store, edited))
+  let _ = own store.close()
+}
+
+fn make_standard_with_helper(inner: String) -> project.Package {
+  var standard = make_minimal_runnable_standard_package()
+  mut standard.files.push(make_standard_file(
+    modules: ["helper"], name: "helper",
+    text: """
+      public fn outer() -> UInt8 { inner() }
+
+      fn inner() -> UInt8 { ${inner} }
+
+      """,
+  ))
+  own standard
+}
+
+fn compiles_helper(store: mut database.Store, standard: own project.Package) -> Bool
+  uses Panic, RunForever
+{
+  let app = make_source_package("app", text: """
+    use standard.helper
+
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: helper.outer()) }
+    """)
+  var checked = check_and_lower_for_codegen(mut store, [own standard, own app], make_database_context("/workspace/reached-by-main"))
+  let main_id = checked.entries.mains.first().expect("expected app.main")
+  let inner = identity.make_definition_id(path.make_standard_path(["helper"], name: "inner"))
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let compiled = own closure.check(checked.core_definitions, checked.type_facts, mut store, checked.session, stored: [:])
+    .expect("ownership facts for every reached body")
+  compiled.mir_table.bodies.contains(inner)
+}
+
+test "a body of another package that only main reaches has ownership facts" uses Panic, RunForever {
+  var store = open_memory_store()
+  assert compiles_helper(mut store, make_standard_with_helper("1"))
+  let _ = own store.close()
+}
+
+test "an edited body of another package that only an unchanged main reaches has ownership facts" uses Panic, RunForever {
+  var store = open_memory_store()
+  assert compiles_helper(mut store, make_standard_with_helper("1"))
+  assert compiles_helper(mut store, make_standard_with_helper("2"))
+  let _ = own store.close()
+}
+
+test "a body without stored ownership facts cannot be compiled" uses Panic, RunForever {
+  var store = open_memory_store()
+  let source = """
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      ExitCode(code: 0)
+    }
+    """
+  var core_definitions, sources, entries, session = match check_program(
+    [make_minimal_runnable_standard_package(), make_source_package("app", text: source)],
+    [path.Package(parts: ["app"])],
+    mut store,
+    make_database_context("/workspace/unchecked-body"),
+    report_progress: fn(_) {},
+  ) {
+    Checked(definitions, sources, entries, session, ..) => (own definitions, own sources, own entries, own session)
+    Failed(_) | StoreError(_) => Panic.crash("the frontend rejected the program")
+  }
+  var type_facts = type_properties.derive(core_definitions)
+  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
+  var evaluations = compilation.Evaluations.empty(system)
+  let main_id = entries.mains.first().expect("expected app.main")
+  let closure = compilation.load_run_closure(
+    mut core_definitions, mut type_facts, mut sources, mir.MirTable.default(), mut evaluations, system,
+    mut store, session, [main_id], includes_tests: false,
+  ).expect("a run closure")
+  assert own closure.check(core_definitions, type_facts, mut store, session, stored: [:]) is Err(_)
+  let _ = own store.close()
 }
