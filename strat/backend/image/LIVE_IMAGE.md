@@ -7,9 +7,10 @@ platform behavior that the protocol relies on.
 ## Addresses
 
 A patch holds absolute addresses, so a live image runs at the addresses that
-the linker chose. `list_live_spaces` returns these spaces. They are disjoint
-from the spaces of `list_spaces`, because the host can itself be an executable
-that this backend rendered.
+the linker chose. `list_live_spaces` returns these spaces. The host can itself
+be an executable that this backend rendered. On Mach-O and on arm64 ELF the live spaces
+are disjoint from every address of such a host. On x86-64 they are disjoint from a host
+that ends below `0x6000_0000`.
 
 | Format | Live spaces | Constraint |
 |---|---|---|
