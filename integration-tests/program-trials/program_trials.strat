@@ -9,10 +9,11 @@ let run_limit: Duration = Duration.seconds(20)
 type ProgramTrial(name: String, location: files.Path)
 
 type Verdict =
-  | Passes
+  | Agrees(unchecked: List[String])
   | Unbuilt(cause: String)
-  | Deviates(run: ProcessRun)
+  | Differs(differences: List[String])
   | Hangs(cause: String)
+  | WithoutReference(cause: String)
 
 fn describe_listing_error(error: SystemError) -> String {
   "cannot list the programs: ${format.system_error(error)}"
@@ -35,14 +36,12 @@ fn read_sources(location: files.Path) -> Result[List[String], String]
   Ok(own sources)
 }
 
-fn has_main(sources: List[String]) -> Bool {
+fn has_entry(sources: List[String]) -> Bool {
   sources.any(fn(source) {
-    source.lines().any(fn(line) { line.starts_with("fn main(") || line.starts_with("public fn main(") })
+    source.lines().any(fn(line) {
+      line.starts_with("fn main(") || line.starts_with("public fn main(") || line.starts_with("test \"")
+    })
   })
-}
-
-fn echoes(sources: List[String]) -> Bool {
-  sources.any(fn(source) { source.contains("echo ") })
 }
 
 fn list_programs(directories: List[files.Path]) -> Result[List[ProgramTrial], String]
@@ -59,7 +58,7 @@ fn list_programs(directories: List[files.Path]) -> Result[List[ProgramTrial], St
         mut pending.push((own location, "${name}/"))
       } else if is_project || name.ends_with(".strat") {
         let sources = read_sources(location)?
-        if has_main(sources) && !echoes(sources) {
+        if has_entry(sources) {
           mut trials.push(ProgramTrial(own name, own location))
         }
       }
@@ -69,7 +68,71 @@ fn list_programs(directories: List[files.Path]) -> Result[List[ProgramTrial], St
   Ok(own trials)
 }
 
-fn run_trial(harness: files.Path, trial: ProgramTrial, database_path: files.Path) -> Result[Verdict, String]
+type Reference(strat: String)
+
+fn Reference.run(self, location: files.Path, is_test: Bool) -> Result[ProcessRun, String]
+  uses Clock, FileRead, Handles, Processes, RunForever, Tasks
+{
+  let is_project = files.is_present(location.join(project.manifest_file()))
+  let written = format.path(location)
+  let command = if is_test { "test" } else { "run" }
+  var arguments: List[String] = if is_project { ["-C", copy written] } else { [] }
+  mut arguments.append(if is_test { ["--json", "--skip-proofs"] } else { ["--skip-proofs"] })
+  mut arguments.push(copy command)
+  if !is_project {
+    mut arguments.push(own written)
+  }
+  run_process(files.Path.new(self.strat), arguments, build_limit)
+}
+
+fn compare_programs(native: ProcessRun, reference: ProcessRun) -> List[String] {
+  var differences: List[String] = []
+  if native.status != reference.status {
+    mut differences.push(
+      "it ends with ${json.encode(native.status)}, and the reference with ${json.encode(reference.status)}",
+    )
+  }
+  if native.output != reference.output {
+    mut differences.push("it prints ${json.encode(native.output)}, and the reference ${json.encode(reference.output)}")
+  }
+  if !reference.errors.contains(native.errors) {
+    mut differences.push("it reports ${json.encode(native.errors)}, and the reference ${json.encode(reference.errors)}")
+  }
+  differences
+}
+
+fn judge(differences: own List[String], unchecked: List[String]) -> Verdict {
+  if differences.is_empty() { Verdict.Agrees(copy unchecked) } else { Verdict.Differs(own differences) }
+}
+
+fn compare_run(executable: files.Path, trial: ProgramTrial, reference: Reference) -> Verdict
+  uses Clock, FileRead, Handles, Processes, RunForever, Tasks
+{
+  match run_process(executable, [], run_limit), reference.run(trial.location, is_test: false) {
+    Err(cause), _ => Verdict.Hangs(copy cause)
+    _, Err(cause) => Verdict.WithoutReference(copy cause)
+    Ok(native), Ok(expected) => judge(compare_programs(native, expected), unchecked: [])
+  }
+}
+
+fn compare_tests(report: TestReport, trial: ProgramTrial, reference: Reference) -> Verdict
+  uses Clock, FileRead, Handles, Processes, RunForever, Tasks
+{
+  match reference.run(trial.location, is_test: true) {
+    Err(cause) => Verdict.WithoutReference(own cause)
+    Ok(run) => match read_reference_results(run.output) {
+      Some(expected) => judge(list_differences(report.results, expected), report.unchecked)
+      None => Verdict.WithoutReference("${run.output}${run.errors}")
+    }
+  }
+}
+
+fn run_trial(
+  harness: files.Path,
+  trial: ProgramTrial,
+  database_path: files.Path,
+  reference: Reference,
+) -> Result[Verdict, String]
   uses Clock, Environment, FileRead, FileWrite, Handles, Processes, Random, RunForever, Tasks
 {
   let directory = files.create_temporary_directory(files.temporary_root(), prefix: "program-trial-").map_error(
@@ -86,9 +149,10 @@ fn run_trial(harness: files.Path, trial: ProgramTrial, database_path: files.Path
   let verdict = match run_process(harness, arguments, build_limit) {
     Err(cause) => Verdict.Unbuilt(own cause)
     Ok(built) if !built.status.is_success() => Verdict.Unbuilt(cause: copy built.errors)
-    Ok(_) => match run_process(directory.join(program_name), [], run_limit) {
-      Err(cause) => Verdict.Hangs(own cause)
-      Ok(run) => if run.status.is_success() { Verdict.Passes } else { Verdict.Deviates(own run) }
+    Ok(built) => match json.decode[Option[TestReport]](built.output) {
+      Ok(Some(report)) => compare_tests(report, trial, reference)
+      Ok(None) => compare_run(directory.join(program_name), trial, reference)
+      Err(_) => Verdict.Unbuilt(cause: "the build writes no report: ${built.output}")
     }
   }
   let _ = files.remove_all(directory)
@@ -97,9 +161,11 @@ fn run_trial(harness: files.Path, trial: ProgramTrial, database_path: files.Path
 
 fn Verdict.show(self, name: String) -> String {
   match self {
-    Passes => "pass ${name}"
+    Agrees(unchecked) if unchecked.is_empty() => "pass ${name}"
+    Agrees(unchecked) => "BUILT ${name}: ${unchecked.length()} tests check no assertion when they run"
     Unbuilt(cause) => "FAIL ${name}: not built: ${cause}"
-    Deviates(run) => "FAIL ${name}: ${json.encode(run)}"
+    Differs(differences) => "FAIL ${name}: ${format.join(differences, separator: "\n  ")}"
     Hangs(cause) => "FAIL ${name}: ${cause}"
+    WithoutReference(cause) => "NO REFERENCE ${name}: ${cause}"
   }
 }
