@@ -93,7 +93,7 @@ fn fold_terminator(values: mut List[ssa.Value], terminator: ssa.Terminator) -> s
         ssa.Terminator.Switch(value, cases: own distinct, otherwise: copy otherwise)
       }
     }
-    Jump(_) | Return(..) | Unreachable(_) => copy terminator
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
 }
 
@@ -245,7 +245,7 @@ fn record_incoming_facts(
       record_branch_facts(mut values, mut known_constants, mut known_truth, condition, is_yes: yes.target == block)
     Switch(value, cases, otherwise) =>
       record_switch_facts(mut values, mut known_constants, scrutinee: value, cases, otherwise, target: block)
-    Jump(_) | Return(..) | Unreachable(_) => {}
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => {}
   }
 }
 
@@ -268,7 +268,7 @@ fn fold_block_terminator(
       })
       None => fold_terminator(mut values, terminator)
     }
-    Jump(_) | Return(..) | Unreachable(_) => copy terminator
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
 }
 
@@ -484,7 +484,7 @@ fn count_edges(terminator: ssa.Terminator) -> Option[UInt64]
     Jump(_) => Some(1)
     Branch(..) => Some(2)
     Switch(cases, ..) => integers.checked_add(cases.length(), 1)
-    Return(..) | Unreachable(_) => Some(0)
+    Return(..) | TailCall(..) | Unreachable(_) => Some(0)
   }
 }
 
@@ -537,7 +537,105 @@ fn simplify(code: own ssa.Code) -> ssa.Code {
   }
 }
 
+fn touches_slot_region(draft: ssa.Draft, value: ssa.ValueId) -> Bool {
+  let Some(region) = ssa.find_region(draft.values, value) else {
+    return false
+  }
+  let Some(described) = draft.regions.get(region.index) else {
+    return false
+  }
+  described.places.any(fn(place) { place.root is SlotMemory(_) })
+}
+
+fn effects_touch_slot(draft: ssa.Draft, effects: ssa.MemoryEffects) -> Bool {
+  effects.reads.any(fn(value) { touches_slot_region(draft, value) })
+    || effects.writes.any(fn(write) { touches_slot_region(draft, write.input) })
+    || effects.consumes.any(fn(value) { touches_slot_region(draft, value) })
+}
+
+fn build_tail_call_contents(return_contents: List[ssa.ValueId], effects: ssa.MemoryEffects) -> List[ssa.ValueId] {
+  var produced: Set[ssa.ValueId] = []
+  for write in effects.writes {
+    mut produced.insert(write.output)
+  }
+  for created in effects.creates {
+    mut produced.insert(created)
+  }
+  var seen: Set[ssa.ValueId] = []
+  var contents: List[ssa.ValueId] = []
+  for value in return_contents {
+    if !produced.contains(value) && mut seen.insert_new(value) {
+      mut contents.push(value)
+    }
+  }
+  for read in effects.reads {
+    if mut seen.insert_new(read) {
+      mut contents.push(read)
+    }
+  }
+  for write in effects.writes {
+    if mut seen.insert_new(write.input) {
+      mut contents.push(write.input)
+    }
+  }
+  for consumed in effects.consumes {
+    if mut seen.insert_new(consumed) {
+      mut contents.push(consumed)
+    }
+  }
+  own contents
+}
+
+fn recognize_tail_calls(draft: ssa.Draft) -> Option[ssa.Code]
+  requires forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])
+{
+  if !(draft.signature().convention() is Native) || !(draft.signature().outcome() is Returns(_)) {
+    return None
+  }
+  let slot_addresses = ssa.find_slot_addresses(draft)
+  var changed = false
+  var rewritten: List[ssa.Block] = List.with_capacity(draft.blocks.length())
+  for block in draft.blocks {
+    let converted = match block.terminator, block.steps.last() {
+      Return(values: returned, contents: return_contents), Some(Call(callee, arguments, results, effects, ..)) => {
+        let called = draft.header.signature(callee)
+        let passes_slot = arguments.any(fn(argument) { slot_addresses.contains(argument) })
+        if returned == results
+          && ssa.is_tail_callable(draft.signature(), called)
+          && !passes_slot
+          && !effects_touch_slot(draft, effects)
+        {
+          Some(
+            ssa.Terminator.TailCall(
+              callee,
+              arguments: copy arguments,
+              contents: build_tail_call_contents(return_contents, effects),
+            ),
+          )
+        } else {
+          None
+        }
+      }
+      _, _ => None
+    }
+    match own converted {
+      Some(terminator) => {
+        changed = true
+        var steps = copy block.steps
+        let _ = mut steps.try_pop()
+        mut rewritten.push(ssa.Block(parameters: copy block.parameters, own steps, own terminator))
+      }
+      None => mut rewritten.push(copy block)
+    }
+  }
+  if changed { Some(ssa.Code(values: copy draft.values, blocks: own rewritten)) } else { None }
+}
+
 internal fn simplify_control_flow(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let opened = (own function).open()
-  (own opened.shell).close(simplify(own opened.code))
+  let simplified = (own opened.shell).close(simplify(own opened.code))?
+  match recognize_tail_calls(simplified.draft()) {
+    Some(code) => (own simplified).rewrite(ssa.compact(own code))
+    None => Ok(own simplified)
+  }
 }
