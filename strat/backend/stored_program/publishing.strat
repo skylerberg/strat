@@ -5,6 +5,9 @@ use backend.object
 use backend.rows
 use backend.symbol
 use standard.files
+use standard.sqlite
+
+let program_suffix: String = ".program"
 
 public type PublishError =
   | FailedAccess(error: SystemError)
@@ -17,7 +20,85 @@ public type BuildFailure[Failure] =
 
 public type Method = Patched | Rendered
 
-public type Publication(method: Method, is_stored: Bool)
+public type StateFailure =
+  | UnusableDatabase(error: sqlite.Error)
+  | DamagedRows
+  | DamagedImage
+
+public fn StateFailure.describe(self) -> String {
+  match self {
+    UnusableDatabase(error) => "SQLite cannot use the stored program: ${error.message}"
+    DamagedRows => "the stored program is damaged"
+    DamagedImage => "the executable does not hold a map of its contents"
+  }
+}
+
+public type Publication(method: Method, state_failure: Option[StateFailure])
+
+type StoredProgram(rows: Option[ProgramRows], failure: Option[StateFailure])
+
+fn StoredProgram.record(mut self, failure: own StateFailure) {
+  if self.failure is None {
+    self.failure = Some(own failure)
+  }
+}
+
+fn StoredProgram.require[Value](mut self, outcome: own Result[Value, sqlite.Error]) -> Option[Value]
+  uses RunForever
+{
+  match own outcome {
+    Ok(value) => Some(own value)
+    Err(error) => {
+      mut self.record(StateFailure.UnusableDatabase(own error))
+      let unusable = own self.rows
+      self.rows = None
+      if own unusable is Some(rows) {
+        var closing = own rows
+        mut closing.abandon()
+        own closing.close()
+      }
+      None
+    }
+  }
+}
+
+fn StoredProgram.begin(mut self)
+  uses RunForever
+{
+  if mut self.rows is Some(opened) {
+    let begun = mut opened.begin()
+    let _ = mut self.require(own begun)
+  }
+}
+
+fn StoredProgram.read_baseline(mut self, compiler: image.Digest, stamp: Option[image.Digest]) -> Option[List[UInt8]]
+  uses RunForever
+{
+  let present = stamp?
+  let selected = match mut self.rows {
+    Some(opened) => mut opened.read_baseline(compiler, present)
+    None => return None
+  }
+  mut self.require(own selected)?
+}
+
+fn StoredProgram.erase(mut self)
+  uses RunForever
+{
+  if mut self.rows is Some(opened) {
+    let erased = mut opened.erase()
+    let _ = mut self.require(own erased)
+  }
+}
+
+fn StoredProgram.write(mut self, changes: own rows.RowChanges)
+  uses RunForever
+{
+  if mut self.rows is Some(opened) {
+    let written = mut opened.write(own changes)
+    let _ = mut self.require(own written)
+  }
+}
 
 fn accept_link[Value](outcome: own Result[Value, linker.LinkError]) -> Result[Value, PublishError] {
   match own outcome {
@@ -26,52 +107,24 @@ fn accept_link[Value](outcome: own Result[Value, linker.LinkError]) -> Result[Va
   }
 }
 
-fn needs_rendering(error: image_file.ImageFileError) -> Bool {
-  match error {
-    NotPatchable | ReplacedMeanwhile | FailedRendering(DamagedImage) => true
-    _ => false
-  }
-}
-
-fn write_rows(stored: mut Option[ProgramRows], changes: own rows.RowChanges)
-  uses RunForever
-{
-  let is_written = match mut stored {
-    Some(opened) => mut opened.write(own changes)
-    None => true
-  }
-  if !is_written {
-    abandon_rows(mut stored)
-  }
-}
-
-fn abandon_rows(stored: mut Option[ProgramRows])
-  uses RunForever
-{
-  if mut stored is Some(opened) {
-    mut opened.abandon()
-  }
-  let unusable = own stored
-  stored = None
-  if own unusable is Some(rows) {
-    own rows.close()
-  }
-}
-
 fn publish_staged(
   staged: image_file.StagedImage,
-  stored: mut Option[ProgramRows],
+  stored: mut StoredProgram,
   baseline: own List[UInt8],
   compiler: image.Digest,
-) -> Result[Bool, PublishError]
+) -> Result[Unit, PublishError]
   uses FileWrite, RunForever
 {
-  let published = match mut stored {
+  let published = match mut stored.rows {
     Some(opened) => mut opened.finish(compiler, staged.stamp(), own baseline, publish: fn() { staged.publish() })
-    None => staged.publish().map(fn(_) { false })
+    None => staged.publish().map(fn(_) { Finished.Stored })
   }
-  match published {
-    Ok(is_stored) => Ok(is_stored)
+  match own published {
+    Ok(Stored) => Ok(Unit)
+    Ok(Unstored(error)) => {
+      mut stored.record(StateFailure.UnusableDatabase(own error))
+      Ok(Unit)
+    }
     Err(error) => {
       let _ = staged.discard()
       Err(PublishError.FailedAccess(error))
@@ -82,46 +135,58 @@ fn publish_staged(
 public type Compilation(change: linker.Change, baseline: List[UInt8])
 
 fn link_patch(
-  stored: mut Option[ProgramRows],
+  stored: mut StoredProgram,
   change: own linker.Change,
   entry: symbol.Symbol,
 ) -> Result[Option[linker.StoredUpdate], PublishError]
   uses RunForever
 {
-  let linked = match mut stored {
+  let linked = match mut stored.rows {
     Some(opened) => mut opened.link_change(own change, entry)
     None => return Ok(None)
   }
   match own linked {
     Ok(update) => Ok(Some(own update))
-    Err(DamagedPlacements) => Ok(None)
-    Err(error) => Err(PublishError.FailedLink(own error))
+    Err(Unread(error)) => {
+      mut stored.record(StateFailure.UnusableDatabase(own error))
+      Ok(None)
+    }
+    Err(Unlinked(DamagedPlacements)) => {
+      mut stored.record(StateFailure.DamagedRows)
+      Ok(None)
+    }
+    Err(Unlinked(error)) => Err(PublishError.FailedLink(own error))
   }
 }
 
 fn publish_patch(
   executable: files.Path,
-  stored: mut Option[ProgramRows],
+  stored: mut StoredProgram,
   baseline: own List[UInt8],
   change: own linker.Change,
   entry: symbol.Symbol,
   compiler: image.Digest,
   clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Granted),
-) -> Result[Option[Bool], PublishError]
+) -> Result[Bool, PublishError]
   uses FileRead, FileWrite, Handles, Random, RunForever, generic Granted
 {
   let relinked = link_patch(mut stored, own change, entry)?
   let Some(update) = own relinked else {
-    return Ok(None)
+    return Ok(false)
   }
   let (linked, changes: linked_changes) = own update
   let outcome = image_file.stage_patch(executable, linked.regions, linked.update, clone)
   match own outcome {
     Ok(staged) => {
-      write_rows(mut stored, own linked_changes)
-      Ok(Some(publish_staged(staged, mut stored, own baseline, compiler)?))
+      mut stored.write(own linked_changes)
+      publish_staged(staged, mut stored, own baseline, compiler)?
+      Ok(true)
     }
-    Err(error) if needs_rendering(error) => Ok(None)
+    Err(ReplacedMeanwhile) => Ok(false)
+    Err(NotPatchable | FailedRendering(DamagedImage)) => {
+      mut stored.record(StateFailure.DamagedImage)
+      Ok(false)
+    }
     Err(error) => Err(PublishError.FailedStage(own error))
   }
 }
@@ -130,12 +195,12 @@ fn publish_rendering(
   executable: files.Path,
   format: image.Format,
   space: linker.AddressSpace,
-  stored: mut Option[ProgramRows],
+  stored: mut StoredProgram,
   baseline: own List[UInt8],
   fragments: own List[object.Fragment],
   entry: symbol.Symbol,
   compiler: image.Digest,
-) -> Result[Bool, PublishError]
+) -> Result[Unit, PublishError]
   uses FileRead, FileWrite, Handles, Random, RunForever
 {
   let (placements, linked) = accept_link(linker.arrange(space, own fragments, entry))?
@@ -147,19 +212,13 @@ fn publish_rendering(
     Err(error) => return Err(PublishError.FailedStage(own error))
   }
   let changes = accept_link(placements.store())?
-  let is_erased = match mut stored {
-    Some(opened) => mut opened.erase()
-    None => true
-  }
-  if !is_erased {
-    abandon_rows(mut stored)
-  }
-  write_rows(mut stored, own changes)
+  mut stored.erase()
+  mut stored.write(own changes)
   publish_staged(staged, mut stored, own baseline, compiler)
 }
 
 fn publish_with_rows[Failure: Storable](
-  stored: mut Option[ProgramRows],
+  stored: mut StoredProgram,
   executable: files.Path,
   format: image.Format,
   space: linker.AddressSpace,
@@ -170,15 +229,9 @@ fn publish_with_rows[Failure: Storable](
 ) -> Result[Publication, BuildFailure[Failure]]
   uses FileRead, FileWrite, Handles, Random, RunForever, generic Compiling, generic Cloning
 {
-  let is_begun = match mut stored {
-    Some(opened) => mut opened.begin()
-    None => true
-  }
-  if !is_begun {
-    abandon_rows(mut stored)
-  }
+  mut stored.begin()
   let outcome = build_in_transaction(mut stored, executable, format, space, entry, compiler, compile, clone)
-  if outcome is Err(_) && mut stored is Some(opened) {
+  if outcome is Err(_) && mut stored.rows is Some(opened) {
     mut opened.abandon()
   }
   outcome
@@ -194,7 +247,7 @@ fn accept_compilation[Failure](
 }
 
 fn build_in_transaction[Failure: Storable](
-  stored: mut Option[ProgramRows],
+  stored: mut StoredProgram,
   executable: files.Path,
   format: image.Format,
   space: linker.AddressSpace,
@@ -208,19 +261,13 @@ fn build_in_transaction[Failure: Storable](
   let stamp = image_file.read_stamp(executable).map_error[BuildFailure[Failure]](fn(error) {
     BuildFailure.Unpublished(PublishError.FailedAccess(error))
   })?
-  let previous = match stamp {
-    Some(present) => match mut stored {
-      Some(opened) => mut opened.read_baseline(compiler, present)
-      None => None
-    }
-    None => None
-  }
+  let previous = mut stored.read_baseline(compiler, stamp)
   if previous is Some(_) {
     let (change, baseline) = accept_compilation(compile(previous))?
     let patched = publish_patch(executable, mut stored, own baseline, own change, entry, compiler, clone)
     match own patched {
-      Ok(Some(is_stored)) => return Ok(Publication(method: Method.Patched, is_stored))
-      Ok(None) => {}
+      Ok(true) => return Ok(Publication(method: Method.Patched, state_failure: copy stored.failure))
+      Ok(false) => {}
       Err(error) => return Err(BuildFailure.Unpublished(own error))
     }
   }
@@ -236,13 +283,14 @@ fn build_in_transaction[Failure: Storable](
     compiler,
   )
   match own rendered {
-    Ok(is_stored) => Ok(Publication(method: Method.Rendered, is_stored))
+    Ok(_) => Ok(Publication(method: Method.Rendered, state_failure: copy stored.failure))
     Err(error) => Err(BuildFailure.Unpublished(own error))
   }
 }
 
 public fn publish_build[Failure: Storable](
-  executable: files.Path,
+  directory: files.Path,
+  name: String,
   format: image.Format,
   space: linker.AddressSpace,
   entry: symbol.Symbol,
@@ -252,10 +300,17 @@ public fn publish_build[Failure: Storable](
 ) -> Result[Publication, BuildFailure[Failure]]
   uses FileRead, FileWrite, Handles, Random, RunForever, generic Compiling, generic Cloning
 {
-  var stored = ProgramRows.open(executable)
+  let (rows: opened, failure) = ProgramRows.open(directory, name: "${name}${program_suffix}")
+  let state_failure = match own failure {
+    Some(error) => Some(StateFailure.UnusableDatabase(own error))
+    None => None
+  }
+  var stored = StoredProgram(rows: own opened, failure: own state_failure)
+  let executable = directory.join(name)
   let outcome = publish_with_rows(mut stored, executable, format, space, entry, compiler, compile, clone)
-  if own stored is Some(opened) {
-    own opened.close()
+  let (rows: finished, ..) = own stored
+  if own finished is Some(closing) {
+    own closing.close()
   }
   outcome
 }

@@ -1,0 +1,279 @@
+use backend.compilation_input
+use backend.executable
+use core
+use core.identity
+use core.program
+use core.types
+use mir.mir
+use specialization
+use standard_library.libc
+use type_properties
+
+fn renumber(
+  ranks: Map[UInt64, executable.BlockId],
+  target: executable.BlockId,
+) -> Result[executable.BlockId, Inconsistency] {
+  require(copy ranks.get(target.index))
+}
+
+fn renumber_optional(
+  ranks: Map[UInt64, executable.BlockId],
+  target: Option[executable.BlockId],
+) -> Result[Option[executable.BlockId], Inconsistency] {
+  match target {
+    Some(block) => Ok(Some(renumber(ranks, block)?))
+    None => Ok(None)
+  }
+}
+
+fn convert_terminator[End: Storable](
+  ranks: Map[UInt64, executable.BlockId],
+  terminator: executable.Terminator[RegionEnd],
+  convert: (fn(RegionEnd) -> Option[End] views nothing),
+) -> Result[executable.Terminator[End], Inconsistency] {
+  Ok(
+    match terminator {
+      Goto(target) => executable.Terminator.Goto(renumber(ranks, target)?)
+      EnterLoop(header) => executable.Terminator.EnterLoop(renumber(ranks, header)?)
+      Branch(condition, yes, no) => executable.Terminator.Branch(
+        condition: copy condition,
+        yes: renumber(ranks, yes)?,
+        no: renumber(ranks, no)?,
+      )
+      SwitchVariant(choice) => {
+        var targets: List[Option[executable.BlockId]] = List.with_capacity(choice.targets.length())
+        for target in choice.targets {
+          mut targets.push(renumber_optional(ranks, target)?)
+        }
+        executable.Terminator.SwitchVariant(executable.VariantSwitch(sum: choice.sum, own targets))
+      }
+      SwitchInteger(choice) => {
+        var cases: Map[UInt64, executable.BlockId] = [:]
+        for key, target in choice.cases {
+          mut cases.insert(key, renumber(ranks, target)?)
+        }
+        let default = renumber(ranks, choice.default)?
+        executable.Terminator.SwitchInteger(
+          executable.IntegerSwitch(subject: copy choice.subject, own cases, default),
+        )
+      }
+      Loop(part, iteration, body, after) => executable.Terminator.Loop(
+        part,
+        iteration: copy iteration,
+        body: renumber(ranks, body)?,
+        after: renumber(ranks, after)?,
+      )
+      ContinueLoop(head) => executable.Terminator.ContinueLoop(renumber(ranks, head)?)
+      RunGroup(id, group, after) =>
+        executable.Terminator.RunGroup(id, group: copy group, after: renumber_optional(ranks, after)?)
+      CallWithoutReturn(callee, arguments) =>
+        executable.Terminator.CallWithoutReturn(callee, arguments: copy arguments)
+      Panic(message) => executable.Terminator.Panic(message)
+      Todo => executable.Terminator.Todo
+      Unreachable => executable.Terminator.Unreachable
+      Leave(end) => executable.Terminator.Leave(require(convert(end))?)
+    },
+  )
+}
+
+fn conclude[End: Storable](
+  written: Map[UInt64, WrittenBlock],
+  convert: (fn(RegionEnd) -> Option[End] views nothing),
+) -> Result[executable.Region[End], Inconsistency] {
+  var ranks: Map[UInt64, executable.BlockId] = [:]
+  for index, _ in written {
+    mut ranks.insert(index, executable.BlockId(ranks.length()))
+  }
+  var blocks: List[executable.Block[End]] = List.with_capacity(written.length())
+  for _, block in written {
+    let loop = renumber_optional(ranks, block.loop.map(fn(head) { executable.BlockId(head) }))?
+    let terminator = convert_terminator(ranks, block.terminator, convert)?
+    mut blocks.push(
+      executable.Block(loop, statements: copy block.statements, own terminator, terminator_origin: block.origin),
+    )
+  }
+  require(executable.Region.create(own blocks))
+}
+
+fn uses_capability(callee: mir.Callee, capability: identity.DefinitionId) -> Bool {
+  types.list_uses(callee.uses).any(fn(item) { item.base is Capability(used) && used == capability })
+}
+
+fn is_concurrent(terminator: mir.Terminator) -> Bool {
+  terminator is Fork(..) | For((loop: (schedule: Concurrent(..), ..), ..))
+}
+
+fn requires_capability(body: mir.GraphBody, capability: identity.DefinitionId) -> Bool {
+  body.blocks.any(fn(block) {
+    let is_called = block.statements.any(fn(statement) {
+      statement.kind is Basic(Call(call, ..)) && uses_capability(call.callee, capability)
+    })
+    let is_pulled = block.terminator is For(head)
+      && head.iteration is Pull(next, ..)
+      && uses_capability(next, capability)
+    is_called || is_pulled || (capability == tasks_capability && is_concurrent(block.terminator))
+  })
+}
+
+fn find_receiver(body: mir.GraphBody) -> Option[UInt64] {
+  copy body.parameters.find(fn(local) {
+    body.locals.get(local) is Some(info) && info.kind is Source(local: SelfLocal, ..)
+  })
+}
+
+fn Declared.derive_own_provider(
+  self,
+  definition: identity.DefinitionId,
+  substitution: types.Substitution,
+  received: List[identity.DefinitionId],
+  body: mir.GraphBody,
+) -> Option[core.Provided]
+  uses Panic
+{
+  let ProviderMethod(container: implementation, ..) = self.definitions.find_declaration(definition)?.relationship else {
+    return None
+  }
+  let capability = self.definitions.read_provider_interface(implementation).capability
+  if received.contains(capability) || !requires_capability(body, capability) || find_receiver(body) is None {
+    return None
+  }
+  Some(core.Provided(capability, impl: implementation, arguments: copy substitution))
+}
+
+fn FunctionDraft.provide_own(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  point: Point,
+  written: mir.GraphBody,
+  bound: core.Provided,
+) -> Result[List[VisibleEvidence], Inconsistency]
+  uses Panic, RunForever
+{
+  let binding = require(mut self.describe_binding(declared, body, point, bound, tasks: None)?)?
+  let receiver = require(find_receiver(written))?
+  let located = mut self.locate(declared, mut body.head, point.scope, mir.Place.local(receiver))?
+  let place = mut self.strip_place(declared, mut body.head, located)?.place
+  mut body.note_address(place, executable.Addressing.Borrowed)
+  Ok(mut body.write_provision(mut block, executable.Provision(value: Some(place), bindings: [own binding])))
+}
+
+type DescribedBody(body: executable.Body, captured: List[executable.LocalId])
+
+fn FunctionDraft.describe_body(
+  mut self,
+  declared: Declared,
+  function: specialization.FunctionName,
+  substitution: types.Substitution,
+  final: FinalBody,
+  captures: List[UInt64],
+  signature: compilation_input.Signature,
+  can_provide_own: Bool,
+  system: libc.System,
+) -> Result[DescribedBody, Inconsistency]
+  uses Panic, RunForever
+{
+  let written = final.body
+  let received = written.parameters.filter(fn(local) {
+    written.locals.get(local) is Some(info) && !is_proof(info)
+  })
+  var entry_locals = copy received
+  mut entry_locals.append_items(captures)
+  let tasks = list_task_locals(written, entry_locals)
+  let exported = list_exported(tasks)
+  let described = mut self.describe_locals(declared, substitution, function.absent, final, exported)?
+  let scope = copy described.scope
+  var body = copy described.body
+  let own_provider = if can_provide_own {
+    let definition = function.instance.definition
+    declared.derive_own_provider(definition, substitution, signature.capabilities, written)
+  } else {
+    None
+  }
+  let visible = Visible([receive_evidence(mut body.head, signature.capabilities)])
+  let region = RegionDraft(body: written, tasks, purpose: Purpose.Function(signature.result), system)
+  let blocks = mut self.write_region(declared, mut body, scope, own visible, region, mir.entry_block, own_provider)?
+  let concluded = conclude(blocks, fn(end) {
+    if end is Returned(value) { Some(executable.FunctionEnd.Return(copy value)) } else { None }
+  })?
+  let parameters = identify_locals(scope, received)?
+  let captured = identify_locals(scope, captures)?
+  let locals = body.locals.map(fn(drafted) { copy drafted.local })
+  Ok(
+    DescribedBody(
+      body: executable.Body(own parameters, own locals, head: own body.head, region: own concluded),
+      own captured,
+    ),
+  )
+}
+
+public type DescribedGraph(
+  graph: executable.Graph,
+  types: compilation_input.TypeDeclarations,
+  data: List[compilation_input.Data],
+)
+
+fn FunctionDraft.describe_graph(
+  mut self,
+  declared: Declared,
+  function: specialization.FunctionName,
+  checked: mir.CheckedGraph,
+  system: libc.System,
+) -> Result[executable.Graph, Inconsistency]
+  uses Panic, RunForever
+{
+  let written = declared.definitions.read_signature(function.instance.definition)
+  let substitution = written.make_substitution(function.instance.arguments)
+  let final = declared.derive_final_bodies(written, substitution, checked)
+  let signature =
+    mut self.types.describe_signature(declared, write_function(written), substitution, function.absent)
+  let root = mut self.describe_body(
+    declared,
+    function,
+    substitution,
+    final.root,
+    captures: [],
+    signature,
+    can_provide_own: true,
+    system,
+  )?
+  var lambdas: List[executable.Lambda] = []
+  for lambda, body in checked.graph().lambdas.zip(final.lambdas) {
+    let closure =
+      mut self.types.describe_signature(declared, write_closure(lambda.function_type), substitution, absent: [])
+    let described = mut self.describe_body(
+      declared,
+      function,
+      substitution,
+      body,
+      lambda.captures,
+      closure,
+      can_provide_own: false,
+      system,
+    )?
+    mut lambdas.push(
+      executable.Lambda(body: copy described.body, environment: copy described.captured, signature: copy closure),
+    )
+  }
+  Ok(executable.Graph(own signature, root: copy root.body, own lambdas))
+}
+
+public fn describe_function(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  function: specialization.FunctionName,
+  checked: mir.CheckedGraph,
+  system: libc.System,
+) -> DescribedGraph
+  uses Panic, RunForever
+{
+  var draft = FunctionDraft.create()
+  match mut draft.describe_graph(Declared(definitions, type_facts), function, checked, system) {
+    Ok(graph) => DescribedGraph(own graph, types: copy draft.types.declarations, data: copy draft.data.entries)
+    Err(Malformed) => {
+      let name = definitions.show(function.instance.definition)
+      Panic.crash("compiler bug in the description of a function: the graph of ${name} breaks an invariant")
+    }
+  }
+}
