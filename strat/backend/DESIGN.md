@@ -504,9 +504,18 @@ A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
 The key of a lowered unit is the digest of the unit, of the checked MIR of its
-enclosing function, and of the declarations that its lowering read. Elaboration,
-resolution, and the expansion of the MIR each record the definitions that they
-read. A key needs no elaboration.
+enclosing function, and of the declarations that its lowering read. A key needs no
+elaboration.
+
+A read of a declaration records itself. `declarations` holds the program and the
+type facts, and gives no access to either except through accessors that take a
+`mut Reads`. An accessor records the definition that it looks up. `instances` and
+`elaboration` pass a `Reads` along, and `representation.Types` holds one for
+`resolution` and `glue`. A `Memo` keeps the reads that computed each value and
+records them again on a hit, so a cached layout has the dependencies of a computed
+one. The digest of a type covers its type facts, which are derived from the types of
+its fields. A build therefore adds to the changed definitions every type that holds a
+changed type, and those whose digest is the stored one invalidate nothing. The expansion of the MIR belongs to the front end and lists its own reads.
 
 A function is lowered together with its lambdas and tasks, from one elaboration.
 Discovery works in rounds. A round reads the stored records of its units, lowers
