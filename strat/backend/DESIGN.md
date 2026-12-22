@@ -340,7 +340,7 @@ b3:
 |---|---|
 | `l2.v1.0` | Field 0 of variant 1 of the place `l2` |
 | `l2.*` | What the pointer in `l2` points at |
-| `l2[l4]`, `l2[l4]!@12` | An element whose index is proven in range, and one whose index is checked at node 12 |
+| `l2[l4]` | An element. A check before the statement states that the index is in range |
 | `copy l1`, `move l1` | An operand of the type of its place |
 | `convert view l1 as t8` | A view of a wrapper, stored as a wrapper of views |
 | `view l1`, `mut l1` | An argument that is passed in place, or a borrow |
@@ -371,8 +371,10 @@ The form decides what the types hold:
 - **A block stands after its predecessors.** Only `repeat` leads back, to the head of its
   loop. A region is opaque and is made only from blocks in this order, so one pass
   sees each block after every block that leads forward to it.
-- **A step holds a source position only if it is checked.** A step that is proven in
-  range cannot fail there.
+- **A step of a place never fails.** A bounds check is a statement of its own, with its
+  own source position. It stands where MIR evaluates the place: before the statement that
+  uses it, the target's checks before those of the value, and in the order of the operands.
+  Two reads of one element are one place, and each has its own check.
 
 ## Information between layers
 
