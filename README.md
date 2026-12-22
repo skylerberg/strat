@@ -32,7 +32,9 @@ same `bin` directory, which `STRAT_HOME` also moves.
 
 The compiler builds programs with a C compiler, `clang` or `cc` on `PATH` or
 the one that `STRAT_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
-or the one that `STRAT_Z3` names.
+or the one that `STRAT_Z3` names. With `--native`, `strat build --dev`,
+`strat run`, and `strat test` use the compiler's own backend and need no C
+compiler.
 
 ## Building the compiler
 

@@ -1,4 +1,5 @@
 use backend.build
+use backend.image
 use backend.image_file
 use backend.stored_program
 use codegen.backend
@@ -26,11 +27,64 @@ fn describe_publish_error(program_path: files.Path, error: stored_program.Publis
   }
 }
 
+fn describe_delivery_error(program_path: files.Path, error: image_file.ImageFileError) -> String {
+  describe_publish_error(program_path, stored_program.PublishError.FailedStage(copy error))
+}
+
+fn report_native_failure(message: String) -> ExitCode
+  uses Console, StatusLine
+{
+  StatusLine.abandon_stage()
+  StatusLine.end_table()
+  Console.print_error("error: ${message}\n")
+  exit_cannot_run
+}
+
+fn prepare_image_directory(project_root: files.Path) -> Result[files.Path, String]
+  uses FileRead, FileWrite
+{
+  let directory = project_root.join("_build").join("driver").join("native")
+  files.create_directories(directory).map_error(fn(error) {
+    "cannot create ${format.path(directory)}: ${format.system_error(error)}"
+  })?
+  Ok(own directory)
+}
+
+fn name_image(definitions: program.Program, goal: native_compilation.Goal) -> String {
+  match goal {
+    Program(main) => definitions.show(main)
+    Tests(_) => "tests"
+  }
+}
+
+fn deliver_image(
+  image_path: files.Path,
+  stamp: image.Digest,
+  destination: files.Path,
+) -> Result[Bool, image_file.ImageFileError]
+  uses Environment, FileRead, FileWrite, Handles, Processes
+{
+  let name = destination.file_name().ok_or(image_file.ImageFileError.FailedAccess(SystemError.InvalidInput))?
+  let staging = destination.with_file_name(".${name}.${Environment.platform().process_identifier}.partial")
+  let accept = fn(outcome: Result[Unit, SystemError]) {
+    outcome.map_error(fn(error) { image_file.ImageFileError.FailedAccess(error) })
+  }
+  image_file.clone_file(image_path, staging)?
+  let cloned = image_file.read_stamp(staging)
+  if cloned == Ok(Some(stamp)) {
+    accept(FileWrite.rename(staging, to: destination))?
+    return Ok(true)
+  }
+  accept(FileWrite.remove(staging))?
+  match cloned {
+    Ok(_) => Ok(false)
+    Err(error) => Err(image_file.ImageFileError.FailedAccess(error))
+  }
+}
+
 fn build_natively(
-  directory: files.Path,
-  program_name: String,
+  project_root: files.Path,
   compiler_version: String,
-  system: libc.System,
   x86_64: x86_64_level.Level,
   core_definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
@@ -39,51 +93,85 @@ fn build_natively(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   goal: native_compilation.Goal,
+  destination: files.Path,
 ) -> Result[Unit, ExitCode]
   uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, StatusLine
 {
+  let system = libc.from_platform(Environment.platform()).map_error(fn(message) { report_native_failure(message) })?
   let Some(target) = build.Target.from_system(system, x86_64_level: x86_64) else {
-    StatusLine.abandon_stage()
-    StatusLine.end_table()
-    Console.print_error("error: the native backend does not support this target\n")
-    return Err(exit_cannot_run)
+    return Err(report_native_failure("the native backend does not support this target"))
   }
-  let outcome = native_compilation.build_program(
-    directory,
-    program_name,
-    compiler_version,
-    target,
-    mut store,
-    session,
-    mut core_definitions,
-    mut type_facts,
-    mut file_table,
-    mut evaluations,
-    goal,
-    clone: image_file.clone_file,
-  )
-  match outcome {
-    Ok(publication) => {
-      if publication.state_failure is Some(failure) {
-        Console.print_error("note: compiled the whole program again: ${failure.describe()}\n")
-      }
-      Ok(Unit)
+  let directory = prepare_image_directory(project_root).map_error(fn(message) { report_native_failure(message) })?
+  let name = name_image(core_definitions, goal)
+  StatusLine.show_activity("compiling natively")
+  while true {
+    let outcome = native_compilation.build_program(
+      directory,
+      name,
+      compiler_version,
+      target,
+      mut store,
+      session,
+      mut core_definitions,
+      mut type_facts,
+      mut file_table,
+      mut evaluations,
+      goal,
+      clone: image_file.clone_file,
+    )
+    let publication = match own outcome {
+      Ok(published) => own published
+      Err(Uncompiled(error)) => return Err(report_database_error(error))
+      Err(Unpublished(error)) =>
+        return Err(report_native_failure(describe_publish_error(directory.join(name), error)))
     }
-    Err(Uncompiled(error)) => Err(report_database_error(error))
-    Err(Unpublished(error)) => {
-      StatusLine.abandon_stage()
-      StatusLine.end_table()
-      Console.print_error("error: ${describe_publish_error(directory.join(program_name), error)}\n")
-      Err(exit_cannot_run)
+    if publication.state_failure is Some(failure) {
+      Console.print_error("note: compiled the whole program again: ${failure.describe()}\n")
+    }
+    match deliver_image(directory.join(name), publication.stamp, destination) {
+      Ok(true) => return Ok(Unit)
+      Ok(false) => {}
+      Err(error) => return Err(report_native_failure(describe_delivery_error(destination, error)))
     }
   }
 }
 
-fn run_tests_natively(
-  directory: files.Path,
-  program_name: String,
+fn build_temporary_natively(
+  project_root: files.Path,
   compiler_version: String,
-  system: libc.System,
+  x86_64: x86_64_level.Level,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  evaluations: mut compilation.Evaluations,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  goal: native_compilation.Goal,
+) -> Result[files.Path, ExitCode]
+  uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, StatusLine
+{
+  let program_path = prepare_temporary_program_path(project_root, prefix: "native").map_error(fn(message) {
+    report_native_failure(message)
+  })?
+  build_natively(
+    project_root,
+    compiler_version,
+    x86_64,
+    mut core_definitions,
+    mut type_facts,
+    mut file_table,
+    mut evaluations,
+    mut store,
+    session,
+    goal,
+    destination: program_path,
+  )?
+  Ok(own program_path)
+}
+
+fn run_tests_natively(
+  project_root: files.Path,
+  compiler_version: String,
   x86_64: x86_64_level.Level,
   time_limit_ms: UInt64,
   core_definitions: mut program.Program.Typed,
@@ -113,16 +201,12 @@ fn run_tests_natively(
     return report_test_records([], is_json)
   }
   let Ok(time_limit) = integers.try_from_integer[UInt32, UInt64](time_limit_ms) else {
-    StatusLine.end_table()
-    Console.print_error("error: the time limit of a test is at most ${UInt32.maximum} milliseconds\n")
-    return exit_cannot_run
+    return report_native_failure("the time limit of a test is at most ${UInt32.maximum} milliseconds")
   }
   let selection = native_compilation.TestSelection(tests: copy tests, time_limit)
-  let built = build_natively(
-    directory,
-    program_name,
+  let built = build_temporary_natively(
+    project_root,
     compiler_version,
-    system,
     x86_64,
     mut core_definitions,
     mut type_facts,
@@ -132,17 +216,19 @@ fn run_tests_natively(
     session,
     native_compilation.Goal.Tests(own selection),
   )
-  if built is Err(code) {
-    return code
+  let program_path = match own built {
+    Ok(published) => own published
+    Err(code) => return code
   }
   let total = tests.length()
   show_backend_progress(backend.Progress.Running(ended: 0, total))
   let outcome = backend.run_test_program(
-    directory.join(program_name),
+    program_path,
     total,
     report_ended: fn(ended) { show_backend_progress(backend.Progress.Running(ended, total)) },
     arguments: [],
   )
+  let _ = FileWrite.remove(program_path)
   match own outcome {
     Ok(records) => {
       StatusLine.end_table()
@@ -153,9 +239,7 @@ fn run_tests_natively(
       report_test_records(labeled, is_json)
     }
     Err(message) => {
-      StatusLine.abandon_stage()
-      StatusLine.end_table()
-      Console.print_error("error: ${message}\n")
+      let _ = report_native_failure(message)
       ExitCode.failure
     }
   }
