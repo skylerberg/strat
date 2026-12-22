@@ -1,8 +1,6 @@
 # File modules
 
-This document records the target language rules. The [guide](../GUIDE.md)
-describes the current compiler. The path conventions and migration below
-are proposals.
+The [guide](../GUIDE.md) describes the source layout and visibility rules.
 
 ## Language rules
 
@@ -58,7 +56,7 @@ Exercise the following cases with a fresh database and after an edit.
 - Rename a file. The old import fails, the new import resolves, and the
   cache cannot supply declarations under the old path.
 
-## Proposed paths and test layout
+## Module paths and test layout
 
 Give each logical path one spelling. In package `geometry`, use
 `root.strat` for `geometry`, `point.strat` for `geometry.point` and
@@ -71,86 +69,4 @@ single-file programs.
 Pair companions by stem. For suites split across many files, keep private
 tests with the owner. Give tests of public or internal APIs their own
 test-only modules with explicit imports. Scope a test provider to the
-tests of its module. Decide the root filename and the treatment of
-unpaired test files before rewriting paths.
-
-## Bootstrap plan
-
-CI uses the installed release and its library to build the checkout's
-compiler and integration runner. The resulting compiler checks the
-checkout with the checkout's library. Both compilers must agree on module
-identities for the migrated sources. The two libraries must expose every
-path, signature and contract used by the bootstrap sources.
-
-### 1. Prepare the source with the current compiler
-
-Use a directory per intended module while the compiler still reads
-directory modules. Keep one production file per directory. For example,
-move the body checker from `pipeline/inference.strat` to
-`pipeline/inference/inference.strat` in the compiler tree. Expose the
-cross-file entry points as `internal`. Callers import `pipeline.inference`
-and call `inference.check_bodies`. Cyclic imports within a package allow
-this split without changing the package graph.
-
-Move methods and implementations home before separating files. A helper
-that needs no receiver can remain a function in its own module. Keep
-private helpers with their owner where practical. Review each increase
-in visibility. Preserve existing standard library paths used by the
-compiler, including well-known types and methods. For example, moving
-`Deque` methods into the file defining `collections.Deque` preserves its
-identity. A new standard library API needed by the compiler must ship
-before bootstrap sources start using it.
-
-Inventory imports, declaration owners and private references using
-resolved definitions. A migration tool should compare the bindings
-before and after each move, allowing the planned path changes. Include
-the compiler, standard library, tools, test helpers and generated projects.
-Pilot one package before applying the rewrite across the repository.
-
-### 2. Ship one compatibility release
-
-Teach the compiler to read the new layout while it can still build the
-old checkout. Use an explicit temporary opt-in per source root, including
-the separately loaded standard library. One possible implementation is
-a marker file at the package root. If we use a marker, teach source
-discovery, generated fixtures and release packaging to carry it. The
-standard library has no ordinary package manifest and the release script
-currently copies only production source files. Select the layout once
-during project loading. Include it in cache identity. Never probe for a
-missing symbol in the other layout.
-
-Share one path mapping between [project loading](packages/project/project.strat)
-and [standard library loading](packages/standard_sources/standard_sources.strat).
-Exercise both loaders, the integration runner, generated projects and the
-release archive in CI. Update library discovery and installation to
-recognize the future `standard/core.strat` path before shipping an archive
-with that path. Publish and install the compatibility release while the
-checkout still uses the old layout.
-
-### 3. Move files without changing logical names
-
-With the compatibility release installed, change each prepared package
-to file modules. Move `pipeline/inference/inference.strat` to
-`pipeline/inference.strat`. The import stays `pipeline.inference`.
-Move companions with their owners. Switch a whole package at a time.
-Keep integration fixtures, project generators, documentation examples
-and tool path handling consistent with the layout they target.
-
-Move the standard library with the same path preservation rule. Verify
-the installed archive and the checkout sources separately. Update
-hard-coded paths in [the installer](../install.sh), the
-[bootstrap cache key](../.github/actions/strat-bootstrap/action.yml) and
-[Strat Diff](../tools/strat-diff/layout/layout.strat).
-Rebuild archives and invalidate incompatible database payloads.
-Run the bootstrap build, self-build, proofs, tests and release smoketest
-before retiring the old layout.
-
-### 4. Remove the transition
-
-Once all inputs use file modules, delete directory namespace assembly,
-the legacy path calculation and the compatibility selector. Keep the
-opt-in on disk while the installed compatibility release still needs it
-to build the compiler. The strict compiler ignores it. Publish and install
-the strict release, then remove the temporary files and remaining installer
-fallbacks. Update the guide and project templates. Verify the strict
-release can build a clean checkout without migration settings.
+tests of its module.

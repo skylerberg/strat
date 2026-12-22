@@ -105,7 +105,7 @@ fi
 tar -xzf "${staging}/${archive}" -C "$staging"
 unpacked="${staging}/strat-${version}-${target}"
 [ -x "${unpacked}/bin/strat" ] || fail "${archive} holds no bin/strat"
-[ -f "${unpacked}/share/strat/standard/core.strat" ] || [ -f "${unpacked}/share/strat/standard/core/core.strat" ] || fail "${archive} holds no standard library"
+[ -f "${unpacked}/share/strat/standard/core.strat" ] || fail "${archive} holds no standard library"
 
 mkdir -p "${prefix}/bin" "${prefix}/share"
 rm -rf "${prefix}/share/strat"
