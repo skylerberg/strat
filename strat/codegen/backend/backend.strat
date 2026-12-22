@@ -7,7 +7,6 @@ use codegen.memory_layout
 use codegen.monomorphic
 use codegen.optimization
 use codegen.startup
-use constant_value
 use core.identity
 use core.program
 use mir.mir
@@ -55,32 +54,14 @@ public type Unshippable(
 
 public type ProgramTrace(reached_definitions: List[identity.DefinitionId], unshippable: List[Unshippable])
 
-public type Constant =
-  | Evaluated(value: constant_value.ConstantValue)
-  | Unfinished(reason: String, site: Option[lowered.Site])
-  | Failed(reason: String)
-
-type LinkFailure =
-  | Unfinished(constant: identity.DefinitionId, reason: String, site: Option[lowered.Site])
-  | Failed(constant: identity.DefinitionId, reason: String)
-
-type Linker(items: Set[lowered.Item])
-
-type Executable(
-  roots: List[lowered.Item],
-  items: Set[lowered.Item],
-  failures: List[LinkFailure],
-)
+type Executable(roots: List[lowered.Item], items: Set[lowered.Item])
 
 public opaque type LinkedProgram(main: identity.DefinitionId, root: lowered.Item, executable: Executable)
-
-type PendingTest(index: UInt64, test: identity.DefinitionId)
 
 public type Lowerer(
   system: libc.System,
   lowering_context: lowering.LoweringContext,
   wrappers: view optimization.Wrappers,
-  constants: view Map[identity.DefinitionId, Constant],
   layout_cache: memory_layout.LayoutCache,
   lowered_items: Map[lowered.Item, emit_c.Fragment],
   preloaded_items: Map[lowered.Item, emit_c.Fragment],
@@ -94,32 +75,24 @@ public fn Lowerer.create(
   type_facts: view type_properties.Facts,
   mir_table: view mir.CheckedTable,
   wrappers: view optimization.Wrappers,
-  constants: view Map[identity.DefinitionId, Constant],
+  constants: view Map[identity.DefinitionId, lowering.Constant],
   stored: own Map[lowered.Item, emit_c.Fragment],
 ) -> Lowerer
   ensures result.system == system
 {
   let lowering_context = lowering.make_lowering_context(
     core_definitions, type_facts,
-    mir_table,
+    mir_table, constants,
   )
   Lowerer(
     system,
     lowering_context: own lowering_context,
     wrappers,
-    constants,
     layout_cache: memory_layout.LayoutCache.create(),
     lowered_items: Map.with_capacity(64),
     preloaded_items: own stored,
     reused_count: 0,
   )
-}
-
-fn LinkFailure.describe(self, declaration_table: program.Program) -> String {
-  match self {
-    Unfinished(constant, reason, ..) | Failed(constant, reason) =>
-      "failed to evaluate constant `${declaration_table.show(constant)}`: ${reason}"
-  }
 }
 
 fn compare_unshippable(left: Unshippable, right: Unshippable) -> Ordering {
@@ -133,28 +106,21 @@ fn same_unshippable_location(left: Unshippable, right: Unshippable) -> Bool {
   left.file == right.file && left.line == right.line && left.column == right.column
 }
 
-fn Lowerer.start_link(self, report_progress: (fn(Progress) uses generic Granted)) -> Linker
-  uses generic Granted
-{
-  report_progress(Progress.Generating(Phase.Lowering))
-  Linker(items: [])
-}
-
 fn Lowerer.ensure_lowered(
   mut self,
   item: lowered.Item,
   report_progress: (fn(Progress) uses generic Granted),
-) -> Option[LinkFailure]
+) -> Result[Unit, String]
   uses Panic, RunForever, generic Granted
   ensures self.system == old(self.system)
 {
   if self.lowered_items.contains(item) {
-    return None
+    return Ok(Unit)
   }
   if mut self.preloaded_items.take(item) is Some(preloaded) {
     mut self.lowered_items.insert(copy item, own preloaded)
     self.reused_count += 1
-    return None
+    return Ok(Unit)
   }
   let context = self.lowering_context
   var layout_env = memory_layout.LayoutEnvironment.from_cache(
@@ -164,16 +130,16 @@ fn Lowerer.ensure_lowered(
       monomorphic.compute_shape(context.core_definitions, context.type_facts, shape_type)
     },
   )
-  let result: Result[lowered.Definition, LinkFailure] = match item {
-    Constant(constant) => match self.constants[constant] {
+  let lowering_result: Result[lowered.Definition, String] = match item {
+    Constant(constant) => match context.constants[constant] {
       Evaluated(value) => Ok(lowering.lower_evaluated_constant(context, mut layout_env, constant, value))
-      Unfinished(reason, site) => Err(LinkFailure.Unfinished(constant, reason: copy reason, site))
-      Failed(reason) => Err(LinkFailure.Failed(constant, reason: copy reason))
+      Todo(message, site) => Ok(lowering.lower_todo_constant(mut layout_env, constant, message, site))
+      Failed(reason) => Err("failed to evaluate constant `${context.core_definitions.show(constant)}`: ${reason}")
     }
     _ => Ok(lowering.lower_with_context(context, mut layout_env, item))
   }
-  let failure = match own result {
-    Err(error) => Some(own error)
+  let linkage: Result[Unit, String] = match own lowering_result {
+    Err(message) => Err(own message)
     Ok(definition) => {
       report_progress(Progress.Generating(Phase.Optimizing))
       let optimized = optimization.optimize(mut layout_env, own definition, self.wrappers)
@@ -181,87 +147,37 @@ fn Lowerer.ensure_lowered(
       let fragment = emit_c.render_definition(context.core_definitions, mut layout_env, optimized)
       report_progress(Progress.Generating(Phase.Lowering))
       mut self.lowered_items.insert(copy item, own fragment)
-      None
+      Ok(Unit)
     }
   }
   self.layout_cache = own layout_env.into_cache()
-  own failure
+  own linkage
 }
 
-fn Linker.enqueue(mut self, queue: mut List[lowered.Item], items: List[lowered.Item]) {
-  for item in items {
-    if mut self.items.insert_new(copy item) {
-      mut queue.push(copy item)
-    }
-  }
-}
-
-fn Linker.link(
+fn Lowerer.link(
   mut self,
-  lowerer: mut Lowerer,
-  roots: List[lowered.Item],
-  report_progress: (fn(Progress) uses generic Granted),
-) -> List[LinkFailure]
-  uses Panic, RunForever, generic Granted
-  ensures lowerer.system == old(lowerer.system)
-{
-  var queue: List[lowered.Item] = []
-  mut self.enqueue(mut queue, roots)
-  var failures: List[LinkFailure] = []
-  var head: UInt64 = 0
-  while head < queue.length()
-    invariant lowerer.system == old(lowerer.system)
-  {
-    if mut lowerer.ensure_lowered(queue[head], report_progress) is Some(failure) {
-      mut failures.push(own failure)
-    } else {
-      let references = lowerer.lowered_items[queue[head]].references()
-      mut self.enqueue(mut queue, references)
-    }
-    head += 1
-  }
-  if !failures.is_empty() {
-    for item in queue {
-      mut self.items.remove(item)
-    }
-  }
-  failures
-}
-
-fn Linker.link_test(
-  mut self,
-  lowerer: mut Lowerer,
-  test_definition: identity.DefinitionId,
-  report_progress: (fn(Progress) uses generic Granted),
-) -> Result[Option[String], String]
-  uses Panic, RunForever, generic Granted
-  ensures lowerer.system == old(lowerer.system)
-{
-  let failures = mut self.link(mut lowerer, [lowering.make_test_root(test_definition)], report_progress)
-  for failure in failures {
-    if failure is Failed(..) {
-      return Err(failure.describe(lowerer.lowering_context.core_definitions))
-    }
-  }
-  Ok(failures.first().map(fn(failure) { failure.describe(lowerer.lowering_context.core_definitions) }))
-}
-
-fn Linker.finish(
-  own self,
-  lowerer: mut Lowerer,
   roots: own List[lowered.Item],
   report_progress: (fn(Progress) uses generic Granted),
-) -> Executable
+) -> Result[Executable, String]
   uses Panic, RunForever, generic Granted
-  ensures lowerer.system == old(lowerer.system)
+  ensures self.system == old(self.system)
 {
+  report_progress(Progress.Generating(Phase.Lowering))
   var entry_points = own roots
   mut entry_points.push(lowering.scheduler_item())
   mut entry_points.push(lowering.seed_initializer_item())
-  var linker = own self
-  let failures = mut linker.link(mut lowerer, entry_points, report_progress)
-  report_progress(lowerer.lowering_progress())
-  Executable(roots: own entry_points, items: own linker.items, own failures)
+  var items: Set[lowered.Item] = []
+  var queue = copy entry_points
+  while mut queue.try_pop() is Some(item)
+    invariant self.system == old(self.system)
+  {
+    if mut items.insert_new(copy item) {
+      mut self.ensure_lowered(item, report_progress)?
+      mut queue.append_items(self.lowered_items[item].references())
+    }
+  }
+  report_progress(self.lowering_progress())
+  Ok(Executable(roots: own entry_points, own items))
 }
 
 type RenderedBatchEntry(
@@ -428,9 +344,6 @@ fn build_executable(
   requires lowerer.system == compiler.system
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  if executable.failures.first() is Some(failure) {
-    return Err(failure.describe(lowerer.lowering_context.core_definitions))
-  }
   report_progress(Progress.Generating(Phase.Emitting))
   let declaration_table = lowerer.lowering_context.core_definitions
   let startup_source = render_start(
@@ -542,7 +455,6 @@ fn build_executable(
 
 fn build_test_program(
   lowerer: mut Lowerer,
-  linker: own Linker,
   resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
@@ -594,7 +506,7 @@ fn build_test_program(
     tests: own entries,
     groups: own group_entries,
   )
-  let executable = own linker.finish(mut lowerer, own all_roots, report_progress)
+  let executable = mut lowerer.link(own all_roots, report_progress)?
   build_executable(
     lowerer,
     resolve_position,
@@ -612,14 +524,13 @@ public fn Lowerer.link_program(
   mut self,
   main: identity.DefinitionId,
   report_progress: (fn(Progress) uses generic Granted),
-) -> LinkedProgram
+) -> Result[LinkedProgram, String]
   uses Panic, RunForever, generic Granted
   ensures self.system == old(self.system)
 {
-  let linker = self.start_link(report_progress)
   let root = lowering.make_root(self.lowering_context.core_definitions, main)
-  let executable = own linker.finish(mut self, [copy root], report_progress)
-  LinkedProgram(main, own root, own executable)
+  let executable = mut self.link([copy root], report_progress)?
+  Ok(LinkedProgram(main, own root, own executable))
 }
 
 public fn build_program(
@@ -657,17 +568,6 @@ public fn build_program(
   )
 }
 
-fn make_incomplete_record(message: own String) -> TestRecord {
-  TestRecord(
-    outcome: TestOutcome.Incomplete,
-    message: Some(own message),
-    echoed: None,
-    output: None,
-    microseconds: 0,
-    cached: false,
-  )
-}
-
 fn Lowerer.lowering_progress(self) -> Progress
   cost time O(1)
 {
@@ -694,10 +594,8 @@ public fn build_tests_binary(
   ensures lowerer.system == old(lowerer.system)
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let linker = lowerer.start_link(report_progress)
   build_test_program(
     mut lowerer,
-    own linker,
     resolve_position,
     compiler,
     build_profile,
@@ -726,73 +624,33 @@ public fn run_tests(
     Err(_) => true
   }
 {
-  var linker = lowerer.start_link(report_progress)
-  var records: Map[UInt64, TestRecord] = Map.with_capacity(tests.length())
-  var runnable: List[PendingTest] = []
-  for index, test_definition in tests.enumerate()
-    invariant lowerer.system == compiler.system
-  {
-    match mut linker.link_test(mut lowerer, test_definition, report_progress)? {
-      Some(message) => mut records.insert(index, make_incomplete_record(own message))
-      None => mut runnable.push(PendingTest(index, test: test_definition))
-    }
-  }
-  if !runnable.is_empty() {
-    let runnable_tests = runnable.map(fn(entry) { entry.test })
-    build_test_program(
-      mut lowerer,
-      own linker,
-      resolve_position,
-      compiler,
-      build_profile,
-      time_limit_ms,
-      tests: runnable_tests,
-      output: program_path,
-      report_progress: report_progress,
-    )?
-    let runnable_count = runnable.length()
-    report_progress(Progress.Running(ended: 0, total: runnable_count))
-    let outcome = run_test_program(
-      program_path,
-      runnable_count,
-      report_ended: fn(ended) { report_progress(Progress.Running(ended, total: runnable_count)) },
-      arguments: [],
-    )
-    let _ = FileWrite.remove(program_path)
-    let runnable_records = outcome?
-    for entry, record in runnable.zip(runnable_records) {
-      mut records.insert(entry.index, copy record)
-    }
-  } else {
-    report_progress(lowerer.lowering_progress())
-    report_progress(Progress.Running(ended: 0, total: 0))
-  }
-  var results: List[TestRecord] = List.with_capacity(tests.length())
-  for index in 0..tests.length()
-    invariant results.length() == index
-  {
-    mut results.push(copy records[index])
-  }
-  Ok(own results)
+  build_test_program(
+    mut lowerer,
+    resolve_position,
+    compiler,
+    build_profile,
+    time_limit_ms,
+    tests,
+    output: program_path,
+    report_progress: report_progress,
+  )?
+  let total = tests.length()
+  report_progress(Progress.Running(ended: 0, total))
+  let outcome = run_test_program(
+    program_path,
+    total,
+    report_ended: fn(ended) { report_progress(Progress.Running(ended, total)) },
+    arguments: [],
+  )
+  let _ = FileWrite.remove(program_path)
+  own outcome
 }
 
 fn Lowerer.trace_item(self, program: LinkedProgram) -> List[lowered.Reached]
   uses Panic, RunForever
 {
-  var unfinished: Map[lowered.Item, lowered.Links] = [:]
-  for entry in program.executable.failures {
-    if entry is Unfinished(constant, site, ..) {
-      let item = lowered.Item.Constant(constant)
-      mut unfinished.insert(copy item, lowered.unfinished_links(item, site))
-    }
-  }
   let lowered_items = self.lowered_items
-  lowered.trace_reachable([copy program.root], lookup: fn(item) {
-    match lowered_items.get(item) {
-      Some(fragment) => Some(fragment.links())
-      _ => unfinished.get(item)
-    }
-  })
+  lowered.trace_reachable([copy program.root], lookup: fn(item) { lowered_items[item].links() })
 }
 
 fn extend_way(way: mut List[identity.DefinitionId], definition: identity.DefinitionId)
