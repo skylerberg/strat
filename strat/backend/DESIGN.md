@@ -509,6 +509,10 @@ the old program, which still exists. After it, the new image names the new
 program. A build that changes no byte of the image keeps the stamp and replaces
 the program by a rename.
 
+The program is written without a sync. A loss of power can lose its bytes, and the
+checksums of the header and the sections then reject the file, so the next build is
+a full one.
+
 If the image has no stamp, or no intact program of the same compiler is stored for
 it, the build starts from an empty program. It reuses the artifacts of `store` and
 links the whole image.
@@ -517,6 +521,12 @@ links the whole image.
 calls again with an empty program when the linked program, the placements, or the
 image is damaged, or when the change appends a region. The compilation returns the new
 baseline with the change, so the baseline names the revision that was compiled.
+
+The linked program has five indexes: the units of a definition's body, its readers,
+the units with positions in it, the referrers of a symbol, and its callers in
+threaded code. An edit records the added and the removed units of an entry without
+reading it. A lookup and the store of the program combine the stored entry with
+that record.
 
 A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
