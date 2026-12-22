@@ -14,6 +14,7 @@ internal type ExistingDeclarationRow(
   kind: language.DefinitionKind,
   visibility: language.Visibility,
   text_hash: List[UInt8],
+  signature_hash: List[UInt8],
 )
 
 internal fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationRow, sqlite.Error] {
@@ -21,14 +22,16 @@ internal fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDec
   let kind = schema.row_definition_kind(row, column: 1)?
   let visibility = schema.row_visibility(row, column: 2)?
   let text_hash = schema.row_blob(row, column: 3)?
-  let file_id = schema.row_file_id(row, column: 4)?
-  let package_id = schema.row_uint64(row, column: 5)?
+  let signature_hash = schema.row_blob(row, column: 4)?
+  let file_id = schema.row_file_id(row, column: 5)?
+  let package_id = schema.row_uint64(row, column: 6)?
   Ok(ExistingDeclarationRow(
     key: database.PackageDeclaration(package_id, definition_id),
     file_id,
     kind,
     visibility,
     own text_hash,
+    own signature_hash,
   ))
 }
 
@@ -42,31 +45,15 @@ fn add_declaration(
   mut rows.integer(schema.definition_kind_code(declaration.kind))
   mut rows.blob(schema.encode_id_pair(file_id.high, file_id.low))
   mut rows.blob(declaration.text_hash)
+  mut rows.blob(declaration.signature_hash)
   mut rows.integer(schema.visibility_code(declaration.visibility))
   mut rows.end_row()
 }
 
-fn stage_changes(keys: List[database.PackageDeclaration]) -> Result[Unit, sqlite.Error]
+fn remove_declarations() -> Result[Unit, sqlite.Error]
   uses statements.Sql
-  cost calls(statements.Sql) <= 1
+  cost calls(statements.Sql) <= 3
 {
-  var batch = sqlite.Rows.new()
-  for key in keys {
-    statements.add_key(mut batch, key.package_id, key.definition_id)
-    mut batch.end_row()
-  }
-  let _ = statements.Sql.execute(
-    "${statements.batch_sql(columns: [])} INSERT OR IGNORE INTO temp.changed_declaration (package_id, def_id) SELECT package_id, def_id FROM batch",
-    [own batch.argument()],
-  )?
-  Ok(Unit)
-}
-
-fn remove_declarations(removed: List[database.PackageDeclaration]) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 5
-{
-  stage_changes(removed)?
   let _ = statements.Sql.execute(
     """
     WITH RECURSIVE ${store.changed_package_ctes_sql}
@@ -194,22 +181,23 @@ fn persist_declarations(changes: own sqlite.Rows, positions: List[sqlite.Value])
   cost calls(statements.Sql) <= 2
 {
   let declarations = statements.batch_sql([
-    "kind", "file_id", "text_hash",
+    "kind", "file_id", "text_hash", "signature_hash",
     "visibility",
   ])
   let _ = statements.Sql.execute(
     """
     ${declarations}
     INSERT INTO declaration (
-      package_id, def_id, kind, file_id, visibility, text_hash,
+      package_id, def_id, kind, file_id, visibility, text_hash, signature_hash,
       invalid
     )
     SELECT package_id, def_id, kind, file_id, visibility,
-           text_hash, 1
+           text_hash, signature_hash, 1
     FROM batch WHERE true
     ON CONFLICT (package_id, def_id) DO UPDATE SET
       kind = excluded.kind, file_id = excluded.file_id,
       visibility = excluded.visibility, text_hash = excluded.text_hash,
+      signature_hash = excluded.signature_hash,
       analysis_status = max(analysis_status, ${schema.stale_analysis}), may_change_run_sites = 1,
       invalid = 1
     """,
@@ -280,15 +268,12 @@ fn diff_files(updates: List[database.PackageUpdate], rows: own List[ExistingDecl
         mut positions.blob(declaration.text_hash)
         mut positions.end_row()
         if mut existing.take(key) is Some(stored) {
-          let moved = stored.file_id != file.file_id
-          let visibility_changed = stored.visibility != declaration.visibility
-          if moved || visibility_changed || stored.kind != declaration.kind {
-            mut invalidated.push(key)
-          }
-          if moved || visibility_changed
+          let signature_changed = stored.file_id != file.file_id
+            || stored.visibility != declaration.visibility
             || stored.kind != declaration.kind
-            || stored.text_hash != declaration.text_hash
-          {
+            || stored.signature_hash != declaration.signature_hash
+          if signature_changed { mut invalidated.push(key) }
+          if signature_changed || stored.text_hash != declaration.text_hash {
             add_declaration(mut declarations, package_id, file.file_id, declaration)
           }
         } else {
@@ -326,7 +311,7 @@ internal fn sync_files_in_transaction(updates: List[database.PackageUpdate]) -> 
   if affected.is_empty() { return publish_packages(updates) }
   let rows = statements.Sql.existing(
     """
-    SELECT d.def_id, d.kind, d.visibility, d.text_hash, d.file_id, d.package_id
+    SELECT d.def_id, d.kind, d.visibility, d.text_hash, d.signature_hash, d.file_id, d.package_id
     FROM strat_rows(?1) input
     CROSS JOIN declaration d ON d.package_id = input.c0 AND d.file_id = input.c1
     """,
@@ -336,14 +321,22 @@ internal fn sync_files_in_transaction(updates: List[database.PackageUpdate]) -> 
   let delta = diff_files(updates, own rows)
   let positions = [own delta.positions.argument()]
   if has_previous { invalidate_relocated_tests(positions)? }
-  if !delta.invalidated.is_empty() {
-    stage_changes(delta.invalidated)?
+  if !delta.removed.is_empty() {
+    let _ = statements.Sql.execute(
+      "INSERT INTO temp.changed_declaration (package_id, def_id) SELECT c0, c1 FROM strat_rows(?1)",
+      [store.declarations_value(delta.removed)],
+    )?
     let _ = statements.Sql.execute(writes.removed_declaration_users_sql, [])?
+  }
+  if !delta.invalidated.is_empty() {
+    let _ = statements.Sql.execute(
+      store.invalidate_signatures_sql("SELECT c0, c1 FROM strat_rows(?1)"),
+      [store.declarations_value(delta.invalidated)],
+    )?
     writes.invalidate_users()?
-    let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
   if !delta.removed.is_empty() {
-    remove_declarations(delta.removed)?
+    remove_declarations()?
   }
   remove_files(own removed)?
   let _ = statements.Sql.execute(insert_files_sql, [own delta.files.argument()])?

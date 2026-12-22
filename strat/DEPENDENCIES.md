@@ -51,16 +51,23 @@ The [Core package](core/strat.toml) defines declaration identities, types,
 checked definitions and their traversals. It depends on the standard library
 catalog and compiler support. The checker owns name resolution, visibility,
 grants, bound solving and exhaustiveness checking. The declarations package
-indexes Core declarations by identity. Diagnostics use the source positions
+indexes headers by identity. Each header pairs a Core declaration with the
+definition kind needed for resolution. The database stores this kind in the
+declaration row so resolution can load a header without decoding the body.
+The frontend derives the same kind from a completed definition's variant
+and member relationship. Diagnostics use the source positions
 and declaration names. Specialization applies type arguments to checked
 signatures and contracts.
 
-The frontend publishes a [Core program](core/program/program.strat)
-keyed by definition ID. A checked definition has one variant for its kind.
+The frontend publishes a [Core program](core/program.strat)
+keyed by definition ID. Each variant of `core.Definition` starts
+with its declaration. Resolution reads the variant tag and declaration
+without decoding the remaining fields.
 A function owns its parameters, contract and optional body. A type owns its
-shape and invariants. A capability declares its operations. The compiler
-projects the signature, body and contract from the definition. A parameter
-retains its declared type and mode when they differ from its binding.
+shape and invariants. A capability declares its operations. Compiler passes
+read the variants directly. The database hashes bodies and contracts
+independently. A parameter retains its declared type and mode when they
+differ from its binding.
 
 The checker resolves each member to its owner and each implementation
 method to its capability method. The implementing type and capability
