@@ -5,15 +5,21 @@ use standard.intrinsic
 use standard.system.calls
 use standard.writing
 
+type Phase =
+  | Idle
+  | Running
+  | Passed(spent: UInt64)
+  | LeavingGroup(spent: UInt64)
+  | Ending
+
 internal type Worker(
   process: Int32,
   commands: Int32,
   reports: Int32,
   output: Int32,
-  running: Bool,
+  phase: Phase,
   number: UInt64,
   current_group: UInt32,
-  ending: Bool,
   started: UInt64,
   unread: intrinsic.Storage[UInt8],
   echoed: intrinsic.Storage[UInt8],
@@ -30,10 +36,9 @@ fn no_worker() -> Worker {
     commands: -1,
     reports: -1,
     output: -1,
-    running: false,
+    phase: Phase.Idle,
     number: 0,
     current_group: 0,
-    ending: false,
     started: 0,
     unread: intrinsic.storage_empty(),
     echoed: intrinsic.storage_empty(),
@@ -177,9 +182,6 @@ fn work(commands: Int32, reports: Int32)
     let Some(word) = read_command_word(commands) else {
       return
     }
-    if word == leave_group_command {
-      continue
-    }
     let before = intrinsic.live_blocks()
     if (word & enter_group_flag) != 0 {
       let group = word & group_mask
@@ -189,6 +191,7 @@ fn work(commands: Int32, reports: Int32)
         report_blocks_left(reports, before: before, after: after)
         intrinsic.libc_exit_at_once(101)
       }
+      write_record(reports, kind: 0, content: "".storage)
     } else {
       intrinsic.run_root(work: fn(_) { intrinsic.run_test(word, evidence: 0) }, item: 0)
       let after = intrinsic.live_blocks()
@@ -257,10 +260,9 @@ fn start(workers: mut List[Worker], index: UInt64)
     commands: command_write,
     reports: report_read,
     output: output_read,
-    running: false,
+    phase: Phase.Idle,
     number: 0,
     current_group: 0,
-    ending: false,
     started: 0,
     unread: intrinsic.storage_empty(),
     echoed: intrinsic.storage_empty(),
@@ -268,23 +270,40 @@ fn start(workers: mut List[Worker], index: UInt64)
   )
 }
 
+fn Worker.is_reporting(self) -> Bool {
+  !(self.phase is Idle | Ending)
+}
+
+fn Worker.spent(self) -> UInt64
+  uses capabilities.System
+{
+  match self.phase {
+    Passed(spent) | LeavingGroup(spent) => spent
+    Idle | Running | Ending => microseconds_since(self.started)
+  }
+}
+
+fn Worker.leave_group(mut self, spent: UInt64)
+  uses RunForever, capabilities.System
+{
+  self.phase = Phase.LeavingGroup(spent)
+  self.started = microseconds()
+  var command: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+  add_low_bytes_first(mut command, number: intrinsic.convert(leave_group_command))
+  let _ = calls.write_fully(self.commands, bytes: command)
+}
+
 fn Worker.begin(mut self, selected: SelectedTest)
   uses RunForever, capabilities.System
 {
   self.number = selected.number
-  self.running = true
+  self.phase = Phase.Running
   self.started = microseconds()
   let target_group = selected.group
   var command: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
   if self.current_group != target_group {
-    if self.current_group != 0 {
-      let leave_bits: UInt64 = intrinsic.convert(leave_group_command)
-      add_low_bytes_first(mut command, number: leave_bits)
-    }
-    if target_group != 0 {
-      let enter_bits: UInt64 = intrinsic.convert(enter_group_flag | target_group)
-      add_low_bytes_first(mut command, number: enter_bits)
-    }
+    let enter_bits: UInt64 = intrinsic.convert(enter_group_flag | target_group)
+    add_low_bytes_first(mut command, number: enter_bits)
     self.current_group = target_group
   }
   add_low_bytes_first(mut command, number: intrinsic.convert(selected.index))
@@ -322,7 +341,7 @@ fn Worker.ended(mut self, failed: mut Bool, outcome: UInt8, message: intrinsic.S
   read_remaining_output(mut self.output, printed: mut self.printed)
   report_end(
     self.number,
-    spent: microseconds_since(self.started),
+    spent: self.spent(),
     echoed: self.echoed,
     printed: self.printed,
     outcome: outcome,
@@ -330,10 +349,25 @@ fn Worker.ended(mut self, failed: mut Bool, outcome: UInt8, message: intrinsic.S
   )
   self.echoed = intrinsic.storage_empty()
   self.printed = intrinsic.storage_empty()
-  self.running = false
-  if outcome != 0 {
-    self.ending = true
+  if outcome == 0 {
+    self.phase = Phase.Idle
+  } else {
+    self.phase = Phase.Ending
     failed = true
+  }
+}
+
+fn Worker.take_outcome(mut self, failed: mut Bool, outcome: UInt8, message: intrinsic.Storage[UInt8])
+  ensures intrinsic.storage_length(self.unread) == old(intrinsic.storage_length(self.unread))
+  uses RunForever, capabilities.System
+{
+  if self.phase is Running && outcome == 0 && self.current_group != 0 {
+    self.phase = Phase.Passed(microseconds_since(self.started))
+  } else if self.is_reporting() {
+    if self.phase is LeavingGroup(_) {
+      self.current_group = 0
+    }
+    mut self.ended(mut failed, outcome: outcome, message: message)
   }
 }
 
@@ -405,8 +439,8 @@ fn Worker.take_records(mut self, failed: mut Bool)
         if kind == 4 {
           writing.append(mut self.echoed, bytes: content)
           growth.push(mut self.echoed, value: 10)
-        } else if self.running {
-          mut self.ended(mut failed, outcome: kind, message: content)
+        } else {
+          mut self.take_outcome(mut failed, outcome: kind, message: content)
         }
         consumed = consumed + 5 + length
       }
@@ -422,7 +456,7 @@ fn Worker.bury(mut self, failed: mut Bool, outcome: UInt8)
   let _ = intrinsic.libc_close(self.reports)
   var status: Int32 = 0
   let _ = intrinsic.libc_waitpid(self.process, status: mut status, options: 0)
-  if self.running {
+  if self.is_reporting() {
     var why: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
     let ending_signal = status & 127
     if outcome == 5 {
@@ -488,7 +522,7 @@ fn Worker.leave(mut self, failed: mut Bool)
 fn any_running(workers: List[Worker]) -> Bool {
   var running = false
   for index in 0..workers.length() {
-    if workers[index].running {
+    if workers[index].is_reporting() {
       running = true
     }
   }
@@ -551,7 +585,7 @@ fn list_tests(selected: List[SelectedTest], separator: String) -> ExitCode
   }
 }
 
-fn hand_out(workers: mut List[Worker], order: List[SelectedTest], next: UInt64) -> UInt64
+fn hand_out(workers: mut List[Worker], order: List[SelectedTest], next: UInt64, failed: mut Bool) -> UInt64
   ensures workers.length() == old(workers.length())
   uses RunForever, capabilities.System
 {
@@ -565,7 +599,14 @@ fn hand_out(workers: mut List[Worker], order: List[SelectedTest], next: UInt64) 
     if gone && handed < tests {
       start(mut workers, index: index)
     }
-    let free = workers[index].process >= 0 && !workers[index].ending && !workers[index].running
+    if workers[index].phase is Passed(spent) {
+      if handed < tests && order[handed].group == workers[index].current_group {
+        mut workers[index].ended(mut failed, outcome: 0, message: "".storage)
+      } else {
+        mut workers[index].leave_group(spent)
+      }
+    }
+    let free = workers[index].process >= 0 && workers[index].phase is Idle
     if free && handed < tests {
       mut workers[index].begin(order[handed])
       handed += 1
@@ -604,7 +645,7 @@ fn milliseconds_until_a_limit(workers: List[Worker], longest_microseconds: UInt6
   var soonest: Int32 = -1
   for index in 0..workers.length() {
     let process = workers[index].process
-    let running = workers[index].running
+    let running = workers[index].is_reporting()
     if process >= 0 && running {
       let left = workers[index].milliseconds_left(now, longest_microseconds: longest_microseconds)
       if soonest < 0 || left < soonest {
@@ -641,7 +682,7 @@ fn read_what_came(
       if (reports_events & readable_events) != 0 {
         alive = mut workers[index].read_reports(mut failed)
       }
-      let running = workers[index].running
+      let running = workers[index].is_reporting()
       let started = workers[index].started
       if alive && running && microseconds_since(started) > longest_microseconds {
         let _ = intrinsic.libc_kill(process, signal: intrinsic.libc_sigkill())
@@ -726,7 +767,7 @@ internal fn run(command_line: List[String]) -> ExitCode
   var next: UInt64 = 0
   var waiting = true
   while waiting && (next < tests || any_running(workers)) {
-    next = hand_out(mut workers, order: order, next: next)
+    next = hand_out(mut workers, order: order, next: next, failed: mut failed)
     var waited_for = descriptors_to_wait_for(workers)
     let ready = intrinsic.libc_poll(
       mut waited_for,
