@@ -2,14 +2,19 @@ use backend.compilation_input
 use backend.emission
 use backend.executable
 use backend.interpreter
+use backend.layout
+use backend.object
 use backend.optimization
 use backend.routines
 use backend.ssa
+use backend.scalar
 use backend.symbol
 use core
+use standard_library.libc
 use support.language
 use support.source
 use backend.type_layouts
+use backend.values
 
 let tested_symbol: symbol.Symbol = symbol.Symbol.Item(high: 9, low: 1)
 let called_symbol: symbol.Symbol = symbol.Symbol.Item(high: 9, low: 2)
@@ -20,6 +25,7 @@ let plain_facts: compilation_input.TypeFacts = compilation_input.TypeFacts(
   holds_shared: false,
   carries_borrow: false,
 )
+let linux: libc.System = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.X8664)
 let nothing_held: executable.Dependencies = executable.Dependencies(held: [], behind: [])
 
 type Draft(
@@ -59,14 +65,17 @@ fn Draft.add_type(mut self, form: own compilation_input.Form) -> compilation_inp
 }
 
 fn Draft.add_local(mut self, type: compilation_input.TypeId) -> executable.LocalId {
+  mut self.declare(type, executable.Addressing.Unaddressed)
+}
+
+fn Draft.add_borrowed(mut self, type: compilation_input.TypeId) -> executable.LocalId {
+  mut self.declare(type, executable.Addressing.Borrowed)
+}
+
+fn Draft.declare(mut self, type: compilation_input.TypeId, addressing: executable.Addressing) -> executable.LocalId {
   let local = executable.LocalId(self.locals.length())
   mut self.locals.push(
-    executable.Local(
-      kind: executable.LocalKind.Stored,
-      addressing: executable.Addressing.Unaddressed,
-      type,
-      dependencies: copy nothing_held,
-    ),
+    executable.Local(kind: executable.LocalKind.Stored, addressing, type, dependencies: copy nothing_held),
   )
   local
 }
@@ -179,11 +188,11 @@ fn make_origin() -> core.Origin
   }
 }
 
-fn block_in(
+fn block_in[End](
   loop: Option[UInt64],
   statements: own List[executable.StatementKind],
-  terminator: own executable.Terminator[executable.FunctionEnd],
-) -> executable.Block[executable.FunctionEnd]
+  terminator: own executable.Terminator[End],
+) -> executable.Block[End]
   uses Panic
 {
   let origin = make_origin()
@@ -227,28 +236,45 @@ fn finish_checked(
   uses Panic
 {
   let received = draft.locals[..parameter_count].map(fn(local) { local.type })
-  let types = match type_layouts.Types.create(draft.types) {
+  let parameters = List.generate(parameter_count, fn(index) { executable.LocalId(index) })
+  let root = draft.close(parameters, own blocks)
+  let graph = executable.Graph(signature: describe_signature(received, returned), own root, lambdas: [])
+  lower_checked(draft.types, [], graph, symbol, executable.Part.Root)
+}
+
+fn Draft.close(
+  self,
+  parameters: List[executable.LocalId],
+  blocks: own List[executable.Block[executable.FunctionEnd]],
+) -> executable.Body
+  uses Panic
+{
+  executable.Body(
+    parameters: copy parameters,
+    locals: copy self.locals,
+    head: copy self.head,
+    region: executable.Region.create(own blocks).expect("each block follows its predecessors"),
+  )
+}
+
+fn lower_tested(
+  declarations: compilation_input.TypeDeclarations,
+  data: List[compilation_input.Data],
+  graph: executable.Graph,
+  symbol: symbol.Symbol,
+  part: executable.Part,
+) -> LoweredFunction
+  uses Panic
+{
+  let types = match type_layouts.Types.create(declarations) {
     Ok(types) => own types
     Err(error) => {
       let _ = echo error
       Panic.crash("the types have no layout")
     }
   }
-  let root = executable.Body(
-    parameters: List.generate(parameter_count, fn(index) { executable.LocalId(index) }),
-    locals: copy draft.locals,
-    head: copy draft.head,
-    region: executable.Region.create(own blocks).expect("each block follows its predecessors"),
-  )
-  let graph = executable.Graph(signature: describe_signature(received, returned), own root, lambdas: [])
-  match lower_part(types, [], graph, symbol, executable.Part.Root) {
-    Ok(lowered) => match ssa.check(emission.thread(copy lowered.body)) {
-      Ok(function) => own function
-      Err(violation) => {
-        let _ = echo violation
-        Panic.crash("the draft is rejected")
-      }
-    }
+  match lower_part(types, data, graph, symbol, part, linux) {
+    Ok(lowered) => own lowered
     Err(error) => {
       let _ = echo error
       Panic.crash("the function is not lowered")
@@ -256,17 +282,77 @@ fn finish_checked(
   }
 }
 
+fn check_tested(body: own emission.Body) -> ssa.Function
+  uses Panic
+{
+  match ssa.check(emission.thread(own body)) {
+    Ok(function) => own function
+    Err(violation) => {
+      let _ = echo violation
+      Panic.crash("the draft is rejected")
+    }
+  }
+}
+
+fn lower_checked(
+  declarations: compilation_input.TypeDeclarations,
+  data: List[compilation_input.Data],
+  graph: executable.Graph,
+  symbol: symbol.Symbol,
+  part: executable.Part,
+) -> ssa.Function
+  uses Panic
+{
+  let lowered = lower_tested(declarations, data, graph, symbol, part)
+  check_tested(own lowered.body)
+}
+
 type Outcome =
   | Returned(value: UInt64)
   | Panicked
+  | Called(symbol: symbol.Symbol)
 
-fn reject_import(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+fn run_import(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
   uses Panic
 {
-  Panic.crash("the function calls ${imported.name.text}")
+  if imported.name.text != "resize_buffer" {
+    Panic.crash("the function calls ${imported.name.text}")
+  }
+  [mut memory.allocate(arguments[2].wrapping_multiply(arguments[3]))]
 }
 
-fn run(functions: List[ssa.Function], arguments: List[UInt64]) -> Outcome
+fn resize_by_import() -> ssa.Function
+  uses Panic
+{
+  let routine = routines.Routine.ResizeBuffer
+  let layouts = layout.Layouts.create(scalar.PointerWidth.Bits64)
+  let interface = routines.describe_routine(routine)
+  let written = match accept(values.open_function(layouts, routines.routine_symbol(routine), interface)) {
+    Ok(opened) => {
+      var writer = own opened.writer
+      let called = symbol.Import(library: None, name: symbol.LinkName("resize_buffer"), version: None)
+      let origin = ssa.Origin(sites: called_symbol, index: 0)
+      let target = values.CallTarget.Imported(own called)
+      match values.call_described(layouts, mut writer, own target, interface, own opened.parameters, origin) {
+        Ok(Scalar(held, ..)) => {
+          mut writer.return_values([held.value])
+          own writer.finish()
+        }
+        _ => Panic.crash("the import returns no address")
+      }
+    }
+    Err(_) => Panic.crash("the routine has no interface")
+  }
+  match own written {
+    Ok(body) => match ssa.check(emission.thread(own body)) {
+      Ok(function) => own function
+      Err(_) => Panic.crash("the draft is rejected")
+    }
+    Err(_) => Panic.crash("the function is not finished")
+  }
+}
+
+fn run(functions: List[ssa.Function], tables: List[object.Fragment], arguments: List[UInt64]) -> Outcome
   uses Panic, RunForever
 {
   var linked: Map[symbol.Symbol, ssa.Draft] = [:]
@@ -274,9 +360,12 @@ fn run(functions: List[ssa.Function], arguments: List[UInt64]) -> Outcome
     mut linked.insert(function.draft().header.function.symbol, copy function.draft())
   }
   var memory = interpreter.Memory.empty()
-  match interpreter.run_checking_effects(linked, reject_import, mut memory, tested_symbol, arguments) {
+  mut memory.load_fragments(tables)
+  match interpreter.run_checking_effects(linked, run_import, mut memory, tested_symbol, arguments) {
     Ok(results) if results.length() == 1 => Outcome.Returned(results[0])
-    Err(UnknownFunction(called)) if called == routines.routine_symbol(routines.Routine.Panic) => Outcome.Panicked
+    Err(UnknownFunction(symbol: called, ..)) if called == routines.routine_symbol(routines.Routine.Panic) =>
+      Outcome.Panicked
+    Err(UnknownFunction(symbol: called, ..)) => Outcome.Called(called)
     Ok(_) => Panic.crash("the function returns no single word")
     Err(fault) => {
       let _ = echo copy fault
@@ -288,9 +377,20 @@ fn run(functions: List[ssa.Function], arguments: List[UInt64]) -> Outcome
 fn expect_outcome(functions: List[ssa.Function], arguments: List[UInt64], expected: Outcome)
   uses Panic, RunForever
 {
+  expect_linked(functions, tables: [], arguments, expected)
+}
+
+fn expect_linked(
+  functions: List[ssa.Function],
+  tables: List[object.Fragment],
+  arguments: List[UInt64],
+  expected: Outcome,
+)
+  uses Panic, RunForever
+{
   let passes = optimization.list_passes(is_release: true)
   for linked in [copy functions, functions.map(fn(function) { optimization.optimize(copy function, passes) })] {
-    let outcome = run(linked, arguments)
+    let outcome = run(linked, tables, arguments)
     if outcome != expected {
       let _ = echo outcome
       Panic.crash("the function has another outcome")
