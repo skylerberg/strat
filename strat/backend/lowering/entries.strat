@@ -1,0 +1,263 @@
+use backend.compilation_input
+use backend.emission
+use backend.executable
+use backend.expansion
+use backend.layout
+use backend.numbers
+use backend.scalar
+use backend.sites
+use backend.ssa
+use backend.symbol
+use backend.type_layouts
+use backend.values
+use support.source
+
+public type LoweredFunction(body: emission.Body, texts: expansion.Texts, positions: List[source.NodeId])
+
+fn lambda_symbol(function: symbol.Symbol, index: UInt64) -> symbol.Symbol {
+  symbol.derive_symbol("lambda", function, offset: index)
+}
+
+public fn body_symbol(function: symbol.Symbol, body: executable.EnclosingBody) -> symbol.Symbol {
+  match body {
+    Root => copy function
+    Lambda(index) => lambda_symbol(function, index)
+  }
+}
+
+public fn part_symbol(function: symbol.Symbol, part: executable.Part) -> symbol.Symbol {
+  match part {
+    Root => copy function
+    Lambda(index) => lambda_symbol(function, index)
+    Task(body, group, index) => {
+      let enclosing = symbol.derive_symbol("group", body_symbol(function, body), offset: group.index)
+      symbol.derive_symbol("task", enclosing, offset: index)
+    }
+  }
+}
+
+fn list_task_locals(graph: executable.Graph, body: executable.EnclosingBody) -> Set[UInt64] {
+  var owned: Set[UInt64] = []
+  for part in graph.list_parts() {
+    if part is Task(body: enclosing, ..) && enclosing == body && graph.find_entry(part) is Some(Task(enclosed)) {
+      for local in enclosed.task.locals {
+        mut owned.insert(local.index)
+      }
+    }
+  }
+  owned
+}
+
+fn list_body_locals(
+  graph: executable.Graph,
+  body: executable.Body,
+  enclosing: executable.EnclosingBody,
+) -> List[executable.LocalId] {
+  let elsewhere = list_task_locals(graph, enclosing)
+  var locals: List[executable.LocalId] = []
+  for index in 0..body.locals.length() {
+    if !elsewhere.contains(index) {
+      mut locals.push(executable.LocalId(index))
+    }
+  }
+  locals
+}
+
+fn reserve_local(writer: mut emission.Writer, contents: layout.Layout) -> values.Location {
+  if contents.size > 0 {
+    return values.reserve_storage(mut writer, contents)
+  }
+  let address = numbers.make_constant(mut writer, scalar.Scalar.Pointer, bits: contents.alignment)
+  values.locate_memory(emission.Memory(address, place: mut writer.name_root(ssa.RegionRoot.StaticData)))
+}
+
+fn receive_parameter(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  local: executable.LocalId,
+  value: values.Value,
+) -> Result[Unit, LoweringError] {
+  match value {
+    Stored(location, ..) => {
+      mut bindings.storage.insert(local.index, location)
+      return Ok(Unit)
+    }
+    Scalar(held, ..) if names.find_scalar(local)? is Some(_) => {
+      mut bindings.registers.insert(local.index, held)
+      return Ok(Unit)
+    }
+    Scalar(..) | Nothing => {}
+  }
+  let location = reserve_local(mut writer, typed(names.types.find(names.find_local(local)?.type))?)
+  mut bindings.storage.insert(local.index, location)
+  accept(values.write_value(names.types.layouts(), mut writer, location, value, is_move: false))
+}
+
+fn declare_locals(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  visible: List[executable.LocalId],
+) -> Result[Unit, LoweringError] {
+  for local in visible {
+    let is_received = bindings.storage.contains_key(local.index) || bindings.registers.contains_key(local.index)
+    let Some(declared) = names.locals.get(local.index) else {
+      return Err(LoweringError.UnknownName)
+    }
+    if !is_received && !(declared.kind is Bound) && names.find_scalar(local)? is None {
+      mut bindings.storage.insert(local.index, reserve_local(mut writer, typed(names.types.find(declared.type))?))
+    }
+  }
+  for local in visible {
+    relate_local(names, mut writer, mut bindings, local)?
+  }
+  Ok(Unit)
+}
+
+fn receive_environment(
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  environment: values.Held,
+  captured: List[executable.LocalId],
+) -> Result[Unit, LoweringError] {
+  for position, local in captured.enumerate() {
+    let address = accept(expansion.read_word(mut writer, environment, index: position, scalar.Scalar.Pointer))?
+    mut bindings.storage.insert(local.index, accept(address.follow())?)
+  }
+  Ok(Unit)
+}
+
+fn find_first_node[End](region: executable.Region[End]) -> Result[source.NodeId, LoweringError] {
+  let block = region.blocks().first().ok_or(LoweringError.UnknownName)?
+  Ok(match block.statements.first() {
+    Some(statement) => statement.origin.node()
+    None => block.terminator_origin.node()
+  })
+}
+
+fn receive_hidden(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  signature: compilation_input.Signature,
+  hidden: List[values.Held],
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  for position, capability in signature.capabilities.enumerate() {
+    let record = if signature.entry is Closure {
+      let table = known(copy hidden.first())?
+      let key = names.find_key(capability)?
+      accept(expansion.find_capability(names.types.layouts(), mut writer, table, key, origin))?
+    } else {
+      known(copy hidden.get(position))?
+    }
+    mut bindings.evidence.insert(executable.EvidenceSource.Received(position), record)
+  }
+  Ok(Unit)
+}
+
+fn read_pointer(value: values.Value) -> Result[values.Held, LoweringError] {
+  match value {
+    Scalar(held, type: Pointer) => Ok(held)
+    _ => Err(LoweringError.MismatchedForm)
+  }
+}
+
+fn finish(
+  layouts: layout.Layouts,
+  writer: own emission.Writer,
+  texts: own expansion.Texts,
+  failures: own expansion.Failures,
+  sites: own Sites,
+) -> Result[LoweredFunction, LoweringError] {
+  var closing = own writer
+  var messages = own texts
+  accept(expansion.write_failures(layouts, mut closing, mut messages, own failures))?
+  match own closing.finish() {
+    Ok(body) => Ok(LoweredFunction(own body, texts: own messages, positions: own sites.nodes))
+    Err(error) => Err(LoweringError.Unfinished(own error))
+  }
+}
+
+fn lower_body(
+  names: Names,
+  item: symbol.Symbol,
+  body: executable.Body,
+  signature: compilation_input.Signature,
+  environment: List[executable.LocalId],
+  owned: List[executable.LocalId],
+) -> Result[LoweredFunction, LoweringError] {
+  let layouts = names.types.layouts()
+  let opened = accept(values.open_function(layouts, item, describe_interface(names.types, signature)?))?
+  let returned = opened.returned
+  let result_address = opened.result_address
+  let parameters = own opened.parameters
+  var writer = own opened.writer
+  var bindings = Bindings.create()
+  let received = if signature.entry is Method | Closure { parameters[1..] } else { parameters[..] }
+  if parameters.first() is Some(record) {
+    match signature.entry {
+      Closure => receive_environment(mut writer, mut bindings, read_pointer(record)?, environment)?
+      Method => mut bindings.evidence.insert(executable.EvidenceSource.Own, read_pointer(record)?)
+      Direct | Foreign => {}
+    }
+  }
+  var hidden: List[values.Held] = []
+  for index, value in received.enumerate() {
+    match body.parameters.get(index) {
+      Some(local) => receive_parameter(names, mut writer, mut bindings, local, value)?
+      None => mut hidden.push(read_pointer(value)?)
+    }
+  }
+  var sites = Sites(owner: sites.sites_symbol(item), nodes: [])
+  let origin = mut sites.enter(find_first_node(body.region)?)
+  receive_hidden(names, mut writer, mut bindings, signature, hidden, origin)?
+  declare_locals(names, mut writer, mut bindings, owned)?
+  var failures = expansion.Failures.create(are_checked: signature.can_panic)
+  var texts = expansion.Texts.empty()
+  lower_region(
+    names,
+    mut writer,
+    mut texts,
+    mut bindings,
+    mut failures,
+    mut sites,
+    body.region,
+    fn(writer, bindings, failures, sites, end) {
+      let Return(value) = end
+      let contents = returned.ok_or(LoweringError.MismatchedForm)?
+      let result = consume(names, mut writer, bindings, mut failures, mut sites, value, expected: signature.result)?
+      accept(values.return_value(layouts, mut writer, contents, result_address, result.value))
+    },
+  )?
+  finish(layouts, own writer, own texts, own failures, own sites)
+}
+
+public fn lower_part(
+  types: type_layouts.Types,
+  data: List[compilation_input.Data],
+  graph: executable.Graph,
+  function: symbol.Symbol,
+  part: executable.Part,
+) -> Result[LoweredFunction, LoweringError] {
+  let item = part_symbol(function, part)
+  match graph.find_entry(part).ok_or(LoweringError.UnknownName)? {
+    Root(body, signature) => {
+      let enclosing = executable.EnclosingBody.Root
+      let names = Names(types, head: body.head, locals: body.locals, data, function, body: enclosing)
+      lower_body(names, item, body, signature, environment: [], owned: list_body_locals(graph, body, enclosing))
+    }
+    Lambda(lambda) => {
+      let body = lambda.body
+      let Lambda(index) = part else {
+        return Err(LoweringError.UnknownName)
+      }
+      let enclosing = executable.EnclosingBody.Lambda(index)
+      let names = Names(types, head: body.head, locals: body.locals, data, function, body: enclosing)
+      let owned = list_body_locals(graph, body, enclosing)
+      lower_body(names, item, body, lambda.signature, lambda.environment, owned)
+    }
+    Task(_) => Err(LoweringError.Unwritten("a task"))
+  }
+}
