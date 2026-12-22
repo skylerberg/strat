@@ -1,117 +1,96 @@
+use backend.build
 use backend.emission
 use backend.optimization
-use backend.relations
 use backend.ssa
+use backend.store
 use backend.symbol
-use standard.graph
 
-let largest_inlined_callee: UInt64 = 40
-
-type ProgramRelations(
-  escapes: Map[symbol.Symbol, relations.Escapes],
-  result_ranges: Map[symbol.Symbol, relations.ResultRanges],
-)
-
-fn list_callees(function: ssa.Function) -> List[symbol.Symbol] {
-  var callees: List[symbol.Symbol] = []
-  for block in function.draft().blocks {
-    for located in block.steps {
-      match located.step {
-        Call(callee: Declared(Defined(symbol: callee, ..)), ..) => mut callees.push(callee)
-        Allocate(..) => mut callees.push(symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate))
-        Free(..) => mut callees.push(symbol.buffer_routine_symbol(symbol.BufferRoutine.Free))
-        _ => {}
-      }
-    }
-  }
-  callees
-}
-
-fn ProgramRelations.infer_group(mut self, group: relations.Group) {
-  let escapes = relations.infer_escapes(group, self.escapes)
-  let result_ranges = relations.infer_result_ranges(group, self.result_ranges)
-  for index in 0..group.length() {
-    let unit = group[index].symbol()
-    mut self.escapes.insert(unit, copy escapes[index])
-    mut self.result_ranges.insert(unit, copy result_ranges[index])
-  }
-}
-
-fn infer_relations(functions: Map[symbol.Symbol, ssa.Function]) -> ProgramRelations
-  uses RunForever
+fn relate_functions(
+  lowered: LoweredProgram,
+  target: Target,
+) -> Result[Map[symbol.Symbol, build.CodeInput], TrialError]
+  uses Panic, RunForever, Tasks
 {
-  var inferred = ProgramRelations(escapes: [:], result_ranges: [:])
-  var units: List[symbol.Symbol] = []
-  for unit in functions.keys() {
-    mut units.push(unit)
+  let configuration = build.Configuration(
+    compiler: measured_compiler,
+    generator: target.generator(),
+    profile: build.Profile.Release,
+    strategy: default_strategy(build.Profile.Release),
+    counts_blocks: false,
+  )
+  var bodies: List[emission.Body] = []
+  for body in lowered.bodies.values() {
+    mut bodies.push(copy body)
   }
-  let groups = graph.strongly_connected_components(units, successors: fn(unit) {
-    match functions.get(unit) {
-      Some(function) => list_callees(function)
-      None => []
-    }
-  })
-  for members in groups {
-    let group = members.filter_map(fn(member) { copy functions.get(member) })
-    if !group.is_empty() {
-      mut inferred.infer_group(group)
-    }
+  var artifacts = store.MemoryArtifacts.empty()
+  let outcome = provide store.ArtifactStore from mut artifacts {
+    build.relate_program(own bodies, configuration)
   }
-  inferred
+  let inputs = match own outcome {
+    Ok(inputs) => own inputs
+    Err(InvalidLowering(symbol: rejected, violation)) =>
+      return Err(TrialError.InvalidLowering(unit: lowered.name_of(rejected), own violation))
+    Err(error) => return Err(TrialError.Unbuilt(own error))
+  }
+  var related: Map[symbol.Symbol, build.CodeInput] = [:]
+  for input in own inputs {
+    mut related.insert(input.function.symbol(), own input)
+  }
+  Ok(own related)
 }
 
-fn can_be_inlined(body: emission.Body) -> Bool {
-  !body.has_loop()
-    && body.returns()
-    && body.measure(limit: largest_inlined_callee) is Some(_)
-    && !body.list_callees().contains(body.function().symbol)
+fn optimize_for_development(function: ssa.Function) -> optimization.Optimized {
+  optimization.optimize(
+    copy function,
+    optimization.list_passes(is_release: false),
+    escapes: [:],
+    result_ranges: [:],
+  )
 }
 
-fn inline_functions(lowered: LoweredProgram) -> Result[Map[symbol.Symbol, ssa.Function], TrialError] {
-  var inlined: Map[symbol.Symbol, ssa.Function] = [:]
-  for unit, body in lowered.bodies {
-    let expanded = emission.inline(body, choose: fn(callee) {
-      match lowered.bodies.get(callee.symbol) {
-        Some(offered) if offered.function() == callee && can_be_inlined(offered) => Some(copy offered)
-        _ => None
-      }
-    })
-    let function = ssa.check(emission.thread(expanded, footprints: [:])).map_error(fn(violation) {
-      TrialError.InvalidLowering(unit: lowered.name_of(unit), violation: copy violation)
-    })?
-    mut inlined.insert(unit, own function)
+fn optimize_for_release(input: build.CodeInput) -> optimization.Optimized {
+  optimization.optimize(
+    copy input.function,
+    optimization.list_passes(is_release: true),
+    input.escapes,
+    input.result_ranges,
+  )
+}
+
+fn list_optimized(
+  lowered: LoweredProgram,
+  related: Map[symbol.Symbol, build.CodeInput],
+  passes: Passes,
+) -> Map[symbol.Symbol, optimization.Optimized] {
+  var optimized: Map[symbol.Symbol, optimization.Optimized] = [:]
+  match passes {
+    NoPasses => for unit, function in lowered.functions {
+      mut optimized.insert(unit, optimization.Optimized(function: copy function, defects: []))
+    }
+    DevelopmentPasses => for unit, function in lowered.functions {
+      mut optimized.insert(unit, optimize_for_development(function))
+    }
+    ReleasePasses => for unit, input in related {
+      mut optimized.insert(unit, optimize_for_release(input))
+    }
   }
-  Ok(own inlined)
+  optimized
 }
 
 fn optimize_functions(
   lowered: LoweredProgram,
-  inlined: Map[symbol.Symbol, ssa.Function],
+  related: Map[symbol.Symbol, build.CodeInput],
   passes: Passes,
-  inferred: ProgramRelations,
   defects: mut List[Defect],
 ) -> Map[symbol.Symbol, ssa.Function] {
-  var optimized: Map[symbol.Symbol, ssa.Function] = [:]
-  for unit, function in if passes is ReleasePasses { inlined } else { lowered.functions } {
-    let improved = match passes {
-      NoPasses => optimization.Optimized(function: copy function, defects: [])
-      DevelopmentPasses => optimization.optimize(
-        copy function,
-        optimization.list_passes(is_release: false),
-        escapes: [:],
-        result_ranges: [:],
-      )
-      ReleasePasses => optimization.optimize(
-        copy function,
-        optimization.list_passes(is_release: true),
-        inferred.escapes,
-        inferred.result_ranges,
-      )
+  var functions: Map[symbol.Symbol, ssa.Function] = [:]
+  for entry in own list_optimized(lowered, related, passes) {
+    let unit = entry.key
+    let improved = own entry.value
+    for defect in own improved.defects {
+      mut defects.push(Defect.InvalidPass(unit: lowered.name_of(unit), own defect))
     }
-    for defect in improved.defects {
-      mut defects.push(Defect.InvalidPass(unit: lowered.name_of(unit), defect: copy defect))
-    }
-    mut optimized.insert(unit, copy improved.function)
+    mut functions.insert(unit, own improved.function)
   }
-  optimized
+  functions
 }
