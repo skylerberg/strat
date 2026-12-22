@@ -108,7 +108,7 @@ pretty = []
 ```
 :::
 
-::: {.file .file-rejected file="app/main.strat" status="Rejected"}
+::: {.file .file-rejected file="app/root.strat" status="Rejected"}
 ``` {.strat .rejected}
 fn render(name: String) -> String
   uses NetworkClient
@@ -121,7 +121,7 @@ fn render(name: String) -> String
 
 <pre class="terminal"><code><span class="prompt">strat check</span>
 <span class="message"><span class="error">error[capabilities.not_granted]</span>: package `pretty` is not granted capability `NetworkClient` required by `pretty.format`; add "NetworkClient" to `pretty` in `strat.toml`</span>
-<span class="gutter"> --&gt;</span> app/main.strat:4:3
+<span class="gutter"> --&gt;</span> app/root.strat:4:3
 <span class="gutter">  |</span>
 <span class="gutter">4 |</span>   pretty.format(name)
 <span class="gutter">  |</span>   <span class="caret">^^^^^^^^^^^^^^^^^^^</span></code></pre>
@@ -425,7 +425,7 @@ strat = "0.1"
 ```
 ::::
 
-:::: {.file .file-verified file="hello/main.strat" status="Generated"}
+:::: {.file .file-verified file="hello/root.strat" status="Generated"}
 ```strat
 fn main(arguments: List[String]) -> ExitCode
   uses Console
