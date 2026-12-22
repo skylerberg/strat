@@ -136,6 +136,26 @@ stored. `translation` answers how the machine does it.
    `Allocation`. A rejected result is replaced by a correct slower one and
    reported as a `Defect`.
 
+## Total compilation
+
+The front end decides whether a program is valid. From a checked program to
+its machine code nothing fails: no function of the backend returns an error
+for a program that the front end accepted, and no construct is "unhandled".
+A program that the C backend compiles and this one does not is a defect.
+
+- A combination that cannot occur has no representation. If a type of MIR or
+  of the front end still allows it, that type changes.
+- Where a type cannot say it, an invariant does, and the prover shows the
+  other case unreachable. A crash that names a compiler bug marks a proof
+  that is missing.
+- A program that has no machine code, such as one with a type too large for a
+  layout, gets a diagnostic from the front end.
+- Only the edges can fail: the store, and writing the image, when the disk or
+  the system refuses.
+
+The error types that are left are a debt. Each change removes some and adds
+none.
+
 ## Information between layers
 
 A layer never reconstructs what an earlier layer knew. A reconstruction can
