@@ -908,6 +908,12 @@ units and not to the number of units that share a symbol or a fragment. A runtim
 routine calls program functions that it does not reference, so a caller does not
 count as a referrer.
 
+A count finds every unreachable function except one that a cycle of unreachable
+functions references. An incremental development image can hold such functions. They
+cost space, an edit selects them like any other unit, and a new reference to one
+therefore finds current code. A release lists the whole program and holds none. A test
+that compares an incremental image with a clean one compares what is reachable.
+
 A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
