@@ -515,7 +515,8 @@ A read of a declaration records itself. `declarations` holds the program and the
 type facts, and gives no access to either except through accessors that take a
 `mut Reads`. An accessor records the definition that it looks up. `instances` and
 `elaboration` pass a `Reads` along, and `representation.Types` holds one for
-`resolution` and `glue`. A `Memo` keeps the reads that computed each value and
+`resolution` and `glue`. `build` takes it after each unit, so no pass returns a list
+of dependencies. A `Memo` keeps the reads that computed each value and
 records them again on a hit, so a cached layout has the dependencies of a computed
 one. The digest of a type covers its type facts. The front end reports a type as
 changed when its facts change, also when only the type of a field was edited. The
