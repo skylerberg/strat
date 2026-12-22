@@ -308,14 +308,25 @@ can require `Plain` or `Copyable` when it needs to copy a value.
   `Character`, and records/sum types/arrays built solely from `Plain` types).
   `Plain` values copy implicitly.
 - **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
-  containing them). Copied only where `.copy()` is written.
+  containing them). Write `copy value` to copy one explicitly.
 - **Non-`Copyable`**: unique resources such as open file handles.
+
+The prefix in `copy item.name` copies the field. Use `(copy item).name` to
+copy the record first. A call such as `copy(item)` with no intervening space
+calls a function named `copy`. The compiler still accepts the implicit
+`.copy()` method during the bootstrap transition.
+
+Use `==` and `!=` for equality. Use `Ordered.compare(a, b)` for three-way
+comparison, `Ordered.min(a, b)`, `Ordered.max(a, b)`, and
+`Ordered.clamp(value, low, high)` for selection, and `Hash.hash(value, state)`
+for hashing. Proofs use `Encode.encoding(value)`. A method declared on
+the carrier can use any of these names without changing these operations.
 
 Storing a value in a `var`, an `own` parameter, a record field, a collection
 element, or a return value requires ownership. A temporary such as a literal
 or call result already provides an owned value. A field of a fresh owned
 record can transfer its value directly. For a non-`Plain` place (a
-variable, field, or element), write `own` to move the value or `.copy()` to
+variable, field, or element), write `own` to move the value or `copy` to
 copy it.
 
 ```strat
@@ -328,7 +339,7 @@ fn collect_names(first: own String, second: own String) -> List[String] {
 
 test "copy and move" {
   var first: List[Int64] = [1, 2]
-  var second = first.copy()
+  var second = copy first
   mut second.push(3)
   assert first == [1, 2] && second == [1, 2, 3]
   assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
@@ -409,7 +420,7 @@ fn tail(items: List[Int64]) -> view List[Int64]
 
 fn first_name(names: List[String]) -> Option[String] {
   match names.get(0) {
-    Some(name) => Some(name.copy())
+    Some(name) => Some(copy name)
     None => None
   }
 }
@@ -1013,14 +1024,14 @@ type Setting(name: String, value: UInt64)
 fn parse_setting(line: String) -> Result[Setting, SettingError] {
   let parts = line.split_at_most("=", parts: 2)
   if parts.length() != 2 {
-    return Err(SettingError.MissingEquals(line.copy()))
+    return Err(SettingError.MissingEquals(copy line))
   }
   let name = parts[0].trim()
   let text = parts[1].trim()
   let value = UInt64.parse(text).map_error(fn(_) {
-    SettingError.BadNumber(name: name.copy(), text: text.copy())
+    SettingError.BadNumber(name: copy name, text: copy text)
   })?
-  Ok(Setting(name: name.copy(), value))
+  Ok(Setting(name: copy name, value))
 }
 
 test "Result and ?" {
@@ -1208,7 +1219,7 @@ impl capability Inventory for StockRoom {
 
   fn take(mut self, item: String) -> Bool {
     if self.counts.get(item) is Some(count) && count > 0 {
-      self.counts[item.copy()] = count - 1
+      self.counts[copy item] = count - 1
       true
     } else {
       false
@@ -1366,12 +1377,12 @@ test "lists" {
 ### Strings
 
 `String` is growable UTF-8 text. Slices such as `trim()` or `split()` return
-`view String` (comparable directly with `String`; `.copy()` allocates a new
+`view String` (comparable directly with `String`; `copy` allocates a new
 `String`).
 
 - **String literals are static constants:** `let name = "Ada"` binds a view
   (zero allocation) and cannot be moved with `own`; pass `"Ada"` directly or
-  `name.copy()` where an owned `String` is needed, or bind with `var`.
+  `copy name` where an owned `String` is needed, or bind with `var`.
 - **No `+` operator and no indexing:** build text with `"${...}"` interpolation
   or `mut text.push(...)` / `push_character`. `length()` is byte length; use
   `bytes()`, `characters()`, `graphemes()`, and `character_count()` for text
@@ -1408,7 +1419,7 @@ interpolations), `url.Url`, `json.Value`, `files.Glob`, `processes.Command`,
 `is_valid_template` and `from_template` (whose parameter fixes the
 interpolation type). Each interpolation follows the rules for an element
 of `Template.interpolations`. When the element type is `String`, use
-`${own name}` to move a string from a binding or `${name.copy()}` to keep it.
+`${own name}` to move a string from a binding or `${copy name}` to keep it.
 An element of type `view String` borrows the string.
 
 ```strat
@@ -1450,7 +1461,7 @@ fn count_words(text: String) -> Map[String, UInt64]
 {
   var counts: Map[String, UInt64] = [:]
   for word in text.split_whitespace() {
-    mut counts.update(word.copy(), default: 0, change: fn(count) { count += 1 })
+    mut counts.update(copy word, default: 0, change: fn(count) { count += 1 })
   }
   counts
 }
@@ -1459,7 +1470,7 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   var groups: Map[String, List[String]] = [:]
   for word in words {
     let key = word.to_lowercase()
-    mut groups.get_or_insert(own key, default: []).push(word.copy())
+    mut groups.get_or_insert(own key, default: []).push(copy word)
   }
   groups
 }
@@ -1498,7 +1509,7 @@ fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element]
     if best is Some(current) && current >= item {
       continue
     }
-    best = Some(item.copy())
+    best = Some(copy item)
   }
   best
 }
