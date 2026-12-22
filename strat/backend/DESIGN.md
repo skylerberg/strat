@@ -105,6 +105,9 @@ packages of this table are the parts of that pass.
   tasks, and coroutines, and the slots whose addresses C receives, are one
   region. An access through a parameter names the parameter. `RunRoot` never accesses its environment
   itself, and relates it to `External`, because the task that it runs does.
+- **The writer owns the places.** `name_root`, `extend`, and `reach` return the id of
+  a place, and `reserve` and `allocate` a memory with one. Code above `emission` holds
+  ids and copies no path. An id belongs to its writer; `finish` reports an unknown one.
 - **An access is described once.** An operation of the writer names the place
   that it touches. `thread` partitions the places that were used into regions
   and gives each region its contents along every path. `relate` states that two
@@ -176,7 +179,7 @@ packages of this table are the parts of that pass.
   2.04 times as large before optimization.
 - **A runtime routine is inlined by the same policy.** Only `Panic` has no body
   and always remains a call.
-- **Only `finish` can fail,** when a block has no end.
+- **Only `finish` can fail,** when a block has no end or a place is unknown.
 
 ## Rules
 
