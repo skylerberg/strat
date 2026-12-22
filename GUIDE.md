@@ -760,6 +760,15 @@ freely to `U`. Passing a base value where a refinement is expected requires a
 proof of the refinement's invariants—established by an `if` guard, early return,
 or contract—while `mut` parameters require the exact refined type.
 
+Named refinements share the method namespace of their carrier, the type
+that remains after widening through all refinements and variants. Only the
+carrier's defining module can declare its methods. Other modules can define
+refinements of the carrier. For a refinement `Child` of `Base`, declare
+`fn Base.read(self: Child)` and call it as `value.read()` or
+`Base.read(value)`. A restriction also works with `mut self` and `own self`.
+The compiler selects the method by name before checking the receiver.
+Two refinements of the same carrier cannot overload a method.
+
 ```strat
 type Positive: Int64
   invariant self > 0
