@@ -1463,6 +1463,7 @@ test "maps, sets, and deque" uses Panic {
 
 - **Type parameters** go in brackets with optional bounds
   (`[Element: Ordered + Copyable]`) and are monomorphized per instantiation.
+  A type parameter shadows a module type of the same name in its scope.
   Calls infer type arguments from the expected result type and arguments
   left-to-right; pass them explicitly when context is ambiguous
   (`List[String].with_capacity(8)`).
