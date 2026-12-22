@@ -142,7 +142,7 @@ of type `Contents(region)`, so memory needs no separate analysis.
 | `Load` | Reads one contents value |
 | `Store`, `Copy` | Consumes the contents and defines the next |
 | `Allocate` | Defines the first contents of a fresh region |
-| `Adopt` | Moves contents to another region, when an owner stores an owned pointer |
+| `Adopt` | Consumes contents, defines contents of other regions, and emits no code. The memory that the consumed contents described belongs to the defined ones, as when an owner stores an owned pointer. |
 | `Free` | Consumes contents and defines none. The address is always that of an allocated block, so a caller tests the capacity of a buffer first. |
 | `Absent`, `Discard` | Defines or consumes contents and emits no code, so that paths agree where they join |
 | `AtomicLoad`, `AtomicUpdate`, `AtomicCompareExchange` | Consumes the contents and defines the next, with sequential consistency |
@@ -283,6 +283,15 @@ uses, that types match, that guarded operands are proven, and that contents
 are linear. The checker is tested for these properties and does not state them
 as postconditions. `Function.draft` does state that every reference is in
 range, so a pass can index a checked function without `Panic`.
+
+`ssa.check` cannot see that two regions name the same memory, because an
+address carries no region. Disjointness is a claim of the partition, and each
+pass that adds or relates regions must preserve it. The interpreter checks the
+claim as it runs: it records the region through which each byte is reached, and
+faults when another live region reaches it, when a callee reaches memory of a
+region that the call does not list, or when anything reaches memory whose
+contents a `Free` of another block consumed. `Adopt` and a call that changes or
+consumes a region end the record.
 
 ## Runtime
 
