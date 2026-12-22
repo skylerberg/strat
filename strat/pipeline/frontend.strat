@@ -1,9 +1,9 @@
+use core.identity
 use core.program
 use database
+use declarations.names
 use packages.project
 use pipeline
-use pipeline.body_dependencies as body_dependencies_module
-use pipeline.declaration_database
 use pipeline.frontend_database
 use pipeline.inference as inference_module
 use pipeline.stored_names
@@ -28,11 +28,10 @@ internal fn make_package_graph(all_packages: List[project.Package]) -> visibilit
   package_graph
 }
 
-internal type InferenceOutcome =
+internal type FrontendOutcome =
   | Checked(
       prepared: frontend_database.PrepareDatabaseOutcome.Prepared,
       stages: frontend_database.CheckedStages,
-      reported: List[workspace.Reported],
     )
   | Failed(errors: pipeline.FrontendErrors)
   | StoreError(error: sqlite.Error)
@@ -43,10 +42,10 @@ internal fn run_frontend(
   store: mut database.Store,
   database_context: pipeline.DatabaseContext,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> InferenceOutcome
+) -> FrontendOutcome
   uses Panic, RunForever, generic Granted
 {
-  var prefetched = declaration_database.PrefetchedCore(rows: [:])
+  var prefetched: Map[identity.DefinitionId, database.StageBlob] = [:]
   var prepared = match frontend_database.prepare_and_sync_frontend(
     all_packages,
     target_packages,
@@ -56,11 +55,10 @@ internal fn run_frontend(
     report_progress,
   ) {
     Prepared as frontend => own frontend
-    PrepareFailed(errors) => return InferenceOutcome.Failed(own errors)
-    PrepareStoreError(error) => return InferenceOutcome.StoreError(own error)
+    PrepareFailed(errors) => return FrontendOutcome.Failed(own errors)
+    PrepareStoreError(error) => return FrontendOutcome.StoreError(own error)
   }
-  var reported: List[workspace.Reported] = []
-  var stages, grants, inputs = match frontend_database.run_resolve_and_interfaces_in_database(
+  var stages, interfaces, grants, inputs = match frontend_database.run_resolve_and_interfaces_in_database(
     prepared.pending,
     mut store,
     mut prefetched,
@@ -71,24 +69,23 @@ internal fn run_frontend(
     mut prepared.file_table,
     mut prepared.declaration_table,
     prepared.package_grants,
-    mut reported,
     report_progress,
   ) {
-    Ready(stages, grants, inputs) => (own stages, own grants, own inputs)
-    StageFailed(errors) => return InferenceOutcome.Failed(own errors)
-    StageStoreError(error) => return InferenceOutcome.StoreError(own error)
+    Ready(stages, interfaces, grants, inputs) => (own stages, own interfaces, own grants, own inputs)
+    StageFailed(errors) => return FrontendOutcome.Failed(own errors)
+    StageStoreError(error) => return FrontendOutcome.StoreError(own error)
   }
   let pending = inputs.map(fn(input) { input.definition_id })
   var writes: List[database.CoreWrite] = []
   if !pending.is_empty() {
     match inference_module.check_bodies(
-      mut store, mut prefetched, prepared.session, mut stages.inferences,
+      mut store, mut prefetched, prepared.session, mut interfaces, mut stages.checked,
       grants,
       prepared.package_graph,
       prepared.file_table,
       mut prepared.declaration_table,
       stages.resolutions,
-      mut stages.definitions, mut stages.type_facts,
+      mut stages.definitions,
       pending,
       report_progress: fn(activity, index, count) {
         report_progress(workspace.Progress.Step(
@@ -99,31 +96,30 @@ internal fn run_frontend(
         ))
       },
     ) {
-      Err(Store(error)) => return InferenceOutcome.StoreError(own error)
-      Err(Diagnostics(diagnostics)) => return InferenceOutcome.Failed(
-        fail_inference(mut reported, prepared.file_table, prepared.declaration_table.program, diagnostics, report_progress),
+      Err(Store(error)) => return FrontendOutcome.StoreError(own error)
+      Err(Diagnostics(diagnostics)) => return FrontendOutcome.Failed(
+        fail_inference(prepared.file_table, prepared.declaration_table, diagnostics, report_progress),
       )
       Ok(_) => {}
     }
     report_progress(workspace.Progress.Activity(text: "encoding core"))
-    for id in pending {
-      program.insert(mut stages.definitions, copy stages.inferences.read_checked(id).definition)
-    }
     for input in own inputs {
       let id = input.definition_id
       let Some(definition) = stages.definitions.find_definition(id) else {
-        return InferenceOutcome.StoreError(database.corrupt_row_error("Missing Core for ${id.to_string()}"))
+        return FrontendOutcome.StoreError(database.corrupt_row_error("Missing Core for ${id.to_string()}"))
       }
-      var references = body_dependencies_module.body_dependencies(stages.definitions, definition)
+      var references = frontend_database.body_dependencies(stages.definitions, definition)
       let Some(package_id) = prepared.session.find_declaration_package_id(stages.definitions, id) else {
-        return InferenceOutcome.StoreError(database.corrupt_row_error("Missing package for inferred definition ${id.to_string()}"))
+        return FrontendOutcome.StoreError(database.corrupt_row_error("Missing package for inferred definition ${id.to_string()}"))
       }
       let resolution = stages.resolutions.read(id)
       for dependency in resolution.body_dependencies {
-        if prepared.declaration_table.program.has_definition(dependency) { mut references.insert(dependency) }
+        if prepared.declaration_table.has_definition(dependency) { mut references.insert(dependency) }
       }
-      for dependency in stages.inferences.read_checked(id).monitor_dependencies {
-        mut references.insert(dependency)
+      if stages.checked.get(id) is Some(monitor_dependencies) {
+        for dependency in monitor_dependencies {
+          mut references.insert(dependency)
+        }
       }
       mut references.remove(id)
       mut writes.push(database.CoreWrite(
@@ -138,42 +134,30 @@ internal fn run_frontend(
     report_progress(workspace.Progress.Step(activity: "checking bodies", completed: 0, total: 0, stored: None))
   }
   report_progress(workspace.Progress.StageEnded)
-  if reported.is_empty() && !writes.is_empty() {
+  if !writes.is_empty() {
     report_progress(workspace.Progress.Activity(text: "storing core"))
     if mut store.write_core(writes) is Err(error) {
-      return InferenceOutcome.StoreError(own error)
+      return FrontendOutcome.StoreError(own error)
     }
     report_progress(workspace.Progress.StageEnded)
   }
-  InferenceOutcome.Checked(own prepared, own stages, own reported)
-}
-
-fn report_inference_diagnostics(
-  reported: mut List[workspace.Reported],
-  file_table: parsed.Files,
-  declarations: program.Program,
-  entries: List[inference_module.InferenceDiagnostics],
-)
-  uses Panic
-{
-  for entry in entries {
-    for description in inference_diagnostics.describe_unique(declarations, entry.diagnostics) {
-      workspace.report_description(mut reported, file_table.sources, declarations, entry.definition_id, description, pass: workspace.Pass.Inference)
-    }
-  }
+  FrontendOutcome.Checked(own prepared, own stages)
 }
 
 internal fn fail_inference(
-  reported: mut List[workspace.Reported],
   file_table: parsed.Files,
-  declarations: program.Program,
+  declarations: names.DeclarationTable,
   diagnostics: List[inference_module.InferenceDiagnostics],
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> pipeline.FrontendErrors
   uses Panic, generic Granted
 {
-  report_inference_diagnostics(mut reported, file_table, declarations, diagnostics)
+  var reported: List[workspace.Reported] = []
+  for entry in diagnostics {
+    for description in inference_diagnostics.describe_unique(declarations, entry.diagnostics) {
+      workspace.report_description(mut reported, file_table.sources, entry.definition_id, description, pass: workspace.Pass.Inference)
+    }
+  }
   report_progress(workspace.Progress.StageEnded)
-  let sources = workspace.list_reported_sources(file_table.sources, reported)
-  pipeline.FrontendErrors(diagnostics: copy reported, own sources)
+  frontend_database.make_frontend_errors(file_table, own reported)
 }

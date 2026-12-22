@@ -358,7 +358,7 @@ fn list_matching_capability_unless(
 }
 
 internal fn list_inherited_preconditions(
-  core_definitions: program.Program.Typed,
+  core_definitions: program.Program,
   method_id: identity.DefinitionId,
   inherited_contract: core.Contract,
 ) -> List[core.Expression] {
@@ -703,7 +703,7 @@ internal fn check_method_subtyping(
     }
   }
   if path.commands.length() == command_count_before {
-    mut symbols.reset_axioms()
+    symbols.axioms = symbols_module.AxiomQueue.create()
     return None
   }
   let local_preamble = drain_axioms(
@@ -1289,7 +1289,7 @@ internal fn is_linear_alias_body(
 ) -> Bool
   uses Panic, RunForever
 {
-  if logic.has_quantifier(arena, body) {
+  if arena.has_quantifier(body) {
     return false
   }
   if !(arena.read_term(body) is Apply(..)) {
@@ -1865,7 +1865,7 @@ internal fn emit_callee_axiom(
         let retained_facts = formula.facts.filter(fn(fact) {
           match symbols.arena.read_term(fact) {
             Binary(operator: Implies, left: premise, right: conclusion) =>
-              !(logic.has_quantifier(symbols.arena, premise)
+              !(symbols.arena.has_quantifier(premise)
                 && symbols.arena.read_term(conclusion) is Binary(operator: Equal, ..))
             _ => true
           }
@@ -2012,35 +2012,10 @@ fn TodoCollector.visit(mut self, node: core_walk.Part) {
   }
 }
 
-fn list_todo_origins(core_table: program.Program.Typed, definition_id: identity.DefinitionId) -> List[core.Origin] {
-  var collector = TodoCollector(origins: [])
-  if core_table.find_body_part(definition_id) is Some(Function(body, ..)) {
-    core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, body)
-  }
-  collector.origins
-}
-
 internal fn list_expression_todo_origins(expression: core.Expression) -> List[core.Origin] {
   var collector = TodoCollector(origins: [])
   core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, expression)
   collector.origins
-}
-
-fn list_block_todo_origins(block: core.Block) -> List[core.Origin] {
-  var collector = TodoCollector(origins: [])
-  core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, block)
-  collector.origins
-}
-
-fn list_operation_holes(
-  core_table: program.Program.Typed,
-  operation_id: identity.DefinitionId,
-) -> List[prover.Hole]
-  uses Panic
-{
-  list_todo_origins(core_table, definition_id: operation_id).map(fn(origin) {
-    prover.Hole(definition_id: operation_id, origin)
-  })
 }
 
 internal fn rank_term(arena: mut logic.Arena, value_type: types.Type, term: logic.Term) -> logic.Term {
@@ -2131,7 +2106,7 @@ fn emit_type_valid_axiom(
       )
     }
   }
-  if model.find_constructors(home: home, value_type: resolved) is Some(shapes) {
+  if encoding.find_constructors(current: home, core_definitions: model.core_definitions, value_type: resolved) is Some(shapes) {
     let is_wrapper = !invariants.has_direct_type_invariants(model, scope: base_scope, resolved: resolved)
     for shape in shapes {
       let variant_guard = match shape.variant {
@@ -2361,7 +2336,7 @@ internal fn drain_axioms(
       }
     }
   }
-  mut symbols.reset_axioms()
+  symbols.axioms = symbols_module.AxiomQueue.create()
   var symbols_under_forall: Set[logic.Symbol] = Set.with_capacity(8)
   collect_symbols_under_forall_in_preamble(symbols.arena, commands, mut symbols_under_forall)
   collect_symbols_under_forall_in_commands(symbols.arena, task_commands, mut symbols_under_forall)
@@ -2374,23 +2349,24 @@ internal fn drain_axioms(
 
 internal fn CallTransition.potential_change(
   self, symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
-  scope: analysis.TypeScope, callee: identity.DefinitionId, evaluated: verify_calls.EvaluatedArguments, lexical: store.LexicalScope, amortized: Bool,
+  scope: analysis.TypeScope, parameters: List[types.FunctionParameter], return_type: types.Type,
+  call: Option[(view verify_calls.EvaluatedArguments, view store.LexicalScope)], amortized: Bool,
 ) -> logic.Term
   uses Panic, RunForever
 {
-  if !path.tracks_costs || (evaluated.tracked.is_empty() && !amortized) { return logic.zero_term() }
-  let Some(signature) = model.core_definitions.find_signature(callee) else { return logic.zero_term() }
+  if !path.tracks_costs || (!amortized && call is Some((arguments, _)) && arguments.tracked.is_empty()) {
+    return logic.zero_term()
+  }
   var inputs = logic.zero_term()
-  var outputs = if amortized && self.returned is Some(returned) && (signature.output == returned.value_type || costs.has_declared_potential(model, signature.output)) {
+  var outputs = if amortized && self.returned is Some(returned) && (return_type == returned.value_type || costs.has_declared_potential(model, return_type)) {
     costs.owned_potential(mut symbols, mut path, model, scope, returned)
   } else {
     logic.zero_term()
   }
-  for index, argument in evaluated.arguments.enumerate() {
-    if index >= self.inputs.length() || argument.mode is Read { continue }
+  for index, parameter in parameters.enumerate() {
+    if index >= self.inputs.length() || parameter.mode is Read { continue }
     let initial = self.inputs[index]
-    if argument.mode is Own {
-      let parameter = signature.parameters[index]
+    if parameter.mode is Own {
       if parameter.type == initial.value_type || costs.has_declared_potential(model, types.strip_view(parameter.type)) {
         let amount = costs.owned_potential(mut symbols, mut path, model, scope, initial)
         inputs = logic.add(mut symbols.arena, inputs, amount)
@@ -2398,12 +2374,13 @@ internal fn CallTransition.potential_change(
       continue
     }
     if !costs.has_declared_potential(model, initial.value_type) { continue }
-    let Some(place) = evaluated.places[index] else { continue }
-    let resolved = costs.resolve_borrowed_place(lexical, place)
-    let covered = if amortized && resolved.projections.is_empty() {
-      logic.true_term()
-    } else {
-      costs.tracked_place(mut symbols, mut path, model, scope, evaluated.tracked, resolved)
+    var covered = logic.true_term()
+    if call is Some((evaluated, lexical)) {
+      let Some(place) = evaluated.places[index] else { continue }
+      let resolved = costs.resolve_borrowed_place(lexical, place)
+      if !amortized || !resolved.projections.is_empty() {
+        covered = costs.tracked_place(mut symbols, mut path, model, scope, evaluated.tracked, resolved)
+      }
     }
     if covered == logic.false_term() { continue }
     let final_value = self.outputs[index]
