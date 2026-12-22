@@ -1,0 +1,142 @@
+use core.definition_names
+use core.identity
+use core.program
+use core.types
+use database
+use specialization
+use standard.binary
+use standard.sqlite
+use support.format
+use type_properties
+use workspace
+
+public type ProgramList(compile: List[ListedName], remove: List[specialization.Named])
+
+fn list_function_definitions(function: specialization.FunctionName) -> List[identity.DefinitionId] {
+  var definitions = list_argument_definitions(function.instance.arguments)
+  mut definitions.push(function.instance.definition)
+  mut definitions.append_items(function.absent)
+  definitions
+}
+
+fn list_named_definitions(named: specialization.Named) -> List[identity.DefinitionId] {
+  match named {
+    Function(function) | Part(enclosing: function, ..) => list_function_definitions(function)
+    Adapter(function, type) => {
+      var definitions = list_function_definitions(function)
+      mut definitions.append(type_properties.list_named_definitions(types.Type.Function(copy type)))
+      definitions
+    }
+    Routine(part, ..) => match part {
+      Buffer(element: type) | Shared(contents: type) | Box(sum: type, ..) =>
+        type_properties.list_named_definitions(type)
+    }
+    ProviderTable(provider) | ProviderEntry(provider, ..) => {
+      var definitions = list_argument_definitions(provider.arguments)
+      mut definitions.push(provider.implementation)
+      definitions
+    }
+    Constant(definition)
+    | LockedTable(definition)
+    | LockedEntry(capability: definition, ..)
+    | CapabilityKey(definition)
+    | Callback(definition)
+    | ProgramEntry(definition)
+    | TestEntry(definition) => [definition]
+    MethodTable(_) | TestTable => []
+  }
+}
+
+fn load_names(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  definitions: List[identity.DefinitionId],
+) -> Result[Map[identity.DefinitionId, List[definition_names.ScopedName]], sqlite.Error]
+  uses RunForever
+{
+  var names: Map[identity.DefinitionId, List[definition_names.ScopedName]] = [:]
+  for row in own (mut store.list_names(session.active_package_ids, definitions)?) {
+    match binary.decode[definition_names.ScopedName](row.blob) {
+      Ok(name) => mut names.get_or_insert(row.definition_id, default: []).push(own name)
+      Err(error) => return Err(
+        database.corrupt_row_error("Invalid name in ${row.definition_id.to_string()}: ${format.decode_error(error)}"),
+      )
+    }
+  }
+  Ok(own names)
+}
+
+fn list_code_targets(names: List[definition_names.ScopedName]) -> List[identity.DefinitionId] {
+  names.filter_map(fn(scoped) { if scoped.is_proof { None } else { scoped.name.target() } })
+}
+
+public fn list_program(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  evaluations: mut Evaluations,
+  selected: List[specialization.Named],
+  known: Set[specialization.Named],
+) -> Result[ProgramList, sqlite.Error]
+  uses Panic, RunForever
+{
+  var reached = Set.from_elements(copy selected)
+  var frontier = reached.map(fn(named) { copy named })
+  var compile: List[ListedName] = []
+  var remove: List[specialization.Named] = []
+  while !frontier.is_empty() {
+    var declared: List[identity.DefinitionId] = []
+    var functions: List[identity.DefinitionId] = []
+    var constants: List[identity.DefinitionId] = []
+    for named in frontier {
+      mut declared.append(list_named_definitions(named))
+      if named is Function(function) {
+        mut functions.push(function.instance.definition)
+      }
+      if named is Constant(constant) {
+        mut constants.push(constant)
+      }
+    }
+    let names = load_names(mut store, session, functions.sorted_unique())?
+    for scoped in names.values() {
+      mut declared.append(list_code_targets(scoped))
+    }
+    workspace.load_root_signatures(
+      mut store,
+      session,
+      declared.sorted_unique(),
+      mut core_definitions,
+      mut type_facts,
+    )?
+    mut evaluations.load(mut store, session, constants)?
+    let reader = NameReader(definitions: core_definitions, type_facts)
+    let unnamed: List[definition_names.ScopedName] = []
+    var next: List[specialization.Named] = []
+    for named in frontier {
+      let is_declared = list_named_definitions(named).all(fn(definition) {
+        core_definitions.find_interface(definition) is Some(_)
+      })
+      if !is_declared {
+        mut remove.push(copy named)
+        continue
+      }
+      let entry = match named {
+        Function(function) => reader.list_function(function, match names.get(function.instance.definition) {
+          Some(stored) => stored
+          None => unnamed
+        })
+        Constant(constant) => reader.list_constant(constant, evaluations)
+        _ => reader.list_generated(named)
+      }
+      for listed in entry.names {
+        if !known.contains(listed) && mut reached.insert_new(copy listed) {
+          mut next.push(copy listed)
+        }
+      }
+      mut compile.push(own entry)
+    }
+    frontier = own next
+  }
+  Ok(ProgramList(own compile, own remove))
+}
