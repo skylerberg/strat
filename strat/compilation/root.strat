@@ -707,10 +707,6 @@ public fn Evaluations.list_pattern_spaces(
   own spaces
 }
 
-public type DatabaseMirOutcome =
-  | LoweredInDatabase(lowered: Lowered)
-  | MirStoreError(error: sqlite.Error)
-
 public fn lower_bodies(
   definition_ids: List[identity.DefinitionId],
   core_definitions: program.Program,
@@ -737,46 +733,33 @@ public fn lower_and_check(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> DatabaseMirOutcome
+) -> Result[Lowered, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
   var roots: List[identity.DefinitionId] = if proves { proof_database.list_prover_roots() } else { [] }
   if run is Some(target) {
-    match codegen_database.load_analysis_roots(
+    mut roots.append(codegen_database.load_analysis_roots(
       mut store, session, mut core_definitions, target.entries, target.includes_tests,
-    ) {
-      Ok(loaded) => mut roots.append(own loaded)
-      Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
-    }
+    )?)
   }
   mut roots.append_items(workspace.synthesized_definitions)
-  let work = match mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, roots) {
-    Ok(listed) => own listed
-    Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
-  }
+  let work = mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, roots)?
   var unchecked_ids = own work.checked
   if !work.external.is_empty() {
     mut roots.append(own work.roots)
     mut roots.append_items(unchecked_ids)
-    let reachable = match mut store.list_declaration_closure(roots, session.active_package_ids, includes_body_edges: true) {
-      Ok(ids) => own ids
-      Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
-    }
+    let reachable = mut store.list_declaration_closure(roots, session.active_package_ids, includes_body_edges: true)?
     for id in reachable {
       if work.external.contains(id) { mut unchecked_ids.push(id) }
     }
   }
   if !unchecked_ids.is_empty() {
     var expanded: Set[identity.DefinitionId] = []
-    if workspace.load_reachable_definitions(
+    workspace.load_reachable_definitions(
       mut store, session, mut core_definitions,
       mut expanded, seeds: unchecked_ids,
-    ) is Err(error) {
-      return DatabaseMirOutcome.MirStoreError(own error)
-    }
-    if workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, unchecked_ids) is Err(error) {
-      return DatabaseMirOutcome.MirStoreError(own error)
-    }
+    )?
+    workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, unchecked_ids)?
   }
   var mir_table = mir.MirTable.default()
   var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(unchecked_ids.length())
@@ -786,26 +769,15 @@ public fn lower_and_check(
     report_progress(workspace.Progress.StageEnded)
     report_progress(workspace.Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: None))
     report_progress(workspace.Progress.StageEnded)
-    return DatabaseMirOutcome.LoweredInDatabase(
-      lowered: Lowered(own mir_table, own ownership_facts, diagnostics: [], evaluations: Evaluations.empty(system)),
-    )
+    return Ok(Lowered(own mir_table, own ownership_facts, status: Ok(Unit), evaluations: Evaluations.empty(system)))
   }
 
-  var reported: List[workspace.Reported] = []
-  let instantiations = match instantiation_database.load_instantiations(mut store, session, mut core_definitions, unchecked_ids) {
-    Ok(edges) => own edges
-    Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
-  }
-  if instantiation_database.report_instantiation_cycles(
-    mut store, session, mut core_definitions, mut file_table, mut reported,
+  let instantiations = instantiation_database.load_instantiations(mut store, session, mut core_definitions, unchecked_ids)?
+  if instantiation_database.check_instantiation_cycles(
+    mut store, session, mut core_definitions, mut file_table,
     instantiations, report_progress,
-  ) is Err(error) {
-    return DatabaseMirOutcome.MirStoreError(own error)
-  }
-  if !reported.is_empty() {
-    return DatabaseMirOutcome.LoweredInDatabase(
-      lowered: Lowered(own mir_table, own ownership_facts, diagnostics: own reported, evaluations: Evaluations.empty(system)),
-    )
+  )? is Some(diagnostics) {
+    return Ok(Lowered(own mir_table, own ownership_facts, status: Err(own diagnostics), evaluations: Evaluations.empty(system)))
   }
 
   let lowered_parts = ownership_pass.lower_graph_checked(
@@ -814,12 +786,11 @@ public fn lower_and_check(
     report_progress: report_progress,
   )
   report_progress(workspace.Progress.StageEnded)
-  var failed = ownership_pass.run_ownership_pass_into(
+  var failed, reported = ownership_pass.check_ownership(
     core_definitions,
     file_table,
     lowered_parts,
     mut ownership_facts,
-    mut reported,
     report_progress: report_progress,
   )
   for lowered in own lowered_parts {
@@ -828,16 +799,13 @@ public fn lower_and_check(
   report_progress(workspace.Progress.StageEnded)
 
   var evaluations = Evaluations.empty(system)
-  let evaluation_dependencies = match evaluation_pass.evaluate_and_check_patterns(
+  let evaluation_dependencies, evaluation_diagnostics = evaluation_pass.evaluate_and_check_patterns(
     mut file_table, mut core_definitions,
     mut mir_table, unchecked_ids,
     mut store, session, mut evaluations,
-    mut reported, mut failed, report_progress,
-  ) {
-    Ok(dependencies) => own dependencies
-    Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
-  }
-  if mir_database.persist_analysis(
+    mut failed, report_progress,
+  )?
+  mir_database.persist_analysis(
     mut store,
     session,
     core_definitions,
@@ -848,11 +816,14 @@ public fn lower_and_check(
     evaluation_dependencies: evaluation_dependencies,
     evaluations: evaluations.encode_by_owner(unchecked_ids),
     report_progress: report_progress,
-  ) is Err(error) {
-    return DatabaseMirOutcome.MirStoreError(own error)
+  )?
+  let status: Result[Unit, List[workspace.Reported]] = if failed.is_empty() {
+    Ok(Unit)
+  } else {
+    mut reported.append(own evaluation_diagnostics)
+    Err(own reported)
   }
-  let lowered = Lowered(own mir_table, own ownership_facts, diagnostics: own reported, own evaluations)
-  DatabaseMirOutcome.LoweredInDatabase(own lowered)
+  Ok(Lowered(own mir_table, own ownership_facts, own status, own evaluations))
 }
 
 public fn expand_instance(
@@ -916,7 +887,7 @@ public fn load_mir_closure(
 public type Lowered(
   mir_table: mir.MirTable,
   ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
-  diagnostics: List[workspace.Reported],
+  status: Result[Unit, List[workspace.Reported]],
   evaluations: Evaluations,
 )
 
@@ -946,10 +917,9 @@ public fn resolve_position(
   )
 }
 
-public type DatabaseProofOutcome =
-  | ProvedInDatabase(proved: Proved)
-  | ProofFailed(message: String)
-  | ProofStoreError(error: sqlite.Error)
+public type ProofFailure =
+  | Solver(message: String)
+  | Store(error: sqlite.Error)
 
 public fn prove(
   core_definitions: mut program.Program,
@@ -962,7 +932,7 @@ public fn prove(
   needs_reliance: Bool,
   includes: fn(program.Program, identity.DefinitionId) -> Bool,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> DatabaseProofOutcome
+) -> Result[Proved, ProofFailure]
   uses solver.SolveProof, Panic, RunForever, Tasks, generic Granted
 {
   var proof_graph = ProofGraph.default()
@@ -976,19 +946,17 @@ public fn prove(
     mut proof_graph,
   ) {
     Ok(pending) => own pending
-    Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
+    Err(error) => return Err(ProofFailure.Store(own error))
   }
 
   if workspace.load_root_definitions(mut store, session, unproved_ids, mut core_definitions) is Err(error) {
-    return DatabaseProofOutcome.ProofStoreError(own error)
+    return Err(ProofFailure.Store(own error))
   }
   mut unproved_ids.retain(fn(id) { includes(core_definitions, id) })
   if unproved_ids.is_empty() {
     report_progress(workspace.Progress.Step(activity: "proving", completed: 0, total: 0, stored: None))
     report_progress(workspace.Progress.StageEnded)
-    return DatabaseProofOutcome.ProvedInDatabase(
-      proved: Proved(reported: [], own proof_graph),
-    )
+    return Ok(Proved(status: Ok(Unit), own proof_graph))
   }
 
   let proof_closure = match proof_database.prepare_proof_closure_in_database(
@@ -1003,7 +971,7 @@ public fn prove(
     report_progress,
   ) {
     Ok(value) => own value
-    Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
+    Err(error) => return Err(ProofFailure.Store(own error))
   }
   let analysis = prover_pass.prepare_prover(
     core_definitions,
@@ -1031,25 +999,21 @@ public fn prove(
   var stored_comparisons: Map[identity.DefinitionId, prover.Comparisons] = [:]
   let comparisons = match mut store.list_comparisons(peers) {
     Ok(rows) => own rows
-    Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
+    Err(error) => return Err(ProofFailure.Store(own error))
   }
   for entry in comparisons {
     let Some(decoded) = prover.Comparisons.decode(entry.blob) else {
-      return DatabaseProofOutcome.ProofStoreError(database.corrupt_row_error("Invalid termination comparisons"))
+      return Err(ProofFailure.Store(database.corrupt_row_error("Invalid termination comparisons")))
     }
     mut stored_comparisons.insert(entry.definition_id, own decoded)
   }
-  let prover_result = prover_pass.run_prover_pass(
+  let output = prover_pass.run_prover_pass(
     own analysis, file_table,
     stored_comparisons: own stored_comparisons,
     proof_graph: mut proof_graph,
     needs_reliance: needs_reliance,
     report_progress: report_progress,
-  )
-  let output = match own prover_result {
-    Ok(proved) => own proved
-    Err(message) => return DatabaseProofOutcome.ProofFailed(own message)
-  }
+  ).map_error(fn(message) { ProofFailure.Solver(own message) })?
 
   report_progress(workspace.Progress.Activity(text: "storing proofs"))
   if proof_database.persist_passing_proofs(
@@ -1058,13 +1022,11 @@ public fn prove(
     core_definitions,
     batch: output.batch,
   ) is Err(error) {
-    return DatabaseProofOutcome.ProofStoreError(own error)
+    return Err(ProofFailure.Store(own error))
   }
   report_progress(workspace.Progress.StageEnded)
 
-  DatabaseProofOutcome.ProvedInDatabase(
-    proved: Proved(reported: own output.reported, own proof_graph),
-  )
+  Ok(Proved(status: own output.status, own proof_graph))
 }
 
 public fn load_ownership_facts(
@@ -1104,7 +1066,7 @@ public fn ProofGraph.default() -> ProofGraph {
   ProofGraph(nodes: Map.default())
 }
 
-public type Proved(reported: List[workspace.Reported], proof_graph: ProofGraph)
+public type Proved(status: Result[Unit, List[workspace.Reported]], proof_graph: ProofGraph)
 
 public type Refusal(
   unshippable: project_diagnostics.Unshippable,

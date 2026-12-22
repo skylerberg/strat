@@ -595,14 +595,12 @@ type CheckedProgram(
   file_table: locations.SourceMap,
   entries: pipeline.EntryPoints,
   core_definitions: program.Program,
-  reported: List[workspace.Reported],
   mir_table: mir.MirTable,
   proof_graph: compilation.ProofGraph,
 )
 
-type CheckedStagesOutcome =
-  | ReadyProgram(program: CheckedProgram, session: workspace.DatabaseSession, evaluations: compilation.Evaluations)
-  | FrontendFailed(errors: pipeline.FrontendErrors)
+type CheckFailure =
+  | Rejected(errors: workspace.Errors)
   | CannotRun(message: String)
 
 fn import_standard_archive(
@@ -643,7 +641,7 @@ fn run_checked_stages(
   needs_prover_roots: Bool,
   entry_kind: Option[EntryKind],
   standard_archive: Option[files.Path],
-) -> CheckedStagesOutcome
+) -> Result[(CheckedProgram, workspace.DatabaseSession, compilation.Evaluations), CheckFailure]
   uses Clock, Environment, FileRead, Handles, Panic, Processes, RunForever, status_line_module.StatusLine, Tasks
 {
   let workspace_root = match project_root.text() {
@@ -654,7 +652,7 @@ fn run_checked_stages(
   let prebuilt_packages = match standard_archive {
     Some(archive_path) => match import_standard_archive(mut store, archive_path, compiler_version, now) {
       Ok(packages) => own packages
-      Err(message) => return CheckedStagesOutcome.CannotRun(own message)
+      Err(message) => return Err(CheckFailure.CannotRun(own message))
     }
     None => Map.with_capacity(0)
   }
@@ -671,14 +669,14 @@ fn run_checked_stages(
     database_context,
     report_progress: fn(progress) { status_line_module.show_pipeline_progress(progress) },
   ) {
-    Checked(definitions, sources, entries, session) =>
-      (own sources, own session, own entries, own definitions)
-    Failed(errors) => return CheckedStagesOutcome.FrontendFailed(own errors)
-    StoreError(error) => return CheckedStagesOutcome.CannotRun("code database error: ${format.sqlite_error(error)}")
+    Ok(program) =>
+      (own program.sources, own program.session, own program.entries, own program.definitions)
+    Err(Rejected(errors, ..)) => return Err(CheckFailure.Rejected(own errors))
+    Err(Store(error)) => return Err(CheckFailure.CannotRun("code database error: ${format.sqlite_error(error)}"))
   }
   let system = match libc.from_platform(Environment.platform()) {
     Ok(system) => system
-    Err(message) => return CheckedStagesOutcome.CannotRun(own message)
+    Err(message) => return Err(CheckFailure.CannotRun(own message))
   }
   let run = match entry_kind {
     Some(Main) => Some(compilation.RunTarget(entries: copy entries.mains, includes_tests: false))
@@ -694,14 +692,16 @@ fn run_checked_stages(
     session,
     report_progress: fn(progress) { status_line_module.show_pipeline_progress(progress) },
   ) {
-    LoweredInDatabase(lowered) => own lowered
-    MirStoreError(error) => return CheckedStagesOutcome.CannotRun("code database error: ${format.sqlite_error(error)}")
+    Ok(lowered) => own lowered
+    Err(error) => return Err(CheckFailure.CannotRun("code database error: ${format.sqlite_error(error)}"))
   }
-  var reported = own lowered.diagnostics
+  if own lowered.status is Err(errors) {
+    return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own errors)))
+  }
   var mir_table = own lowered.mir_table
   var evaluations = own lowered.evaluations
   var proof_graph = compilation.ProofGraph.default()
-  if !skip_proofs && reported.is_empty() {
+  if !skip_proofs {
     let solver_instance = solver.create(worker_count: Environment.platform().processor_count)
     let proof_outcome = provide solver.SolveProof from solver_instance {
       compilation.prove(
@@ -719,33 +719,34 @@ fn run_checked_stages(
     }
     solver.stop(solver_instance)
     match own proof_outcome {
-      ProvedInDatabase(proved) => {
-        mut reported.append(own proved.reported)
+      Ok(proved) => {
+        if own proved.status is Err(errors) {
+          return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own errors)))
+        }
         proof_graph = own proved.proof_graph
       }
-      ProofFailed(message) => {
+      Err(Solver(message)) => {
         status_line_module.StatusLine.abandon_stage()
-        return CheckedStagesOutcome.CannotRun(own message)
+        return Err(CheckFailure.CannotRun(own message))
       }
-      ProofStoreError(error) => {
+      Err(Store(error)) => {
         status_line_module.StatusLine.abandon_stage()
-        return CheckedStagesOutcome.CannotRun("code database error: ${format.sqlite_error(error)}")
+        return Err(CheckFailure.CannotRun("code database error: ${format.sqlite_error(error)}"))
       }
     }
   }
 
-  CheckedStagesOutcome.ReadyProgram(
-    program: CheckedProgram(
+  Ok((
+    CheckedProgram(
       own file_table,
       own entries,
       own core_definitions,
-      own reported,
       own mir_table,
       own proof_graph,
     ),
     own session,
     own evaluations,
-  )
+  ))
 }
 
 type CheckedTarget(
@@ -967,24 +968,19 @@ fn execute_checked_command(
     standard_archive: target.standard_archive,
   )
   var program, session, evaluations = match own checked_stages {
-    ReadyProgram(program, session, evaluations) => (own program, own session, own evaluations)
-    FrontendFailed(frontend_errors) => {
+    Ok(checked) => own checked
+    Err(Rejected(errors)) => {
       diagnostics_module.print_report(
-        sources: frontend_errors.sources,
-        reported: own frontend_errors.diagnostics,
+        sources: errors.sources,
+        reported: own errors.diagnostics,
         is_colored: is_colored,
         is_json: options.is_json,
       )
       return CommandOutcome.Exit(ExitCode.failure)
     }
-    CannotRun(message) => return report_cannot_run(message)
+    Err(CannotRun(message)) => return report_cannot_run(message)
   }
 
-  if !program.reported.is_empty() {
-    let sources = workspace.list_reported_sources(program.file_table, program.reported)
-    diagnostics_module.print_report(sources, own program.reported, is_colored, is_json: options.is_json)
-    return CommandOutcome.Exit(ExitCode.failure)
-  }
   if options.is_json && !(command is TestCommand(output: None, ..)) {
     diagnostics_module.print_report(sources: [], reported: [], is_colored: is_colored, is_json: true)
   }
