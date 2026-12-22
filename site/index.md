@@ -220,7 +220,7 @@ test "backup copies a file in memory" {
   let source = files.Path.new("notes.txt")
   var disk = files.MemoryFiles.new()
     .with_text(source, contents: "hello")
-  provide mut disk {
+  provide FileRead, FileWrite, Handles from mut disk {
     assert backup(source) == Ok(Unit)
   }
   let saved = disk.text(files.Path.new("backup.txt"))

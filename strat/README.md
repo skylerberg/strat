@@ -11,7 +11,7 @@ package per directory.
 
 ## Updating state
 
-Strat has no persistent data structures: `copy()` of a `List`, a `Map`, or a
+Strat has no persistent data structures: a structural copy of a `List`, a `Map`, or a
 record that holds them takes time in proportion to their size. A loop that
 updates a value by copying it through a helper therefore takes quadratic
 time. Update in place instead:
@@ -20,10 +20,10 @@ time. Update in place instead:
 |---|---|
 | `fn f(x: T, ...) -> T` that copies `x` to change it, called as `x = f(x, ...)` | `fn f(x: mut T, ...)`, or `fn f(x: own T, ...) -> T` that returns `own x with (...)` |
 | A map value copied out, changed, and inserted again | `mut map.get_or_insert(key, default: ...).push(...)` |
-| `var item = items[i].copy()`, changed, then `items[i] = own item` | `mut items[i].push(...)` |
+| `var item = copy items[i]`, changed, then `items[i] = own item` | `mut items[i].push(...)` |
 | A list rebuilt to drop elements | `mut items.retain(...)` |
 | A list rebuilt to insert one element | `mut items.insert_at(i, item: ...)` |
-| `let saved = s.f.copy()`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |
+| `let saved = copy s.f`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |
 | A visited list copied into each recursive call | A `mut` list, pushed before the call and popped after it |
 | A map of bindings copied into each nested scope | One `mut` map and an undo log of the entries that each binding replaced, restored to a mark when the scope ends, as `Scope` in `type_checker/resolve` does |
 | A lookup that returns a copy of a table's entry | `-> view T`, or `-> Option[view T]` |
@@ -31,4 +31,4 @@ time. Update in place instead:
 | A decoded record copied into a table | An `own` parameter, whose fields move into the table |
 
 Copy only where the old value must survive and no log can undo the change;
-the `.copy()` then shows the cost where it is paid.
+the `copy` then shows the cost where it is paid.
