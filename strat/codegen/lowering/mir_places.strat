@@ -7,7 +7,6 @@ use core.identity
 use core.types
 use mir.drops
 use mir.mir
-use mir.moves
 use specialization
 use standard.math
 use standard_library.well_known
@@ -20,8 +19,6 @@ type ConstructibleFields =
   | Sum(variants: List[SumVariantFields])
 
 type IndexedGroundField(field: types.FieldIndex, field_type: ground.Type)
-
-type BuiltBodyFrame(frame: MirFrame, owned_locals: List[UInt64])
 
 type SequenceKind =
   | Buffer(buffer: lowered.Place, element: ground.Type)
@@ -97,30 +94,6 @@ fn lookup_local_place(
   let place = allocate_local_place(mut builder, lowered.Type.Value(type: own local_type), find_local_name(frame, local))
   bind_local(mut frame, local, place)
   place
-}
-
-fn bind_owned_locals(
-  context: LoweringContext,
-  frame: mut MirFrame,
-  builder: mut lowered.Builder,
-  owned_locals: List[UInt64],
-)
-  uses Panic, RunForever
-{
-  var excluded: Set[UInt64] = Set.with_capacity(frame.body.parameters.length() + 4)
-  for parameter in frame.body.parameters {
-    mut excluded.insert(parameter)
-  }
-  for block in frame.body.blocks {
-    if block.terminator is For(head) {
-      mut excluded.insert(head.part)
-    }
-  }
-  for local in owned_locals {
-    if !excluded.contains(local) {
-      let _ = lookup_local_place(context, mut frame, mut builder, local)
-    }
-  }
 }
 
 fn snapshot_place(cleanups: mut Cleanups, builder: mut lowered.Builder, place: lowered.Place) -> lowered.Place
@@ -650,122 +623,34 @@ fn find_indexed_field_type(
   Panic.crash("Lower: missing ${target.to_string()}")
 }
 
-fn list_typed_field_indices(fields: List[memory_layout.FieldShape]) -> List[types.FieldIndex] {
-  fields.filter_map(fn(field) {
-    match field.member {
-      Typed(_) => Some(field.field)
-      Raw(_) => None
-    }
+fn write_drops(
+  context: LoweringContext,
+  layout_env: memory_layout.LayoutEnvironment,
+  code: CodeInfo,
+  body: mir.GraphBody,
+  planned: mir.BodyDrops,
+) -> mir.GraphBody
+  uses Panic, RunForever
+{
+  drops.write(body, planned, is_trivial: fn(value_type) {
+    layout_env.is_trivial_unmemoized(ground_type_in(context, code.substitution, value_type))
   })
 }
 
-fn classify_drop(
-  context: LoweringContext,
-  substitution: types.Substitution,
-  layout_env: memory_layout.LayoutEnvironment,
-  body: mir.GraphBody,
-  place_path: moves.PlacePath,
-) -> drops.Droppable
-  uses Panic, RunForever
+fn list_returned_temporaries(body: mir.GraphBody) -> List[UInt64]
+  uses Panic
 {
-  classify_move_path(
-    layout_env,
-    root_type: ground_type_in(context, substitution, body.locals[place_path.local].local_type),
-    projections: place_path.projections,
-  )
-}
-
-fn classify_move_path(
-  layout_env: memory_layout.LayoutEnvironment,
-  root_type: ground.Type,
-  projections: List[moves.PlaceProjection],
-) -> drops.Droppable
-  uses Panic, RunForever
-{
-  var path_type = copy root_type
-  for projection in projections {
-    path_type = match projection {
-      Field(field) => find_member_type(layout_env, path_type, variant: None, field: field)
-      TupleElement(index) =>
-        find_member_type(layout_env, path_type, variant: None, field: types.FieldIndex(index: index))
-      VariantField(variant, field) => find_member_type(layout_env, path_type, Some(variant), field: field)
-      DerefMut => find_dereferenced_type(path_type)
-      DerefView => return drops.Droppable.NoDrop
-    }
-  }
-  if layout_env.is_trivial_unmemoized(path_type) {
-    return drops.Droppable.NoDrop
-  }
-  match path_type {
-    AnonymousTuple(elements) => drops.Droppable.Tuple(arity: elements.length())
-    _ => match layout_env.compute_shape(path_type) {
-      Record(fields) => drops.Droppable.Record(fields: list_typed_field_indices(fields))
-      Sum(variants) => drops.Droppable.Sum(
-        variants: variants.map(fn(variant) {
-          drops.SumVariant(variant: variant.variant, fields: list_typed_field_indices(variant.fields))
-        }),
-      )
-      Scalar(_) | Array(..) | ViewOf(_) => drops.Droppable.Whole
-    }
-  }
-}
-
-fn make_body_frame(
-  context: LoweringContext,
-  code: own CodeInfo,
-  layout_env: memory_layout.LayoutEnvironment,
-  builder: mut lowered.Builder,
-  result_slot: ResultSlot,
-  passed_modes: List[language.Mode],
-  captures: List[UInt64],
-  body: mir.GraphBody,
-) -> BuiltBodyFrame
-  requires forall i in 0..captures.length() => captures[i] < body.locals.length()
-  uses Panic, RunForever
-{
-  let elaborated = drops.elaborate(
-    body,
-    captures,
-    classify: fn(place_path) {
-      classify_drop(context, code.substitution, layout_env, body, place_path)
-    },
-    needs_drop: fn(value_type) {
-      let grounded = ground_type_in(context, code.substitution, value_type)
-      !layout_env.is_trivial_unmemoized(grounded)
-    },
-    find_passed: fn(local) {
-      match body.parameters.index_of(local) {
-        Some(index) => passed_modes.get(index)
-        None => None
-      }
-    },
-  )
   var returned: List[UInt64] = []
-  for block in elaborated.body.blocks {
+  for block in body.blocks {
     match block.terminator {
       Return(Some(Use(place, ..))) if place.projections.is_empty() => match place.root {
-        Local(local) if local < elaborated.body.locals.length() && elaborated.body.locals[local].kind is Temporary =>
-          mut returned.push(local)
+        Local(local) if body.locals[local].kind is Temporary => mut returned.push(local)
         _ => {}
       }
       _ => {}
     }
   }
-  var places: Map[UInt64, LocalBinding] = Map.with_capacity(32)
-  for flag in elaborated.drop_flags {
-    let flag_local = mut builder.allocate_local(lowered.Local(type: lowered.Type.Value(type: ground.make_primitive(language.Primitive.Bool)), kind: lowered.LocalKind.Flag))
-    mut places.insert(flag, LocalBinding.At(place: lowered.make_local_place(flag_local)))
-  }
-  BuiltBodyFrame(
-    frame: MirFrame(
-      code: own code,
-      body: own elaborated.body,
-      places: own places,
-      result: copy result_slot,
-      returned: own returned,
-    ),
-    owned_locals: own elaborated.owned_locals,
-  )
+  returned
 }
 
 fn make_field_projection(variant: Option[types.VariantIndex], field: types.FieldIndex) -> lowered.Projection
