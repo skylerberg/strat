@@ -406,6 +406,10 @@ type with what receives them. `computed_values_are_guarded` states that a diviso
 a constant or has the claim of a `Refine` step that excludes zero, and the same for
 a conversion to an integer; the claim is found at the home of the value.
 `regions_are_separate` states that no two regions name overlapping places.
+The facts speak of `operands_of`, `definitions_of`, and `edges_of`, which are
+sequences of the specification. `Step.operands` and the other functions promise to
+return them. A proof can therefore reason about a step that no code runs, which the
+functions do not allow, because they allocate.
 `contents_are_linear` states that contents are linear: each step takes the current
 contents of a region, the contents that an edge does not pass agree on both sides,
 and an exit lists every change that outlives the function. `Function.trace` is an
