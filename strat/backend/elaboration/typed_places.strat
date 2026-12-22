@@ -1,0 +1,407 @@
+use backend.executable
+use backend.instances
+use backend.representation
+use core.identity
+use core.types
+use mir.mir
+use standard_library.libc
+use support.language
+
+type Inconsistency =
+  | Mistyped(error: representation.TypeError)
+  | Malformed
+
+fn accept_type[Value](outcome: own Result[Value, representation.TypeError]) -> Result[Value, Inconsistency] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(Inconsistency.Mistyped(own error))
+  }
+}
+
+fn require[Value](value: own Option[Value]) -> Result[Value, Inconsistency] {
+  match own value {
+    Some(present) => Ok(own present)
+    None => Err(Inconsistency.Malformed)
+  }
+}
+
+type KnownLocal(id: executable.LocalId, type: instances.Type)
+
+type Scope(
+  function: instances.FunctionInstance,
+  substitution: types.Substitution,
+  locals: Map[UInt64, KnownLocal],
+  winners: Set[UInt64],
+  system: libc.System,
+)
+
+fn Scope.instantiate(
+  self,
+  typing: mut representation.Types,
+  type: types.Type,
+) -> Result[instances.Type, Inconsistency] {
+  accept_type(mut typing.instantiate(self.substitution, type))
+}
+
+fn Scope.find_local(self, local: UInt64) -> Result[KnownLocal, Inconsistency] {
+  require(self.locals.get(local).copy())
+}
+
+fn extend(place: executable.Place, added: List[executable.Projection]) -> Result[executable.Place, Inconsistency] {
+  var projections = place.projections.copy()
+  mut projections.append_items(added)
+  require(executable.Place.create(place.root.copy(), own projections))
+}
+
+fn strip_borrows(type: instances.Type) -> instances.Type {
+  match type {
+    View(inner) | Mutable(target: inner) => strip_borrows(inner)
+    _ => type.copy()
+  }
+}
+
+fn adapt(place: executable.Place, expected: instances.Type) -> Result[executable.Place, Inconsistency]
+  ensures result is Ok(adapted) ==> executable.are_interchangeable(adapted.type(), expected)
+{
+  var followed: List[executable.Projection] = []
+  var remaining = place.type().copy()
+  while remaining != expected
+    decreases remaining
+  {
+    match remaining {
+      Mutable(target) => {
+        mut followed.push(executable.Projection.DereferenceMutable(target.copy()))
+        remaining = target.copy()
+      }
+      View(viewed) => {
+        mut followed.push(executable.Projection.DereferenceView(viewed.copy()))
+        remaining = viewed.copy()
+      }
+      _ => break
+    }
+  }
+  let adapted = extend(place, followed)?
+  if executable.are_interchangeable(adapted.type(), expected) { Ok(own adapted) } else { Err(Inconsistency.Malformed) }
+}
+
+fn strip_place(place: executable.Place) -> Result[executable.Place, Inconsistency] {
+  adapt(place, strip_borrows(place.type()))
+}
+
+fn select_field(
+  typing: mut representation.Types,
+  type: instances.Type,
+  field: UInt64,
+) -> Result[executable.Projection, Inconsistency] {
+  let declared = accept_type(mut typing.list_field_types(type, variant: None))?
+  Ok(executable.Projection.Field(field, type: require(declared.types.get(field).copy())?))
+}
+
+fn select_variant_field(
+  typing: mut representation.Types,
+  type: instances.Type,
+  access: executable.VariantAccess,
+  variant: UInt64,
+  field: UInt64,
+) -> Result[executable.Projection, Inconsistency] {
+  let declared = accept_type(mut typing.list_field_types(type, Some(variant)))?
+  let selected = require(declared.types.get(field).copy())?
+  Ok(executable.Projection.VariantField(access, variant, field, type: own selected))
+}
+
+type OpenedSequence(path: List[executable.Projection], element: instances.Type)
+
+fn open_sequence(typing: mut representation.Types, type: instances.Type) -> Result[OpenedSequence, Inconsistency]
+  uses RunForever
+{
+  var path: List[executable.Projection] = []
+  var current = type.copy()
+  while true {
+    let step = match current {
+      Array(element, ..) | Buffer(element) => return Ok(OpenedSequence(own path, element: element.copy()))
+      View(viewed) => executable.Projection.DereferenceView(viewed.copy())
+      Mutable(target) => executable.Projection.DereferenceMutable(target.copy())
+      _ => {
+        if accept_type(mut typing.list_field_types(current, variant: None))?.types.length() != 1 {
+          return Err(Inconsistency.Malformed)
+        }
+        select_field(mut typing, current, field: 0)?
+      }
+    }
+    current = step.type().copy()
+    mut path.push(own step)
+  }
+  Err(Inconsistency.Malformed)
+}
+
+fn follow_projection(
+  typing: mut representation.Types,
+  scope: Scope,
+  type: instances.Type,
+  projection: mir.Projection,
+) -> Result[List[executable.Projection], Inconsistency]
+  uses RunForever
+  decreases projection
+{
+  match projection {
+    Field(field) => Ok([select_field(mut typing, type, field.index)?])
+    TupleElement(index) => Ok([select_field(mut typing, type, field: index)?])
+    FixedField(variant, field) => {
+      let access = executable.VariantAccess.Fixed
+      Ok([select_variant_field(mut typing, type, access, variant.index, field.index)?])
+    }
+    SelectedField(variant, field) => {
+      let access = executable.VariantAccess.Selected
+      Ok([select_variant_field(mut typing, type, access, variant.index, field.index)?])
+    }
+    DerefMut => match type {
+      Mutable(target) => Ok([executable.Projection.DereferenceMutable(target.copy())])
+      _ => Err(Inconsistency.Malformed)
+    }
+    DerefView => match type {
+      View(viewed) => Ok([executable.Projection.DereferenceView(viewed.copy())])
+      Mutable(_) => Err(Inconsistency.Malformed)
+      _ => Ok([])
+    }
+    Element(index, origin, ..) => {
+      let position = read_integer(mut typing, scope, index)?
+      let opened = open_sequence(mut typing, type)?
+      var path = opened.path.copy()
+      let bounds = if origin.is_desugared_loop() { executable.Bounds.Proven } else { executable.Bounds.Checked }
+      mut path.push(
+        executable.Projection.Element(index: own position, bounds, type: opened.element.copy(), origin),
+      )
+      Ok(own path)
+    }
+    Range(start, stop, sequence, origin, ..) => {
+      let first = read_integer(mut typing, scope, start)?
+      let last: Option[executable.IntegerOperand] = match stop {
+        Some(bound) => Some(read_integer(mut typing, scope, bound)?)
+        None => None
+      }
+      let sliced = scope.instantiate(mut typing, require(types.find_slice_type(sequence))?)?
+      var path = open_sequence(mut typing, type)?.path.copy()
+      mut path.push(executable.Projection.Range(start: own first, stop: own last, type: own sliced, origin))
+      Ok(own path)
+    }
+  }
+}
+
+fn locate_root(
+  typing: mut representation.Types,
+  scope: Scope,
+  root: mir.Root,
+) -> Result[executable.Root, Inconsistency] {
+  match root {
+    Local(local) => {
+      let known = scope.find_local(local)?
+      Ok(executable.Root.Local(local: known.id, type: known.type.copy()))
+    }
+    Constant(constant) =>
+      Ok(executable.Root.Constant(constant, type: accept_type(mut typing.describe_constant(constant))?))
+    Literal(value, literal_type) =>
+      Ok(executable.Root.Literal(value: value.copy(), type: scope.instantiate(mut typing, literal_type)?))
+  }
+}
+
+fn locate(
+  typing: mut representation.Types,
+  scope: Scope,
+  place: mir.Place,
+) -> Result[executable.Place, Inconsistency]
+  uses RunForever
+  decreases place
+{
+  let root = locate_root(mut typing, scope, place.root)?
+  var type = root.type().copy()
+  var projections: List[executable.Projection] = []
+  for projection in place.projections {
+    for followed in follow_projection(mut typing, scope, type, projection)? {
+      type = followed.type().copy()
+      mut projections.push(followed.copy())
+    }
+  }
+  require(executable.Place.create(own root, own projections))
+}
+
+fn find_operand_place(operand: mir.Operand) -> Option[view mir.Place]
+  views operand
+{
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => Some(place)
+    Immediate(..) => None
+  }
+}
+
+fn locate_operand(
+  typing: mut representation.Types,
+  scope: Scope,
+  operand: mir.Operand,
+) -> Result[executable.Place, Inconsistency]
+  uses RunForever
+{
+  let Some(place) = find_operand_place(operand) else {
+    return Err(Inconsistency.Malformed)
+  }
+  strip_place(locate(mut typing, scope, place)?)
+}
+
+fn encode_constant(type: executable.ScalarType, value: mir.Constant) -> Option[UInt64] {
+  match value {
+    Abstract | Unit => None
+    Integer(value: number) => {
+      let integer = type.integer()?
+      let width = match integer.width {
+        Bits8 => types.IntegerWidth.Bits8
+        Bits16 => types.IntegerWidth.Bits16
+        Bits32 => types.IntegerWidth.Bits32
+        Bits64 => types.IntegerWidth.Bits64
+      }
+      let bits = types.IntegerBits(width, is_signed: integer.signedness is Signed)
+      if bits.can_represent(number) { Some(bits.unsigned_bits(number)) } else { None }
+    }
+    Float(value: number) => match type {
+      Float(Single) => Some(UInt64.from_integer(number.to_float32().to_bits()))
+      Float(Double) => Some(number.to_bits())
+      _ => None
+    }
+    Boolean(value: holds) => if type is Truth { Some(if holds { 1 } else { 0 }) } else { None }
+  }
+}
+
+fn read_scalar(
+  typing: mut representation.Types,
+  scope: Scope,
+  operand: mir.Operand,
+) -> Result[executable.ScalarOperand, Inconsistency]
+  uses RunForever
+  decreases operand
+{
+  match operand {
+    Immediate(value, operand_type) => {
+      let type = require(executable.find_scalar(strip_borrows(scope.instantiate(mut typing, operand_type)?)))?
+      let bits = require(encode_constant(type, value))?
+      Ok(executable.ScalarOperand.Constant(executable.ScalarConstant(type, bits)))
+    }
+    Use(place, ..) | Borrow(place, ..) => {
+      let located = strip_place(locate(mut typing, scope, place)?)?
+      let type = require(executable.find_scalar(located.type()))?
+      Ok(executable.ScalarOperand.Read(place: own located, type))
+    }
+  }
+}
+
+fn as_integer(value: own executable.ScalarOperand) -> Result[executable.IntegerOperand, Inconsistency] {
+  let type = require(value.type().integer())?
+  Ok(executable.IntegerOperand(own value, type))
+}
+
+fn as_float(value: own executable.ScalarOperand) -> Result[executable.FloatOperand, Inconsistency] {
+  let Float(precision) = value.type() else {
+    return Err(Inconsistency.Malformed)
+  }
+  Ok(executable.FloatOperand(own value, precision))
+}
+
+fn read_integer(
+  typing: mut representation.Types,
+  scope: Scope,
+  operand: mir.Operand,
+) -> Result[executable.IntegerOperand, Inconsistency]
+  uses RunForever
+  decreases operand
+{
+  as_integer(read_scalar(mut typing, scope, operand)?)
+}
+
+fn read_condition(
+  typing: mut representation.Types,
+  scope: Scope,
+  operand: mir.Operand,
+) -> Result[executable.Condition, Inconsistency]
+  uses RunForever
+{
+  let value = read_scalar(mut typing, scope, operand)?
+  if !(value.type() is Truth) {
+    return Err(Inconsistency.Malformed)
+  }
+  Ok(executable.Condition(own value))
+}
+
+fn borrow_as(
+  place: executable.Place,
+  expected: instances.Type,
+) -> Result[Option[executable.Operand], Inconsistency]
+  ensures result is Ok(Some(borrowed)) ==> borrowed.type() == expected
+{
+  match expected {
+    Mutable(target) => Ok(Some(executable.Operand.Borrow(place: adapt(place, target)?, type: expected.copy())))
+    View(viewed) if place.type() != expected =>
+      Ok(Some(executable.Operand.View(place: adapt(place, viewed)?, type: expected.copy())))
+    _ => Ok(None)
+  }
+}
+
+fn consume_place(
+  typing: mut representation.Types,
+  place: executable.Place,
+  expected: instances.Type,
+) -> Result[executable.Operand, Inconsistency]
+  ensures result is Ok(operand) ==> operand.type() == expected
+{
+  if borrow_as(place, expected)? is Some(borrowed) {
+    return Ok(borrowed.copy())
+  }
+  let adapted = adapt(place, expected)?
+  if accept_type(mut typing.needs_drop(expected))? {
+    Ok(executable.Operand.Move(place: own adapted, type: expected.copy()))
+  } else {
+    Ok(executable.Operand.Copy(place: own adapted, type: expected.copy()))
+  }
+}
+
+fn consume_operand(
+  typing: mut representation.Types,
+  scope: Scope,
+  operand: mir.Operand,
+  expected: instances.Type,
+) -> Result[executable.Operand, Inconsistency]
+  uses RunForever
+  ensures result is Ok(consumed) ==> consumed.type() == expected
+{
+  if expected == executable.unit_type {
+    return Ok(executable.Operand.Empty)
+  }
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => consume_place(mut typing, locate(mut typing, scope, place)?, expected)
+    Immediate(..) => match read_scalar(mut typing, scope, operand)? {
+      Constant(value) => {
+        let constant = executable.Operand.Constant(value)
+        if constant.type() == expected { Ok(own constant) } else { Err(Inconsistency.Malformed) }
+      }
+      Read(..) => Err(Inconsistency.Malformed)
+    }
+  }
+}
+
+fn read_operand(
+  typing: mut representation.Types,
+  scope: Scope,
+  operand: mir.Operand,
+  expected: instances.Type,
+) -> Result[executable.Operand, Inconsistency]
+  uses RunForever
+  ensures result is Ok(consumed) ==> consumed.type() == expected
+{
+  let Some(place) = find_operand_place(operand) else {
+    return consume_operand(mut typing, scope, operand, expected)
+  }
+  if expected == executable.unit_type {
+    return Ok(executable.Operand.Empty)
+  }
+  let located = locate(mut typing, scope, place)?
+  match borrow_as(located, expected)? {
+    Some(borrowed) => Ok(borrowed.copy())
+    None => Ok(executable.Operand.Copy(place: adapt(located, expected)?, type: expected.copy()))
+  }
+}

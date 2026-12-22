@@ -1,0 +1,178 @@
+use backend.executable
+use backend.instances
+use backend.representation
+use core.types
+use mir.mir
+use standard_library.libc
+use support.language
+
+type Binding(source: mir.Place, mode: language.Mode)
+
+type Bindings(by_local: Map[UInt64, List[Binding]])
+
+fn list_bindings(body: mir.GraphBody) -> Bindings {
+  var by_local: Map[UInt64, List[Binding]] = [:]
+  for block in body.blocks {
+    for statement in block.statements {
+      if statement.kind is Basic(Bind(local, source, mode, ..)) {
+        mut by_local.get_or_insert(local, default: []).push(Binding(source: source.copy(), mode))
+      }
+    }
+  }
+  Bindings(own by_local)
+}
+
+fn crosses_borrow(place: mir.Place) -> Bool {
+  place.projections.any(fn(projection) { projection is DerefMut | DerefView })
+}
+
+fn Bindings.list_storage(self, recorded: mir.BodyDependencies, source: mir.SourceRoot) -> List[mir.SourceRoot]
+  uses RunForever
+{
+  var storage: List[mir.SourceRoot] = []
+  var visited: Set[mir.SourceRoot] = []
+  var pending = [source.copy()]
+  while mut pending.try_pop() is Some(root) {
+    if !(mut visited.insert_new(root.copy())) {
+      continue
+    }
+    let Storage(local) = root else {
+      mut storage.push(root.copy())
+      continue
+    }
+    let Some(bindings) = self.by_local.get(local) else {
+      mut storage.push(root.copy())
+      continue
+    }
+    for binding in bindings {
+      let place = binding.source
+      match place.root {
+        Local(origin) if crosses_borrow(place) => if recorded.locals.get(origin) is Some(known) {
+          for dependency in known.held {
+            mut pending.push(dependency.source.root.copy())
+          }
+        }
+        Local(origin) => mut pending.push(mir.SourceRoot.Storage(origin))
+        Constant(_) | Literal(..) => mut pending.push(mir.SourceRoot.Static)
+      }
+    }
+  }
+  storage
+}
+
+fn rename_root(ids: Map[UInt64, UInt64], root: mir.SourceRoot) -> Option[mir.SourceRoot] {
+  match root {
+    Storage(local) => Some(mir.SourceRoot.Storage(ids.get(local).copy()?))
+    Incoming(local) => Some(mir.SourceRoot.Incoming(ids.get(local).copy()?))
+    Static | External => Some(root.copy())
+  }
+}
+
+fn Bindings.rename_dependencies(
+  self,
+  recorded: mir.BodyDependencies,
+  ids: Map[UInt64, UInt64],
+  dependencies: List[mir.Dependency],
+) -> List[mir.Dependency]
+  uses RunForever
+{
+  var renamed: List[mir.Dependency] = []
+  for dependency in dependencies {
+    let source = dependency.source
+    for root in self.list_storage(recorded, source.root) {
+      if rename_root(ids, root) is Some(stored) {
+        let path = if root == source.root { source.path.copy() } else { [] }
+        let origin = mir.Source(root: stored.copy(), own path)
+        mut renamed.push(
+          mir.Dependency(path: dependency.path.copy(), source: own origin, access: dependency.access),
+        )
+      }
+    }
+  }
+  renamed
+}
+
+fn Bindings.list_origins(
+  self,
+  recorded: mir.BodyDependencies,
+  ids: Map[UInt64, UInt64],
+  local: UInt64,
+) -> List[mir.Dependency]
+  uses RunForever
+{
+  var origins: List[mir.Dependency] = []
+  for root in self.list_storage(recorded, mir.SourceRoot.Storage(local)) {
+    if rename_root(ids, root) is Some(stored) {
+      let origin = mir.Source(root: stored.copy(), path: [])
+      mut origins.push(mir.Dependency(path: [], source: own origin, access: mir.SourceAccess.Mut))
+    }
+  }
+  origins
+}
+
+fn Bindings.classify(self, local: UInt64, is_rebound: Bool) -> executable.LocalKind {
+  let Some(bindings) = self.by_local.get(local) else {
+    return executable.LocalKind.Stored
+  }
+  if !is_rebound {
+    return executable.LocalKind.Bound
+  }
+  let is_mutable = bindings.any(fn(binding) { binding.mode is Mut })
+  executable.LocalKind.Rebound(if is_mutable { language.Mode.Mut } else { language.Mode.Read })
+}
+
+type DeclaredLocals(locals: List[executable.Local], scope: Scope)
+
+fn number_locals(body: mir.GraphBody) -> Map[UInt64, UInt64] {
+  var ids: Map[UInt64, UInt64] = [:]
+  for local, info in body.locals.enumerate() {
+    if is_runtime(info) {
+      mut ids.insert(local, ids.length())
+    }
+  }
+  ids
+}
+
+fn declare_locals(
+  typing: mut representation.Types,
+  function: instances.FunctionInstance,
+  substitution: types.Substitution,
+  system: libc.System,
+  body: mir.GraphBody,
+  recorded: mir.BodyDependencies,
+  exported: Set[UInt64],
+) -> Result[DeclaredLocals, Inconsistency]
+  uses RunForever
+{
+  var scope = Scope(
+    function: function.copy(),
+    substitution: substitution.copy(),
+    locals: [:],
+    winners: list_winners(body),
+    system,
+  )
+  let bindings = list_bindings(body)
+  let ids = number_locals(body)
+  var locals: List[executable.Local] = []
+  for local, info in body.locals.enumerate() {
+    if !is_runtime(info) {
+      mut typing.note_definitions_beneath(info.local_type)
+      continue
+    }
+    let type = scope.instantiate(mut typing, info.local_type)?
+    accept_type(mut typing.note_reachable_definitions(type))?
+    let known = require(recorded.locals.get(local).copy())?
+    let kind = bindings.classify(local, is_rebound: info.has_several_bindings || exported.contains(local))
+    let dependencies = match kind {
+      Stored => mir.LocalDependencies(
+        held: bindings.rename_dependencies(recorded, ids, known.held),
+        behind: bindings.rename_dependencies(recorded, ids, known.behind),
+      )
+      Rebound(_) => mir.LocalDependencies(held: bindings.list_origins(recorded, ids, local), behind: [])
+      Bound => mir.LocalDependencies(held: [], behind: [])
+    }
+    mut scope.locals.insert(local, KnownLocal(id: executable.LocalId(locals.length()), type: type.copy()))
+    mut locals.push(executable.Local(own kind, own type, own dependencies, origin: info.origin))
+  }
+  Ok(DeclaredLocals(own locals, own scope))
+}
