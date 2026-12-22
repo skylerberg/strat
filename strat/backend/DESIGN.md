@@ -879,6 +879,24 @@ panic can walk the stack.
 A function has a frame from its entry if it calls, addresses its stack, spills a
 value, or saves a register. No other function has one.
 
+`stack_slots.place_slots` gives each slot its offset in the frame. Both
+generators add the area of their outgoing arguments, and the interpreter uses
+the same offsets.
+
+- A slot is live where the contents of a region that names it are live, over
+  every block of a loop around them. Slots whose live ranges are disjoint may
+  share bytes.
+- A slot takes no stack if no contents belong to it. `ssa.check` therefore
+  rejects an access to a slot through a region that does not name the slot. It
+  follows an address through computations, claims, block parameters, and
+  results that point into an argument. It does not follow an address that is
+  stored and loaded again, or that a call takes without an effect on it.
+  `Writer.relate` has to relate the slot to the place that the stored pointer
+  points at. The check is complete only once a loaded pointer states the place
+  that it points into, which the writer knows and drops today.
+- In the interpreter a slot begins unwritten where it takes its bytes from
+  another one, and it is unwritten again after its last contents are discarded.
+
 A generator implements `Allocate` and `Free` as calls of
 `symbol.buffer_routine_symbol`, with the size and alignment or with the address.
 
