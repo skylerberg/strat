@@ -62,8 +62,11 @@ lists what a checked definition names, written over its own type parameters:
 | Type | A declared type of a local or an expression |
 | Mention | A declaration that the typed definition does not show, such as a capability method |
 
-A literal that becomes an owned value is a copy of its type. A literal that is
-only read is a place in static data and names no copy.
+A copy holds the type of its result, so a copy of a view that owns its result
+holds the viewed type. A literal that becomes an owned value and an array filled
+with one value are copies as well. A literal that is only read is a place in
+static data and names no copy. A pattern that is equal to a constant is a
+comparison of its type.
 
 A name belongs to the compiled code or only to contracts and proofs. A name
 inside a `provide` holds the capabilities that it provides, and a name inside a
