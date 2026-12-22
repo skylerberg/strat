@@ -1,0 +1,286 @@
+use backend.object
+
+public type Machine = X8664 | Arm64
+
+public type AddressSpace(machine: Machine, origin: UInt64, page: UInt64, limit: UInt64)
+  invariant page == 0x1000 || page == 0x4000 || page == 0x1_0000
+  invariant origin % page == 0 && limit % page == 0
+  invariant origin <= 0x1000_0000_0000 && limit <= 0x1_0000_0000
+
+public type Space(section: object.Section, start: UInt64, length: UInt64)
+  invariant start + length <= UInt64.maximum
+
+let block_alignment: UInt64 = 16
+let stub_size: UInt64 = 16
+let arm64_code_region: UInt64 = 0x7C0_0000
+let smallest_region: UInt64 = 0x1_0000
+
+type BlockClass(section: object.Section, capacity: UInt64, alignment: UInt64)
+  invariant alignment >= 1
+
+type Block(class: BlockClass, address: UInt64)
+  invariant address + class.capacity <= UInt64.maximum
+  invariant address % class.alignment == 0
+
+let stub_class: BlockClass = BlockClass(section: object.Section.Code, capacity: stub_size, alignment: stub_size)
+let import_slot_class: BlockClass = BlockClass(section: object.Section.WritableData, capacity: 8, alignment: 8)
+
+type Region(section: object.Section, length: UInt64, used: UInt64, vacant_stubs: List[UInt64])
+  invariant used <= length
+
+type Regions(space: AddressSpace, regions: List[Region])
+
+type Position(region: UInt64, offset: UInt64)
+
+fn align_up(address: UInt64, alignment: UInt64) -> Option[UInt64]
+  requires alignment >= 1
+  ensures result is Some(aligned) ==> address <= aligned && aligned % alignment == 0
+  cost time O(1)
+{
+  let remainder = address % alignment
+  if remainder == 0 { Some(address) } else { address.checked_add(alignment - remainder) }
+}
+
+fn AddressSpace.region_limit(self, section: object.Section) -> UInt64 {
+  match self.machine, section {
+    Arm64, Code => arm64_code_region
+    _, _ => self.limit
+  }
+}
+
+fn Regions.create(space: AddressSpace) -> Regions {
+  Regions(
+    space,
+    regions: [
+      Region(section: object.Section.Code, length: stub_size, used: stub_size, vacant_stubs: []),
+      Region(section: object.Section.ReadOnlyData, length: 0, used: 0, vacant_stubs: []),
+      Region(section: object.Section.WritableData, length: 0, used: 0, vacant_stubs: []),
+    ],
+  )
+}
+
+fn Regions.open(self) -> Regions {
+  Regions(
+    space: self.space,
+    regions: self.regions.map(fn(region) {
+      let limit = self.space.region_limit(region.section)
+      if region.length < limit { region.copy() with (length: limit) } else { region.copy() }
+    }),
+  )
+}
+
+fn Region.end_of_stubs(self, start: UInt64, count: UInt64) -> Option[UInt64] {
+  let vacant = self.vacant_stubs.length()
+  if count <= vacant {
+    return Some(start)
+  }
+  align_up(start, stub_size)?.checked_add((count - vacant).checked_multiply(stub_size)?)
+}
+
+fn Region.has_room(self, start: UInt64, stub_count: UInt64) -> Bool {
+  self.end_of_stubs(start, stub_count) is Some(end) && end <= self.length
+}
+
+fn Region.find_offset(self, class: BlockClass, stub_count: UInt64) -> Option[UInt64]
+  ensures result is Some(offset) ==> offset + class.capacity <= self.length && offset % class.alignment == 0
+{
+  if self.section != class.section {
+    return None
+  }
+  let offset = align_up(self.used, class.alignment)?
+  let end = offset.checked_add(class.capacity)?
+  if end <= self.length && self.has_room(end, stub_count) { Some(offset) } else { None }
+}
+
+fn Region.reserve_stub(mut self) -> Option[UInt64] {
+  if mut self.vacant_stubs.try_pop() is Some(offset) {
+    return Some(offset)
+  }
+  let offset = align_up(self.used, stub_size)?
+  let end = offset.checked_add(stub_size)?
+  if end > self.length {
+    return None
+  }
+  self.used = end
+  Some(offset)
+}
+
+fn Regions.section_length(self, section: object.Section) -> Option[UInt64] {
+  var total: UInt64 = 0
+  for region in self.regions {
+    if region.section == section {
+      total = total.checked_add(region.length)?
+    }
+  }
+  Some(total)
+}
+
+fn Regions.append_region(mut self, class: BlockClass, stub_count: UInt64) -> Option[Unit] {
+  let stubs = stub_count.checked_multiply(stub_size)?
+  let needed = class.capacity.checked_add(stubs)?.checked_add(stub_size)?
+  let limit = self.space.region_limit(class.section)
+  let doubled = self.section_length(class.section)?
+  let grown = if doubled < smallest_region { smallest_region } else { doubled }
+  let bounded = if grown < limit { grown } else { limit }
+  let length = align_up(if bounded < needed { needed } else { bounded }, self.space.page)?
+  mut self.regions.push(Region(section: class.section, length, used: 0, vacant_stubs: []))
+  Some(Unit)
+}
+
+fn Regions.reserve(mut self, class: BlockClass, stub_count: UInt64) -> Option[Position] {
+  for index in 0..self.regions.length() {
+    if self.regions[index].find_offset(class, stub_count) is Some(offset) {
+      self.regions[index].used = offset + class.capacity
+      return Some(Position(region: index, offset))
+    }
+  }
+  mut self.append_region(class, stub_count)?
+  let index = self.regions.length().checked_subtract(1)?
+  let offset = self.regions[index].find_offset(class, stub_count)?
+  self.regions[index].used = offset + class.capacity
+  Some(Position(region: index, offset))
+}
+
+fn Regions.reserve_stub(mut self, region: UInt64) -> Option[Position] {
+  if region >= self.regions.length() {
+    return None
+  }
+  let offset = mut self.regions[region].reserve_stub()?
+  Some(Position(region, offset))
+}
+
+fn Regions.release_stub(mut self, stub: Block) {
+  if self.position_of(stub.address) is Some(position) && position.region < self.regions.length() {
+    mut self.regions[position.region].vacant_stubs.push(position.offset)
+  }
+}
+
+fn Regions.position_of(self, address: UInt64) -> Option[Position] {
+  var start = self.space.origin
+  for index in 0..self.regions.length() {
+    let length = self.regions[index].length
+    if start <= address && address - start < length {
+      return Some(Position(region: index, offset: address - start))
+    }
+    start = start.checked_add(length)?
+  }
+  None
+}
+
+fn Regions.region_of(self, block: Block) -> Option[UInt64] {
+  Some(self.position_of(block.address)?.region)
+}
+
+type Trim = Exact | WithReserve
+
+fn Regions.trim(self, trim: Trim) -> Option[Regions] {
+  var regions: List[Region] = List.with_capacity(self.regions.length())
+  for region in self.regions {
+    let wanted = match trim {
+      Exact => region.used
+      WithReserve => region.used.checked_add(region.used / 4)?.checked_add(smallest_region)?
+    }
+    let rounded = align_up(wanted, self.space.page)?
+    let length = if rounded < region.length { rounded } else { region.length }
+    if region.used > length {
+      return None
+    }
+    mut regions.push(region.copy() with (length))
+  }
+  Some(Regions(space: self.space, own regions))
+}
+
+type Addresses(starts: List[UInt64])
+
+fn Regions.locate(self) -> Option[Addresses] {
+  var starts: List[UInt64] = List.with_capacity(self.regions.length())
+  var total: UInt64 = 0
+  for region in self.regions {
+    mut starts.push(self.space.origin.checked_add(total)?)
+    total = total.checked_add(region.length)?
+  }
+  if total > self.space.limit { None } else { Some(Addresses(own starts)) }
+}
+
+fn Addresses.block_at(self, class: BlockClass, position: Position) -> Option[Block]
+  ensures result is Some(block) ==> block.class == class
+{
+  let address = self.starts.get(position.region)?.checked_add(position.offset)?
+  if address % class.alignment != 0 || address > UInt64.maximum - class.capacity {
+    return None
+  }
+  Some(Block(class, address))
+}
+
+fn Regions.list_spaces(self, addresses: Addresses) -> List[Space] {
+  var spaces: List[Space] = List.with_capacity(self.regions.length())
+  for region, start in self.regions.zip(addresses.starts) {
+    if region.length > 0 && region.length <= UInt64.maximum - start {
+      mut spaces.push(Space(section: region.section, start, length: region.length))
+    }
+  }
+  own spaces
+}
+
+fn spacious_class(section: object.Section, length: UInt64, alignment: UInt64) -> Option[BlockClass]
+  requires alignment >= 1
+  ensures result is Some(class) ==> length <= class.capacity
+  cost time O(1)
+{
+  let slack = length.checked_add(length / 8)?
+  let power = (length / 16).next_power_of_two()?
+  let quantum = if power < block_alignment { block_alignment } else { power }
+  let capacity = (slack / quantum + 1).checked_multiply(quantum)?
+  Some(
+    BlockClass(
+      section,
+      capacity,
+      alignment: if block_alignment % alignment == 0 { block_alignment } else { alignment },
+    ),
+  )
+}
+
+type FreeSpace(regions: Regions, released: Map[BlockClass, List[UInt64]])
+
+type Reservation(regions: Regions, reused: List[BlockClass], reused_counts: Map[BlockClass, UInt64])
+
+fn Reservation.find_released(self, free: FreeSpace, class: BlockClass) -> Option[UInt64] {
+  let addresses = free.released.get(class)?
+  let reused = self.reused_counts.get(class).copy().unwrap_or(0)
+  addresses.get(addresses.length().checked_subtract(reused)?.checked_subtract(1)?).copy()
+}
+
+fn Reservation.reuse(mut self, free: FreeSpace, class: BlockClass, stub_count: UInt64) -> Option[Position] {
+  let position = free.regions.position_of(self.find_released(free, class)?)?
+  if position.region >= self.regions.regions.length() {
+    return None
+  }
+  let region = self.regions.regions[position.region]
+  if !region.has_room(region.used, stub_count) {
+    return None
+  }
+  let reused = self.reused_counts.get(class).copy().unwrap_or(0)
+  mut self.reused_counts.insert(class, reused.checked_add(1)?)
+  mut self.reused.push(class)
+  Some(position)
+}
+
+fn Reservation.reserve(mut self, free: FreeSpace, class: BlockClass, stub_count: UInt64) -> Option[Position] {
+  if mut self.reuse(free, class, stub_count) is Some(position) {
+    return Some(position)
+  }
+  mut self.regions.reserve(class, stub_count)
+}
+
+fn FreeSpace.commit(mut self, regions: own Regions, reused: List[BlockClass]) {
+  self.regions = own regions
+  for class in reused {
+    if mut self.released.get_mut(class) is Some(addresses) {
+      let _ = mut addresses.try_pop()
+    }
+  }
+}
+
+fn FreeSpace.release(mut self, block: Block) {
+  mut self.released.get_or_insert(block.class, default: []).push(block.address)
+}
