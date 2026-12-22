@@ -686,6 +686,19 @@ a parameter, needs no refinement.
 `DivisorOf` names the dividend because the quotient of the least integer by
 minus one traps on x86-64, and only the pair of operands excludes that case.
 
+A generator reads no refinement. `ssa.lower` turns a function into a
+`LoweredFunction`, whose steps cannot be a `Refine`, and keeps what a generator needs
+in another form:
+
+- **Each use names the refined value.** Values are numbered in the order of their
+  homes, so the operands of an operation come before it, through refinements as well.
+- **An operation that needs a claim is a step.** A division, a remainder, or a
+  conversion to an integer becomes `Compute` where its operands are first available,
+  because a generator may move any other pure operation above a branch. A constant
+  operand needs no claim, so its operation stays a pure one.
+- **`is_inbounds` states that an address does not wrap.** It holds for a constant
+  displacement within the extent of its base.
+
 Every operator names the type of its operands, and `meaning` defines its
 result. Arithmetic wraps, and a shift counts its amount modulo the width. An
 operation has no flag for overflow, because the refined range of its operands
