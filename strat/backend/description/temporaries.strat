@@ -1,0 +1,207 @@
+use backend.compilation_input
+use backend.executable
+use core
+use mir.mir
+
+type BlockDraft(statements: List[executable.Statement], origin: core.Origin)
+
+fn BlockDraft.write(mut self, kind: own executable.StatementKind) {
+  mut self.statements.push(executable.Statement(own kind, origin: self.origin))
+}
+
+type BaseLocal =
+  | Direct(local: executable.LocalId)
+  | Behind(local: executable.LocalId)
+  | Elsewhere
+
+fn find_base(places: executable.Places, place: executable.PlaceId) -> BaseLocal
+  uses RunForever
+{
+  var current = place
+  var is_behind = false
+  while places.find(current) is Some(entry) {
+    match entry.source {
+      Selected(base, step) => {
+        is_behind = is_behind || step is DereferenceView | DereferenceMutable
+        current = base
+      }
+      Root(Local(local)) => return if is_behind { BaseLocal.Behind(local) } else { BaseLocal.Direct(local) }
+      Root(Constant(_) | Literal(_)) => return BaseLocal.Elsewhere
+    }
+  }
+  BaseLocal.Elsewhere
+}
+
+fn join_addressing(first: executable.Addressing, second: executable.Addressing) -> executable.Addressing {
+  if first is Borrowed || second is Borrowed {
+    executable.Addressing.Borrowed
+  } else if first is Viewed || second is Viewed {
+    executable.Addressing.Viewed
+  } else {
+    executable.Addressing.Unaddressed
+  }
+}
+
+fn BodyDraft.note_address(mut self, place: executable.PlaceId, addressing: executable.Addressing)
+  uses RunForever
+{
+  if find_base(self.head.places(), place) is Direct(local) && mut self.locals.get_mut(local.index) is Some(drafted) {
+    drafted.local.addressing = join_addressing(drafted.local.addressing, addressing)
+  }
+}
+
+fn BodyDraft.list_lent(self, place: executable.PlaceId) -> List[executable.Dependency]
+  uses RunForever
+{
+  let nowhere = executable.Origin(root: executable.Root.Static, path: [])
+  match find_base(self.head.places(), place) {
+    Direct(local) | Behind(local) => match self.locals.get(local.index) {
+      Some(drafted) => copy drafted.lent
+      None => []
+    }
+    Elsewhere => [executable.Dependency(path: [], origin: own nowhere, access: executable.SourceAccess.Read)]
+  }
+}
+
+fn BodyDraft.hold(
+  mut self,
+  block: mut BlockDraft,
+  value: own executable.Value,
+  type: compilation_input.TypeId,
+  sources: List[executable.PlaceId],
+) -> Result[Located, Inconsistency]
+  uses RunForever
+{
+  let id = executable.LocalId(self.locals.length())
+  var held: List[executable.Dependency] = []
+  for source in sources {
+    for dependency in self.list_lent(source) {
+      include_dependency(mut held, own dependency)
+    }
+  }
+  let own_storage = executable.Origin(root: executable.Root.Storage(id), path: [])
+  var lent = [executable.Dependency(path: [], origin: own own_storage, access: executable.SourceAccess.Read)]
+  mut lent.append_items(held)
+  let local = executable.Local(
+    kind: executable.LocalKind.Stored,
+    addressing: executable.Addressing.Unaddressed,
+    type,
+    dependencies: executable.Dependencies(held: copy held, behind: own held),
+  )
+  mut self.locals.push(DraftLocal(own local, own lent))
+  let located = add_root(mut self.head, executable.RootSource.Local(id), type)?
+  mut block.write(executable.StatementKind.Assign(target: located.place, own value))
+  Ok(located)
+}
+
+fn FunctionDraft.is_header(self, body: BodyDraft, place: executable.PlaceId) -> Result[Bool, Inconsistency] {
+  let type = require(body.head.places().find(place))?.type
+  Ok(require(self.types.declarations.find(type))?.facts.is_header)
+}
+
+fn FunctionDraft.settle(
+  self,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  value: own executable.Value,
+  type: compilation_input.TypeId,
+) -> Result[executable.Operand, Inconsistency]
+  uses RunForever
+{
+  match own value {
+    Use(operand) => {
+      match operand {
+        View(place) if !self.is_header(body, place)? => mut body.note_address(place, executable.Addressing.Borrowed)
+        Borrow(place) => mut body.note_address(place, executable.Addressing.Borrowed)
+        _ => {}
+      }
+      Ok(own operand)
+    }
+    ConvertView(place, type: converted) => {
+      mut body.note_address(place, executable.Addressing.Viewed)
+      let conversion = executable.Value.ConvertView(place, type: converted)
+      let held = mut body.hold(mut block, own conversion, type, [place])?
+      Ok(if self.types.is_plain(type)? { executable.Operand.Copy(held.place) } else { executable.Operand.Move(held.place) })
+    }
+    _ => Err(Inconsistency.Malformed)
+  }
+}
+
+fn FunctionDraft.consume(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  scope: Scope,
+  operand: mir.Operand,
+  expected: compilation_input.TypeId,
+) -> Result[executable.Operand, Inconsistency]
+  uses Panic, RunForever
+{
+  let value = mut self.use_operand(declared, mut body.head, scope, operand, expected, is_consumed: true)?
+  self.settle(mut body, mut block, own value, expected)
+}
+
+fn FunctionDraft.read(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  scope: Scope,
+  operand: mir.Operand,
+  expected: compilation_input.TypeId,
+) -> Result[executable.Operand, Inconsistency]
+  uses Panic, RunForever
+{
+  let value = mut self.use_operand(declared, mut body.head, scope, operand, expected, is_consumed: false)?
+  self.settle(mut body, mut block, own value, expected)
+}
+
+fn FunctionDraft.pass(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  scope: Scope,
+  operand: mir.Operand,
+  parameter: compilation_input.Parameter,
+) -> Result[executable.Passing, Inconsistency]
+  uses Panic, RunForever
+{
+  let type = parameter.type
+  let form = mut self.types.read_form(declared, type)?
+  let Some(place) = find_operand_place(operand) else {
+    return if parameter.mode is Mut {
+      Err(Inconsistency.Malformed)
+    } else {
+      Ok(executable.Passing.Passed(mut self.consume(declared, mut body, mut block, scope, operand, type)?))
+    }
+  }
+  match parameter.mode {
+    Own => Ok(executable.Passing.Passed(mut self.consume(declared, mut body, mut block, scope, operand, type)?))
+    Mut => {
+      let located = mut self.locate(declared, mut body.head, scope, place)?
+      let fitted = mut self.fit(declared, mut body.head, located, type)?
+      if fitted.is_converted {
+        return Err(Inconsistency.Malformed)
+      }
+      mut body.note_address(fitted.place, executable.Addressing.Borrowed)
+      Ok(executable.Passing.Mutable(fitted.place))
+    }
+    Read if form is View(_) | Mutable(_) | Primitive(Unit) =>
+      Ok(executable.Passing.Passed(mut self.read(declared, mut body, mut block, scope, operand, type)?))
+    Read => {
+      let located = mut self.locate(declared, mut body.head, scope, place)?
+      let fitted = mut self.fit(declared, mut body.head, located, type)?
+      let viewed = if fitted.is_converted {
+        mut body.note_address(fitted.place, executable.Addressing.Viewed)
+        let conversion = executable.Value.ConvertView(place: fitted.place, type)
+        mut body.hold(mut block, own conversion, type, [fitted.place])?.place
+      } else {
+        fitted.place
+      }
+      mut body.note_address(viewed, executable.Addressing.Viewed)
+      Ok(executable.Passing.Viewed(viewed))
+    }
+  }
+}
