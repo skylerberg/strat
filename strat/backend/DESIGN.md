@@ -649,13 +649,17 @@ Each pass removes something that a reader of the machine code would call bad:
    parameter for the cell. One walk over the blocks keeps the current value of each
    cell in `BlockStates`. A copy between promoted slots gives the target's cell the
    value of the source's cell.
-3. A pass back from the loads finds the parameters and the copied cells that a load
-   needs. A region stays in memory if a needed cell is unwritten on some path, or if
-   a copy moves it into a region that stays in memory.
-4. A copy out of memory becomes one load for each needed cell. That is allowed if
-   the cell is certainly written there, or if each path after the copy reads it.
-   Otherwise the target stays in memory too.
+3. A pass back from the loads finds the parameters that a load needs. A region stays
+   in memory if a needed cell is unwritten on some path.
+4. Two regions with a copy between them are both promoted, or both stay in memory.
 5. The function is rewritten once.
+
+**A copy is not a load of each cell that it covers.** It may carry unwritten bytes
+along, such as the payload of a variant that has none, and a load may not read
+them. A copy between memory and a promoted slot would have to become such loads, so
+it stays a copy, and its slot stays in memory. A pass that removes such a copy has to
+move the load to where the program reads the cell: `ForwardLoads` can load from the
+source of the copy in place of its target, while no store changed the source.
 
 These are not in the list, because the source or the generator already does the work:
 
