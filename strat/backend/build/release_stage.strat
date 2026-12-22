@@ -5,8 +5,6 @@ use backend.store
 use backend.symbol
 use standard.binary
 
-let groups_per_chunk: UInt64 = 16
-
 fn describe_function(
   symbol: symbol.Symbol,
   dependencies: DependencyIndex,
@@ -110,13 +108,13 @@ fn digest_content(
   callees: List[symbol.Symbol],
   group: Map[symbol.Symbol, CalleeRelations],
   table: Map[symbol.Symbol, FunctionRelations],
-  called: List[symbol.Symbol],
+  offered: Map[symbol.Symbol, view CalleeRelations],
 ) -> store.Digest {
   var visible: List[VisibleCallee] = []
   for callee in callees {
     let known = match group.get(callee) {
       Some(member) => Some(member)
-      None => find_visible(table, called, callee)
+      None => find_visible(table, offered, callee)
     }
     if known is Some(relations) {
       mut visible.push(
@@ -160,6 +158,7 @@ fn relate_stale_group(
   for entry in related {
     mut within.insert(entry.function.symbol(), copy entry.published.of_function)
   }
+  let offered = index_offered_callees(table, group.callees)
   var inferred: List[Inferred[FunctionRelations]] = []
   for (function, published) in own related
     invariant inferred.length() == visited.length()
@@ -169,7 +168,7 @@ fn relate_stale_group(
     let callees = list_direct_callees(function.draft())
     let draft = make_artifact(group.inputs, NamedDraftView(name: names[index], draft: function.draft()))
     let threaded = draft.output
-    let content = digest_content(threaded, callees, within, table, group.callees)
+    let content = digest_content(threaded, callees, within, table, offered)
     let output = digest_of(published)
     let relation = FunctionRelations(own published, threaded, content, own callees)
     mut entries.push(KeyedArtifact(key: make_key(symbol, StageKind.ThreadedStage, configurations), artifact: own draft))
@@ -184,24 +183,6 @@ fn relate_stale_group(
   Ok(own inferred)
 }
 
-fn relate_chunk(
-  groups: List[StaleGroup],
-  units: Map[symbol.Symbol, RegionUnit],
-  table: Map[symbol.Symbol, FunctionRelations],
-  evicted: Set[symbol.Symbol],
-  configurations: ConfigurationDigests,
-) -> Result[List[Inferred[FunctionRelations]], Interruption]
-  uses store.ArtifactStore, Panic, RunForever
-{
-  var functions: List[Inferred[FunctionRelations]] = []
-  var entries: List[KeyedArtifact] = []
-  for group in groups {
-    mut functions.append(relate_stale_group(group, units, table, evicted, configurations, mut entries)?)
-  }
-  write_keyed(own entries)?
-  Ok(own functions)
-}
-
 fn relate_groups(
   groups: own List[StaleGroup],
   units: Map[symbol.Symbol, RegionUnit],
@@ -211,14 +192,13 @@ fn relate_groups(
 ) -> Result[List[Inferred[FunctionRelations]], Interruption]
   uses store.ArtifactStore, Tasks, Panic, RunForever
 {
-  let outcomes = run_in_parallel(split_into_chunks(own groups, groups_per_chunk), run: fn(chunk) {
-    relate_chunk(chunk, units, table, evicted, configurations)
-  })
-  var inferred: List[Inferred[FunctionRelations]] = []
-  for outcome in own outcomes {
-    mut inferred.append((own outcome)?)
-  }
-  Ok(own inferred)
+  run_stage[StaleGroup, Unit, Inferred[FunctionRelations]](
+    own groups,
+    create_cache: fn() { Unit },
+    run: fn(_, group, entries: mut List[KeyedArtifact]) {
+      relate_stale_group(group, units, table, evicted, configurations, mut entries)
+    },
+  )
 }
 
 fn relate_functions(
@@ -254,6 +234,31 @@ public type CodeInput(
   result_ranges: Map[symbol.Symbol, relations.ResultRanges],
 )
 
+fn load_threaded(
+  symbol: symbol.Symbol,
+  related: FunctionRelations,
+  configurations: ConfigurationDigests,
+) -> Result[ssa.Function, Interruption]
+  uses store.ArtifactStore
+{
+  let (draft, ..) = load_draft(symbol, related, configurations)?
+  accept_draft(symbol, own draft)
+}
+
+fn load_draft(
+  symbol: symbol.Symbol,
+  related: FunctionRelations,
+  configurations: ConfigurationDigests,
+) -> Result[NamedDraft, Interruption]
+  uses store.ArtifactStore
+{
+  match read_artifact(make_key(symbol, StageKind.ThreadedStage, configurations))? {
+    Some(artifact) if artifact.output == related.threaded && binary.decode[NamedDraft](artifact.payload) is Ok(named) =>
+      Ok(own named)
+    _ => Err(Interruption.Evicted([symbol]))
+  }
+}
+
 fn load_code_input(
   symbol: symbol.Symbol,
   related: FunctionRelations,
@@ -263,16 +268,10 @@ fn load_code_input(
 ) -> Result[CodeInput, Interruption]
   uses store.ArtifactStore
 {
-  let threaded = match read_artifact(make_key(symbol, StageKind.ThreadedStage, configurations))? {
-    Some(artifact) if artifact.output == related.threaded => binary.decode[NamedDraft](artifact.payload).ok()
-    _ => None
-  }
-  let Some((name, draft)) = own threaded else {
-    return Err(Interruption.Evicted([symbol]))
-  }
+  let (name, draft) = load_draft(symbol, related, configurations)?
   var escapes: Map[symbol.Symbol, relations.Escapes] = [:]
   var result_ranges: Map[symbol.Symbol, relations.ResultRanges] = [:]
-  for callee, visible in own collect_visible(table, called, related.callees) {
+  for callee, visible in own collect_visible(table, index_offered_callees(table, called), related.callees) {
     mut escapes.insert(callee, own visible.escapes)
     mut result_ranges.insert(callee, own visible.result_ranges)
   }
@@ -295,41 +294,18 @@ fn compile_related_function(
   if own restore_code(own stored, inputs) is Some(compiled) {
     return Ok(own compiled)
   }
-  let (name, function, escapes, result_ranges) = load_code_input(symbol, related, called, table, configurations)?
-  let compiled = CompiledCode(
-    inputs,
-    code: compile_function(own function, name, escapes, result_ranges, configuration)?,
-  )
+  let input = load_code_input(symbol, related, called, table, configurations)?
+  let code = compile_function(
+    own input,
+    restore: fn() { load_threaded(symbol, related, configurations) },
+    configuration,
+  )?
+  let compiled = CompiledCode(inputs, own code)
   mut entries.push(compiled.store(symbol, configurations))
   Ok(own compiled)
 }
 
 type CompiledFunction(symbol: symbol.Symbol, compiled: CompiledCode)
-
-fn compile_chunk(
-  symbols: List[symbol.Symbol],
-  entered: Map[symbol.Symbol, RegionUnit],
-  table: Map[symbol.Symbol, FunctionRelations],
-  configuration: Configuration,
-  configurations: ConfigurationDigests,
-) -> Result[List[CompiledFunction], Interruption]
-  uses store.ArtifactStore, Panic
-{
-  var functions: List[CompiledFunction] = []
-  var entries: List[KeyedArtifact] = []
-  var evicted: List[symbol.Symbol] = []
-  for symbol in symbols {
-    if table.get(symbol) is Some(related) && entered.get(symbol) is Some(unit) {
-      match compile_related_function(symbol, related, unit.callees, table, configuration, configurations, mut entries) {
-        Ok(compiled) => mut functions.push(CompiledFunction(symbol, own compiled))
-        Err(Evicted(symbols: missing)) => mut evicted.append(own missing)
-        Err(Failed(error)) => return Err(Interruption.Failed(own error))
-      }
-    }
-  }
-  write_keyed(own entries)?
-  if evicted.is_empty() { Ok(own functions) } else { Err(Interruption.Evicted(own evicted)) }
-}
 
 fn compile_related(
   symbols: own List[symbol.Symbol],
@@ -338,21 +314,28 @@ fn compile_related(
   configuration: Configuration,
   configurations: ConfigurationDigests,
 ) -> Result[List[CompiledFunction], Interruption]
-  uses store.ArtifactStore, Tasks, Panic
+  uses store.ArtifactStore, Tasks, Panic, RunForever
 {
-  let outcomes = run_in_parallel(split_into_chunks(own symbols, functions_per_chunk), run: fn(chunk) {
-    compile_chunk(chunk, entered, table, configuration, configurations)
-  })
-  var functions: List[CompiledFunction] = []
-  var evicted: List[symbol.Symbol] = []
-  for outcome in own outcomes {
-    match own outcome {
-      Ok(compiled) => mut functions.append(own compiled)
-      Err(Evicted(symbols)) => mut evicted.append(own symbols)
-      Err(Failed(error)) => return Err(Interruption.Failed(own error))
-    }
-  }
-  if evicted.is_empty() { Ok(own functions) } else { Err(Interruption.Evicted(own evicted)) }
+  run_stage[symbol.Symbol, Unit, CompiledFunction](
+    own symbols,
+    create_cache: fn() { Unit },
+    run: fn(_, symbol, entries: mut List[KeyedArtifact]) {
+      if table.get(symbol) is Some(related) && entered.get(symbol) is Some(unit) {
+        let compiled = compile_related_function(
+          symbol,
+          related,
+          unit.callees,
+          table,
+          configuration,
+          configurations,
+          mut entries,
+        )?
+        Ok([CompiledFunction(symbol, own compiled)])
+      } else {
+        Ok([])
+      }
+    },
+  )
 }
 
 fn relate_bodies(

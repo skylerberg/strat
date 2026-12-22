@@ -1,18 +1,61 @@
-use backend.regions
 use backend.signature
 use backend.ssa
+use standard.collections
 
 type Substitution(
   values: ssa.Renaming,
   slots: Map[ssa.SlotId, ssa.SlotId],
-  arguments: List[Argument],
+  arguments: List[PassedArgument],
   results: List[Produced],
+  first_site: UInt64,
 )
+
+fn Substitution.is_named(self, count: UInt64) -> Bool
+  ensures result == (arguments_are_named(self.arguments, count) && results_are_named(self.results, count))
+{
+  arguments_are_named(self.arguments, count) && results_are_named(self.results, count)
+}
+
+theorem named_substitution_stays_named(substitution: Substitution, before: UInt64, after: UInt64)
+  requires before <= after && substitution.is_named(before)
+  ensures substitution.is_named(after)
+{
+  named_arguments_stay_named(substitution.arguments, before, after)
+  named_results_stay_named(substitution.results, before, after)
+}
 
 type Followed(place: ssa.Place, is_exact: Bool)
 
-fn follow_exactly(referent: ssa.Referent, place: signature.Place) -> Followed {
-  Followed(place: referent.follow(place), is_exact: referent is Start(named) && named.extent is Exact)
+fn follow_exactly(base: ssa.Place, place: signature.Place, is_inside: Bool) -> Followed {
+  Followed(place: ssa.follow_place(base, place, is_inside), is_exact: !is_inside && base.extent is Exact)
+}
+
+fn follow_argument(
+  places: collections.Interner[ssa.Place],
+  argument: PassedArgument,
+  place: signature.Place,
+) -> List[Followed]
+  requires argument.is_named(places.length())
+{
+  let Pointing(referents, ..) = argument else {
+    return []
+  }
+  var followed: List[Followed] = List.with_capacity(referents.length())
+  for index in 0..referents.length() {
+    let base = places.at(referents[index].place().index)
+    mut followed.push(follow_exactly(base, place, is_inside: referents[index] is Inside(_)))
+  }
+  own followed
+}
+
+fn follow_result(places: collections.Interner[ssa.Place], produced: Produced, place: signature.Place) -> List[Followed]
+  requires are_named(produced.places, places.length())
+{
+  var followed: List[Followed] = List.with_capacity(produced.places.length())
+  for index in 0..produced.places.length() {
+    mut followed.push(follow_exactly(places.at(produced.places[index].index), place, is_inside: false))
+  }
+  own followed
 }
 
 fn rebase_place(place: ssa.Place, root: ssa.RegionRoot) -> Followed {
@@ -26,75 +69,199 @@ fn Substitution.name_slot(self, slot: ssa.SlotId) -> ssa.SlotId {
   }
 }
 
-fn Substitution.follow(self, place: ssa.Place) -> List[Followed] {
+fn Substitution.follow(self, places: collections.Interner[ssa.Place], place: ssa.Place) -> List[Followed]
+  requires self.is_named(places.length())
+{
   match place.root {
     External | StaticData => [rebase_place(place, place.root)]
     SlotMemory(slot) => [rebase_place(place, ssa.RegionRoot.SlotMemory(self.name_slot(slot)))]
     Allocated(address) =>
       [rebase_place(place, ssa.RegionRoot.Allocated(self.values.rename(ssa.ValueId(address)).index))]
-    ParameterMemory(index) => {
+    ParameterMemory(index) => if index < self.arguments.length() {
       let named = signature.Place(root: signature.Root.Parameter(index), path: copy place.path, extent: place.extent)
-      match self.arguments.get(index) {
-        Some(Pointing(referents, ..)) => referents.map(fn(referent) { follow_exactly(referent, named) })
-        Some(Plain(_)) | None => []
-      }
+      follow_argument(places, self.arguments[index], named)
+    } else {
+      []
     }
-    ResultMemory(index) => {
+    ResultMemory(index) => if index < self.results.length() {
       let named = signature.Place(root: signature.Root.Result(index), path: copy place.path, extent: place.extent)
-      match self.results.get(index) {
-        Some(produced) => produced.places.map(fn(held) { follow_exactly(ssa.Referent.Start(copy held), named) })
-        None => []
-      }
+      follow_result(places, self.results[index], named)
+    } else {
+      []
     }
   }
 }
 
-fn Substitution.follow_each(self, places: List[ssa.Place]) -> List[ssa.Place] {
-  places.flat_map(fn(place) { self.follow(place).map(fn(followed) { copy followed.place }) }).distinct()
+fn Substitution.follow_each(
+  self,
+  places: collections.Interner[ssa.Place],
+  source: collections.Interner[ssa.Place],
+  listed: List[PlaceId],
+) -> List[Followed]
+  requires self.is_named(places.length()) && are_named(listed, source.length())
+{
+  var followed: List[Followed] = []
+  for index in 0..listed.length() {
+    mut followed.append(self.follow(places, source.at(listed[index].index)))
+  }
+  own followed
 }
 
-fn Substitution.find_location(self, location: Location, is_changed: Bool) -> Option[Location] {
-  let followed = location.places.flat_map(fn(place) { self.follow(place) })
-  let places = followed
-    .map(fn(alternative) { copy alternative.place })
-    .filter(fn(place) { !(is_changed && place.root is StaticData) })
-    .distinct()
-  if places.is_empty() {
-    return None
+fn name_followed(places: mut collections.Interner[ssa.Place], followed: List[Followed]) -> List[PlaceId]
+  ensures are_named(result, places.length()) && places_extend(old(places), places)
+{
+  var named: List[PlaceId] = []
+  for alternative in followed
+    invariant are_named(named, places.length()) && places_extend(old(places), places)
+  {
+    let place = name_place(mut places, alternative.place)
+    if !named.contains(place) {
+      mut named.push(place)
+    }
   }
-  let is_certain = location.is_certain
+  own named
+}
+
+fn Substitution.find_location(
+  self,
+  places: mut collections.Interner[ssa.Place],
+  source: collections.Interner[ssa.Place],
+  location: Location,
+  is_changed: Bool,
+) -> Option[Location]
+  requires self.is_named(places.length()) && location.is_named(source.length())
+  ensures places_extend(old(places), places)
+  ensures result is Some(named) ==> named.is_named(places.length())
+{
+  let followed = self.follow_each(places, source, location.places())
+  let is_certain = location.names_one_place()
     && followed.length() == 1
     && followed.all(fn(alternative) { alternative.is_exact })
-  Some(Location(own places, is_certain))
+  let reached = followed.filter(fn(alternative) { !(is_changed && alternative.place.root is StaticData) })
+  let named = name_followed(mut places, reached)
+  if named.is_empty() {
+    return None
+  }
+  Some(if is_certain { Location.One(named[0]) } else { Location.OneOf(own named) })
 }
 
-fn Substitution.access(self, memory: Access, is_changed: Bool) -> Access {
+fn Substitution.access(
+  self,
+  places: mut collections.Interner[ssa.Place],
+  source: collections.Interner[ssa.Place],
+  memory: Access,
+  is_changed: Bool,
+) -> Access
+  requires self.is_named(places.length()) && memory.location.is_named(source.length())
+  ensures places_extend(old(places), places)
+  ensures result.location.is_named(places.length())
+{
   let address = self.values.rename(memory.address)
-  let location = match self.find_location(memory.location, is_changed) {
-    Some(found) => own found
-    None => at_place(ssa.Place(root: ssa.RegionRoot.Allocated(address.index), path: [], extent: signature.Extent.Exact))
+  let named = self.find_location(mut places, source, memory.location, is_changed)
+  if own named is Some(location) {
+    return Access(address, own location)
   }
-  Access(address, own location)
+  let root = ssa.RegionRoot.Allocated(address.index)
+  let unknown = ssa.Place(root, path: [], extent: signature.Extent.Exact)
+  Access(address, location: Location.One(name_place(mut places, unknown)))
 }
 
-fn Substitution.name_referent(self, referent: ssa.Referent) -> List[ssa.Referent] {
-  self.follow(referent.place()).map(fn(followed) {
-    if referent is Start(_) && followed.is_exact {
-      ssa.Referent.Start(copy followed.place)
-    } else {
-      ssa.Referent.Inside(copy followed.place)
+fn Substitution.name_referents(
+  self,
+  places: mut collections.Interner[ssa.Place],
+  source: collections.Interner[ssa.Place],
+  referents: List[NamedReferent],
+) -> List[NamedReferent]
+  requires self.is_named(places.length())
+  requires forall i in 0..referents.length() => referents[i].place().index < source.length()
+  ensures places_extend(old(places), places)
+  ensures forall i in 0..result.length() => result[i].place().index < places.length()
+{
+  var named: List[NamedReferent] = []
+  for index in 0..referents.length()
+    invariant self.is_named(places.length()) && places_extend(old(places), places)
+    invariant forall i in 0..named.length() => named[i].place().index < places.length()
+  {
+    let referent = referents[index]
+    for alternative in self.follow(places, source.at(referent.place().index))
+      invariant self.is_named(places.length()) && places_extend(old(places), places)
+      invariant forall i in 0..named.length() => named[i].place().index < places.length()
+    {
+      proof let before = places.length()
+      let place = name_place(mut places, alternative.place)
+      proof {
+        named_substitution_stays_named(self, before, places.length())
+      }
+      let is_start = referent is Start(_) && alternative.is_exact
+      mut named.push(if is_start { NamedReferent.Start(place) } else { NamedReferent.Inside(place) })
     }
-  })
+  }
+  own named
 }
 
-fn Substitution.pass_argument(self, argument: Argument) -> Argument {
-  match argument {
-    Plain(value) => Argument.Plain(self.values.rename(value))
-    Pointing(value, referents) => Argument.Pointing(
-      value: self.values.rename(value),
-      referents: referents.flat_map(fn(referent) { self.name_referent(referent) }),
-    )
+fn Substitution.pass_arguments(
+  self,
+  places: mut collections.Interner[ssa.Place],
+  source: collections.Interner[ssa.Place],
+  arguments: List[PassedArgument],
+) -> List[PassedArgument]
+  requires self.is_named(places.length()) && arguments_are_named(arguments, source.length())
+  ensures places_extend(old(places), places) && result.length() == arguments.length()
+  ensures arguments_are_named(result, places.length())
+{
+  var passed: List[PassedArgument] = List.with_capacity(arguments.length())
+  for index in 0..arguments.length()
+    invariant passed.length() == index && arguments_are_named(passed, places.length())
+    invariant self.is_named(places.length()) && places_extend(old(places), places)
+  {
+    proof {
+      assert arguments[index].is_named(source.length())
+    }
+    proof let before = places.length()
+    let named = match arguments[index] {
+      Plain(value) => PassedArgument.Plain(self.values.rename(value))
+      Pointing(value, referents) => PassedArgument.Pointing(
+        value: self.values.rename(value),
+        referents: self.name_referents(mut places, source, referents),
+      )
+    }
+    proof {
+      named_arguments_stay_named(passed, before, places.length())
+      named_substitution_stays_named(self, before, places.length())
+    }
+    mut passed.push(own named)
   }
+  own passed
+}
+
+fn Substitution.name_results(
+  self,
+  places: mut collections.Interner[ssa.Place],
+  source: collections.Interner[ssa.Place],
+  results: List[Produced],
+) -> List[Produced]
+  requires self.is_named(places.length()) && results_are_named(results, source.length())
+  ensures places_extend(old(places), places) && result.length() == results.length()
+  ensures results_are_named(result, places.length())
+{
+  var produced: List[Produced] = List.with_capacity(results.length())
+  for index in 0..results.length()
+    invariant produced.length() == index && results_are_named(produced, places.length())
+    invariant self.is_named(places.length()) && places_extend(old(places), places)
+  {
+    proof {
+      assert are_named(results[index].places, source.length())
+    }
+    proof let before = places.length()
+    let followed = self.follow_each(places, source, results[index].places)
+    let named = name_followed(mut places, followed)
+    proof {
+      named_results_stay_named(produced, before, places.length())
+      named_substitution_stays_named(self, before, places.length())
+    }
+    mut produced.push(Produced(value: self.values.rename(results[index].value), places: own named))
+  }
+  own produced
 }
 
 fn Substitution.name_operation(self, operation: AtomicOperation) -> AtomicOperation {
@@ -106,59 +273,128 @@ fn Substitution.name_operation(self, operation: AtomicOperation) -> AtomicOperat
   }
 }
 
-fn Substitution.name_step(self, step: Step) -> Option[Step] {
-  let rename = fn(value: ssa.ValueId) { self.values.rename(value) }
-  match step {
-    Refine(output, value, claim) =>
-      Some(Step.Refine(output: rename(output), value: rename(value), claim: ssa.rename_claim(claim, rename)))
-    Load(output, source) => Some(Step.Load(output: rename(output), source: self.access(source, is_changed: false)))
-    Store(target, value) => Some(Step.Store(target: self.access(target, is_changed: true), value: rename(value)))
-    Copy(target, source, bytes) => Some(
-      Step.Copy(
-        target: self.access(target, is_changed: true),
-        source: self.access(source, is_changed: false),
-        bytes: rename(bytes),
-      ),
-    )
-    Allocate(memory, bytes, alignment) =>
-      Some(Step.Allocate(memory: self.access(memory, is_changed: true), bytes: rename(bytes), alignment))
-    Free(memory) => Some(Step.Free(self.access(memory, is_changed: true)))
-    Adopt(memory, owner) =>
-      match self.find_location(memory, is_changed: true), self.find_location(owner, is_changed: true) {
-        Some(moved), Some(adopting) => Some(Step.Adopt(memory: copy moved, owner: copy adopting))
-        _, _ => None
-      }
-    Discard(memory) => match self.find_location(memory, is_changed: true) {
-      Some(discarded) => Some(Step.Discard(copy discarded))
-      None => None
-    }
-    AccessAtomically(output, target, operation) => Some(
-      Step.AccessAtomically(
-        output: rename(output),
-        target: self.access(target, is_changed: true),
-        operation: self.name_operation(operation),
-      ),
-    )
-    Call(callee, arguments, results) => Some(
-      Step.Call(
-        callee: ssa.rename_callee(callee, rename),
-        arguments: arguments.map(fn(argument) { self.pass_argument(argument) }),
-        results: results.map(fn(result) {
-          Produced(value: rename(result.value), places: self.follow_each(result.places))
-        }),
-      ),
-    )
+fn Substitution.name_site(self, site: Option[ssa.SiteId], count: UInt64) -> Option[ssa.SiteId]
+  requires site is Some(named) ==> named.index < count
+  requires self.first_site + count <= UInt64.maximum
+  ensures site is Some(named) ==> result == Some(ssa.SiteId(self.first_site + named.index))
+  ensures site is None ==> result is None
+{
+  match site {
+    Some(named) => Some(ssa.SiteId(self.first_site + named.index))
+    None => None
   }
 }
 
-fn Substitution.relate(self, relation: regions.Ambiguity) -> List[regions.Ambiguity] {
-  var related: List[regions.Ambiguity] = []
-  relate_each(mut related, self.follow_each([copy relation.first]), self.follow_each([copy relation.second]))
-  related
+fn Substitution.name_step(self, step: Step, names: mut Names, source: Names) -> Option[Step]
+  requires step_is_declared(source, step) && self.is_named(names.places.length())
+  requires self.first_site + source.header.sites.length() <= names.header.sites.length()
+  ensures names_extend(old(names), names)
+  ensures result is Some(named) ==> step_is_declared(names, named)
+{
+  let rename = fn(value: ssa.ValueId) { self.values.rename(value) }
+  let site_count = source.header.sites.length()
+  match step {
+    Refine(output, value, claim) =>
+      Some(Step.Refine(output: rename(output), value: rename(value), claim: ssa.rename_claim(claim, rename)))
+    Load(output, source: loaded) => {
+      let access = self.access(mut names.places, source.places, loaded, is_changed: false)
+      Some(Step.Load(output: rename(output), source: own access))
+    }
+    Store(target, value) => {
+      let access = self.access(mut names.places, source.places, target, is_changed: true)
+      Some(Step.Store(target: own access, value: rename(value)))
+    }
+    Copy(target, source: copied, bytes) => {
+      let written = self.access(mut names.places, source.places, target, is_changed: true)
+      proof {
+        named_substitution_stays_named(self, old(names).places.length(), names.places.length())
+      }
+      let read = self.access(mut names.places, source.places, copied, is_changed: false)
+      Some(Step.Copy(target: own written, source: own read, bytes: rename(bytes)))
+    }
+    Allocate(memory, bytes, alignment, site) => {
+      let access = self.access(mut names.places, source.places, memory, is_changed: true)
+      let named = self.name_site(site, site_count)
+      Some(Step.Allocate(memory: own access, bytes: rename(bytes), alignment, site: named))
+    }
+    Free(memory, site) => {
+      let access = self.access(mut names.places, source.places, memory, is_changed: true)
+      Some(Step.Free(memory: own access, site: self.name_site(site, site_count)))
+    }
+    Adopt(memory, owner) => {
+      let moved = self.find_location(mut names.places, source.places, memory, is_changed: true)
+      proof {
+        named_substitution_stays_named(self, old(names).places.length(), names.places.length())
+      }
+      let adopting = self.find_location(mut names.places, source.places, owner, is_changed: true)
+      Some(Step.Adopt(memory: (own moved)?, owner: (own adopting)?))
+    }
+    Discard(memory) => {
+      let discarded = self.find_location(mut names.places, source.places, memory, is_changed: true)
+      Some(Step.Discard((own discarded)?))
+    }
+    AccessAtomically(output, target, operation) => {
+      let access = self.access(mut names.places, source.places, target, is_changed: true)
+      let named = self.name_operation(operation)
+      Some(Step.AccessAtomically(output: rename(output), target: own access, operation: own named))
+    }
+    Call(callee, arguments, results, site) => {
+      let passed = self.pass_arguments(mut names.places, source.places, arguments)
+      proof let before = names.places.length()
+      proof {
+        named_substitution_stays_named(self, old(names).places.length(), before)
+      }
+      let produced = self.name_results(mut names.places, source.places, results)
+      proof {
+        named_arguments_stay_named(passed, before, names.places.length())
+      }
+      let imported = mut names.header.import_callee(source.header, callee)
+      proof {
+        signature.equal_signatures_take_equally_many(names.header.signature(imported), source.header.signature(callee))
+      }
+      Some(
+        Step.Call(
+          callee: ssa.rename_callee(imported, rename),
+          arguments: own passed,
+          results: own produced,
+          site: self.name_site(site, site_count),
+        ),
+      )
+    }
+  }
 }
 
-fn Substitution.name_value(self, value: Value) -> Value {
+fn list_followed_places(followed: List[Followed]) -> List[ssa.Place] {
+  followed.map(fn(alternative) { copy alternative.place })
+}
+
+fn Substitution.relate(
+  self,
+  relation: Relation,
+  places: mut collections.Interner[ssa.Place],
+  source: collections.Interner[ssa.Place],
+) -> List[Relation]
+  requires self.is_named(places.length())
+  requires relation.first.index < source.length() && relation.second.index < source.length()
+  ensures places_extend(old(places), places) && relations_are_named(result, places.length())
+{
+  let first = list_followed_places(self.follow(places, source.at(relation.first.index)))
+  let second = list_followed_places(self.follow(places, source.at(relation.second.index)))
+  var related: List[RelatedPlaces] = []
+  relate_each(mut related, first, second)
+  name_relations(mut places, related)
+}
+
+fn Substitution.name_value(self, value: Value, header: mut ssa.Header, source: ssa.Header) -> Value
+  requires names_referent(value, count: source.referents.length())
+  ensures ssa.extends(old(header), header)
+  ensures names_referent(result, count: header.referents.length())
+{
   match value {
+    Computed(SymbolAddress(referent, offset)) => {
+      let imported = mut header.name_referent(copy source.referent(referent))
+      Value.Computed(ssa.Operation.SymbolAddress(referent: imported, offset))
+    }
     Computed(SlotAddress(slot)) => Value.Computed(ssa.Operation.SlotAddress(self.name_slot(slot)))
     Computed(operation) =>
       Value.Computed(ssa.rename_operation(operation, rename: fn(operand) { self.values.rename(operand) }))

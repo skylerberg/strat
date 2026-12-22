@@ -1,8 +1,11 @@
 use backend.regions
 use backend.signature
 use backend.ssa
+use standard.collections
 
-type Touch(place: ssa.Place, access: signature.Access)
+type Touch(named: PlaceId, place: view ssa.Place, access: signature.Access)
+
+type DeclaredEffect(place: ssa.Place, access: signature.Access)
 
 fn covers_access(declared: signature.Access, actual: signature.Access) -> Bool {
   match declared {
@@ -12,63 +15,82 @@ fn covers_access(declared: signature.Access, actual: signature.Access) -> Bool {
   }
 }
 
-fn touch_each(places: List[ssa.Place], access: signature.Access) -> List[Touch] {
-  places.map(fn(place) { Touch(place: copy place, access) })
+fn touch_each(places: collections.Interner[ssa.Place], touched: List[PlaceId], access: signature.Access) -> List[Touch]
+  views places
+{
+  var touches: List[Touch] = List.with_capacity(touched.length())
+  for named in touched {
+    if find_place(places, named) is Some(place) {
+      mut touches.push(Touch(named, place, access))
+    }
+  }
+  own touches
 }
 
-fn may_free(traced: TracedStep, place: ssa.Place) -> Bool {
-  traced.step is Call(..) && traced.footprint.consumes.contains(place) && traced.footprint.creates.contains(place)
+fn may_free(traced: TracedStep, named: PlaceId) -> Bool {
+  traced.step is Call(..) && traced.footprint.consumes.contains(named) && traced.footprint.creates.contains(named)
 }
 
 fn is_permission(traced: TracedStep, touch: Touch) -> Bool {
   traced.step is Call(..)
     && !(touch.place.root is StaticData)
-    && (touch.access is Write || may_free(traced, touch.place))
+    && (touch.access is Write || may_free(traced, touch.named))
 }
 
 fn list_changeable(names: List[ssa.Place]) -> List[ssa.Place] {
   names.filter(fn(name) { !(name.root is StaticData) })
 }
 
-fn list_touches(footprint: ssa.Footprint) -> List[Touch] {
-  var touches = touch_each(footprint.reads, signature.Access.Read)
-  mut touches.append(touch_each(footprint.writes, signature.Access.Write))
-  mut touches.append(touch_each(footprint.consumes, signature.Access.Consume))
-  mut touches.append(touch_each(footprint.creates, signature.Access.Create))
-  touches
+fn list_touches(places: collections.Interner[ssa.Place], footprint: NamedFootprint) -> List[Touch]
+  views places
+{
+  var touches = touch_each(places, footprint.reads, signature.Access.Read)
+  mut touches.append(touch_each(places, footprint.writes, signature.Access.Write))
+  mut touches.append(touch_each(places, footprint.consumes, signature.Access.Consume))
+  mut touches.append(touch_each(places, footprint.creates, signature.Access.Create))
+  own touches
 }
 
 fn is_visible(place: ssa.Place) -> Bool {
   place.root is External | StaticData | ParameterMemory(_) | ResultMemory(_)
 }
 
-fn list_established_regions(partition: regions.Partition, blocks: List[TracedBlock]) -> Set[ssa.RegionId] {
+fn list_established_regions(owned: OwnedRegions, blocks: List[TracedBlock]) -> Set[ssa.RegionId] {
   var established: Set[ssa.RegionId] = []
   for block in blocks {
     for traced in block.steps {
       let footprint = traced.footprint
       let places = footprint.creates.filter(fn(place) { !footprint.consumes.contains(place) })
-      insert_each(mut established, list_overlapping(partition, places))
+      insert_each(mut established, owned.list_overlapping(places))
     }
   }
-  for index, region in partition.regions().enumerate() {
-    if region.places.any(is_own_memory) {
+  for index, facts in owned.facts.enumerate() {
+    if facts.roots.own_memory {
       mut established.insert(ssa.RegionId(index))
     }
   }
   established
 }
 
-fn is_own_memory(place: ssa.Place) -> Bool {
-  place.root is Allocated(_) || (place.root is SlotMemory(_) && !place.path.contains(signature.PathStep.Pointee))
+fn list_visible_places(partition: regions.Partition, region: ssa.RegionId) -> List[ssa.Place]
+  requires region.index < partition.region_count()
+{
+  var visible: List[ssa.Place] = []
+  for held in partition.list_cells(region) {
+    if is_visible(held.place) {
+      mut visible.push(copy held.place)
+    }
+  }
+  own visible
 }
 
 fn list_visible_names(
   partition: regions.Partition,
   external_parameters: List[ssa.Place],
   established: Set[ssa.RegionId],
-  place: ssa.Place,
+  touch: Touch,
 ) -> List[ssa.Place] {
+  let place = touch.place
   if is_visible(place) {
     let is_external = external_parameters.any(fn(aliased) { !regions.are_disjoint(aliased, place) })
     return if is_external { [copy place, copy external_place] } else { [copy place] }
@@ -76,9 +98,8 @@ fn list_visible_names(
   if !place.path.contains(signature.PathStep.Pointee) {
     return []
   }
-  match partition.locate(place) {
-    Some(region) =>
-      if established.contains(region) { [] } else { partition.regions()[region.index].places.filter(is_visible) }
+  match partition.locate(touch.named.index) {
+    Some(region) => if established.contains(region) { [] } else { list_visible_places(partition, region) }
     None => []
   }
 }
@@ -91,7 +112,7 @@ fn reaches_name(declared: ssa.Place, touched: ssa.Place, name: ssa.Place) -> Boo
   if is_visible(touched) { covers(declared, name) } else { !regions.are_disjoint(declared, name) }
 }
 
-fn is_declared(touch: Touch, names: List[ssa.Place], declared: List[Touch]) -> Bool {
+fn is_declared(touch: Touch, names: List[ssa.Place], declared: List[DeclaredEffect]) -> Bool {
   names.is_empty()
     || names.any(fn(name) {
       (name.root is StaticData && touch.access is Read)
@@ -107,25 +128,22 @@ fn is_readable(touch: Touch, names: List[ssa.Place], readable: List[ssa.Place]) 
 
 fn require_declared(
   described: signature.Signature,
-  partition: regions.Partition,
+  owned: OwnedRegions,
   blocks: List[TracedBlock],
   external_parameters: List[ssa.Place],
 ) -> Result[Unit, EmissionError] {
   let declared = described.effects().map(fn(effect) {
-    Touch(place: ssa.name_in_callee(effect.place), access: effect.access)
+    DeclaredEffect(place: ssa.name_in_callee(effect.place), access: effect.access)
   })
   let readable = described.readable().map(ssa.name_in_callee)
-  let established = list_established_regions(partition, blocks)
+  let established = list_established_regions(owned, blocks)
   for block in blocks {
     for traced in block.steps {
-      for touch in list_touches(traced.footprint) {
-        let visible = list_visible_names(partition, external_parameters, established, touch.place)
+      for touch in list_touches(owned.places, traced.footprint) {
+        let visible = list_visible_names(owned.partition, external_parameters, established, touch)
         let names = if is_permission(traced, touch) { list_changeable(visible) } else { own visible }
-        let required = if may_free(traced, touch.place) {
-          Touch(place: copy touch.place, access: signature.Access.Read)
-        } else {
-          copy touch
-        }
+        let access = if may_free(traced, touch.named) { signature.Access.Read } else { touch.access }
+        let required = Touch(named: touch.named, place: touch.place, access)
         if !is_declared(required, names, declared) && !is_readable(required, names, readable) {
           return Err(EmissionError.UndeclaredEffect(place: copy touch.place, access: touch.access))
         }

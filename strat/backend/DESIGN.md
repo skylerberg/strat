@@ -117,6 +117,14 @@ out, and where evidence and captured values are stored. `translation` answers ho
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Each region is searched for such a name by itself.** `list_events` goes over the
+  steps once and gives each region the steps that touch it. The search starts at the
+  steps that end the region and visits only blocks from which its last access can be
+  reached, so its cost is the part of the graph in which the region is live.
+- **Moves join regions in a disjoint set.** A move whose memory or owner cannot stay
+  a region of its own joins the two. Only the joined region is searched again, and
+  only its moves are decided again. A join leaves one region less, so the worklist
+  ends.
 - **Inlining is substitution, and it cannot fail.** `inline` works on bodies, before
   memory has regions. It renames values, slots, and blocks, replaces a place under a
   parameter by the places that the argument may point to, and replaces a place under
@@ -453,11 +461,24 @@ of type `Contents(region)`, so memory needs no separate analysis.
   the memory behind the pointers in them. A region lists every place that was
   merged into it, so a footprint derived from it omits none. A footprint also
   consists of places.
-- **Regions come from ownership.** `regions.partition` receives the access
-  paths of a function. A path steps through fields, owned pointees, and
+- **Regions come from ownership.** `regions.divide` receives the places that a
+  function uses. A path steps through fields, owned pointees, and
   elements, so memory reached through one `mut` parameter is disjoint from
   memory reached through another at every depth. When a returned view can
   borrow from two places, the partition merges their regions.
+- **A partition has three steps, and each place takes part in each step once.**
+  `divide` compares the places of one root with each other and gives cells that do
+  not overlap; places of two roots are never compared. `relate` joins two cells in a
+  disjoint set and compares nothing. `number_regions` goes over the cells once and
+  gives each class a number. A place keeps its cell, so its region is one lookup.
+- **Disjointness follows from the cells.** The cells are pairwise apart, and a
+  region is a set of cells, so two regions never overlap, whatever is joined.
+  `ssa.check` tests the regions of a draft the same way, one root at a time.
+- **A join takes the contents that a later step can use.** Its state starts from the
+  nearest common dominator of its predecessors. A region that has no contents there
+  and no later use is discarded at the end of each predecessor that defined it. The
+  number of parameters therefore does not grow with the memory that each arm of a
+  match uses by itself.
 - **`External` is a region.** Input and output, a panic, and divergence write
   its contents. No instruction carries an effect flag.
 - **One rule decides liveness.** A step is dead when nothing uses its outputs
@@ -510,6 +531,120 @@ of type `Contents(region)`, so memory needs no separate analysis.
 - **Every drop writes `External`.** A drop can close a file handle, which is an
   integer and names no memory. Without the effect, the call is dead and is
   deleted.
+
+## The printed form of SSA
+
+`Draft.print` writes a function, and `print_step` writes one step. This is
+`lower_row_sum` of `examples`, which adds a row of a matrix to a sum:
+
+```text
+fn 00000000000000000000000000000001 (ptr, ptr, i64, i64) -> ()
+  r0 = p0.0:24
+  r1 = p0.0:8.*[]
+  r2 = p0.0:8.*[].0:8.*[]
+  r3 = p1
+values:
+  v9: ptr = element v8 + v2 * 24 + 0
+  v11: i64 = i64 0
+  v14: i8 = less.i64 v12, v3
+  v16: ptr = element v15 + v12 * 8 + 0
+  v19: i64 = add.i64 v18, v17
+  v21: i64 = i64 1
+  v22: i64 = add.i64 v12, v21
+b0 (v0: ptr, v1: ptr, v2: i64, v3: i64, v4: r0, v5: r1, v6: r2, v7: r3):
+  v8: ptr = load v0 [v4]
+  v10: ptr = load v9 [v5]
+  jump b1 (v11, v7)
+b1 (v12: i64, v13: r3):
+  branch v14, b2, b3
+b2 ():
+  v15: ptr = load v9 [v5]
+  v17: i64 = load v16 [v6]
+  v18: i64 = load v1 [v13]
+  store v1, v19 [v13 -> v20]
+  jump b1 (v22, v20)
+b3 ():
+  return () [v13]
+```
+
+| Written | Meaning |
+|---|---|
+| `v8: ptr = ...` | The definition of a value, with its scalar type |
+| `v4: r0` | A value that is the contents of the region `r0` |
+| `[v4]`, `[v13 -> v20]` | Contents that a step reads, and contents that it replaces |
+| `[v3 -> none]`, `[none -> v3]` | Contents that a step consumes, and contents that it creates |
+| `call c0 (v1)`, `call v5 as t0 (v1)` | A call of a declared function, and a call of an address |
+| `@2` | The site of a call, for backtraces |
+| `c0`, `t0`, `y0`, `s0`, `r0`, `@0` | An entry of the head |
+
+The form decides what the types hold:
+
+- **The head holds what lines would repeat.** `Header` holds the callees, the
+  signatures of computed callees, the referents whose address is taken, the
+  slots, and the sites. A step holds an id. Equal ids are equal entries.
+- **A pure operation is a value, not a step.** It is listed under `values`,
+  because it belongs to no block.
+- **Only a step that calls has a site:** `Allocate`, `Free`, and `Call`. An
+  inlined site names the site of its caller, `@2 = ...:0 in @0`, so inlining
+  copies no list of sites.
+- **A rare and wide step is `indirect`.** A step is as large as its largest inline
+  variant, which is `Store` with four ids.
+- **An optimization owns its function.** It moves the blocks into the new
+  function and returns that or an `ssa.Violation`. `optimize` stops at the first
+  violation and reports the pass and the function as a `Defect`. The build then
+  starts from the stored function again without that pass.
+
+## The body before threading
+
+An `emission.Body` has the same header, values, and blocks as SSA. Its steps are a
+type of their own, because a step before threading names places and one after it
+names contents:
+
+```text
+  q0 = p0..
+  q1 = s0
+  v5: i64 = load v4 at q0
+  store v6, v5 at q1
+  call c1 (v7 -> q1, v5) @1
+```
+
+- **Each distinct place stands once in the table of places,** and a step holds its
+  id. An access that names one place is an address and an id. An access of one of
+  several objects, which only inlining makes, holds a list behind an indirection.
+- **The analysis asks for the regions of a place once,** not for each step.
+  `OwnedRegions.overlapping` lists them for each id.
+
+## Changes that keep a function well formed
+
+These methods of `ssa.Function` are planned. Each takes the function as `own` and
+returns a function, not a `Result`, because its contract keeps every fact of
+`ssa.check`. A pass that is built only from them needs no check and no retry.
+None of them changes the header or the regions.
+
+| Method | Requires | Ensures | Used by |
+|---|---|---|---|
+| `add_value(operation)` | Each operand has the type that the operation takes. The operands are available together at one point. A division or a conversion is guarded | The value exists and nothing uses it. An equal operation gives the value that is there | Expressions, strength, slots |
+| `replace_value(value, by)` | Both have the same scalar type. `by` is available where `value` is defined. Each division and conversion that `value` guards accepts `by` | Each use of `value` names `by` | Expressions, loads, slots |
+| `remove_step(point)` | Nothing uses its scalar outputs or the contents that it creates. It consumes no contents | Each contents value that it replaced takes the place of its output | Unused steps, slots |
+| `move_load(point, block)` | `block` dominates the load. The address is available at its end, and the region of the load has contents there | The load is the last step of `block` and names those contents | Hoisting |
+| `add_parameter(block, type, arguments)` | `block` is not the entry. There is one argument for each edge to it, of that type and available at the end of its source | `block` has a new parameter without a use | Slots, strength |
+| `change_edges(block, change)` | `change` keeps one of the edges, skips an empty block, or appends the only successor whose only predecessor is `block` | No other block changes. Blocks that are no longer reachable are gone | Control flow, switches |
+| `copy_blocks(loop)` | The blocks have one entry. No value that they define is used outside, except as an argument of an edge that leaves | A second copy, with definitions of its own, that the back edges of the first enter | Unrolling |
+
+- **They keep a function well formed, not its meaning.** `replace_value` accepts
+  any value of the right type that is available. That it is an equal value is
+  what the rule in the pass states, and the interpreter checks it in tests.
+- **One call holds many changes,** and its contract bounds its time. A pass gives
+  `replace_value` a renaming and `remove_step` a set of points. The time of a call
+  is linear in the size of the function, which is its values, steps, edges, and
+  arguments, plus the number of changes. A bound names nothing else, so a cost that grows with
+  the program cannot enter unseen. `copy_blocks` is linear in the size of the copy too.
+- **No pass removes an allocation together with its free.** `Free`, `Adopt`, and
+  `Discard` consume contents, so `remove_step` rejects them, and an `Allocate` whose
+  contents one of them consumes has a use. An `Allocate` goes only when nothing names
+  its contents, as in a block that ends in a panic.
+- **The dominator tree is the hard part.** `change_edges` and `copy_blocks` change
+  it. The others keep it, and so keep every home that they do not name.
 
 ## Choosing optimizations
 
@@ -682,8 +817,8 @@ prevents it. The backend does not support the sanitizers.
 A call passes nothing for a backtrace. A panic walks the frame pointers and
 looks up each return address, so only a panic pays for its trace.
 
-- An `Origin` list on a step names the source site and then the sites of the
-  calls that were inlined around it, innermost first.
+- `Header.trace` lists the source site of a step and then the sites of the calls
+  that were inlined around it, innermost first.
 - A generator adds one `LineEntry` for each of them at the offset that follows a
   call, which is the return address.
 - The linker keeps one row for each function that has line entries, with its
@@ -736,10 +871,13 @@ one. The digest of a type covers its type facts. The front end reports a type as
 changed when its facts change, also when only the type of a field was edited. The
 expansion of the MIR belongs to the front end and lists its own reads.
 
-A function is lowered together with its lambdas and tasks, from one elaboration. One
-job lowers a chunk of functions with a cache of the types that it describes. The
-cache is a memo and does not change the dependencies that a function records, so the
-results do not depend on the schedule.
+A function is lowered together with its lambdas and tasks, from one elaboration. A
+stage runs workers that take one function at a time from a queue, so no function waits
+for others that a worker holds. A worker of the lowering keeps a cache of the types
+that it describes. The cache is a memo and does not change the dependencies that a
+function records, and a stage returns its results in the order of its input, so the
+results do not depend on the schedule. A worker also settles what it lowers: it makes
+the record of the unit, its key, and its sites.
 
 In development the same job threads, optimizes, and generates each function, and
 stores only its machine code. In a release the job stores the lowered body. A walk
@@ -799,13 +937,23 @@ calls again with an empty program when the linked program, the placements, or th
 image is damaged. The compilation returns the new
 baseline with the change, so the baseline names the revision that was compiled.
 
-The linked program has five indexes: the units of a definition's body, its readers,
-the units with positions in it, the referrers of a symbol, and its callers. The
-callers of a release are the units that call the symbol in their written body or in
-their threaded code. A runtime routine calls program functions that it does not
-reference, so the callers are not a part of the referrers. An edit records the added and the removed units of an entry without
-reading it. A lookup and the store of the program combine the stored entry with
-that record.
+The linked program has four indexes: the units of a definition's body, its readers,
+the units with positions in it, and the callers of a symbol. The callers of a release
+are the units that call the symbol in their written body or in their threaded code. An
+edit rewrites an entry only when a unit enters or leaves it.
+
+Of the units that reference a symbol, and of the units that own a fragment, the
+program holds only the number. The edges of a unit before and after an edit say how
+the number changes, so an edit costs work proportional to the edges of the edited
+units and not to the number of units that share a symbol or a fragment. A runtime
+routine calls program functions that it does not reference, so a caller does not
+count as a referrer.
+
+A count finds every unreachable function except one that a cycle of unreachable
+functions references. An incremental development image can hold such functions. They
+cost space, an edit selects them like any other unit, and a new reference to one
+therefore finds current code. A release lists the whole program and holds none. A test
+that compares an incremental image with a clean one compares what is reachable.
 
 A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
