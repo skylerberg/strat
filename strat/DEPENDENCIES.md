@@ -23,11 +23,10 @@ cannot introduce a dependency.
 |---|---|---|
 | Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
-| Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
-| Interfaces | Provided members | Adding a visible method can change lookup for its receiver and name. |
+| Interfaces | Capability implementations | Each implementation publishes the head of its implementing type. |
 | Inference | References | The typed definition and its evidence refer to these declarations. |
-| Inference | Method lookups | Finding a method depends on the receiver and the method name. |
+| Inference | Body lookups | A `provide` expression depends on the implementations for its type. Monitor checks depend on the capability and its methods. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
 | Proof | Contracts | The proof relies on these specifications. |
@@ -113,6 +112,33 @@ query visits each package and definition at most once per change kind
 (body, cost, or both). The database groups consumers by declaration.
 Only body changes invalidate lowered artifacts, including when a proof
 also depends on a changed contract.
+
+## Changed definitions
+
+A backend that keeps a compiled program asks the database for the changes since
+its last build. `advance_code_baseline` returns the changed definitions, the
+relocated definitions and a new baseline. A baseline holds the revision of the
+database and the package rows that the build used. Each program has its own
+baseline, so a check between two builds hides no change.
+
+Triggers in the [schema](database/schema.strat) stamp a definition with the next
+revision, whichever statement writes it. They cover every way in which its code
+can change:
+
+- An edit or a changed input marks its analysis stale.
+- A write replaces its Core or analysis result.
+- A changed body discards the lowered items that depend on it. The statement
+  marks the definition, and a trigger discards the items.
+
+The third case makes the changed definitions a superset of those whose lowered
+items the database discards. A definition can be stamped although its result
+stays equal, and a consumer compares its own inputs.
+
+An edited file relocates each of its definitions. The deletion of a definition
+leaves a record with its revision. When a package uses another row than the
+baseline, the query compares the results of the two rows and adds the
+definitions whose execution depends on a difference. The changes are unknown
+once the row of the baseline is pruned.
 
 ## Boundaries
 

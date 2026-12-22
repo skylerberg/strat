@@ -1,0 +1,123 @@
+use support.format
+use core.identity
+use standard.sqlite
+
+public type CodeBaseline(revision: UInt64, package_ids: List[UInt64])
+
+public type CodeChanges =
+  | Unknown
+  | Known(changed: List[identity.DefinitionId], relocated: List[identity.DefinitionId])
+
+public type CodeUpdate(baseline: CodeBaseline, changes: CodeChanges)
+
+let baseline_packages_sql: String = """
+  previous(id) AS (SELECT c0 FROM strat_rows(?1)),
+  current(id) AS (SELECT c0 FROM strat_rows(?2)),
+  replaced(old_id, new_id) AS (
+    SELECT old.id, new.id FROM previous JOIN package old USING (id)
+    JOIN package new ON new.name = old.name AND new.id IN (SELECT id FROM current)
+    WHERE old.id != new.id
+  ),
+  unmatched(id) AS (
+    SELECT id FROM previous WHERE id NOT IN (SELECT id FROM current UNION SELECT old_id FROM replaced)
+    UNION
+    SELECT id FROM current WHERE id NOT IN (SELECT id FROM previous UNION SELECT new_id FROM replaced)
+  )
+  """
+
+fn differs_sql(stage: String, columns: List[String]) -> String {
+  let equal = format.join(columns.map(fn(column) { "a.${column} IS b.${column}" }), separator: " AND ")
+  """
+    (old.${stage}_id IS NOT new.${stage}_id AND NOT EXISTS (
+      SELECT 1 FROM ${stage}_result a, ${stage}_result b
+      WHERE a.id = old.${stage}_id AND b.id = new.${stage}_id AND ${equal}
+    ))
+    """
+}
+
+let changed_definitions_sql: String = """
+  WITH ${baseline_packages_sql},
+  exchanged(def_id) AS (
+    SELECT new.def_id FROM replaced CROSS JOIN declaration new ON new.package_id = new_id
+    LEFT JOIN declaration old ON old.package_id = old_id AND old.def_id = new.def_id
+    WHERE old.def_id IS NULL OR ${differs_sql("core", core_columns)} OR ${differs_sql("analysis", analysis_columns)}
+    UNION
+    SELECT old.def_id FROM replaced CROSS JOIN declaration old ON old.package_id = old_id
+    WHERE NOT EXISTS (SELECT 1 FROM declaration new WHERE new.package_id = new_id AND new.def_id = old.def_id)
+    UNION
+    SELECT def_id FROM declaration WHERE package_id IN (SELECT id FROM unmatched)
+  )
+  SELECT def_id FROM declaration WHERE package_id IN (SELECT id FROM previous) AND code_revision > ?3
+  UNION
+  SELECT def_id FROM removed_declaration WHERE package_id IN (SELECT id FROM previous) AND revision > ?3
+  UNION
+  SELECT def_id FROM exchanged
+  UNION
+  SELECT edge.dependent_def_id
+  FROM exchanged CROSS JOIN reverse_dependency edge ON edge.target_def_id = exchanged.def_id
+  WHERE edge.dependent_package_id IN (SELECT id FROM current)
+    AND edge.input_kind IN (${dependency_codes(execution_inputs)})
+  """
+
+let relocated_definitions_sql: String = """
+  WITH ${baseline_packages_sql}
+  SELECT def_id FROM file CROSS JOIN declaration USING (package_id, file_id)
+  WHERE package_id IN (SELECT id FROM previous) AND revision > ?3
+  UNION
+  SELECT def_id FROM replaced CROSS JOIN file new ON new.package_id = new_id
+  LEFT JOIN file old ON old.package_id = old_id AND old.file_id = new.file_id
+  CROSS JOIN declaration ON declaration.package_id = new_id AND declaration.file_id = new.file_id
+  WHERE old.source_hash IS NOT new.source_hash OR old.path IS NOT new.path
+  """
+
+fn advance_revision(transaction: mut sqlite.Database) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  let _ = mut transaction.execute("UPDATE revision SET value = value + 1", arguments: [])?
+  let value = query_one_checked(mut transaction, sql: "SELECT value FROM revision", arguments: [], read: fn(row) {
+    row_uint64(row, column: 0)
+  })?
+  value.ok_or(corrupt_row_error("the code database has no revision"))
+}
+
+fn has_packages(transaction: mut sqlite.Database, package_ids: List[UInt64]) -> Result[Bool, sqlite.Error]
+  uses RunForever
+{
+  let pruned = query_one_checked(
+    mut transaction,
+    sql: "SELECT c0 FROM strat_rows(?1) WHERE c0 NOT IN (SELECT id FROM package) LIMIT 1",
+    arguments: [package_ids_value(package_ids)],
+    read: fn(row) { row_uint64(row, column: 0) },
+  )?
+  Ok(pruned is None)
+}
+
+public fn Store.advance_code_baseline(
+  mut self,
+  previous: Option[CodeBaseline],
+  package_ids: List[UInt64],
+) -> Result[CodeUpdate, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.write_transaction(fn(transaction) {
+    let baseline = CodeBaseline(revision: advance_revision(mut transaction)?, package_ids: copy package_ids)
+    let Some(known) = previous else {
+      return Ok(CodeUpdate(own baseline, changes: CodeChanges.Unknown))
+    }
+    if !has_packages(mut transaction, known.package_ids)? {
+      return Ok(CodeUpdate(own baseline, changes: CodeChanges.Unknown))
+    }
+    let arguments = [
+      package_ids_value(known.package_ids),
+      package_ids_value(package_ids),
+      sqlite.Value.Integer(value: known.revision.to_signed_bits()),
+    ]
+    let changes = provide Sql from mut transaction {
+      CodeChanges.Known(
+        changed: Sql.identifiers(changed_definitions_sql, arguments)?,
+        relocated: Sql.identifiers(relocated_definitions_sql, arguments)?,
+      )
+    }
+    Ok(CodeUpdate(own baseline, own changes))
+  })
+}
