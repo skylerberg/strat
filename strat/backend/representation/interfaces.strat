@@ -1,0 +1,157 @@
+use backend.convention
+use backend.instances
+use backend.layout
+use backend.scalar
+use backend.signature
+use core.types
+
+let environment_layout: layout.Layout = layout.lay_out_pointer(
+  layout.PointerKind.Environment,
+  scalar.PointerWidth.Bits64,
+)
+let table_layout: layout.Layout = layout.lay_out_pointer(
+  layout.PointerKind.View(layout.Beneath.Pointers),
+  scalar.PointerWidth.Bits64,
+)
+
+fn instance_borrows(type: instances.Type) -> Bool {
+  match type {
+    View(_) | Mutable(_) | Function(_) => true
+    Declared(arguments: elements, ..) | Tuple(elements) => elements.any(instance_borrows)
+    Array(element, ..) | Buffer(element) | Shared(element) => instance_borrows(element)
+    Primitive(_) | Never => false
+  }
+}
+
+fn core_borrows(type: types.Type) -> Bool {
+  match type {
+    View(_) | Mut(_) | Function(_) => true
+    Declared(arguments: elements, ..) | VariantUnion(arguments: elements, ..) | AnonymousTuple(elements) =>
+      elements.any(core_borrows)
+    Array(element, ..) | Storage(element) | Shared(element) => core_borrows(element)
+    Primitive(_) | GenericParameter(_) | Never | Integer | Hole => false
+  }
+}
+
+fn Types.may_borrow(mut self, type: instances.Type) -> Result[Bool, TypeError] {
+  let _ = mut self.describe(type)?
+  if instance_borrows(type) {
+    return Ok(true)
+  }
+  let closure = self.cache.closures.get(type).copy().unwrap_or([])
+  Ok(
+    closure.any(fn(definition) {
+      match self.definitions.find_type_interface(definition) {
+        Some(interface) => types.list_field_types(interface.shape, runtime_only: true).any(core_borrows)
+        None => false
+      }
+    }),
+  )
+}
+
+fn pass_value(value: layout.Layout, access: convention.Access) -> Result[convention.Parameter, TypeError] {
+  if value.pointers().any(convention.is_raw) {
+    return Err(TypeError.HoldsRawPointer)
+  }
+  Ok(convention.Parameter.Value(layout: value.copy(), access))
+}
+
+fn pass_hidden(value: layout.Layout) -> Result[convention.Parameter, TypeError] {
+  pass_value(value, convention.Access.Read)
+}
+
+fn reaches_memory(parameter: convention.Parameter) -> Bool {
+  match parameter {
+    Pointer(..) => true
+    Value(layout: value, access) =>
+      !value.pointers().is_empty() || convention.pass_parameter(value, access) is ByAddress
+  }
+}
+
+fn describe_sources(
+  parameters: List[convention.Parameter],
+  sources: ResultSources,
+  first: UInt64,
+) -> convention.Provenance {
+  var borrowed: List[UInt64] = []
+  for index, parameter in parameters.enumerate() {
+    let is_source = match sources {
+      AnyParameter => true
+      Named(positions) => index >= first && positions.contains(index - first)
+    }
+    if is_source && reaches_memory(parameter) {
+      mut borrowed.push(index)
+    }
+  }
+  if borrowed.is_empty() { convention.Provenance.StaticData } else { convention.Provenance.Borrowed(own borrowed) }
+}
+
+fn describe_provenance(
+  target: layout.Target,
+  borrowed: convention.Provenance,
+  may_borrow: Bool,
+) -> convention.Provenance {
+  if may_borrow || !convention.is_owned(target) {
+    borrowed.copy()
+  } else if target is Object(Shared(..)) {
+    convention.Provenance.External
+  } else {
+    convention.Provenance.Fresh
+  }
+}
+
+fn Types.describe_produced(
+  mut self,
+  described: Signature,
+  parameters: List[convention.Parameter],
+  first: UInt64,
+) -> Result[convention.Produced, TypeError] {
+  if !described.returns() {
+    return Ok(convention.Produced.Diverges)
+  }
+  let value = mut self.lay_out(described.result)?
+  let may_borrow = mut self.may_borrow(described.result)?
+  let borrowed = describe_sources(parameters, described.sources, first)
+  let borrowing = convention.list_borrowing(value)
+  var provenance: List[convention.Provenance] = List.with_capacity(borrowing.length())
+  for pointer in borrowing
+    invariant provenance.length() == visited.length()
+  {
+    mut provenance.push(describe_provenance(pointer.target, borrowed, may_borrow))
+  }
+  Ok(convention.Produced.Returns(layout: own value, own provenance))
+}
+
+public fn Types.describe_interface(mut self, described: Signature) -> Result[convention.Interface, TypeError] {
+  var parameters: List[convention.Parameter] = []
+  if described.entry is Method | Closure {
+    mut parameters.push(pass_hidden(environment_layout)?)
+  }
+  let first = parameters.length()
+  for parameter in described.parameters {
+    mut parameters.push(pass_value(mut self.lay_out(parameter.type)?, access_of(parameter.mode))?)
+  }
+  match described.entry {
+    Direct => for _ in described.capabilities {
+      mut parameters.push(pass_hidden(environment_layout)?)
+    }
+    Closure => mut parameters.push(pass_hidden(table_layout)?)
+    Method => {}
+  }
+  let produced = mut self.describe_produced(described, parameters, first)?
+  if !convention.parameters_are_known(parameters, produced) {
+    return Err(TypeError.UnknownMember(described.result.copy()))
+  }
+  Ok(
+    convention.Interface(
+      convention: signature.Convention.Native,
+      own parameters,
+      own produced,
+      external: if described.reaches_external {
+        convention.ExternalAccess.Write
+      } else {
+        convention.ExternalAccess.Untouched
+      },
+    ),
+  )
+}
