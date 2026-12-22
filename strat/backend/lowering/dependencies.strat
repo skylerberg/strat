@@ -1,0 +1,156 @@
+use backend.convention
+use backend.emission
+use backend.executable
+use backend.layout
+use backend.values
+
+type Placed(layout: layout.Layout, position: values.Position)
+
+type Holder(place: emission.PlaceId, views_elements: Bool)
+
+fn Placed.enter(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  step: executable.PathStep,
+) -> Result[Option[Placed], LoweringError] {
+  let entered: Option[layout.Field] = match step, accept(values.read_parts(layouts, self.layout))? {
+    Field(field), Record(fields) => copy fields.get(field)
+    VariantField(variant, field), Sum(payloads, ..) => match payloads.get(variant) {
+      Some(Inline(fields)) => copy fields.get(field)
+      _ => None
+    }
+    Box(variant), Sum(payloads, ..) => match payloads.get(variant) {
+      Some(Boxed(pointer)) => Some(pointer)
+      _ => None
+    }
+    Elements, Array(element, ..) =>
+      return Ok(Some(Placed(layout: element, position: self.position.inline_element(mut writer, self.layout.size))))
+    _, _ => None
+  }
+  match entered {
+    Some(field) => Ok(Some(Placed(layout: field.layout, position: accept(self.position.field(field.offset))?)))
+    None => Ok(None)
+  }
+}
+
+fn Placed.descend(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  path: List[executable.PathStep],
+) -> Result[Placed, LoweringError] {
+  var reached = self
+  for step in path {
+    let Some(entered) = reached.enter(layouts, mut writer, step)? else {
+      break
+    }
+    reached = entered
+  }
+  Ok(reached)
+}
+
+fn Placed.list_holders(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  path: List[executable.PathStep],
+) -> Result[List[Holder], LoweringError] {
+  let reached = self.descend(layouts, mut writer, path)?
+  var holders: List[Holder] = []
+  for pointee in accept(values.list_pointees(layouts, mut writer, reached.layout, reached.position))? {
+    if convention.needs_provenance(pointee.target) {
+      let views_elements = pointee.target is Elements(beneath, ..) && beneath.holds_nothing()
+      mut holders.push(Holder(place: pointee.object, views_elements))
+    }
+  }
+  Ok(own holders)
+}
+
+fn Placed.list_origins(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  path: List[executable.PathStep],
+  holder: Holder,
+) -> Result[List[emission.PlaceId], LoweringError] {
+  let reached = self.descend(layouts, mut writer, path)?
+  if !layouts.holds(reached.layout) {
+    return Err(LoweringError.UnknownType)
+  }
+  if !holder.views_elements || layouts.holds_elements(reached.layout) {
+    return Ok([reached.position.name(mut writer, reached.layout.size)])
+  }
+  let pointees = accept(values.list_pointees(layouts, mut writer, reached.layout, reached.position))?
+  Ok(pointees.map(fn(pointee) { pointee.object }))
+}
+
+fn Bindings.list_referent(self, local: executable.LocalId) -> List[emission.PlaceId] {
+  match self.registers.get(local.index) {
+    Some(held) if held.referent is Some(place) => [place]
+    _ => []
+  }
+}
+
+fn Bindings.place_local(self, names: Names, local: executable.LocalId) -> Result[Option[Placed], LoweringError] {
+  let contents = names.types.find(names.find_local(local)?.type)?
+  match self.storage.get(local.index) {
+    Some(location) if contents.size > 0 => Ok(Some(Placed(layout: contents, position: location.position)))
+    _ => Ok(None)
+  }
+}
+
+fn relate_dependency(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  dependency: executable.Dependency,
+  holder: Holder,
+) -> Result[Unit, LoweringError] {
+  let origins: List[emission.PlaceId] = match dependency.origin.root {
+    Static => []
+    External => [values.name_external(mut writer)]
+    Storage(local) | Incoming(local) => match bindings.place_local(names, local)? {
+      Some(placed) => placed.list_origins(names.types.layouts(), mut writer, dependency.origin.path, holder)?
+      None if dependency.origin.root is Incoming(_) => bindings.list_referent(local)
+      None => {
+        mut bindings.holders.get_or_insert(local.index, default: []).push(holder.place)
+        []
+      }
+    }
+  }
+  for origin in origins {
+    if origin != holder.place {
+      values.relate_reached(mut writer, holder.place, origin)
+    }
+  }
+  Ok(Unit)
+}
+
+fn relate_local(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  local: executable.LocalId,
+) -> Result[Unit, LoweringError] {
+  let layouts = names.types.layouts()
+  let Some(declared) = names.locals.get(local.index) else {
+    return Err(LoweringError.UnknownName)
+  }
+  if bindings.place_local(names, local)? is Some(placed) {
+    for dependencies in [declared.dependencies.held, declared.dependencies.behind] {
+      for dependency in dependencies {
+        for holder in placed.list_holders(layouts, mut writer, dependency.path)? {
+          relate_dependency(names, mut writer, mut bindings, dependency, holder)?
+        }
+      }
+    }
+    return Ok(Unit)
+  }
+  for place in bindings.list_referent(local) {
+    for dependency in declared.dependencies.behind {
+      relate_dependency(names, mut writer, mut bindings, dependency, Holder(place, views_elements: false))?
+    }
+  }
+  Ok(Unit)
+}
