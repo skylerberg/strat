@@ -58,6 +58,7 @@ lists what a checked definition names, written over its own type parameters:
 | Operation | The operation and its operand type |
 | Provide | The implementation, its capability and its arguments |
 | Foreign | The operation of the C library or another native library |
+| Invariant | The type whose invariant a reflected construction checks |
 | Type | A declared type of a local or an expression |
 | Mention | A declaration that the typed definition does not show, such as a capability method |
 
