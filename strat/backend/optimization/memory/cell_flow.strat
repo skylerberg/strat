@@ -1,0 +1,203 @@
+use backend.optimization.addresses
+use backend.ssa
+
+type HeldValue(value: ssa.ValueId, cell: CellId)
+
+type CopiedValue(value: ssa.ValueId, cell: CellId, distance: UInt64)
+
+type Passing(source: ssa.BlockId, parameter: ssa.ValueId)
+
+type CellFlow(
+  parameters: List[List[HeldValue]],
+  arguments: Map[Passing, ssa.ValueId],
+  copied: Map[ssa.ValueId, List[CopiedValue]],
+  loads: List[HeldValue],
+  sources: Map[ssa.ValueId, List[ssa.ValueId]],
+  unwritten: List[HeldValue],
+)
+
+fn add_value(values: mut List[ssa.Value], value: own ssa.Value) -> ssa.ValueId {
+  let identifier = ssa.ValueId(values.length())
+  mut values.push(own value)
+  identifier
+}
+
+fn CellFlow.list_parameters(self, block: ssa.BlockId) -> List[HeldValue] {
+  copy self.parameters.get(block.index).unwrap_or([])
+}
+
+fn CellFlow.list_copied(self, contents: ssa.ValueId) -> List[CopiedValue] {
+  copy self.copied.get(contents).unwrap_or([])
+}
+
+fn CellFlow.take(mut self, value: ssa.ValueId, cell: CellId, held: ssa.BlockStates) {
+  match held.get(cell.index) {
+    Some(source) => ssa.link(mut self.sources, value, source)
+    None => mut self.unwritten.push(HeldValue(value, cell))
+  }
+}
+
+fn list_definitions(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  cells: SlotCells,
+) -> List[List[ssa.BlockId]] {
+  var definitions: List[List[ssa.BlockId]] = List.filled([], count: cells.table.cells.length())
+  for index, block in draft.blocks.enumerate() {
+    for step in block.steps {
+      let written = match step {
+        Copy(contents, ..) => cells.list_copied(contents.output).map(fn(copied) { copied.cell })
+        Store(..) if cells.find_cell(draft, refined, step) is Some(cell) => [cell]
+        _ => []
+      }
+      for cell in written {
+        if mut definitions.get_mut(cell.index) is Some(blocks) && blocks.last() != Some(ssa.BlockId(index)) {
+          mut blocks.push(ssa.BlockId(index))
+        }
+      }
+    }
+  }
+  definitions
+}
+
+fn CellFlow.trace_step(
+  mut self,
+  held: mut ssa.BlockStates,
+  values: mut List[ssa.Value],
+  cells: SlotCells,
+  accessed: Option[CellId],
+  step: ssa.Step,
+)
+  ensures held.block_count() == old(held.block_count())
+{
+  match step {
+    Load(output, ..) => if accessed is Some(cell) {
+      mut self.loads.push(HeldValue(value: output, cell))
+      mut self.take(output, cell, held)
+    }
+    Store(value, ..) => if accessed is Some(cell) {
+      mut held.set(cell.index, Some(value))
+    }
+    Copy(contents, ..) => {
+      var copied: List[CopiedValue] = []
+      for (cell, distance) in cells.list_copied(contents.output) {
+        if cells.table.cells.get(cell.index) is Some(target) {
+          let value = add_value(mut values, ssa.Value.Output(ssa.ValueType.Scalar(target.type)))
+          if cells.find_source(contents.output, distance) is Some(source) {
+            mut self.take(value, cell: source, held)
+          }
+          mut copied.push(CopiedValue(value, cell, distance))
+        }
+      }
+      for target in copied
+        invariant held.block_count() == old(held.block_count())
+      {
+        mut held.set(target.cell.index, Some(target.value))
+      }
+      mut self.copied.insert(contents.output, own copied)
+    }
+    _ => {}
+  }
+}
+
+fn trace_cells(
+  function: ssa.Function,
+  refined: Map[ssa.ValueId, addresses.Address],
+  cells: SlotCells,
+  values: mut List[ssa.Value],
+) -> CellFlow {
+  let draft = function.draft()
+  var flow = CellFlow(parameters: [], arguments: [:], copied: [:], loads: [], sources: [:], unwritten: [])
+  for placed in place_parameters(function, list_definitions(draft, refined, cells)) {
+    var parameters: List[HeldValue] = []
+    for cell in placed {
+      if cells.table.cells.get(cell.index) is Some((type, ..)) {
+        let value = add_value(mut values, ssa.Value.Parameter(ssa.ValueType.Scalar(type)))
+        mut parameters.push(HeldValue(value, cell))
+      }
+    }
+    mut flow.parameters.push(own parameters)
+  }
+  var held = ssa.BlockStates.create(cells.table.cells.length())
+  for index, block in draft.blocks.enumerate()
+    invariant held.block_count() == visited.length()
+  {
+    if index > 0 {
+      mut held.revisit(function.dominators().immediate_dominator(ssa.BlockId(index)).index)
+    }
+    for parameter in flow.list_parameters(ssa.BlockId(index))
+      invariant held.block_count() == index
+    {
+      mut held.set(parameter.cell.index, Some(parameter.value))
+    }
+    for step in block.steps
+      invariant held.block_count() == index
+    {
+      mut flow.trace_step(mut held, mut values, cells, accessed: cells.find_cell(draft, refined, step), step)
+    }
+    for edge in block.terminator.edges() {
+      for (value: parameter, cell) in flow.list_parameters(edge.target) {
+        mut flow.take(parameter, cell, held)
+        if held.get(cell.index) is Some(argument) {
+          mut flow.arguments.insert(Passing(source: ssa.BlockId(index), parameter), argument)
+        }
+      }
+    }
+    mut held.leave()
+  }
+  flow
+}
+
+fn CellFlow.find_origin(self, origins: Map[ssa.ValueId, ssa.ValueId], value: ssa.ValueId) -> Option[ssa.ValueId] {
+  origins.get(self.sources.get(value)?.first()?)
+}
+
+fn CellFlow.list_certain_reads(
+  self,
+  draft: ssa.Draft,
+  position: StepPosition,
+  contents: ssa.ValueId,
+) -> Set[ssa.ValueId] {
+  var origins: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for copied in self.list_copied(contents) {
+    mut origins.insert(copied.value, copied.value)
+  }
+  var certain: Set[ssa.ValueId] = []
+  var block = ssa.BlockId(position.block)
+  var first = position.index
+  for _ in draft.blocks {
+    let Some(entered) = draft.blocks.get(block.index) else {
+      break
+    }
+    if first > entered.steps.length() {
+      break
+    }
+    for step in entered.steps[first..] {
+      match step {
+        Call(..) => return own certain
+        Load(output, ..) => if self.find_origin(origins, output) is Some(origin) {
+          mut certain.insert(origin)
+        }
+        Copy(contents: written, ..) => for inner in self.list_copied(written.output) {
+          if self.find_origin(origins, inner.value) is Some(origin) {
+            mut origins.insert(inner.value, origin)
+          }
+        }
+        _ => {}
+      }
+    }
+    let Jump(edge) = entered.terminator else {
+      break
+    }
+    for parameter in self.list_parameters(edge.target) {
+      if self.arguments.get(Passing(source: block, parameter: parameter.value)) is Some(argument)
+        && origins.get(argument) is Some(origin)
+      {
+        mut origins.insert(parameter.value, origin)
+      }
+    }
+    block = edge.target
+    first = 0
+  }
+  certain
+}

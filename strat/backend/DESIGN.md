@@ -640,6 +640,23 @@ Each pass removes something that a reader of the machine code would call bad:
 | `HoistInvariants` | A loop loads the length and the buffer of its list in each iteration |
 | `SimplifyControlFlow` | An inlined body keeps its jumps and its branches on constants |
 
+`PromoteSlots` treats each cell, a scalar at one offset of a slot, as a variable.
+
+1. The loads and stores name the cells. A worklist passes the cells of a copy's
+   target on to its source. A region stays in memory if its address escapes, if
+   two of its cells overlap, or if a copy covers part of a cell.
+2. Each block in the iterated dominance frontier of a cell's definitions takes a
+   parameter for the cell. One walk over the blocks keeps the current value of each
+   cell in `BlockStates`. A copy between promoted slots gives the target's cell the
+   value of the source's cell.
+3. A pass back from the loads finds the parameters and the copied cells that a load
+   needs. A region stays in memory if a needed cell is unwritten on some path, or if
+   a copy moves it into a region that stays in memory.
+4. A copy out of memory becomes one load for each needed cell. That is allowed if
+   the cell is certainly written there, or if each path after the copy reads it.
+   Otherwise the target stays in memory too.
+5. The function is rewritten once.
+
 These are not in the list, because the source or the generator already does the work:
 
 - **No range analysis.** A bound or an overflow that the prover discharged has no
@@ -649,28 +666,23 @@ These are not in the list, because the source or the generator already does the 
 
 ### What is to change
 
-**`PromoteSlots` costs more than the accesses to the slots.** It is right, but
-three of its costs are products:
+**These steps cost more than the function that they compile.** Each has a form
+without the product. A step is rewritten when it stops a build, and not before.
 
-- Each round resolves one level of copies between slots, and rewrites the
-  whole function. The number of rounds is the length of the longest chain of
-  copies.
-- Each store carries on every other cell of its region, so a record or an array
-  that n stores build costs n².
-- For each needed cell of a copy, one search goes back through the writes and
-  another goes forward to a load.
-
-In the form that replaces it, each cell is a variable. A worklist passes the
-cells of a copy's target on to its source. One walk over the blocks keeps the
-current value of each cell, as `BlockStates` does for each region: a store sets
-it, a load reads it, and a copy between promoted slots gives the target's cell
-the value of the source's cell. A join takes a parameter for a cell whose
-arriving values differ, and a loop header for a cell that is stored inside. A
-pass back from the loads keeps the parameters that a load needs. A slot stays
-in memory if a needed value is absent on some path, and that is known before
-the one rewrite. The search stays for copies out of memory that is not
-promoted. The cost is that of the accesses, the parameters at joins and loop
-headers, and the cells that the copies cover.
+| Step | Cost now | Form |
+|---|---|---|
+| `sequence_moves` in registers | Up to n³ for n parallel moves | Count the pending readers of each location, and keep a worklist of ready moves |
+| `insert_spans` in registers | A list insertion for each span of a coalesced bundle | Spans in a sorted map, the smaller bundle into the larger |
+| `find_occupied` in registers | Spill slots times slot writes | One walk over the writes that widens the range of each slot |
+| `evict` in registers | A search of all bundles live in the block for each eviction | The register table names the occupant at a cell |
+| `passes` in registers | Held values times block parameters for each edge | One map from parameter to argument for each edge |
+| `find_common_dominator` in both generators | A walk over the dominator tree for each use | Raise the latest point only while it does not dominate the use |
+| The choice of a block outside loops in both generators | A walk over each dominator between use and definition | Step from loop header to loop header |
+| `relax` in x86_64 | All pieces are measured again until no jump grows | A grown jump rechecks the short jumps that span it |
+| `join_moves` in emission | The events of a class are sorted again after each union | Unite what the facts decide first, then analyse each class |
+| `number_values` and `find_replacements` in ssa | Passes over all values until nothing changes | A depth-first walk over operands, and a worklist of the users of a replaced value |
+| `Cells.find` and `list_overlapping` in regions | Each place against each cell of its root | Cells sorted by path, and a binary search |
+| `add_copied_cells` in optimization | The cells of a region times the copies into it | Copies sorted by the offset of their target |
 
 **Two forms wait for the next release.** The backend has to check with the
 latest release and its standard library, and with the library of the checkout.
