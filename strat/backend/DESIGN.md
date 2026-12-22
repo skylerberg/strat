@@ -513,6 +513,10 @@ If the image has no stamp, or no intact program of the same compiler is stored f
 it, the build starts from an empty program. It reuses the artifacts of `store` and
 links the whole image.
 
+`publish_build` does these steps. It takes the compilation as a function, which it
+calls again with an empty program when the placements or the image are damaged, or
+when the change appends a region.
+
 A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
@@ -541,6 +545,29 @@ A function enters together with its recursive group, which the linked unit recor
 An added call can create a group. The build then searches from the callee downwards
 and from the caller upwards in turn, and stops when one side is exhausted. If the two
 meet, all transitive callers of the caller enter.
+
+## The address space
+
+`linker` divides the address space into regions. A region has a section and a
+length, and its start is the sum of the lengths before it, so regions cannot overlap.
+`AddressSpace` states the origin, the page size, and the limit of a target.
+
+- **A release has exact regions.** `arrange_release` reserves every block before it
+  computes an address, so a region is as long as its blocks.
+- **A development image has reserved regions.** `arrange` adds a quarter of the length
+  and 64 KiB. A later link appends a region when no region has room, and no address
+  moves.
+- **A stub serves the callers of its own region.** An arm64 code region is shorter
+  than the reach of `Arm64Branch26`, so each call reaches its stub. The stub reaches
+  every address of the image. x86-64 calls reach the whole image without a stub.
+- **A development image has a stub for each region and callee from the start.** Its calls are
+  direct until the callee moves. The link then writes the stub again and
+  relinks the direct callers. A changed caller whose region has no room for its new stubs
+  moves to another region.
+- **The entry of an image is a stub at the origin.** It branches to the entry function, so
+  the entry's address never changes.
+- **Damaged placements are `None`.** The caller links the whole program again from an
+  empty `LinkedProgram`.
 
 ## The image of a development build
 

@@ -26,22 +26,26 @@ type StoredSite(offset: UInt64, field: object.Field, target: StoredTarget, adden
 
 type StoredPlacement(block: StoredBlock, sites: List[StoredSite])
 
-type StoredCallSlot(block: StoredBlock, branch: Branch)
+type StoredStub(region: UInt64, address: UInt64)
 
-type StoredExtent(section: object.Section, start: UInt64, length: UInt64, next: UInt64)
+type StoredRegion(section: object.Section, length: UInt64, used: UInt64, vacant_stubs: List[UInt64])
+
+type StoredSpace(machine: Machine, origin: UInt64, page: UInt64, limit: UInt64)
 
 type StoredRelease(section: object.Section, capacity: UInt64, alignment: UInt64, addresses: List[UInt64])
 
-type StoredImport(symbol: symbol.Import, slot: UInt64, stub: Option[UInt64])
+type StoredImport(symbol: symbol.Import, slot: UInt64, stubs: List[StoredStub])
 
 type StoredRow(index: UInt64, address: UInt64, length: UInt64, entries: UInt64, entry_count: UInt64)
 
 type StoredMetadata(
-  extents: List[StoredExtent],
+  space: StoredSpace,
+  regions: List[StoredRegion],
   released: List[StoredRelease],
   imports: List[StoredImport],
   row_count: UInt64,
   vacancies: List[UInt64],
+  entry_target: Option[UInt64],
 )
 
 fn read_record[Value: Storable](outcome: own Result[Value, records.RecordError]) -> Result[Value, LinkError] {
@@ -87,6 +91,21 @@ fn StoredBlock.restore(self) -> Result[Block, LinkError]
   }
   let class = BlockClass(section: self.section, capacity: self.capacity, alignment: self.alignment)
   Ok(Block(class, address: self.address))
+}
+
+fn restore_stubs(stored: List[StoredStub]) -> Result[List[Stub], LinkError] {
+  var stubs: List[Stub] = List.with_capacity(stored.length())
+  for stub in stored {
+    if stub.address % stub_size != 0 || stub.address > UInt64.maximum - stub_size {
+      return Err(LinkError.DamagedPlacements)
+    }
+    mut stubs.push(Stub(region: stub.region, block: Block(class: stub_class, address: stub.address)))
+  }
+  Ok(own stubs)
+}
+
+fn store_stubs(stubs: List[Stub]) -> List[StoredStub] {
+  stubs.map(fn(stub) { StoredStub(region: stub.region, address: stub.block.address) })
 }
 
 fn store_block(block: Block) -> StoredBlock {
@@ -145,7 +164,7 @@ type Loading(
   placements: Map[symbol.Symbol, Placement],
   contents: Map[symbol.Symbol, ContentDigest],
   referrers: Map[Dependence, Set[symbol.Symbol]],
-  calls: Map[symbol.Symbol, CallSlot],
+  calls: Map[symbol.Symbol, List[Stub]],
   imports: List[symbol.Import],
   loaded: Set[symbol.Symbol],
 )
@@ -226,12 +245,8 @@ fn StoredPlacements.load_symbol(self, loading: mut Loading, symbol: symbol.Symbo
   if self.find[ContentDigest](content_table, symbol)? is Some(content) {
     mut loading.contents.insert(symbol, content)
   }
-  if self.find[StoredCallSlot](call_slot_table, symbol)? is Some(stored) {
-    let block = stored.block.restore()?
-    if block.address % 8 != 0 {
-      return Err(LinkError.DamagedPlacements)
-    }
-    mut loading.calls.insert(symbol, CallSlot(block, branch: stored.branch))
+  if self.find[List[StoredStub]](call_slot_table, symbol)? is Some(stored) {
+    mut loading.calls.insert(symbol, restore_stubs(stored)?)
   }
   Ok(Unit)
 }
@@ -271,25 +286,59 @@ fn StoredPlacements.load_all_referrers(self, loading: mut Loading, target: symbo
   Ok(Unit)
 }
 
-fn keeps_block(loading: Loading, fragment: object.Fragment) -> Bool {
-  match loading.placements.get(fragment.symbol) {
-    Some(placement) => placement.block.can_hold(fragment)
-    None => true
+fn measure_stubs(change: Change) -> Option[UInt64] {
+  var total = stub_size
+  for fragment in change.placed {
+    total = total.checked_add(fragment.references.length().checked_multiply(stub_size)?)?
   }
+  Some(total)
 }
 
-fn restore_free_space(metadata: StoredMetadata) -> Result[FreeSpace, LinkError] {
-  var extents: List[Extent] = []
-  for stored in metadata.extents {
-    if stored.length > UInt64.maximum - stored.start
-      || stored.next < stored.start
-      || stored.next - stored.start > stored.length
-    {
+fn keeps_block(loading: Loading, regions: Regions, stub_bytes: Option[UInt64], fragment: object.Fragment) -> Bool {
+  let Some(placement) = loading.placements.get(fragment.symbol) else {
+    return true
+  }
+  if !placement.block.can_hold(fragment) {
+    return false
+  }
+  if !(fragment.section is Code) {
+    return true
+  }
+  stub_bytes is Some(needed)
+    && regions.region_of(placement.block) is Some(index)
+    && regions.regions.get(index) is Some(region)
+    && needed <= region.length - region.used
+}
+
+fn restore_regions(metadata: StoredMetadata) -> Result[Regions, LinkError] {
+  let stored = metadata.space
+  if !(stored.page == 0x1000 || stored.page == 0x4000 || stored.page == 0x1_0000)
+    || stored.origin > 0x1000_0000_0000
+    || stored.limit > 0x1_0000_0000
+    || stored.origin % stored.page != 0
+    || stored.limit % stored.page != 0
+  {
+    return Err(LinkError.DamagedPlacements)
+  }
+  let space = AddressSpace(machine: stored.machine, origin: stored.origin, page: stored.page, limit: stored.limit)
+  var regions: List[Region] = []
+  for region in metadata.regions {
+    if region.used > region.length {
       return Err(LinkError.DamagedPlacements)
     }
-    let space = Space(section: stored.section, start: stored.start, length: stored.length)
-    mut extents.push(Extent(space, next: stored.next))
+    mut regions.push(
+      Region(
+        section: region.section,
+        length: region.length,
+        used: region.used,
+        vacant_stubs: region.vacant_stubs.copy(),
+      ),
+    )
   }
+  Ok(Regions(space, own regions))
+}
+
+fn restore_released(metadata: StoredMetadata) -> Result[Map[BlockClass, List[UInt64]], LinkError] {
   var released: Map[BlockClass, List[UInt64]] = [:]
   for stored in metadata.released {
     if stored.alignment == 0 {
@@ -298,7 +347,7 @@ fn restore_free_space(metadata: StoredMetadata) -> Result[FreeSpace, LinkError] 
     let class = BlockClass(section: stored.section, capacity: stored.capacity, alignment: stored.alignment)
     mut released.insert(class, stored.addresses.copy())
   }
-  Ok(FreeSpace(own extents, own released))
+  Ok(own released)
 }
 
 fn StoredPlacements.list_functions(self) -> Result[List[symbol.Symbol], LinkError] {
@@ -366,6 +415,8 @@ fn StoredPlacements.load(self, change: Change, entry: symbol.Symbol) -> Result[L
   let metadata = self.metadata()?
   let imports = metadata.imports.map(fn(stored) { stored.symbol.copy() })
   var loading = Loading(placements: [:], contents: [:], referrers: [:], calls: [:], own imports, loaded: [])
+  let regions = restore_regions(metadata)?
+  let stub_bytes = measure_stubs(change)
   self.load_symbol(mut loading, entry)?
   self.load_with_targets(mut loading, function_table_symbol())?
   self.load_with_targets(mut loading, function_rows_symbol())?
@@ -387,7 +438,7 @@ fn StoredPlacements.load(self, change: Change, entry: symbol.Symbol) -> Result[L
     for line in fragment.lines {
       self.load_symbol(mut loading, line.sites)?
     }
-    if !keeps_block(loading, fragment) {
+    if !keeps_block(loading, regions, stub_bytes, fragment) {
       self.load_all_referrers(mut loading, fragment.symbol)?
     }
   }
@@ -397,22 +448,25 @@ fn StoredPlacements.load(self, change: Change, entry: symbol.Symbol) -> Result[L
     loading.loaded.map(fn(symbol) { symbol })
   }
   let functions = self.restore_functions(metadata, loaded_functions)?
-  var slots = Slots(calls: own loading.calls, imports: [:], import_stubs: [:])
+  var stubs = StubTable(calls: own loading.calls, import_slots: [:], import_stubs: [:])
   for stored in metadata.imports {
-    mut slots.imports.insert(stored.symbol.copy(), stored.slot)
-    if stored.stub is Some(stub) {
-      mut slots.import_stubs.insert(stored.symbol.copy(), stub)
+    if stored.slot % 8 != 0 || stored.slot > UInt64.maximum - 8 {
+      return Err(LinkError.DamagedPlacements)
     }
+    let slot = Block(class: import_slot_class, address: stored.slot)
+    mut stubs.import_slots.insert(stored.symbol.copy(), slot)
+    mut stubs.import_stubs.insert(stored.symbol.copy(), restore_stubs(stored.stubs)?)
   }
   Ok(
     LoadedPlacements(
       placements: Placements(
-        free: restore_free_space(metadata)?,
+        free: FreeSpace(own regions, released: restore_released(metadata)?),
         placements: own loading.placements,
         contents: own loading.contents,
-        own slots,
+        own stubs,
         dependents: Dependents(referrers: own loading.referrers),
         own functions,
+        entry_target: metadata.entry_target,
       ),
       loaded: own loading.loaded,
     ),
@@ -538,7 +592,7 @@ fn list_kept_symbols(placements: Placements, loaded: Set[symbol.Symbol]) -> Set[
   for symbol in placements.placements.keys() {
     mut symbols.insert(symbol)
   }
-  for symbol in placements.slots.calls.keys() {
+  for symbol in placements.stubs.calls.keys() {
     mut symbols.insert(symbol)
   }
   symbols
@@ -575,8 +629,8 @@ fn StoredPlacements.store_symbol(
     None => []
   }
   self.revise(mut revision, content_table, symbol, own content)?
-  let call_slot: List[UInt8] = match placements.slots.calls.get(symbol) {
-    Some(slot) => binary.encode(StoredCallSlot(block: store_block(slot.block), branch: slot.branch))
+  let call_slot: List[UInt8] = match placements.stubs.calls.get(symbol) {
+    Some(stubs) => binary.encode(store_stubs(stubs))
     None => []
   }
   self.revise(mut revision, call_slot_table, symbol, own call_slot)?
@@ -589,8 +643,9 @@ fn StoredPlacements.store_symbol(
 
 fn encode_metadata(placements: Placements) -> List[UInt8] {
   var imports: List[StoredImport] = []
-  for import, slot in placements.slots.imports {
-    mut imports.push(StoredImport(symbol: import.copy(), slot, stub: placements.slots.import_stubs.get(import).copy()))
+  for import, slot in placements.stubs.import_slots {
+    let stubs = placements.stubs.import_stubs.get(import).copy().unwrap_or([])
+    mut imports.push(StoredImport(symbol: import.copy(), slot: slot.address, stubs: store_stubs(stubs)))
   }
   var released: List[StoredRelease] = []
   for class, addresses in placements.free.released {
@@ -605,20 +660,23 @@ fn encode_metadata(placements: Placements) -> List[UInt8] {
       )
     }
   }
+  let space = placements.free.regions.space
   binary.encode(
     StoredMetadata(
-      extents: placements.free.extents.map(fn(extent) {
-        StoredExtent(
-          section: extent.space.section,
-          start: extent.space.start,
-          length: extent.space.length,
-          next: extent.next,
+      space: StoredSpace(machine: space.machine, origin: space.origin, page: space.page, limit: space.limit),
+      regions: placements.free.regions.regions.map(fn(region) {
+        StoredRegion(
+          section: region.section,
+          length: region.length,
+          used: region.used,
+          vacant_stubs: region.vacant_stubs.copy(),
         )
       }),
       own released,
       own imports,
       row_count: placements.functions.row_count,
       vacancies: placements.functions.vacancies.copy(),
+      entry_target: placements.entry_target,
     ),
   )
 }
@@ -637,7 +695,7 @@ fn StoredPlacements.save(
 ) -> Result[List[UInt8], LinkError] {
   let placements = updated.placements
   var import_indexes: Map[symbol.Import, UInt64] = [:]
-  for import in placements.slots.imports.keys() {
+  for import in placements.stubs.import_slots.keys() {
     mut import_indexes.insert(import.copy(), import_indexes.length())
   }
   var revision = records.Revision.empty()
@@ -653,9 +711,9 @@ fn StoredPlacements.save(
   read_record(self.records.revise(revision, metadata, format.high, format.low))
 }
 
-public fn Placements.encode(self, format_high: UInt64, format_low: UInt64) -> Result[List[UInt8], LinkError] {
+public fn Placements.encode(self, format_high: UInt64, format_low: UInt64) -> Option[List[UInt8]] {
   let nothing = StoredPlacements(records.Records.empty(table_count))
-  nothing.save(LoadedPlacements(placements: self.copy(), loaded: []), format_high, format_low)
+  nothing.save(LoadedPlacements(placements: self.copy(), loaded: []), format_high, format_low).ok()
 }
 
 public fn StoredPlacements.open(
@@ -667,7 +725,29 @@ public fn StoredPlacements.open(
   Some(StoredPlacements(records.Records.open(own bytes, format.high, format.low, table_count).ok()?))
 }
 
-public type StoredUpdate(update: Update, entry_address: Option[UInt64], encoded: List[UInt8])
+public type StoredUpdate(linked: Linked, encoded: List[UInt8])
+
+fn accept_damage[Value](outcome: own Result[Value, LinkError]) -> Result[Option[Value], LinkError] {
+  match own outcome {
+    Ok(value) => Ok(Some(own value))
+    Err(DamagedPlacements) => Ok(None)
+    Err(error) => Err(own error)
+  }
+}
+
+fn StoredPlacements.link_loaded(
+  self,
+  change: own Change,
+  entry: symbol.Symbol,
+  format_high: UInt64,
+  format_low: UInt64,
+) -> Result[StoredUpdate, LinkError]
+  ensures result is Ok(stored) ==> stored.linked.update.has_aligned_slots()
+{
+  var loaded = self.load(change, entry)?
+  let linked = mut loaded.placements.link(own change, entry)?
+  Ok(StoredUpdate(own linked, encoded: self.save(loaded, format_high, format_low)?))
+}
 
 public fn StoredPlacements.link(
   self,
@@ -675,23 +755,10 @@ public fn StoredPlacements.link(
   entry: symbol.Symbol,
   format_high: UInt64,
   format_low: UInt64,
-) -> Result[StoredUpdate, LinkError]
-  ensures result is Ok(linked) ==> linked.update.has_aligned_slots()
-{
-  var loaded = self.load(change, entry)?
-  let update = mut loaded.placements.link(own change)?
-  Ok(
-    StoredUpdate(
-      own update,
-      entry_address: loaded.placements.address_of(entry),
-      encoded: self.save(loaded, format_high, format_low)?,
-    ),
-  )
+) -> Result[Option[StoredUpdate], LinkError] {
+  accept_damage(self.link_loaded(own change, entry, format_high, format_low))
 }
 
-public fn StoredPlacements.address_of(self, symbol: symbol.Symbol) -> Result[Option[UInt64], LinkError] {
-  match self.find[StoredPlacement](placement_table, symbol)? {
-    Some(stored) => Ok(Some(stored.block.address))
-    None => Ok(None)
-  }
+public fn StoredPlacements.address_of(self, symbol: symbol.Symbol) -> Option[UInt64] {
+  Some(self.find[StoredPlacement](placement_table, symbol).ok()??.block.address)
 }
