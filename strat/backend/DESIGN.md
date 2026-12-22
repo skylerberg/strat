@@ -26,9 +26,9 @@ stored. `translation` answers how the machine does it.
 |---|---|---|---|
 | `resolution` | An elaborated MIR graph and an instance | `body.Body` | `ssa`, `emission`, `regions` |
 | `glue` | An instance without a MIR body | `body.Body` | `mir`, `ssa`, `emission` |
-| `translation` | `body.Body` | `ssa.Draft` | `core`, `mir`, `type_properties`, `instances` |
+| `translation` | `body.Body` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
 | `expansion` | One buffer or foreign operation | Statements of `body` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
-| `emission` | Calls of `Writer` | `ssa.Draft` | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
+| `emission` | Calls of `Writer` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
 - **Capabilities and closures are not special after `resolution`.** Evidence is
   a record in a local, a closure is a record of a code address and an
@@ -49,7 +49,7 @@ stored. `translation` answers how the machine does it.
   compare a routine with its signature. The tests of `runtime` do, through
   `interpreter.run_checking_effects`.
 - **An access is described once.** An operation of the writer names the place
-  that it touches. `finish` partitions the places that were used into regions
+  that it touches. `thread` partitions the places that were used into regions
   and gives each region its contents along every path. `relate` states that two
   places can name the same memory, as for the sources of a loan.
 - **A call takes its effects from the callee's signature.** `Writer.call` takes
@@ -71,10 +71,11 @@ stored. `translation` answers how the machine does it.
   body without regions and contents. A call keeps its arguments, the places that
   each may point to, and the places of its results. Its effects are derived from
   them and from the callee's signature, and are not stored.
-- **`finish` checks the body and then threads it.** The checks are of ownership
-  and of the declared effects. Threading divides the memory into regions and gives
-  every region its contents along every path. It is a total function: a doubt about
-  an alias makes a region larger and is never an error.
+- **`finish` returns a body, and `thread` turns it into SSA with memory.** `finish`
+  checks the ownership of memory and the declared effects. `thread` divides the
+  memory into regions and gives every region its contents along every path. It is a
+  total function: a doubt about an alias makes a region larger and is never an
+  error.
 - **An access can name several places.** They are the alternatives that it may
   touch, and the partition puts them into one region.
 - **`Adopt` moves contents only out of a region of its own.** Two conditions must
@@ -415,6 +416,11 @@ rejects their incorrect variants, and the interpreter executes them.
 `build` stores the result of each stage by symbol, stage, and configuration.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
+
+Lowering stores the body that `emission` returns. A stage of its own threads the
+new bodies in parallel, and stores the drafts for the relations and the passes. A
+draft that `ssa.check` rejects is a defect of the compiler and ends the build with
+its symbol and the violation.
 
 The driver stores the linked program, with its references and placements, in one
 compact file that each command loads. `records` keeps sorted
