@@ -1,6 +1,7 @@
 use backend.build
 use backend.description
 use backend.object
+use backend.stored_program
 use backend.symbol
 use compilation
 use core.identity
@@ -111,17 +112,136 @@ fn describe_entry(
   Some(description.describe_generated(core_definitions, type_facts, generated, system))
 }
 
-fn list_removed(
+type ProgramBaseline(code: database.CodeBaseline, main: identity.DefinitionId)
+
+fn encode_name(named: specialization.Named) -> stored_program.EntryKey {
+  stored_program.EntryKey(binary.encode(named))
+}
+
+fn encode_definition(definition: identity.DefinitionId) -> stored_program.DefinitionKey {
+  stored_program.DefinitionKey(binary.encode(definition))
+}
+
+fn decode_names(keys: List[stored_program.EntryKey]) -> Result[List[specialization.Named], sqlite.Error] {
+  var names: List[specialization.Named] = []
+  for key in keys {
+    match binary.decode[specialization.Named](key.bytes) {
+      Ok(named) => mut names.push(own named)
+      Err(_) => return Err(database.corrupt_row_error("Invalid name in the stored program"))
+    }
+  }
+  Ok(own names)
+}
+
+fn decode_baseline(
   previous: Option[List[UInt8]],
-  current: Set[symbol.Symbol],
-) -> Result[List[symbol.Symbol], sqlite.Error] {
+  main: identity.DefinitionId,
+) -> Result[Option[database.CodeBaseline], sqlite.Error] {
   let Some(encoded) = previous else {
-    return Ok([])
+    return Ok(None)
   }
-  match binary.decode[List[symbol.Symbol]](encoded) {
-    Ok(symbols) => Ok(symbols.filter(fn(symbol) { !current.contains(symbol) }))
-    Err(_) => Err(database.corrupt_row_error("Invalid symbols in the stored program"))
+  match binary.decode[ProgramBaseline](encoded) {
+    Ok((code, main: previous_main)) => Ok(if previous_main == main { Some(own code) } else { None })
+    Err(_) => Err(database.corrupt_row_error("Invalid baseline in the stored program"))
   }
+}
+
+type Edit(selected: List[specialization.Named], moved: List[specialization.Named])
+
+fn find_edit(
+  changes: database.CodeChanges,
+  stored: mut stored_program.StoredProgram,
+) -> Result[Option[Edit], sqlite.Error]
+  uses RunForever
+{
+  let Known(changed, changed_interfaces, relocated) = changes else {
+    return Ok(None)
+  }
+  let edited = stored_program.Edited(
+    bodies: changed.map(encode_definition),
+    interfaces: changed_interfaces.map(encode_definition),
+  )
+  let relocation = stored_program.Edited(bodies: relocated.map(encode_definition), interfaces: [])
+  match mut stored.find_edited(edited), mut stored.find_edited(relocation) {
+    Some(selected), Some(moved) => Ok(Some(Edit(selected: decode_names(selected)?, moved: decode_names(moved)?)))
+    _, _ => Ok(None)
+  }
+}
+
+fn find_written_definition(named: specialization.Named) -> Option[identity.DefinitionId] {
+  match named {
+    Function(function) => Some(function.instance.definition)
+    _ => None
+  }
+}
+
+fn render_moved(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  moved: List[specialization.Named],
+  entries: Map[stored_program.EntryKey, stored_program.StoredEntry],
+) -> Result[List[object.Fragment], sqlite.Error]
+  uses Panic, RunForever
+{
+  let definitions = moved.filter_map(find_written_definition).sorted_unique()
+  workspace.load_root_signatures(mut store, session, definitions, mut core_definitions, mut type_facts)?
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, definitions)?
+  var fragments: List[object.Fragment] = []
+  for named in moved {
+    if find_written_definition(named) is Some(definition) && entries.get(encode_name(named)) is Some(entry) {
+      match binary.decode[List[PartSites]](entry.positions) {
+        Ok(parts) => mut fragments.append(render_positions(core_definitions, file_table, definition, parts))
+        Err(_) => return Err(database.corrupt_row_error("Invalid positions in the stored program"))
+      }
+    }
+  }
+  Ok(own fragments)
+}
+
+fn list_known(
+  stored: mut stored_program.StoredProgram,
+  candidates: List[specialization.Named],
+) -> Option[Set[specialization.Named]]
+  uses RunForever
+{
+  let entries = mut stored.find_entries(candidates.map(encode_name))?
+  Some(Set.from_elements(candidates.filter(fn(named) { entries.contains_key(encode_name(named)) })))
+}
+
+fn describe_stored(
+  listed: compilation.ListedName,
+  function: symbol.Symbol,
+  compiled: CompiledEntry,
+) -> stored_program.StoredEntry {
+  let bodies = match listed.named {
+    Function(function_name) => [encode_definition(function_name.instance.definition)]
+    Constant(constant) => [encode_definition(constant)]
+    _ => []
+  }
+  var handed = copy listed.declarations
+  mut handed.append(compilation.list_named_definitions(listed.named))
+  let owned = compiled.fragments.filter(fn(fragment) { fragment.symbol == function || !fragment.references.is_empty() })
+  stored_program.StoredEntry(
+    symbols: owned.map(fn(fragment) { fragment.symbol }),
+    own bodies,
+    interfaces: handed.sorted_unique().map(encode_definition),
+    positions: binary.encode(compiled.sites),
+  )
+}
+
+fn list_removed(
+  previous: Map[stored_program.EntryKey, stored_program.StoredEntry],
+  placed: List[object.Fragment],
+) -> List[symbol.Symbol] {
+  let current = Set.from_elements(placed.map(fn(fragment) { fragment.symbol }))
+  var removed: List[symbol.Symbol] = []
+  for entry in previous.values() {
+    mut removed.append(entry.symbols.filter(fn(symbol) { !current.contains(symbol) }))
+  }
+  removed
 }
 
 public fn compile_program(
@@ -134,21 +254,41 @@ public fn compile_program(
   system: libc.System,
   main: identity.DefinitionId,
   previous: Option[List[UInt8]],
-  compile: (fn(program.Program.Typed, locations.SourceMap, specialization.Named, description.Description) -> List[object.Fragment]
+  stored: mut stored_program.StoredProgram,
+  compile: (fn(program.Program.Typed, specialization.Named, description.Description) -> CompiledEntry
     uses generic Compiling
     modifies captures),
-) -> Result[build.CompiledChange, sqlite.Error]
+) -> Result[Option[build.CompiledChange], sqlite.Error]
   uses Panic, RunForever, generic Compiling
 {
-  let (compile: listed, ..) = compilation.list_program(
-    mut store,
-    session,
-    mut core_definitions,
-    mut type_facts,
-    mut evaluations,
-    selected: [specialization.Named.ProgramEntry(main)],
-    known: [],
-  )?
+  let known_baseline = decode_baseline(previous, main)?
+  let is_whole = previous is None
+  if !is_whole && known_baseline is None {
+    return Ok(None)
+  }
+  let (baseline: code, changes) = mut store.advance_code_baseline(known_baseline, session.active_package_ids)?
+  let edit = if is_whole {
+    Edit(selected: [specialization.Named.ProgramEntry(main)], moved: [])
+  } else {
+    let Some(edited) = find_edit(changes, mut stored)? else {
+      return Ok(None)
+    }
+    own edited
+  }
+  var search = compilation.ProgramSearch.start(edit.selected)
+  while !search.is_finished() {
+    mut search.expand(mut store, session, mut core_definitions, mut type_facts, mut evaluations)?
+    let known: Set[specialization.Named] = if is_whole {
+      []
+    } else {
+      let Some(present) = list_known(mut stored, search.candidates()) else {
+        return Ok(None)
+      }
+      own present
+    }
+    mut search.select_unknown(known)
+  }
+  let (compile: listed, remove) = (own search).finish()
   let bodies = load_bodies(
     mut store,
     session,
@@ -160,13 +300,45 @@ public fn compile_program(
     listed,
   )?
   var placed: List[object.Fragment] = []
-  for (named, ..) in listed {
+  var written: Map[stored_program.EntryKey, stored_program.StoredEntry] = [:]
+  for entry in listed {
+    let named = entry.named
     if describe_entry(core_definitions, type_facts, bodies, evaluations, system, named) is Some(described) {
-      mut placed.append(compile(core_definitions, file_table, named, described))
+      let compiled = compile(core_definitions, named, described)
+      mut written.insert(encode_name(named), describe_stored(entry, description.symbol_of(named), compiled))
+      if find_written_definition(named) is Some(definition) {
+        mut placed.append(render_positions(core_definitions, file_table, definition, compiled.sites))
+      }
+      mut placed.append(own compiled.fragments)
     }
   }
-  let symbols = Set.from_elements(placed.map(fn(fragment) { fragment.symbol }))
-  let removed = list_removed(previous, symbols)?
-  let baseline = binary.encode(symbols.map(fn(symbol) { symbol }).sorted())
-  Ok(build.CompiledChange(own placed, own removed, own baseline))
+  let erased = remove.map(encode_name)
+  var removed: List[symbol.Symbol] = []
+  if !is_whole {
+    let moved = edit.moved.filter(fn(named) { !written.contains_key(encode_name(named)) })
+    var touched = copy erased
+    for key in written.keys() {
+      mut touched.push(copy key)
+    }
+    let Some(replaced) = mut stored.find_entries(touched) else {
+      return Ok(None)
+    }
+    let Some(moved_entries) = mut stored.find_entries(moved.map(encode_name)) else {
+      return Ok(None)
+    }
+    mut placed.append(
+      render_moved(mut store, session, mut core_definitions, mut type_facts, mut file_table, moved, moved_entries)?,
+    )
+    removed = list_removed(replaced, placed)
+  }
+  Ok(
+    Some(
+      build.CompiledChange(
+        own placed,
+        own removed,
+        entries: stored_program.EntryChanges(own written, own erased),
+        baseline: binary.encode(ProgramBaseline(own code, main)),
+      ),
+    ),
+  )
 }
