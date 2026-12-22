@@ -1,0 +1,216 @@
+use backend.compilation_input
+use backend.layout
+use backend.routines
+use backend.scalar
+use backend.structural
+use backend.symbol
+use backend.type_layouts
+use support.language
+
+public type PlanError =
+  | InvalidType(error: type_layouts.TypeError)
+  | NoSuchOperation(operation: compilation_input.RoutineOperation)
+
+public opaque type Plan(root: structural.Component[symbol.Symbol], declared: Map[symbol.Symbol, structural.Declaration])
+
+type PlanDraft(operation: compilation_input.RoutineOperation, declared: Map[symbol.Symbol, structural.Declaration])
+
+public fn Plan.root(self) -> view structural.Component[symbol.Symbol]
+  views self
+{
+  self.root
+}
+
+public fn Plan.find(self, callee: symbol.Symbol) -> Option[view structural.Declaration]
+  views self
+{
+  self.declared.get(callee)
+}
+
+fn typed[Outcome](outcome: own Result[Outcome, type_layouts.TypeError]) -> Result[Outcome, PlanError] {
+  match own outcome {
+    Ok(accepted) => Ok(own accepted)
+    Err(error) => Err(PlanError.InvalidType(error))
+  }
+}
+
+fn relates_parts(operation: compilation_input.RoutineOperation) -> Bool {
+  operation is Equal | Compare | Hash
+}
+
+fn describe_scalar(primitive: language.Primitive) -> structural.Component[symbol.Symbol] {
+  match primitive {
+    Unit => structural.Component.Plain
+    Int8 | Int16 | Int32 | Int64 => structural.Component.Scalar(scalar.Signedness.Signed)
+    UInt8 | UInt16 | UInt32 | UInt64 | Bool | Character | Handle | Float32 | Float64 =>
+      structural.Component.Scalar(scalar.Signedness.Unsigned)
+  }
+}
+
+fn joins_plain(components: List[structural.Component[symbol.Symbol]]) -> Bool {
+  components.all(fn(component) { component is Plain | Scalar(_) })
+}
+
+fn PlanDraft.call_routine(
+  mut self,
+  types: type_layouts.Types,
+  routine: routines.Routine,
+) -> Result[symbol.Symbol, PlanError] {
+  let name = routines.routine_symbol(routine)
+  mut self.declared.insert(copy name, declare_runtime_routine(types.layouts(), routine)?)
+  Ok(own name)
+}
+
+fn PlanDraft.call_part(
+  mut self,
+  types: type_layouts.Types,
+  part: compilation_input.HeapPart,
+  held: layout.Layout,
+) -> Result[symbol.Symbol, PlanError] {
+  let name = compilation_input.routine_symbol(self.operation, part)
+  if !self.declared.contains_key(name) {
+    let declaration = declare_part(types.layouts(), name, self.operation, held)?
+    mut self.declared.insert(copy name, own declaration)
+  }
+  Ok(own name)
+}
+
+fn find_symbol(types: type_layouts.Types, type: compilation_input.TypeId) -> Result[symbol.Symbol, PlanError] {
+  Ok(copy typed(types.find_symbol(type))?)
+}
+
+fn PlanDraft.plan_fields(
+  mut self,
+  types: type_layouts.Types,
+  fields: List[compilation_input.TypeId],
+  limit: UInt64,
+) -> Result[List[structural.Component[symbol.Symbol]], PlanError]
+  decreases limit, 1
+{
+  var components: List[structural.Component[symbol.Symbol]] = List.with_capacity(fields.length())
+  for field in fields {
+    mut components.push(mut self.plan_type(types, field, limit)?)
+  }
+  Ok(own components)
+}
+
+fn PlanDraft.plan_sum(
+  mut self,
+  types: type_layouts.Types,
+  sum: compilation_input.TypeId,
+  variants: List[compilation_input.Variant],
+  limit: UInt64,
+) -> Result[structural.Component[symbol.Symbol], PlanError]
+  decreases limit, 2
+{
+  let contents = typed(types.find(sum))?
+  let payloads = list_payloads(types.layouts(), contents)?
+  var planned: List[structural.Variant[symbol.Symbol]] = List.with_capacity(variants.length())
+  var is_plain = !relates_parts(self.operation)
+  for index, variant in variants.enumerate() {
+    if variant.is_boxed {
+      let box = compilation_input.HeapPart.Box(sum: find_symbol(types, sum)?, variant: index)
+      let Some(Boxed(pointer)) = payloads.get(index) else {
+        return Err(PlanError.InvalidType(type_layouts.TypeError.MismatchedForm))
+      }
+      mut planned.push(structural.Variant.Boxed(mut self.call_part(types, box, pointer.layout)?))
+      is_plain = false
+    } else {
+      let components = mut self.plan_fields(types, variant.fields, limit)?
+      is_plain = is_plain && joins_plain(components)
+      mut planned.push(structural.Variant.Inline(own components))
+    }
+  }
+  Ok(if is_plain { structural.Component.Plain } else { structural.Component.Variants(own planned) })
+}
+
+fn PlanDraft.plan_shared(
+  mut self,
+  types: type_layouts.Types,
+  contents: compilation_input.TypeId,
+  shared: compilation_input.TypeId,
+) -> Result[structural.Component[symbol.Symbol], PlanError] {
+  match self.operation {
+    Copy => Ok(structural.Component.Retains(mut self.call_routine(types, routines.Routine.RetainShared)?))
+    Drop => {
+      let release = mut self.call_routine(types, routines.Routine.ReleaseShared)?
+      let part = compilation_input.HeapPart.Shared(find_symbol(types, contents)?)
+      Ok(
+        structural.Component.Releases(
+          own release,
+          last: mut self.call_part(types, part, held: typed(types.find(shared))?)?,
+        ),
+      )
+    }
+    Equal | Compare | Hash => Err(PlanError.NoSuchOperation(self.operation))
+  }
+}
+
+fn PlanDraft.plan_view(
+  mut self,
+  types: type_layouts.Types,
+  view_type: compilation_input.TypeId,
+  viewed: compilation_input.TypeId,
+  copies_header: Bool,
+  limit: UInt64,
+) -> Result[structural.Component[symbol.Symbol], PlanError]
+  decreases limit, 1
+{
+  if !relates_parts(self.operation) {
+    return Ok(structural.Component.Plain)
+  }
+  if copies_header {
+    return mut self.plan_type(types, viewed, limit)
+  }
+  let part = compilation_input.HeapPart.View(find_symbol(types, viewed)?)
+  Ok(structural.Component.Calls(mut self.call_part(types, part, held: typed(types.find(view_type))?)?))
+}
+
+fn PlanDraft.plan_type(
+  mut self,
+  types: type_layouts.Types,
+  type: compilation_input.TypeId,
+  limit: UInt64,
+) -> Result[structural.Component[symbol.Symbol], PlanError]
+  decreases limit, 0
+{
+  let depth = typed(types.find_depth(type))?
+  if depth >= limit {
+    return Err(PlanError.InvalidType(type_layouts.TypeError.MismatchedForm))
+  }
+  match copy typed(types.find_form(type))? {
+    Primitive(Handle) if self.operation is Drop =>
+      Ok(structural.Component.Calls(mut self.call_routine(types, routines.Routine.CloseHandle)?))
+    Primitive(Handle) | Mutable(_) | Function(_) if self.operation is Copy | Equal | Compare | Hash =>
+      Err(PlanError.NoSuchOperation(self.operation))
+    Primitive(primitive) => Ok(describe_scalar(primitive))
+    Mutable(_) | Function(_) | Never => Ok(structural.Component.Plain)
+    Record(fields) => {
+      let components = mut self.plan_fields(types, fields, limit: depth)?
+      let is_plain = !relates_parts(self.operation) && joins_plain(components)
+      Ok(if is_plain { structural.Component.Plain } else { structural.Component.Fields(own components) })
+    }
+    Sum(variants) => mut self.plan_sum(types, type, variants, limit: depth)
+    Array(element, ..) => {
+      let component = mut self.plan_type(types, element, limit: depth)?
+      let is_plain = !relates_parts(self.operation) && component is Plain | Scalar(_)
+      Ok(if is_plain { structural.Component.Plain } else { structural.Component.Elements(own component) })
+    }
+    Buffer(element) => {
+      let part = compilation_input.HeapPart.Buffer(find_symbol(types, element)?)
+      Ok(structural.Component.Calls(mut self.call_part(types, part, held: typed(types.find(type))?)?))
+    }
+    Shared(contents) => mut self.plan_shared(types, contents, shared: type)
+    View(viewed, copies_header) => mut self.plan_view(types, type, viewed, copies_header, limit: depth)
+  }
+}
+
+public fn plan(
+  types: view type_layouts.Types,
+  operation: compilation_input.RoutineOperation,
+  type: compilation_input.TypeId,
+) -> Result[Plan, PlanError] {
+  var draft = PlanDraft(operation, declared: [:])
+  let root = mut draft.plan_type(types, type, limit: UInt64.maximum)?
+  Ok(Plan(own root, declared: own draft.declared))
+}
