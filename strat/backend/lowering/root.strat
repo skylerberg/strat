@@ -724,6 +724,31 @@ fn relate_borrows(
   Ok(Unit)
 }
 
+fn write_clone(
+  types: type_layouts.Types,
+  writer: mut emission.Writer,
+  source: values.Location,
+  destination: values.Location,
+  type: compilation_input.TypeId,
+) -> Result[Unit, LoweringError] {
+  let layouts = types.layouts()
+  let contents = typed(types.find(type))?
+  let plan = planned(structural_plans.plan(types, compilation_input.RoutineOperation.Copy, type))?
+  if plan.root() is Plain | Scalar(_) {
+    let value = read_location(mut writer, source, contents)?
+    return accept(values.write_value(layouts, mut writer, destination, value, is_move: true))
+  }
+  if values.are_locations_disjoint(writer, destination, source) {
+    let read = accept(source.access(mut writer, contents.size))?
+    let target = accept(destination.access(mut writer, contents.size))?
+    let find = fn(callee: symbol.Symbol) { plan.find(callee) }
+    written(structural.write_copy(layouts, mut writer, find, plan.root(), contents, read, target))?
+    return relate_borrows(layouts, mut writer, contents, destination, source)
+  }
+  let cloned = clone_at(types, mut writer, source, type)?
+  accept(values.write_value(layouts, mut writer, destination, cloned, is_move: true))
+}
+
 fn clone_at(
   types: type_layouts.Types,
   writer: mut emission.Writer,
@@ -746,14 +771,15 @@ fn clone_at(
   accept(values.read_value(mut writer, own built))
 }
 
-fn construct_lambda(
+fn write_lambda(
   names: Names,
   writer: mut emission.Writer,
   storage: Storage,
+  destination: values.Location,
   type: compilation_input.TypeId,
   lambda: executable.LambdaId,
   captures: List[executable.PlaceId],
-) -> Result[values.Value, LoweringError] {
+) -> Result[Unit, LoweringError] {
   var words: List[expansion.Operand] = List.with_capacity(captures.length())
   for captured in captures {
     let located = locate_stored(names, mut writer, storage, captured)?
@@ -761,7 +787,7 @@ fn construct_lambda(
   }
   let environment = accept(expansion.write_environment(mut writer, words))?
   let code = values.address_static(mut writer, part_symbol(names.function, executable.Part.Lambda(lambda.index)))
-  construct_function(names.types, mut writer, type, own code, own environment)
+  write_function(names.types, mut writer, destination, type, own code, own environment)
 }
 
 fn relate_values(
@@ -934,8 +960,7 @@ fn convert_at(
             mut offsets.push(accept(values.find_payload_offset(layouts, container, variant, index))?)
           }
           let components = convert_fields(types, mut writer, opened, from.fields, to.fields, offsets, depth, leaf)?
-          let value = accept(values.construct_variant(layouts, mut writer, produced, variant, components))?
-          accept(values.write_value(layouts, mut writer, converted, value, is_move: true))?
+          accept(values.write_variant(layouts, mut writer, converted, produced, variant, components))?
           mut arrivals.push(writer.leave([]))
         }
         let _ = mut writer.join(arrivals, types: [])
@@ -1504,24 +1529,51 @@ fn consume_fields(
   Ok(own components)
 }
 
-fn construct_variant(
+fn are_components_disjoint(
+  writer: emission.Writer,
+  destination: values.Location,
+  components: List[values.Component],
+) -> Bool {
+  components.all(fn(component) { values.is_disjoint_from(writer, destination, component.value) })
+}
+
+fn write_record_into(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  destination: values.Location,
+  produced: layout.Layout,
+  components: List[values.Component],
+) -> Result[Unit, LoweringError] {
+  if are_components_disjoint(writer, destination, components) {
+    return accept(values.write_record(layouts, mut writer, destination, produced, components))
+  }
+  let built = accept(values.construct_record(layouts, mut writer, produced, components))?
+  accept(values.write_value(layouts, mut writer, destination, built, is_move: true))
+}
+
+fn write_variant_into(
   types: type_layouts.Types,
   writer: mut emission.Writer,
+  destination: values.Location,
   sum: compilation_input.TypeId,
   variant: UInt64,
   components: own List[values.Component],
   origin: ssa.Origin,
-) -> Result[values.Value, LoweringError] {
+) -> Result[Unit, LoweringError] {
   let layouts = types.layouts()
   let produced = typed(types.find(sum))?
   if !typed(types.find_variant(sum, variant))?.is_boxed {
-    return accept(values.construct_variant(layouts, mut writer, produced, variant, components))
+    if are_components_disjoint(writer, destination, components) {
+      return accept(values.write_variant(layouts, mut writer, destination, produced, variant, components))
+    }
+    let built = accept(values.construct_variant(layouts, mut writer, produced, variant, components))?
+    return accept(values.write_value(layouts, mut writer, destination, built, is_move: true))
   }
   let contents = typed(types.find_box(sum, variant))?
   let held = move_value(accept(values.construct_record(layouts, mut writer, contents, components))?)
   let box = accept(expansion.allocate_box(layouts, mut writer, held, contents, origin))?
   let pointer = move_value(values.Value.Scalar(held: own box, type: scalar.Scalar.Pointer))
-  accept(values.construct_variant(layouts, mut writer, produced, variant, [own pointer]))
+  accept(values.write_variant(layouts, mut writer, destination, produced, variant, [own pointer]))
 }
 
 fn construct_ordering(
@@ -1540,22 +1592,27 @@ fn construct_ordering(
   accept(values.select(layouts, mut writer, is_less, yes: less, no: at_least))
 }
 
-fn evaluate(
+fn assign_value(
   names: Names,
   writer: mut emission.Writer,
   storage: Storage,
   failures: mut expansion.Failures,
+  target: executable.PlaceId,
   value: executable.Value,
-  type: compilation_input.TypeId,
   origin: ssa.Origin,
-) -> Result[values.Component, LoweringError] {
+) -> Result[Unit, LoweringError] {
   let layouts = names.types.layouts()
+  let type = names.find_place(target)?.type
   match value {
-    Use(operand) => consume(names, mut writer, storage, operand, expected: type)
+    Use(operand) => {
+      let component = consume(names, mut writer, storage, operand, expected: type)?
+      assign(names, mut writer, storage, target, component)
+    }
     Scalar(expression) => {
       let computed = evaluate_scalar(names, mut writer, storage, mut failures, expression, origin)?
       let held = values.hold_number(computed)
-      Ok(copy_value(values.Value.Scalar(own held, type: find_scalar(expression.type()))))
+      let scalar_value = values.Value.Scalar(own held, type: find_scalar(expression.type()))
+      assign(names, mut writer, storage, target, copy_value(own scalar_value))
     }
     Record(type: constructed, fields) => {
       let Record(types) = typed(names.types.find_form(constructed))? else {
@@ -1563,12 +1620,14 @@ fn evaluate(
       }
       let components = consume_fields(names, mut writer, storage, types, fields)?
       let record = typed(names.types.find(constructed))?
-      Ok(move_value(accept(values.construct_record(layouts, mut writer, record, components))?))
+      let destination = locate(names, mut writer, storage, target)?
+      write_record_into(layouts, mut writer, destination, record, components)
     }
     Variant(type: constructed, variant, fields) => {
       let types = typed(names.types.find_variant(constructed, variant))?.fields
       let components = consume_fields(names, mut writer, storage, types, fields)?
-      Ok(move_value(construct_variant(names.types, mut writer, constructed, variant, own components, origin)?))
+      let destination = locate(names, mut writer, storage, target)?
+      write_variant_into(names.types, mut writer, destination, constructed, variant, own components, origin)
     }
     Array(element, elements) => {
       var components: List[values.Component] = List.with_capacity(elements.length())
@@ -1576,7 +1635,8 @@ fn evaluate(
         mut components.push(consume(names, mut writer, storage, item, expected: element)?)
       }
       let array = typed(names.types.find(type))?
-      Ok(move_value(accept(values.construct_record(layouts, mut writer, array, components))?))
+      let destination = locate(names, mut writer, storage, target)?
+      write_record_into(layouts, mut writer, destination, array, components)
     }
     Order(type: ordering, left, right) => {
       let numeric = find_numeric(left.type)
@@ -1586,32 +1646,63 @@ fn evaluate(
       let is_equal = numbers.compare_in_order(mut writer, equal, numeric, left: first, right: second)
       let less = numbers.OrderComparison.Less
       let is_less = numbers.compare_in_order(mut writer, less, numeric, left: first, right: second)
-      Ok(move_value(construct_ordering(names.types, mut writer, ordering, is_less, is_equal)?))
+      let ordered = construct_ordering(names.types, mut writer, ordering, is_less, is_equal)?
+      assign(names, mut writer, storage, target, move_value(own ordered))
     }
     Function(adapter) => {
       let code = values.address_static(mut writer, names.find_symbol(adapter)?)
       let environment = accept(expansion.write_environment(mut writer, []))?
-      Ok(move_value(construct_function(names.types, mut writer, type, own code, own environment)?))
+      let destination = locate(names, mut writer, storage, target)?
+      write_function(names.types, mut writer, destination, type, own code, own environment)
     }
     Clone(place) => {
       let source = locate_whole(names, mut writer, storage, place)?
-      Ok(move_value(clone_at(names.types, mut writer, source.location, source.type)?))
+      let destination = locate(names, mut writer, storage, target)?
+      write_clone(names.types, mut writer, source.location, destination, source.type)
     }
     ConvertView(place, type: converted) => {
       let source = locate_whole(names, mut writer, storage, place)?
-      Ok(copy_value(convert(names.types, mut writer, source.location, source.type, converted, copy_leaf)?))
+      let value = convert(names.types, mut writer, source.location, source.type, converted, copy_leaf)?
+      assign(names, mut writer, storage, target, copy_value(own value))
     }
     ConvertClone(place, type: converted) => {
       let source = locate_whole(names, mut writer, storage, place)?
-      Ok(move_value(convert(names.types, mut writer, source.location, source.type, converted, clone_at)?))
+      let value = convert(names.types, mut writer, source.location, source.type, converted, clone_at)?
+      assign(names, mut writer, storage, target, move_value(own value))
     }
-    Lambda(lambda, captures) => Ok(move_value(construct_lambda(names, mut writer, storage, type, lambda, captures)?))
-    EqualValues(left, right) => Ok(copy_value(equal_values(names, mut writer, storage, left, right)?))
-    OrderValues(type: ordering, left, right) =>
-      Ok(move_value(order_values(names, mut writer, storage, ordering, left, right)?))
-    HashValue(place, hasher, writer: word_writer) =>
-      Ok(move_value(hash_value(names, mut writer, storage, place, hasher, word_writer)?))
+    Lambda(lambda, captures) => {
+      let destination = locate(names, mut writer, storage, target)?
+      write_lambda(names, mut writer, storage, destination, type, lambda, captures)
+    }
+    EqualValues(left, right) => {
+      let equal = equal_values(names, mut writer, storage, left, right)?
+      assign(names, mut writer, storage, target, copy_value(own equal))
+    }
+    OrderValues(type: ordering, left, right) => {
+      let ordered = order_values(names, mut writer, storage, ordering, left, right)?
+      assign(names, mut writer, storage, target, move_value(own ordered))
+    }
+    HashValue(place, hasher, writer: word_writer) => {
+      let destination = locate(names, mut writer, storage, target)?
+      write_hash_value(names, mut writer, storage, destination, place, hasher, word_writer)
+    }
   }
+}
+
+fn write_function(
+  types: type_layouts.Types,
+  writer: mut emission.Writer,
+  destination: values.Location,
+  type: compilation_input.TypeId,
+  code: own values.Held,
+  environment: own values.Held,
+) -> Result[Unit, LoweringError] {
+  let pointer = scalar.Scalar.Pointer
+  let words = [
+    copy_value(values.Value.Scalar(held: own code, type: pointer)),
+    copy_value(values.Value.Scalar(held: own environment, type: pointer)),
+  ]
+  accept(values.write_record(types.layouts(), mut writer, destination, typed(types.find(type))?, words))
 }
 
 fn construct_function(
@@ -2012,14 +2103,15 @@ fn find_state(layouts: layout.Layouts, hasher: WholeValue) -> Result[UInt64, Low
   Err(LoweringError.MismatchedForm)
 }
 
-fn hash_value(
+fn write_hash_value(
   names: Names,
   writer: mut emission.Writer,
   storage: Storage,
+  destination: values.Location,
   place: executable.PlaceId,
   hasher: executable.PlaceId,
   word_writer: executable.CalleeId,
-) -> Result[values.Value, LoweringError] {
+) -> Result[Unit, LoweringError] {
   let layouts = names.types.layouts()
   let callee = names.head.find_callee(word_writer).ok_or(LoweringError.UnknownName)?
   let Instance(writer_symbol) = callee.target else {
@@ -2046,7 +2138,7 @@ fn hash_value(
     ),
   )?
   let held = values.Value.Scalar(held: values.hold_number(result), type: meaning.word)
-  accept(values.construct_record(layouts, mut writer, initial.layout, [copy_value(own held)]))
+  accept(values.write_record(layouts, mut writer, destination, initial.layout, [copy_value(own held)]))
 }
 
 type RoutineWork(
@@ -3139,6 +3231,64 @@ fn free_box(
   accept(expansion.free_box(mut writer, box))
 }
 
+fn is_direct_local_place(
+  names: Names,
+  storage: Storage,
+  place: executable.PlaceId,
+) -> Result[Option[executable.LocalId], LoweringError]
+  decreases place.order()
+{
+  let entry = names.find_place(place)?
+  match entry.source {
+    Root(Local(local)) => {
+      if names.find_local(local)?.kind is Stored && storage.slots.contains_key(local.index) {
+        Ok(Some(local))
+      } else {
+        Ok(None)
+      }
+    }
+    Root(Constant(_) | Literal(_)) => Ok(None)
+    Selected(base, step: Field(_) | VariantField(..)) => is_direct_local_place(names, storage, base)
+    Selected(base: _, step: DereferenceMutable | DereferenceView | Element(..) | Range(..)) => Ok(None)
+  }
+}
+
+fn call_assign(
+  names: Names,
+  writer: mut emission.Writer,
+  storage: Storage,
+  evidence: EvidenceRecords,
+  target: Option[executable.PlaceId],
+  callee: executable.CalleeId,
+  arguments: List[executable.Passing],
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let supplied = pass_arguments(names, mut writer, storage, callee, arguments)?
+  let prepared = prepare_call_with(names, mut writer, storage, evidence, callee, own supplied)?
+  let (target: call_target, interface, arguments: passed) = own prepared
+  let layouts = names.types.layouts()
+  if target is Some(place)
+    && interface.produced is Returns(layout: produced, ..)
+    && produced.size > 0
+    && layouts.holds(produced)
+    && !(produced.scalar() is Some(type) && !(type is Pointer))
+    && is_direct_local_place(names, storage, place)? is Some(local)
+  {
+    let destination = locate(names, mut writer, storage, place)?
+    let can_write_directly = match convention.pass_result(layouts, produced) {
+      InRegisters(_) => true
+      ByAddress => names.find_local(local)?.addressing is Unaddressed
+        && passed.all(fn(argument) { values.is_disjoint_from(writer, destination, argument) })
+      Erased => false
+    }
+    if can_write_directly {
+      return accept(values.call_into(layouts, mut writer, own call_target, interface, own passed, origin, destination))
+    }
+  }
+  let returned = accept(values.call_described(layouts, mut writer, own call_target, interface, own passed, origin))?
+  assign_result(names, mut writer, storage, target, move_value(returned))
+}
+
 fn lower_statement(
   names: Names,
   writer: mut emission.Writer,
@@ -3151,17 +3301,11 @@ fn lower_statement(
   origin: ssa.Origin,
 ) -> Result[Completion, LoweringError] {
   match statement {
-    Assign(target, value) => {
-      let type = names.find_place(target)?.type
-      let assigned = evaluate(names, mut writer, storage, mut failures, value, type, origin)?
-      assign(names, mut writer, storage, target, assigned)?
-    }
+    Assign(target, value) => assign_value(names, mut writer, storage, mut failures, target, value, origin)?
     Operate(target, operation) =>
       return operate(names, mut writer, mut texts, storage, evidence, mut failures, system, target, operation, origin)
-    Call(target, callee, arguments) => {
-      let returned = call(names, mut writer, storage, evidence, callee, arguments, origin)?
-      assign_result(names, mut writer, storage, target, move_value(returned))?
-    }
+    Call(target, callee, arguments) =>
+      call_assign(names, mut writer, storage, evidence, target, callee, arguments, origin)?
     Bind(local, source) => {
       let reached = locate(names, mut writer, storage, source)?
       mut storage.locations.insert(local.index, own reached)
