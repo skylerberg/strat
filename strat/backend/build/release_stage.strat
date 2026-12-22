@@ -65,14 +65,15 @@ fn load_relations(
 
 fn load_body(
   symbol: symbol.Symbol,
-  content: Option[store.Digest],
+  units: Map[symbol.Symbol, RegionUnit],
   configurations: ConfigurationDigests,
 ) -> Result[NamedBody, Interruption]
   uses store.ArtifactStore
 {
   match read_artifact(make_key(symbol, StageKind.ContentStage, configurations))? {
-    Some(artifact) if Some(artifact.output) == content && binary.decode[NamedBody](artifact.payload) is Ok(body) =>
-      Ok(own body)
+    Some(artifact) if units.get(symbol) is Some(unit)
+      && artifact.output == unit.content
+      && binary.decode[NamedBody](artifact.payload) is Ok(body) => Ok(own body)
     _ => Err(Interruption.Failed(BuildError.EvictedCode(symbols: [symbol])))
   }
 }
@@ -106,23 +107,28 @@ fn restore_group(
 fn digest_content(
   threaded: store.Digest,
   callees: List[symbol.Symbol],
-  find: fn(symbol.Symbol) -> Option[CalleeRelations],
+  group: Map[symbol.Symbol, CalleeRelations],
+  table: Map[symbol.Symbol, FunctionRelations],
+  called: List[symbol.Symbol],
 ) -> store.Digest {
-  digest_of(
-    ThreadedContent(
-      threaded,
-      callees: callees.filter_map(fn(callee) {
-        match find(callee) {
-          Some((escapes, result_ranges, ..)) => Some(VisibleCallee(symbol: callee, own escapes, own result_ranges))
-          None => None
-        }
-      }),
-    ),
-  )
+  var visible: List[VisibleCallee] = []
+  for callee in callees {
+    let known = match group.get(callee) {
+      Some(member) => Some(member)
+      None => find_visible(table, called, callee)
+    }
+    if known is Some(relations) {
+      mut visible.push(
+        VisibleCallee(symbol: callee, escapes: relations.escapes, result_ranges: relations.result_ranges),
+      )
+    }
+  }
+  digest_of(ThreadedContent(threaded, callees: own visible))
 }
 
 fn relate_stale_group(
   group: StaleGroup,
+  units: Map[symbol.Symbol, RegionUnit],
   table: Map[symbol.Symbol, FunctionRelations],
   evicted: Set[symbol.Symbol],
   configurations: ConfigurationDigests,
@@ -138,7 +144,7 @@ fn relate_stale_group(
   var names: List[String] = []
   var codes: List[FunctionCode] = []
   for member in group.members {
-    let (name, body) = load_body(member, copy group.contents.get(member), configurations)?
+    let (name, body) = load_body(member, units, configurations)?
     mut names.push(own name)
     match own body {
       Written(written) => mut codes.push(FunctionCode.Written(own written))
@@ -156,14 +162,9 @@ fn relate_stale_group(
   for (function, published) in own related {
     let symbol = function.symbol()
     let callees = list_direct_callees(function.draft())
-    let draft = make_artifact(group.inputs, NamedDraft(name: copy names[index], draft: copy function.draft()))
+    let draft = make_artifact(group.inputs, NamedDraftView(name: names[index], draft: function.draft()))
     let threaded = draft.output
-    let content = digest_content(threaded, callees, find: fn(callee) {
-      match within.get(callee) {
-        Some(known) => Some(copy known)
-        None => copy find_visible(table, group.callees, callee)
-      }
-    })
+    let content = digest_content(threaded, callees, within, table, group.callees)
     let output = digest_of(published)
     let relation = FunctionRelations(own published, threaded, content, own callees)
     mut entries.push(KeyedArtifact(key: make_key(symbol, StageKind.ThreadedStage, configurations), artifact: own draft))
@@ -181,6 +182,7 @@ fn relate_stale_group(
 
 fn relate_chunk(
   groups: List[StaleGroup],
+  units: Map[symbol.Symbol, RegionUnit],
   table: Map[symbol.Symbol, FunctionRelations],
   evicted: Set[symbol.Symbol],
   configurations: ConfigurationDigests,
@@ -190,7 +192,7 @@ fn relate_chunk(
   var functions: List[Inferred[FunctionRelations]] = []
   var entries: List[KeyedArtifact] = []
   for group in groups {
-    mut functions.append(relate_stale_group(group, table, evicted, configurations, mut entries)?)
+    mut functions.append(relate_stale_group(group, units, table, evicted, configurations, mut entries)?)
   }
   write_keyed(own entries)?
   Ok(own functions)
@@ -198,6 +200,7 @@ fn relate_chunk(
 
 fn relate_groups(
   groups: own List[StaleGroup],
+  units: Map[symbol.Symbol, RegionUnit],
   table: Map[symbol.Symbol, FunctionRelations],
   evicted: Set[symbol.Symbol],
   configurations: ConfigurationDigests,
@@ -205,7 +208,7 @@ fn relate_groups(
   uses store.ArtifactStore, Tasks, Panic, RunForever
 {
   let outcomes = run_in_parallel(split_into_chunks(own groups, groups_per_chunk), run: fn(chunk) {
-    relate_chunk(chunk, table, evicted, configurations)
+    relate_chunk(chunk, units, table, evicted, configurations)
   })
   var inferred: List[Inferred[FunctionRelations]] = []
   for outcome in own outcomes {
@@ -215,7 +218,7 @@ fn relate_groups(
 }
 
 fn relate_functions(
-  starts: Map[symbol.Symbol, RegionUnit],
+  graph: mut CallGraph,
   dependencies: DependencyIndex,
   known: Relations,
   unreached: Set[symbol.Symbol],
@@ -224,22 +227,18 @@ fn relate_functions(
 ) -> Result[Propagation[FunctionRelations], Interruption]
   uses store.ArtifactStore, Tasks, Panic, RunForever
 {
-  var included = copy starts
-  for member in list_added_cycles(starts, dependencies)? {
-    if !included.contains_key(member) && describe_function(member, dependencies, unreached)? is Some(unit) {
-      mut included.insert(member, copy unit)
-    }
-  }
+  let starts = graph.list_symbols()
   propagate[FunctionRelations](
-    included,
+    mut graph,
+    starts,
     list_callers: fn(callee) { dependencies.list_callers(callee) },
     list_group: fn(member) { known.list_group(member) },
     describe: fn(symbol) { describe_function(symbol, dependencies, unreached) },
     find_previous: fn(symbols) { find_digests(symbols, known) },
     evicted,
     load: fn(symbols) { load_relations(symbols, known, configurations) },
-    infer: fn(groups: own List[StaleGroup], table: Map[symbol.Symbol, FunctionRelations]) {
-      relate_groups(own groups, table, evicted, configurations)
+    infer: fn(groups: own List[StaleGroup], units, table) {
+      relate_groups(own groups, units, table, evicted, configurations)
     },
   )
 }
