@@ -285,8 +285,8 @@ layout, items stand in the operations, and a wide statement has no indirection.
 7. A search is untrusted and its checker is trusted. A pass returns an
    `ssa.Draft`, and only `ssa.check` constructs an `ssa.Function`. The register
    allocator returns a `Proposal`, and only `registers.check` constructs an
-   `Allocation`. A rejected result is replaced by a correct slower one and
-   reported as a `Defect`.
+   `Allocation`. A rejected result is a defect of the compiler, which crashes
+   with the name of the function.
 
 ## Total compilation
 
