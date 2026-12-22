@@ -1014,7 +1014,7 @@ checking because `power` could be `0`.
   and `strat build --dev` build the program, which stops at the `todo` only
   when it uses the constant. `strat build` rejects any program whose `main`
   reaches a `todo` (including inside a `proof` or `theorem`).
-- **`echo expression`** prints debug output for any type with source location
+- **`echo expression`** prints a value of any type with its source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
   `strat build` rejects reachable `echo` expressions.
@@ -1642,6 +1642,36 @@ test "a refinement is reflected through its base" {
 
 A `reflect` over a type parameter that covers every shape without `_` needs the
 `Refinement` arm. A numeric bound such as `SignedInteger` excludes refinements.
+
+A type parameter without a bound can also be a tuple, an array, or a type that
+`reflect` has no arm for, such as a function, so its `reflect` needs `_`.
+`Tuple(elements)` iterates the elements as `Record(fields)` iterates fields.
+In `Array(elements)`, `elements.Type` is the element type, and
+`elements.get(value)` views the array as a list. `Decomposable` excludes tuples
+and arrays.
+
+```strat
+fn count_numbers[Value](value: Value) -> UInt64
+  uses Panic
+{
+  reflect Value {
+    Int64 => 1
+    Array(elements) => elements.get(value).length()
+    Tuple(elements) => {
+      var count: UInt64 = 0
+      for element in elements { count += count_numbers(element.get(value)) }
+      count
+    }
+    _ => 0
+  }
+}
+
+test "a tuple and an array are reflected" uses Panic {
+  let row: Array[Int64, 3] = [4, 5, 6]
+  assert count_numbers((1, "two", 3)) == 2
+  assert count_numbers((row, 7)) == 4
+}
+```
 
 Codecs write a refinement as its base and check its invariant when they read it.
 Binary, JSON, and TOML codecs use reflection. They visit record fields in
