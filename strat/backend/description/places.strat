@@ -1,0 +1,317 @@
+use backend.compilation_input
+use backend.executable
+use core.identity
+use core.types
+use mir.mir
+use support.language
+
+type Holding = Value | Place | Borrow
+
+type KnownLocal(id: executable.LocalId, type: compilation_input.TypeId, holding: Holding)
+
+type Scope(substitution: types.Substitution, locals: Map[UInt64, KnownLocal])
+
+fn Scope.find_local(self, local: UInt64) -> Result[KnownLocal, Inconsistency] {
+  require(copy self.locals.get(local))
+}
+
+type FunctionDraft(types: TypeDescriber, data: DataDescriber)
+
+fn FunctionDraft.create() -> FunctionDraft {
+  FunctionDraft(types: TypeDescriber.create(), data: DataDescriber.create())
+}
+
+fn FunctionDraft.instantiate(
+  mut self,
+  declared: Declared,
+  scope: Scope,
+  type: types.Type,
+) -> compilation_input.TypeId
+  uses Panic, RunForever
+{
+  mut self.types.open(declared, declared.instantiate(scope.substitution, type))
+}
+
+type Located(place: executable.PlaceId, type: compilation_input.TypeId)
+
+fn add_root(
+  head: mut executable.Head,
+  root: own executable.RootSource,
+  type: compilation_input.TypeId,
+) -> Result[Located, Inconsistency] {
+  let place = executable.Place(source: executable.PlaceSource.Root(own root), type)
+  Ok(Located(place: require(mut head.add_place(own place))?, type))
+}
+
+fn Located.select(
+  self,
+  head: mut executable.Head,
+  step: own executable.Step,
+  type: compilation_input.TypeId,
+) -> Result[Located, Inconsistency] {
+  let place = executable.Place(source: executable.PlaceSource.Selected(base: self.place, own step), type)
+  Ok(Located(place: require(mut head.add_place(own place))?, type))
+}
+
+fn FunctionDraft.dereference(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  located: Located,
+) -> Result[Option[Located], Inconsistency]
+  uses Panic, RunForever
+{
+  match mut self.types.read_form(declared, located.type)? {
+    Mutable(target) => Ok(Some(located.select(mut head, executable.Step.DereferenceMutable, target)?))
+    View(viewed) => Ok(Some(located.select(mut head, executable.Step.DereferenceView, viewed)?))
+    _ => Ok(None)
+  }
+}
+
+fn FunctionDraft.strip_place(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  located: Located,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  match mut self.dereference(declared, mut head, located)? {
+    Some(target) => mut self.strip_place(declared, mut head, target)
+    None => Ok(located)
+  }
+}
+
+fn FunctionDraft.select_field(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  located: Located,
+  field: UInt64,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  let Record(fields) = mut self.types.read_form(declared, located.type)? else {
+    return Err(Inconsistency.Malformed)
+  }
+  located.select(mut head, executable.Step.Field(field), require(copy fields.get(field))?)
+}
+
+fn FunctionDraft.select_variant_field(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  located: Located,
+  access: executable.VariantAccess,
+  variant: UInt64,
+  field: UInt64,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  let Sum(variants) = mut self.types.read_form(declared, located.type)? else {
+    return Err(Inconsistency.Malformed)
+  }
+  let selected = require(copy variants.get(variant))?
+  let type = require(copy selected.fields.get(field))?
+  located.select(mut head, executable.Step.VariantField(access, variant, field), type)
+}
+
+type OpenedSequence(located: Located, base: executable.SequenceBase, element: compilation_input.TypeId)
+
+fn FunctionDraft.open_sequence(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  located: Located,
+) -> Result[OpenedSequence, Inconsistency]
+  uses Panic, RunForever
+{
+  match mut self.types.read_form(declared, located.type)? {
+    Array(element, count) => Ok(OpenedSequence(located, base: executable.SequenceBase.Array(count), element))
+    Buffer(element) => Ok(OpenedSequence(located, base: executable.SequenceBase.Buffer, element))
+    View(_) | Mutable(_) => {
+      let target = mut self.strip_place(declared, mut head, located)?
+      mut self.open_sequence(declared, mut head, target)
+    }
+    Record(fields) if fields.length() == 1 => {
+      let inner = mut self.select_field(declared, mut head, located, field: 0)?
+      mut self.open_sequence(declared, mut head, inner)
+    }
+    _ => Err(Inconsistency.Malformed)
+  }
+}
+
+fn FunctionDraft.follow_projection(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  scope: Scope,
+  located: Located,
+  projection: mir.Projection,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  match projection {
+    Field(field) => mut self.select_field(declared, mut head, located, field.index)
+    TupleElement(index) => mut self.select_field(declared, mut head, located, field: index)
+    FixedField(variant, field) => {
+      let access = executable.VariantAccess.Fixed
+      mut self.select_variant_field(declared, mut head, located, access, variant.index, field.index)
+    }
+    SelectedField(variant, field) => {
+      let access = executable.VariantAccess.Selected
+      mut self.select_variant_field(declared, mut head, located, access, variant.index, field.index)
+    }
+    DerefMut => {
+      if !(mut self.types.read_form(declared, located.type)? is Mutable(_)) {
+        return Err(Inconsistency.Malformed)
+      }
+      require(mut self.dereference(declared, mut head, located)?)
+    }
+    DerefView => match mut self.types.read_form(declared, located.type)? {
+      View(_) => require(mut self.dereference(declared, mut head, located)?)
+      Mutable(_) => Err(Inconsistency.Malformed)
+      _ => Ok(located)
+    }
+    Element(index, origin, ..) => {
+      let position = mut self.read_integer(declared, mut head, scope, index)?
+      let opened = mut self.open_sequence(declared, mut head, located)?
+      let bounds = if origin.is_desugared_loop() {
+        executable.Bounds.Proven
+      } else {
+        executable.Bounds.Checked(origin.node())
+      }
+      let step = executable.Step.Element(sequence: opened.base, index: own position, own bounds)
+      opened.located.select(mut head, own step, opened.element)
+    }
+    Range(start, stop, sequence, origin, ..) => {
+      let first = mut self.read_integer(declared, mut head, scope, start)?
+      let last: Option[executable.IntegerOperand] = match stop {
+        Some(bound) => Some(mut self.read_integer(declared, mut head, scope, bound)?)
+        None => None
+      }
+      let sliced = require(types.find_slice_type(sequence))?
+      let type = mut self.instantiate(declared, scope, sliced)
+      let slice = mut self.types.describe_sequence(declared, type)?
+      let opened = mut self.open_sequence(declared, mut head, located)?
+      if !self.types.has_same_representation(declared, opened.element, slice.element) {
+        return Err(Inconsistency.Malformed)
+      }
+      let step = executable.Step.Range(
+        sequence: opened.base,
+        start: own first,
+        stop: own last,
+        slice: mut head.add_sequence(own slice),
+        origin: origin.node(),
+      )
+      opened.located.select(mut head, own step, type)
+    }
+  }
+}
+
+fn FunctionDraft.describe_literal(
+  mut self,
+  declared: Declared,
+  literal: language.Literal,
+  type: compilation_input.TypeId,
+) -> Result[executable.Literal, Inconsistency]
+  uses Panic, RunForever
+{
+  let sequence = mut self.types.describe_sequence(declared, type)?
+  let contents = match literal {
+    Text(text) => executable.LiteralContents.Text(copy text)
+    Elements(elements: items) => {
+      var elements: List[executable.Literal] = List.with_capacity(items.length())
+      for item in items {
+        mut elements.push(mut self.describe_literal(declared, item, sequence.element)?)
+      }
+      executable.LiteralContents.Elements(own elements)
+    }
+  }
+  Ok(executable.Literal(own sequence, own contents))
+}
+
+fn FunctionDraft.locate_constant(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  constant: identity.DefinitionId,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  let Some(ConstantInterface(interface)) = declared.definitions.find_interface(constant) else {
+    return Err(Inconsistency.Malformed)
+  }
+  let type = mut self.types.open(declared, declared.instantiate(types.Substitution.default(), interface.type))
+  let id = mut self.data.add(Named.Constant(constant), compilation_input.Content.Constant(type))
+  add_root(mut head, executable.RootSource.Constant(id), type)
+}
+
+fn FunctionDraft.locate_root(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  scope: Scope,
+  root: mir.Root,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  match root {
+    Local(local) => {
+      let known = scope.find_local(local)?
+      let held = add_root(mut head, executable.RootSource.Local(known.id), known.type)?
+      match known.holding {
+        Borrow => require(mut self.dereference(declared, mut head, held)?)
+        Value | Place => Ok(held)
+      }
+    }
+    Constant(constant) => mut self.locate_constant(declared, mut head, constant)
+    Literal(value, literal_type) => {
+      let written_type = mut self.instantiate(declared, scope, literal_type)
+      let type = mut self.types.strip_borrows(declared, written_type)?
+      let literal = mut self.describe_literal(declared, value, type)?
+      add_root(mut head, executable.RootSource.Literal(mut head.add_literal(own literal)), type)
+    }
+  }
+}
+
+fn FunctionDraft.locate(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  scope: Scope,
+  place: mir.Place,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  var located = mut self.locate_root(declared, mut head, scope, place.root)?
+  for projection in place.projections {
+    located = mut self.follow_projection(declared, mut head, scope, located, projection)?
+  }
+  Ok(located)
+}
+
+fn find_operand_place(operand: mir.Operand) -> Option[view mir.Place]
+  views operand
+{
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => Some(place)
+    Immediate(..) => None
+  }
+}
+
+fn FunctionDraft.locate_operand(
+  mut self,
+  declared: Declared,
+  head: mut executable.Head,
+  scope: Scope,
+  operand: mir.Operand,
+) -> Result[Located, Inconsistency]
+  uses Panic, RunForever
+{
+  let Some(place) = find_operand_place(operand) else {
+    return Err(Inconsistency.Malformed)
+  }
+  let located = mut self.locate(declared, mut head, scope, place)?
+  mut self.strip_place(declared, mut head, located)
+}
