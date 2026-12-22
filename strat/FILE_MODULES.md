@@ -109,15 +109,13 @@ Pilot one package before applying the rewrite across the repository.
 
 ### 2. Ship one compatibility release
 
-Teach the compiler to read the new layout while it can still build the
-old checkout. Use an explicit temporary opt-in per source root, including
-the separately loaded standard library. One possible implementation is
-a marker file at the package root. If we use a marker, teach source
-discovery, generated fixtures and release packaging to carry it. The
-standard library has no ordinary package manifest and the release script
-currently copies only production source files. Select the layout once
-during project loading. Include it in cache identity. Never probe for a
-missing symbol in the other layout.
+The compatibility release uses directory modules by default. To switch
+a package to file modules, place an empty `strat.modules` beside its
+`strat.toml`. Each package opts in independently, including packages
+in the same project. The standard library opts in with
+`standard/strat.modules`. The release archive includes that file when
+present. Both loaders select the layout before resolution. A failed
+lookup never retries in the other layout.
 
 Share one path mapping between [project loading](packages/project/project.strat)
 and [standard library loading](packages/standard_sources/standard_sources.strat).

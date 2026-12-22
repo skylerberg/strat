@@ -78,6 +78,10 @@ find standard -type f -name '*.strat' ! -name '*.tests.strat' ! -path '*/.*' ! -
   cp "$file" "$destination"
 done
 
+if [ -f standard/strat.modules ]; then
+  cp standard/strat.modules "${stage_dir}/share/strat/standard/"
+fi
+
 STRAT_DATABASE="${work_dir}/release-standard-code.sqlite" \
   STRAT_STANDARD="${stage_dir}/share/strat/standard" \
   "${stage_dir}/bin/strat" check --standard --skip-proofs \
