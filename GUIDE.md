@@ -1679,8 +1679,10 @@ test "a lambda reads one field while the call mutates another" {
 
 - **`uses generic Granted`** declares a capability parameter instantiated from
   the passed callback's effects (every `generic Granted` in the same signature
-  refers to the same set). Because `RunForever` is a capability, higher-order
-  functions get *polymorphic termination* automatically.
+  refers to the same set). A capability parameter shadows module types and
+  capabilities of the same name in capability positions. Because `RunForever`
+  is a capability, higher-order functions get *polymorphic termination*
+  automatically.
 - **Callback contracts:** a function-typed parameter can declare `requires` and
   `ensures`, and the enclosing function's `ensures` can reference a callback's
   postcondition relation via `callback.ensures(input, output)` (use a direct
