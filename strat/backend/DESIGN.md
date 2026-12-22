@@ -570,6 +570,26 @@ The form decides what the types hold:
   violation and reports the pass and the function as a `Defect`. The build then
   starts from the stored function again without that pass.
 
+## The body before threading
+
+An `emission.Body` has the same header, values, and blocks as SSA. Its steps are a
+type of their own, because a step before threading names places and one after it
+names contents:
+
+```text
+  q0 = p0..
+  q1 = s0
+  v5: i64 = load v4 at q0
+  store v6, v5 at q1
+  call c1 (v7 -> q1, v5) @1
+```
+
+- **Each distinct place stands once in the table of places,** and a step holds its
+  id. An access that names one place is an address and an id. An access of one of
+  several objects, which only inlining makes, holds a list behind an indirection.
+- **The analysis asks for the regions of a place once,** not for each step.
+  `OwnedRegions.overlapping` lists them for each id.
+
 ## Changes that keep a function well formed
 
 These methods of `ssa.Function` are planned. Each takes the function as `own` and
