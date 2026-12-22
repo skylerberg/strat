@@ -117,7 +117,7 @@ also depends on a changed contract.
 
 A backend that keeps a compiled program asks the database for the changes since
 its last build. `advance_code_baseline` returns the changed definitions, the
-relocated definitions and a new baseline. A baseline holds the revision of the
+changed interfaces, the relocated definitions and a new baseline. A baseline holds the revision of the
 database and the package rows that the build used. Each program has its own
 baseline, so a check between two builds hides no change.
 
@@ -133,6 +133,13 @@ can change:
 The third case makes the changed definitions a superset of those whose lowered
 items the database discards. A definition can be stamped although its result
 stays equal, and a consumer compares its own inputs.
+
+A write that replaces the interface hash of a definition also stamps its
+interface. The hash covers the signature or the fields, and the derived type
+facts. The users of a changed interface are themselves changed definitions. An
+instance of a generic function can also read the interface of a type argument,
+which no edge of the function names, so a backend selects such instances by the
+changed interfaces.
 
 An edited file relocates each of its definitions. The deletion of a definition
 leaves a record with its revision. When a package uses another row than the
