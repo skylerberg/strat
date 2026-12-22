@@ -1,0 +1,214 @@
+use backend.executable
+use backend.instances
+use backend.representation
+use core.identity
+use core.types
+use mir.mir
+
+fn construct(
+  typing: mut representation.Types,
+  scope: Scope,
+  target: instances.Type,
+  variant: Option[UInt64],
+  fields: List[mir.ConstructField],
+) -> Result[executable.Value, Inconsistency]
+  uses RunForever
+{
+  let is_view = target is View(_)
+  let type = match target {
+    View(viewed) => viewed.copy()
+    _ => target.copy()
+  }
+  if type is Primitive(Unit) {
+    return Ok(executable.Value.Use(executable.Operand.Empty))
+  }
+  let declared = accept_type(mut typing.list_field_types(type, variant))?
+  var values: List[executable.FieldValue] = []
+  for field in fields {
+    let index = field.field.index
+    let expected = require(declared.types.get(index).copy())?
+    let value = if is_view {
+      read_operand(mut typing, scope, field.value, expected)?
+    } else {
+      consume_operand(mut typing, scope, field.value, expected)?
+    }
+    mut values.push(executable.FieldValue(field: index, own value))
+  }
+  match variant {
+    Some(index) if type is Declared(..) => Ok(executable.Value.Variant(own type, variant: index, fields: own values))
+    None if type is Declared(..) | Tuple(_) => Ok(executable.Value.Record(own type, fields: own values))
+    _ => Err(Inconsistency.Malformed)
+  }
+}
+
+fn number_fields(elements: List[mir.Operand]) -> List[mir.ConstructField] {
+  var fields: List[mir.ConstructField] = []
+  for index, element in elements.enumerate() {
+    mut fields.push(mir.ConstructField(field: types.FieldIndex(index), value: element.copy()))
+  }
+  fields
+}
+
+fn refer_to_function(
+  typing: mut representation.Types,
+  scope: Scope,
+  target: instances.Type,
+  definition: identity.DefinitionId,
+  instantiation: List[types.Argument],
+) -> Result[executable.Value, Inconsistency] {
+  let Function(type) = target else {
+    return Err(Inconsistency.Malformed)
+  }
+  let function = instantiate_function(mut typing, scope, definition, instantiation)?
+  let used = accept_type(mut typing.describe_function(function))?.capabilities
+  if !used.all(fn(capability) { type.capabilities.contains(capability) }) {
+    return Err(Inconsistency.Malformed)
+  }
+  let adapter = instances.Instance.FunctionAdapter(own function, signature: type.copy())
+  Ok(executable.Value.Function(own adapter, required: own used))
+}
+
+fn evaluate(
+  typing: mut representation.Types,
+  scope: Scope,
+  target: instances.Type,
+  value: mir.Rvalue,
+) -> Result[executable.Value, Inconsistency]
+  uses RunForever
+{
+  match value {
+    Operand(operand) | ToView(value: operand) =>
+      Ok(executable.Value.Use(consume_operand(mut typing, scope, operand, target)?))
+    Copy(operand) => {
+      if accept_type(mut typing.needs_drop(target))? {
+        Ok(executable.Value.Clone(adapt(locate_operand(mut typing, scope, operand)?, target)?))
+      } else {
+        Ok(executable.Value.Use(consume_operand(mut typing, scope, operand, target)?))
+      }
+    }
+    Operation(expression) => Ok(executable.Value.Scalar(compute(mut typing, scope, expression, target)?))
+    Compare(comparison, left, right) => {
+      let first = read_scalar(mut typing, scope, left)?
+      let second = read_scalar(mut typing, scope, right)?
+      Ok(executable.Value.Scalar(test_order(select_order_test(comparison), own first, own second)?))
+    }
+    Not(operand) =>
+      Ok(executable.Value.Scalar(executable.ScalarExpression.Not(read_condition(mut typing, scope, operand)?)))
+    Construct(variant, fields, ..) => {
+      let index = variant.map(fn(chosen) { chosen.index })
+      construct(mut typing, scope, target, index, fields)
+    }
+    Tuple(elements) => construct(mut typing, scope, target, variant: None, number_fields(elements))
+    Array(elements) => {
+      let Array(element, ..) = target else {
+        return Err(Inconsistency.Malformed)
+      }
+      var operands: List[executable.Operand] = []
+      for item in elements {
+        mut operands.push(consume_operand(mut typing, scope, item, element)?)
+      }
+      if !operands.all(fn(item) { item.type() == element }) { return Err(Inconsistency.Malformed) }
+      Ok(executable.Value.Array(element: element.copy(), elements: own operands))
+    }
+    FunctionValue(function, instantiation) => refer_to_function(mut typing, scope, target, function, instantiation)
+    Lambda(body: index, captures) => {
+      var captured: List[executable.Captured] = []
+      for capture in captures {
+        let place = locate(mut typing, scope, capture.place)?
+        mut captured.push(executable.Captured(own place, access: capture.access))
+      }
+      Ok(executable.Value.Lambda(lambda: executable.LambdaId(index), captures: own captured))
+    }
+  }
+}
+
+fn Scope.resets_winner(self, target: mir.Place, value: mir.Rvalue) -> Bool {
+  value is Operand(Immediate(..)) && target.root is Local(local) && self.winners.contains(local)
+}
+
+fn write_basic(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  tables: mut Tables,
+  statements: mut List[executable.Statement],
+  statement: mir.GraphStatement,
+  basic: mir.Basic,
+) -> Result[Written, Inconsistency]
+  uses RunForever
+{
+  let origin = statement.origin
+  match basic {
+    Assign(target, value, ..) if scope.resets_winner(target, value) => {}
+    Assign(target, value, ..) => {
+      let place = locate(mut typing, scope, target)?
+      let evaluated = evaluate(mut typing, scope, place.type(), value)?
+      assign_value(mut statements, place, own evaluated, origin)?
+    }
+    Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) => {}
+    Call(destination, call) => {
+      let target: Option[executable.Place] = match destination {
+        Some(place) => Some(locate(mut typing, scope, place)?)
+        None => None
+      }
+      return resolve_call(mut typing, scope, visible, mut tables, mut statements, call, target, origin)
+    }
+    Assert(condition, message) => {
+      let holds = read_condition(mut typing, scope, condition)?
+      let kind = executable.StatementKind.Assert(condition: own holds, message: message.copy())
+      write(mut statements, own kind, origin)
+    }
+    Echo(operand) => {
+      let shown = strip_borrows(scope.instantiate(mut typing, mir.extract_operand_type(operand))?)
+      let read = read_operand(mut typing, scope, operand, shown)?
+      write(mut statements, executable.StatementKind.Echo(own read), origin)
+    }
+    Bind(local, source, ..) => if scope.locals.get(local) is Some(known) {
+      let bound = adapt(locate(mut typing, scope, source)?, known.type)?
+      write(mut statements, executable.StatementKind.Bind(local: known.id, source: own bound), origin)
+    }
+  }
+  Ok(Written.Continues)
+}
+
+fn write_statement(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: mut Visible,
+  tables: mut Tables,
+  statements: mut List[executable.Statement],
+  statement: mir.GraphStatement,
+) -> Result[Written, Inconsistency]
+  uses RunForever
+{
+  match statement.kind {
+    Basic(basic) => return write_basic(mut typing, scope, visible, mut tables, mut statements, statement, basic)
+    ProofWrite(..) => {}
+    Drop(place) => {
+      let dropped = locate(mut typing, scope, place)?
+      if accept_type(mut typing.needs_drop(dropped.type()))? {
+        write(mut statements, executable.StatementKind.Drop(own dropped), statement.origin)
+      }
+    }
+    DropVariantStorage(place, variant) => {
+      let sum = locate(mut typing, scope, place)?
+      if accept_type(mut typing.list_field_types(sum.type(), Some(variant.index)))?.is_boxed {
+        let kind = executable.StatementKind.FreeBox(own sum, variant: variant.index)
+        write(mut statements, own kind, statement.origin)
+      }
+    }
+    ProvideStart(provided, can_use_tasks, ..) => return enter_provisions(
+      mut typing,
+      scope,
+      mut visible,
+      mut tables,
+      mut statements,
+      provided,
+      can_use_tasks,
+    )
+    ProvideEnd => {
+      let _ = mut visible.groups.try_pop()
+    }
+  }
+  Ok(Written.Continues)
+}

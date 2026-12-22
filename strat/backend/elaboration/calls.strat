@@ -1,0 +1,318 @@
+use backend.executable
+use backend.instances
+use backend.representation
+use backend.structural
+use core
+use core.identity
+use core.types
+use mir.mir
+
+type DescribedCallee(callee: executable.Callee, interface: executable.CallInterface)
+
+fn pass_place(
+  typing: mut representation.Types,
+  place: executable.Place,
+  parameter: instances.Parameter,
+) -> Result[executable.Argument, Inconsistency] {
+  let argument = match parameter.mode {
+    Own => executable.Argument.Passed(consume_place(mut typing, place, parameter.type)?)
+    Mut => executable.Argument.Mutable(adapt(place, parameter.type)?)
+    Read => match borrow_as(place, parameter.type)? {
+      Some(borrowed) => executable.Argument.Passed(borrowed.copy())
+      None => executable.Argument.Viewed(adapt(place, parameter.type)?)
+    }
+  }
+  if executable.accepts_argument(parameter, argument) { Ok(own argument) } else { Err(Inconsistency.Malformed) }
+}
+
+fn pass_operand(
+  typing: mut representation.Types,
+  scope: Scope,
+  operand: mir.Operand,
+  parameter: instances.Parameter,
+) -> Result[executable.Argument, Inconsistency]
+  uses RunForever
+{
+  if find_operand_place(operand) is Some(place) {
+    return pass_place(mut typing, locate(mut typing, scope, place)?, parameter)
+  }
+  let argument = executable.Argument.Passed(consume_operand(mut typing, scope, operand, parameter.type)?)
+  if executable.accepts_argument(parameter, argument) { Ok(own argument) } else { Err(Inconsistency.Malformed) }
+}
+
+fn make_call(
+  described: own DescribedCallee,
+  arguments: own List[executable.Argument],
+  origin: core.Origin,
+) -> Result[executable.Call, Inconsistency] {
+  let parameters = described.interface.signature.parameters
+  if arguments.length() != parameters.length()
+    || !(forall i in 0..arguments.length() => executable.accepts_argument(parameters[i], arguments[i]))
+  {
+    return Err(Inconsistency.Malformed)
+  }
+  Ok(
+    executable.Call(
+      callee: described.callee.copy(),
+      interface: described.interface.copy(),
+      own arguments,
+      origin,
+    ),
+  )
+}
+
+fn choose_instance(
+  typing: mut representation.Types,
+  visible: Visible,
+  required: own instances.FunctionInstance,
+) -> Result[instances.FunctionInstance, Inconsistency] {
+  let conditional = accept_type(mut typing.describe_function(required))?.conditional
+  Ok(own required with (absent: conditional.filter(fn(capability) { visible.find(capability) is None })))
+}
+
+fn instantiate_function(
+  typing: mut representation.Types,
+  scope: Scope,
+  definition: identity.DefinitionId,
+  instantiation: List[types.Argument],
+) -> Result[instances.FunctionInstance, Inconsistency] {
+  let arguments = accept_type(mut typing.instantiate_arguments(scope.substitution, instantiation))?
+  Ok(instances.FunctionInstance(definition, own arguments, absent: []))
+}
+
+fn describe_function(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  required: own instances.FunctionInstance,
+) -> Result[Option[DescribedCallee], Inconsistency] {
+  let instance = choose_instance(mut typing, visible, own required)?
+  let signature = state_signature(accept_type(mut typing.describe_function(instance))?)
+  let Some(interface) = make_interface(scope, visible, signature)? else {
+    return Ok(None)
+  }
+  Ok(Some(DescribedCallee(callee: executable.Callee.Function(own instance), interface: interface.copy())))
+}
+
+fn describe_method(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  capability: identity.DefinitionId,
+  slot: UInt64,
+) -> Result[Option[DescribedCallee], Inconsistency] {
+  let Some(selected) = select_evidence(scope, visible, [capability])? else {
+    return Ok(None)
+  }
+  let receiver = require(selected.first().copy())?
+  let signature = state_signature(accept_type(mut typing.describe_method(capability, slot))?)
+  let interface = require(make_interface(scope, visible, signature)?)?
+  Ok(Some(DescribedCallee(callee: executable.Callee.Method(own receiver, slot), own interface)))
+}
+
+fn describe_closure_interface(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  function: executable.Place,
+  declared: types.Type,
+) -> Result[Option[executable.CallInterface], Inconsistency] {
+  let Function(type) = function.type() else {
+    return Err(Inconsistency.Malformed)
+  }
+  let Function(written) = types.strip_wrappers(declared) else {
+    return Err(Inconsistency.Malformed)
+  }
+  let described = mut typing.describe_function_type(type) with (sources: representation.name_sources(written.views))
+  make_interface(scope, visible, state_signature(described))
+}
+
+fn describe_closure(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  value: mir.Operand,
+) -> Result[Option[DescribedCallee], Inconsistency]
+  uses RunForever
+{
+  let function = locate_operand(mut typing, scope, value)?
+  let declared = mir.extract_operand_type(value)
+  let Some(interface) = describe_closure_interface(mut typing, scope, visible, function, declared)? else {
+    return Ok(None)
+  }
+  if !(function.type() is Function(_)) { return Err(Inconsistency.Malformed) }
+  Ok(Some(DescribedCallee(callee: executable.Callee.Closure(own function), interface: interface.copy())))
+}
+
+fn describe_comparison(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  operation: types.Operation.Equal | types.Operation.Ordered | types.Operation.Hash,
+  subject: instances.Type,
+) -> Result[Option[DescribedCallee], Inconsistency] {
+  if accept_type(mut typing.find_algorithm(subject, operation))? is Some(algorithm) {
+    return describe_function(mut typing, scope, visible, algorithm.copy())
+  }
+  let described = match operation {
+    Equal => mut typing.describe_structural_call(structural.Operation.Equal, subject)
+    Ordered => mut typing.describe_structural_call(structural.Operation.Compare, subject)
+    Hash => mut typing.describe_structural_call(structural.Operation.Hash, subject)
+  }
+  let comparison = match operation {
+    Equal => executable.Comparison.Equal
+    Ordered => executable.Comparison.Compare
+    Hash => executable.Comparison.Hash
+  }
+  let interface = require(make_interface(scope, visible, state_signature(accept_type(own described)?))?)?
+  let callee = executable.Callee.Structural(operation: comparison, subject: subject.copy())
+  Ok(Some(DescribedCallee(own callee, own interface)))
+}
+
+fn write_call(
+  statements: mut List[executable.Statement],
+  call: own executable.Call,
+  destination: Option[executable.Place],
+  origin: core.Origin,
+) -> Result[Written, Inconsistency] {
+  let returned = call.interface.signature.result
+  if returned is Never {
+    return Ok(Written.Stops(Stop.CallWithoutReturn(own call)))
+  }
+  if destination is Some(place) && !executable.are_interchangeable(place.type(), returned) {
+    return Err(Inconsistency.Malformed)
+  }
+  write(mut statements, executable.StatementKind.Call(target: destination.copy(), own call), origin)
+  Ok(Written.Continues)
+}
+
+fn invoke(
+  typing: mut representation.Types,
+  scope: Scope,
+  statements: mut List[executable.Statement],
+  described: own DescribedCallee,
+  operands: List[mir.Operand],
+  destination: Option[executable.Place],
+  origin: core.Origin,
+) -> Result[Written, Inconsistency]
+  uses RunForever
+{
+  let parameters = described.interface.signature.parameters
+  if parameters.length() != operands.length() {
+    return Err(Inconsistency.Malformed)
+  }
+  var arguments: List[executable.Argument] = []
+  for parameter, operand in parameters.zip(operands) {
+    mut arguments.push(pass_operand(mut typing, scope, operand, parameter)?)
+  }
+  write_call(mut statements, make_call(own described, own arguments, origin)?, destination, origin)
+}
+
+fn is_ordered_directly(type: instances.Type) -> Bool {
+  executable.find_scalar(type) is Some(scalar_type) && !(scalar_type is Handle)
+}
+
+fn compare_directly(
+  typing: mut representation.Types,
+  scope: Scope,
+  statements: mut List[executable.Statement],
+  is_equality: Bool,
+  operands: List[mir.Operand],
+  destination: Option[executable.Place],
+  origin: core.Origin,
+) -> Result[Written, Inconsistency]
+  uses RunForever
+{
+  let first = read_scalar(mut typing, scope, require(operands.get(0).copy())?)?
+  let second = read_scalar(mut typing, scope, require(operands.get(1).copy())?)?
+  let Some(target) = destination else {
+    return Ok(Written.Continues)
+  }
+  let value = if is_equality {
+    executable.Value.Scalar(test_order(OrderTest.Equal, own first, own second)?)
+  } else {
+    let ordering = strip_borrows(target.type())
+    if !(ordering is Declared(..)) || first.type() != second.type() { return Err(Inconsistency.Malformed) }
+    executable.Value.Order(type: own ordering, left: own first, right: own second)
+  }
+  assign_value(mut statements, target, own value, origin)?
+  Ok(Written.Continues)
+}
+
+fn write_operation(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  statements: mut List[executable.Statement],
+  called: mir.OperationCall,
+  operands: List[mir.Operand],
+  destination: Option[executable.Place],
+  origin: core.Origin,
+) -> Result[Written, Inconsistency]
+  uses RunForever
+{
+  let subject = strip_borrows(scope.instantiate(mut typing, called.subject)?)
+  if is_ordered_directly(subject) && !(called.operation is Hash) {
+    let is_equality = called.operation is Equal
+    return compare_directly(mut typing, scope, mut statements, is_equality, operands, destination, origin)
+  }
+  match describe_comparison(mut typing, scope, visible, called.operation, subject)? {
+    Some(described) =>
+      invoke(mut typing, scope, mut statements, described.copy(), operands, destination, origin)
+    None => Ok(Written.Stops(Stop.Unreachable))
+  }
+}
+
+fn stop_with_message(
+  typing: mut representation.Types,
+  scope: Scope,
+  operands: List[mir.Operand],
+) -> Result[Written, Inconsistency]
+  uses RunForever
+{
+  let message = locate_operand(mut typing, scope, require(operands.first().copy())?)?
+  Ok(Written.Stops(Stop.Panic(own message)))
+}
+
+fn resolve_call(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  tables: mut Tables,
+  statements: mut List[executable.Statement],
+  call: mir.Call,
+  destination: Option[executable.Place],
+  origin: core.Origin,
+) -> Result[Written, Inconsistency]
+  uses RunForever
+{
+  let operands = mir.list_parameter_arguments(call).map(fn(argument) { argument.value.copy() })
+  let described = match call.callee.target {
+    Function(callee: definition, instantiation) => {
+      let required = instantiate_function(mut typing, scope, definition, instantiation)?
+      describe_function(mut typing, scope, visible, own required)?
+    }
+    CapabilityMethod(capability, ..) if identity.find_builtin_capability(capability) is Some(Panic) =>
+      return stop_with_message(mut typing, scope, operands)
+    CapabilityMethod(capability, slot, ..) => describe_method(mut typing, scope, visible, capability, slot)?
+    Indirect(value) => describe_closure(mut typing, scope, visible, value)?
+    Operation(called) =>
+      return write_operation(mut typing, scope, visible, mut statements, called, operands, destination, origin)
+    Intrinsic(operation, type_arguments) => return write_intrinsic(
+      mut typing,
+      scope,
+      visible,
+      mut tables,
+      mut statements,
+      operation,
+      type_arguments,
+      operands,
+      destination,
+      origin,
+    )
+  }
+  match described {
+    Some(callee) => invoke(mut typing, scope, mut statements, callee.copy(), operands, destination, origin)
+    None => Ok(Written.Stops(Stop.Unreachable))
+  }
+}

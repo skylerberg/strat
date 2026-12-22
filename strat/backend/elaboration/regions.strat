@@ -1,0 +1,472 @@
+use backend.executable
+use backend.instances
+use backend.representation
+use core
+use core.types
+use mir.mir
+use standard.math
+
+type RegionEnd =
+  | Returned(value: executable.Operand)
+  | Finished
+  | Cancelled(exit: UInt64, value: Option[executable.Operand])
+
+type Entrance(visible: Visible, prologue: Option[executable.Provision])
+
+type Purpose =
+  | Function(returned: instances.Type)
+  | Task(iterated: Option[UInt64])
+
+type WrittenBlock(
+  loop: Option[executable.BlockId],
+  statements: List[executable.Statement],
+  terminator: executable.Terminator[RegionEnd],
+  origin: core.Origin,
+)
+
+type Ending(terminator: executable.Terminator[RegionEnd])
+
+fn end_with(terminator: own executable.Terminator[RegionEnd]) -> Result[Ending, Inconsistency] {
+  Ok(Ending(own terminator))
+}
+
+fn end_unreachable() -> Result[Ending, Inconsistency] {
+  Ok(Ending(executable.Terminator.Unreachable))
+}
+
+fn stop_block(stop: own Stop) -> Result[executable.Terminator[RegionEnd], Inconsistency] {
+  match own stop {
+    Unreachable => Ok(executable.Terminator.Unreachable)
+    Panic(message) => Ok(executable.Terminator.Panic(own message))
+    CallWithoutReturn(call) => {
+      if !(call.interface.signature.result is Never) { return Err(Inconsistency.Malformed) }
+      Ok(executable.Terminator.CallWithoutReturn(own call))
+    }
+  }
+}
+
+fn is_reachable(body: mir.GraphBody, target: UInt64) -> Bool {
+  !(body.blocks.get(target) is Some(block) && block.statements.is_empty() && block.terminator is Unreachable)
+}
+
+fn find_reachable(body: mir.GraphBody, target: Option[UInt64]) -> Option[executable.BlockId] {
+  match target {
+    Some(block) if is_reachable(body, block) => Some(executable.BlockId(block))
+    _ => None
+  }
+}
+
+fn switch_variant(
+  typing: mut representation.Types,
+  scope: Scope,
+  body: mir.GraphBody,
+  choice: mir.Choice[mir.Place, types.VariantIndex],
+) -> Result[Ending, Inconsistency]
+  uses RunForever
+{
+  let sum = strip_place(locate(mut typing, scope, choice.subject)?)?
+  var targets: List[Option[executable.BlockId]] = []
+  var present: List[executable.BlockId] = []
+  for index in 0..accept_type(mut typing.count_variants(sum.type()))? {
+    let selected = match choice.cases.get(types.VariantIndex(index)) {
+      Some(block) => Some(block)
+      None => choice.rest
+    }
+    let target = find_reachable(body, selected)
+    mut targets.push(target)
+    if target is Some(block) {
+      mut present.push(block)
+    }
+  }
+  let Some(first) = present.first().copy() else {
+    return end_unreachable()
+  }
+  if !executable.differ(present) {
+    return end_with(executable.Terminator.Goto(first))
+  }
+  end_with(executable.Terminator.SwitchVariant(require(executable.VariantSwitch.create(own sum, own targets))?))
+}
+
+fn switch_integer(
+  typing: mut representation.Types,
+  scope: Scope,
+  body: mir.GraphBody,
+  choice: mir.Choice[mir.Operand, math.BigInteger],
+) -> Result[Ending, Inconsistency]
+  uses RunForever
+{
+  let subject = read_integer(mut typing, scope, choice.subject)?
+  let type = subject.value.type()
+  let is_partial = type.has_more_values_than(choice.cases.length())
+  var cases: Map[UInt64, executable.BlockId] = [:]
+  var default: Option[executable.BlockId] = if is_partial { find_reachable(body, choice.rest) } else { None }
+  for tested, target in choice.cases {
+    if default is None {
+      default = Some(executable.BlockId(target))
+    } else {
+      let key = require(encode_constant(type, mir.Constant.Integer(tested.copy())))?
+      mut cases.insert(key, executable.BlockId(target))
+    }
+  }
+  let otherwise = require(default)?
+  var targets = [otherwise]
+  for _, target in cases {
+    mut targets.push(target)
+  }
+  if !executable.differ(targets) {
+    return end_with(executable.Terminator.Goto(otherwise))
+  }
+  let switched = require(executable.IntegerSwitch.create(own subject, own cases, otherwise))?
+  end_with(executable.Terminator.SwitchInteger(own switched))
+}
+
+fn describe_iteration(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  iteration: mir.Iteration,
+) -> Result[Option[executable.Iteration], Inconsistency]
+  uses RunForever
+{
+  match iteration {
+    Range(start, stop, is_inclusive) => {
+      let first = read_integer(mut typing, scope, start)?
+      let last = read_integer(mut typing, scope, stop)?
+      if first.type != last.type { return Err(Inconsistency.Malformed) }
+      Ok(Some(executable.Iteration.Range(executable.Counting(start: own first, stop: own last, is_inclusive))))
+    }
+    Pull(cursor, next, next_origin) => {
+      let Function(callee: definition, instantiation) = next.target else {
+        return Err(Inconsistency.Malformed)
+      }
+      let required = instantiate_function(mut typing, scope, definition, instantiation)?
+      let Some(described) = describe_function(mut typing, scope, visible, own required)? else {
+        return Ok(None)
+      }
+      let place = locate(mut typing, scope, cursor)?
+      let parameter = require(described.interface.signature.parameters.first().copy())?
+      let argument = pass_place(mut typing, place, parameter)?
+      let call = make_call(described.copy(), [own argument], next_origin)?
+      Ok(Some(executable.Iteration.Pull(executable.Pulling(cursor: own place, next: own call))))
+    }
+  }
+}
+
+fn describe_cancellation(
+  scope: Scope,
+  resumption: Option[mir.Resumption],
+) -> Result[Option[executable.Cancellation], Inconsistency] {
+  let Some(resumed) = resumption else {
+    return Ok(None)
+  }
+  var exits: List[Option[executable.LocalId]] = []
+  for exit in resumed.exits {
+    mut exits.push(match exit.returned {
+      Some(slot) => Some(scope.find_local(slot)?.id)
+      None => None
+    })
+  }
+  if exits.is_empty() { return Err(Inconsistency.Malformed) }
+  Ok(Some(executable.Cancellation(winner: scope.find_local(resumed.winner)?.id, own exits)))
+}
+
+fn list_exits(resumption: Option[mir.Resumption]) -> List[executable.BlockId] {
+  match resumption {
+    Some(resumed) => resumed.exits.map(fn(exit) { executable.BlockId(exit.resume) })
+    None => []
+  }
+}
+
+fn identify_locals(scope: Scope, locals: List[UInt64]) -> Result[List[executable.LocalId], Inconsistency] {
+  var ids: List[executable.LocalId] = []
+  for local in locals {
+    mut ids.push(scope.find_local(local)?.id)
+  }
+  Ok(own ids)
+}
+
+fn describe_task(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  tables: mut Tables,
+  body: mir.GraphBody,
+  tasks: Map[UInt64, TaskLocals],
+  region: mir.RegionId,
+  iterated: Option[UInt64],
+) -> Result[executable.Task, Inconsistency]
+  uses RunForever
+{
+  let captured = visible.list_distinct()
+  let received = receive_evidence(captured.map(fn(evidence) { evidence.capability }))
+  let entrance = Entrance(visible: Visible([own received]), prologue: None)
+  let purpose = Purpose.Task(iterated)
+  let written = write_region(mut typing, scope, own entrance, mut tables, body, tasks, region.entry, purpose)?
+  let tasks_evidence = receive_evidence(captured.map(fn(evidence) { evidence.capability })).find(fn(evidence) {
+    evidence.capability == tasks_capability
+  }).copy()
+  let inner = require(tasks_evidence)?
+  if !executable.is_tasks_evidence(inner) { return Err(Inconsistency.Malformed) }
+  let ended = conclude(written, fn(end) {
+    match end {
+      Finished => Some(executable.TaskEnd.Finish)
+      Cancelled(exit, value) => if executable.is_tasks_evidence(inner) {
+        Some(executable.TaskEnd.Cancel(exit, value: value.copy(), tasks: inner.copy()))
+      } else {
+        None
+      }
+      Returned(_) => None
+    }
+  })?
+  let locals = require(tasks.get(region.entry).copy())?
+  var captures: List[executable.TaskCapture] = []
+  for local in locals.captured {
+    mut captures.push(
+      executable.TaskCapture(local: scope.find_local(local)?.id, is_exported_binding: locals.exported.contains(local)),
+    )
+  }
+  Ok(executable.Task(region: own ended, locals: identify_locals(scope, locals.owned)?, own captures, own captured))
+}
+
+fn start_group(
+  scope: Scope,
+  tables: mut Tables,
+  work: own executable.Work,
+  tasks: own executable.Evidence,
+  resumption: Option[mir.Resumption],
+  after: Option[UInt64],
+) -> Result[Ending, Inconsistency] {
+  let cancellation = describe_cancellation(scope, resumption)?
+  if !executable.is_tasks_evidence(tasks) || !executable.are_cancellations_listed(work, cancellation) {
+    return Err(Inconsistency.Malformed)
+  }
+  let group = executable.GroupId(tables.groups.length())
+  mut tables.groups.push(executable.Group(own work, own tasks, own cancellation))
+  end_with(
+    executable.Terminator.RunGroup(
+      group,
+      after: after.map(fn(target) { executable.BlockId(target) }),
+      exits: list_exits(resumption),
+    ),
+  )
+}
+
+fn enter_loop(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  tables: mut Tables,
+  body: mir.GraphBody,
+  tasks: Map[UInt64, TaskLocals],
+  index: UInt64,
+  head: mir.LoopHead,
+) -> Result[Ending, Inconsistency]
+  uses RunForever
+{
+  let group_tasks: Option[executable.Evidence] = if head.loop.schedule is Concurrent(..) {
+    let Some(selected) = select_evidence(scope, visible, [tasks_capability])? else {
+      return end_unreachable()
+    }
+    selected.first().copy()
+  } else {
+    None
+  }
+  let Some(iteration) = describe_iteration(mut typing, scope, visible, head.iteration)? else {
+    return end_unreachable()
+  }
+  let part = scope.find_local(head.part)?.id
+  let Some(evidence) = group_tasks else {
+    return end_with(
+      executable.Terminator.Loop(
+        part,
+        iteration: iteration.copy(),
+        body: executable.BlockId(head.body.entry),
+        after: executable.BlockId(head.after),
+      ),
+    )
+  }
+  let task = describe_task(mut typing, scope, visible, mut tables, body, tasks, head.body, Some(index))?
+  let work = executable.Work.Iterations(own task, item: part, iteration: iteration.copy())
+  start_group(scope, mut tables, own work, evidence.copy(), head.resumption(), Some(head.after))
+}
+
+fn continue_loop(body: mir.GraphBody, purpose: Purpose, loop_block: UInt64) -> Result[Ending, Inconsistency] {
+  if purpose is Task(iterated: Some(iterated)) && iterated == loop_block {
+    return end_with(executable.Terminator.Leave(RegionEnd.Finished))
+  }
+  if !(body.blocks.get(loop_block) is Some(block) && block.terminator is For(_)) {
+    return Err(Inconsistency.Malformed)
+  }
+  end_with(executable.Terminator.ContinueLoop(executable.BlockId(loop_block)))
+}
+
+fn end_block(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: Visible,
+  tables: mut Tables,
+  body: mir.GraphBody,
+  tasks: Map[UInt64, TaskLocals],
+  index: UInt64,
+  terminator: mir.Terminator,
+  purpose: Purpose,
+) -> Result[Ending, Inconsistency]
+  uses RunForever
+{
+  match terminator {
+    Goto(target) if target <= index => end_with(executable.Terminator.ContinueLoop(executable.BlockId(target)))
+    Goto(target) => end_with(executable.Terminator.Goto(executable.BlockId(target)))
+    While(header, ..) => end_with(executable.Terminator.EnterLoop(executable.BlockId(header.entry)))
+    Branch(condition, yes, no) => {
+      let holds = read_condition(mut typing, scope, condition)?
+      end_with(
+        executable.Terminator.Branch(
+          condition: own holds,
+          yes: executable.BlockId(yes),
+          no: executable.BlockId(no),
+        ),
+      )
+    }
+    Switch(choice) => switch_variant(mut typing, scope, body, choice)
+    SwitchInteger(choice) => switch_integer(mut typing, scope, body, choice)
+    For(head) => enter_loop(mut typing, scope, visible, mut tables, body, tasks, index, head)
+    Fork(branches, join, resumption, ..) => {
+      let Some(selected) = select_evidence(scope, visible, [tasks_capability])? else {
+        return end_unreachable()
+      }
+      var described: List[executable.Task] = []
+      for branch in branches {
+        mut described.push(
+          describe_task(mut typing, scope, visible, mut tables, body, tasks, branch, iterated: None)?,
+        )
+      }
+      let evidence = require(selected.first().copy())?
+      start_group(scope, mut tables, executable.Work.Branches(own described), own evidence, resumption, join)
+    }
+    BranchEnd(_) => end_with(executable.Terminator.Leave(RegionEnd.Finished))
+    IterationEnd(loop_block) => continue_loop(body, purpose, loop_block)
+    Return(value) => {
+      let Function(returned) = purpose else {
+        return Err(Inconsistency.Malformed)
+      }
+      match value {
+        Some(operand) => {
+          let consumed = consume_operand(mut typing, scope, operand, returned)?
+          end_with(executable.Terminator.Leave(RegionEnd.Returned(own consumed)))
+        }
+        None if returned is Never => end_unreachable()
+        None => end_with(executable.Terminator.Leave(RegionEnd.Returned(executable.Operand.Empty)))
+      }
+    }
+    Cancel(number, returned, ..) => {
+      let exit = require(number.checked_subtract(1))?
+      let value: Option[executable.Operand] = match returned {
+        Some(payload) => {
+          let slot = scope.find_local(payload.local)?
+          Some(consume_operand(mut typing, scope, payload.value, slot.type)?)
+        }
+        None => None
+      }
+      end_with(executable.Terminator.Leave(RegionEnd.Cancelled(exit, own value)))
+    }
+    Unreachable => end_unreachable()
+    Todo => end_with(executable.Terminator.Todo)
+  }
+}
+
+fn write_statements(
+  typing: mut representation.Types,
+  scope: Scope,
+  visible: mut Visible,
+  tables: mut Tables,
+  statements: mut List[executable.Statement],
+  block: mir.BasicBlock,
+) -> Result[Option[executable.Terminator[RegionEnd]], Inconsistency]
+  uses RunForever
+{
+  for statement in block.statements {
+    match write_statement(mut typing, scope, mut visible, mut tables, mut statements, statement)? {
+      Continues => {}
+      Stops(stop) => return Ok(Some(stop_block(stop.copy())?))
+    }
+  }
+  Ok(None)
+}
+
+type Position(visible: Visible, loop: Option[executable.BlockId])
+
+fn write_region(
+  typing: mut representation.Types,
+  scope: Scope,
+  entrance: own Entrance,
+  tables: mut Tables,
+  body: mir.GraphBody,
+  tasks: Map[UInt64, TaskLocals],
+  entry: UInt64,
+  purpose: Purpose,
+) -> Result[Map[UInt64, WrittenBlock], Inconsistency]
+  uses RunForever
+{
+  var visible_at_entry = entrance.visible.copy()
+  var prologue: List[executable.Statement] = []
+  if entrance.prologue is Some(provision) {
+    let origin = require(body.blocks.get(entry).copy())?.terminator_origin
+    let evidence = write_provision(mut tables, mut prologue, provision.copy(), origin)
+    mut visible_at_entry.groups.push(own evidence)
+  }
+  var pending: Map[UInt64, Position] = [entry: Position(visible: own visible_at_entry, loop: None)]
+  var loop_of_region: Map[UInt64, executable.BlockId] = [:]
+  var written: Map[UInt64, WrittenBlock] = [:]
+  for index, block in body.blocks.enumerate() {
+    let Some(position) = pending.get(index).copy() else {
+      continue
+    }
+    var visible = position.visible.copy()
+    var statements: List[executable.Statement] = if index == entry { prologue.copy() } else { [] }
+    let stopped = write_statements(mut typing, scope, mut visible, mut tables, mut statements, block)?
+    let terminator = match stopped {
+      Some(terminator) => terminator.copy()
+      None => {
+        let ended =
+          end_block(mut typing, scope, visible, mut tables, body, tasks, index, block.terminator, purpose)?
+        ended.terminator.copy()
+      }
+    }
+    match terminator {
+      EnterLoop(header) => mut loop_of_region.insert(header.index, header)
+      Loop(body: inside, ..) => mut loop_of_region.insert(inside.index, executable.BlockId(index))
+      _ => {}
+    }
+    for target in terminator.list_targets() {
+      let region = require(body.blocks.get(target.index).copy())?.region.entry
+      let loop = loop_of_region.get(region).copy()
+      mut pending.insert(target.index, Position(visible: visible.copy(), loop))
+    }
+    let origin = block.terminator_origin
+    mut written.insert(index, WrittenBlock(loop: position.loop, own statements, own terminator, origin))
+  }
+  Ok(own written)
+}
+
+fn conclude[End: Storable](
+  written: Map[UInt64, WrittenBlock],
+  convert: (fn(RegionEnd) -> Option[End] views nothing),
+) -> Result[executable.Region[End], Inconsistency] {
+  var ranks: Map[UInt64, executable.BlockId] = [:]
+  for index, _ in written {
+    mut ranks.insert(index, executable.BlockId(ranks.length()))
+  }
+  var blocks: List[executable.Block[End]] = []
+  for _, block in written {
+    let terminator = require(block.terminator.try_map(fn(target) { ranks.get(target.index).copy() }, convert))?
+    let loop: Option[executable.BlockId] = match block.loop {
+      Some(head) => Some(require(ranks.get(head.index).copy())?)
+      None => None
+    }
+    mut blocks.push(
+      executable.Block(loop, statements: block.statements.copy(), own terminator, terminator_origin: block.origin),
+    )
+  }
+  if blocks.is_empty() { return Err(Inconsistency.Malformed) }
+  Ok(executable.Region(own blocks))
+}
