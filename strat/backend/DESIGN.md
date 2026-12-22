@@ -378,6 +378,7 @@ b3:
 | `convert view l1 as t8` | A view of a wrapper, stored as a wrapper of views |
 | `view l1`, `mut l1` | An argument that is passed in place, or a borrow |
 | `s0` | A literal, which the head lists |
+| `end l3, l4` | The storage of `l3` and `l4` has no contents from here to their next write |
 | `@12` | The node of the source that the statement comes from |
 
 The form decides what the types hold:
@@ -409,6 +410,35 @@ The form decides what the types hold:
   follow the order of the operands, and those of an assignment's target come last, so a
   program reports the same first failure as in the C backend.
   Two reads of one element are one place, and each has its own check.
+
+### The end of a local
+
+`end l3` stands where MIR ends the scope of `l3` with `Dead`. Behind it, another local can
+have the same bytes. Three rules keep that sound:
+
+- **No borrow outlives the end.** The ownership check rejects a `Dead` of a local whose
+  storage a live local borrows. A local that is bound to a view copies the view, because
+  the check records no borrow of the storage that held it. A local that is bound to any
+  other place is an alias of that place, has no storage, and is not in the list.
+- **The end clears the drop flags of its local.** Two contracts state it. The ranges of
+  `MovePaths.local_ranges` hold every move path of each ended local, and after the writes
+  of `DropFlags.write_effects` every flag of a path in `effects.ended` is `false`. The
+  same ranges empty the ownership state from which the plan decides whether a drop needs a
+  flag, so an unflagged drop never follows an end without a write between them. No
+  contract states that `resolve_block` takes the ranges from the locals of the `Dead`, or
+  that the flags are cleared before the next statement and its drops.
+- **A flagged drop can follow the end of its local, and its flag keeps it from running.**
+  In a loop, one turn writes a local and ends it, and the next turn reaches the drop
+  without the write, as for a temporary in the second operand of `&&`. With a wrong flag
+  the drop would free what another local wrote into the same bytes, so nothing may leave a
+  flag set at an end.
+
+`ssa.check` cannot reject the read of such a drop. The same drop is reached in the first
+turn with a local that was never written.
+
+These paths have no `end`: one that stops the program, and any path for a parameter, a
+captured local, a drop flag, or a temporary that `description` adds. Their storage lasts as
+long as the function, which costs bytes and is never wrong.
 
 ## Information between layers
 
@@ -493,6 +523,11 @@ of type `Contents(region)`, so memory needs no separate analysis.
 - **Heap memory is freed or returned.** At a `Return`, the contents of memory
   behind a pointer are freed, moved by `Adopt`, or listed. When the result
   points to it, its region has a place under `ResultMemory`.
+- **A block takes contents only of a region that arrives.** `emission.thread`
+  follows each region from the blocks that leave it with contents and stops where
+  its contents end. A join or a loop header where a region does not arrive has no
+  parameter for it, so a local that ends within an iteration is not live around
+  the loop.
 - **A function returns the contents that it changed.** `ssa.check` rejects a
   `Return` that omits them, because dead store elimination would delete the
   store.
@@ -733,12 +768,6 @@ subtraction differently. Two proofs in layout/interning.strat need the promise
 of `Interner.intern` that a new element is the one that was given, which the
 library of the release does not state.
 
-**A local of a loop's body gets a memory parameter at each enclosing loop
-header.** `emission.thread` cannot tell that its contents end with the
-iteration. MIR states the scope of a local with `Live` and `Dead`, and
-`description` drops both. An executable graph that kept them would remove these
-parameters.
-
 ## Proven facts in SSA
 
 `Refine` defines a new value equal to its input with a narrower range or a
@@ -888,9 +917,10 @@ value, or saves a register. No other function has one.
 generators add the area of their outgoing arguments, and the interpreter uses
 the same offsets.
 
-- A slot is live where the contents of a region that names it are live, over
-  every block of a loop around them. Slots whose live ranges are disjoint may
-  share bytes.
+- A slot is live from an access that defines contents of a region that names it
+  to the last access that such contents reach, over every block of a loop
+  around them. `Absent` and `Discard` have no code and are not accesses. Slots
+  whose live ranges are disjoint may share bytes.
 - A slot takes no stack if no contents belong to it. `ssa.check` therefore
   rejects an access to a slot through a region that does not name the slot. It
   follows an address through computations, claims, block parameters, and
