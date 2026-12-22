@@ -1,6 +1,7 @@
 use core
 use core.core_walk
 use core.identity
+use core.intrinsic_signatures
 use core.program
 use core.types
 use database
@@ -23,6 +24,7 @@ use standard_library.well_known
 use support.diagnostic
 use support.format
 use support.grant
+use support.language
 use support.path
 use support.source
 use syntax
@@ -502,10 +504,9 @@ fn resolve_definitions_into(
   declaration_table: mut names.DeclarationTable,
   definition_ids: List[identity.DefinitionId],
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[Unit, pipeline.Failure]
+) -> Result[Map[identity.DefinitionId, Set[resolve.Selector]], pipeline.Failure]
   uses Panic, RunForever, generic Granted
 {
-  if definition_ids.is_empty() { return Ok(Unit) }
   declaration_database.load_stored_declarations(
     mut store, mut prefetched, session, mut declaration_table, definition_ids, replaced: [],
   ).map_error(fn(error) { pipeline.Failure.Store(own error) })?
@@ -523,7 +524,7 @@ fn resolve_definitions_into(
   attach_syntax_for_files(
     mut symbol_table, mut store, mut prefetched, session, mut file_table, files, package_graph, mut declaration_table,
   ).map_error(fn(error) { pipeline.Failure.Store(own error) })?
-  let archived = match resolve.resolve_into(
+  let (archived, selectors) = match resolve.resolve_into(
     mut resolutions,
     symbol_table,
     package_graph,
@@ -558,7 +559,7 @@ fn resolve_definitions_into(
     ).map_error(fn(error) { pipeline.Failure.Store(own error) })?
     mut resolutions.bind_archived_members(declaration_table, archived)
   }
-  Ok(Unit)
+  Ok(own selectors)
 }
 
 fn collect_symbol_paths(
@@ -617,7 +618,7 @@ fn attach_syntax_for_files(
     let input = reparse(file.file_path, copy file.file_source)?
     let visible = visibility.list_visible_packages(package_graph, file.file_path.module_path.package)
     let imports = resolve.list_imports(visible, input)
-    collect_symbol_paths(mut paths, symbols, input, imports, declaration_table.members.stored_files)
+    collect_symbol_paths(mut paths, symbols, input, imports, declaration_table.stored_files)
     mut file_table.imports.insert(file_id, own imports)
     mut file_table.attach_syntax(
       file_id, own input.syntax_file.definitions, own input.positions.definitions,
@@ -845,7 +846,7 @@ internal fn prepare_and_sync_frontend(
       if warm { continue }
       let prebuilt_file_count = match prebuilt_modules.get(prebuilt_package_id) {
         Some(modules) => {
-          if declaration_database.install_stored_package_modules(root, modules, mut declaration_table.members.stored_files, mut symbol_table) is Err(error) {
+          if declaration_database.install_stored_package_modules(root, modules, mut declaration_table.stored_files, mut symbol_table) is Err(error) {
             return Err(pipeline.Failure.Store(own error))
           }
           modules.length()
@@ -948,10 +949,10 @@ internal fn prepare_and_sync_frontend(
 
     if rejection is Some(_) { continue }
 
-    for id in unchanged { mut declaration_table.members.stored_files.insert(id) }
-    if !module_inputs.is_empty() && !declaration_table.members.stored_files.is_empty() {
+    for id in unchanged { mut declaration_table.stored_files.insert(id) }
+    if !module_inputs.is_empty() && !declaration_table.stored_files.is_empty() {
       var paths: Set[path.ItemPath] = []
-      for file in module_inputs { collect_symbol_paths(mut paths, symbol_table, file.parsed, file.imports, declaration_table.members.stored_files) }
+      for file in module_inputs { collect_symbol_paths(mut paths, symbol_table, file.parsed, file.imports, declaration_table.stored_files) }
       if declaration_database.load_stored_symbols(
         mut store, mut prefetched, session, mut symbol_table, mut declaration_table, paths, replaced,
       ) is Err(error) { return Err(pipeline.Failure.Store(own error)) }
@@ -1075,6 +1076,21 @@ fn list_test_provider_seeds(
   providers
 }
 
+fn collect_dependencies(
+  dependencies: mut Set[identity.DefinitionId],
+  declarations: names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+  id: identity.DefinitionId,
+) uses Panic {
+  if declarations.read_declaration(id).owner() is Some(owner) {
+    mut dependencies.insert(owner)
+  }
+  let entry = resolutions.read(id)
+  for dependency in entry.implicit { mut dependencies.insert(dependency) }
+  for dependency in entry.signature_dependencies { mut dependencies.insert(dependency) }
+  for dependency in entry.body_dependencies { mut dependencies.insert(dependency) }
+}
+
 fn list_dependencies(
   declarations: names.DeclarationTable,
   resolutions: resolve.ResolutionTable,
@@ -1082,18 +1098,16 @@ fn list_dependencies(
 ) -> List[identity.DefinitionId]
   uses Panic
 {
-  var dependencies: Set[identity.DefinitionId] = []
+  var references = TypeReferences.default()
   for id in ids {
-    if declarations.read_declaration(id).owner() is Some(owner) {
-      mut dependencies.insert(owner)
-    }
-    let entry = resolutions.read(id)
-    for dependency in entry.implicit { mut dependencies.insert(dependency) }
-    for dependency in entry.signature_dependencies { mut dependencies.insert(dependency) }
-    for dependency in entry.body_dependencies { mut dependencies.insert(dependency) }
+    collect_dependencies(mut references.definitions, declarations, resolutions, id)
   }
-  for provider in list_test_provider_seeds(declarations, ids) { mut dependencies.insert(provider) }
-  dependencies.filter_map(fn(id) { if identity.find_builtin_bound(id) is None { Some(id) } else { None } })
+  for provider in list_test_provider_seeds(declarations, ids) { mut references.definitions.insert(provider) }
+  let intrinsics = references.definitions.filter_map(fn(id) { identity.find_intrinsic_operation(id) })
+  for operation in intrinsics {
+    mut references.collect_signature(intrinsic_signatures.make_signature(operation))
+  }
+  references.definitions.filter_map(fn(id) { if identity.find_builtin_bound(id) is None { Some(id) } else { None } })
 }
 
 internal type TypeReferences(definitions: Set[identity.DefinitionId])
@@ -1250,28 +1264,24 @@ fn TypeReferences.collect_equality(mut self, definition_id: identity.DefinitionI
   }
 }
 
-internal fn load_dependency_definitions(
+fn load_dependency_definitions(
   store: mut database.Store,
   prefetched: mut Map[identity.DefinitionId, database.StageBlob],
   session: workspace.DatabaseSession,
   declaration_table: mut names.DeclarationTable,
   seed_ids: List[identity.DefinitionId],
-  checking_ids: List[identity.DefinitionId],
+  reached: mut Set[identity.DefinitionId],
   definitions: mut program.Program,
   interfaces: mut interface_table.Interfaces,
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  let missing_seeds = seed_ids.filter(fn(id) { !definitions.is_declared(id) })
-  if missing_seeds.is_empty() { return Ok(Unit) }
-  var reached = Set.from_elements(copy checking_ids)
   let reached_ids = mut store.extend_declaration_closure(
-    mut reached, missing_seeds, session.active_package_ids, includes_body_edges: false,
+    mut reached, seed_ids, session.active_package_ids, includes_body_edges: false,
   )?
   var entries: List[core.Definition] = []
   var missing: List[identity.DefinitionId] = []
   for id in reached_ids {
-    if definitions.is_declared(id) { continue }
     if mut prefetched.take(id) is Some(row) {
       mut entries.push(workspace.decode_definition(row)?)
     } else {
@@ -1287,9 +1297,108 @@ internal fn load_dependency_definitions(
   }
   mut entries.append(own stored)
   for entry in entries {
-    if !interfaces.entries.contains(entry.declaration().id) { mut interfaces.install_definition(entry) }
+    mut interfaces.install_definition(entry)
   }
   workspace.install_definitions(own entries, mut definitions)
+  Ok(Unit)
+}
+
+type MemberSearch(
+  selectors: Set[resolve.Selector],
+  visited: Set[identity.DefinitionId],
+  frontier: List[identity.DefinitionId],
+)
+
+fn MemberSearch.advance(
+  mut self,
+  declarations: names.DeclarationTable,
+  interfaces: interface_table.Interfaces,
+  edges: mut Map[identity.DefinitionId, Set[identity.DefinitionId]],
+  requests: mut Set[identity.DefinitionId],
+  reached: Set[identity.DefinitionId],
+) uses Panic, RunForever {
+  var deferred: List[identity.DefinitionId] = []
+  while mut self.frontier.try_pop() is Some(id) {
+    if self.visited.contains(id) { continue }
+    if !reached.contains(id) && identity.find_builtin_type(id) is None {
+      mut requests.insert(id)
+      mut deferred.push(id)
+      continue
+    }
+    mut self.visited.insert(id)
+    if !edges.contains(id) {
+      var references = TypeReferences.default()
+      if interfaces.entries.get(id) is Some(signature) {
+        mut references.collect_interface(signature)
+      } else if identity.find_intrinsic_operation(id) is Some(operation) {
+        mut references.collect_signature(intrinsic_signatures.make_signature(operation))
+      } else if identity.find_builtin_type(id) is Some(Array) {
+        mut references.definitions.insert(identity.make_well_known_id(well_known.Item.List))
+        mut references.definitions.insert(identity.make_builtin_type_id(language.BuiltinType.UInt64))
+      }
+      mut edges.insert(id, own references.definitions)
+    }
+    for dependency in edges[id] { mut self.frontier.push(dependency) }
+    if interfaces.find_type(id) is None && identity.find_builtin_type(id) is None { continue }
+    let stored = declarations.has_stored_members(id)
+    for selector in self.selectors {
+      if selector.select(id) is Some(member)
+        && (stored || declarations.is_declared(member) || selector is Provider(_))
+      {
+        mut self.frontier.push(member)
+      }
+    }
+  }
+  self.frontier = own deferred
+}
+
+fn load_members(
+  store: mut database.Store,
+  prefetched: mut Map[identity.DefinitionId, database.StageBlob],
+  session: workspace.DatabaseSession,
+  declarations: mut names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+  selectors: own Map[identity.DefinitionId, Set[resolve.Selector]],
+  reached: mut Set[identity.DefinitionId],
+  definitions: mut program.Program,
+  interfaces: mut interface_table.Interfaces,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  if session.active_package_ids.is_empty() || (declarations.stored_files.is_empty() && declarations.headers.length() == interfaces.entries.length()) {
+    return Ok(Unit)
+  }
+  var searches: List[MemberSearch] = []
+  for entry in own selectors {
+    var roots: Set[identity.DefinitionId] = [entry.key]
+    collect_dependencies(mut roots, declarations, resolutions, entry.key)
+    for selector in entry.value {
+      if selector is Provider(capability) && interfaces.find_capability(capability) is Some(provided) {
+        for method in provided.methods { mut roots.insert(method.method_definition) }
+      }
+    }
+    mut searches.push(MemberSearch(selectors: own entry.value, visited: [], frontier: roots.map(fn(id) { id })))
+  }
+  var edges: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
+  while !searches.is_empty() {
+    var requests: Set[identity.DefinitionId] = []
+    for search in mut searches {
+      mut search.advance(declarations, interfaces, mut edges, mut requests, reached)
+    }
+    mut searches.retain(fn(search) { !search.frontier.is_empty() })
+    if requests.is_empty() { break }
+    let candidates = requests.map(fn(id) { id })
+    declaration_database.load_stored_declarations(mut store, mut prefetched, session, mut declarations, candidates, replaced: [])?
+    var members: List[identity.DefinitionId] = []
+    for candidate in candidates {
+      if declarations.is_declared(candidate) {
+        mut members.push(candidate)
+      } else {
+        mut reached.insert(candidate)
+      }
+    }
+    load_dependency_definitions(mut store, mut prefetched, session, mut declarations, members, mut reached, mut definitions, mut interfaces)?
+  }
   Ok(Unit)
 }
 
@@ -1428,7 +1537,7 @@ internal fn run_resolve_and_interfaces_in_database(
     declaration_database.grant_paths(package_graph, package_grants), replaced: [],
   ) is Err(error) { return Err(pipeline.Failure.Store(own error)) }
   var resolutions = resolve.ResolutionTable.empty()
-  resolve_definitions_into(
+  let selectors = resolve_definitions_into(
     mut store, mut prefetched, session, mut resolutions, mut symbol_table, package_graph, mut file_table, mut declaration_table, pending, report_progress,
   )?
   var grants = checking.Grants.empty()
@@ -1442,9 +1551,10 @@ internal fn run_resolve_and_interfaces_in_database(
   var interfaces = interface_table.Interfaces.with_capacity(pending.length())
   var checked: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
   report_progress(workspace.Progress.Activity(text: "loading dependencies"))
+  var reached = Set.from_elements(copy pending)
   let dependencies = list_dependencies(declaration_table, resolutions, pending)
   if load_dependency_definitions(
-    mut store, mut prefetched, session, mut declaration_table, dependencies, checking_ids: pending,
+    mut store, mut prefetched, session, mut declaration_table, dependencies, mut reached,
     mut definitions, mut interfaces,
   ) is Err(error) {
     return Err(pipeline.Failure.Store(own error))
@@ -1457,6 +1567,12 @@ internal fn run_resolve_and_interfaces_in_database(
   ) is Err(failures) {
     return Err(render_interface_failure(mut store, session, mut file_table, declaration_table, failures, report_progress))
   }
+  if load_members(
+    mut store, mut prefetched, session, mut declaration_table, resolutions, own selectors,
+    mut reached, mut definitions, mut interfaces,
+  ) is Err(error) {
+    return Err(pipeline.Failure.Store(own error))
+  }
   let invariants = pending.filter(fn(id) {
     interfaces.find_type(id) is Some(declared)
       && declared.invariants is Specification && declared.shape.has_runtime_fields_only()
@@ -1464,7 +1580,7 @@ internal fn run_resolve_and_interfaces_in_database(
   if !invariants.is_empty() {
     report_progress(workspace.Progress.Activity(text: "checking type invariants"))
     inference.check_bodies(
-      mut store, mut prefetched, session, mut interfaces, mut checked, grants, package_graph, file_table, mut declaration_table, resolutions,
+      interfaces, mut checked, grants, package_graph, file_table, declaration_table, resolutions,
       mut definitions, definition_ids: invariants,
       report_progress: fn(progress) { if progress is StageEnded { report_progress(progress) } },
     )?
