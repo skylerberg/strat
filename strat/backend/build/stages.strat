@@ -1,6 +1,7 @@
 use backend.store
 use backend.symbol
 use standard.binary
+use standard.tasks
 
 internal fn digest_of[Value: Decomposable](value: Value) -> store.Digest {
   store.Digest.of(binary.encode(value))
@@ -49,22 +50,6 @@ internal fn run_in_parallel[Input: Storable, Output: Storable](
   own outputs
 }
 
-fn split_into_chunks[Item: Storable](items: own List[Item], length: UInt64) -> List[List[Item]] {
-  var chunks: List[List[Item]] = []
-  var chunk: List[Item] = []
-  for item in own items {
-    mut chunk.push(own item)
-    if chunk.length() >= length {
-      mut chunks.push(own chunk)
-      chunk = []
-    }
-  }
-  if !chunk.is_empty() {
-    mut chunks.push(own chunk)
-  }
-  own chunks
-}
-
 internal type Interruption =
   | Failed(error: BuildError)
   | Evicted(symbols: List[symbol.Symbol])
@@ -104,4 +89,85 @@ fn write_artifacts(entries: List[(store.Key, store.Artifact)]) -> Result[Unit, I
 
 fn fail_storing(error: own store.StoreError) -> Interruption {
   Interruption.Failed(BuildError.Storing(own error))
+}
+
+let worker_limit: UInt64 = 64
+let entries_per_write: UInt64 = 128
+
+type ClaimedItem[Item](position: UInt64, item: Item)
+
+fn claim_item[Item: Storable](queue: tasks.Cell[List[Item]]) -> Option[ClaimedItem[Item]]
+  uses Tasks
+{
+  queue.update(fn(remaining: mut List[Item]) {
+    if remaining.is_empty() {
+      None
+    } else {
+      let item = mut remaining.pop()
+      Some(ClaimedItem(position: remaining.length(), own item))
+    }
+  })
+}
+
+type StageOutputs[Output](position: UInt64, outputs: List[Output])
+
+type WorkerResult[Output](finished: List[StageOutputs[Output]], evicted: List[symbol.Symbol])
+
+fn run_worker[Item: Storable, Cache, Output: Storable](
+  queue: tasks.Cell[List[Item]],
+  create_cache: fn() -> Cache,
+  run: (fn(mut Cache, own Item, mut List[KeyedArtifact]) -> Result[List[Output], Interruption] uses generic Granted),
+) -> Result[WorkerResult[Output], Interruption]
+  uses store.ArtifactStore, Tasks, RunForever, generic Granted
+{
+  var claimed = claim_item(queue)
+  if claimed is None {
+    return Ok(WorkerResult(finished: [], evicted: []))
+  }
+  var cache = create_cache()
+  var finished: List[StageOutputs[Output]] = []
+  var evicted: List[symbol.Symbol] = []
+  var entries: List[KeyedArtifact] = []
+  while own claimed is Some((position, item)) {
+    match run(mut cache, own item, mut entries) {
+      Ok(outputs) => mut finished.push(StageOutputs(position, own outputs))
+      Err(Evicted(symbols)) => mut evicted.append(own symbols)
+      Err(Failed(error)) => return Err(Interruption.Failed(own error))
+    }
+    if entries.length() >= entries_per_write {
+      write_keyed(own entries)?
+      entries = []
+    }
+    claimed = claim_item(queue)
+  }
+  write_keyed(own entries)?
+  Ok(WorkerResult(own finished, own evicted))
+}
+
+fn run_stage[Item: Storable, Cache, Output: Storable](
+  items: own List[Item],
+  create_cache: fn() -> Cache,
+  run: (fn(mut Cache, own Item, mut List[KeyedArtifact]) -> Result[List[Output], Interruption] uses generic Granted),
+) -> Result[List[Output], Interruption]
+  uses store.ArtifactStore, Tasks, RunForever, generic Granted
+{
+  let workers = List.filled(Unit, count: Ordered.min(items.length(), worker_limit))
+  let queue = tasks.Cell[List[Item]].new(own items)
+  let results = run_in_parallel(own workers, run: fn(_) { run_worker(queue, create_cache, run) })
+  var finished: List[StageOutputs[Output]] = []
+  var evicted: List[symbol.Symbol] = []
+  for result in own results {
+    let (finished: worker_finished, evicted: worker_evicted) = (own result)?
+    mut finished.append(own worker_finished)
+    mut evicted.append(own worker_evicted)
+  }
+  if !evicted.is_empty() {
+    return Err(Interruption.Evicted(evicted.sorted_unique()))
+  }
+  mut finished.sort_by(fn(first, second) { Ordered.compare(first.position, second.position) })
+  var outputs: List[Output] = []
+  for (outputs: item_outputs, ..) in own finished {
+    mut outputs.append(own item_outputs)
+  }
+  Ok(own outputs)
 }

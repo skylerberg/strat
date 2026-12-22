@@ -222,10 +222,11 @@ public fn Discovery.next_request(mut self, state: ProgramState) -> Result[Option
 
 type CurrentUnit(symbol: symbol.Symbol, unit: CodeUnit, record: UnitRecord, record_digest: store.Digest)
 
-fn Discovery.list_current_units(
+fn Discovery.list_current_units[Cache](
   self,
   configurations: ConfigurationDigests,
-  digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever modifies captures),
+  digest_inputs: (fn(mut Cache, CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever),
+  cache: mut Cache,
 ) -> Result[List[CurrentUnit], Interruption]
   uses store.ArtifactStore, Panic, RunForever
 {
@@ -240,7 +241,7 @@ fn Discovery.list_current_units(
   for (symbol, unit, ..) in self.batch {
     if stored.get(symbol) is Some(artifact)
       && binary.decode[UnitRecord](artifact.payload) is Ok(record)
-      && digest_inputs(unit, record.dependencies) == artifact.inputs
+      && digest_inputs(mut cache, unit, record.dependencies) == artifact.inputs
     {
       mut current.push(CurrentUnit(symbol, unit: copy unit, own record, record_digest: artifact.output))
     }
@@ -254,7 +255,7 @@ fn Discovery.restore_missing_parts(
   state: ProgramState,
   configurations: ConfigurationDigests,
 ) -> Result[Map[symbol.Symbol, StoredPart], Interruption]
-  uses store.ArtifactStore, Tasks
+  uses store.ArtifactStore, Tasks, RunForever
 {
   var expected: List[ExpectedPart] = []
   for (symbol, unit, record, ..) in current {
@@ -278,13 +279,14 @@ fn Discovery.restore_missing_parts(
   Ok(own restored)
 }
 
-fn Discovery.settle_batch(
+fn Discovery.settle_batch[Cache](
   mut self,
   state: ProgramState,
   symbol_of: fn(CodeUnit) -> symbol.Symbol,
   digest_declared: fn(identity.DefinitionId) -> Option[store.Digest],
-  digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever modifies captures),
-  lower: (fn(own List[LoweringWork], (fn(own LoweredPart) uses Panic modifies captures)) uses Panic, RunForever),
+  create_cache: fn() -> Cache,
+  digest_inputs: (fn(mut Cache, CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever),
+  lower: (fn(mut Cache, own LoweringWork) -> List[LoweredPart] uses Panic, RunForever),
   resolve_position: (fn(SourcePosition) -> sites.Position uses generic Granted),
 ) -> Result[Unit, Interruption]
   uses store.ArtifactStore, Tasks, Panic, RunForever, generic Granted
@@ -295,7 +297,8 @@ fn Discovery.settle_batch(
   for symbol in mut self.settlement.settle_moved(moved, state, configurations, resolve_position)? {
     mut self.include_linked(symbol, state.dependencies)?
   }
-  let current = self.list_current_units(configurations, digest_inputs)?
+  var cache = create_cache()
+  let current = self.list_current_units(configurations, digest_inputs, mut cache)?
   var restored = self.restore_missing_parts(current, state, configurations)?
   for (symbol, unit, record, record_digest) in own current {
     let code = match mut restored.take(symbol) {
@@ -320,40 +323,36 @@ fn Discovery.settle_batch(
   let stale = self.batch.filter(fn(pending) { !self.awaited.contains_key(pending.symbol) }).map(fn(pending) {
     copy pending.unit
   })
-  let has_linked_code = fn(symbol: symbol.Symbol, inputs: store.Digest) {
-    has_code(state.code, symbol, inputs) is Ok(true)
-  }
-  let parts = lower_units(own stale, self.configuration, configurations, has_linked_code, lower)?
-  var entries: List[KeyedArtifact] = []
-  for (symbol, name, unit, outcome) in own parts {
-    match own outcome {
-      Ok((record, code, rejection)) => {
-        let artifact = make_artifact(digest_inputs(unit, record.dependencies), record)
-        let record_digest = artifact.output
-        if rejection is None {
-          mut entries.push(KeyedArtifact(key: make_key(symbol, StageKind.RecordStage, configurations), own artifact))
-        }
-        mut self.settlement.digest_dependencies(record.dependencies, digest_declared)
-        let settled = settle_record(
-          symbol,
-          own unit,
-          own record,
-          record_digest,
-          own code,
-          own rejection,
+  let configuration = self.configuration
+  let parts = run_stage[LoweringWork, Cache, SettledPart](
+    group_by_function(own stale),
+    create_cache,
+    run: fn(worker_cache: mut Cache, work: own LoweringWork, entries: mut List[KeyedArtifact]) {
+      var settled: List[SettledPart] = []
+      for part in own lower(mut worker_cache, own work) {
+        let symbol = part.symbol
+        let awaited = settle_part(
+          own part,
+          configuration,
+          configurations,
           state.code,
           symbol_of,
+          digest_inputs,
           resolve_position,
+          mut worker_cache,
+          mut entries,
         )?
-        mut self.awaited.insert(symbol, AwaitedUnit.Settled(own settled))
+        mut settled.push(SettledPart(symbol, settled: own awaited))
       }
-      Err(cause) => {
-        let failure = UnloweredUnit(symbol, own name, own unit, own cause)
-        mut self.awaited.insert(symbol, AwaitedUnit.Unlowered(own failure))
-      }
+      Ok(own settled)
+    },
+  )?
+  for (symbol, settled) in own parts {
+    if settled is Settled((description, ..)) {
+      mut self.settlement.digest_dependencies(description.edges.dependencies, digest_declared)
     }
+    mut self.awaited.insert(symbol, own settled)
   }
-  write_keyed(own entries)?
   mut self.admit_batch(state.dependencies)
 }
 
@@ -374,6 +373,8 @@ fn Discovery.admit_batch(mut self, dependencies: DependencyIndex) -> Result[Unit
   Ok(Unit)
 }
 
+type LoweringCache(typing: representation.Types, digests: InputDigests)
+
 public fn Discovery.lower(
   mut self,
   state: ProgramState,
@@ -388,30 +389,35 @@ public fn Discovery.lower(
   let system = self.configuration.generator.system()
   let counts_blocks = self.configuration.counts_blocks
   let empty = ProgramState.empty()
-  var digests = InputDigests.empty()
   finish_build(
-    mut self.settle_batch(
+    mut self.settle_batch[LoweringCache](
       if self.is_incremental { state } else { empty },
       symbol_of_unit,
       digest_declared: fn(definition) { digest_declaration(definitions, type_facts, definition) },
-      digest_inputs: fn(unit, dependencies) modifies digests {
-        mut digests.digest_unit(definitions, type_facts, mir_table, constants, unit, dependencies, counts_blocks)
+      create_cache: fn() {
+        LoweringCache(
+          typing: representation.Types.create(definitions, type_facts, native_pointer_width),
+          digests: InputDigests.empty(),
+        )
       },
-      lower: fn(chunk, emit) {
-        var typing = representation.Types.create(definitions, type_facts, native_pointer_width)
-        for work in own chunk {
-          lower_work(
-            definitions,
-            type_facts,
-            mir_table,
-            constants,
-            mut typing,
-            own work,
-            system,
-            counts_blocks,
-            emit: fn(lowered) modifies emit { emit(describe_part(own lowered)) },
-          )
+      digest_inputs: fn(cache: mut LoweringCache, unit, dependencies) {
+        mut cache.digests.digest_unit(definitions, type_facts, mir_table, constants, unit, dependencies, counts_blocks)
+      },
+      lower: fn(cache: mut LoweringCache, work: own LoweringWork) {
+        var parts: List[LoweredPart] = []
+        for lowered in own lower_work(
+          definitions,
+          type_facts,
+          mir_table,
+          constants,
+          mut cache.typing,
+          own work,
+          system,
+          counts_blocks,
+        ) {
+          mut parts.push(describe_part(own lowered))
         }
+        own parts
       },
       resolve_position,
     ),
