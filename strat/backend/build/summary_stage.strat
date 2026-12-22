@@ -1,0 +1,252 @@
+use backend.emission
+use backend.relations
+use backend.ssa
+use backend.store
+use backend.symbol
+
+public type Offer(body: emission.Body, footprints: Map[symbol.Symbol, ssa.Footprint])
+
+public type Summary(offer: Option[Offer], footprint: ssa.Footprint)
+
+public type Code =
+  | Written(body: emission.Body)
+  | Routine(draft: ssa.Draft)
+
+public type SummarizedFunction(function: ssa.Function, summary: Summary)
+
+public type RejectedFunction(symbol: symbol.Symbol, violation: ssa.Violation)
+
+fn collect_footprints(
+  callees: List[symbol.Symbol],
+  summaries: Map[symbol.Symbol, Summary],
+) -> Map[symbol.Symbol, ssa.Footprint] {
+  var known: Map[symbol.Symbol, ssa.Footprint] = [:]
+  for _, summary in summaries {
+    if summary.offer is Some(offer) {
+      for callee, footprint in offer.footprints {
+        mut known.insert(callee, footprint.copy())
+      }
+    }
+  }
+  for callee, summary in summaries {
+    mut known.insert(callee, summary.footprint.copy())
+  }
+  select_values(known, callees)
+}
+
+fn Code.symbol(self) -> symbol.Symbol {
+  match self {
+    Written(body) => body.function().symbol
+    Routine(draft) => draft.function.symbol
+  }
+}
+
+fn Code.calls(self, callee: symbol.Symbol) -> Bool {
+  self is Written(body) && body.list_callees().contains(callee)
+}
+
+fn Code.inline(self, summaries: Map[symbol.Symbol, Summary]) -> Code {
+  match self {
+    Written(body) => Code.Written(inline_offered(body, summaries))
+    Routine(draft) => Code.Routine(draft.copy())
+  }
+}
+
+fn accept_code(code: Code, footprints: Map[symbol.Symbol, ssa.Footprint]) -> Result[ssa.Function, RejectedFunction] {
+  let draft = match code {
+    Written(body) => emission.thread(body, footprints)
+    Routine(routine) => routine.copy()
+  }
+  ssa.check(own draft).map_error(fn(violation) { RejectedFunction(symbol: code.symbol(), violation) })
+}
+
+fn accept_group(
+  group: List[Code],
+  footprints: Map[symbol.Symbol, ssa.Footprint],
+) -> Result[List[ssa.Function], RejectedFunction]
+  ensures result is Ok(functions) ==> functions.length() == group.length()
+{
+  var functions: List[ssa.Function] = []
+  for code in group
+    invariant functions.length() == visited.length()
+  {
+    mut functions.push(accept_code(code, footprints)?)
+  }
+  Ok(own functions)
+}
+
+public fn summarize_group(
+  group: List[Code],
+  summaries: Map[symbol.Symbol, Summary],
+) -> Result[List[SummarizedFunction], RejectedFunction] {
+  if group.is_empty() {
+    return Ok([])
+  }
+  let is_recursive = group.length() > 1 || group[0].calls(group[0].symbol())
+  let inlined = group.map(fn(code) { code.inline(summaries) })
+  let callees = inlined.flat_map(fn(code) {
+    match code {
+      Written(body) => body.list_callees()
+      Routine(_) => []
+    }
+  })
+  var footprints = collect_footprints(callees, summaries)
+  var functions = accept_group(inlined, footprints)?
+  let inferred = relations.infer_footprints(functions.copy(), footprints)
+  if is_recursive {
+    for code, footprint in group.zip(inferred) {
+      mut footprints.insert(code.symbol(), footprint.copy())
+    }
+    functions = accept_group(inlined, footprints)?
+  }
+  var summarized: List[SummarizedFunction] = []
+  for index in 0..group.length() {
+    let offer = match group[index] {
+      Written(body) => offer_body(body, summaries, is_recursive)
+      Routine(_) => None
+    }
+    mut summarized.push(
+      SummarizedFunction(
+        function: functions[index].copy(),
+        summary: Summary(own offer, footprint: inferred[index].copy()),
+      ),
+    )
+  }
+  Ok(own summarized)
+}
+
+type SummaryJob(group: List[Code], summaries: Map[symbol.Symbol, Summary])
+
+fn load_summary_jobs(
+  groups: List[List[symbol.Symbol]],
+  summaries: Map[symbol.Symbol, Summary],
+  calls: RegionCalls,
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+) -> Result[List[SummaryJob], Interruption]
+  uses store.ArtifactStore
+{
+  let members = groups.flat_map(fn(group) { group.copy() })
+  var codes: Map[symbol.Symbol, Code] = [:]
+  for code in load_codes(members, calls.contents, fresh_bodies, configurations)? {
+    mut codes.insert(code.symbol(), code.copy())
+  }
+  Ok(
+    groups.map(fn(group) {
+      SummaryJob(
+        group: group.filter_map(fn(member) { codes.get(member).copy() }),
+        summaries: select_values(summaries, list_external_callees(group, calls.callees)),
+      )
+    }),
+  )
+}
+
+fn summarize_groups(
+  jobs: own List[SummaryJob],
+  functions: mut Map[symbol.Symbol, ssa.Function],
+) -> Result[Map[symbol.Symbol, Summary], Interruption]
+  uses Tasks
+{
+  let outcomes = run_in_parallel(own jobs, run: fn(job: SummaryJob) { summarize_group(job.group, job.summaries) })
+  var summaries: Map[symbol.Symbol, Summary] = [:]
+  for outcome in outcomes {
+    match outcome {
+      Ok(summarized) => for entry in summarized {
+        let symbol = entry.function.symbol()
+        mut summaries.insert(symbol, entry.summary.copy())
+        mut functions.insert(symbol, entry.function.copy())
+      }
+      Err(rejected) => return Err(reject_function(rejected))
+    }
+  }
+  Ok(own summaries)
+}
+
+fn find_threaded(
+  symbol: symbol.Symbol,
+  summary: Option[LinkedRelation],
+  linked: LinkedProgram,
+  evicted: Set[symbol.Symbol],
+) -> Result[Option[LinkedRelations], Interruption] {
+  if evicted.contains(symbol) {
+    return Ok(None)
+  }
+  let relations = match linked.find_unit(symbol)? {
+    Some(previous) => previous.relations.copy()
+    None => None
+  }
+  Ok(own relations.filter(fn(known) { summary is Some(present) && known.threaded.inputs == present.inputs }))
+}
+
+type SummarizedRegion(summaries: RelationTable[Summary], threading: Threading)
+
+fn summarize_region(
+  region: Map[symbol.Symbol, RegionUnit],
+  linked: LinkedProgram,
+  evicted: Set[symbol.Symbol],
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+) -> Result[SummarizedRegion, Interruption]
+  uses store.ArtifactStore, Tasks
+{
+  let calls = arrange_calls(region)
+  let previous = select_previous(calls.mentioned, linked, fn(relations) { relations.summary })?
+  var functions: Map[symbol.Symbol, ssa.Function] = [:]
+  let table = infer_by_level[Summary](
+    StageKind.SummaryStage,
+    calls.levels,
+    calls.contents,
+    calls.callees,
+    previous,
+    evicted,
+    configurations,
+    infer: fn(groups: List[List[symbol.Symbol]], summaries: Map[symbol.Symbol, Summary]) modifies functions {
+      let jobs = load_summary_jobs(groups, summaries, calls, fresh_bodies, configurations)?
+      summarize_groups(own jobs, mut functions)
+    },
+  )?
+  var threading = Threading.empty()
+  var unthreaded: List[symbol.Symbol] = []
+  for symbol in region.keys() {
+    if functions.contains_key(symbol) {
+      continue
+    }
+    match find_threaded(symbol, table.digests.get(symbol).copy(), linked, evicted)? {
+      Some(relations) => mut threading.retain(symbol, relations)
+      None => mut unthreaded.push(symbol)
+    }
+  }
+  let stored = read_artifacts(make_keys(unthreaded, StageKind.ThreadedStage, configurations))?
+  var missing: Set[symbol.Symbol] = []
+  for symbol in unthreaded {
+    let restored = match stored.get(symbol), table.digests.get(symbol) {
+      Some(artifact), Some(summary) if artifact.inputs == summary.inputs => decode_function(artifact.payload)
+      _, _ => None
+    }
+    match restored {
+      Some(function) => mut functions.insert(symbol, function.copy())
+      None => mut missing.insert(symbol)
+    }
+  }
+  let repeated = calls.levels.flat_map(fn(level) {
+    level.filter(fn(group) { group.any(fn(member) { missing.contains(member) }) })
+  })
+  if !repeated.is_empty() {
+    let external = repeated.flat_map(fn(group) { list_external_callees(group, calls.callees) })
+    let summaries = load_relation_values(StageKind.SummaryStage, external, table, previous, configurations)?
+    let jobs = load_summary_jobs(repeated, summaries, calls, fresh_bodies, configurations)?
+    let _ = summarize_groups(own jobs, mut functions)?
+  }
+  var entries: List[(store.Key, store.Artifact)] = []
+  for symbol, function in functions {
+    if table.digests.get(symbol) is Some(summary) {
+      let artifact = make_artifact(inputs: summary.inputs, function.draft())
+      mut threading.include(symbol, LinkedRelation(inputs: summary.inputs, output: artifact.output), function)
+      for key in make_keys([symbol], StageKind.ThreadedStage, configurations) {
+        mut entries.push((key, artifact.copy()))
+      }
+    }
+  }
+  write_artifacts(entries)?
+  Ok(SummarizedRegion(summaries: own table, own threading))
+}
