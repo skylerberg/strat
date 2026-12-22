@@ -16,7 +16,6 @@ type CellFlow(
   arguments: Map[Passing, ssa.ValueId],
   loads: List[HeldValue],
   sources: Map[ssa.ValueId, List[ssa.ValueId]],
-  unwritten: List[HeldValue],
 )
 
 fn add_value(values: mut List[ssa.Value], value: own ssa.Value) -> ssa.ValueId {
@@ -25,15 +24,35 @@ fn add_value(values: mut List[ssa.Value], value: own ssa.Value) -> ssa.ValueId {
   identifier
 }
 
+fn zero_for(
+  values: mut List[ssa.Value],
+  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  type: scalar.Scalar,
+) -> ssa.ValueId {
+  if zeros.get(type) is Some(existing) {
+    return existing
+  }
+  let constant = add_value(mut values, ssa.Value.Computed(ssa.Operation.Constant(type, bits: 0)))
+  mut zeros.insert(type, constant)
+  constant
+}
+
 fn CellFlow.list_parameters(self, block: ssa.BlockId) -> List[HeldValue] {
   copy self.parameters.get(block.index).unwrap_or([])
 }
 
-fn CellFlow.take(mut self, value: ssa.ValueId, cell: CellId, held: ssa.BlockStates) {
-  match held.get(cell.index) {
-    Some(source) => ssa.link(mut self.sources, value, source)
-    None => mut self.unwritten.push(HeldValue(value, cell))
+fn resolve_cell(
+  values: mut List[ssa.Value],
+  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  cells: SlotCells,
+  held: ssa.BlockStates,
+  cell: CellId,
+) -> Option[ssa.ValueId] {
+  if held.get(cell.index) is Some(source) {
+    return Some(source)
   }
+  let described = cells.table.cells.get(cell.index)?
+  Some(zero_for(mut values, mut zeros, described.type))
 }
 
 fn list_definitions(
@@ -59,13 +78,23 @@ fn list_definitions(
   definitions
 }
 
-fn CellFlow.trace_step(mut self, held: mut ssa.BlockStates, cells: SlotCells, accessed: Option[CellId], step: ssa.Step)
+fn CellFlow.trace_step(
+  mut self,
+  values: mut List[ssa.Value],
+  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  held: mut ssa.BlockStates,
+  cells: SlotCells,
+  accessed: Option[CellId],
+  step: ssa.Step,
+)
   ensures held.block_count() == old(held.block_count())
 {
   match step {
     Load(output, ..) => if accessed is Some(cell) {
       mut self.loads.push(HeldValue(value: output, cell))
-      mut self.take(output, cell, held)
+      if resolve_cell(mut values, mut zeros, cells, held, cell) is Some(source) {
+        ssa.link(mut self.sources, output, source)
+      }
     }
     Store(value, ..) => if accessed is Some(cell) {
       mut held.set(cell.index, Some(value))
@@ -89,7 +118,8 @@ fn trace_cells(
   values: mut List[ssa.Value],
 ) -> CellFlow {
   let draft = function.draft()
-  var flow = CellFlow(parameters: [], arguments: [:], loads: [], sources: [:], unwritten: [])
+  var flow = CellFlow(parameters: [], arguments: [:], loads: [], sources: [:])
+  var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
   for placed in place_parameters(function, list_definitions(draft, refined, cells)) {
     var parameters: List[HeldValue] = []
     for cell in placed {
@@ -115,12 +145,12 @@ fn trace_cells(
     for step in block.steps
       invariant held.block_count() == index
     {
-      mut flow.trace_step(mut held, cells, accessed: cells.find_cell(draft, refined, step), step)
+      mut flow.trace_step(mut values, mut zeros, mut held, cells, accessed: cells.find_cell(draft, refined, step), step)
     }
     for edge in block.terminator.edges() {
       for (value: parameter, cell) in flow.list_parameters(edge.target) {
-        mut flow.take(parameter, cell, held)
-        if held.get(cell.index) is Some(argument) {
+        if resolve_cell(mut values, mut zeros, cells, held, cell) is Some(argument) {
+          ssa.link(mut flow.sources, parameter, argument)
           mut flow.arguments.insert(Passing(source: ssa.BlockId(index), parameter), argument)
         }
       }
@@ -376,15 +406,24 @@ fn find_slot_cells(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address
 
 type Predecessor =
   | Stored(access: addresses.Access, value: ssa.ValueId, input: ssa.ValueId)
+  | Copied(
+      target: addresses.Address,
+      source: addresses.Address,
+      bytes: UInt64,
+      input: ssa.ValueId,
+      source_contents: ssa.ValueId,
+    )
   | Moved(input: ssa.ValueId)
+
+type Read(access: addresses.Access, contents: ssa.ValueId)
 
 type LoadedValue =
   | Known(value: ssa.ValueId)
-  | HeldBy(contents: ssa.ValueId)
+  | HeldBy(read: Read)
 
 fn find_loaded_value(
   predecessors: Map[ssa.ValueId, Predecessor],
-  access: addresses.Access,
+  access: own addresses.Access,
   contents: ssa.ValueId,
 ) -> LoadedValue
   decreases contents.index
@@ -395,16 +434,40 @@ fn find_loaded_value(
         return LoadedValue.Known(value)
       }
       if input.index < contents.index && access.is_disjoint_from(stored) {
-        return find_loaded_value(predecessors, access, contents: input)
+        return find_loaded_value(predecessors, own access, contents: input)
       }
-      LoadedValue.HeldBy(contents)
+      LoadedValue.HeldBy(Read(own access, contents))
     }
-    Some(Moved(input)) if input.index < contents.index => find_loaded_value(predecessors, access, contents: input)
-    _ => LoadedValue.HeldBy(contents)
+    Some(Copied(target, source, bytes, input, source_contents)) => {
+      if access.address.root == target.root && access.address.indices == target.indices {
+        let offset = meaning.wrapping_difference(access.address.offset, target.offset)
+        let size = access.largest_size()
+        if offset <= bytes && size <= bytes - offset {
+          if source_contents.index < contents.index {
+            let source_address = addresses.Address(
+              root: source.root,
+              indices: copy source.indices,
+              offset: integers.wrapping_add(source.offset, offset),
+            )
+            return find_loaded_value(
+              predecessors,
+              access: addresses.Access(address: own source_address, type: access.type),
+              contents: source_contents,
+            )
+          }
+          return LoadedValue.HeldBy(Read(own access, contents))
+        }
+        let distance = meaning.wrapping_difference(target.offset, access.address.offset)
+        if input.index < contents.index && (bytes == 0 || (distance >= size && offset >= bytes)) {
+          return find_loaded_value(predecessors, own access, contents: input)
+        }
+      }
+      LoadedValue.HeldBy(Read(own access, contents))
+    }
+    Some(Moved(input)) if input.index < contents.index => find_loaded_value(predecessors, own access, contents: input)
+    _ => LoadedValue.HeldBy(Read(own access, contents))
   }
 }
-
-type Read(access: addresses.Access, contents: ssa.ValueId)
 
 type AvailableLoad(output: ssa.ValueId, block: ssa.BlockId)
 
@@ -483,14 +546,14 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
         let location = numbering.rename(address)
         let current = numbering.rename(contents)
         let access = addresses.Access(address: addresses.locate(numbering.values(), refined, location), type)
-        let holder = match find_loaded_value(predecessors, access, contents: current) {
+        let read = match find_loaded_value(predecessors, own access, contents: current) {
           Known(value) => {
             mut numbering.substitute(output, value)
             continue
           }
-          HeldBy(contents: holder) => holder
+          HeldBy(read) => own read
         }
-        let loads = mut available.get_or_insert(Read(own access, contents: holder), default: [])
+        let loads = mut available.get_or_insert(own read, default: [])
         if loads.find(fn(load) { function.dominators().dominates(load.block, block: user) }) is Some(earlier) {
           mut numbering.substitute(output, earlier.output)
           continue
@@ -509,6 +572,20 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
           if ssa.find_scalar_type(numbering.values(), value) is Some(type) {
             let access = addresses.Access(address: addresses.locate(numbering.values(), refined, address), type)
             mut predecessors.insert(contents.output, Predecessor.Stored(own access, value, input: contents.input))
+          }
+        }
+        Copy(target, source, bytes, contents, source_contents) => {
+          if addresses.constant_of(numbering.values(), bytes) is Some(count) {
+            mut predecessors.insert(
+              contents.output,
+              Predecessor.Copied(
+                target: addresses.locate(numbering.values(), refined, address: target),
+                source: addresses.locate(numbering.values(), refined, address: source),
+                bytes: count,
+                input: contents.input,
+                source_contents,
+              ),
+            )
           }
         }
         Adopt(output, contents) => mut predecessors.insert(output, Predecessor.Moved(input: contents))
@@ -735,7 +812,7 @@ fn find_demands(function: ssa.Function) -> Set[Demand] {
   ssa.reach(roots, dependencies)
 }
 
-fn find_regions_in_memory(cells: SlotCells, flow: CellFlow, needed: Set[ssa.ValueId]) -> Set[ssa.RegionId] {
+fn find_regions_in_memory(cells: SlotCells) -> Set[ssa.RegionId] {
   var copied: Map[ssa.RegionId, List[ssa.RegionId]] = [:]
   for _, (region, source_region, ..) in cells.copies {
     ssa.link(mut copied, region, source_region)
@@ -745,11 +822,6 @@ fn find_regions_in_memory(cells: SlotCells, flow: CellFlow, needed: Set[ssa.Valu
   for index, stays in cells.stays_in_memory.enumerate() {
     if stays {
       mut roots.push(ssa.RegionId(index))
-    }
-  }
-  for (value, cell) in flow.unwritten {
-    if needed.contains(value) && cells.table.cells.get(cell.index) is Some(described) {
-      mut roots.push(described.region)
     }
   }
   ssa.reach(roots, copied)
@@ -796,7 +868,7 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
   var values = copy draft.values
   let flow = trace_cells(function, refined, cells, mut values)
   let needed = ssa.reach(flow.loads.map(fn(load) { load.value }), flow.sources)
-  for region in find_regions_in_memory(cells, flow, needed) {
+  for region in find_regions_in_memory(cells) {
     mut cells.leave_in_memory(Some(region))
   }
   let promoted = Promoted(own cells, own flow, own needed)
