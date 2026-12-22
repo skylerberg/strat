@@ -12,138 +12,70 @@ public fn access_of(mode: language.Mode) -> convention.Access {
   }
 }
 
-fn holds_pointer(value: layout.Layout) -> Bool {
-  match value.form {
-    Empty => false
-    Scalar(type) => type is Pointer
-    Record(fields) => fields.any(fn(field) { holds_pointer(field.layout) })
-    Array(element, ..) => holds_pointer(element)
-    Sum(payloads, ..) => payloads.any(fn(payload) {
-      match payload {
-        Boxed(_) => true
-        Inline(fields) => fields.any(fn(field) { holds_pointer(field.layout) })
-      }
-    })
+type ReachedMemory =
+  | Unreached
+  | Shared
+  | Held(access: convention.Access, beneath: layout.Beneath)
+
+fn access_held(hold: layout.Hold, access: convention.Access) -> convention.Access {
+  if hold is Owned { access } else { convention.Access.Read }
+}
+
+fn reach(target: layout.Target, access: convention.Access) -> ReachedMemory {
+  match target {
+    Elements(hold, beneath) | Object(Box(hold, beneath)) =>
+      ReachedMemory.Held(access: access_held(hold, access), beneath)
+    Object(View(beneath)) => ReachedMemory.Held(access: convention.Access.Read, beneath)
+    Object(Mutable(beneath)) => ReachedMemory.Held(access: convention.Access.Change, beneath)
+    Object(Shared(..) | Environment) => ReachedMemory.Shared
+    Object(Code | Raw) => ReachedMemory.Unreached
   }
 }
 
-type Origin(path: List[body.Hop], offset: UInt64)
-
-fn Origin.shift(self, offset: UInt64) -> Result[Origin, TypeError] {
-  Ok(Origin(path: self.path.copy(), offset: self.offset.checked_add(offset).ok_or(TypeError.TooLarge)?))
-}
-
-fn Origin.enter(self, hop: body.Hop) -> List[body.Hop] {
-  var path = self.path.copy()
-  mut path.push(hop)
+fn locate_target(pointer: layout.HeldPointer) -> List[body.Hop] {
+  var path = pointer.arrays.map(fn(array) { body.Hop.InlineElements(offset: array.offset, size: array.size) })
+  mut path.push(
+    if pointer.target is Elements(..) {
+      body.Hop.PointedElements(pointer.offset)
+    } else {
+      body.Hop.Pointee(pointer.offset)
+    },
+  )
   path
 }
 
-fn Origin.pointee(self) -> List[body.Hop] {
-  self.enter(body.Hop.Pointee(self.offset))
-}
-
-fn describe_object(
-  path: List[body.Hop],
-  contents: layout.Layout,
-  access: convention.Access,
-  holds_mutable_borrow: Bool,
-) -> List[body.Pointee] {
-  var pointees = [body.Pointee.Object(path: path.copy(), access)]
-  if holds_pointer(contents) {
-    let is_read = access is Read && !holds_mutable_borrow
-    let beneath = if is_read { convention.Access.Read } else { convention.Access.Change }
-    mut pointees.push(body.Pointee.Reachable(path: path.copy(), access: beneath))
+fn list_held_memory(value: layout.Layout, access: convention.Access) -> List[body.Pointee] {
+  var pointees: List[body.Pointee] = []
+  for pointer in value.pointers() {
+    let path = locate_target(pointer)
+    let change = convention.Access.Change
+    match reach(pointer.target, access) {
+      Unreached => {}
+      Shared => mut pointees.push(body.Pointee.Reachable(own path, access: change))
+      Held(access: held, beneath) => {
+        mut pointees.push(body.Pointee.Object(path: path.copy(), access: held))
+        match beneath {
+          Plain => {}
+          Pointers => mut pointees.push(
+            body.Pointee.Reachable(own path, access: if held is Read { convention.Access.Read } else { change }),
+          )
+          MutableAccess => mut pointees.push(body.Pointee.Reachable(own path, access: change))
+        }
+      }
+    }
   }
   pointees
 }
 
-fn find_member(members: Members, index: UInt64, type: instances.Type) -> Result[Member, TypeError] {
-  members.fields.get(index).copy().ok_or(TypeError.UnknownMember(type.copy()))
-}
-
-fn Types.list_value_pointees(
-  mut self,
-  type: instances.Type,
-  value: layout.Layout,
-  origin: Origin,
-  access: convention.Access,
-) -> Result[List[body.Pointee], TypeError]
-  decreases value, type
-{
-  if !holds_pointer(value) {
-    return Ok([])
-  }
-  match type {
-    Primitive(_) | Never => Ok([])
-    Shared(_) => Ok([body.Pointee.Reachable(path: origin.pointee(), access: convention.Access.Change)])
-    Function(_) =>
-      Ok([body.Pointee.Reachable(path: origin.shift(environment_offset)?.pointee(), access: convention.Access.Change)])
-    Buffer(element) => {
-      let contents = mut self.describe(element)?
-      let fields = find_buffer_fields(value).ok_or(TypeError.UnknownMember(type.copy()))?
-      let start = origin.shift(fields.address)?
-      let path = start.enter(body.Hop.PointedElements(start.offset))
-      Ok(describe_object(path, contents.layout, access, contents.holds_mutable_borrow))
+public fn permits_change(value: layout.Layout) -> Bool {
+  value.pointers().any(fn(pointer) {
+    match pointer.target {
+      Object(Mutable(_) | Environment) => true
+      Object(Box(beneath, ..) | View(beneath) | Shared(beneath, ..)) | Elements(beneath, ..) =>
+        beneath is MutableAccess
+      Object(Code | Raw) => false
     }
-    Mutable(target) => {
-      let contents = mut self.describe(target)?
-      let change = convention.Access.Change
-      Ok(describe_object(origin.pointee(), contents.layout, change, contents.holds_mutable_borrow))
-    }
-    View(viewed) => {
-      let contents = mut self.describe(viewed)?
-      let read = convention.Access.Read
-      if contents.layout == value {
-        return mut self.list_value_pointees(viewed, value, origin, read)
-      }
-      Ok(describe_object(origin.pointee(), contents.layout, read, contents.holds_mutable_borrow))
-    }
-    Array(element, ..) => {
-      let Array(element: element_layout, ..) = value.form else {
-        return Err(TypeError.UnknownMember(type.copy()))
-      }
-      let path = origin.enter(body.Hop.InlineElements(offset: origin.offset, size: value.size))
-      mut self.list_value_pointees(element, element_layout, Origin(own path, offset: 0), access)
-    }
-    Tuple(_) | Declared(..) => match value.form {
-      Record(fields) => {
-        let members = mut self.list_members(type, variant: None)?
-        var pointees: List[body.Pointee] = []
-        for index, field in fields.enumerate() {
-          let member = find_member(members, index, type)?
-          let start = origin.shift(member.offset)?
-          mut pointees.append(mut self.list_value_pointees(member.type, field.layout, start, access)?)
-        }
-        Ok(own pointees)
-      }
-      Sum(payloads, ..) => {
-        let holds_mutable_borrow = mut self.describe(type)?.holds_mutable_borrow
-        var pointees: List[body.Pointee] = []
-        for index, payload in payloads.enumerate() {
-          match payload {
-            Inline(fields) => {
-              let members = mut self.list_members(type, variant: Some(index))?
-              for position, field in fields.enumerate() {
-                let member = find_member(members, position, type)?
-                let start = origin.shift(member.offset)?
-                mut pointees.append(mut self.list_value_pointees(member.type, field.layout, start, access)?)
-              }
-            }
-            Boxed(offset) => {
-              let box = mut self.list_members(type, variant: Some(index))?.container.ok_or(
-                TypeError.UnknownMember(type.copy()),
-              )?
-              let path = origin.shift(offset)?.pointee()
-              mut pointees.append(describe_object(path, box.contents, access, holds_mutable_borrow))
-            }
-          }
-        }
-        Ok(own pointees)
-      }
-      Empty | Scalar(_) | Array(..) => Err(TypeError.UnknownMember(type.copy()))
-    }
-  }
+  })
 }
 
 public fn Types.pass(
@@ -153,12 +85,5 @@ public fn Types.pass(
   mode: language.Mode,
 ) -> Result[body.Argument, TypeError] {
   let access = access_of(mode)
-  let passed = mut self.lay_out(type)?
-  Ok(
-    body.Argument(
-      value: value.copy(),
-      access,
-      pointees: mut self.list_value_pointees(type, passed, Origin(path: [], offset: 0), access)?,
-    ),
-  )
+  Ok(body.Argument(value: value.copy(), access, pointees: list_held_memory(mut self.lay_out(type)?, access)))
 }
