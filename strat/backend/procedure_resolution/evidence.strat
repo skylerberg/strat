@@ -1,0 +1,181 @@
+use backend.instances
+use backend.layout
+use backend.procedure
+use backend.representation
+use core
+use core.identity
+use mir.mir
+use standard_library.well_known
+
+type Evidence(capability: identity.DefinitionId, record: procedure.Operand)
+
+type Provision(
+  implementation: procedure.Operand,
+  capability: identity.DefinitionId,
+  record: procedure.Operand,
+  mutex: Option[procedure.Operand],
+)
+
+let evidence_words: List[layout.Layout] = [environment_layout.copy(), method_table.copy()]
+let dangling_provider: procedure.Operand = constant(pointer, bits: representation.word_bytes)
+
+fn Scope.find_evidence(self, capability: identity.DefinitionId) -> Result[procedure.Operand, ResolutionError] {
+  for provided in self.evidence.reversed() {
+    if provided.find(fn(evidence) { evidence.capability == capability }) is Some(evidence) {
+      return Ok(evidence.record.copy())
+    }
+  }
+  Err(ResolutionError.MissingEvidence(capability))
+}
+
+fn Scope.leave_provisions(mut self) {
+  let _ = mut self.evidence.try_pop()
+}
+
+fn address_provider(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  provider: mir.Operand,
+) -> Result[procedure.Operand, ResolutionError] {
+  let Use(place, ..) | Borrow(place, ..) = provider else {
+    return Ok(dangling_provider.copy())
+  }
+  let located = locate(mut typing, scope, mut output, place)?
+  let value = adapt(mut typing, mut output, located, strip_borrows(located.type))?
+  if value.place.layout().size == 0 { Ok(dangling_provider.copy()) } else { address_of(mut output, value.place) }
+}
+
+fn write_provision(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  implementation: procedure.Operand,
+  binding: core.Provided,
+) -> Result[procedure.Operand, ResolutionError] {
+  mut typing.note_dependency(binding.capability)
+  mut typing.note_dependency(binding.impl)
+  let provider = accept_type(mut typing.describe_provider(scope.substitution, binding.impl, binding.arguments))?
+  var captured: List[procedure.Operand] = []
+  for capability in provider.capabilities {
+    mut captured.push(scope.find_evidence(capability)?)
+  }
+  let table = instances.Instance.ProviderTable(implementation: binding.impl, arguments: provider.arguments.copy())
+  write_evidence(mut output, implementation, mut output.name(own table), captured)
+}
+
+fn create_mutex(output: mut Output) -> Result[procedure.Operand, ResolutionError] {
+  let mutex = mut output.add_storage(lay_out_scalar(word))?
+  mut output.store(mutex, word_constant(0))?
+  address_of(mut output, mutex)
+}
+
+fn list_provisions(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  provided: List[mir.Provided],
+  can_use_tasks: Bool,
+) -> Result[List[Provision], ResolutionError] {
+  var provisions: List[Provision] = []
+  for provider in provided {
+    let implementation = address_provider(mut typing, scope, mut output, provider.value)?
+    let mutex = if can_use_tasks && provider.requires_lock() { Some(create_mutex(mut output)?) } else { None }
+    for binding in provider.provides {
+      mut provisions.push(
+        Provision(
+          implementation: implementation.copy(),
+          capability: binding.capability,
+          record: write_provision(mut typing, scope, mut output, implementation, binding)?,
+          mutex: mutex.copy(),
+        ),
+      )
+    }
+  }
+  Ok(own provisions)
+}
+
+fn enter_provisions(
+  typing: mut representation.Types,
+  scope: mut Scope,
+  output: mut Output,
+  provided: List[mir.Provided],
+  can_use_tasks: Bool,
+) -> Result[Unit, ResolutionError] {
+  let provisions = list_provisions(mut typing, scope, mut output, provided, can_use_tasks)?
+  let tasks = identity.make_well_known_id(well_known.Item.Tasks)
+  let tasks_record = match provisions.find(fn(provision) { provision.capability == tasks }) {
+    Some(provision) => Some(provision.record.copy())
+    None => scope.find_evidence(tasks).ok()
+  }
+  var entered: List[Evidence] = []
+  for provision in provisions {
+    let record = match provision.mutex, tasks_record {
+      Some(mutex), Some(tasks_evidence) => {
+        let table = mut output.name(instances.Instance.LockedProviderTable(provision.capability))
+        write_evidence(mut output, mutex, table, [provision.record.copy(), tasks_evidence.copy()])?
+      }
+      _, _ => provision.record.copy()
+    }
+    mut entered.push(Evidence(capability: provision.capability, own record))
+  }
+  mut scope.evidence.push(own entered)
+  Ok(Unit)
+}
+
+fn Scope.pass_evidence(
+  self,
+  capabilities: List[identity.DefinitionId],
+) -> Result[List[procedure.Argument], ResolutionError] {
+  var arguments: List[procedure.Argument] = []
+  for capability in capabilities {
+    mut arguments.push(procedure.Argument.Passed(self.find_evidence(capability)?))
+  }
+  Ok(own arguments)
+}
+
+fn load_method(
+  output: mut Output,
+  record: procedure.Operand,
+  slot: UInt64,
+) -> Result[procedure.Operand, ResolutionError] {
+  let contents = accept(mut output.writer.follow(record, lay_out_words(evidence_words)?))?
+  let slots = slot.checked_add(1).ok_or(ResolutionError.MismatchedOperands)?
+  let table = procedure.Operand.Copy(accept(contents.field(1))?)
+  let methods = accept(mut output.writer.follow(table, lay_out_words(List.filled(code_layout, slots))?))?
+  let entry = procedure.Operand.Copy(accept(methods.field(slot))?)
+  mut output.define(procedure.Definition.Use(own entry), code_layout)
+}
+
+fn open_method(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  capability: identity.DefinitionId,
+  slot: UInt64,
+) -> Result[Callable, ResolutionError] {
+  let signature = accept_type(mut typing.describe_method(capability, slot))?
+  let record = scope.find_evidence(capability)?
+  Ok(
+    Callable(
+      target: procedure.Target.Computed(load_method(mut output, record, slot)?),
+      interface: accept_type(mut typing.describe_interface(signature))?,
+      leading: [procedure.Argument.Passed(own record)],
+      own signature,
+      trailing: [],
+    ),
+  )
+}
+
+fn call_method(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  capability: well_known.Item,
+  method: well_known.Method,
+  arguments: List[procedure.Argument],
+) -> Result[procedure.Value, ResolutionError] {
+  let definition = identity.make_well_known_id(capability)
+  let slot = accept_type(mut typing.find_method_slot(definition, identity.make_well_known_method_id(method)))?
+  open_method(mut typing, scope, mut output, definition, slot)?.call(mut output, arguments)
+}
