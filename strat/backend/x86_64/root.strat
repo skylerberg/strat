@@ -703,16 +703,39 @@ let foreign_result_vectors: List[registers.PhysicalRegister] = [vector(0), vecto
 
 fn result_registers_of(convention: signature.Convention) -> view List[registers.PhysicalRegister] {
   match convention {
-    Native => native_result_registers
+    Native | Cold => native_result_registers
     Foreign | Variadic(_) => foreign_result_registers
   }
 }
 
 fn result_vectors_of(convention: signature.Convention) -> view List[registers.PhysicalRegister] {
   match convention {
-    Native => native_result_vectors
+    Native | Cold => native_result_vectors
     Foreign | Variadic(_) => foreign_result_vectors
   }
+}
+
+fn preserved_registers_of(described: signature.Signature) -> Option[List[registers.PhysicalRegister]] {
+  if !(described.convention() is Cold) {
+    return Some(copy callee_saved)
+  }
+  let returned = assign_locations(
+    described.results(),
+    result_registers_of(described.convention()),
+    result_vectors_of(described.convention()),
+  )?
+  var preserved: List[registers.PhysicalRegister] = []
+  for register in list_general_registers() {
+    if !returned.locations.contains(Location.InRegister(register)) {
+      mut preserved.push(register)
+    }
+  }
+  for register in vectors {
+    if !returned.locations.contains(Location.InRegister(register)) {
+      mut preserved.push(register)
+    }
+  }
+  Some(own preserved)
 }
 
 let caller_saved: List[registers.PhysicalRegister] = [
@@ -966,8 +989,11 @@ fn select_call(
       mut pinned.push(writes_to(output.register, physical))
     }
   }
-  var clobbers = physical_registers(registers.RegisterClass.General, result_assignment.locations)
-  mut clobbers.append(physical_registers(registers.RegisterClass.FloatingPoint, result_assignment.locations))
+  var clobbers: List[registers.PhysicalRegister] = []
+  if !(convention is Cold) {
+    clobbers = physical_registers(registers.RegisterClass.General, result_assignment.locations)
+    mut clobbers.append(physical_registers(registers.RegisterClass.FloatingPoint, result_assignment.locations))
+  }
   mut selected.add_pinned(Instruction.Call(own target), own pinned, own clobbers)
   let result_start = argument_assignment.stack_bytes
   for output, location in results.zip(result_assignment.locations) {
@@ -2344,7 +2370,9 @@ type SlotOffset(bytes: UInt64)
 type Frame(
   slots: List[SlotOffset],
   first_spill: UInt64,
+  first_saved_vector: UInt64,
   saved: List[encoding.Register],
+  saved_vectors: List[encoding.Register],
   bytes: UInt64,
   has_pointer: Bool,
 )
@@ -2383,12 +2411,20 @@ fn arrange_frame(
 ) -> Result[Frame, FrameError] {
   let occupied = registers.list_occupied(selection.problem, proposal)
   var saved: List[encoding.Register] = []
-  for register in callee_saved {
+  var saved_vectors: List[encoding.Register] = []
+  for register in selection.preserved {
     if occupied.contains(register) {
-      mut saved.push(register_from(register))
+      if register.index < 16 {
+        mut saved.push(register_from(register))
+      } else {
+        mut saved_vectors.push(register_from(register))
+      }
     }
   }
-  if selection.outgoing_bytes > ssa.greatest_stack_bytes || proposal.spill_slots > ssa.greatest_stack_bytes {
+  if selection.outgoing_bytes > ssa.greatest_stack_bytes
+    || proposal.spill_slots > ssa.greatest_stack_bytes
+    || saved_vectors.length() > 16
+  {
     return Err(FrameError.LargerThanStack)
   }
   let base = align_up(selection.outgoing_bytes, alignment: 16)
@@ -2404,12 +2440,18 @@ fn arrange_frame(
   }
   let first_spill = align_up(base + placement.bytes, alignment: 8)
   let saved_bytes: UInt64 = if saved.length() % 2 == 1 { 8 } else { 0 }
-  let total = align_up(first_spill + 8 * proposal.spill_slots + saved_bytes, alignment: 16) - saved_bytes
+  let (first_saved_vector, unaligned_total): (UInt64, UInt64) = if saved_vectors.is_empty() {
+    (0, first_spill + 8 * proposal.spill_slots)
+  } else {
+    let vector_start = align_up(first_spill + 8 * proposal.spill_slots, alignment: 16)
+    (vector_start, vector_start + 16 * saved_vectors.length())
+  }
+  let total = align_up(unaligned_total + saved_bytes, alignment: 16) - saved_bytes
   if total > ssa.greatest_stack_bytes {
     return Err(FrameError.LargerThanStack)
   }
-  let has_pointer = needs_frame_pointer(selection.blocks) || total > 0 || !saved.is_empty()
-  Ok(Frame(slots: own offsets, first_spill, own saved, bytes: total, has_pointer))
+  let has_pointer = needs_frame_pointer(selection.blocks) || total > 0 || !saved.is_empty() || !saved_vectors.is_empty()
+  Ok(Frame(slots: own offsets, first_spill, first_saved_vector, own saved, own saved_vectors, bytes: total, has_pointer))
 }
 
 fn enter_frame(frame: Frame) -> Option[encoding.Code] {
@@ -2426,6 +2468,12 @@ fn enter_frame(frame: Frame) -> Option[encoding.Code] {
     mut code.append(probe_pages(frame.bytes)?)
   } else if frame.bytes > 0 {
     lower_stack(mut code, frame.bytes)
+  }
+  for index, register in frame.saved_vectors.enumerate() {
+    let offset = integers.try_from_integer[Int32, UInt64](
+      integers.checked_add(frame.first_saved_vector, integers.checked_multiply(index, 16)?)?,
+    ).ok()?
+    mut code.store_vector(encoding.Memory.Based(base: encoding.rsp, index: None, displacement: offset), register)
   }
   Some(own code)
 }
@@ -2485,6 +2533,12 @@ fn probe_pages(bytes: UInt64) -> Option[encoding.Code] {
 fn leave_frame(frame: Frame) -> Option[encoding.Code] {
   var code = encoding.Code.empty()
   if frame.has_pointer {
+    for index, register in frame.saved_vectors.enumerate() {
+      let offset = integers.try_from_integer[Int32, UInt64](
+        integers.checked_add(frame.first_saved_vector, integers.checked_multiply(index, 16)?)?,
+      ).ok()?
+      mut code.load_vector(register, encoding.Memory.Based(base: encoding.rsp, index: None, displacement: offset))
+    }
     let is_lowered = frame.bytes > 0
     if is_lowered && frame.saved.is_empty() {
       mut code.move(encoding.rsp, encoding.rbp)
@@ -3286,7 +3340,12 @@ type CodeExit =
 
 type CodeBlock(steps: List[CodeStep], exit: CodeExit, splits_edge: Bool)
 
-type Selection(problem: registers.Problem, blocks: List[CodeBlock], outgoing_bytes: UInt64)
+type Selection(
+  problem: registers.Problem,
+  blocks: List[CodeBlock],
+  outgoing_bytes: UInt64,
+  preserved: List[registers.PhysicalRegister],
+)
 
 type Access = Read | Written | WrittenEarly
 
@@ -4740,6 +4799,7 @@ fn select(function: view ssa.LoweredFunction, system: System, level: Level) -> O
       problem: describe_problem(own uses.classes, own operands),
       blocks: own code_blocks,
       outgoing_bytes: uses.outgoing_bytes,
+      preserved: preserved_registers_of(described)?,
     ),
   )
 }
