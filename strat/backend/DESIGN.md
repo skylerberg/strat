@@ -582,8 +582,9 @@ None of them changes the header or the regions.
 
 | Method | Requires | Ensures | Used by |
 |---|---|---|---|
+| `add_value(operation)` | Each operand has the type that the operation takes. The operands are available together at one point. A division or a conversion is guarded | The value exists and nothing uses it. An equal operation gives the value that is there | Expressions, strength, slots |
 | `replace_value(value, by)` | Both have the same scalar type. `by` is available where `value` is defined. Each division and conversion that `value` guards accepts `by` | Each use of `value` names `by` | Expressions, loads, slots |
-| `remove_step(point)` | Its scalar outputs have no use, and it neither creates nor consumes contents | Each contents value that it replaced takes the place of its output | Unused steps, slots |
+| `remove_step(point)` | Nothing uses its scalar outputs or the contents that it creates. It consumes no contents | Each contents value that it replaced takes the place of its output | Unused steps, slots |
 | `move_load(point, block)` | `block` dominates the load. The address is available at its end, and the region of the load has contents there | The load is the last step of `block` and names those contents | Hoisting |
 | `add_parameter(block, type, arguments)` | `block` is not the entry. There is one argument for each edge to it, of that type and available at the end of its source | `block` has a new parameter without a use | Slots, strength |
 | `change_edges(block, change)` | `change` keeps one of the edges, skips an empty block, or appends the only successor whose only predecessor is `block` | No other block changes. Blocks that are no longer reachable are gone | Control flow, switches |
@@ -592,9 +593,15 @@ None of them changes the header or the regions.
 - **They keep a function well formed, not its meaning.** `replace_value` accepts
   any value of the right type that is available. That it is an equal value is
   what the rule in the pass states, and the interpreter checks it in tests.
-- **One call holds many changes.** A pass gives `replace_value` a renaming and
-  `remove_step` a set of points. Otherwise each change would visit the whole
-  function.
+- **One call holds many changes,** and its contract bounds its time. A pass gives
+  `replace_value` a renaming and `remove_step` a set of points. The time of a call
+  is linear in the size of the function, which is its values, steps, edges, and
+  arguments, plus the number of changes. A bound names nothing else, so a cost that grows with
+  the program cannot enter unseen. `copy_blocks` is linear in the size of the copy too.
+- **No pass removes an allocation together with its free.** `Free`, `Adopt`, and
+  `Discard` consume contents, so `remove_step` rejects them, and an `Allocate` whose
+  contents one of them consumes has a use. An `Allocate` goes only when nothing names
+  its contents, as in a block that ends in a panic.
 - **The dominator tree is the hard part.** `change_edges` and `copy_blocks` change
   it. The others keep it, and so keep every home that they do not name.
 
