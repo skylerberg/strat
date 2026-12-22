@@ -1,0 +1,187 @@
+use backend.interpreter
+use backend.ssa
+use compilation
+use core.identity
+use core.program
+use database
+use diagnostics.locations
+use mir.mir
+use packages.manifest
+use packages.project
+use pipeline
+use specialization
+use standard.sqlite
+use standard_library.libc
+use support.format
+use support.path
+use type_properties
+use workspace
+
+let program_name: String = "app"
+
+type CheckedTrial(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  sources: locations.SourceMap,
+  evaluations: compilation.Evaluations,
+  session: workspace.DatabaseSession,
+)
+
+type TrialError =
+  | Rejected(messages: List[String])
+  | Storing(message: String)
+  | WithoutBody(function: String)
+  | Violating(function: String, violation: ssa.Violation)
+  | Faulted(function: String, fault: interpreter.Fault)
+  | Differing(expected: List[UInt64], results: List[UInt64])
+  | Leaking(blocks: UInt64)
+
+fn trial_module(trial: Trial) -> path.ModulePath {
+  path.ModulePath(package: path.Package(parts: [copy program_name]), modules: [copy trial.name])
+}
+
+fn make_trial_file(trial: Trial) -> project.PackageFile {
+  let file = path.FilePath(module_path: trial_module(trial), name: copy trial.name)
+  project.PackageFile(path: file.to_string(), own file, bytes: copy trial.source.bytes())
+}
+
+fn make_package(trial: Trial) -> project.Package {
+  project.Package(
+    name: path.Package(parts: [copy program_name]),
+    directory: copy program_name,
+    strat: Some(copy manifest.strat_version()),
+    dependencies: [],
+    files: [make_trial_file(trial)],
+  )
+}
+
+fn identify_function(trial: Trial, function: String) -> identity.DefinitionId {
+  identity.make_definition_id(path.ItemPath.Top(module_path: trial_module(trial), name: copy function))
+}
+
+fn name_function(definition: identity.DefinitionId) -> specialization.Named {
+  specialization.Named.Function(
+    specialization.FunctionName(instance: specialization.root(definition), absent: []),
+  )
+}
+
+fn list_called(trial: Trial) -> List[identity.DefinitionId] {
+  trial.calls.map(fn(call) { identify_function(trial, call.function) }).distinct()
+}
+
+fn describe_diagnostics(reported: List[workspace.Reported]) -> TrialError {
+  TrialError.Rejected(reported.map(fn(entry) { "${entry.file.to_string()}: ${entry.diagnostic.message}" }))
+}
+
+fn describe_store_error(error: sqlite.Error) -> TrialError {
+  TrialError.Storing(format.sqlite_error(error))
+}
+
+fn check_trial(
+  store: mut database.Store,
+  standard: project.Package,
+  trial: Trial,
+  system: libc.System,
+) -> Result[CheckedTrial, TrialError]
+  uses Panic, RunForever
+{
+  let packages = [copy standard, make_package(trial)]
+  let context = pipeline.DatabaseContext(
+    workspace_root: "/${program_name}",
+    compiler_version: "trial",
+    prebuilt_packages: [:],
+    now: 0,
+  )
+  var definitions, sources, session, checked_count = match pipeline.check_program(
+    packages,
+    target_packages: packages.map(fn(package) { copy package.name }),
+    mut store,
+    context,
+    report_progress: fn(_) {},
+  ) {
+    Checked(definitions, sources, session, checked, ..) =>
+      (own definitions, own sources, own session, checked.length())
+    Failed(errors) => return Err(describe_diagnostics(errors.diagnostics))
+    StoreError(error) => return Err(describe_store_error(error))
+  }
+  var type_facts = type_properties.derive(definitions)
+  let lowered = match compilation.lower_and_check(
+    mut definitions,
+    mut type_facts,
+    mut sources,
+    can_publish: true,
+    system,
+    checked_count,
+    proves: false,
+    run: Some(compilation.RunTarget(entries: list_called(trial), includes_tests: false)),
+    mut store,
+    session,
+    report_progress: fn(_) {},
+  ) {
+    LoweredInDatabase(lowered) => own lowered
+    MirStoreError(error) => return Err(describe_store_error(error))
+  }
+  if !lowered.diagnostics.is_empty() {
+    return Err(describe_diagnostics(lowered.diagnostics))
+  }
+  Ok(
+    CheckedTrial(
+      own definitions,
+      own type_facts,
+      own sources,
+      evaluations: own lowered.evaluations,
+      own session,
+    ),
+  )
+}
+
+fn CheckedTrial.list_names(
+  mut self,
+  store: mut database.Store,
+  trial: Trial,
+) -> Result[List[specialization.Named], TrialError]
+  uses Panic, RunForever
+{
+  let selected = list_called(trial).map(name_function)
+  let listed = compilation.list_program(
+    mut store,
+    self.session,
+    mut self.definitions,
+    mut self.type_facts,
+    mut self.evaluations,
+    selected,
+    known: [],
+  ).map_error(fn(error) { describe_store_error(error) })?
+  Ok(listed.compile.map(fn(entry) { copy entry.named }))
+}
+
+fn CheckedTrial.load_bodies(
+  mut self,
+  store: mut database.Store,
+  names: List[specialization.Named],
+  system: libc.System,
+) -> Result[mir.CheckedTable, TrialError]
+  uses Panic, RunForever
+{
+  let requests = names.filter_map(fn(named) {
+    match named {
+      Function(function) => Some(compilation.CodeRequest.Body(copy function.instance))
+      _ => None
+    }
+  })
+  let closure = compilation.load_unknown_code(
+    mut self.definitions,
+    mut self.type_facts,
+    mut self.sources,
+    mir.MirTable.default(),
+    mut self.evaluations,
+    system,
+    mut store,
+    self.session,
+    requests,
+    is_known: fn(_) { false },
+  ).map_error(fn(error) { describe_store_error(error) })?
+  (own closure.check_except(self.definitions, self.type_facts, mut store, self.session, compiled: [])).map_error(
+    fn(error) { describe_store_error(error) },
+  )
+}
