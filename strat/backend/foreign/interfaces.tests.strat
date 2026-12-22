@@ -1,0 +1,256 @@
+use backend.convention
+use backend.emission
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use standard_library.libc
+
+fn define_tested(function: Function) -> signature.Function.Imported
+  uses Panic
+{
+  match define_import(function) {
+    Ok(defined) => own defined
+    Err(_) => Panic.crash("${function.symbol.name} has no signature")
+  }
+}
+
+fn find_called(function: libc.Function, system: libc.System) -> Operation.Call
+  uses Panic
+{
+  match describe_function(function, system) {
+    Operation(operation) if operation is Call(..) => operation.copy()
+    _ => Panic.crash("${libc.show_function(function)} is not a call")
+  }
+}
+
+fn find_binding_call(call: libc.SqliteCall) -> Operation.Call
+  uses Panic
+{
+  match describe_binding(libc.Binding.Sqlite(call), linux_x86_64) {
+    Operation(operation) if operation is Call(..) => operation.copy()
+    _ => Panic.crash("the binding is not a call")
+  }
+}
+
+fn find_called_import(function: libc.Function) -> signature.Function.Imported
+  uses Panic
+{
+  match define_call(find_called(function, linux_x86_64)) {
+    Ok(defined) => own defined
+    Err(_) => Panic.crash("${libc.show_function(function)} has no signature")
+  }
+}
+
+fn expect_scalars(function: Function, defined: signature.Function.Imported)
+  uses Panic
+{
+  let name = function.symbol.name
+  if defined.signature.parameters() != function.parameters.map(fn(parameter) { parameter.scalar }) {
+    Panic.crash("${name} has other parameters")
+  }
+  let results: List[scalar.Scalar] = match function.result {
+    Some(type) => [type]
+    None => []
+  }
+  if defined.signature.results() != results {
+    Panic.crash("${name} has another result")
+  }
+  let expected = match function.variadic_from {
+    Some(first) => signature.Convention.Variadic(fixed_count: first)
+    None => signature.Convention.Foreign
+  }
+  if defined.signature.convention() != expected {
+    Panic.crash("${name} has another convention")
+  }
+}
+
+test "each function of the C library has a signature with its scalars" uses Panic {
+  for system in list_systems() {
+    for function in list_runtime_functions(system) {
+      expect_scalars(function, define_tested(function))
+    }
+    for operation in list_operations(system) {
+      if operation is Call(output, ..) {
+        let function = describe_callee(operation)
+        match define_call(operation) {
+          Ok(defined) => expect_scalars(function, defined)
+          Err(_) => Panic.crash("${function.symbol.name} has no signature")
+        }
+        if output is CopiedBytes(length) {
+          let measured = measure_call(function, length)
+          expect_scalars(measured, define_tested(measured))
+        }
+      }
+    }
+  }
+}
+
+test "each confirmed effect belongs to a function that is described" uses Panic {
+  var described: Set[String] = []
+  for system in list_systems() {
+    for function in list_all_functions(system) {
+      mut described.insert(function.symbol.name.copy())
+    }
+  }
+  for name in list_confirmed_effects().keys() {
+    if !described.contains(name) {
+      Panic.crash("${name} is not described")
+    }
+  }
+}
+
+type LoadedTwice(first: ssa.ValueId, second: ssa.ValueId)
+
+fn load_across(called: signature.Function.Imported, passed: Option[UInt64]) -> LoadedTwice
+  uses Panic
+{
+  let word = scalar.Scalar.Integer(scalar.Width.Bits64)
+  let external = signature.Place(root: signature.Root.External, path: [], extent: signature.Extent.Exact)
+  var described = signature.Signature.create(signature.Convention.Native, [], signature.Outcome.Returns([]))
+  mut described.add_effect(signature.Effect(place: own external, access: signature.Access.Write))
+  let entry = emission.enter(
+    signature.Function.Defined(symbol: symbol.Symbol.Item(high: 9, low: 1), signature: own described),
+  )
+  var writer = entry.writer.copy()
+  let tested = mut writer.reserve(ssa.Slot(bytes: 8, alignment: 8))
+  let other = mut writer.reserve(ssa.Slot(bytes: 8, alignment: 8))
+  let seven = mut writer.compute(ssa.Operation.Constant(type: word, bits: 7))
+  mut writer.store(tested, value: seven)
+  mut writer.store(other, value: seven)
+  let _ = mut writer.load(word, tested)
+  var arguments: List[emission.Argument] = []
+  for index, type in called.signature.parameters().enumerate() {
+    if type is Pointer {
+      let memory = if passed == Some(index) { tested } else { other }
+      mut arguments.push(
+        emission.Argument.Pointing(value: memory.address, referents: [ssa.Referent.Start(memory.place.copy())]),
+      )
+    } else {
+      mut arguments.push(emission.Argument.Plain(mut writer.compute(ssa.Operation.Constant(type, bits: 0))))
+    }
+  }
+  let callee = ssa.Callee.Declared(called.copy())
+  let results: List[List[ssa.Place]] = called.signature.results().map(fn(_) { [] })
+  if !ssa.accepts(callee, argument_count: arguments.length(), result_count: results.length()) {
+    Panic.crash("the arguments do not match the callee")
+  }
+  let _ = mut writer.call(callee, arguments, results, origin: None)
+  let _ = mut writer.load(word, tested)
+  mut writer.return_values([])
+  let Ok(draft) = own writer.finish() else {
+    Panic.crash("the function is not written")
+  }
+  if ssa.check(draft.copy()) is Err(_) {
+    Panic.crash("the function is not well formed")
+  }
+  var contents: List[ssa.ValueId] = []
+  for block in draft.blocks {
+    for located in block.steps {
+      if located.step is Load(contents: loaded, ..) {
+        mut contents.push(loaded)
+      }
+    }
+  }
+  if contents.length() != 2 {
+    Panic.crash("the function has ${contents.length()} loads")
+  }
+  LoadedTwice(first: contents[0], second: contents[1])
+}
+
+fn keeps_load(called: signature.Function.Imported, passed: Option[UInt64]) -> Bool
+  uses Panic
+{
+  let loaded = load_across(called, passed)
+  loaded.first != loaded.second
+}
+
+test "a load of what a pure function reads is redundant after the call" uses Panic {
+  for function in [strlen(), memchr(), memcmp()] {
+    let defined = define_tested(function)
+    assert !keeps_load(defined, passed: Some(0))
+    assert !keeps_load(defined, passed: None)
+  }
+  assert !keeps_load(define_tested(memcmp()), passed: Some(1))
+}
+
+test "a load of what a write sends is redundant after the call" uses Panic {
+  assert !keeps_load(find_called_import(libc.Function.Write), passed: Some(1))
+  assert !keeps_load(find_called_import(libc.Function.Pwrite), passed: Some(1))
+}
+
+test "a load of what a read fills is kept after the call" uses Panic {
+  assert keeps_load(find_called_import(libc.Function.Read), passed: Some(1))
+  assert keeps_load(find_called_import(libc.Function.Pread), passed: Some(1))
+}
+
+test "a load of a local that no argument reaches is redundant after a read" uses Panic {
+  assert !keeps_load(find_called_import(libc.Function.Read), passed: None)
+}
+
+fn define_binding(call: libc.SqliteCall) -> signature.Function.Imported
+  uses Panic
+{
+  match define_call(find_binding_call(call)) {
+    Ok(defined) => own defined
+    Err(_) => Panic.crash("the binding has no signature")
+  }
+}
+
+test "a load of a text that SQLite copies is redundant after the call" uses Panic {
+  assert !keeps_load(define_binding(libc.SqliteCall.BindText), passed: Some(2))
+  assert !keeps_load(define_binding(libc.SqliteCall.BindBlob), passed: Some(2))
+  assert !keeps_load(define_binding(libc.SqliteCall.ResultBlob), passed: Some(1))
+}
+
+test "a load of an argument is kept after a call whose effects are unconfirmed" uses Panic {
+  assert keeps_load(find_called_import(libc.Function.Stat), passed: Some(0))
+  assert keeps_load(find_called_import(libc.Function.Getaddrinfo), passed: Some(0))
+  assert keeps_load(define_binding(libc.SqliteCall.Exec), passed: Some(1))
+}
+
+fn expect_interface(call: Operation.Call) -> convention.Interface
+  uses Panic
+{
+  match describe_call(call) {
+    Ok(interface) => own interface
+    Err(_) => Panic.crash("the call has no interface")
+  }
+}
+
+test "a function that depends on the current thread says so" uses Panic {
+  assert expect_interface(find_called(libc.Function.Errno, linux_x86_64)).external is CurrentThread
+  assert expect_interface(find_called(libc.Function.Errno, macos_arm64)).external is CurrentThread
+  for system in list_systems() {
+    for name in ["pthread_self", "pthread_getspecific"] {
+      let function = find_function(name, system).expect("the function is described")
+      assert describe_import(function) is Ok(interface) && interface.external is CurrentThread
+    }
+  }
+}
+
+test "a started process reads the strings whose addresses its arguments hold" uses Panic {
+  let interface = expect_interface(find_called(libc.Function.PosixSpawnp, linux_x86_64))
+  let positions: List[UInt64] = [4, 5]
+  for index in positions {
+    assert interface.parameters.get(index) is Some(Pointer(memory: Addresses(Read), ..))
+  }
+}
+
+test "a resolved path is within the buffer that the caller passes" uses Panic {
+  let resolved = expect_interface(find_called(libc.Function.Realpath, linux_x86_64))
+  assert resolved.produced is Returns(provenance, ..) && provenance == [convention.Provenance.Borrowed([1])]
+  let current = expect_interface(find_called(libc.Function.Getcwd, linux_x86_64))
+  assert current.produced is Returns(provenance, ..) && provenance == [convention.Provenance.Borrowed([0])]
+}
+
+test "the tail of a prepared text is within the text" uses Panic {
+  let interface = expect_interface(find_binding_call(libc.SqliteCall.Prepare))
+  assert interface.parameters.get(4) is Some(Pointer(stored: PointsTo(provenance), ..))
+    && provenance == convention.Provenance.Borrowed([1])
+}
+
+test "a constant text may be passed to a function whose effects are unconfirmed" uses Panic {
+  let interface = expect_interface(find_binding_call(libc.SqliteCall.OpenMemory))
+  assert interface.parameters.get(0) is Some(Pointer(memory: Reachable(Read), is_retained: true, ..))
+}
