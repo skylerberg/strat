@@ -381,8 +381,10 @@ therefore follow from one pass, and `ssa.check` rejects any other graph.
 uses, that types match, that guarded operands are proven, and that contents
 are linear. `Function.draft` states that every reference is in range, so a pass
 can index a checked function without `Panic`. `Function.homes` gives the point
-where each value becomes available, and states that the home of each scalar
-operand precedes its use in a step, a terminator, or an edge. A computed value
+where each value becomes available. The theorem `uses_are_available` states for a
+block that the home of each scalar operand precedes its use in a step, a
+terminator, or an edge. A proof names it where it needs the fact, so the
+quantifiers stay out of the context of every other proof. A computed value
 that nothing uses can have no home. The checker is tested for the other
 properties and does not state them as postconditions.
 
