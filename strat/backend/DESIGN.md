@@ -402,6 +402,67 @@ of type `Contents(region)`, so memory needs no separate analysis.
   integer and names no memory. Without the effect, the call is dead and is
   deleted.
 
+## The printed form of SSA
+
+`Draft.print` writes a function, and `print_step` writes one step. This is
+`lower_row_sum` of `examples`, which adds a row of a matrix to a sum:
+
+```text
+fn 00000000000000000000000000000001 (ptr, ptr, i64, i64) -> ()
+  r0 = p0.0:24
+  r1 = p0.0:8.*[]
+  r2 = p0.0:8.*[].0:8.*[]
+  r3 = p1
+values:
+  v9: ptr = element v8 + v2 * 24 + 0
+  v11: i64 = i64 0
+  v14: i8 = less.i64 v12, v3
+  v16: ptr = element v15 + v12 * 8 + 0
+  v19: i64 = add.i64 v18, v17
+  v21: i64 = i64 1
+  v22: i64 = add.i64 v12, v21
+b0 (v0: ptr, v1: ptr, v2: i64, v3: i64, v4: r0, v5: r1, v6: r2, v7: r3):
+  v8: ptr = load v0 [v4]
+  v10: ptr = load v9 [v5]
+  jump b1 (v11, v7)
+b1 (v12: i64, v13: r3):
+  branch v14, b2, b3
+b2 ():
+  v15: ptr = load v9 [v5]
+  v17: i64 = load v16 [v6]
+  v18: i64 = load v1 [v13]
+  store v1, v19 [v13 -> v20]
+  jump b1 (v22, v20)
+b3 ():
+  return () [v13]
+```
+
+| Written | Meaning |
+|---|---|
+| `v8: ptr = ...` | The definition of a value, with its scalar type |
+| `v4: r0` | A value that is the contents of the region `r0` |
+| `[v4]`, `[v13 -> v20]` | Contents that a step reads, and contents that it replaces |
+| `[v3 -> none]`, `[none -> v3]` | Contents that a step consumes, and contents that it creates |
+| `call c0 (v1)`, `call v5 as t0 (v1)` | A call of a declared function, and a call of an address |
+| `@2` | The site of a call, for backtraces |
+| `c0`, `t0`, `y0`, `s0`, `r0`, `@0` | An entry of the head |
+
+The form decides what the types hold:
+
+- **The head holds what lines would repeat.** `Header` holds the callees, the
+  signatures of computed callees, the referents whose address is taken, the
+  slots, and the sites. A step holds an id. Equal ids are equal entries.
+- **A pure operation is a value, not a step.** It is listed under `values`,
+  because it belongs to no block.
+- **Only a step that calls has a site:** `Allocate`, `Free`, and `Call`. An
+  inlined site names the site of its caller, `@2 = ...:0 in @0`, so inlining
+  copies no list of sites.
+- **A rare and wide step is `indirect`.** A step is as large as its largest inline
+  variant, which is `Store` with four ids.
+- **An optimization returns `Code`,** which is the values and the blocks.
+  `Function.rewrite` checks it against the head that the function owns, and
+  returns the function unchanged when the check fails.
+
 ## Choosing optimizations
 
 An optimization answers a cause of slow code, not a slow program.
@@ -573,8 +634,8 @@ prevents it. The backend does not support the sanitizers.
 A call passes nothing for a backtrace. A panic walks the frame pointers and
 looks up each return address, so only a panic pays for its trace.
 
-- An `Origin` list on a step names the source site and then the sites of the
-  calls that were inlined around it, innermost first.
+- `Header.trace` lists the source site of a step and then the sites of the calls
+  that were inlined around it, innermost first.
 - A generator adds one `LineEntry` for each of them at the offset that follows a
   call, which is the return address.
 - The linker keeps one row for each function that has line entries, with its
