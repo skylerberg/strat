@@ -72,9 +72,16 @@ stored. `translation` answers how the machine does it.
   each may point to, and the places of its results. Its effects are derived from
   them and from the callee's signature, and are not stored.
 - **`finish` checks the body and then threads it.** The checks are of ownership
-  and of the declared effects. Threading gives every region its contents along
-  every path. The ownership check computes no contents, and threading reports no
-  mistake of the producer.
+  and of the declared effects. Threading divides the memory into regions and gives
+  every region its contents along every path. It is a total function: a doubt about
+  an alias makes a region larger and is never an error.
+- **An access can name several places.** They are the alternatives that it may
+  touch, and the partition puts them into one region.
+- **`Adopt` moves contents only out of a region of its own.** Two conditions must
+  hold, and the postcondition of `separate_moves` states both: the memory and its
+  owner each lie in a region of one object with one owner, and no step uses the
+  region of the memory again before a step establishes it. Otherwise the partition puts
+  the memory and its owner into one region, and nothing moves.
 - **Only `finish` can fail.** It reports a block without an end, heap memory that
   is neither freed nor reached from the result, an access to memory that `adopt`
   moved, an effect without a place, and an undeclared effect.
@@ -213,6 +220,13 @@ of type `Contents(region)`, so memory needs no separate analysis.
   later, so an entry alias relates what its environment reaches to `External`.
   The locals that a task captures therefore share a region with `External` in
   the whole enclosing function.
+  The function can also have captured the evidence through which its receiver is
+  called, so every environment that the callee receives gets the same alias.
+- **A task's environment needs no alias with `External`.** Ownership compares the
+  effects of sibling tasks, so no other task writes what a task captures by
+  borrow. Other tasks do change a shared value, but a function reaches its
+  contents only between the calls that lock and unlock it, and both relate them
+  to `External`.
 - **An alias states when it holds.** An entry alias of a `Signature` holds
   while the body runs, and a return alias holds once the function has returned.
   A body begins with its entry aliases, and a call relates both.
