@@ -1,134 +1,211 @@
-use backend.body
 use backend.convention
+use backend.evidence
+use backend.instances
 use backend.layout
+use backend.procedure
+use backend.representation
+use backend.scalar
 use backend.symbol
+use core.identity
 
-public type Parameter(access: convention.Access, layout: layout.Layout)
+let word_layout: layout.Layout = layout.lay_out_scalar(scalar.Scalar.Integer(scalar.Width.Bits64))
 
-public type Signature(parameters: List[Parameter], result: layout.Layout, returns: Bool)
-
-fn pass(
-  value: body.Operand,
-  access: convention.Access,
-  passed: layout.Layout,
-  reach: convention.Access.Read | convention.Access.Change,
-) -> Result[body.Argument, GlueError] {
-  let pointees = list_pointers(passed).map(fn(held) { body.Pointee.Reachable(path: held.path.copy(), access: reach) })
-  Ok(body.Argument(value: value.copy(), access, own pointees))
+fn define(
+  writer: mut procedure.Writer,
+  definition: own procedure.Definition,
+  produced: layout.Layout,
+) -> Result[procedure.Operand, GlueError] {
+  Ok(accept(mut writer.define(own definition, produced))?.take())
 }
 
-fn pass_pointer(value: body.Operand) -> Result[body.Argument, GlueError] {
-  pass(value, convention.Access.Read, lay_out_pointer(layout.PointerKind.Environment), reach: convention.Access.Change)
-}
-
-fn forward(place: body.Place, access: convention.Access) -> Result[body.Argument, GlueError] {
-  pass(body.Operand.Read(place.copy()), access, place.layout, reach: convention.Access.Change)
-}
-
-fn list_referents(place: body.Place) -> Result[List[body.Place], GlueError] {
-  Ok(
-    list_pointers(place.layout).map(fn(held) {
-      var steps = held.steps.copy()
-      mut steps.push(body.Step.Follow)
-      extend(place, steps, empty_layout)
-    }),
+fn add_local(
+  writer: mut procedure.Writer,
+  home: procedure.Home,
+  contents: layout.Layout,
+) -> Result[procedure.Place, GlueError] {
+  let local = mut writer.add_local(
+    procedure.Declaration(home, layout: contents.copy(), dependencies: procedure.Dependencies(held: [], behind: [])),
   )
+  writer.local_place(local).ok_or(GlueError.MismatchedShape)
 }
 
-fn invoke(
-  builder: mut body.Builder,
-  callee: own body.Callee,
-  arguments: own List[body.Argument],
-  target: Option[body.Place],
-  borrowed: List[body.Place],
-) {
-  let call = body.Call(own callee, own arguments, borrowed: borrowed.copy(), retained: [], reaches_external: true)
-  mut builder.add(body.Statement.Invoke(target: target.copy(), own call), site: None)
-}
-
-fn receive(builder: mut body.Builder, parameters: List[Parameter]) -> List[body.Place] {
-  var places: List[body.Place] = []
-  for parameter in parameters {
-    let local = mut builder.add_parameter(parameter.layout, parameter.access)
-    mut places.push(place_of(local, parameter.layout))
+fn declare_parameter(parameter: convention.Parameter, index: UInt64) -> procedure.Declaration {
+  let received = procedure.Dependency(
+    path: [],
+    origin: procedure.Origin.Incoming(procedure.LocalId.Parameter(index)),
+    origin_path: [],
+    access: procedure.SourceAccess.Change,
+  )
+  let (home, value) = match parameter {
+    Pointer(..) => (procedure.Home.Register, evidence.environment_layout.copy())
+    Value(layout: passed, access) => {
+      let is_addressed = access is Change || convention.pass_parameter(passed, access) is ByAddress
+      (if is_addressed { procedure.Home.Memory } else { procedure.Home.Register }, passed.copy())
+    }
   }
-  places
+  procedure.Declaration(home, layout: own value, dependencies: procedure.Dependencies(held: [own received], behind: []))
 }
 
-fn receive_pointer(builder: mut body.Builder, kind: layout.PointerKind) -> body.Place {
-  let value = lay_out_pointer(kind)
-  place_of(mut builder.add_parameter(value, convention.Access.Read), value)
+fn open_entry(name: symbol.Symbol, interface: convention.Interface) -> Result[procedure.Writer, GlueError] {
+  var parameters: List[procedure.Declaration] = []
+  for index, parameter in interface.parameters.enumerate() {
+    mut parameters.push(declare_parameter(parameter, index))
+  }
+  accept(procedure.Writer.create(name, interface, parameters, locals: []))
 }
 
-fn forward_each(parameters: List[Parameter], places: List[body.Place]) -> Result[List[body.Argument], GlueError] {
-  var arguments: List[body.Argument] = []
-  for index, parameter in parameters.enumerate() {
-    mut arguments.push(forward(places.get(index).ok_or(GlueError.MismatchedShape)?, parameter.access)?)
+fn find_parameter(writer: procedure.Writer, index: UInt64) -> Result[procedure.Place, GlueError] {
+  writer.local_place(procedure.LocalId.Parameter(index)).ok_or(GlueError.MismatchedShape)
+}
+
+fn read_parameter(writer: procedure.Writer, index: UInt64) -> Result[procedure.Operand, GlueError] {
+  Ok(procedure.Operand.Copy(find_parameter(writer, index)?))
+}
+
+fn consume(place: procedure.Place) -> procedure.Operand {
+  let contents = place.layout()
+  if contents == contents.borrowed() {
+    procedure.Operand.Copy(place.copy())
+  } else {
+    procedure.Operand.Move(place.copy())
+  }
+}
+
+fn is_passed_by_address(parameter: convention.Parameter) -> Bool {
+  parameter is Value(layout: value, access) && convention.pass_parameter(value, access) is ByAddress
+}
+
+fn pass_place(place: procedure.Place, parameter: convention.Parameter) -> procedure.Argument {
+  match parameter {
+    Value(access: Consume, ..) => procedure.Argument.Passed(consume(place))
+    Value(access: Change, ..) => procedure.Argument.InPlace(place.copy())
+    Value(access: Read, ..) if place.has_address() && is_passed_by_address(parameter) =>
+      procedure.Argument.InPlace(place.copy())
+    Value(access: Read, ..) | Pointer(..) => procedure.Argument.Passed(procedure.Operand.Copy(place.copy()))
+  }
+}
+
+fn keeps_access(received: convention.Access, passed: convention.Access, contents: layout.Layout) -> Bool {
+  let is_copied = contents == contents.borrowed() && !(received is Change) && !(passed is Change)
+  received == passed || is_copied
+}
+
+fn forward_parameter(
+  writer: mut procedure.Writer,
+  index: UInt64,
+  received: convention.Parameter,
+  expected: convention.Parameter,
+) -> Result[procedure.Argument, GlueError] {
+  let place = find_parameter(writer, index)?
+  match received, expected {
+    Value(layout: value, access), Value(access: passed, ..) => {
+      if !keeps_access(access, passed, value) {
+        return Err(GlueError.MismatchedShape)
+      }
+      Ok(pass_place(place, expected))
+    }
+    Pointer(..), Value(layout: value, access: Change) => {
+      let pointed = accept(mut writer.follow(procedure.Operand.Copy(own place), value))?
+      Ok(procedure.Argument.InPlace(own pointed))
+    }
+    _, _ => Ok(procedure.Argument.Passed(procedure.Operand.Copy(own place)))
+  }
+}
+
+fn forward_parameters(
+  writer: mut procedure.Writer,
+  first: UInt64,
+  received: List[convention.Parameter],
+  expected: List[convention.Parameter],
+) -> Result[List[procedure.Argument], GlueError] {
+  if received.length() != expected.length() {
+    return Err(GlueError.MismatchedShape)
+  }
+  var arguments: List[procedure.Argument] = []
+  for position in 0..received.length() {
+    let index = first.checked_add(position).ok_or(GlueError.TooLarge)?
+    mut arguments.push(forward_parameter(mut writer, index, received[position], expected[position])?)
   }
   Ok(own arguments)
 }
 
-fn list_borrowed(parameters: List[Parameter], places: List[body.Place]) -> Result[List[body.Place], GlueError] {
-  var borrowed: List[body.Place] = []
-  for index, parameter in parameters.enumerate() {
-    let place = places.get(index).ok_or(GlueError.MismatchedShape)?
-    if !(parameter.access is Consume) && convention.pass_parameter(parameter.layout, parameter.access) is ByAddress {
-      mut borrowed.push(place.copy())
-    }
-    mut borrowed.append(list_referents(place)?)
+fn call(
+  writer: mut procedure.Writer,
+  callee: procedure.Callee,
+  arguments: List[procedure.Argument],
+) -> Result[Option[procedure.Value], GlueError] {
+  let arranged = accept(procedure.create_call(callee: callee.copy(), arguments: arguments.copy(), site: None))?
+  if callee.interface.produced is Diverges {
+    accept(mut writer.diverge_here(own arranged))?
+    return Ok(None)
   }
-  Ok(own borrowed)
+  Ok(Some(accept(mut writer.invoke(own arranged))?))
 }
 
-fn invoke_for_result(
-  builder: mut body.Builder,
-  callee: own body.Callee,
-  arguments: own List[body.Argument],
-  produced: layout.Layout,
-  borrowed: List[body.Place],
-) -> body.Operand {
-  if produced.size == 0 {
-    invoke(mut builder, own callee, own arguments, target: None, borrowed: [])
-    return body.Operand.Nothing
+fn call_for_value(
+  writer: mut procedure.Writer,
+  callee: procedure.Callee,
+  arguments: List[procedure.Argument],
+) -> Result[procedure.Value, GlueError] {
+  call(mut writer, callee, arguments)?.ok_or(GlueError.MismatchedShape)
+}
+
+fn call_for_effect(
+  writer: mut procedure.Writer,
+  callee: procedure.Callee,
+  arguments: List[procedure.Argument],
+) -> Result[Unit, GlueError] {
+  let _ = call(mut writer, callee, arguments)?
+  Ok(Unit)
+}
+
+fn finish(
+  writer: own procedure.Writer,
+  terminator: own procedure.Terminator,
+) -> Result[procedure.Procedure, GlueError] {
+  let builder = accept(own writer.end(own terminator))?
+  accept(own builder.finish())
+}
+
+fn return_value(
+  writer: own procedure.Writer,
+  returned: Option[procedure.Value],
+) -> Result[procedure.Procedure, GlueError] {
+  let terminator = match returned {
+    Some(value) if value.layout().size == 0 => procedure.Terminator.Return(procedure.Operand.Empty)
+    Some(value) => procedure.Terminator.Return(value.take())
+    None => procedure.Terminator.Unreachable
   }
-  let target = add_place(mut builder, produced)
-  invoke(mut builder, own callee, own arguments, Some(target.copy()), borrowed)
-  body.Operand.Read(own target)
+  finish(own writer, own terminator)
 }
 
-fn end_call(builder: mut body.Builder, value: own body.Operand, returns: Bool) {
-  mut builder.end(if returns { body.Terminator.Return(own value) } else { body.Terminator.Unreachable })
+fn return_nothing(writer: own procedure.Writer) -> Result[procedure.Procedure, GlueError] {
+  finish(own writer, procedure.Terminator.Return(procedure.Operand.Empty))
 }
 
-public fn write_forwarder(
-  name: symbol.Symbol,
-  called_by: body.Convention,
-  signature: Signature,
-  callee: symbol.Symbol,
-) -> Result[body.Body, GlueError] {
-  var builder = body.Builder.create(name, called_by, signature.result)
-  let places = receive(mut builder, signature.parameters)
-  let value = invoke_for_result(
-    mut builder,
-    body.Callee.Direct(callee),
-    forward_each(signature.parameters, places)?,
-    signature.result,
-    list_borrowed(signature.parameters, places)?,
-  )
-  end_call(mut builder, own value, signature.returns)
-  finish_body(own builder)
+type DescribedFunction(signature: representation.Signature, callee: procedure.Callee)
+
+fn describe_function(
+  typing: mut representation.Types,
+  function: instances.FunctionInstance,
+) -> Result[DescribedFunction, GlueError] {
+  let signature = accept_type(mut typing.describe_function(function))?
+  let interface = accept_type(mut typing.describe_interface(signature))?
+  let target = procedure.Target.Defined(procedure.Item.Instance(instances.Instance.Function(function.copy())))
+  Ok(DescribedFunction(own signature, callee: procedure.Callee(own target, own interface)))
 }
 
-public fn write_callback(
-  name: symbol.Symbol,
-  signature: Signature,
-  callee: symbol.Symbol,
-) -> Result[body.Body, GlueError] {
-  let passes_address = signature.parameters.any(fn(parameter) {
-    convention.pass_parameter(parameter.layout, parameter.access) is ByAddress
-  })
-  if passes_address || convention.pass_result(signature.result) is ByAddress {
-    return Err(GlueError.MismatchedShape)
+fn plain_function(definition: identity.DefinitionId) -> instances.FunctionInstance {
+  instances.FunctionInstance(definition, arguments: [], absent: [])
+}
+
+fn describe_without_evidence(
+  typing: mut representation.Types,
+  definition: identity.DefinitionId,
+) -> Result[procedure.Callee, GlueError] {
+  let described = describe_function(mut typing, plain_function(definition))?
+  match described.signature.capabilities.first() {
+    Some(capability) => Err(GlueError.MissingEvidence(capability))
+    None => Ok(described.callee.copy())
   }
-  write_forwarder(name, body.Convention.Foreign, signature, callee)
 }

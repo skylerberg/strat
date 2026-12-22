@@ -6,43 +6,54 @@ Each package's types and public functions are final enough to implement
 against. A body that is `todo` is unimplemented.
 
 ```text
-MIR ─► elaboration ─► resolution ─► body ─► translation ─► ssa ─► optimization ─► ssa
-            instances ─┘   │  glue ───┘         │                                  │
-                           └─► expansion        │                           ┌──────┼──────┐
-                                                │                         arm64  x86_64  wasm
-                           structural, runtime ─┴─► emission                └──┬───┘
-                                                                            object ─► linker ─► image
+MIR ─► elaboration ─► resolution ─► procedure ─► translation ─► ssa ─► optimization ─► ssa
+            instances ─┘   │  glue ───┘              │                                  │
+                           ├─► expansion             │                           ┌──────┼──────┐
+                           └─► evidence              │                         arm64  x86_64  wasm
+                                structural, runtime ─┴─► emission                └──┬───┘
+                                                                                 object ─► linker ─► image
 ```
 
 ## From MIR to SSA
 
-`body` is a program format of its own: plain data with layouts, byte offsets,
-symbols, and explicit checks, and no type of the front end. It separates two
-questions. `resolution` answers what a program means: which function a call
+`procedure` is a program format of its own: values with layouts, places, and
+operations that name their failures, with no type of the front end. It separates
+two questions. `resolution` answers what a program means: which function a call
 reaches, how a type is laid out, and where evidence and captured values are
 stored. `translation` answers how the machine does it.
 
 | Package | Input | Output | Never imports |
 |---|---|---|---|
-| `resolution` | An elaborated MIR graph and an instance | `body.Body` | `ssa`, `emission`, `regions` |
-| `glue` | An instance without a MIR body | `body.Body` | `mir`, `ssa`, `emission` |
-| `translation` | `body.Body` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
-| `expansion` | One buffer or foreign operation | Statements of `body` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
+| `resolution` | An elaborated MIR graph and an instance | `procedure.Procedure` | `ssa`, `emission`, `regions` |
+| `glue` | An instance without a MIR body | `procedure.Procedure`, or a `Datum` for a table | `mir`, `ssa`, `emission` |
+| `expansion` | One foreign or runtime operation | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
+| `evidence` | The parts of an evidence record or a capability table | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
+| `translation` | `procedure.Procedure` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
 | `emission` | Calls of `Writer` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
 - **Capabilities and closures are not special after `resolution`.** Evidence is
   a record in a local, a closure is a record of a code address and an
-  environment, and a call through either is a `body.Callee`.
-- **Decisions are in the program.** No table beside a `Body` says what a
-  statement means.
-- **Intrinsics are ordinary statements.** `expansion` writes a push, for example,
-  as a resize when the buffer is full and two assignments. `body.Primitive` holds
-  only what statements cannot express: allocation, copying a range, and atomic
-  access.
+  environment, and a call through either is a `procedure.Callee`.
+- **Decisions are in the program.** No table beside a `Procedure` says what an
+  operation means.
+- **A procedure names items, not symbols.** An `Item` is an instance, a text, a
+  literal, or a part of the runtime. `Procedure.list_items` and
+  `Datum.list_instances` derive what a unit references, so a unit cannot name
+  what it does not reference.
+- **A check belongs to its operation.** `Checked` holds an operation with the block
+  that it continues at when it fails, or states that it is proven not to fail.
+- **A local declares what it depends on.** `Dependencies` lists the origins of the
+  memory that the local's pointers reach. The writer rejects a store of a pointer
+  whose origin the local does not declare.
+- **An operation on a buffer is one effect.** `translation` writes a push,
+  for example, as a resize when the buffer is full and a store. `expansion`
+  writes the operations that call C or the runtime.
 - **An address converted to an integer is exposed.** `translation` relates the
   memory that it reaches to `External`, and an access through an integer address
   is an access to `External`.
-- **An environment or provider is the first entry of `Body.parameters`.**
+- **Hidden parameters have fixed positions.** The environment of a closure and the
+  evidence record of a method come first. The evidence of a direct call and the
+  capability table of a closure come after the declared parameters.
 - **`emission.Writer` builds SSA for every function but the routines.**
   `translation` and `structural` use it, and see no region, contents value, or
   block under construction. `runtime` uses `ssa.Builder`, so `finish` does not
@@ -58,7 +69,10 @@ stored. `translation` answers how the machine does it.
 - **An inferred footprint narrows the declared effects.** `thread` takes the
   footprints of the callees. It cuts each declared effect down to the places that the
   callee's footprint names, in the callee's own names, and then replaces them by the
-  places of the arguments. An effect that ends or creates memory stays as declared,
+  places of the arguments. The access is the weaker of the declared and the inferred
+  one. A footprint records one access for a whole region, so a place that the callee
+  only reads is listed as written if the callee writes other memory of its region.
+  An effect that ends or creates memory stays as declared,
   except a partial free of a callee that frees nothing. No address is analyzed to
   find where an argument points.
 - **`finish` compares the body with its signature.** The two are written by
@@ -109,27 +123,6 @@ stored. `translation` answers how the machine does it.
   is neither freed nor reached from the result, an access to memory that `adopt`
   moved, an effect without a place, and an undeclared effect.
 
-### Rules of `body`
-
-1. The producer starts blocks in the order of MIR, and a block's index is its
-   position in that order. A jump to an equal or lower index is a back edge.
-2. A check is a comparison, a `Branch`, and a block that calls a failure routine
-   and ends in `Unreachable`. A divisor and a float converted to an integer are
-   valid where the statement stands.
-3. A place is dereferenceable for the size of its layout. A place that can lie
-   past the end, such as the start of a slice, has an empty layout.
-4. Storing an address, or copying a value that contains one, relates the memory
-   behind both. No table states loans.
-5. `Call.borrowed` lists the places that the result can point into.
-   `Call.retained` lists the places whose address the callee keeps, which are
-   then `External`.
-6. `Pointee` states what a callee does to the memory behind an argument's
-   pointers. `Consume` applies to one object, so it never covers memory that the
-   argument only views. `Change` includes freeing a part.
-7. An argument passed by address reads a place, and the callee can overwrite a
-   consumed one.
-8. The target of an `Aggregate` or `Variant` does not overlap its operands.
-
 ## Rules
 
 1. Only `instances`, `elaboration`, `resolution`, `glue`, `foreign`, `runtime`,
@@ -176,7 +169,9 @@ A program that the C backend compiles and this one does not is a defect.
   do not fit into memory ends as any function does whose frame is too large:
   the stack is exhausted.
 - The distance of a call is the linker's matter. It reaches a far target
-  through a stub. An image holds at most 2 GiB, since the rows of the function
+  through a stub. An arm64 function longer than `object.longest_branching_fragment`
+  has no `Arm64Branch26`: its calls go through a register that holds the address,
+  and so do its jumps that a branch does not reach. An image holds at most 2 GiB, since the rows of the function
   table hold signed distances of 32 bits.
 - Only the edges can fail: the store, and writing the image, when the disk or
   the system refuses.
@@ -202,10 +197,7 @@ type between the two layers is wrong, and the type is what changes.
 
 | Fact | Known in | Lost in | Reconstructed by |
 |---|---|---|---|
-| The variants that a `match` selects among | MIR | `body` | `FormSwitches` |
-| Which operation a check guards | MIR | `body` | The check patterns of `SimplifyExpressions` |
-| The places that a view borrows from | The ownership checker | MIR | `translation` and `regions`, from stored addresses |
-| Which static objects a program changes | `runtime` | `body.Root.Static` | `expansion`, which exposes their addresses |
+| Which operation a check guards | `procedure` | `ssa` | The check patterns of `SimplifyExpressions` |
 | Proven ranges, orders, and disjointness | The prover | The prover's stored result | `SimplifyExpressions`, in part |
 
 Each row is a defect to remove.
@@ -515,6 +507,12 @@ links the whole image.
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
+
+A relocated definition moves in its file and keeps its body. The linked unit names
+the record of its lowering by digest. The build reads the positions from that
+record and renders the sites of the unit again. It computes no key and lowers
+nothing. If the store holds another record, the build settles the unit as a changed
+one.
 
 Declared effects come from a signature. An inferred footprint comes from a body
 and only narrows them. A development build uses only declared effects, so an
