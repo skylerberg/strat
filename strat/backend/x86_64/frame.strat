@@ -10,7 +10,7 @@ type SlotOffset(bytes: UInt64)
   invariant bytes <= ssa.greatest_stack_bytes
 
 type Frame(
-  slots: Map[UInt64, SlotOffset],
+  slots: List[SlotOffset],
   first_spill: UInt64,
   saved: List[encoding.Register],
   bytes: UInt64,
@@ -21,7 +21,7 @@ type Frame(
 
 type FrameError =
   | LargerThanStack
-  | InvalidSlot(slot: UInt64)
+  | UnsupportedAlignment(alignment: UInt64)
 
 fn align_up(offset: UInt64, alignment: UInt64) -> UInt64
   requires alignment >= 1 && offset + alignment <= UInt64.maximum
@@ -29,57 +29,6 @@ fn align_up(offset: UInt64, alignment: UInt64) -> UInt64
 {
   let excess = offset % alignment
   if excess == 0 { offset } else { offset + (alignment - excess) }
-}
-
-fn Source.address(self) -> Option[Address] {
-  match self {
-    Loaded(address) => Some(address.copy())
-    Located | Immediate(_) => None
-  }
-}
-
-fn Check.address(self) -> Option[Address] {
-  match self {
-    Integers(source, ..) | Floats(source, ..) => source.address()
-    LoadedInteger(address, ..) => Some(address.copy())
-  }
-}
-
-fn list_addresses(instruction: Instruction) -> List[Address] {
-  let address = match instruction {
-    LoadAddress(address)
-    | Load(address, ..)
-    | LoadFloat(address, ..)
-    | Store(address, ..)
-    | StoreImmediate(address, ..)
-    | StoreFloat(address, ..)
-    | AtomicExchange(address)
-    | AtomicAdd(address)
-    | AtomicOr(address)
-    | AtomicWrite(address, ..)
-    | CompareExchange(address) => Some(address.copy())
-    Extend(source, ..)
-    | Arithmetic(source, ..)
-    | Sum(source)
-    | Multiply(source, ..)
-    | MultiplyImmediate(source, ..)
-    | CountBits(source, ..)
-    | FloatArithmetic(source, ..)
-    | FusedMultiplyAdd(source, ..)
-    | SquareRoot(source, ..)
-    | Round(source, ..)
-    | IntegerToFloat(source, ..)
-    | FloatToInteger(source, ..)
-    | ConvertPrecision(source, ..)
-    | MoveToFloat(source, ..) => source.address()
-    SetIf(check, ..) | MoveIf(check, ..) | SetFlags(check) => check.address()
-    CopyBytes(source, target, ..) => return [source.copy(), target.copy()]
-    _ => None
-  }
-  match address {
-    Some(address) => [address.copy()]
-    None => []
-  }
 }
 
 fn register_from(physical: registers.PhysicalRegister) -> encoding.Register {
@@ -101,6 +50,28 @@ fn list_locations(proposal: registers.Proposal) -> List[registers.Location] {
   locations
 }
 
+type StackUsage(slots: Set[UInt64], needs_pointer: Bool)
+
+fn find_stack_usage(blocks: List[MachineBlock]) -> StackUsage {
+  var slots: Set[UInt64] = []
+  var needs_pointer = false
+  for block in blocks {
+    for step in block.steps {
+      if step.instruction is Call(_) {
+        needs_pointer = true
+      }
+      for address in list_addresses(step.instruction) {
+        match address.base {
+          SlotBase(slot, ..) => mut slots.insert(slot)
+          IncomingArguments => needs_pointer = true
+          InRegister(..) | SymbolBase(_) | OutgoingArguments => {}
+        }
+      }
+    }
+  }
+  StackUsage(own slots, needs_pointer)
+}
+
 fn arrange_frame(selection: Selection, proposal: registers.Proposal) -> Result[Frame, FrameError] {
   let locations = list_locations(proposal)
   var saved: List[encoding.Register] = []
@@ -112,42 +83,30 @@ fn arrange_frame(selection: Selection, proposal: registers.Proposal) -> Result[F
   if selection.outgoing_bytes > ssa.greatest_stack_bytes || proposal.spill_slots > ssa.greatest_stack_bytes {
     return Err(FrameError.LargerThanStack)
   }
+  let usage = find_stack_usage(selection.blocks)
   var bytes = align_up(selection.outgoing_bytes, alignment: 16)
+  if bytes > ssa.greatest_stack_bytes {
+    return Err(FrameError.LargerThanStack)
+  }
   var alignment: UInt64 = 16
-  var makes_call = false
-  var slots: Map[UInt64, SlotOffset] = [:]
-  for block in selection.blocks
-    invariant 1 <= alignment && alignment <= page_bytes && bytes <= ssa.greatest_stack_bytes + page_bytes
+  var slots: List[SlotOffset] = []
+  for index, slot in selection.slots.enumerate()
+    invariant 1 <= alignment && alignment <= page_bytes && bytes <= ssa.greatest_stack_bytes
   {
-    for step in block.steps
-      invariant 1 <= alignment && alignment <= page_bytes && bytes <= ssa.greatest_stack_bytes + page_bytes
-    {
-      if step.instruction is Call(..) {
-        makes_call = true
-      }
-      for address in list_addresses(step.instruction)
-        invariant 1 <= alignment && alignment <= page_bytes && bytes <= ssa.greatest_stack_bytes + page_bytes
-      {
-        if address.base is IncomingArguments {
-          makes_call = true
-        }
-        if address.base is SlotBase(slot) && !slots.contains_key(slot) {
-          let Some(reserved) = selection.slots.get(slot) else {
-            return Err(FrameError.InvalidSlot(slot))
-          }
-          if reserved.alignment.count_ones() != 1 || reserved.alignment > page_bytes {
-            return Err(FrameError.InvalidSlot(slot))
-          }
-          alignment = alignment.max(reserved.alignment)
-          let offset = align_up(bytes, reserved.alignment)
-          if offset > ssa.greatest_stack_bytes || reserved.bytes > ssa.greatest_stack_bytes - offset {
-            return Err(FrameError.LargerThanStack)
-          }
-          mut slots.insert(slot, SlotOffset(offset))
-          bytes = offset + reserved.bytes
-        }
-      }
+    if !usage.slots.contains(index) {
+      mut slots.push(SlotOffset(bytes))
+      continue
     }
+    if slot.alignment.count_ones() != 1 || slot.alignment > page_bytes {
+      return Err(FrameError.UnsupportedAlignment(slot.alignment))
+    }
+    let offset = align_up(bytes, slot.alignment)
+    if offset > ssa.greatest_stack_bytes || slot.bytes > ssa.greatest_stack_bytes - offset {
+      return Err(FrameError.LargerThanStack)
+    }
+    alignment = alignment.max(slot.alignment)
+    mut slots.push(SlotOffset(offset))
+    bytes = offset + slot.bytes
   }
   let first_spill = align_up(bytes, alignment: 8)
   let saved_bytes: UInt64 = if saved.length() % 2 == 1 && alignment == 16 { 8 } else { 0 }
@@ -162,7 +121,7 @@ fn arrange_frame(selection: Selection, proposal: registers.Proposal) -> Result[F
       saved: saved.copy(),
       bytes: total,
       alignment,
-      has_pointer: makes_call || total > 0 || !saved.is_empty(),
+      has_pointer: usage.needs_pointer || total > 0 || !saved.is_empty(),
     ),
   )
 }
