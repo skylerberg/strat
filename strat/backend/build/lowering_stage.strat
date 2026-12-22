@@ -64,16 +64,6 @@ public fn find_body(
   Some(CheckedBody(graph, expansion_dependencies))
 }
 
-fn find_enclosing_function(
-  instance: instances.Instance.Function | instances.Instance.Lambda | instances.Instance.Task,
-) -> view instances.FunctionInstance
-  views instance
-{
-  match instance {
-    Function(function) | Lambda(enclosing: function, ..) | Task(enclosing: function, ..) => function
-  }
-}
-
 fn reference_instances(references: List[instances.Instance]) -> List[CodeUnit] {
   references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
 }
@@ -261,39 +251,138 @@ fn resolve_procedure(
   }
 }
 
-fn lower_procedure(
-  definitions: program.Program.Typed,
-  type_facts: type_properties.Facts,
+fn list_body_tasks(
+  function: instances.FunctionInstance,
+  enclosing: instances.EnclosingBody,
+  body: executable.Body,
+) -> List[instances.Instance.Task] {
+  var tasks: List[instances.Instance.Task] = []
+  for group, described in body.declarations().groups.enumerate() {
+    let count = match described.work {
+      Branches(tasks: branches) => branches.length()
+      Iterations(..) => 1
+    }
+    for position in 0..count {
+      mut tasks.push(instances.Instance.Task(enclosing: function.copy(), body: enclosing, group, position))
+    }
+  }
+  tasks
+}
+
+fn list_function_instances(
+  graph: executable.ExecutableGraph,
+) -> List[instances.Instance.Function | instances.Instance.Lambda | instances.Instance.Task] {
+  let function = graph.function()
+  var listed: List[instances.Instance.Function | instances.Instance.Lambda | instances.Instance.Task] = [
+    instances.Instance.Function(function.copy()),
+  ]
+  for task in list_body_tasks(function, instances.EnclosingBody.Root, graph.root()) {
+    mut listed.push(task.copy())
+  }
+  for index, lambda in graph.lambdas().enumerate() {
+    mut listed.push(instances.Instance.Lambda(enclosing: function.copy(), index))
+    for task in list_body_tasks(function, instances.EnclosingBody.Lambda(index), lambda.body) {
+      mut listed.push(task.copy())
+    }
+  }
+  listed
+}
+
+type LoweredInstance(unit: CodeUnit, outcome: Result[Option[LoweredUnit], LoweringFailure])
+
+fn lower_instance(
   typing: mut representation.Types,
-  graph: mir.CheckedGraph,
+  elaborated: elaboration.ElaboratedFunction,
   expansion_dependencies: List[identity.DefinitionId],
   instance: instances.Instance.Function | instances.Instance.Lambda | instances.Instance.Task,
   system: libc.System,
-) -> Result[LoweredUnit, LoweringFailure]
-  uses Panic, RunForever
-{
-  let function = find_enclosing_function(instance)
-  let elaborated = elaboration.elaborate_function(definitions, type_facts, mut typing, graph, function, system)
+) -> Result[Option[LoweredUnit], LoweringFailure] {
   match resolve_procedure(mut typing, elaborated.graph, instance, system) {
     Ok(resolved) => {
-      var unit = translate_procedure(
-        resolved.procedure,
-        resolved.dependencies,
-        resolved.positions,
-        Some(function.definition),
-      )?
+      let owner = elaborated.graph.function().definition
+      var unit = translate_procedure(resolved.procedure, resolved.dependencies, resolved.positions, Some(owner))?
       mut unit.dependencies.append_items(elaborated.read_definitions)
       mut unit.dependencies.append_items(expansion_dependencies)
-      Ok(own unit)
+      Ok(Some(own unit))
     }
     Err(error) => Err(LoweringFailure.Resolving(error.copy()))
   }
 }
 
-fn lower_unit(
+fn lower_function(
   definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
   mir_table: mir.CheckedTable,
+  typing: mut representation.Types,
+  function: instances.FunctionInstance,
+  requested: List[CodeUnit],
+  system: libc.System,
+) -> List[LoweredInstance]
+  uses Panic, RunForever
+{
+  let Some(body) = find_body(type_facts, mir_table, function) else {
+    return requested.map(fn(unit) {
+      LoweredInstance(unit: unit.copy(), outcome: Err(LoweringFailure.MissingBody(function.definition)))
+    })
+  }
+  let elaborated = elaboration.elaborate_function(definitions, type_facts, mut typing, body.graph, function, system)
+  var lowered: List[LoweredInstance] = []
+  for instance in list_function_instances(elaborated.graph) {
+    let outcome = lower_instance(mut typing, elaborated, body.expansion_dependencies, instance, system)
+    mut lowered.push(LoweredInstance(unit: CodeUnit.Instance(instance.copy()), own outcome))
+  }
+  lowered
+}
+
+type FunctionUnits(function: instances.FunctionInstance, units: List[CodeUnit])
+
+type LoweringWork =
+  | Function(units: FunctionUnits)
+  | Unit(unit: CodeUnit)
+
+fn group_by_function(units: List[CodeUnit]) -> List[LoweringWork] {
+  var members: Map[instances.FunctionInstance, List[CodeUnit]] = [:]
+  for unit in units {
+    if find_function(unit) is Some(function) {
+      mut members.get_or_insert(function.copy(), default: []).push(unit.copy())
+    }
+  }
+  var work: List[LoweringWork] = []
+  for unit in units {
+    match find_function(unit) {
+      Some(function) => if mut members.take(function) is Some(grouped) {
+        mut work.push(LoweringWork.Function(FunctionUnits(function: function.copy(), units: own grouped)))
+      }
+      None => mut work.push(LoweringWork.Unit(unit.copy()))
+    }
+  }
+  work
+}
+
+fn lower_work(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.CheckedTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  typing: mut representation.Types,
+  work: LoweringWork,
+  system: libc.System,
+  counts_blocks: Bool,
+) -> List[LoweredInstance]
+  uses Panic, RunForever
+{
+  match work {
+    Function((function, units)) =>
+      lower_function(definitions, type_facts, mir_table, mut typing, function, requested: units, system)
+    Unit(unit) => {
+      let outcome = lower_unit(definitions, constants, mut typing, unit, system, counts_blocks)
+      [LoweredInstance(unit: unit.copy(), own outcome)]
+    }
+  }
+}
+
+fn lower_unit(
+  definitions: program.Program.Typed,
   constants: Map[identity.DefinitionId, constant_value.ConstantValue],
   typing: mut representation.Types,
   unit: CodeUnit,
@@ -326,13 +415,8 @@ fn lower_unit(
     EndBlocking => lower_program_function(mut typing, routines.ProgramFunction.EndBlocking)
     Instance(instance) => Ok(
       Some(match instance {
-        Function(function) | Lambda(enclosing: function, ..) | Task(enclosing: function, ..) => {
-          let Some(body) = find_body(type_facts, mir_table, function) else {
-            return Err(LoweringFailure.MissingBody(function.definition))
-          }
-          let expansion_dependencies = body.expansion_dependencies
-          lower_procedure(definitions, type_facts, mut typing, body.graph, expansion_dependencies, instance, system)?
-        }
+        Function(function) | Lambda(enclosing: function, ..) | Task(enclosing: function, ..) =>
+          return Err(LoweringFailure.MissingBody(function.definition))
         FunctionAdapter(..)
         | ProviderEntry(..)
         | LockedProviderEntry(..)
