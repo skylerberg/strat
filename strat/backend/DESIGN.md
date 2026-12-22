@@ -941,8 +941,12 @@ the same offsets.
   results that point into an argument. It does not follow an address that is
   stored and loaded again, or that a call takes without an effect on it.
   `Writer.relate` has to relate the slot to the place that the stored pointer
-  points at. The check is complete only once a loaded pointer states the place
-  that it points into, which the writer knows and drops today.
+  points at. A place on each load would not complete the check. `Copy` moves
+  bytes, and SSA does not state the pointers in them, so a copied pointer would
+  still arrive without its place. To state them, `Copy` would need a place for
+  each pointer in the copied layout.
+- No check in SSA can tell a read after the end of a slot from a guarded drop.
+  Both read contents that `Absent` defined.
 - In the interpreter a slot begins unwritten where it takes its bytes from
   another one, and it is unwritten again after its last contents are discarded.
 
