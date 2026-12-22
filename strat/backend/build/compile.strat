@@ -1,498 +1,283 @@
 use backend.linker
 use backend.object
-use backend.registers
-use backend.sites
 use backend.store
 use backend.symbol
 use core.identity
 
-type RoundResult(
-  updates: List[UnitUpdate],
-  unreached: Set[symbol.Symbol],
-  declarations: Map[identity.DefinitionId, Option[store.Digest]],
-  defects: List[Defect],
-)
-
-fn list_starts(
-  linked: LinkedProgram,
-  roots: List[CodeUnit],
-  affected: Set[symbol.Symbol],
-  evicted: Set[symbol.Symbol],
-  symbol_of: fn(CodeUnit) -> symbol.Symbol,
-) -> Result[List[CodeUnit], Interruption] {
-  var starts: List[CodeUnit] = []
-  var root_symbols: Set[symbol.Symbol] = []
-  for root in roots {
-    let symbol = symbol_of(root)
-    mut root_symbols.insert(symbol)
-    let is_linked = linked.find_unit(symbol)? is Some(unit) && unit.unit == root
-    if !is_linked || affected.contains(symbol) || evicted.contains(symbol) {
-      mut starts.push(copy root)
-    }
-  }
-  for symbol in affected {
-    if !root_symbols.contains(symbol) && linked.find_unit(symbol)? is Some(unit) {
-      mut starts.push(copy unit.unit)
-    }
-  }
-  for symbol in evicted {
-    if !root_symbols.contains(symbol) && linked.find_unit(symbol)? is Some(unit) {
-      mut starts.push(copy unit.unit)
-    }
-  }
-  Ok(own starts)
-}
+type GeneratedArtifact(inputs: store.Digest, fragments: List[object.Fragment])
 
 fn list_unreached_units(
-  linked: LinkedProgram,
+  dependencies: DependencyIndex,
   settlement: Settlement,
   roots: Set[symbol.Symbol],
-  name_of: fn(CodeUnit) -> String,
 ) -> Result[Set[symbol.Symbol], Interruption]
   uses RunForever
 {
   var references: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
   for settled in settlement.units {
-    mut references.insert(settled.symbol, copy settled.references)
+    mut references.insert(settled.symbol, copy settled.edges.references)
   }
   for failure in settlement.failures {
-    if !linked.has_unit(failure.symbol)? {
+    if !dependencies.has_unit(failure.symbol)? {
       mut references.insert(failure.symbol, [])
     }
   }
-  let unreferenced = linked.list_unreached(references, roots)?
+  let unreferenced = dependencies.list_unreached(references, roots)?
   if settlement.failures.all(fn(failure) { unreferenced.contains(failure.symbol) }) {
     return Ok(own unreferenced)
   }
-  let unreachable_units = linked.list_unreachable(references, roots)?
+  let unreachable_units = dependencies.list_unreachable(references, roots)?
   let failed = settlement.failures.filter(fn(unlowered) { !unreachable_units.contains(unlowered.symbol) })
   if failed.is_empty() {
     return Ok(own unreachable_units)
   }
-  Err(Interruption.Failed(describe_unlowered(linked, settlement, failed, roots, name_of)?))
+  Err(Interruption.Failed(explain_unlowered(dependencies, settlement, failed, roots)?))
 }
 
-fn select_region(
-  linked: LinkedProgram,
-  settled: Map[symbol.Symbol, SettledUnit],
+fn has_code(code: LinkedCode, symbol: symbol.Symbol, inputs: store.Digest) -> Result[Bool, Interruption] {
+  Ok(code.find_code(symbol)? is Some(linked) && linked.inputs == inputs)
+}
+
+fn list_changed_functions(
+  settlement: Settlement,
+  dependencies: DependencyIndex,
+  code: LinkedCode,
   unreached: Set[symbol.Symbol],
-  evicted: Set[symbol.Symbol],
-  name_of: fn(CodeUnit) -> String,
 ) -> Result[Map[symbol.Symbol, RegionUnit], Interruption] {
-  var starts: List[symbol.Symbol] = []
-  for symbol, unit in settled {
-    let is_retained = match linked.find_unit(symbol)? {
-      Some(previous) => previous.content == unit.record.content && previous.code is Some(_) && !evicted.contains(symbol)
-      None => false
+  var changed: Map[symbol.Symbol, RegionUnit] = [:]
+  for settled in settlement.units {
+    let symbol = settled.symbol
+    if unreached.contains(symbol) || is_separate_unit(settled.unit, Profile.Release) {
+      continue
     }
+    let Some(content) = settled.edges.content else {
+      continue
+    }
+    let is_retained = dependencies.find_edges(symbol)? is Some(edges)
+      && edges.content == Some(content)
+      && code.find_code(symbol)? is Some(_)
     if !is_retained {
-      mut starts.push(symbol)
+      mut changed.insert(symbol, RegionUnit(callees: copy settled.edges.callees, content))
     }
   }
-  var region: Map[symbol.Symbol, RegionUnit] = [:]
-  for symbol in starts {
-    if settled.get(symbol) is Some(unit)
-      && !unreached.contains(symbol)
-      && !is_data_unit(unit.unit)
-      && !(unit.unit is MachineRoutine(_))
-      && unit.record.content is Some(content)
-    {
-      mut region.insert(symbol, RegionUnit(name: name_of(unit.unit), callees: copy unit.record.callees, content))
-    }
-  }
-  Ok(own region)
+  Ok(own changed)
 }
 
-fn has_linked_code(linked: LinkedProgram, symbol: symbol.Symbol, inputs: store.Digest) -> Result[Bool, Interruption] {
-  match linked.find_unit(symbol)? {
-    Some(unit) => match unit.code {
-      Some(code) => Ok(code.inputs == inputs)
-      None => Ok(false)
-    }
-    None => Ok(false)
-  }
-}
+type RelatedProgram(updates: List[RelationUpdate], functions: List[CompiledFunction])
 
-type DataTask(symbol: symbol.Symbol, content: store.Digest, linked_inputs: store.Digest)
-
-fn load_data_units(
-  tasks: List[DataTask],
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-) -> Result[Map[symbol.Symbol, GeneratedArtifact], Interruption]
-  uses store.ArtifactStore
-{
-  var contents: Map[symbol.Symbol, store.Digest] = [:]
-  for task in tasks {
-    mut contents.insert(task.symbol, task.content)
-  }
-  let bodies = load_bodies(tasks.map(fn(task) { task.symbol }), contents, fresh_bodies, configurations)?
-  var artifacts: Map[symbol.Symbol, GeneratedArtifact] = [:]
-  for task in tasks {
-    let fragments = match bodies.get(task.symbol) {
-      Some(Data(rendered)) => decode_native_data(rendered)
-      Some(Written(_) | Routine(_)) | None => None
-    }
-    match own fragments {
-      Some(restored) =>
-        mut artifacts.insert(task.symbol, GeneratedArtifact(inputs: task.linked_inputs, fragments: own restored))
-      None => return Err(Interruption.Evicted([task.symbol]))
-    }
-  }
-  Ok(own artifacts)
-}
-
-fn generate_other_units(
-  settled: Map[symbol.Symbol, SettledUnit],
-  linked: LinkedProgram,
+fn compile_release(
+  changed: own Map[symbol.Symbol, RegionUnit],
+  dependencies: DependencyIndex,
+  known: Relations,
+  code: LinkedCode,
   unreached: Set[symbol.Symbol],
-  fresh_bodies: Map[symbol.Symbol, Body],
+  configuration: Configuration,
   configurations: ConfigurationDigests,
-  generator: Generator,
-  name_of: fn(CodeUnit) -> String,
-) -> Result[Map[symbol.Symbol, GeneratedArtifact], Interruption]
-  uses store.ArtifactStore, Panic
+) -> Result[RelatedProgram, Interruption]
+  uses store.ArtifactStore, Tasks, Panic, RunForever
 {
-  var machine_routines: Map[symbol.Symbol, GeneratedArtifact] = [:]
-  var data_tasks: List[DataTask] = []
-  for symbol, unit in settled {
-    if unreached.contains(symbol) {
-      continue
-    }
-    let Some(content) = unit.record.content else {
-      continue
-    }
-    let inputs = digest_of(
-      GenerationInputs(name: name_of(unit.unit), content, configuration: configurations.generation),
-    )
-    if has_linked_code(linked, symbol, inputs)? {
-      continue
-    }
-    if unit.unit is MachineRoutine(routine) {
-      mut machine_routines.insert(
-        symbol,
-        GeneratedArtifact(inputs, fragments: generate_machine_routine(generator, routine)),
-      )
-    } else if is_data_unit(unit.unit) {
-      mut data_tasks.push(DataTask(symbol, content, linked_inputs: inputs))
-    }
+  var graph = CallGraph.create(own changed)
+  let describe = fn(symbol: symbol.Symbol) { describe_function(symbol, dependencies, unreached) }
+  for member in list_added_cycles(graph, dependencies)? {
+    let _ = mut graph.include_described(member, describe)?
   }
-  var artifacts = load_data_units(data_tasks, fresh_bodies, configurations)?
-  for symbol, artifact in machine_routines {
-    mut artifacts.insert(symbol, copy artifact)
-  }
-  Ok(own artifacts)
-}
-
-fn list_positioned(positions: List[SourcePosition]) -> List[identity.DefinitionId] {
-  positions.map(fn(position) { position.definition }).sorted_unique()
-}
-
-fn link_artifact(artifact: GeneratedArtifact) -> LinkedArtifact {
-  LinkedArtifact(inputs: artifact.inputs, fragments: artifact.fragments.map(fn(fragment) { fragment.symbol }))
-}
-
-fn update_unit(
-  symbol: symbol.Symbol,
-  settled: own Option[SettledUnit],
-  linked: LinkedProgram,
-  inferred: InferredRelations,
-  generated: own Option[GeneratedArtifact],
-  resolve_position: (fn(SourcePosition) -> sites.Position uses generic Granted),
-) -> Result[Option[UnitUpdate], Interruption]
-  uses generic Granted
-{
-  let previous = linked.find_unit(symbol)?
-  var fragments: List[object.Fragment] = []
-  let previous_code, previous_sites = match previous {
-    Some(unit) => (copy unit.code, copy unit.sites)
-    None => (None, None)
-  }
-  let code = match own generated {
-    Some(artifact) => {
-      let linked_artifact = link_artifact(artifact)
-      fragments = own artifact.fragments
-      Some(own linked_artifact)
-    }
-    None => own previous_code
-  }
-  let relations = inferred.find(symbol, linked)?
-  match own settled {
-    Some(unit) => {
-      var positions: List[sites.Position] = []
-      for position in unit.record.positions {
-        mut positions.push(resolve_position(position))
-      }
-      let inputs = digest_of(positions)
-      var linked_sites = own previous_sites
-      let is_current = linked_sites is Some(present) && present.inputs == inputs
-      if positions.is_empty() || unit.record.content is None {
-        linked_sites = None
-      } else if !is_current {
-        let artifact = GeneratedArtifact(inputs, fragments: sites.render_sites(symbol, positions))
-        linked_sites = Some(link_artifact(artifact))
-        mut fragments.append(own artifact.fragments)
-      }
-      let updated = LinkedUnit(
-        code: if unit.record.content is Some(_) { own code } else { None },
-        positioned: list_positioned(unit.record.positions),
-        unit: own unit.unit,
-        record: unit.record_digest,
-        dependencies: own unit.record.dependencies,
-        references: own unit.references,
-        callees: own unit.record.callees,
-        links: own unit.record.links,
-        content: unit.record.content,
-        own relations,
-        sites: own linked_sites,
-      )
-      if previous is Some(present) && present == updated {
-        return Ok(None)
-      }
-      Ok(Some(UnitUpdate(symbol, unit: own updated, own fragments)))
-    }
-    None => {
-      let Some(retained) = previous else {
-        return Ok(None)
-      }
-      var updated = copy retained
-      updated.relations = own relations
-      updated.code = own code
-      if retained == updated {
-        return Ok(None)
-      }
-      Ok(Some(UnitUpdate(symbol, unit: own updated, own fragments)))
-    }
-  }
-}
-
-fn compile_round(
-  linked: LinkedProgram,
-  roots: List[CodeUnit],
-  root_symbols: Set[symbol.Symbol],
-  changed: Set[identity.DefinitionId],
-  relocated: Set[identity.DefinitionId],
-  evicted: Set[symbol.Symbol],
-  fresh_bodies: mut Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-  generator: Generator,
-  profile: Profile,
-  strategy: registers.Strategy,
-  symbol_of: fn(CodeUnit) -> symbol.Symbol,
-  name_of: fn(CodeUnit) -> String,
-  digest_declared: fn(identity.DefinitionId) -> Option[store.Digest],
-  digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever modifies captures),
-  lower: (fn(List[CodeUnit]) -> List[LoweredPart] uses Tasks, Panic, RunForever modifies captures),
-  resolve_position: (fn(SourcePosition) -> sites.Position uses generic Granted),
-) -> Result[RoundResult, Interruption]
-  uses store.ArtifactStore, Tasks, Panic, RunForever, generic Granted
-{
-  var affected = Set.from_elements(linked.list_affected(changed, digest_declared)?)
-  let positioned = linked
-    .list_positioned_in(relocated)?
-    .filter(fn(symbol) { !affected.contains(symbol) && !evicted.contains(symbol) })
-    .map(fn(symbol) { symbol })
-  let relocated_units = load_relocated(positioned, linked, configurations)?
-  for symbol in relocated_units.unmatched {
-    mut affected.insert(symbol)
-  }
-  let settlement = settle_units(
-    list_starts(linked, roots, affected, evicted, symbol_of)?,
-    linked,
-    evicted,
-    mut fresh_bodies,
-    configurations,
-    symbol_of,
-    is_declared: fn(definition) { changed.contains(definition) || digest_declared(definition) is Some(_) },
-    digest_inputs,
-    lower,
-  )?
-  let unreached = list_unreached_units(linked, settlement, root_symbols, name_of)?
-  var defects: List[Defect] = []
-  for rejected in settlement.rejected {
-    if !unreached.contains(rejected.symbol) {
-      mut defects.push(Defect.InvalidData(symbol: rejected.symbol, error: rejected.rejection))
-    }
-  }
-  var settled: Map[symbol.Symbol, SettledUnit] = [:]
-  for unit in own settlement.units {
-    mut settled.insert(unit.symbol, own unit)
-  }
-  let written = select_region(linked, settled, unreached, evicted, name_of)?
-  var entered = copy written
-  let (threading, inferred, region) = match profile {
-    Release => {
-      let summarized = summarize_region(written, linked, unreached, evicted, fresh_bodies, configurations, name_of)?
-      entered = copy summarized.entered
-      let (inferred, region) = infer_relations(summarized, linked, unreached, evicted, configurations, name_of)?
-      (copy summarized.threading, own inferred, own region)
-    }
-    Development => {
-      let threaded = thread_separately(written, fresh_bodies, configurations)?
-      let threaded_region = threaded.describe_region(written)
-      (own threaded, InferredRelations.none(), own threaded_region)
-    }
-  }
-  var optimization_tasks: List[OptimizationTask] = []
-  var code_tasks: Map[symbol.Symbol, CodeTask] = [:]
-  for task in plan_optimization(region, inferred, linked, configurations, profile)? {
-    let linked_inputs = digest_of(
-      GenerationInputs(name: copy task.name, content: task.inputs, configuration: configurations.generation),
-    )
-    if !has_linked_code(linked, task.symbol, linked_inputs)? {
-      mut code_tasks.insert(task.symbol, CodeTask(name: copy task.name, linked_inputs))
-      mut optimization_tasks.push(copy task)
-    }
-  }
-  var generated = compile_code(
-    optimization_tasks,
-    code_tasks,
-    inferred,
-    linked,
-    threading,
-    configurations,
-    generator,
-    profile,
-    strategy,
-    mut defects,
-  )?
-  let other = generate_other_units(settled, linked, unreached, fresh_bodies, configurations, generator, name_of)?
-  for symbol, artifact in own other {
-    mut generated.insert(symbol, own artifact)
-  }
-  var described = own relocated_units.units
-  for symbol, unit in own settled {
-    mut described.insert(symbol, own unit)
-  }
-  var updated: Set[symbol.Symbol] = []
-  for symbol in described.keys() {
-    mut updated.insert(symbol)
-  }
-  for symbol in entered.keys() {
-    mut updated.insert(symbol)
-  }
-  for symbol in region.keys() {
-    mut updated.insert(symbol)
-  }
-  var updates: List[UnitUpdate] = []
-  var declarations: Map[identity.DefinitionId, Option[store.Digest]] = [:]
-  for definition in changed {
-    mut declarations.insert(definition, digest_declared(definition))
-  }
-  for symbol in updated {
-    if unreached.contains(symbol) {
-      continue
-    }
-    let update = update_unit(
-      symbol,
-      mut described.take(symbol),
-      linked,
-      inferred,
-      mut generated.take(symbol),
-      resolve_position,
-    )?
-    if own update is Some(present) {
-      for dependency in present.unit.dependencies {
-        if !declarations.contains_key(dependency) {
-          mut declarations.insert(dependency, digest_declared(dependency))
-        }
-      }
-      mut updates.push(own present)
-    }
-  }
-  Ok(RoundResult(own updates, own unreached, own declarations, own defects))
-}
-
-fn compile_units(
-  linked: mut LinkedProgram,
-  roots: List[CodeUnit],
-  changed: Set[identity.DefinitionId],
-  relocated: Set[identity.DefinitionId],
-  configurations: ConfigurationDigests,
-  generator: Generator,
-  profile: Profile,
-  strategy: registers.Strategy,
-  symbol_of: fn(CodeUnit) -> symbol.Symbol,
-  name_of: fn(CodeUnit) -> String,
-  digest_declared: fn(identity.DefinitionId) -> Option[store.Digest],
-  digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever modifies captures),
-  lower: (fn(List[CodeUnit]) -> List[LoweredPart] uses Tasks, Panic, RunForever modifies captures),
-  resolve_position: (fn(SourcePosition) -> sites.Position uses generic Granted),
-) -> Result[Compiled, BuildError]
-  uses store.ArtifactStore, Tasks, Panic, RunForever, generic Granted
-{
-  let root_symbols = Set.from_elements(roots.map(symbol_of))
-  let empty = LinkedProgram.empty()
-  let is_incremental = linked.configuration == Some(configurations.generation)
-  var fresh_bodies: Map[symbol.Symbol, Body] = [:]
   var evicted: Set[symbol.Symbol] = []
   while true {
-    let round = compile_round(
-      if is_incremental { linked } else { empty },
-      roots,
-      root_symbols,
-      changed,
-      relocated,
-      evicted,
-      mut fresh_bodies,
-      configurations,
-      generator,
-      profile,
-      strategy,
-      symbol_of,
-      name_of,
-      digest_declared,
-      digest_inputs,
-      lower,
-      resolve_position,
-    )
-    match own round {
-      Err(Failed(error)) => return Err(own error)
+    for symbol in evicted {
+      let _ = mut graph.include_described(symbol, describe)?
+    }
+    match relate_and_compile(mut graph, dependencies, known, code, unreached, evicted, configuration, configurations) {
+      Ok(related) => return Ok(own related)
+      Err(Failed(error)) => return Err(Interruption.Failed(own error))
       Err(Evicted(symbols)) => {
         if symbols.all(fn(symbol) { evicted.contains(symbol) }) {
-          return Err(BuildError.Unrecoverable(symbols: copy symbols))
+          return Err(Interruption.Failed(BuildError.EvictedCode(own symbols)))
         }
         for symbol in symbols {
           mut evicted.insert(symbol)
         }
       }
-      Ok(result) => {
-        let applied = if is_incremental {
-          mut linked.apply(
-            configurations.generation,
-            root_symbols,
-            own result.updates,
-            result.unreached,
-            result.declarations,
-          )
-        } else {
-          rebuild(
-            mut linked,
-            configurations.generation,
-            root_symbols,
-            own result.updates,
-            result.unreached,
-            result.declarations,
-          )
-        }
-        return match own applied {
-          Ok(change) => Ok(Compiled(own change, defects: own result.defects))
-          Err(_) => Err(BuildError.DamagedProgram)
-        }
-      }
     }
   }
 }
 
-fn rebuild(
-  linked: mut LinkedProgram,
-  configuration: store.Digest,
-  roots: Set[symbol.Symbol],
-  updates: own List[UnitUpdate],
+fn relate_and_compile(
+  graph: mut CallGraph,
+  dependencies: DependencyIndex,
+  known: Relations,
+  code: LinkedCode,
+  unreached: Set[symbol.Symbol],
+  evicted: Set[symbol.Symbol],
+  configuration: Configuration,
+  configurations: ConfigurationDigests,
+) -> Result[RelatedProgram, Interruption]
+  uses store.ArtifactStore, Tasks, Panic, RunForever
+{
+  var related = relate_functions(mut graph, dependencies, known, unreached, evicted, configurations)?
+  var uncompiled: List[symbol.Symbol] = []
+  var updates: List[RelationUpdate] = []
+  for symbol in related.entered {
+    if related.table.values.get(symbol) is Some(relation) && related.table.digests.get(symbol) is Some(digests) {
+      mut updates.push(
+        RelationUpdate(
+          symbol,
+          relations: UnitRelations(
+            inputs: digests.inputs,
+            output: digests.output,
+            threaded: relation.threaded,
+            group: (mut related.groups.take(symbol)).unwrap_or([]),
+          ),
+        ),
+      )
+      if !has_code(code, symbol, digest_code_inputs(relation.content, configurations))? {
+        mut uncompiled.push(symbol)
+      }
+    } else if code.find_code(symbol)? is None {
+      return Err(Interruption.Evicted([symbol]))
+    }
+  }
+  var called: List[symbol.Symbol] = []
+  for symbol in uncompiled {
+    if graph.units.get(symbol) is Some(unit) {
+      mut called.append_items(unit.callees)
+    }
+  }
+  mut related.table.load(called, related.previous, load: fn(symbols) {
+    load_relations(symbols, known, configurations)
+  })?
+  let functions = compile_related(own uncompiled, graph.units, related.table.values, configuration, configurations)?
+  Ok(RelatedProgram(own updates, own functions))
+}
+
+type ProgramUpdate(
+  units: List[UnitDescription],
+  relations: List[RelationUpdate],
+  code: List[CodeUpdate],
   unreached: Set[symbol.Symbol],
   declarations: Map[identity.DefinitionId, Option[store.Digest]],
-) -> Result[linker.Change, Interruption] {
-  var rebuilt = LinkedProgram.empty()
-  let additions = mut rebuilt.apply(configuration, roots, own updates, unreached, declarations)?
-  mut linked.replace(own rebuilt, additions)
+  defects: List[Defect],
+)
+
+fn update_program(
+  settlement: own Settlement,
+  related: own RelatedProgram,
+  unreached: own Set[symbol.Symbol],
+  state: ProgramState,
+) -> Result[ProgramUpdate, Interruption] {
+  var (units, code, sites, declarations, rejected, ..) = own settlement
+  let (updates: relations, functions) = own related
+  var defects: List[Defect] = []
+  for (symbol, rejection) in own rejected {
+    if !unreached.contains(symbol) {
+      mut defects.push(Defect.InvalidData(symbol, error: own rejection))
+    }
+  }
+  for (symbol, compiled) in own functions {
+    mut code.insert(symbol, own compiled)
+  }
+  var updates: List[CodeUpdate] = []
+  for update in own sites {
+    if !unreached.contains(update.symbol) {
+      mut updates.push(own update)
+    }
+  }
+  for symbol, (inputs, code: generated) in own code {
+    if !unreached.contains(symbol) {
+      mut defects.append(own generated.defects)
+      let artifact = GeneratedArtifact(inputs, fragments: own generated.fragments)
+      mut updates.push(CodeUpdate(symbol, part: CodePart.Body, artifact: Some(own artifact)))
+    }
+  }
+  var descriptions: List[UnitDescription] = []
+  for settled in own units {
+    if unreached.contains(settled.symbol) {
+      continue
+    }
+    if settled.edges.content is None && state.code.find_code(settled.symbol)? is Some(_) {
+      mut updates.push(CodeUpdate(symbol: settled.symbol, part: CodePart.Body, artifact: None))
+    }
+    let is_known = state.dependencies.find_edges(settled.symbol)? is Some(edges) && edges.record == settled.edges.record
+    if !is_known {
+      mut descriptions.push(own settled)
+    }
+  }
+  Ok(
+    ProgramUpdate(
+      units: own descriptions,
+      own relations,
+      code: own updates,
+      own unreached,
+      own declarations,
+      own defects,
+    ),
+  )
+}
+
+fn ProgramState.apply(
+  own self,
+  update: own ProgramUpdate,
+  configuration: store.Digest,
+  roots: own Set[symbol.Symbol],
+) -> Result[(ProgramState, linker.Change), Interruption] {
+  let (units, relations: updated_relations, code: updated_code, unreached, declarations, ..) = own update
+  let (dependencies, relations, code) = own self
+  let applied = (own code).apply(configuration, own updated_code, unreached)?
+  let state = ProgramState(
+    dependencies: (own dependencies).apply(own units, unreached, declarations, own roots)?,
+    relations: (own relations).apply(own updated_relations, unreached)?,
+    code: own applied.code,
+  )
+  Ok((own state, own applied.change))
+}
+
+fn update_state(
+  state: ProgramState,
+  roots: Set[symbol.Symbol],
+  settlement: own Settlement,
+  configuration: Configuration,
+) -> Result[ProgramUpdate, Interruption]
+  uses store.ArtifactStore, Tasks, Panic, RunForever
+{
+  let (dependencies, relations, code) = state
+  let unreached = list_unreached_units(dependencies, settlement, roots)?
+  let related = match configuration.profile {
+    Development => RelatedProgram(updates: [], functions: [])
+    Release => compile_release(
+      list_changed_functions(settlement, dependencies, code, unreached)?,
+      dependencies,
+      relations,
+      code,
+      unreached,
+      configuration,
+      configuration.digest_stages(),
+    )?
+  }
+  update_program(own settlement, own related, own unreached, state)
+}
+
+public fn compile_change(discovery: own Discovery, state: mut ProgramState) -> Result[Compiled, BuildError]
+  uses store.ArtifactStore, Tasks, Panic, RunForever
+{
+  let (configuration, roots, is_incremental, settlement, ..) = own discovery
+  let generation = configuration.digest_stages().generation
+  let empty = ProgramState.empty()
+  let base = if is_incremental { state } else { empty }
+  var update = finish_build(update_state(base, roots, own settlement, configuration))?
+  let defects = own update.defects
+  update.defects = []
+  let previous = own state
+  state = ProgramState.empty()
+  let (current, change) = if is_incremental {
+    finish_state((own previous).apply(own update, generation, own roots))?
+  } else {
+    let (rebuilt, change) = finish_state(ProgramState.empty().apply(own update, generation, own roots))?
+    let replacements = finish_state(previous.code.list_replacements(rebuilt.code, own change.placed))?
+    (own rebuilt, own replacements)
+  }
+  state = own current
+  Ok(Compiled(own change, own defects))
+}
+
+fn finish_state[Value: Storable](outcome: own Result[Value, Interruption]) -> Result[Value, BuildError] {
+  (own outcome).map_error(fn(_) { BuildError.DamagedProgram })
 }

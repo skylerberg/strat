@@ -511,6 +511,67 @@ of type `Contents(region)`, so memory needs no separate analysis.
   integer and names no memory. Without the effect, the call is dead and is
   deleted.
 
+## The printed form of SSA
+
+`Draft.print` writes a function, and `print_step` writes one step. This is
+`lower_row_sum` of `examples`, which adds a row of a matrix to a sum:
+
+```text
+fn 00000000000000000000000000000001 (ptr, ptr, i64, i64) -> ()
+  r0 = p0.0:24
+  r1 = p0.0:8.*[]
+  r2 = p0.0:8.*[].0:8.*[]
+  r3 = p1
+values:
+  v9: ptr = element v8 + v2 * 24 + 0
+  v11: i64 = i64 0
+  v14: i8 = less.i64 v12, v3
+  v16: ptr = element v15 + v12 * 8 + 0
+  v19: i64 = add.i64 v18, v17
+  v21: i64 = i64 1
+  v22: i64 = add.i64 v12, v21
+b0 (v0: ptr, v1: ptr, v2: i64, v3: i64, v4: r0, v5: r1, v6: r2, v7: r3):
+  v8: ptr = load v0 [v4]
+  v10: ptr = load v9 [v5]
+  jump b1 (v11, v7)
+b1 (v12: i64, v13: r3):
+  branch v14, b2, b3
+b2 ():
+  v15: ptr = load v9 [v5]
+  v17: i64 = load v16 [v6]
+  v18: i64 = load v1 [v13]
+  store v1, v19 [v13 -> v20]
+  jump b1 (v22, v20)
+b3 ():
+  return () [v13]
+```
+
+| Written | Meaning |
+|---|---|
+| `v8: ptr = ...` | The definition of a value, with its scalar type |
+| `v4: r0` | A value that is the contents of the region `r0` |
+| `[v4]`, `[v13 -> v20]` | Contents that a step reads, and contents that it replaces |
+| `[v3 -> none]`, `[none -> v3]` | Contents that a step consumes, and contents that it creates |
+| `call c0 (v1)`, `call v5 as t0 (v1)` | A call of a declared function, and a call of an address |
+| `@2` | The site of a call, for backtraces |
+| `c0`, `t0`, `y0`, `s0`, `r0`, `@0` | An entry of the head |
+
+The form decides what the types hold:
+
+- **The head holds what lines would repeat.** `Header` holds the callees, the
+  signatures of computed callees, the referents whose address is taken, the
+  slots, and the sites. A step holds an id. Equal ids are equal entries.
+- **A pure operation is a value, not a step.** It is listed under `values`,
+  because it belongs to no block.
+- **Only a step that calls has a site:** `Allocate`, `Free`, and `Call`. An
+  inlined site names the site of its caller, `@2 = ...:0 in @0`, so inlining
+  copies no list of sites.
+- **A rare and wide step is `indirect`.** A step is as large as its largest inline
+  variant, which is `Store` with four ids.
+- **An optimization returns `Code`,** which is the values and the blocks.
+  `Function.rewrite` checks it against the head that the function owns, and
+  returns the function unchanged when the check fails.
+
 ## Choosing optimizations
 
 An optimization answers a cause of slow code, not a slow program.
@@ -682,8 +743,8 @@ prevents it. The backend does not support the sanitizers.
 A call passes nothing for a backtrace. A panic walks the frame pointers and
 looks up each return address, so only a panic pays for its trace.
 
-- An `Origin` list on a step names the source site and then the sites of the
-  calls that were inlined around it, innermost first.
+- `Header.trace` lists the source site of a step and then the sites of the calls
+  that were inlined around it, innermost first.
 - A generator adds one `LineEntry` for each of them at the offset that follows a
   call, which is the return address.
 - The linker keeps one row for each function that has line entries, with its
@@ -714,9 +775,12 @@ rejects their incorrect variants, and the interpreter executes them.
 
 ## Incremental builds
 
-`build` stores the result of each stage by symbol, stage, and configuration.
-A stage whose inputs have an unchanged digest is skipped, and a stage whose
-output has an unchanged digest does not invalidate its consumers.
+The caller drives a build in batches. `Discovery.start` finds the units to examine,
+`next_request` names the code of the next batch, and `lower` compiles or stores each
+function of the batch and finds the units that it references. The caller drops the
+batch before it loads the next one. `compile_change` then needs nothing of the front
+end. No table of the program's code exists: a function is in memory while one job
+works on it, and in the artifact store otherwise.
 
 The key of a lowered unit is the digest of the unit, of the checked MIR of its
 enclosing function, and of the declarations that its lowering read. A key needs no
@@ -733,21 +797,26 @@ one. The digest of a type covers its type facts. The front end reports a type as
 changed when its facts change, also when only the type of a field was edited. The
 expansion of the MIR belongs to the front end and lists its own reads.
 
-A function is lowered together with its lambdas and tasks, from one elaboration.
-Discovery works in rounds. A round reads the stored records of its units, lowers
-the stale ones in parallel, and records the results in the order of the units. A
-round has at most 64 tasks. Each task lowers a chunk of functions with a cache of
-the types that it describes. The cache is a memo and does not change the
-dependencies that a function records, so the results do not depend on the schedule.
+A function is lowered together with its lambdas and tasks, from one elaboration. One
+job lowers a chunk of functions with a cache of the types that it describes. The
+cache is a memo and does not change the dependencies that a function records, so the
+results do not depend on the schedule.
 
-Lowering stores the body that `emission` returns. A release then
-works from the callees upwards. For each group of functions that call each other it
+In development the same job threads, optimizes, and generates each function, and
+stores only its machine code. In a release the job stores the lowered body. A walk
+from the callees upwards then visits each group of functions that call each other: it
 inlines the bodies that the callees offer, threads the result with the callees'
-footprints, and infers the group's own footprints. A recursive group is threaded a
-second time with them. The summary of a function is the body that it offers and its
-footprint. A caller depends on the summary and on nothing else, so an edit that
-leaves the summary unchanged does not thread the callers again. A development build
-threads each body by itself.
+footprints, and infers the footprints, escapes, and result ranges of the group. A
+recursive group is threaded a second time with its own footprints. The published
+relations of a function are these three and the body that it offers, with the
+relations of the functions that this body calls. A caller depends on the published
+relations of its callees and on nothing else, so an edit that leaves them unchanged
+does not visit the callers. At the end each function whose code or callees changed is
+optimized and generated by itself.
+
+A build that misses a stored body of an unchanged function reports `EvictedCode` and
+leaves the state as it was. The caller then builds with `Changes.Unknown`, which
+examines every unit and lowers what the store lacks.
 
 `stored_program` keeps what the next build needs in one file for each program:
 the linked program with its units and references, the placements with the
