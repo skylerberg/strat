@@ -517,6 +517,12 @@ A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
 
+A relocated definition moves in its file and keeps its body. The linked unit names
+the record of its lowering by digest. The build reads the positions from that
+record and renders the sites of the unit again. It computes no key and lowers
+nothing. If the store holds another record, the build settles the unit as a changed
+one.
+
 Declared effects come from a signature. An inferred footprint comes from a body
 and only narrows them. A development build uses only declared effects, so an
 edit of a body recompiles the instances of that function and nothing else. A release build
