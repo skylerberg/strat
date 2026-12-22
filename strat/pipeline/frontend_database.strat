@@ -434,7 +434,7 @@ fn build_package_file_inputs(
       let location = file_table.sources.definition_locations[definition_id]
       let definition = file_table.read_definition(definition_id)
       let text_hash = hash_definition(declaration.relationship, definition, source_bytes[location.span.start..location.span.stop], imports)
-      let positions = binary.encode(file_table.sources.read_positions(definition_id))
+      let positions = workspace.encode_positions(program_file.file_source, file_table.sources.read_positions(definition_id))
       mut declaration_inputs.push(
         database.DeclarationInput(
           definition_id,
@@ -781,7 +781,7 @@ internal fn prepare_and_sync_frontend(
       Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
     }
   } else { false }
-  var snapshots: Map[UInt64, List[database.FileStamp]] = [:]
+  var removed_by_package: Map[UInt64, List[identity.FileId]] = [:]
   var expected_parsed: UInt64 = 0
   var unchanged_by_package: Map[UInt64, Set[identity.FileId]] = [:]
   var replaced: List[identity.FileId] = []
@@ -789,7 +789,7 @@ internal fn prepare_and_sync_frontend(
   var prebuilt_ids: List[UInt64] = []
   if !warm {
     report_progress(workspace.Progress.Activity(text: "loading file hashes"))
-    snapshots = match mut store.file_stamps(synced_ids) {
+    let snapshots = match mut store.file_stamps(synced_ids) {
       Ok(stored) => own stored
       Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
     }
@@ -809,8 +809,9 @@ internal fn prepare_and_sync_frontend(
       for stamp in stored {
         if !unchanged.contains(stamp.file_id) {
           mut replaced.push(stamp.file_id)
-          if !present.contains(stamp.file_id) && !present.contains(stamp.file_id.companion()) {
-            mut removed_modules.insert(stamp.file_id.production())
+          if !present.contains(stamp.file_id) {
+            mut removed_by_package.get_or_insert(synced_package.package_id, default: []).push(stamp.file_id)
+            if !present.contains(stamp.file_id.companion()) { mut removed_modules.insert(stamp.file_id.production()) }
           }
         }
       }
@@ -893,11 +894,6 @@ internal fn prepare_and_sync_frontend(
       mut visible.insert(copy package.name, visibility.list_visible_packages(package_graph, package.name))
       mut sources.append(own package.files)
     }
-    let Some(stored) = mut snapshots.take(package_id) else {
-      return PrepareDatabaseOutcome.PrepareStoreError(
-        database.corrupt_row_error("Frontend database: missing package snapshot for ${package_id}"),
-      )
-    }
     let Some(unchanged) = mut unchanged_by_package.take(package_id) else {
       return PrepareDatabaseOutcome.PrepareStoreError(
         database.corrupt_row_error("Frontend database: missing unchanged file set for ${package_id}"),
@@ -966,7 +962,6 @@ internal fn prepare_and_sync_frontend(
         mut store, mut prefetched, session, mut symbol_table, mut declaration_table, paths, replaced,
       ) is Err(error) { return PrepareDatabaseOutcome.PrepareStoreError(own error) }
     }
-    let retained_files = unchanged.map(fn(id) { id })
     var affected_files: Set[identity.FileId] = []
     var provider_targets: List[identity.DefinitionId] = []
     var ordinals = resolve.Ordinals.default()
@@ -996,7 +991,8 @@ internal fn prepare_and_sync_frontend(
       resolve.resolve_relationships(mut declaration_table, file_table.sources.read_file(file_id).definitions)
     }
 
-    if !affected_files.is_empty() || retained_files.length() != stored.length() {
+    let removed_files = (mut removed_by_package.take(package_id)).unwrap_or([])
+    if !affected_files.is_empty() || !removed_files.is_empty() || !synced_package.has_content_key() {
       let file_inputs = build_package_file_inputs(
         project_file_entries.filter(fn(entry) { affected_files.contains(entry.file_id) }),
         file_table,
@@ -1005,10 +1001,8 @@ internal fn prepare_and_sync_frontend(
       mut updates.push(database.PackageUpdate(
         package_id,
         own content_identity,
-        changes: Some(database.FileChanges(files: own file_inputs, own retained_files)),
+        files: own file_inputs, own removed_files,
       ))
-    } else if !synced_package.has_content_key() {
-      mut updates.push(database.PackageUpdate(package_id, own content_identity, changes: None))
     }
   }
 
@@ -1037,6 +1031,7 @@ internal fn prepare_and_sync_frontend(
     if mut store.sync_package_files(updates) is Err(error) {
       return PrepareDatabaseOutcome.PrepareStoreError(own error)
     }
+    report_progress(workspace.Progress.Activity(text: "loading invalid definitions"))
     pending = match mut store.list_invalid_definitions(synced_ids) {
       Ok(ids) => own ids
       Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
@@ -1418,6 +1413,7 @@ fn elaborate_interfaces(
     var dirty_ids = batch.select(changed)
     if index == plan.batches.length() {
       if changed.is_empty() { break }
+      report_progress(workspace.Progress.Activity(text: "finding body dependents"))
       let users = match mut store.list_body_dependents(synced_ids, changed.map(fn(id) { id })) {
         Ok(edges) => own edges
         Err(error) => return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
@@ -1429,14 +1425,15 @@ fn elaborate_interfaces(
     }
     if dirty_ids.is_empty() { continue }
     let unresolved = dirty_ids.filter(fn(id) { !resolutions.contains(id) })
+    if !unresolved.is_empty() { report_progress(workspace.Progress.Activity(text: "loading dependent declarations")) }
     match resolve_definitions_into(
-      mut store, mut prefetched, session, mut resolutions, mut symbol_table, package_graph, mut file_table, mut declaration_table, unresolved, mut reported,
-      report_progress: fn(_) {},
+      mut store, mut prefetched, session, mut resolutions, mut symbol_table, package_graph, mut file_table, mut declaration_table, unresolved, mut reported, report_progress,
     ) {
       Err(error) => return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
       Ok(false) => return ElaborateInterfacesOutcome.ResolutionFailed
       Ok(true) => Unit
     }
+    report_progress(workspace.Progress.Activity(text: "loading signature dependencies"))
     let dependencies = list_signature_dependencies(declaration_table, resolutions, dirty_ids)
     if load_dependency_definitions(
       mut store, mut prefetched, session, mut declaration_table, dependencies, dirty_ids,
@@ -1444,7 +1441,6 @@ fn elaborate_interfaces(
     ) is Err(error) {
       return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
     }
-    let previous = writes.length() + invariants.length()
     if elaborator.build_interfaces_into(
       mut inferences,
       mut definitions, mut type_facts,
@@ -1453,18 +1449,12 @@ fn elaborate_interfaces(
       resolutions,
       definition_ids: dirty_ids,
       report_progress: fn(activity, completed, total) {
-        if activity == "elaborating interfaces" {
-          report_progress(workspace.Progress.Step(
-            activity: copy activity, completed: previous + completed, total: previous + total,
-            stored: None,
-          ))
-        } else {
-          report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
-        }
+        report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
       },
     ) is Err(failures) {
       return ElaborateInterfacesOutcome.ElaborateFailed(own failures)
     }
+    report_progress(workspace.Progress.Activity(text: "fingerprinting signatures"))
     var ready: List[identity.DefinitionId] = []
     for id in dirty_ids {
       if definitions.find_type_interface(id) is Some(declared)
@@ -1485,6 +1475,7 @@ fn elaborate_interfaces(
     }
     mut writes.append(own encoded)
   }
+  report_progress(workspace.Progress.Activity(text: "loading body dependencies"))
   var body_inputs: Set[identity.DefinitionId] = []
   for entry in writes {
     for id in resolutions.read(entry.definition_id).body_dependencies {
@@ -1498,6 +1489,7 @@ fn elaborate_interfaces(
     return ElaborateInterfacesOutcome.ElaborateStoreError(own error)
   }
   if !invariants.is_empty() {
+    report_progress(workspace.Progress.Activity(text: "checking type invariants"))
     match inference.check_bodies(
       mut store, mut prefetched, session, mut inferences, grants, package_graph, file_table, mut declaration_table, resolutions,
       mut definitions, mut type_facts, definition_ids: invariants, report_progress: fn(_, _, _) {},
@@ -1575,7 +1567,7 @@ internal fn run_resolve_and_interfaces_in_database(
     Ok(false) => return DatabaseStagesOutcome.StageFailed(make_frontend_errors(file_table, reported))
     Ok(true) => Unit
   }
-  report_progress(workspace.Progress.Activity(text: "preparing interfaces"))
+  report_progress(workspace.Progress.Activity(text: "scheduling interfaces"))
   let plan = match mut store.signature_dependencies(synced_ids, pending) {
     Ok((edges, stored)) => {
       var hashes: Map[identity.DefinitionId, List[UInt8]] = [:]
