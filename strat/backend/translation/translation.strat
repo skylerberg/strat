@@ -1,205 +1,250 @@
-use backend.body
 use backend.convention
 use backend.emission
-use backend.layout
-use backend.meaning
-use backend.routines
+use backend.procedure
 use backend.signature
-use backend.sites
 use backend.ssa
 
-public type TranslationError =
-  | Unwritten(error: emission.EmissionError)
-  | UnknownLocal(local: body.LocalId)
-  | UnassignedLocal(local: body.LocalId)
-  | MismatchedLayout(local: body.LocalId)
-  | MismatchedOperand
-  | MissingSite
-  | RawPointer
-  | Unlowered(error: convention.InterfaceError)
-  | UndeclaredRoutine(error: routines.DeclarationError)
-  | TooLarge
-
-fn parameter_memory(index: UInt64) -> ssa.Place {
-  ssa.Place(root: ssa.RegionRoot.ParameterMemory(index), path: [], extent: signature.Extent.Exact)
-}
-
-fn scalar_result_memory(index: UInt64) -> ssa.Place {
-  ssa.Place(root: ssa.RegionRoot.ResultMemory(index), path: [], extent: signature.Extent.Exact)
-}
-
-fn list_passed_by_address(
-  program: body.Body,
-  arrangement: convention.Arrangement,
-  scalars: List[ssa.ValueId],
-) -> Result[Map[body.LocalId, emission.Memory], TranslationError] {
-  var passed: Map[body.LocalId, emission.Memory] = [:]
-  for index, parameter in program.parameters.enumerate() {
-    if arrangement.parameters.get(index) is Some(arranged) && arranged.passing is ByAddress {
-      let address = scalars.get(arranged.first).copy().ok_or(TranslationError.UnassignedLocal(parameter.local))?
-      mut passed.insert(parameter.local, emission.Memory(address, place: parameter_memory(arranged.first)))
-    }
-  }
-  Ok(own passed)
-}
-
-fn relate_passed_pointers(
+fn store_operand(
   writer: mut emission.Writer,
-  home: emission.Memory,
-  part: convention.Part,
-  scalar_index: UInt64,
+  bindings: Bindings,
+  registers: mut Registers,
+  target: procedure.Place,
+  value: procedure.Operand,
 ) -> Result[Unit, TranslationError] {
-  if part.scalar is Pointer {
+  if target.layout().size == 0 {
     return Ok(Unit)
   }
-  for pointer in part.pointers {
-    let pointee = locate_pointee(pointer, Position.start(home.place))?
-    mut writer.relate(pointee, reachable_from(parameter_memory(scalar_index)))
+  let source = read_operand(mut writer, bindings, registers, value)?
+  if find_register(bindings, target) is Some(local) {
+    let Scalar(held, ..) = source else {
+      return Err(TranslationError.MismatchedOperand)
+    }
+    mut registers.assign(mut writer, bindings, local, held.copy())
+    return Ok(Unit)
   }
-  Ok(Unit)
+  let location = locate_place(mut writer, bindings, target)?
+  write_location(mut writer, location, source, is_move: value is Move(_))
 }
 
-fn receive_parameters(
+fn translate_effect(
   writer: mut emission.Writer,
-  homes: List[Home],
-  parameters: List[body.Parameter],
-  arrangement: convention.Arrangement,
-  scalars: List[ssa.ValueId],
-) -> Result[Registers, TranslationError] {
-  var registers = Registers(held: [:])
-  for position, parameter in parameters.enumerate() {
-    let local = parameter.local
-    if arrangement.parameters.get(position) is Some(arranged) && arranged.passing is InRegisters(parts) {
-      for index, part in parts.enumerate() {
-        let scalar_index = arranged.first.checked_add(index).ok_or(TranslationError.TooLarge)?
-        let value = scalars.get(scalar_index).copy().ok_or(TranslationError.UnassignedLocal(local))?
-        let referent = if part.scalar is Pointer { Some(parameter_memory(scalar_index)) } else { None }
-        let held = Held(value, own referent)
-        match find_home(homes, local)? {
-          InRegister(_) => mut registers.held.insert(local, own held)
-          InMemory(memory) => {
-            relate_passed_pointers(mut writer, memory, part, scalar_index)?
-            locate_memory(memory).field(part.offset)?.store(mut writer, part.scalar, held)?
-          }
-          Erased => return Err(TranslationError.MismatchedLayout(local))
-        }
+  bindings: Bindings,
+  registers: mut Registers,
+  flow: mut Flow,
+  effect: procedure.Effect,
+) -> Result[Unit, TranslationError] {
+  match effect {
+    Store(target, value) => store_operand(mut writer, bindings, mut registers, target, value)
+    Expose(value) => expose(mut writer, read_operand(mut writer, bindings, registers, value)?)
+    Free(freed) => {
+      let held = read_held(mut writer, bindings, registers, freed)?
+      let place = held.referent.copy().ok_or(TranslationError.UnnamedReferent)?
+      mut writer.free(emission.Memory(address: held.value, own place), origin: None)
+      Ok(Unit)
+    }
+    SetLength(buffer, length, beyond) => {
+      let sequence = locate_sequence(mut writer, bindings, buffer)?
+      let changed = read_scalar(mut writer, bindings, registers, length)?
+      let capacity = sequence.capacity(mut writer)?
+      mut flow.require_ordered(mut writer, registers, lower: changed, upper: capacity, beyond)?
+      sequence.set_length(mut writer, changed)
+    }
+    Reallocate(buffer, element, capacity, below_length, site) => {
+      let sequence = locate_sequence(mut writer, bindings, buffer)?
+      let limit = read_scalar(mut writer, bindings, registers, capacity)?
+      reallocate(mut writer, sequence, registers, mut flow, element, limit, below_length, bindings.origin(site))
+    }
+    Push(buffer, element, value, full) => {
+      let sequence = locate_sequence(mut writer, bindings, buffer)?
+      let source = read_operand(mut writer, bindings, registers, value)?
+      push_element(mut writer, sequence, registers, mut flow, element, source, is_move: value is Move(_), full)
+    }
+    Insert(buffer, element, index, value, outside, full) => {
+      let sequence = locate_sequence(mut writer, bindings, buffer)?
+      let position = read_scalar(mut writer, bindings, registers, index)?
+      let source = read_operand(mut writer, bindings, registers, value)?
+      insert_element(
+        mut writer,
+        sequence,
+        registers,
+        mut flow,
+        element,
+        position,
+        source,
+        is_move: value is Move(_),
+        outside,
+        full,
+      )
+    }
+    AppendElements(target, source, element, full) => {
+      let extended = locate_sequence(mut writer, bindings, target)?
+      let added = locate_sequence(mut writer, bindings, source)?
+      append_elements(mut writer, extended, added, registers, mut flow, element, full)
+    }
+  }
+}
+
+fn translate_statement(
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  registers: mut Registers,
+  flow: mut Flow,
+  statement: procedure.Statement,
+) -> Result[Unit, TranslationError] {
+  match statement {
+    Define(target, definition) => {
+      if target.layout().size > 0 {
+        let defined = translate_definition(mut writer, bindings, registers, mut flow, target.layout(), definition)?
+        mut bindings.values.insert(target.index(), own defined)
       }
+      Ok(Unit)
+    }
+    Perform(effect) => translate_effect(mut writer, bindings, mut registers, mut flow, effect)
+    Invoke(target, call) => {
+      let prepared = prepare_call(mut writer, bindings, registers, call)?
+      let source = invoke(mut writer, prepared, target.layout())?
+      mut bindings.values.insert(target.index(), own source)
+      Ok(Unit)
     }
   }
-  Ok(own registers)
 }
 
-fn relate_returned_pointers(
+fn leave_to(
   writer: mut emission.Writer,
-  parts: List[convention.Part],
-  source: Source,
-) -> Result[Unit, TranslationError] {
-  for index, part in parts.enumerate() {
-    for referent in list_part_referents(source, part)? {
-      mut writer.relate(reachable_from(scalar_result_memory(index)), reachable_from(referent.place()))
-    }
-  }
-  Ok(Unit)
-}
-
-fn return_value(
-  writer: mut emission.Writer,
-  homes: List[Home],
   registers: Registers,
-  produced: layout.Layout,
+  flow: mut Flow,
+  target: Option[procedure.BlockId],
+) -> Result[Unit, TranslationError] {
+  match target {
+    Some(block) => mut flow.jump(mut writer, registers, block)
+    None => {
+      mut writer.end_unreachable()
+      Ok(Unit)
+    }
+  }
+}
+
+fn switch_to(
+  writer: mut emission.Writer,
+  registers: Registers,
+  flow: mut Flow,
+  subject: ssa.ValueId,
+  cases: Map[UInt64, procedure.BlockId],
+  otherwise: Option[procedure.BlockId],
+) -> Result[Unit, TranslationError] {
+  var bits: List[UInt64] = []
+  var targets: List[procedure.BlockId] = []
+  for case_bits, target in cases
+    invariant bits.length() == targets.length()
+  {
+    mut bits.push(case_bits)
+    mut targets.push(target)
+  }
+  let selection = mut writer.switch(subject, bits)
+  for point, target in selection.cases.zip(targets) {
+    mut writer.resume(point)
+    mut flow.jump(mut writer, registers, target)?
+  }
+  mut writer.resume(selection.otherwise)
+  leave_to(mut writer, registers, mut flow, otherwise)
+}
+
+fn switch_variant(
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  registers: Registers,
+  flow: mut Flow,
+  choice: procedure.VariantChoice,
+) -> Result[Unit, TranslationError] {
+  let sum = read_encoding(choice.sum.layout())?
+  match sum.encoding {
+    Single => {
+      let only = choice.cases.get(0).copy()
+      leave_to(mut writer, registers, mut flow, target: if only is Some(_) { only } else { choice.rest })
+    }
+    Tag(offset, width) | Niche(offset, width, ..) => {
+      let stored = load_stored_discriminant(mut writer, bindings, choice.sum, offset, width)?
+      let cases = number_cases(sum, choice)?
+      switch_to(mut writer, registers, mut flow, stored, cases.numbered, cases.otherwise)
+    }
+  }
+}
+
+fn translate_terminator(
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  registers: Registers,
+  flow: mut Flow,
+  produced: convention.Produced,
   result_address: Option[ssa.ValueId],
-  operand: body.Operand,
+  terminator: procedure.Terminator,
 ) -> Result[Unit, TranslationError] {
-  let source = read_operand(mut writer, homes, registers, operand)?
-  match convention.pass_result(produced) {
-    Erased => mut writer.return_values([])
-    ByAddress => {
-      let address = result_address.ok_or(TranslationError.MismatchedOperand)?
-      write_location(mut writer, locate_memory(emission.Memory(address, place: parameter_memory(0))), source)?
-      mut writer.return_values([])
+  match terminator {
+    Jump(target) => mut flow.jump(mut writer, registers, target)
+    Branch(condition, yes, no) => {
+      let arms = mut writer.branch(read_scalar(mut writer, bindings, registers, condition)?)
+      mut writer.resume(arms.yes)
+      mut flow.jump(mut writer, registers, yes)?
+      mut writer.resume(arms.no)
+      mut flow.jump(mut writer, registers, no)
     }
-    InRegisters(parts) => {
-      relate_returned_pointers(mut writer, parts, source)?
-      let values = split_parts(mut writer, source, parts)?
-      mut writer.return_values(values)
+    SwitchInteger(choice) => {
+      let subject = read_scalar(mut writer, bindings, registers, choice.subject)?
+      switch_to(mut writer, registers, mut flow, subject, choice.cases, Some(choice.rest))
+    }
+    SwitchVariant(choice) => switch_variant(mut writer, bindings, registers, mut flow, choice)
+    Return(value) => {
+      let source = read_operand(mut writer, bindings, registers, value)?
+      return_source(mut writer, produced, result_address, source)
+    }
+    Unreachable => {
+      mut writer.end_unreachable()
+      Ok(Unit)
+    }
+    Diverge(call) => {
+      let prepared = prepare_call(mut writer, bindings, registers, call)?
+      let no_address: Option[emission.Argument] = None
+      let ordered = convention.order_arguments(no_address, prepared.arguments)
+      let _ = emit_call(mut writer, prepared.callee, ordered, [], prepared.origin)?
+      mut writer.end_unreachable()
+      Ok(Unit)
     }
   }
-  Ok(Unit)
 }
 
-fn depart(writer: emission.Writer, registers: Registers) -> Departure {
-  Departure(arrival: writer.leave([]), registers: registers.copy())
-}
-
-type Flow(departures: Map[body.BlockId, List[Departure]], loops: Map[body.BlockId, OpenLoop])
-
-fn Flow.jump(
-  mut self,
-  writer: mut emission.Writer,
-  registers: Registers,
-  target: body.BlockId,
-) -> Result[Unit, TranslationError] {
-  if self.loops.get(target) is Some(loop) {
-    return repeat_loop(mut writer, loop, registers)
+public fn translate(program: procedure.Procedure) -> Result[emission.Body, TranslationError] {
+  let lowered = match convention.lower(program.entry.interface) {
+    Ok(lowered) => own lowered
+    Err(error) => return Err(TranslationError.Unlowered(own error))
   }
-  var departures = match self.departures.get(target) {
-    Some(earlier) => earlier.copy()
-    None => []
-  }
-  mut departures.push(depart(writer, registers))
-  mut self.departures.insert(target, own departures)
-  Ok(Unit)
-}
-
-fn find_origin(program: body.Body, site: Option[body.SiteId]) -> Option[ssa.Origin] {
-  match site {
-    Some(identifier) => Some(ssa.Origin(sites: sites.sites_symbol(program.symbol), index: identifier.index))
-    None => None
-  }
-}
-
-public fn translate(program: body.Body) -> Result[emission.Body, TranslationError] {
-  let lowered = lower_body_interface(program)?
-  let arrangement = lowered.arrangement
-  let entry = emission.enter(signature.Function.Defined(symbol: program.symbol, signature: lowered.signature.copy()))
+  let function = signature.Function.Defined(symbol: program.entry.symbol, signature: lowered.signature.copy())
+  let entry = emission.enter(function)
   var writer = entry.writer.copy()
-  let passed = list_passed_by_address(program, arrangement, entry.parameters)?
-  let homes = place_locals(mut writer, program.locals, list_stored_locals(program.blocks), passed)
-  let received = receive_parameters(mut writer, homes, program.parameters, arrangement, entry.parameters)?
-  let result_address = match arrangement.result_address {
-    Some(index) => entry.parameters.get(index).copy()
-    None => None
-  }
+  let arrangement = lowered.arrangement
+  let scalars = entry.parameters
+  var bindings = Bindings.create(program.entry.symbol)
+  place_locals(mut writer, mut bindings, program, arrangement, scalars)?
+  relate_dependencies(mut writer, mut bindings, program, arrangement)?
+  let received = receive_parameters(mut writer, bindings, arrangement, scalars)?
+  let result_address = arrangement.result_address.and_then(fn(index) { scalars.get(index).copy() })
+  let produced = program.entry.interface.produced
+  let loop_stores = list_loop_stores(program)
   var flow = Flow(departures: [:], loops: [:])
-  mut flow.jump(mut writer, received, body.BlockId(0))?
-  for index, block in program.blocks.enumerate() {
-    let identifier = body.BlockId(index)
-    let Some(departures) = flow.departures.get(identifier).copy() else {
+  let loop_heads = map_loop_heads(program.loops)
+  mut flow.jump(mut writer, received, program.blocks[0].id)?
+  for block in program.blocks {
+    let Some(departures) = mut flow.departures.take(block.id) else {
       continue
     }
-    var registers = join_departures(mut writer, homes, departures)?
-    let repeated = body.list_loop_blocks(program.blocks, head: identifier)
-    if !repeated.is_empty() {
-      let carried = list_carried_locals(repeated, registers)
-      mut flow.loops.insert(identifier, open_loop(mut writer, homes, mut registers, own carried)?)
+    var registers = join_departures(mut writer, program, departures)?
+    if loop_heads.get(block.id) is Some(loop) {
+      let stored = loop_stores.get(loop).copy().unwrap_or([])
+      mut flow.loops.insert(block.id, open_loop(mut writer, program, mut registers, stored)?)
     }
-    for located in block.statements {
-      let origin = find_origin(program, located.site)
-      translate_statement(mut writer, homes, mut registers, located.statement, origin)?
+    for statement in block.statements {
+      translate_statement(mut writer, mut bindings, mut registers, mut flow, statement)?
     }
-    match block.terminator {
-      Jump(target) => mut flow.jump(mut writer, registers, target)?
-      Branch(condition, yes, no) => {
-        let chosen = read_scalar(mut writer, homes, registers, condition, meaning.truth)?
-        let arms = mut writer.branch(chosen.value)
-        mut writer.resume(arms.yes)
-        mut flow.jump(mut writer, registers, yes)?
-        mut writer.resume(arms.no)
-        mut flow.jump(mut writer, registers, no)?
-      }
-      Return(value) => return_value(mut writer, homes, registers, program.result, result_address, value)?
-      Unreachable => mut writer.end_unreachable()
-    }
+    translate_terminator(mut writer, bindings, registers, mut flow, produced, result_address, block.terminator)?
   }
   match own writer.finish() {
     Ok(written) => Ok(own written)
