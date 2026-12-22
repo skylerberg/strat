@@ -1,130 +1,93 @@
 use backend.emission
 use backend.layout
-use backend.scalar
 use backend.ssa
 
-fn drop_component(
+fn call_drop[Callee](
   writer: mut emission.Writer,
-  treatment: own Treatment,
-  component: Operand,
+  find: fn(Callee) -> Option[view Declaration],
+  callee: Callee,
+  subject: emission.Memory,
 ) -> Result[Unit, StructuralError] {
-  if own treatment is Calls(callee) {
-    let arguments = pass(mut writer, find_parameter(callee.declaration.arrangement, index: 0)?.passing, component)?
-    let _ = call_declared(mut writer, own callee.declaration.function, own arguments, results: [])?
-  }
+  let declared = find(callee).ok_or(StructuralError.MismatchedCall)?
+  let arguments = pass(mut writer, find_parameter(declared.arrangement, index: 0)?.passing, subject)
+  let _ = call_declared(mut writer, declared.function, own arguments, results: [])?
   Ok(Unit)
 }
 
-fn drop_members(
+fn drop_fields[Callee](
+  layouts: layout.Layouts,
   writer: mut emission.Writer,
-  members: own List[Member],
-  subject: Operand,
+  find: fn(Callee) -> Option[view Declaration],
+  components: List[Component[Callee]],
+  fields: List[layout.Field],
+  subject: emission.Memory,
 ) -> Result[Unit, StructuralError] {
-  for member in own members {
-    if member.treatment is Calls(_) {
-      let component = subject.member(mut writer, member.bytes)
-      drop_component(mut writer, own member.treatment, component)?
+  if components.length() != fields.length() {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  for index in 0..components.length() {
+    let field = fields[index]
+    if !is_bitwise(components[index]) {
+      let member = member_of(mut writer, subject, find_range(field)?)
+      drop_component(layouts, mut writer, find, components[index], field.layout, member)?
     }
   }
   Ok(Unit)
 }
 
-fn return_dropped(writer: mut emission.Writer, consumed: List[ssa.Place]) {
-  for place in consumed {
-    mut writer.discard(place)
-  }
-  mut writer.return_values([])
-}
-
-fn drop_box(writer: mut emission.Writer, box: own Box, subject: Operand) -> Result[Unit, StructuralError] {
-  let contents = Operand(memory: open_box(mut writer, box.pointer, subject)?, pointees: Pointees.Stored)
-  drop_component(mut writer, own box.contents.treatment, contents)?
-  mut writer.free(contents.memory, origin: None)
-  Ok(Unit)
-}
-
-fn drop_elements(
+fn drop_component[Callee](
+  layouts: layout.Layouts,
   writer: mut emission.Writer,
-  elements: own Contents,
-  operand: Operand,
-  count: ssa.ValueId,
+  find: fn(Callee) -> Option[view Declaration],
+  component: Component[Callee],
+  value: layout.Layout,
+  subject: emission.Memory,
 ) -> Result[Unit, StructuralError] {
-  if elements.treatment is Calls(_) {
-    let counted = count_to(mut writer, limit: count, initial: None)
-    let element = operand.element(mut writer, counted.index, elements.layout.size)
-    drop_component(mut writer, own elements.treatment, element)?
-    continue_counting(mut writer, counted, carried: None)
+  if !layouts.holds(value) {
+    return Err(StructuralError.MismatchedLayout)
   }
-  Ok(Unit)
-}
-
-fn drop_buffer(
-  writer: mut emission.Writer,
-  elements: own Contents,
-  buffer: own BufferParts,
-  consumed: List[ssa.Place],
-) -> Result[Unit, StructuralError] {
-  let buffer_elements = Operand(memory: own buffer.elements, pointees: Pointees.Stored)
-  drop_elements(mut writer, own elements, buffer_elements, buffer.length)?
-  let arms = branch_if_allocated(mut writer, buffer.capacity)
-  mut writer.resume(arms.yes)
-  mut writer.free(buffer.block, origin: None)
-  return_dropped(mut writer, consumed)
-  mut writer.resume(arms.no)
-  return_dropped(mut writer, consumed)
-  Ok(Unit)
-}
-
-fn lower_drop(
-  declaration: own Declaration,
-  shape: own Shape,
-  subject_layout: layout.Layout,
-  pointer_width: scalar.PointerWidth,
-) -> Result[emission.Body, StructuralError] {
-  let consumed = list_consumed(declaration.function.signature)
-  let (function, arrangement) = own declaration
-  let arranged = find_parameter(arrangement, index: 0)?
-  let entry = emission.enter(own function)
-  var writer = own entry.writer
-  let (memory: subject_memory, reaches: subject_reaches) = receive(
-    mut writer,
-    entry.parameters,
-    arranged,
-    subject_layout,
-    pointer_width,
-  )?
-  let subject = open_operand(own subject_memory, subject_reaches)
-  match own shape {
-    Record(members) => {
-      drop_members(mut writer, own members, subject)?
-      return_dropped(mut writer, consumed)
-    }
-    FixedArray(elements, count) => {
+  match component, layouts.parts(value) {
+    Plain | Scalar(_), _ => Ok(Unit)
+    Calls(callee), _ => call_drop(mut writer, find, callee, subject)
+    Fields(components), Record(fields) => drop_fields(layouts, mut writer, find, components, fields, subject)
+    Elements(element), Array(element: item, count) => {
+      let elements = inline_elements(subject, value.size)
       let limit = word_constant(mut writer, count)
-      drop_elements(mut writer, own elements, subject.inline_elements(subject_layout.size), limit)?
-      return_dropped(mut writer, consumed)
+      let counted = count_to(mut writer, limit, initial: None)
+      let part = element_of(mut writer, elements, counted.index, item.size)
+      drop_component(layouts, mut writer, find, element, item, part)?
+      continue_counting(mut writer, counted, carried: None)
+      Ok(Unit)
     }
-    Buffer(elements, pointer_width: header_width) => {
-      let buffer = open_buffer(mut writer, subject, header_width)?
-      drop_buffer(mut writer, own elements, own buffer, consumed)?
-    }
-    Sum(encoding, variants) => if !variants.is_empty() && !variants.any(fn(variant) { variant.owns_memory() }) {
-      return_dropped(mut writer, consumed)
-    } else {
-      let points = switch_variant(mut writer, encoding, variants.length(), subject.memory)
-      var index: UInt64 = 0
-      for variant in own variants
-        invariant index == visited.length()
-      {
+    Variants(variants), Sum(encoding, payloads) if variants.length() == payloads.length() => {
+      let points = switch_variant(mut writer, encoding, variants.length(), subject)
+      var arrivals: List[emission.Arrival] = []
+      for index in 0..variants.length() {
         mut writer.resume(points[index])
-        index += 1
-        match own variant {
-          Inline(members) => drop_members(mut writer, own members, subject)?
-          Boxed(box) => drop_box(mut writer, own box, subject)?
+        match variants[index], payloads[index] {
+          Inline(components), Inline(fields) => drop_fields(layouts, mut writer, find, components, fields, subject)?
+          Boxed(callee), Boxed(pointer) => {
+            let member = member_of(mut writer, subject, find_range(pointer)?)
+            call_drop(mut writer, find, callee, member)?
+          }
+          _, _ => return Err(StructuralError.MismatchedLayout)
         }
-        return_dropped(mut writer, consumed)
+        mut arrivals.push(writer.leave([]))
       }
+      let _ = mut writer.join(arrivals, types: [])
+      Ok(Unit)
     }
+    _, _ => Err(StructuralError.MismatchedLayout)
   }
-  finish_writing(own writer)
+}
+
+public fn write_drop[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  plan: Composite[Callee],
+  value: layout.Layout,
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  drop_component(layouts, mut writer, find, plan, value, subject)
 }
