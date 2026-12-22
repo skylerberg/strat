@@ -35,6 +35,13 @@ fn stats(output: InferenceOutcome.Checked, ids: List[identity.DefinitionId]) -> 
   DatabaseStats(reused, computed)
 }
 
+fn frontend_stats_for_test(output: InferenceOutcome.Checked) -> DatabaseStats
+  uses Panic
+{
+  let computed = stats(output, list_definitions(output)).computed
+  DatabaseStats(computed, reused: output.prepared.checked_count - computed)
+}
+
 type CheckedDatabaseResult(
   output: InferenceOutcome.Checked,
   stats: DatabaseStats,
@@ -49,13 +56,16 @@ fn inspect_core(store: mut database.Store, checked: own InferenceOutcome.Checked
   uses Panic, RunForever
 {
   var output = own checked
-  let ids = list_definitions(output)
+  let ids = mut store.list_declaration_stamps(output.prepared.synced_ids).expect("read all declarations").map(fn(entry) { entry.definition_id })
+  load_stored_declarations(
+    mut store, output.prepared.session, mut output.prepared.file_table, mut output.prepared.declaration_table, ids,
+  ).expect("read checked declarations")
   workspace.load_root_signatures(
-    mut store, output.prepared.session, ids, mut output.stages.definitions,
+    mut store, output.prepared.session, list_definitions(output), mut output.stages.definitions,
     mut output.stages.type_facts,
   ).expect("read checked Core signatures")
   CheckedDatabaseResult(
-    stats: stats(output, output.prepared.file_table.sources.list_ids()),
+    stats: stats(output, ids),
     package_ids: copy output.prepared.session.package_ids, own output,
   )
 }
@@ -171,6 +181,51 @@ test "adding a test in an earlier file of the same module makes the stored test 
     list_file_diagnostics(errors.diagnostics, module_name: "other", file_name: "second"),
     code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
   )
+  let _ = own store.close()
+}
+
+test "a new module function leaves an unchanged file's import alias in scope" uses Panic, RunForever {
+  var store = open_memory_store()
+  let context = make_database_context("/workspace/import-alias")
+  let helpers = mod_file("helpers", "public fn answer() -> Int64 { 42 }\n")
+  let reader = ModuleFileSource(modules: ["main"], name: "reader", text: """
+    use app.helpers as util
+    fn read() -> Int64 { util.answer() }
+    """)
+  let original = make_multi_file_package("app", [copy helpers, copy reader])
+  let _ = check_in_database(mut store, [make_clean_standard_package(), own original], target: "app", database_context: context)
+  let edited = make_multi_file_package("app", [
+    own helpers, own reader,
+    ModuleFileSource(modules: ["main"], name: "util", text: "fn util() -> Bool { true }\n"),
+  ])
+  let packages = [make_clean_standard_package(), own edited]
+  let cached = check_in_database(mut store, packages, target: "app", database_context: context)
+  let fresh = check_target(packages)
+  testing.expect_no_diagnostics(list_package_diagnostics(cached.output.reported, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(fresh.reported, package: "app"))
+  let _ = own store.close()
+}
+
+test "adding a method cannot replace a cached member constant" uses Panic, RunForever {
+  var store = open_memory_store()
+  let context = make_database_context("/workspace/member-collision")
+  let constants = ModuleFileSource(modules: ["main"], name: "constants", text: """
+    type Box()
+    let Box.limit: Int64 = 42
+    fn read() -> Int64 { Box.limit }
+    """)
+  let original = make_multi_file_package("app", [copy constants])
+  let _ = check_in_database(mut store, [make_clean_standard_package(), own original], target: "app", database_context: context)
+  let edited = make_multi_file_package("app", [
+    own constants,
+    ModuleFileSource(modules: ["main"], name: "methods", text: "fn Box.limit() -> Int64 { 7 }\n"),
+  ])
+  let packages = [make_clean_standard_package(), own edited]
+  let cached = expect_database_errors(mut store, packages, target: "app", database_context: context)
+  let fresh = expect_frontend_errors(packages, target: "app")
+  let duplicate = diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition)
+  let _ = testing.expect_diagnostic(list_file_diagnostics(cached.diagnostics, module_name: "main", file_name: "methods"), code: duplicate)
+  let _ = testing.expect_diagnostic(list_file_diagnostics(fresh.diagnostics, module_name: "main", file_name: "methods"), code: duplicate)
   let _ = own store.close()
 }
 
@@ -1406,7 +1461,7 @@ test "frontend database check reports each read and write of the code database a
       "hashing source files",
       "synchronizing package versions",
       "loading file hashes",
-      "indexing Core",
+      "loading modules",
       "syncing code database",
       "loading interfaces",
       "preparing interfaces",
@@ -1422,10 +1477,6 @@ test "frontend database check reports each read and write of the code database a
     expected: [
       "hashing source files",
       "synchronizing package versions",
-      "loading file hashes",
-      "indexing Core",
-      "syncing code database",
-      "loading interfaces",
     ],
     actual: warm_log.activities,
   )
@@ -2278,12 +2329,15 @@ test "an unparsed target package keeps the paths and text of its files on disk"
   let database_context = make_database_context("/workspace/unparsed-paths")
   let _ = check_in_database(mut store, packages, target: "app", database_context: database_context)
 
-  let warm, warm_log = check_in_database_with_progress(mut store, packages, database_context: database_context)
+  var warm, warm_log = check_in_database_with_progress(mut store, packages, database_context: database_context)
   assert find_last_step(warm_log, activity: "parsing")
     == Some(RecordedStep(activity: "parsing", completed: 0, total: 0, stored: Some(2)))
   let Some(file_id) = warm.output.prepared.file_table.sources.find_file(app_file) else {
     Panic.crash("the unparsed target's file is missing from the file table")
   }
+  workspace.load_file_sources_for_files(
+    mut store, warm.output.prepared.session, mut warm.output.prepared.file_table.sources, [file_id],
+  ).expect("load unparsed source")
   let program_file = warm.output.prepared.file_table.sources.read_file(file_id)
   assert program_file.file_source.path == "src/app.strat"
   assert program_file.file_source.text == source
@@ -2319,9 +2373,10 @@ test "a body edit leaves the syntax of an independent module unloaded"
   let inner = "public fn other() -> Int64 { 3 }\n"
   let before = make_package_with_inner_module("app", root_text: "public fn value() -> Int64 { 1 }\n", inner_text: inner)
   let after = make_package_with_inner_module("app", root_text: "public fn value() -> Int64 { 2 }\n", inner_text: inner)
-  let _ = run_mir_database_check(mut store, [copy standard, own before], target: "app", database_context: context)
+  let cold = run_mir_database_check(mut store, [copy standard, own before], target: "app", database_context: context)
   let checked = run_mir_database_check(mut store, [own standard, own after], target: "app", database_context: context)
-  let other = find_definition_by_path(checked.frontend, shown: "app.inner.other")
+  let other = find_definition_by_path(cold.frontend, shown: "app.inner.other")
+  assert !checked.frontend.prepared.declaration_table.program.is_declared(other)
   assert checked.frontend.prepared.file_table.find_definition(other) is None
   let _ = own store.close()
 }
@@ -2902,7 +2957,7 @@ test "a changed integer function leaves unrelated primitive methods unloaded" us
     mut store, [own standard, make_source_package("app", text: "fn count() -> Int64 { 2 }\n")],
     target: "app", database_context: context,
   )
-  let method = identity.method_id(identity.make_builtin_type_id(language.BuiltinType.Float64), "tag")
+  let method = identity.member_id(identity.make_builtin_type_id(language.BuiltinType.Float64), "tag")
   if checked.output.stages.definitions.find_interface(method) is Some(_) {
     Panic.crash("Expected the integer edit to leave Float64.tag unloaded")
   }
@@ -3105,10 +3160,10 @@ test "editing an index expression loads only the selected accessor" uses Panic, 
     target: "app", database_context: context,
   )
   let deque = identity.make_well_known_id(well_known.Item.Deque)
-  if checked.output.stages.definitions.find_signature(identity.method_id(deque, "at")) is None {
+  if checked.output.stages.definitions.find_signature(identity.member_id(deque, "at")) is None {
     Panic.crash("Expected the edited index expression to load Deque.at")
   }
-  if checked.output.stages.definitions.find_signature(identity.method_id(deque, "unrelated")) is Some(_) {
+  if checked.output.stages.definitions.find_signature(identity.member_id(deque, "unrelated")) is Some(_) {
     Panic.crash("An index expression loaded Deque.unrelated")
   }
   own store.close().expect("close store")
@@ -3135,7 +3190,7 @@ test "integer interpolation loads display from a prebuilt standard library" uses
   let result = check_in_database(
     mut store, [own standard with (files: []), own app], target: "app", database_context: consumer,
   )
-  let display = identity.method_id(identity.make_builtin_type_id(language.BuiltinType.Int64), "display")
+  let display = identity.member_id(identity.make_builtin_type_id(language.BuiltinType.Int64), "display")
   if result.output.stages.definitions.find_signature(display) is None {
     Panic.crash("Expected interpolation to load Int64.display")
   }
@@ -3246,7 +3301,7 @@ test "a collection literal loads the prebuilt constructor signature before owner
   let output = check_in_database(
     mut store, [own standard with (files: []), own app], target: "app", database_context: consumer,
   )
-  let constructor = identity.method_id(identity.make_well_known_id(well_known.Item.ByteQueue), "from_elements")
+  let constructor = identity.member_id(identity.make_well_known_id(well_known.Item.ByteQueue), "from_elements")
   if output.output.stages.definitions.find_signature(constructor) is None {
     Panic.crash("Expected the ByteQueue literal to load ByteQueue.from_elements")
   }
@@ -3423,5 +3478,61 @@ test "a method named remaining does not make a messages cursor finite" uses Pani
     list_package_diagnostics(errors.diagnostics, package: "standard"),
     expected: [diagnostic.Code.Capabilities(diagnostic.CapabilitiesCode.NotAvailable)],
   )
+  own store.close().expect("close store")
+}
+
+test "a warm frontend leaves the application's stored declarations in Core"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let app = path.Package(parts: ["app"])
+  let packages = [make_clean_standard_package(), make_source_package("app", "public fn answer() -> Int64 { 42 }\n")]
+  let context = make_database_context("/workspace/stored-only")
+  let _ = check_in_database(mut store, packages, target: "app", database_context: context)
+  let result = run_frontend(packages, [copy app], mut store, context, report_progress: fn(_) {})
+  let Checked(prepared, ..) = result else { Panic.crash("expected a clean warm check") }
+  let count = prepared.declaration_table.list_package_definitions(app).length()
+  if count != 0 { Panic.crash("expected no application headers, loaded ${count}") }
+  let _ = own store.close()
+}
+
+test "deleting the last file of an unused import invalidates the import"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let context = make_database_context("/workspace/removed-import")
+  let usage = mod_file("consumer", "use app.library\npublic fn answer() -> Int64 { 42 }\n")
+  let library = mod_file("library", "public type Item()\n")
+  let before = make_multi_file_package("app", [copy usage, own library])
+  let _ = check_in_database(mut store, [make_clean_standard_package(), own before], target: "app", database_context: context)
+  let after = make_multi_file_package("app", [own usage])
+  let errors = expect_database_errors(mut store, [make_clean_standard_package(), own after], target: "app", database_context: context)
+  let _ = testing.expect_diagnostic(
+    list_package_diagnostics(errors.diagnostics, package: "app"),
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+  )
+  let _ = own store.close()
+}
+
+test "a new standard library provider resolves its stored prelude capability" uses Panic, RunForever {
+  var store = open_memory_store()
+  let context = make_database_context("/workspace/stored-clock")
+  let clock = mod_file("capabilities", """
+    public capability Clock {
+      fn now() -> UInt64
+    }
+
+    """)
+  let before = make_multi_file_package("standard", [copy clock])
+  let _ = check_in_database(mut store, [own before], target: "standard", database_context: context)
+  let provider = mod_file("time", """
+    type FixedClock()
+    impl capability Clock for FixedClock {
+      fn now(self) -> UInt64 { 1 }
+    }
+
+    """)
+  let after = make_multi_file_package("standard", [own clock, own provider])
+  let _ = check_in_database(mut store, [own after], target: "standard", database_context: context)
   own store.close().expect("close store")
 }
