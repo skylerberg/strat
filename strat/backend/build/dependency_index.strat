@@ -1,0 +1,407 @@
+use backend.records
+use backend.store
+use backend.symbol
+use core.identity
+use standard.binary
+
+type UnitEdges(
+  record: store.Digest,
+  content: Option[store.Digest],
+  dependencies: List[identity.DefinitionId],
+  positioned: List[identity.DefinitionId],
+  references: List[symbol.Symbol],
+  callees: List[symbol.Symbol],
+)
+
+type UnitDescription(symbol: symbol.Symbol, unit: CodeUnit, edges: UnitEdges, links: UnitLinks)
+
+type UnitIndex =
+  | Bodies(definition: identity.DefinitionId)
+  | Readers(definition: identity.DefinitionId)
+  | Positioned(definition: identity.DefinitionId)
+  | Referrers(symbol: symbol.Symbol)
+  | Callers(symbol: symbol.Symbol)
+
+let dependency_format: StateFormat = StateFormat(part: "dependency index", table_count: 5)
+let description_table: UInt64 = 0
+let edge_table: UInt64 = 1
+let link_table: UInt64 = 2
+let index_table_of_referrers: UInt64 = 3
+let index_table_of_callers: UInt64 = 4
+let index_table_of_bodies: UInt64 = 0
+let digest_table_of_declarations: UInt64 = 1
+let index_table_of_readers: UInt64 = 2
+let index_table_of_positions: UInt64 = 3
+
+fn UnitIndex.key(self) -> records.Key {
+  match self {
+    Bodies(definition) | Readers(definition) | Positioned(definition) => definition_key(definition)
+    Referrers(symbol) | Callers(symbol) => symbol_key(symbol)
+  }
+}
+
+fn UnitIndex.table(self) -> UInt64 {
+  match self {
+    Bodies(_) => index_table_of_bodies
+    Readers(_) => index_table_of_readers
+    Positioned(_) => index_table_of_positions
+    Referrers(_) => index_table_of_referrers
+    Callers(_) => index_table_of_callers
+  }
+}
+
+type StoredEdges(
+  record: store.Digest,
+  content: Option[store.Digest],
+  dependencies: List[UInt64],
+  positioned: List[UInt64],
+  references: List[UInt64],
+  callees: List[UInt64],
+)
+
+type StoredRoots(roots: List[UInt64], incomplete: List[UInt64])
+
+internal type DependencyIndex(state: records.Records, roots: Set[symbol.Symbol], incomplete: Set[symbol.Symbol])
+
+internal fn DependencyIndex.empty() -> DependencyIndex {
+  DependencyIndex(state: records.Records.empty(dependency_format.table_count), roots: [], incomplete: [])
+}
+
+fn DependencyIndex.has_unit(self, symbol: symbol.Symbol) -> Result[Bool, Interruption] {
+  has_record(self.state, edge_table, symbol_key(symbol))
+}
+
+fn DependencyIndex.describe(self, symbol: symbol.Symbol) -> Result[Option[CodeUnit], Interruption] {
+  find_record[CodeUnit](self.state, description_table, symbol_key(symbol))
+}
+
+fn DependencyIndex.find_links(self, symbol: symbol.Symbol) -> Result[Option[UnitLinks], Interruption] {
+  find_record[UnitLinks](self.state, link_table, symbol_key(symbol))
+}
+
+fn DependencyIndex.find_edges(self, symbol: symbol.Symbol) -> Result[Option[UnitEdges], Interruption] {
+  let Some(stored) = find_record[StoredEdges](self.state, edge_table, symbol_key(symbol))? else {
+    return Ok(None)
+  }
+  Ok(
+    Some(
+      UnitEdges(
+        record: stored.record,
+        content: stored.content,
+        dependencies: restore_definitions(self.state, stored.dependencies)?,
+        positioned: restore_definitions(self.state, stored.positioned)?,
+        references: restore_symbols(self.state, stored.references)?,
+        callees: restore_symbols(self.state, stored.callees)?,
+      ),
+    ),
+  )
+}
+
+fn DependencyIndex.list_references(self, symbol: symbol.Symbol) -> Result[List[symbol.Symbol], Interruption] {
+  match find_record[StoredEdges](self.state, edge_table, symbol_key(symbol))? {
+    Some(stored) => restore_symbols(self.state, stored.references)
+    None => Ok([])
+  }
+}
+
+fn DependencyIndex.find_declaration(
+  self,
+  definition: identity.DefinitionId,
+) -> Result[Option[store.Digest], Interruption] {
+  find_record[store.Digest](self.state, digest_table_of_declarations, definition_key(definition))
+}
+
+fn DependencyIndex.list_indexed(self, index: UnitIndex) -> Result[List[symbol.Symbol], Interruption] {
+  restore_symbols(self.state, list_index_ids(self.state, index.table(), index.key())?)
+}
+
+fn DependencyIndex.count_indexed(self, index: UnitIndex) -> Result[UInt64, Interruption] {
+  Ok(list_index_ids(self.state, index.table(), index.key())?.length())
+}
+
+fn DependencyIndex.list_callers(self, symbol: symbol.Symbol) -> Result[List[symbol.Symbol], Interruption] {
+  self.list_indexed(UnitIndex.Callers(symbol))
+}
+
+fn DependencyIndex.list_units(self) -> Result[List[symbol.Symbol], Interruption] {
+  list_recorded_symbols(self.state, edge_table)
+}
+
+internal fn DependencyIndex.list_affected(
+  self,
+  changed: Set[identity.DefinitionId],
+  digest_declaration: fn(identity.DefinitionId) -> Option[store.Digest],
+) -> Result[List[symbol.Symbol], Interruption] {
+  var affected = self.incomplete.map(fn(symbol) { symbol })
+  for definition in changed {
+    mut affected.append(self.list_indexed(UnitIndex.Bodies(definition))?)
+    if digest_declaration(definition) != self.find_declaration(definition)? {
+      mut affected.append(self.list_indexed(UnitIndex.Readers(definition))?)
+    }
+  }
+  Ok(affected.sorted_unique())
+}
+
+fn DependencyIndex.list_positioned_in(
+  self,
+  relocated: Set[identity.DefinitionId],
+) -> Result[List[symbol.Symbol], Interruption] {
+  var positioned: List[symbol.Symbol] = []
+  for definition in relocated {
+    mut positioned.append(self.list_indexed(UnitIndex.Positioned(definition))?)
+  }
+  Ok(positioned.sorted_unique())
+}
+
+internal fn DependencyIndex.list_unreached(
+  self,
+  updates: Map[symbol.Symbol, List[symbol.Symbol]],
+  roots: Set[symbol.Symbol],
+) -> Result[Set[symbol.Symbol], Interruption]
+  uses RunForever
+{
+  var gained: Map[symbol.Symbol, Set[symbol.Symbol]] = [:]
+  var lost: Map[symbol.Symbol, Set[symbol.Symbol]] = [:]
+  var candidates: List[symbol.Symbol] = self.roots.map(fn(root) { root })
+  for symbol, references in updates {
+    let current = Set.from_elements(copy references)
+    let previous = Set.from_elements(self.list_references(symbol)?)
+    for referenced in current {
+      if referenced != symbol && !previous.contains(referenced) {
+        mut gained.get_or_insert(referenced, default: []).insert(symbol)
+      }
+    }
+    for referenced in previous {
+      if referenced != symbol && !current.contains(referenced) {
+        mut lost.get_or_insert(referenced, default: []).insert(symbol)
+        mut candidates.push(referenced)
+      }
+    }
+    if !self.has_unit(symbol)? {
+      mut candidates.push(symbol)
+    }
+  }
+  var unreached: Set[symbol.Symbol] = []
+  while !candidates.is_empty() {
+    let candidate = mut candidates.pop()
+    let is_known = updates.contains_key(candidate) || self.has_unit(candidate)?
+    if !is_known || roots.contains(candidate) || unreached.contains(candidate) {
+      continue
+    }
+    let has_gained = match gained.get(candidate) {
+      Some(referring) => !referring.is_empty()
+      None => false
+    }
+    let lost_count: UInt64 = match lost.get(candidate) {
+      Some(removed) => removed.length()
+      None => 0
+    }
+    let has_retained = self.count_indexed(UnitIndex.Referrers(candidate))? > lost_count
+    if has_gained || has_retained {
+      continue
+    }
+    mut unreached.insert(candidate)
+    let references = match updates.get(candidate) {
+      Some(updated) => copy updated
+      None => self.list_references(candidate)?
+    }
+    for referenced in references {
+      if referenced == candidate {
+        continue
+      }
+      let was_gained = match gained.get(referenced) {
+        Some(referring) => referring.contains(candidate)
+        None => false
+      }
+      if was_gained {
+        if mut gained.get_mut(referenced) is Some(referring) {
+          mut referring.remove(candidate)
+        }
+      } else {
+        mut lost.get_or_insert(referenced, default: []).insert(candidate)
+      }
+      mut candidates.push(referenced)
+    }
+  }
+  Ok(own unreached)
+}
+
+internal fn DependencyIndex.list_unreachable(
+  self,
+  updates: Map[symbol.Symbol, List[symbol.Symbol]],
+  roots: Set[symbol.Symbol],
+) -> Result[Set[symbol.Symbol], Interruption]
+  uses RunForever
+{
+  let reachable = traverse_references(roots.map(fn(root) { root }), list_next: fn(symbol) {
+    match updates.get(symbol) {
+      Some(references) => Ok(copy references)
+      None => self.list_references(symbol)
+    }
+  })?
+  var known = self.list_units()?
+  for symbol in updates.keys() {
+    mut known.push(symbol)
+  }
+  var unreached: Set[symbol.Symbol] = []
+  for symbol in known {
+    if !reachable.contains(symbol) {
+      mut unreached.insert(symbol)
+    }
+  }
+  Ok(own unreached)
+}
+
+fn list_unit_indexes(symbol: symbol.Symbol, unit: CodeUnit, edges: UnitEdges) -> Set[UnitIndex] {
+  var indexes: Set[UnitIndex] = []
+  if find_body_owner(unit) is Some(owner) {
+    mut indexes.insert(UnitIndex.Bodies(owner))
+  }
+  for definition in edges.dependencies {
+    mut indexes.insert(UnitIndex.Readers(definition))
+  }
+  for definition in edges.positioned {
+    mut indexes.insert(UnitIndex.Positioned(definition))
+  }
+  for referenced in edges.references {
+    if referenced != symbol {
+      mut indexes.insert(UnitIndex.Referrers(referenced))
+    }
+  }
+  for callee in edges.callees {
+    mut indexes.insert(UnitIndex.Callers(callee))
+  }
+  indexes
+}
+
+fn DependencyIndex.list_stored_indexes(self, symbol: symbol.Symbol) -> Result[Set[UnitIndex], Interruption] {
+  match self.describe(symbol)?, self.find_edges(symbol)? {
+    Some(unit), Some(edges) => Ok(list_unit_indexes(symbol, unit, edges))
+    None, None => Ok([])
+    _, _ => Err(damaged())
+  }
+}
+
+fn replace_indexes(
+  changes: mut Map[UnitIndex, IndexDraft],
+  symbol: symbol.Symbol,
+  previous: Set[UnitIndex],
+  current: Set[UnitIndex],
+) {
+  for index in previous.difference(current) {
+    let change = mut changes.get_or_insert(index, default: IndexDraft.empty())
+    mut change.removed.insert(symbol)
+  }
+  for index in current.difference(previous) {
+    let change = mut changes.get_or_insert(index, default: IndexDraft.empty())
+    mut change.added.insert(symbol)
+  }
+}
+
+fn DependencyIndex.write_edges(
+  self,
+  draft: mut StateDraft,
+  symbol: symbol.Symbol,
+  edges: UnitEdges,
+) -> Result[Unit, Interruption] {
+  let stored = StoredEdges(
+    record: edges.record,
+    content: edges.content,
+    dependencies: mut draft.identify_definitions(self.state, edges.dependencies)?,
+    positioned: mut draft.identify_definitions(self.state, edges.positioned)?,
+    references: mut draft.identify_symbols(self.state, edges.references)?,
+    callees: mut draft.identify_symbols(self.state, edges.callees)?,
+  )
+  mut draft.write(self.state, edge_table, symbol_key(symbol), contents: binary.encode(stored))
+}
+
+fn DependencyIndex.apply(
+  own self,
+  updates: own List[UnitDescription],
+  unreached: Set[symbol.Symbol],
+  declarations: Map[identity.DefinitionId, Option[store.Digest]],
+  roots: own Set[symbol.Symbol],
+) -> Result[DependencyIndex, Interruption] {
+  var draft = StateDraft.empty()
+  var changes: Map[UnitIndex, IndexDraft] = [:]
+  for update in updates {
+    let key = symbol_key(update.symbol)
+    let previous = self.list_stored_indexes(update.symbol)?
+    let current = list_unit_indexes(update.symbol, update.unit, update.edges)
+    replace_indexes(mut changes, update.symbol, previous, current)
+    let is_described = self.describe(update.symbol)? is Some(stored) && stored == update.unit
+    if !is_described {
+      mut draft.write(self.state, description_table, key, contents: binary.encode(update.unit))?
+    }
+    self.write_edges(mut draft, update.symbol, update.edges)?
+    mut draft.write(self.state, link_table, key, contents: binary.encode(update.links))?
+  }
+  for symbol in unreached {
+    if self.has_unit(symbol)? {
+      replace_indexes(mut changes, symbol, previous: self.list_stored_indexes(symbol)?, current: [])
+      for table in [description_table, edge_table, link_table] {
+        mut draft.erase(self.state, table, symbol_key(symbol))?
+      }
+    }
+  }
+  for index, change in changes {
+    mut draft.write_index(self.state, index.table(), index.key(), change)?
+  }
+  for definition, digest in declarations {
+    if self.find_declaration(definition)? != digest {
+      let contents: List[UInt8] = match digest {
+        Some(present) => binary.encode(present)
+        None => []
+      }
+      mut draft.write(self.state, digest_table_of_declarations, definition_key(definition), own contents)?
+    }
+  }
+  var incomplete: Set[symbol.Symbol] = []
+  for symbol in self.incomplete {
+    if !unreached.contains(symbol) {
+      mut incomplete.insert(symbol)
+    }
+  }
+  for update in updates {
+    if update.edges.content is None {
+      mut incomplete.insert(update.symbol)
+    } else {
+      mut incomplete.remove(update.symbol)
+    }
+  }
+  let stored = StoredRoots(
+    roots: mut draft.identify_set(self.state, roots)?,
+    incomplete: mut draft.identify_set(self.state, incomplete)?,
+  )
+  let state = draft.finish(self.state, metadata: binary.encode(stored), dependency_format)?
+  Ok(DependencyIndex(own state, own roots, own incomplete))
+}
+
+fn DependencyIndex.contents(self) -> view List[UInt8]
+  views self
+{
+  self.state.contents()
+}
+
+fn DependencyIndex.open(bytes: own List[UInt8]) -> Result[DependencyIndex, Interruption] {
+  if bytes.is_empty() {
+    return Ok(DependencyIndex.empty())
+  }
+  let state = open_state(own bytes, dependency_format)?
+  let stored: StoredRoots = read_metadata(state)?
+  let roots = Set.from_elements(restore_symbols(state, stored.roots)?)
+  let incomplete = Set.from_elements(restore_symbols(state, stored.incomplete)?)
+  Ok(DependencyIndex(own state, own roots, own incomplete))
+}
+
+fn DependencyIndex.find_traced(self, symbol: symbol.Symbol) -> Result[Option[TracedUnit], Interruption] {
+  let description = self.describe(symbol)?
+  let Some(unit) = own description else {
+    return Ok(None)
+  }
+  let stored_links = self.find_links(symbol)?
+  let Some(links) = own stored_links else {
+    return Err(damaged())
+  }
+  Ok(Some(TracedUnit(own unit, references: self.list_references(symbol)?, own links)))
+}

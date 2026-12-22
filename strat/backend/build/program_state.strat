@@ -1,0 +1,237 @@
+use backend.instances
+use backend.symbol
+use core.identity
+use core.program
+use specialization
+use standard.binary
+use support.language
+use type_properties
+
+public opaque type ProgramState(dependencies: DependencyIndex, relations: Relations, code: LinkedCode)
+
+type StateHeader(dependencies_length: UInt64, relations_length: UInt64, code_length: UInt64)
+
+public fn ProgramState.empty() -> ProgramState {
+  ProgramState(dependencies: DependencyIndex.empty(), relations: Relations.empty(), code: LinkedCode.empty())
+}
+
+public fn ProgramState.write(self, encoder: mut binary.Encoder) {
+  let dependencies = self.dependencies.contents()
+  let relations = self.relations.contents()
+  let code = self.code.contents()
+  let header = binary.encode(
+    StateHeader(
+      dependencies_length: dependencies.length(),
+      relations_length: relations.length(),
+      code_length: code.length(),
+    ),
+  )
+  mut encoder.uint64(header.length(), order: binary.ByteOrder.LittleEndian)
+  mut encoder.bytes(header)
+  mut encoder.bytes(dependencies)
+  mut encoder.bytes(relations)
+  mut encoder.bytes(code)
+}
+
+public fn ProgramState.read(decoder: mut binary.Decoder) -> Option[ProgramState] {
+  let header_length = mut decoder.uint64(order: binary.ByteOrder.LittleEndian).ok()?
+  let header = binary.decode[StateHeader](mut decoder.bytes(header_length).ok()?).ok()?
+  let dependencies = copy mut decoder.bytes(header.dependencies_length).ok()?
+  let relations = copy mut decoder.bytes(header.relations_length).ok()?
+  let code = copy mut decoder.bytes(header.code_length).ok()?
+  Some(
+    ProgramState(
+      dependencies: DependencyIndex.open(own dependencies).ok()?,
+      relations: Relations.open(own relations).ok()?,
+      code: LinkedCode.open(own code).ok()?,
+    ),
+  )
+}
+
+fn list_unloaded_code(
+  dependencies: DependencyIndex,
+  unloaded: List[UnloweredUnit],
+) -> Result[RequestedCode.Units, Interruption] {
+  var requested: List[instances.Instance] = []
+  var declarations: List[identity.DefinitionId] = []
+  for unlowered in unloaded {
+    if unlowered.unit is Instance(instance) {
+      mut requested.push(copy instance)
+    }
+    if dependencies.find_edges(unlowered.symbol)? is Some(edges) {
+      mut declarations.append(own edges.dependencies)
+    }
+  }
+  Ok(RequestedCode.Units(instances: own requested, declarations: declarations.sorted_unique(), positioned: []))
+}
+
+type SettlementIndex(settled: Map[symbol.Symbol, UInt64], unevaluated: Map[symbol.Symbol, UInt64])
+
+fn index_settlement(settlement: Settlement) -> SettlementIndex {
+  var index = SettlementIndex(settled: [:], unevaluated: [:])
+  for position, unit in settlement.units.enumerate() {
+    mut index.settled.insert(unit.symbol, position)
+  }
+  for position, failure in settlement.failures.enumerate() {
+    if failure.cause is Unevaluated(_) && failure.unit is Instance(Constant(_)) {
+      mut index.unevaluated.insert(failure.symbol, position)
+    }
+  }
+  index
+}
+
+fn trace_unevaluated(failure: UnloweredUnit) -> TracedUnit {
+  let unfinished = match failure.cause {
+    Unevaluated(Some(position)) => [UnfinishedSite(unfinished: language.Unfinished.Todo, position)]
+    _ => []
+  }
+  TracedUnit(unit: copy failure.unit, references: [], links: UnitLinks.Body(methods: [], own unfinished))
+}
+
+fn find_settled_unit(
+  settlement: Settlement,
+  index: SettlementIndex,
+  dependencies: DependencyIndex,
+  symbol: symbol.Symbol,
+) -> Result[Option[TracedUnit], Interruption] {
+  if index.settled.get(symbol) is Some(position) && settlement.units.get(position) is Some(settled) {
+    let links = copy settled.record.links
+    return Ok(Some(TracedUnit(unit: copy settled.unit, references: copy settled.references, own links)))
+  }
+  if index.unevaluated.get(symbol) is Some(position) && settlement.failures.get(position) is Some(failure) {
+    return Ok(Some(trace_unevaluated(failure)))
+  }
+  dependencies.find_traced(symbol)
+}
+
+fn explain_unevaluated(
+  dependencies: DependencyIndex,
+  settlement: Settlement,
+  roots: List[symbol.Symbol],
+) -> Result[BuildError, Interruption]
+  uses RunForever
+{
+  let index = index_settlement(settlement)
+  let find = fn(symbol: symbol.Symbol) { find_settled_unit(settlement, index, dependencies, symbol) }
+  let trace = trace_units(roots, find)?
+  let graph = collect_references(roots, find)?
+  var constants: List[ReachedConstant] = []
+  for symbol in index.unevaluated.keys() {
+    if graph.units.get(symbol) is Some(Instance(Constant(constant))) {
+      mut constants.push(ReachedConstant(constant, tests: graph.list_dependent_tests(symbol)?))
+    }
+  }
+  Ok(BuildError.UnevaluatedConstants(own constants, own trace))
+}
+
+fn explain_unlowered(
+  dependencies: DependencyIndex,
+  settlement: Settlement,
+  unlowered: List[UnloweredUnit],
+  roots: Set[symbol.Symbol],
+  name_of: fn(CodeUnit) -> String,
+) -> Result[BuildError, Interruption]
+  uses RunForever
+{
+  let unloaded = unlowered.filter(fn(unit) { unit.cause is Unloaded })
+  if !unloaded.is_empty() {
+    return Ok(BuildError.UnloadedCode(list_unloaded_code(dependencies, unloaded)?))
+  }
+  let failed = unlowered.filter_map(fn(unit) {
+    match unit.cause {
+      Failing(failure) => Some(FailedUnit(name: name_of(unit.unit), failure: copy failure))
+      Unloaded | Unevaluated(_) => None
+    }
+  })
+  if !failed.is_empty() {
+    return Ok(BuildError.FailedLowering(own failed))
+  }
+  explain_unevaluated(dependencies, settlement, roots.map(fn(root) { root }))
+}
+
+fn DependencyIndex.list_requested_units(
+  self,
+  roots: List[instances.Instance],
+  changed: Set[identity.DefinitionId],
+  relocated: Set[identity.DefinitionId],
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+) -> Result[RequestedCode.Units, Interruption] {
+  var requested: List[instances.Instance] = []
+  var declarations: List[identity.DefinitionId] = []
+  let affected = self.list_affected(changed, digest_declaration: fn(definition) {
+    digest_declaration(definitions, type_facts, definition)
+  })?
+  for symbol in affected {
+    if self.describe(symbol)? is Some(Instance(instance)) {
+      mut requested.push(own instance)
+    }
+    if self.find_edges(symbol)? is Some(edges) {
+      mut declarations.append(own edges.dependencies)
+    }
+  }
+  for entry in roots.flat_map(list_entries) {
+    if !self.has_unit(symbol_of_unit(CodeUnit.Instance(copy entry)))? {
+      mut requested.push(own entry)
+    }
+  }
+  var positioned: List[identity.DefinitionId] = []
+  for symbol in self.list_positioned_in(relocated)? {
+    if self.find_edges(symbol)? is Some(edges) {
+      mut positioned.append(own edges.positioned)
+    }
+  }
+  Ok(
+    RequestedCode.Units(
+      instances: own requested,
+      declarations: declarations.sorted_unique(),
+      positioned: positioned.sorted_unique(),
+    ),
+  )
+}
+
+public fn ProgramState.list_requested_code(
+  self,
+  roots: List[instances.Instance],
+  changes: Changes,
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  configuration: Configuration,
+) -> Result[RequestedCode, BuildError] {
+  let Known(changed, relocated) = changes else {
+    return Ok(RequestedCode.Everything)
+  }
+  if self.code.configuration != Some(configuration.digest_stages().generation) {
+    return Ok(RequestedCode.Everything)
+  }
+  match self.dependencies.list_requested_units(roots, changed, relocated, definitions, type_facts) {
+    Ok(units) => Ok(own units)
+    Err(_) => Err(BuildError.DamagedProgram)
+  }
+}
+
+public fn ProgramState.has_code(self, instance: specialization.Instance) -> Result[Bool, BuildError] {
+  match self.dependencies.has_code(instance) {
+    Ok(is_known) => Ok(is_known)
+    Err(_) => Err(BuildError.DamagedProgram)
+  }
+}
+
+fn DependencyIndex.has_code(self, instance: specialization.Instance) -> Result[Bool, Interruption] {
+  for symbol in self.list_indexed(UnitIndex.Bodies(instance.definition))? {
+    if self.describe(symbol)? is Some(unit) && is_unit_of(unit, instance) {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+public fn ProgramState.trace(self) -> Result[ProgramTrace, BuildError]
+  uses RunForever
+{
+  let roots = self.dependencies.roots.map(fn(root) { root })
+  match trace_units(roots, find: fn(symbol) { self.dependencies.find_traced(symbol) }) {
+    Ok(trace) => Ok(own trace)
+    Err(_) => Err(BuildError.DamagedProgram)
+  }
+}
