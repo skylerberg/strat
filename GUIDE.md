@@ -2053,6 +2053,14 @@ requirement. Named functions and lambdas use the same accounting. The
 prover adds the potential of mutable and owned inputs to the budget and
 charges the potential of mutable outputs and the returned value at exit.
 
+Mutually recursive functions can use a final integer literal in `decreases`
+to distinguish phases of a traversal. For example, a parser with
+`decreases remaining, 1` can call a parser with `decreases remaining, 0`
+before consuming a token. For amortized time bounds, the prover adds the
+phase to the function's constant budget and charges the callee's phase at
+each recursive call. The call back to phase 1 must pay for the increase,
+for example by consuming a token and spending its potential.
+
 Without a loop `cost` clause, the prover multiplies the loop's iteration bound
 by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
 so far, verified on entry, per iteration, and on exit) when that estimate is
