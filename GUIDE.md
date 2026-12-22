@@ -1092,10 +1092,15 @@ test "Panic helpers" uses Panic {
 
 Every effect is a capability declared in `uses` and propagated up to `main`.
 `main` receives real runtime implementations for its declared capabilities;
-tests supply fakes via `provide impl { body }` (use `provide mut impl` when the
-implementation mutates state; providing a type provides every capability it
-implements). Providing an implementation requires any capabilities that the
-implementation itself declares in `uses`.
+tests supply fakes via `provide Clock from clock { body }`. List each
+capability before `from`. A group such as `FileRead, FileWrite from mut disk`
+evaluates the implementation once and borrows it once. Separate groups with
+commas. Only the selected implementations determine the required access and
+the capabilities the enclosing scope must supply through their `uses` clauses.
+Implementing `Tasks` on the same type does not grant a method access to `Tasks`.
+
+The compiler still accepts `provide clock { body }` during the transition.
+This form selects every capability implemented by the value.
 
 A `provide` block holds each implementation for the entire block. A named
 implementation is borrowed for reading, `mut` borrows it exclusively, and
@@ -1150,14 +1155,14 @@ fn stamp(message: String) -> String
 test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new(input: [])
-  let size = provide mut disk, mut screen {
+  let size = provide FileRead, FileWrite from mut disk, Console from mut screen {
     archive("notes.txt")
   }
   assert size == Ok(5)
   assert disk.text(files.Path.new("notes.txt.bak")) == Some("hello")
   assert screen.captured_output() == "archived notes.txt\n"
   let clock = time.FixedClock(time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000))
-  assert (provide clock { stamp("started") }) == "1700000000 started"
+  assert (provide Clock from clock { stamp("started") }) == "1700000000 started"
 }
 ```
 
@@ -1184,7 +1189,7 @@ fn count_lines(name: String) -> Result[UInt64, SystemError]
 
 test "file handle" uses Panic, RunForever {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
-  let counted = provide mut disk {
+  let counted = provide FileRead, Handles from mut disk {
     count_lines("a.txt")
   }
   assert counted == Ok(2)
@@ -1239,8 +1244,8 @@ fn restock_report(item: String) -> String
 
 test "custom and narrowing capability" {
   var room = StockRoom(counts: ["apple": 2])
-  assert (provide mut room { restock_report("apple") }) == "took apple"
-  assert (provide mut room { provide ReadOnly() { restock_report("apple") } }) == "left: 1"
+  assert (provide Inventory from mut room { restock_report("apple") }) == "took apple"
+  assert (provide Inventory from mut room { provide Inventory from ReadOnly() { restock_report("apple") } }) == "left: 1"
 }
 ```
 
@@ -1749,7 +1754,7 @@ fn mapped(value: Option[Int64], transform: (fn(Int64) -> Int64 uses generic Gran
 
 test "lambdas, capability parameters, and callback contracts" {
   var screen = console.CapturedConsole.new(input: [])
-  provide mut screen {
+  provide Console from mut screen {
     visit_all(["a", "b"], visit: fn(name) { Console.print_line(name) })
   }
   assert screen.captured_output() == "a\nb\n"
@@ -1826,8 +1831,8 @@ test "concurrent reads and channels" uses Panic, RunForever {
   var disk = files.MemoryFiles.new()
     .with_text(files.Path.new("a"), contents: "abc")
     .with_text(files.Path.new("b"), contents: "de")
-  assert (provide mut disk, tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
-  assert (provide tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
+  assert (provide FileRead from mut disk, Tasks from tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
+  assert (provide Tasks from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
 }
 ```
 
