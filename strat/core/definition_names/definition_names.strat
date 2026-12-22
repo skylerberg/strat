@@ -1,0 +1,235 @@
+use core
+use core.core_walk
+use core.identity
+use core.types
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+
+public type Scope =
+  | Arm(
+      subject: types.Type,
+      preceding: List[types.ReflectionShape],
+      shape: Option[types.ReflectionShape],
+      parameters: List[identity.GenericParameter],
+    )
+  | Fields(subject: types.Type, parameter: identity.GenericParameter)
+  | Provided(capabilities: List[identity.DefinitionId])
+  | Lambda(uses: types.CapabilitySet)
+
+public type Name =
+  | Call(function: identity.DefinitionId, arguments: List[types.Argument])
+  | FunctionValue(function: identity.DefinitionId, arguments: List[types.Argument], type: types.Type)
+  | Constant(constant: identity.DefinitionId)
+  | Operation(operation: language.StructuralOperation, subject: types.Type)
+  | Copy(subject: types.Type)
+  | Provide(
+      capability: identity.DefinitionId,
+      implementation: identity.DefinitionId,
+      arguments: types.Substitution,
+      is_locked: Bool,
+    )
+  | Foreign(operation: intrinsic.Operation.Runtime)
+  | Invariant(subject: types.Type)
+  | Type(type: types.Type)
+
+public type ScopedName(name: Name, scopes: List[Scope], is_proof: Bool)
+
+public fn Name.target(self) -> Option[identity.DefinitionId] {
+  match self {
+    Call(function, ..) | FunctionValue(function, ..) => Some(function)
+    Constant(constant) => Some(constant)
+    Provide(implementation, ..) => Some(implementation)
+    Operation(subject: type, ..) | Copy(subject: type) | Invariant(subject: type) | Type(type) => types.find_head(type)
+    Foreign(_) => None
+  }
+}
+
+type NameSites(names: Set[(Name, List[Scope])], scopes: List[Scope])
+
+fn NameSites.empty() -> NameSites {
+  NameSites(names: [], scopes: [])
+}
+
+fn NameSites.add(mut self, name: own Name) {
+  mut self.names.insert((own name, copy self.scopes))
+}
+
+fn NameSites.add_type(mut self, type: types.Type) {
+  types.walk_type(type, fn(part) modifies self {
+    if part is Type(value) && types.find_head(value) is Some(_) && !(value is View(_) | Mut(_)) {
+      mut self.add(Name.Type(copy value))
+    }
+    types.Descent.VisitParts
+  })
+}
+
+fn NameSites.add_arguments(mut self, arguments: List[types.Argument]) {
+  for argument in arguments {
+    if argument is Type(value) {
+      mut self.add_type(value)
+    }
+  }
+}
+
+fn NameSites.visit_callee(mut self, callee: core.Callee) {
+  match callee.target {
+    Function(callee: function, instantiation) => {
+      mut self.add(Name.Call(function, arguments: copy instantiation))
+      mut self.add_arguments(instantiation)
+    }
+    Operation(call) => {
+      mut self.add(Name.Operation(operation: call.operation, subject: copy call.subject))
+      mut self.add_type(call.subject)
+    }
+    CapabilityMethod(instantiation, ..) => mut self.add_arguments(instantiation)
+    Intrinsic(operation, type_arguments) => {
+      if operation is Runtime(Libc(_) | Native(_)) {
+        mut self.add(Name.Foreign(copy operation))
+      }
+      for argument in type_arguments {
+        mut self.add_type(argument)
+      }
+    }
+    Indirect(_) => {}
+  }
+}
+
+fn NameSites.visit_place(mut self, place: core.Place) {
+  if place.root is Constant(constant, ..) {
+    mut self.add(Name.Constant(constant))
+  }
+  mut self.add_type(place.root.value_type())
+  for projection in place.projections {
+    mut self.add_type(projection.value_type())
+  }
+}
+
+fn NameSites.visit_pattern(mut self, pattern: core.Pattern) {
+  mut self.add_type(pattern.pattern_type)
+  var constants: Set[identity.DefinitionId] = []
+  core_walk.collect_pattern_constants(pattern, mut constants)
+  for constant in constants {
+    mut self.add(Name.Constant(constant))
+  }
+}
+
+fn NameSites.visit_expression(mut self, expression: core.Expression) {
+  mut self.add_type(expression.expression_type)
+  match expression.kind {
+    FunctionValue(function, instantiation, ..) => {
+      mut self.add(
+        Name.FunctionValue(function, arguments: copy instantiation, type: copy expression.expression_type),
+      )
+      mut self.add_arguments(instantiation)
+    }
+    Copy(operand, ..) => mut self.add(Name.Copy(copy operand.value_type()))
+    Provide(implementations, body) => for implementation in implementations {
+      mut self.add_type(implementation.value_type)
+      let is_locked = needs_lock(implementation) && core_walk.can_use_tasks(body)
+      for provided in implementation.provides {
+        mut self.add(
+          Name.Provide(
+            capability: provided.capability,
+            implementation: provided.impl,
+            arguments: copy provided.arguments,
+            is_locked,
+          ),
+        )
+      }
+    }
+    ForMembers(subject, action: Initialize(..), ..) => mut self.add(Name.Invariant(copy subject))
+    CheckedRefine(predicate: None, ..) => if expression.expression_type is Declared(arguments, ..)
+      && arguments.first() is Some(subject)
+    {
+      mut self.add(Name.Invariant(copy subject))
+    }
+    _ => {}
+  }
+}
+
+fn needs_lock(implementation: core.Implementation) -> Bool {
+  implementation.mode is Mut && !implementation.provides.any(fn(provided) {
+    provided.capability == identity.make_well_known_id(well_known.Item.Tasks)
+  })
+}
+
+fn describe_scope(scope: core_walk.OpenedScope) -> Scope {
+  match scope {
+    Fields(subject, parameter) => Scope.Fields(subject: copy subject, parameter)
+    Lambda(type) => Scope.Lambda(uses: match type {
+      Function(function_type) => copy function_type.uses
+      _ => types.make_capability_set([])
+    })
+    Provided(implementations) => Scope.Provided(capabilities: implementations.flat_map(fn(implementation) {
+      implementation.provides.map(fn(provided) { provided.capability })
+    }))
+    Arm(subject, arms, index) => {
+      var preceding: List[types.ReflectionShape] = []
+      var shape: Option[types.ReflectionShape] = None
+      var parameters: List[identity.GenericParameter] = []
+      for position, arm in arms.enumerate() {
+        if position == index {
+          shape = copy arm.shape
+          parameters = copy arm.parameters
+        } else if position < index && arm.shape is Some(earlier) {
+          mut preceding.push(earlier)
+        }
+      }
+      Scope.Arm(subject: copy subject, own preceding, own shape, own parameters)
+    }
+  }
+}
+
+fn NameSites.visit(mut self, part: core_walk.Part) {
+  match part {
+    Expression(expression) => mut self.visit_expression(expression)
+    Pattern(pattern) => mut self.visit_pattern(pattern)
+    Callee(callee, ..) => mut self.visit_callee(callee)
+    Place(place) => mut self.visit_place(place)
+    ScopeStart(scope) => mut self.scopes.push(describe_scope(scope))
+    ScopeEnd => {
+      let _ = mut self.scopes.try_pop()
+    }
+    Statement(_) | LoopClause(_) => {}
+  }
+}
+
+fn collect_code(definition: core.Definition) -> Set[(Name, List[Scope])] {
+  var sites = NameSites.empty()
+  let visit = fn(part: core_walk.Part) modifies sites { mut sites.visit(part) }
+  match definition.body {
+    Function(body: Some(body), ..) | Test(body) => core_walk.walk_block(core_walk.Reach.Run, visit, body)
+    Constant(value) => core_walk.walk_expression(core_walk.Reach.Run, visit, value)
+    Type(clauses) => for invariant in clauses.invariants {
+      core_walk.walk_expression(core_walk.Reach.Run, visit, invariant)
+    }
+    Function(..) | Empty => {}
+  }
+  own sites.names
+}
+
+fn collect_everything(definition: core.Definition) -> Set[(Name, List[Scope])] {
+  var sites = NameSites.empty()
+  core_walk.walk_definition(
+    core_walk.Reach.Everything,
+    fn(part) modifies sites { mut sites.visit(part) },
+    definition,
+  )
+  own sites.names
+}
+
+public fn list_names(definition: core.Definition) -> List[ScopedName] {
+  let code = collect_code(definition)
+  var names: List[ScopedName] = []
+  for (name, scopes) in code {
+    mut names.push(ScopedName(name: copy name, scopes: copy scopes, is_proof: false))
+  }
+  for named in collect_everything(definition) {
+    if !code.contains(named) {
+      let (name, scopes) = named
+      mut names.push(ScopedName(name: copy name, scopes: copy scopes, is_proof: true))
+    }
+  }
+  names
+}
