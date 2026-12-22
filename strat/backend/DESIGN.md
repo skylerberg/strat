@@ -528,7 +528,7 @@ links the whole image.
 
 `publish_build` does these steps. It takes the compilation as a function, which it
 calls again with an empty program when the linked program, the placements, or the
-image is damaged, or when the change appends a region. The compilation returns the new
+image is damaged. The compilation returns the new
 baseline with the change, so the baseline names the revision that was compiled.
 
 The linked program has five indexes: the units of a definition's body, its readers,
@@ -591,7 +591,8 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
 
 ## The image of a development build
 
-`image.render` writes a release: each segment is as long as its contents.
+Each region of the linker is one segment of the file, and the file holds the whole
+region. `image.render` writes a release, whose regions have no reserved space.
 `image.render_patchable` writes a development image, which a later build changes
 in place of its copy:
 
@@ -602,14 +603,16 @@ in place of its copy:
 | Tables | The imports, the starts of the fixup chains, and the map of the file, followed by reserved zeros | Whole |
 | Signature (Mach-O) | The hash of each page of 4 KiB | The hashes of the pages that were written |
 
-- **The map is in the image.** It lists the segments with their addresses, file
-  offsets, and lengths, and the imports in the order of their ordinals. A Mach-O
+- **The map is in the image.** It lists the segments with their addresses and
+  lengths, and the imports in the order of their ordinals. The file offset of a segment
+  follows from the lengths before it. A Mach-O
   file locates it with `LC_NOTE`, an ELF file with a note.
 - **The stamp is `LC_UUID` or the GNU build ID.** A patch derives it from the
   previous stamp and the bytes that it writes, so no build hashes the whole file.
-- **Reserved space is a quarter of the length and 64 KiB more.** If a segment or the
-  tables outgrow it, `PatchPlan.revise` renders the whole file again from the old
-  one, with new reserved space. The linker moves no address then.
+- **Growth is a patch.** A region that the linker appends takes the place of the
+  tables, and the tables are written again behind it. They have reserved space of their
+  own, and move only when they outgrow it. If the signature of a Mach-O file moves, the
+  patch reads the hashes of the old file and hashes only the pages that it writes.
 - **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
   replaces leave their chain, and new pointers enter it.
 - **A development image has no symbol table.** Its names would be stale after a

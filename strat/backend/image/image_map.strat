@@ -6,19 +6,18 @@ public type ByteRange(offset: UInt64, length: UInt64)
 
 public type Write(offset: UInt64, bytes: List[UInt8])
 
-type MappedSegment(space: linker.Space, offset: UInt64, length: UInt64)
-  invariant length <= space.length
+type MappedSegment(space: linker.Space, offset: UInt64)
 
 fn MappedSegment.contains(self, address: UInt64) -> Bool
-  ensures result == (self.space.start <= address && address < self.space.start + self.length)
+  ensures result == (self.space.start <= address && address < self.space.start + self.space.length)
 {
-  self.space.start <= address && address < self.space.start + self.length
+  self.space.start <= address && address < self.space.start + self.space.length
 }
 
 fn MappedSegment.end(self) -> UInt64
-  ensures result == self.space.start + self.length
+  ensures result == self.space.start + self.space.length
 {
-  self.space.start + self.length
+  self.space.start + self.space.length
 }
 
 fn bisect[Item](items: List[Item], is_before: fn(Item) -> Bool) -> UInt64
@@ -59,18 +58,18 @@ type ImageMap(
   room: Room,
 )
 
-type StoredSegment(section: object.Section, start: UInt64, capacity: UInt64, offset: UInt64, length: UInt64)
+type StoredSegment(section: object.Section, start: UInt64, length: UInt64)
 
 type StoredMap(
   format: Format,
   entry: UInt64,
   segments: List[StoredSegment],
   imports: List[linker.ImportSlot],
-  room: Room,
+  room: UInt64,
 )
 
 fn ImageMap.encode(self) -> List[UInt8] {
-  if self.room is Exact {
+  let Reserved(room) = self.room else {
     return []
   }
   binary.encode(
@@ -78,16 +77,10 @@ fn ImageMap.encode(self) -> List[UInt8] {
       format: self.format,
       entry: self.entry,
       segments: self.segments.map(fn(segment) {
-        StoredSegment(
-          section: segment.space.section,
-          start: segment.space.start,
-          capacity: segment.space.length,
-          offset: segment.offset,
-          length: segment.length,
-        )
+        StoredSegment(section: segment.space.section, start: segment.space.start, length: segment.space.length)
       }),
       imports: self.imports.copy(),
-      room: self.room.copy(),
+      room,
     ),
   )
 }
@@ -95,15 +88,15 @@ fn ImageMap.encode(self) -> List[UInt8] {
 fn decode_map(record: List[UInt8]) -> Option[ImageMap] {
   let decoded = binary.decode[StoredMap](record).ok()?
   let (format, entry, segments: stored, imports, room) = own decoded
-  var segments: List[MappedSegment] = List.with_capacity(stored.length())
+  var spaces: List[linker.Space] = List.with_capacity(stored.length())
   for segment in stored {
-    if segment.length > segment.capacity || segment.capacity > UInt64.maximum - segment.start {
+    if segment.length > UInt64.maximum - segment.start {
       return None
     }
-    let space = linker.Space(section: segment.section, start: segment.start, length: segment.capacity)
-    mut segments.push(MappedSegment(own space, offset: segment.offset, length: segment.length))
+    mut spaces.push(linker.Space(section: segment.section, start: segment.start, length: segment.length))
   }
-  Some(ImageMap(format, entry, own segments, own imports, own room))
+  let segments = map_spaces(format, spaces).ok()?
+  Some(ImageMap(format, entry, own segments, own imports, room: Room.Reserved(room)))
 }
 
 fn segment_page(format: Format) -> UInt64
@@ -123,30 +116,37 @@ fn contents_offset(format: Format) -> UInt64 {
   }
 }
 
-fn map_segments(format: Format, segments: List[Segment]) -> Result[List[MappedSegment], RenderError]
-  ensures result is Ok(mapped) ==> mapped.length() == segments.length()
+fn map_spaces(format: Format, spaces: List[linker.Space]) -> Result[List[MappedSegment], RenderError]
+  ensures result is Ok(mapped) ==> mapped.length() == spaces.length()
 {
   let page = segment_page(format)
-  var mapped: List[MappedSegment] = List.with_capacity(segments.length())
+  var mapped: List[MappedSegment] = List.with_capacity(spaces.length())
   var offset = contents_offset(format)
-  for segment in segments
+  for space in spaces
     invariant mapped.length() == visited.length()
   {
-    let length = segment.bytes.length()
-    mut mapped.push(MappedSegment(space: segment.space.copy(), offset, length))
-    offset = offset.checked_add(round_up(length, page)?).ok_or(RenderError.TooLarge)?
+    if space.length % page != 0 {
+      return Err(RenderError.InvalidSpace(space.start))
+    }
+    mut mapped.push(MappedSegment(space: space.copy(), offset))
+    offset = offset.checked_add(space.length).ok_or(RenderError.TooLarge)?
   }
   Ok(own mapped)
 }
 
 fn ImageMap.room_offset(self) -> Result[UInt64, RenderError] {
   match self.segments.last() {
-    Some(last) => {
-      let length = round_up(last.length, segment_page(self.format))?
-      last.offset.checked_add(length).ok_or(RenderError.TooLarge)
-    }
+    Some(last) => last.offset.checked_add(last.space.length).ok_or(RenderError.TooLarge)
     None => Ok(contents_offset(self.format))
   }
+}
+
+fn ImageMap.end_of_room(self) -> Result[UInt64, RenderError] {
+  let length: UInt64 = match self.room {
+    Exact => 0
+    Reserved(reserved) => reserved
+  }
+  self.room_offset()?.checked_add(length).ok_or(RenderError.TooLarge)
 }
 
 let reserved_bytes: UInt64 = 0x1_0000
@@ -163,16 +163,22 @@ fn add_reserve(length: UInt64) -> Result[UInt64, RenderError]
   Ok(reserved)
 }
 
-fn reserve_segment(segment: mut Segment, page: UInt64) -> Result[Unit, RenderError]
-  requires page > 0
-{
-  let wanted = round_up(add_reserve(segment.bytes.length())?, page)?
-  let limit = segment.space.length
-  let reserved = if wanted < limit { wanted } else { limit }
-  if segment.bytes.length() < reserved {
-    mut segment.bytes.append(List.filled(0, count: reserved - segment.bytes.length()))
+fn ImageMap.measure_tables(self) -> Result[UInt64, RenderError] {
+  let tables = match self.format {
+    Elf(machine) => encode_dynamic_tables(describe_machine(machine), check_elf(self)?, self.imports)?.bytes.length()
+    MachO => bound_fixups(self.segments, collect_imports(self.imports)?).ok_or(RenderError.TooLarge)?
   }
-  Ok(Unit)
+  let record = self.copy() with (room: Room.Reserved(UInt64.maximum))
+  let recorded = record.encode().length().checked_add(8).ok_or(RenderError.TooLarge)?
+  tables.checked_add(recorded).ok_or(RenderError.TooLarge)
+}
+
+fn ImageMap.reserve_room(self) -> Result[Room, RenderError] {
+  let needed = self.measure_tables()?
+  if self.room is Reserved(length) && needed <= length {
+    return Ok(Room.Reserved(length))
+  }
+  Ok(Room.Reserved(round_up(add_reserve(needed)?, segment_page(self.format))?))
 }
 
 fn append_record(room: mut List[UInt8], record: List[UInt8], layout: Room) -> Result[Option[UInt64], RenderError] {
