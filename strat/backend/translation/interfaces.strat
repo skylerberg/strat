@@ -1,0 +1,204 @@
+use backend.body
+use backend.convention
+use backend.layout
+use backend.meaning
+use backend.scalar
+use backend.signature
+
+fn unrestrict(value: layout.Layout) -> layout.Layout {
+  if value.form is Pointer(Raw) {
+    layout.lay_out_pointer(layout.PointerKind.Environment, scalar.PointerWidth.Bits64)
+  } else {
+    value.copy()
+  }
+}
+
+fn take_value(value: layout.Layout, access: convention.Access) -> Result[convention.Parameter, TranslationError] {
+  let unrestricted = unrestrict(value)
+  if unrestricted.pointers().any(convention.is_raw) {
+    return Err(TranslationError.RawPointer)
+  }
+  Ok(convention.Parameter.Value(layout: own unrestricted, access))
+}
+
+fn state_provenance(pointer: layout.HeldPointer, parameter_count: UInt64) -> convention.Provenance {
+  if convention.is_raw(pointer) || parameter_count == 0 {
+    return convention.Provenance.Fresh
+  }
+  var parameters: List[UInt64] = []
+  for index in 0..parameter_count
+    invariant parameters.length() == index
+  {
+    mut parameters.push(index)
+  }
+  convention.Provenance.Borrowed(own parameters)
+}
+
+fn return_value_of(
+  produced: layout.Layout,
+  provenance: List[convention.Provenance],
+) -> Result[convention.Produced, TranslationError] {
+  if provenance.length() != convention.list_borrowing(produced).length() {
+    return Err(TranslationError.MismatchedOperand)
+  }
+  Ok(convention.Produced.Returns(layout: produced.copy(), provenance: provenance.copy()))
+}
+
+fn lower_interface(
+  called_by: signature.Convention,
+  parameters: own List[convention.Parameter],
+  produced: own convention.Produced,
+  reaches_external: Bool,
+) -> Result[convention.Lowered, TranslationError] {
+  if !convention.parameters_are_known(parameters, produced) || !signature.admits(called_by, parameters.length()) {
+    return Err(TranslationError.MismatchedOperand)
+  }
+  let interface = convention.Interface(
+    convention: called_by,
+    own parameters,
+    own produced,
+    external: if reaches_external { convention.ExternalAccess.Write } else { convention.ExternalAccess.Untouched },
+  )
+  match convention.lower(interface) {
+    Ok(lowered) => Ok(lowered.copy())
+    Err(error) => Err(TranslationError.Unlowered(error.copy()))
+  }
+}
+
+fn names_external(place: body.Place) -> Bool
+  decreases place
+{
+  place.root is Raw(_) | Imported(_)
+    || place.steps.any(fn(step) { step is Element(index, ..) && operand_names_external(index) })
+}
+
+fn operand_names_external(operand: body.Operand) -> Bool
+  decreases operand
+{
+  match operand {
+    Nothing | Constant(..) => false
+    Read(place) | AddressOf(place) => names_external(place)
+  }
+}
+
+fn value_reaches_external(value: body.Value) -> Bool {
+  value is Convert(conversion: PointerToInteger | IntegerToPointer, ..)
+    || list_operands(value).any(operand_names_external)
+}
+
+fn statement_reaches_external(statement: body.Statement) -> Bool {
+  match statement {
+    Assign(target, value) => names_external(target) || value_reaches_external(value)
+    Invoke(target, call) => call.reaches_external
+      || !call.retained.is_empty()
+      || (target is Some(place) && names_external(place))
+      || call.arguments.any(fn(argument) { operand_names_external(argument.value) })
+    Allocate(target: place, ..) | Free(pointer: place) => names_external(place)
+    Resize(..) => true
+    CopyElements(target, source, count, ..) =>
+      names_external(target) || names_external(source) || operand_names_external(count)
+    LoadAtomic(target, word: accessed)
+    | ExchangeAtomic(target, word: accessed, ..)
+    | CompareExchangeAtomic(target, word: accessed, ..) => names_external(target) || names_external(accessed)
+  }
+}
+
+fn terminator_reaches_external(terminator: body.Terminator) -> Bool {
+  match terminator {
+    Branch(condition: operand, ..) | Return(value: operand) => operand_names_external(operand)
+    Jump(_) | Unreachable => false
+  }
+}
+
+fn takes_shared(program: body.Body) -> Bool {
+  program.parameters.any(fn(parameter) {
+    program.locals.get(parameter.local.index) is Some(value)
+      && value.pointers().any(fn(held) { held.target is Object(Shared(..)) })
+  })
+}
+
+fn reaches_external(program: body.Body) -> Bool {
+  takes_shared(program)
+    || program.blocks.any(fn(block) {
+      block.statements.any(fn(located) { statement_reaches_external(located.statement) })
+        || terminator_reaches_external(block.terminator)
+    })
+}
+
+fn lower_body_interface(program: body.Body) -> Result[convention.Lowered, TranslationError] {
+  var parameters: List[convention.Parameter] = []
+  for parameter in program.parameters {
+    let value = program.locals.get(parameter.local.index).ok_or(TranslationError.UnknownLocal(parameter.local))?
+    mut parameters.push(take_value(value, parameter.access)?)
+  }
+  let provenance = convention.list_borrowing(program.result).map(fn(held) {
+    state_provenance(held, parameter_count: program.parameters.length())
+  })
+  let called_by = match program.convention {
+    Native => signature.Convention.Native
+    Foreign => signature.Convention.Foreign
+  }
+  lower_interface(called_by, own parameters, return_value_of(program.result, provenance)?, reaches_external(program))
+}
+
+fn describe_pointee(pointee: body.Pointee) -> Option[convention.PointedMemory] {
+  let accessed: convention.RawAccess = match pointee {
+    Object(access: Read, ..) | Reachable(access: Read, ..) => signature.Access.Read
+    Object(access: Change, ..) | Reachable(access: Change, ..) => signature.Access.Write
+    Object(access: Consume, ..) => signature.Access.Consume
+  }
+  match pointee {
+    Object(path, ..) if path == [body.Hop.Pointee(0)] => Some(convention.PointedMemory.Object(accessed))
+    Object(path, ..) if path == [body.Hop.PointedElements(0)] => Some(convention.PointedMemory.Elements(accessed))
+    Reachable(path, access) if path == [body.Hop.Pointee(0)] => Some(
+      convention.PointedMemory.Reachable(if access is Read { signature.Access.Read } else { signature.Access.Write }),
+    )
+    _ => None
+  }
+}
+
+fn describe_raw_pointer(pointees: List[body.Pointee]) -> convention.Parameter {
+  let described: Option[convention.PointedMemory] = match pointees.length() {
+    0 => Some(convention.PointedMemory.Untouched)
+    1 => describe_pointee(pointees[0])
+    _ => None
+  }
+  convention.Parameter.Pointer(
+    memory: described.unwrap_or(convention.PointedMemory.Reachable(signature.Access.Write)),
+    stored: convention.StoredPointer.NoPointer,
+    is_retained: false,
+  )
+}
+
+fn layout_of(operand: body.Operand) -> layout.Layout {
+  match operand {
+    Nothing => layout.lay_out_nothing()
+    Constant(type, ..) => layout.lay_out_raw(type, scalar.PointerWidth.Bits64)
+    AddressOf(_) => layout.lay_out_raw(pointer, scalar.PointerWidth.Bits64)
+    Read(place) => place.layout.copy()
+  }
+}
+
+fn take_argument(argument: body.Argument) -> Result[convention.Parameter, TranslationError] {
+  let value = layout_of(argument.value)
+  if value.form is Pointer(Raw) && !(argument.access is Change) {
+    return Ok(describe_raw_pointer(argument.pointees))
+  }
+  take_value(value, argument.access)
+}
+
+fn lower_call_interface(call: body.Call, produced: layout.Layout) -> Result[convention.Lowered, TranslationError] {
+  var parameters: List[convention.Parameter] = []
+  for argument in call.arguments {
+    mut parameters.push(take_argument(argument)?)
+  }
+  let called_by = match call.callee {
+    Direct(_) | Indirect(_) => signature.Convention.Native
+    Foreign(function) => match function.variadic_from {
+      Some(fixed_count) => signature.Convention.Variadic(fixed_count)
+      None => signature.Convention.Foreign
+    }
+  }
+  let provenance = List.filled(convention.Provenance.Fresh, count: convention.list_borrowing(produced).length())
+  lower_interface(called_by, own parameters, return_value_of(produced, provenance)?, call.reaches_external)
+}
