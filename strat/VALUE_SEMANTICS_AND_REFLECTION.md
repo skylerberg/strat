@@ -146,7 +146,7 @@ reflect T {
   }
   Sum(variants) => {
     for variant in variants {
-      if variant.is(value) {
+      if variant.matches(value) {
         mut sink.tag(variant.index)
         for field in variant.fields {
           encode(field.get(value), mut sink)
@@ -165,20 +165,20 @@ reflect T {
 2. Refine the subject in each arm. In the Bool arm the value has type Bool.
    In the List arm the element type is in scope. Iteration over list elements
    remains an ordinary runtime loop.
-3. Bind typed structural information in the record and sum arms. Each field
-   has a declaration index, name, type and typed projection. A field iteration
-   checks the body for each field type. It does not coerce heterogeneous
-   fields into a common runtime type. Borrowing a field preserves the place,
-   lifetime and access rights of the original value.
+3. Check a field loop or initializer once. Bind a fresh type parameter for
+   the field and propagate the subject's structural bounds. A homogeneous
+   declaration can refine the parameter to its common field type. Core
+   retains the binding on the place projection so a borrow has the same
+   lifetime and owner as the original place.
 4. Distinguish the set of variants from the active variant. Variant names
    and indices are static. The discriminant of a runtime value determines
    which payload may be accessed. A variant union permits only its declared
    subset and preserves the parent sum's tag numbers.
 5. Preserve resolved binders and typed operations in Core. Specialization
-   substitutes the type arguments, selects the arm and expands field traversal
-   using Core shape information. MIR receives ordinary projections, branches,
-   calls and constructors. No runtime type descriptors or frontend callbacks
-   are required. The evaluator and generated code must agree.
+   selects the arm and substitutes each field type in its own scope. Ownership and proof analysis
+   treat a symbolic traversal as a finite loop. Executable MIR contains the
+   concrete projections, branches, calls and constructors. Evaluation,
+   call graph construction and code generation use the same expansion.
 6. Record the actual shape, field names or indices consumed and the ordinary
    callees reached. A reflected name change can affect JSON while a private
    method edit cannot. Do not expand every member of the reflected type.
@@ -207,16 +207,21 @@ Each successful path initializes every required field exactly once. A sum
 decoder selects one permitted variant before initializing its payload.
 Reject unknown tags and invalid payloads. On failure release initialized
 owned fields and prevent partially constructed values from escaping. Enforce
-the same visibility, ownership and invariant rules as ordinary construction.
+the same ownership and invariant rules as ordinary construction.
 A decoded value cannot borrow temporary decoder storage. Proof fields
 require proof evidence. Specification-only invariants cannot silently become
 unchecked runtime conditions.
 
-Before stabilizing syntax, settle the visibility of structural metadata,
-how generic code establishes that every field supports an operation, how
-construction reports invariant failure, and how to express a runtime variant
-choice without duplicating traversal. Keep logical value projection separate
-from permission to inspect or construct a representation.
+### Opacity
+
+Opacity restricts ordinary field access, patterns and constructors outside
+the declaring package. Reflection traverses the same fields in every package.
+A codec can expose the storage of an opaque type. A type that needs a stable
+external format can provide ordinary encoding and decoding functions.
+
+BigInteger stores a sign and unsigned magnitude limbs. Its runtime invariants
+reject negative zero and redundant high zero limbs during construction.
+Its mathematical value still determines equality and ordering.
 
 ## 4. Move serialization into libraries
 
@@ -227,11 +232,32 @@ handling and custom formats. Reflection supplies only typed decomposition
 and construction. Preserve the existing wire format or explicitly version
 and invalidate incompatible databases and archives.
 
-Remove compiler codec bounds, format helper lookup, generated codec Core
-and MIR, codec caches, and dedicated verification and dependency paths once
-ordinary library functions cover their behavior. Revisit which remaining
-structural operations can use the same mechanism. Keep primitive semantics
-and laws authoritative in one place.
+[Intrinsic constraints](https://github.com/skylerberg/strat/pull/3237)
+builds on the released reflection support. The draft
+[library codecs](https://github.com/skylerberg/strat/pull/3232) removes
+all four codec operations, their bounds, generated bodies and helper lookup.
+The compiler uses ordinary binary library functions for persistence.
+
+## Remaining checks
+
+The codec tests exercise heterogeneous records, sum tags, checked
+construction, opaque fields and partial initialization.
+
+- Check recursive instantiations where a reflected field is wrapped in a
+  larger type. A view alone is idempotent. A list of views can still grow.
+- A binary record header can consume zero bytes before its first field.
+  Prove progress by comparing the remaining input first, then the depth of
+  inline fields. A recursive path through a variant tag or a collection
+  length must consume input before repeating. Tree readers also need a
+  descent argument for wrappers that pass the current node to a child.
+- Construction of a type with a runtime invariant needs a failure path
+  that drops the initialized fields. The prover may assume the invariant
+  only on the successful path.
+
+Before merging the library codecs, check both directions of compatibility
+between the released and reflected binary implementations. Include Core
+definitions with opaque identifiers and nested sums. Check the same edited
+project using a local database, a shared package and an imported archive.
 
 ## Bootstrap and release order
 
@@ -240,8 +266,3 @@ reads the checkout's standard library and builds stage 2. A compiler feature
 can therefore land with a library implementation that uses it while compiler
 sources remain compatible with the bootstrap release. Check tools that pair
 the bootstrap compiler with checkout sources separately.
-
-Release and install a compiler supporting reflection before using reflection
-syntax or new library APIs in the compiler's own sources. The database can
-continue calling the existing binary APIs throughout the migration. Merge
-and release only with explicit approval.

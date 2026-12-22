@@ -1,98 +1,84 @@
 use core
 use core.core_walk
 use core.types
+use core.identity
+use core.program
+use specialization
 use mir.mir
 
-type EvaluatedAssertCollector(expressions: List[core.Expression])
+type BodyFeatures(reflects: Bool, assertions: List[core.Expression])
 
-fn EvaluatedAssertCollector.visit(mut self, node: core_walk.Part) {
+fn BodyFeatures.visit(mut self, node: core_walk.Part) {
   match node {
-    Statement(statement) => {
-      if statement.kind is Assert(Evaluated(condition)) {
-        mut self.expressions.push(condition.copy())
-      }
-    }
+    Expression(expression) if expression.kind is Reflect(..) => self.reflects = true
+    Statement(statement) if statement.kind is Assert(Evaluated(condition)) => mut self.assertions.push(condition.copy())
     _ => {}
   }
 }
 
-fn lower_collected_asserts(expressions: List[core.Expression]) -> List[mir.EvaluatedAssert]
-  uses Panic, RunForever
-{
-  expressions.map(fn(expression) { mir.EvaluatedAssert(
-        node: expression.origin.node(),
-        graph: build_expression_graph(expression),
-      ) })
-}
-
-fn collect_expression_asserts(written: core.Expression) -> List[mir.EvaluatedAssert]
-  uses Panic, RunForever
-{
-  var collector = EvaluatedAssertCollector(expressions: [])
-  core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, written)
-  lower_collected_asserts(collector.expressions)
-}
-
-fn collect_block_asserts(body: core.Block) -> List[mir.EvaluatedAssert]
-  uses Panic, RunForever
-{
-  var collector = EvaluatedAssertCollector(expressions: [])
-  core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, body)
-  lower_collected_asserts(collector.expressions)
-}
-
-fn make_body_part(
-  part: core.BodyPart,
-  item_interface: core.Interface,
-) -> mir.BodyPart
-  uses Panic, RunForever
-{
-  match part {
-    Initializer(value, ..) => mir.BodyPart.Initializer(
-      code: mir.Code(
-        graph: if core.is_specification(item_interface) {
-          None
-        } else {
-          Some(build_expression_graph(value))
-        },
-        evaluated_asserts: collect_expression_asserts(value),
-      ),
-    )
-    Function(parameters, body, origin) => {
-      let graph: Option[mir.Graph] = if core.is_specification(item_interface) {
-        None
-      } else {
-        Some(build_body_graph(origin, parameters, body, returns_value: !(item_interface is TestInterface(..))))
-      }
-      mir.BodyPart.Body(
-        code: mir.Code(graph: own graph, evaluated_asserts: collect_block_asserts(body)),
-      )
+fn features(definition: core.Definition) -> BodyFeatures {
+  var result = BodyFeatures(reflects: false, assertions: [])
+  let visit = fn(node: core_walk.Part) modifies result { mut result.visit(node) }
+  match definition.body {
+    Function(body: Some(body), ..) | Test(body) => core_walk.walk_block(core_walk.Reach.Everything, visit, body)
+    Constant(value) => core_walk.walk_expression(core_walk.Reach.Everything, visit, value)
+    Type(clauses) => for predicate in clauses.invariants {
+      core_walk.walk_expression(core_walk.Reach.Everything, visit, predicate)
     }
-    NoBody => mir.BodyPart.NoCode
+    Function(body: None, ..) | Empty => {}
   }
+  own result
 }
 
-fn make_type_predicate(
-  declared: types.TypeInterface,
-  clauses: core.TypeClauses,
-) -> mir.BodyPart
+fn lower(definition: core.Definition, body: BodyFeatures) -> mir.BodyPart
   uses Panic, RunForever
 {
-  let Runtime(predicate) = declared.invariants else {
-    return mir.BodyPart.NoCode
+  let executable = !core.is_specification(definition.signature)
+  let graph: Option[mir.Graph] = match definition.body_part() {
+    Initializer(value, ..) => if executable { Some(build_expression_graph(value)) } else { None }
+    Function(parameters, body: block, origin) => if executable {
+      Some(build_body_graph(origin, parameters, block, returns_value: !(definition.signature is TestInterface(..))))
+    } else { None }
+    NoBody => {
+      if definition.signature is TypeInterface((invariants: Runtime(predicate), ..)) && definition.body is Type(clauses) {
+        let Some(receiver) = predicate.receiver() else { Panic.crash("Missing invariant receiver") }
+        Some(build_invariant_graph(receiver.type, clauses.invariants))
+      } else { return mir.BodyPart.NoCode }
+    }
   }
-  let Some(receiver) = predicate.receiver() else { unreachable }
-  let graph = build_invariant_graph(receiver.type, clauses.invariants)
-  mir.BodyPart.Body(code: mir.Code(graph: Some(own graph), evaluated_asserts: []))
+  let evaluated_asserts = body.assertions.map(fn(expression) {
+    mir.EvaluatedAssert(node: expression.origin.node(), graph: build_expression_graph(expression))
+  })
+  let code = mir.Code(own graph, reflects: body.reflects, own evaluated_asserts)
+  if definition.body is Constant(_) { mir.BodyPart.Initializer(own code) } else { mir.BodyPart.Body(own code) }
 }
 
-public fn lower_definition(
-  definition: core.Definition,
-) -> mir.BodyPart
+fn expand(
+  definitions: program.Program.Typed, definition: core.Definition, substitution: types.Substitution,
+) -> (mir.BodyPart, List[identity.DefinitionId])
   uses Panic, RunForever
 {
-  match definition.signature, definition.body {
-    TypeInterface(shape), Type(clauses) => make_type_predicate(shape, clauses)
-    _, _ => make_body_part(definition.body_part(), definition.signature)
-  }
+  var instance = definition.copy()
+  let dependencies = specialization.expand(definitions, substitution, mut instance)
+  (lower(instance, features(instance)), own dependencies)
+}
+
+public fn lower_definition(definitions: program.Program.Typed, definition: core.Definition) -> mir.BodyPart
+  uses Panic, RunForever
+{
+  let body = features(definition)
+  if !body.reflects { return lower(definition, body) }
+  let part, _ = expand(definitions, definition, types.Substitution.default())
+  own part
+}
+
+public fn instantiate(
+  definitions: program.Program.Typed, instance: specialization.Instance,
+) -> (mir.Graph, List[identity.DefinitionId])
+  uses Panic, RunForever
+{
+  let substitution = definitions.read_signature(instance.definition).make_substitution(instance.arguments)
+  let part, dependencies = expand(definitions, definitions.read_definition(instance.definition), substitution)
+  let Body((graph: Some(graph), ..)) = own part else { Panic.crash("Missing reflection body") }
+  (own graph, own dependencies)
 }
