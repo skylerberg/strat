@@ -28,6 +28,8 @@ Use the same compatibility law for simultaneous arguments, scoped loans and stru
 
 The checker records the dependencies of each local of a body, joined over the body. Code generation accepts a body only together with these dependencies. A dependency names a source place and grants read or mutable access. A borrow through a view records the whole viewed place as its source, because the checker admits the borrow against that coarser place. Recording the borrowed field path as well requires a second path in the kernel's dependency. In a generic body, a source of type `T` can itself hold views. `follow_views` adds the places that those views point into once the instantiation is known. The generic body of a reflecting function lacks the locals of its expanded bodies. The checker therefore checks each expanded body for its instance. The generic body has already been checked, so a diagnostic in an expanded body is a compiler bug.
 
+The checker also plans the drops of each body, from the move state that it checks the body against. A plan lists, for each program point, the writes of the drop flags and the drops, with the type of each dropped value. A conditional drop is guarded by a flag, and the drop of a sum lists the parts that each variant has left. A value whose type contains a type parameter without the bound `Plain` is dropped. `drops.write` writes the plan into the body of an instance and leaves out the values that need no drop there, with the flags that guard only them. Code generation makes no decision about drops.
+
 ## Construction and evaluation
 
 1. Build the independent semantic model and safety predicates.
