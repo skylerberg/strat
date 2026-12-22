@@ -57,10 +57,11 @@ fn lay_out_primitive(
   }
 }
 
-fn is_header(type_facts: type_properties.Facts, type: Type) -> Bool {
+fn is_header(type_facts: type_properties.Facts, type: RefinedType) -> Bool {
   match type {
     Buffer(_) => true
-    Declared(definition, ..) => type_facts.find_type_facts(definition) is Some(facts) && facts.view_layout is Header
+    Declared(definition, ..) | Union(definition, ..) =>
+      type_facts.find_type_facts(definition) is Some(facts) && facts.view_layout is Header
     Primitive(_) | Tuple(_) | Array(..) | Shared(_) | View(_) | Mutable(_) | Function(_) | Never => false
   }
 }
@@ -77,17 +78,29 @@ public fn ViewLayout.layout(self) -> view layout.Layout
   }
 }
 
-public opaque type Layouts(pointer_width: scalar.PointerWidth, by_type: Map[Type, layout.Layout])
+type Detail = OuterShape | Complete
+
+fn rank(detail: Detail) -> UInt64
+  ensures result == (if detail is Complete { 1 } else { 0 })
+{
+  if detail is Complete { 1 } else { 0 }
+}
+
+public opaque type Layouts(
+  pointer_width: scalar.PointerWidth,
+  outer_shapes: Map[RefinedType, layout.Layout],
+  by_type: Map[RefinedType, layout.Layout],
+)
 
 public fn Layouts.create(pointer_width: scalar.PointerWidth) -> Layouts {
-  Layouts(pointer_width, by_type: [:])
+  Layouts(pointer_width, outer_shapes: [:], by_type: [:])
 }
 
 fn lay_out_view(
   definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
   pointer_width: scalar.PointerWidth,
-  viewed: Type,
+  viewed: RefinedType,
   target: layout.Layout,
 ) -> Result[ViewLayout, RepresentationError] {
   if is_header(type_facts, viewed) || (target.size <= by_value_limit && !target.holds_elements()) {
@@ -97,17 +110,32 @@ fn lay_out_view(
   Ok(ViewLayout.Pointed(layout.lay_out_pointer(layout.PointerKind.View(beneath), pointer_width)))
 }
 
+fn Layouts.find_known(self, detail: Detail, type: RefinedType) -> Option[layout.Layout] {
+  match detail {
+    OuterShape => self.outer_shapes.get(type).copy()
+    Complete => self.by_type.get(type).copy()
+  }
+}
+
+fn Layouts.remember(mut self, detail: Detail, type: RefinedType, represented: layout.Layout) {
+  match detail {
+    OuterShape => mut self.outer_shapes.insert(type.copy(), represented.copy())
+    Complete => mut self.by_type.insert(type.copy(), represented.copy())
+  }
+}
+
 fn Layouts.represent(
   mut self,
   definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
+  detail: Detail,
   enclosing: List[identity.DefinitionId],
-  type: Type,
+  type: RefinedType,
 ) -> Result[layout.Layout, RepresentationError]
-  decreases definitions.definitions.length() - enclosing.length(), type
+  decreases rank(detail), definitions.definitions.length() - enclosing.length(), type
 {
-  if self.by_type.get(type) is Some(known) {
-    return Ok(known.copy())
+  if self.find_known(detail, type) is Some(known) {
+    return Ok(own known)
   }
   let pointer_width = self.pointer_width
   let represented = match type {
@@ -130,47 +158,55 @@ fn Layouts.represent(
     )?
     Buffer(element) => {
       let beneath = find_beneath(definitions, type_facts, element)?
-      layout.lay_out_buffer(layout.Hold.Owned, beneath, pointer_width)
+      match detail {
+        OuterShape => accept_layout(layout.lay_out_header(layout.Hold.Owned, beneath, pointer_width))?
+        Complete => {
+          let shape = mut self.represent(definitions, type_facts, Detail.OuterShape, enclosing: [], element)?
+          layout.lay_out_buffer(layout.Hold.Owned, layout.Element.create(shape, beneath), pointer_width)
+        }
+      }
     }
     View(viewed) => {
-      let target = mut self.represent(definitions, type_facts, enclosing, viewed)?
+      let target = mut self.represent(definitions, type_facts, detail, enclosing, viewed)?
       lay_out_view(definitions, type_facts, pointer_width, viewed, target)?.layout().copy()
     }
     Array(element, count) => if count == 0 {
       lay_out_fields([], pointer_width)?
     } else {
-      let item = mut self.represent(definitions, type_facts, enclosing, element)?
+      let item = mut self.represent(definitions, type_facts, detail, enclosing, element)?
       accept_layout(layout.lay_out_array(item, count, pointer_width))?
     }
     Tuple(elements) => {
       var fields: List[layout.Layout] = List.with_capacity(elements.length())
       for element in elements {
-        mut fields.push(mut self.represent(definitions, type_facts, enclosing, element)?)
+        mut fields.push(mut self.represent(definitions, type_facts, detail, enclosing, element)?)
       }
       lay_out_fields(fields, pointer_width)?
     }
-    Declared(definition, arguments) => {
+    Declared(definition, arguments) | Union(definition, arguments, ..) => {
       if enclosing.contains(definition) || enclosing.length() >= definitions.definitions.length() {
         return Err(RepresentationError.ContainsItself(definition))
       }
       for argument in arguments {
-        let _ = mut self.represent(definitions, type_facts, enclosing, argument)
+        let _ = mut self.represent(definitions, type_facts, detail, enclosing, argument)
       }
       var nested = enclosing.copy()
       mut nested.push(definition)
-      match read_shape(definitions, type_facts, definition, arguments)? {
-        Record(fields) => mut self.represent(definitions, type_facts, nested, Type.Tuple(fields.copy()))?
+      match read_refined_shape(definitions, type_facts, definition, arguments)? {
+        Record(fields) => mut self.represent(definitions, type_facts, detail, nested, RefinedType.Tuple(fields.copy()))?
         Sum(variants) => {
           var payloads: List[layout.VariantFields] = List.with_capacity(variants.length())
           for variant in variants {
             if variant.is_boxed {
               mut payloads.push(
-                layout.VariantFields.Boxed(find_beneath(definitions, type_facts, Type.Tuple(variant.fields.copy()))?),
+                layout.VariantFields.Boxed(
+                  find_beneath(definitions, type_facts, RefinedType.Tuple(variant.fields.copy()))?,
+                ),
               )
             } else {
               var fields: List[layout.Layout] = List.with_capacity(variant.fields.length())
               for field in variant.fields {
-                mut fields.push(mut self.represent(definitions, type_facts, nested, field)?)
+                mut fields.push(mut self.represent(definitions, type_facts, detail, nested, field)?)
               }
               mut payloads.push(layout.VariantFields.Inline(own fields))
             }
@@ -180,7 +216,7 @@ fn Layouts.represent(
       }
     }
   }
-  mut self.by_type.insert(type.copy(), represented.copy())
+  mut self.remember(detail, type, represented)
   Ok(own represented)
 }
 
@@ -190,7 +226,7 @@ public fn Layouts.find(
   type_facts: type_properties.Facts,
   type: Type,
 ) -> Result[layout.Layout, RepresentationError] {
-  mut self.represent(definitions, type_facts, enclosing: [], type)
+  mut self.represent(definitions, type_facts, Detail.Complete, enclosing: [], type.refine())
 }
 
 public fn Layouts.find_view(
@@ -200,5 +236,5 @@ public fn Layouts.find_view(
   viewed: Type,
 ) -> Result[ViewLayout, RepresentationError] {
   let target = mut self.find(definitions, type_facts, viewed)?
-  lay_out_view(definitions, type_facts, self.pointer_width, viewed, target)
+  lay_out_view(definitions, type_facts, self.pointer_width, viewed.refine(), target)
 }

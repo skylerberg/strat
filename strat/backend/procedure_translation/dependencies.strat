@@ -1,0 +1,230 @@
+use backend.convention
+use backend.emission
+use backend.layout
+use backend.procedure
+use backend.ssa
+
+type Placed(layout: layout.Layout, position: Position)
+
+fn Placed.enter(self, part: procedure.Part) -> Result[Option[Placed], TranslationError] {
+  match part, self.layout.form {
+    Field(field), Record(fields) if field < fields.length() => {
+      let position = self.position.field(fields[field].offset)?
+      Ok(Some(Placed(layout: fields[field].layout.copy(), own position)))
+    }
+    Payload(variant, field), Sum(payloads, ..) => match payloads.get(variant) {
+      Some(Inline(fields)) if field < fields.length() => {
+        let position = self.position.field(fields[field].offset)?
+        Ok(Some(Placed(layout: fields[field].layout.copy(), own position)))
+      }
+      Some(Boxed(boxed)) => Ok(Some(Placed(layout: boxed.layout.copy(), position: self.position.field(boxed.offset)?)))
+      _ => Ok(None)
+    }
+    Elements, Array(element, ..) =>
+      Ok(Some(Placed(layout: element.copy(), position: self.position.inline_element(self.layout.size))))
+    _, _ => Ok(None)
+  }
+}
+
+fn Placed.follow(self, path: List[procedure.Part]) -> Result[Placed, TranslationError] {
+  var reached = self.copy()
+  for part in path {
+    let Some(entered) = reached.enter(part)? else {
+      break
+    }
+    reached = own entered
+  }
+  Ok(own reached)
+}
+
+type Holder(place: ssa.Place, views_elements: Bool)
+
+fn hold_pointee(pointer: layout.HeldPointer, position: Position) -> Result[Holder, TranslationError] {
+  let views_elements = pointer.target is Elements(beneath, ..) && beneath.holds_nothing()
+  Ok(Holder(place: reachable_from(locate_pointee(pointer, position)?), views_elements))
+}
+
+fn list_element_holders(buffer: layout.HeldBuffer, position: Position) -> Result[List[Holder], TranslationError] {
+  let elements = Position.start(elements_of(locate_pointee(buffer.pointer, position)?))
+  var holders: List[Holder] = []
+  for pointer in buffer.element.pointers() {
+    if convention.needs_provenance(pointer) {
+      mut holders.push(hold_pointee(pointer, elements)?)
+    }
+  }
+  Ok(own holders)
+}
+
+fn Placed.list_holders(self, path: List[procedure.Part]) -> Result[List[Holder], TranslationError] {
+  let reached = self.follow(path)?
+  let owned = reached.layout.buffers().filter(fn(buffer) { buffer.pointer.target is Elements(hold: Owned, ..) })
+  var holders: List[Holder] = []
+  for pointer in reached.layout.pointers() {
+    if !convention.needs_provenance(pointer) {
+      continue
+    }
+    let inner = match owned.find(fn(buffer) { buffer.pointer == pointer }) {
+      Some(buffer) => list_element_holders(buffer, reached.position)?
+      None => []
+    }
+    if inner.is_empty() {
+      mut holders.push(hold_pointee(pointer, reached.position)?)
+    } else {
+      mut holders.append_items(inner)
+    }
+  }
+  Ok(own holders)
+}
+
+fn Placed.list_origins(self, path: List[procedure.Part], holder: Holder) -> Result[List[ssa.Place], TranslationError] {
+  let reached = self.follow(path)?
+  if !holder.views_elements || reached.layout.holds_elements() {
+    return Ok([reachable_from(reached.position.name(reached.layout.size))])
+  }
+  Ok(list_pointees(reached.layout, reached.position)?.map(fn(pointee) { reachable_from(pointee.object) }))
+}
+
+fn list_received_memory(arranged: convention.ArrangedParameter) -> Result[List[ssa.Place], TranslationError] {
+  let InRegisters(parts) = arranged.passing else {
+    return Ok([])
+  }
+  var received: List[ssa.Place] = []
+  for index, part in parts.enumerate() {
+    if !part.pointers.is_empty() {
+      let position = arranged.first.checked_add(index).ok_or(TranslationError.TooLarge)?
+      mut received.push(reachable_from(parameter_memory(position)))
+    }
+  }
+  Ok(own received)
+}
+
+type DeclaredLocals(layouts: Map[procedure.LocalId, layout.Layout], arrangement: convention.Arrangement)
+
+fn list_parameter_places(
+  locals: DeclaredLocals,
+  parameter: UInt64,
+  path: List[procedure.Part],
+  holder: Holder,
+) -> Result[List[ssa.Place], TranslationError] {
+  let local = procedure.LocalId.Parameter(parameter)
+  let arranged = locals.arrangement.parameters.get(parameter).ok_or(TranslationError.UnknownLocal(local))?
+  if !(arranged.passing is ByAddress) {
+    return list_received_memory(arranged)
+  }
+  let value = locals.layouts.get(local).ok_or(TranslationError.UnknownLocal(local))?
+  Placed(layout: value.copy(), position: Position.start(parameter_memory(arranged.first))).list_origins(path, holder)
+}
+
+fn list_captured_places(
+  bindings: Bindings,
+  locals: DeclaredLocals,
+  local: procedure.LocalId,
+  path: List[procedure.Part],
+) -> Result[List[ssa.Place], TranslationError] {
+  let value = locals.layouts.get(local).ok_or(TranslationError.UnknownLocal(local))?
+  let location = bindings.storage.get(local).ok_or(TranslationError.UnknownLocal(local))?
+  let placed = Placed(layout: value.copy(), position: location.position.copy())
+  let reached = placed.follow(path)?
+  let pointees = list_pointees(reached.layout, reached.position)?.filter(fn(pointee) {
+    convention.needs_provenance(pointee.pointer)
+  })
+  Ok(pointees.map(fn(pointee) { reachable_from(pointee.object) }))
+}
+
+fn relate_dependency(
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  locals: DeclaredLocals,
+  dependency: procedure.Dependency,
+  holder: Holder,
+) -> Result[Unit, TranslationError] {
+  let origins: List[ssa.Place] = match dependency.origin {
+    StaticData => []
+    External => [external_memory.copy()]
+    Incoming(Parameter(parameter)) => list_parameter_places(locals, parameter, dependency.origin_path, holder)?
+    Incoming(local) => list_captured_places(bindings, locals, local, dependency.origin_path)?
+    Stored(local) => {
+      let value = locals.layouts.get(local).ok_or(TranslationError.UnknownLocal(local))?
+      if value.size == 0 {
+        return Ok(Unit)
+      }
+      match bindings.storage.get(local) {
+        Some(location) =>
+          Placed(layout: value.copy(), position: location.position.copy()).list_origins(dependency.origin_path, holder)?
+        None => {
+          mut bindings.holders.get_or_insert(local, default: []).push(holder.place.copy())
+          []
+        }
+      }
+    }
+  }
+  for origin in origins {
+    if origin != holder.place {
+      mut writer.relate(holder.place, origin)
+    }
+  }
+  Ok(Unit)
+}
+
+fn relate_held(
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  locals: DeclaredLocals,
+  local: procedure.LocalId,
+  declaration: procedure.Declaration,
+) -> Result[Unit, TranslationError] {
+  let Some(location) = bindings.storage.get(local).copy() else {
+    return Ok(Unit)
+  }
+  let placed = Placed(layout: declaration.layout.copy(), position: location.position.copy())
+  for dependency in declaration.dependencies.held {
+    for holder in placed.list_holders(dependency.path)? {
+      relate_dependency(mut writer, mut bindings, locals, dependency, holder)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn relate_behind(
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  locals: DeclaredLocals,
+  parameter: UInt64,
+  declaration: procedure.Declaration,
+) -> Result[Unit, TranslationError] {
+  let local = procedure.LocalId.Parameter(parameter)
+  let arranged = locals.arrangement.parameters.get(parameter).ok_or(TranslationError.UnknownLocal(local))?
+  for dependency in declaration.dependencies.behind {
+    let holders = if arranged.passing is ByAddress {
+      let position = Position.start(parameter_memory(arranged.first))
+      Placed(layout: declaration.layout.copy(), own position).list_holders(dependency.path)?
+    } else {
+      list_received_memory(arranged)?.map(fn(place) { Holder(place: place.copy(), views_elements: false) })
+    }
+    for holder in holders {
+      relate_dependency(mut writer, mut bindings, locals, dependency, holder)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn relate_dependencies(
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  program: procedure.Procedure,
+  arrangement: convention.Arrangement,
+) -> Result[Unit, TranslationError] {
+  let declarations = list_declarations(program)
+  var layouts: Map[procedure.LocalId, layout.Layout] = [:]
+  for local, declaration in declarations {
+    mut layouts.insert(local, declaration.layout.copy())
+  }
+  let locals = DeclaredLocals(own layouts, arrangement: arrangement.copy())
+  for local, declaration in declarations {
+    relate_held(mut writer, mut bindings, locals, local, declaration)?
+    if local is Parameter(parameter) {
+      relate_behind(mut writer, mut bindings, locals, parameter, declaration)?
+    }
+  }
+  Ok(Unit)
+}
