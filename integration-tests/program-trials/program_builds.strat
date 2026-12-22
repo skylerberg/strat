@@ -1,16 +1,21 @@
 use backend.build
 use backend.image_file
 use backend.stored_program
+use codegen.backend
 use compilation
 use core.identity
+use core.program
+use core.types
 use database
 use native_compilation
 use packages.project
 use packages.project_diagnostics
 use packages.standard_sources
 use pipeline
+use standard.cryptography
 use standard.environment
 use standard.files
+use standard.hex
 use standard.json
 use standard.sqlite
 use standard_library.libc
@@ -22,6 +27,7 @@ use workspace
 
 let program_name: String = "program"
 let busy_limit_ms: UInt64 = 10_000
+let test_limit_ms: UInt32 = 10_000
 
 fn describe_reported(reported: List[workspace.Reported]) -> String {
   let messages = reported.map(fn(entry) { "${entry.file.to_string()}: ${entry.diagnostic.message}" })
@@ -56,7 +62,12 @@ fn load_checkout_standard() -> Result[project.Package, String]
   }
 }
 
-type LoadedProgram(packages: List[project.Package], main: identity.DefinitionId)
+type LoadedProgram(packages: List[project.Package], members: List[path.Package], main: identity.DefinitionId)
+
+fn LoadedProgram.has_member(self, definitions: program.Program, definition: identity.DefinitionId) -> Bool {
+  definitions.find_declaration(definition) is Some(declaration)
+    && self.members.contains(declaration.module_path.package)
+}
 
 fn find_member(loaded: project.Project, location: files.Path) -> Result[project.PackageManifest, String]
   uses FileRead
@@ -89,18 +100,60 @@ fn load_program(location: files.Path) -> Result[LoadedProgram, String]
       let member = find_member(present, location)?
       let module_path = path.ModulePath(package: copy member.package.name, modules: [])
       let main = identity.make_definition_id(path.ItemPath.Top(own module_path, name: "main"))
-      Ok(LoadedProgram(packages: copy present.packages, main))
+      Ok(
+        LoadedProgram(
+          packages: copy present.packages,
+          members: present.packages.map(fn(package) { copy package.name }),
+          main,
+        ),
+      )
     }
     Ok(None) => Err("no project is at ${format.path(location)}")
     Err(error) => Err("cannot read ${format.path(location)}: ${format.system_error(error)}")
   }
 }
 
-fn build_program(location: files.Path, directory: files.Path, database_path: files.Path) -> Result[Unit, String]
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever
+fn find_compiler_version() -> Result[String, String]
+  uses Environment, FileRead
+{
+  let executable = Environment.location(environment.Location.Executable).ok_or(
+    "the harness does not know its executable",
+  )?
+  let bytes = FileRead.read(executable).map_error(fn(error) { format.system_error(error) })?
+  Ok(hex.encode(cryptography.blake3(bytes)[..]))
+}
+
+fn is_checked(definitions: program.Program.Typed, test_definition: identity.DefinitionId) -> Bool
+  uses Panic
+{
+  types.list_uses(definitions.read_signature(test_definition).uses).any(fn(item) { item.base is BuiltIn(Panic) })
+}
+
+fn run_native_tests(
+  definitions: program.Program.Typed,
+  tests: List[identity.DefinitionId],
+  executable: files.Path,
+) -> Result[TestReport, String]
+  uses Handles, Panic, Processes, RunForever, Tasks
+{
+  let records = backend.run_test_program(executable, test_count: tests.length(), report_ended: fn(_) {}, arguments: [])?
+  var results: List[TestResult] = []
+  for test_definition, record in tests.zip(records) {
+    mut results.push(describe_result(definitions.show(test_definition), record))
+  }
+  let unchecked = tests.filter(fn(test_definition) { !is_checked(definitions, test_definition) })
+  Ok(TestReport(own results, unchecked: unchecked.map(fn(test_definition) { definitions.show(test_definition) })))
+}
+
+fn build_program(
+  location: files.Path,
+  directory: files.Path,
+  database_path: files.Path,
+) -> Result[Option[TestReport], String]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
 {
   let system = libc.from_platform(Environment.platform())?
-  let compiler_version = "trial"
+  let compiler_version = find_compiler_version()?
   var packages = [load_checkout_standard()?]
   let program = load_program(location)?
   mut packages.append_items(program.packages)
@@ -122,8 +175,9 @@ fn build_program(location: files.Path, directory: files.Path, database_path: fil
     StoreError(error) => return Err(describe_store_error(error))
   }
   let main = program.main
-  if !entries.mains.contains(main) {
-    return Err("the program has no main")
+  let tests = entries.tests.filter(fn(test_definition) { program.has_member(definitions, test_definition) })
+  if tests.is_empty() && !entries.mains.contains(main) {
+    return Err("the program has neither tests nor a main")
   }
   var type_facts = type_properties.derive(definitions)
   let outcome = compilation.lower_and_check(
@@ -134,7 +188,12 @@ fn build_program(location: files.Path, directory: files.Path, database_path: fil
     system,
     checked_count,
     proves: false,
-    run: Some(compilation.RunTarget(entries: [main], includes_tests: false)),
+    run: Some(
+      compilation.RunTarget(
+        entries: if tests.is_empty() { [main] } else { copy tests },
+        includes_tests: !tests.is_empty(),
+      ),
+    ),
     mut store,
     session,
     report_progress: fn(_) {},
@@ -159,11 +218,18 @@ fn build_program(location: files.Path, directory: files.Path, database_path: fil
     mut type_facts,
     mut sources,
     mut evaluations,
-    native_compilation.Goal.Program(main),
+    goal: if tests.is_empty() {
+      native_compilation.Goal.Program(main)
+    } else {
+      native_compilation.Goal.Tests(native_compilation.TestSelection(tests: copy tests, time_limit: test_limit_ms))
+    },
     clone: image_file.clone_file,
   )
-  match own published {
-    Ok(_) => Ok(Unit)
-    Err(failure) => Err(describe_build_failure(failure))
+  if own published is Err(failure) {
+    return Err(describe_build_failure(failure))
   }
+  if tests.is_empty() {
+    return Ok(None)
+  }
+  Ok(Some(run_native_tests(definitions, tests, directory.join(program_name))?))
 }
