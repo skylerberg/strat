@@ -24,9 +24,8 @@ cannot introduce a dependency.
 | Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
-| Interfaces | Capability implementations | Each implementation publishes the head of its implementing type. |
 | Inference | Names | What the typed definition names, with its type arguments. See [Names](#names). |
-| Inference | Body lookups | A `provide` expression depends on the implementations for its type. Monitor checks depend on the capability and its methods. |
+| Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
 | Proof | Contracts | The proof relies on these specifications. |
@@ -94,10 +93,10 @@ shape and invariants. A capability declares its operations. The compiler
 projects the signature, body and contract from the definition. A parameter
 retains its declared type and mode when they differ from its binding.
 
-The checker resolves each member to its owner and each implementation to
-its capability method. The provider binding identifies the capability,
-the receiver type and the role of the implementation. The database and
-code generator consume this binding directly.
+The checker resolves each member to its owner and each implementation
+method to its capability method. The implementing type and capability
+determine the implementation's definition ID. The database and
+code generator use this ID directly.
 
 Each method retains its effective signature and the substitution for
 its inherited contract. Specialization projects output arguments from
