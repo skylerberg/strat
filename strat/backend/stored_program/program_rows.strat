@@ -8,7 +8,7 @@ use standard.files
 use standard.sqlite
 
 let program_suffix: String = ".program"
-let busy_timeout_ms: UInt64 = 5000
+let longest_wait_ms: UInt64 = 2_147_483_647
 let rows_per_statement: UInt64 = 8192
 let sqlite_not_a_database: Int32 = 26
 let sqlite_mismatch: Int32 = 20
@@ -78,7 +78,7 @@ public fn ProgramRows.open_memory() -> Option[ProgramRows]
   }
 }
 
-fn open_file(path: files.Path) -> Result[ProgramRows, sqlite.Error]
+fn open_file(path: files.Path, busy_timeout_ms: UInt64) -> Result[ProgramRows, sqlite.Error]
   uses FileRead, FileWrite, RunForever
 {
   ProgramRows.from_database(sqlite.Database.open(path, busy_timeout_ms)?)
@@ -92,7 +92,7 @@ public fn ProgramRows.open(executable: files.Path) -> Option[ProgramRows]
   uses FileRead, FileWrite, RunForever
 {
   let name = "${executable.file_name()?}${program_suffix}"
-  let outcome = open_file(executable.with_file_name(name))
+  let outcome = open_file(executable.with_file_name(name), longest_wait_ms)
   match own outcome {
     Ok(opened) => Some(own opened)
     Err(error) => {
@@ -102,18 +102,36 @@ public fn ProgramRows.open(executable: files.Path) -> Option[ProgramRows]
       for suffix in ["-wal", "-shm", ""] {
         let _ = FileWrite.remove(executable.with_file_name("${name}${suffix}"))
       }
-      open_file(executable.with_file_name(name)).ok()
+      open_file(executable.with_file_name(name), longest_wait_ms).ok()
     }
   }
 }
 
-fn holds(database: mut sqlite.Database, identity: Identity) -> Result[Bool, sqlite.Error]
+public fn ProgramRows.begin(mut self) -> Bool
   uses RunForever
 {
-  let stored = mut database.query_one[Option[List[UInt8]]]("SELECT identity FROM program", [], fn(row) {
+  mut self.database.execute_script("BEGIN IMMEDIATE") is Ok(_)
+}
+
+public fn ProgramRows.abandon(mut self)
+  uses RunForever
+{
+  let _ = mut self.database.execute_script("ROLLBACK")
+}
+
+public fn ProgramRows.close(own self)
+  uses RunForever
+{
+  let _ = own self.database.close()
+}
+
+fn ProgramRows.holds(mut self, identity: Identity) -> Bool
+  uses RunForever
+{
+  let stored = mut self.database.query_one[Option[List[UInt8]]]("SELECT identity FROM program", [], fn(row) {
     if row.column_count() == 1 { Some(row.blob(0)) } else { None }
-  })?
-  Ok(stored is Some(Some(bytes)) && bytes == identity.bytes)
+  })
+  stored is Ok(Some(Some(bytes))) && bytes == identity.bytes
 }
 
 fn read_row(row: sqlite.Row) -> Option[rows.Row] {
@@ -193,22 +211,6 @@ fn list_edges(
   require_columns(own listed)
 }
 
-fn ProgramRows.select[Item: Storable](
-  mut self,
-  identity: Identity,
-  read: (fn(mut sqlite.Database) -> Result[Item, sqlite.Error] uses RunForever),
-) -> Option[Item]
-  uses RunForever
-{
-  let selected = mut self.database.read_transaction[Option[Item]](fn(transaction) {
-    if holds(mut transaction, identity)? { Ok(Some(read(mut transaction)?)) } else { Ok(None) }
-  })
-  match own selected {
-    Ok(item) => own item
-    Err(_) => None
-  }
-}
-
 fn take_part(parts: mut Map[List[UInt8], List[UInt8]], name: String) -> List[UInt8] {
   (mut parts.take(name.bytes())).unwrap_or([])
 }
@@ -216,11 +218,15 @@ fn take_part(parts: mut Map[List[UInt8], List[UInt8]], name: String) -> List[UIn
 public fn ProgramRows.read_program(mut self, compiler: store.Digest, stamp: store.Digest) -> Option[Program]
   uses RunForever
 {
-  let selected = mut self.select[List[rows.Row]](identify(compiler, stamp), fn(transaction) {
-    list_rows(mut transaction, part_table)
-  })?
+  if !(mut self.holds(identify(compiler, stamp))) {
+    return None
+  }
+  let selected = list_rows(mut self.database, part_table)
+  let Ok(stored) = own selected else {
+    return None
+  }
   var parts: Map[List[UInt8], List[UInt8]] = [:]
-  for (key, value) in own selected {
+  for (key, value) in own stored {
     mut parts.insert(own key, own value)
   }
   let state = build.ProgramState.open(
@@ -269,46 +275,26 @@ fn select_referring(
   )
 }
 
-fn ProgramRows.link_selected(
+fn accept_rows[Value: Storable](outcome: own Result[Value, sqlite.Error]) -> Result[Value, linker.LinkError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(_) => Err(linker.LinkError.DamagedPlacements)
+  }
+}
+
+public fn ProgramRows.link_change(
   mut self,
-  identity: Identity,
   change: own linker.Change,
   entry: symbol.Symbol,
 ) -> Result[linker.StoredUpdate, linker.LinkError]
   uses RunForever
 {
   let start = linker.StoredLink.start(own change, entry)
-  let keys = start.list_named()
-  let selected = mut self.select[linker.NamedRows](identity, fn(transaction) { select_named(mut transaction, keys) })
-  let Some(named) = own selected else {
-    return Err(linker.LinkError.DamagedPlacements)
-  }
+  let named = accept_rows(select_named(mut self.database, start.list_named()))?
   let displacing = (own start).include_named(named)?
   let displaced = displacing.list_displaced()
-  let moves_function_rows = displacing.moves_function_rows()
-  let selected_referrers = mut self.select[linker.ReferringRows](identity, fn(transaction) {
-    select_referring(mut transaction, displaced, moves_function_rows)
-  })
-  let Some(referring) = own selected_referrers else {
-    return Err(linker.LinkError.DamagedPlacements)
-  }
+  let referring = accept_rows(select_referring(mut self.database, displaced, displacing.moves_function_rows()))?
   (own displacing).link(referring)
-}
-
-public fn ProgramRows.link_change(
-  mut self,
-  compiler: store.Digest,
-  stamp: store.Digest,
-  change: own linker.Change,
-  entry: symbol.Symbol,
-) -> Result[Option[linker.StoredUpdate], linker.LinkError]
-  uses RunForever
-{
-  match mut self.link_selected(identify(compiler, stamp), own change, entry) {
-    Ok(update) => Ok(Some(own update))
-    Err(DamagedPlacements) => Ok(None)
-    Err(error) => Err(own error)
-  }
 }
 
 fn push_statement(statements: mut List[Statement], sql: own String, listed: own sqlite.Rows) {
@@ -408,78 +394,48 @@ public fn include_parts(changes: mut rows.RowChanges, state: build.ProgramState,
   mut changes.write(part_table, "baseline".to_bytes(), copy baseline)
 }
 
-type Commit =
-  | Stored
-  | Unstored
-  | Unpublished(error: SystemError)
-
-fn commit(
-  database: mut sqlite.Database,
-  expected: Option[Identity],
-  statements: List[Statement],
-  identity: Identity,
-  publish: (fn() -> Result[Unit, SystemError] uses generic Granted),
-) -> Result[Commit, sqlite.Error]
-  uses RunForever, generic Granted
+fn ProgramRows.run(mut self, statements: List[Statement]) -> Result[Unit, sqlite.Error]
+  uses RunForever
 {
-  if expected is Some(previous) && !holds(mut database, previous)? {
-    return Ok(match publish() {
-      Ok(_) => Commit.Unstored
-      Err(error) => Commit.Unpublished(error)
-    })
-  }
-  mut database.execute_script("SAVEPOINT program_rows")?
   for statement in statements {
-    let _ = mut database.execute(statement.sql, statement.arguments)?
+    let _ = mut self.database.execute(statement.sql, statement.arguments)?
   }
-  let _ = mut database.execute(
-    "INSERT OR REPLACE INTO program (id, identity) VALUES (0, ?1)",
-    [sqlite.Value.Blob(copy identity.bytes)],
-  )?
-  match publish() {
-    Ok(_) => Ok(Commit.Stored)
-    Err(error) => {
-      mut database.execute_script("ROLLBACK TO program_rows")?
-      Ok(Commit.Unpublished(error))
-    }
-  }
+  Ok(Unit)
 }
 
-public type Replacement =
-  | Whole
-  | Change(previous: store.Digest)
+public fn ProgramRows.erase(mut self) -> Bool
+  uses RunForever
+{
+  mut self.run(describe_removal()) is Ok(_)
+}
 
-public fn ProgramRows.publish(
+public fn ProgramRows.write(mut self, changes: own rows.RowChanges) -> Bool
+  uses RunForever
+{
+  mut self.run(describe_changes(own changes)) is Ok(_)
+}
+
+public fn ProgramRows.finish(
   mut self,
   compiler: store.Digest,
-  replacement: Replacement,
   stamp: store.Digest,
-  changes: own rows.RowChanges,
-  is_published: (fn() -> Bool uses generic Reading),
   publish: (fn() -> Result[Unit, SystemError] uses generic Granted),
 ) -> Result[Bool, SystemError]
-  uses RunForever, generic Reading, generic Granted
+  uses RunForever, generic Granted
 {
-  var expected: Option[Identity] = None
-  var statements: List[Statement] = []
-  match replacement {
-    Whole => statements = describe_removal()
-    Change(previous) => expected = Some(identify(compiler, stamp: previous))
+  let (bytes: identity) = identify(compiler, stamp)
+  let named = Statement(
+    sql: "INSERT OR REPLACE INTO program (id, identity) VALUES (0, ?1)",
+    arguments: [sqlite.Value.Blob(own identity)],
+  )
+  let is_written = mut self.run([own named]) is Ok(_)
+  if publish() is Err(error) {
+    mut self.abandon()
+    return Err(error)
   }
-  mut statements.append(describe_changes(own changes))
-  let identity = identify(compiler, stamp)
-  let committed = mut self.database.write_transaction[Commit](fn(transaction) {
-    commit(mut transaction, expected, statements, identity, publish)
-  })
-  match committed {
-    Ok(Stored) => Ok(true)
-    Ok(Unstored) => Ok(false)
-    Ok(Unpublished(error)) => Err(error)
-    Err(_) => {
-      if !is_published() {
-        publish()?
-      }
-      Ok(false)
-    }
+  if is_written && mut self.database.execute_script("COMMIT") is Ok(_) {
+    return Ok(true)
   }
+  mut self.abandon()
+  Ok(false)
 }
