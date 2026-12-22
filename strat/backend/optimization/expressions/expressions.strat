@@ -1,0 +1,196 @@
+use backend.relations
+use backend.rules
+use backend.ssa
+use backend.symbol
+
+type Refinement(value: ssa.ValueId, claim: ssa.Claim)
+
+type OutputFacts(refinements: Map[ssa.ValueId, Refinement], ranges: Map[ssa.ValueId, ssa.Range])
+
+fn collect_output_facts(
+  header: ssa.Header,
+  blocks: List[ssa.Block],
+  result_ranges: Map[symbol.Symbol, relations.ResultRanges],
+) -> OutputFacts {
+  var refinements: Map[ssa.ValueId, Refinement] = [:]
+  var ranges: Map[ssa.ValueId, ssa.Range] = [:]
+  for block in blocks {
+    for step in block.steps {
+      match step {
+        Refine(output, value, claim) => mut refinements.insert(output, Refinement(value, claim: copy claim))
+        Call(callee, results, ..) =>
+          if header.find_defined(callee) is Some(symbol) && result_ranges.get(symbol) is Some(callee_ranges) {
+            for index, result in results.enumerate() {
+              if callee_ranges.results.get(index) is Some(Some(bounds)) {
+                mut ranges.insert(result, bounds)
+              }
+            }
+          }
+        _ => {}
+      }
+    }
+  }
+  OutputFacts(own refinements, own ranges)
+}
+
+type Renaming(uses: List[ssa.ValueId], definitions: List[ssa.ValueId])
+
+fn find_renamed(renamed: List[ssa.ValueId], value: ssa.ValueId) -> ssa.ValueId {
+  match renamed.get(value.index) {
+    Some(identifier) => identifier
+    None => value
+  }
+}
+
+fn Renaming.use_of(self, value: ssa.ValueId) -> ssa.ValueId {
+  find_renamed(self.uses, value)
+}
+
+fn Renaming.definition_of(self, value: ssa.ValueId) -> ssa.ValueId {
+  find_renamed(self.definitions, value)
+}
+
+fn Renaming.rename_operation(self, operation: ssa.Operation) -> ssa.Operation {
+  let renamed = ssa.rename_operation(operation, fn(value) { self.use_of(value) })
+  match operation, renamed {
+    Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), right, ..), Binary(operator, left, ..) =>
+      ssa.Operation.Binary(operator, left, right: self.definition_of(right))
+    Convert(conversion: FloatToInteger(..), value), Convert(conversion, ..) =>
+      ssa.Operation.Convert(conversion, value: self.definition_of(value))
+    _, _ => renamed
+  }
+}
+
+fn Renaming.rename_block(self, block: ssa.Block) -> ssa.Block {
+  ssa.rename_block(
+    block,
+    rename_use: fn(value) { self.use_of(value) },
+    rename_definition: fn(value) { self.definition_of(value) },
+  )
+}
+
+fn known_of_output(
+  facts: OutputFacts,
+  numbering: Numbering,
+  renaming: Renaming,
+  established: List[rules.Known],
+  output: ssa.ValueId,
+  type: ssa.ValueType,
+) -> rules.Known {
+  var claimed = rules.Known.Unknown
+  var refined = rules.Known.Unknown
+  if facts.ranges.get(output) is Some(range) {
+    claimed = rules.Known.Between(range)
+  }
+  if facts.refinements.get(output) is Some(refinement) {
+    if refinement.claim is Within(range) {
+      claimed = rules.Known.Between(range)
+    }
+    if refinement.value.index < renaming.uses.length() {
+      refined = numbering.known_of(renaming.use_of(refinement.value))
+    } else if established.get(refinement.value.index) is Some(known) {
+      refined = known
+    }
+  }
+  if type is Scalar(Integer(width)) { rules.sharpen(rules.intersect(refined, claimed, width), width) } else { refined }
+}
+
+fn Renaming.define_pinned(
+  mut self,
+  numbering: mut Numbering,
+  value: ssa.Value,
+  type: ssa.ValueType,
+  known: rules.Known,
+) {
+  let pinned = mut numbering.add(copy value, known)
+  let used = if type is Scalar(scalar_type) && known is Exactly(bits) {
+    mut numbering.constant(scalar_type, bits)
+  } else {
+    pinned
+  }
+  mut self.uses.push(used)
+  mut self.definitions.push(pinned)
+}
+
+type Numbered(numbering: Numbering, blocks: List[ssa.Block])
+
+fn number_values(
+  header: ssa.Header,
+  values: List[ssa.Value],
+  blocks: List[ssa.Block],
+  result_ranges: Map[symbol.Symbol, relations.ResultRanges],
+  established: List[rules.Known],
+  parameter_ranges: Map[ssa.ValueId, rules.Known],
+) -> Numbered {
+  let facts = collect_output_facts(header, blocks, result_ranges)
+  var numbering = Numbering.empty()
+  var renaming = Renaming(uses: [], definitions: [])
+  for index, value in values.enumerate() {
+    match value {
+      Computed(operation) => {
+        let simplified = mut numbering.simplify(renaming.rename_operation(operation))
+        mut renaming.uses.push(simplified)
+        mut renaming.definitions.push(simplified)
+      }
+      Parameter(type) => {
+        let known = match parameter_ranges.get(ssa.ValueId(index)) {
+          Some(range) => range
+          None => rules.Known.Unknown
+        }
+        mut renaming.define_pinned(mut numbering, value, type, known)
+      }
+      Output(type) => {
+        let known = known_of_output(facts, numbering, renaming, established, ssa.ValueId(index), type)
+        mut renaming.define_pinned(mut numbering, value, type, known)
+      }
+    }
+  }
+  let renamed = blocks.map(fn(block) { renaming.rename_block(block) })
+  Numbered(own numbering, blocks: own renamed)
+}
+
+fn refines_later_value(blocks: List[ssa.Block]) -> Bool {
+  blocks.any(fn(block) {
+    block.steps.any(fn(step) { step is Refine(output, value, ..) && value.index > output.index })
+  })
+}
+
+fn number_until_ranges_are_used(
+  draft: ssa.Draft,
+  visits: List[Visit],
+  result_ranges: Map[symbol.Symbol, relations.ResultRanges],
+) -> Numbered {
+  let first = number_values(
+    draft.header,
+    draft.values,
+    draft.blocks,
+    result_ranges,
+    established: [],
+    parameter_ranges: [:],
+  )
+  let parameter_ranges = infer_parameter_ranges(first.numbering, first.blocks, visits)
+  if parameter_ranges.is_empty() && !refines_later_value(first.blocks) {
+    return first
+  }
+  number_values(
+    draft.header,
+    first.numbering.list_values(),
+    first.blocks,
+    result_ranges,
+    established: first.numbering.entries.map(fn(entry) { entry.known }),
+    parameter_ranges,
+  )
+}
+
+internal fn simplify_expressions(
+  function: own ssa.Function,
+  result_ranges: Map[symbol.Symbol, relations.ResultRanges],
+) -> Result[ssa.Function, ssa.Violation] {
+  let draft = function.draft()
+  let visits = order_visits(function.dominators())
+  let numbered = number_until_ranges_are_used(draft, visits, result_ranges)
+  var numbering = own numbered.numbering
+  let blocks = simplify_guards(mut numbering, numbered.blocks, visits)
+  let code = ssa.Code(values: numbering.list_values(), own blocks)
+  (own function).rewrite(own code)
+}

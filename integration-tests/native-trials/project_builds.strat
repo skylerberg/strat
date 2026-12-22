@@ -1,0 +1,135 @@
+use backend.build
+use backend.routines
+use backend.store
+use compilation
+use core.program
+use database
+use diagnostics.locations
+use mir.mir
+use native_compilation
+use packages.project
+use standard.files
+use standard.json
+use support.format
+
+fn parse_profile(written: Option[view String]) -> Result[build.Profile, String] {
+  match written {
+    None | Some("development") => Ok(build.Profile.Development)
+    Some("release") => Ok(build.Profile.Release)
+    Some(name) => Err("unknown profile `${name}`; expected `development` or `release`")
+  }
+}
+
+fn without_tests(package: project.Package) -> project.Package {
+  (copy package) with (files: package.files.filter(fn(source) { !source.path.ends_with(".tests.strat") }))
+}
+
+fn describe_failed_build(definitions: program.Program.Typed, profile: build.Profile, error: TrialError) -> String {
+  match error {
+    Unbuilt(FailedLowering(units)) => format.join(
+      units.map(fn(failed) { "${describe_failed_unit(definitions, failed).name}: ${json.encode(failed.failure)}" }),
+      separator: "\n",
+    )
+    _ => describe_uncompiled(definitions, profile, error).detail()
+  }
+}
+
+fn build_project(
+  standard: project.Package,
+  target: Target,
+  directory: files.Path,
+  profile: build.Profile,
+  output: files.Path,
+) -> Result[Unit, String]
+  uses Clock, Console, Environment, FileRead, FileWrite, Panic, Random, RunForever, Tasks
+{
+  let location = SurveyedProgram(name: "project", location: copy directory)
+  let loaded = load_packages(location).map_error(fn(error) { describe_trial_error(error) })?
+  var packages = [without_tests(standard)]
+  mut packages.append(loaded.map(without_tests))
+  let outcome = files.with_temporary_directory(work: fn(artifact_directory) {
+    build_packages(packages, target, artifact_directory, profile, output)
+  })
+  match own outcome {
+    Ok(built) => own built
+    Err(error) => Err("no directory for the artifacts: ${format.system_error(error)}")
+  }
+}
+
+fn build_packages(
+  packages: List[project.Package],
+  target: Target,
+  artifact_directory: files.Path,
+  profile: build.Profile,
+  output: files.Path,
+) -> Result[Unit, String]
+  uses Clock, Console, FileRead, FileWrite, Panic, RunForever, Tasks
+{
+  let opened = store.SqliteArtifacts.open(
+    artifact_directory,
+    now: Clock.now(),
+    capacity_bytes: UInt64.maximum,
+    busy_timeout_ms: 1000,
+  )
+  var artifacts = StagedArtifacts.create((own opened).map_error(fn(_) { "the artifact store does not open" })?)
+  let code_path = artifact_directory.join("code.sqlite")
+  let opened_code = database.Store.open(code_path, busy_timeout_ms: database.default_busy_timeout_ms)
+  var checked_store = (own opened_code).map_error(fn(error) { format.sqlite_error(error) })?
+  var prepared = prepare_packages(mut checked_store, "project", packages, target.system(), list_roots: fn(entries) {
+    copy entries.mains
+  }).map_error(fn(error) { describe_trial_error(error) })?
+  mut artifacts.record("front end", artifact_count: 0, payload_bytes: 0)
+  if prepared.entries.mains.length() != 1 {
+    return Err("the project has ${prepared.entries.mains.length()} main functions")
+  }
+  let roots = ProgramRoots.EntersMain(prepared.entries.mains[0])
+  var state = build.ProgramState.empty()
+  prepared.mir_table = mir.MirTable.default()
+  prepared.evaluations = compilation.Evaluations.empty(target.system())
+  prepared.sources = locations.SourceMap.default()
+  let entered = roots.list(prepared.definitions)
+  let outcome = provide store.ArtifactStore from mut artifacts {
+    native_compilation.compile_program(
+      mut prepared.definitions,
+      mut prepared.type_facts,
+      mut checked_store,
+      prepared.session,
+      entered,
+      build.Changes.Unknown,
+      mut state,
+      build.Configuration(
+        compiler: measured_compiler,
+        generator: target.generator(),
+        profile,
+        strategy: default_strategy(profile),
+        counts_blocks: false,
+      ),
+    )
+  }
+  mut artifacts.record("until compiled", artifact_count: 0, payload_bytes: 0)
+  let linked = match own outcome {
+    Ok(compiled) => {
+      for defect in compiled.defects {
+        Console.print_line("defect ${describe_defect(defect)}")
+      }
+      link_image(own compiled.change.placed, target, routines.routine_symbol(roots.start_routine())).and_then(
+        fn(bytes) { write_executable(bytes, output).map(fn(_) { bytes.length() }) },
+      )
+    }
+    Err(Unbuilt(error)) => Err(TrialError.Unbuilt(own error))
+    Err(Unread(error)) => Err(describe_store_error(error))
+  }
+  mut artifacts.record("until linked", artifact_count: 0, payload_bytes: 0)
+  for stage in artifacts.stages {
+    Console.print_line(stage.show())
+  }
+  let _ = own artifacts.held.close()
+  let _ = own checked_store.close()
+  match linked {
+    Ok(length) => {
+      Console.print_line("${length} bytes")
+      Ok(Unit)
+    }
+    Err(error) => Err(describe_failed_build(prepared.definitions, profile, error))
+  }
+}

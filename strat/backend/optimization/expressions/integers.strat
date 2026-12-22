@@ -1,0 +1,184 @@
+use backend.meaning
+use backend.rules
+use backend.scalar
+use backend.ssa
+
+let word_width: scalar.Width = scalar.Width.Bits64
+let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+
+type Operands(left: ssa.ValueId, right: ssa.ValueId)
+
+fn Numbering.order_operands(self, left: ssa.ValueId, right: ssa.ValueId) -> Operands {
+  let is_ordered = match self.constant_of(left), self.constant_of(right) {
+    _, Some(_) => true
+    Some(_), None => false
+    None, None => left.index <= right.index
+  }
+  if is_ordered { Operands(left, right) } else { Operands(left: right, right: left) }
+}
+
+fn Numbering.reassociate(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  operands: Operands,
+) -> Operands {
+  if self.constant_of(operands.right) is Some(outer)
+    && self.definition_of(
+      operands.left,
+    ) is Some(Binary(operator: OnIntegers(operator: nested, width: nested_width), left, right))
+    && nested == operator
+    && nested_width == width
+    && self.constant_of(right) is Some(inner)
+    && rules.combine_constants(operator, width, inner, outer) is Some(combined)
+  {
+    return Operands(left, right: mut self.constant(scalar.Scalar.Integer(width), combined))
+  }
+  operands
+}
+
+fn is_unconditional_divisor(signedness: scalar.Signedness, width: scalar.Width, bits: UInt64) -> Bool {
+  meaning.truncate(width, bits) != 0 && (signedness is Unsigned || meaning.to_signed(width, bits) != -1)
+}
+
+fn Numbering.divide_by_multiplication(
+  mut self,
+  width: scalar.Width,
+  dividend: rules.Operand,
+  divisor: UInt64,
+) -> Option[ssa.ValueId] {
+  if divisor <= 1 {
+    return None
+  }
+  let highest = rules.find_highest(dividend.known, width)
+  let reciprocal = rules.find_reciprocal(divisor, highest)?
+  let widened = if width is Bits64 {
+    dividend.value
+  } else {
+    mut self.convert(meaning.Conversion.ZeroExtend(source: width, target: word_width), dividend.value)
+  }
+  let factor = mut self.constant(meaning.word, reciprocal.factor)
+  let product = mut self.integer(meaning.IntegerBinary.MultiplyHigh(unsigned), word_width, widened, right: factor)
+  let quotient = if reciprocal.shift == 0 {
+    product
+  } else {
+    let amount = mut self.constant(meaning.word, reciprocal.shift)
+    mut self.integer(meaning.IntegerBinary.ShiftRight(unsigned), word_width, product, right: amount)
+  }
+  let resized = if width is Bits64 {
+    quotient
+  } else {
+    mut self.compute(
+      ssa.Operation.Convert(
+        conversion: meaning.Conversion.TruncateInteger(source: word_width, target: width),
+        value: quotient,
+      ),
+    )
+  }
+  mut self.learn(
+    resized,
+    width,
+    rules.derive_range(
+      meaning.IntegerBinary.Divide(unsigned),
+      width,
+      left: dividend.known,
+      right: rules.Known.Exactly(divisor),
+    ),
+  )
+  Some(resized)
+}
+
+fn Numbering.reduce_division(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  dividend: rules.Operand,
+  divisor: UInt64,
+) -> Option[ssa.ValueId] {
+  match operator {
+    Divide(Unsigned) => mut self.divide_by_multiplication(width, dividend, divisor)
+    Remainder(Unsigned) => {
+      let quotient = mut self.divide_by_multiplication(width, dividend, divisor)?
+      let factor = mut self.constant(scalar.Scalar.Integer(width), divisor)
+      let multiple = mut self.integer(meaning.IntegerBinary.Multiply, width, quotient, right: factor)
+      let rest = mut self.integer(meaning.IntegerBinary.Subtract, width, dividend.value, right: multiple)
+      let known = rules.derive_range(operator, width, left: dividend.known, right: rules.Known.Exactly(divisor))
+      mut self.learn(rest, width, known)
+      Some(rest)
+    }
+    _ => None
+  }
+}
+
+transparent proof fn count_reductions(
+  operator: meaning.IntegerBinary,
+  left: rules.Operand,
+  right: rules.Operand,
+) -> Integer {
+  if left.known is Exactly(_) && !(right.known is Exactly(_)) {
+    2 * rules.strength(operator) + 1
+  } else {
+    2 * rules.strength(operator)
+  }
+}
+
+fn Numbering.simplify_integers(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: rules.Operand,
+  right: rules.Operand,
+) -> ssa.ValueId
+  decreases count_reductions(operator, left, right)
+{
+  match rules.simplify_binary(operator, width, left, right) {
+    Some(Existing(value)) => value
+    Some(Constant(bits)) => mut self.constant(scalar.Scalar.Integer(width), bits)
+    Some(WithConstant(operator: reduced, left: operand, right: bits)) => {
+      let constant = mut self.constant(scalar.Scalar.Integer(width), bits)
+      let retained = if operand == right.value { right } else { left }
+      mut self.simplify_integers(
+        reduced,
+        width,
+        left: retained,
+        right: rules.Operand(value: constant, known: rules.Known.Exactly(bits)),
+      )
+    }
+    None => {
+      let Exactly(bits) = right.known else {
+        return mut self.integer(operator, width, left.value, right.value)
+      }
+      if mut self.reduce_division(operator, width, dividend: left, divisor: bits) is Some(reduced) {
+        return reduced
+      }
+      let divisor = match operator {
+        Divide(signedness) | Remainder(signedness) if is_unconditional_divisor(signedness, width, bits) =>
+          mut self.constant(scalar.Scalar.Integer(width), bits)
+        _ => right.value
+      }
+      mut self.integer(operator, width, left.value, right: divisor)
+    }
+  }
+}
+
+fn Numbering.combine_integers(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  if !rules.is_commutative(operator) {
+    return mut self.simplify_integers(operator, width, left: self.operand(left), right: self.operand(right))
+  }
+  let ordered = self.order_operands(left, right)
+  if operator is ExclusiveOr
+    && width is Bits8
+    && self.constant_of(ordered.right) == Some(1)
+    && mut self.negate(ordered.left) is Some(negated)
+  {
+    return negated
+  }
+  let operands = mut self.reassociate(operator, width, ordered)
+  mut self.simplify_integers(operator, width, left: self.operand(operands.left), right: self.operand(operands.right))
+}

@@ -1,0 +1,224 @@
+use backend.optimization.addresses
+use backend.ssa
+
+type ContentsHistory(writers: Map[ssa.ValueId, ssa.Step], incoming: Map[ssa.ValueId, List[ssa.ValueId]])
+
+type Element(contents: ssa.ValueId, access: addresses.Access)
+
+type ElementOrigin =
+  | Written
+  | HeldBefore(elements: List[Element])
+  | Unknown
+
+fn trace_contents(draft: ssa.Draft) -> ContentsHistory {
+  var writers: Map[ssa.ValueId, ssa.Step] = [:]
+  for block in draft.blocks {
+    for step in block.steps {
+      for write in step.writes() {
+        mut writers.insert(write.output, copy step)
+      }
+    }
+  }
+  ContentsHistory(own writers, incoming: ssa.map_incoming_arguments(draft.blocks))
+}
+
+fn holds_static_data(draft: ssa.Draft, contents: ssa.ValueId) -> Bool {
+  ssa.find_region(draft.values, contents) is Some(region)
+    && draft.regions.get(region.index) is Some(described)
+    && described.places.all(fn(place) { place.root is StaticData })
+}
+
+fn CopiedRange.locate_source(
+  self,
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  access: addresses.Access,
+  distance: UInt64,
+) -> Element {
+  var address = addresses.locate(draft.values, refined, address: self.source)
+  address.offset = address.offset.wrapping_add(distance)
+  Element(contents: self.source_contents, access: addresses.Access(own address, type: access.type))
+}
+
+fn find_origin_in_copy(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  copied: CopiedRange,
+  access: addresses.Access,
+) -> ElementOrigin {
+  match copied.covers(Cell(region: copied.region, access: copy access)) {
+    Within(distance) => ElementOrigin.HeldBefore([copied.locate_source(draft, refined, access, distance)])
+    Apart => ElementOrigin.HeldBefore([Element(contents: copied.contents.input, access: copy access)])
+    Partial => ElementOrigin.Unknown
+  }
+}
+
+fn ContentsHistory.find_origin(
+  self,
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  element: Element,
+) -> ElementOrigin {
+  if holds_static_data(draft, element.contents) {
+    return ElementOrigin.Written
+  }
+  let Some(step) = self.writers.get(element.contents) else {
+    return match self.incoming.get(element.contents) {
+      Some(arguments) => ElementOrigin.HeldBefore(
+        arguments.map(fn(argument) { Element(contents: argument, access: copy element.access) }),
+      )
+      None => ElementOrigin.Unknown
+    }
+  }
+  match step {
+    Store(address, value, contents) => {
+      if find_cell(draft, refined, address, contents: contents.output, value) is Some(stored)
+        && stored.access == element.access
+      {
+        return ElementOrigin.Written
+      }
+      ElementOrigin.HeldBefore([Element(contents: contents.input, access: copy element.access)])
+    }
+    Copy(..) => match find_copied_range(draft, refined, step) {
+      Some(copied) => find_origin_in_copy(draft, refined, copied, element.access)
+      None => ElementOrigin.Unknown
+    }
+    _ => ElementOrigin.Unknown
+  }
+}
+
+fn ContentsHistory.is_written(
+  self,
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  element: Element,
+) -> Bool {
+  var traced: Map[ssa.ValueId, addresses.Access] = [:]
+  var untraced_count = draft.values.length()
+  var pending = [copy element]
+  while mut pending.try_pop() is Some(current)
+    decreases untraced_count, pending.length()
+  {
+    if traced.get(current.contents) is Some(access) {
+      if access != current.access {
+        return false
+      }
+      continue
+    }
+    if untraced_count == 0 {
+      return false
+    }
+    untraced_count -= 1
+    mut traced.insert(current.contents, copy current.access)
+    match self.find_origin(draft, refined, current) {
+      Written => {}
+      HeldBefore(elements) => mut pending.append_items(elements)
+      Unknown => return false
+    }
+  }
+  true
+}
+
+type Continuation =
+  | Reads
+  | Holds(contents: ssa.ValueId)
+  | MayNotRead
+
+fn follow_steps(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  steps: List[ssa.Step],
+  cell: Cell,
+  contents: ssa.ValueId,
+) -> Continuation {
+  var current = contents
+  for step in steps {
+    match step {
+      Load(output, address, contents: loaded) => {
+        if loaded == current && find_cell(draft, refined, address, contents: loaded, value: output) == Some(copy cell) {
+          return Continuation.Reads
+        }
+      }
+      Store(address, value, contents: write) if write.input == current => {
+        if find_cell(draft, refined, address, contents: write.input, value) == Some(copy cell) {
+          return Continuation.MayNotRead
+        }
+        current = write.output
+      }
+      Copy(contents: write, ..) if write.input == current => return Continuation.MayNotRead
+      Call(..) => return Continuation.MayNotRead
+      _ => {}
+    }
+  }
+  Continuation.Holds(current)
+}
+
+fn is_certainly_read(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  following_steps: List[ssa.Step],
+  terminator: ssa.Terminator,
+  cell: Cell,
+  contents: ssa.ValueId,
+) -> Bool {
+  var progress = follow_steps(draft, refined, following_steps, cell, contents)
+  var last = copy terminator
+  for _ in draft.blocks {
+    let current = match progress {
+      Reads => return true
+      Holds(contents: held) => held
+      MayNotRead => return false
+    }
+    let Jump(edge) = last else {
+      return false
+    }
+    let Some(target) = draft.blocks.get(edge.target.index) else {
+      return false
+    }
+    let passed = match edge.arguments.index_of(current) {
+      Some(position) => target.parameters.get(position)
+      None => Some(current)
+    }
+    let Some(entering) = passed else {
+      return false
+    }
+    progress = follow_steps(draft, refined, target.steps, cell, entering)
+    last = copy target.terminator
+  }
+  progress is Reads
+}
+
+fn list_unreadable_regions(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  cells: Map[ssa.RegionId, List[Cell]],
+  needed: Set[Holding],
+) -> Set[ssa.RegionId] {
+  let history = trace_contents(draft)
+  var unreadable: Set[ssa.RegionId] = []
+  for block in draft.blocks {
+    for index, step in block.steps.enumerate() {
+      let Some(copied) = find_copied_range(draft, refined, step) else {
+        continue
+      }
+      let contents = copied.contents.output
+      for cell in list_cells(draft, cells, contents) {
+        if copied.covers(cell) is Within(distance)
+          && needed.contains(Holding(contents, cell: copy cell))
+          && !history.is_written(draft, refined, element: copied.locate_source(draft, refined, cell.access, distance))
+          && !is_certainly_read(
+            draft,
+            refined,
+            following_steps: block.steps[index + 1..],
+            block.terminator,
+            cell,
+            contents,
+          )
+        {
+          mut unreadable.insert(copied.region)
+        }
+      }
+    }
+  }
+  unreadable
+}

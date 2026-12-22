@@ -1,0 +1,218 @@
+use backend.examples
+use backend.meaning
+use backend.object
+use backend.registers
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use backend.x86_64.encoding
+
+let name: String = "f"
+
+fn add_words() -> Selection
+  uses Panic
+{
+  var builder = begin([word, word], [word])
+  let left = receive(mut builder, entry, word)
+  let right = receive(mut builder, entry, word)
+  let sum = combine_words(mut builder, meaning.IntegerBinary.Add, left, right)
+  mut builder.finish_block(entry, returning([sum], []))
+  select_for(finish(own builder), Level.V1)
+}
+
+fn at(first: UInt8, others: List[UInt8]) -> registers.StepLocations
+  requires first < 64 && (forall i in 0..others.length() => others[i] < 64)
+{
+  var chosen = [registers.PhysicalRegister(first)]
+  for other in others {
+    mut chosen.push(registers.PhysicalRegister(other))
+  }
+  registers.StepLocations(registers: own chosen, places: [])
+}
+
+fn propose_sum(target: UInt8, moves: List[registers.Move], spill_slots: UInt64) -> registers.Proposal
+  requires target < 64
+{
+  let nothing = registers.StepLocations(registers: [], places: [])
+  registers.Proposal(
+    operands: [[copy nothing, at(7, [6, target]), copy nothing]],
+    moves: [registers.InsertedMoves(point: registers.MovePoint(block: 0, before_step: 2), moves: copy moves)],
+    spill_slots,
+  )
+}
+
+fn assemble_sum(proposal: registers.Proposal) -> Option[List[UInt8]]
+  uses Panic
+{
+  let fragment = assemble(symbol.Symbol.Item(high: 1, low: 1), name, add_words(), slots: [], proposal)
+  match own fragment {
+    Some(assembled) => Some(own assembled.bytes)
+    None => None
+  }
+}
+
+test "a leaf function without spills has no frame" uses Panic {
+  let bytes = assemble_sum(propose_sum(0, moves: [], spill_slots: 0))
+  assert bytes == Some([0x48, 0x8D, 0x04, 0x37, 0xC3])
+}
+
+test "a move between spill slots passes through r11" uses Panic {
+  let between = registers.Move(
+    source: registers.Location.InSpillSlot(0),
+    target: registers.Location.InSpillSlot(1),
+    class: registers.RegisterClass.General,
+  )
+  let bytes = assemble_sum(propose_sum(0, moves: [between], spill_slots: 2)).expect("it is assembled")
+  assert bytes[..8] == [0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x10]
+  assert bytes[12..21] == [0x4C, 0x8B, 0x1C, 0x24, 0x4C, 0x89, 0x5C, 0x24, 0x08]
+}
+
+test "a function saves the callee-saved registers that it writes" uses Panic {
+  let to_result = registers.Move(source: located(3), target: located(0), class: registers.RegisterClass.General)
+  let bytes = assemble_sum(propose_sum(3, moves: [to_result], spill_slots: 0)).expect("it is assembled")
+  assert bytes[4] == 0x53
+  assert bytes[bytes.length() - 3..] == [0x5B, 0x5D, 0xC3]
+}
+
+test "a proposal without a location for each operand is rejected" uses Panic {
+  let nothing = registers.StepLocations(registers: [], places: [])
+  let short = registers.Proposal(operands: [[copy nothing, copy nothing, copy nothing]], moves: [], spill_slots: 0)
+  assert assemble_sum(short) is None
+}
+
+fn frame_of(slots: List[ssa.Slot], used: UInt64, saved: List[registers.PhysicalRegister]) -> Result[Frame, FrameError]
+  uses Panic
+{
+  let step = MachineStep(
+    instruction: Instruction.LoadAddress(
+      address: plain_address(AddressBase.SlotBase(slot: used, index: None)),
+      target: registers.VirtualRegister(0),
+    ),
+    pinned: [],
+    clobbers: [],
+    origins: [],
+  )
+  let (code, operands) = close_block(
+    parameters: [],
+    steps: [own step],
+    exit: Exit.Stop,
+    loop_depth: 0,
+    splits_edge: false,
+  )
+  let problem = describe_problem(classes: [registers.RegisterClass.General], blocks: [own operands])
+  let selection = Selection(own problem, blocks: [own code], outgoing_bytes: 0)
+  let locations = registers.StepLocations(registers: copy saved, places: [])
+  let proposal = registers.Proposal(operands: [[own locations]], moves: [], spill_slots: 0)
+  arrange_frame(selection, slots, proposal)
+}
+
+test "a slot that no instruction names takes no space" uses Panic {
+  let slots = [ssa.Slot(bytes: 1_000_000, alignment: 8), ssa.Slot(bytes: 16, alignment: 8)]
+  assert frame_of(slots, used: 1, saved: []).expect("the frame is arranged").bytes == 16
+}
+
+test "a frame keeps the stack aligned below an odd number of saved registers" uses Panic {
+  let frame = frame_of([ssa.Slot(bytes: 16, alignment: 8)], used: 0, saved: [registers.PhysicalRegister(3)]).expect(
+    "the frame is arranged",
+  )
+  assert frame.bytes == 24
+}
+
+test "slots whose sizes add up to more than every stack have no frame" uses Panic {
+  let slots = [ssa.Slot(bytes: 24, alignment: 8), ssa.Slot(bytes: UInt64.maximum - 8, alignment: 8)]
+  assert frame_of(slots, used: 1, saved: []) is Err(LargerThanStack)
+  assert frame_of([ssa.Slot(bytes: ssa.greatest_stack_bytes, alignment: 8)], used: 0, saved: []) is Ok(_)
+}
+
+test "a function whose frame is larger than every stack touches each page until the guard" uses Panic {
+  let rendered = render(exhaust_stack()).expect("the loop is short")
+  assert rendered.code.bytes == [0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, 0x83, 0x0C, 0x24, 0x00, 0xEB, 0xF3]
+}
+
+test "a copy at the largest displacement from the highest slot fits in 32 bits" uses Panic {
+  let frame = Frame(
+    slots: [SlotOffset(ssa.greatest_stack_bytes)],
+    first_spill: ssa.greatest_stack_bytes,
+    saved: [],
+    bytes: ssa.greatest_stack_bytes,
+    has_pointer: true,
+  )
+  let end: Address[encoding.Register] = Address(
+    base: AddressBase.SlotBase(slot: 0, index: None),
+    displacement: Displacement(largest_displacement),
+  )
+  let memory = frame.resolve(end).expect("the frame has the slot")
+  var code = encoding.Code.empty()
+  copy_bytes(mut code, source: memory, target: memory, CopyLength(largest_inline_copy), block: encoding.Register(0))
+  assert code.bytes[code.length() - 4..] == [0x70, 0x00, 0x00, 0x60]
+}
+
+fn touches_stack(frame: Frame) -> Bool
+  uses Panic
+{
+  let touch: List[UInt8] = [0x83, 0x0C, 0x24, 0x00]
+  for window in enter_frame(frame).expect("the frame is entered").bytes.windows(4) {
+    if window == touch {
+      return true
+    }
+  }
+  false
+}
+
+test "a frame of more than a page touches each page" uses Panic {
+  let small = frame_of([ssa.Slot(bytes: 4080, alignment: 8)], used: 0, saved: []).expect("the frame is arranged")
+  let large = frame_of([ssa.Slot(bytes: 4096, alignment: 8)], used: 0, saved: []).expect("the frame is arranged")
+  assert !touches_stack(small) && touches_stack(large)
+}
+
+fn call_with_origin() -> ssa.Function
+  uses Panic
+{
+  var builder = begin([], [])
+  let sites = symbol.Symbol.Item(high: 8, low: 8)
+  let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  let called = examples.define_function(symbol.Symbol.Item(high: 2, low: 2), examples.describe([], results: []))
+  let callee = mut builder.declare(own called)
+  let site = mut builder.add_site(ssa.Origin(sites, index: 3))
+  mut builder.add_step(entry, ssa.Step.Call(callee, arguments: [], results: [], own effects, site: Some(site)))
+  mut builder.finish_block(entry, returning([], []))
+  finish(own builder)
+}
+
+fn generate_one(function: ssa.Function, level: Level, strategy: registers.Strategy) -> object.Fragment
+  uses Panic
+{
+  match generate(function, name, System.Linux, level, strategy) {
+    Err(_) => Panic.crash("no code was generated")
+    Ok(generated) => {
+      if generated.defect is Some(_) {
+        Panic.crash("the allocation has a defect")
+      }
+      copy generated.fragments[0]
+    }
+  }
+}
+
+test "a call has its line entry at the return address" uses Panic {
+  let fragment = generate_one(call_with_origin(), Level.V1, registers.Strategy.Fast)
+  let field = fragment.references[0].offset
+  assert fragment.lines.map(fn(line) { line.offset }) == [field + 4]
+}
+
+test "each function lowered by hand has code under both strategies" uses Panic {
+  let drafts = [
+    examples.lower_list_push(),
+    examples.lower_row_sum(loads_row_once: false),
+    examples.lower_locked_read(examples.LoadPlacement.InsideLock),
+    examples.lower_task_group(examples.ReadTime.AfterJoin),
+    examples.lower_guarded_division(divides_first: false),
+  ]
+  for draft in drafts {
+    let function = check_draft(draft)
+    for strategy in [registers.Strategy.Fast, registers.Strategy.Thorough] {
+      assert !generate_one(function, Level.V1, strategy).bytes.is_empty()
+      assert !generate_one(function, Level.V3, strategy).bytes.is_empty()
+    }
+  }
+}

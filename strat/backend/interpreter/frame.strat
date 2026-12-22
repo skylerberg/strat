@@ -1,0 +1,223 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+
+type Frame(words: Map[ssa.ValueId, UInt64], current: Map[ssa.RegionId, ssa.ValueId], owners: Owners)
+
+fn Frame.word(self, value: ssa.ValueId) -> Result[UInt64, Fault] {
+  match self.words.get(value) {
+    Some(word) => Ok(word)
+    None => Err(Fault.UndefinedValue(value))
+  }
+}
+
+fn Frame.words(self, values: List[ssa.ValueId]) -> Result[List[UInt64], Fault] {
+  var words: List[UInt64] = []
+  for value in values {
+    mut words.push(self.word(value)?)
+  }
+  Ok(own words)
+}
+
+fn region_of(function: ssa.Draft, value: ssa.ValueId) -> Option[ssa.RegionId]
+  uses Panic
+{
+  match function.values[value.index] {
+    Parameter(Contents(region)) | Output(Contents(region)) => Some(region)
+    _ => None
+  }
+}
+
+fn Frame.require_current(self, function: ssa.Draft, contents: ssa.ValueId) -> Result[ssa.RegionId, Fault]
+  uses Panic
+{
+  let Some(region) = region_of(function, contents) else {
+    return Err(Fault.UndefinedValue(contents))
+  }
+  if self.current.get(region) != Some(contents) {
+    return Err(Fault.StaleContents(contents))
+  }
+  Ok(region)
+}
+
+fn Frame.define_contents(mut self, function: ssa.Draft, contents: ssa.ValueId) -> Result[Unit, Fault]
+  uses Panic
+{
+  let Some(region) = region_of(function, contents) else {
+    return Err(Fault.UndefinedValue(contents))
+  }
+  mut self.current.insert(region, contents)
+  Ok(Unit)
+}
+
+fn Frame.replace_contents(mut self, function: ssa.Draft, contents: ssa.Write) -> Result[Unit, Fault]
+  uses Panic
+{
+  let _ = self.require_current(function, contents.input)?
+  mut self.define_contents(function, contents.output)
+}
+
+fn Frame.discard_contents(mut self, function: ssa.Draft, contents: ssa.ValueId) -> Result[Unit, Fault]
+  uses Panic
+{
+  let region = self.require_current(function, contents)?
+  mut self.current.remove(region)
+  Ok(Unit)
+}
+
+fn Frame.consume_contents(mut self, function: ssa.Draft, contents: List[ssa.ValueId]) -> Result[Unit, Fault]
+  uses Panic
+{
+  for value in contents {
+    let region = self.require_current(function, value)?
+    mut self.current.remove(region)
+    mut self.owners.forget(region)
+  }
+  Ok(Unit)
+}
+
+fn Frame.claim(
+  mut self,
+  function: ssa.Draft,
+  memory: Memory,
+  contents: ssa.ValueId,
+  address: UInt64,
+  count: UInt64,
+  is_written: Bool,
+) -> Result[Unit, Fault]
+  uses Panic
+{
+  let Some(region) = region_of(function, contents) else {
+    return Err(Fault.UndefinedValue(contents))
+  }
+  mut self.owners.claim(memory, region, address, count, is_written)
+}
+
+fn Frame.include_callee(
+  mut self,
+  function: ssa.Draft,
+  effects: ssa.MemoryEffects,
+  callee: Owners,
+  memory: Memory,
+) -> Result[Unit, Fault]
+  uses Panic
+{
+  var listed = effects.reads.filter_map(fn(contents) { region_of(function, contents) })
+  mut listed.append(effects.writes.filter_map(fn(write) { region_of(function, write.input) }))
+  mut listed.append(effects.creates.filter_map(fn(contents) { region_of(function, contents) }))
+  mut self.owners.include_callee(callee, memory, listed)?
+  for write in effects.writes {
+    if region_of(function, write.input) is Some(region) {
+      mut self.owners.forget(region)
+    }
+  }
+  Ok(Unit)
+}
+
+fn is_accepted(operator: meaning.Binary, left: UInt64, right: UInt64) -> Bool
+  ensures result ==> meaning.accepts_operands(operator, left, right)
+{
+  match operator {
+    OnIntegers(operator: Divide(signedness) | Remainder(signedness), width) =>
+      meaning.is_divisor(signedness, width, left, right)
+    _ => true
+  }
+}
+
+fn evaluate(
+  frame: Frame,
+  header: ssa.Header,
+  slots: List[UInt64],
+  memory: Memory,
+  operation: ssa.Operation,
+) -> Result[UInt64, Fault]
+  uses Panic
+{
+  match operation {
+    Constant(bits, ..) => Ok(bits)
+    SlotAddress(slot) => Ok(slots[slot.index])
+    SymbolAddress(referent, offset) => {
+      let named = header.referents.at(referent.index)
+      match memory.addresses.get(named) {
+        Some(address) => Ok(address.wrapping_add(offset))
+        None => Err(Fault.UnresolvedAddress(copy named))
+      }
+    }
+    Unary(operator, value) => Ok(meaning.evaluate_unary(operator, frame.word(value)?))
+    Binary(operator, left, right) => {
+      let first = frame.word(left)?
+      let second = frame.word(right)?
+      if is_accepted(operator, first, second) {
+        Ok(meaning.evaluate_binary(operator, first, second))
+      } else {
+        Err(Fault.FalseClaim(right))
+      }
+    }
+    FusedMultiplyAdd(precision, first, second, addend) =>
+      Ok(meaning.evaluate_fused_multiply_add(precision, frame.word(first)?, frame.word(second)?, frame.word(addend)?))
+    Compare(comparison, left, right) =>
+      Ok(if meaning.evaluate_comparison(comparison, frame.word(left)?, frame.word(right)?) { 1 } else { 0 })
+    Convert(conversion, value) => {
+      let source = frame.word(value)?
+      if conversion is FloatToInteger(signedness, source: precision, target) {
+        return meaning.convert_to_integer(signedness, precision, target, source).ok_or(Fault.FalseClaim(value))
+      }
+      Ok(meaning.evaluate_conversion(conversion, source))
+    }
+    Select(condition, yes, no, ..) => if frame.word(condition)? != 0 { frame.word(yes) } else { frame.word(no) }
+    ElementAddress(base, index, stride, offset) => {
+      let scaled = frame.word(index)?.wrapping_multiply(stride)
+      Ok(frame.word(base)?.wrapping_add(scaled).wrapping_add(offset.to_unsigned_bits()))
+    }
+  }
+}
+
+fn compute_available(frame: mut Frame, function: ssa.Draft, slots: List[UInt64], memory: Memory)
+  uses Panic
+{
+  for index, value in function.values.enumerate() {
+    let identifier = ssa.ValueId(index)
+    if value is Computed(operation) && evaluate(frame, function.header, slots, memory, operation) is Ok(word) {
+      mut frame.words.insert(identifier, word)
+    }
+  }
+}
+
+fn holds(frame: Frame, claim: ssa.Claim, type: ssa.ValueType, bits: UInt64) -> Result[Bool, Fault] {
+  match claim {
+    Within(Unsigned(low, high)) => Ok(low <= bits && bits <= high)
+    Within(Signed(low, high)) => {
+      let width = if type is Scalar(Integer(width)) { width } else { scalar.Width.Bits64 }
+      let value = meaning.to_signed(width, bits)
+      Ok(low <= value && value <= high)
+    }
+    Dereferenceable(_) => Ok(bits != 0)
+    DivisorOf(dividend, signedness, width) =>
+      Ok(meaning.is_divisor(signedness, width, left: frame.word(dividend)?, right: bits))
+    ConvertsTo(signedness, width) => {
+      let precision = if type is Scalar(Float32) { meaning.Precision.Single } else { meaning.Precision.Double }
+      Ok(meaning.convert_to_integer(signedness, precision, width, bits) is Some(_))
+    }
+  }
+}
+
+fn enter_block(frame: mut Frame, function: ssa.Draft, edge: ssa.Edge) -> Result[Unit, Fault]
+  uses Panic
+{
+  let parameters = function.blocks[edge.target.index].parameters
+  if parameters.length() != edge.arguments.length() {
+    return Err(Fault.WrongArity(edge.target))
+  }
+  var words: List[(ssa.ValueId, UInt64)] = []
+  for parameter, argument in parameters.zip(edge.arguments) {
+    if region_of(function, parameter) is Some(_) {
+      mut frame.replace_contents(function, ssa.Write(input: argument, output: parameter))?
+    } else {
+      mut words.push((parameter, frame.word(argument)?))
+    }
+  }
+  for (parameter, word) in words {
+    mut frame.words.insert(parameter, word)
+  }
+  Ok(Unit)
+}

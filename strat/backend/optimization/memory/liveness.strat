@@ -1,0 +1,133 @@
+use backend.ssa
+
+type StepPosition(block: UInt64, index: UInt64)
+
+type Demand =
+  | Word(value: ssa.ValueId)
+  | Bytes(contents: ssa.ValueId)
+  | Name(contents: ssa.ValueId)
+  | Execution(step: StepPosition)
+
+fn writes_external_memory(draft: ssa.Draft, contents: ssa.ValueId) -> Bool {
+  match ssa.find_region(draft.values, contents) {
+    Some(region) => match draft.regions.get(region.index) {
+      Some(written) => written.places.any(fn(place) { place.root is External })
+      None => true
+    }
+    None => true
+  }
+}
+
+fn is_observable(draft: ssa.Draft, step: ssa.Step) -> Bool {
+  match step {
+    Free(..) | Adopt(..) | Discard(_) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => true
+    Call(effects, ..) =>
+      !effects.consumes.is_empty() || effects.writes.any(fn(write) { writes_external_memory(draft, write.input) })
+    Refine(..) | Load(..) | Store(..) | Copy(..) | Allocate(..) | Absent(_) => false
+  }
+}
+
+fn demand_each(values: List[ssa.ValueId], demand: fn(ssa.ValueId) -> Demand) -> List[Demand] {
+  values.map(fn(value) { demand(value) })
+}
+
+fn list_step_demands(step: ssa.Step) -> List[Demand] {
+  var demands = demand_each(step.operands(), demand: fn(operand) { Demand.Word(operand) })
+  match step {
+    Refine(..) | Allocate(..) | Absent(_) => {}
+    Load(contents, ..) => mut demands.push(Demand.Bytes(contents))
+    Store(contents, ..) | AtomicLoad(contents, ..) | AtomicUpdate(contents, ..) | AtomicCompareExchange(contents, ..) =>
+      mut demands.push(Demand.Bytes(contents.input))
+    Copy(contents, source_contents, ..) =>
+      mut demands.append([Demand.Bytes(contents.input), Demand.Bytes(source_contents)])
+    Free(contents, ..) | Adopt(contents, ..) | Discard(contents) => mut demands.push(Demand.Name(contents))
+    Call(effects, ..) => {
+      mut demands.append(demand_each(effects.reads, demand: fn(read) { Demand.Bytes(read) }))
+      mut demands.append(demand_each(effects.consumes, demand: fn(consumed) { Demand.Bytes(consumed) }))
+      for write in effects.writes {
+        mut demands.push(Demand.Bytes(write.input))
+      }
+    }
+  }
+  demands
+}
+
+fn list_terminator_demands(terminator: ssa.Terminator) -> List[Demand] {
+  var demands = demand_each(terminator.operands(), demand: fn(operand) { Demand.Word(operand) })
+  if terminator is Return(contents, ..) | Unreachable(contents) {
+    mut demands.append(demand_each(contents, demand: fn(returned) { Demand.Bytes(returned) }))
+  }
+  demands
+}
+
+fn link_definitions(
+  dependencies: mut Map[Demand, List[Demand]],
+  values: List[ssa.Value],
+  step: ssa.Step,
+  execution: Demand,
+) {
+  var overwritten: Set[ssa.ValueId] = []
+  if step is Store(contents, ..) | Copy(contents, ..) {
+    mut overwritten.insert(contents.output)
+    ssa.link(mut dependencies, Demand.Name(contents.output), Demand.Name(contents.input))
+  }
+  if step is Call(effects, ..) {
+    for write in effects.writes {
+      mut overwritten.insert(write.output)
+      ssa.link(mut dependencies, Demand.Name(write.output), Demand.Name(write.input))
+    }
+  }
+  for definition in step.definitions() {
+    if ssa.find_region(values, definition) is None {
+      ssa.link(mut dependencies, Demand.Word(definition), execution)
+      continue
+    }
+    ssa.link(mut dependencies, Demand.Bytes(definition), Demand.Name(definition))
+    if overwritten.contains(definition) {
+      ssa.link(mut dependencies, Demand.Bytes(definition), execution)
+    } else {
+      ssa.link(mut dependencies, Demand.Name(definition), execution)
+    }
+    if step is Adopt(contents, ..) {
+      ssa.link(mut dependencies, Demand.Bytes(definition), Demand.Bytes(contents))
+    }
+  }
+}
+
+fn find_demands(function: ssa.Function) -> Set[Demand] {
+  let draft = function.draft()
+  var roots: List[Demand] = []
+  var dependencies: Map[Demand, List[Demand]] = [:]
+  for index, value in draft.values.enumerate() {
+    if value is Computed(operation) {
+      for operand in operation.operands() {
+        ssa.link(mut dependencies, Demand.Word(ssa.ValueId(index)), Demand.Word(operand.value))
+      }
+    }
+  }
+  for parameter, sources in ssa.map_incoming_arguments(draft.blocks) {
+    let is_contents = ssa.find_region(draft.values, parameter) is Some(_)
+    for source in sources {
+      if is_contents {
+        mut roots.push(Demand.Name(source))
+        ssa.link(mut dependencies, Demand.Bytes(parameter), Demand.Bytes(source))
+      } else {
+        ssa.link(mut dependencies, Demand.Word(parameter), Demand.Word(source))
+      }
+    }
+  }
+  for block_index, block in draft.blocks.enumerate() {
+    mut roots.append(list_terminator_demands(block.terminator))
+    for step_index, step in block.steps.enumerate() {
+      let execution = Demand.Execution(StepPosition(block: block_index, index: step_index))
+      if is_observable(draft, step) {
+        mut roots.push(execution)
+      }
+      for demand in list_step_demands(step) {
+        ssa.link(mut dependencies, execution, demand)
+      }
+      link_definitions(mut dependencies, draft.values, step, execution)
+    }
+  }
+  ssa.reach(roots, dependencies)
+}

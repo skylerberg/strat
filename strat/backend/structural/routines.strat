@@ -1,0 +1,312 @@
+use backend.convention
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+
+public type HeapPart[Callee] =
+  | Buffer(element: Component[Callee], contents: layout.Layout)
+  | Box(component: Component[Callee], contents: layout.Layout)
+
+public type Algorithm[Callee] =
+  | Drop
+  | Copy
+  | Equal
+  | Compare
+  | Hash(word_writer: Option[Callee])
+
+public type Routine[Callee](declaration: Declaration, algorithm: Algorithm[Callee], part: HeapPart[Callee])
+
+let header_size: UInt64 = 24
+
+type OpenBuffer(
+  header: emission.Memory,
+  block: emission.Memory,
+  elements: emission.Memory,
+  length: ssa.ValueId,
+  capacity: ssa.ValueId,
+)
+
+fn address_range(pointer_width: scalar.PointerWidth) -> ByteRange {
+  let start = layout.header_of(pointer_width).address
+  ByteRange(start, end: start + scalar.Scalar.Pointer.bytes(pointer_width))
+}
+
+fn elements_of(block: emission.Memory) -> emission.Memory {
+  emission.Memory(address: block.address, place: extend_place(block.place, [signature.PathStep.Elements]))
+}
+
+fn HeapPart[Callee].locate_parameter(self, index: UInt64) -> ssa.Place {
+  let path = match self {
+    Buffer(..) => [signature.PathStep.Bytes(offset: 0, length: header_size)]
+    Box(..) => []
+  }
+  ssa.Place(root: ssa.RegionRoot.ParameterMemory(index), own path, extent: signature.Extent.Exact)
+}
+
+fn HeapPart[Callee].receive(
+  self,
+  parameters: List[ssa.ValueId],
+  arrangement: convention.Arrangement,
+  index: UInt64,
+) -> Result[emission.Memory, StructuralError] {
+  let first = find_parameter(arrangement, index)?.first
+  match parameters.get(first) {
+    Some(address) => Ok(emission.Memory(address, place: self.locate_parameter(first)))
+    None => Err(StructuralError.MismatchedCall)
+  }
+}
+
+fn open_buffer(
+  writer: mut emission.Writer,
+  header: own emission.Memory,
+  pointer_width: scalar.PointerWidth,
+) -> OpenBuffer {
+  let fields = layout.header_of(pointer_width)
+  let address = load_at(mut writer, scalar.Scalar.Pointer, header, fields.address)
+  let length = load_at(mut writer, meaning.word, header, fields.length)
+  let capacity = load_at(mut writer, meaning.word, header, fields.capacity)
+  let held = extend_place(header.place, [bytes_step(address_range(pointer_width)), signature.PathStep.Pointee])
+  let block = emission.Memory(address, place: own held)
+  let elements = elements_of(block)
+  OpenBuffer(own header, own block, own elements, length, capacity)
+}
+
+fn branch_if_allocated(writer: mut emission.Writer, capacity: ssa.ValueId) -> emission.Arms {
+  let zero = word_constant(mut writer, 0)
+  let different = meaning.IntegerComparison.NotEqual
+  let has_buffer = compare_integers(mut writer, different, scalar.Width.Bits64, capacity, right: zero)
+  mut writer.branch(has_buffer)
+}
+
+fn return_dropped(writer: mut emission.Writer, consumed: List[ssa.Place]) {
+  for place in consumed {
+    mut writer.discard(place)
+  }
+  mut writer.return_values([])
+}
+
+fn write_drop_of_part[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  part: HeapPart[Callee],
+  subject: own emission.Memory,
+  consumed: List[ssa.Place],
+) -> Result[Unit, StructuralError] {
+  match part {
+    Box(component, contents) => {
+      drop_component(layouts, mut writer, find, component, contents, subject)?
+      mut writer.free(subject, origin: None)
+      return_dropped(mut writer, consumed)
+    }
+    Buffer(element, contents) => {
+      let buffer = open_buffer(mut writer, own subject, layouts.pointer_width())
+      if !is_bitwise(element) {
+        let counted = count_to(mut writer, limit: buffer.length, initial: None)
+        let item = element_of(mut writer, buffer.elements, counted.index, contents.size)
+        drop_component(layouts, mut writer, find, element, contents, item)?
+        continue_counting(mut writer, counted, carried: None)
+      }
+      let arms = branch_if_allocated(mut writer, buffer.capacity)
+      mut writer.resume(arms.yes)
+      mut writer.free(buffer.block, origin: None)
+      return_dropped(mut writer, consumed)
+      mut writer.resume(arms.no)
+      return_dropped(mut writer, consumed)
+    }
+  }
+  Ok(Unit)
+}
+
+fn relate_pointees(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  fresh: emission.Memory,
+  owned: emission.Memory,
+  contents: layout.Layout,
+) -> Result[Unit, StructuralError] {
+  if !layouts.holds(contents) {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  layouts.visit_pointers(contents, fn(pointer) modifies writer {
+    mut writer.relate(reachable_from(pointee_of(fresh, pointer)), reachable_from(pointee_of(owned, pointer)))
+  })
+  Ok(Unit)
+}
+
+fn copy_elements[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  element: Component[Callee],
+  contents: layout.Layout,
+  source: OpenBuffer,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  if is_bitwise(element) {
+    let stride = word_constant(mut writer, contents.size)
+    let bytes = combine_words(mut writer, meaning.IntegerBinary.Multiply, source.length, right: stride)
+    mut writer.copy_bytes(target, source.elements, bytes)
+    return Ok(Unit)
+  }
+  let counted = count_to(mut writer, limit: source.length, initial: None)
+  let from = element_of(mut writer, source.elements, counted.index, contents.size)
+  let to = element_of(mut writer, target, counted.index, contents.size)
+  copy_component(layouts, mut writer, find, element, contents, from, to)?
+  continue_counting(mut writer, counted, carried: None)
+  Ok(Unit)
+}
+
+fn write_copy_of_buffer[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  element: Component[Callee],
+  contents: layout.Layout,
+  subject: own emission.Memory,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  let pointer = address_range(layouts.pointer_width())
+  let owner = extend_place(target.place, [bytes_step(pointer), signature.PathStep.Pointee])
+  let source = open_buffer(mut writer, own subject, layouts.pointer_width())
+  copy_except(mut writer, source.header, target, excluded: [pointer], size: header_size)
+  let arms = branch_if_allocated(mut writer, source.capacity)
+  mut writer.resume(arms.no)
+  store_at(mut writer, target, pointer.start, source.block.address)
+  mut writer.return_values([])
+  mut writer.resume(arms.yes)
+  let stride = word_constant(mut writer, contents.size)
+  let bytes = combine_words(mut writer, meaning.IntegerBinary.Multiply, source.capacity, right: stride)
+  let block = mut writer.allocate(bytes, contents.alignment, origin: None)
+  let fresh = elements_of(block)
+  copy_elements(layouts, mut writer, find, element, contents, source, fresh)?
+  store_at(mut writer, target, pointer.start, block.address)
+  let owned = elements_of(emission.Memory(address: block.address, place: copy owner))
+  relate_pointees(layouts, mut writer, fresh, owned, contents)?
+  mut writer.adopt(block.place, owner)
+  mut writer.return_values([])
+  Ok(Unit)
+}
+
+fn write_copy_of_box[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  component: Component[Callee],
+  contents: layout.Layout,
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  let bytes = word_constant(mut writer, contents.size)
+  let fresh = mut writer.allocate(bytes, contents.alignment, origin: None)
+  copy_component(layouts, mut writer, find, component, contents, subject, fresh)?
+  let returned = ssa.Place(root: ssa.RegionRoot.ResultMemory(0), path: [], extent: signature.Extent.Exact)
+  let owned = emission.Memory(address: fresh.address, place: own returned)
+  relate_pointees(layouts, mut writer, fresh, owned, contents)?
+  mut writer.adopt(fresh.place, owned.place)
+  mut writer.return_values([fresh.address])
+  Ok(Unit)
+}
+
+fn write_relation_of_part[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  relation: Relation,
+  part: HeapPart[Callee],
+  left: own emission.Memory,
+  right: own emission.Memory,
+) -> Result[Unit, StructuralError] {
+  var exits = Exits(arrivals: [])
+  match part {
+    Box(component, contents) =>
+      compare(layouts, mut writer, find, relation, component, contents, mut exits, Pair(own left, own right))?
+    Buffer(element, contents) => {
+      let first = open_buffer(mut writer, own left, layouts.pointer_width())
+      let second = open_buffer(mut writer, own right, layouts.pointer_width())
+      if relation is Equality {
+        compare_words(mut writer, relation, mut exits, first.length, second.length)
+      }
+      let is_shorter = is_less(mut writer, first.length, second.length)
+      let common = choose(mut writer, meaning.word, is_shorter, yes: first.length, no: second.length)
+      let counted = count_to(mut writer, limit: common, initial: None)
+      let buffers = Pair(left: own first.elements, right: own second.elements)
+      let items = buffers.element(mut writer, counted.index, contents.size)
+      compare(layouts, mut writer, find, relation, element, contents, mut exits, items)?
+      continue_counting(mut writer, counted, carried: None)
+      if relation is Order {
+        compare_words(mut writer, relation, mut exits, first.length, second.length)
+      }
+    }
+  }
+  let value = mut exits.join(mut writer, relation)?
+  mut writer.return_values([value])
+  Ok(Unit)
+}
+
+fn write_hash_of_part[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  word_writer: Option[Callee],
+  part: HeapPart[Callee],
+  subject: own emission.Memory,
+  state: ssa.ValueId,
+) -> Result[Unit, StructuralError] {
+  let hashed = match part {
+    Box(component, contents) =>
+      hash_component(layouts, mut writer, find, word_writer, component, contents, subject, state)?
+    Buffer(element, contents) => {
+      let buffer = open_buffer(mut writer, own subject, layouts.pointer_width())
+      let with_length = write_word(mut writer, find, word_writer, state, buffer.length)?
+      let counted = count_to(mut writer, limit: buffer.length, initial: Some(with_length))
+      let accumulated = counted.carried.ok_or(StructuralError.MismatchedLayout)?
+      let item = element_of(mut writer, buffer.elements, counted.index, contents.size)
+      let extended = hash_component(layouts, mut writer, find, word_writer, element, contents, item, accumulated)?
+      continue_counting(mut writer, counted, carried: Some(extended))
+      accumulated
+    }
+  }
+  mut writer.return_values([hashed])
+  Ok(Unit)
+}
+
+public fn lower_routine[Callee](
+  layouts: layout.Layouts,
+  find: fn(Callee) -> Option[view Declaration],
+  routine: own Routine[Callee],
+) -> Result[emission.Body, StructuralError] {
+  let (declaration, algorithm, part) = own routine
+  let (function, arrangement) = own declaration
+  let consumed = list_consumed(function.signature)
+  let entry = emission.enter(own function)
+  let parameters = own entry.parameters
+  var writer = own entry.writer
+  let subject = part.receive(parameters, arrangement, index: 0)?
+  match algorithm {
+    Drop => write_drop_of_part(layouts, mut writer, find, part, own subject, consumed)?
+    Copy => match part {
+      Box(component, contents) => write_copy_of_box(layouts, mut writer, find, component, contents, subject)?
+      Buffer(element, contents) => {
+        let position = arrangement.result_address.ok_or(StructuralError.MismatchedCall)?
+        let Some(address) = parameters.get(position) else {
+          return Err(StructuralError.MismatchedCall)
+        }
+        let target = emission.Memory(address, place: part.locate_parameter(position))
+        write_copy_of_buffer(layouts, mut writer, find, element, contents, own subject, target)?
+      }
+    }
+    Equal | Compare => {
+      let relation = if algorithm is Equal { Relation.Equality } else { Relation.Order }
+      let other = part.receive(parameters, arrangement, index: 1)?
+      write_relation_of_part(layouts, mut writer, find, relation, part, own subject, own other)?
+    }
+    Hash(word_writer) => {
+      let state = (copy parameters.last()).ok_or(StructuralError.MismatchedCall)?
+      write_hash_of_part(layouts, mut writer, find, word_writer, part, own subject, state)?
+    }
+  }
+  finish_writing(own writer)
+}

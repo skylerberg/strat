@@ -1,0 +1,349 @@
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.procedure
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+let slot_alignment: UInt64 = 8
+
+fn Flow.fail_when(
+  mut self,
+  writer: mut emission.Writer,
+  registers: Registers,
+  condition: ssa.ValueId,
+  failure: procedure.BlockId,
+) -> Result[Unit, TranslationError] {
+  let arms = mut writer.branch(condition)
+  mut writer.resume(arms.yes)
+  mut self.jump(mut writer, registers, failure)?
+  mut writer.resume(arms.no)
+  Ok(Unit)
+}
+
+fn refine_divisor(
+  writer: mut emission.Writer,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  dividend: ssa.ValueId,
+  divisor: ssa.ValueId,
+) -> ssa.ValueId {
+  let claim = match signedness {
+    Unsigned => ssa.Claim.Within(ssa.Range.Unsigned(low: 1, high: meaning.maximum_of(width)))
+    Signed => ssa.Claim.DivisorOf(dividend, signedness, width)
+  }
+  mut writer.refine(divisor, scalar.Scalar.Integer(width), own claim)
+}
+
+fn translate_checked(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  places: procedure.Places,
+  registers: Registers,
+  flow: mut Flow,
+  operation: procedure.Checked,
+) -> Result[ssa.ValueId, TranslationError] {
+  match operation {
+    Guarded(operation: fallible, failure: guard) => {
+      let loaded = read_fallible(layouts, mut writer, bindings, places, registers, fallible)?
+      if guard is Otherwise(failure) {
+        let fails = detect_failure(mut writer, loaded)
+        mut flow.fail_when(mut writer, registers, fails, failure)?
+      }
+      Ok(perform_fallible(mut writer, loaded))
+    }
+    Divide(operator, width, dividend, divisor, zero, division) => {
+      let first = read_scalar(layouts, mut writer, bindings, places, registers, dividend)?
+      let second = read_scalar(layouts, mut writer, bindings, places, registers, divisor)?
+      if zero is Otherwise(failure) {
+        let is_undefined = is_zero(mut writer, width, second)
+        mut flow.fail_when(mut writer, registers, is_undefined, failure)?
+      }
+      if division is Signed(overflow: Otherwise(failure)) {
+        let overflows = detect_quotient_overflow(mut writer, width, dividend: first, divisor: second)
+        mut flow.fail_when(mut writer, registers, overflows, failure)?
+      }
+      let signedness = if division is Signed(_) { is_signed } else { is_unsigned }
+      let refined = refine_divisor(mut writer, signedness, width, dividend: first, divisor: second)
+      let integer_operator = match operator {
+        Quotient => meaning.IntegerBinary.Divide(signedness)
+        Remainder => meaning.IntegerBinary.Remainder(signedness)
+      }
+      Ok(combine_integers(mut writer, integer_operator, width, left: first, right: refined))
+    }
+    Shift(operator, type, value, amount, amount_width, outside) => {
+      let shifted = read_scalar(layouts, mut writer, bindings, places, registers, value)?
+      let count = read_scalar(layouts, mut writer, bindings, places, registers, amount)?
+      if outside is Otherwise(failure) {
+        let is_outside = is_past_width(mut writer, type.width, count, amount_width)
+        mut flow.fail_when(mut writer, registers, is_outside, failure)?
+      }
+      let shift = match operator {
+        Left => meaning.IntegerBinary.ShiftLeft
+        Right => meaning.IntegerBinary.ShiftRight(type.signedness)
+      }
+      let resized = resize_integer(mut writer, count, is_unsigned, source: amount_width, target: type.width)
+      Ok(combine_integers(mut writer, shift, type.width, left: shifted, right: resized))
+    }
+    Index(sequence, index, outside) => {
+      let position = read_scalar(layouts, mut writer, bindings, places, registers, index)?
+      let length = locate_sequence(layouts, mut writer, bindings, places, sequence)?.length(mut writer)?
+      mut flow.require_below(mut writer, registers, position, limit: length, outside)?
+      Ok(position)
+    }
+    Slice(..) => Err(TranslationError.MismatchedOperand)
+  }
+}
+
+fn convert(
+  writer: mut emission.Writer,
+  conversion: procedure.TotalConversion,
+  operand: Held,
+) -> Result[Held, TranslationError] {
+  let value = mut writer.compute(ssa.Operation.Convert(conversion, value: operand.value))
+  match conversion {
+    PointerToInteger => {
+      let exposed = (copy operand.referent).ok_or(TranslationError.UnnamedReferent)?
+      mut writer.relate(reachable_from(exposed), external_memory)
+      Ok(hold_number(value))
+    }
+    IntegerToPointer => Ok(Held(value, referent: Some(copy external_memory)))
+    _ => Ok(hold_number(value))
+  }
+}
+
+fn choose_referent(
+  writer: mut emission.Writer,
+  first: Option[ssa.Place],
+  second: Option[ssa.Place],
+) -> Option[ssa.Place] {
+  if first is Some(place) && second is Some(other) {
+    if place != other {
+      mut writer.relate(reachable_from(place), reachable_from(other))
+    }
+    return Some(copy place)
+  }
+  if first is Some(_) { copy first } else { copy second }
+}
+
+fn select(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  condition: ssa.ValueId,
+  yes: Source,
+  no: Source,
+  produced: layout.Layout,
+) -> Result[Source, TranslationError] {
+  match yes, no {
+    Scalar(held: first, type), Scalar(held: second, ..) => {
+      let value = mut writer.compute(ssa.Operation.Select(type, condition, yes: first.value, no: second.value))
+      let referent = choose_referent(mut writer, first.referent, second.referent)
+      Ok(Source.Scalar(held: Held(value, own referent), type))
+    }
+    Stored(..), Stored(..) => {
+      let target = reserve_storage(mut writer, produced)
+      let arms = mut writer.branch(condition)
+      mut writer.resume(arms.yes)
+      write_location(layouts, mut writer, target, yes, is_move: false)?
+      let chosen = writer.leave([])
+      mut writer.resume(arms.no)
+      write_location(layouts, mut writer, target, no, is_move: false)?
+      let _ = mut writer.join([own chosen, writer.leave([])], types: [])
+      Ok(Source.Stored(location: own target, layout: produced))
+    }
+    _, _ => Err(TranslationError.MismatchedOperand)
+  }
+}
+
+fn take_difference(writer: mut emission.Writer, stop: ssa.ValueId, start: ssa.ValueId) -> ssa.ValueId {
+  let to_integer = meaning.Conversion.PointerToInteger
+  let left = mut writer.compute(ssa.Operation.Convert(conversion: to_integer, value: stop))
+  let right = mut writer.compute(ssa.Operation.Convert(conversion: to_integer, value: start))
+  combine_integers(mut writer, meaning.IntegerBinary.Subtract, scalar.Width.Bits64, left, right)
+}
+
+fn copy_source(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  produced: layout.Layout,
+  source: own Source,
+) -> Result[Source, TranslationError] {
+  if !(source is Stored(..)) {
+    return Ok(own source)
+  }
+  let target = reserve_storage(mut writer, produced)
+  write_location(layouts, mut writer, target, source, is_move: false)?
+  Ok(Source.Stored(location: own target, layout: produced))
+}
+
+fn access_atomically(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  places: procedure.Places,
+  accessed: procedure.Place,
+  operation: emission.AtomicOperation,
+) -> Result[Held, TranslationError] {
+  let memory = locate_place(layouts, mut writer, bindings, places, accessed)?.access(
+    mut writer,
+    meaning.word.bytes(scalar.PointerWidth.Bits64),
+  )?
+  Ok(hold_number(mut writer.access_atomically(memory, operation)))
+}
+
+fn address_static(writer: mut emission.Writer, item: symbol.Symbol) -> Held {
+  let value = symbol_address(mut writer, symbol.Referent.Defined(item))
+  Held(value, referent: Some(copy static_memory))
+}
+
+fn translate_scalar_definition(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  places: procedure.Places,
+  registers: Registers,
+  flow: mut Flow,
+  definition: procedure.Definition,
+) -> Result[Held, TranslationError] {
+  let operation = match definition {
+    Fails(operation) => {
+      let loaded = read_fallible(layouts, mut writer, bindings, places, registers, operation)?
+      return Ok(hold_number(detect_failure(mut writer, loaded)))
+    }
+    Checked(operation) =>
+      return Ok(hold_number(translate_checked(layouts, mut writer, bindings, places, registers, mut flow, operation)?))
+    Convert(conversion, operand) => {
+      let held = read_held(layouts, mut writer, bindings, places, registers, operand)?
+      return convert(mut writer, conversion, held)
+    }
+    PointerDifference(stop, start) => {
+      let last = read_scalar(layouts, mut writer, bindings, places, registers, stop)?
+      let first = read_scalar(layouts, mut writer, bindings, places, registers, start)?
+      return Ok(hold_number(take_difference(mut writer, stop: last, start: first)))
+    }
+    Discriminant(sum) => return Ok(hold_number(read_variant(layouts, mut writer, bindings, places, sum)?))
+    AddressOf(place) => return address_of(layouts, mut writer, bindings, places, place)
+    CodeAddress(code) => return Ok(address_static(mut writer, code.symbol()))
+    SiteAddress(site) => {
+      return Ok(address_site(mut writer, bindings.origin(site)))
+    }
+    Allocate(contents, site) => {
+      let bytes = make_constant(mut writer, meaning.word, bits: contents.size)
+      let origin = site.map(fn(located) { bindings.origin(located) })
+      let memory = mut writer.allocate(bytes, contents.alignment, origin)
+      return Ok(Held(value: memory.address, referent: Some(copy memory.place)))
+    }
+    ReserveSlot(bytes) => {
+      let memory = mut writer.reserve(ssa.Slot(bytes, alignment: slot_alignment))
+      return Ok(Held(value: memory.address, referent: Some(own memory.place)))
+    }
+    LoadAtomic(word) =>
+      return access_atomically(layouts, mut writer, bindings, places, word, emission.AtomicOperation.Load)
+    ExchangeAtomic(word, value) => {
+      let written = read_scalar(layouts, mut writer, bindings, places, registers, value)?
+      let exchange = emission.AtomicOperation.Update(operator: ssa.AtomicOperator.Exchange, value: written)
+      return access_atomically(layouts, mut writer, bindings, places, word, exchange)
+    }
+    CompareExchangeAtomic(word, expected, desired) => {
+      let exchange = emission.AtomicOperation.CompareExchange(
+        expected: read_scalar(layouts, mut writer, bindings, places, registers, expected)?,
+        desired: read_scalar(layouts, mut writer, bindings, places, registers, desired)?,
+      )
+      return access_atomically(layouts, mut writer, bindings, places, word, exchange)
+    }
+    Unary(operator, operand) =>
+      ssa.Operation.Unary(operator, value: read_scalar(layouts, mut writer, bindings, places, registers, operand)?)
+    Integer(operator, width, left, right) => ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator, width),
+      left: read_scalar(layouts, mut writer, bindings, places, registers, left)?,
+      right: read_scalar(layouts, mut writer, bindings, places, registers, right)?,
+    )
+    Float(operator, precision, left, right) => ssa.Operation.Binary(
+      operator: meaning.Binary.OnFloats(operator, precision),
+      left: read_scalar(layouts, mut writer, bindings, places, registers, left)?,
+      right: read_scalar(layouts, mut writer, bindings, places, registers, right)?,
+    )
+    FusedMultiplyAdd(precision, first, second, addend) => ssa.Operation.FusedMultiplyAdd(
+      precision,
+      first: read_scalar(layouts, mut writer, bindings, places, registers, first)?,
+      second: read_scalar(layouts, mut writer, bindings, places, registers, second)?,
+      addend: read_scalar(layouts, mut writer, bindings, places, registers, addend)?,
+    )
+    Compare(comparison, left, right) => ssa.Operation.Compare(
+      comparison,
+      left: read_scalar(layouts, mut writer, bindings, places, registers, left)?,
+      right: read_scalar(layouts, mut writer, bindings, places, registers, right)?,
+    )
+    SpareAddress(buffer, element) => {
+      let sequence = locate_sequence(layouts, mut writer, bindings, places, buffer)?
+      let length = sequence.length(mut writer)?
+      return Ok(sequence.start(mut writer)?.step_to(mut writer, index: length, element.size))
+    }
+    Use(_) | Select(..) | Record(_) | Array(_) | Variant(..) | Header(..) | Text(_) | Pop(..) | Remove(..) =>
+      return Err(TranslationError.MismatchedOperand)
+  }
+  Ok(hold_number(mut writer.compute(own operation)))
+}
+
+fn translate_definition(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  places: procedure.Places,
+  registers: Registers,
+  flow: mut Flow,
+  produced: layout.Layout,
+  definition: procedure.Definition,
+) -> Result[Source, TranslationError] {
+  match definition {
+    Use(operand) => {
+      let source = read_operand(layouts, mut writer, bindings, places, registers, operand)?
+      copy_source(layouts, mut writer, produced, own source)
+    }
+    Select(condition, yes, no) => {
+      let chosen = read_scalar(layouts, mut writer, bindings, places, registers, condition)?
+      let first = read_operand(layouts, mut writer, bindings, places, registers, yes)?
+      let second = read_operand(layouts, mut writer, bindings, places, registers, no)?
+      select(layouts, mut writer, chosen, first, second, produced)
+    }
+    Record(operands) | Array(elements: operands) =>
+      construct_record(layouts, mut writer, bindings, places, registers, produced, operands)
+    Variant(variant, fields) =>
+      construct_variant(layouts, mut writer, bindings, places, registers, produced, variant, fields)
+    Header(address, length, capacity) => {
+      let start = read_held(layouts, mut writer, bindings, places, registers, address)?
+      let count = read_held(layouts, mut writer, bindings, places, registers, length)?
+      let limit = read_held(layouts, mut writer, bindings, places, registers, capacity)?
+      construct_header(mut writer, produced, start, count, limit)
+    }
+    Text(text) => {
+      let start = address_static(mut writer, procedure.Item.Text(copy text).symbol())
+      let count = hold_number(make_constant(mut writer, meaning.word, bits: text.bytes().length()))
+      construct_header(mut writer, produced, start, count, count)
+    }
+    Checked(Slice(sequence, start, stop, element, reversed, outside)) => {
+      let first = read_scalar(layouts, mut writer, bindings, places, registers, start)?
+      let last = read_scalar(layouts, mut writer, bindings, places, registers, stop)?
+      let located = locate_sequence(layouts, mut writer, bindings, places, sequence)?
+      let length = located.length(mut writer)?
+      mut flow.require_ordered(mut writer, registers, first, last, reversed)?
+      mut flow.require_ordered(mut writer, registers, last, length, outside)?
+      let address = located.start(mut writer)?.step_to(mut writer, index: first, element.size)
+      let count = hold_number(subtract_words(mut writer, left: last, right: first))
+      construct_header(mut writer, produced, address, count, count)
+    }
+    Pop(buffer, empty) =>
+      pop_element(layouts, mut writer, bindings, places, registers, mut flow, buffer, produced, empty)
+    Remove(buffer, index, outside) => {
+      let position = read_scalar(layouts, mut writer, bindings, places, registers, index)?
+      remove_element(layouts, mut writer, bindings, places, registers, mut flow, buffer, produced, position, outside)
+    }
+    _ => {
+      let type = produced.scalar().ok_or(TranslationError.MismatchedOperand)?
+      let held = translate_scalar_definition(layouts, mut writer, bindings, places, registers, mut flow, definition)?
+      Ok(Source.Scalar(own held, type))
+    }
+  }
+}

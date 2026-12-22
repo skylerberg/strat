@@ -1,0 +1,507 @@
+use backend.linker
+use backend.object
+use backend.symbol
+use standard.binary
+
+let elf_base: UInt64 = 0x40_0000
+
+type ElfLayout(page: UInt64, machine: UInt16, relocation: UInt64, interpreter: String)
+  invariant page == 0x1000 || page == 0x1_0000
+
+fn describe_machine(machine: ElfMachine) -> ElfLayout {
+  match machine {
+    X8664 => ElfLayout(page: 0x1000, machine: 62, relocation: 6, interpreter: "/lib64/ld-linux-x86-64.so.2")
+    Arm64 => ElfLayout(page: 0x1_0000, machine: 183, relocation: 1025, interpreter: "/lib/ld-linux-aarch64.so.1")
+  }
+}
+
+fn encode_start(machine: ElfMachine, entry: UInt64, start_slot: UInt64) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  match machine {
+    X8664 => {
+      mut encoder.bytes(
+        [
+          0x31, 0xED, 0x49, 0x89, 0xD1, 0x5E, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0, 0x50, 0x54, 0x45, 0x31, 0xC0,
+          0x31, 0xC9, 0x48, 0xBF,
+        ],
+      )
+      append_words(mut encoder, [entry])
+      mut encoder.bytes([0x48, 0xB8])
+      append_words(mut encoder, [start_slot])
+      mut encoder.bytes([0xFF, 0x10, 0xF4])
+    }
+    Arm64 => {
+      append_half_words(
+        mut encoder,
+        [
+          0xD280_001D, 0xD280_001E, 0xAA00_03E5, 0xF940_03E1, 0x9100_23E2, 0x9100_03E6, 0xD280_0003, 0xD280_0004,
+          0x5800_00C0, 0x5800_00F0, 0xF940_0210, 0xD63F_0200, 0xD420_0000, 0xD503_201F,
+        ],
+      )
+      append_words(mut encoder, [entry, start_slot])
+    }
+  }
+  own encoder.finish()
+}
+
+type ProgramHeader(kind: UInt32, flags: UInt32, offset: UInt64, address: UInt64, length: UInt64, alignment: UInt64)
+
+fn append_program_header(encoder: mut binary.Encoder, header: ProgramHeader) {
+  append_half_words(mut encoder, [header.kind, header.flags])
+  append_words(
+    mut encoder,
+    [header.offset, header.address, header.address, header.length, header.length, header.alignment],
+  )
+}
+
+type SectionHeader(
+  name: symbol.LinkName,
+  kind: UInt32,
+  flags: UInt64,
+  address: UInt64,
+  offset: UInt64,
+  length: UInt64,
+  link: UInt32,
+  information: UInt32,
+  alignment: UInt64,
+  entry_length: UInt64,
+)
+
+fn append_section_header(encoder: mut binary.Encoder, header: SectionHeader, name_offset: UInt32) {
+  append_half_words(mut encoder, [name_offset, header.kind])
+  append_words(mut encoder, [header.flags, header.address, header.offset, header.length])
+  append_half_words(mut encoder, [header.link, header.information])
+  append_words(mut encoder, [header.alignment, header.entry_length])
+}
+
+type DynamicTables(bytes: List[UInt8], start_slot: UInt64, names_offset: UInt64, dynamic_offset: UInt64)
+  invariant names_offset <= dynamic_offset && dynamic_offset <= bytes.length()
+
+fn encode_dynamic_tables(
+  layout: ElfLayout,
+  address: UInt64,
+  imports: List[linker.ImportSlot],
+) -> Result[DynamicTables, RenderError] {
+  var names = StringTable.new()
+  var libraries: Map[symbol.LinkName, UInt32] = [:]
+  mut libraries.insert(name_elf_library(None), mut names.insert("", name_elf_library(None))?)
+  var symbols: List[UInt32] = [mut names.insert("", symbol.LinkName("__libc_start_main"))?]
+  for slot in imports {
+    let library = name_elf_library(slot.symbol.library)
+    if !libraries.contains_key(library) {
+      let name = mut names.insert("", library)?
+      mut libraries.insert(own library, name)
+    }
+    mut symbols.push(mut names.insert("", slot.symbol.name)?)
+  }
+  var bytes: List[UInt8] = List.filled(0, count: 8)
+  let symbols_address = address.checked_add(bytes.length()).ok_or(RenderError.TooLarge)?
+  var symbol_table = binary.Encoder.new()
+  append_words(mut symbol_table, [0, 0, 0])
+  for name in symbols {
+    append_half_words(mut symbol_table, [name, 0x10])
+    append_words(mut symbol_table, [0, 0])
+  }
+  mut bytes.append_items(symbol_table.written())
+  let relocations_address = address.checked_add(bytes.length()).ok_or(RenderError.TooLarge)?
+  var relocations = binary.Encoder.new()
+  append_words(mut relocations, [address, 0x1_0000_0000 | layout.relocation, 0])
+  for index in 0..imports.length() {
+    let ordinal = narrow(index)?.checked_add(2).ok_or(RenderError.TooLarge)?
+    append_words(mut relocations, [imports[index].address, (UInt64.from_integer(ordinal) << 32) | layout.relocation, 0])
+  }
+  mut bytes.append_items(relocations.written())
+  let requirements = collect_versions(imports)?
+  let groups = group_versions(requirements, libraries, mut names)?
+  let versions_address = address.checked_add(bytes.length()).ok_or(RenderError.TooLarge)?
+  mut bytes.append_items(encode_versions(groups)?)
+  let hash_address = address.checked_add(bytes.length()).ok_or(RenderError.TooLarge)?
+  let symbol_count = narrow(symbols.length())?.checked_add(1).ok_or(RenderError.TooLarge)?
+  var hash = binary.Encoder.new()
+  append_half_words(mut hash, [1, symbol_count, 0])
+  for _ in 0..symbol_count {
+    mut hash.uint32(0, order: little)
+  }
+  mut bytes.append_items(hash.written())
+  let symbol_versions_address = address.checked_add(bytes.length()).ok_or(RenderError.TooLarge)?
+  var symbol_versions = binary.Encoder.new()
+  mut symbol_versions.uint16(0, order: little)
+  mut symbol_versions.uint16(1, order: little)
+  for index in requirements.symbols {
+    mut symbol_versions.uint16(index, order: little)
+  }
+  mut bytes.append_items(symbol_versions.written())
+  let names_offset = bytes.length()
+  let names_address = address.checked_add(bytes.length()).ok_or(RenderError.TooLarge)?
+  mut bytes.append_items(names.bytes)
+  pad_to_multiple(mut bytes, 16)
+  let dynamic_offset = bytes.length()
+  var dynamic = binary.Encoder.new()
+  for _, name in libraries {
+    append_words(mut dynamic, [1, UInt64.from_integer(name)])
+  }
+  if !groups.is_empty() {
+    append_words(mut dynamic, [0x6FFF_FFF0, symbol_versions_address])
+    append_words(mut dynamic, [0x6FFF_FFFE, versions_address])
+    append_words(mut dynamic, [0x6FFF_FFFF, groups.length()])
+  }
+  append_words(mut dynamic, [4, hash_address])
+  append_words(mut dynamic, [5, names_address])
+  append_words(mut dynamic, [6, symbols_address])
+  append_words(mut dynamic, [7, relocations_address])
+  append_words(mut dynamic, [8, relocations.length()])
+  append_words(mut dynamic, [9, 24])
+  append_words(mut dynamic, [10, names.bytes.length()])
+  append_words(mut dynamic, [11, 24])
+  append_words(mut dynamic, [21, 0])
+  append_words(mut dynamic, [30, 8])
+  append_words(mut dynamic, [0x6FFF_FFFB, 1])
+  append_words(mut dynamic, [0, 0])
+  mut bytes.append_items(dynamic.written())
+  Ok(DynamicTables(own bytes, start_slot: address, names_offset, dynamic_offset))
+}
+
+fn protection_flags(section: object.Section, holds_slot: Bool) -> UInt32 {
+  match section {
+    Code => 5
+    ReadOnlyData => if holds_slot { 6 } else { 4 }
+    WritableData => 6
+  }
+}
+
+fn describe_section(segment: MappedSegment) -> SectionHeader {
+  let name = match segment.space.section {
+    Code => symbol.LinkName(".text")
+    ReadOnlyData => symbol.LinkName(".rodata")
+    WritableData => symbol.LinkName(".data")
+  }
+  let flags: UInt64 = match segment.space.section {
+    Code => 6
+    ReadOnlyData => 2
+    WritableData => 3
+  }
+  SectionHeader(
+    own name,
+    kind: 1,
+    flags,
+    address: segment.space.start,
+    offset: segment.offset,
+    length: segment.space.length,
+    link: 0,
+    information: 0,
+    alignment: 16,
+    entry_length: 0,
+  )
+}
+
+fn encode_elf_symbols(segments: List[MappedSegment], symbols: List[SymbolName]) -> Result[EncodedSymbols, RenderError] {
+  var encoder = binary.Encoder.new()
+  var names = StringTable.new()
+  append_words(mut encoder, [0, 0, 0])
+  for symbol in symbols {
+    let Some(index) = find_mapped(segments, symbol.address) else {
+      return Err(RenderError.OutsideSpaces(symbol.address))
+    }
+    if index >= 0xFF00 {
+      return Err(RenderError.TooLarge)
+    }
+    mut encoder.uint32(mut names.insert("", symbol.name)?, order: little)
+    mut encoder.uint8(if segments[index].space.section is Code { 2 } else { 1 })
+    mut encoder.uint8(0)
+    mut encoder.uint16(UInt16.from_integer(index + 1), order: little)
+    append_words(mut encoder, [symbol.address, symbol.length])
+  }
+  let count = narrow(symbols.length())?.checked_add(1).ok_or(RenderError.TooLarge)?
+  Ok(EncodedSymbols(entries: own encoder.finish(), count, own names))
+}
+
+type SectionTable(offset: UInt64, count: UInt16)
+  invariant count >= 1
+
+type SectionTables(bytes: List[UInt8], table: SectionTable)
+
+fn encode_sections(
+  start: UInt64,
+  contents: List[SectionHeader],
+  symbols: own EncodedSymbols,
+) -> Result[SectionTables, RenderError] {
+  let content_count = narrow(contents.length())?
+  if content_count >= 0xFF00 {
+    return Err(RenderError.TooLarge)
+  }
+  let locate = fn(position: UInt64) { start.checked_add(position).ok_or(RenderError.TooLarge) }
+  let (entries, count: symbol_count, names: symbol_names) = own symbols
+  let symbols_length = entries.length()
+  var bytes = own entries
+  let names_offset = locate(bytes.length())?
+  mut bytes.append_items(symbol_names.bytes)
+  var section_names = StringTable.new()
+  var encoder = binary.Encoder.new()
+  append_words(mut encoder, [0, 0, 0, 0, 0, 0, 0, 0])
+  for header in contents {
+    append_section_header(mut encoder, header, mut section_names.insert("", header.name)?)
+  }
+  let symbol_table = SectionHeader(
+    name: symbol.LinkName(".symtab"),
+    kind: 2,
+    flags: 0,
+    address: 0,
+    offset: start,
+    length: symbols_length,
+    link: content_count + 2,
+    information: symbol_count,
+    alignment: 8,
+    entry_length: 24,
+  )
+  append_section_header(mut encoder, symbol_table, mut section_names.insert("", symbol_table.name)?)
+  let string_table = SectionHeader(
+    name: symbol.LinkName(".strtab"),
+    kind: 3,
+    flags: 0,
+    address: 0,
+    offset: names_offset,
+    length: symbol_names.bytes.length(),
+    link: 0,
+    information: 0,
+    alignment: 1,
+    entry_length: 0,
+  )
+  append_section_header(mut encoder, string_table, mut section_names.insert("", string_table.name)?)
+  let name_offset = mut section_names.insert("", symbol.LinkName(".shstrtab"))?
+  let name_table = own string_table with (
+    name: symbol.LinkName(".shstrtab"),
+    offset: locate(bytes.length())?,
+    length: section_names.bytes.length(),
+  )
+  append_section_header(mut encoder, name_table, name_offset)
+  mut bytes.append_items(section_names.bytes)
+  pad_to_multiple(mut bytes, 8)
+  let offset = locate(bytes.length())?
+  mut bytes.append_items(encoder.written())
+  Ok(SectionTables(own bytes, table: SectionTable(offset, count: UInt16.from_integer(content_count + 4))))
+}
+
+fn encode_elf_header(
+  machine: UInt16,
+  entry: UInt64,
+  sections: SectionTable,
+  program_header_count: UInt16,
+) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  mut encoder.bytes([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  mut encoder.uint16(2, order: little)
+  mut encoder.uint16(machine, order: little)
+  mut encoder.uint32(1, order: little)
+  mut encoder.uint64(entry, order: little)
+  mut encoder.uint64(64, order: little)
+  mut encoder.uint64(sections.offset, order: little)
+  mut encoder.uint32(0, order: little)
+  mut encoder.uint16(64, order: little)
+  mut encoder.uint16(56, order: little)
+  mut encoder.uint16(program_header_count, order: little)
+  mut encoder.uint16(64, order: little)
+  mut encoder.uint16(sections.count, order: little)
+  mut encoder.uint16(sections.count - 1, order: little)
+  own encoder.finish()
+}
+
+let elf_note_offset: UInt64 = 0xF80
+
+let elf_stamp_offset: UInt64 = 0xF90
+
+fn encode_notes(record: Option[ByteRange]) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  append_half_words(mut encoder, [4, 16, 3])
+  mut encoder.bytes([0x47, 0x4E, 0x55, 0])
+  mut encoder.bytes(List.filled(0, count: 16))
+  if record is Some(range) {
+    append_half_words(mut encoder, [6, 16, 1])
+    append_padded(mut encoder, record_owner.bytes())
+    append_words(mut encoder, [range.offset, range.length])
+  }
+  own encoder.finish()
+}
+
+type ElfFrame(header: List[UInt8], room: List[UInt8], sections: List[UInt8])
+
+fn load_segment(segment: MappedSegment, imports: List[linker.ImportSlot], page: UInt64) -> ProgramHeader {
+  let holds_slot = imports.any(fn(slot) { segment.contains(slot.address) })
+  ProgramHeader(
+    kind: 1,
+    flags: protection_flags(segment.space.section, holds_slot),
+    offset: segment.offset,
+    address: segment.space.start,
+    length: segment.space.length,
+    alignment: page,
+  )
+}
+
+fn encode_elf_page(
+  layout: ElfLayout,
+  machine: ElfMachine,
+  entry: UInt64,
+  start_slot: UInt64,
+  programs: List[ProgramHeader],
+  sections: SectionTable,
+  record: Option[ByteRange],
+) -> Result[List[UInt8], RenderError] {
+  let program_count = narrow(programs.length())?.checked_add(1).ok_or(RenderError.TooLarge)?
+  if program_count > 60 {
+    return Err(RenderError.TooLarge)
+  }
+  let interpreter_offset = 64 + 56 * UInt64.from_integer(program_count)
+  let interpreter_length = layout.interpreter.length() + 1
+  let start_offset = round_up(interpreter_offset + interpreter_length, 16)?
+  let start = encode_start(machine, entry, start_slot)
+  if start_offset > elf_note_offset || start.length() > elf_note_offset - start_offset {
+    return Err(RenderError.TooLarge)
+  }
+  let header = encode_elf_header(layout.machine, elf_base + start_offset, sections, UInt16.from_integer(program_count))
+  var encoder = binary.Encoder.onto(own header)
+  append_program_header(
+    mut encoder,
+    ProgramHeader(
+      kind: 3,
+      flags: 4,
+      offset: interpreter_offset,
+      address: elf_base + interpreter_offset,
+      length: interpreter_length,
+      alignment: 1,
+    ),
+  )
+  for program in programs {
+    append_program_header(mut encoder, program)
+  }
+  mut encoder.bytes(layout.interpreter.bytes())
+  var page: List[UInt8] = List.filled(0, count: layout.page)
+  write_at(mut page, 0, encoder.written())
+  write_at(mut page, start_offset, start)
+  write_at(mut page, elf_note_offset, encode_notes(record))
+  Ok(own page)
+}
+
+fn frame_elf(map: ImageMap, machine: ElfMachine, symbols: List[SymbolName]) -> Result[ElfFrame, RenderError] {
+  let layout = describe_machine(machine)
+  let tables_address = map.end_address()
+  let tables_offset = map.room_offset()?
+  let (bytes: tables, start_slot, names_offset, dynamic_offset) = encode_dynamic_tables(
+    layout,
+    tables_address,
+    map.imports,
+  )?
+  let tables_length = tables.length()
+  var room = own tables
+  pad_to_multiple(mut room, 8)
+  let record = map.encode()
+  let record_offset = append_record(mut room, record, map.room)?
+  let locate = fn(position: UInt64) { tables_offset.checked_add(position).ok_or(RenderError.TooLarge) }
+  let record_range = match record_offset {
+    Some(position) => Some(ByteRange(offset: locate(position)?, length: record.length()))
+    None => None
+  }
+  var programs: List[ProgramHeader] = [
+    ProgramHeader(kind: 1, flags: 5, offset: 0, address: elf_base, length: layout.page, alignment: layout.page),
+  ]
+  mut programs.append(map.segments.map(fn(segment) { load_segment(segment, map.imports, layout.page) }))
+  let tables_program = ProgramHeader(
+    kind: 1,
+    flags: 6,
+    offset: tables_offset,
+    address: tables_address,
+    length: tables_length,
+    alignment: layout.page,
+  )
+  mut programs.push(tables_program)
+  let dynamic_address = tables_address.checked_add(dynamic_offset).ok_or(RenderError.TooLarge)?
+  let dynamic_program = ProgramHeader(
+    kind: 2,
+    flags: 6,
+    offset: locate(dynamic_offset)?,
+    address: dynamic_address,
+    length: tables_length - dynamic_offset,
+    alignment: 8,
+  )
+  mut programs.push(dynamic_program)
+  mut programs.push(
+    ProgramHeader(
+      kind: 4,
+      flags: 4,
+      offset: elf_note_offset,
+      address: elf_base + elf_note_offset,
+      length: encode_notes(record_range).length(),
+      alignment: 4,
+    ),
+  )
+  mut programs.push(ProgramHeader(kind: 0x6474_E551, flags: 6, offset: 0, address: 0, length: 0, alignment: 16))
+  let protected = map.segments.find(fn(segment) {
+    segment.space.section is ReadOnlyData && map.imports.any(fn(slot) { segment.contains(slot.address) })
+  })
+  let relocated = match protected {
+    Some(segment) => load_segment(segment, map.imports, layout.page)
+    None => tables_program
+  }
+  let relocated_length = round_up(relocated.length, layout.page)?
+  mut programs.push(relocated with (kind: 0x6474_E552, flags: 4, length: relocated_length, alignment: 1))
+  var sections = map.segments.map(describe_section)
+  mut sections.push(
+    SectionHeader(
+      name: symbol.LinkName(".dynstr"),
+      kind: 3,
+      flags: 2,
+      address: tables_address.checked_add(names_offset).ok_or(RenderError.TooLarge)?,
+      offset: locate(names_offset)?,
+      length: dynamic_offset - names_offset,
+      link: 0,
+      information: 0,
+      alignment: 1,
+      entry_length: 0,
+    ),
+  )
+  mut sections.push(
+    SectionHeader(
+      name: symbol.LinkName(".dynamic"),
+      kind: 6,
+      flags: 3,
+      address: dynamic_program.address,
+      offset: dynamic_program.offset,
+      length: dynamic_program.length,
+      link: narrow(map.segments.length())?.checked_add(1).ok_or(RenderError.TooLarge)?,
+      information: 0,
+      alignment: 8,
+      entry_length: 16,
+    ),
+  )
+  let encoded_sections = encode_sections(locate(room.length())?, sections, encode_elf_symbols(map.segments, symbols)?)?
+  let header = encode_elf_page(
+    layout,
+    machine,
+    map.entry(),
+    start_slot,
+    programs,
+    encoded_sections.table,
+    record_range,
+  )?
+  Ok(ElfFrame(own header, own room, sections: own encoded_sections.bytes))
+}
+
+fn render_elf(
+  map: ImageMap,
+  machine: ElfMachine,
+  segments: own List[Segment],
+  symbols: List[SymbolName],
+) -> Result[List[UInt8], RenderError] {
+  let (header, room, sections) = frame_elf(map, machine, symbols)?
+  let contents_end = map.room_offset()?
+  let room_end = contents_end.checked_add(room.length()).ok_or(RenderError.TooLarge)?
+  var file: List[UInt8] = List.with_capacity(room_end.checked_add(sections.length()).ok_or(RenderError.TooLarge)?)
+  mut file.append_items(header)
+  for segment in own segments {
+    mut file.append_items(segment.bytes)
+    pad_to_multiple(mut file, segment_page(map.format))
+  }
+  mut file.append_items(room)
+  mut file.append_items(sections)
+  let stamp = Digest.of(file)
+  write_at(mut file, elf_stamp_offset, encode_stamp(stamp))
+  Ok(own file)
+}

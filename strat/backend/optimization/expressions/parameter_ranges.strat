@@ -1,0 +1,190 @@
+use backend.rules
+use backend.scalar
+use backend.ssa
+
+let bound_selections: List[rules.BoundSelection] = [
+  rules.BoundSelection.BothBounds,
+  rules.BoundSelection.SignedLow,
+  rules.BoundSelection.UnsignedLow,
+  rules.BoundSelection.UnsignedHigh,
+  rules.BoundSelection.SignedHigh,
+]
+
+type Hypothesis(parameter: ssa.ValueId, selection: rules.BoundSelection)
+
+type PassedArgument(parameter: ssa.ValueId, width: scalar.Width, value: ssa.ValueId)
+
+type Induction(
+  initial: Map[ssa.ValueId, rules.Known],
+  candidates: Map[ssa.ValueId, List[rules.BoundSelection]],
+  refuted: Set[Hypothesis],
+)
+
+fn list_hypotheses(numbering: Numbering, blocks: List[ssa.Block]) -> List[Hypothesis] {
+  var hypotheses: List[Hypothesis] = []
+  for index, block in blocks.enumerate() {
+    for parameter in block.parameters {
+      if index > 0 && numbering.type_of(parameter) is Some(Integer(_)) {
+        for selection in bound_selections {
+          mut hypotheses.push(Hypothesis(parameter, selection))
+        }
+      }
+    }
+  }
+  hypotheses
+}
+
+fn start_induction(hypotheses: List[Hypothesis]) -> Induction {
+  var candidates: Map[ssa.ValueId, List[rules.BoundSelection]] = [:]
+  for hypothesis in hypotheses.reversed() {
+    mut candidates.get_or_insert(hypothesis.parameter, default: []).push(hypothesis.selection)
+  }
+  Induction(initial: [:], own candidates, refuted: [])
+}
+
+fn list_passed_arguments(numbering: Numbering, blocks: List[ssa.Block], edge: ssa.Edge) -> List[PassedArgument] {
+  var passed: List[PassedArgument] = []
+  if blocks.get(edge.target.index) is Some(target) {
+    for position, value in edge.arguments.enumerate() {
+      if target.parameters.get(position) is Some(parameter) && numbering.type_of(parameter) is Some(Integer(width)) {
+        mut passed.push(PassedArgument(parameter, width, value))
+      }
+    }
+  }
+  passed
+}
+
+fn Induction.find_range(self, parameter: ssa.ValueId, width: scalar.Width) -> rules.Known {
+  match self.initial.get(parameter), self.candidates.get(parameter) {
+    Some(initial), Some(selections) => match selections.last() {
+      Some(selection) => rules.select_bounds(initial, width, selection)
+      None => rules.Known.Unknown
+    }
+    _, _ => rules.Known.Unknown
+  }
+}
+
+fn Induction.join_initial(mut self, argument: PassedArgument, known: rules.Known) {
+  let joined = match self.initial.get(argument.parameter) {
+    Some(before) => rules.join(before, known, argument.width)
+    None => known
+  }
+  mut self.initial.insert(argument.parameter, joined)
+}
+
+fn Induction.accept(mut self, argument: PassedArgument, known: rules.Known) -> Bool {
+  let parameter = argument.parameter
+  if rules.covers(outer: self.find_range(parameter, argument.width), inner: known, argument.width) {
+    return true
+  }
+  for _ in bound_selections {
+    let range = self.find_range(parameter, argument.width)
+    if !(range is Unknown) && rules.covers(outer: range, inner: known, argument.width) {
+      break
+    }
+    if mut self.candidates.get_or_insert(parameter, default: []).try_pop() is Some(selection) {
+      mut self.refuted.insert(Hypothesis(parameter, selection))
+    }
+  }
+  false
+}
+
+fn map_readers(numbering: Numbering, arguments: List[PassedArgument]) -> Map[ssa.ValueId, List[PassedArgument]] {
+  var readers: Map[ssa.ValueId, List[PassedArgument]] = [:]
+  for argument in arguments {
+    mut readers.get_or_insert(argument.value, default: []).push(argument)
+    if numbering.definition_of(argument.value) is Some(operation) {
+      for operand in operation.operands() {
+        mut readers.get_or_insert(operand.value, default: []).push(argument)
+      }
+    }
+  }
+  readers
+}
+
+fn Induction.check_iteration(
+  mut self,
+  numbering: Numbering,
+  assumptions: mut Assumptions,
+  arguments: List[PassedArgument],
+) {
+  var readers = map_readers(numbering, arguments)
+  var pending = copy arguments
+  while mut pending.try_pop() is Some(argument)
+    decreases readers.length(), pending.length()
+  {
+    let parameter = argument.parameter
+    let known = assumptions.evaluate(numbering, argument.value, evaluation_depth)
+    if mut self.accept(argument, known) {
+      continue
+    }
+    let assumed = (copy assumptions.parameters.get(parameter)).unwrap_or(rules.Known.Unknown)
+    mut assumptions.parameters.insert(parameter, rules.join(assumed, known, argument.width))
+    if mut readers.take(parameter) is Some(affected) {
+      mut pending.append_items(affected)
+    }
+  }
+}
+
+type Attempt(ranges: Map[ssa.ValueId, rules.Known], refuted: Set[Hypothesis])
+
+fn attempt_induction(
+  numbering: Numbering,
+  blocks: List[ssa.Block],
+  forward: Map[ssa.BlockId, List[Passage]],
+  visits: List[Visit],
+  hypotheses: List[Hypothesis],
+) -> Attempt {
+  var assumptions = Assumptions.empty()
+  var induction = start_induction(hypotheses)
+  for visit in visits {
+    let Enter(identifier) = visit else {
+      mut assumptions.close_scope()
+      continue
+    }
+    mut assumptions.open_scope()
+    let Some(block) = blocks.get(identifier.index) else {
+      continue
+    }
+    for parameter in block.parameters {
+      if numbering.type_of(parameter) is Some(Integer(width)) {
+        mut assumptions.parameters.insert(parameter, induction.find_range(parameter, width))
+      }
+    }
+    mut assumptions.accept_passage(numbering, forward, identifier)
+    mut assumptions.accept_claims(numbering, block.steps)
+    for edge in block.terminator.edges() {
+      let arguments = list_passed_arguments(numbering, blocks, edge)
+      if edge.target.index <= identifier.index {
+        mut induction.check_iteration(numbering, mut assumptions, arguments)
+        continue
+      }
+      for argument in arguments {
+        mut induction.join_initial(argument, assumptions.evaluate(numbering, argument.value, evaluation_depth))
+      }
+    }
+  }
+  Attempt(ranges: own assumptions.parameters, refuted: own induction.refuted)
+}
+
+fn infer_parameter_ranges(
+  numbering: Numbering,
+  blocks: List[ssa.Block],
+  visits: List[Visit],
+) -> Map[ssa.ValueId, rules.Known] {
+  let forward = map_forward_passages(blocks)
+  var hypotheses = list_hypotheses(numbering, blocks)
+  while !hypotheses.is_empty()
+    decreases hypotheses.length()
+  {
+    let attempt = attempt_induction(numbering, blocks, forward, visits, hypotheses)
+    let retained = hypotheses.filter(fn(hypothesis) { !attempt.refuted.contains(hypothesis) })
+    if retained.length() >= hypotheses.length() {
+      var ranges = copy attempt.ranges
+      mut ranges.retain(fn(_, known) { !(known is Unknown) })
+      return ranges
+    }
+    hypotheses = own retained
+  }
+  [:]
+}

@@ -1,0 +1,214 @@
+use backend.image
+use backend.linker
+use backend.object
+use backend.symbol
+use standard.environment
+use standard.files
+use standard.processes
+use standard.random
+
+let executable: String = "/build/program"
+
+let format: image.Format = image.Format.MachO
+
+let code_address: UInt64 = 0x1_0000_4000
+
+let region_length: UInt64 = 0x1_0000
+
+fn describe_regions(format: image.Format, appended: List[object.Section]) -> linker.RegionMap {
+  let page_count = region_length / image.describe_addresses(format).page
+  var sections = [object.Section.ReadOnlyData, object.Section.WritableData]
+  mut sections.append_items(appended)
+  linker.RegionMap(
+    entry_code_pages: page_count,
+    others: sections.map(fn(section) { linker.RegionExtent(section, page_count) }),
+  )
+}
+
+fn sample_contents() -> image.Contents {
+  image.Contents(regions: describe_regions(format, appended: []), update: patch_byte(offset: 0, 7))
+}
+
+fn patch_byte(offset: UInt64, value: UInt8) -> linker.Update
+  requires offset <= 0x1000
+{
+  linker.Update(
+    patches: [linker.Patch(address: code_address + offset, bytes: [value])],
+    imports: [],
+    pointers: [],
+    call_slots: [],
+  )
+}
+
+fn copy_file(from: files.Path, to: files.Path) -> Result[Unit, ImageFileError]
+  uses FileRead, FileWrite
+{
+  accept_access(FileWrite.write(to, accept_access(FileRead.read(from))?))
+}
+
+test "a staged image leaves the published one unchanged until it is published" uses Panic {
+  let path = files.Path.new(executable)
+  var memory = files.MemoryFiles.new().with_bytes(files.Path.new("/build/other"), contents: [])
+  provide FileRead, FileWrite, Handles from mut memory, Random from random.SeededRandom.new(11) {
+    let first = stage_image(path, format, sample_contents()).ok().expect("an image")
+    assert read_stamp(path) == Ok(None)
+    assert first.publish() is Ok(_)
+    assert read_stamp(path) == Ok(Some(first.stamp()))
+    let second = stage_patch(
+      path,
+      describe_regions(format, appended: []),
+      patch_byte(offset: 1, 9),
+      copy_file,
+    ).ok().expect("a patch")
+    assert second.stamp() != first.stamp()
+    assert read_stamp(path) == Ok(Some(first.stamp()))
+    assert second.publish() is Ok(_)
+    assert read_stamp(path) == Ok(Some(second.stamp()))
+    let published = FileRead.read(path).ok().expect("the executable")
+    assert published[0x4000..0x4002] == [7, 9]
+  }
+}
+
+test "a discarded image leaves no file" uses Panic {
+  let path = files.Path.new(executable)
+  var memory = files.MemoryFiles.new().with_bytes(files.Path.new("/build/other"), contents: [])
+  provide FileRead, FileWrite, Handles from mut memory, Random from random.SeededRandom.new(11) {
+    let staged = stage_image(path, format, sample_contents()).ok().expect("an image")
+    assert staged.discard() is Ok(_)
+    assert FileRead.list(files.Path.new("/build")).ok().expect("a directory").length() == 1
+  }
+}
+
+test "a change that has no effect keeps the stamp" uses Panic {
+  let path = files.Path.new(executable)
+  var memory = files.MemoryFiles.new().with_bytes(files.Path.new("/build/other"), contents: [])
+  provide FileRead, FileWrite, Handles from mut memory, Random from random.SeededRandom.new(11) {
+    let first = stage_image(path, format, sample_contents()).ok().expect("an image")
+    assert first.publish() is Ok(_)
+    let nothing = linker.Update(patches: [], imports: [], pointers: [], call_slots: [])
+    let second = stage_patch(path, describe_regions(format, appended: []), nothing, copy_file).ok().expect(
+      "an unchanged image",
+    )
+    assert second.stamp() == first.stamp()
+    assert second.publish() is Ok(_)
+    assert read_stamp(path) == Ok(Some(first.stamp()))
+  }
+}
+
+test "a file of another program is not patchable" uses Panic {
+  let path = files.Path.new(executable)
+  var memory = files.MemoryFiles.new().with_bytes(path, contents: [1, 2, 3])
+  provide FileRead, FileWrite, Handles from mut memory, Random from random.SeededRandom.new(11) {
+    assert read_stamp(path) == Ok(None)
+    assert stage_patch(
+      path,
+      describe_regions(format, appended: []),
+      patch_byte(offset: 1, 9),
+      copy_file,
+    ) is Err(NotPatchable)
+  }
+}
+
+test "a clone holds the bytes and the permissions of its original"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever
+{
+  let outcome = files.with_temporary_directory(work: fn(directory) {
+    let original = directory.join("original")
+    let clone = directory.join("clone")
+    write_image(original, [1, 2, 3]).ok().expect("a file")
+    clone_file(original, clone).ok().expect("a clone")
+    let permissions = FileRead.metadata(clone).ok().expect("the clone's metadata").permissions
+    (FileRead.read(clone), permissions.is_executable())
+  })
+  assert outcome == Ok((Ok([1, 2, 3]), true))
+}
+
+type HostProgram(format: image.Format, return_status: fn(UInt8) -> List[UInt8], jump: List[UInt8])
+
+let jump_on_arm64: List[UInt8] = [0x00, 0xC0, 0x00, 0x14]
+
+let jump_length: UInt64 = 0x3_0000
+
+fn describe_host() -> Option[HostProgram]
+  uses Environment
+{
+  let return_on_arm64 = fn(status: UInt8) {
+    let load = 0x5280_0000 | (UInt32.from_integer(status) << 5)
+    var bytes = load.to_little_endian_bytes().to_list()
+    mut bytes.append_items([0xC0, 0x03, 0x5F, 0xD6])
+    bytes
+  }
+  let platform = Environment.platform()
+  match platform.operating_system, platform.architecture {
+    MacOs, Arm64 =>
+      Some(HostProgram(format: image.Format.MachO, return_status: return_on_arm64, jump: copy jump_on_arm64))
+    Linux, Arm64 => Some(
+      HostProgram(
+        format: image.Format.Elf(image.ElfMachine.Arm64),
+        return_status: return_on_arm64,
+        jump: copy jump_on_arm64,
+      ),
+    )
+    Linux, X86With64Bits => Some(
+      HostProgram(
+        format: image.Format.Elf(image.ElfMachine.X8664),
+        return_status: fn(status) { [0xB8, status, 0, 0, 0, 0xC3] },
+        jump: [0xE9, 0xFB, 0xFF, 0x02, 0x00],
+      ),
+    )
+    _, _ => None
+  }
+}
+
+fn write_word(address: UInt64, import_address: UInt64, name: String, value: UInt64) -> linker.Update
+  requires !name.bytes().contains(0)
+{
+  linker.Update(
+    patches: [linker.Patch(address, bytes: value.to_little_endian_bytes().to_list())],
+    imports: [
+      linker.ImportSlot(
+        symbol: symbol.Import(library: None, name: symbol.LinkName(copy name), version: None),
+        address: import_address,
+      ),
+    ],
+    pointers: [address],
+    call_slots: [],
+  )
+}
+
+fn run_program(path: files.Path) -> processes.ExitStatus
+  uses Panic, Processes
+{
+  let command = processes.Command.new(copy path.text().expect("a path of text"))
+  Processes.run(command).ok().expect("the program starts").status
+}
+
+test "the host runs an image and its patched successor"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever
+{
+  let Some(host) = describe_host() else {
+    return
+  }
+  let entry = image.describe_addresses(host.format).origin
+  let data = entry + 2 * region_length
+  let statuses = files.with_temporary_directory(work: fn(directory) {
+    let path = directory.join("program")
+    var update = write_word(address: data, import_address: data + 8, "getpid", value: data)
+    mut update.patches.push(linker.Patch(address: entry, bytes: (host.return_status)(3)))
+    let first = stage_image(
+      path,
+      host.format,
+      image.Contents(regions: describe_regions(host.format, appended: []), own update),
+    ).ok().expect("an image")
+    first.publish().ok().expect("a published image")
+    let before = run_program(path)
+    var change = write_word(address: data + 0x4000, import_address: data + 0x4008, "getppid", value: data)
+    mut change.patches.push(linker.Patch(address: entry, bytes: copy host.jump))
+    mut change.patches.push(linker.Patch(address: entry + jump_length, bytes: (host.return_status)(5)))
+    let extended = describe_regions(host.format, appended: [object.Section.Code])
+    let second = stage_patch(path, extended, change, clone_file).ok().expect("a patch")
+    second.publish().ok().expect("a published patch")
+    (before, run_program(path))
+  })
+  assert statuses == Ok((processes.ExitStatus.Exited(3), processes.ExitStatus.Exited(5)))
+}

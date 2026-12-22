@@ -1,0 +1,251 @@
+use backend.build
+use backend.image
+use backend.image_file
+use backend.routines
+use backend.store
+use backend.stored_program
+use codegen.backend
+use database
+use native_compilation
+use packages.project
+use standard.files
+use standard.processes
+
+type RebuiltTests(
+  profile: build.Profile,
+  is_incremental: Bool,
+  names: List[String],
+  run: TestRun,
+  defects: List[build.Defect],
+)
+
+type TestEdit(source: String, evicts_artifacts: Bool)
+
+fn write_type_test(fields: String, arguments: String, total: String, expected: UInt64) -> String {
+  """
+    type Fields(${fields})
+
+    let scale: UInt64 = 3
+
+    fn add(fields: Fields) -> UInt64
+      uses Panic
+    {
+      ${total}
+    }
+
+    test "a product" {
+      assert 2 * 3 == 6
+    }
+
+    test "a sum of fields" uses Panic {
+      let written = [Fields(${arguments}), Fields(${arguments})]
+      assert add(written[1]) == ${expected} && written[0] == written[1]
+    }
+    """
+}
+
+fn list_type_edits() -> List[TestEdit] {
+  let pair = "first: UInt64, second: UInt64"
+  let triple = "first: UInt64, second: UInt64, third: UInt64"
+  [
+    TestEdit(
+      source: write_type_test(pair, arguments: "first: 1, second: 2", total: "fields.first + fields.second", expected: 3),
+      evicts_artifacts: false,
+    ),
+    TestEdit(
+      source: write_type_test(pair, arguments: "first: 1, second: 2", total: "fields.first + fields.second + scale", expected: 6),
+      evicts_artifacts: false,
+    ),
+    TestEdit(
+      source: write_type_test(triple, arguments: "first: 1, second: 2, third: 4", total: "fields.second + fields.third", expected: 6),
+      evicts_artifacts: false,
+    ),
+    TestEdit(
+      source: write_type_test(triple, arguments: "first: 1, second: 2, third: 4", total: "fields.third * scale", expected: 12),
+      evicts_artifacts: true,
+    ),
+  ]
+}
+
+let test_list_sources: List[String] = [
+  """
+    test "a sum" {
+      assert 2 + 2 == 4
+    }
+    """,
+  """
+    test "a sum" {
+      assert 2 + 2 == 4
+    }
+
+    test "a product" {
+      assert 2 * 3 == 6
+    }
+    """,
+  """
+    test "a product" {
+      assert 2 * 3 == 6
+    }
+    """,
+]
+
+fn list_test_edits() -> List[TestEdit] {
+  var edits = test_list_sources.map(fn(source) { TestEdit(source: copy source, evicts_artifacts: false) })
+  mut edits.append(list_type_edits())
+  edits
+}
+
+fn RebuiltTests.is_expected(self) -> Bool {
+  self.defects.is_empty()
+    && self.run.names == self.names
+    && self.run.status == processes.ExitStatus.Exited(0)
+    && self.run.records.all(fn(record) { record.outcome is Passed })
+}
+
+fn check_test_source(
+  store: mut database.Store,
+  standard: project.Package,
+  source: String,
+  target: Target,
+) -> Result[PreparedProgram, TrialError]
+  uses Panic, RunForever
+{
+  let trial = ProgramTrial(name: "edited_tests", source: copy source, expectation: ProgramExpectation.MatchesReference)
+  prepare_packages(
+    mut store,
+    trial.name,
+    [copy standard, trial.make_package()],
+    target.system(),
+    list_roots: fn(entries) { copy entries.tests },
+  )
+}
+
+fn compile_tests(
+  code_database: mut database.Store,
+  prepared: mut PreparedProgram,
+  roots: ProgramRoots,
+  target: Target,
+  profile: build.Profile,
+  artifacts: mut store.MemoryArtifacts,
+  state: mut build.ProgramState,
+  previous: Option[List[UInt8]],
+) -> Result[stored_program.Compilation, native_compilation.CompilationError]
+  uses Panic, RunForever, Tasks
+{
+  let (baseline, changes) = native_compilation.advance_baseline(
+    mut code_database,
+    prepared.session,
+    previous,
+  ).map_error(fn(error) { native_compilation.CompilationError.Unread(copy error) })?
+  let entries = roots.list(prepared.definitions)
+  let compiled = provide store.ArtifactStore from mut artifacts {
+    native_compilation.compile_program(
+      mut prepared.definitions,
+      mut prepared.type_facts,
+      mut code_database,
+      prepared.session,
+      entries,
+      changes,
+      mut state,
+      build.Configuration(
+        compiler: measured_compiler,
+        generator: target.generator(),
+        profile,
+        strategy: default_strategy(profile),
+        counts_blocks: true,
+      ),
+    )?
+  }
+  Ok(stored_program.Compilation(change: own compiled.change, defects: own compiled.defects, own baseline))
+}
+
+fn describe_compilation_failure(
+  error: own native_compilation.CompilationError,
+) -> stored_program.CompilationFailure[native_compilation.CompilationError] {
+  match error {
+    Unbuilt(DamagedProgram) => stored_program.CompilationFailure.DamagedProgram
+    _ => stored_program.CompilationFailure.Failed(own error)
+  }
+}
+
+fn rebuild_tests(
+  code_database: mut database.Store,
+  prepared: mut PreparedProgram,
+  target: Target,
+  profile: build.Profile,
+  artifacts: mut store.MemoryArtifacts,
+  executable: files.Path,
+) -> Result[RebuiltTests, TrialError]
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  let tests = copy prepared.entries.tests
+  let roots = ProgramRoots.RunsTests(copy tests)
+  let outcome = stored_program.publish_build(
+    executable,
+    target.format(),
+    image.describe_addresses(target.format()),
+    entry: routines.routine_symbol(roots.start_routine()),
+    measured_compiler,
+    compile: fn(state, previous) modifies code_database, prepared, artifacts {
+      let compiled: Result[stored_program.Compilation, native_compilation.CompilationError] = compile_tests(
+        mut code_database,
+        mut prepared,
+        roots,
+        target,
+        profile,
+        mut artifacts,
+        mut state,
+        previous,
+      )
+      (own compiled).map_error[stored_program.CompilationFailure[native_compilation.CompilationError]](
+        describe_compilation_failure,
+      )
+    },
+    clone: image_file.clone_file,
+  )
+  let (method, defects, ..) = match own outcome {
+    Ok(publication) => own publication
+    Err(Uncompiled(Unbuilt(error))) => return Err(TrialError.Unbuilt(own error))
+    Err(Uncompiled(Unread(error))) => return Err(describe_store_error(error))
+    Err(Unpublished(error)) => return Err(TrialError.Unpublished(own error))
+  }
+  Ok(
+    RebuiltTests(
+      profile,
+      is_incremental: method is Patched,
+      names: tests.map(fn(test_definition) { prepared.definitions.show(test_definition) }),
+      run: run_native_tests(executable)?,
+      own defects,
+    ),
+  )
+}
+
+fn run_edited_tests(
+  code_database: mut database.Store,
+  standard: project.Package,
+  target: Target,
+  profile: build.Profile,
+  executable: files.Path,
+) -> Result[List[RebuiltTests], TrialError]
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  var artifacts = store.MemoryArtifacts.empty()
+  var rebuilt: List[RebuiltTests] = []
+  for edit in list_test_edits() {
+    if edit.evicts_artifacts {
+      artifacts = store.MemoryArtifacts.empty()
+    }
+    var prepared = check_test_source(mut code_database, standard, edit.source, target)?
+    mut rebuilt.push(rebuild_tests(mut code_database, mut prepared, target, profile, mut artifacts, executable)?)
+  }
+  Ok(own rebuilt)
+}
+
+fn are_edits_expected(rebuilt: List[RebuiltTests]) -> Bool {
+  for index, tests in rebuilt.enumerate() {
+    if !tests.is_expected() || tests.is_incremental != (index > 0) {
+      return false
+    }
+  }
+  true
+}

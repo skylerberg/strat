@@ -1,0 +1,492 @@
+use backend.object
+use backend.rows
+use backend.symbol
+
+let code_start: UInt64 = 0x1020
+let data_start: UInt64 = 0x1_2110
+let writable_start: UInt64 = 0x2_3000
+
+fn item(number: UInt64) -> symbol.Symbol {
+  symbol.Symbol.Item(high: 0, low: number)
+}
+
+fn defined(number: UInt64) -> symbol.Referent {
+  symbol.Referent.Defined(item(number))
+}
+
+fn imported(name: String) -> symbol.Import
+  requires !name.bytes().contains(0)
+{
+  symbol.Import(library: None, name: symbol.LinkName(copy name), version: None)
+}
+
+fn space_of(machine: Machine) -> AddressSpace {
+  AddressSpace(machine, origin: 0x1000, page: 0x1000, limit: 0x7F00_0000)
+}
+
+fn fragment(
+  number: UInt64,
+  section: object.Section,
+  bytes: own List[UInt8],
+  references: own List[object.Reference],
+) -> object.Fragment
+  requires forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
+{
+  object.Fragment(symbol: item(number), name: "f", section, alignment: 8, own bytes, own references, lines: [])
+}
+
+fn leaf(number: UInt64, length: UInt64) -> object.Fragment
+  requires length <= 0x1000
+{
+  fragment(number, object.Section.Code, List.filled(0x90, count: length), references: [])
+}
+
+fn reference(field: object.Field, target: own symbol.Referent, addend: Int64) -> object.Reference
+  ensures result.offset == 0 && identical(result.field, field)
+{
+  object.Reference(offset: 0, field, own target, addend)
+}
+
+fn arm64_caller(number: UInt64, target: own symbol.Referent) -> object.Fragment {
+  fragment(
+    number,
+    object.Section.Code,
+    [0x00, 0x00, 0x00, 0x94],
+    references: [reference(object.Field.Arm64Branch26, own target, addend: 0)],
+  )
+}
+
+fn pointer(number: UInt64, target: own symbol.Referent) -> object.Fragment {
+  fragment(
+    number,
+    object.Section.ReadOnlyData,
+    List.filled(0, count: 8),
+    references: [reference(object.Field.Absolute64, own target, addend: 0)],
+  )
+}
+
+fn link_all(placements: mut Placements, placed: own List[object.Fragment]) -> Update
+  uses Panic
+{
+  expect_link(mut placements, Change(own placed, removed: []))
+}
+
+let entry: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 0)
+
+fn expect_arrangement(machine: Machine, fragments: own List[object.Fragment]) -> Arrangement
+  uses Panic
+{
+  var placed = [leaf(0, length: 16)]
+  mut placed.append(own fragments)
+  match arrange(space_of(machine), own placed, entry) {
+    Ok(arrangement) => copy arrangement
+    Err(_) => Panic.crash("the arrangement failed")
+  }
+}
+
+fn create_for(machine: Machine) -> Placements
+  uses Panic
+{
+  let arrangement = expect_arrangement(machine, [])
+  own arrangement.placements
+}
+
+fn create_placements() -> Placements
+  uses Panic
+{
+  create_for(Machine.Arm64)
+}
+
+fn expect_link(placements: mut Placements, change: own Change) -> Update
+  uses Panic
+{
+  let stored = store_placements(placements)
+  let from_rows = link_rows(stored, copy change)
+  match mut placements.link(own change, entry), own from_rows {
+    Ok(linked), Ok(from_stored) => {
+      if from_stored.linked != linked {
+        Panic.crash("the stored placements link differently")
+      }
+      copy linked.update
+    }
+    _, _ => Panic.crash("the link failed")
+  }
+}
+
+fn link_rows(stored: rows.MemoryRows, change: own Change) -> Result[StoredUpdate, LinkError] {
+  let start = StoredLink.start(own change, entry)
+  let named = start.list_named()
+  let displacing = (own start).include_named(
+    NamedRows(
+      layout: stored.list(layout_table),
+      fragments: stored.find(fragment_table, named),
+      function_rows: stored.find(function_row_table, named),
+    ),
+  )?
+  let displaced = displacing.list_displaced()
+  let direct = stored.list_edges(direct_referrers, displaced)
+  let through_slots = stored.list_edges(slot_referrers, displaced)
+  var referrers = direct.map(fn(edge) { copy edge.source })
+  mut referrers.append(through_slots.map(fn(edge) { copy edge.source }))
+  let function_rows = if displacing.moves_function_rows() { stored.list(function_row_table) } else { [] }
+  (own displacing).link(
+    ReferringRows(own direct, own through_slots, fragments: stored.find(fragment_table, referrers), own function_rows),
+  )
+}
+
+fn store_placements(placements: Placements) -> rows.MemoryRows
+  uses Panic
+{
+  let changes = placements.store()
+  var stored = rows.MemoryRows.empty()
+  mut stored.apply((own changes).ok().expect("the placements are stored"))
+  stored
+}
+
+fn expect_address(placements: Placements, number: UInt64) -> UInt64
+  uses Panic
+{
+  placements.address_of(item(number)).expect("a placed symbol")
+}
+
+fn patch_addresses(update: Update) -> List[UInt64] {
+  update.patches.map(fn(patch) { patch.address })
+}
+
+test "a new fragment is one patch of its bytes" uses Panic {
+  var placements = create_placements()
+  assert link_all(mut placements, [leaf(1, length: 3)])
+    == Update(
+      patches: [Patch(address: code_start, bytes: [0x90, 0x90, 0x90])],
+      imports: [],
+      pointers: [],
+      call_slots: [],
+    )
+}
+
+test "a changed fragment that fits its block keeps its address" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), leaf(2, length: 16)])
+  let address = expect_address(placements, 1)
+  let update = link_all(mut placements, [leaf(1, length: 17)])
+  assert patch_addresses(update) == [address] && expect_address(placements, 1) == address
+}
+
+test "code that outgrows its block moves" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), leaf(2, length: 16)])
+  let address = expect_address(placements, 1)
+  let _ = link_all(mut placements, [leaf(1, length: 256)])
+  assert expect_address(placements, 1) != address
+}
+
+test "an identical fragment needs no patch" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  assert link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+    == Update(patches: [], imports: [], pointers: [], call_slots: [])
+}
+
+test "a change of only a reference is a patch" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), leaf(2, length: 16), pointer(3, target: defined(1))])
+  assert link_all(mut placements, [pointer(3, target: defined(2))]).patches
+    == [Patch(address: data_start, bytes: word_bytes(expect_address(placements, 2), width: 8))]
+}
+
+test "an arm64 call branches to a slot that branches to the callee" uses Panic {
+  var placements = create_placements()
+  let update = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  assert update.patches
+    == [
+      Patch(address: 0x1050, bytes: [0xF4, 0xFF, 0xFF, 0x17]),
+      Patch(address: 0x1020, bytes: List.filled(0x90, count: 16)),
+      Patch(address: 0x1040, bytes: [0x04, 0x00, 0x00, 0x94]),
+    ]
+}
+
+test "an x86 call jumps through a slot" uses Panic {
+  var placements = create_for(Machine.X8664)
+  let caller = fragment(
+    2,
+    object.Section.Code,
+    [0xE8, 0, 0, 0, 0],
+    references: [object.Reference(offset: 1, field: object.Field.Relative32, target: defined(1), addend: -4)],
+  )
+  let update = link_all(mut placements, [leaf(1, length: 16), own caller])
+  assert update.patches
+    == [
+      Patch(address: 0x1050, bytes: [0xE9, 0xCB, 0xFF, 0xFF, 0xFF]),
+      Patch(address: 0x1020, bytes: List.filled(0x90, count: 16)),
+      Patch(address: 0x1040, bytes: [0xE8, 0x0B, 0x00, 0x00, 0x00]),
+    ]
+}
+
+test "a moved function updates its slot and none of its callers" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(
+    mut placements,
+    [leaf(1, length: 16), arm64_caller(2, target: defined(1)), arm64_caller(3, target: defined(1))],
+  )
+  let update = link_all(mut placements, [leaf(1, length: 256)])
+  assert patch_addresses(update) == [expect_address(placements, 1), 0x1050]
+}
+
+test "a moved symbol patches only the field of a direct referrer" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(
+    mut placements,
+    [leaf(1, length: 16), pointer(2, target: defined(1)), pointer(3, target: defined(2))],
+  )
+  let update = link_all(mut placements, [leaf(1, length: 256)])
+  let address = expect_address(placements, 1)
+  assert update.patches[1..] == [Patch(address: data_start, bytes: word_bytes(address, width: 8))]
+  assert update.pointers == [data_start]
+}
+
+test "a recursive call needs no slot" uses Panic {
+  var placements = create_placements()
+  assert link_all(mut placements, [arm64_caller(1, target: defined(1))]).patches
+    == [Patch(address: code_start, bytes: [0x00, 0x00, 0x00, 0x94])]
+}
+
+test "a data fragment can refer to its own bytes" uses Panic {
+  var placements = create_placements()
+  let table = fragment(
+    1,
+    object.Section.ReadOnlyData,
+    List.filled(0, count: 8),
+    references: [object.Reference(offset: 4, field: object.Field.Relative32, target: defined(1), addend: 8)],
+  )
+  assert link_all(mut placements, [own table]).patches == [Patch(address: data_start, bytes: [0, 0, 0, 0, 4, 0, 0, 0])]
+}
+
+test "a pointer lists the address of its field" uses Panic {
+  var placements = create_placements()
+  assert link_all(mut placements, [leaf(1, length: 16), pointer(2, target: defined(1))]).pointers == [data_start]
+}
+
+test "references to one import share an aligned slot in writable data" uses Panic {
+  var placements = create_placements()
+  let import = symbol.Referent.Imported(imported("malloc"))
+  let update = link_all(mut placements, [pointer(1, target: copy import), pointer(2, target: copy import)])
+  assert update.imports == [ImportSlot(symbol: imported("malloc"), address: writable_start)]
+}
+
+test "an import that has a slot is not listed again" uses Panic {
+  var placements = create_placements()
+  let import = symbol.Referent.Imported(imported("malloc"))
+  let _ = link_all(mut placements, [pointer(1, target: copy import)])
+  assert link_all(mut placements, [pointer(2, target: copy import)]).imports.is_empty()
+}
+
+test "an arm64 branch to an import goes through a stub that loads its slot" uses Panic {
+  var placements = create_placements()
+  let import = symbol.Referent.Imported(imported("malloc"))
+  let update = link_all(mut placements, [arm64_caller(1, target: own import)])
+  assert update.patches
+    == [
+      Patch(address: 0x1030, bytes: [0x10, 0x01, 0x00, 0xD0, 0x10, 0x02, 0x40, 0xF9, 0x00, 0x02, 0x1F, 0xD6]),
+      Patch(address: 0x1020, bytes: [0x04, 0x00, 0x00, 0x94]),
+    ]
+}
+
+test "a reference to a missing symbol names the symbol and its referrer" uses Panic {
+  var placements = create_placements()
+  assert mut placements.link(Change(placed: [arm64_caller(2, target: defined(1))], removed: []), entry)
+    == Err(LinkError.Undefined(symbol: item(1), referrer: item(2)))
+}
+
+test "a removed symbol with a remaining referrer is undefined" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  assert mut placements.link(Change(placed: [], removed: [item(1)]), entry)
+    == Err(LinkError.Undefined(symbol: item(1), referrer: item(2)))
+}
+
+test "a symbol and its referrer can be removed together" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  assert expect_link(mut placements, Change(placed: [], removed: [item(1), item(2)])).patches.is_empty()
+  assert placements.address_of(item(1)) == None && placements.address_of(item(2)) == None
+}
+
+test "a symbol that is both removed and placed stays" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  let _ = expect_link(mut placements, Change(placed: [leaf(1, length: 16)], removed: [item(1)]))
+  assert placements.address_of(item(1)) == Some(code_start)
+}
+
+test "a later link reuses the block of a removed symbol" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), leaf(2, length: 16)])
+  let _ = expect_link(mut placements, Change(placed: [], removed: [item(1)]))
+  let _ = link_all(mut placements, [leaf(3, length: 16), leaf(4, length: 16)])
+  assert expect_address(placements, 3) == code_start && expect_address(placements, 4) == 0x1060
+}
+
+test "an arrangement packs code and branches directly" uses Panic {
+  let fragments = [leaf(1, length: 8), arm64_caller(2, target: defined(1)), leaf(3, length: 8)]
+  let arrangement = expect_arrangement(Machine.Arm64, own fragments)
+  assert arrangement.linked.update.patches.contains(Patch(address: 0x1028, bytes: [0xFE, 0xFF, 0xFF, 0x97]))
+  assert expect_address(arrangement.placements, 3) == 0x1040
+}
+
+test "a link after an arrangement patches a direct caller of a moved function" uses Panic {
+  let arrangement = expect_arrangement(Machine.Arm64, [leaf(1, length: 8), arm64_caller(2, target: defined(1))])
+  var placements = own arrangement.placements
+  let update = link_all(mut placements, [leaf(1, length: 64)])
+  assert patch_addresses(update).contains(0x1028)
+  let _ = link_all(mut placements, [leaf(1, length: 512)])
+  assert placements.dependents.referrers.get(Dependence(target: item(1), route: Route.Direct)) == None
+}
+
+test "a release has one direct branch and no stub for a call" uses Panic {
+  let fragments = [leaf(0, length: 16), leaf(1, length: 8), arm64_caller(2, target: defined(1))]
+  match arrange_release(space_of(Machine.Arm64), own fragments, entry) {
+    Ok(linked) => {
+      assert linked.update.call_slots == [0x1000]
+      assert linked.regions
+        == RegionMap(entry_code_pages: 1, others: [RegionExtent(section: object.Section.ReadOnlyData, page_count: 1)])
+    }
+    Err(_) => Panic.crash("the arrangement failed")
+  }
+}
+
+test "the entry of an image is a stub that branches to the entry function" uses Panic {
+  let arrangement = expect_arrangement(Machine.Arm64, [])
+  assert arrangement.linked.update.patches.contains(Patch(address: 0x1000, bytes: [0x04, 0x00, 0x00, 0x14]))
+}
+
+test "an entry function that moves redirects the stub of the entry" uses Panic {
+  var placements = create_placements()
+  let update = link_all(mut placements, [leaf(0, length: 256)])
+  assert patch_addresses(update) == [expect_address(placements, 0), 0x1000]
+}
+
+test "an image without its entry function is undefined" {
+  assert arrange(space_of(Machine.Arm64), [], entry) == Err(LinkError.Undefined(symbol: entry, referrer: entry))
+}
+
+test "code that does not fit its region gets a region behind the last one" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  let regions = copy placements.free.regions
+  let last_start = regions.locate().expect("the starts").starts.last().expect("a region")
+  let last_length = regions.regions.last().expect("a region").length
+  let large = fragment(3, object.Section.Code, List.filled(0x90, count: 0x1_1000), references: [])
+  let _ = link_all(mut placements, [own large])
+  assert last_start.checked_add(last_length) == Some(expect_address(placements, 3))
+  assert expect_address(placements, 1) == code_start
+}
+
+fn fill_code_region(placements: mut Placements)
+  uses Panic
+{
+  let region = placements.free.regions.regions[0]
+  let block = BlockClass(section: object.Section.Code, capacity: region.length - region.used, alignment: 1)
+  let _ = mut placements.free.regions.reserve(block, stub_count: 0)
+}
+
+test "a call from another region follows its moved callee" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16)])
+  fill_code_region(mut placements)
+  let _ = link_all(mut placements, [arm64_caller(2, target: defined(1))])
+  let stubs = copy placements.stubs.list_calls(item(1))
+  assert stubs.map(fn(stub) { stub.region }) == [3]
+  let update = link_all(mut placements, [leaf(1, length: 256)])
+  assert patch_addresses(update) == [expect_address(placements, 1), stubs[0].block.address]
+}
+
+test "a changed caller moves when its region has no room for a stub" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), leaf(2, length: 16), pointer(4, target: defined(2))])
+  fill_code_region(mut placements)
+  let address = expect_address(placements, 2)
+  let update = link_all(mut placements, [arm64_caller(2, target: defined(1))])
+  assert expect_address(placements, 2) != address
+  assert update.pointers == [data_start]
+}
+
+test "the stub of a removed function is used again" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  let _ = expect_link(mut placements, Change(placed: [], removed: [item(1), item(2)]))
+  let update = link_all(mut placements, [leaf(3, length: 16), arm64_caller(4, target: defined(3))])
+  assert update.call_slots == [0x1050]
+}
+
+test "an arm64 stub that a branch does not leave computes the address of its callee" {
+  assert encode_call_stub(Machine.Arm64, address: 0x1000, destination: 0x800_1010)
+    == Some([0x10, 0x00, 0x04, 0x90, 0x10, 0x42, 0x00, 0x91, 0x00, 0x02, 0x1F, 0xD6])
+}
+
+test "an image beyond the limit of its address space is too large" {
+  let small = AddressSpace(machine: Machine.Arm64, origin: 0x1000, page: 0x1000, limit: 0x1000)
+  assert arrange(small, [leaf(0, length: 16)], entry) == Err(LinkError.TooLarge)
+}
+
+test "a pointer at an address that is not a multiple of eight is an error" uses Panic {
+  var placements = create_placements()
+  let packed = fragment(
+    2,
+    object.Section.ReadOnlyData,
+    List.filled(0, count: 12),
+    references: [object.Reference(offset: 4, field: object.Field.Absolute64, target: defined(1), addend: 0)],
+  )
+  assert mut placements.link(Change(placed: [leaf(1, length: 16), own packed], removed: []), entry)
+    == Err(LinkError.MisalignedPointer(symbol: item(2), offset: 4))
+}
+
+test "a symbol that leaves the code section loses its call slot" uses Panic {
+  var placements = create_for(Machine.X8664)
+  let near = fragment(
+    2,
+    object.Section.Code,
+    [0xE8, 0, 0, 0, 0],
+    references: [object.Reference(offset: 1, field: object.Field.Relative32, target: defined(1), addend: -4)],
+  )
+  let _ = link_all(mut placements, [leaf(1, length: 16), own near])
+  let data = fragment(1, object.Section.ReadOnlyData, [1, 2, 3, 4], references: [])
+  assert link_all(mut placements, [own data]).patches
+    == [Patch(address: data_start, bytes: [1, 2, 3, 4]), Patch(address: 0x1041, bytes: [0xCB, 0x10, 0x01, 0x00])]
+  assert placements.stubs.calls.is_empty()
+}
+
+test "a referrer of two moved symbols is patched once for each field" uses Panic {
+  var placements = create_placements()
+  let table = fragment(
+    3,
+    object.Section.ReadOnlyData,
+    List.filled(0, count: 16),
+    references: [
+      object.Reference(offset: 0, field: object.Field.Absolute64, target: defined(1), addend: 0),
+      object.Reference(offset: 8, field: object.Field.Absolute64, target: defined(2), addend: 0),
+    ],
+  )
+  let _ = link_all(mut placements, [leaf(1, length: 16), leaf(2, length: 16), own table])
+  let update = link_all(mut placements, [leaf(1, length: 256), leaf(2, length: 256)])
+  assert update.pointers == [data_start, data_start + 8]
+}
+
+test "an update lists each call slot that it creates" uses Panic {
+  var placements = create_placements()
+  let update = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  assert update.call_slots == [0x1050]
+}
+
+test "an update lists the call slot of a moved function and patches it last" uses Panic {
+  var placements = create_placements()
+  let _ = link_all(mut placements, [leaf(1, length: 16), arm64_caller(2, target: defined(1))])
+  let update = link_all(mut placements, [leaf(1, length: 256)])
+  assert update.call_slots == [0x1050]
+  assert patch_addresses(update) == [expect_address(placements, 1), 0x1050]
+}
+
+test "an import stub is not a call slot" uses Panic {
+  var placements = create_placements()
+  let import = symbol.Referent.Imported(imported("malloc"))
+  assert link_all(mut placements, [arm64_caller(1, target: own import)]).call_slots.is_empty()
+}

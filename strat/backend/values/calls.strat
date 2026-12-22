@@ -1,0 +1,183 @@
+use backend.convention
+use backend.emission
+use backend.layout
+use backend.scalar
+use backend.ssa
+
+fn start_each(places: List[ssa.Place]) -> List[ssa.Referent] {
+  places.map(fn(place) { ssa.Referent.Start(copy place) })
+}
+
+public fn pass_pointer(held: Held) -> emission.Argument {
+  match held.referent {
+    Some(referent) => emission.Argument.Pointing(value: held.value, referents: start_each([copy referent]))
+    None => emission.Argument.Plain(held.value)
+  }
+}
+
+public fn pass_address(
+  writer: mut emission.Writer,
+  location: Location,
+  value: layout.Layout,
+) -> Result[emission.Argument, ValueError] {
+  let memory = location.access(mut writer, value.size)?
+  Ok(emission.Argument.Pointing(value: memory.address, referents: start_each([copy memory.place])))
+}
+
+fn pass_parts(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: Value,
+  parts: List[layout.RegisterPart],
+) -> Result[List[emission.Argument], ValueError] {
+  let values = split_parts(mut writer, value, parts)?
+  var arguments: List[emission.Argument] = []
+  for index, part in parts.enumerate() {
+    let scalar = (copy values.get(index)).ok_or(ValueError.MismatchedValue)?
+    mut arguments.push(
+      if part.pointers.is_empty() {
+        emission.Argument.Plain(scalar)
+      } else {
+        emission.Argument.Pointing(value: scalar, referents: start_each(list_part_referents(layouts, value, part)?))
+      },
+    )
+  }
+  Ok(own arguments)
+}
+
+public fn pass_value(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: own Value,
+  parameter: convention.Parameter,
+  passing: convention.Passing,
+) -> Result[List[emission.Argument], ValueError] {
+  match passing {
+    Erased => Ok([])
+    InRegisters(parts) => pass_parts(layouts, mut writer, value, parts)
+    ByAddress => {
+      let passed = if parameter is Value(access: Consume, ..) {
+        copy_value(layouts, mut writer, own value)?
+      } else {
+        own value
+      }
+      let Stored(location, layout: contents) = passed else {
+        return Err(ValueError.MismatchedValue)
+      }
+      Ok([pass_address(mut writer, location, contents)?])
+    }
+  }
+}
+
+fn emit_call(
+  writer: mut emission.Writer,
+  callee: own emission.Callee,
+  arguments: own List[emission.Argument],
+  results: own List[List[ssa.Place]],
+  origin: Option[ssa.Origin],
+) -> Result[List[ssa.ValueId], ValueError] {
+  if !emission.accepts(callee, arguments, result_count: results.length()) {
+    return Err(ValueError.MismatchedValue)
+  }
+  Ok(mut writer.call(own callee, own arguments, own results, origin))
+}
+
+fn name_results(parts: List[layout.RegisterPart], target: Location) -> Result[List[List[ssa.Place]], ValueError] {
+  var named: List[List[ssa.Place]] = []
+  for part in parts {
+    var pointed: List[ssa.Place] = []
+    for held in part.pointers {
+      mut pointed.push(locate_pointee(held, target.position)?)
+    }
+    mut named.push(own pointed)
+  }
+  Ok(own named)
+}
+
+public fn call(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  callee: own emission.Callee,
+  arguments: own List[List[emission.Argument]],
+  produced: layout.Layout,
+  origin: Option[ssa.Origin],
+) -> Result[Value, ValueError] {
+  let no_address: Option[emission.Argument] = None
+  match pass_result(layouts, produced)? {
+    Erased => {
+      let _ = emit_call(mut writer, own callee, convention.order_arguments(no_address, arguments), [], origin)?
+      Ok(Value.Nothing)
+    }
+    ByAddress => {
+      let target = reserve_storage(mut writer, produced)
+      let address = pass_address(mut writer, target, produced)?
+      let ordered = convention.order_arguments(Some(own address), arguments)
+      let _ = emit_call(mut writer, own callee, own ordered, [], origin)?
+      Ok(Value.Stored(location: own target, layout: produced))
+    }
+    InRegisters(parts) => {
+      let target = reserve_storage(mut writer, produced)
+      let named = name_results(parts, target)?
+      let ordered = convention.order_arguments(no_address, arguments)
+      let results = emit_call(mut writer, own callee, own ordered, own named, origin)?
+      for index, part in parts.enumerate() {
+        let value = (copy results.get(index)).ok_or(ValueError.MismatchedValue)?
+        target.field(part.offset)?.store(mut writer, part.scalar, hold_number(value))?
+      }
+      load_value(layouts, mut writer, target, produced)
+    }
+  }
+}
+
+public fn call_without_return(
+  writer: mut emission.Writer,
+  callee: own emission.Callee,
+  arguments: own List[List[emission.Argument]],
+  origin: Option[ssa.Origin],
+) -> Result[Unit, ValueError] {
+  let no_address: Option[emission.Argument] = None
+  let _ = emit_call(mut writer, own callee, convention.order_arguments(no_address, arguments), [], origin)?
+  mut writer.end_unreachable()
+  Ok(Unit)
+}
+
+public fn receive_part(
+  writer: mut emission.Writer,
+  target: Location,
+  part: layout.RegisterPart,
+  value: ssa.ValueId,
+  memory: ssa.Place,
+) -> Result[Unit, ValueError] {
+  for held in part.pointers {
+    mut writer.relate(reachable_from(locate_pointee(held, target.position)?), reachable_from(memory))
+  }
+  target.field(part.offset)?.store(mut writer, part.scalar, hold_number(value))
+}
+
+public fn return_value(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  returned: layout.Layout,
+  result_address: Option[ssa.ValueId],
+  value: Value,
+) -> Result[Unit, ValueError] {
+  match pass_result(layouts, returned)? {
+    Erased => mut writer.return_values([])
+    ByAddress => {
+      let address = result_address.ok_or(ValueError.MismatchedValue)?
+      let target = locate_memory(emission.Memory(address, place: parameter_memory(0)))
+      write_value(layouts, mut writer, target, value, is_move: false)?
+      mut writer.return_values([])
+    }
+    InRegisters(parts) => {
+      for index, part in parts.enumerate() {
+        for referent in list_part_referents(layouts, value, part)? {
+          mut writer.relate(reachable_from(result_memory(index)), reachable_from(referent))
+        }
+      }
+      let values = split_parts(mut writer, value, parts)?
+      mut writer.return_values(values)
+    }
+  }
+  Ok(Unit)
+}

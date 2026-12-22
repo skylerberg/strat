@@ -1,0 +1,177 @@
+use backend.foreign
+use backend.layout
+use backend.meaning
+use backend.procedure
+use backend.scalar
+use standard_library.libc
+
+type WrittenWord(word: procedure.Place, target: procedure.Place)
+
+type WrittenSlot =
+  | Outputs(words: List[WrittenWord])
+  | Offset(word: procedure.Place, target: procedure.Place, buffer: procedure.Place)
+
+type Prepared(operand: procedure.Operand, written: Option[WrittenSlot])
+
+fn scalar_of(operand: procedure.Operand) -> Option[scalar.Scalar] {
+  match operand {
+    Empty => None
+    Constant(type, ..) => Some(type)
+    Value(value) | MovedValue(value) => value.layout().scalar()
+    Copy(place) | Move(place) => place.layout().scalar()
+  }
+}
+
+fn hold(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  operand: procedure.Operand,
+  type: scalar.Scalar.Integer | scalar.Scalar.Float32 | scalar.Scalar.Float64,
+) -> Result[procedure.Operand, ExpansionError] {
+  define(layouts, mut writer, procedure.Definition.Use(operand), layout.lay_out_scalar(type))
+}
+
+fn truncate_integer(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  operand: procedure.Operand,
+  source: scalar.Width,
+  target: scalar.Width,
+) -> Result[procedure.Operand, ExpansionError] {
+  if source.bytes() < target.bytes() {
+    return Err(ExpansionError.UnsupportedConversion)
+  }
+  let unsigned = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: source)
+  resize_integer(layouts, mut writer, operand, source: unsigned, target)
+}
+
+fn pass_scalar(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  parameter: foreign.Parameter,
+  operand: procedure.Operand,
+) -> Result[procedure.Operand, ExpansionError] {
+  let supplied = scalar_of(operand).ok_or(ExpansionError.MismatchedCall)?
+  match parameter.scalar, supplied {
+    Integer(target), Integer(source) => truncate_integer(layouts, mut writer, operand, source, target)
+    Pointer, Integer(Bits64) => to_pointer(layouts, mut writer, address: operand, raw_layout)
+    Float32, Float32 => hold(layouts, mut writer, operand, scalar.Scalar.Float32)
+    Float64, Float64 => hold(layouts, mut writer, operand, scalar.Scalar.Float64)
+    _, _ => Err(ExpansionError.MismatchedCall)
+  }
+}
+
+fn pass_constant(parameter: foreign.Parameter, value: Int64) -> procedure.Operand {
+  let bits = value.to_unsigned_bits()
+  constant(
+    parameter.scalar,
+    bits: if parameter.scalar is Integer(width) { meaning.truncate(width, bits) } else { bits },
+  )
+}
+
+fn as_word(type: scalar.Scalar) -> layout.Layout {
+  match type {
+    Pointer => word_layout
+    Integer(width) => layout.lay_out_scalar(scalar.Scalar.Integer(width))
+    Float32 => layout.lay_out_scalar(scalar.Scalar.Float32)
+    Float64 => layout.lay_out_scalar(scalar.Scalar.Float64)
+  }
+}
+
+fn measure_words(count: UInt64, word_size: UInt64) -> Result[UInt64, ExpansionError] {
+  count.checked_multiply(word_size).ok_or(ExpansionError.InvalidLayout(layout.LayoutError.TooLarge))
+}
+
+fn prepare_outputs(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  outputs: foreign.Argument.Outputs[procedure.Operand, procedure.Place],
+) -> Result[Prepared, ExpansionError] {
+  let contents = as_word(outputs.scalar)
+  let bytes = measure_words(outputs.targets.length(), contents.size)?
+  let slot = accept(mut writer.reserve_slot(layouts, bytes, changed_layout))?
+  var words: List[WrittenWord] = []
+  for index, target in outputs.targets.enumerate() {
+    let word = accept(mut writer.word(slot, offset: measure_words(index, contents.size)?, contents))?
+    let initial = match outputs.initial {
+      Zero => constant(outputs.scalar, bits: 0)
+      Current => copy_of(target)
+    }
+    store(layouts, mut writer, word, value: initial)?
+    mut words.push(WrittenWord(word, target))
+  }
+  Ok(Prepared(operand: slot.pointer().take(), written: Some(WrittenSlot.Outputs(own words))))
+}
+
+fn prepare_offset(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  offset: foreign.Argument.OffsetWithin[procedure.Operand, procedure.Place],
+) -> Result[Prepared, ExpansionError] {
+  let slot = accept(mut writer.reserve_slot(layouts, bytes: word_layout.size, changed_layout))?
+  let word = accept(mut writer.word(slot, offset: 0, word_layout))?
+  store(layouts, mut writer, word, value: word_constant(0))?
+  let written = WrittenSlot.Offset(word, target: offset.target, buffer: offset.buffer)
+  Ok(Prepared(operand: slot.pointer().take(), written: Some(own written)))
+}
+
+let terminator: String = "\0"
+
+fn view_text(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  text: String,
+) -> Result[procedure.Place, ExpansionError] {
+  let viewed = define_value(layouts, mut writer, procedure.Definition.Text("${text}${terminator}"), viewed_bytes)?
+  Ok(mut writer.value_place(viewed))
+}
+
+fn prepare_argument(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  passed: own foreign.PassedArgument[procedure.Operand, procedure.Place],
+  item_of_callback: fn(libc.NativeCallback) -> procedure.Item,
+  item_of_table: fn(libc.Binding) -> procedure.Item,
+) -> Result[Prepared, ExpansionError] {
+  let parameter = passed.parameter
+  let operand = match own passed.source {
+    Parameter(supplied) => pass_scalar(layouts, mut writer, parameter, supplied)?
+    BufferAddress(buffer, ..) => start_of(mut writer, buffer)?
+    BufferEnd(buffer, element) => {
+      let end = procedure.Definition.SpareAddress(buffer, element: as_word(element))
+      define(layouts, mut writer, own end, raw_layout)?
+    }
+    BufferLength(buffer) => pass_scalar(layouts, mut writer, parameter, length_of(mut writer, buffer)?)?
+    Outputs as outputs => return prepare_outputs(layouts, mut writer, outputs)
+    OffsetWithin as offset => return prepare_offset(layouts, mut writer, offset)
+    Constant(value) => pass_constant(parameter, value)
+    Text(text) => start_of(mut writer, view_text(layouts, mut writer, text)?)?
+    CallbackAddress(callback) =>
+      define(layouts, mut writer, procedure.Definition.CodeAddress(item_of_callback(callback)), code_layout)?
+    TableAddress(binding) => {
+      let table = accept(mut writer.constant_place(layouts, item_of_table(binding), byte_layout))?
+      address_of(layouts, mut writer, table, viewed_layout)?
+    }
+  }
+  Ok(Prepared(operand, written: None))
+}
+
+fn read_outputs(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  written: WrittenSlot,
+) -> Result[Unit, ExpansionError] {
+  match written {
+    Outputs(words) => for output in words {
+      store(layouts, mut writer, output.target, value: copy_of(output.word))?
+    }
+    Offset(word, target, buffer: text) => {
+      let is_unset = is_equal(layouts, mut writer, scalar.Width.Bits64, left: copy_of(word), right: word_constant(0))?
+      let start = to_word(layouts, mut writer, start_of(mut writer, text)?)?
+      let distance = subtract_words(layouts, mut writer, left: copy_of(word), right: start)?
+      let offset = select(layouts, mut writer, word_layout, is_unset, yes: length_of(mut writer, text)?, no: distance)?
+      store(layouts, mut writer, target, value: offset)?
+    }
+  }
+  Ok(Unit)
+}

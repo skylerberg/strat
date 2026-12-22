@@ -1,0 +1,208 @@
+use backend.optimization.addresses
+use backend.ssa
+
+type Placement(block: ssa.BlockId, contents: ssa.ValueId)
+
+type Overwrites(
+  sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]],
+  stored: Map[ssa.ValueId, addresses.Access],
+)
+
+fn find_overwrites(function: ssa.Function) -> Overwrites {
+  let draft = function.draft()
+  let refined = addresses.locate_refinements(draft)
+  var sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]] = [:]
+  var stored: Map[ssa.ValueId, addresses.Access] = [:]
+  for parameter, incoming in ssa.map_incoming_arguments(draft.blocks) {
+    if ssa.find_region(draft.values, parameter) is Some(region) {
+      mut sources.get_or_insert(region, default: [:]).insert(parameter, copy incoming)
+    }
+  }
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Store(address, value, contents)
+        && ssa.find_region(draft.values, contents.output) is Some(region)
+        && ssa.find_scalar_type(draft.values, value) is Some(type)
+      {
+        mut sources.get_or_insert(region, default: [:]).insert(contents.output, [contents.input])
+        mut stored.insert(
+          contents.output,
+          addresses.Access(address: addresses.locate(draft.values, refined, address), type),
+        )
+      }
+    }
+  }
+  Overwrites(own sources, own stored)
+}
+
+fn Overwrites.skip_stores(self, access: addresses.Access, contents: ssa.ValueId, region: ssa.RegionId) -> ssa.ValueId
+  decreases contents.index
+{
+  if self.stored.get(contents) is Some(stored)
+    && access.is_disjoint_from(stored)
+    && self.sources.get(region) is Some(sources)
+    && sources.get(contents) is Some(inputs)
+    && inputs.first() is Some(input)
+    && input.index < contents.index
+  {
+    return self.skip_stores(access, contents: input, region)
+  }
+  contents
+}
+
+type Entrance(block: ssa.BlockId, argument: ssa.ValueId)
+
+fn find_only_entrance(
+  function: ssa.Function,
+  nest: LoopNest,
+  header: ssa.BlockId,
+  position: UInt64,
+) -> Option[Entrance] {
+  let entrances = nest.predecessors.get(header.index)?.filter(fn(source) { source.index < header.index })
+  let block = entrances.first()?
+  if entrances.length() != 1 {
+    return None
+  }
+  let edges = function.draft().blocks.get(block.index)?.terminator.edges()
+  let edge = edges.find(fn(edge) { edge.target == header })?
+  Some(Entrance(block, argument: edge.arguments.get(position)?))
+}
+
+type RepeatedStores =
+  | Known(stored: List[addresses.Access])
+  | Unknown
+
+fn Overwrites.list_repeated_stores(
+  self,
+  region: ssa.RegionId,
+  parameter: ssa.ValueId,
+  entering: ssa.ValueId,
+) -> RepeatedStores {
+  let Some(sources) = self.sources.get(region) else {
+    return RepeatedStores.Unknown
+  }
+  let Some(incoming) = sources.get(parameter) else {
+    return RepeatedStores.Unknown
+  }
+  let repeated = incoming.filter(fn(source) { source != entering })
+  var stored: List[addresses.Access] = []
+  for contents in ssa.reach_beyond(repeated, sources, barrier: parameter) {
+    if contents == parameter {
+      continue
+    }
+    match self.stored.get(contents) {
+      Some(access) => mut stored.push(copy access)
+      None => if !sources.contains_key(contents) {
+        return RepeatedStores.Unknown
+      }
+    }
+  }
+  RepeatedStores.Known(own stored)
+}
+
+fn RepeatedStores.leave_unchanged(self, access: addresses.Access) -> Bool {
+  match self {
+    Known(stored) => stored.all(fn(overwritten) { access.is_disjoint_from(overwritten) })
+    Unknown => false
+  }
+}
+
+fn find_loop_entrance(
+  function: ssa.Function,
+  overwrites: Overwrites,
+  nest: LoopNest,
+  repeated: mut Map[ssa.ValueId, RepeatedStores],
+  access: addresses.Access,
+  parameter: ssa.ValueId,
+  region: ssa.RegionId,
+  user: ssa.BlockId,
+) -> Option[Entrance] {
+  let draft = function.draft()
+  let loop = nest.loops.find(fn(loop) {
+    loop.body.contains(user)
+      && draft.blocks.get(loop.header.index) is Some(block)
+      && block.parameters.contains(parameter)
+  })?
+  let position = draft.blocks.get(loop.header.index)?.parameters.index_of(parameter)?
+  let entrance = find_only_entrance(function, nest, loop.header, position)?
+  if !repeated.contains_key(parameter) {
+    mut repeated.insert(parameter, overwrites.list_repeated_stores(region, parameter, entering: entrance.argument))
+  }
+  if repeated.get(parameter)?.leave_unchanged(access) { Some(entrance) } else { None }
+}
+
+fn choose_shallowest_dominator(
+  dominators: ssa.Dominators,
+  depths: List[UInt64],
+  block: ssa.BlockId,
+  limit: ssa.BlockId,
+) -> ssa.BlockId
+  requires block.index < dominators.block_count()
+  requires depths.length() == dominators.block_count()
+  ensures result.index <= block.index
+{
+  var shallowest = block
+  var candidate = block
+  while candidate.index > limit.index
+    invariant candidate.index <= block.index && shallowest.index <= block.index
+    decreases candidate.index
+  {
+    candidate = dominators.immediate_dominator(candidate)
+    if depths[candidate.index] < depths[shallowest.index] {
+      shallowest = candidate
+    }
+  }
+  shallowest
+}
+
+fn place_load(
+  function: ssa.Function,
+  overwrites: Overwrites,
+  nest: LoopNest,
+  repeated: mut Map[ssa.ValueId, RepeatedStores],
+  homes: mut Homes,
+  access: addresses.Access,
+  address_home: ssa.BlockId,
+  region: ssa.RegionId,
+  current: Placement,
+) -> Placement
+  requires current.block.index < function.draft().blocks.length()
+  requires nest.depths.length() == function.draft().blocks.length()
+  ensures result.block.index <= current.block.index
+  decreases current.block.index
+{
+  let draft = function.draft()
+  let Some(contents_home) = mut homes.find(draft.values, current.contents) else {
+    return current
+  }
+  let limit = if contents_home.index > address_home.index { contents_home } else { address_home }
+  let moved = Placement(
+    block: choose_shallowest_dominator(function.dominators(), nest.depths, current.block, limit),
+    contents: current.contents,
+  )
+  let earlier = overwrites.skip_stores(access, contents: current.contents, region)
+  match find_loop_entrance(
+    function,
+    overwrites,
+    nest,
+    mut repeated,
+    access,
+    parameter: earlier,
+    region,
+    user: current.block,
+  ) {
+    Some(entrance) if address_home.index <= entrance.block.index && entrance.block.index < current.block.index =>
+      place_load(
+        function,
+        overwrites,
+        nest,
+        mut repeated,
+        mut homes,
+        access,
+        address_home,
+        region,
+        current: Placement(block: entrance.block, contents: entrance.argument),
+      )
+    _ => moved
+  }
+}

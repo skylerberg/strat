@@ -1,0 +1,148 @@
+use backend.build
+use backend.instances
+use backend.registers
+use backend.routines
+use backend.sites
+use backend.store
+use core.identity
+use core.program
+use native_compilation
+use pipeline
+
+type ProgramRoots =
+  | EntersMain(main: identity.DefinitionId)
+  | RunsTests(tests: List[identity.DefinitionId])
+
+type NativeBuild(bytes: List[UInt8], defects: List[build.Defect])
+
+let test_time_limit_ms: UInt32 = 10000
+
+let every_profile: List[build.Profile] = [build.Profile.Development, build.Profile.Release]
+
+fn default_strategy(profile: build.Profile) -> registers.Strategy {
+  match profile {
+    Development => registers.Strategy.Fast
+    Release => registers.Strategy.Thorough
+  }
+}
+
+fn find_roots(entries: pipeline.EntryPoints) -> Option[ProgramRoots] {
+  if !entries.tests.is_empty() {
+    Some(ProgramRoots.RunsTests(copy entries.tests))
+  } else {
+    match entries.mains.first() {
+      Some(main) => Some(ProgramRoots.EntersMain(main))
+      None => None
+    }
+  }
+}
+
+fn ProgramRoots.definitions(self) -> List[identity.DefinitionId] {
+  match self {
+    EntersMain(main) => [main]
+    RunsTests(tests) => copy tests
+  }
+}
+
+fn ProgramRoots.list(self, definitions: program.Program.Typed) -> List[build.Root] {
+  match self {
+    EntersMain(main) => [build.Root.Main(main)]
+    RunsTests(tests) => [build.Root.Tests(instances.plan_tests(definitions, tests, test_time_limit_ms))]
+  }
+}
+
+fn ProgramRoots.start_routine(self) -> routines.Routine {
+  if self is RunsTests(_) { routines.Routine.StartTestRunner } else { routines.Routine.StartProgram }
+}
+
+fn Target.generator(self) -> build.Generator {
+  match self {
+    Arm64(system) => build.Generator.Arm64(system, features: arm64_features)
+    X8664(system) => build.Generator.X8664(system, level: generated_level)
+  }
+}
+
+fn resolve_position(program: CheckedProgram, position: build.SourcePosition) -> sites.Position
+  uses Panic
+{
+  native_compilation.resolve_position(program.definitions, program.sources, position)
+}
+
+fn accept_build[Value: Storable](outcome: own Result[Value, build.BuildError]) -> Result[Value, TrialError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(TrialError.Unbuilt(own error))
+  }
+}
+
+fn compile_checked(
+  program: CheckedProgram,
+  roots: ProgramRoots,
+  changes: build.Changes,
+  state: mut build.ProgramState,
+  configuration: build.Configuration,
+) -> Result[build.Compiled, TrialError]
+  uses store.ArtifactStore, Panic, RunForever, Tasks
+{
+  let entered = roots.list(program.definitions)
+  let started = build.Discovery.start(
+    state,
+    entered,
+    changes,
+    program.definitions,
+    program.type_facts,
+    configuration,
+  )
+  var discovery = accept_build(own started)?
+  while accept_build(mut discovery.next_request(state))? is Some(_) {
+    accept_build(
+      mut discovery.lower(
+        state,
+        program.definitions,
+        program.type_facts,
+        program.mir_table,
+        program.constants,
+        resolve_position: fn(position) { resolve_position(program, position) },
+      ),
+    )?
+  }
+  accept_build(build.compile_change(own discovery, mut state))
+}
+
+fn compile_natively(
+  program: CheckedProgram,
+  roots: ProgramRoots,
+  target: Target,
+  profile: build.Profile,
+  strategy: registers.Strategy,
+) -> Result[build.Compiled, TrialError]
+  uses store.ArtifactStore, Panic, RunForever, Tasks
+{
+  var state = build.ProgramState.empty()
+  let configuration = build.Configuration(
+    compiler: store.Digest(high: 0, low: 0),
+    generator: target.generator(),
+    profile,
+    strategy,
+    counts_blocks: roots is RunsTests(_),
+  )
+  compile_checked(program, roots, build.Changes.Unknown, mut state, configuration)
+}
+
+fn build_natively(
+  program: CheckedProgram,
+  roots: ProgramRoots,
+  target: Target,
+  profile: build.Profile,
+  strategy: registers.Strategy,
+) -> Result[NativeBuild, TrialError]
+  uses Panic, RunForever, Tasks
+{
+  var artifacts = store.MemoryArtifacts.empty()
+  let outcome = provide store.ArtifactStore from mut artifacts {
+    compile_natively(program, roots, target, profile, strategy)
+  }
+  let compiled = (own outcome)?
+  let bytes = link_image(own compiled.change.placed, target, routines.routine_symbol(roots.start_routine()))?
+  Ok(NativeBuild(own bytes, defects: own compiled.defects))
+}

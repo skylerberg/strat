@@ -1,0 +1,260 @@
+use backend.foreign
+use backend.layout
+use backend.meaning
+use backend.procedure
+use backend.routines
+use backend.scalar
+use standard_library.libc
+
+public type RuntimeOperation =
+  | CallForeign(call: libc.ForeignCall[procedure.Operand, procedure.Place])
+  | EnvironmentEntry(index: procedure.Operand, is_present: procedure.Place)
+  | LibcNumber(number: libc.Number)
+  | LiveBlocks
+  | SeedPart(part: procedure.Operand)
+  | ReportTestsTo(descriptor: procedure.Operand)
+  | TestGroup(index: procedure.Operand)
+  | RunTest(index: procedure.Operand, evidence: procedure.Operand)
+  | CoroutineResume(coroutine: procedure.Operand)
+  | CoroutineSuspend
+
+let seed_part_count: UInt64 = 3
+let nanoseconds_per_second: UInt64 = 1_000_000_000
+
+fn decide(holds: Bool) -> procedure.Operand {
+  constant(meaning.truth, bits: if holds { 1 } else { 0 })
+}
+
+fn state_number(value: Int64, produced: layout.Layout) -> Result[procedure.Operand, ExpansionError] {
+  match produced.scalar() {
+    Some(Integer(width)) =>
+      Ok(constant(scalar.Scalar.Integer(width), bits: meaning.truncate(width, value.to_unsigned_bits())))
+    _ => Err(ExpansionError.MismatchedResult)
+  }
+}
+
+fn run_routine(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  routine: routines.Routine.ResumeCoroutine | routines.Routine.SuspendCoroutine | routines.Routine.ResumeTask | routines.Routine.SwitchTask,
+  operands: List[procedure.Operand],
+  produced: layout.Layout,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError] {
+  let returned = call_routine(layouts, mut writer, routine, operands, site)?
+  if returned is Empty { Ok(returned) } else { fit_scalar(layouts, mut writer, value: returned, produced) }
+}
+
+fn find_environment_entry(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  requested: procedure.Operand,
+  presence: procedure.Place,
+  produced: layout.Layout,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError] {
+  let variable = mut writer.imported_place(foreign.environment_variable(), word_layout)
+  let entries = define(layouts, mut writer, procedure.Definition.Use(copy_of(variable)), word_layout)?
+  let position = add_local(mut writer, procedure.Home.Register, word_layout)
+  store(layouts, mut writer, position, value: word_constant(0))?
+  let enclosing = writer.innermost()
+  let opened = mut writer.open_loop(parent: enclosing)
+  let skip = mut writer.reserve(Some(opened.loop))
+  let after = mut writer.reserve(enclosing)
+  let head = opened.head.id()
+  accept(mut writer.continue_at(layouts, procedure.Terminator.Jump(head), own opened.head))?
+  let index = copy_of(position)
+  let distance = compute(layouts, mut writer, meaning.IntegerBinary.Multiply, left: index, right: word_constant(8))?
+  let start = add_words(layouts, mut writer, left: entries, right: distance)?
+  let held = at_address(layouts, mut writer, address: start, offset: 0, raw_layout)?
+  let entry = define(layouts, mut writer, procedure.Definition.Use(copy_of(held)), raw_layout)?
+  let has_entry = is_present(layouts, mut writer, entry)?
+  let is_before = is_less(layouts, mut writer, unsigned_word, left: index, right: requested)?
+  let is_skipped = select(layouts, mut writer, byte_layout, has_entry, yes: is_before, no: decide(false))?
+  let choice = procedure.Terminator.Branch(condition: is_skipped, yes: skip.id(), no: after.id())
+  accept(mut writer.continue_at(layouts, own choice, own skip))?
+  let next = add_words(layouts, mut writer, left: index, right: word_constant(1))?
+  store(layouts, mut writer, position, value: next)?
+  accept(mut writer.continue_at(layouts, procedure.Terminator.Jump(head), own after))?
+  let measured = measure_text(layouts, mut writer, entry, site)?
+  store(layouts, mut writer, presence, value: measured.is_present)?
+  Ok(view_measured(layouts, mut writer, measured, produced)?.take())
+}
+
+fn read_seed_part(
+  layouts: mut layout.Layouts,
+  writer: mut procedure.Writer,
+  part: procedure.Operand,
+) -> Result[procedure.Operand, ExpansionError]
+  ensures layouts.extends(old(layouts))
+{
+  let parts = mut layouts.lay_out_array(word_layout, count: seed_part_count).map_error(ExpansionError.InvalidLayout)?
+  let seed = mut writer.global_place(procedure.Item.StaticObject(routines.StaticObject.SeedParts), parts)
+  let remainder = procedure.Checked.Divide(
+    operator: procedure.DivisionOperator.Remainder,
+    width: scalar.Width.Bits64,
+    dividend: part,
+    divisor: word_constant(seed_part_count),
+    zero: procedure.Guard.Proven,
+    division: procedure.Division.Unsigned,
+  )
+  let index = define(layouts, mut writer, procedure.Definition.Checked(own remainder), word_layout)?
+  Ok(copy_of(accept(mut writer.element(layouts, seed, index, word_layout, procedure.Guard.Proven))?))
+}
+
+fn panic_for_missing_function(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  function: libc.ForeignFunction,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError] {
+  let name = match function {
+    Libc(called) => libc.show_function(called)
+    Native(binding) => copy libc.describe_binding(binding).name
+  }
+  let message = "this system's C library has no ${name}"
+  let value = define_value(layouts, mut writer, procedure.Definition.Text(own message), viewed_bytes)?
+  let text = mut writer.value_place(value)
+  fail(layouts, mut writer, routines.Routine.Panic, text, site)?
+  Ok(procedure.Operand.Empty)
+}
+
+fn expand_foreign(
+  layouts: mut layout.Layouts,
+  writer: mut procedure.Writer,
+  call: libc.ForeignCall[procedure.Operand, procedure.Place],
+  system: libc.System,
+  item_of_callback: fn(libc.NativeCallback) -> procedure.Item,
+  item_of_table: fn(libc.Binding) -> procedure.Item,
+  produced: layout.Layout,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError]
+  ensures layouts.extends(old(layouts))
+{
+  let described = foreign.describe_foreign_call(call, system).ok_or(ExpansionError.MismatchedCall)?
+  match own described {
+    Operation(operation) => if operation is Call(..) {
+      expand_call(layouts, mut writer, own operation, item_of_callback, item_of_table, produced, site)
+    } else {
+      expand_access(layouts, mut writer, own operation, item_of_callback, produced, site)
+    }
+    RuntimeRoutine(routine, operands) => run_routine(layouts, mut writer, routine, operands, produced, site)
+    RoutineAddress(routine) => take_code_address(layouts, mut writer, procedure.Item.Routine(routine), produced)
+    RuntimeVariable(object) => {
+      let variable = mut writer.global_place(procedure.Item.StaticObject(object), word_layout)
+      let address = address_of(layouts, mut writer, variable, changed_layout)?
+      fit_scalar(layouts, mut writer, value: address, produced)
+    }
+    MonotonicTime(target) =>
+      read_monotonic_time(layouts, mut writer, target, system, item_of_callback, item_of_table, produced, site)
+    WholeWrite(descriptor, buffer) => write_buffer(layouts, mut writer, descriptor, buffer, produced, site)
+    TestCount => read_test_count(mut layouts, mut writer, produced)
+    TestTimeLimit => read_time_limit(mut layouts, mut writer, produced)
+    TestName(index, is_present) => read_test_name(mut layouts, mut writer, index, presence: is_present, produced)
+    Undescribed => Err(ExpansionError.MismatchedCall)
+    Unavailable => panic_for_missing_function(layouts, mut writer, call.function, site)
+  }
+}
+
+fn read_monotonic_time(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  target: procedure.Place,
+  system: libc.System,
+  item_of_callback: fn(libc.NativeCallback) -> procedure.Item,
+  item_of_table: fn(libc.Binding) -> procedure.Item,
+  produced: layout.Layout,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError] {
+  let seconds = add_local(mut writer, procedure.Home.Memory, word_layout)
+  let nanoseconds = add_local(mut writer, procedure.Home.Memory, word_layout)
+  store(layouts, mut writer, seconds, value: word_constant(0))?
+  store(layouts, mut writer, nanoseconds, value: word_constant(0))?
+  let clock = state_number(libc.evaluate_number(system, libc.Number.ClockMonotonic), int_layout)?
+  let supplied: List[libc.Supplied[procedure.Operand, procedure.Place]] = [
+    libc.Supplied.Value(operand: clock, scalar: libc.Scalar.Int32),
+    libc.Supplied.Output(place: seconds, scalar: libc.Scalar.Int64),
+    libc.Supplied.Output(place: nanoseconds, scalar: libc.Scalar.Int64),
+  ]
+  let function = libc.ForeignFunction.Libc(libc.Function.ClockGettime)
+  let call = libc.ForeignCall.create(function, own supplied).ok_or(ExpansionError.MismatchedCall)?
+  let described = foreign.describe_foreign_call(call, system).ok_or(ExpansionError.MismatchedCall)?
+  let Operation(operation) = own described else {
+    return Err(ExpansionError.MismatchedCall)
+  }
+  if !(operation is Call(..)) {
+    return Err(ExpansionError.MismatchedCall)
+  }
+  let status = expand_call(layouts, mut writer, own operation, item_of_callback, item_of_table, int_layout, site)?
+  let is_read = is_equal(layouts, mut writer, scalar.Width.Bits32, left: status, right: constant(int, bits: 0))?
+  let whole_seconds = compute(
+    layouts,
+    mut writer,
+    meaning.IntegerBinary.Multiply,
+    left: copy_of(seconds),
+    right: word_constant(nanoseconds_per_second),
+  )?
+  let time = add_words(layouts, mut writer, left: whole_seconds, right: copy_of(nanoseconds))?
+  let current = select(layouts, mut writer, word_layout, is_read, yes: time, no: copy_of(target))?
+  store(layouts, mut writer, target, value: current)?
+  select(layouts, mut writer, produced, is_read, yes: state_number(1, produced)?, no: state_number(0, produced)?)
+}
+
+fn write_buffer(
+  layouts: layout.Layouts,
+  writer: mut procedure.Writer,
+  descriptor: procedure.Operand,
+  buffer: procedure.Place,
+  produced: layout.Layout,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError] {
+  notify_scheduler(layouts, mut writer, routines.ProgramFunction.BeginBlocking, site)?
+  let operands = [descriptor, start_of(mut writer, buffer)?, length_of(mut writer, buffer)?]
+  let is_complete = call_routine(layouts, mut writer, routines.Routine.WriteText, operands, site)?
+  notify_scheduler(layouts, mut writer, routines.ProgramFunction.EndBlocking, site)?
+  let unsigned_byte = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits8)
+  let extended = resize_integer(layouts, mut writer, is_complete, source: unsigned_byte, target: scalar.Width.Bits32)?
+  fit_scalar(layouts, mut writer, value: extended, produced)
+}
+
+public fn expand_runtime(
+  layouts: mut layout.Layouts,
+  writer: mut procedure.Writer,
+  operation: own RuntimeOperation,
+  system: libc.System,
+  item_of_callback: fn(libc.NativeCallback) -> procedure.Item,
+  item_of_table: fn(libc.Binding) -> procedure.Item,
+  produced: layout.Layout,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError]
+  ensures layouts.extends(old(layouts))
+{
+  match own operation {
+    CallForeign(call) =>
+      expand_foreign(mut layouts, mut writer, call, system, item_of_callback, item_of_table, produced, site)
+    EnvironmentEntry(index, is_present) =>
+      find_environment_entry(layouts, mut writer, requested: index, presence: is_present, produced, site)
+    LibcNumber(number) => state_number(libc.evaluate_number(system, number), produced)
+    LiveBlocks => {
+      let counter = mut writer.global_place(procedure.Item.StaticObject(routines.StaticObject.LiveBlocks), word_layout)
+      fit_scalar(layouts, mut writer, value: copy_of(counter), produced)
+    }
+    SeedPart(part) => {
+      let read = read_seed_part(mut layouts, mut writer, part)?
+      fit_scalar(layouts, mut writer, value: read, produced)
+    }
+    ReportTestsTo(descriptor) => {
+      let item = procedure.Item.StaticObject(routines.StaticObject.ReportDescriptor)
+      store(layouts, mut writer, mut writer.global_place(own item, int_layout), value: descriptor)?
+      Ok(procedure.Operand.Empty)
+    }
+    TestGroup(index) => find_test_group(mut layouts, mut writer, index, produced)
+    RunTest(index, evidence) => {
+      run_test(mut layouts, mut writer, test: index, evidence, site)?
+      Ok(procedure.Operand.Empty)
+    }
+    CoroutineResume(coroutine) =>
+      run_routine(layouts, mut writer, routines.Routine.ResumeCoroutine, [coroutine], produced, site)
+    CoroutineSuspend => run_routine(layouts, mut writer, routines.Routine.SuspendCoroutine, [], produced, site)
+  }
+}

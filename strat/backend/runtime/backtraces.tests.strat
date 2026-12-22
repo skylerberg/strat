@@ -1,0 +1,240 @@
+use backend.interpreter
+use backend.linker
+use backend.object
+use backend.routines
+use backend.sites
+use backend.ssa
+use backend.symbol
+
+let failing_function: symbol.Symbol = symbol.Symbol.Item(high: 1, low: 1)
+let calling_function: symbol.Symbol = symbol.Symbol.Item(high: 1, low: 2)
+let removed_function: symbol.Symbol = symbol.Symbol.Item(high: 1, low: 3)
+let function_length: UInt64 = 0x100
+let space_length: UInt64 = 0x10_0000
+let space_page: UInt64 = 0x1000
+let foreign_address: UInt64 = 0x900000
+
+type TracedProgram(simulation: Simulation, failing: UInt64, calling: UInt64, site: UInt64)
+
+fn code_fragment(function: symbol.Symbol, return_offsets: List[UInt64]) -> object.Fragment {
+  var lines: List[object.LineEntry] = []
+  for site_index, offset in return_offsets.enumerate() {
+    mut lines.push(object.LineEntry(offset, sites: sites.sites_symbol(function), site_index))
+  }
+  object.Fragment(
+    symbol: function,
+    name: "function",
+    section: object.Section.Code,
+    alignment: 16,
+    bytes: List.filled(0, count: function_length),
+    references: [],
+    own lines,
+  )
+}
+
+fn site_fragments(function: symbol.Symbol, first_line: UInt64, count: UInt64) -> List[object.Fragment]
+  uses Panic
+{
+  var positions: List[sites.Position] = []
+  for index in 0..count {
+    mut positions.push(sites.Position(file: "main.strat", line: first_line + index, column: 1))
+  }
+  sites.render_sites(function, positions)
+}
+
+fn write_update(memory: mut interpreter.Memory, linked: linker.Linked)
+  uses Panic
+{
+  for patch in linked.update.patches {
+    mut memory.write_bytes(patch.address, patch.bytes)
+  }
+}
+
+fn link_into(memory: mut interpreter.Memory, placements: mut linker.Placements, change: own linker.Change)
+  uses Panic
+{
+  match mut placements.link(own change, failing_function) {
+    Ok(linked) => write_update(mut memory, linked)
+    Err(_) => Panic.crash("the program does not link")
+  }
+}
+
+fn arrange_program(memory: mut interpreter.Memory, fragments: own List[object.Fragment]) -> linker.Placements
+  uses Panic
+{
+  let origin = mut memory.allocate_aligned(space_length, alignment: space_page)
+  if origin % space_page != 0 || origin > 0x1000_0000_0000 {
+    Panic.crash("the memory has no room for the program")
+  }
+  let space = linker.AddressSpace(machine: linker.Machine.Arm64, origin, page: space_page, limit: space_length)
+  match linker.arrange(space, own fragments, failing_function) {
+    Ok(arrangement) => {
+      write_update(mut memory, arrangement.linked)
+      copy arrangement.placements
+    }
+    Err(_) => Panic.crash("the program does not link")
+  }
+}
+
+fn link_program(memory: mut interpreter.Memory) -> linker.Placements
+  uses Panic
+{
+  var placed = site_fragments(removed_function, first_line: 9, count: 1)
+  mut placed.append(site_fragments(failing_function, first_line: 1, count: 1))
+  mut placed.push(code_fragment(removed_function, [0x10]))
+  mut placed.push(code_fragment(failing_function, [function_length]))
+  var placements = arrange_program(mut memory, own placed)
+  var fragments = site_fragments(calling_function, first_line: 2, count: 3)
+  mut fragments.push(code_fragment(calling_function, [0x20, 0x40, 0x40]))
+  link_into(mut memory, mut placements, linker.Change(placed: own fragments, removed: []))
+  link_into(mut memory, mut placements, linker.Change(placed: [], removed: [removed_function]))
+  own placements
+}
+
+fn bind_function_table(draft: ssa.Draft, table: UInt64) -> ssa.Draft {
+  let table_symbol = symbol.Referent.Defined(linker.function_table_symbol())
+  let named = draft.header.referents.index_of(table_symbol)
+  var bound = copy draft
+  bound.values = draft.values.map(fn(value) {
+    if value is Computed(SymbolAddress(referent, ..)) && Some(referent.index) == named {
+      ssa.Value.Computed(ssa.Operation.Constant(type: pointer, bits: table))
+    } else {
+      copy value
+    }
+  })
+  own bound
+}
+
+fn traced_program() -> TracedProgram
+  uses Panic
+{
+  var simulation = Simulation.create()
+  let placements = link_program(mut simulation.memory)
+  let table = placements.address_of(linker.function_table_symbol()).expect("the table is placed")
+  let walk = routines.routine_symbol(routines.Routine.AppendCallers)
+  let bound = bind_function_table(simulation.functions[walk], table)
+  mut simulation.functions.insert(walk, copy bound)
+  TracedProgram(
+    own simulation,
+    failing: placements.address_of(failing_function).expect("the function is placed"),
+    calling: placements.address_of(calling_function).expect("the function is placed"),
+    site: placements.address_of(sites.sites_symbol(failing_function)).expect("the sites are placed"),
+  )
+}
+
+fn build_frames(simulation: mut Simulation, return_addresses: List[UInt64]) -> UInt64
+  uses Panic
+{
+  let stack = mut simulation.memory.allocate(16 * return_addresses.length())
+  for index, return_address in return_addresses.enumerate() {
+    let frame = stack + 16 * index
+    let next_frame = if index + 1 < return_addresses.length() { frame + 16 } else { 0 }
+    mut simulation.memory.write(frame + caller_frame_offset, word: next_frame)
+    mut simulation.memory.write(frame + return_address_offset, word: return_address)
+  }
+  stack
+}
+
+fn TracedProgram.panic_at(mut self, frame: UInt64)
+  uses Panic, RunForever
+{
+  mut self.simulation.set_frame(frame)
+  let message = mut self.simulation.text("boom")
+  expect_unreachable(mut self.simulation.run(routines.Routine.Panic, [message, 4, self.site]))
+}
+
+fn TracedProgram.panic_in(mut self, return_addresses: List[UInt64])
+  uses Panic, RunForever
+{
+  let frame = build_frames(mut self.simulation, return_addresses)
+  mut self.panic_at(frame)
+}
+
+test "a trace prints the site of the panic once and then the sites of its callers" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.panic_in([program.failing + 0x100, program.calling + 0x20])
+  expect_failure(program.simulation, "panic: boom\n  at main.strat:1:1\n  called at main.strat:2:1\n", status: 101)
+}
+
+test "a call with inlined callers prints their sites innermost first" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.panic_in([program.failing + 0x100, program.calling + 0x40])
+  expect_failure(
+    program.simulation,
+    "panic: boom\n  at main.strat:1:1\n  called at main.strat:3:1\n  called at main.strat:4:1\n",
+    status: 101,
+  )
+}
+
+test "a panic inlined into its caller prints the caller" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.panic_in([program.calling + 0x40])
+  expect_failure(program.simulation, "panic: boom\n  at main.strat:1:1\n  called at main.strat:4:1\n", status: 101)
+}
+
+test "a call without a site is absent from the trace" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.panic_in([program.failing + 0x100, program.calling + 0x30, program.calling + 0x20])
+  expect_failure(program.simulation, "panic: boom\n  at main.strat:1:1\n  called at main.strat:2:1\n", status: 101)
+}
+
+test "a return address without a row ends the trace" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.panic_in([program.failing + 0x100, foreign_address, program.calling + 0x20])
+  expect_failure(program.simulation, "panic: boom\n  at main.strat:1:1\n", status: 101)
+}
+
+test "a frame of a foreign caller is never read" uses Panic, RunForever {
+  var program = traced_program()
+  let frame = build_frames(mut program.simulation, [program.failing + 0x100, foreign_address])
+  mut program.simulation.memory.write(frame + 16 + caller_frame_offset, word: 0x6666666666666666)
+  mut program.panic_at(frame)
+  expect_failure(program.simulation, "panic: boom\n  at main.strat:1:1\n", status: 101)
+}
+
+test "a panic called by a routine prints the callers of the routine" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.panic_in([foreign_address, program.failing + 0x100, program.calling + 0x20])
+  expect_failure(program.simulation, "panic: boom\n  at main.strat:1:1\n  called at main.strat:2:1\n", status: 101)
+}
+
+test "a frame pointer that does not increase ends the trace" uses Panic, RunForever {
+  var program = traced_program()
+  let frame = build_frames(mut program.simulation, [program.failing + 0x100, program.calling + 0x20])
+  mut program.simulation.memory.write(frame + 16 + caller_frame_offset, word: frame)
+  mut program.panic_at(frame)
+  expect_failure(program.simulation, "panic: boom\n  at main.strat:1:1\n  called at main.strat:2:1\n", status: 101)
+}
+
+test "a trace stops when the failure text is full" uses Panic, RunForever {
+  var program = traced_program()
+  let frame = build_frames(mut program.simulation, [program.failing + 0x100, program.calling + 0x20])
+  mut program.simulation.memory.write(frame + caller_frame_offset, word: 0x6666666666666666)
+  assert mut program.simulation.run(routines.Routine.AppendCallers, [failure_text_capacity, frame])
+    == Ok([failure_text_capacity])
+}
+
+test "a size overflow while resizing a buffer prints the callers of the resize" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.simulation.set_frame(
+    build_frames(mut program.simulation, [foreign_address, program.failing + 0x100, program.calling + 0x20]),
+  )
+  expect_unreachable(
+    mut program.simulation.run(routines.Routine.ResizeBuffer, [8, 0, UInt64.maximum, 8, 8, program.site]),
+  )
+  expect_failure(
+    program.simulation,
+    "panic: out of memory\n  at main.strat:1:1\n  called at main.strat:2:1\n",
+    status: 101,
+  )
+}
+
+test "a failed assertion prints no callers" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.simulation.set_frame(
+    build_frames(mut program.simulation, [program.failing + 0x100, program.calling + 0x20]),
+  )
+  let message = mut program.simulation.text("boom")
+  expect_unreachable(mut program.simulation.run(routines.Routine.FailAssertion, [message, 4, program.site]))
+  expect_failure(program.simulation, "assertion failed: boom\n  at main.strat:1:1\n", status: 1)
+}

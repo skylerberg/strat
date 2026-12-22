@@ -1,0 +1,219 @@
+use backend.data
+use backend.elaboration
+use backend.emission
+use backend.executable
+use backend.instances
+use backend.layout
+use backend.object
+use backend.procedure
+use backend.representation
+use backend.resolution
+use backend.scalar
+use backend.sites
+use backend.ssa
+use backend.symbol
+use specialization
+use standard_library.libc
+
+type LoweredProgram(
+  bodies: Map[symbol.Symbol, emission.Body],
+  functions: Map[symbol.Symbol, ssa.Function],
+  names: Map[symbol.Symbol, String],
+  fragments: Map[symbol.Symbol, object.Fragment],
+)
+
+fn LoweredProgram.name_of(self, unit: symbol.Symbol) -> String {
+  (copy self.names.get(unit)).unwrap_or("entry")
+}
+
+fn function_instance(trial: Trial, function: String) -> instances.Instance.Function {
+  instances.Instance.Function(
+    instances.FunctionInstance(definition: identify_function(trial, function), arguments: [], absent: []),
+  )
+}
+
+fn name_instance(program: CheckedProgram, instance: instances.Instance) -> String {
+  match instance {
+    Function(function) => program.definitions.show(function.definition)
+    Lambda(enclosing, index) => "${program.definitions.show(enclosing.definition)} lambda ${index}"
+    Task(enclosing, body: Root, group, position) =>
+      "${program.definitions.show(enclosing.definition)} group ${group} task ${position}"
+    Task(enclosing, body: Lambda(index), group, position) =>
+      "${program.definitions.show(enclosing.definition)} lambda ${index} group ${group} task ${position}"
+    Constant(constant) => program.definitions.show(constant)
+    Structural(..) => "structural operation"
+    _ => "generated function"
+  }
+}
+
+fn LoweredProgram.add_fragments(mut self, fragments: own List[object.Fragment]) {
+  for fragment in own fragments {
+    mut self.fragments.insert(fragment.symbol, own fragment)
+  }
+}
+
+fn number_positions(count: UInt64) -> List[sites.Position] {
+  var numbered: List[sites.Position] = []
+  for index in 0..count {
+    mut numbered.push(sites.Position(file: copy program_name, line: index + 1, column: 1))
+  }
+  numbered
+}
+
+type LoweredUnit(
+  body: emission.Body,
+  references: List[instances.Instance],
+  texts: List[String],
+  literals: List[procedure.StoredLiteral],
+  position_count: UInt64,
+)
+
+fn resolve_procedure(
+  known_types: mut representation.Types,
+  graph: executable.ExecutableGraph,
+  instance: instances.Instance.Function | instances.Instance.Lambda | instances.Instance.Task,
+  name: String,
+  system: libc.System,
+) -> Result[LoweredUnit, TrialError] {
+  let outcome = resolution.resolve(mut known_types, graph, instance, system)
+  let resolved = (own outcome).map_error(fn(error) { TrialError.Unresolved(unit: copy name, error: copy error) })?
+  translate_procedure(resolved.procedure, position_count: resolved.positions.length(), name)
+}
+
+fn LoweredProgram.add_function(
+  mut self,
+  unit: symbol.Symbol,
+  name: String,
+  lowered: LoweredUnit,
+) -> Result[Unit, TrialError] {
+  let function = ssa.check(emission.thread(copy lowered.body, footprints: [:])).map_error(fn(violation) {
+    TrialError.InvalidLowering(unit: copy name, violation)
+  })?
+  mut self.bodies.insert(unit, copy lowered.body)
+  mut self.functions.insert(unit, own function)
+  mut self.names.insert(unit, copy name)
+  mut self.add_fragments(lowered.texts.map(fn(text) { data.render_text(text) }))
+  mut self.add_fragments(sites.render_sites(unit, number_positions(lowered.position_count)))
+  for literal in lowered.literals {
+    mut self.add_data(literal.symbol, literal.name, literal.layout, literal.datum)?
+  }
+  Ok(Unit)
+}
+
+fn lower_body(
+  program: CheckedProgram,
+  known_types: mut representation.Types,
+  instance: instances.Instance.Function | instances.Instance.Lambda | instances.Instance.Task,
+  name: String,
+  system: libc.System,
+) -> Result[LoweredUnit, TrialError]
+  uses Panic, RunForever
+{
+  let function = match instance {
+    Function(function) | Lambda(enclosing: function, ..) | Task(enclosing: function, ..) => function
+  }
+  let written = specialization.Instance(
+    definition: function.definition,
+    arguments: instances.to_core_arguments(function.arguments),
+  )
+  let canonical = specialization.canonicalize(program.type_facts, written)
+  let body = program.mir_table.find_instance_body(canonical).ok_or(TrialError.MissingBody(copy name))?
+  let elaborated = elaboration.elaborate_function(
+    program.definitions,
+    program.type_facts,
+    mut known_types,
+    body,
+    function,
+    system,
+  )
+  resolve_procedure(mut known_types, elaborated.graph, instance, name, system)
+}
+
+fn LoweredProgram.add_data(
+  mut self,
+  unit: symbol.Symbol,
+  name: String,
+  value: layout.Layout,
+  datum: data.Datum,
+) -> Result[Unit, TrialError] {
+  let rendered = data.render_data(unit, name, value, datum, scalar.PointerWidth.Bits64).map_error(fn(_) {
+    TrialError.UnrenderedConstant(copy name)
+  })?
+  mut self.add_fragments(copy rendered)
+  Ok(Unit)
+}
+
+fn LoweredProgram.add_instance(
+  mut self,
+  program: CheckedProgram,
+  known_types: mut representation.Types,
+  instance: instances.Instance,
+  system: libc.System,
+) -> Result[List[instances.Instance], TrialError]
+  uses Panic, RunForever
+{
+  let unit = instances.symbol_of(instance)
+  let name = name_instance(program, instance)
+  let lowered = match instance {
+    Function(..) | Lambda(..) | Task(..) => lower_body(program, mut known_types, instance, name, system)?
+    Constant(constant) => {
+      let Some(Evaluated(value)) = program.constants.get(constant) else {
+        return Err(TrialError.UnevaluatedConstant(copy name))
+      }
+      let encoded = mut known_types.encode_constant(constant, value).map_error(fn(error) {
+        TrialError.Unrepresented(unit: copy name, error: copy error)
+      })?
+      mut self.add_data(unit, name, encoded.layout, encoded.datum)?
+      return Ok(encoded.datum.list_instances())
+    }
+    MethodTable(_) | ProviderTable(..) | LockedProviderTable(_) | TestTable(_) => {
+      let table = generate_table(program, mut known_types, instance, name)?
+      mut self.add_data(unit, name, table.layout, table.datum)?
+      return Ok(table.datum.list_instances())
+    }
+    FunctionAdapter(..)
+    | ProviderEntry(..)
+    | LockedProviderEntry(..)
+    | Structural(..)
+    | Debug(_)
+    | Callback(_)
+    | ProgramEntry(_)
+    | TestEntry(_)
+    | TestGroup(..)
+    | TestProgram(_) => lower_generated(program, mut known_types, instance, name, system)?
+  }
+  mut self.add_function(unit, name, lowered)?
+  Ok(copy lowered.references)
+}
+
+fn lower_program(
+  program: CheckedProgram,
+  trial: Trial,
+  system: libc.System,
+  write_entry: fn(Map[symbol.Symbol, ssa.Function]) -> Result[emission.Body, TrialError],
+) -> Result[LoweredProgram, TrialError]
+  uses Panic, RunForever
+{
+  var lowered = LoweredProgram(bodies: [:], functions: [:], names: [:], fragments: [:])
+  var known_types = representation.Types.create(program.definitions, program.type_facts, scalar.PointerWidth.Bits64)
+  var pending: List[instances.Instance] = []
+  for call in trial.calls {
+    mut pending.push(function_instance(trial, call.function))
+  }
+  var visited: Set[symbol.Symbol] = []
+  while mut pending.try_pop() is Some(instance) {
+    let unit = instances.symbol_of(instance)
+    if !visited.contains(unit) {
+      mut visited.insert(unit)
+      mut pending.append(mut lowered.add_instance(program, mut known_types, instance, system)?)
+    }
+  }
+  let written = write_entry(lowered.functions)?
+  let entry = ssa.check(emission.thread(copy written, footprints: [:])).map_error(fn(violation) {
+    TrialError.InvalidLowering(unit: "entry", violation)
+  })?
+  mut lowered.bodies.insert(entry_symbol, own written)
+  mut lowered.functions.insert(entry_symbol, own entry)
+  mut lowered.add_fragments([data.render_text(result_format)])
+  Ok(own lowered)
+}

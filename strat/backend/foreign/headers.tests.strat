@@ -1,0 +1,453 @@
+use backend.scalar
+use standard.files
+use standard.processes
+use standard_library.libc
+use support.format
+
+let headers: String = """
+  #undef _FORTIFY_SOURCE
+  #define _GNU_SOURCE
+  #include <dirent.h>
+  #include <dlfcn.h>
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <limits.h>
+  #include <netdb.h>
+  #include <netinet/in.h>
+  #include <poll.h>
+  #include <pthread.h>
+  #include <sched.h>
+  #include <signal.h>
+  #include <spawn.h>
+  #include <sqlite3.h>
+  #include <stddef.h>
+  #include <stdint.h>
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <sys/ioctl.h>
+  #include <sys/mman.h>
+  #include <sys/random.h>
+  #include <sys/resource.h>
+  #include <sys/socket.h>
+  #include <sys/stat.h>
+  #include <sys/time.h>
+  #include <sys/un.h>
+  #include <sys/wait.h>
+  #include <termios.h>
+  #include <time.h>
+  #include <unistd.h>
+  #ifdef __linux__
+  #include <sys/epoll.h>
+  #include <sys/timerfd.h>
+  #else
+  #include <libproc.h>
+  #include <sys/attr.h>
+  #include <sys/event.h>
+  #endif
+  """
+
+let runtime_structures: String = """
+  struct strat_storage { void *buffer; uint64_t length, capacity; };
+  struct strat_rows_cursor { sqlite3_vtab_cursor base; struct strat_storage scan; sqlite3_int64 ordinal; };
+  struct strat_task {
+    void *context, *stack, *group, *code, *environment;
+    uint64_t item;
+    void *next, *cancellable, *sibling;
+    pthread_t thread;
+    uint64_t blocking, timer_position, state;
+    int finished;
+    void *coroutine;
+  };
+  struct strat_group {
+    uint64_t cancelled;
+    pthread_mutex_t lock;
+    uint64_t ended;
+    void *parent, *tasks, *children, *next, *joiner, *interrupted;
+    uint64_t stopped;
+  };
+  struct strat_caller { uint64_t since; void *next; uint64_t listed; };
+  struct strat_wait_slot { pthread_mutex_t lock; uint64_t wakes; struct strat_storage parked; };
+  """
+
+let initializer_check: String = """
+  static int starts_with(const void *bytes, size_t size, uint64_t first_word) {
+    uint64_t words[16] = {0};
+    uint64_t expected[16] = {first_word};
+    memcpy(words, bytes, size);
+    return size <= sizeof words && memcmp(words, expected, sizeof words) == 0;
+  }
+
+  int main(void) {
+    static const pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    static const pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
+    return !(starts_with(&mutex, sizeof mutex, PTHREAD_MUTEX_INITIALIZER_FIRST_WORD)
+          && starts_with(&condition, sizeof condition, PTHREAD_COND_INITIALIZER_FIRST_WORD));
+  }
+  """
+
+let shape_templates: String = """
+  template <class Type> struct code {
+    static constexpr int output = sizeof(Type);
+    static constexpr int input = __is_signed(Type) ? 10 + sizeof(Type) : sizeof(Type);
+  };
+  template <class Type> struct code<Type *> { static constexpr int output = 100, input = 100; };
+  template <> struct code<double> { static constexpr int output = 208, input = 208; };
+  template <> struct code<void> { static constexpr int output = 0; };
+  template <int... Codes> struct codes {};
+  template <class First, class Second> struct same { static constexpr bool value = false; };
+  template <class Type> struct same<Type, Type> { static constexpr bool value = true; };
+  template <int Output, int... Inputs, class Result, class... Parameters>
+  constexpr bool is_fixed(Result (*)(Parameters...)) {
+    return same<codes<Output, Inputs...>, codes<code<Result>::output, code<Parameters>::input...>>::value;
+  }
+  template <int Output, int... Inputs, class Result, class... Parameters>
+  constexpr bool is_variadic(Result (*)(Parameters..., ...)) {
+    return same<codes<Output, Inputs...>, codes<code<Result>::output, code<Parameters>::input...>>::value;
+  }
+  #ifdef __linux__
+  extern "C" int __register_atfork(void (*)(void), void (*)(void), void (*)(void), void *);
+  #endif
+  """
+
+let export_check: String = """
+  static int report(const char *name) {
+    fprintf(stderr, "%s has no such export\n", name);
+    return 1;
+  }
+  #ifdef __linux__
+  static bool is_default(const char *name, const char *version) {
+    void *latest = dlsym(RTLD_DEFAULT, name);
+    return latest && dlvsym(RTLD_DEFAULT, name, version) == latest;
+  }
+  #ifdef __x86_64__
+  #define FIRST_VERSION "GLIBC_2.2.5"
+  #else
+  #define FIRST_VERSION "GLIBC_2.17"
+  #endif
+  static bool has_obsolete_version(const char *name) {
+    void *first = dlvsym(RTLD_DEFAULT, name, FIRST_VERSION);
+    void *latest = dlsym(RTLD_DEFAULT, name);
+    return !latest || (first && first != latest);
+  }
+  #endif
+  """
+
+fn show_record_type(name: String) -> String {
+  let is_type_definition = name.ends_with("_t")
+    || ["sqlite3_vtab", "sqlite3_module", "sqlite3_index_info"].contains(name)
+  if is_type_definition { copy name } else { "struct ${name}" }
+}
+
+fn render_records(system: libc.System) -> String {
+  var text = ""
+  for listed in list_every_record() {
+    let record = describe_record(listed, system)
+    let shown = show_record_type(record.name)
+    let comparison = if listed is SqliteModule { ">=" } else { "==" }
+    mut text.push("_Static_assert(sizeof(${shown}) ${comparison} ${record.size}, \"size of ${record.name}\");\n")
+    mut text.push("_Static_assert(_Alignof(${shown}) == ${record.alignment}, \"alignment of ${record.name}\");\n")
+  }
+  for listed in list_every_field() {
+    let field = describe_field(listed, system)
+    let record = describe_record(field.record, system).name
+    let shown = show_record_type(record)
+    let bytes = field.scalar.bytes(scalar.PointerWidth.Bits64)
+    let place = "${record}.${field.name}"
+    mut text.push("_Static_assert(offsetof(${shown}, ${field.name}) == ${field.offset}, \"offset of ${place}\");\n")
+    mut text.push(
+      "_Static_assert(sizeof(((${shown} *)0)->${field.name}) == ${bytes} * ${field.count}, \"size of ${place}\");\n",
+    )
+  }
+  text
+}
+
+let runtime_numbers: List[libc.Number] = [
+  libc.Number.ClockMonotonic,
+  libc.Number.Eexist,
+  libc.Number.Eintr,
+  libc.Number.FGetfl,
+  libc.Number.FSetfd,
+  libc.Number.FSetfl,
+  libc.Number.FdCloexec,
+  libc.Number.OAppend,
+  libc.Number.OCloexec,
+  libc.Number.OCreat,
+  libc.Number.ONonblock,
+  libc.Number.OWronly,
+  libc.Number.ScNprocessorsOnln,
+  libc.Number.SockStream,
+]
+
+fn state_constant_check(name: String, value: Int64) -> String {
+  "_Static_assert((long long)${name} == ${value}, \"${name}\");\n"
+}
+
+fn render_constants(system: libc.System) -> String {
+  var text = ""
+  for (constant, name) in list_every_constant() {
+    let value = evaluate_constant(constant, system.os)
+    if constant is MutexInitializer | ConditionInitializer {
+      mut text.push("#define ${name} ${value}\n")
+    } else {
+      mut text.push(state_constant_check(name, value))
+    }
+  }
+  for number in runtime_numbers {
+    mut text.push(state_constant_check(libc.show_number(number), libc.evaluate_number(system, number)))
+  }
+  text
+}
+
+fn render_layout_check(system: libc.System) -> String {
+  "${headers}\n${runtime_structures}\n${render_records(system)}${render_constants(system)}${initializer_check}\n"
+}
+
+fn encode_result(result_scalar: scalar.Scalar) -> UInt64 {
+  match result_scalar {
+    Integer(width) => width.bytes()
+    Float32 => 204
+    Float64 => 208
+    Pointer => 100
+  }
+}
+
+fn encode_parameter(parameter: Parameter) -> UInt64 {
+  if parameter.scalar is Integer(width) && parameter.signedness is Signed {
+    10 + width.bytes()
+  } else {
+    encode_result(parameter.scalar)
+  }
+}
+
+fn show_function_name(function: Function) -> String {
+  function.symbol.name.text.replace("$INODE64", "")
+}
+
+fn render_shape(function: Function) -> String {
+  let count = function.variadic_from.unwrap_or(function.parameters.length())
+  var codes: List[String] = [function.result.map(fn(output) { "${encode_result(output)}" }).unwrap_or("0")]
+  for index in 0..count {
+    mut codes.push("${encode_parameter(function.parameters[index])}")
+  }
+  let predicate = if function.variadic_from is None { "is_fixed" } else { "is_variadic" }
+  let name = show_function_name(function)
+  let callee = if name == "memchr" { "static_cast<void *(*)(void *, int, size_t)>(memchr)" } else { "&${name}" }
+  "static_assert(${predicate}<${format.join(codes, separator: ", ")}>(${callee}), \"${name}\");\n"
+}
+
+fn render_export(function: Function, system: libc.System) -> String {
+  let name = function.symbol.name.text
+  match system.os {
+    Macos => "if (!dlsym(RTLD_DEFAULT, \"${name}\")) return report(\"${name}\");\n"
+    Linux => match function.symbol.version {
+      Some(version) => "if (!is_default(\"${name}\", \"${version.text}\")) return report(\"${name}\");\n"
+      None => "if (has_obsolete_version(\"${name}\")) return report(\"${name}\");\n"
+    }
+  }
+}
+
+fn list_imported_functions() -> List[libc.Function] {
+  [
+    libc.Function.Write,
+    libc.Function.Read,
+    libc.Function.Open,
+    libc.Function.Errno,
+    libc.Function.ClockGettime,
+    libc.Function.Getentropy,
+    libc.Function.Getenv,
+    libc.Function.Waitpid,
+    libc.Function.Fork,
+    libc.Function.Pipe,
+    libc.Function.Poll,
+    libc.Function.Kill,
+    libc.Function.Sysconf,
+    libc.Function.Exit,
+    libc.Function.Pread,
+    libc.Function.Pwrite,
+    libc.Function.Lseek,
+    libc.Function.Ftruncate,
+    libc.Function.Fsync,
+    libc.Function.Fstat,
+    libc.Function.Stat,
+    libc.Function.Lstat,
+    libc.Function.Mkdir,
+    libc.Function.Remove,
+    libc.Function.Rename,
+    libc.Function.Symlink,
+    libc.Function.Link,
+    libc.Function.Chmod,
+    libc.Function.Utimensat,
+    libc.Function.Readlink,
+    libc.Function.Realpath,
+    libc.Function.Getcwd,
+    libc.Function.Gethostname,
+    libc.Function.Getpid,
+    libc.Function.FcntlDupfdCloexec,
+    libc.Function.FcntlSetfdCloexec,
+    libc.Function.PosixSpawnFileActionsInit,
+    libc.Function.PosixSpawnFileActionsDestroy,
+    libc.Function.PosixSpawnFileActionsAdddup2,
+    libc.Function.PosixSpawnFileActionsAddopen,
+    libc.Function.PosixSpawnFileActionsAddchdir,
+    libc.Function.IoctlTiocgwinsz,
+    libc.Function.Tcgetattr,
+    libc.Function.Tcsetattr,
+    libc.Function.Socket,
+    libc.Function.Bind,
+    libc.Function.Connect,
+    libc.Function.Listen,
+    libc.Function.Accept,
+    libc.Function.Getsockname,
+    libc.Function.Shutdown,
+    libc.Function.Setsockopt,
+    libc.Function.Getsockopt,
+    libc.Function.Sendto,
+    libc.Function.Recvfrom,
+    libc.Function.FcntlGetfl,
+    libc.Function.FcntlSetfl,
+    libc.Function.Close,
+    libc.Function.Dup2,
+    libc.Function.PosixSpawnp,
+    libc.Function.PosixSpawnattrInit,
+    libc.Function.PosixSpawnattrDestroy,
+    libc.Function.PosixSpawnattrSetflags,
+    libc.Function.PosixSpawnattrSetsigmask,
+    libc.Function.PosixSpawnattrSetsigdefault,
+    libc.Function.Sigemptyset,
+    libc.Function.Sigaddset,
+    libc.Function.Getaddrinfo,
+    libc.Function.EpollCreate,
+    libc.Function.EpollControl,
+    libc.Function.EpollWait,
+    libc.Function.TimerfdCreate,
+    libc.Function.TimerfdSettime,
+    libc.Function.Kqueue,
+    libc.Function.KeventChange,
+    libc.Function.KeventWait,
+    libc.Function.Getdents64,
+    libc.Function.ProcPidpath,
+    libc.Function.Getattrlistbulk,
+  ]
+}
+
+fn list_operations(system: libc.System) -> List[Operation[UInt64, UInt64]]
+  uses Panic
+{
+  var operations: List[Operation[UInt64, UInt64]] = []
+  for function in list_imported_functions() {
+    match describe_function(function, system) {
+      Operation(operation) => mut operations.push(own operation)
+      Unavailable if !libc.is_available(system, function) => {}
+      _ => Panic.crash("${libc.show_function(function)} is not an import")
+    }
+  }
+  for binding in libc.bindings() {
+    if describe_binding(binding, system) is Operation(operation) {
+      mut operations.push(own operation)
+    }
+  }
+  operations
+}
+
+fn list_all_functions(system: libc.System) -> List[Function]
+  uses Panic
+{
+  var functions = list_called_functions(system)
+  for operation in list_operations(system) {
+    if operation is Call(output, ..) {
+      mut functions.push(describe_callee(operation))
+      if output is CopiedBytes(length) {
+        mut functions.push(measure_call(describe_callee(operation), length))
+      }
+    }
+  }
+  own functions
+}
+
+fn render_function_check(system: libc.System) -> String
+  uses Panic
+{
+  let functions = list_all_functions(system)
+  var text = "${headers}\n${shape_templates}\n${export_check}\n"
+  for function in functions {
+    mut text.push(render_shape(function))
+  }
+  mut text.push("int main() {\n")
+  for function in functions {
+    if function.symbol.library is None {
+      mut text.push(render_export(function, system))
+    }
+  }
+  mut text.push("if (!dlsym(RTLD_DEFAULT, \"${environment_variable().name.text}\")) return report(\"environ\");\n")
+  mut text.push("return 0;\n}\n")
+  text
+}
+
+fn find_host() -> libc.System
+  uses Environment, Panic
+{
+  match libc.from_platform(Environment.platform()) {
+    Ok(system) => own system
+    Err(message) => Panic.crash(message)
+  }
+}
+
+fn run_command(command: own processes.Command) -> Result[Unit, String]
+  uses Panic, Processes, RunForever
+{
+  match Processes.run(own command.output(processes.Redirect.Capture).error_output(processes.Redirect.Capture)) {
+    Ok(output) => if output.status.is_success() { Ok(Unit) } else { Err(String.from_utf8_lossy(output.error_output)) }
+    Err(error) => Panic.crash("a command did not run: ${format.system_error(error)}")
+  }
+}
+
+fn compile_and_run(text: String, language: List[String]) -> Result[Unit, String]
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let compiler = match Environment.variable("STRAT_CC") {
+    Some(command) if !command.is_empty() => own command
+    _ => copy "clang"
+  }
+  var arguments = copy language
+  if Environment.variable("STRAT_CFLAGS") is Some(flags) {
+    for flag in flags.split(" ") {
+      if !flag.is_empty() {
+        mut arguments.push(copy flag)
+      }
+    }
+  }
+  let outcome = files.with_temporary_directory[Result[Unit, String]](fn(directory) {
+    let source = directory.join("check")
+    if FileWrite.write_text(source, text) is Err(error) {
+      Panic.crash("cannot write the check: ${format.system_error(error)}")
+    }
+    let program = copy directory.join("program").text().unwrap_or("")
+    let path_arguments = ["-o", copy program, copy source.text().unwrap_or("")]
+    match run_command(processes.Command.new(compiler).arguments(arguments).arguments(path_arguments)) {
+      Ok(_) => run_command(processes.Command.new(program))
+      Err(message) => Err(own message)
+    }
+  })
+  match own outcome {
+    Ok(value) => own value
+    Err(error) => Panic.crash("no temporary directory: ${format.system_error(error)}")
+  }
+}
+
+test "the records and the constants match the headers of the host"
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  if compile_and_run(render_layout_check(find_host()), language: ["-w", "-x", "c"]) is Err(message) {
+    Panic.crash("the headers disagree:\n${message}")
+  }
+}
+
+test "the parameters and the results of the imports match the headers of the host"
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let text = render_function_check(find_host())
+  if compile_and_run(text, language: ["-w", "-std=c++17", "-x", "c++"]) is Err(message) {
+    Panic.crash("the headers disagree:\n${message}")
+  }
+}
