@@ -1,6 +1,7 @@
 use core
 use core.types
 use mir.mir
+use standard.math
 use support.language
 
 type Refutation =
@@ -23,7 +24,18 @@ type ArmEntry(
 
 type Candidate(arm: UInt64, patterns: List[core.Pattern], pending: List[PatternTest], awaits_guard: Bool)
 
-type VariantTest(place: mir.Place, variant: types.VariantIndex, fields: List[core.FieldPattern], origin: core.Origin)
+type ChoiceKey =
+  | Variant(variant: types.VariantIndex)
+  | Integer(value: math.BigInteger)
+  | Boolean(value: Bool)
+
+type ChoiceTest(
+  place: mir.Place,
+  value_type: types.Type,
+  key: ChoiceKey,
+  fields: List[core.FieldPattern],
+  origin: core.Origin,
+)
 
 fn list_field_tests(
   fields: List[core.FieldPattern],
@@ -101,23 +113,27 @@ fn Candidate.create(
   candidate
 }
 
-fn Candidate.find_variant_test(self) -> Option[VariantTest] {
+fn Candidate.find_choice_test(self) -> Option[ChoiceTest] {
   let test = self.pending.last()?
-  let (matched, _) = dereference_borrowed_scrutinee(test.pattern, test.place)
-  let origin = test.pattern.origin
-  match test.pattern.kind {
-    Variant(variant, fields) => Some(VariantTest(place: own matched, variant, fields: fields.copy(), origin))
-    VariantBinding(variant, ..) => Some(VariantTest(place: own matched, variant, fields: [], origin))
-    _ => None
+  let (place, value_type) = dereference_borrowed_scrutinee(test.pattern, test.place)
+  let (key, fields): (ChoiceKey, List[core.FieldPattern]) = match test.pattern.kind {
+    Variant(variant, fields) => (ChoiceKey.Variant(variant), fields.copy())
+    VariantBinding(variant, ..) => (ChoiceKey.Variant(variant), [])
+    Literal(IntegerConstant(value)) => (ChoiceKey.Integer(value.copy()), [])
+    Literal(BooleanConstant(value)) => (ChoiceKey.Boolean(value), [])
+    _ => return None
   }
+  Some(ChoiceTest(own place, own value_type, own key, own fields, origin: test.pattern.origin))
 }
 
-fn Candidate.enter_variant(self, test: VariantTest) -> Candidate
+fn Candidate.enter_case(self, test: ChoiceTest) -> Candidate
   uses RunForever
 {
   var entered = self.copy()
   let _ = mut entered.pending.try_pop()
-  mut entered.add_tests(list_field_tests(test.fields, test.place, variant: Some(test.variant)))
+  if test.key is Variant(variant) {
+    mut entered.add_tests(list_field_tests(test.fields, test.place, variant: Some(variant)))
+  }
   mut entered.skip_irrefutable()
   entered
 }
@@ -139,22 +155,22 @@ fn count_arm_candidates(candidates: List[Candidate], start: UInt64) -> UInt64
   count
 }
 
-fn VariantTest.has_scrutinee_of(self, other: VariantTest) -> Bool {
+fn ChoiceTest.has_scrutinee_of(self, other: ChoiceTest) -> Bool {
   self.place == other.place
 }
 
-fn has_one_continuation(tests: List[VariantTest], start: UInt64, end: UInt64) -> Bool {
-  start < end && end <= tests.length() && tests[start..end].all(fn(test) { test.variant == tests[start].variant })
+fn has_one_continuation(tests: List[ChoiceTest], start: UInt64, end: UInt64) -> Bool {
+  start < end && end <= tests.length() && tests[start..end].all(fn(test) { test.key == tests[start].key })
 }
 
-fn list_choice_tests(candidates: List[Candidate]) -> List[VariantTest]
+fn list_choice_tests(candidates: List[Candidate]) -> List[ChoiceTest]
   ensures result.length() <= candidates.length()
 {
-  var tests: List[VariantTest] = []
+  var tests: List[ChoiceTest] = []
   for candidate in candidates
     invariant tests.length() <= visited.length()
   {
-    let Some(test) = candidate.find_variant_test() else {
+    let Some(test) = candidate.find_choice_test() else {
       break
     }
     if tests.first() is Some(first) && !first.has_scrutinee_of(test) {
@@ -205,13 +221,76 @@ fn enter_arm(cfg: mut Cfg, scopes: mut Scopes, arm: ArmEntry, candidate: Candida
   mut cfg.close_current(mir.Terminator.Goto(target: arm.matched), arm.origin)
 }
 
-fn decide_variant(
+fn read_subject(test: ChoiceTest) -> mir.Operand {
+  mir.Operand.Use(
+    place: test.place.copy(),
+    operand_type: test.value_type.copy(),
+    origin: test.origin,
+    consumption: mir.Consumption.MayMove,
+  )
+}
+
+fn select_cases[Key: Hash](targets: Map[ChoiceKey, UInt64], select: fn(ChoiceKey) -> Option[Key]) -> Map[Key, UInt64]
+  uses Panic
+  ensures result.length() > 0
+{
+  var cases: Map[Key, UInt64] = [:]
+  for key, target in targets {
+    match own select(key) {
+      Some(selected) => mut cases.insert(own selected, target)
+      None => Panic.crash("compiler bug in MIR: one choice tests values of two kinds")
+    }
+  }
+  if cases.length() == 0 {
+    Panic.crash("compiler bug in MIR: a choice without a case")
+  }
+  cases
+}
+
+fn close_choice(cfg: mut Cfg, test: ChoiceTest, targets: Map[ChoiceKey, UInt64], rest: Option[UInt64])
+  uses Panic
+{
+  let terminator = match test.key {
+    Variant(_) => mir.Terminator.Switch(
+      choice: mir.Choice(
+        subject: test.place.copy(),
+        cases: select_cases(targets, select: fn(key) {
+          if key is Variant(variant) { Some(variant) } else { None }
+        }),
+        rest,
+      ),
+    )
+    Integer(_) => mir.Terminator.SwitchInteger(
+      choice: mir.Choice(
+        subject: read_subject(test),
+        cases: select_cases(targets, select: fn(key) {
+          if key is Integer(value) { Some(value.copy()) } else { None }
+        }),
+        rest,
+      ),
+    )
+    Boolean(_) => {
+      let yes = targets.get(ChoiceKey.Boolean(true)).copy().or(rest)
+      let no = targets.get(ChoiceKey.Boolean(false)).copy().or(rest)
+      match yes, no {
+        Some(yes_block), Some(no_block) =>
+          mir.Terminator.Branch(condition: read_subject(test), yes: yes_block, no: no_block)
+        Some(only), None => mir.Terminator.Goto(target: only)
+        None, Some(only_block) => mir.Terminator.Goto(target: only_block)
+        None, None => Panic.crash("compiler bug in MIR: a choice without a case")
+      }
+    }
+  }
+  mut cfg.close_current(own terminator, test.origin)
+}
+
+fn decide_choice(
   cfg: mut Cfg,
   scopes: mut Scopes,
   arms: List[ArmEntry],
   scrutinees: List[Scrutinee],
   candidates: List[Candidate],
-  tests: List[VariantTest],
+  tests: List[ChoiceTest],
   otherwise: Option[UInt64],
   refutation: Refutation,
 )
@@ -219,33 +298,20 @@ fn decide_variant(
   uses Panic, RunForever
 {
   let first = tests[0]
-  var chains: Map[types.VariantIndex, List[Candidate]] = [:]
+  var chains: Map[ChoiceKey, List[Candidate]] = [:]
   for candidate, test in candidates.zip(tests) {
-    mut chains.get_or_insert(test.variant, default: []).push(candidate.enter_variant(test))
+    mut chains.get_or_insert(test.key.copy(), default: []).push(candidate.enter_case(test))
   }
-  let is_only_variant = chains.length() == 1
-  let impossible = if otherwise is None && refutation is Exhaustive && is_only_variant {
+  let impossible = if otherwise is None && refutation is Exhaustive && chains.length() == 1 {
     Some(mut cfg.allocate_block())
   } else {
     None
   }
-  var cases: Map[types.VariantIndex, UInt64] = [first.variant: mut cfg.allocate_block()]
-  for variant in chains.keys()
-    invariant cases.length() > 0
-  {
-    if variant != first.variant {
-      mut cases.insert(variant, mut cfg.allocate_block())
-    }
+  var targets: Map[ChoiceKey, UInt64] = [:]
+  for key in chains.keys() {
+    mut targets.insert(key.copy(), mut cfg.allocate_block())
   }
-  let rest = match otherwise {
-    Some(block) => Some(block)
-    None => impossible
-  }
-  let targets = cases.copy()
-  mut cfg.close_current(
-    mir.Terminator.Switch(choice: mir.VariantChoice(place: first.place.copy(), own cases, rest)),
-    first.origin,
-  )
+  close_choice(mut cfg, first, targets, rest: otherwise.or(impossible))
   if impossible is Some(block) {
     mut cfg.start_block(block)
     mut cfg.close_current(mir.Terminator.Unreachable, first.origin)
@@ -254,8 +320,8 @@ fn decide_variant(
     Some(block) => Refutation.FailsTo(block)
     None => refutation
   }
-  for variant, chain in chains {
-    mut cfg.start_block(targets[variant])
+  for key, chain in chains {
+    mut cfg.start_block(targets[key])
     decide(mut cfg, mut scopes, arms, scrutinees, chain.copy(), within, first.origin)
   }
 }
@@ -322,7 +388,7 @@ fn decide(
       } else {
         None
       }
-      decide_variant(mut cfg, mut scopes, arms, scrutinees, remaining, tests, otherwise, refutation)
+      decide_choice(mut cfg, mut scopes, arms, scrutinees, remaining, tests, otherwise, refutation)
       if undecided.is_empty() {
         return
       }
