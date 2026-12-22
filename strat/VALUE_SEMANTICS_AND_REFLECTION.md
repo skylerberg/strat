@@ -50,53 +50,22 @@ and an edit that leaves the declaration of `Deque.at` unchanged. An unrelated
 member or provider edit must not invalidate the caller. An edit that actually
 changes a binding must invalidate it.
 
-### Give types an explicit value model
+### Derive every operation from the fields
 
-Opacity controls visibility. Storage layout alone cannot tell us whether a
-cache, insertion order, scale or internal partition contributes to a value.
-A type may declare its logical value explicitly. The frontend resolves the
-model once. Keep the declaration closed to third-party implementations.
+Equality, ordering, and hashing follow from the runtime fields of a type,
+opaque or not. No type declares an algorithm of its own. A type whose fields
+do not represent its value uniquely has a named method for the comparison of
+values, such as `Decimal.is_same_number`. The guide lists these types.
 
-The current design under evaluation uses a pure proof projection and ordinary
-functions for efficient operations. A possible declaration clause is
-`value project equal same compare order encoding words hash accumulate`.
-The keywords and the representation of the optional operations remain
-provisional. Keep the smallest representation that ties the algorithms to
-one model. A list of independently selected methods would defeat the design.
-There must be no compiler registry keyed by standard library type names.
+Map is the exception, because its fields hold the insertion order and the
+buckets. The language defines equality of two maps as the same keys with equal
+values. The compiler writes the comparison as a loop over the entries of one
+map that looks up each key in the other with the hash that the entry stores.
+A set is a record of one map, so its equality follows. The prover reads the
+equality of two maps and of two sets as the equality of their models.
 
-| Type | Observable semantics to preserve |
-|---|---|
-| BigInteger | Mathematical integer order, including negative and multi-limb values |
-| Decimal | Numerical identity across scales and numerical ordering for both signs |
-| Deque | Elements in logical sequence order, independent of the front/back split |
-| Map and Set | Extensional equality independent of insertion order, buckets and capacity |
-| Regex | Pattern identity independent of compiled instructions |
-| RsaPublicKey | Modulus and exponent independent of cached arithmetic data |
-| String, Path, BitSet, sorted collections | Audit canonical representation, byte packing, field order, cost and existing proof contracts |
-
-Preserve operation availability. Equality alone does not confer hashing or
-ordering. Compare the cost of the actual algorithm with its existing guarantees.
-A proof projection must not require allocating its mathematical value at run
-time. Check nested values, generic calls, constants, compiled code and map keys.
-
-The verifier must establish the following obligations before clients rely on
-the corresponding laws.
-
-- Equality agrees with equality of projected values. Use logical equality for
-  elements of sequences and entries of finite maps.
-- Ordering is total and transitive. A tie coincides with equality. Preserve
-  the specified order, including the numerical order of negative values.
-- Canonical encoding agrees with equality in both directions and is prefix-free
-  within a type. Hashing from a given state agrees with accumulating those
-  words. Equal hash states do not imply equal values.
-- Algorithm signatures, effects, preconditions, generic requirements and
-  termination permit every admitted call. Include the actual proof dependencies.
-  A proof of an algorithm cannot assume the law it is establishing.
-
-Reject unsupported or unproved cases. Never turn a missing proof into an
-axiom. Add negative examples with an inconsistent comparator, encoding or
-hash. Verify that modifying an algorithm invalidates the affected proofs.
+A storage of bytes is compared in one call and hashed in words of eight
+bytes, for every type that holds one.
 
 ## 2. Give collections language semantics
 

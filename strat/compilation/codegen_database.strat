@@ -61,6 +61,7 @@ type LoweredMetadata(
   site_source_stamps: List[DefinitionSourceStamp],
   dependency_definitions: List[identity.DefinitionId],
   dependencies_interface_hash: List[UInt8],
+  constants: List[identity.DefinitionId],
 )
 
 type StoredTestResult(
@@ -200,6 +201,24 @@ fn collect_local_type_definitions(graph: mir.Graph, targets: mut Set[identity.De
   })
 }
 
+fn stops_at_constant(graph: mir.Graph) -> Bool {
+  var stops = false
+  graph.visit_bodies(fn(body) modifies stops {
+    stops = stops || body.blocks.any(fn(block) { block.terminator is Todo(Some(_)) })
+  })
+  stops
+}
+
+fn list_constants(graph: mir.Graph) -> List[identity.DefinitionId] {
+  var constants: List[identity.DefinitionId] = []
+  graph.visit_bodies(fn(body) modifies constants {
+    mir.visit_accessed_places(body, fn(place) modifies constants {
+      if place.root is Constant(constant) { mut constants.push(constant) }
+    })
+  })
+  constants.distinct()
+}
+
 fn build_type_field_graph(
   core_definitions: program.Program.Typed,
 ) -> graph.Graph[identity.DefinitionId] {
@@ -306,7 +325,20 @@ public type RunClosure(
   definitions: List[identity.DefinitionId],
   instances: Set[specialization.Instance],
   mir_table: mir.MirTable,
+  todo_constants: Set[identity.DefinitionId],
 )
+
+fn RunClosure.create(
+  definitions: own List[identity.DefinitionId],
+  instances: own Set[specialization.Instance],
+  mir_table: own mir.MirTable,
+  todo_constants: own Set[identity.DefinitionId],
+) -> RunClosure
+  uses Panic
+{
+  let stopped = if todo_constants.is_empty() { own mir_table } else { own mir_table.stop_at_constants(todo_constants) }
+  RunClosure(own definitions, own instances, mir_table: own stopped, own todo_constants)
+}
 
 public type CheckedClosure(mir_table: mir.CheckedTable, wrappers: optimization.Wrappers)
 
@@ -319,6 +351,7 @@ fn evaluate_constants(
   session: workspace.DatabaseSession,
   reached: List[identity.DefinitionId],
   position_targets: mut List[identity.DefinitionId],
+  todo_constants: mut Set[identity.DefinitionId],
 ) -> Result[List[specialization.Instance], sqlite.Error]
   uses Panic, RunForever
 {
@@ -341,7 +374,10 @@ fn evaluate_constants(
   for constant in constants {
     match evaluations.outcomes[constant] {
       Evaluated(value) => collect_constant_functions(value, mut functions)
-      Unfinished(TodoReached(site: Some(site), ..)) => mut position_targets.push(site.definition)
+      Unfinished(TodoReached(site, ..)) => {
+        mut todo_constants.insert(locate_evaluation(constant))
+        if site is Some(origin) { mut position_targets.push(origin.definition) }
+      }
       Unfinished(_) | Stopped(_) => {}
     }
   }
@@ -370,6 +406,7 @@ public fn load_run_closure(
   var visited: Set[specialization.Instance] = Set.with_capacity(run_roots.length())
   var position_targets: List[identity.DefinitionId] = []
   var expanded_definitions: Set[identity.DefinitionId] = Set.with_capacity(run_roots.length())
+  var todo_constants: Set[identity.DefinitionId] = []
   while !run_roots.is_empty() {
     let reached = load_mir_closure(
       mut core_definitions, mut type_facts,
@@ -379,7 +416,7 @@ public fn load_run_closure(
     )?
     run_roots = evaluate_constants(
       mut core_definitions, mut type_facts, mut reached_table, mut evaluations,
-      mut store, session, reached, mut position_targets,
+      mut store, session, reached, mut position_targets, mut todo_constants,
     )?
     mut position_targets.append(own reached)
   }
@@ -390,7 +427,7 @@ public fn load_run_closure(
   for id in own expanded_definitions {
     mut definitions.push(id)
   }
-  Ok(RunClosure(own definitions, instances: own visited, mir_table: own reached_table))
+  Ok(RunClosure.create(own definitions, own visited, own reached_table, own todo_constants))
 }
 
 fn list_stored_instances(
@@ -451,15 +488,15 @@ public fn RunClosure.check_except(
   mut definitions.sort_unique()
   var facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(definitions.length())
   load_ownership_facts(mut store, session.active_package_ids, definitions, mut facts)?
-  var dependencies: Map[identity.DefinitionId, mir.GraphDependencies] = Map.with_capacity(facts.length())
+  var checked_graphs: Map[identity.DefinitionId, mir.GraphOwnership] = Map.with_capacity(facts.length())
   for entry in own facts {
     let definition = entry.key
-    if own entry.value.dependencies is Some(recorded) { mut dependencies.insert(definition, own recorded) }
+    if own entry.value.graph is Some(recorded) { mut checked_graphs.insert(definition, own recorded) }
   }
-  match own reached_table.into_checked(definitions, own dependencies, own instances) {
+  match own reached_table.into_checked(definitions, own checked_graphs, own instances) {
     Ok(checked) => Ok(own checked)
     Err(missing) => Err(database.corrupt_row_error(
-      "Missing or mismatched dependencies for ${core_definitions.show(missing.definition)}",
+      "Missing or mismatched ownership facts for ${core_definitions.show(missing.definition)}",
     ))
   }
 }
@@ -471,6 +508,7 @@ public fn load_stored_code(
   session: workspace.DatabaseSession,
   system: libc.System,
   reachable: List[identity.DefinitionId],
+  todo_constants: Set[identity.DefinitionId],
   build_profile: profile.Profile,
   x86_64: x86_64_level.Level,
   report_progress: (fn(workspace.Progress) uses generic Granted),
@@ -501,6 +539,7 @@ public fn load_stored_code(
       let Ok(metadata) = binary.decode[LoweredMetadata](bytes) else { return false }
       validate_site_source_stamps(source_text_hashes, stored_stamps: metadata.site_source_stamps)
         && compute_dependencies_interface_hash(metadata.dependency_definitions, interface_hashes) == Some(own metadata.dependencies_interface_hash)
+        && !metadata.constants.any(fn(constant) { todo_constants.contains(constant) })
     },
   )?
   for payload in own items {
@@ -555,6 +594,13 @@ public fn persist_lowered(
       continue
     }
     lowered_computed += 1
+    var read_constants: List[identity.DefinitionId] = []
+    if entry.key is Code(definition, instantiation, ..)
+      && mir_table.find_instance_body(monomorphic.make_instance(definition, instantiation)) is Some(checked)
+    {
+      if stops_at_constant(checked.graph()) { continue }
+      read_constants = list_constants(checked.graph())
+    }
 
     let encoded_item = binary.encode(entry.key)
     let encoded_entry = binary.encode(fragment)
@@ -620,6 +666,7 @@ public fn persist_lowered(
       own site_source_stamps,
       own dependency_definitions,
       own dependencies_interface_hash,
+      constants: own read_constants,
     )
     mut new_entries_by_owner.get_or_insert(
       database.PackageDeclaration(package_id: owner_package_id, definition_id: owner_id),
@@ -749,7 +796,8 @@ public fn run_tests(
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
     }
     let stored = match load_stored_code(
-      mut store, session, compiler.system, closure.definitions, build_profile, compiler.x86_64_level, report_progress,
+      mut store, session, compiler.system, closure.definitions, closure.todo_constants, build_profile,
+      compiler.x86_64_level, report_progress,
     ) {
       Ok(code) => own code
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
