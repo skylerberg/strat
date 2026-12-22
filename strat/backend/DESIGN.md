@@ -303,8 +303,8 @@ layout, items stand in the operations, and a wide statement has no indirection.
 6. A search is untrusted and its checker is trusted. A pass returns an
    `ssa.Draft`, and only `ssa.check` constructs an `ssa.Function`. The register
    allocator returns a `Proposal`, and only `registers.check` constructs an
-   `Allocation`. A rejected result is a defect of the compiler, which crashes with
-   the function and the violation.
+   `Allocation`. A rejected result is a defect of the compiler, which crashes
+   with the name of the function.
 
 ## Total compilation
 
@@ -951,65 +951,13 @@ A second build of the same program waits for the lock and then reads the rows th
 the first build stored. If SQLite cannot open or write the file, the build publishes
 its image without rows, and the next build is a full one.
 
-If the image has no stamp, or the rows do not belong to it, the build starts from an
-empty program. It reuses the artifacts of `store`, links the whole image, and replaces
-every row.
+If the image has no stamp, or the rows do not belong to it, the build compiles the
+whole program, links the whole image, and replaces every row.
 
-`publish_build` does these steps. It takes the compilation as a function, which it
-calls again with an empty program when the linked program, the placements, or the
-image is damaged. The compilation returns the new
-baseline with the change, so the baseline names the revision that was compiled.
-
-The linked program has four indexes: the units of a definition's body, its readers,
-the units with positions in it, and the callers of a symbol. The callers of a release
-are the units that call the symbol in their written body or in their threaded code. An
-edit rewrites an entry only when a unit enters or leaves it.
-
-Of the units that reference a symbol, and of the units that own a fragment, the
-program holds only the number. The edges of a unit before and after an edit say how
-the number changes, so an edit costs work proportional to the edges of the edited
-units and not to the number of units that share a symbol or a fragment. A runtime
-routine calls program functions that it does not reference, so a caller does not
-count as a referrer.
-
-A count finds every unreachable function except one that a cycle of unreachable
-functions references. An incremental development image can hold such functions. They
-cost space, an edit selects them like any other unit, and a new reference to one
-therefore finds current code. A release lists the whole program and holds none. A test
-that compares an incremental image with a clean one compares what is reachable.
-
-A development build costs work proportional to the change, because the list holds only the
-functions that the change affects.
-
-A relocated definition moves in its file and keeps its body. The linked unit names
-the record of its lowering by digest. The build reads the positions from that
-record and renders the sites of the unit again. It computes no key and lowers
-nothing. If the store holds another record, the build settles the unit as a changed
-one.
-
-Declared effects come from a signature. An inferred footprint comes from a body
-and only narrows them. A development build uses only declared effects, so an
-edit of a body recompiles the instances of that function and nothing else. A release build
-also uses the summary of each callee and the two other relations of `relations`.
-Each is stored separately, so a changed escape does not invalidate a consumer of a
-range.
-
-A release starts at the changed functions and works towards their callers. A caller
-enters when the output digest of a callee's relation changes, and not before. The
-summaries propagate first, along the calls of the written bodies. The escapes and
-the result ranges follow, along the calls of the threaded code, because an inlined
-body brings calls into a function that its source does not contain. The index of
-callers holds the calls of both.
-
-A function enters together with its recursive group, which the linked unit records.
-An added call can create a group. The build then searches from the callee downwards
-and from the caller upwards in turn, and stops when one side is exhausted. If the two
-meet, all transitive callers of the caller enter.
-
-A release refuses a program that reaches a `todo`, an `echo`, or an unfinished
-proof. `LinkedProgram.trace` lists what the program reaches, so the compiler
-knows it only after it has generated the changed units. A refused release
-therefore costs a compilation. It leaves the previous executable in place.
+`publish_build` does these steps. It takes the compilation as a function of the
+stored baseline, and calls it without a baseline when the rows or the image cannot
+be read or patched. The compilation returns the new baseline with the change, so the
+baseline names the revision that was compiled.
 
 ## The address space
 
@@ -1035,8 +983,8 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
   of each region and no address. The first region is code by its type, and begins
   with the stub of the entry. `image` derives the addresses, the file offsets, and the
   entry from it.
-- **Damaged rows are `DamagedPlacements`.** The caller links the whole program again
-  from an empty `ProgramState`.
+- **Rows that cannot be read are `DamagedPlacements`.** `stored_program` then asks for
+  the code of the whole program and links it without the rows.
 
 ## The image of a development build
 
