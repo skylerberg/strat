@@ -1,0 +1,157 @@
+use backend.convention
+use backend.emission
+use backend.procedure
+use backend.signature
+use backend.ssa
+
+fn receive_parameters(
+  program: procedure.Procedure,
+  arrangement: convention.Arrangement,
+  scalars: List[ssa.ValueId],
+) -> Result[Registers, TranslationError] {
+  var registers = Registers(held: [:])
+  for index, declared in program.entry.parameters.enumerate() {
+    if declared.layout.size == 0 {
+      continue
+    }
+    if !(declared.home is Register) {
+      return Err(TranslationError.Unhandled(Construct.Memory))
+    }
+    let local = procedure.LocalId.Parameter(index)
+    let arranged = arrangement.parameters.get(index).ok_or(TranslationError.UnassignedLocal(local))?
+    if !(arranged.passing is InRegisters(parts) && parts.length() == 1) || declared.layout.scalar() is None {
+      return Err(TranslationError.Unhandled(Construct.Aggregate))
+    }
+    let received = scalars.get(arranged.first).copy().ok_or(TranslationError.UnassignedLocal(local))?
+    mut registers.held.insert(local, received)
+  }
+  Ok(own registers)
+}
+
+fn translate_effect(
+  writer: mut emission.Writer,
+  values: Values,
+  registers: mut Registers,
+  effect: procedure.Effect,
+) -> Result[Unit, TranslationError] {
+  let Store(target, value) = effect else {
+    return Err(TranslationError.Unhandled(Construct.Memory))
+  }
+  if is_erased(value) {
+    return Ok(Unit)
+  }
+  if !target.steps().is_empty() {
+    return Err(TranslationError.Unhandled(Construct.Aggregate))
+  }
+  let Variable(local) = target.root() else {
+    return Err(TranslationError.Unhandled(Construct.Memory))
+  }
+  mut registers.held.insert(local, read_scalar(mut writer, values, registers, value)?)
+  Ok(Unit)
+}
+
+fn translate_statement(
+  writer: mut emission.Writer,
+  values: mut Values,
+  registers: mut Registers,
+  flow: mut Flow,
+  statement: procedure.Statement,
+) -> Result[Unit, TranslationError] {
+  match statement {
+    Define(target, definition) => {
+      if target.layout().size > 0 {
+        let defined = translate_definition(mut writer, values, registers, mut flow, definition)?
+        mut values.defined.insert(target.index(), defined)
+      }
+      Ok(Unit)
+    }
+    Perform(effect) => translate_effect(mut writer, values, mut registers, effect)
+    Invoke(..) => Err(TranslationError.Unhandled(Construct.Call))
+  }
+}
+
+fn translate_terminator(
+  writer: mut emission.Writer,
+  values: Values,
+  registers: Registers,
+  flow: mut Flow,
+  terminator: procedure.Terminator,
+) -> Result[Unit, TranslationError] {
+  match terminator {
+    Jump(target) => mut flow.jump(mut writer, registers, target)
+    Branch(condition, yes, no) => {
+      let arms = mut writer.branch(read_scalar(mut writer, values, registers, condition)?)
+      mut writer.resume(arms.yes)
+      mut flow.jump(mut writer, registers, yes)?
+      mut writer.resume(arms.no)
+      mut flow.jump(mut writer, registers, no)
+    }
+    SwitchInteger(choice) => {
+      let subject = read_scalar(mut writer, values, registers, choice.subject)?
+      var bits: List[UInt64] = []
+      var targets: List[procedure.BlockId] = []
+      for case_bits, target in choice.cases
+        invariant bits.length() == targets.length()
+      {
+        mut bits.push(case_bits)
+        mut targets.push(target)
+      }
+      let selection = mut writer.switch(subject, bits)
+      for point, target in selection.cases.zip(targets) {
+        mut writer.resume(point)
+        mut flow.jump(mut writer, registers, target)?
+      }
+      mut writer.resume(selection.otherwise)
+      mut flow.jump(mut writer, registers, choice.rest)
+    }
+    Return(value) => {
+      let returned: List[ssa.ValueId] = if is_erased(value) {
+        []
+      } else {
+        [read_scalar(mut writer, values, registers, value)?]
+      }
+      mut writer.return_values(returned)
+      Ok(Unit)
+    }
+    Unreachable => {
+      mut writer.end_unreachable()
+      Ok(Unit)
+    }
+    SwitchVariant(_) => Err(TranslationError.Unhandled(Construct.Aggregate))
+    Diverge(_) => Err(TranslationError.Unhandled(Construct.Call))
+  }
+}
+
+public fn translate(program: procedure.Procedure) -> Result[ssa.Draft, TranslationError] {
+  let lowered = match convention.lower(program.entry.interface) {
+    Ok(lowered) => own lowered
+    Err(error) => return Err(TranslationError.Unlowered(own error))
+  }
+  let function = signature.Function.Defined(symbol: program.entry.symbol, signature: lowered.signature.copy())
+  let entry = emission.enter(function)
+  var writer = entry.writer.copy()
+  let received = receive_parameters(program, lowered.arrangement, entry.parameters)?
+  let loop_stores = list_loop_stores(program)
+  var values = Values(defined: [:])
+  var flow = Flow(departures: [:], loops: [:], started: [])
+  mut flow.jump(mut writer, received, program.blocks[0].id)?
+  for block in program.blocks {
+    let Some(departures) = mut flow.departures.take(block.id) else {
+      return Err(TranslationError.MisorderedBlock(block.id))
+    }
+    mut flow.started.insert(block.id)
+    var registers = join_departures(mut writer, program, departures)?
+    if find_opened_loop(program, block) is Some(loop) {
+      let stored = loop_stores.get(loop).copy().unwrap_or([])
+      mut flow.loops.insert(block.id, open_loop(mut writer, program, mut registers, stored)?)
+    }
+    for statement in block.statements {
+      translate_statement(mut writer, mut values, mut registers, mut flow, statement)?
+    }
+    translate_terminator(mut writer, values, registers, mut flow, block.terminator)?
+  }
+  match own writer.finish() {
+    Ok(draft) => Ok(own draft)
+    Err(error) => Err(TranslationError.Unwritten(own error))
+  }
+}

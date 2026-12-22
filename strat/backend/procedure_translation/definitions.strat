@@ -1,0 +1,182 @@
+use backend.emission
+use backend.meaning
+use backend.procedure
+use backend.scalar
+use backend.ssa
+
+fn Flow.fail_when(
+  mut self,
+  writer: mut emission.Writer,
+  registers: Registers,
+  condition: ssa.ValueId,
+  failure: procedure.BlockId,
+) -> Result[Unit, TranslationError] {
+  let arms = mut writer.branch(condition)
+  mut writer.resume(arms.yes)
+  mut self.jump(mut writer, registers, failure)?
+  mut writer.resume(arms.no)
+  Ok(Unit)
+}
+
+fn refine_divisor(
+  writer: mut emission.Writer,
+  type: procedure.IntegerType,
+  dividend: ssa.ValueId,
+  divisor: ssa.ValueId,
+) -> ssa.ValueId {
+  let claim = match type.signedness {
+    Unsigned => ssa.Claim.Within(ssa.Range.Unsigned(low: 1, high: meaning.maximum_of(type.width)))
+    Signed => ssa.Claim.DivisorOf(dividend, signedness: type.signedness, width: type.width)
+  }
+  mut writer.refine(divisor, scalar.Scalar.Integer(type.width), own claim)
+}
+
+fn wrapping(operator: procedure.OverflowingOperator) -> meaning.IntegerBinary {
+  match operator {
+    Add => meaning.IntegerBinary.Add
+    Subtract => meaning.IntegerBinary.Subtract
+    Multiply => meaning.IntegerBinary.Multiply
+  }
+}
+
+fn resize_amount(
+  writer: mut emission.Writer,
+  amount: ssa.ValueId,
+  source: scalar.Width,
+  target: scalar.Width,
+) -> ssa.ValueId {
+  if source == target {
+    return amount
+  }
+  let conversion = if source.bytes() > target.bytes() {
+    meaning.Conversion.TruncateInteger(source, target)
+  } else {
+    meaning.Conversion.ZeroExtend(source, target)
+  }
+  mut writer.compute(ssa.Operation.Convert(conversion, value: amount))
+}
+
+fn translate_checked(
+  writer: mut emission.Writer,
+  values: Values,
+  registers: Registers,
+  flow: mut Flow,
+  operation: procedure.Checked,
+) -> Result[ssa.ValueId, TranslationError] {
+  match operation {
+    Arithmetic(operator, type, left, right, overflow) => {
+      let first = read_scalar(mut writer, values, registers, left)?
+      let second = read_scalar(mut writer, values, registers, right)?
+      let wrapped = combine_integers(mut writer, wrapping(operator), type.width, left: first, right: second)
+      if overflow is Otherwise(failure) {
+        let overflows = detect_overflow(mut writer, operator, type, left: first, right: second, wrapped)
+        mut flow.fail_when(mut writer, registers, overflows, failure)?
+      }
+      Ok(wrapped)
+    }
+    Divide(operator, type, dividend, divisor, zero, overflow) => {
+      let first = read_scalar(mut writer, values, registers, dividend)?
+      let second = read_scalar(mut writer, values, registers, divisor)?
+      if zero is Otherwise(failure) {
+        let is_undefined = is_zero(mut writer, type.width, second)
+        mut flow.fail_when(mut writer, registers, is_undefined, failure)?
+      }
+      if overflow is Otherwise(failure) && type.signedness is Signed {
+        let overflows = detect_quotient_overflow(mut writer, type.width, dividend: first, divisor: second)
+        mut flow.fail_when(mut writer, registers, overflows, failure)?
+      }
+      let refined = refine_divisor(mut writer, type, dividend: first, divisor: second)
+      let division = match operator {
+        Quotient => meaning.IntegerBinary.Divide(type.signedness)
+        Remainder => meaning.IntegerBinary.Remainder(type.signedness)
+      }
+      Ok(combine_integers(mut writer, division, type.width, left: first, right: refined))
+    }
+    Shift(operator, type, value, amount, amount_width, outside) => {
+      let shifted = read_scalar(mut writer, values, registers, value)?
+      let count = read_scalar(mut writer, values, registers, amount)?
+      if outside is Otherwise(failure) {
+        let is_outside = is_past_width(mut writer, type.width, count, amount_width)
+        mut flow.fail_when(mut writer, registers, is_outside, failure)?
+      }
+      let shift = match operator {
+        Left => meaning.IntegerBinary.ShiftLeft
+        Right => meaning.IntegerBinary.ShiftRight(type.signedness)
+      }
+      let resized = resize_amount(mut writer, count, source: amount_width, target: type.width)
+      Ok(combine_integers(mut writer, shift, type.width, left: shifted, right: resized))
+    }
+    ConvertFloat(source, target, value, outside) => {
+      let input = read_scalar(mut writer, values, registers, value)?
+      if outside is Otherwise(failure) {
+        let is_outside = is_outside_integer(mut writer, input, source, target)
+        mut flow.fail_when(mut writer, registers, is_outside, failure)?
+      }
+      let claim = ssa.Claim.ConvertsTo(signedness: target.signedness, width: target.width)
+      let refined = mut writer.refine(input, source.scalar(), own claim)
+      let conversion = meaning.Conversion.FloatToInteger(signedness: target.signedness, source, target: target.width)
+      Ok(mut writer.compute(ssa.Operation.Convert(conversion, value: refined)))
+    }
+    Index(..) | Slice(..) => Err(TranslationError.Unhandled(Construct.Buffer))
+  }
+}
+
+fn translate_definition(
+  writer: mut emission.Writer,
+  values: Values,
+  registers: Registers,
+  flow: mut Flow,
+  definition: procedure.Definition,
+) -> Result[ssa.ValueId, TranslationError] {
+  let operation = match definition {
+    Use(operand) => return read_scalar(mut writer, values, registers, operand)
+    Checked(operation) => return translate_checked(mut writer, values, registers, mut flow, operation)
+    Unary(operator, operand) =>
+      ssa.Operation.Unary(operator, value: read_scalar(mut writer, values, registers, operand)?)
+    Integer(operator, width, left, right) => ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator, width),
+      left: read_scalar(mut writer, values, registers, left)?,
+      right: read_scalar(mut writer, values, registers, right)?,
+    )
+    Float(operator, precision, left, right) => ssa.Operation.Binary(
+      operator: meaning.Binary.OnFloats(operator, precision),
+      left: read_scalar(mut writer, values, registers, left)?,
+      right: read_scalar(mut writer, values, registers, right)?,
+    )
+    FusedMultiplyAdd(precision, first, second, addend) => ssa.Operation.FusedMultiplyAdd(
+      precision,
+      first: read_scalar(mut writer, values, registers, first)?,
+      second: read_scalar(mut writer, values, registers, second)?,
+      addend: read_scalar(mut writer, values, registers, addend)?,
+    )
+    Compare(comparison, left, right) => ssa.Operation.Compare(
+      comparison,
+      left: read_scalar(mut writer, values, registers, left)?,
+      right: read_scalar(mut writer, values, registers, right)?,
+    )
+    Convert(conversion: PointerToInteger | IntegerToPointer, ..) =>
+      return Err(TranslationError.Unhandled(Construct.Pointer))
+    Convert(conversion, operand) =>
+      ssa.Operation.Convert(conversion, value: read_scalar(mut writer, values, registers, operand)?)
+    Select(condition, yes, no) => {
+      let type = operand_scalar(yes).ok_or(TranslationError.Unhandled(Construct.Aggregate))?
+      if type is Pointer {
+        return Err(TranslationError.Unhandled(Construct.Pointer))
+      }
+      ssa.Operation.Select(
+        type,
+        condition: read_scalar(mut writer, values, registers, condition)?,
+        yes: read_scalar(mut writer, values, registers, yes)?,
+        no: read_scalar(mut writer, values, registers, no)?,
+      )
+    }
+    Record(_) | Array(_) | Variant(..) | Discriminant(_) => return Err(TranslationError.Unhandled(Construct.Aggregate))
+    PointerDifference(..) | AddressOf(_) | CodeAddress(_) | SiteAddress(_) | Allocate(..) =>
+      return Err(TranslationError.Unhandled(Construct.Pointer))
+    Header(..) | Text(_) | SpareAddress(_) | Pop(..) | Remove(..) =>
+      return Err(TranslationError.Unhandled(Construct.Buffer))
+    LoadAtomic(_) | ExchangeAtomic(..) | CompareExchangeAtomic(..) =>
+      return Err(TranslationError.Unhandled(Construct.Memory))
+  }
+  Ok(mut writer.compute(own operation))
+}
