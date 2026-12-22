@@ -523,6 +523,11 @@ of type `Contents(region)`, so memory needs no separate analysis.
 - **Heap memory is freed or returned.** At a `Return`, the contents of memory
   behind a pointer are freed, moved by `Adopt`, or listed. When the result
   points to it, its region has a place under `ResultMemory`.
+- **A block takes contents only of a region that arrives.** `emission.thread`
+  follows each region from the blocks that leave it with contents and stops where
+  its contents end. A join or a loop header where a region does not arrive has no
+  parameter for it, so a local that ends within an iteration is not live around
+  the loop.
 - **A function returns the contents that it changed.** `ssa.check` rejects a
   `Return` that omits them, because dead store elimination would delete the
   store.
@@ -763,12 +768,6 @@ subtraction differently. Two proofs in layout/interning.strat need the promise
 of `Interner.intern` that a new element is the one that was given, which the
 library of the release does not state.
 
-**A local of a loop's body gets a memory parameter at each enclosing loop
-header.** `emission.thread` cannot tell that its contents end with the
-iteration. MIR states the scope of a local with `Live` and `Dead`, and
-`description` drops both. An executable graph that kept them would remove these
-parameters.
-
 ## Proven facts in SSA
 
 `Refine` defines a new value equal to its input with a narrower range or a
@@ -918,9 +917,10 @@ value, or saves a register. No other function has one.
 generators add the area of their outgoing arguments, and the interpreter uses
 the same offsets.
 
-- A slot is live where the contents of a region that names it are live, over
-  every block of a loop around them. Slots whose live ranges are disjoint may
-  share bytes.
+- A slot is live from an access that defines contents of a region that names it
+  to the last access that such contents reach, over every block of a loop
+  around them. `Absent` and `Discard` have no code and are not accesses. Slots
+  whose live ranges are disjoint may share bytes.
 - A slot takes no stack if no contents belong to it. `ssa.check` therefore
   rejects an access to a slot through a region that does not name the slot. It
   follows an address through computations, claims, block parameters, and
