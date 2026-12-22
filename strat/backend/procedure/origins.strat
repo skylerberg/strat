@@ -1,7 +1,15 @@
 use backend.convention
 use backend.layout
 
-public type UncoveredOrigin(holder: LocalId, origin: Origin)
+type ValueFacts(origins: List[Origin], allocations: List[UInt64])
+
+public type Leak =
+  | Undeclared(holder: LocalId, origin: Origin)
+  | Unexposed(origin: Origin)
+  | UnexposedAllocation
+  | WritesConstant
+
+public type RefusedStore(leak: Leak, block: BlockId, effect: Effect)
 
 fn include(origins: mut List[Origin], added: List[Origin]) {
   for origin in added {
@@ -72,7 +80,10 @@ fn Builder.list_contents(self, location: Origin) -> List[Origin] {
 }
 
 fn Builder.origins_of_value(self, value: Value) -> List[Origin] {
-  self.value_origins.get(value.index).copy().unwrap_or([])
+  match self.value_facts.get(value.index) {
+    Some(facts) => facts.origins.copy()
+    None => []
+  }
 }
 
 fn crosses_borrow(step: Step) -> Bool {
@@ -119,6 +130,9 @@ fn Builder.origins_of_place(self, place: Place, is_copy: Bool) -> List[Origin] {
   }
   if place.root is Held(value) {
     return self.origins_of_value(value)
+  }
+  if place.root is Target(pointer) && !self.allocations_of_value(pointer).is_empty() {
+    return self.origins_of_value(pointer)
   }
   var origins: List[Origin] = []
   if pointers.any(convention.is_raw) {
@@ -237,57 +251,132 @@ fn Builder.origins_of_result(self, call: Call) -> List[Origin] {
   origins
 }
 
-fn find_uncovered(holder: LocalId, stored: List[Origin], declared: List[Dependency]) -> Option[UncoveredOrigin] {
+fn Builder.allocations_of_value(self, value: Value) -> List[UInt64] {
+  match self.value_facts.get(value.index) {
+    Some(facts) => facts.allocations.copy()
+    None => []
+  }
+}
+
+fn Builder.allocations_of_operands(self, operands: List[Operand]) -> List[UInt64] {
+  var allocations: List[UInt64] = []
+  for operand in operands {
+    match operand {
+      Value(value) => mut allocations.append(self.allocations_of_value(value))
+      Copy(place) | Move(place) => if place.root is Held(value) {
+        mut allocations.append(self.allocations_of_value(value))
+      }
+      Empty | Constant(..) => {}
+    }
+  }
+  allocations
+}
+
+fn owns_memory(value: layout.Layout) -> Bool {
+  value.pointers().any(fn(pointer) { is_owning_target(pointer.target) })
+}
+
+fn Builder.describe_definition(self, definition: Definition, produced: layout.Layout) -> ValueFacts {
+  let allocations = match definition {
+    Allocate(..) | Pop(..) | Remove(..) => if owns_memory(produced) { [self.value_facts.length()] } else { [] }
+    Use(operand) | Header(address: operand, ..) => self.allocations_of_operands([operand.copy()])
+    Select(yes, no, ..) => self.allocations_of_operands([yes.copy(), no.copy()])
+    Record(fields) | Array(elements: fields) | Variant(fields, ..) => self.allocations_of_operands(fields)
+    AddressOf(place) => if place.root is Target(pointer) { self.allocations_of_value(pointer) } else { [] }
+    _ => []
+  }
+  ValueFacts(origins: self.origins_of_definition(definition, produced), own allocations)
+}
+
+fn Builder.describe_result(self, call: Call, produced: layout.Layout) -> ValueFacts {
+  ValueFacts(
+    origins: self.origins_of_result(call),
+    allocations: if owns_memory(produced) { [self.value_facts.length()] } else { [] },
+  )
+}
+
+fn Builder.list_leaving(self, operand: Operand) -> ValueFacts {
+  let origins = match operand {
+    Copy(place) | Move(place) => self.origins_of_place(place, is_copy: true)
+    Empty | Constant(..) | Value(_) => self.origins_of_operand(operand)
+  }
+  ValueFacts(own origins, allocations: self.allocations_of_operands([operand.copy()]))
+}
+
+fn Builder.find_unexposed(self, leaving: ValueFacts) -> Option[Leak] {
+  for origin in leaving.origins {
+    if origin is Stored(_) | Incoming(_) && !self.exposed_origins.contains(origin) {
+      return Some(Leak.Unexposed(origin))
+    }
+  }
+  if leaving.allocations.any(fn(allocation) { !self.exposed_allocations.contains(allocation) }) {
+    return Some(Leak.UnexposedAllocation)
+  }
+  None
+}
+
+fn find_undeclared(holder: LocalId, stored: List[Origin], declared: List[Dependency]) -> Option[Leak] {
   for origin in stored {
     if !(origin is StaticData) && !declared.any(fn(dependency) { dependency.origin == origin }) {
-      return Some(UncoveredOrigin(holder, origin))
+      return Some(Leak.Undeclared(holder, origin))
     }
   }
   None
 }
 
-fn Builder.note_stored(mut self, target: Place, stored: List[Origin]) -> Result[Unit, Misuse] {
-  if stored.is_empty() {
-    return Ok(Unit)
-  }
-  if target.root is Target(pointer) {
-    if mut self.value_origins.get_mut(pointer.index) is Some(origins) && origins.is_empty() {
-      include(mut origins, stored)
-      return Ok(Unit)
-    }
-  }
+fn Builder.find_leak(self, target: Place, stored: List[Origin], leaving: ValueFacts) -> Option[Leak] {
   for location in self.locate(target) {
-    let uncovered = match location {
-      Stored(local) => match self.declaration(local) {
-        Some(declaration) => find_uncovered(local, stored, declaration.dependencies.held)
-        None => None
-      }
-      Incoming(parameter) => match self.entry.parameters.get(parameter) {
-        Some(declaration) => find_uncovered(LocalId.Parameter(parameter), stored, declaration.dependencies.behind)
-        None => None
-      }
-      StaticData | External => None
+    let leak = match location {
+      Stored(local) => find_undeclared(local, stored, self.declaration(local)?.dependencies.held)
+      Incoming(parameter) =>
+        find_undeclared(LocalId.Parameter(parameter), stored, self.entry.parameters.get(parameter)?.dependencies.behind)
+      StaticData => Some(Leak.WritesConstant)
+      External => self.find_unexposed(leaving)
     }
-    if uncovered is Some(missing) {
-      return Err(Misuse.UndeclaredOrigin(missing))
+    if leak is Some(_) {
+      return leak
     }
   }
-  Ok(Unit)
+  None
 }
 
-fn Builder.note_effect(mut self, effect: Effect) -> Result[Unit, Misuse] {
+fn Builder.note_stored(mut self, target: Place, stored: List[Origin], leaving: ValueFacts) -> Option[Leak] {
+  if target.root is Target(pointer) && !target.steps.any(crosses_borrow) {
+    if mut self.value_facts.get_mut(pointer.index) is Some(facts) && !facts.allocations.is_empty() {
+      include(mut facts.origins, stored)
+      return None
+    }
+  }
+  self.find_leak(target, stored, leaving)
+}
+
+fn Builder.note_effect(mut self, effect: Effect) -> Option[Leak] {
   match effect {
     Store(target, value) | Push(buffer: target, value, ..) | Insert(buffer: target, value, ..) => {
       let stored = self.origins_of_operand(value)
-      mut self.note_stored(target, stored)
+      let leaving = self.list_leaving(value)
+      mut self.note_stored(target, stored, leaving)
     }
     AppendElements(target, source, element, ..) => {
       if element.pointers().is_empty() {
-        return Ok(Unit)
+        return None
       }
       let stored = self.origins_of_taken(source, element)
-      mut self.note_stored(target, stored)
+      var origins = stored.copy()
+      if owns_memory(element) {
+        include(mut origins, self.locate(source))
+      }
+      let leaving = ValueFacts(own origins, allocations: [])
+      mut self.note_stored(target, stored, leaving)
     }
-    Expose(_) | Free(_) | SetLength(..) | Reallocate(..) => Ok(Unit)
+    Expose(pointer) => {
+      let leaving = self.list_leaving(pointer)
+      include(mut self.exposed_origins, leaving.origins)
+      for allocation in leaving.allocations {
+        mut self.exposed_allocations.insert(allocation)
+      }
+      None
+    }
+    Free(_) | SetLength(..) | Reallocate(..) => None
   }
 }
