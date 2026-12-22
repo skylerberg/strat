@@ -1,7 +1,9 @@
 use backend.build
 use backend.image
 use backend.image_file
+use backend.object
 use backend.stored_program
+use backend.symbol
 use codegen.backend
 use compilation
 use core.identity
@@ -11,10 +13,13 @@ use diagnostics.locations
 use driver
 use driver.codegen_pass
 use driver.status_line as status_line_module
+use mir.mir
 use native_compilation
+use specialization
 use standard.files
 use standard.numbers.integers
 use standard.ordering
+use standard.sqlite
 use standard_library.libc
 use support.format
 use support.profile
@@ -45,14 +50,10 @@ fn report_native_failure(message: String) -> ExitCode
   driver.exit_cannot_run
 }
 
-fn prepare_image_directory(project_root: files.Path, build_profile: profile.Profile) -> Result[files.Path, String]
+fn prepare_dev_image_directory(project_root: files.Path) -> Result[files.Path, String]
   uses FileRead, FileWrite
 {
-  let profile_directory = match build_profile {
-    Development => "dev"
-    Release => "release"
-  }
-  let directory = project_root.join("_build").join("driver").join("native").join(profile_directory)
+  let directory = project_root.join("_build").join("driver").join("native").join("dev")
   files.create_directories(directory).map_error(fn(error) {
     "cannot create ${format.path(directory)}: ${format.system_error(error)}"
   })?
@@ -91,6 +92,233 @@ fn deliver_image(
   }
 }
 
+fn render_moved(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  moved: List[native_compilation.MovedEntry],
+) -> Result[List[object.Fragment], sqlite.Error]
+  uses Panic, RunForever
+{
+  let definitions = moved.map(fn(entry) { entry.origin }).sorted_unique()
+  workspace.load_root_definitions(mut store, session, definitions, mut core_definitions, mut type_facts)?
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, definitions)?
+  Ok(moved.flat_map(fn(entry) { native_compilation.render_positions(core_definitions, file_table, entry.origin, entry.parts) }))
+}
+
+fn compile_dev_program(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  evaluations: mut compilation.Evaluations,
+  target: build.Target,
+  goal: native_compilation.Goal,
+  previous: Option[List[UInt8]],
+  stored: mut stored_program.StoredProgram,
+  worker_count: UInt64,
+) -> Result[Option[build.CompiledChange], sqlite.Error]
+  uses Panic, RunForever, Tasks
+{
+  let main = goal.main()
+  let known_baseline = native_compilation.decode_baseline[database.CodeBaseline](previous, main)
+    .map_error(fn(message) { database.corrupt_row_error(message) })?
+  let is_whole = previous is None
+  if !is_whole && known_baseline is None {
+    return Ok(None)
+  }
+  let (baseline: code, changes) = mut store.advance_code_baseline(known_baseline, session.active_package_ids)?
+  workspace.load_root_definitions(mut store, session, goal.list_tests(), mut core_definitions, mut type_facts)?
+  let roots = goal.list_roots(core_definitions)
+  let system = target.system()
+  let edit = if is_whole {
+    native_compilation.Edit(selected: own roots, moved: [])
+  } else {
+    let Known(changed, changed_interfaces, relocated) = changes else {
+      return Ok(None)
+    }
+    let Some((selected: edited, moved)) = native_compilation.find_edit(
+      changed,
+      changed_interfaces,
+      relocated,
+      mut stored,
+    ).map_error(fn(message) { database.corrupt_row_error(message) })? else {
+      return Ok(None)
+    }
+    let Some(known) = native_compilation.list_known(mut stored, roots) else {
+      return Ok(None)
+    }
+    let constants = native_compilation.list_constants(edited)
+    let evaluated = compilation.load_unknown_code(
+      mut core_definitions,
+      mut type_facts,
+      mut file_table,
+      mir.MirTable.default(),
+      mut evaluations,
+      system,
+      mut store,
+      session,
+      constants.map(fn(constant) { compilation.CodeRequest.Constant(constant) }),
+      is_known: fn(_) { true },
+    )?
+    let Some(readers) = native_compilation.find_dependents_of_toggled_constants(
+      mut stored,
+      constants,
+      evaluated.todo_constants,
+    ) else {
+      return Ok(None)
+    }
+    var selected = own edited
+    mut selected.append(
+      native_compilation.decode_names(readers).map_error(fn(message) { database.corrupt_row_error(message) })?,
+    )
+    mut selected.append(native_compilation.list_unknown_roots(roots, known))
+    native_compilation.Edit(own selected, own moved)
+  }
+  var search = compilation.ProgramSearch.start(edit.selected)
+  while !search.is_finished() {
+    mut search.expand(mut store, session, mut core_definitions, mut type_facts, mut evaluations)?
+    let known: Set[specialization.Named] = if is_whole {
+      []
+    } else {
+      let Some(present) = native_compilation.list_known(mut stored, search.candidates()) else {
+        return Ok(None)
+      }
+      own present
+    }
+    mut search.select_unknown(known)
+  }
+  let (compile: listed, remove) = (own search).finish()
+  let bodies = compilation.load_bodies(
+    mut store,
+    session,
+    mut core_definitions,
+    mut type_facts,
+    mut file_table,
+    mut evaluations,
+    system,
+    native_compilation.list_requests(listed),
+  )?
+  let (placed: compiled_fragments, written) = native_compilation.compile_entries(
+    core_definitions,
+    type_facts,
+    file_table,
+    evaluations,
+    bodies,
+    listed,
+    goal,
+    target,
+    is_release: false,
+    worker_count,
+  )
+  var placed = own compiled_fragments
+  let erased = remove.map(native_compilation.encode_name)
+  var removed: List[symbol.Symbol] = []
+  if !is_whole {
+    let moved = edit.moved.filter(fn(named) { !written.contains_key(native_compilation.encode_name(named)) })
+    var touched = copy erased
+    for key in written.keys() {
+      mut touched.push(copy key)
+    }
+    let Some(replaced) = mut stored.find_entries(touched) else {
+      return Ok(None)
+    }
+    let Some(moved_entries) = mut stored.find_entries(moved.map(native_compilation.encode_name)) else {
+      return Ok(None)
+    }
+    let decoded_moved = native_compilation.decode_moved(moved_entries)
+      .map_error(fn(message) { database.corrupt_row_error(message) })?
+    mut placed.append(render_moved(mut store, session, mut core_definitions, mut type_facts, mut file_table, decoded_moved)?)
+    removed = native_compilation.list_removed(replaced, placed)
+  }
+  Ok(
+    Some(
+      build.CompiledChange(
+        own placed,
+        own removed,
+        entries: stored_program.EntryChanges(own written, own erased),
+        baseline: native_compilation.encode_baseline(own code, main),
+      ),
+    ),
+  )
+}
+
+fn build_release_natively(
+  target: build.Target,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  evaluations: mut compilation.Evaluations,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  goal: native_compilation.Goal,
+  worker_count: UInt64,
+  destination: files.Path,
+) -> Result[Unit, ExitCode]
+  uses Console, FileWrite, Handles, Panic, Random, RunForever, status_line_module.StatusLine, Tasks
+{
+  let prepared = {
+    let loaded_roots = workspace.load_root_definitions(
+      mut store,
+      session,
+      goal.list_tests(),
+      mut core_definitions,
+      mut type_facts,
+    )
+    match own loaded_roots {
+      Ok(_) => {}
+      Err(error) => return Err(codegen_pass.report_database_error(error))
+    }
+    let roots = goal.list_roots(core_definitions)
+    let listed = match compilation.list_program(
+      mut store,
+      session,
+      mut core_definitions,
+      mut type_facts,
+      mut evaluations,
+      selected: roots,
+      known: [],
+    ) {
+      Ok(program_list) => own program_list
+      Err(error) => return Err(codegen_pass.report_database_error(error))
+    }
+    let bodies = match compilation.load_bodies(
+      mut store,
+      session,
+      mut core_definitions,
+      mut type_facts,
+      mut file_table,
+      mut evaluations,
+      target.system(),
+      native_compilation.list_requests(listed.compile),
+    ) {
+      Ok(checked) => own checked
+      Err(error) => return Err(codegen_pass.report_database_error(error))
+    }
+    (own listed.compile, own bodies)
+  }
+  let (listed, bodies) = own prepared
+  let batch = native_compilation.compile_entries(
+    core_definitions,
+    type_facts,
+    file_table,
+    evaluations,
+    bodies,
+    listed,
+    goal,
+    target,
+    is_release: true,
+    worker_count,
+  )
+  match build.build_whole_image(destination, target, goal.describe_build(), own batch.placed) {
+    Ok(_) => Ok(Unit)
+    Err(error) => Err(report_native_failure(describe_publish_error(destination, error)))
+  }
+}
+
 internal fn build_natively(
   project_root: files.Path,
   compiler_version: String,
@@ -111,27 +339,68 @@ internal fn build_natively(
   let Some(target) = build.Target.from_system(system, x86_64_level: x86_64) else {
     return Err(report_native_failure("the native backend does not support this target"))
   }
-  let directory = prepare_image_directory(project_root, build_profile).map_error(fn(message) {
-    report_native_failure(message)
-  })?
-  let name = name_image(core_definitions, goal)
   let worker_count = ordering.max(Environment.platform().processor_count, 1)
   status_line_module.StatusLine.show_activity("compiling natively")
-  while true {
-    let outcome = native_compilation.build_program(
-      directory,
-      name,
-      compiler_version,
+  if build_profile is Release {
+    return build_release_natively(
       target,
-      mut store,
-      session,
       mut core_definitions,
       mut type_facts,
       mut file_table,
       mut evaluations,
+      mut store,
+      session,
       goal,
-      is_release: build_profile is Release,
       worker_count,
+      destination,
+    )
+  }
+  let directory = prepare_dev_image_directory(project_root).map_error(fn(message) {
+    report_native_failure(message)
+  })?
+  let name = name_image(core_definitions, goal)
+  while true {
+    let outcome = build.build[sqlite.Error](
+      directory,
+      name,
+      compiler_version,
+      target,
+      goal.describe_build(),
+      is_release: false,
+      compile_incremental: fn(previous, stored) modifies core_definitions, type_facts, file_table, evaluations, store {
+        compile_dev_program(
+          mut store,
+          session,
+          mut core_definitions,
+          mut type_facts,
+          mut file_table,
+          mut evaluations,
+          target,
+          goal,
+          Some(copy previous),
+          mut stored,
+          worker_count,
+        )
+      },
+      compile_whole: fn(stored) modifies core_definitions, type_facts, file_table, evaluations, store {
+        let compiled = compile_dev_program(
+          mut store,
+          session,
+          mut core_definitions,
+          mut type_facts,
+          mut file_table,
+          mut evaluations,
+          target,
+          goal,
+          None,
+          mut stored,
+          worker_count,
+        )?
+        match own compiled {
+          Some(change) => Ok(own change)
+          None => Panic.crash("compiler bug: a whole program was not compiled")
+        }
+      },
       clone: image_file.clone_file,
     )
     let publication = match own outcome {
