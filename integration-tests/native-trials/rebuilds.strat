@@ -1,0 +1,278 @@
+use backend.build
+use backend.linker
+use backend.image
+use backend.routines
+use backend.store
+use core.identity
+use database
+use packages.project
+use standard.binary
+use standard.files
+use support.path
+
+type Rebuild(directory: String, file: String, written: String, replacement: String)
+
+type StageTime(name: String, elapsed: Duration)
+
+type BuildMeasurement(
+  name: String,
+  times: List[StageTime],
+  calls: List[StoreCall],
+  fragment_count: UInt64,
+  fragment_bytes: UInt64,
+  removed_count: UInt64,
+  patch_count: UInt64,
+  patch_bytes: UInt64,
+  defect_count: UInt64,
+)
+
+type DefinitionDigest(body: Option[store.Digest], interface: Option[store.Digest], constant: Option[store.Digest])
+
+type StoredProgram(linked: List[UInt8], placements: List[UInt8])
+
+let rebuilds: List[Rebuild] = [
+  Rebuild(directory: "tools/strat-lint", file: "main.strat", written: "linting ", replacement: "checking "),
+  Rebuild(
+    directory: "tools/strat-show",
+    file: "show.strat",
+    written: "is visible here but has no definition to show",
+    replacement: "is visible but has no definition to show",
+  ),
+  Rebuild(
+    directory: "tools/strat-doctest",
+    file: "main.strat",
+    written: "_build/doctest, which replaces",
+    replacement: "_build/doctest, and it replaces",
+  ),
+  Rebuild(
+    directory: "tools/strat-query-stats",
+    file: "main.strat",
+    written: "cannot read ",
+    replacement: "could not read ",
+  ),
+]
+
+let measured_compiler: store.Digest = store.Digest(high: 7, low: 7)
+let placement_format: UInt64 = 1
+
+type Stopwatch(started: Duration, times: List[StageTime])
+
+fn Stopwatch.start() -> Stopwatch
+  uses Clock
+{
+  Stopwatch(started: Clock.monotonic(), times: [])
+}
+
+fn Stopwatch.record(mut self, name: String)
+  uses Clock
+{
+  let now = Clock.monotonic()
+  mut self.times.push(StageTime(name: name.copy(), elapsed: now.subtract(self.started)))
+  self.started = Clock.monotonic()
+}
+
+fn Rebuild.edit(self, packages: List[project.Package]) -> List[project.Package] {
+  packages.map(fn(package) {
+    let files = package.files.map(fn(file) {
+      let text = String.from_utf8_lossy(file.bytes)
+      if file.path.ends_with(self.file) && text.contains(self.written) {
+        file.copy() with (bytes: text.replace_first(self.written, self.replacement).bytes().copy())
+      } else {
+        file.copy()
+      }
+    })
+    package.copy() with (own files)
+  })
+}
+
+fn digest_definition(program: CheckedProgram, definition: identity.DefinitionId) -> DefinitionDigest {
+  let body = program.mir_table.bodies.get(definition).map(fn(graph) { store.Digest.of(binary.encode(graph)) })
+  let interface = program.definitions.find_interface(definition).map(fn(declared) {
+    store.Digest.of(binary.encode(declared))
+  })
+  let constant = program.constants.get(definition).map(fn(value) { store.Digest.of(binary.encode(value)) })
+  DefinitionDigest(body, interface, constant)
+}
+
+fn list_changed(before: CheckedProgram, after: CheckedProgram) -> Set[identity.DefinitionId] {
+  var changed: Set[identity.DefinitionId] = []
+  for definition in after.mir_table.bodies.keys() {
+    if digest_definition(before, definition) != digest_definition(after, definition) {
+      mut changed.insert(definition)
+    }
+  }
+  for definition in before.mir_table.bodies.keys() {
+    if !after.mir_table.bodies.contains_key(definition) {
+      mut changed.insert(definition)
+    }
+  }
+  changed
+}
+
+fn measure_build(
+  name: String,
+  program: CheckedProgram,
+  roots: ProgramRoots,
+  target: Target,
+  lowering: build.LoweringPath,
+  profile: build.Profile,
+  changed: Set[identity.DefinitionId],
+  stored: mut StoredProgram,
+  artifacts: mut MeasuredArtifacts,
+) -> Result[BuildMeasurement, TrialError]
+  uses Clock, Panic, RunForever, Tasks
+{
+  var stopwatch = Stopwatch.start()
+  let is_first = stored.linked.is_empty()
+  var linked = if is_first {
+    build.LinkedProgram.empty()
+  } else {
+    build.LinkedProgram.decode(stored.linked.copy(), measured_compiler).ok_or(TrialError.InvalidEntry)?
+  }
+  mut stopwatch.record("load the program")
+  let outcome = provide mut artifacts {
+    build.compile_change(
+      program.definitions,
+      program.type_facts,
+      program.mir_table,
+      program.constants,
+      roots: roots.instances(),
+      changed,
+      relocated: [],
+      mut linked,
+      resolve_position: fn(position) { resolve_position(program, position) },
+      compiler: measured_compiler,
+      path: lowering,
+      generator: target.generator(),
+      profile,
+      strategy: default_strategy(profile),
+      counts_blocks: false,
+    )
+  }
+  let compiled = (own outcome).map_error(fn(error) { TrialError.Unbuilt(error.copy()) })?
+  mut stopwatch.record("compile the change")
+  let change = compiled.change.copy()
+  var update: Option[linker.Update] = None
+  if is_first {
+    let arranged = linker.arrange(image.list_spaces(target.format()), change.placed.copy()).map_error(fn(error) {
+      TrialError.Unlinked(error.copy())
+    })?
+    mut stopwatch.record("link")
+    stored.placements = arranged.placements.encode(placement_format, placement_format).map_error(fn(error) {
+      TrialError.Unlinked(error.copy())
+    })?
+    update = Some(arranged.update.copy())
+    mut stopwatch.record("store the placements")
+  } else {
+    let placements = linker.StoredPlacements.open(stored.placements.copy(), placement_format, placement_format).ok_or(
+      TrialError.InvalidEntry,
+    )?
+    mut stopwatch.record("load the placements")
+    let relinked = placements.link(change.copy(), placement_format, placement_format).map_error(fn(error) {
+      TrialError.Unlinked(error.copy())
+    })?
+    mut stopwatch.record("link")
+    update = Some(relinked.update.copy())
+    stored.placements = relinked.file_change.copy().apply(stored.placements.copy())
+    mut stopwatch.record("store the placements")
+  }
+  stored.linked = (linked.encode(measured_compiler).map_error(fn(error) { TrialError.Unbuilt(error.copy()) })?).apply(
+    stored.linked.copy(),
+  )
+  mut stopwatch.record("store the program")
+  var fragment_bytes: UInt64 = 0
+  for fragment in change.placed {
+    fragment_bytes = fragment_bytes.wrapping_add(fragment.bytes.length())
+  }
+  var patch_bytes: UInt64 = 0
+  let patches = match update {
+    Some(present) => present.patches.copy()
+    None => []
+  }
+  for patch in patches {
+    patch_bytes = patch_bytes.wrapping_add(patch.bytes.length())
+  }
+  Ok(
+    BuildMeasurement(
+      name: name.copy(),
+      times: stopwatch.times.copy(),
+      calls: mut artifacts.take_calls(),
+      fragment_count: change.placed.length(),
+      own fragment_bytes,
+      removed_count: change.removed.length(),
+      patch_count: patches.length(),
+      own patch_bytes,
+      defect_count: compiled.defects.length(),
+    ),
+  )
+}
+
+fn check_rebuild(
+  store: mut database.Store,
+  standard: project.Package,
+  name: String,
+  own_packages: List[project.Package],
+  target: Target,
+) -> Result[CheckedProgram, TrialError]
+  uses Panic, RunForever
+{
+  var packages = [standard.copy()]
+  mut packages.append_items(own_packages)
+  check_packages(mut store, name, packages, target.system(), list_roots: fn(entries) { entries.mains.copy() })
+}
+
+fn measure_rebuild(
+  store: mut database.Store,
+  standard: project.Package,
+  rebuild: Rebuild,
+  target: Target,
+  lowering: build.LoweringPath,
+  profile: build.Profile,
+) -> Result[List[BuildMeasurement], TrialError]
+  uses Clock, FileRead, Panic, RunForever, Tasks
+{
+  let directory = files.Path.new(standard.directory).join("..").join(rebuild.directory)
+  let written = load_packages(SurveyedProgram(name: rebuild.directory.copy(), location: own directory))?
+  let before = check_rebuild(mut store, standard, rebuild.directory, written, target)?
+  let after = check_rebuild(mut store, standard, rebuild.directory, rebuild.edit(written), target)?
+  let main = before.entries.mains.first().ok_or(TrialError.InvalidEntry)?
+  let roots = ProgramRoots.EntersMain(main)
+  let changed = list_changed(before, after)
+  var stored = StoredProgram(linked: [], placements: [])
+  var artifacts = MeasuredArtifacts.create()
+  let label = "${rebuild.directory}, ${describe_profile(profile)}"
+  let first = measure_build(
+    "${label}, first build",
+    before,
+    roots,
+    target,
+    lowering,
+    profile,
+    [],
+    mut stored,
+    mut artifacts,
+  )?
+  let unchanged = measure_build(
+    "${label}, no edit",
+    before,
+    roots,
+    target,
+    lowering,
+    profile,
+    [],
+    mut stored,
+    mut artifacts,
+  )?
+  let edited = measure_build(
+    "${label}, ${changed.length()} changed definitions",
+    after,
+    roots,
+    target,
+    lowering,
+    profile,
+    changed,
+    mut stored,
+    mut artifacts,
+  )?
+  Ok([own first, own unchanged, own edited])
+}
