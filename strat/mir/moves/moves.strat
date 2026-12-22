@@ -2,6 +2,7 @@ use core
 use core.types
 use mir.mir
 use standard.collections
+use standard.ordering
 use support.language
 use type_properties
 
@@ -37,6 +38,7 @@ fn decide_type_moves(
 type UsePosition = Read | Owned | Passed(index: UInt64, mode: language.Mode)
 
 type Demand = Read | Lend | Move(operand_type: types.Type, consumption: mir.Consumption)
+
 type Request(argument: Option[UInt64], place: mir.Place, origin: core.Origin, kind: Demand)
 
 fn record_operand_use(uses_out: mut List[Request], operand: mir.Operand, position: UsePosition) {
@@ -540,4 +542,829 @@ internal fn analyse_with(
     ownership: own ownership,
     entries: own entries,
   )
+}
+
+public type UseKind = Read | Copy | Lend | Move | MissingOwn
+
+public type PathEffect = Untracked | Read(interval: PathRange) | Move(interval: PathRange, borrowed: Bool)
+
+public type Use(
+  argument: Option[UInt64],
+  place: mir.Place,
+  origin: core.Origin,
+  kind: UseKind,
+  effect: PathEffect,
+)
+  invariant effect is Move(..) ==> kind is Move
+
+public type StatementEffects(
+  operands: List[Use],
+  initialized: Option[PathRange],
+  ended: List[PathRange],
+)
+
+public type BlockEffects(
+  statements: List[StatementEffects],
+  terminator: List[Use],
+  on_entry: List[PathRange],
+)
+
+public fn BlockEffects.statement(self, step: UInt64) -> view StatementEffects
+  uses Panic unless step < self.statements.length()
+  cost time O(1)
+{
+  self.statements[step]
+}
+
+fn MovePaths.resolve_operands(self, resources: mir.Delegations, ownership: List[LocalOwnership], operands: mut List[Use])
+  uses Panic
+{
+  for operand in mut operands {
+    let candidate = resource_path(resources, operand.place)
+    if own candidate is Some(path) {
+      if operand.kind is Move && !mir.is_in_sequence(operand.place) {
+        if self.subtree(path) is Some(interval) {
+          let borrowed = ownership[path.local] is BorrowedMut || operand.place.root != mir.Root.Local(path.local)
+            || operand.place.projections.any(fn(step) { step is DerefMut })
+          operand.effect = PathEffect.Move(interval: copy interval, borrowed)
+        }
+      } else if self.read_range(own path) is Some(interval) {
+        operand.effect = PathEffect.Read(interval: copy interval)
+      }
+    }
+  }
+}
+
+public fn Analysis.use_conflict(self, state: State, operand: Use) -> Option[EmptyPath]
+  views self
+  uses Panic
+{
+  match operand.effect {
+    Read(interval) | Move(interval, ..) => self.find_empty(state, interval)
+    Untracked => None
+  }
+}
+
+fn MovePaths.resolve_block(self, resources: mir.Delegations, ownership: List[LocalOwnership], effects: mut BlockEffects, basic: mir.BasicBlock)
+  uses Panic
+{
+  for index, statement in basic.statements.enumerate() {
+    let effect = mut effects.statements[index]
+    self.resolve_operands(resources, ownership, mut effect.operands)
+    if initialized_path(resources, statement) is Some(path) {
+      effect.initialized = self.subtree(path)
+    }
+    if statement.kind is Basic(Dead(locals)) {
+      effect.ended = self.local_ranges(locals)
+    }
+  }
+  self.resolve_operands(resources, ownership, mut effects.terminator)
+}
+
+fn State.assign(mut self, interval: PathRange, value: PathState)
+  ensures self.paths.length() == old(self.paths.length())
+  ensures forall i in interval.start..interval.stop => self.paths[i] == value
+  ensures forall i in 0..interval.start => self.paths[i] == old(self.paths.model())[i]
+  ensures forall i in interval.stop..self.paths.length() => self.paths[i] == old(self.paths.model())[i]
+  uses Panic unless interval.stop <= self.paths.length()
+  cost time O(interval.stop - interval.start)
+{
+  if interval.stop > self.paths.length() {
+    Panic.crash("compiler bug in MIR moves: subtree exceeds the move state")
+  }
+  for i in interval.start..interval.stop
+    invariant self.paths.length() == old(self.paths.length())
+    invariant forall j in interval.start..i => self.paths[j] == value
+    invariant forall j in 0..interval.start => self.paths[j] == old(self.paths.model())[j]
+    invariant forall j in i..self.paths.length() => self.paths[j] == old(self.paths.model())[j]
+  {
+    self.paths[i] = value
+  }
+}
+
+transparent proof fn PathRange.contains(self, index: UInt64) -> Bool {
+  self.start <= index && index < self.stop
+}
+
+transparent proof fn after_moves(operands: List[Use], count: UInt64, index: UInt64, initial: PathState) -> PathState
+  requires count <= operands.length()
+  decreases count
+{
+  if count == 0 {
+    initial
+  } else if operands[count - 1].effect is Move(interval, borrowed) && interval.contains(index) {
+    PathState.Empty(loss: Some(Loss(origin: operands[count - 1].origin, borrowed)))
+  } else {
+    after_moves(operands, count - 1, index, initial)
+  }
+}
+
+public fn State.apply_move(mut self, operand: Use)
+  ensures !(operand.kind is Move) ==> self.paths == old(self.paths)
+  ensures self.paths.length() == old(self.paths.length())
+  ensures forall i in 0..self.paths.length() =>
+    self.paths[i] == (if operand.effect is Move(interval, borrowed) && interval.contains(i) {
+      PathState.Empty(loss: Some(Loss(origin: operand.origin, borrowed)))
+    } else {
+      old(self.paths.model())[i]
+    })
+  uses Panic
+{
+  if operand.effect is Move(interval, borrowed) {
+    mut self.assign(interval, PathState.Empty(loss: Some(Loss(origin: operand.origin, borrowed))))
+  }
+}
+
+public fn State.apply_moves(mut self, operands: List[Use])
+  ensures self.paths.length() == old(self.paths.length())
+  ensures self.path_count() == old(self.path_count())
+  ensures forall i in 0..self.paths.length() =>
+    self.paths[i] == after_moves(operands, operands.length(), i, old(self.paths.model())[i])
+  uses Panic
+{
+  for index in 0..operands.length()
+    invariant self.paths.length() == old(self.paths.length())
+    invariant forall i in 0..self.paths.length() =>
+      self.paths[i] == after_moves(operands, index, i, old(self.paths.model())[i])
+  {
+    mut self.apply_move(operands[index])
+  }
+}
+
+transparent proof fn covered(intervals: List[PathRange], count: UInt64, index: UInt64) -> Bool
+  requires count <= intervals.length()
+{
+  exists j in 0..count => intervals[j].contains(index)
+}
+
+fn State.assign_ranges(mut self, intervals: List[PathRange], value: PathState)
+  ensures self.paths.length() == old(self.paths.length())
+  ensures forall i in 0..self.paths.length() =>
+    self.paths[i] == (if covered(intervals, intervals.length(), i) { value } else { old(self.paths.model())[i] })
+  uses Panic
+{
+  for index in 0..intervals.length()
+    invariant self.paths.length() == old(self.paths.length())
+    invariant forall i in 0..self.paths.length() =>
+      self.paths[i] == (if covered(intervals, index, i) { value } else { old(self.paths.model())[i] })
+  {
+    mut self.assign(intervals[index], value)
+  }
+}
+
+public fn State.apply_writes(mut self, effects: StatementEffects)
+  ensures self.paths.length() == old(self.paths.length())
+  ensures self.path_count() == old(self.path_count())
+  ensures forall i in 0..self.paths.length() =>
+    self.paths[i] == (if covered(effects.ended, effects.ended.length(), i) {
+      PathState.Empty(loss: None)
+    } else if effects.initialized is Some(interval) && interval.contains(i) {
+      PathState.Holds
+    } else {
+      old(self.paths.model())[i]
+    })
+  uses Panic
+{
+  if effects.initialized is Some(interval) {
+    mut self.assign(interval, PathState.Holds)
+  }
+  mut self.assign_ranges(effects.ended, PathState.Empty(loss: None))
+}
+
+public opaque type Liveness(boundaries: List[List[collections.BitSet]], local_count: UInt64)
+  invariant forall b in 0..boundaries.length() =>
+    forall i in 0..boundaries[b].length() => boundaries[b][i].length() == local_count
+
+type InstructionEffects(reads: List[UInt64], write: Option[UInt64])
+
+transparent proof fn InstructionEffects.in_bounds(self, count: UInt64) -> Bool {
+  !(self.write is Some(local) && local >= count) && (forall i in 0..self.reads.length() => self.reads[i] < count)
+}
+
+type BlockLiveness(instructions: List[InstructionEffects], gen: collections.BitSet, kill: collections.BitSet)
+  invariant gen.length() == kill.length()
+  invariant forall i in 0..instructions.length() => instructions[i].in_bounds(gen.length())
+
+fn borrow_sources(body: mir.GraphBody) -> List[List[UInt64]]
+  ensures result.length() == body.locals.length()
+  uses Panic
+{
+  var sources: List[List[UInt64]] = List.filled([], count: body.locals.length())
+  for basic in body.blocks
+    invariant sources.length() == body.locals.length()
+  {
+    for statement in basic.statements
+      invariant sources.length() == body.locals.length()
+    {
+      if statement.kind is Basic(Bind(local, source, ..)) && source.root is Local(root) {
+        mut sources[local].push(root)
+      }
+    }
+  }
+  sources
+}
+
+fn expand_sources(sources: List[List[UInt64]], locals: own List[UInt64]) -> List[UInt64]
+  ensures forall i in 0..result.length() => result[i] < sources.length()
+  uses Panic, RunForever
+{
+  if locals.is_empty() { return [] }
+  var pending = own locals
+  var seen: Set[UInt64] = Set.with_capacity(pending.length())
+  var reads: List[UInt64] = []
+  while mut pending.try_pop() is Some(local)
+    invariant forall i in 0..reads.length() => reads[i] < sources.length()
+  {
+    if mut seen.insert_new(local) {
+      mut reads.push(local)
+      mut pending.append_items(sources[local])
+    }
+  }
+  reads
+}
+
+fn read_locals(place_uses: List[Use]) -> List[UInt64] {
+  place_uses.filter_map(fn(place_use) {
+    if place_use.place.root is Local(local) { Some(local) } else { None }
+  })
+}
+
+fn statement_effects(sources: List[List[UInt64]], statement: mir.GraphStatement, place_uses: List[Use]) -> InstructionEffects
+  ensures result.in_bounds(sources.length())
+  uses Panic, RunForever
+{
+  var reads = read_locals(place_uses)
+  var write: Option[UInt64] = None
+  match statement.kind {
+    Basic(Live(local)) => write = Some(local)
+    Basic(Bind(local, ..)) => write = Some(local)
+    Basic(Assign(target, ..) | Call(destination: Some(target), ..)) => if target.root is Local(local) {
+      if target.projections.is_empty() && sources[local].is_empty() {
+        write = Some(local)
+      } else {
+        mut reads.push(local)
+      }
+    }
+    _ => {}
+  }
+  if write is Some(local) && local >= sources.length() {
+    Panic.crash("compiler bug in MIR liveness: local ${local} is out of range")
+  }
+  InstructionEffects(reads: expand_sources(sources, own reads), write: write)
+}
+
+fn InstructionEffects.apply(self, live: mut collections.BitSet)
+  requires self.in_bounds(live.length())
+  ensures live.length() == old(live.length())
+{
+  if self.write is Some(local) {
+    live[local] = false
+  }
+  for local in self.reads
+    invariant live.length() == old(live.length())
+  {
+    live[local] = true
+  }
+}
+
+fn block_effects(analysis: Analysis, body: mir.GraphBody) -> List[BlockLiveness]
+  requires analysis.block_count() == body.blocks.length()
+  ensures result.length() == body.blocks.length()
+  ensures forall b in 0..result.length() => result[b].gen.length() == body.locals.length()
+  uses Panic, RunForever
+{
+  let sources = borrow_sources(body)
+  let count = body.locals.length()
+  var effects: List[BlockLiveness] = []
+  for block in 0..body.blocks.length()
+    invariant effects.length() == block
+    invariant forall b in 0..effects.length() => effects[b].gen.length() == count
+  {
+    let basic = body.blocks[block]
+    let block_effects = analysis.effects_in(block)
+    var instructions: List[InstructionEffects] = []
+    for statement, effect in basic.statements.zip(block_effects.statements)
+      invariant forall i in 0..instructions.length() => instructions[i].in_bounds(count)
+    {
+      mut instructions.push(statement_effects(sources, statement, effect.operands))
+    }
+    mut instructions.push(
+      InstructionEffects(reads: expand_sources(sources, read_locals(block_effects.terminator)), write: None),
+    )
+    var gen = collections.BitSet.new(count)
+    var kill = collections.BitSet.new(count)
+    for offset in 0..instructions.length()
+      invariant gen.length() == count && kill.length() == count
+    {
+      let instruction = instructions[instructions.length() - 1 - offset]
+      if instruction.write is Some(local) {
+        kill[local] = true
+      }
+      instruction.apply(mut gen)
+    }
+    mut effects.push(BlockLiveness(instructions: own instructions, gen: own gen, kill: own kill))
+  }
+  for basic in body.blocks
+    invariant effects.length() == body.blocks.length()
+    invariant forall b in 0..effects.length() => effects[b].gen.length() == count
+  {
+    if basic.terminator is For(head) {
+      let entry = mut effects[head.body.entry]
+      entry.kill[head.part] = true
+      entry.gen[head.part] = false
+      if head.iteration is Pull(cursor, ..) && cursor.root is Local(local) {
+        for source in expand_sources(sources, [local])
+          invariant entry.gen.length() == count
+        {
+          entry.gen[source] = true
+        }
+      }
+    }
+  }
+  effects
+}
+
+fn live_out(successors: List[UInt64], entries: List[collections.BitSet], local_count: UInt64) -> collections.BitSet
+  requires forall i in 0..successors.length() => successors[i] < entries.length()
+  requires forall b in 0..entries.length() => entries[b].length() == local_count
+  ensures result.length() == local_count
+{
+  var live = collections.BitSet.new(local_count)
+  for successor in successors
+    invariant live.length() == local_count
+  {
+    mut live.union_with(entries[successor])
+  }
+  live
+}
+
+public fn compute_liveness(analysis: Analysis, body: mir.GraphBody, successors: mir.BlockSuccessors) -> Liveness
+  requires successors.block_count() == body.blocks.length()
+  requires analysis.block_count() == body.blocks.length()
+  uses Panic, RunForever
+{
+  let effects = block_effects(analysis, body)
+  let local_count = body.locals.length()
+  let count = successors.block_count()
+  let predecessors = successors.reversed()
+  var entries = List.filled(collections.BitSet.new(local_count), count: count)
+  var pending = successors.backward_worklist()
+  while mut pending.pop() is Some(block)
+    invariant pending.block_count() == count
+    invariant entries.length() == count
+    invariant forall b in 0..count => entries[b].length() == local_count
+  {
+    var live = live_out(successors.of(block), entries, local_count)
+    mut live.difference_with(effects[block].kill)
+    mut live.union_with(effects[block].gen)
+    if live != entries[block] {
+      entries[block] = own live
+      for predecessor in predecessors.of(block)
+        invariant pending.block_count() == count
+      {
+        mut pending.enqueue(predecessor)
+      }
+    }
+  }
+  var boundaries: List[List[collections.BitSet]] = []
+  for block in 0..count
+    invariant forall b in 0..boundaries.length() =>
+      forall i in 0..boundaries[b].length() => boundaries[b][i].length() == local_count
+  {
+    var live = live_out(successors.of(block), entries, local_count)
+    var states: List[collections.BitSet] = List.with_capacity(effects[block].instructions.length())
+    let instructions = effects[block].instructions
+    for offset in 0..instructions.length()
+      invariant live.length() == local_count
+      invariant forall i in 0..states.length() => states[i].length() == local_count
+    {
+      mut states.push(copy live)
+      instructions[instructions.length() - 1 - offset].apply(mut live)
+    }
+    mut states.push(own live)
+    mut states.reverse()
+    mut boundaries.push(own states)
+  }
+  Liveness(boundaries: own boundaries, local_count: local_count)
+}
+
+public fn Liveness.live_after(self, block: UInt64, step: UInt64) -> view collections.BitSet
+  uses Panic
+  cost time O(1)
+{
+  self.boundaries[block][step + 1]
+}
+
+public fn Liveness.is_live_after(self, block: UInt64, step: UInt64, local: UInt64) -> Bool
+  uses Panic
+  cost time O(1)
+{
+  self.live_after(block, step)[local]
+}
+
+public fn Liveness.live_at(self, block: UInt64, step: UInt64) -> view collections.BitSet
+  uses Panic
+  cost time O(1)
+{
+  self.boundaries[block][step]
+}
+
+public fn Liveness.is_live_at(self, block: UInt64, step: UInt64, local: UInt64) -> Bool
+  uses Panic
+  cost time O(1)
+{
+  self.live_at(block, step)[local]
+}
+
+public type PlaceProjection =
+  | Field(field: types.FieldIndex)
+  | TupleElement(index: UInt64)
+  | VariantField(variant: types.VariantIndex, field: types.FieldIndex)
+  | DerefMut
+  | DerefView
+
+public type PlacePath(local: UInt64, projections: List[PlaceProjection])
+
+fn take_selected_projections(projections: List[mir.Projection]) -> List[PlaceProjection]
+  cost time O(projections.length())
+{
+  var selected: List[PlaceProjection] = []
+  for projection in projections {
+    match projection {
+      Field(field) => mut selected.push(PlaceProjection.Field(field: field))
+      TupleElement(index) => mut selected.push(PlaceProjection.TupleElement(index: index))
+      FixedField(variant, field) | SelectedField(variant, field) => mut selected.push(
+        PlaceProjection.VariantField(variant: variant, field: field),
+      )
+      DerefMut => mut selected.push(PlaceProjection.DerefMut)
+      DerefView => mut selected.push(PlaceProjection.DerefView)
+      Element(..) | Range(..) => break
+    }
+  }
+  selected
+}
+
+public fn find_place_path(place: mir.Place) -> Option[PlacePath] {
+  match place.root {
+    Constant(..) | Literal(..) => None
+    Local(local) => Some(
+      PlacePath(local: local, projections: take_selected_projections(place.projections)),
+    )
+  }
+}
+
+fn is_inside(outer: PlacePath, inner: PlacePath) -> Bool {
+  outer.local == inner.local && inner.projections.starts_with(outer.projections)
+}
+
+public opaque type PathRange(start: UInt64, stop: UInt64)
+  invariant start <= stop
+
+internal fn PathRange.start_index(self) -> UInt64
+  ensures result == self.start
+  cost time O(1)
+{
+  self.start
+}
+
+internal fn PathRange.end_index(self) -> UInt64
+  ensures result == self.stop
+  ensures self.start_index() <= result
+  cost time O(1)
+{
+  self.stop
+}
+
+type MovePath(path: PlacePath, parent: Option[UInt64])
+
+type MovePaths(paths: List[MovePath], subtrees: Map[PlacePath, PathRange])
+  invariant forall i in 0..paths.length() => !(paths[i].parent is Some(parent) && parent >= i)
+  invariant forall path: PlacePath => subtrees.model().contains_key(path) ==> subtrees.model().get(path).stop <= paths.length()
+
+type OpenPath(path: PlacePath, start: UInt64)
+
+fn build_paths(candidates: own Set[PlacePath]) -> MovePaths {
+  var ordered: List[PlacePath] = []
+  for candidate in own candidates {
+    mut ordered.push(own candidate)
+  }
+  mut ordered.sort()
+  var paths: List[MovePath] = []
+  var subtrees: Map[PlacePath, PathRange] = [:]
+  var ancestors: List[OpenPath] = []
+  for path in own ordered
+    invariant forall i in 0..paths.length() => !(paths[i].parent is Some(parent) && parent >= i)
+    invariant forall key: PlacePath => subtrees.model().contains_key(key) ==> subtrees.model().get(key).stop <= paths.length()
+    invariant forall i in 0..ancestors.length() => ancestors[i].start < paths.length()
+  {
+    while !ancestors.is_empty()
+      invariant forall i in 0..paths.length() => !(paths[i].parent is Some(parent) && parent >= i)
+      invariant forall key: PlacePath => subtrees.model().contains_key(key) ==> subtrees.model().get(key).stop <= paths.length()
+      invariant forall i in 0..ancestors.length() => ancestors[i].start < paths.length()
+      decreases ancestors.length()
+    {
+      if is_inside(ancestors[ancestors.length() - 1].path, path) {
+        break
+      }
+      let ancestor = mut ancestors.pop()
+      mut subtrees.insert(own ancestor.path, PathRange(start: ancestor.start, stop: paths.length()))
+    }
+    let start = paths.length()
+    let parent = match ancestors.last() {
+      Some(ancestor) => Some(ancestor.start)
+      None => None
+    }
+    mut paths.push(MovePath(path: copy path, parent))
+    mut ancestors.push(OpenPath(path: own path, start))
+  }
+  for ancestor in own ancestors
+    invariant forall key: PlacePath => subtrees.model().contains_key(key) ==> subtrees.model().get(key).stop <= paths.length()
+  {
+    mut subtrees.insert(own ancestor.path, PathRange(start: ancestor.start, stop: paths.length()))
+  }
+  MovePaths(paths: own paths, subtrees: own subtrees)
+}
+
+fn MovePaths.subtree(self, path: PlacePath) -> Option[PathRange]
+  ensures !(result is Some(interval) && (interval.start >= interval.stop || interval.stop > self.paths.length()))
+{
+  let Some(interval) = self.subtrees.get(path) else { return None }
+  if interval.start == interval.stop { None } else { Some(copy interval) }
+}
+
+fn MovePaths.local_ranges(self, locals: List[UInt64]) -> List[PathRange] {
+  locals.filter_map(fn(local) { self.subtree(PlacePath(local: local, projections: [])) })
+}
+
+fn MovePaths.read_range(self, path: own PlacePath) -> Option[PathRange] {
+  if self.subtree(path) is Some(interval) { return Some(copy interval) }
+  var ancestor = own path
+  while !ancestor.projections.is_empty()
+    decreases ancestor.projections.length()
+  {
+    let _ = mut ancestor.projections.pop()
+    if self.subtree(ancestor) is Some(interval) {
+      return Some(PathRange(start: interval.start, stop: interval.start + 1))
+    }
+  }
+  None
+}
+
+public type EmptyPath(path: view PlacePath, first_move: Option[core.Origin])
+
+fn Analysis.shallowest_empty_ancestor(self, state: State, index: UInt64) -> Option[UInt64]
+  requires index < self.tree.paths.length()
+  requires state.paths.length() == self.tree.paths.length()
+  ensures !(result is Some(i) && i >= index)
+{
+  var current = index
+  var empty: Option[UInt64] = None
+  while self.tree.paths[current].parent is Some(parent)
+    invariant current <= index
+    invariant !(empty is Some(i) && i >= index)
+    decreases current
+  {
+    if state.paths[parent] is Empty(_) | Maybe(_) { empty = Some(parent) }
+    current = parent
+  }
+  empty
+}
+
+fn Analysis.find_empty(self, state: State, interval: PathRange) -> Option[EmptyPath]
+  views self
+  uses Panic
+{
+  let paths = self.tree.paths
+  if interval.start >= interval.stop || interval.stop > paths.length() || state.paths.length() != paths.length() {
+    Panic.crash("compiler bug in MIR moves: subtree exceeds the move state")
+  }
+  var shallowest = self.shallowest_empty_ancestor(state, interval.start)
+  if shallowest is None {
+    for i in interval.start..interval.stop
+      invariant !(shallowest is Some(index) && index >= paths.length())
+    {
+      if state.paths[i] is Empty(_) | Maybe(_)
+        && !(shallowest is Some(index) && paths[index].path.projections.length() <= paths[i].path.projections.length())
+      {
+        shallowest = Some(i)
+      }
+    }
+  }
+  match shallowest {
+    Some(index) => Some(EmptyPath(path: paths[index].path, first_move: state.paths[index].first_move()))
+    None => None
+  }
+}
+
+public fn Analysis.transferred(self, state: State, local: UInt64) -> List[List[PlaceProjection]]
+  uses Panic
+{
+  let Some(interval) = self.tree.subtree(PlacePath(local, projections: [])) else { return [] }
+  var paths: List[List[PlaceProjection]] = []
+  for index in interval.start..interval.stop {
+    if state.paths[index].first_move() is Some(_) && state.paths[index].restoration() is None {
+      mut paths.push(copy self.tree.paths[index].path.projections)
+    }
+  }
+  own paths
+}
+
+public fn Analysis.unrestored(self, state: State, local: UInt64) -> Option[core.Origin]
+  uses Panic
+{
+  let path = self.resource_path(mir.Place(root: mir.Root.Local(local), projections: []))?
+  let interval = self.tree.subtree(path)?
+  var origin: Option[core.Origin] = None
+  for index in interval.start..interval.stop {
+    origin = earliest(origin, state.paths[index].restoration())
+  }
+  origin
+}
+
+public fn Analysis.find_possibly_empty(self, state: State, path: PlacePath) -> Option[EmptyPath]
+  views self
+  uses Panic
+{
+  match self.tree.subtree(path) {
+    Some(interval) => self.find_empty(state, interval)
+    None => None
+  }
+}
+
+public fn Analysis.assignment_conflict(self, state: State, effect: StatementEffects) -> Option[EmptyPath]
+  views self
+  uses Panic
+{
+  let Some(interval) = effect.initialized else { return None }
+  if interval.start >= self.tree.paths.length() || state.paths.length() != self.tree.paths.length() {
+    Panic.crash("compiler bug in MIR moves: invalid initialization interval")
+  }
+  if self.shallowest_empty_ancestor(state, interval.start) is Some(index) {
+    return self.find_possibly_empty(state, PlacePath(local: self.tree.paths[index].path.local, projections: []))
+  }
+  None
+}
+
+internal fn Analysis.path_count(self) -> UInt64
+  ensures result == self.tree.paths.length()
+  cost time O(1)
+{
+  self.tree.paths.length()
+}
+
+internal fn Analysis.tracked_range(self, path: PlacePath) -> Option[PathRange]
+  ensures !(result is Some(interval) && (interval.start >= interval.stop || interval.stop > self.tree.paths.length()))
+{
+  self.tree.subtree(path)
+}
+
+internal fn Analysis.visit_vacant_descendants(
+  self,
+  state: State,
+  interval: PathRange,
+  visit: (fn(PlacePath) modifies captures uses generic Granted),
+)
+  requires interval.stop <= self.tree.paths.length()
+  requires state.path_count() == self.path_count()
+  uses generic Granted
+{
+  for i in interval.start + 1..interval.stop {
+    if !(state.paths[i] is Holds) {
+      visit(self.tree.paths[i].path)
+    }
+  }
+}
+
+type Loss(origin: core.Origin, borrowed: Bool)
+
+internal type PathState =
+  | Bottom
+  | Holds
+  | Empty(loss: Option[Loss])
+  | Maybe(loss: Option[Loss])
+
+public opaque type State(paths: List[PathState])
+
+internal fn State.path_count(self) -> UInt64
+  ensures result == self.paths.length()
+  cost time O(1)
+{
+  self.paths.length()
+}
+
+fn PathState.loss(self) -> Option[Loss]
+  ensures result == match self {
+    Bottom | Holds => None
+    Empty(loss) | Maybe(loss) => loss
+  }
+  cost time O(1)
+{
+  match self {
+    Bottom | Holds => None
+    Empty(loss) | Maybe(loss) => loss
+  }
+}
+
+fn PathState.first_move(self) -> Option[core.Origin] {
+  self.loss().map(fn(loss) { loss.origin })
+}
+
+fn PathState.restoration(self) -> Option[core.Origin]
+  ensures (result is Some(_)) == (self.loss() is Some(loss) && loss.borrowed)
+{
+  if self.loss() is Some(loss) && loss.borrowed { Some(loss.origin) } else { None }
+}
+
+fn earliest(left: Option[core.Origin], right: Option[core.Origin]) -> Option[core.Origin]
+  ensures result == left || result == right
+  ensures left is Some(origin) ==> result is Some(first) && first <= origin
+  ensures right is Some(origin) ==> result is Some(first) && first <= origin
+{
+  match left, right {
+    None, _ => right
+    _, None => left
+    Some(first), Some(second) => Some(ordering.min(first, second))
+  }
+}
+
+fn join_loss(left: Option[Loss], right: Option[Loss]) -> Option[Loss]
+  ensures result == left || result == right
+  ensures left is Some(value) ==> result is Some(first) && (value.borrowed != first.borrowed || first.origin <= value.origin)
+  ensures right is Some(value) ==> result is Some(first) && (value.borrowed != first.borrowed || first.origin <= value.origin)
+  ensures (result is Some(loss) && loss.borrowed) ==
+    ((left is Some(loss) && loss.borrowed) || (right is Some(loss) && loss.borrowed))
+{
+  match left, right {
+    None, _ => right
+    _, None => left
+    Some(first), Some(second) => {
+      if first.borrowed != second.borrowed { return if first.borrowed { left } else { right } }
+      if first.origin <= second.origin { left } else { right }
+    }
+  }
+}
+
+fn PathState.join(self, other: PathState) -> PathState
+  ensures (result is Holds | Maybe(_)) == (self is Holds | Maybe(_) || other is Holds | Maybe(_))
+  ensures (result is Empty(_) | Maybe(_)) == (self is Empty(_) | Maybe(_) || other is Empty(_) | Maybe(_))
+  ensures result.loss() == join_loss(self.loss(), other.loss())
+  ensures (result.restoration() is Some(_)) == (self.restoration() is Some(_) || other.restoration() is Some(_))
+{
+  match self, other {
+    Bottom, _ => other
+    _, Bottom => self
+    Holds, Holds => PathState.Holds
+    Empty(left), Empty(right) => PathState.Empty(loss: join_loss(left, right))
+    _, _ => PathState.Maybe(loss: join_loss(self.loss(), other.loss()))
+  }
+}
+
+theorem bottom_is_join_identity(value: PathState)
+  ensures PathState.Bottom.join(value) == value
+  ensures value.join(PathState.Bottom) == value
+{
+}
+
+theorem join_is_idempotent(value: PathState)
+  ensures value.join(value) == value
+{
+}
+
+theorem join_is_commutative(left: PathState, right: PathState)
+  ensures left.join(right) == right.join(left)
+{
+}
+
+theorem join_is_associative(first: PathState, second: PathState, third: PathState)
+  ensures first.join(second).join(third) == first.join(second.join(third))
+{
+}
+
+internal fn State.status(self, position: UInt64) -> PathState
+  uses Panic unless position < self.paths.length()
+  cost time O(1)
+{
+  self.paths[position]
+}
+
+fn State.join(mut self, incoming: State) -> Bool
+  requires self.paths.length() == incoming.paths.length()
+  ensures self.paths.length() == old(self.paths.length())
+  ensures forall i in 0..self.paths.length() => self.paths[i] == old(self.paths.model())[i].join(incoming.paths[i])
+  ensures result == (exists i in 0..self.paths.length() => self.paths[i] != old(self.paths.model())[i])
+{
+  var changed = false
+  for index in 0..incoming.paths.length()
+    invariant self.paths.length() == incoming.paths.length()
+    invariant forall i in 0..index => self.paths[i] == old(self.paths.model())[i].join(incoming.paths[i])
+    invariant forall i in index..self.paths.length() => self.paths[i] == old(self.paths.model())[i]
+    invariant changed == (exists i in 0..index => self.paths[i] != old(self.paths.model())[i])
+  {
+    let joined = self.paths[index].join(incoming.paths[index])
+    if joined != self.paths[index] {
+      self.paths[index] = joined
+      changed = true
+    }
+  }
+  changed
 }

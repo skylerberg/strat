@@ -1,0 +1,436 @@
+use core
+use core.types
+use mir.builder
+use mir.builder.emitter
+use mir.mir
+use standard.math
+
+internal type Refutation =
+  | Irrefutable
+  | Exhaustive
+  | FailsTo(block: UInt64)
+
+internal type MatchBinding = AsWritten | OwningParts | DeferredOwned | OwnedAfterGuard
+
+internal type PatternTest(pattern: core.Pattern, place: mir.Place)
+
+internal type ArmEntry(
+  matched: UInt64,
+  rejected: Option[UInt64],
+  scope: Option[UInt64],
+  target_scope: Option[UInt64],
+  binding: MatchBinding,
+  origin: core.Origin,
+)
+
+internal type Candidate(arm: UInt64, patterns: List[core.Pattern], pending: List[PatternTest], awaits_guard: Bool)
+
+type ChoiceKey =
+  | Variant(variant: types.VariantIndex)
+  | Integer(value: math.BigInteger)
+  | Boolean(value: Bool)
+
+type ChoiceTest(place: mir.Place, value_type: types.Type, key: ChoiceKey, tests: List[PatternTest], origin: core.Origin)
+
+internal type PayloadAccess(variant: types.VariantIndex, selection: core.VariantSelection)
+
+internal fn project_pattern_field(payload: Option[PayloadAccess], field: types.FieldIndex) -> mir.Projection {
+  match payload {
+    None => mir.Projection.Field(field)
+    Some((variant, selection: ByType)) => mir.Projection.FixedField(variant, field)
+    Some((variant, selection: ByPattern)) => mir.Projection.SelectedField(variant, field)
+  }
+}
+
+fn list_field_tests(
+  fields: List[core.FieldPattern],
+  place: mir.Place,
+  payload: Option[PayloadAccess],
+) -> List[PatternTest] {
+  fields.filter(fn(field) { !field.is_proof }).map(fn(field) {
+    let projection = project_pattern_field(payload, field.field)
+    PatternTest(pattern: copy field.pattern, place: builder.project_place(copy place, own projection))
+  })
+}
+
+fn list_irrefutable_parts(test: PatternTest, refutation: Refutation) -> Option[List[PatternTest]] {
+  let (matched, _) = builder.dereference_borrowed_scrutinee(test.pattern, test.place)
+  match test.pattern.kind {
+    Wildcard | Bind(..) => Some([])
+    Record(fields) => Some(list_field_tests(fields, matched, payload: None))
+    Tuple(elements) => {
+      var parts: List[PatternTest] = []
+      for index, element in elements.enumerate() {
+        mut parts.push(
+          PatternTest(
+            pattern: copy element,
+            place: builder.project_place(copy matched, mir.Projection.TupleElement(index: index)),
+          ),
+        )
+      }
+      Some(own parts)
+    }
+    Variant(variant, fields, selection: ByType) if refutation is Irrefutable =>
+      Some(list_field_tests(fields, matched, Some(PayloadAccess(variant, selection: core.VariantSelection.ByType))))
+    Variant(..) | VariantBinding(..) | Literal(_) | Range(..) | EqualTo(..) | Alternatives(_) => None
+  }
+}
+
+fn Candidate.add_tests(mut self, tests: own List[PatternTest]) {
+  var reordered = own tests
+  mut reordered.reverse()
+  mut self.pending.append(own reordered)
+}
+
+fn Candidate.skip_irrefutable(mut self, refutation: Refutation)
+  uses RunForever
+{
+  while mut self.pending.try_pop() is Some(test) {
+    match list_irrefutable_parts(test, refutation) {
+      Some(parts) => mut self.add_tests(copy parts)
+      None => {
+        mut self.pending.push(copy test)
+        return
+      }
+    }
+  }
+}
+
+internal fn Candidate.create(
+  arm: UInt64,
+  patterns: List[core.Pattern],
+  scrutinees: List[builder.Scrutinee],
+  awaits_guard: Bool,
+  refutation: Refutation,
+) -> Candidate
+  uses Panic, RunForever
+{
+  if patterns.length() != scrutinees.length() {
+    Panic.crash("compiler bug in MIR: pattern count does not match scrutinee count")
+  }
+  var tests: List[PatternTest] = []
+  for pattern, scrutinee in patterns.zip(scrutinees) {
+    mut tests.push(PatternTest(pattern: copy pattern, place: copy scrutinee.place))
+  }
+  var candidate = Candidate(arm, patterns: copy patterns, pending: [], awaits_guard)
+  mut candidate.add_tests(own tests)
+  mut candidate.skip_irrefutable(refutation)
+  candidate
+}
+
+fn Candidate.find_choice_test(self) -> Option[ChoiceTest] {
+  let test = self.pending.last()?
+  let (place, value_type) = builder.dereference_borrowed_scrutinee(test.pattern, test.place)
+  let (key, tests): (ChoiceKey, List[PatternTest]) = match test.pattern.kind {
+    Variant(variant, fields, selection) =>
+      (ChoiceKey.Variant(variant), list_field_tests(fields, place, Some(PayloadAccess(variant, selection))))
+    VariantBinding(variant, ..) => (ChoiceKey.Variant(variant), [])
+    Literal(IntegerConstant(value)) => (ChoiceKey.Integer(copy value), [])
+    Literal(BooleanConstant(value)) => (ChoiceKey.Boolean(value), [])
+    _ => return None
+  }
+  Some(ChoiceTest(own place, own value_type, own key, own tests, origin: test.pattern.origin))
+}
+
+fn Candidate.enter_case(self, test: ChoiceTest, refutation: Refutation) -> Candidate
+  uses RunForever
+{
+  var entered = copy self
+  let _ = mut entered.pending.try_pop()
+  mut entered.add_tests(copy test.tests)
+  mut entered.skip_irrefutable(refutation)
+  entered
+}
+
+fn count_arm_candidates(candidates: List[Candidate], start: UInt64) -> UInt64
+  requires start < candidates.length()
+  ensures start + result <= candidates.length()
+{
+  let arm = candidates[start].arm
+  var count: UInt64 = 0
+  for candidate in candidates[start..]
+    invariant count <= visited.length()
+  {
+    if candidate.arm != arm {
+      break
+    }
+    count += 1
+  }
+  count
+}
+
+fn ChoiceTest.has_scrutinee_of(self, other: ChoiceTest) -> Bool {
+  self.place == other.place
+}
+
+fn has_one_continuation(tests: List[ChoiceTest], start: UInt64, end: UInt64) -> Bool {
+  start < end && end <= tests.length() && tests[start..end].all(fn(test) { test.key == tests[start].key })
+}
+
+fn list_choice_tests(candidates: List[Candidate]) -> List[ChoiceTest]
+  ensures result.length() <= candidates.length()
+{
+  var tests: List[ChoiceTest] = []
+  for candidate in candidates
+    invariant tests.length() <= visited.length()
+  {
+    let Some(test) = candidate.find_choice_test() else {
+      break
+    }
+    if tests.first() is Some(first) && !first.has_scrutinee_of(test) {
+      break
+    }
+    mut tests.push(own test)
+  }
+  for index, candidate in candidates.enumerate()
+    invariant tests.length() <= candidates.length()
+  {
+    if index >= tests.length() {
+      break
+    }
+    if candidate.awaits_guard
+      && !has_one_continuation(tests, start: index, end: index + count_arm_candidates(candidates, index))
+    {
+      mut tests.truncate(index)
+      break
+    }
+  }
+  tests
+}
+
+fn close_undecided(cfg: mut emitter.Cfg, refutation: Refutation, origin: core.Origin)
+  uses Panic
+{
+  let terminator = match refutation {
+    FailsTo(block) => mir.Terminator.Goto(target: block)
+    Irrefutable | Exhaustive => mir.Terminator.Unreachable
+  }
+  mut cfg.close_current(own terminator, origin)
+}
+
+fn enter_arm(cfg: mut emitter.Cfg, scopes: mut emitter.Scopes, arm: ArmEntry, candidate: Candidate, scrutinees: List[builder.Scrutinee])
+  uses Panic
+{
+  if arm.scope is Some(scope) {
+    mut scopes.push_scope(scope)
+  }
+  if arm.binding is OwnedAfterGuard {
+    builder.bind_owned_alternative(mut cfg, mut scopes, candidate.patterns, scrutinees, arm.target_scope)
+  } else {
+    builder.bind_matched_patterns(mut cfg, mut scopes, candidate.patterns, scrutinees, arm.binding, arm.target_scope)
+  }
+  if arm.scope is Some(_) {
+    mut scopes.pop_scope()
+  }
+  mut cfg.close_current(mir.Terminator.Goto(target: arm.matched), arm.origin)
+}
+
+fn read_subject(test: ChoiceTest) -> mir.Operand {
+  mir.Operand.Use(
+    place: copy test.place,
+    operand_type: copy test.value_type,
+    origin: test.origin,
+    consumption: mir.Consumption.MayMove,
+  )
+}
+
+fn select_cases[Key: Hash](targets: Map[ChoiceKey, UInt64], select: fn(ChoiceKey) -> Option[Key]) -> Map[Key, UInt64]
+  uses Panic
+  ensures result.length() > 0
+{
+  var cases: Map[Key, UInt64] = [:]
+  for key, target in targets {
+    match own select(key) {
+      Some(selected) => mut cases.insert(own selected, target)
+      None => Panic.crash("compiler bug in MIR: one choice tests values of two kinds")
+    }
+  }
+  if cases.length() == 0 {
+    Panic.crash("compiler bug in MIR: a choice without a case")
+  }
+  cases
+}
+
+fn close_choice(cfg: mut emitter.Cfg, test: ChoiceTest, targets: Map[ChoiceKey, UInt64], rest: Option[UInt64])
+  uses Panic
+{
+  let terminator = match test.key {
+    Variant(_) => mir.Terminator.Switch(
+      choice: mir.Choice(
+        subject: copy test.place,
+        cases: select_cases(targets, select: fn(key) {
+          if key is Variant(variant) { Some(variant) } else { None }
+        }),
+        rest,
+      ),
+    )
+    Integer(_) => mir.Terminator.SwitchInteger(
+      choice: mir.Choice(
+        subject: read_subject(test),
+        cases: select_cases(targets, select: fn(key) {
+          if key is Integer(value) { Some(copy value) } else { None }
+        }),
+        rest,
+      ),
+    )
+    Boolean(_) => {
+      let yes = (copy targets.get(ChoiceKey.Boolean(true))).or(rest)
+      let no = (copy targets.get(ChoiceKey.Boolean(false))).or(rest)
+      match yes, no {
+        Some(yes_block), Some(no_block) =>
+          mir.Terminator.Branch(condition: read_subject(test), yes: yes_block, no: no_block)
+        Some(only), None => mir.Terminator.Goto(target: only)
+        None, Some(only_block) => mir.Terminator.Goto(target: only_block)
+        None, None => Panic.crash("compiler bug in MIR: a choice without a case")
+      }
+    }
+  }
+  mut cfg.close_current(own terminator, test.origin)
+}
+
+fn decide_choice(
+  cfg: mut emitter.Cfg,
+  scopes: mut emitter.Scopes,
+  arms: List[ArmEntry],
+  scrutinees: List[builder.Scrutinee],
+  candidates: List[Candidate],
+  tests: List[ChoiceTest],
+  otherwise: Option[UInt64],
+  refutation: Refutation,
+)
+  requires !tests.is_empty()
+  uses Panic, RunForever
+{
+  let first = tests[0]
+  let within = match otherwise {
+    Some(block) => Refutation.FailsTo(block)
+    None => refutation
+  }
+  var chains: Map[ChoiceKey, List[Candidate]] = [:]
+  for candidate, test in candidates.zip(tests) {
+    mut chains.get_or_insert(copy test.key, default: []).push(candidate.enter_case(test, within))
+  }
+  let impossible = if otherwise is None && refutation is Exhaustive && chains.length() == 1 {
+    Some(mut cfg.allocate_block())
+  } else {
+    None
+  }
+  var targets: Map[ChoiceKey, UInt64] = [:]
+  for key in chains.keys() {
+    mut targets.insert(copy key, mut cfg.allocate_block())
+  }
+  close_choice(mut cfg, first, targets, rest: otherwise.or(impossible))
+  if impossible is Some(block) {
+    mut cfg.start_block(block)
+    mut cfg.close_current(mir.Terminator.Unreachable, first.origin)
+  }
+  for key, chain in chains {
+    mut cfg.start_block(targets[key])
+    decide(mut cfg, mut scopes, arms, scrutinees, copy chain, within, first.origin)
+  }
+}
+
+fn decide_value(
+  cfg: mut emitter.Cfg,
+  scopes: mut emitter.Scopes,
+  arms: List[ArmEntry],
+  scrutinees: List[builder.Scrutinee],
+  candidate: Candidate,
+  failed: UInt64,
+  origin: core.Origin,
+) -> List[UInt64]
+  uses Panic, RunForever
+{
+  let scope = arms[candidate.arm].scope
+  let outer_count = match scope {
+    Some(scope_id) => scopes.arena[scope_id].temporaries.length()
+    None => 0
+  }
+  if scope is Some(scope_id) {
+    mut scopes.push_scope(scope_id)
+  }
+  var passed = copy candidate
+  if mut passed.pending.try_pop() is Some(test) {
+    builder.branch_on_value(mut cfg, mut scopes, test, failed)
+  }
+  if scope is Some(_) {
+    mut scopes.pop_scope()
+  }
+  let tested: List[UInt64] = match scope {
+    Some(scope_id) => copy scopes.arena[scope_id].temporaries[outer_count..]
+    None => []
+  }
+  mut passed.skip_irrefutable(Refutation.FailsTo(block: failed))
+  decide(mut cfg, mut scopes, arms, scrutinees, [own passed], Refutation.FailsTo(block: failed), origin)
+  tested
+}
+
+internal fn decide(
+  cfg: mut emitter.Cfg,
+  scopes: mut emitter.Scopes,
+  arms: List[ArmEntry],
+  scrutinees: List[builder.Scrutinee],
+  candidates: own List[Candidate],
+  refutation: Refutation,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  var remaining = own candidates
+  while cfg.reaches() {
+    if remaining.is_empty() {
+      close_undecided(mut cfg, refutation, origin)
+      return
+    }
+    let tests = list_choice_tests(remaining)
+    if !tests.is_empty() {
+      let undecided = mut remaining.split_off(tests.length())
+      let otherwise = if !undecided.is_empty() {
+        Some(mut cfg.allocate_block())
+      } else if refutation is FailsTo(block) {
+        Some(block)
+      } else {
+        None
+      }
+      decide_choice(mut cfg, mut scopes, arms, scrutinees, remaining, tests, otherwise, refutation)
+      if undecided.is_empty() {
+        return
+      }
+      if otherwise is Some(block) {
+        mut cfg.start_block(block)
+      }
+      remaining = own undecided
+      continue
+    }
+    let arm = arms[remaining[0].arm]
+    if remaining[0].awaits_guard && arm.rejected is Some(rejected) {
+      let undecided = mut remaining.split_off(count_arm_candidates(remaining, 0))
+      for candidate in mut remaining {
+        candidate.awaits_guard = false
+      }
+      decide(mut cfg, mut scopes, arms, scrutinees, own remaining, Refutation.FailsTo(block: rejected), origin)
+      mut cfg.start_block(rejected)
+      remaining = own undecided
+      continue
+    }
+    if remaining[0].pending.is_empty() {
+      enter_arm(mut cfg, mut scopes, arm, remaining[0], scrutinees)
+      return
+    }
+    if remaining.length() == 1 && !(refutation is FailsTo(_)) {
+      let _ = mut remaining[0].pending.try_pop()
+      mut remaining[0].skip_irrefutable(refutation)
+      continue
+    }
+    let undecided = mut remaining.split_off(1)
+    let failed = mut cfg.allocate_block()
+    let tested = decide_value(mut cfg, mut scopes, arms, scrutinees, remaining[0], failed, origin)
+    if cfg.is_block_reached(failed) {
+      mut cfg.start_block(failed)
+      if !tested.is_empty() {
+        mut cfg.emit_basic(mir.Basic.Dead(locals: own tested), origin)
+      }
+    }
+    remaining = own undecided
+  }
+}

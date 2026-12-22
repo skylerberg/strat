@@ -1,0 +1,225 @@
+use core
+use core.identity
+use declarations.names
+use standard.numbers.integers
+use standard_library.well_known
+use strat_lint.lints
+use strat_lint.lints.node_facts as node_facts_module
+use strat_lint.lints.unused_definition
+use support.language
+use support.path
+use support.source
+use syntax
+use type_checker.infer
+use type_checker.parsed
+use type_checker.resolve
+use type_checker.visibility
+
+internal type References(
+  candidates: Set[identity.DefinitionId],
+  from_package: Set[identity.DefinitionId],
+  from_other_packages: Set[identity.DefinitionId],
+)
+
+fn is_narrowable(declaration: core.Declaration) -> Bool {
+  let is_checked_kind = match declaration.kind {
+    Function | Method | Constant | MemberConstant => true
+    Type | Capability | Theorem | CapabilityImpl | Test | TestProvide => false
+  }
+  is_checked_kind
+    && declaration.visibility is Public
+    && declaration.container() is None
+    && well_known.of_path(declaration.item_path) is None
+    && well_known.find_method(declaration.item_path) is None
+    && !declaration.item_path.is_entry_point()
+}
+
+fn has_unchecked_dependent(package_graph: visibility.PackageGraph, package: path.Package, checked_packages: List[path.Package]) -> Bool {
+  package_graph.known_packages.any(fn(dependent) {
+    !checked_packages.contains(dependent) && package_graph.list_dependency_names(dependent).contains(package)
+  })
+}
+
+internal fn list_candidates(
+  declaration_table: names.DeclarationTable,
+  package_graph: visibility.PackageGraph,
+  packages: List[path.Package],
+) -> Set[identity.DefinitionId]
+  uses Panic
+{
+  var candidates: Set[identity.DefinitionId] = Set.with_capacity(64)
+  for package in packages {
+    if has_unchecked_dependent(package_graph, package, checked_packages: packages) {
+      continue
+    }
+    for definition in lints.list_written_definitions(declaration_table, [copy package]) {
+      if is_narrowable(declaration_table.program.read_declaration(definition)) {
+        mut candidates.insert(definition)
+      }
+    }
+  }
+  candidates
+}
+
+fn References.add(mut self, declaration_table: names.DeclarationTable, referenced: identity.DefinitionId, from: path.ModulePath) {
+  if !self.candidates.contains(referenced) {
+    return
+  }
+  let Some(declaration) = declaration_table.program.find_declaration(referenced) else {
+    return
+  }
+  if declaration.module_path == from {
+    return
+  }
+  if declaration.module_path.package == from.package {
+    mut self.from_package.insert(referenced)
+  } else {
+    mut self.from_other_packages.insert(referenced)
+  }
+}
+
+fn References.add_from_exported_part(mut self, referenced: identity.DefinitionId, owner_visibility: language.Visibility) {
+  if !self.candidates.contains(referenced) {
+    return
+  }
+  match owner_visibility {
+    Public | PublicOpaque => mut self.from_other_packages.insert(referenced)
+    Internal => mut self.from_package.insert(referenced)
+    Private => {}
+  }
+}
+
+fn list_contract_clauses(clauses: List[syntax.Node[syntax.Clause]]) -> List[source.NodeId] {
+  var exported: List[source.NodeId] = []
+  for clause in clauses {
+    if clause.syntax is Requires(..) | Ensures(..) | Cost(..) {
+      mut exported.push(clause.id)
+    }
+  }
+  exported
+}
+
+fn list_type_invariants(clauses: List[syntax.Node[syntax.TypeClause]]) -> List[source.NodeId] {
+  var invariants: List[source.NodeId] = []
+  for clause in clauses {
+    if clause.syntax is TypeInvariant(_) {
+      mut invariants.push(clause.id)
+    }
+  }
+  invariants
+}
+
+fn list_exported_parts(definition: syntax.Node[syntax.Definition]) -> List[source.NodeId] {
+  match definition.syntax {
+    Function(definition: function_definition, ..) => {
+      var exported = list_contract_clauses(function_definition.signature.clauses)
+      if function_definition.signature.kind is TransparentProof {
+        mut exported.push(function_definition.body.id)
+      }
+      exported
+    }
+    MethodDeclaration(signature, ..) => list_contract_clauses(signature.clauses)
+    Theorem(clauses, ..) => list_contract_clauses(clauses)
+    TypeDefinition(clauses, ..) => list_type_invariants(clauses)
+    _ => []
+  }
+}
+
+fn find_resolved_reference(resolved: resolve.Resolved, node: source.NodeId) -> Option[identity.DefinitionId] {
+  match resolved.names.get(node.number()) {
+    Some(Some(Definition(definition, ..))) => Some(definition)
+    _ => None
+  }
+}
+
+internal fn collect_references(
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+  inferences: infer.InferenceTable,
+  references: mut References,
+  definition: identity.DefinitionId,
+)
+  uses Panic
+{
+  let declaration = declaration_table.program.read_declaration(definition)
+  let from = declaration.module_path
+  let checked = inferences.find_checked(definition)
+  let node_facts = checked.map(fn(checked_definition) { node_facts_module.NodeFacts.collect(checked_definition.definition) })
+  if checked is Some(checked_definition) {
+    for used in unused_definition.list_body_uses(checked_definition.definition) {
+      mut references.add(declaration_table, used, from)
+    }
+  }
+  let Some(written) = file_table.find_definition(definition) else {
+    return
+  }
+  let positions = file_table.sources.read_positions(definition)
+  let resolved = resolutions.read_resolved(definition)
+  var exported_spans: List[source.Span] = []
+  for part in list_exported_parts(written) {
+    mut exported_spans.push(positions.locate(part))
+  }
+  for node in positions.list_ids() {
+    var referenced: List[identity.DefinitionId] = []
+    if find_resolved_reference(resolved, node) is Some(target) {
+      mut referenced.push(target)
+    }
+    if node_facts is Some(facts) && facts.find_global(node) is Some(target) {
+      mut referenced.push(target)
+    }
+    if referenced.is_empty() {
+      continue
+    }
+    let span = positions.locate(node)
+    let is_in_exported_part = exported_spans.any(fn(part_span) { part_span.start <= span.start && span.stop <= part_span.stop })
+    for target in referenced {
+      mut references.add(declaration_table, target, from)
+      if is_in_exported_part {
+        mut references.add_from_exported_part(target, owner_visibility: declaration.visibility)
+      }
+    }
+  }
+}
+
+fn count_leading_blanks(text: String) -> UInt64 {
+  for position, character in text.characters_with_offsets() {
+    if !(character is Character" " | Character"\t" | Character"\n" | Character"\r") {
+      return position
+    }
+  }
+  text.length()
+}
+
+type Narrowing(message: String, label: String, edit: lints.Edit)
+
+internal fn narrow(file_source: source.Source, shown: String, start: UInt64, is_used_in_package: Bool) -> Option[Narrowing] {
+  let keyword_stop = integers.saturating_add(start, 6)
+  let Some(keyword) = file_source.text.get_substring(from: start, to: keyword_stop) else {
+    return None
+  }
+  if keyword != "public" {
+    return None
+  }
+  if is_used_in_package {
+    return Some(
+      Narrowing(
+        message: "`${shown}` is `public`, but no other package uses it, so it can be `internal`",
+        label: "replace with `internal`",
+        edit: lints.Edit(span: source.make_span(start, stop: keyword_stop), replacement: "internal"),
+      ),
+    )
+  }
+  let rest = file_source.text.get_substring(from: keyword_stop, to: file_source.text.length())?
+  let blank_length = count_leading_blanks(rest)
+  if blank_length == 0 {
+    return None
+  }
+  Some(
+    Narrowing(
+      message: "`${shown}` is `public`, but no other module uses it, so it can be private",
+      label: "delete `public`",
+      edit: lints.Edit(span: source.make_span(start, stop: integers.saturating_add(keyword_stop, blank_length)), replacement: ""),
+    ),
+  )
+}

@@ -1,0 +1,173 @@
+use compilation
+use core.identity
+use core.types
+use mir.mir
+use packages.project
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.frontend_database
+use specialization
+use standard_library.libc
+use support.path
+use support.testing
+
+let loader_system: libc.System = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
+
+type LoadedUnits(bodies: List[String], checked: codegen_database.CheckedCodegenState, table: mir.CheckedTable)
+
+fn identify_app(name: String) -> identity.DefinitionId {
+  let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  identity.make_definition_id(path.ItemPath.Top(module_path: own module, name: copy name))
+}
+
+fn request_app(name: String) -> compilation.CodeRequest {
+  compilation.CodeRequest.Body(specialization.root(identify_app(name)))
+}
+
+fn load_units(
+  packages: List[project.Package],
+  requests: List[compilation.CodeRequest],
+  is_known: fn(specialization.Instance) -> Bool,
+) -> LoadedUnits
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let context = frontend_database.make_database_context("/workspace/known-units")
+  let _ = codegen_database.check_and_lower_for_codegen(mut store, packages, context)
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages, context)
+  let closure = compilation.load_unknown_code(
+    mut checked.core_definitions,
+    mut checked.type_facts,
+    mut checked.sources,
+    mir.MirTable.default(),
+    mut checked.evaluations,
+    loader_system,
+    mut store,
+    checked.session,
+    requests,
+    is_known,
+  ).expect("load the units")
+  var bodies = closure.definitions.map(fn(definition) { checked.core_definitions.show(definition) })
+  mut bodies.sort()
+  let table = own closure.check_except(
+    checked.core_definitions,
+    checked.type_facts,
+    mut store,
+    checked.session,
+    compiled: [],
+  ).expect("ownership facts for each loaded body")
+  let _ = own store.close()
+  LoadedUnits(own bodies, own checked, own table)
+}
+
+fn load_app_units(text: String, requests: List[compilation.CodeRequest], unknown: List[String]) -> LoadedUnits
+  uses Panic, RunForever
+{
+  let unknown_ids = unknown.map(identify_app)
+  load_units(
+    [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text)],
+    requests,
+    is_known: fn(instance) { !unknown_ids.contains(instance.definition) },
+  )
+}
+
+test "a requested function is loaded without the functions that the program has" uses Panic, RunForever {
+  let text = "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { first() }\nfn third() -> UInt8 { second() }\n"
+  let loaded = load_app_units(text, [request_app("second")], unknown: [])
+  testing.expect_strings("loaded bodies", expected: ["app.second"], actual: loaded.bodies)
+}
+
+test "the functions that a requested function newly reaches are loaded" uses Panic, RunForever {
+  let text = "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { first() }\nfn third() -> UInt8 { second() }\n"
+  let loaded = load_app_units(text, [request_app("third")], unknown: ["second"])
+  testing.expect_strings("loaded bodies", expected: ["app.second", "app.third"], actual: loaded.bodies)
+}
+
+test "the signature of a function that only a known function calls is not loaded" uses Panic, RunForever {
+  let app = frontend.make_source_package("app", """
+    use standard.helper
+
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: helper.outer()) }
+    """)
+  let loaded = load_units([codegen_database.make_standard_with_helper("1"), own app], [request_app("main")], is_known: fn(_) { true })
+  let find_helper = fn(name: String) {
+    loaded.checked.core_definitions.find_content(
+      identity.make_definition_id(path.make_standard_path(["helper"], copy name)),
+    ) is Some(_)
+  }
+  assert find_helper("outer") && !find_helper("inner")
+}
+
+let metered: String = """
+  capability Meter {
+    fn read() -> UInt8
+    fn limit() -> UInt8
+  }
+  type Fixed(value: UInt8)
+  impl capability Meter for Fixed {
+    fn read(self) -> UInt8 { self.value }
+    fn limit(self) -> UInt8 { 9 }
+  }
+  fn measure() -> UInt8 uses Meter { Meter.read() }
+  fn run() -> UInt8 {
+    let fixed = Fixed(value: 1)
+    provide Meter from fixed { measure() }
+  }
+  """
+
+test "a function that provides a capability loads each method of the provider" uses Panic, RunForever {
+  let known = [identify_app("measure")]
+  let loaded = load_units(
+    [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", metered)],
+    [request_app("run")],
+    is_known: fn(instance) { known.contains(instance.definition) },
+  )
+  assert loaded.bodies.length() == 3 && loaded.bodies.contains("app.run")
+}
+
+test "a newly reached constant is evaluated, and the function that it holds is loaded" uses Panic, RunForever {
+  let text = """
+    fn double(value: UInt8) -> UInt8 { value }
+    let handler: fn(UInt8) -> UInt8 = double
+    fn run() -> UInt8 { handler(1) }
+    """
+  let loaded = load_app_units(text, [request_app("run")], unknown: ["handler", "double"])
+  testing.expect_strings("loaded bodies", expected: ["app.double", "app.handler", "app.run"], actual: loaded.bodies)
+}
+
+test "a reflecting function is expanded for the requested instance only" uses Panic, RunForever {
+  let text = """
+    type First(value: Bool)
+    type Second(value: Bool)
+    fn is_record[T]() -> Bool {
+      reflect T {
+        Record(fields) => true
+        _ => false
+      }
+    }
+    fn run() -> Bool { is_record[First]() && is_record[Second]() }
+    """
+  let argument = types.Argument.Type(types.Type.Declared(definition: identify_app("First"), arguments: []))
+  let instance = specialization.Instance(definition: identify_app("is_record"), arguments: [own argument])
+  let loaded = load_app_units(text, [compilation.CodeRequest.Body(copy instance)], unknown: [])
+  assert loaded.table.instances.length() == 1 && loaded.table.instances.contains_key(instance)
+}
+
+test "without known units the loader reaches what the closure of the program reaches" uses Panic, RunForever {
+  let text = "${metered}\nfn main(arguments: List[String]) -> ExitCode { ExitCode(code: run()) }\n"
+  let packages = [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text)]
+  let loaded = load_units(packages, [request_app("main")], is_known: fn(_) { false })
+  var store = frontend_database.open_memory_store()
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/closure"))
+  let closure = codegen_database.lower_checked_entries(mut store, mut checked, [identify_app("main")])
+  let _ = own store.close()
+  var reached: List[String] = []
+  for instance in closure.instances {
+    let name = checked.core_definitions.show(instance.definition)
+    if name.starts_with("app.") {
+      mut reached.push(own name)
+    }
+  }
+  mut reached.sort()
+  testing.expect_strings("reached functions", expected: reached, actual: loaded.bodies)
+}

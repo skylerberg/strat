@@ -1,0 +1,406 @@
+use codegen.backend
+use codegen.c_compiler
+use codegen.emit_c
+use codegen.lowered
+use codegen.lowering
+use codegen.monomorphic
+use compilation
+use compilation.evaluation_pass
+use compilation.proof_database
+use constant_value
+use core.identity
+use core.program
+use core.types
+use database
+use mir.mir
+use prover
+use specialization
+use standard.binary
+use standard.graph
+use standard.sqlite
+use standard_library.libc
+use support.profile
+use support.x86_64_level
+use type_properties
+use workspace
+
+internal type LoweredTargetFingerprint(
+  system: libc.System,
+  x86_64: x86_64_level.Level,
+)
+
+type CompilerFingerprint(
+  identity: String,
+  system: libc.System,
+  x86_64: x86_64_level.Level,
+  added_flags: List[String],
+  build_profile: profile.Profile,
+)
+
+internal type DefinitionSourceStamp(
+  definition_id: identity.DefinitionId,
+  text_hash: List[UInt8],
+)
+
+internal type LoweredMetadata(
+  site_source_stamps: List[DefinitionSourceStamp],
+  dependency_definitions: List[identity.DefinitionId],
+  dependencies_interface_hash: List[UInt8],
+  constants: List[identity.DefinitionId],
+)
+
+internal type StoredTestResult(
+  compiler: CompilerFingerprint,
+  time_limit_ms: UInt64,
+  record: backend.TestRecord,
+)
+
+fn list_codegen_roots(includes_tests: Bool) -> List[identity.DefinitionId] {
+  var item_paths = lowering.list_standard_paths(includes_tests)
+  mut item_paths.append(proof_database.list_intrinsic_contract_paths())
+  item_paths.map(identity.make_definition_id)
+}
+
+internal fn make_compiler_fingerprint(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+) -> CompilerFingerprint {
+  CompilerFingerprint(
+    identity: copy compiler.identity,
+    system: compiler.system,
+    x86_64: compiler.x86_64_level,
+    added_flags: copy compiler.added_flags,
+    build_profile,
+  )
+}
+
+internal fn validate_site_source_stamps(
+  source_text_hashes: Map[identity.DefinitionId, List[UInt8]],
+  stored_stamps: List[DefinitionSourceStamp],
+) -> Bool {
+  for stored in stored_stamps {
+    let Some(current_hash) = source_text_hashes.get(stored.definition_id) else {
+      return false
+    }
+    if current_hash != stored.text_hash {
+      return false
+    }
+  }
+  true
+}
+
+internal fn compute_dependencies_interface_hash(
+  dependency_definitions: List[identity.DefinitionId],
+  interface_hashes: Map[identity.DefinitionId, List[UInt8]],
+) -> Option[List[UInt8]] {
+  var encoder = binary.Encoder.new()
+  mut encoder.variable_uint64(dependency_definitions.length())
+  for definition_id in dependency_definitions {
+    let Some(interface_hash) = interface_hashes.get(definition_id) else {
+      return None
+    }
+    mut encoder.uint64(definition_id.high, order: binary.ByteOrder.LittleEndian)
+    mut encoder.uint64(definition_id.low, order: binary.ByteOrder.LittleEndian)
+    workspace.write_length_prefixed_bytes(mut encoder, interface_hash)
+  }
+  Some(workspace.sha256_bytes(own encoder.finish()))
+}
+
+internal fn collect_fragment_site_definitions(fragment: emit_c.Fragment) -> List[identity.DefinitionId] {
+  var definitions: List[identity.DefinitionId] = []
+  for site in fragment.all_sites() {
+    mut definitions.push(site.definition)
+    mut definitions.push(site.source_definition)
+  }
+  definitions.sorted_unique()
+}
+
+fn collect_type_definitions(type_value: types.Type, targets: mut Set[identity.DefinitionId])
+{
+  match type_value {
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      mut targets.insert(definition)
+      for argument in arguments {
+        collect_type_definitions(argument, mut targets)
+      }
+    }
+    Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) =>
+      collect_type_definitions(element, mut targets)
+    Function(function_type) => {
+      for parameter in function_type.parameters {
+        collect_type_definitions(parameter.type, mut targets)
+      }
+      collect_type_definitions(function_type.return_type, mut targets)
+    }
+    AnonymousTuple(elements) => {
+      for element in elements {
+        collect_type_definitions(element, mut targets)
+      }
+    }
+    Primitive(_) | GenericParameter(_) | Never | Integer | Hole => {}
+  }
+}
+
+fn collect_signature_type_definitions(signature: types.Signature, targets: mut Set[identity.DefinitionId])
+{
+  for parameter in signature.parameters {
+    collect_type_definitions(parameter.type, mut targets)
+  }
+  collect_type_definitions(signature.output, mut targets)
+}
+
+internal fn collect_owner_direct_type_definitions(
+  core_definitions: program.Program.Typed,
+  owner_id: identity.DefinitionId,
+  targets: mut Set[identity.DefinitionId],
+)
+{
+  if core_definitions.find_content(owner_id) is Some(owner) {
+    match owner {
+      Function(signature, ..) | Test(signature, ..) =>
+        collect_signature_type_definitions(signature, mut targets)
+      Constant(constant: constant_interface, ..) =>
+        collect_type_definitions(constant_interface.type, mut targets)
+      Provider(provider_interface) => {
+        mut targets.insert(provider_interface.capability)
+        collect_type_definitions(provider_interface.for_type, mut targets)
+      }
+      Type(..) | Capability(_) => {}
+    }
+  }
+}
+
+internal fn collect_local_type_definitions(graph: mir.Graph, targets: mut Set[identity.DefinitionId]) {
+  graph.visit_bodies(fn(body) modifies targets {
+    for local in body.locals {
+      collect_type_definitions(local.local_type, mut targets)
+    }
+  })
+}
+
+internal fn stops_at_constant(graph: mir.Graph) -> Bool {
+  var stops = false
+  graph.visit_bodies(fn(body) modifies stops {
+    stops = stops || body.blocks.any(fn(block) { block.terminator is Todo(Some(_)) })
+  })
+  stops
+}
+
+internal fn list_constants(graph: mir.Graph) -> List[identity.DefinitionId] {
+  var constants: List[identity.DefinitionId] = []
+  graph.visit_bodies(fn(body) modifies constants {
+    mir.visit_accessed_places(body, fn(place) modifies constants {
+      if place.root is Constant(constant) { mut constants.push(constant) }
+    })
+  })
+  constants.distinct()
+}
+
+internal fn build_type_field_graph(
+  core_definitions: program.Program.Typed,
+) -> graph.Graph[identity.DefinitionId] {
+  var type_graph = graph.Graph[identity.DefinitionId].new()
+  for definition_id, entry in core_definitions.definitions {
+    if entry.type_shape() is Some(type_interface) {
+      var nested: Set[identity.DefinitionId] = Set.with_capacity(4)
+      match type_interface.shape {
+        Record(fields, ..) => {
+          for field in fields {
+            collect_type_definitions(field.type, mut nested)
+          }
+        }
+        Refinement(base) => collect_type_definitions(base, mut nested)
+        Sum(variants) => {
+          for variant in variants {
+            if variant.fields is Some(fields) {
+              for field in fields {
+                collect_type_definitions(field.type, mut nested)
+              }
+            }
+          }
+        }
+        TodoType => {}
+      }
+      for target in nested {
+        mut type_graph.add_edge(from: definition_id, to: target)
+      }
+    }
+  }
+  own type_graph
+}
+
+internal fn expand_transitive_type_definitions(
+  type_graph: graph.Graph[identity.DefinitionId],
+  seeds: Set[identity.DefinitionId],
+) -> Set[identity.DefinitionId] {
+  var seed_list: List[identity.DefinitionId] = List.with_capacity(seeds.length())
+  for seed in seeds {
+    mut seed_list.push(seed)
+  }
+  type_graph.reachable(seed_list)
+}
+
+fn collect_constant_functions(value: constant_value.ConstantValue, functions: mut List[specialization.Instance])
+  uses RunForever
+{
+  match value {
+    Function(definition, instantiation) => mut functions.push(specialization.Instance(definition, arguments: copy instantiation))
+    Construct(fields, ..) => for field in fields {
+      collect_constant_functions(field.value, mut functions)
+    }
+    Array(elements) | Storage(elements, ..) => for element in elements {
+      collect_constant_functions(element, mut functions)
+    }
+    Unit | Bool(_) | Integer(..) | Float32(_) | Float64(_) | Character(_) => {}
+  }
+}
+
+internal fn load_run_roots(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  entries: List[identity.DefinitionId],
+  includes_tests: Bool,
+) -> Result[List[specialization.Instance], sqlite.Error]
+  uses Panic, RunForever
+{
+  var seeds = copy entries
+  mut seeds.append(list_codegen_roots(includes_tests))
+  workspace.load_root_definitions(mut store, session, seeds, mut core_definitions, mut type_facts)?
+  let run_roots = lowering.list_run_roots(core_definitions, type_facts, entries, includes_tests)
+  workspace.load_root_definitions(mut store, session, run_roots.providers, mut core_definitions, mut type_facts)?
+  var roots = copy run_roots.functions
+  for id in run_roots.providers {
+    let provider = core_definitions.read_provider_interface(id)
+    mut roots.append(provider.slots.map(specialization.root))
+  }
+  Ok(own roots)
+}
+
+internal fn load_analysis_roots(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  entries: List[identity.DefinitionId],
+  includes_tests: Bool,
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  let run_roots = load_run_roots(mut store, session, mut core_definitions, mut type_facts, entries, includes_tests)?
+  var roots = run_roots.map(fn(instance) { instance.definition })
+  mut roots.append(list_codegen_roots(includes_tests))
+  mut roots.retain(fn(id) {
+    !(session.find_declaration_package_id(core_definitions, id) is Some(package_id)
+      && session.checked_package_ids.contains(package_id))
+  })
+  Ok(own roots)
+}
+
+internal fn evaluate_constants(
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  mir_table: mut mir.MirTable,
+  evaluations: mut compilation.Evaluations,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  reached: List[identity.DefinitionId],
+  position_targets: mut List[identity.DefinitionId],
+  todo_constants: mut Set[identity.DefinitionId],
+) -> Result[List[specialization.Instance], sqlite.Error]
+  uses Panic, RunForever
+{
+  var constants: List[prover.Evaluation] = []
+  for definition in reached {
+    if core_definitions.find_constant(definition) is Some(constant) && !constant.is_proof_only {
+      mut constants.push(prover.Evaluation.ConstantValue(constant: definition))
+    }
+  }
+  var functions: List[specialization.Instance] = []
+  if constants.is_empty() {
+    return Ok(own functions)
+  }
+  let _ = evaluation_pass.evaluate_batch(
+    mut core_definitions, mut type_facts,
+    mut mir_table,
+    mut store, session, constants, mut evaluations,
+    fresh: [], report_progress: fn(_) {},
+  )?
+  for constant in constants {
+    match evaluations.outcomes[constant] {
+      Evaluated(value) => collect_constant_functions(value, mut functions)
+      Unfinished(TodoReached(site, ..)) => {
+        mut todo_constants.insert(evaluation_pass.locate_evaluation(constant))
+        if site is Some(origin) { mut position_targets.push(origin.definition) }
+      }
+      Unfinished(_) | Stopped(_) => {}
+    }
+  }
+  Ok(own functions)
+}
+
+internal fn list_stored_instances(
+  core_definitions: program.Program.Typed,
+  stored: Map[lowered.Item, emit_c.Fragment],
+) -> Set[specialization.Instance]
+  uses Panic
+{
+  var instances: Set[specialization.Instance] = Set.with_capacity(stored.length())
+  for item, _ in stored {
+    if item is Code(definition, instantiation, ..)
+      && !types.list_uses(core_definitions.read_signature(definition).uses).any(fn(item) { item.condition is UnlessValues })
+    {
+      mut instances.insert(monomorphic.make_instance(definition, instantiation))
+    }
+  }
+  instances
+}
+
+fn capability_is_external(capability: types.Capability, provided: List[identity.DefinitionId]) -> Bool {
+  match capability {
+    BuiltIn(Panic | RunForever) | CapabilityParameter(_) => false
+    BuiltIn(System) => true
+    Capability(definition) => !provided.contains(definition)
+  }
+}
+
+internal fn is_deterministic_test(
+  core_definitions: program.Program.Typed,
+  test_id: identity.DefinitionId,
+) -> Bool
+  uses Panic, RunForever
+{
+  match core_definitions.find_content(test_id) {
+    Some(Test(signature, providers, ..)) => {
+      let provided = core_definitions.list_provided_capabilities(providers)
+      if types.exists_capability(fn(capability) { capability_is_external(capability, provided) }, signature.uses) {
+        return false
+      }
+      for provider_id in providers {
+        match core_definitions.find_content(provider_id) {
+          Some(Function(kind: TestProvider(_), signature: provider_signature, ..)) => {
+            if types.exists_capability(
+              fn(capability) { capability_is_external(capability, provided) },
+              provider_signature.uses,
+            ) {
+              return false
+            }
+          }
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+internal fn is_storable_test_outcome(outcome: backend.TestOutcome) -> Bool
+  cost time O(1)
+{
+  match outcome {
+    Passed | Failed | Panicked => true
+    Incomplete | TimedOut | Crashed => false
+  }
+}

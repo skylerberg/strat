@@ -11,11 +11,18 @@ use constant_value
 use core.identity
 use core.program
 use mir.mir
+use standard.binary
 use standard.files
+use standard.graph
+use standard.numbers.integers
 use standard.ordering
+use standard.processes
+use standard.specification
 use standard.tasks
 use standard_library.libc
+use support.format
 use support.language
+use support.path
 use support.profile
 use type_properties
 
@@ -741,4 +748,717 @@ public fn Lowerer.trace_program(
     reached_definitions: own reached_definitions,
     unshippable: own deduplicated,
   )
+}
+
+internal let unit_batch_size: UInt64 = 160
+
+internal type BatchNode(
+  group: String,
+  symbol: String,
+  callees: List[UInt64],
+  references: List[UInt64],
+  exported: Bool,
+  inline_candidate: Bool,
+)
+
+internal type Cluster(anchor: UInt64, hash: UInt64, members: List[UInt64])
+  invariant !members.is_empty()
+
+fn make_cluster(nodes: List[BatchNode], anchor: UInt64, members: own List[UInt64]) -> Cluster
+  requires !members.is_empty()
+  uses Panic
+{
+  let digest = c_compiler.hash_text(nodes[anchor].symbol)
+  let hash = UInt64.from_little_endian_bytes(
+    [digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]],
+  )
+  Cluster(anchor, hash, members: own members)
+}
+
+fn caller_cluster(
+  nodes: List[BatchNode],
+  callers: List[List[UInt64]],
+  assigned: List[Option[UInt64]],
+  component: List[UInt64],
+) -> Option[UInt64]
+  uses Panic
+{
+  var owner: Option[UInt64] = None
+  for member in component {
+    if nodes[member].exported {
+      return None
+    }
+    for caller in callers[member] {
+      if component.contains(caller) {
+        continue
+      }
+      let Some(cluster) = assigned[caller] else {
+        return None
+      }
+      if owner is Some(previous) && previous != cluster {
+        return None
+      }
+      owner = Some(cluster)
+    }
+  }
+  owner
+}
+
+fn call_clusters(nodes: List[BatchNode], limit: UInt64) -> List[Cluster]
+  uses Panic
+{
+  var callers: List[List[UInt64]] = List.filled([], count: nodes.length())
+  var caller_graph: graph.Graph[UInt64] = graph.Graph.new()
+  for index in 0..nodes.length() {
+    mut caller_graph.add_node(index)
+  }
+  for index, node in nodes.enumerate() {
+    for callee in node.callees {
+      if nodes[callee].group == node.group {
+        mut callers[callee].push(index)
+        mut caller_graph.add_edge(from: callee, to: index)
+      }
+    }
+  }
+  let components = caller_graph.strongly_connected_components(
+    List.generate(nodes.length(), make: fn(index) { index }),
+  )
+  var assigned: List[Option[UInt64]] = List.filled(None, count: nodes.length())
+  var clusters: List[Cluster] = []
+  for component in components {
+    if component.length() > limit {
+      for member in component {
+        assigned[member] = Some(clusters.length())
+        mut clusters.push(make_cluster(nodes, member, members: [member]))
+      }
+      continue
+    }
+    let owner = caller_cluster(nodes, callers, assigned, component)
+    let index = if owner is Some(parent) && clusters[parent].members.length() + component.length() <= limit {
+      mut clusters[parent].members.append_items(component)
+      parent
+    } else {
+      let fresh = clusters.length()
+      mut clusters.push(make_cluster(nodes, component[0], members: copy component))
+      fresh
+    }
+    for member in component {
+      assigned[member] = Some(index)
+    }
+  }
+  clusters
+}
+
+internal fn batch_length(clusters: List[Cluster], limit: UInt64) -> UInt64
+  requires !clusters.is_empty()
+  requires limit > 0
+  ensures 1 <= result && result <= clusters.length()
+  uses Panic
+  cost time O(clusters.length())
+{
+  var count: UInt64 = 0
+  var boundary: UInt64 = 0
+  for index, cluster in clusters.enumerate()
+    invariant boundary <= visited.length()
+  {
+    count += cluster.members.length()
+    if count > limit {
+      return if boundary == 0 { ordering.max(index, 1) } else { boundary }
+    }
+    if count > limit / 2 && (boundary == 0 || cluster.hash > clusters[boundary - 1].hash) {
+      boundary = index + 1
+    }
+  }
+  clusters.length()
+}
+
+internal fn partition_unit_batches(nodes: List[BatchNode], limit: UInt64) -> List[List[UInt64]]
+  requires limit > 0
+  uses Panic
+{
+  var clusters = call_clusters(nodes, limit)
+  mut clusters.sort_by_stable(fn(left, right) { ordering.compare(left.anchor, right.anchor) })
+  var batches: List[List[UInt64]] = []
+  var start: UInt64 = 0
+  var group_end: UInt64 = 0
+  while start < clusters.length()
+    invariant start <= group_end
+    invariant group_end <= clusters.length()
+    decreases clusters.length() - start
+  {
+    let group = nodes[clusters[start].anchor].group
+    while group_end < clusters.length() && nodes[clusters[group_end].anchor].group == group
+      invariant start <= group_end
+      invariant group_end <= clusters.length()
+      decreases clusters.length() - group_end
+    {
+      group_end += 1
+    }
+    let end = start + batch_length(clusters[start..group_end], limit)
+    var batch: List[UInt64] = []
+    for cluster in clusters[start..end] {
+      mut batch.append_items(cluster.members)
+    }
+    mut batch.sort()
+    mut batches.push(own batch)
+    start = end
+  }
+  batches
+}
+
+internal fn inline_callees(nodes: List[BatchNode], batch: List[UInt64]) -> List[UInt64]
+  uses Panic
+{
+  var copies: List[UInt64] = []
+  for member in batch {
+    for callee in nodes[member].callees {
+      if nodes[callee].inline_candidate && !batch.contains(callee) {
+        mut copies.push(callee)
+      }
+    }
+  }
+  mut copies.sort_unique()
+  copies
+}
+
+internal fn internal_symbols(nodes: List[BatchNode], batches: List[List[UInt64]], copies: List[List[UInt64]]) -> Set[String]
+  uses Panic
+{
+  var batch_of: List[UInt64] = List.filled(0, count: nodes.length())
+  for index, batch in batches.enumerate() {
+    for member in batch {
+      batch_of[member] = index
+    }
+  }
+  var exported = nodes.map(fn(node) { node.exported })
+  for batch in copies {
+    for member in batch {
+      for target in nodes[member].references {
+        exported[target] = true
+      }
+    }
+  }
+  for index, node in nodes.enumerate() {
+    for target in node.references {
+      if batch_of[target] != batch_of[index] {
+        exported[target] = true
+      }
+    }
+  }
+  var symbols: Set[String] = Set.with_capacity(nodes.length())
+  for index, node in nodes.enumerate() {
+    if !exported[index] {
+      mut symbols.insert(copy node.symbol)
+    }
+  }
+  symbols
+}
+
+type SortedUnit(group: String, symbol: String, fragment: emit_c.Fragment)
+
+type UnitBatchRange(start: UInt64, end: UInt64, inline_count: UInt64)
+
+type BatchPlan(
+  fragments: List[emit_c.Fragment],
+  ranges: List[UnitBatchRange],
+  internal_symbols: Set[String],
+)
+
+internal fn plan_batches(
+  declaration_table: program.Program,
+  units: own List[emit_c.Fragment],
+  roots: List[lowered.Item],
+  build_profile: profile.Profile,
+) -> BatchPlan
+  uses Panic
+{
+  var sorted_units: List[SortedUnit] = List.with_capacity(units.length())
+  for unit in own units {
+    let group = unit_batch_group(declaration_table, unit.item())
+    let symbol = emit_c.make_symbol(declaration_table, unit.item())
+    mut sorted_units.push(SortedUnit(group: own group, symbol: own symbol, fragment: own unit))
+  }
+  mut sorted_units.sort_by_stable(fn(left, right) {
+    match ordering.compare(left.group, right.group) {
+      Equal => ordering.compare(left.symbol, right.symbol)
+      ordering => ordering
+    }
+  })
+
+  var indices: Map[lowered.Item, UInt64] = Map.with_capacity(sorted_units.length())
+  for index, entry in sorted_units.enumerate() {
+    mut indices.insert(copy entry.fragment.item(), index)
+  }
+  var exported: Set[UInt64] = Set.with_capacity(roots.length())
+  for root in roots {
+    mut exported.insert(indices[root])
+  }
+  var nodes: List[BatchNode] = List.with_capacity(sorted_units.length())
+  var initial_fragments: List[emit_c.Fragment] = List.with_capacity(sorted_units.length())
+  for entry in own sorted_units {
+    let callees = match entry.fragment.links() {
+      CodeOrData(called, ..) => called.map(fn(item) { indices[item] })
+      Table(..) => []
+    }
+    let references = entry.fragment.references().map(fn(item) { indices[item] })
+    let inline_candidate = build_profile is Development && entry.fragment.can_inline() &&
+      entry.fragment.item() is Code(definition, ..) && declaration_table.locate_package(definition) == path.standard_package()
+    mut nodes.push(BatchNode(
+      inline_candidate: inline_candidate,
+      group: own entry.group,
+      symbol: own entry.symbol,
+      callees: own callees,
+      references: own references,
+      exported: exported.contains(initial_fragments.length()),
+    ))
+    mut initial_fragments.push(own entry.fragment)
+  }
+  let batches = partition_unit_batches(nodes, limit: unit_batch_size)
+  let copies = batches.map(fn(batch) { inline_callees(nodes, batch) })
+  let local_symbols = internal_symbols(nodes, batches, copies)
+  let inlined = copies.map(fn(batch) {
+    batch.map(fn(index) { copy initial_fragments[index] })
+  })
+  var pending: List[Option[emit_c.Fragment]] = List.with_capacity(initial_fragments.length())
+  for fragment in own initial_fragments {
+    mut pending.push(Some(own fragment))
+  }
+  var fragments: List[emit_c.Fragment] = List.with_capacity(nodes.length())
+  var ranges: List[UnitBatchRange] = List.with_capacity(batches.length())
+  for definitions in own inlined {
+    let batch = batches[ranges.length()]
+    let start = fragments.length()
+    for index in batch {
+      let Some(fragment) = mut pending[index].take() else {
+        Panic.crash("Backend: an item belongs to two C batches")
+      }
+      mut fragments.push(own fragment)
+    }
+    let inline_count = definitions.length()
+    mut fragments.append(own definitions)
+    mut ranges.push(UnitBatchRange(start, end: fragments.length(), inline_count))
+  }
+  BatchPlan(fragments: own fragments, ranges: own ranges, internal_symbols: own local_symbols)
+}
+
+public type TestOutcome =
+  | Passed
+  | Failed
+  | Panicked
+  | Incomplete
+  | TimedOut
+  | Crashed
+
+public fn show_outcome(outcome: TestOutcome) -> view String
+  cost time O(1)
+{
+  match outcome {
+    Passed => "passed"
+    Failed => "failed"
+    Panicked => "panicked"
+    Incomplete => "incomplete"
+    TimedOut => "timed_out"
+    Crashed => "crashed"
+  }
+}
+
+public type TestRecord(
+  outcome: TestOutcome,
+  message: Option[String],
+  echoed: Option[String],
+  output: Option[List[UInt8]],
+  microseconds: UInt64,
+  cached: Bool,
+)
+
+type ReportEvent =
+  | TestStarted(number: UInt64)
+  | TestEnded(number: UInt64, record: TestRecord)
+
+let started_kind: UInt8 = 0
+
+let ended_kind: UInt8 = 1
+
+let outcome_passed_code: UInt8 = 0
+
+let outcome_failed_code: UInt8 = 1
+
+let outcome_panicked_code: UInt8 = 2
+
+let outcome_incomplete_code: UInt8 = 3
+
+let outcome_timed_out_code: UInt8 = 5
+
+let outcome_crashed_code: UInt8 = 6
+
+transparent proof fn count_unrecorded(records: Sequence[Option[TestRecord]]) -> Integer {
+  records.sum(fn(slot) { if slot is None { 1 } else { 0 } })
+}
+
+internal type ReportReader(pending: List[UInt8], records: List[Option[TestRecord]], ended_count: UInt64)
+  invariant ended_count + count_unrecorded(records.model()) <= records.length()
+
+internal fn ReportReader.create(test_count: UInt64) -> ReportReader
+  ensures result.records.length() == test_count
+{
+  let records: List[Option[TestRecord]] = List.filled(None, count: test_count)
+  proof {
+    specification.sum_counts_each_element(records.model(), measure: fn(slot) { if slot is None { 1 } else { 0 } })
+  }
+  ReportReader(pending: List.with_capacity(1024), records: own records, ended_count: 0)
+}
+
+fn ReportReader.has_pending_bytes(self) -> Bool
+  cost time O(1)
+{
+  !self.pending.is_empty()
+}
+
+fn require_field[Value](field: own Result[Value, binary.DecodeError]) -> Result[Value, String] {
+  (own field).map_error(fn(_) { "a record ends before its last field" })
+}
+
+fn read_test_number(fields: mut binary.Decoder) -> Result[UInt64, String] {
+  Ok(integers.from_integer[UInt64, UInt32](require_field(mut fields.uint32(order: binary.ByteOrder.LittleEndian))?))
+}
+
+fn read_outcome(fields: mut binary.Decoder) -> Result[TestOutcome, String] {
+  let code = require_field(mut fields.uint8())?
+  if code == outcome_passed_code {
+    Ok(TestOutcome.Passed)
+  } else if code == outcome_failed_code {
+    Ok(TestOutcome.Failed)
+  } else if code == outcome_panicked_code {
+    Ok(TestOutcome.Panicked)
+  } else if code == outcome_incomplete_code {
+    Ok(TestOutcome.Incomplete)
+  } else if code == outcome_timed_out_code {
+    Ok(TestOutcome.TimedOut)
+  } else if code == outcome_crashed_code {
+    Ok(TestOutcome.Crashed)
+  } else {
+    Err("an outcome numbered ${code}")
+  }
+}
+
+fn read_optional_bytes(fields: mut binary.Decoder) -> Result[Option[List[UInt8]], String] {
+  let byte_length = integers.from_integer[UInt64, UInt32](require_field(mut fields.uint32(order: binary.ByteOrder.LittleEndian))?)
+  let Ok(raw_bytes) = mut fields.bytes(byte_length) else {
+    return Err("a record ends before its last field")
+  }
+  if raw_bytes.is_empty() {
+    Ok(None)
+  } else {
+    Ok(Some(copy raw_bytes))
+  }
+}
+
+fn read_optional_text(fields: mut binary.Decoder) -> Result[Option[String], String] {
+  Ok(read_optional_bytes(mut fields)?.map(fn(text_bytes) { String.from_utf8_lossy(text_bytes) }))
+}
+
+fn expect_end(fields: binary.Decoder) -> Result[Unit, String] {
+  if fields.is_at_end() {
+    Ok(Unit)
+  } else {
+    Err("a record has bytes after its last field")
+  }
+}
+
+fn decode_record(kind: UInt8, payload: List[UInt8]) -> Result[ReportEvent, String] {
+  var fields = binary.Decoder.new(payload)
+  if kind == started_kind {
+    let number = read_test_number(mut fields)?
+    expect_end(fields)?
+    Ok(ReportEvent.TestStarted(number: number))
+  } else if kind == ended_kind {
+    let number = read_test_number(mut fields)?
+    let outcome = read_outcome(mut fields)?
+    let microseconds = require_field(mut fields.uint64(order: binary.ByteOrder.LittleEndian))?
+    let message = read_optional_text(mut fields)?
+    let echoed = read_optional_text(mut fields)?
+    let output = read_optional_bytes(mut fields)?
+    expect_end(fields)?
+    Ok(
+      ReportEvent.TestEnded(
+        number: number,
+        record: TestRecord(
+          outcome: outcome,
+          message: own message,
+          echoed: own echoed,
+          output: own output,
+          microseconds: microseconds,
+          cached: false,
+        ),
+      ),
+    )
+  } else {
+    Err("a record of kind ${kind}")
+  }
+}
+
+type EncodedRecord(kind: UInt8, payload: List[UInt8])
+
+fn read_encoded_record(decoder: mut binary.Decoder) -> Option[EncodedRecord]
+  ensures !(result is Some(_) && decoder.remaining().length() >= old(decoder.remaining().length()))
+{
+  let Ok(kind) = mut decoder.uint8() else {
+    return None
+  }
+  let Ok(payload_length) = mut decoder.uint32(order: binary.ByteOrder.LittleEndian) else {
+    return None
+  }
+  let Ok(payload) = mut decoder.bytes(integers.from_integer[UInt64, UInt32](payload_length)) else {
+    return None
+  }
+  Some(EncodedRecord(kind: kind, payload: copy payload))
+}
+
+internal fn ReportReader.feed_bytes(
+  mut self,
+  chunk: List[UInt8],
+) -> Result[Unit, String]
+  ensures self.records.length() == old(self.records.length())
+{
+  mut self.pending.append_items(chunk)
+  var events: List[ReportEvent] = []
+  var decoder = binary.Decoder.new(self.pending)
+  var consumed: UInt64 = 0
+  while read_encoded_record(mut decoder) is Some(record)
+    invariant consumed <= self.pending.length()
+    decreases decoder.remaining().length()
+  {
+    mut events.push(decode_record(record.kind, record.payload)?)
+    let position = decoder.position()
+    if position > self.pending.length() {
+      return Err("a record exceeds the pending buffer")
+    }
+    consumed = position
+  }
+  mut self.pending.remove_range(0..consumed)
+  for event in own events
+    invariant self.records.length() == old(self.records.length())
+  {
+    mut self.add_event(own event)?
+  }
+  Ok(Unit)
+}
+
+fn ReportReader.add_event(mut self, event: own ReportEvent) -> Result[Unit, String]
+  ensures self.records.length() == old(self.records.length())
+{
+  match own event {
+    TestStarted(number) => {
+      if number >= self.records.length() {
+        return Err("a test numbered ${number}")
+      }
+    }
+    TestEnded(number, record) => {
+      if number >= self.records.length() {
+        return Err("a test numbered ${number}")
+      }
+      let was_unrecorded = self.records[number] is None
+      if was_unrecorded {
+        proof {
+          specification.sum_is_positive(
+            self.records.model(),
+            measure: fn(slot) { if slot is None { 1 } else { 0 } },
+            index: number,
+          )
+        }
+      }
+      self.records[number] = Some(own record)
+      if was_unrecorded {
+        self.ended_count += 1
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+internal fn ReportReader.finish(own self) -> Option[List[TestRecord]]
+  ensures match result {
+    Some(values) => values.length() == self.records.length()
+    None => true
+  }
+  cost time O(self.records.length())
+{
+  var records: List[TestRecord] = List.with_capacity(self.records.length())
+  for slot in own self.records
+    invariant records.length() == visited.length()
+  {
+    match own slot {
+      Some(record) => mut records.push(own record)
+      None => return None
+    }
+  }
+  Some(own records)
+}
+
+let report_chunk_size: UInt64 = 65536
+
+fn describe_signal(signal: processes.Signal) -> String {
+  match signal {
+    HangUp => copy "SIGHUP"
+    Interrupt => copy "SIGINT"
+    Quit => copy "SIGQUIT"
+    Kill => copy "SIGKILL"
+    User1 => copy "SIGUSR1"
+    User2 => copy "SIGUSR2"
+    Terminate => copy "SIGTERM"
+    Other(number) => "${number}"
+  }
+}
+
+fn describe_exit_status(status: processes.ExitStatus, errors: String) -> String {
+  match status {
+    Exited(code) => "test runner exited with status ${code} before finishing:\n${errors}"
+    Signaled(signal) => "test runner terminated by signal ${describe_signal(signal)} before finishing:\n${errors}"
+  }
+}
+
+fn run_test_program(
+  program_path: files.Path,
+  test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
+  arguments: List[String],
+) -> Result[List[TestRecord], String]
+  ensures match result {
+    Ok(records) => records.length() == test_count
+    Err(_) => true
+  }
+  uses Handles, Processes, RunForever, Tasks, generic Granted
+{
+  let command = processes.Command.new(c_compiler.path_string(program_path))
+    .arguments(arguments)
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Pipe)
+    .error_output(processes.Redirect.Pipe)
+  read_test_report(command, test_count, report_ended)
+}
+
+fn read_test_report(
+  command: processes.Command,
+  test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
+) -> Result[List[TestRecord], String]
+  ensures match result {
+    Ok(records) => records.length() == test_count
+    Err(_) => true
+  }
+  uses Handles, Processes, RunForever, Tasks, generic Granted
+{
+  var child = match Processes.spawn(command) {
+    Ok(spawned) => own spawned
+    Err(error) => return Err("test runner failed to start:\n${format.system_error(error)}")
+  }
+  var reader = ReportReader.create(test_count)
+  var unreadable_reason: Option[String] = None
+  var error_output: List[UInt8] = []
+  let report_pipe = mut child.take_output()
+  let error_pipe = mut child.take_error_output()
+  concurrent {
+    if own report_pipe is Some(pipe) {
+      var report = own pipe
+      var chunk: List[UInt8] = List.with_capacity(report_chunk_size)
+      while true
+        invariant reader.records.length() == test_count
+      {
+        mut chunk.clear()
+        match mut report.read(mut chunk, limit: report_chunk_size) {
+          Ok(0) => break
+          Ok(_) => if unreadable_reason is None {
+            match mut reader.feed_bytes(chunk) {
+              Ok(_) => report_ended(reader.ended_count)
+              Err(message) => unreadable_reason = Some(own message)
+            }
+          }
+          Err(error) => {
+            unreadable_reason = Some("${format.system_error(error)}")
+            break
+          }
+        }
+      }
+    }
+    if own error_pipe is Some(pipe) {
+      var error_stream = own pipe
+      let _ = mut error_stream.read_to_end(mut error_output)
+    }
+  }
+  let status = mut child.wait()
+  if own unreadable_reason is Some(message) {
+    return Err("failed to read test report: ${message}")
+  }
+  if reader.has_pending_bytes() {
+    return Err("failed to read test report: it ends partway through a record")
+  }
+  match (own reader).finish() {
+    Some(records) => Ok(own records)
+    None => {
+      let errors = String.from_utf8_lossy(error_output)
+      match status {
+        Ok(exit_status) => Err(describe_exit_status(exit_status, errors))
+        Err(error) => Err("test runner stopped reporting before finishing, and its exit status cannot be read: ${format.system_error(error)}\n${errors}")
+      }
+    }
+  }
+}
+
+internal fn listed_tests(output: String, share: Option[(UInt64, UInt64)]) -> List[String] {
+  let legacy = output.ends_with("\n")
+  let separator = if legacy { "\n" } else { "\u{0}" }
+  var names: List[String] = []
+  for position, name in output.split(separator).enumerate() {
+    if legacy && share is Some((index, count)) && count > 0 && position % count != index {
+      continue
+    }
+    if !name.is_empty() {
+      mut names.push(copy name)
+    }
+  }
+  names
+}
+
+public fn run_prebuilt_tests(
+  program_path: files.Path,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+  share: Option[(UInt64, UInt64)],
+) -> Result[List[(String, TestRecord)], String]
+  uses Handles, Processes, RunForever, Tasks, generic Granted
+{
+  let run_arguments = match share {
+    Some((index, count)) => ["--share", "${index}/${count}"]
+    None => []
+  }
+  let list_command = processes.Command.new(c_compiler.path_string(program_path))
+    .argument("--list-tests")
+    .argument("--null")
+    .arguments(run_arguments)
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Capture)
+    .error_output(processes.Redirect.Capture)
+  let list_output = match Processes.run(list_command) {
+    Ok(output) => own output
+    Err(error) => return Err("test runner failed to start:\n${format.system_error(error)}")
+  }
+  if !list_output.status.is_success() {
+    return Err(describe_exit_status(list_output.status, String.from_utf8_lossy(list_output.error_output)))
+  }
+  let selected_names = listed_tests(String.from_utf8_lossy(list_output.output), share)
+  if selected_names.is_empty() {
+    return Ok([])
+  }
+  let total = selected_names.length()
+  report_progress(Progress.Running(ended: 0, total))
+  let records = run_test_program(
+    program_path,
+    total,
+    report_ended: fn(ended) { report_progress(Progress.Running(ended, total)) },
+    arguments: run_arguments,
+  )?
+  var results: List[(String, TestRecord)] = List.with_capacity(total)
+  for name, record in selected_names.zip(records) {
+    mut results.push((copy name, copy record))
+  }
+  Ok(own results)
 }

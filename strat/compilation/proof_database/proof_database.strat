@@ -1,0 +1,265 @@
+use compilation
+use compilation.evaluation_pass
+use compilation.instantiation_database
+use compilation.prover_pass
+use core.identity
+use core.program
+use database
+use diagnostics.locations
+use mir.mir
+use packages.project_diagnostics
+use prover
+use standard.binary
+use standard.sqlite
+use standard_library.intrinsic
+use standard_library.well_known
+use support.path
+use type_properties
+use workspace
+
+internal fn list_intrinsic_contract_paths() -> List[path.ItemPath] {
+  intrinsic.operations().filter(intrinsic.has_contract).map(intrinsic.make_contract_path)
+}
+
+internal fn list_prover_roots() -> List[identity.DefinitionId] {
+  var item_paths: List[path.ItemPath] = [
+    well_known.make_path(well_known.Item.Sequence),
+    well_known.make_path(well_known.Item.FiniteSet),
+    well_known.make_path(well_known.Item.FiniteMap),
+    well_known.make_path(well_known.Item.SeedTotal),
+    well_known.make_path(well_known.Item.RunSeed),
+    well_known.make_method_path(well_known.Method.SequenceAppend),
+    well_known.make_method_path(well_known.Method.SequenceLength),
+    well_known.make_method_path(well_known.Method.SequenceRange),
+    well_known.make_method_path(well_known.Method.SequenceSum),
+    well_known.make_method_path(well_known.Method.FiniteSetContains),
+    well_known.make_method_path(well_known.Method.FiniteSetSize),
+    well_known.make_method_path(well_known.Method.FiniteMapContainsKey),
+    well_known.make_method_path(well_known.Method.FiniteMapGet),
+    well_known.make_method_path(well_known.Method.FiniteMapSize),
+  ]
+  mut item_paths.append(list_intrinsic_contract_paths())
+  item_paths.map(identity.make_definition_id)
+}
+
+type StoredProof(
+  holes: List[prover.Hole],
+  relied_on: List[identity.DefinitionId],
+)
+
+fn locate_stored_proof(
+  file_table: locations.SourceMap,
+  definitions: program.Program,
+  stored_holes: List[prover.Hole],
+  relied_on: own List[identity.DefinitionId],
+) -> Option[compilation.ProofNode]
+  uses Panic
+{
+  var holes: List[project_diagnostics.Located] = List.with_capacity(stored_holes.length())
+  for hole in stored_holes {
+    if !definitions.is_declared(hole.definition_id) {
+      return None
+    }
+    let Some(positions) = file_table.find_positions(hole.definition_id) else {
+      return None
+    }
+    let Some(span) = positions.find(hole.origin.node()) else {
+      return None
+    }
+    let program_file = file_table.read_file_of(definitions, hole.definition_id)
+    let position = program_file.file_source.compute_line_column(span.start)
+    mut holes.push(
+      project_diagnostics.Located(
+        path: copy program_file.file_source.path,
+        line: position.line,
+        column: position.column,
+      ),
+    )
+  }
+  Some(compilation.ProofNode(own holes, own relied_on))
+}
+
+internal fn select_unproved(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  file_table: mut locations.SourceMap,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  needs_reliance: Bool,
+  proof_graph: mut compilation.ProofGraph,
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  if !needs_reliance {
+    let pending = mut store.list_pending_proofs(session.checked_package_ids)?
+    return Ok(pending.map(fn(entry) { entry.definition_id }))
+  }
+  var stored_proofs: List[(identity.DefinitionId, StoredProof)] = []
+  var hole_definition_ids: List[identity.DefinitionId] = []
+  var pending: List[identity.DefinitionId] = []
+  for id, report in mut store.proof_reports(session.checked_package_ids)? {
+    if report is Some(blob) && binary.decode[StoredProof](blob) is Ok(decoded) {
+      for hole in decoded.holes { mut hole_definition_ids.push(hole.definition_id) }
+      mut stored_proofs.push((id, own decoded))
+    } else {
+      mut pending.push(id)
+    }
+  }
+
+  if !hole_definition_ids.is_empty() {
+    workspace.load_root_definitions(mut store, session, hole_definition_ids, mut core_definitions, mut type_facts)?
+    workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, hole_definition_ids)?
+  }
+
+  for stored_proof in own stored_proofs {
+    let definition_id, decoded = own stored_proof
+    if locate_stored_proof(file_table, core_definitions, decoded.holes, own decoded.relied_on) is Some(proof_node) {
+      mut proof_graph.nodes.insert(definition_id, own proof_node)
+    } else {
+      mut pending.push(definition_id)
+    }
+  }
+  Ok(own pending)
+}
+
+internal fn prepare_proof_closure_in_database(
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  mir_table: mut mir.MirTable,
+  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
+  checked_evaluations: mut compilation.Evaluations,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  root_ids: List[identity.DefinitionId],
+) -> Result[compilation.ProofClosure, sqlite.Error]
+  uses Panic, RunForever
+{
+  var working_ownership_facts = own ownership_facts
+
+  let prover_ids = list_prover_roots()
+  var seeds = copy root_ids
+  mut seeds.append_items(prover_ids)
+  var expanded: Set[identity.DefinitionId] = []
+  workspace.load_reachable_definitions(
+    mut store, session, mut core_definitions, mut type_facts,
+    mut expanded, seeds,
+  )?
+  let proof_roots = prover_pass.list_proof_roots(core_definitions, root_ids)
+  var frontier = copy proof_roots
+  for id in prover_ids {
+    if core_definitions.is_declared(id) { mut frontier.push(id) }
+  }
+
+  var seen_core_nodes: Set[identity.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var core_node_ids: List[identity.DefinitionId] = List.with_capacity(frontier.length() + 32)
+
+  while !frontier.is_empty() {
+    var wave_ids: List[identity.DefinitionId] = []
+    for id in frontier {
+      if mut seen_core_nodes.insert_new(id) {
+        mut wave_ids.push(id)
+      }
+    }
+    if wave_ids.is_empty() {
+      break
+    }
+    workspace.load_reachable_definitions(
+      mut store, session, mut core_definitions, mut type_facts,
+      mut expanded, seeds: wave_ids,
+    )?
+    mut core_node_ids.append_items(wave_ids)
+    let _ = instantiation_database.load_instantiations(mut store, session, mut core_definitions, mut type_facts, wave_ids)?
+    var next_frontier: List[identity.DefinitionId] = []
+    for node in wave_ids {
+      if core_definitions.is_declared(node)
+        && core_definitions.find_definition(node) is None
+      {
+        return Err(database.corrupt_row_error("Missing checked definition for ${core_definitions.show(node)}"))
+      }
+      for target in prover.list_node_targets(core_definitions, type_facts, node) {
+        if !seen_core_nodes.contains(target) {
+          mut next_frontier.push(target)
+        }
+      }
+    }
+    frontier = own next_frontier
+  }
+  let closure = prover.build_closure(
+    core_definitions, type_facts,
+    roots: proof_roots,
+  )
+  compilation.lower_bodies(root_ids, core_definitions, type_facts, mut mir_table)
+  compilation.load_ownership_facts(mut store, session.active_package_ids, root_ids, mut working_ownership_facts)?
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, core_node_ids)?
+  let evaluations = closure.nodes().flat_map(fn(definition_id) {
+    evaluation_pass.list_owned_evaluations(core_definitions, definition_id)
+  })
+  let _ = evaluation_pass.evaluate_batch(
+    mut core_definitions, mut type_facts,
+    mut mir_table, mut store, session, evaluations,
+    mut checked_evaluations, fresh: [], report_progress: fn(_) {},
+  )?
+  var runs: Map[prover.Evaluation, prover.EvaluationRun] = Map.with_capacity(evaluations.length())
+  for evaluation in evaluations {
+    if evaluation_pass.make_evaluation_run(core_definitions, file_table, evaluation, checked_evaluations.outcomes[evaluation]) is Some(run) {
+      mut runs.insert(copy evaluation, own run)
+    }
+  }
+  Ok(compilation.ProofClosure(
+    own closure,
+    ownership_facts: own working_ownership_facts,
+    own evaluations,
+    own runs,
+  ))
+}
+
+internal fn persist_passing_proofs(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: program.Program.Typed,
+  batch: prover.ProofBatch,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var proof_writes: List[database.ProofWrite] = List.with_capacity(batch.definitions.length())
+  for entry in batch.definitions {
+    if !entry.diagnostics.is_empty() {
+      continue
+    }
+    let Some(package_id) = session.find_declaration_package_id(core_definitions, entry.definition_id) else {
+      return Err(database.corrupt_row_error("Proof database: ${entry.definition_id.to_string()} has no package in the code database"))
+    }
+    let encoded_comparisons: Option[List[UInt8]] = match entry.comparisons {
+      Some(comparisons) => Some(comparisons.encode())
+      None => None
+    }
+    mut proof_writes.push(database.ProofWrite(
+      package_id,
+      definition_id: entry.definition_id,
+      proof_bytes: binary.encode(StoredProof(
+        holes: copy entry.holes,
+        relied_on: copy entry.dependencies.relied_on,
+      )),
+      comparisons: own encoded_comparisons,
+      contracts: copy entry.dependencies.contracts,
+      bodies: copy entry.dependencies.bodies,
+      cost_roots: copy entry.dependencies.cost_roots,
+      evaluation_roots: copy entry.dependencies.evaluation_roots,
+      non_aborting_roots: copy entry.dependencies.non_aborting_roots,
+    ))
+  }
+
+  var call_graph_dependencies: List[database.CallGraphWrite] = List.with_capacity(batch.call_graph.length())
+  for edge in batch.call_graph {
+    if session.find_declaration_package_id(core_definitions, edge.definition_id) is Some(package_id) {
+      mut call_graph_dependencies.push(database.CallGraphWrite(
+        package_id,
+        definition_id: edge.definition_id,
+        references: copy edge.references,
+        non_aborting_calls: copy edge.non_aborting_calls,
+      ))
+    }
+  }
+  mut store.write_proof(proof_writes, call_graph_dependencies)
+}

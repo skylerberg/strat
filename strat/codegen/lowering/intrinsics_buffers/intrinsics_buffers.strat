@@ -1,0 +1,701 @@
+use codegen.ground
+use codegen.lowered
+use codegen.lowering.drop_and_copy
+use codegen.lowering.intrinsics_context
+use codegen.memory_layout
+use codegen.storage
+use standard.math
+use standard_library.intrinsic
+
+fn emit_bool_value(builder: mut lowered.Builder, rvalue: own lowered.Rvalue) -> lowered.Operand {
+  mut builder.emit_value(lowered.Type.Raw(scalar: memory_layout.Scalar.Bool), own rvalue)
+}
+
+fn emit_check_index(
+  context: intrinsics_context.IntrinsicContext,
+  builder: mut lowered.Builder,
+  index: own lowered.Operand,
+  count: own lowered.Operand,
+) {
+  intrinsics_context.emit_check_obligation(
+    context.site, context.trace,
+    mut builder,
+    violation: lowered.make_comparison(lowered.Comparison.GreaterEqual, own index, own count),
+    message: "index out of bounds",
+  )
+}
+
+type BufferMetrics(size: UInt64, alignment: UInt64)
+
+fn compute_buffer_layout(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> BufferMetrics
+  uses Panic, RunForever
+{
+  mut layout_env.ensure_type(type_value)
+  BufferMetrics(
+    size: layout_env.read_cached(type_value).size,
+    alignment: layout_env.read_cached(type_value).alignment,
+  )
+}
+
+fn resize_storage_buffer(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  context: intrinsics_context.IntrinsicContext,
+  storage_place: lowered.Place,
+  capacity: own lowered.Operand,
+)
+  uses Panic, RunForever
+{
+  let layout = compute_buffer_layout(mut layout_env, context.type_arguments[0])
+  let trace = match context.trace {
+    Some(trace) => copy trace
+    None => lowered.Operand.Constant(constant: lowered.Constant.Null)
+  }
+  mut builder.call_intrinsic(
+    lowered.Intrinsic.ResizeStorage,
+    [
+      lowered.Operand.Copy(place: storage.project_buffer(storage_place)),
+      lowered.Operand.Copy(place: storage.project_capacity(storage_place)),
+      copy capacity,
+      lowered.make_uint64_constant(layout.size),
+      lowered.make_uint64_constant(layout.alignment),
+      lowered.Operand.Constant(constant: lowered.Constant.Site(site: context.site)),
+      own trace,
+    ],
+    output: Some(storage.project_buffer(storage_place)),
+  )
+  mut builder.assign(storage.project_capacity(storage_place), lowered.Rvalue.Use(operand: own capacity))
+}
+
+fn add_to_storage_length(
+  builder: mut lowered.Builder,
+  storage_place: lowered.Place,
+  amount: own lowered.Operand,
+) {
+  mut builder.assign(
+    storage.project_length(storage_place),
+    lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: intrinsics_context.copy_storage_length(storage_place), right: own amount),
+  )
+}
+
+fn move_storage_elements(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  type_arguments: List[ground.Type],
+  storage_place: lowered.Place,
+  into: own lowered.Operand,
+  from: own lowered.Operand,
+  count: own lowered.Rvalue,
+)
+  uses Panic, RunForever
+{
+  let element_type = copy type_arguments[0]
+  let layout = compute_buffer_layout(mut layout_env, element_type)
+  if layout.size > 0 {
+    let count_operand = intrinsics_context.emit_uint64_value(mut builder, rvalue: own count)
+    let bytes = intrinsics_context.emit_uint64_value(
+      mut builder,
+      lowered.Rvalue.Binary(
+        operator: lowered.Binary.Multiply,
+        left: own count_operand,
+        right: lowered.make_uint64_constant(layout.size),
+      ),
+    )
+    mut builder.call_intrinsic(
+      lowered.Intrinsic.MoveBytes,
+      [
+        lowered.Operand.Address(
+          place: storage.index_element(storage_place, own into),
+          is_writable: true,
+        ),
+        lowered.Operand.Address(
+          place: storage.index_element(storage_place, own from),
+          is_writable: true,
+        ),
+        own bytes,
+      ],
+      output: None,
+    )
+  }
+}
+
+internal fn emit_byte_comparison(
+  builder: mut lowered.Builder, left: lowered.Place, right: lowered.Place, count: own lowered.Operand,
+) -> UInt64
+  uses Panic
+{
+  let order = mut builder.temporary(lowered.Type.Raw(scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32)))
+  mut builder.call_intrinsic(
+    lowered.Intrinsic.CompareBytes,
+    [
+      lowered.Operand.Copy(place: storage.project_buffer(left)),
+      lowered.Operand.Copy(place: storage.project_buffer(right)),
+      own count,
+    ],
+    output: Some(lowered.make_local_place(order)),
+  )
+  order
+}
+
+internal fn byte_order_tie() -> lowered.Operand {
+  lowered.make_integer_constant(memory_layout.IntegerType.Int32, math.BigInteger.zero())
+}
+
+internal fn lower_buffer_intrinsic(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut lowered.Builder,
+  context: intrinsics_context.IntrinsicContext,
+  buffer: intrinsic.Buffer,
+)
+  uses Panic, RunForever
+{
+  match buffer {
+    CompareBytes => {
+      let left = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      let right = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 1)
+      let count = common_length(mut builder, left, right)
+      let order = emit_byte_comparison(mut builder, left, right, lowered.make_local_copy(count))
+      mut builder.emit_when(
+        lowered.make_comparison(
+          lowered.Comparison.Equal,
+          lowered.make_local_copy(order),
+          lowered.make_integer_constant(memory_layout.IntegerType.Int32, math.BigInteger.zero()),
+        ),
+        fn(inner_builder) {
+          let longer = emit_bool_value(
+            mut inner_builder,
+            lowered.Rvalue.Compare(
+              condition: lowered.Test(
+                comparison: lowered.Comparison.Greater,
+                left: intrinsics_context.copy_storage_length(left),
+                right: intrinsics_context.copy_storage_length(right),
+              ),
+            ),
+          )
+          let shorter = emit_bool_value(
+            mut inner_builder,
+            lowered.Rvalue.Compare(
+              condition: lowered.Test(
+                comparison: lowered.Comparison.Less,
+                left: intrinsics_context.copy_storage_length(left),
+                right: intrinsics_context.copy_storage_length(right),
+              ),
+            ),
+          )
+          let first = mut inner_builder.emit_value(
+            lowered.Type.Raw(
+              scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32),
+            ),
+            lowered.Rvalue.Convert(
+              operand: own longer,
+              scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32),
+            ),
+          )
+          let second = mut inner_builder.emit_value(
+            lowered.Type.Raw(
+              scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32),
+            ),
+            lowered.Rvalue.Convert(
+              operand: own shorter,
+              scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32),
+            ),
+          )
+          mut inner_builder.assign(
+            lowered.make_local_place(order),
+            lowered.Rvalue.Binary(operator: lowered.Binary.Subtract, left: own first, right: own second),
+          )
+        },
+      )
+      intrinsics_context.set_intrinsic_result(
+        context.destination,
+        mut builder,
+        lowered.Rvalue.Convert(
+          operand: lowered.make_local_copy(order),
+          scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int8),
+        ),
+      )
+    }
+    FindByte => {
+      let bytes = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      let offset = intrinsics_context.allocate_uint64_local(mut builder)
+      mut builder.call_intrinsic(
+        lowered.Intrinsic.FindByte,
+        [
+          lowered.Operand.Copy(place: storage.project_buffer(bytes)),
+          intrinsics_context.copy_storage_length(bytes),
+          intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+        ],
+        output: Some(lowered.make_local_place(offset)),
+      )
+      intrinsics_context.set_intrinsic_result(
+        context.destination,
+        mut builder,
+        lowered.make_copy(lowered.make_local_place(offset)),
+      )
+    }
+    StorageEmpty => intrinsics_context.set_intrinsic_result(
+      context.destination,
+      mut builder,
+      storage.build_empty(
+        storage.make_storage_type(copy context.type_arguments[0]),
+      ),
+    )
+    StorageWithCapacity => {
+      let storage_type = storage.make_storage_type(copy context.type_arguments[0])
+      let result = mut builder.temporary(lowered.Type.Value(type: copy storage_type))
+      mut builder.assign(lowered.make_local_place(result), storage.build_empty(storage_type))
+      let capacity = intrinsics_context.read_intrinsic_operand(context.arguments, position: 0)
+      if !(capacity is Constant(Integer(value, ..)) && value.is_zero()) {
+        resize_storage_buffer(mut layout_env, mut builder, context, lowered.make_local_place(result), own capacity)
+      }
+      intrinsics_context.set_intrinsic_result(
+        context.destination,
+        mut builder,
+        lowered.make_copy(lowered.make_local_place(result)),
+      )
+    }
+    StorageLength => intrinsics_context.set_intrinsic_result(
+      context.destination,
+      mut builder,
+      lowered.Rvalue.Use(
+        operand: intrinsics_context.copy_storage_length(intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)),
+      ),
+    )
+    StorageCapacity => intrinsics_context.set_intrinsic_result(
+      context.destination,
+      mut builder,
+      lowered.Rvalue.Use(
+        operand: lowered.Operand.Copy(
+          place: storage.project_capacity(intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)),
+        ),
+      ),
+    )
+    StorageSetCapacity => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.Less,
+          intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+          intrinsics_context.copy_storage_length(storage_place),
+        ),
+        message: "a storage's capacity set to less than its length",
+      )
+      resize_storage_buffer(
+        mut layout_env,
+        mut builder,
+        context,
+        storage_place,
+        intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+      )
+    }
+    StorageLengthen => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      let room = intrinsics_context.emit_compute_room(mut builder, storage_place)
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.Greater,
+          intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+          own room,
+        ),
+        message: "a storage lengthened to more than its capacity",
+      )
+      add_to_storage_length(
+        mut builder,
+        storage_place,
+        intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+      )
+    }
+    StorageShorten => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.Greater,
+          intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+          intrinsics_context.copy_storage_length(storage_place),
+        ),
+        message: "a storage shortened to more than its length",
+      )
+      mut builder.assign(
+        storage.project_length(storage_place),
+        lowered.Rvalue.Use(operand: intrinsics_context.read_intrinsic_operand(context.arguments, position: 1)),
+      )
+    }
+    StoragePush => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.GreaterEqual,
+          intrinsics_context.copy_storage_length(storage_place),
+          lowered.Operand.Copy(place: storage.project_capacity(storage_place)),
+        ),
+        message: "an element pushed to a storage that has no room",
+      )
+      mut builder.assign(
+        storage.index_element(storage_place, intrinsics_context.copy_storage_length(storage_place)),
+        lowered.Rvalue.Use(operand: intrinsics_context.read_intrinsic_operand(context.arguments, position: 1)),
+      )
+      add_to_storage_length(mut builder, storage_place, amount: lowered.make_uint64_constant(1))
+    }
+    StoragePop => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.Equal,
+          intrinsics_context.copy_storage_length(storage_place),
+          lowered.make_uint64_constant(0),
+        ),
+        message: "an element popped from an empty storage",
+      )
+      mut builder.assign(
+        storage.project_length(storage_place),
+        lowered.Rvalue.Binary(
+          operator: lowered.Binary.Subtract,
+          left: intrinsics_context.copy_storage_length(storage_place),
+          right: lowered.make_uint64_constant(1),
+        ),
+      )
+      intrinsics_context.set_intrinsic_result(
+        context.destination,
+        mut builder,
+        lowered.Rvalue.Use(
+          operand: lowered.Operand.Copy(
+            place: storage.index_element(storage_place, intrinsics_context.copy_storage_length(storage_place)),
+          ),
+        ),
+      )
+    }
+    StorageInsert => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      let index = intrinsics_context.read_intrinsic_operand(context.arguments, position: 1)
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.Greater,
+          copy index,
+          intrinsics_context.copy_storage_length(storage_place),
+        ),
+        message: "index out of bounds",
+      )
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.GreaterEqual,
+          intrinsics_context.copy_storage_length(storage_place),
+          lowered.Operand.Copy(place: storage.project_capacity(storage_place)),
+        ),
+        message: "an element inserted into a storage that has no room",
+      )
+      let after = intrinsics_context.emit_uint64_value(
+        mut builder,
+        lowered.Rvalue.Binary(
+          operator: lowered.Binary.Add,
+          left: copy index,
+          right: lowered.make_uint64_constant(1),
+        ),
+      )
+      move_storage_elements(
+        mut layout_env,
+        mut builder,
+        context.type_arguments,
+        storage_place,
+        into: own after,
+        from: copy index,
+        count: lowered.Rvalue.Binary(
+          operator: lowered.Binary.Subtract,
+          left: intrinsics_context.copy_storage_length(storage_place),
+          right: copy index,
+        ),
+      )
+      mut builder.assign(
+        storage.index_element(storage_place, own index),
+        lowered.Rvalue.Use(operand: intrinsics_context.read_intrinsic_operand(context.arguments, position: 2)),
+      )
+      add_to_storage_length(mut builder, storage_place, amount: lowered.make_uint64_constant(1))
+    }
+    StorageRemove => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      let index = intrinsics_context.read_intrinsic_operand(context.arguments, position: 1)
+      emit_check_index(
+        context,
+        mut builder,
+        copy index,
+        count: intrinsics_context.copy_storage_length(storage_place),
+      )
+      intrinsics_context.set_intrinsic_result(
+        context.destination,
+        mut builder,
+        lowered.Rvalue.Use(
+          operand: lowered.Operand.Copy(
+            place: storage.index_element(storage_place, copy index),
+          ),
+        ),
+      )
+      let after = intrinsics_context.emit_uint64_value(
+        mut builder,
+        lowered.Rvalue.Binary(
+          operator: lowered.Binary.Add,
+          left: copy index,
+          right: lowered.make_uint64_constant(1),
+        ),
+      )
+      move_storage_elements(
+        mut layout_env,
+        mut builder,
+        context.type_arguments,
+        storage_place,
+        into: own index,
+        from: copy after,
+        count: lowered.Rvalue.Binary(
+          operator: lowered.Binary.Subtract,
+          left: intrinsics_context.copy_storage_length(storage_place),
+          right: own after,
+        ),
+      )
+      mut builder.assign(
+        storage.project_length(storage_place),
+        lowered.Rvalue.Binary(
+          operator: lowered.Binary.Subtract,
+          left: intrinsics_context.copy_storage_length(storage_place),
+          right: lowered.make_uint64_constant(1),
+        ),
+      )
+    }
+    StorageFromArray => {
+      let Array(element: element_type, count) = context.type_arguments[0] else {
+        Panic.crash("Intrinsics: StorageFromArray expects an Array type argument")
+      }
+      let array_type = ground.Type.Array(element: copy element_type, count)
+      let storage_type = storage.make_storage_type(element_type)
+      let result = mut builder.temporary(lowered.Type.Value(type: copy storage_type))
+      mut builder.assign(lowered.make_local_place(result), storage.build_empty(storage_type))
+      if count > 0 {
+        resize_storage_buffer(
+          mut layout_env,
+          mut builder,
+          context,
+          lowered.make_local_place(result),
+          lowered.make_uint64_constant(count),
+        )
+        let array_layout = compute_buffer_layout(mut layout_env, array_type)
+        if array_layout.size > 0 {
+          let untyped = mut builder.temporary(lowered.Type.Raw(
+              scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque),
+            ))
+          mut builder.assign(
+            lowered.make_local_place(untyped),
+            lowered.Rvalue.Use(
+              operand: lowered.Operand.Copy(
+                place: storage.project_buffer(lowered.make_local_place(result)),
+              ),
+            ),
+          )
+          let typed = mut builder.temporary(lowered.Type.Pointer(
+              target: lowered.Type.Value(type: own array_type),
+              is_writable: true,
+            ))
+          mut builder.assign(lowered.make_local_place(typed), lowered.make_copy(lowered.make_local_place(untyped)))
+          mut builder.assign(
+            lowered.make_deref_place(typed),
+            lowered.Rvalue.Use(operand: intrinsics_context.read_intrinsic_operand(context.arguments, position: 0)),
+          )
+        }
+      }
+      add_to_storage_length(
+        mut builder,
+        lowered.make_local_place(result),
+        lowered.make_uint64_constant(count),
+      )
+      intrinsics_context.set_intrinsic_result(
+        context.destination,
+        mut builder,
+        lowered.make_copy(lowered.make_local_place(result)),
+      )
+    }
+    ArrayFilled => {
+      let Array(element: element_type, count) = context.type_arguments[0] else {
+        Panic.crash("Intrinsics: ArrayFilled expects an Array type argument")
+      }
+      if context.destination is Some(destination) && count > 0 {
+        let array_layout = compute_buffer_layout(mut layout_env, context.type_arguments[0])
+        if array_layout.size > 0 {
+          let source_place = match context.arguments[0] {
+            Place(place) => copy place
+            Value(operand) => {
+              let held = lowered.make_local_place(mut builder.temporary(lowered.Type.Value(type: copy element_type)))
+              mut builder.assign(copy held, lowered.Rvalue.Use(operand: copy operand))
+              own held
+            }
+          }
+          let counted_loop = mut builder.begin_loop(
+            lowered.make_uint64_constant(count),
+            integer: memory_layout.IntegerType.UInt64,
+          )
+          let element_place = lowered.project(
+            destination,
+            lowered.Projection.Index(operand: lowered.make_local_copy(counted_loop.index)),
+          )
+          drop_and_copy.copy_into(
+            mut layout_env,
+            mut builder,
+            destination: element_place,
+            source: source_place,
+            type_value: element_type,
+          )
+          mut builder.end_loop(counted_loop)
+        }
+      }
+    }
+    StorageSwap => {
+      let sequence = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      emit_check_index(
+        context,
+        mut builder,
+        index: intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+        count: intrinsics_context.copy_storage_length(sequence),
+      )
+      emit_check_index(
+        context,
+        mut builder,
+        index: intrinsics_context.read_intrinsic_operand(context.arguments, position: 2),
+        count: intrinsics_context.copy_storage_length(sequence),
+      )
+      let first_place = storage.index_element(sequence, intrinsics_context.read_intrinsic_operand(context.arguments, position: 1))
+      let second_place = storage.index_element(sequence, intrinsics_context.read_intrinsic_operand(context.arguments, position: 2))
+      let held = mut builder.temporary(lowered.Type.Value(type: copy context.type_arguments[0]))
+      mut builder.assign(lowered.make_local_place(held), lowered.make_copy(copy first_place))
+      mut builder.assign(own first_place, lowered.make_copy(copy second_place))
+      mut builder.assign(own second_place, lowered.make_copy(lowered.make_local_place(held)))
+    }
+    StorageAddress => intrinsics_context.set_intrinsic_result(
+      context.destination,
+      mut builder,
+      lowered.Rvalue.Convert(
+        operand: lowered.Operand.Copy(
+          place: storage.project_buffer(intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)),
+        ),
+        scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64),
+      ),
+    )
+    StorageAs => {
+      let wrapper = copy context.type_arguments[1]
+      match layout_env.compute_shape(wrapper) {
+        Record(fields) if fields.length() == 1 => intrinsics_context.set_intrinsic_result(
+          context.destination,
+          mut builder,
+          lowered.Rvalue.Build(
+            type: own wrapper,
+            variant: None,
+            fields: [
+              lowered.FieldOperand(
+                field: fields[0].field,
+                operand: lowered.Operand.Copy(
+                  place: intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0),
+                ),
+              ),
+            ],
+          ),
+        )
+        _ => Panic.crash("Intrinsics: ${ground.show_unnamed(wrapper)} is no record over one storage")
+      }
+    }
+    StorageRange => {
+      let storage_place = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.Greater,
+          intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+          intrinsics_context.read_intrinsic_operand(context.arguments, position: 2),
+        ),
+        message: "range out of bounds",
+      )
+      intrinsics_context.emit_check_obligation(
+        context.site, context.trace,
+        mut builder,
+        violation: lowered.make_comparison(
+          lowered.Comparison.Greater,
+          intrinsics_context.read_intrinsic_operand(context.arguments, position: 2),
+          intrinsics_context.copy_storage_length(storage_place),
+        ),
+        message: "range out of bounds",
+      )
+      let count = intrinsics_context.emit_uint64_value(
+        mut builder,
+        lowered.Rvalue.Binary(
+          operator: lowered.Binary.Subtract,
+          left: intrinsics_context.read_intrinsic_operand(context.arguments, position: 2),
+          right: intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+        ),
+      )
+      let element_type = copy context.type_arguments[0]
+      let first_element = lowered.Operand.Address(
+        place: storage.index_element(storage_place, intrinsics_context.read_intrinsic_operand(context.arguments, position: 1)),
+        is_writable: false,
+      )
+      intrinsics_context.set_intrinsic_result(
+        context.destination,
+        mut builder,
+        storage.build_borrowed(
+          storage.make_storage_type(element_type),
+          buffer: own first_element,
+          length: own count,
+        ),
+      )
+    }
+    StorageAt => {
+      let sequence = intrinsics_context.read_intrinsic_storage_place(context.arguments, position: 0)
+      emit_check_index(
+        context,
+        mut builder,
+        index: intrinsics_context.read_intrinsic_operand(context.arguments, position: 1),
+        count: intrinsics_context.copy_storage_length(sequence),
+      )
+      let element = storage.index_element(sequence, intrinsics_context.read_intrinsic_operand(context.arguments, position: 1))
+      match context.destination {
+        Some(destination) => {
+          let element_type = copy context.type_arguments[0]
+          let viewed = if mut layout_env.views_by_pointer(ground.Type.View(inner: own element_type)) {
+            lowered.Operand.Address(place: own element, is_writable: false)
+          } else {
+            lowered.Operand.Copy(place: own element)
+          }
+          mut builder.assign(copy destination, lowered.Rvalue.Use(operand: own viewed))
+        }
+        None => {}
+      }
+    }
+  }
+}
+
+internal fn common_length(builder: mut lowered.Builder, left: lowered.Place, right: lowered.Place) -> UInt64
+  uses Panic
+{
+  let count = intrinsics_context.allocate_uint64_local(mut builder)
+  mut builder.assign(lowered.make_local_place(count), lowered.Rvalue.Use(operand: intrinsics_context.copy_storage_length(right)))
+  mut builder.emit_when(
+    lowered.make_comparison(lowered.Comparison.Less, intrinsics_context.copy_storage_length(left), intrinsics_context.copy_storage_length(right)),
+    fn(inner_builder) {
+      mut inner_builder.assign(
+        lowered.make_local_place(count),
+        lowered.Rvalue.Use(operand: intrinsics_context.copy_storage_length(left)),
+      )
+    },
+  )
+  count
+}

@@ -1,0 +1,715 @@
+use core
+use core.types
+use prover.encoding
+use prover.logic
+use prover.lowering.costs
+use prover.lowering.places
+use prover.lowering.terms
+use standard.math
+use support.big_integers
+
+internal type LocalKey =
+  | Program(local: core.Local)
+  | GhostSlot(id: UInt64)
+  | ResultSlot
+  | VisitedSlot
+
+internal type ResourceCost(
+  exact: logic.Term,
+  units: logic.Term,
+  upper: Option[logic.Term],
+  unit_upper: Option[logic.Term],
+)
+
+fn ResourceCost.zero() -> ResourceCost
+  cost time O(1)
+{
+  ResourceCost(
+    exact: logic.zero_term(),
+    units: logic.zero_term(),
+    upper: Some(logic.zero_term()),
+    unit_upper: Some(logic.zero_term()),
+  )
+}
+
+internal type CostLedger(entries: Map[core.Resource, ResourceCost])
+
+internal fn CostLedger.empty() -> CostLedger
+  cost time O(1)
+{
+  CostLedger(entries: [:])
+}
+
+internal fn CostLedger.read_cost(self, resource: core.Resource) -> ResourceCost {
+  self.entries.get(resource).unwrap_or(ResourceCost.zero())
+}
+
+internal fn CostLedger.read(self, resource: core.Resource) -> logic.Term {
+  self.read_cost(resource).exact
+}
+
+internal fn CostLedger.read_units(self, resource: core.Resource) -> logic.Term {
+  self.read_cost(resource).units
+}
+
+fn CostLedger.read_upper(self, resource: core.Resource) -> Option[logic.Term] {
+  self.read_cost(resource).upper
+}
+
+fn add_optional_upper(
+  arena: mut logic.Arena,
+  current_upper: Option[logic.Term],
+  added_upper: Option[logic.Term],
+) -> Option[logic.Term] {
+  match added_upper, current_upper {
+    Some(added), Some(current) =>
+      if added == logic.zero_term() {
+        Some(current)
+      } else {
+        Some(logic.add(mut arena, left: current, right: added))
+      }
+    _, _ => None
+  }
+}
+
+internal fn CostLedger.add_asymptotic(
+  mut self,
+  arena: mut logic.Arena,
+  resource: core.Resource,
+  exact_delta: logic.Term,
+  unit_delta: logic.Term,
+  upper_bound: Option[logic.Term],
+  unit_upper_bound: Option[logic.Term],
+) {
+  let prior = self.read_cost(resource)
+  let next_exact = if exact_delta != logic.zero_term() {
+    logic.add(mut arena, left: prior.exact, right: exact_delta)
+  } else {
+    prior.exact
+  }
+  let next_units = if unit_delta != logic.zero_term() {
+    logic.add(mut arena, left: prior.units, right: unit_delta)
+  } else {
+    prior.units
+  }
+  let next_upper = add_optional_upper(mut arena, current_upper: prior.upper, added_upper: upper_bound)
+  let next_unit_upper = add_optional_upper(mut arena, current_upper: prior.unit_upper, added_upper: unit_upper_bound)
+  mut self.entries.insert(
+    copy resource,
+    value: ResourceCost(exact: next_exact, units: next_units, upper: next_upper, unit_upper: next_unit_upper),
+  )
+}
+
+fn subtract_optional_upper(
+  arena: mut logic.Arena,
+  after: Option[logic.Term],
+  before: Option[logic.Term],
+) -> Option[logic.Term]
+  uses Panic
+{
+  match after, before {
+    Some(after_term), Some(before_term) =>
+      if after_term == before_term {
+        Some(logic.zero_term())
+      } else {
+        Some(logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after_term, right: before_term)))
+      }
+    _, _ => None
+  }
+}
+
+internal fn CostLedger.add_delta(
+  mut self,
+  arena: mut logic.Arena,
+  after: CostLedger,
+  before: CostLedger,
+)
+  uses Panic
+{
+  for resource, after_cost in after.entries {
+    let before_cost = before.read_cost(resource)
+    if after_cost == before_cost {
+      continue
+    }
+    let exact_delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after_cost.exact, right: before_cost.exact))
+    let unit_delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after_cost.units, right: before_cost.units))
+    let upper_delta = subtract_optional_upper(mut arena, after: after_cost.upper, before: before_cost.upper)
+    let unit_upper_delta = subtract_optional_upper(mut arena, after: after_cost.unit_upper, before: before_cost.unit_upper)
+    mut self.add_asymptotic(
+      mut arena,
+      resource,
+      exact_delta,
+      unit_delta,
+      upper_bound: upper_delta,
+      unit_upper_bound: unit_upper_delta,
+    )
+  }
+}
+
+fn split_trailing_constant(arena: logic.Arena, term: logic.Term) -> (logic.Term, math.BigInteger) {
+  match arena.find_term(term) {
+    Some(Integer(value)) => (logic.zero_term(), copy value)
+    Some(Binary(operator: Add, left, right)) =>
+      match arena.find_term(right) {
+        Some(Integer(value)) => (left, copy value)
+        _ => (term, math.BigInteger.zero())
+      }
+    _ => (term, math.BigInteger.zero())
+  }
+}
+
+internal fn merge_upper_bound(
+  arena: mut logic.Arena,
+  then_upper: Option[logic.Term],
+  else_upper: Option[logic.Term],
+) -> Option[logic.Term] {
+  match then_upper, else_upper {
+    Some(left), Some(right) => {
+      if left == right {
+        return Some(left)
+      }
+      let (left_base, left_const) = split_trailing_constant(arena, left)
+      let (right_base, right_const) = split_trailing_constant(arena, right)
+      if left_base == right_base {
+        return Some(if big_integers.compare(left_const, right_const) != Ordering.Less { left } else { right })
+      }
+      match copy arena.find_term(left), copy arena.find_term(right) {
+        Some(Binary(operator: Add, left: base, right: first)), Some(Binary(operator: Add, left: other, right: second)) if base == other => {
+          let branch_max = mut arena.apply(
+            symbol: logic.cost_most_symbol(),
+            arguments: [first, second],
+          )
+          Some(logic.add(mut arena, left: base, right: branch_max))
+        }
+        _, _ => Some(mut arena.apply(symbol: logic.cost_most_symbol(), arguments: [left, right]))
+      }
+    }
+    _, _ => None
+  }
+}
+
+internal fn collect_ledger_resources(then_ledger: CostLedger, else_ledger: CostLedger) -> Set[core.Resource] {
+  let capacity = if then_ledger.entries.length() > else_ledger.entries.length() {
+    then_ledger.entries.length()
+  } else {
+    else_ledger.entries.length()
+  }
+  var all_resources: Set[core.Resource] = Set.with_capacity(capacity)
+  for resource, _ in else_ledger.entries {
+    mut all_resources.insert(copy resource)
+  }
+  for resource, _ in then_ledger.entries {
+    mut all_resources.insert(copy resource)
+  }
+  all_resources
+}
+
+internal fn merge_ledgers(
+  arena: mut logic.Arena,
+  condition: logic.Term,
+  then_ledger: CostLedger,
+  else_ledger: CostLedger,
+) -> CostLedger {
+  let all_resources = collect_ledger_resources(then_ledger, else_ledger)
+  var merged: Map[core.Resource, ResourceCost] = Map.with_capacity(all_resources.length())
+  for resource in all_resources {
+    let then_cost = then_ledger.read_cost(resource)
+    let else_cost = else_ledger.read_cost(resource)
+    let exact = if then_cost.exact != else_cost.exact {
+      logic.ite(mut arena, condition, then_branch: then_cost.exact, else_branch: else_cost.exact)
+    } else {
+      else_cost.exact
+    }
+    let units = if then_cost.units != else_cost.units {
+      logic.ite(mut arena, condition, then_branch: then_cost.units, else_branch: else_cost.units)
+    } else {
+      else_cost.units
+    }
+    let upper = merge_upper_bound(mut arena, then_upper: then_cost.upper, else_upper: else_cost.upper)
+    let unit_upper = merge_upper_bound(mut arena, then_upper: then_cost.unit_upper, else_upper: else_cost.unit_upper)
+    mut merged.insert(copy resource, value: ResourceCost(exact, units, upper, unit_upper))
+  }
+  CostLedger(entries: own merged)
+}
+
+internal type ScopeDepth(depth: UInt64)
+
+internal type OpenBinding =
+  | LocalVar
+  | MutParam
+  | MutBorrow(checks: List[places.BorrowCheck])
+  | Projected(final_value: logic.Term)
+  | Resolved
+
+internal type ScopedBinding =
+  | Variable(
+    local: core.Local,
+    origin: core.Origin,
+    binding: OpenBinding,
+  )
+  | PatternBorrow(target: Option[terms.EvaluatedPlace], bindings: List[places.PatternBinding], checks: List[places.BorrowCheck])
+
+internal type LexicalScope(bindings: List[ScopedBinding])
+
+internal fn LexicalScope.empty() -> LexicalScope
+  cost time O(1)
+{
+  LexicalScope(bindings: [])
+}
+
+internal fn LexicalScope.depth(self) -> ScopeDepth
+  ensures result.depth == self.bindings.length()
+  cost time O(1)
+{
+  ScopeDepth(depth: self.bindings.length())
+}
+
+internal fn LexicalScope.truncate(mut self, to_depth: ScopeDepth)
+  ensures self.bindings.length() <= to_depth.depth
+{
+  while self.bindings.length() > to_depth.depth
+    decreases self.bindings.length()
+  {
+    let _ = mut self.bindings.try_pop()
+  }
+}
+
+internal type GhostScope(types: List[types.Type], functions: List[logic.Symbol])
+
+internal fn empty_ghost_scope() -> GhostScope
+  cost time O(1)
+{
+  GhostScope(types: [], functions: [])
+}
+
+internal type Valuation(bindings: Map[LocalKey, encoding.TypedTerm])
+
+internal fn Valuation.empty() -> Valuation
+  cost time O(1)
+{
+  Valuation(bindings: [:])
+}
+
+internal fn Valuation.bind(mut self, key: LocalKey, value: encoding.TypedTerm) {
+  mut self.bindings.insert(copy key, value: copy value)
+}
+
+internal fn Valuation.bind_local(mut self, local: core.Local, value_type: types.Type, term: logic.Term) {
+  mut self.bindings.insert(
+    LocalKey.Program(local: copy local),
+    value: encoding.TypedTerm(value_type: copy value_type, term: term),
+  )
+}
+
+internal fn Valuation.bind_all(mut self, bound: Valuation) {
+  for key, value in bound.bindings {
+    mut self.bind(key, value)
+  }
+}
+
+internal fn Valuation.read(self, key: LocalKey) -> Option[encoding.TypedTerm] {
+  copy self.bindings.get(key)
+}
+
+internal fn Valuation.read_local(self, local: core.Local) -> Option[encoding.TypedTerm] {
+  self.read(LocalKey.Program(local: copy local))
+}
+
+fn Valuation.set_slot(mut self, key: LocalKey, value: Option[encoding.TypedTerm]) {
+  match value {
+    Some(typed_term) => mut self.bind(key, value: typed_term)
+    None => mut self.bindings.remove(key)
+  }
+}
+
+internal fn Valuation.set_result(mut self, value: Option[encoding.TypedTerm]) {
+  mut self.set_slot(LocalKey.ResultSlot, value)
+}
+
+fn Valuation.set_visited(mut self, value: Option[encoding.TypedTerm]) {
+  mut self.set_slot(LocalKey.VisitedSlot, value)
+}
+
+internal fn Valuation.set_ghost(mut self, id: UInt64, value: encoding.TypedTerm) {
+  mut self.bind(LocalKey.GhostSlot(id), value)
+}
+
+internal fn Valuation.read_ghost(self, id: UInt64) -> Option[encoding.TypedTerm] {
+  self.read(LocalKey.GhostSlot(id))
+}
+
+internal fn merge_valuations(
+  arena: mut logic.Arena,
+  condition: logic.Term,
+  then_valuation: Valuation,
+  else_valuation: Valuation,
+) -> Valuation {
+  let capacity = if then_valuation.bindings.length() > else_valuation.bindings.length() {
+    then_valuation.bindings.length()
+  } else {
+    else_valuation.bindings.length()
+  }
+  var merged: Map[LocalKey, encoding.TypedTerm] = Map.with_capacity(capacity)
+  for key, then_value in then_valuation.bindings {
+    let merged_value = match else_valuation.bindings.get(key) {
+      Some(else_value) if then_value.term != else_value.term => encoding.TypedTerm(
+        value_type: copy then_value.value_type,
+        term: logic.ite(
+          mut arena,
+          condition,
+          then_branch: then_value.term,
+          else_branch: else_value.term,
+        ),
+      )
+      _ => copy then_value
+    }
+    mut merged.insert(copy key, value: own merged_value)
+  }
+  for key, else_value in else_valuation.bindings {
+    if !then_valuation.bindings.contains(key) {
+      mut merged.insert(copy key, value: copy else_value)
+    }
+  }
+  Valuation(bindings: own merged)
+}
+
+internal type LocalDefinition =
+  | Alias(target: logic.Term)
+  | Closure(calls: Map[core.Local, costs.UniformCost])
+
+internal type Store(
+  valuation: Valuation,
+  ledger: CostLedger,
+  valid_terms: Set[(types.Type, logic.Term)],
+  valid_fields: Map[logic.Term, Set[(types.FieldIndex, types.Type)]],
+  guarded_valid_terms: Map[logic.Term, Set[(types.Type, logic.Term)]],
+  defined_terms: Map[logic.Term, LocalDefinition],
+  possible_constructors: Map[logic.Term, List[logic.Symbol]],
+)
+  invariant forall defined: logic.Term => defined_terms.model().contains_key(defined) ==> match defined_terms.model().get(defined) {
+    Alias(target) => target.index < defined.index
+    Closure(_) => true
+  }
+
+internal fn Store.empty() -> Store {
+  Store(
+    valuation: Valuation.empty(),
+    ledger: CostLedger.empty(),
+    valid_terms: Set.with_capacity(0),
+    valid_fields: [:],
+    guarded_valid_terms: [:],
+    defined_terms: [:],
+    possible_constructors: [:],
+  )
+}
+
+internal fn Store.find_known_constructor(self, arena: logic.Arena, term: logic.Term) -> Option[logic.Symbol] {
+  let term = self.resolve_defined(term)
+  if arena.constructor_of(term) is Some(constructor) {
+    return Some(constructor)
+  }
+  if self.possible_constructors.get(term) is Some(constructors) && constructors.length() == 1 {
+    return Some(constructors[0])
+  }
+  None
+}
+
+internal fn Store.note_defined(mut self, defined: logic.Term, value: logic.Term) {
+  let target = self.resolve_defined(value)
+  if target.index < defined.index {
+    mut self.defined_terms.insert(defined, value: LocalDefinition.Alias(target))
+  }
+}
+
+internal fn Store.resolve_defined(self, term: logic.Term) -> logic.Term
+  ensures result.index <= term.index
+  cost time O(1)
+{
+  match self.defined_terms.get(term) {
+    Some(Alias(target)) => target
+    _ => term
+  }
+}
+
+internal fn Store.note_valid(mut self, value_type: types.Type, term: logic.Term) {
+  mut self.valid_terms.insert((copy value_type, term))
+}
+
+internal fn Store.is_noted_valid(self, value_type: types.Type, term: logic.Term) -> Bool {
+  self.valid_terms.contains((copy value_type, term))
+}
+
+internal fn Store.note_valid_when(mut self, condition: logic.Term, value_type: types.Type, term: logic.Term) {
+  if condition == logic.false_term() {
+    return
+  }
+  let resolved = types.erase_views(value_type)
+  if condition == logic.true_term() {
+    mut self.note_valid(resolved, term)
+    return
+  }
+  mut self.guarded_valid_terms.get_or_insert(condition, default: []).insert((own resolved, term))
+}
+
+internal fn Store.valid_when(self, arena: logic.Arena, condition: logic.Term) -> Set[(types.Type, logic.Term)] {
+  if self.guarded_valid_terms.is_empty() || condition == logic.false_term() {
+    return []
+  }
+  self.valid_under(condition_guards(arena, condition))
+}
+
+fn Store.valid_under(self, guards: List[logic.Term]) -> Set[(types.Type, logic.Term)] {
+  var valid: Set[(types.Type, logic.Term)] = []
+  for guard in guards {
+    if self.guarded_valid_terms.get(guard) is Some(entries) {
+      for entry in entries {
+        mut valid.insert(copy entry)
+      }
+    }
+  }
+  valid
+}
+
+fn condition_guards(arena: logic.Arena, condition: logic.Term) -> List[logic.Term] {
+  var guards = logic.list_conjuncts(arena, condition)
+  if guards.length() != 1 || guards[0] != condition {
+    mut guards.push(condition)
+  }
+  guards
+}
+
+internal fn Store.activate_condition(mut self, arena: logic.Arena, condition: logic.Term) {
+  if condition == logic.true_term() || condition == logic.false_term() {
+    return
+  }
+  let guards = condition_guards(arena, condition)
+  for guard in guards {
+    if arena.find_term(guard) is Some(Is(constructor, argument)) {
+      let term = self.resolve_defined(argument)
+      mut self.possible_constructors.insert(term, value: [constructor])
+    }
+  }
+  if !self.guarded_valid_terms.is_empty() {
+    let valid = self.valid_under(guards)
+    for entry in own valid {
+      mut self.valid_terms.insert(own entry)
+    }
+  }
+}
+
+internal fn Store.is_known_valid(self, arena: logic.Arena, value_type: types.Type, term: logic.Term) -> Bool
+  uses Panic
+  decreases term.index
+{
+  let resolved = types.erase_views(value_type)
+  if self.is_noted_valid(resolved, term) {
+    return true
+  }
+  let unfolded = self.resolve_defined(term)
+  if unfolded != term && self.is_noted_valid(resolved, unfolded) {
+    return true
+  }
+  let (symbol, owner) = match arena.read_term(unfolded) {
+    Apply(symbol, arguments) if arguments.length() == 1 => (symbol, arguments[0])
+    _ => return false
+  }
+  let Field(value_type: owner_id, variant, field) = arena.read_symbol(symbol) else { return false }
+  let owner_type = arena.read_type(owner_id)
+  let record = self.resolve_defined(owner)
+  if variant is None && self.valid_fields.get(record) is Some(fields) && fields.contains((field, copy resolved)) {
+    return true
+  }
+  let accessible = variant is None || (
+    self.find_known_constructor(arena, owner) is Some(constructor)
+    && arena.read_symbol(constructor) is Constructor(value_type: parent, variant: actual)
+    && parent == owner_id && actual == variant
+  )
+  if accessible && self.is_known_valid(arena, value_type: owner_type, term: owner) {
+    return true
+  }
+  if arena.constructor_argument(record, owner: owner_id, variant: variant, field: field) is Some(argument) {
+    return self.is_known_valid(arena, value_type: resolved, term: argument)
+  }
+  false
+}
+
+internal fn Store.note_valid_fields(
+  mut self,
+  arena: logic.Arena,
+  record_type: types.Type,
+  record: logic.Term,
+  fields: List[encoding.IndexedFieldType],
+)
+  uses Panic
+{
+  let constructor = self.resolve_defined(record)
+  if arena.read_term(constructor) is Apply(symbol, arguments)
+    && arena.read_symbol(symbol) is Constructor(value_type: owner, variant: None)
+    && arena.read_type(owner) == record_type
+  {
+    for field in fields {
+      if arguments.get(field.field.index) is Some(argument)
+        && self.is_known_valid(arena, value_type: field.field_type, term: argument)
+      {
+        mut self.valid_fields.get_or_insert(constructor, default: []).insert((field.field, types.erase_views(field.field_type)))
+      }
+    }
+  }
+}
+
+internal fn Store.bind_local(mut self, local: core.Local, value_type: types.Type, term: logic.Term) {
+  mut self.valuation.bind_local(local, value_type, term)
+}
+
+internal fn Store.read(self, key: LocalKey) -> Option[encoding.TypedTerm] {
+  self.valuation.read(key)
+}
+
+internal fn Store.read_local(self, local: core.Local) -> Option[encoding.TypedTerm] {
+  self.valuation.read_local(local)
+}
+
+internal fn Store.set_slot(mut self, key: LocalKey, value: Option[encoding.TypedTerm]) {
+  mut self.valuation.set_slot(key, value)
+}
+
+internal fn Store.set_result(mut self, value: Option[encoding.TypedTerm]) {
+  mut self.valuation.set_result(value)
+}
+
+internal fn Store.set_visited(mut self, value: Option[encoding.TypedTerm]) {
+  mut self.valuation.set_visited(value)
+}
+
+internal fn Store.set_ghost(mut self, id: UInt64, value: encoding.TypedTerm) {
+  mut self.valuation.set_ghost(id, value)
+}
+
+internal fn intersect_facts[Fact: Hash + Copyable](
+  left: Map[logic.Term, Set[Fact]],
+  right: Map[logic.Term, Set[Fact]],
+) -> Map[logic.Term, Set[Fact]] {
+  var shared: Map[logic.Term, Set[Fact]] = [:]
+  for term, facts in left {
+    if right.get(term) is Some(other) {
+      let common = facts.intersection(other)
+      if !common.is_empty() {
+        mut shared.insert(term, value: own common)
+      }
+    }
+  }
+  shared
+}
+
+internal fn intersect_bindings[Value: Equal + Copyable](
+  left: Map[logic.Term, Value],
+  right: Map[logic.Term, Value],
+) -> Map[logic.Term, Value]
+  ensures forall key: logic.Term => result.model().contains_key(key) ==> left.model().contains_key(key) && result.model().get(key) == left.model().get(key)
+{
+  var shared: Map[logic.Term, Value] = [:]
+  for term, value in left
+    invariant forall key: logic.Term => shared.model().contains_key(key) ==> left.model().contains_key(key) && shared.model().get(key) == left.model().get(key)
+  {
+    if right.get(term) is Some(other) && other == value {
+      mut shared.insert(term, value: copy value)
+    }
+  }
+  shared
+}
+
+fn join_call_counts(
+  arena: mut logic.Arena, condition: logic.Term,
+  positive: own Map[core.Local, costs.UniformCost], negative: Map[core.Local, costs.UniformCost],
+) -> LocalDefinition.Closure {
+  let zero = costs.UniformCost.exactly(logic.zero_term())
+  var counts = own positive
+  for local, _ in negative {
+    let _ = mut counts.get_or_insert(copy local, default: zero)
+  }
+  for local, cost in copy counts {
+    let other = negative.get(local).unwrap_or(zero)
+    if cost != other {
+      let exact = match cost.exact, other.exact {
+        Some(left), Some(right) => Some(logic.ite(mut arena, condition, left, right))
+        _, _ => None
+      }
+      let upper = merge_upper_bound(mut arena, cost.upper, other.upper)
+      let units = merge_upper_bound(mut arena, cost.units, other.units)
+      mut counts.insert(copy local, value: costs.UniformCost(exact, upper, units))
+    }
+  }
+  LocalDefinition.Closure(own counts)
+}
+
+internal fn joined_callback(
+  arena: mut logic.Arena, condition: logic.Term, value_type: types.Type,
+  then_store: Store, then_term: logic.Term, else_store: Store, else_term: logic.Term,
+) -> Option[LocalDefinition.Closure]
+  uses Panic
+{
+  if value_type is Function(_) && then_term != else_term {
+    let positive = costs.invocation_counts(mut arena, then_store, value_type, then_term)
+    let negative = costs.invocation_counts(mut arena, else_store, value_type, else_term)
+    return Some(join_call_counts(mut arena, condition, own positive, negative))
+  }
+  None
+}
+
+internal fn merge_definitions(
+  arena: mut logic.Arena, condition: logic.Term, then_store: Store, else_store: Store,
+  bindings: Map[LocalKey, encoding.TypedTerm],
+) -> Map[logic.Term, LocalDefinition]
+  uses Panic
+  ensures forall defined: logic.Term => result.model().contains_key(defined) ==> match result.model().get(defined) {
+    Alias(target) => target.index < defined.index
+    Closure(_) => true
+  }
+{
+  var definitions = intersect_bindings(then_store.defined_terms, else_store.defined_terms)
+  for key, value in bindings
+    invariant forall defined: logic.Term => definitions.model().contains_key(defined) ==> match definitions.model().get(defined) {
+      Alias(target) => target.index < defined.index
+      Closure(_) => true
+    }
+  {
+    if value.value_type is Function(_) && then_store.valuation.bindings.get(key) is Some(left)
+      && else_store.valuation.bindings.get(key) is Some(right)
+      && joined_callback(mut arena, condition, value.value_type, then_store, left.term, else_store, right.term) is Some(closure)
+    {
+      mut definitions.insert(value.term, value: own closure)
+    }
+  }
+  definitions
+}
+
+internal fn merge_stores(
+  arena: mut logic.Arena,
+  condition: logic.Term,
+  then_store: Store,
+  else_store: Store,
+) -> Store
+  uses Panic
+{
+  let merged_valuation = merge_valuations(
+    mut arena,
+    condition,
+    then_valuation: then_store.valuation,
+    else_valuation: else_store.valuation,
+  )
+  let defined_terms = merge_definitions(mut arena, condition, then_store, else_store, merged_valuation.bindings)
+  Store(
+    valuation: own merged_valuation,
+    ledger: merge_ledgers(
+      mut arena,
+      condition,
+      then_ledger: then_store.ledger,
+      else_ledger: else_store.ledger,
+    ),
+    valid_terms: then_store.valid_terms.intersection(else_store.valid_terms),
+    valid_fields: intersect_facts(then_store.valid_fields, else_store.valid_fields),
+    guarded_valid_terms: intersect_facts(then_store.guarded_valid_terms, else_store.guarded_valid_terms),
+    own defined_terms,
+    possible_constructors: intersect_bindings(then_store.possible_constructors, else_store.possible_constructors),
+  )
+}

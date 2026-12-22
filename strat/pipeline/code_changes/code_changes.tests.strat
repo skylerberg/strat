@@ -1,0 +1,368 @@
+use core.identity
+use database
+use mir.mir
+use packages.project
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.frontend_database
+use specialization
+use standard.binary
+use support.testing
+
+type CodeInputs(encoded: Map[identity.DefinitionId, List[UInt8]], names: Map[identity.DefinitionId, String])
+
+fn encode_code_inputs(packages: List[project.Package]) -> CodeInputs
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let checked = codegen_database.check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/cold"))
+  let _ = own store.close()
+  var encoded: Map[identity.DefinitionId, List[UInt8]] = [:]
+  var names: Map[identity.DefinitionId, String] = [:]
+  let constants = (copy checked.evaluations).into_constants(checked.core_definitions)
+  for definition, body in checked.mir_table.body_parts {
+    var encoder = binary.Encoder.new()
+    mut encoder.bytes(binary.encode(body))
+    match checked.core_definitions.read_definition(definition).content {
+      Function(signature, kind, ..) => {
+        mut encoder.bytes(binary.encode(signature))
+        mut encoder.bytes(binary.encode(kind))
+      }
+      Test(signature, providers, ..) => {
+        mut encoder.bytes(binary.encode(signature))
+        mut encoder.bytes(binary.encode(providers))
+      }
+      Type(shape, ..) => mut encoder.bytes(binary.encode(shape))
+      Constant(constant, ..) => mut encoder.bytes(binary.encode(constant))
+      Capability(capability) => mut encoder.bytes(binary.encode(capability))
+      Provider(provider) => mut encoder.bytes(binary.encode(provider))
+    }
+    if checked.type_facts.find_type_facts(definition) is Some(facts) {
+      mut encoder.bytes(binary.encode(facts))
+    }
+    if constants.get(definition) is Some(value) {
+      mut encoder.bytes(binary.encode(value))
+    }
+    mut encoded.insert(definition, own encoder.finish())
+    mut names.insert(definition, checked.core_definitions.show(definition))
+  }
+  CodeInputs(own encoded, own names)
+}
+
+fn list_different(before: CodeInputs, after: CodeInputs) -> List[identity.DefinitionId] {
+  var different: List[identity.DefinitionId] = []
+  for definition, encoded in after.encoded {
+    if before.encoded.get(definition) != Some(encoded) {
+      mut different.push(definition)
+    }
+  }
+  for definition in before.encoded.keys() {
+    if !after.encoded.contains_key(definition) {
+      mut different.push(definition)
+    }
+  }
+  different
+}
+
+type EditOutcome(different: List[String], reported: List[String], unreported: List[String], interfaces: List[String])
+
+fn name_each(definitions: List[identity.DefinitionId], before: CodeInputs, after: CodeInputs) -> List[String] {
+  var names: List[String] = []
+  for definition in definitions {
+    let name = after.names.get(definition).or_else(fn() { before.names.get(definition) })
+    mut names.push(copy name.unwrap_or("another package's definition"))
+  }
+  mut names.sort()
+  names
+}
+
+type Revised(changed: List[identity.DefinitionId], interfaces: List[identity.DefinitionId])
+
+fn read_revised(store: mut database.Store, baseline: database.CodeBaseline, package_ids: List[UInt64]) -> Revised
+  uses Panic, RunForever
+{
+  let update = mut store.advance_code_baseline(Some(copy baseline), package_ids).expect("read the changes")
+  let Known(changed, changed_interfaces, ..) = update.changes else {
+    Panic.crash("the changes are unknown")
+  }
+  Revised(changed: copy changed, interfaces: copy changed_interfaces)
+}
+
+fn read_changed(
+  store: mut database.Store,
+  baseline: database.CodeBaseline,
+  package_ids: List[UInt64],
+) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  let revised = read_revised(mut store, baseline, package_ids)
+  copy revised.changed
+}
+
+fn compare_edit(before: List[project.Package], after: List[project.Package]) -> EditOutcome
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let context = frontend_database.make_database_context("/workspace/edited")
+  let first = codegen_database.check_and_lower_for_codegen(mut store, before, context)
+  let baseline = copy (mut store
+    .advance_code_baseline(None, first.session.active_package_ids)
+    .expect("read the baseline")
+    .baseline)
+  let second = codegen_database.check_and_lower_for_codegen(mut store, after, context)
+  let (changed, interfaces) = read_revised(mut store, baseline, second.session.active_package_ids)
+  let _ = own store.close()
+  let old_inputs = encode_code_inputs(before)
+  let new_inputs = encode_code_inputs(after)
+  let different = list_different(old_inputs, new_inputs)
+  let unreported = different.filter(fn(definition) { !changed.contains(definition) })
+  EditOutcome(
+    different: name_each(different, old_inputs, new_inputs),
+    reported: name_each(changed, old_inputs, new_inputs),
+    unreported: name_each(unreported, old_inputs, new_inputs),
+    interfaces: name_each(interfaces, old_inputs, new_inputs),
+  )
+}
+
+fn compare_app_edit(before: String, after: String) -> EditOutcome
+  uses Panic, RunForever
+{
+  let standard = codegen_database.make_minimal_runnable_standard_package()
+  compare_edit(
+    [copy standard, frontend.make_source_package("app", before)],
+    [copy standard, frontend.make_source_package("app", after)],
+  )
+}
+
+fn expect_different(outcome: EditOutcome, expected: List[String])
+  uses Panic
+{
+  testing.expect_strings("definitions whose code inputs differ", expected, actual: outcome.different)
+  testing.expect_strings("different definitions that are not reported", expected: [], actual: outcome.unreported)
+}
+
+test "an edited body is the only change" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { first() }\n",
+    "fn first() -> UInt8 { 2 }\nfn second() -> UInt8 { first() }\n",
+  )
+  expect_different(outcome, ["app.first"])
+  testing.expect_strings("reported definitions", expected: ["app.first"], actual: outcome.reported)
+  testing.expect_strings("changed interfaces", expected: [], actual: outcome.interfaces)
+}
+
+test "a definition that only moves is not a change" uses Panic, RunForever {
+  let outcome = compare_app_edit("fn first() -> UInt8 { 1 }\n", "\n\nfn first() -> UInt8 { 1 }\n")
+  expect_different(outcome, [])
+  testing.expect_strings("reported definitions", expected: [], actual: outcome.reported)
+}
+
+test "a changed signature and its callers are reported" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "fn first(value: UInt8) -> UInt8 { value }\nfn second() -> UInt8 { first(1) }\n",
+    "fn first(value: UInt16) -> UInt16 { value }\nfn second() -> UInt16 { first(1) }\n",
+  )
+  expect_different(outcome, ["app.first", "app.second"])
+  testing.expect_strings("changed interfaces", expected: ["app.first", "app.second"], actual: outcome.interfaces)
+}
+
+test "a type that gains a field and its constructor are reported" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "type Inner(first: UInt8)\ntype Outer(inner: Inner)\nfn read(outer: Outer) -> UInt8 { outer.inner.first }\n",
+    "type Inner(added: UInt8, first: UInt8)\ntype Outer(inner: Inner)\nfn read(outer: Outer) -> UInt8 { outer.inner.first }\n",
+  )
+  expect_different(outcome, ["app.Inner", "app.read"])
+  testing.expect_strings("changed interfaces", expected: ["app.Inner"], actual: outcome.interfaces)
+}
+
+test "a type whose facts derive from another type is reported" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "type Inner(first: UInt8)\ntype Outer(inner: Inner)\n",
+    "type Inner(first: String)\ntype Outer(inner: Inner)\n",
+  )
+  expect_different(outcome, ["app.Inner", "app.Outer"])
+  testing.expect_strings("changed interfaces", expected: ["app.Inner", "app.Outer"], actual: outcome.interfaces)
+}
+
+test "a constant whose value comes from an edited function is reported" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "fn compute() -> UInt8 { 1 }\nlet limit: UInt8 = compute()\nfn read() -> UInt8 { limit }\n",
+    "fn compute() -> UInt8 { 2 }\nlet limit: UInt8 = compute()\nfn read() -> UInt8 { limit }\n",
+  )
+  expect_different(outcome, ["app.compute", "app.limit"])
+}
+
+test "a constant that reads another constant is reported when the other changes" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "let first: UInt8 = 1\nlet second: UInt8 = first\n",
+    "let first: UInt8 = 2\nlet second: UInt8 = first\n",
+  )
+  expect_different(outcome, ["app.first", "app.second"])
+}
+
+test "a removed function is reported" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { 2 }\n",
+    "fn first() -> UInt8 { 1 }\n",
+  )
+  expect_different(outcome, ["app.second"])
+}
+
+test "an edited generic function is reported without its instances" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    "fn pick[T](first: own T, second: own T) -> T { own first }\nfn use_it() -> UInt8 { pick(1, second: 2) }\n",
+    "fn pick[T](first: own T, second: own T) -> T { own second }\nfn use_it() -> UInt8 { pick(1, second: 2) }\n",
+  )
+  expect_different(outcome, ["app.pick"])
+}
+
+test "an edited function of another package is reported" uses Panic, RunForever {
+  let app = frontend.make_source_package("app", """
+    use standard.helper
+
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: helper.outer()) }
+    """)
+  let outcome = compare_edit([codegen_database.make_standard_with_helper("1"), copy app], [codegen_database.make_standard_with_helper("2"), copy app])
+  assert outcome.different.length() == 1
+  testing.expect_strings("different definitions that are not reported", expected: [], actual: outcome.unreported)
+}
+
+fn write_meter(uses_clause: String, read: String) -> String {
+  """
+    capability Gauge {
+      fn level() -> UInt8
+    }
+    capability Meter {
+      fn read() -> UInt8
+    }
+    type Fixed(value: UInt8)
+    impl capability Meter for Fixed ${uses_clause} {
+      fn read(self) -> UInt8 { ${read} }
+    }
+    fn measure() -> UInt8 uses Meter { Meter.read() }
+    fn run() -> UInt8 uses Gauge {
+      let fixed = Fixed(value: 1)
+      provide Meter from fixed { measure() }
+    }
+
+    """
+}
+
+test "an edited method of a provider is reported" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    write_meter(uses_clause: "", read: "self.value"),
+    write_meter(uses_clause: "", read: "2"),
+  )
+  assert outcome.different.length() == 1
+  testing.expect_strings("different definitions that are not reported", expected: [], actual: outcome.unreported)
+}
+
+test "a provider that gains a dependency and the function that provides it are reported" uses Panic, RunForever {
+  let outcome = compare_app_edit(
+    write_meter(uses_clause: "", read: "self.value"),
+    write_meter(uses_clause: "uses Gauge", read: "Gauge.level()"),
+  )
+  assert outcome.reported.contains("app.run")
+  testing.expect_strings("different definitions that are not reported", expected: [], actual: outcome.unreported)
+}
+
+fn expand_all(packages: List[project.Package]) -> Map[specialization.Instance, mir.ExpandedBody]
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/expanded"))
+  let entries = copy checked.entries.mains
+  let closure = codegen_database.lower_checked_entries(mut store, mut checked, entries)
+  let _ = own store.close()
+  copy closure.mir_table.instances
+}
+
+test "each changed expansion of a reflecting function read a reported definition" uses Panic, RunForever {
+  let write_program = fn(fields: String) {
+    """
+      type Reflected(${fields})
+      fn count_fields[T]() -> UInt8 {
+        reflect T {
+          Record(fields) => {
+            var count: UInt8 = 0
+            for field in fields { count = 1 }
+            count
+          }
+          _ => 0
+        }
+      }
+      fn main(arguments: List[String]) -> ExitCode { ExitCode(code: count_fields[Reflected]()) }
+
+      """
+  }
+  let standard = codegen_database.make_minimal_runnable_standard_package()
+  let before = [copy standard, frontend.make_source_package("app", write_program("first: UInt8"))]
+  let after = [copy standard, frontend.make_source_package("app", write_program("first: UInt8, second: UInt8"))]
+  var store = frontend_database.open_memory_store()
+  let context = frontend_database.make_database_context("/workspace/reflected")
+  let first = codegen_database.check_and_lower_for_codegen(mut store, before, context)
+  let baseline = copy (mut store
+    .advance_code_baseline(None, first.session.active_package_ids)
+    .expect("read the baseline")
+    .baseline)
+  let second = codegen_database.check_and_lower_for_codegen(mut store, after, context)
+  let changed = read_changed(mut store, baseline, second.session.active_package_ids)
+  let _ = own store.close()
+  let previous = expand_all(before)
+  var different: UInt64 = 0
+  for instance, expanded in expand_all(after) {
+    let is_equal = previous.get(instance) is Some(other) && binary.encode(other.graph) == binary.encode(expanded.graph)
+    if !is_equal {
+      different += 1
+      assert expanded.dependencies.any(fn(definition) { changed.contains(definition) })
+    }
+  }
+  assert different == 1
+}
+
+test "a check between two reads hides no change" uses Panic, RunForever {
+  let standard = codegen_database.make_minimal_runnable_standard_package()
+  let context = frontend_database.make_database_context("/workspace/checked-between")
+  let packages = fn(text: String) { [copy standard, frontend.make_source_package("app", text)] }
+  var store = frontend_database.open_memory_store()
+  let first = codegen_database.check_and_lower_for_codegen(
+    mut store,
+    packages("fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { 1 }\n"),
+    context,
+  )
+  let baseline = copy (mut store
+    .advance_code_baseline(None, first.session.active_package_ids)
+    .expect("read the baseline")
+    .baseline)
+  let _ = codegen_database.check_and_lower_for_codegen(
+    mut store,
+    packages("fn first() -> UInt8 { 2 }\nfn second() -> UInt8 { 1 }\n"),
+    context,
+  )
+  let last = codegen_database.check_and_lower_for_codegen(
+    mut store,
+    packages("fn first() -> UInt8 { 2 }\nfn second() -> UInt8 { 2 }\n"),
+    context,
+  )
+  assert read_changed(mut store, baseline, last.session.active_package_ids).length() == 2
+  let _ = own store.close()
+}
+
+test "a return to the text that another workspace checked reports what differs" uses Panic, RunForever {
+  let standard = codegen_database.make_minimal_runnable_standard_package()
+  let packages = fn(text: String) { [copy standard, frontend.make_source_package("app", text)] }
+  let earlier = "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { 1 }\n"
+  var store = frontend_database.open_memory_store()
+  let _ = codegen_database.check_and_lower_for_codegen(mut store, packages(earlier), frontend_database.make_database_context("/workspace/other"))
+  let context = frontend_database.make_database_context("/workspace/returning")
+  let edited = "fn first() -> UInt8 { 2 }\nfn second() -> UInt8 { 1 }\n"
+  let first = codegen_database.check_and_lower_for_codegen(mut store, packages(edited), context)
+  let baseline = copy (mut store
+    .advance_code_baseline(None, first.session.active_package_ids)
+    .expect("read the baseline")
+    .baseline)
+  let returned = codegen_database.check_and_lower_for_codegen(mut store, packages(earlier), context)
+  assert returned.session.active_package_ids != first.session.active_package_ids
+  assert read_changed(mut store, baseline, returned.session.active_package_ids).length() == 1
+  let _ = own store.close()
+}
