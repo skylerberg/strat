@@ -644,6 +644,37 @@ These are not in the list, because the source or the generator already does the 
 - **No unrolling, no strength reduction of induction variables, no jump table formed
   from branches.** A `match` is a `Switch` from the start.
 
+### What is to change
+
+**`PromoteSlots` costs more than the accesses to the slots.** It is right, but
+three of its costs are products:
+
+- Each round resolves one level of copies between slots, and rewrites the
+  whole function. The number of rounds is the length of the longest chain of
+  copies.
+- Each store carries on every other cell of its region, so a record or an array
+  that n stores build costs n².
+- For each needed cell of a copy, one search goes back through the writes and
+  another goes forward to a load.
+
+In the form that replaces it, each cell is a variable. A worklist passes the
+cells of a copy's target on to its source. One walk over the blocks keeps the
+current value of each cell, as `BlockStates` does for each region: a store sets
+it, a load reads it, and a copy between promoted slots gives the target's cell
+the value of the source's cell. A join takes a parameter for a cell whose
+arriving values differ, and a loop header for a cell that is stored inside. A
+pass back from the loads keeps the parameters that a load needs. A slot stays
+in memory if a needed value is absent on some path, and that is known before
+the one rewrite. The search stays for copies out of memory that is not
+promoted. The cost is that of the accesses, the parameters at joins and loop
+headers, and the cells that the copies cover.
+
+**A local of a loop's body gets a memory parameter at each enclosing loop
+header.** `emission.thread` cannot tell that its contents end with the
+iteration. MIR states the scope of a local with `Live` and `Dead`, and
+`description` drops both. An executable graph that kept them would remove these
+parameters.
+
 ## Proven facts in SSA
 
 `Refine` defines a new value equal to its input with a narrower range or a
