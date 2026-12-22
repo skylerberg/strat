@@ -504,6 +504,10 @@ If the image has no stamp, or no intact program of the same compiler is stored f
 it, the build starts from an empty program. It reuses the artifacts of `store` and
 links the whole image.
 
+`publish_build` does these steps. It takes the compilation as a function, which it
+calls again with an empty program when the placements or the image are damaged, or
+when the change appends a region.
+
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
