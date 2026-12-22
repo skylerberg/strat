@@ -672,6 +672,13 @@ the one rewrite. The search stays for copies out of memory that is not
 promoted. The cost is that of the accesses, the parameters at joins and loop
 headers, and the cells that the copies cover.
 
+**Two forms wait for the next release.** The backend has to check with the
+latest release and its standard library, and with the library of the checkout.
+`meaning.wrapping_difference` exists because the two name the wrapping
+subtraction differently. Two proofs in layout/interning.strat need the promise
+of `Interner.intern` that a new element is the one that was given, which the
+library of the release does not state.
+
 **A local of a loop's body gets a memory parameter at each enclosing loop
 header.** `emission.thread` cannot tell that its contents end with the
 iteration. MIR states the scope of a local with `Live` and `Dead`, and
