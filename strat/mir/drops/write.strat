@@ -1,0 +1,169 @@
+use core
+use core.types
+use mir.mir
+
+type DropWriter(
+  rewrite: mir.BlockRewrite,
+  locals: List[mir.LocalInfo],
+  flags: Map[UInt64, UInt64],
+)
+
+fn DropWriter.allocate_flag(mut self, planned: mir.BodyDrops, flag: UInt64)
+  uses Panic
+{
+  if !self.flags.contains(flag) {
+    mut self.flags.insert(flag, self.locals.length())
+    mut self.locals.push(
+      mir.LocalInfo(
+        kind: mir.LocalKind.Temporary,
+        local_type: types.bool_type(),
+        origin: self.locals[planned.flagged_locals[flag]].origin,
+        has_several_bindings: false,
+      ),
+    )
+  }
+}
+
+fn DropWriter.keep_needed(
+  mut self,
+  planned: mir.BodyDrops,
+  action: mir.DropAction,
+  needed: mut List[mir.DropAction],
+  is_trivial: (fn(types.Type) -> Bool uses generic Granted),
+)
+  decreases action
+  uses Panic, generic Granted
+{
+  match action {
+    Whole(value_type, ..) => if !is_trivial(value_type) {
+      mut needed.push(copy action)
+    }
+    Conditional(flag, actions) => {
+      var guarded: List[mir.DropAction] = []
+      for inner in actions {
+        mut self.keep_needed(planned, inner, mut guarded, is_trivial)
+      }
+      if !guarded.is_empty() {
+        mut self.allocate_flag(planned, flag)
+        mut needed.push(mir.DropAction.Conditional(flag, actions: own guarded))
+      }
+    }
+    Sum(place, value_type, variants) => if !is_trivial(value_type) {
+      var cases: List[mir.VariantDrop] = List.with_capacity(variants.length())
+      for entry in variants {
+        var remaining: List[mir.DropAction] = []
+        for inner in entry.actions {
+          mut self.keep_needed(planned, inner, mut remaining, is_trivial)
+        }
+        mut cases.push(mir.VariantDrop(variant: entry.variant, actions: own remaining))
+      }
+      mut needed.push(mir.DropAction.Sum(place: copy place, value_type: copy value_type, variants: own cases))
+    }
+  }
+}
+
+fn DropWriter.emit_drop(mut self, place: own mir.Place, origin: core.Origin) {
+  mut self.rewrite.current.emit(mir.GraphStatementKind.Drop(own place), origin)
+}
+
+fn DropWriter.write_flag(mut self, write: mir.FlagWrite, origin: core.Origin) {
+  let Some(local) = self.flags.get(write.flag) else { return }
+  let assignment = mir.Basic.Assign(
+    target: mir.Place.local(local),
+    value: mir.Rvalue.Operand(
+      value: mir.Operand.Immediate(value: mir.Constant.Boolean(value: write.holds), operand_type: types.bool_type()),
+    ),
+    is_initialization: false,
+  )
+  mut self.rewrite.current.emit(mir.GraphStatementKind.Basic(basic: own assignment), origin)
+}
+
+fn DropWriter.emit_action(mut self, action: own mir.DropAction, origin: core.Origin)
+  decreases action
+  uses Panic
+{
+  match own action {
+    Whole(place, ..) => mut self.emit_drop(own place, origin)
+    Conditional(flag, actions) => {
+      let holds = mir.Operand.Use(
+        consumption: mir.Consumption.MayMove,
+        place: mir.Place.local(self.flags[flag]),
+        operand_type: types.bool_type(),
+        origin,
+      )
+      let after = mut self.rewrite.branch(own holds, origin)
+      for guarded in own actions {
+        mut self.emit_action(own guarded, origin)
+      }
+      mut self.rewrite.jump(after, resume: after, origin)
+    }
+    Sum(place, variants, ..) if variants.is_empty() => mut self.emit_drop(own place, origin)
+    Sum(place, variants, ..) => {
+      let after = mut self.rewrite.continuation()
+      let blocks = mut self.rewrite.switch(place, variants.map(fn(entry) { entry.variant }), origin)
+      var next_index: UInt64 = 0
+      for entry in own variants {
+        next_index += 1
+        let next = match blocks.cases.get(next_index) {
+          Some(block) => block
+          None => blocks.rest
+        }
+        for remaining in own entry.actions {
+          mut self.emit_action(own remaining, origin)
+        }
+        mut self.rewrite.current.emit(
+          mir.GraphStatementKind.DropVariantStorage(place: copy place, variant: entry.variant),
+          origin,
+        )
+        mut self.rewrite.jump(after, resume: next, origin)
+      }
+      mut self.emit_drop(own place, origin)
+      mut self.rewrite.jump(after, resume: after, origin)
+    }
+  }
+}
+
+public fn write(
+  body: mir.GraphBody,
+  planned: mir.BodyDrops,
+  is_trivial: (fn(types.Type) -> Bool uses generic Granted),
+) -> mir.GraphBody
+  uses Panic, generic Granted
+{
+  var writer = DropWriter(rewrite: mir.BlockRewrite.create(body), locals: copy body.locals, flags: [:])
+  var needed: List[List[mir.DropAction]] = List.with_capacity(planned.points.length())
+  for point in planned.points {
+    var actions: List[mir.DropAction] = []
+    for action in point.actions {
+      mut writer.keep_needed(planned, action, mut actions, is_trivial)
+    }
+    mut needed.push(own actions)
+  }
+  var next_point: UInt64 = 0
+  for block, basic in body.blocks.enumerate() {
+    mut writer.rewrite.start(block, basic)
+    for step in 0..basic.statements.length() + 1 {
+      let origin = match basic.statements.get(step) {
+        Some(statement) => statement.origin
+        None => basic.terminator_origin
+      }
+      if planned.points.get(next_point) is Some(point) && point.block == block && point.step == step {
+        for flag_write in point.flag_writes {
+          mut writer.write_flag(flag_write, origin)
+        }
+        for action in needed[next_point] {
+          mut writer.emit_action(copy action, origin)
+        }
+        next_point += 1
+      }
+      if basic.statements.get(step) is Some(statement) {
+        mut writer.rewrite.current.emit(copy statement.kind, origin)
+      }
+    }
+    mut writer.rewrite.finish(block, basic)
+  }
+  if next_point != planned.points.length() {
+    Panic.crash("compiler bug in the drops of a body: a drop names a point outside of its body")
+  }
+  own writer.rewrite.into_body(body, locals: own writer.locals)
+}
