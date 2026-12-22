@@ -4,7 +4,6 @@ use core.identity
 use core.types
 use mir.mir
 use prover
-use prover.call_edges
 use prover.encoding
 use prover.ghost
 use prover.ir
@@ -405,19 +404,18 @@ fn assume_field_parts_validity(
 internal fn verify_type_clauses(
   symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel,
-  definition_id: identity.DefinitionId,
-  declared_type: core.Content.Type,
+  declared_type: core.Definition.Type,
 ) -> List[ir.Task]
   uses Panic, RunForever
 {
-  let Some(clauses) = model.core_definitions.find_type_clauses(definition_id) else {
-    return []
-  }
+  let clauses = declared_type.clauses
+  if clauses.is_empty() { return [] }
+  let definition_id = declared_type.declaration.id
   let scope = analysis.TypeScope(
     home: definition_id,
     source: definition_id,
     substitution: types.Substitution.default(),
-    bounds: type_properties.effective_bounds(model.core_definitions, definition_id),
+    bounds: type_properties.Bounds.close(declared_type.generics),
   )
   let value_type = types.Type.Declared(definition: definition_id, arguments: types.list_generic_types(declared_type.generics))
   var path = path_module.Path.create(store.Store.empty(), tracks_costs: false)
@@ -467,13 +465,12 @@ internal fn verify_constant_initializer(
   model: lowering.ProgramModel,
   mir_table: mir.MirTable,
   ownership_facts: mir.OwnershipFacts,
-  definition_id: identity.DefinitionId,
+  constant: core.Definition.Constant,
 ) -> List[ir.Task]
   uses Panic, RunForever
 {
-  let Some(initializer) = call_edges.find_constant_initializer(model.core_definitions, definition_id) else {
-    Panic.crash("Prover: constant `${model.core_definitions.show(definition_id)}` has no core initializer")
-  }
+  let definition_id = constant.declaration.id
+  let initializer = constant.value
   let scope = analysis.TypeScope(
     home: definition_id,
     source: definition_id,
@@ -497,7 +494,7 @@ internal fn verify_constant_initializer(
     effects,
     disjoint_pairs: ownership_facts.disjoint_pairs,
   )
-  let is_proof_only = model.core_definitions.is_proof_only(definition_id)
+  let is_proof_only = constant.is_proof_only
   let body_spec = simple_body_spec(
     scope,
     entry: entry_valuation,
@@ -559,7 +556,6 @@ fn build_callback_map(
   entry: store.Valuation,
   inherited: Option[InheritedContract],
   body_parameters: List[core.Parameter],
-  contract_opt: Option[view core.FunctionContract],
 ) -> Map[core.Local, contracts_module.BoundCallback]
   uses Panic
 {
@@ -575,15 +571,13 @@ fn build_callback_map(
       }
     }
   }
-  if contract_opt is Some(fc) {
-    for param in fc.parameters {
-      if contracts_module.resolve_callback_spec(param) is Some(callback) {
-        var bound = callback.bind(scope, entry)
-        if callbacks.get(param.local) is Some(parent) {
-          mut bound.inherit(parent)
-        }
-        mut callbacks.insert(copy param.local, value: own bound)
+  for param in body_parameters {
+    if contracts_module.resolve_callback_spec(param) is Some(callback) {
+      var bound = callback.bind(scope, entry)
+      if callbacks.get(param.local) is Some(parent) {
+        mut bound.inherit(parent)
       }
+      mut callbacks.insert(copy param.local, value: own bound)
     }
   }
   callbacks
@@ -684,7 +678,8 @@ fn verify_function_slice(
   symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel,
   graph: reachable.DependencyGraph,
-  function: core.BodyPart.Function,
+  body: core.Block,
+  body_origin: core.Origin,
   is_proof_only: Bool,
   contract_opt: Option[view core.FunctionContract],
   ghost_program: ghost.GhostProgram,
@@ -700,9 +695,8 @@ fn verify_function_slice(
   uses Panic, RunForever
 {
   let definition_id = base_scope.home
-  let body_parameters = function.parameters
-  let body_origin = function.origin
-  let body = function.body
+  let test_parameters: List[core.Parameter] = []
+  let body_parameters = if contract_opt is Some(specification) { specification.parameters } else { test_parameters }
   let scope = copy base_scope
   let excluded_set = match slice {
     Unless(entry) => Some(types.substitute_capabilities(base_scope.substitution, types.make_capability_set([copy entry.capability])))
@@ -720,10 +714,8 @@ fn verify_function_slice(
     None => copy base_allowed
   }
   let run_forever = types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)
-  let measures: List[core.Expression] = match contract_opt {
-    Some(fc) => copy fc.contract.decreases
-    None => []
-  }
+  let no_measures: List[core.Expression] = []
+  let measures = if contract_opt is Some(specification) { specification.contract.decreases } else { no_measures }
   let compares_sizes = !(slice is Unless(_))
     && (is_proof_only || !allowed.permits(run_forever))
     && !size_variables.is_empty()
@@ -735,7 +727,7 @@ fn verify_function_slice(
   let ghosts = bind_ghost_declarations(mut symbols, model, scope, entry_valuation, ghost_program, path: mut path)
   let inherited = inherited_contract(model, scope, body_parameters, entry_valuation)
   let body_tables = verify.BodyTables(
-    callbacks: build_callback_map(scope, entry_valuation, inherited, body_parameters: body_parameters, contract_opt: contract_opt),
+    callbacks: build_callback_map(scope, entry_valuation, inherited, body_parameters),
     disjoint_pairs,
     effects,
   )
@@ -921,43 +913,44 @@ internal fn verify_function_definition(
   graph: reachable.DependencyGraph,
   mir_table: mir.MirTable,
   ownership_facts: mir.OwnershipFacts,
-  definition_id: identity.DefinitionId,
-  signature: types.Signature,
+  definition: core.Definition.Function | core.Definition.Test,
   needs_comparisons: Bool,
 ) -> List[ir.Task]
   uses Panic, RunForever
 {
   var tasks: List[ir.Task] = []
-  let Some(original) = model.core_definitions.find_body_part(definition_id) else { return tasks }
-  if !(original is Function(..)) { return tasks }
-  let features = block_features(original.body)
+  let (signature, original, origin, contract_opt): (view types.Signature, view core.Block, core.Origin, Option[view core.FunctionContract]) = match definition {
+    Function(signature, origin, specification, body: Some(body), ..) => (signature, body, origin, Some(specification))
+    Test(signature, origin, body, ..) => (signature, body, origin, None)
+    Function(body: None, ..) => return tasks
+  }
+  let definition_id = definition.declaration().id
+  let features = block_features(original)
   let executable = mir_table.find_body(definition_id)
   if contracts_module.check_method_subtyping(mut symbols, model, graph, definition_id) is Some(task) {
     mut tasks.push(own task)
   }
-  let contract_opt = model.core_definitions.find_function_contract(definition_id)
-  let size_variables = if needs_comparisons {
-    sizes.list_size_variables(model, definition: definition_id)
+  let size_variables = if needs_comparisons && definition is Function(..) {
+    sizes.list_size_variables(definition)
   } else {
     []
   }
-  let bounds = type_properties.effective_bounds(model.core_definitions, definition_id)
+  let bounds = type_properties.Bounds.close(signature.generics)
   let ghost_program = match model.ghost_programs.get(definition_id) {
     Some(program) => program
     None => verify.no_ghost_program
   }
   for instance in own proof_instances(signature, features) {
     let expanded = if features.reflects {
-      Some(specialization.expand_block(model.core_definitions, original.body, instance.substitution, signature.generics))
+      Some(specialization.expand_block(model.core_definitions, original, instance.substitution, signature.generics))
     } else { None }
-    let body = if expanded is Some(block) { block } else { original.body }
-    let function = core.BodyPart.Function(parameters: original.parameters, body, origin: original.origin)
+    let body = if expanded is Some(block) { block } else { original }
     let base_scope = analysis.TypeScope(home: definition_id, source: definition_id, substitution: own instance.substitution, bounds: copy bounds)
     let base_allowed = symbols_module.AllowedCapabilities.from_uses(types.substitute_capabilities(base_scope.substitution, signature.uses))
     let effects = places.collect_body_effects(model, base_scope, executable, ownership_facts.borrow_resolutions, ghost_program, source_body: body)
     for slice in list_function_slices(contract_opt) {
       if verify_function_slice(
-        mut symbols, model, graph, function, signature.is_proof_only, contract_opt, ghost_program,
+        mut symbols, model, graph, body, body_origin: origin, is_proof_only: signature.is_proof_only, contract_opt, ghost_program,
         ownership_facts.disjoint_pairs, has_loop_costs: features.loop_costs, size_variables, base_scope, instance.builtins, base_allowed, effects, slice,
       ) is Some(task) {
         mut tasks.push(own task)
