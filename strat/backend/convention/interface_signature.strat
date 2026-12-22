@@ -1,0 +1,510 @@
+use backend.layout
+use backend.scalar
+use backend.signature
+
+public type InterfaceError =
+  | UnnamedPointer(scalar: UInt64)
+
+public type Lowered(signature: signature.Signature, arrangement: Arrangement)
+
+let raw_pointer: layout.Layout = layout.lay_out_pointer(layout.PointerKind.Raw, scalar.PointerWidth.Bits64)
+let static_memory: signature.Place = signature.Place(
+  root: signature.Root.StaticData,
+  path: [],
+  extent: signature.Extent.Exact,
+)
+
+let external_memory: signature.Place = signature.Place(
+  root: signature.Root.External,
+  path: [],
+  extent: signature.Extent.Exact,
+)
+
+fn place_at(root: signature.Root, path: List[signature.PathStep], extent: signature.Extent) -> signature.Place
+  ensures result.root == root && result.extent == extent
+{
+  signature.Place(root, path: path.copy(), extent)
+}
+
+fn reachable(place: signature.Place) -> signature.Place
+  ensures result.root == place.root && result.extent is Reachable
+{
+  signature.Place(root: place.root, path: place.path.copy(), extent: signature.Extent.Reachable)
+}
+
+fn extend_to_target(path: own List[signature.PathStep], target: layout.Target) -> List[signature.PathStep] {
+  var extended = own path
+  if target is Elements(..) {
+    mut extended.push(signature.PathStep.Elements)
+  }
+  extended
+}
+
+fn path_in_value(pointer: layout.HeldPointer) -> List[signature.PathStep] {
+  var path: List[signature.PathStep] = []
+  for array in pointer.arrays {
+    mut path.push(signature.PathStep.Bytes(offset: array.offset, length: array.size))
+    mut path.push(signature.PathStep.Elements)
+  }
+  mut path.push(signature.PathStep.Bytes(offset: pointer.offset, length: pointer.bytes))
+  mut path.push(signature.PathStep.Pointee)
+  extend_to_target(own path, pointer.target)
+}
+
+type Reached(scalar: UInt64, path: List[signature.PathStep], pointer: layout.HeldPointer)
+
+fn reach_from_address(value: layout.Layout, scalar: UInt64) -> List[Reached]
+  ensures forall i in 0..result.length() => result[i].scalar == scalar
+{
+  var reached: List[Reached] = []
+  for pointer in value.pointers()
+    invariant forall i in 0..reached.length() => reached[i].scalar == scalar
+  {
+    mut reached.push(Reached(scalar, path: path_in_value(pointer), pointer: pointer.copy()))
+  }
+  reached
+}
+
+fn reach_from_parts(parts: List[Part], first: UInt64, scalar_count: UInt64) -> List[Reached]
+  requires first + parts.length() <= scalar_count
+  ensures forall i in 0..result.length() => result[i].scalar < scalar_count
+{
+  var reached: List[Reached] = []
+  for index in 0..parts.length()
+    invariant forall i in 0..reached.length() => reached[i].scalar < scalar_count
+  {
+    let scalar = first + index
+    for pointer in parts[index].pointers
+      invariant forall i in 0..reached.length() => reached[i].scalar < scalar_count
+    {
+      mut reached.push(Reached(scalar, path: extend_to_target([], pointer.target), pointer: pointer.copy()))
+    }
+  }
+  reached
+}
+
+fn list_reached(first: UInt64, passing: Passing, value: layout.Layout, scalar_count: UInt64) -> List[Reached]
+  requires first + count_scalars(passing) <= scalar_count
+  ensures forall i in 0..result.length() => result[i].scalar < scalar_count
+{
+  match passing {
+    Erased => []
+    ByAddress => reach_from_address(value, first)
+    InRegisters(parts) => reach_from_parts(parts, first, scalar_count)
+  }
+}
+
+type Touch(target: signature.Access, beneath: Option[signature.Access.Read | signature.Access.FreePart])
+
+fn read_beneath(beneath: layout.Beneath) -> Option[signature.Access.Read | signature.Access.FreePart] {
+  match beneath {
+    Plain => None
+    Pointers => Some(signature.Access.Read)
+    MutableAccess => Some(signature.Access.FreePart)
+  }
+}
+
+fn change_beneath(beneath: layout.Beneath) -> Option[signature.Access.Read | signature.Access.FreePart] {
+  if beneath is Plain { None } else { Some(signature.Access.FreePart) }
+}
+
+fn touch_owned(hold: layout.Hold, beneath: layout.Beneath, access: Access) -> Touch {
+  if hold is Borrowed || access is Read {
+    return Touch(target: signature.Access.Read, beneath: read_beneath(beneath))
+  }
+  let target: signature.Access = if access is Consume { signature.Access.Consume } else { signature.Access.FreePart }
+  Touch(target, beneath: change_beneath(beneath))
+}
+
+fn touch_target(target: layout.Target, access: Access) -> Option[Touch] {
+  match target {
+    Elements(hold, beneath) => Some(touch_owned(hold, beneath, access))
+    Object(kind) => match kind {
+      Box(hold, beneath) => Some(touch_owned(hold, beneath, access))
+      View(beneath) => Some(Touch(target: signature.Access.Read, beneath: read_beneath(beneath)))
+      Mutable(beneath) => Some(Touch(target: signature.Access.Write, beneath: change_beneath(beneath)))
+      Environment | Raw => Some(Touch(target: signature.Access.FreePart, beneath: Some(signature.Access.FreePart)))
+      Shared(..) | Code => None
+    }
+  }
+}
+
+fn add_touch(described: mut signature.Signature, scalar: UInt64, path: List[signature.PathStep], touch: Touch)
+  requires scalar < described.parameters().length()
+  ensures described.parameters().length() == old(described.parameters().length())
+  ensures identical(described.outcome(), old(described.outcome()))
+{
+  let root = signature.Root.Parameter(scalar)
+  let target = place_at(root, path, signature.Extent.Exact)
+  mut described.add_effect(signature.Effect(place: target.copy(), access: touch.target))
+  if touch.beneath is Some(access) {
+    mut described.add_effect(signature.Effect(place: reachable(target), access))
+  }
+}
+
+fn describe_value(
+  described: mut signature.Signature,
+  first: UInt64,
+  passing: Passing,
+  value: layout.Layout,
+  access: Access,
+)
+  requires first + count_scalars(passing) <= described.parameters().length()
+  ensures described.parameters().length() == old(described.parameters().length())
+  ensures identical(described.outcome(), old(described.outcome()))
+{
+  if passing is ByAddress {
+    let memory: signature.Access = if access is Read { signature.Access.Read } else { signature.Access.Write }
+    let bytes = [signature.PathStep.Bytes(offset: 0, length: value.size)]
+    add_touch(mut described, first, bytes, Touch(target: memory, beneath: None))
+  }
+  let reached = list_reached(first, passing, value, scalar_count: described.parameters().length())
+  for index in 0..reached.length()
+    invariant described.parameters().length() == old(described.parameters().length())
+    invariant identical(described.outcome(), old(described.outcome()))
+  {
+    let pointer = reached[index]
+    if touch_target(pointer.pointer.target, access) is Some(touch) {
+      add_touch(mut described, pointer.scalar, pointer.path, touch)
+    }
+    if pointer.pointer.target is Object(kind: Shared(..)) {
+      let shared = place_at(signature.Root.Parameter(pointer.scalar), pointer.path, signature.Extent.Reachable)
+      mut described.add_alias(signature.Alias(first: own shared, second: external_memory.copy()))
+    }
+  }
+}
+
+fn add_stored_pointer(
+  described: mut signature.Signature,
+  scalar: UInt64,
+  provenance: Provenance,
+  arranged: List[ArrangedParameter],
+)
+  requires scalar < described.parameters().length()
+  requires names_known(provenance, arranged.length())
+  requires forall i in 0..arranged.length() => is_arranged(arranged[i], described.parameters().length())
+  ensures described.parameters().length() == old(described.parameters().length())
+  ensures identical(described.outcome(), old(described.outcome()))
+{
+  let held = [signature.PathStep.Bytes(offset: 0, length: raw_pointer.size), signature.PathStep.Pointee]
+  let place = place_at(signature.Root.Parameter(scalar), held, signature.Extent.Exact)
+  let sources = list_sources(provenance, arranged, scalar_count: described.parameters().length())
+  for index in 0..sources.length()
+    invariant described.parameters().length() == old(described.parameters().length())
+    invariant identical(described.outcome(), old(described.outcome()))
+  {
+    match sources[index] {
+      Fresh => mut described.add_effect(signature.Effect(place: place.copy(), access: signature.Access.Create))
+      Within(origin) => mut described.add_alias(signature.Alias(first: reachable(place), second: origin.copy()))
+    }
+  }
+}
+
+fn describe_pointer(
+  described: mut signature.Signature,
+  scalar: UInt64,
+  memory: PointedMemory,
+  stored: StoredPointer,
+  is_retained: Bool,
+  arranged: List[ArrangedParameter],
+)
+  requires scalar < described.parameters().length()
+  requires stored is PointsTo(provenance) ==> names_known(provenance, arranged.length())
+  requires forall i in 0..arranged.length() => is_arranged(arranged[i], described.parameters().length())
+  ensures described.parameters().length() == old(described.parameters().length())
+  ensures identical(described.outcome(), old(described.outcome()))
+{
+  let place = place_at(signature.Root.Parameter(scalar), path: [], signature.Extent.Reachable)
+  match memory {
+    Untouched => {}
+    Object(access) => add_touch(mut described, scalar, path: [], Touch(target: access, beneath: None))
+    Elements(access) =>
+      add_touch(mut described, scalar, path: [signature.PathStep.Elements], Touch(target: access, beneath: None))
+    Reachable(access) => mut described.add_effect(signature.Effect(place: place.copy(), access))
+    Addresses(access) => {
+      let elements = Touch(target: signature.Access.Read, beneath: None)
+      add_touch(mut described, scalar, path: [signature.PathStep.Elements], elements)
+      mut described.add_effect(signature.Effect(place: external_memory.copy(), access))
+    }
+  }
+  if is_retained {
+    mut described.add_alias(signature.Alias(first: place.copy(), second: external_memory.copy()))
+  }
+  if stored is PointsTo(provenance) {
+    add_stored_pointer(mut described, scalar, provenance, arranged)
+  }
+}
+
+fn list_sources(
+  provenance: Provenance,
+  arranged: List[ArrangedParameter],
+  scalar_count: UInt64,
+) -> List[signature.Source]
+  requires names_known(provenance, arranged.length())
+  requires forall i in 0..arranged.length() => is_arranged(arranged[i], scalar_count)
+  ensures !result.is_empty()
+  ensures forall i in 0..result.length() => signature.source_is_bounded(result[i], scalar_count)
+{
+  match provenance {
+    Fresh => [signature.Source.Fresh]
+    External => [signature.Source.Within(reachable(external_memory))]
+    StaticData => [signature.Source.Within(static_memory.copy())]
+    Borrowed(parameters) => {
+      var sources = [signature.Source.Within(static_memory.copy())]
+      for index in 0..parameters.length()
+        invariant !sources.is_empty()
+        invariant forall i in 0..sources.length() => signature.source_is_bounded(sources[i], scalar_count)
+      {
+        let source = arranged[parameters[index]]
+        for offset in 0..source.passing.parameter_scalars().length()
+          invariant !sources.is_empty()
+          invariant forall i in 0..sources.length() => signature.source_is_bounded(sources[i], scalar_count)
+        {
+          let root = signature.Root.Parameter(source.first + offset)
+          mut sources.push(signature.Source.Within(place_at(root, path: [], signature.Extent.Reachable)))
+        }
+      }
+      sources
+    }
+  }
+}
+
+type ProducedPointer(pointer: layout.HeldPointer, sources: List[signature.Source])
+
+transparent proof fn has_known_sources(produced: ProducedPointer, scalar_count: UInt64) -> Bool {
+  forall i in 0..produced.sources.length() => signature.source_is_bounded(produced.sources[i], scalar_count)
+}
+
+fn pair_sources(
+  value: layout.Layout,
+  provenance: List[Provenance],
+  arranged: List[ArrangedParameter],
+  scalar_count: UInt64,
+) -> List[ProducedPointer]
+  requires provenance.length() == list_borrowing(value).length()
+  requires forall i in 0..provenance.length() => names_known(provenance[i], arranged.length())
+  requires forall i in 0..arranged.length() => is_arranged(arranged[i], scalar_count)
+  ensures forall i in 0..result.length() => has_known_sources(result[i], scalar_count)
+{
+  var paired: List[ProducedPointer] = []
+  let borrowing = list_borrowing(value)
+  for index in 0..borrowing.length()
+    invariant forall i in 0..paired.length() => has_known_sources(paired[i], scalar_count)
+  {
+    let sources = list_sources(provenance[index], arranged, scalar_count)
+    mut paired.push(ProducedPointer(pointer: borrowing[index].copy(), own sources))
+  }
+  for pointer in value.pointers()
+    invariant forall i in 0..paired.length() => has_known_sources(paired[i], scalar_count)
+  {
+    if !needs_provenance(pointer) {
+      mut paired.push(ProducedPointer(pointer: pointer.copy(), sources: []))
+    }
+  }
+  paired
+}
+
+fn list_part_sources(part: Part, produced: List[ProducedPointer], scalar_count: UInt64) -> List[signature.Source]
+  requires forall i in 0..produced.length() => has_known_sources(produced[i], scalar_count)
+  ensures forall i in 0..result.length() => signature.source_is_bounded(result[i], scalar_count)
+{
+  var sources: List[signature.Source] = []
+  for index in 0..produced.length()
+    invariant forall i in 0..sources.length() => signature.source_is_bounded(sources[i], scalar_count)
+  {
+    let candidate = produced[index]
+    if part.pointers.contains(candidate.pointer) {
+      if is_owned(candidate.pointer.target) {
+        mut sources.push(signature.Source.Fresh)
+      } else {
+        mut sources.append_items(candidate.sources)
+      }
+    }
+  }
+  sources
+}
+
+fn describe_results(
+  passing: Passing,
+  produced: List[ProducedPointer],
+  scalar_count: UInt64,
+) -> Result[signature.Outcome, InterfaceError]
+  requires forall i in 0..produced.length() => has_known_sources(produced[i], scalar_count)
+  ensures result is Ok(outcome) ==> signature.sources_are_bounded(outcome, scalar_count)
+  ensures result is Ok(outcome) && passing is InRegisters(parts) ==> signature.result_count(outcome) == parts.length()
+{
+  let InRegisters(parts) = passing else {
+    return Ok(signature.Outcome.Returns([]))
+  }
+  var results: List[signature.ScalarResult] = []
+  for index in 0..parts.length()
+    invariant results.length() == index
+    invariant forall i in 0..results.length() => signature.has_bounded_sources(results[i], scalar_count)
+  {
+    let part = parts[index]
+    let sources = list_part_sources(part, produced, scalar_count)
+    if !sources.is_empty() {
+      mut results.push(signature.ScalarResult.Pointing(scalar: part.scalar, own sources))
+    } else if part.scalar is Pointer {
+      return Err(InterfaceError.UnnamedPointer(index))
+    } else {
+      mut results.push(signature.ScalarResult.Plain(part.scalar))
+    }
+  }
+  Ok(signature.Outcome.Returns(own results))
+}
+
+fn locate_result(
+  passing: Passing,
+  pointer: layout.HeldPointer,
+  parameter_count: UInt64,
+  result_count: UInt64,
+) -> List[signature.Place]
+  requires passing is ByAddress ==> parameter_count > 0
+  requires passing is InRegisters(parts) ==> parts.length() <= result_count
+  ensures forall i in 0..result.length() =>
+    signature.is_bounded(result[i], parameter_count, result_count)
+      && result[i].extent is Exact
+      && result[i].root is Parameter(_) | Result(_)
+{
+  match passing {
+    Erased => []
+    ByAddress => [place_at(signature.Root.Parameter(0), path_in_value(pointer), signature.Extent.Exact)]
+    InRegisters(parts) => {
+      var places: List[signature.Place] = []
+      for index in 0..parts.length()
+        invariant forall i in 0..places.length() =>
+          signature.is_bounded(places[i], parameter_count, result_count)
+            && places[i].extent is Exact
+            && places[i].root is Parameter(_) | Result(_)
+      {
+        if parts[index].pointers.contains(pointer) {
+          let path = extend_to_target([], pointer.target)
+          mut places.push(place_at(signature.Root.Result(index), path, signature.Extent.Exact))
+        }
+      }
+      places
+    }
+  }
+}
+
+fn relate_result(described: mut signature.Signature, place: signature.Place, pointer: ProducedPointer)
+  requires signature.is_bounded(place, described.parameters().length(), signature.result_count(described.outcome()))
+  requires place.root is Parameter(_) | Result(_)
+  requires has_known_sources(pointer, described.parameters().length())
+  ensures described.parameters().length() == old(described.parameters().length())
+  ensures identical(described.outcome(), old(described.outcome()))
+{
+  let target = pointer.pointer.target
+  if is_owned(target) && !(target is Object(kind: Code)) {
+    mut described.add_effect(signature.Effect(place: place.copy(), access: signature.Access.Create))
+  }
+  for index in 0..pointer.sources.length()
+    invariant described.parameters().length() == old(described.parameters().length())
+    invariant identical(described.outcome(), old(described.outcome()))
+  {
+    if pointer.sources[index] is Within(origin) {
+      mut described.add_alias(signature.Alias(first: reachable(place), second: origin.copy()))
+    }
+  }
+}
+
+fn add_result_effects(
+  described: mut signature.Signature,
+  passing: Passing,
+  size: UInt64,
+  produced: List[ProducedPointer],
+)
+  requires passing is ByAddress ==> described.parameters().length() > 0
+  requires passing is InRegisters(parts) ==> parts.length() <= signature.result_count(described.outcome())
+  requires forall i in 0..produced.length() => has_known_sources(produced[i], described.parameters().length())
+  ensures described.parameters().length() == old(described.parameters().length())
+  ensures identical(described.outcome(), old(described.outcome()))
+{
+  if passing is ByAddress {
+    let bytes = [signature.PathStep.Bytes(offset: 0, length: size)]
+    add_touch(mut described, scalar: 0, bytes, Touch(target: signature.Access.Write, beneath: None))
+  }
+  for index in 0..produced.length()
+    invariant described.parameters().length() == old(described.parameters().length())
+    invariant identical(described.outcome(), old(described.outcome()))
+  {
+    let places = locate_result(
+      passing,
+      produced[index].pointer,
+      parameter_count: described.parameters().length(),
+      result_count: signature.result_count(described.outcome()),
+    )
+    for position in 0..places.length()
+      invariant described.parameters().length() == old(described.parameters().length())
+      invariant identical(described.outcome(), old(described.outcome()))
+    {
+      relate_result(mut described, places[position], produced[index])
+    }
+  }
+}
+
+fn Parameter.passing(self) -> Passing
+  ensures self is Pointer(..) ==> result is InRegisters(_)
+{
+  match self {
+    Value(layout: value, access) => pass_parameter(value, access)
+    Pointer(..) => pass_raw_pointer()
+  }
+}
+
+fn pass_raw_pointer() -> Passing
+  ensures result is InRegisters(_)
+{
+  let raw = raw_pointer.pointers()
+  Passing.InRegisters(parts: [Part(offset: 0, scalar: scalar.Scalar.Pointer, pointers: own raw)])
+}
+
+public fn lower(interface: Interface) -> Result[Lowered, InterfaceError] {
+  let returned = match interface.produced {
+    Diverges => Passing.Erased
+    Returns(layout: value, ..) => pass_result(value)
+  }
+  var passings: List[Passing] = []
+  for index in 0..interface.parameters.length()
+    invariant passings.length() == index
+    invariant forall i in 0..index => interface.parameters[i] is Pointer(..) ==> passings[i] is InRegisters(_)
+  {
+    mut passings.push(interface.parameters[index].passing())
+  }
+  let arrangement = arrange_parameters(returned, passings)
+  let scalar_count = arrangement.scalars.length()
+  let arranged = arrangement.parameters
+  var produced: List[ProducedPointer] = []
+  var outcome = signature.Outcome.Diverges
+  if interface.produced is Returns(layout: value, provenance) {
+    produced = pair_sources(value, provenance, arranged, scalar_count)
+    outcome = describe_results(returned, produced, scalar_count)?
+  }
+  var described = signature.Signature.create(interface.convention, arrangement.scalars, outcome)
+  for index in 0..interface.parameters.length()
+    invariant described.parameters().length() == scalar_count
+    invariant identical(described.outcome(), outcome)
+  {
+    let parameter = arranged[index]
+    proof {
+      assert is_arranged(parameter, scalar_count)
+      assert identical(parameter.passing, passings[index])
+    }
+    match interface.parameters[index] {
+      Value(layout: value, access) => describe_value(mut described, parameter.first, parameter.passing, value, access)
+      Pointer(memory, stored, is_retained) =>
+        describe_pointer(mut described, parameter.first, memory, stored, is_retained, arranged)
+    }
+  }
+  match interface.external {
+    Untouched => {}
+    Read => mut described.add_effect(signature.Effect(place: external_memory.copy(), access: signature.Access.Read))
+    Write | CurrentThread =>
+      mut described.add_effect(signature.Effect(place: external_memory.copy(), access: signature.Access.Write))
+  }
+  if interface.produced is Returns(layout: value, ..) {
+    add_result_effects(mut described, returned, value.size, produced)
+  }
+  Ok(Lowered(signature: own described, own arrangement))
+}
