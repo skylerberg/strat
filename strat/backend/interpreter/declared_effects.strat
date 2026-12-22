@@ -1,0 +1,150 @@
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+
+type Span(start: UInt64, end: UInt64, is_offset_known: Bool)
+
+type ProtectedByte(address: UInt64, value: Option[UInt8])
+
+type Protection(symbol: symbol.Symbol, bytes: List[ProtectedByte])
+
+let pointer_bytes: UInt64 = 8
+
+fn Memory.span_of(self, address: UInt64) -> Option[Span] {
+  let allocation = self.allocations[self.find_allocation(address)?]
+  let end = allocation.start.checked_add(allocation.size)?
+  if allocation.is_live && address < end { Some(Span(start: address, end, is_offset_known: true)) } else { None }
+}
+
+fn Memory.list_pointed_spans(self, span: Span) -> List[Span] {
+  var pointed: List[Span] = []
+  var address = span.start
+  while address < span.end && span.end - address >= pointer_bytes
+    decreases span.end - address
+  {
+    if self.read(address) is Some(word) && self.span_of(word) is Some(target) {
+      mut pointed.push(target)
+    }
+    address += pointer_bytes
+  }
+  pointed
+}
+
+fn narrow(span: Span, offset: UInt64, length: UInt64) -> Option[Span] {
+  if !span.is_offset_known {
+    return Some(span)
+  }
+  let start = span.start.checked_add(offset)?
+  let end = start.checked_add(length)?
+  if start < span.end { Some(Span(start, end: end.min(span.end), is_offset_known: true)) } else { None }
+}
+
+fn Memory.follow_step(self, spans: List[Span], step: signature.PathStep) -> List[Span] {
+  match step {
+    Bytes(offset, length) => spans.filter_map(fn(span) { narrow(span, offset, length) })
+    Elements => spans.map(fn(span) { span with (is_offset_known: false) })
+    Pointee => spans.flat_map(fn(span) { self.list_pointed_spans(span) })
+  }
+}
+
+fn Memory.list_reachable_spans(self, roots: List[Span]) -> List[Span]
+  uses RunForever
+{
+  var reached: List[Span] = []
+  var visited_starts: Set[UInt64] = []
+  var pending = roots.copy()
+  while mut pending.try_pop() is Some(span) {
+    if self.find_allocation(span.start) is Some(index) {
+      let allocation = self.allocations[index]
+      if mut visited_starts.insert_new(allocation.start) {
+        let whole = Span(start: allocation.start, end: span.end, is_offset_known: true)
+        mut reached.push(whole)
+        mut pending.append(self.list_pointed_spans(whole))
+      }
+    }
+  }
+  reached
+}
+
+fn Memory.locate(self, place: signature.Place, arguments: List[UInt64]) -> List[Span]
+  uses RunForever
+{
+  let Parameter(index) = place.root else {
+    return []
+  }
+  let Some(root) = arguments.get(index).and_then(fn(address) { self.span_of(address) }) else {
+    return []
+  }
+  var spans = [root]
+  for step in place.path {
+    spans = self.follow_step(spans, step)
+  }
+  match place.extent {
+    Exact => spans
+    Reachable => self.list_reachable_spans(spans)
+  }
+}
+
+fn writes_external(described: signature.Signature) -> Bool {
+  described.effects().any(fn(effect) { effect.place.root is External && effect.access is Write })
+}
+
+fn list_external_places(described: signature.Signature) -> List[signature.Place] {
+  if !writes_external(described) {
+    return []
+  }
+  var places: List[signature.Place] = []
+  for alias in described.aliases() {
+    if alias.second.root is External {
+      mut places.push(alias.first.copy())
+    }
+    if alias.first.root is External {
+      mut places.push(alias.second.copy())
+    }
+  }
+  places
+}
+
+fn list_argument_spans(memory: Memory, described: signature.Signature, arguments: List[UInt64]) -> List[Span]
+  uses RunForever
+{
+  var roots: List[Span] = []
+  for index, type in described.parameters().enumerate() {
+    if type is Pointer && arguments.get(index) is Some(address) && memory.span_of(address) is Some(span) {
+      mut roots.push(span)
+    }
+  }
+  memory.list_reachable_spans(roots)
+}
+
+fn protect(memory: Memory, function: ssa.Draft, arguments: List[UInt64]) -> Protection
+  uses RunForever
+{
+  let described = function.signature()
+  var writable = described
+    .effects()
+    .filter(fn(effect) { !(effect.access is Read) })
+    .flat_map(fn(effect) { memory.locate(effect.place, arguments) })
+  for place in list_external_places(described) {
+    mut writable.append(memory.locate(place, arguments))
+  }
+  var bytes: List[ProtectedByte] = []
+  for span in list_argument_spans(memory, described, arguments) {
+    for address in span.start..span.end {
+      if !writable.any(fn(allowed) { allowed.start <= address && address < allowed.end }) {
+        mut bytes.push(ProtectedByte(address, value: memory.bytes.get(address).copy()))
+      }
+    }
+  }
+  Protection(symbol: function.function.symbol, own bytes)
+}
+
+fn Protection.verify(self, memory: Memory) -> Result[Unit, Fault] {
+  for protected in self.bytes {
+    if memory.bytes.get(protected.address).copy() != protected.value {
+      return Err(Fault.UndeclaredEffect(symbol: self.symbol, address: protected.address))
+    }
+  }
+  Ok(Unit)
+}
