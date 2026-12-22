@@ -1,0 +1,168 @@
+use backend.foreign
+use backend.layout
+use backend.meaning
+use backend.procedure
+use backend.scalar
+use backend.symbol
+
+fn locate(
+  writer: mut procedure.Writer,
+  arguments: List[procedure.Argument],
+  location: foreign.Location,
+  contents: layout.Layout,
+) -> Result[procedure.Place, ExpansionError] {
+  let base = operand_at(arguments, position: 0)?
+  match location {
+    Field(offset) => at_address(mut writer, address: base, offset, contents)
+    Element(array, stride, offset) => {
+      let elements = at_address(mut writer, address: base, offset: array, word_layout)?
+      let supplied = operand_at(arguments, position: 1)?
+      let index = resize_integer(mut writer, supplied, source: signed_int, target: scalar.Width.Bits64)?
+      let distance = compute(mut writer, meaning.IntegerBinary.Multiply, left: index, right: word_constant(stride))?
+      let element = add_words(mut writer, left: copy_of(elements), right: distance)?
+      at_address(mut writer, address: element, offset, contents)
+    }
+  }
+}
+
+fn load_native(
+  writer: mut procedure.Writer,
+  load: foreign.Operation.Load,
+  arguments: List[procedure.Argument],
+  produced: layout.Layout,
+) -> Result[procedure.Operand, ExpansionError] {
+  let loaded = copy_of(locate(mut writer, arguments, load.location, as_word(load.scalar))?)
+  match load.conversion, load.scalar {
+    Unconverted, _ => fit_scalar(mut writer, value: loaded, produced)
+    Extended(signedness), Integer(width) => {
+      let source = procedure.IntegerType(signedness, width)
+      let extended = resize_integer(mut writer, loaded, source, target: scalar.Width.Bits32)?
+      fit_scalar(mut writer, value: extended, produced)
+    }
+    _, _ => Err(ExpansionError.UnsupportedConversion)
+  }
+}
+
+fn convert_stored(
+  writer: mut procedure.Writer,
+  stored: foreign.Operation.Store,
+  value: procedure.Operand,
+  held: scalar.Width,
+) -> Result[procedure.Operand, ExpansionError] {
+  match stored.conversion, stored.scalar {
+    Unconverted | Truncated, Integer(width) => {
+      let supplied = procedure.IntegerType(signedness: scalar.Signedness.Signed, width: held)
+      resize_integer(mut writer, value, source: supplied, target: width)
+    }
+    Unconverted, Pointer if held is Bits64 => Ok(value.copy())
+    FromSignedInteger, Float64 => {
+      let conversion = meaning.Conversion.IntegerToFloat(
+        signedness: scalar.Signedness.Signed,
+        source: held,
+        target: meaning.Precision.Double,
+      )
+      convert(mut writer, conversion, value, as_word(stored.scalar))
+    }
+    _, _ => Err(ExpansionError.UnsupportedConversion)
+  }
+}
+
+fn store_native(
+  writer: mut procedure.Writer,
+  stored: foreign.Operation.Store,
+  arguments: List[procedure.Argument],
+) -> Result[Unit, ExpansionError] {
+  let position: UInt64 = if stored.location is Field(_) { 1 } else { 2 }
+  let value = operand_at(arguments, position)?
+  let Some(Integer(held)) = scalar_of(value) else {
+    return Err(ExpansionError.MismatchedOperand(position))
+  }
+  let target = locate(mut writer, arguments, stored.location, as_word(stored.scalar))?
+  let converted = convert_stored(mut writer, stored, value, held)?
+  store(mut writer, target, value: converted)
+}
+
+fn word_place(
+  writer: mut procedure.Writer,
+  arguments: List[procedure.Argument],
+) -> Result[procedure.Place, ExpansionError] {
+  at_address(mut writer, address: operand_at(arguments, position: 0)?, offset: 0, word_layout)
+}
+
+fn exchange_when_equal(
+  writer: mut procedure.Writer,
+  arguments: List[procedure.Argument],
+) -> Result[procedure.Operand, ExpansionError] {
+  let expected = operand_at(arguments, position: 1)?
+  let desired = operand_at(arguments, position: 2)?
+  let accessed = word_place(mut writer, arguments)?
+  let exchanged = procedure.Definition.CompareExchangeAtomic(word: own accessed, expected: expected.copy(), own desired)
+  let previous = define(mut writer, own exchanged, word_layout)?
+  let is_exchanged = is_equal(mut writer, scalar.Width.Bits64, left: previous, right: expected)?
+  let truth = procedure.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits8)
+  resize_integer(mut writer, is_exchanged, source: truth, target: scalar.Width.Bits32)
+}
+
+fn take_code_address(
+  writer: mut procedure.Writer,
+  code: symbol.Symbol,
+  produced: layout.Layout,
+) -> Result[procedure.Operand, ExpansionError] {
+  let address = define(mut writer, procedure.Definition.CodeAddress(code), code_layout)?
+  fit_scalar(mut writer, value: address, produced)
+}
+
+fn read_native(
+  writer: mut procedure.Writer,
+  operation: foreign.Operation.AtomicLoad | foreign.Operation.AtomicExchange | foreign.Operation.AtomicCompareExchange | foreign.Operation.RunningTask | foreign.Operation.ThreadCaller | foreign.Operation.FieldAddress,
+  arguments: List[procedure.Argument],
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError] {
+  match operation {
+    FieldAddress(offset) =>
+      add_words(mut writer, left: operand_at(arguments, position: 0)?, right: word_constant(offset))
+    AtomicLoad => {
+      let accessed = word_place(mut writer, arguments)?
+      define(mut writer, procedure.Definition.LoadAtomic(own accessed), word_layout)
+    }
+    AtomicExchange => {
+      let accessed = word_place(mut writer, arguments)?
+      let exchanged = procedure.Definition.ExchangeAtomic(
+        word: own accessed,
+        value: operand_at(arguments, position: 1)?,
+      )
+      define(mut writer, own exchanged, word_layout)
+    }
+    AtomicCompareExchange => exchange_when_equal(mut writer, arguments)
+    RunningTask => find_task_key(mut writer, site)
+    ThreadCaller => find_thread_caller(mut writer, site)
+  }
+}
+
+fn expand_access(
+  writer: mut procedure.Writer,
+  operation: foreign.Operation.Load | foreign.Operation.Store | foreign.Operation.FieldAddress | foreign.Operation.CallbackAddress | foreign.Operation.Constant | foreign.Operation.AtomicLoad | foreign.Operation.AtomicExchange | foreign.Operation.AtomicCompareExchange | foreign.Operation.NoOperation | foreign.Operation.RunningTask | foreign.Operation.ThreadCaller,
+  arguments: List[procedure.Argument],
+  callback_symbol: fn(foreign.Callback) -> symbol.Symbol,
+  produced: layout.Layout,
+  site: procedure.SiteId,
+) -> Result[procedure.Operand, ExpansionError] {
+  match operation {
+    Load(..) => load_native(mut writer, operation, arguments, produced)
+    Store(..) => {
+      store_native(mut writer, operation, arguments)?
+      Ok(procedure.Operand.Empty)
+    }
+    NoOperation => Ok(procedure.Operand.Empty)
+    CallbackAddress(callback) => take_code_address(mut writer, callback_symbol(callback), produced)
+    Constant(value, scalar) => {
+      let bits = value.to_unsigned_bits()
+      let truncated = if scalar is Integer(width) { meaning.truncate(width, bits) } else { bits }
+      fit_scalar(mut writer, value: constant(scalar, bits: truncated), produced)
+    }
+    FieldAddress(_) | AtomicLoad | AtomicExchange | AtomicCompareExchange | RunningTask | ThreadCaller => {
+      let value = read_native(mut writer, operation, arguments, site)?
+      fit_scalar(mut writer, value, produced)
+    }
+  }
+}

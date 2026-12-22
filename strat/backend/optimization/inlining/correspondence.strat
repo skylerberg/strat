@@ -16,40 +16,45 @@ type Correspondence(
   narrowed: Map[Access, ssa.RegionId],
   held: Set[ssa.RegionId],
   fresh: List[ssa.RegionId],
+  exchanges: List[List[ssa.RegionId]],
   regions: List[ssa.Region],
 )
 
-fn describe_boundary(values: List[ssa.Value], effects: ssa.MemoryEffects) -> Option[Boundary] {
+fn describe_boundary(values: List[ssa.Value], effects: ssa.MemoryEffects) -> Result[Boundary, Refusal] {
   var entering: Map[ssa.RegionId, ssa.ValueId] = [:]
   var leaving: Set[ssa.RegionId] = []
   var read_only: Set[ssa.RegionId] = []
   var created: List[ssa.RegionId] = []
   for read in effects.reads {
-    let region = ssa.find_region(values, read)?
+    let region = ssa.find_region(values, read).ok_or(Refusal.MalformedCall)?
     mut entering.insert(region, read)
     mut leaving.insert(region)
     mut read_only.insert(region)
   }
   for consumed in effects.consumes {
-    let region = ssa.find_region(values, consumed)?
+    let region = ssa.find_region(values, consumed).ok_or(Refusal.MalformedCall)?
     mut entering.insert(region, consumed)
     mut leaving.remove(region)
     mut read_only.remove(region)
   }
   for write in effects.writes {
-    let region = ssa.find_region(values, write.input)?
+    let region = ssa.find_region(values, write.input).ok_or(Refusal.MalformedCall)?
     mut entering.insert(region, write.input)
     mut leaving.insert(region)
     mut read_only.remove(region)
   }
   for output in effects.creates {
-    let region = ssa.find_region(values, output)?
+    let region = ssa.find_region(values, output).ok_or(Refusal.MalformedCall)?
     mut leaving.insert(region)
     if !entering.contains(region) {
       mut created.push(region)
     }
   }
-  Some(Boundary(own entering, own leaving, own read_only, own created))
+  Ok(Boundary(own entering, own leaving, own read_only, own created))
+}
+
+fn Boundary.changes(self, region: ssa.RegionId) -> Bool {
+  (self.entering.contains(region) || self.leaving.contains(region)) && !self.read_only.contains(region)
 }
 
 fn list_touched_regions(draft: ssa.Draft) -> List[ssa.RegionId] {
@@ -117,35 +122,103 @@ fn find_only_memory(regions: List[ssa.Region], boundary: Boundary) -> Option[ssa
   only
 }
 
+fn list_changed_memory(regions: List[ssa.Region], boundary: Boundary) -> List[ssa.RegionId] {
+  var changed: List[ssa.RegionId] = []
+  for index, region in regions.enumerate() {
+    if is_memory(region) && boundary.changes(ssa.RegionId(index)) {
+      mut changed.push(ssa.RegionId(index))
+    }
+  }
+  changed
+}
+
+fn has_fixed_position(place: ssa.Place) -> Bool {
+  match place.path.index_of(signature.PathStep.Elements) {
+    Some(index) => place.extent is Exact && !place.path[index..].contains(signature.PathStep.Pointee)
+    None => place.extent is Exact
+  }
+}
+
+fn can_exchange_memory(region: ssa.Region) -> Bool {
+  region.places.length() > 1 || !region.places.all(has_fixed_position)
+}
+
+fn list_exchanged_images(
+  regions: List[ssa.Region],
+  boundary: Boundary,
+  arguments: List[Option[Address]],
+  region: ssa.Region,
+) -> List[ssa.RegionId] {
+  let changed = list_changed_memory(regions, boundary)
+  var images: List[ssa.RegionId] = []
+  for place in region.places {
+    if place.root is SlotMemory(_) | Allocated(_) {
+      continue
+    }
+    let reached = match translate_place(place, arguments) {
+      Some(translated) => list_overlapping(regions, translated)
+      None => changed.copy()
+    }
+    for image in reached {
+      if changed.contains(image) && !images.contains(image) {
+        mut images.push(image)
+      }
+    }
+  }
+  images
+}
+
+fn list_named_regions(draft: ssa.Draft) -> List[ssa.RegionId] {
+  var named = list_touched_regions(draft)
+  mut named.append(list_entry_regions(draft))
+  named.distinct()
+}
+
+fn add_exchange(exchanges: mut List[List[ssa.RegionId]], images: own List[ssa.RegionId]) {
+  var united = own images
+  var separate: List[List[ssa.RegionId]] = []
+  for exchange in exchanges {
+    if exchange.any(fn(region) { united.contains(region) }) {
+      mut united.append_items(exchange)
+    } else {
+      mut separate.push(exchange.copy())
+    }
+  }
+  mut separate.push(united.distinct())
+  exchanges = own separate
+}
+
 fn find_images(
   regions: List[ssa.Region],
   boundary: Boundary,
   arguments: List[Option[Address]],
   places: List[ssa.Place],
-) -> Option[List[ssa.RegionId]] {
+) -> Result[List[ssa.RegionId], Refusal] {
   var images: List[ssa.RegionId] = []
   for place in places {
     let overlapping = match translate_place(place, arguments) {
       Some(translated) => list_overlapping(regions, translated)
       None => match place.root {
         ResultMemory(_) if boundary.created.length() == 1 => boundary.created.copy()
-        ParameterMemory(_) => [find_only_memory(regions, boundary)?]
-        _ => return None
+        ParameterMemory(_) => [find_only_memory(regions, boundary).ok_or(Refusal.UntracedPointer)?]
+        ResultMemory(_) => return Err(Refusal.UnmatchedResult)
+        SlotMemory(_) | Allocated(_) => return Err(Refusal.MixedMemory)
+        External | StaticData => return Err(Refusal.UnmatchedMemory)
       }
     }
     if overlapping.is_empty() {
-      return None
+      return Err(Refusal.UnmatchedMemory)
     }
     for region in overlapping {
       if !boundary.entering.contains(region) && !boundary.leaving.contains(region) {
-        return None
+        return Err(Refusal.UnlistedMemory)
       }
       if !images.contains(region) {
         mut images.push(region)
       }
     }
   }
-  Some(own images)
+  Ok(own images)
 }
 
 fn find_next_ordinal(regions: List[ssa.Region]) -> Option[UInt64] {
@@ -181,7 +254,7 @@ fn find_held_regions(
   callee: ssa.Draft,
   images: Map[ssa.RegionId, List[ssa.RegionId]],
   boundary: Boundary,
-) -> Option[Set[ssa.RegionId]] {
+) -> Result[Set[ssa.RegionId], Refusal] {
   let present = list_entry_regions(callee)
   var members: Map[ssa.RegionId, List[ssa.RegionId]] = [:]
   for region, overlapping in images {
@@ -192,15 +265,16 @@ fn find_held_regions(
   var held: Set[ssa.RegionId] = []
   for image, sources in members {
     let is_entering = boundary.entering.contains(image)
+    let survives = is_entering && boundary.leaving.contains(image)
     let is_tracked = sources.length() == 1 && sources.all(fn(region) { present.contains(region) == is_entering })
-    if !is_tracked {
+    if survives || !is_tracked {
       if !is_entering {
-        return None
+        return Err(Refusal.SharedAbsence)
       }
       mut held.insert(image)
     }
   }
-  Some(own held)
+  Ok(own held)
 }
 
 fn count_bytes(values: List[ssa.Value], value: ssa.ValueId) -> Option[UInt64] {
@@ -273,27 +347,31 @@ fn relate_regions(
   arguments: List[ssa.ValueId],
   boundary: Boundary,
   current: Map[ssa.RegionId, ssa.ValueId],
-) -> Option[Correspondence] {
+) -> Result[Correspondence, Refusal] {
   let sources = find_pointer_sources(caller, current)
   let passed = arguments.map(fn(argument) { locate_pointer(caller, sources, argument) })
   let present = list_entry_regions(callee)
-  let first_ordinal = find_next_ordinal(caller.regions)?
-  var next_ordinal = first_ordinal.checked_add(find_next_ordinal(callee.regions)?)?
+  let first_ordinal = find_next_ordinal(caller.regions).ok_or(Refusal.TooLarge)?
+  var next_ordinal = first_ordinal.checked_add(find_next_ordinal(callee.regions).ok_or(Refusal.TooLarge)?).ok_or(
+    Refusal.TooLarge,
+  )?
   var images: Map[ssa.RegionId, List[ssa.RegionId]] = [:]
   var visible: Map[ssa.RegionId, List[ssa.RegionId]] = [:]
   var fresh: List[ssa.RegionId] = []
   var regions = caller.regions.copy()
   for region in list_touched_regions(callee) {
-    let definition = callee.regions.get(region.index)?
+    let definition = callee.regions.get(region.index).ok_or(Refusal.MalformedCall)?
     let is_local = !present.contains(region) && !is_covered(callee.signature().effects(), definition)
     if is_private(definition) || (is_local && is_memory(definition)) {
       let image = ssa.RegionId(regions.length())
       if is_private(definition) {
-        mut regions.push(rebase_region(definition, first_slot: caller.slots.length(), first_ordinal)?)
+        mut regions.push(
+          rebase_region(definition, first_slot: caller.slots.length(), first_ordinal).ok_or(Refusal.TooLarge)?,
+        )
       } else {
         let root = ssa.RegionRoot.Allocated(next_ordinal)
         mut regions.push(ssa.Region(places: [ssa.Place(root, path: [], extent: signature.Extent.Exact)]))
-        next_ordinal = next_ordinal.checked_add(1)?
+        next_ordinal = next_ordinal.checked_add(1).ok_or(Refusal.TooLarge)?
       }
       mut fresh.push(image)
       mut images.insert(region, [image])
@@ -303,9 +381,23 @@ fn relate_regions(
       mut images.insert(region, own overlapping)
     }
   }
+  var exchanges: List[List[ssa.RegionId]] = []
+  for region in list_named_regions(callee) {
+    let definition = callee.regions.get(region.index).ok_or(Refusal.MalformedCall)?
+    if !is_memory(definition) || !can_exchange_memory(definition) {
+      continue
+    }
+    let exchanged = list_exchanged_images(caller.regions, boundary, passed, definition)
+    if exchanged.length() > 1 {
+      if images.contains(region) {
+        return Err(Refusal.ExchangedMemory)
+      }
+      add_exchange(mut exchanges, own exchanged)
+    }
+  }
   let held = find_held_regions(callee, visible, boundary)?
   let narrowed = narrow_accesses(callee, visible, locate: fn(place) {
-    find_images(caller.regions, boundary, passed, [place])
+    find_images(caller.regions, boundary, passed, [place]).ok()
   })
-  Some(Correspondence(own images, own narrowed, own held, own fresh, own regions))
+  Ok(Correspondence(own images, own narrowed, own held, own fresh, own exchanges, own regions))
 }
