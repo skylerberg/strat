@@ -1,0 +1,263 @@
+use backend.compilation_input
+use backend.emission
+use backend.executable
+use backend.expansion
+use backend.meaning
+use backend.numbers
+use backend.scalar
+use backend.ssa
+use backend.values
+
+type OpenGroup(id: executable.GroupId, handle: ssa.ValueId, scheduling: executable.Scheduling)
+
+fn read_scalar(value: values.Value) -> Result[ssa.ValueId, LoweringError] {
+  match value {
+    Scalar(held, ..) => Ok(held.value)
+    Nothing | Stored(..) => Err(LoweringError.MismatchedForm)
+  }
+}
+
+fn Names.find_work(self, scheduling: executable.Scheduling) -> Result[compilation_input.TypeId, LoweringError] {
+  let spawn = self.head.find_callee(scheduling.spawn).ok_or(LoweringError.UnknownName)?
+  Ok(spawn.signature.parameters.get(1).ok_or(LoweringError.MismatchedForm)?.type)
+}
+
+fn describe_work_signature(
+  names: Names,
+  scheduling: executable.Scheduling,
+  can_panic: Bool,
+) -> Result[compilation_input.Signature, LoweringError] {
+  let Function(work) = typed(names.types.find_form(names.find_work(scheduling)?))? else {
+    return Err(LoweringError.MismatchedForm)
+  }
+  Ok(
+    compilation_input.Signature(
+      entry: compilation_input.Entry.Closure,
+      parameters: copy work.parameters,
+      result: work.result,
+      sources: [],
+      capabilities: copy work.capabilities,
+      can_panic,
+    ),
+  )
+}
+
+fn construct_work(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  group: OpenGroup,
+  task: executable.Task,
+  index: UInt64,
+) -> Result[values.Value, LoweringError] {
+  var words: List[expansion.Operand] = List.with_capacity(task.environment.length())
+  for slot in task.environment {
+    mut words.push(match slot {
+      Group => hold_word(group.handle)
+      Evidence(evidence) => hold_pointer(bindings.find_evidence(names, mut writer, evidence)?)
+      Local(local) => {
+        let location = known(copy bindings.storage.get(local.index))?
+        let contents = typed(names.types.find(names.find_local(local)?.type))?
+        hold_pointer(values.address_of(mut writer, location, bytes: contents.size))
+      }
+    })
+  }
+  let environment = accept(expansion.write_environment(mut writer, words))?
+  let part = executable.Part.Task(body: names.body, group: group.id, index)
+  let code = values.address_static(mut writer, part_symbol(names.function, part))
+  construct_function(names, mut writer, names.find_work(group.scheduling)?, own code, own environment)
+}
+
+fn spawn(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  group: OpenGroup,
+  work: values.Value,
+  item: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, LoweringError] {
+  let arguments: List[values.Value] = [hold_word(group.handle), copy work, hold_word(item)]
+  let callee = group.scheduling.spawn
+  read_scalar(call_with(names, mut writer, bindings, mut failures, mut sites, callee, own arguments, origin)?)
+}
+
+fn spawn_counted(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  group: OpenGroup,
+  work: values.Value,
+  range: executable.Counting,
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let start = read_counting(names, mut writer, bindings, mut failures, mut sites, range)?
+  let counting = start.counting
+  let entry = mut writer.start_loop(counting.start(mut writer, start.first).arguments(), counting.types())
+  let counter = counting.receive(entry.parameters).ok_or(LoweringError.MismatchedForm)?
+  let arms = mut writer.branch(counting.has_next(mut writer, counter))
+  mut writer.resume(arms.yes)
+  let position = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: counting.type.width)
+  let item = numbers.resize_integer(mut writer, counter.position, source: position, target: scalar.Width.Bits64)
+  let is_spawned = spawn(names, mut writer, bindings, mut failures, mut sites, group, work, item, origin)?
+  let continued = mut writer.branch(is_spawned)
+  mut writer.resume(continued.yes)
+  mut writer.repeat(entry.loop, counting.advance(mut writer, counter).arguments())
+  let exhausted = emission.Arrival(point: arms.no, arguments: [])
+  let _ = mut writer.join([own exhausted, emission.Arrival(point: continued.no, arguments: [])], types: [])
+  Ok(Unit)
+}
+
+fn spawn_pulled(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  group: OpenGroup,
+  work: values.Value,
+  part: executable.LocalId,
+  cursor: executable.PlaceId,
+  next: executable.CalleeId,
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let layouts = names.types.layouts()
+  let type = names.find_local(part)?.type
+  let contents = typed(names.types.find(type))?
+  let entry = mut writer.start_loop([], types: [])
+  let pulled = pull(names, mut writer, bindings, mut failures, mut sites, cursor, next, origin)?
+  mut writer.resume(pulled.present)
+  let element = move_value(Reached.Memory(pulled.locate_element(names, mut writer)?).read(mut writer, contents)?)
+  let item = accept(expansion.box_element(layouts, mut writer, element, contents, origin))?
+  let is_spawned = spawn(names, mut writer, bindings, mut failures, mut sites, group, work, item, origin)?
+  let continued = mut writer.branch(is_spawned)
+  mut writer.resume(continued.yes)
+  mut writer.repeat(entry.loop, [])
+  mut writer.resume(continued.no)
+  if accept(expansion.open_box(mut writer, item, contents))? is Some(box) {
+    drop_at(names, mut writer, accept(box.follow())?, type)?
+    accept(expansion.free_box(mut writer, box))?
+  }
+  let rejected = writer.leave([])
+  let _ = mut writer.join([emission.Arrival(point: pulled.exhausted, arguments: []), own rejected], types: [])
+  Ok(Unit)
+}
+
+fn store_exit(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  winner: executable.LocalId,
+  exit: UInt64,
+) -> Result[Unit, LoweringError] {
+  let type = typed(names.types.find(names.find_local(winner)?.type))?.scalar().ok_or(LoweringError.MismatchedForm)?
+  let chosen = values.hold_number(numbers.make_constant(mut writer, type, bits: exit))
+  accept(known(copy bindings.storage.get(winner.index))?.store(mut writer, type, chosen))
+}
+
+fn run_group(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  id: executable.GroupId,
+  described: executable.Group,
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  if described.winner is Some(winner) {
+    store_exit(names, mut writer, bindings, winner, exit: 0)?
+  }
+  let scheduling = described.scheduling
+  let opened = call_with(names, mut writer, bindings, mut failures, mut sites, scheduling.open, [], origin)?
+  let group = OpenGroup(id, handle: read_scalar(opened)?, scheduling)
+  match described.work {
+    Branches(tasks) => for index, task in tasks.enumerate() {
+      let work = construct_work(names, mut writer, bindings, group, task, index)?
+      let item = numbers.make_constant(mut writer, meaning.word, bits: 0)
+      let _ = spawn(names, mut writer, bindings, mut failures, mut sites, group, work, item, origin)?
+    }
+    Iterations(task, item: part, iteration) => {
+      let work = construct_work(names, mut writer, bindings, group, task, index: 0)?
+      match iteration {
+        Range(range) => spawn_counted(names, mut writer, bindings, mut failures, mut sites, group, work, range, origin)?
+        Pull(cursor, next) =>
+          spawn_pulled(names, mut writer, bindings, mut failures, mut sites, group, work, part, cursor, next, origin)?
+      }
+    }
+  }
+  let arguments: List[values.Value] = [hold_word(group.handle)]
+  let join = scheduling.join
+  let _ = call_with(names, mut writer, bindings, mut failures, mut sites, join, own arguments, origin)?
+  Ok(Unit)
+}
+
+fn receive_item(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  part: executable.LocalId,
+  iteration: executable.Iteration,
+  item: ssa.ValueId,
+) -> Result[Unit, LoweringError] {
+  let value = match iteration {
+    Range(range) => {
+      let width = range.start.type.width
+      let word = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits64)
+      let position = numbers.resize_integer(mut writer, item, source: word, target: width)
+      values.Value.Scalar(held: values.hold_number(position), type: scalar.Scalar.Integer(width))
+    }
+    Pull(..) => {
+      let contents = typed(names.types.find(names.find_local(part)?.type))?
+      accept(expansion.receive_element(names.types.layouts(), mut writer, item, contents))?
+    }
+  }
+  assign_local(names, mut writer, mut bindings, part, value)
+}
+
+type EnteredTask(group: view executable.Group, handle: ssa.ValueId)
+
+fn EnteredTask.cancel(
+  self,
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  exit: UInt64,
+  payload: Option[executable.Payload],
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let winner = self.group.winner.ok_or(LoweringError.MismatchedForm)?
+  let returned: Option[values.Component] = match payload {
+    Some(sent) => {
+      let expected = names.find_local(sent.slot)?.type
+      Some(consume(names, mut writer, bindings, mut failures, mut sites, sent.value, expected)?)
+    }
+    None => None
+  }
+  let callee = self.group.scheduling.cancel
+  let arguments: List[values.Value] = [hold_word(self.handle)]
+  let cancelled = call_with(names, mut writer, bindings, mut failures, mut sites, callee, own arguments, origin)?
+  let arms = mut writer.branch(read_scalar(cancelled)?)
+  mut writer.resume(arms.yes)
+  store_exit(names, mut writer, bindings, winner, exit)?
+  if payload is Some(sent) && returned is Some(value) {
+    let slot = known(copy bindings.storage.get(sent.slot.index))?
+    let layouts = names.types.layouts()
+    accept(values.write_value(layouts, mut writer, slot, value.value, is_move: value.is_moved))?
+  }
+  let won = writer.leave([])
+  mut writer.resume(arms.no)
+  if payload is Some(sent) && returned is Some(value) && value.is_moved {
+    let type = names.find_local(sent.slot)?.type
+    let rejected = hold_in_memory(names, mut writer, value.value, typed(names.types.find(type))?)?
+    drop_at(names, mut writer, rejected, type)?
+  }
+  let _ = mut writer.join([own won, writer.leave([])], types: [])
+  Ok(Unit)
+}
