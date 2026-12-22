@@ -667,7 +667,7 @@ Each pass removes something that a reader of the machine code would call bad:
 | Pass | Without it |
 |---|---|
 | `PromoteSlots` | Each local variable is stored and loaded at every use |
-| `SimplifyExpressions` | Constants are computed at run time, and a division by a power of two divides |
+| `SimplifyExpressions` | Constants are computed at run time, and an offset is added to an address that another offset was added to |
 | `ForwardLoads` | A field is loaded again right after it was loaded or stored |
 | `RemoveUnusedSteps` | The stores of values that nothing reads remain |
 | `HoistInvariants` | A loop loads the length and the buffer of its list in each iteration |
@@ -700,6 +700,11 @@ These are not in the list, because the source or the generator already does the 
   check. A check that it did not discharge is one that the program asked for.
 - **No unrolling, no strength reduction of induction variables, no jump table formed
   from branches.** A `match` is a `Switch` from the start.
+
+`SimplifyExpressions` has the rules that apply in a build of the compiler, by a count
+of their uses. **It does not simplify a division by a constant.** The lowered code
+divides by a refined value, whose claim proves that the division is defined, so the
+pass sees no constant there.
 
 ### What is to change
 
