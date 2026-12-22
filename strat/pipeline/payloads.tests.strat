@@ -1,0 +1,477 @@
+use core.program
+use core.types
+use mir.drops
+use mir.mir
+use mir.moves
+use type_properties
+
+type HeldVariant(place: mir.Place, variant: types.VariantIndex)
+
+type PayloadCounts(built: UInt64, elaborated: UInt64, dropped: UInt64)
+
+fn list_edges(terminator: mir.Terminator, bindings: mir.Delegations) -> List[(UInt64, Option[HeldVariant])] {
+  match terminator {
+    Switch(choice) => {
+      var edges: List[(UInt64, Option[HeldVariant])] = []
+      let subject = bindings.resource(choice.subject)
+      for variant, target in choice.cases {
+        mut edges.push((target, Some(HeldVariant(place: subject.copy(), variant))))
+      }
+      if choice.rest is Some(target) {
+        mut edges.push((target, None))
+      }
+      edges
+    }
+    SwitchInteger(choice) => {
+      var edges: List[(UInt64, Option[HeldVariant])] = []
+      for target in choice.list_targets() {
+        mut edges.push((target, None))
+      }
+      edges
+    }
+    Goto(target) => [(target, None)]
+    Branch(yes, no, ..) => [(yes, None), (no, None)]
+    While(header, ..) => [(header.entry, None)]
+    For(head) => [(head.body.entry, None), (head.after, None)]
+    _ => []
+  }
+}
+
+fn find_held_variants(body: mir.GraphBody, bindings: mir.Delegations) -> Map[UInt64, Set[HeldVariant]]
+  uses RunForever
+{
+  var held: Map[UInt64, Set[HeldVariant]] = [mir.entry_block: []]
+  var pending = [mir.entry_block]
+  while mut pending.try_pop() is Some(index) {
+    let Some(block) = body.blocks.get(index) else {
+      continue
+    }
+    for (target, selected) in list_edges(block.terminator, bindings) {
+      var entering = held.get(index).copy().unwrap_or([])
+      if own selected is Some(variant) {
+        mut entering.insert(own variant)
+      }
+      match held.get(target).copy() {
+        None => {
+          mut held.insert(target, own entering)
+          mut pending.push(target)
+        }
+        Some(known) => {
+          let common = known.intersection(entering)
+          if common.length() < known.length() {
+            mut held.insert(target, own common)
+            mut pending.push(target)
+          }
+        }
+      }
+    }
+  }
+  held
+}
+
+fn list_required_variants(place: mir.Place) -> List[HeldVariant] {
+  var required: List[HeldVariant] = []
+  for index, projection in place.projections.enumerate() {
+    if projection is SelectedField(variant, ..) {
+      mut required.push(
+        HeldVariant(place: mir.Place(root: place.root.copy(), projections: place.projections[..index].copy()), variant),
+      )
+    }
+  }
+  required
+}
+
+fn keep_block(body: mir.GraphBody, kept: UInt64) -> mir.GraphBody
+  uses Panic
+{
+  var isolated = body.copy()
+  for index in 0..isolated.blocks.length() {
+    if index != kept {
+      isolated.blocks[index].statements = []
+      isolated.blocks[index].terminator = mir.Terminator.Unreachable
+    }
+  }
+  isolated
+}
+
+fn count_payload_accesses(body: mir.GraphBody) -> UInt64
+  uses Panic, RunForever
+{
+  var count: UInt64 = 0
+  let bindings = body.delegations()
+  for index, known in find_held_variants(body, bindings) {
+    mir.visit_accessed_places(keep_block(body, index), fn(place) modifies count {
+      for required in list_required_variants(bindings.resource(place)) {
+        count += 1
+        if !known.contains(required) {
+          Panic.crash("block ${index} reads the payload of a variant that no case selected")
+        }
+      }
+    })
+  }
+  count
+}
+
+fn has_fixed_access(body: mir.GraphBody) -> Bool {
+  var is_fixed = false
+  mir.visit_accessed_places(body, fn(place) modifies is_fixed {
+    if place.projections.any(fn(projection) { projection is FixedField(..) }) {
+      is_fixed = true
+    }
+  })
+  is_fixed
+}
+
+fn find_step_type(
+  definitions: program.Program.Typed,
+  value_type: types.Type,
+  step: moves.PlaceProjection,
+) -> Option[types.Type]
+  uses Panic
+{
+  match step, types.strip_wrappers(value_type) {
+    Field(field), receiver => Some(type_properties.project_field(definitions, receiver, field, caller: None)?.type)
+    TupleElement(index), AnonymousTuple(elements) => elements.get(index).copy()
+    VariantField(variant, field), Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => Some(
+      type_properties.find_fields(definitions, definition, arguments, Some(variant))?.get(field.index)?.type.copy(),
+    )
+    DerefMut | DerefView, inner => Some(inner.copy())
+    _, _ => None
+  }
+}
+
+fn find_path_type(definitions: program.Program.Typed, body: mir.GraphBody, path: moves.PlacePath) -> types.Type
+  uses Panic
+{
+  var path_type = body.locals[path.local].local_type.copy()
+  for step in path.projections {
+    path_type = match find_step_type(definitions, path_type, step) {
+      Some(step_type) => own step_type
+      None => Panic.crash("a path of local ${path.local} projects a value without that part")
+    }
+  }
+  path_type
+}
+
+fn list_field_indices(fields: List[types.Field]) -> List[types.FieldIndex] {
+  List.generate(fields.length(), make: fn(index) { types.FieldIndex(index) })
+}
+
+fn classify_type(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  value_type: types.Type,
+) -> drops.Droppable
+  uses Panic
+{
+  if value_type is View(_) || type_properties.is_plain(type_facts, type_properties.Bounds.none(), value_type) {
+    return drops.Droppable.NoDrop
+  }
+  match value_type {
+    AnonymousTuple(elements) => drops.Droppable.Tuple(arity: elements.length())
+    Declared(definition, ..) | VariantUnion(definition, ..) => match definitions.find_type_interface(definition) {
+      Some((shape: Record(fields, ..), ..)) => drops.Droppable.Record(fields: list_field_indices(fields))
+      Some((shape: Sum(variants), ..)) => drops.Droppable.Sum(
+        variants: List.generate(variants.length(), make: fn(index) {
+          drops.SumVariant(
+            variant: types.VariantIndex(index),
+            fields: list_field_indices(variants[index].fields.copy().unwrap_or([])),
+          )
+        }),
+      )
+      _ => drops.Droppable.Whole
+    }
+    _ => drops.Droppable.Whole
+  }
+}
+
+fn elaborate_body(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  body: mir.GraphBody,
+  captures: List[UInt64],
+) -> mir.GraphBody
+  requires forall i in 0..captures.length() => captures[i] < body.locals.length()
+  uses Panic, RunForever
+{
+  let elaborated = drops.elaborate(
+    body,
+    captures,
+    classify: fn(path) { classify_type(definitions, type_facts, find_path_type(definitions, body, path)) },
+    needs_drop: fn(value_type) { !(classify_type(definitions, type_facts, value_type) is NoDrop) },
+    find_passed: fn(_) { None },
+  )
+  elaborated.body
+}
+
+fn count_dropped_payloads(body: mir.GraphBody) -> UInt64
+  uses Panic
+{
+  var count: UInt64 = 0
+  for block in body.blocks {
+    count += block.statements.count_where(fn(statement) {
+      statement.kind is Drop(place)
+        && place.projections.any(fn(projection) { projection is SelectedField(..) | FixedField(..) })
+    })
+  }
+  count
+}
+
+fn check_payloads(text: String) -> PayloadCounts
+  uses Panic, RunForever
+{
+  let checked = check_functions(text)
+  let definitions = checked.frontend.stages.definitions
+  let type_facts = checked.frontend.stages.type_facts
+  var counts = PayloadCounts(built: 0, elaborated: 0, dropped: 0)
+  for definition in checked.frontend.list_definitions() {
+    let Some(graph) = checked.lowered.mir_table.find_body_graph(definition) else {
+      continue
+    }
+    let root = elaborate_body(definitions, type_facts, graph.root, captures: [])
+    counts.built += count_payload_accesses(graph.root)
+    counts.elaborated += count_payload_accesses(root)
+    counts.dropped += count_dropped_payloads(root)
+    for lambda in graph.lambdas {
+      let inner = elaborate_body(definitions, type_facts, lambda.body, lambda.captures)
+      counts.built += count_payload_accesses(lambda.body)
+      counts.elaborated += count_payload_accesses(inner)
+      counts.dropped += count_dropped_payloads(inner)
+    }
+  }
+  counts
+}
+
+fn expect_payloads_behind_cases(text: String)
+  uses Panic, RunForever
+{
+  let counts = check_payloads(text)
+  if counts.built == 0 || counts.elaborated == 0 {
+    Panic.crash("the source reads no selected payload")
+  }
+}
+
+fn expect_dropped_payloads_behind_cases(text: String)
+  uses Panic, RunForever
+{
+  if check_payloads(text).dropped == 0 {
+    Panic.crash("drop elaboration drops no payload")
+  }
+}
+
+test "a payload is read only where a case selected its variant" uses Panic, RunForever {
+  expect_payloads_behind_cases("""
+    fn f(pair: Pair, flag: Bool) -> Bool {
+      match pair {
+        (left: Text(body, ..), right: Note(count: 3, ..)) => body
+        (left: Text(body, ..) | Note(body, ..), right: Quiet) if flag => body
+        (left: Note(body, ..), ..) => body
+        (right: Text(extra, ..), ..) => extra
+        _ => false
+      }
+    }
+    """)
+}
+
+test "a pattern that always matches reads its payload behind a case" uses Panic, RunForever {
+  expect_payloads_behind_cases("""
+    fn f(only: Only) -> Message {
+      let Single(message) = only
+      message
+    }
+    """)
+}
+
+test "a guard on alternatives moves each payload behind its case" uses Panic, RunForever {
+  expect_payloads_behind_cases("""
+    fn f(flag: Bool) -> Bool {
+      match make() {
+        Text(body, ..) | Note(body, ..) if flag => body
+        _ => false
+      }
+    }
+    fn make() -> Message { Message.Quiet }
+    """)
+}
+
+test "a field of a value whose type names its variant is fixed" uses Panic, RunForever {
+  let body = build_function("fn f(text: Message.Text) -> Bool { text.body }")
+  assert has_fixed_access(body) && list_choices(body).is_empty() && count_payload_accesses(body) == 0
+}
+
+test "a pattern for the variant that its type names needs no switch in a let" uses Panic, RunForever {
+  let body = build_function("""
+    fn f(text: Message.Text) -> Bool {
+      let Text(body, ..) = text
+      body
+    }
+    """)
+  assert has_fixed_access(body) && list_choices(body).is_empty() && count_payload_accesses(body) == 0
+}
+
+test "a payload behind a case is selected and not fixed" uses Panic, RunForever {
+  let body = build_function("""
+    fn f(message: Message) -> Bool {
+      match message {
+        Text(body, ..) => body
+        _ => false
+      }
+    }
+    """)
+  assert !has_fixed_access(body) && count_payload_accesses(body) > 0
+}
+
+test "a field of a variable that a condition narrowed is fixed" uses Panic, RunForever {
+  let body = build_function("""
+    fn f(message: Message) -> Bool {
+      if message is Text(..) { message.body } else { false }
+    }
+    """)
+  assert has_fixed_access(body) && count_payload_accesses(body) == 0
+}
+test "the field that a match leaves behind is dropped behind its case" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(note: own Note) -> Chain {
+      match own note {
+        Both(first, ..) => own first
+        One(only) => own only
+        Neither => Chain.End
+      }
+    }
+    """)
+}
+
+test "a payload that only one path moves is dropped behind its case" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(note: own Note, flag: Bool) -> Chain {
+      var chain = Chain.End
+      if note is Both(..) {
+        if flag {
+          chain = own note.first
+        }
+      }
+      chain
+    }
+    """)
+}
+
+test "a payload that a guard on alternatives leaves behind is dropped behind its case" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(note: own Note, flag: Bool) -> Chain {
+      match own note {
+        Both(first: chain, ..) | One(only: chain) if flag => own chain
+        Both(second, ..) => own second
+        _ => Chain.End
+      }
+    }
+    """)
+}
+
+test "a payload inside a payload is dropped behind both cases" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(envelope: own Envelope) -> Chain {
+      match own envelope {
+        Sealed(note: Both(first, ..), ..) => own first
+        Sealed(note: One(only), ..) => own only
+        _ => Chain.End
+      }
+    }
+    """)
+}
+
+test "an assignment through a binding of a mutable match drops the old payload behind its case" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(note: mut Note) {
+      match mut note {
+        Both(first, ..) => first = Chain.End
+        One(only) => only = Chain.End
+        Neither => {}
+      }
+    }
+    """)
+}
+
+test "a match on a binding of a mutable match drops the inner payload behind both cases" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(envelope: mut Envelope) {
+      match mut envelope {
+        Sealed(note, ..) => match mut note {
+          Both(first, ..) => first = Chain.End
+          _ => {}
+        }
+        Open => {}
+      }
+    }
+    """)
+}
+
+test "an assignment to a field of a value whose type names its variant drops a payload without a case"
+  uses Panic, RunForever
+{
+  expect_dropped_payloads_behind_cases("""
+    fn f(both: own Note.Both) -> Note.Both {
+      var changed = own both
+      changed.first = Chain.End
+      changed
+    }
+    """)
+}
+
+test "an assignment to a field of a narrowed variable drops the old payload" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(note: own Note) -> Note {
+      var changed = own note
+      if changed is Both(..) {
+        changed.first = Chain.End
+      }
+      changed
+    }
+    """)
+}
+
+test "a field moved out of a narrowed variable leaves the other to be dropped behind a case" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(note: own Note) -> Chain {
+      if note is Both(..) {
+        return own note.first
+      }
+      Chain.End
+    }
+    """)
+}
+
+test "a payload that a loop leaves behind is dropped behind its case" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f(count: UInt64) -> UInt64 {
+      var total: UInt64 = 0
+      for index in 0..count {
+        match make() {
+          Both(first, ..) => {
+            if index == 3 { break }
+            total = measure(own first)
+          }
+          _ => continue
+        }
+      }
+      total
+    }
+    fn measure(chain: own Chain) -> UInt64 {
+      if chain is Link(..) { 1 } else { 0 }
+    }
+    fn make() -> Note { Note.Neither }
+    """)
+}
+
+test "a payload that a lambda leaves behind is dropped behind its case" uses Panic, RunForever {
+  expect_dropped_payloads_behind_cases("""
+    fn f() -> Chain {
+      let take = fn(note: own Note) {
+        match own note {
+          Both(first, ..) => own first
+          _ => Chain.End
+        }
+      }
+      take(Note.Neither)
+    }
+    """)
+}
