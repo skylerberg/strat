@@ -765,7 +765,8 @@ internal fn hoist_invariants(function: own ssa.Function) -> Result[ssa.Function,
   }
   let code = ssa.compact(ssa.Code(values: own opened.code.values, own blocks))
   let hoisted = (own opened.shell).close(own code)?
-  reduce_induction_addresses(own hoisted)
+  let reduced = reduce_induction_addresses(own hoisted)?
+  rotate_loops(own reduced)
 }
 
 type HeaderEdges(entries: List[ssa.Edge], back_edges: List[ssa.Edge])
@@ -1133,4 +1134,494 @@ fn reduce_induction_addresses(function: own ssa.Function) -> Result[ssa.Function
   })
   let code = ssa.compact(ssa.Code(values: own renamed_values, blocks: own renamed_blocks))
   (own opened.shell).close(own code)
+}
+
+type EdgeCount = Zero | One | Many
+
+fn EdgeCount.add_one(self) -> EdgeCount {
+  match self {
+    Zero => EdgeCount.One
+    One | Many => EdgeCount.Many
+  }
+}
+
+type IncomingSummary(
+  has_entry: Bool,
+  back_sources: List[ssa.BlockId],
+  total: EdgeCount,
+)
+
+type RotatableLoop(
+  header: ssa.BlockId,
+  body: ssa.BlockId,
+  latch: ssa.BlockId,
+  exit: ssa.BlockId,
+  body_is_yes: Bool,
+  condition: ssa.ValueId,
+  exit_arguments: List[ssa.ValueId],
+  back_arguments: List[ssa.ValueId],
+  adds_exit_parameters: Bool,
+)
+
+type CloneSafety =
+  | Invariant
+  | VariantSafe
+  | VariantGuarded
+
+fn is_in_loop(nest: ssa.LoopNest, block: ssa.BlockId, header: ssa.BlockId) -> Bool {
+  nest.list_headers(block).contains(header)
+}
+
+fn is_guarded_operation(operation: ssa.Operation) -> Bool {
+  match operation {
+    Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), ..)
+    | Convert(conversion: FloatToInteger(..), ..) => true
+    _ => false
+  }
+}
+
+fn check_clone_safety(
+  values: List[ssa.Value],
+  header_parameters: Set[ssa.ValueId],
+  cache: mut Map[ssa.ValueId, CloneSafety],
+  value: ssa.ValueId,
+) -> CloneSafety
+  decreases value.index
+{
+  if cache.get(value) is Some(cached) {
+    return cached
+  }
+  if header_parameters.contains(value) {
+    mut cache.insert(value, CloneSafety.VariantSafe)
+    return CloneSafety.VariantSafe
+  }
+  let Some(Computed(operation)) = values.get(value.index) else {
+    mut cache.insert(value, CloneSafety.Invariant)
+    return CloneSafety.Invariant
+  }
+  var depends_on_header = false
+  for operand in operation.operands() {
+    if operand.value.index >= value.index {
+      mut cache.insert(value, CloneSafety.VariantGuarded)
+      return CloneSafety.VariantGuarded
+    }
+    match check_clone_safety(values, header_parameters, mut cache, operand.value) {
+      Invariant => {}
+      VariantSafe => depends_on_header = true
+      VariantGuarded => {
+        mut cache.insert(value, CloneSafety.VariantGuarded)
+        return CloneSafety.VariantGuarded
+      }
+    }
+  }
+  let safety = if !depends_on_header {
+    CloneSafety.Invariant
+  } else if is_guarded_operation(operation) {
+    CloneSafety.VariantGuarded
+  } else {
+    CloneSafety.VariantSafe
+  }
+  mut cache.insert(value, safety)
+  safety
+}
+
+fn summarize_incoming_edges(blocks: List[ssa.Block]) -> List[IncomingSummary]
+  ensures result.length() == blocks.length()
+{
+  let block_count = blocks.length()
+  var summaries: List[IncomingSummary] = List.filled(
+    IncomingSummary(has_entry: false, back_sources: [], total: EdgeCount.Zero),
+    count: block_count,
+  )
+  for source_index, block in blocks.enumerate()
+    invariant summaries.length() == block_count
+  {
+    for edge in block.terminator.edges()
+      invariant summaries.length() == block_count
+    {
+      if edge.target.index < block_count {
+        let target_index = edge.target.index
+        summaries[target_index].total = summaries[target_index].total.add_one()
+        if source_index < target_index {
+          summaries[target_index].has_entry = true
+        } else {
+          mut summaries[target_index].back_sources.push(ssa.BlockId(source_index))
+        }
+      }
+    }
+  }
+  summaries
+}
+
+fn can_partition_dominated_blocks(
+  dominators: ssa.Dominators,
+  block_count: UInt64,
+  header: ssa.BlockId,
+  body: ssa.BlockId,
+  exit: ssa.BlockId,
+  adds_exit_parameters: Bool,
+) -> Bool
+  requires block_count == dominators.block_count()
+  requires header.index < block_count && body.index < block_count && exit.index < block_count
+{
+  for index in 0..block_count {
+    let block = ssa.BlockId(index)
+    if block != header && dominators.dominates(header, block) {
+      let under_body = dominators.dominates(body, block)
+      let under_exit = adds_exit_parameters && dominators.dominates(exit, block)
+      if !under_body && !under_exit {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn find_rotatable_loop(function: ssa.Function) -> Option[RotatableLoop] {
+  let draft = function.draft()
+  let block_count = draft.blocks.length()
+  let dominators = function.dominators()
+  let nest = function.find_loops()
+  let incoming = summarize_incoming_edges(draft.blocks)
+  for header_index in 1..block_count {
+    let header = ssa.BlockId(header_index)
+    let summary = incoming[header_index]
+    if !summary.has_entry || summary.back_sources.length() != 1 {
+      continue
+    }
+    let latch = summary.back_sources[0]
+    if latch.index <= header_index || latch.index >= block_count {
+      continue
+    }
+    if !dominators.dominates(header, block: latch) {
+      continue
+    }
+    let header_block = draft.blocks[header_index]
+    if !header_block.steps.is_empty() {
+      continue
+    }
+    let Branch(condition, yes, no) = header_block.terminator else {
+      continue
+    }
+    let latch_block = draft.blocks[latch.index]
+    let Jump(back_edge) = latch_block.terminator else {
+      continue
+    }
+    if back_edge.target != header || back_edge.arguments.length() != header_block.parameters.length() {
+      continue
+    }
+    let yes_in_loop = yes.target != header && is_in_loop(nest, yes.target, header)
+    let no_in_loop = no.target != header && is_in_loop(nest, no.target, header)
+    if yes_in_loop == no_in_loop {
+      continue
+    }
+    let body_edge = if yes_in_loop { yes } else { no }
+    let exit_edge = if yes_in_loop { no } else { yes }
+    let body = body_edge.target
+    let exit = exit_edge.target
+    if body.index <= header_index
+      || body.index > latch.index
+      || exit.index <= latch.index
+      || exit.index >= block_count
+      || body == exit
+    {
+      continue
+    }
+    if !(incoming[body.index].total is One) || !draft.blocks[body.index].parameters.is_empty() {
+      continue
+    }
+    if !dominators.dominates(body, block: latch) {
+      continue
+    }
+    let adds_exit_parameters = if incoming[exit.index].total is One {
+      true
+    } else if !dominators.dominates(header, block: exit) {
+      false
+    } else {
+      continue
+    }
+    if !can_partition_dominated_blocks(dominators, block_count, header, body, exit, adds_exit_parameters) {
+      continue
+    }
+    var header_parameters: Set[ssa.ValueId] = []
+    for parameter in header_block.parameters {
+      mut header_parameters.insert(parameter)
+    }
+    var safety_cache: Map[ssa.ValueId, CloneSafety] = [:]
+    if check_clone_safety(draft.values, header_parameters, mut safety_cache, condition) is VariantGuarded {
+      continue
+    }
+    var exit_arguments_safe = true
+    for argument in exit_edge.arguments {
+      if check_clone_safety(draft.values, header_parameters, mut safety_cache, argument) is VariantGuarded {
+        exit_arguments_safe = false
+        break
+      }
+    }
+    if !exit_arguments_safe {
+      continue
+    }
+    return Some(
+      RotatableLoop(
+        header,
+        body,
+        latch,
+        exit,
+        body_is_yes: yes_in_loop,
+        condition,
+        exit_arguments: copy exit_edge.arguments,
+        back_arguments: copy back_edge.arguments,
+        adds_exit_parameters,
+      ),
+    )
+  }
+  None
+}
+
+fn extend_mapping(
+  values: mut List[ssa.Value],
+  original_count: UInt64,
+  mapping: mut Map[ssa.ValueId, ssa.ValueId],
+)
+  requires original_count <= values.length()
+  ensures values.length() >= old(values.length())
+{
+  for index in 0..original_count
+    invariant values.length() >= old(values.length())
+  {
+    let identifier = ssa.ValueId(index)
+    if mapping.contains_key(identifier) {
+      continue
+    }
+    if values[index] is Computed(operation) {
+      let copied_operation = copy operation
+      let has_mapped_operand = copied_operation.operands().any(fn(operand) { mapping.contains_key(operand.value) })
+      if has_mapped_operand {
+        let rewritten = ssa.rename_operation(copied_operation, fn(operand) {
+          mapping.get(operand).unwrap_or(operand)
+        })
+        let fresh = ssa.ValueId(values.length())
+        mut values.push(ssa.Value.Computed(own rewritten))
+        mut mapping.insert(identifier, fresh)
+      }
+    }
+  }
+}
+
+fn clone_value(
+  values: mut List[ssa.Value],
+  original_count: UInt64,
+  mapping: mut Map[ssa.ValueId, ssa.ValueId],
+  value: ssa.ValueId,
+) -> ssa.ValueId
+  decreases value.index
+{
+  if mapping.get(value) is Some(mapped) {
+    return mapped
+  }
+  if value.index >= original_count {
+    return value
+  }
+  let Some(Computed(operation)) = values.get(value.index) else {
+    return value
+  }
+  let copied_operation = copy operation
+  var changed = false
+  for operand in copied_operation.operands() {
+    if operand.value.index >= value.index {
+      return value
+    }
+    let cloned = clone_value(mut values, original_count, mut mapping, operand.value)
+    if cloned != operand.value {
+      changed = true
+    }
+  }
+  if !changed {
+    mut mapping.insert(value, value)
+    return value
+  }
+  let rewritten = ssa.rename_operation(copied_operation, fn(operand) { mapping.get(operand).unwrap_or(operand) })
+  let fresh = ssa.ValueId(values.length())
+  mut values.push(ssa.Value.Computed(own rewritten))
+  mut mapping.insert(value, fresh)
+  fresh
+}
+
+fn find_exit_region_parameters(values: List[ssa.Value], parameters: List[ssa.ValueId]) -> Map[ssa.RegionId, ssa.ValueId] {
+  var by_region: Map[ssa.RegionId, ssa.ValueId] = [:]
+  for parameter in parameters {
+    if ssa.find_region(values, parameter) is Some(region) {
+      mut by_region.insert(region, parameter)
+    }
+  }
+  by_region
+}
+
+fn build_branch(
+  condition: ssa.ValueId,
+  body_is_yes: Bool,
+  body_edge: ssa.Edge,
+  exit_edge: ssa.Edge,
+) -> ssa.Terminator {
+  if body_is_yes {
+    ssa.Terminator.Branch(condition, yes: copy body_edge, no: copy exit_edge)
+  } else {
+    ssa.Terminator.Branch(condition, yes: copy exit_edge, no: copy body_edge)
+  }
+}
+
+fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Result[ssa.Function, ssa.Violation] {
+  let block_count = function.draft().blocks.length()
+  if candidate.header.index >= block_count
+    || candidate.body.index >= block_count
+    || candidate.latch.index >= block_count
+    || candidate.exit.index >= block_count
+  {
+    return Ok(own function)
+  }
+  let dominators = function.dominators()
+  var in_body_subtree: List[Bool] = List.filled(false, count: block_count)
+  var in_exit_subtree: List[Bool] = List.filled(false, count: block_count)
+  for index in 0..block_count
+    invariant in_body_subtree.length() == block_count && in_exit_subtree.length() == block_count
+  {
+    let block = ssa.BlockId(index)
+    in_body_subtree[index] = dominators.dominates(candidate.body, block)
+    in_exit_subtree[index] = candidate.adds_exit_parameters && dominators.dominates(candidate.exit, block)
+  }
+  let opened = (own function).open()
+  var values = own opened.code.values
+  let original_value_count = values.length()
+  let header_parameters = copy opened.code.blocks[candidate.header.index].parameters
+  if candidate.back_arguments.length() != header_parameters.length() {
+    let code = ssa.Code(own values, blocks: own opened.code.blocks)
+    return (own opened.shell).close(own code)
+  }
+  let exit_region_parameters = find_exit_region_parameters(values, opened.code.blocks[candidate.exit.index].parameters)
+  var body_parameters: List[ssa.ValueId] = List.with_capacity(header_parameters.length())
+  var added_exit_parameters: List[ssa.ValueId] = []
+  var exit_argument_positions: List[UInt64] = []
+  var body_mapping: Map[ssa.ValueId, ssa.ValueId] = [:]
+  var exit_mapping: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for position, parameter in header_parameters.enumerate()
+    invariant original_value_count <= values.length()
+  {
+    let Some(Parameter(value_type)) = values.get(parameter.index) else {
+      let code = ssa.Code(own values, blocks: own opened.code.blocks)
+      return (own opened.shell).close(own code)
+    }
+    let copied_type = copy value_type
+    let body_parameter = ssa.ValueId(values.length())
+    mut values.push(ssa.Value.Parameter(copy copied_type))
+    mut body_parameters.push(body_parameter)
+    mut body_mapping.insert(parameter, body_parameter)
+    if candidate.adds_exit_parameters {
+      match copied_type {
+        Contents(region) if exit_region_parameters.get(region) is Some(existing) => {
+          mut exit_mapping.insert(parameter, existing)
+        }
+        _ => {
+          let exit_parameter = ssa.ValueId(values.length())
+          mut values.push(ssa.Value.Parameter(copied_type))
+          mut added_exit_parameters.push(exit_parameter)
+          mut exit_argument_positions.push(position)
+          mut exit_mapping.insert(parameter, exit_parameter)
+        }
+      }
+    }
+  }
+  extend_mapping(mut values, original_value_count, mut body_mapping)
+  if candidate.adds_exit_parameters {
+    extend_mapping(mut values, original_value_count, mut exit_mapping)
+  }
+  var renamed_back_arguments: List[ssa.ValueId] = List.with_capacity(candidate.back_arguments.length())
+  var latch_mapping: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for position, argument in candidate.back_arguments.enumerate() {
+    let renamed = body_mapping.get(argument).unwrap_or(argument)
+    mut renamed_back_arguments.push(renamed)
+    if position < header_parameters.length() {
+      mut latch_mapping.insert(header_parameters[position], renamed)
+    }
+  }
+  let rotated_condition = clone_value(mut values, original_value_count, mut latch_mapping, candidate.condition)
+  var header_exit_arguments = copy candidate.exit_arguments
+  var latch_exit_arguments: List[ssa.ValueId] = []
+  for argument in candidate.exit_arguments {
+    let cloned = clone_value(mut values, original_value_count, mut latch_mapping, argument)
+    mut latch_exit_arguments.push(cloned)
+  }
+  for position in exit_argument_positions {
+    if position < header_parameters.length() && position < renamed_back_arguments.length() {
+      mut header_exit_arguments.push(header_parameters[position])
+      mut latch_exit_arguments.push(renamed_back_arguments[position])
+    }
+  }
+  let keep_definition = fn(value: ssa.ValueId) { value }
+  let rename_in_body = fn(value: ssa.ValueId) { body_mapping.get(value).unwrap_or(value) }
+  let rename_in_exit = fn(value: ssa.ValueId) { exit_mapping.get(value).unwrap_or(value) }
+  var blocks: List[ssa.Block] = List.with_capacity(block_count)
+  var block_index: UInt64 = 0
+  for block in own opened.code.blocks
+    invariant block_index == visited.length()
+    invariant in_body_subtree.length() == block_count && in_exit_subtree.length() == block_count
+  {
+    let rewritten = if block_index == candidate.header.index {
+      let terminator = build_branch(
+        condition: candidate.condition,
+        body_is_yes: candidate.body_is_yes,
+        body_edge: ssa.Edge(target: candidate.body, arguments: copy header_parameters),
+        exit_edge: ssa.Edge(target: candidate.exit, arguments: copy header_exit_arguments),
+      )
+      ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator)
+    } else if block_index < block_count && in_body_subtree[block_index] {
+      let renamed = ssa.rename_block(block, rename_use: rename_in_body, rename_definition: keep_definition)
+      let parameters = if block_index == candidate.body.index {
+        copy body_parameters
+      } else {
+        own renamed.parameters
+      }
+      let terminator = if block_index == candidate.latch.index {
+        build_branch(
+          condition: rotated_condition,
+          body_is_yes: candidate.body_is_yes,
+          body_edge: ssa.Edge(target: candidate.body, arguments: copy renamed_back_arguments),
+          exit_edge: ssa.Edge(target: candidate.exit, arguments: copy latch_exit_arguments),
+        )
+      } else {
+        own renamed.terminator
+      }
+      ssa.Block(own parameters, steps: own renamed.steps, own terminator)
+    } else if block_index < block_count && in_exit_subtree[block_index] {
+      let renamed = ssa.rename_block(block, rename_use: rename_in_exit, rename_definition: keep_definition)
+      let parameters = if block_index == candidate.exit.index {
+        var combined = own renamed.parameters
+        mut combined.append_items(added_exit_parameters)
+        own combined
+      } else {
+        own renamed.parameters
+      }
+      ssa.Block(own parameters, steps: own renamed.steps, terminator: own renamed.terminator)
+    } else {
+      own block
+    }
+    mut blocks.push(own rewritten)
+    block_index += 1
+  }
+  let code = ssa.compact(ssa.Code(own values, own blocks))
+  (own opened.shell).close(own code)
+}
+
+fn rotate_loops(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
+  var current = own function
+  var remaining = current.draft().blocks.length()
+  while remaining > 0
+    decreases remaining
+  {
+    let Some(candidate) = find_rotatable_loop(current) else {
+      return Ok(own current)
+    }
+    current = rotate_one_loop(own current, candidate)?
+    remaining -= 1
+  }
+  Ok(own current)
 }
