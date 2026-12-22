@@ -140,41 +140,41 @@ internal let insert_files_sql: String =
   FROM batch
   """
 
-let unretained_file: String =
-  """
-  package_id IN (SELECT c0 FROM strat_rows(?1))
-  AND file_id IS NOT NULL
-  AND NOT EXISTS (
-    SELECT 1 FROM temp.retained_file retained
-    WHERE retained.package_id = stored.package_id AND retained.file_id = stored.file_id
-  )
-  """
-
-fn retain_files(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
+fn remove_files(removed: own sqlite.Rows) -> Result[Unit, sqlite.Error]
   uses statements.Sql
-  cost calls(statements.Sql) <= 1
+  cost calls(statements.Sql) <= 2
 {
-  let _ = statements.Sql.execute(
-    "${statements.batch_sql(columns: [])} INSERT OR IGNORE INTO temp.retained_file SELECT package_id, def_id FROM batch",
+  if removed.is_empty() { return Ok(Unit) }
+  let arguments = [own removed.argument()]
+  let selection = "(package_id, file_id) IN (SELECT c0, c1 FROM strat_rows(?1))"
+  let _ = statements.Sql.execute("UPDATE declaration SET file_id = NULL WHERE ${selection}", arguments)?
+  let _ = statements.Sql.execute("DELETE FROM file WHERE ${selection}", arguments)?
+  Ok(Unit)
+}
+
+fn invalidate_relocated_tests(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 3
+{
+  let changed = statements.Sql.execute(
+    """
+    ${statements.batch_sql(["positions", "text_hash"])}
+    INSERT INTO temp.changed_declaration (package_id, def_id)
+    SELECT batch.package_id, batch.def_id FROM batch
+    CROSS JOIN declaration d ON d.package_id = batch.package_id AND d.def_id = batch.def_id
+    LEFT JOIN positions_result p ON p.id = d.positions_id
+    WHERE EXISTS (SELECT 1 FROM profile_artifact WHERE test_result IS NOT NULL AND uses_positions)
+      AND (p.positions IS NOT batch.positions OR d.text_hash IS NOT batch.text_hash)
+    """,
     arguments,
   )?
+  if changed == 0 { return Ok(Unit) }
+  writes.invalidate_tests("SELECT package_id, def_id FROM temp.changed_declaration", [], positions_only: true)?
+  let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
   Ok(Unit)
 }
 
-fn persist_files(packages: List[sqlite.Value], batch: own sqlite.Rows) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 5
-{
-  let arguments = [own batch.argument()]
-  retain_files(arguments)?
-  let _ = statements.Sql.execute("UPDATE declaration AS stored SET file_id = NULL WHERE ${unretained_file}", packages)?
-  let _ = statements.Sql.execute("DELETE FROM file AS stored WHERE ${unretained_file}", packages)?
-  let _ = statements.Sql.execute("DELETE FROM temp.retained_file", [])?
-  let _ = statements.Sql.execute(insert_files_sql, arguments)?
-  Ok(Unit)
-}
-
-internal fn persist_positions(positions: own sqlite.Rows) -> Result[Unit, sqlite.Error]
+internal fn persist_positions(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
   uses statements.Sql
   cost calls(statements.Sql) <= 1
 {
@@ -182,14 +182,17 @@ internal fn persist_positions(positions: own sqlite.Rows) -> Result[Unit, sqlite
     """
     ${statements.batch_sql(["positions"])}
     INSERT INTO declaration_positions (package_id, def_id, positions)
-    SELECT package_id, def_id, positions FROM batch
+    SELECT batch.package_id, batch.def_id, batch.positions FROM batch
+    CROSS JOIN declaration d ON d.package_id = batch.package_id AND d.def_id = batch.def_id
+    LEFT JOIN positions_result p ON p.id = d.positions_id
+    WHERE p.positions IS NOT batch.positions
     """,
-    [own positions.argument()],
+    arguments,
   )?
   Ok(Unit)
 }
 
-fn persist_declarations(changes: own sqlite.Rows, positions: own sqlite.Rows) -> Result[Unit, sqlite.Error]
+fn persist_declarations(changes: own sqlite.Rows, positions: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
   uses statements.Sql
   cost calls(statements.Sql) <= 2
 {
@@ -215,7 +218,7 @@ fn persist_declarations(changes: own sqlite.Rows, positions: own sqlite.Rows) ->
     """,
     [own changes.argument()],
   )?
-  persist_positions(own positions)
+  persist_positions(positions)
 }
 
 fn publish_packages(updates: List[database.PackageUpdate]) -> Result[Unit, sqlite.Error]
@@ -268,9 +271,8 @@ fn diff_files(updates: List[database.PackageUpdate], rows: own List[ExistingDecl
   var positions = sqlite.Rows.new()
   var invalidated: List[database.PackageDeclaration] = []
   for update in updates {
-    let Some(input) = update.changes else { continue }
     let package_id = update.package_id
-    for file in input.files {
+    for file in update.files {
       for imported in file.imports { add_import(mut imports, package_id, file.file_id, imported) }
       add_file(mut files, package_id, file.file_id, file.module, file.path, file.source_hash, file.source, file.source_index)
       for declaration in file.declarations {
@@ -278,6 +280,7 @@ fn diff_files(updates: List[database.PackageUpdate], rows: own List[ExistingDecl
         let key = database.PackageDeclaration(package_id, definition_id: id)
         statements.add_key(mut positions, package_id, id)
         mut positions.blob(declaration.positions)
+        mut positions.blob(declaration.text_hash)
         mut positions.end_row()
         if mut existing.take(key) is Some(stored) {
           let moved = stored.file_id != file.file_id
@@ -309,34 +312,33 @@ internal fn sync_files_in_transaction(updates: List[database.PackageUpdate]) -> 
   uses statements.Sql
   cost calls(statements.Sql) <= 32
 {
-  var package_ids: List[UInt64] = []
-  var retained = sqlite.Rows.new()
+  var affected = sqlite.Rows.new()
+  var removed = sqlite.Rows.new()
   for update in updates {
-    if update.changes is Some(changes) {
-      mut package_ids.push(update.package_id)
-      for file_id in changes.retained_files {
-        statements.add_identifier(mut retained, update.package_id, file_id.high, file_id.low)
-        mut retained.end_row()
-      }
+    for file in update.files {
+      statements.add_identifier(mut affected, update.package_id, file.file_id.high, file.file_id.low)
+      mut affected.end_row()
+    }
+    for id in update.removed_files {
+      statements.add_identifier(mut affected, update.package_id, id.high, id.low)
+      mut affected.end_row()
+      statements.add_identifier(mut removed, update.package_id, id.high, id.low)
+      mut removed.end_row()
     }
   }
-  if package_ids.is_empty() {
-    return publish_packages(updates)
-  }
-  let packages = [store.package_ids_value(package_ids)]
-  retain_files([own retained.argument()])?
+  if affected.is_empty() { return publish_packages(updates) }
   let rows = statements.Sql.existing(
     """
-    SELECT def_id, kind, visibility, text_hash,
-           file_id, package_id
-    FROM declaration AS stored WHERE ${unretained_file}
+    SELECT d.def_id, d.kind, d.visibility, d.text_hash, d.file_id, d.package_id
+    FROM strat_rows(?1) input
+    CROSS JOIN declaration d ON d.package_id = input.c0 AND d.file_id = input.c1
     """,
-    packages,
+    [own affected.argument()],
   )?
-  if !rows.is_empty() {
-    writes.invalidate_tests("SELECT package_id, def_id FROM declaration AS stored WHERE ${unretained_file}", packages, positions_only: true)?
-  }
+  let has_previous = !rows.is_empty()
   let delta = diff_files(updates, own rows)
+  let positions = [own delta.positions.argument()]
+  if has_previous { invalidate_relocated_tests(positions)? }
   if !delta.invalidated.is_empty() {
     stage_changes(delta.invalidated)?
     let _ = statements.Sql.execute(writes.removed_declaration_users_sql, [])?
@@ -346,8 +348,9 @@ internal fn sync_files_in_transaction(updates: List[database.PackageUpdate]) -> 
   if !delta.removed.is_empty() {
     remove_declarations(delta.removed)?
   }
-  persist_files(packages, own delta.files)?
+  remove_files(own removed)?
+  let _ = statements.Sql.execute(insert_files_sql, [own delta.files.argument()])?
   persist_imports(own delta.imports)?
-  persist_declarations(own delta.declarations, own delta.positions)?
+  persist_declarations(own delta.declarations, positions)?
   publish_packages(updates)
 }
