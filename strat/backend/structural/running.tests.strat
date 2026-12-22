@@ -59,41 +59,101 @@ fn unsigned() -> Component {
   Component.Scalar(scalar.Signedness.Unsigned)
 }
 
-fn list_places(draft: ssa.Draft, values: List[ssa.ValueId]) -> List[ssa.Place]
+fn region_root(root: signature.Root) -> ssa.RegionRoot {
+  match root {
+    External => ssa.RegionRoot.External
+    StaticData => ssa.RegionRoot.StaticData
+    Parameter(index) => ssa.RegionRoot.ParameterMemory(index)
+    Result(index) => ssa.RegionRoot.ResultMemory(index)
+  }
+}
+
+fn list_effects_on(draft: ssa.Draft, place: ssa.Place) -> List[signature.Access] {
+  draft.signature().effects().filter(fn(effect) {
+    let declared = ssa.Place(
+      root: region_root(effect.place.root),
+      path: effect.place.path.copy(),
+      extent: effect.place.extent,
+    )
+    ssa.overlaps(declared, place)
+  }).map(fn(effect) { effect.access })
+}
+
+fn list_caller_places(draft: ssa.Draft, contents: ssa.ValueId) -> List[ssa.Place]
   uses Panic
 {
-  var places: List[ssa.Place] = []
-  for value in values {
-    if draft.values[value.index] is Parameter(Contents(region)) | Output(Contents(region)) {
-      for place in draft.regions[region.index].places {
-        if !(place.root is SlotMemory(_)) {
-          mut places.push(place.copy())
+  let Parameter(Contents(region)) | Output(Contents(region)) = draft.values[contents.index] else {
+    return []
+  }
+  draft.regions[region.index].places.filter(fn(place) { !(place.root is SlotMemory(_) | Allocated(_)) }).map(fn(place) {
+    place.copy()
+  })
+}
+
+fn list_read(step: ssa.Step) -> List[ssa.ValueId] {
+  match step {
+    Load(contents, ..) => [contents]
+    Copy(source_contents, ..) => [source_contents]
+    Call(effects, ..) => effects.reads.copy()
+    _ => []
+  }
+}
+
+fn list_changed(step: ssa.Step) -> List[ssa.ValueId] {
+  match step {
+    Store(contents, ..) | Copy(contents, ..) => [contents.output]
+    Free(contents, ..) => contents.copy()
+    Discard(contents) => [contents]
+    Adopt(output, ..) => [output]
+    Call(effects, ..) => {
+      var changed = effects.writes.map(fn(write) { write.output })
+      mut changed.append_items(effects.consumes)
+      mut changed.append_items(effects.creates)
+      changed
+    }
+    _ => []
+  }
+}
+
+fn require_declared_effects(draft: ssa.Draft)
+  uses Panic
+{
+  for block in draft.blocks {
+    for located in block.steps {
+      for contents in list_read(located.step) {
+        if list_caller_places(draft, contents).any(fn(place) { list_effects_on(draft, place).is_empty() }) {
+          Panic.crash("the body reads memory that its signature does not name")
+        }
+      }
+      for contents in list_changed(located.step) {
+        if list_caller_places(draft, contents).any(fn(place) {
+          list_effects_on(draft, place).all(fn(access) { access is Read })
+        }) {
+          Panic.crash("the body changes memory that its signature does not change")
+        }
+      }
+    }
+    if block.terminator is Return(contents, ..) {
+      for returned in contents {
+        if list_caller_places(draft, returned).any(fn(place) {
+          let accesses = list_effects_on(draft, place)
+          !accesses.is_empty() && accesses.all(fn(access) { access is Consume })
+        }) {
+          Panic.crash("the body returns memory that its signature consumes")
         }
       }
     }
   }
-  places
 }
 
-fn require_same_places(description: String, declared: List[ssa.Place], actual: List[ssa.Place])
+fn accept_declaration(
+  declared: own Result[signature.Function.Defined, StructuralError],
+) -> signature.Function.Defined
   uses Panic
 {
-  if !declared.all(fn(place) { actual.contains(place) }) || !actual.all(fn(place) { declared.contains(place) }) {
-    Panic.crash("the footprint ${description} ${declared.length()} places and the body ${actual.length()}")
-  }
-}
-
-fn require_accurate_footprint(draft: ssa.Draft)
-  uses Panic
-{
-  let footprint = draft.signature.footprint
-  var received = footprint.reads.copy()
-  mut received.append(footprint.consumes.copy())
-  require_same_places("receives", received, list_places(draft, draft.blocks[0].parameters))
-  for block in draft.blocks {
-    if block.terminator is Return(contents, ..) {
-      require_same_places("creates", footprint.creates, list_places(draft, contents))
-    }
+  match own declared {
+    Ok(function) => own function
+    Err(_) => Panic.crash("the function has no declaration")
   }
 }
 
@@ -104,9 +164,11 @@ fn accept(lowered: own Result[ssa.Draft, StructuralError]) -> ssa.Draft
     Ok(draft) => own draft
     Err(Incomparable) => Panic.crash("a component has no comparison")
     Err(UnlocatedMemory) => Panic.crash("a component has no memory")
+    Err(RawPointer) => Panic.crash("the layout holds a raw pointer")
+    Err(MisstatedInterface | MismatchedCall | Interface(_)) => Panic.crash("a declaration does not fit its use")
     Err(Emission(_)) => Panic.crash("the writer reports an error")
   }
-  require_accurate_footprint(draft)
+  require_declared_effects(draft)
   match ssa.check(draft.copy()) {
     Ok(_) => own draft
     Err(violation) => Panic.crash("the checker reports ${name_violation(violation)}")
@@ -143,7 +205,7 @@ fn lower(
 fn lower_hashing(symbol: symbol.Symbol, components: Components, subject_layout: layout.Layout) -> ssa.Draft
   uses Panic
 {
-  accept(lower_hash(symbol, describe_subject(subject_layout, components), writer_symbol, writer_reads: [], wide))
+  accept(lower_hash(symbol, describe_subject(subject_layout, components), writer_symbol, wide))
 }
 
 fn finish(builder: own ssa.Builder) -> ssa.Draft
@@ -162,15 +224,7 @@ fn mix(state: UInt64, word: UInt64) -> UInt64 {
 fn lower_writer() -> ssa.Draft
   uses Panic
 {
-  var builder = ssa.Builder.create(
-    writer_symbol,
-    ssa.Signature(
-      convention: signature.Convention.Native,
-      parameters: [meaning.word, meaning.word],
-      results: [meaning.word],
-      footprint: ssa.Footprint(reads: [], writes: [], consumes: [], creates: []),
-    ),
-  )
+  var builder = ssa.Builder.create(accept_declaration(declare_hash_writer(writer_symbol)))
   let entry = mut builder.add_block()
   let state = mut builder.add_parameter(entry, ssa.ValueType.Scalar(meaning.word))
   let word = mut builder.add_parameter(entry, ssa.ValueType.Scalar(meaning.word))
@@ -197,15 +251,8 @@ fn lower_marker() -> ssa.Draft
   uses Panic
 {
   let marked = ssa.Place(root: ssa.RegionRoot.ParameterMemory(0), path: [], extent: signature.Extent.Reachable)
-  var builder = ssa.Builder.create(
-    marker_symbol,
-    ssa.Signature(
-      convention: signature.Convention.Native,
-      parameters: [scalar.Scalar.Pointer],
-      results: [],
-      footprint: ssa.Footprint(reads: [], writes: [], consumes: [marked.copy()], creates: []),
-    ),
-  )
+  let declared = accept_declaration(declare_structural(marker_symbol, Operation.Drop, pointer_layout()))
+  var builder = ssa.Builder.create(own declared)
   let region = mut builder.add_region(ssa.Region(places: [own marked]))
   let entry = mut builder.add_block()
   let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(scalar.Scalar.Pointer))
@@ -233,7 +280,7 @@ fn run(functions: List[ssa.Draft], memory: mut interpreter.Memory, arguments: Li
 {
   var by_symbol: Map[symbol.Symbol, ssa.Draft] = [writer_symbol: lower_writer(), marker_symbol: lower_marker()]
   for function in functions {
-    mut by_symbol.insert(function.symbol, function.copy())
+    mut by_symbol.insert(function.function.symbol, function.copy())
   }
   match interpreter.run(by_symbol, no_foreign, mut memory, subject_symbol, arguments) {
     Ok(results) => own results

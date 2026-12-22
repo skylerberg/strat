@@ -1,69 +1,78 @@
-use backend.convention
 use backend.emission
 use backend.layout
 use backend.scalar
-use backend.signature
 use backend.ssa
 use backend.symbol
 
 fn drop_component(
   writer: mut emission.Writer,
   treatment: Treatment,
-  operand: Operand,
-  component: emission.Memory,
-  span: Option[ByteRange],
-) {
-  let Calls(callee) = treatment else {
-    return
+  component: Operand,
+) -> Result[Unit, StructuralError] {
+  if treatment is Calls(callee) {
+    let arguments = pass(mut writer, callee.self_passing, component)?
+    let _ = call_declared(mut writer, callee.function, arguments, results: [])?
   }
-  let arguments = pass(mut writer, callee.self_passing, component)
-  let touched = operand.touched(callee.self_passing, span)
-  let effects = ssa.Footprint(reads: [], writes: [], consumes: touched.copy(), creates: own touched)
-  let _ = mut writer.call(ssa.Callee.Direct(callee.symbol), arguments, results: [], own effects, origin: None)
+  Ok(Unit)
 }
 
-fn drop_members(writer: mut emission.Writer, members: List[Member], operand: Operand) {
+fn drop_members(
+  writer: mut emission.Writer,
+  members: List[Member],
+  subject: Operand,
+) -> Result[Unit, StructuralError] {
   for member in members {
     if member.treatment is Calls(_) {
-      let component = memory_at(mut writer, operand.memory, offset: member.bytes.start)
-      drop_component(mut writer, member.treatment, operand, component, span: Some(member.bytes))
+      let component = subject.member(mut writer, member.bytes)
+      drop_component(mut writer, member.treatment, component)?
     }
   }
+  Ok(Unit)
 }
 
-fn return_dropped(writer: mut emission.Writer, subject: Operand) {
-  mut writer.discard(subject.memory.place)
-  for reach in subject.reaches {
-    mut writer.discard(reach.place)
+fn return_dropped(writer: mut emission.Writer, consumed: List[ssa.Place]) {
+  for place in consumed {
+    mut writer.discard(place)
   }
   mut writer.return_values([])
 }
 
 fn drop_box(writer: mut emission.Writer, box: Box, subject: Operand) -> Result[Unit, StructuralError] {
   let contents = open_box(mut writer, box, subject)?
-  drop_component(mut writer, box.treatment, contents, contents.memory, span: None)
+  drop_component(mut writer, box.treatment, contents)?
   mut writer.free(contents.memory, origin: None)
   Ok(Unit)
 }
 
-fn drop_elements(writer: mut emission.Writer, elements: Elements, operand: Operand, count: ssa.ValueId) {
-  if !(elements.treatment is Calls(_)) {
-    return
+fn drop_elements(
+  writer: mut emission.Writer,
+  elements: Elements,
+  operand: Operand,
+  count: ssa.ValueId,
+) -> Result[Unit, StructuralError] {
+  if elements.treatment is Calls(_) {
+    let counted = count_to(mut writer, limit: count, initial: None)
+    let element = operand.element(mut writer, counted.index, elements.layout.size)
+    drop_component(mut writer, elements.treatment, element)?
+    continue_counting(mut writer, counted, carried: None)
   }
-  let counted = count_to(mut writer, limit: count, initial: None)
-  let element = memory_of_element(mut writer, operand.memory, counted.index, elements.stride)
-  drop_component(mut writer, elements.treatment, operand, element, span: None)
-  continue_counting(mut writer, counted, carried: None)
+  Ok(Unit)
 }
 
-fn drop_buffer(writer: mut emission.Writer, elements: Elements, buffer: BufferParts, subject: Operand) {
-  drop_elements(mut writer, elements, buffer.elements, buffer.length)
+fn drop_buffer(
+  writer: mut emission.Writer,
+  elements: Elements,
+  buffer: BufferParts,
+  consumed: List[ssa.Place],
+) -> Result[Unit, StructuralError] {
+  drop_elements(mut writer, elements, buffer.elements, buffer.length)?
   let arms = branch_if_allocated(mut writer, buffer.capacity)
   mut writer.resume(arms.yes)
   mut writer.free(buffer.elements.memory, origin: None)
-  return_dropped(mut writer, subject)
+  return_dropped(mut writer, consumed)
   mut writer.resume(arms.no)
-  return_dropped(mut writer, subject)
+  return_dropped(mut writer, consumed)
+  Ok(Unit)
 }
 
 fn lower_drop(
@@ -72,38 +81,37 @@ fn lower_drop(
   subject_layout: layout.Layout,
   pointer_width: scalar.PointerWidth,
 ) -> Result[ssa.Draft, StructuralError] {
-  var parameters: List[scalar.Scalar] = []
-  let passing = convention.pass_parameter(subject_layout, convention.Access.Consume)
-  let arrival = describe_arrival(shape, subject_layout, passing, Direction.Argument, mut parameters, pointer_width)?
-  let entry = emission.enter(symbol, signature.Convention.Native, parameters, results: [])
+  let declared = declare_operation(symbol, Operation.Drop, subject_layout)?
+  let consumed = list_consumed(declared.function.signature)
+  let arranged = declared.parameters.first().ok_or(StructuralError.MismatchedCall)?
+  let entry = emission.enter(declared.function)
   var writer = own entry.writer
-  var incoming = Incoming(values: entry.parameters.copy(), position: 0)
-  let subject = receive(mut writer, mut incoming, arrival)?
+  let subject = receive(mut writer, entry.parameters, arranged, subject_layout, pointer_width)?
   match shape {
     Record(members) => {
-      drop_members(mut writer, members, subject)
-      return_dropped(mut writer, subject)
+      drop_members(mut writer, members, subject)?
+      return_dropped(mut writer, consumed)
     }
     FixedArray(elements, count) => {
       let limit = word_constant(mut writer, count)
-      drop_elements(mut writer, elements, subject, limit)
-      return_dropped(mut writer, subject)
+      drop_elements(mut writer, elements, subject.inline_elements(subject_layout.size), limit)?
+      return_dropped(mut writer, consumed)
     }
     Buffer(elements, pointer_width: header_width) => {
       let buffer = open_buffer(mut writer, subject, header_width)?
-      drop_buffer(mut writer, elements, buffer, subject)
+      drop_buffer(mut writer, elements, buffer, consumed)?
     }
-    Sum(encoding, variants) => if subject.reaches.is_empty() && !variants.is_empty() {
-      return_dropped(mut writer, subject)
+    Sum(encoding, variants) => if !variants.is_empty() && !variants.any(fn(variant) { variant.owns_memory() }) {
+      return_dropped(mut writer, consumed)
     } else {
       let points = switch_variant(mut writer, encoding, variants.length(), subject.memory)
       for variant, point in variants.zip(points) {
         mut writer.resume(point)
         match variant {
-          Inline(members) => drop_members(mut writer, members, subject)
+          Inline(members) => drop_members(mut writer, members, subject)?
           Boxed(box) => drop_box(mut writer, box, subject)?
         }
-        return_dropped(mut writer, subject)
+        return_dropped(mut writer, consumed)
       }
     }
   }
