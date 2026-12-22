@@ -591,6 +591,10 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
   moves to another region.
 - **The entry of an image is a stub at the origin.** It branches to the entry function, so
   the entry's address never changes.
+- **`RegionMap` is all that `image` learns of the addresses.** It holds the number of pages
+  of each region and no address. The first region is code by its type, and begins
+  with the stub of the entry. `image` derives the addresses, the file offsets, and the
+  entry from it.
 - **Damaged placements are `None`.** The caller links the whole program again from an
   empty `LinkedProgram`.
 
