@@ -509,11 +509,26 @@ the old program, which still exists. After it, the new image names the new
 program. A build that changes no byte of the image keeps the stamp and replaces
 the program by a rename.
 
+The program is written without a sync. A loss of power can lose its bytes, and the
+checksums of the header and the sections then reject the file, so the next build is
+a full one.
+
 If the image has no stamp, or no intact program of the same compiler is stored for
 it, the build starts from an empty program. It reuses the artifacts of `store` and
 links the whole image.
 
-A build costs work proportional to the change. Discovery starts at the changed
+`publish_build` does these steps. It takes the compilation as a function, which it
+calls again with an empty program when the linked program, the placements, or the
+image is damaged, or when the change appends a region. The compilation returns the new
+baseline with the change, so the baseline names the revision that was compiled.
+
+The linked program has five indexes: the units of a definition's body, its readers,
+the units with positions in it, the referrers of a symbol, and its callers in
+threaded code. An edit records the added and the removed units of an entry without
+reading it. A lookup and the store of the program combine the stored entry with
+that record.
+
+A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
 
@@ -529,6 +544,41 @@ edit of a body recompiles the instances of that function and nothing else. A rel
 also uses the summary of each callee and the two other relations of `relations`.
 Each is stored separately, so a changed escape does not invalidate a consumer of a
 range.
+
+A release starts at the changed functions and works towards their callers. A caller
+enters when the output digest of a callee's relation changes, and not before. The
+summaries propagate first, along the calls of the written bodies. The escapes and
+the result ranges follow, along the calls of the threaded code, because an inlined
+body brings calls into a function that its source does not contain. The linked
+program therefore indexes the callers in threaded code.
+
+A function enters together with its recursive group, which the linked unit records.
+An added call can create a group. The build then searches from the callee downwards
+and from the caller upwards in turn, and stops when one side is exhausted. If the two
+meet, all transitive callers of the caller enter.
+
+## The address space
+
+`linker` divides the address space into regions. A region has a section and a
+length, and its start is the sum of the lengths before it, so regions cannot overlap.
+`AddressSpace` states the origin, the page size, and the limit of a target.
+
+- **A release has exact regions.** `arrange_release` reserves every block before it
+  computes an address, so a region is as long as its blocks.
+- **A development image has reserved regions.** `arrange` adds a quarter of the length
+  and 64 KiB. A later link appends a region when no region has room, and no address
+  moves.
+- **A stub serves the callers of its own region.** An arm64 code region is shorter
+  than the reach of `Arm64Branch26`, so each call reaches its stub. The stub reaches
+  every address of the image. x86-64 calls reach the whole image without a stub.
+- **A development image has a stub for each region and callee from the start.** Its calls are
+  direct until the callee moves. The link then writes the stub again and
+  relinks the direct callers. A changed caller whose region has no room for its new stubs
+  moves to another region.
+- **The entry of an image is a stub at the origin.** It branches to the entry function, so
+  the entry's address never changes.
+- **Damaged placements are `None`.** The caller links the whole program again from an
+  empty `LinkedProgram`.
 
 ## The image of a development build
 
