@@ -1,119 +1,239 @@
+use backend.meaning
 use backend.optimization.addresses
 use backend.scalar
 use backend.signature
 use backend.ssa
+use standard.collections
+use standard.numbers.integers
 
-type Cell(region: ssa.RegionId, access: addresses.Access)
+type Place(slot: ssa.SlotId, offset: UInt64)
 
-type Holding(contents: ssa.ValueId, cell: Cell)
+type Cell(region: ssa.RegionId, place: Place, type: scalar.Scalar)
 
-fn find_cell(
+type CellId(index: UInt64)
+
+type CellTable(
+  cells: List[Cell],
+  by_slot: Map[ssa.SlotId, collections.SortedMap[UInt64, CellId]],
+  vacant_places: UInt64,
+)
+
+type Addition = Fresh | Known | Conflicting
+
+fn CellTable.add(mut self, cell: Cell) -> Addition
+  ensures self.vacant_places == old(self.vacant_places) - (if result is Fresh { 1 } else { 0 })
+{
+  let known = mut self.by_slot.get_or_insert(cell.place.slot, default: collections.SortedMap.default())
+  if known.get(cell.place.offset) is Some(existing) {
+    return if self.cells.get(existing.index) == Some(cell) { Addition.Known } else { Addition.Conflicting }
+  }
+  if self.vacant_places == 0 {
+    return Addition.Conflicting
+  }
+  mut known.insert(cell.place.offset, value: CellId(self.cells.length()))
+  mut self.cells.push(cell)
+  self.vacant_places -= 1
+  Addition.Fresh
+}
+
+fn CellTable.find(self, place: Place) -> Option[CellId] {
+  self.by_slot.get(place.slot)?.get(place.offset)
+}
+
+fn CellTable.find_crossing(self, slot: ssa.SlotId, offset: UInt64) -> Option[ssa.RegionId] {
+  let entry = self.by_slot.get(slot)?.before(offset)?
+  let cell = self.cells.get(entry.value.index)?
+  if offset - entry.key < cell.type.bytes(scalar.PointerWidth.Bits64) { Some(cell.region) } else { None }
+}
+
+type SlotCopy(region: ssa.RegionId, target: Place, end: UInt64, source_region: ssa.RegionId, source: Place)
+
+type SlotCells(table: CellTable, copies: Map[ssa.ValueId, SlotCopy], stays_in_memory: List[Bool])
+
+fn SlotCells.is_promoted(self, region: ssa.RegionId) -> Bool {
+  self.stays_in_memory.get(region.index) == Some(false)
+}
+
+fn SlotCells.leave_in_memory(mut self, region: Option[ssa.RegionId])
+  ensures self.table.vacant_places == old(self.table.vacant_places)
+{
+  if region is Some(shared) && mut self.stays_in_memory.get_mut(shared.index) is Some(stays) {
+    stays = true
+  }
+}
+
+type CopiedCell(target: CellId, source: Option[CellId])
+
+fn SlotCells.list_copied(self, contents: ssa.ValueId) -> List[CopiedCell] {
+  let Some(copied) = self.copies.get(contents) else {
+    return []
+  }
+  match self.table.by_slot.get(copied.target.slot) {
+    Some(cells) if self.is_promoted(copied.region) => cells.in_range(copied.target.offset..copied.end).map(fn(entry) {
+      let distance = meaning.wrapping_difference(entry.key, copied.target.offset)
+      CopiedCell(target: entry.value, source: self.table.find(copied.source.advance(distance)))
+    })
+    _ => []
+  }
+}
+
+fn Place.advance(self, distance: UInt64) -> Place {
+  Place(slot: self.slot, offset: integers.wrapping_add(self.offset, distance))
+}
+
+fn locate_place(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address], address: ssa.ValueId) -> Option[Place] {
+  let located = addresses.locate(draft.values, refined, address)
+  let slot = find_slot(draft.values, located)?
+  if located.indices.is_empty() { Some(Place(slot, offset: located.offset)) } else { None }
+}
+
+fn locate_cell(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address], step: ssa.Step) -> Option[Cell] {
+  let Load(output: value, address, contents) | Store(address, value, contents: (input: contents, ..)) = step else {
+    return None
+  }
+  Some(
+    Cell(
+      region: ssa.find_region(draft.values, contents)?,
+      place: locate_place(draft, refined, address)?,
+      type: ssa.find_scalar_type(draft.values, value)?,
+    ),
+  )
+}
+
+fn SlotCells.find_cell(
+  self,
   draft: ssa.Draft,
   refined: Map[ssa.ValueId, addresses.Address],
-  address: ssa.ValueId,
-  contents: ssa.ValueId,
-  value: ssa.ValueId,
-) -> Option[Cell] {
-  let region = ssa.find_region(draft.values, contents)?
-  let type = ssa.find_scalar_type(draft.values, value)?
-  Some(Cell(region, access: addresses.Access(address: addresses.locate(draft.values, refined, address), type)))
+  step: ssa.Step,
+) -> Option[CellId] {
+  let cell = locate_cell(draft, refined, step)?
+  if self.is_promoted(cell.region) { self.table.find(cell.place) } else { None }
+}
+
+fn describe_copy(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address], step: ssa.Step) -> Option[SlotCopy] {
+  let Copy(target, source, bytes, contents, source_contents) = step else {
+    return None
+  }
+  let region = ssa.find_region(draft.values, contents.output)?
+  let source_region = ssa.find_region(draft.values, source_contents)?
+  let place = locate_place(draft, refined, address: target)?
+  let end = integers.checked_add(place.offset, addresses.constant_of(draft.values, bytes)?)?
+  if region == source_region {
+    return None
+  }
+  Some(SlotCopy(region, target: place, end, source_region, source: locate_place(draft, refined, address: source)?))
 }
 
 fn is_private_slot(place: ssa.Place, escaped: Set[ssa.SlotId]) -> Bool {
   place.root is SlotMemory(slot) && !escaped.contains(slot) && !place.path.contains(signature.PathStep.Pointee)
 }
 
-fn list_private_regions(draft: ssa.Draft, escaped: Set[ssa.SlotId]) -> Set[ssa.RegionId] {
-  var regions: Set[ssa.RegionId] = []
-  for index, region in draft.regions.enumerate() {
-    if region.places.all(fn(place) { is_private_slot(place, escaped) }) {
-      mut regions.insert(ssa.RegionId(index))
-    }
-  }
-  regions
-}
-
 fn list_named_contents(step: ssa.Step) -> List[ssa.ValueId] {
   match step {
     Refine(..) | Absent(_) | Discard(_) | Load(..) | Store(..) => []
-    Allocate(contents, ..) | Free(contents, ..) => [contents]
-    Adopt(output, contents) => [output, contents]
-    Copy(source_contents, ..) => [source_contents]
-    AtomicLoad(contents, ..) | AtomicUpdate(contents, ..) | AtomicCompareExchange(contents, ..) => [contents.input]
+    Allocate(contents, ..) | Adopt(output: contents, ..) => [contents]
+    Copy(contents, source_contents, ..) => [contents.input, source_contents]
+    Free(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => step.input_contents()
     Call(effects, ..) => {
-      var named = copy effects.reads
-      mut named.append(effects.writes.map(fn(write) { write.input }))
-      mut named.append_items(effects.consumes)
+      var named = step.input_contents()
       mut named.append_items(effects.creates)
       named
     }
   }
 }
 
-fn list_returned_contents(terminator: ssa.Terminator) -> List[ssa.ValueId] {
-  match terminator {
-    Return(contents, ..) | Unreachable(contents) => copy contents
-    Jump(_) | Branch(..) | Switch(..) => []
+fn SlotCells.include(mut self, draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address], step: ssa.Step) {
+  match step {
+    Load(contents, ..) | Store(contents: (input: contents, ..), ..) => {
+      let is_included = locate_cell(draft, refined, step) is Some(cell)
+        && self.is_promoted(cell.region)
+        && !(mut self.table.add(cell) is Conflicting)
+      if !is_included {
+        mut self.leave_in_memory(ssa.find_region(draft.values, contents))
+      }
+    }
+    Copy(contents, ..) if describe_copy(draft, refined, step) is Some(copied) =>
+      mut self.copies.insert(contents.output, copied)
+    _ => for contents in list_named_contents(step) {
+      mut self.leave_in_memory(ssa.find_region(draft.values, contents))
+    }
   }
 }
 
-fn add_cell(
-  cells: mut Map[ssa.RegionId, List[Cell]],
-  mixed: mut Set[ssa.RegionId],
-  values: List[ssa.Value],
-  cell: Cell,
-) {
-  let known = mut cells.get_or_insert(cell.region, default: [])
-  if known.contains(cell) {
-    return
+fn SlotCells.add_copied_cells(mut self) {
+  var copies_into: Map[ssa.RegionId, List[ssa.ValueId]] = [:]
+  for contents, copied in self.copies {
+    mut copies_into.get_or_insert(copied.region, default: []).push(contents)
   }
-  if !cell.access.address.indices.is_empty()
-    || find_slot(values, cell.access.address) is None
-    || known.any(fn(other) { !other.access.is_disjoint_from(cell.access) })
+  var pending = copy self.table.cells
+  while mut pending.try_pop() is Some(cell)
+    decreases self.table.vacant_places, pending.length()
   {
-    mut mixed.insert(cell.region)
-  }
-  mut known.push(copy cell)
-}
-
-fn collect_cells(
-  draft: ssa.Draft,
-  refined: Map[ssa.ValueId, addresses.Address],
-  escaped: Set[ssa.SlotId],
-) -> Map[ssa.RegionId, List[Cell]] {
-  let private_regions = list_private_regions(draft, escaped)
-  var cells: Map[ssa.RegionId, List[Cell]] = [:]
-  var shared: Set[ssa.RegionId] = []
-  var copied_ranges: List[CopiedRange] = []
-  for block in draft.blocks {
-    for step in block.steps {
-      if step is Load(output: value, address, contents) | Store(address, value, contents: (input: contents, ..))
-        && find_cell(draft, refined, address, contents, value) is Some(cell)
+    proof let vacant_places = self.table.vacant_places
+    proof let remaining = pending.length()
+    for contents in copies_into.get(cell.region).unwrap_or([])
+      invariant self.table.vacant_places < vacant_places
+        || (self.table.vacant_places == vacant_places && pending.length() == remaining)
+    {
+      if self.copies.get(contents) is Some((target, end, source_region, source, ..))
+        && cell.place.slot == target.slot
+        && target.offset <= cell.place.offset
+        && cell.place.offset < end
+        && self.is_promoted(source_region)
       {
-        add_cell(mut cells, mut shared, draft.values, cell)
-      }
-      if find_copied_range(draft, refined, step) is Some(copied) {
-        mut copied_ranges.push(own copied)
-      } else if step is Copy(contents, ..) && ssa.find_region(draft.values, contents.input) is Some(region) {
-        mut shared.insert(region)
-      }
-      for contents in list_named_contents(step) {
-        if ssa.find_region(draft.values, contents) is Some(region) {
-          mut shared.insert(region)
+        let place = source.advance(cell.place.offset - target.offset)
+        let held = Cell(region: source_region, place, type: cell.type)
+        match mut self.table.add(held) {
+          Fresh => mut pending.push(held)
+          Known => {}
+          Conflicting => mut self.leave_in_memory(Some(source_region))
         }
       }
     }
-    for contents in list_returned_contents(block.terminator) {
-      if ssa.find_region(draft.values, contents) is Some(region) {
-        mut shared.insert(region)
+  }
+}
+
+fn SlotCells.list_split_regions(self) -> List[ssa.RegionId] {
+  var split: List[ssa.RegionId] = []
+  for cell in self.table.cells {
+    if self.table.find_crossing(cell.place.slot, cell.place.offset) is Some(region) {
+      mut split.append([region, cell.region])
+    }
+  }
+  for _, copied in self.copies {
+    for offset in [copied.target.offset, copied.end] {
+      if self.table.find_crossing(copied.target.slot, offset) is Some(region) {
+        mut split.push(region)
       }
     }
   }
-  for copied in copied_ranges {
-    if cells.get(copied.region) is Some(known) && known.any(fn(cell) { copied.covers(cell) is Partial }) {
-      mut shared.insert(copied.region)
+  split
+}
+
+fn find_slot_cells(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address]) -> Option[SlotCells] {
+  var vacant_places: UInt64 = 0
+  for slot in draft.header.slots {
+    vacant_places = integers.checked_add(vacant_places, slot.bytes)?
+  }
+  let escaped = find_escaped_slots(draft, refined)
+  var cells = SlotCells(
+    table: CellTable(cells: [], by_slot: [:], vacant_places),
+    copies: [:],
+    stays_in_memory: draft.regions.map(fn(region) {
+      region.places.any(fn(place) { !is_private_slot(place, escaped) })
+    }),
+  )
+  for block in draft.blocks {
+    for step in block.steps {
+      mut cells.include(draft, refined, step)
+    }
+    for contents in block.terminator.input_contents() {
+      mut cells.leave_in_memory(ssa.find_region(draft.values, contents))
     }
   }
-  mut cells.retain(fn(region, known) { private_regions.contains(region) && !shared.contains(region) })
-  cells
+  mut cells.add_copied_cells()
+  for region in cells.list_split_regions() {
+    mut cells.leave_in_memory(Some(region))
+  }
+  Some(own cells)
 }
