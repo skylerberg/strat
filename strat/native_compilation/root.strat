@@ -25,6 +25,7 @@ use prover
 use specialization
 use standard.binary
 use standard.files
+use standard.graph
 use standard.json
 use standard.numbers.integers
 use standard.ordering
@@ -46,9 +47,9 @@ public type CompiledEntry(
   sites: List[PartSites],
 )
 
-let inline_callee_step_limit: UInt64 = 24
-let inline_callee_block_limit: UInt64 = 6
-let inline_caller_growth_limit: UInt64 = 256
+let inline_callee_cost_limit: UInt64 = 48
+let inline_callee_block_limit: UInt64 = 16
+let inline_caller_growth_limit: UInt64 = 384
 let parallel_chunk_size: UInt64 = 16
 
 type IndexRange(start: UInt64, end: UInt64)
@@ -152,8 +153,8 @@ fn is_inline_candidate(function_symbol: symbol.Symbol, body: emission.Body) -> B
   if body.calls_symbol(function_symbol) || body.block_count() > inline_callee_block_limit {
     return false
   }
-  match body.step_count() {
-    Some(steps) => steps <= inline_callee_step_limit
+  match body.inline_cost() {
+    Some(cost) => cost <= inline_callee_cost_limit
     None => false
   }
 }
@@ -163,21 +164,21 @@ fn inline_body(
   offers: Map[symbol.Symbol, view emission.Body],
 ) -> emission.Body {
   let caller_symbol = body.function().symbol
-  var added_steps: UInt64 = 0
-  emission.inline(own body, offers, accepts: fn(callee) modifies added_steps {
+  var added_cost: UInt64 = 0
+  emission.inline(own body, offers, accepts: fn(callee) modifies added_cost {
     if callee.function().symbol == caller_symbol {
       return false
     }
-    let Some(callee_steps) = callee.step_count() else {
+    let Some(callee_cost) = callee.inline_cost() else {
       return false
     }
-    let Some(next) = integers.checked_add(added_steps, callee_steps) else {
+    let Some(next) = integers.checked_add(added_cost, callee_cost) else {
       return false
     }
     if next > inline_caller_growth_limit {
       return false
     }
-    added_steps = next
+    added_cost = next
     true
   })
 }
@@ -319,7 +320,7 @@ public fn compile_entry(
   }
 }
 
-type LoweredCode(name: String, is_written: Bool, is_inline_candidate: Bool, body: emission.Body)
+type LoweredCode(name: String, is_written: Bool, body: emission.Body)
 
 type LoweredEntry(
   codes: List[LoweredCode],
@@ -327,6 +328,15 @@ type LoweredEntry(
   shared: List[object.Fragment],
   sites: List[PartSites],
 )
+
+type LoweredEntryMetadata(
+  code_count: UInt64,
+  owned: List[object.Fragment],
+  shared: List[object.Fragment],
+  sites: List[PartSites],
+)
+
+type CompiledCode(index: UInt64, fragment: object.Fragment, offered: Option[emission.Body])
 
 fn lower_entry_for_release(
   target: build.Target,
@@ -354,10 +364,7 @@ fn lower_entry_for_release(
           Ok(accepted) => own accepted
           Err(error) => Panic.crash("compiler bug: ${part_name} cannot be lowered: ${json.encode(error)}")
         }
-        let inline_candidate = is_inline_candidate(body.function().symbol, body)
-        mut codes.push(
-          LoweredCode(name: copy part_name, is_written: named is Function(_), is_inline_candidate: inline_candidate, own body),
-        )
+        mut codes.push(LoweredCode(name: copy part_name, is_written: named is Function(_), own body))
         render_literals(function, part_name, types, graph, part, mut owned, mut shared)
         for text in texts.contents() {
           mut shared.push(data.render_text(text))
@@ -367,15 +374,12 @@ fn lower_entry_for_release(
       LoweredEntry(own codes, own owned, own shared, own sites)
     }
     Routine(routine) => match lowering.lower_routine(types, routine) {
-      Ok(body) => {
-        let inline_candidate = is_inline_candidate(body.function().symbol, body)
-        LoweredEntry(
-          codes: [LoweredCode(own name, is_written: true, is_inline_candidate: inline_candidate, own body)],
-          owned: [],
-          shared: [],
-          sites: [],
-        )
-      }
+      Ok(body) => LoweredEntry(
+        codes: [LoweredCode(own name, is_written: true, own body)],
+        owned: [],
+        shared: [],
+        sites: [],
+      )
       Err(error) => Panic.crash("compiler bug: ${name} cannot be lowered: ${json.encode(error)}")
     }
     Data(entry) => {
@@ -385,6 +389,79 @@ fn lower_entry_for_release(
       LoweredEntry(codes: [], own owned, own shared, sites: [])
     }
   }
+}
+
+fn group_release_levels(codes: List[LoweredCode]) -> List[List[UInt64]] {
+  let total = codes.length()
+  var symbol_to_index: Map[symbol.Symbol, UInt64] = Map.with_capacity(total)
+  for index in 0..total {
+    mut symbol_to_index.insert(codes[index].body.function().symbol, index)
+  }
+  var call_graph: graph.Graph[UInt64] = graph.Graph.new()
+  var callees_by_index: List[List[UInt64]] = List.with_capacity(total)
+  var roots: List[UInt64] = List.with_capacity(total)
+  for index in 0..total {
+    mut call_graph.add_node(index)
+    mut roots.push(index)
+    var callees: List[UInt64] = []
+    for callee_symbol in codes[index].body.callees() {
+      if symbol_to_index.get(callee_symbol) is Some(callee_index) {
+        mut call_graph.add_edge(from: index, to: callee_index)
+        mut callees.push(callee_index)
+      }
+    }
+    mut callees_by_index.push(own callees)
+  }
+  let components = call_graph.strongly_connected_components(roots)
+  var component_of: List[UInt64] = List.filled(0, count: total)
+  for component_index in 0..components.length()
+    invariant component_of.length() == total
+  {
+    for member in components[component_index]
+      invariant component_of.length() == total
+    {
+      if member < component_of.length() {
+        component_of[member] = component_index
+      }
+    }
+  }
+  var component_level: List[UInt64] = List.filled(0, count: components.length())
+  var levels: List[List[UInt64]] = []
+  for component_index in 0..components.length()
+    invariant component_level.length() == components.length()
+    invariant forall i in 0..component_index => component_level[i] <= i
+  {
+    var level: UInt64 = 0
+    for member in components[component_index]
+      invariant level <= component_index
+    {
+      if member < callees_by_index.length() {
+        for callee in callees_by_index[member]
+          invariant level <= component_index
+        {
+          if callee < component_of.length() {
+            let callee_component = component_of[callee]
+            if callee_component < component_index {
+              let required = component_level[callee_component] + 1
+              if required > level {
+                level = required
+              }
+            }
+          }
+        }
+      }
+    }
+    component_level[component_index] = level
+    while levels.length() <= level
+      decreases level - levels.length()
+    {
+      mut levels.push([])
+    }
+    for member in components[component_index] {
+      mut levels[level].push(member)
+    }
+  }
+  own levels
 }
 
 fn compile_release_batch(
@@ -405,33 +482,64 @@ fn compile_release_batch(
   let lowered = parallel_map(items, worker_count, work: fn(item) {
     lower_entry_for_release(target, definitions, item.listed.named, item.description)
   })
-  for entry in lowered {
-    for code in entry.codes {
-      if code.is_inline_candidate {
-        mut offer_bodies.insert(code.body.function().symbol, copy code.body)
+  var all_codes: List[LoweredCode] = []
+  var metadata: List[LoweredEntryMetadata] = List.with_capacity(lowered.length())
+  for entry in own lowered {
+    let code_count = entry.codes.length()
+    mut all_codes.append(own entry.codes)
+    mut metadata.push(
+      LoweredEntryMetadata(code_count, owned: own entry.owned, shared: own entry.shared, sites: own entry.sites),
+    )
+  }
+  let levels = group_release_levels(all_codes)
+  var compiled_fragments: List[Option[object.Fragment]] = List.filled(None, count: all_codes.length())
+  for level_index in 0..levels.length() {
+    let has_next_level = level_index + 1 < levels.length()
+    let level_results = {
+      var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
+      for function_symbol, body in offer_bodies {
+        mut offers.insert(function_symbol, body)
+      }
+      parallel_map(levels[level_index], worker_count, work: fn(code_index) {
+        let Some(code) = all_codes.get(code_index) else {
+          Panic.crash("compiler bug: release level referenced an unknown lowered body")
+        }
+        let function_symbol = code.body.function().symbol
+        let inlined = inline_body(copy code.body, offers)
+        let offered = if has_next_level && is_inline_candidate(function_symbol, inlined) {
+          Some(copy inlined)
+        } else {
+          None
+        }
+        let fragment = generate_body(target, code.name, own inlined, is_release: true)
+        let placed = if code.is_written { own fragment } else { own fragment with (lines: []) }
+        CompiledCode(index: code_index, fragment: own placed, own offered)
+      })
+    }
+    for result in own level_results {
+      if result.index >= compiled_fragments.length() {
+        Panic.crash("compiler bug: release compilation produced an out-of-range fragment index")
+      }
+      compiled_fragments[result.index] = Some(own result.fragment)
+      if own result.offered is Some(offered_body) {
+        let offered_symbol = offered_body.function().symbol
+        mut offer_bodies.insert(offered_symbol, own offered_body)
       }
     }
   }
-  var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
-  for function_symbol, body in offer_bodies {
-    mut offers.insert(function_symbol, body)
-  }
-  var compiled_codes = parallel_map(lowered, worker_count, work: fn(entry) {
-    var fragments: List[object.Fragment] = List.with_capacity(entry.codes.length())
-    for code in entry.codes {
-      let inlined = inline_body(copy code.body, offers)
-      let fragment = generate_body(target, code.name, own inlined, is_release: true)
-      mut fragments.push(if code.is_written { own fragment } else { own fragment with (lines: []) })
+  mut compiled_fragments.reverse()
+  var compiled: List[CompiledEntry] = List.with_capacity(metadata.length())
+  for entry in own metadata {
+    var owned: List[object.Fragment] = List.with_capacity(entry.code_count + entry.owned.length())
+    for _ in 0..entry.code_count {
+      if compiled_fragments.is_empty() {
+        Panic.crash("compiler bug: release compilation produced fewer fragments than lowered")
+      }
+      match mut compiled_fragments.pop() {
+        Some(fragment) => mut owned.push(own fragment)
+        None => Panic.crash("compiler bug: release compilation missed a lowered fragment")
+      }
     }
-    own fragments
-  })
-  mut compiled_codes.reverse()
-  var compiled: List[CompiledEntry] = List.with_capacity(lowered.length())
-  for entry in own lowered {
-    if compiled_codes.is_empty() {
-      Panic.crash("compiler bug: release compilation produced fewer entries than lowered")
-    }
-    var owned = mut compiled_codes.pop()
     mut owned.append(own entry.owned)
     mut compiled.push(CompiledEntry(own owned, shared: own entry.shared, sites: own entry.sites))
   }
