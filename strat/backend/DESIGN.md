@@ -563,8 +563,10 @@ image is damaged. The compilation returns the new
 baseline with the change, so the baseline names the revision that was compiled.
 
 The linked program has five indexes: the units of a definition's body, its readers,
-the units with positions in it, the referrers of a symbol, and its callers in
-threaded code. An edit records the added and the removed units of an entry without
+the units with positions in it, the referrers of a symbol, and its callers. The
+callers of a release are the units that call the symbol in their written body or in
+their threaded code. A runtime routine calls program functions that it does not
+reference, so the callers are not a part of the referrers. An edit records the added and the removed units of an entry without
 reading it. A lookup and the store of the program combine the stored entry with
 that record.
 
@@ -589,8 +591,8 @@ A release starts at the changed functions and works towards their callers. A cal
 enters when the output digest of a callee's relation changes, and not before. The
 summaries propagate first, along the calls of the written bodies. The escapes and
 the result ranges follow, along the calls of the threaded code, because an inlined
-body brings calls into a function that its source does not contain. The linked
-program therefore indexes the callers in threaded code.
+body brings calls into a function that its source does not contain. The index of
+callers holds the calls of both.
 
 A function enters together with its recursive group, which the linked unit records.
 An added call can create a group. The build then searches from the callee downwards
