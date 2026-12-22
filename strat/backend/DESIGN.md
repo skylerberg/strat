@@ -240,6 +240,10 @@ The form decides what the types hold:
   function's id, or the address and the id of its interface.
 - **An item is an entry of the procedure.** What a unit references is the list in the
   head, and no walk over the statements finds it.
+- **A record of words that no type of the program names is a slot, not a layout.** An
+  environment, a record of evidence, and the outputs of a foreign call are written as
+  `v1: ptr = slot 24 bytes`. Its words are `v1.* + 8`: a pointer, an offset, and a scalar
+  or a pointer. There is no place for the whole slot, so nothing copies or passes it.
 - **A wide statement stands behind one indirection**, with its operands. A record of ten
   fields does not set the size of an addition.
 
