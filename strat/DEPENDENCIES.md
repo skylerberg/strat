@@ -24,9 +24,9 @@ cannot introduce a dependency.
 | Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
-| Interfaces | Provided members | Adding a visible method can change lookup for its receiver and name. |
+| Interfaces | Capability implementations | Each implementation publishes the head of its implementing type. |
 | Inference | References | The typed definition and its evidence refer to these declarations. |
-| Inference | Method lookups | Finding a method depends on the receiver and the method name. |
+| Inference | Body lookups | A `provide` expression depends on the implementations for its type. Monitor checks depend on the capability and its methods. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
 | Proof | Contracts | The proof relies on these specifications. |
