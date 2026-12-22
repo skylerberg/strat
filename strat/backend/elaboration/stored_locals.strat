@@ -6,28 +6,89 @@ use mir.mir
 use standard_library.libc
 use support.language
 
-type Binding(source: mir.Place, mode: language.Mode)
+type Reached =
+  | Storage(local: UInt64)
+  | Held(local: UInt64)
+  | Static
+
+type Binding(reached: Reached, mode: language.Mode)
 
 type Bindings(by_local: Map[UInt64, List[Binding]])
 
-fn list_bindings(body: mir.GraphBody) -> Bindings {
+type Location = Owned | Copied | Elsewhere
+
+fn follow_step(
+  typing: mut representation.Types,
+  base: executable.Place,
+  step: executable.Step,
+  location: Location,
+) -> Result[Location, Inconsistency] {
+  match step {
+    Field(_) => Ok(location)
+    DereferenceMutable => Ok(Location.Elsewhere)
+    DereferenceView => match base.type {
+      View(viewed) if !(location is Elsewhere) => match accept_type(mut typing.find_view(viewed))? {
+        Copied(_) => Ok(Location.Copied)
+        Pointed(_) => Ok(Location.Elsewhere)
+      }
+      _ => Ok(Location.Elsewhere)
+    }
+    VariantField(variant, ..) => {
+      let is_boxed = accept_type(mut typing.list_field_types(base.type, Some(variant)))?.is_boxed
+      Ok(if location is Copied && is_boxed { Location.Elsewhere } else { location })
+    }
+    Element(sequence, ..) | Range(sequence, ..) =>
+      Ok(if location is Copied && sequence is Buffer { Location.Elsewhere } else { location })
+  }
+}
+
+fn find_location(typing: mut representation.Types, place: executable.Place) -> Result[Location, Inconsistency]
+  decreases place
+{
+  match place.source {
+    Root(_) => Ok(Location.Owned)
+    Selected(base, step) => {
+      let location = find_location(mut typing, base)?
+      follow_step(mut typing, base, step, location)
+    }
+  }
+}
+
+fn find_reached(
+  typing: mut representation.Types,
+  scope: Scope,
+  bound: UInt64,
+  source: mir.Place,
+) -> Result[Reached, Inconsistency]
+  uses RunForever
+{
+  let Local(origin) = source.root else {
+    return Ok(Reached.Static)
+  }
+  let place = adapt(locate(mut typing, scope, source)?, scope.find_local(bound)?.type)?
+  match find_location(mut typing, place)? {
+    Owned | Copied => Ok(Reached.Storage(origin))
+    Elsewhere => Ok(Reached.Held(origin))
+  }
+}
+
+fn list_bindings(
+  typing: mut representation.Types,
+  scope: Scope,
+  body: mir.GraphBody,
+) -> Result[Bindings, Inconsistency]
+  uses RunForever
+{
   var by_local: Map[UInt64, List[Binding]] = [:]
   for block in body.blocks {
     for statement in block.statements {
-      if statement.kind is Basic(Bind(local, source, mode, ..)) {
-        mut by_local.get_or_insert(local, default: []).push(Binding(source: copy source, mode))
+      if statement.kind is Basic(Bind(local, source, mode, ..)) && !scope.is_erased(mir.Place.local(local)) {
+        let reached = find_reached(mut typing, scope, local, source)?
+        mut by_local.get_or_insert(local, default: []).push(Binding(own reached, mode))
       }
     }
   }
-  Bindings(own by_local)
-}
-
-fn crosses_borrow(place: mir.Place) -> Bool {
-  place.projections.any(fn(projection) { projection is DerefMut | DerefView })
-}
-
-fn may_stay_in_storage(place: mir.Place) -> Bool {
-  !place.projections.any(fn(projection) { projection is DerefMut })
+  Ok(Bindings(own by_local))
 }
 
 fn Bindings.list_storage(self, recorded: mir.BodyDependencies, source: mir.SourceRoot) -> List[mir.SourceRoot]
@@ -49,20 +110,14 @@ fn Bindings.list_storage(self, recorded: mir.BodyDependencies, source: mir.Sourc
       continue
     }
     for binding in bindings {
-      let place = binding.source
-      match place.root {
-        Local(origin) if crosses_borrow(place) => {
-          if recorded.locals.get(origin) is Some(known) {
-            for dependency in known.held {
-              mut pending.push(copy dependency.source.root)
-            }
-          }
-          if may_stay_in_storage(place) {
-            mut pending.push(mir.SourceRoot.Storage(origin))
+      match binding.reached {
+        Storage(origin) => mut pending.push(mir.SourceRoot.Storage(origin))
+        Held(origin) => if recorded.locals.get(origin) is Some(known) {
+          for dependency in known.held {
+            mut pending.push(copy dependency.source.root)
           }
         }
-        Local(origin) => mut pending.push(mir.SourceRoot.Storage(origin))
-        Constant(_) | Literal(..) => mut pending.push(mir.SourceRoot.Static)
+        Static => mut pending.push(mir.SourceRoot.Static)
       }
     }
   }
@@ -169,22 +224,25 @@ fn declare_locals(
     winners: list_winners(body),
     system,
   )
-  let bindings = list_bindings(body)
   let ids = number_locals(body)
+  for local, id in ids {
+    let type = scope.instantiate(mut typing, require(body.locals.get(local))?.local_type)?
+    mut scope.locals.insert(local, KnownLocal(id: executable.LocalId(id), own type))
+  }
+  let bindings = list_bindings(mut typing, scope, body)?
   var locals: List[executable.Local] = []
   for local, info in body.locals.enumerate() {
     if !is_runtime(info) {
       continue
     }
-    let type = scope.instantiate(mut typing, info.local_type)?
-    let known = require(copy recorded.locals.get(local))?
+    let known = require(recorded.locals.get(local))?
     let is_rebound = info.has_several_bindings || exported.contains(local)
     let kind = bindings.classify(recorded, ids, local, is_rebound)
     let dependencies = mir.LocalDependencies(
       held: bindings.rename_dependencies(recorded, ids, known.held),
       behind: bindings.rename_dependencies(recorded, ids, known.behind),
     )
-    mut scope.locals.insert(local, KnownLocal(id: executable.LocalId(locals.length()), type: copy type))
+    let type = copy scope.find_local(local)?.type
     mut locals.push(executable.Local(own kind, own type, own dependencies, origin: info.origin))
   }
   Ok(DeclaredLocals(own locals, own scope))
