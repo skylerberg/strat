@@ -117,6 +117,10 @@ out, and where evidence and captured values are stored. `translation` answers ho
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Who adopts memory adopts what lies beneath it.** `relate_adopted` relates each
+  pointer in the adopted memory that the body uses to the same pointer in the owner.
+  Without that relation the memory behind it has no name of the caller, and the
+  return discards its contents.
 - **Each region is searched for such a name by itself.** `list_events` goes over the
   steps once and gives each region the steps that touch it. The search starts at the
   steps that end the region and visits only blocks from which its last access can be
@@ -689,6 +693,19 @@ a parameter, needs no refinement.
 `DivisorOf` names the dividend because the quotient of the least integer by
 minus one traps on x86-64, and only the pair of operands excludes that case.
 
+A generator reads no refinement. `ssa.lower` turns a function into a
+`LoweredFunction`, whose steps cannot be a `Refine`, and keeps what a generator needs
+in another form:
+
+- **Each use names the refined value.** Values are numbered in the order of their
+  homes, so the operands of an operation come before it, through refinements as well.
+- **An operation that needs a claim is a step.** A division, a remainder, or a
+  conversion to an integer becomes `Compute` where its operands are first available,
+  because a generator may move any other pure operation above a branch. A constant
+  operand needs no claim, so its operation stays a pure one.
+- **`is_inbounds` states that an address does not wrap.** It holds for a constant
+  displacement within the extent of its base.
+
 Every operator names the type of its operands, and `meaning` defines its
 result. Arithmetic wraps, and a shift counts its amount modulo the width. An
 operation has no flag for overflow, because the refined range of its operands
@@ -738,7 +755,7 @@ therefore follow from one pass, and `ssa.check` rejects any other graph.
 `ssa.check` establishes that each value has one definition that dominates its
 uses, that types match, that guarded operands are proven, and that contents
 are linear. `Function.draft` states that every reference is in range, so a pass
-can index a checked function without `Panic`. `Function.homes` gives the point
+can index a checked function without `Panic`. `Function.homes` is a proof function that gives the point
 where each value becomes available. The theorem `uses_are_available` states for a
 block that the home of each scalar operand precedes its use in a step, a
 terminator, or an edge. A proof names it where it needs the fact, so the
