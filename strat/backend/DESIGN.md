@@ -612,6 +612,11 @@ An added call can create a group. The build then searches from the callee downwa
 and from the caller upwards in turn, and stops when one side is exhausted. If the two
 meet, all transitive callers of the caller enter.
 
+A release refuses a program that reaches a `todo`, an `echo`, or an unfinished
+proof. `LinkedProgram.trace` lists what the program reaches, so the compiler
+knows it only after it has generated the changed units. A refused release
+therefore costs a compilation. It leaves the previous executable in place.
+
 ## The address space
 
 `linker` divides the address space into regions. A region has a section and a
