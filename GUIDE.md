@@ -318,7 +318,7 @@ calls a function named `copy`.
 Use `==` and `!=` for equality. Use `Ordered.compare(a, b)` for three-way
 comparison, `Ordered.min(a, b)`, `Ordered.max(a, b)`, and
 `Ordered.clamp(value, low, high)` for selection, and `Hash.hash(value, state)`
-for hashing. Proofs use `Encode.encoding(value)`. A method declared on
+for hashing. Proofs use `Hash.encoding(value)`. A method declared on
 the carrier can use any of these names without changing these operations.
 
 Storing a value in a `var`, an `own` parameter, a record field, a collection
@@ -1495,8 +1495,9 @@ test "maps, sets, and deque" uses Panic {
   Calls infer type arguments from the expected result type and arguments
   left-to-right; pass them explicitly when context is ambiguous
   (`List[String].with_capacity(8)`).
-- **Conditional method bounds** attach directly to a generic type's method
-  signature (`Pair[Value: Ordered].larger`).
+- Methods inherit the bounds of the type's parameters by position. For
+  `Map[Key: Hash, Value]`, a method on `Map[K, V]` can hash a `K`. A method
+  can add bounds. For example, `Map[K, V: Equal]` also permits equality on `V`.
 
 ```strat
 fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
@@ -1552,7 +1553,7 @@ format themselves through ordinary methods.
 |---|---|---|
 | `Equal` | `==`, `!=` | Structural equality |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
-| `Hash` | `hash`, map keys and set elements | Structural hashing |
+| `Hash` | `hash`, proof-only `encoding`, map keys and set elements | Structural hashing |
 | `Decomposable` | Inspect a value with `reflect` | Each runtime field, or the base of a refinement, is decomposable |
 | `Constructible` | Initialize fields or a base with `construct` | Each field, or the base, is constructible and construction can check the invariants |
 
