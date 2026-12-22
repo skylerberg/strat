@@ -1924,6 +1924,18 @@ clauses (any function called from a cost-bounded function must also state a
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
 `potential(value)`, and `time(callback)`.
 
+An operation on a type parameter can have a variable cost. In a cost bound,
+`Equal.time[Element]` bounds the time for one equality comparison. For
+example, a linear search has time bound
+`O(items.length() * Equal.time[Element])`. The caller can omit the comparison
+factor when the element type has constant-time equality.
+
+`Ordered.time[T]`, `Hash.time[T]`, and `Copyable.time[T]` bound the time for
+one comparison, hash, and copy respectively. Each bound also supports
+`allocations` and `allocated_bytes` for the corresponding resource. A
+callback parameter uses `time(visit)`, `allocations(visit)`, or
+`allocated_bytes(visit)`.
+
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.
 A function that advances a `mut` cursor can bound its cost by how far it
