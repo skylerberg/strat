@@ -23,7 +23,6 @@ cannot introduce a dependency.
 |---|---|---|
 | Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
-| Resolution | Absent names | Introducing a declaration at this name can change resolution. The lookup key survives absence. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
 | Interfaces | Provided members | Adding a visible method can change lookup for its receiver and name. |
 | Inference | References | The typed definition and its evidence refer to these declarations. |
