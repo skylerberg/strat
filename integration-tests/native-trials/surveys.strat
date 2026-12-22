@@ -10,13 +10,16 @@ use support.path
 
 type SurveyedProgram(name: String, location: files.Path)
 
+type UncompiledUnit(name: String, cause: String)
+
 type Failure =
   | Unchecked(error: TrialError)
   | WithoutEntry
-  | Uncompiled(profile: build.Profile, unit: String, cause: String)
+  | Uncompiled(profile: build.Profile, units: List[UncompiledUnit])
   | Unrunnable(profile: build.Profile, error: TrialError)
   | Defective(profile: build.Profile, defects: List[build.Defect])
   | Wrong(profile: build.Profile, run: ProcessRun)
+  | FailedTests(profile: build.Profile, failures: List[String])
   | Leaking(profile: build.Profile, leaks: UInt64)
 
 type Survey(name: String, failure: Option[Failure])
@@ -98,18 +101,26 @@ fn find_subject(definitions: program.Program.Typed, failure: build.LoweringFailu
   }
 }
 
+fn describe_failed_unit(definitions: program.Program.Typed, failed: build.FailedUnit) -> UncompiledUnit {
+  UncompiledUnit(
+    name: match find_subject(definitions, failed.failure) {
+      Some(subject) => "${failed.name} needs ${subject}"
+      None => failed.name.copy()
+    },
+    cause: name_variants(failed.failure),
+  )
+}
+
+fn fail_program(profile: build.Profile, cause: own String) -> Failure {
+  Failure.Uncompiled(profile, units: [UncompiledUnit(name: "program", own cause)])
+}
+
 fn describe_uncompiled(definitions: program.Program.Typed, profile: build.Profile, error: TrialError) -> Failure {
   match error {
-    Unbuilt(FailedLowering(unit, failure)) => Failure.Uncompiled(
-      profile,
-      unit: match find_subject(definitions, failure) {
-        Some(subject) => "${unit} needs ${subject}"
-        None => unit.copy()
-      },
-      cause: name_variants(failure),
-    )
-    Unbuilt(other) => Failure.Uncompiled(profile, unit: "program", cause: name_variants(other))
-    Unlinked(link_error) => Failure.Uncompiled(profile, unit: "program", cause: name_variants(link_error))
+    Unbuilt(FailedLowering(units)) =>
+      Failure.Uncompiled(profile, units: units.map(fn(failed) { describe_failed_unit(definitions, failed) }))
+    Unbuilt(other) => fail_program(profile, name_variants(other))
+    Unlinked(link_error) => fail_program(profile, name_variants(link_error))
     _ => Failure.Unrunnable(profile, error: error.copy())
   }
 }
@@ -124,7 +135,7 @@ fn survey_profile(
 ) -> Option[Failure]
   uses Clock, Environment, FileWrite, Handles, Panic, Processes, RunForever, Tasks
 {
-  let built = match build_natively(program, roots, target, lowering, profile) {
+  let built = match build_natively(program, roots, target, lowering, profile, default_strategy(profile)) {
     Ok(built) => own built
     Err(error) => return Some(describe_uncompiled(program.definitions, profile, error))
   }
@@ -140,6 +151,8 @@ fn survey_profile(
       Ok(Some(leaks)) => Some(Failure.Leaking(profile, leaks))
       Err(error) => Some(Failure.Unrunnable(profile, own error))
     }
+    Ok(run) if run.status == processes.ExitStatus.Exited(1) && roots is RunsTests(_) && lowering is New =>
+      Some(Failure.FailedTests(profile, failures: describe_failed_tests(executable)))
     Ok(run) => Some(Failure.Wrong(profile, run: run.copy()))
     Err(error) => Some(Failure.Unrunnable(profile, own error))
   }
@@ -161,18 +174,12 @@ fn survey_program(
   }
   var packages = [standard.copy()]
   mut packages.append_items(own_packages)
-  let checked = match check_packages(
-    mut store,
-    program.name,
-    packages,
-    target.system(),
-    list_roots: fn(entries) {
-      match find_roots(entries) {
-        Some(roots) => roots.definitions()
-        None => []
-      }
-    },
-  ) {
+  let checked = match check_packages(mut store, program.name, packages, target.system(), list_roots: fn(entries) {
+    match find_roots(entries) {
+      Some(roots) => roots.definitions()
+      None => []
+    }
+  }) {
     Ok(checked) => own checked
     Err(error) => return Some(Failure.Unchecked(own error))
   }
@@ -205,11 +212,18 @@ fn describe_trial_error(error: TrialError) -> String {
   }
 }
 
+fn Failure.causes(self) -> List[String] {
+  match self {
+    Uncompiled(units, ..) => units.map(fn(unit) { unit.cause.copy() }).sorted_unique()
+    _ => [self.cause()]
+  }
+}
+
 fn Failure.cause(self) -> String {
   match self {
     Unchecked(error) => describe_trial_error(error)
     WithoutEntry => "defines neither tests nor main"
-    Uncompiled(cause, ..) => cause.copy()
+    Uncompiled(units, ..) => format.join(units.map(fn(unit) { unit.cause.copy() }), separator: ", ")
     Unrunnable(error, ..) => describe_trial_error(error)
     Defective(defects, ..) => match defects.first() {
       Some(defect) => "defect ${describe_defect(defect)}"
@@ -219,14 +233,19 @@ fn Failure.cause(self) -> String {
       Exited(code) => "exits with status ${code}"
       Signaled(_) => "ends by a signal"
     }
+    FailedTests(..) => "fails tests"
     Leaking(..) => "leaks"
   }
 }
 
 fn Failure.detail(self) -> String {
   match self {
-    Uncompiled(profile, unit, cause) => "${describe_profile(profile)}, ${unit}: ${cause}"
+    Uncompiled(profile, units) => {
+      let described = units.map(fn(unit) { "${unit.name}: ${unit.cause}" })
+      "${describe_profile(profile)}, ${format.join(described, separator: "; ")}"
+    }
     Wrong(profile, run) => "${describe_profile(profile)}, ${self.cause()}: ${run.errors.trim()}"
+    FailedTests(profile, failures) => "${describe_profile(profile)}, ${format.join(failures, separator: "; ")}"
     Leaking(profile, leaks) => "${describe_profile(profile)}, leaks ${leaks} blocks"
     Unrunnable(profile, ..) | Defective(profile, ..) => "${describe_profile(profile)}, ${self.cause()}"
     Unchecked(_) | WithoutEntry => self.cause()
@@ -239,8 +258,11 @@ fn count_causes(surveys: List[Survey]) -> List[CauseCount] {
   var counts: Map[String, UInt64] = [:]
   for survey in surveys {
     if survey.failure is Some(failure) {
-      let count = mut counts.get_or_insert(failure.cause(), default: 0)
-      count = count.wrapping_add(1)
+      let causes = failure.causes()
+      for cause in own causes {
+        let count = mut counts.get_or_insert(own cause, default: 0)
+        count = count.wrapping_add(1)
+      }
     }
   }
   var listed: List[CauseCount] = []
