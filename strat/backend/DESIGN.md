@@ -55,6 +55,12 @@ stored. `translation` answers how the machine does it.
 - **A call takes its effects from the callee's signature.** `Writer.call` takes
   the callee, the arguments, and the places that each argument may point to, and
   no effects. An effect through an argument without a place is an error.
+- **An inferred footprint narrows the declared effects.** `thread` takes the
+  footprints of the callees. It cuts each declared effect down to the places that the
+  callee's footprint names, in the callee's own names, and then replaces them by the
+  places of the arguments. An effect that ends or creates memory stays as declared,
+  except a partial free of a callee that frees nothing. No address is analyzed to
+  find where an argument points.
 - **`finish` compares the body with its signature.** The two are written by
   different code. An access through a parameter's own place must lie inside a
   place whose declared access permits it, and otherwise `finish` returns
@@ -165,11 +171,13 @@ A program that the C backend compiles and this one does not is a defect.
   other case unreachable. A crash that names a compiler bug marks a proof
   that is missing.
 - The front end knows nothing of sizes, layouts, or limits of a target. A type
-  can have more elements than memory has bytes, by the length of an array.
-  Such a program compiles, and a function that needs a value of the type ends
-  as it does for any value that does not fit: the stack is exhausted.
+  can have more elements than memory has bytes, by the length of an array or
+  by records that nest. Such a program compiles, and a function whose locals
+  do not fit into memory ends as any function does whose frame is too large:
+  the stack is exhausted.
 - The distance of a call is the linker's matter. It reaches a far target
-  through a stub.
+  through a stub. An image holds at most 2 GiB, since the rows of the function
+  table hold signed distances of 32 bits.
 - Only the edges can fail: the store, and writing the image, when the disk or
   the system refuses.
 
@@ -462,13 +470,14 @@ rejects their incorrect variants, and the interpreter executes them.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
-Lowering stores the body that `emission` returns. A release then decides, from the
-callees upwards, which body each function offers to its callers. The next stage
-inlines the offered bodies, threads the result, and stores the draft for the
-relations and the passes. Its inputs are the body and the offers of the callees, so
-a changed offer threads the callers again. A
-draft that `ssa.check` rejects is a defect of the compiler and ends the build with
-its symbol and the violation.
+Lowering stores the body that `emission` returns. A release then
+works from the callees upwards. For each group of functions that call each other it
+inlines the bodies that the callees offer, threads the result with the callees'
+footprints, and infers the group's own footprints. A recursive group is threaded a
+second time with them. The summary of a function is the body that it offers and its
+footprint. A caller depends on the summary and on nothing else, so an edit that
+leaves the summary unchanged does not thread the callers again. A development build
+threads each body by itself.
 
 The driver stores the linked program, with its references and placements, in one
 compact file that each command loads. `records` keeps sorted
@@ -484,8 +493,9 @@ unchanged instance is neither read nor visited.
 Declared effects come from a signature. An inferred footprint comes from a body
 and only narrows them. A development build uses only declared effects, so an
 edit of a body recompiles the instances of that function and nothing else. A release build
-also uses the four relations of `relations`. Each is stored separately, so a
-changed escape does not invalidate a consumer of a range.
+also uses the summary of each callee and the two other relations of `relations`.
+Each is stored separately, so a changed escape does not invalidate a consumer of a
+range.
 
 ## Open decisions
 
