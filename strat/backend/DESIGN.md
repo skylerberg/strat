@@ -379,9 +379,18 @@ therefore follow from one pass, and `ssa.check` rejects any other graph.
 
 `ssa.check` establishes that each value has one definition that dominates its
 uses, that types match, that guarded operands are proven, and that contents
-are linear. The checker is tested for these properties and does not state them
-as postconditions. `Function.draft` does state that every reference is in
-range, so a pass can index a checked function without `Panic`.
+are linear. `Function.draft` states that every reference is in range, so a pass
+can index a checked function without `Panic`. `Function.homes` gives the point
+where each value becomes available. The theorem `uses_are_available` states for a
+block that the home of each scalar operand precedes its use in a step, a
+terminator, or an edge. A proof names it where it needs the fact, so the
+quantifiers stay out of the context of every other proof.
+`computed_values_follow_their_operands` states that a computed value is available
+no earlier than its operands, and `definitions_are_homes` that the home of a
+parameter is the start of its block and the home of an output the point after its
+step. The order of homes is transitive. A computed value
+that nothing uses can have no home. The checker is tested for the other
+properties and does not state them as postconditions.
 
 `ssa.check` cannot see that two regions name the same memory, because an
 address carries no region. Disjointness is a claim of the partition, and each
@@ -519,7 +528,7 @@ links the whole image.
 
 `publish_build` does these steps. It takes the compilation as a function, which it
 calls again with an empty program when the linked program, the placements, or the
-image is damaged, or when the change appends a region. The compilation returns the new
+image is damaged. The compilation returns the new
 baseline with the change, so the baseline names the revision that was compiled.
 
 The linked program has five indexes: the units of a definition's body, its readers,
@@ -582,7 +591,8 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
 
 ## The image of a development build
 
-`image.render` writes a release: each segment is as long as its contents.
+Each region of the linker is one segment of the file, and the file holds the whole
+region. `image.render` writes a release, whose regions have no reserved space.
 `image.render_patchable` writes a development image, which a later build changes
 in place of its copy:
 
@@ -593,14 +603,16 @@ in place of its copy:
 | Tables | The imports, the starts of the fixup chains, and the map of the file, followed by reserved zeros | Whole |
 | Signature (Mach-O) | The hash of each page of 4 KiB | The hashes of the pages that were written |
 
-- **The map is in the image.** It lists the segments with their addresses, file
-  offsets, and lengths, and the imports in the order of their ordinals. A Mach-O
+- **The map is in the image.** It lists the segments with their addresses and
+  lengths, and the imports in the order of their ordinals. The file offset of a segment
+  follows from the lengths before it. A Mach-O
   file locates it with `LC_NOTE`, an ELF file with a note.
 - **The stamp is `LC_UUID` or the GNU build ID.** A patch derives it from the
   previous stamp and the bytes that it writes, so no build hashes the whole file.
-- **Reserved space is a quarter of the length and 64 KiB more.** If a segment or the
-  tables outgrow it, `PatchPlan.revise` renders the whole file again from the old
-  one, with new reserved space. The linker moves no address then.
+- **Growth is a patch.** A region that the linker appends takes the place of the
+  tables, and the tables are written again behind it. They have reserved space of their
+  own, and move only when they outgrow it. If the signature of a Mach-O file moves, the
+  patch reads the hashes of the old file and hashes only the pages that it writes.
 - **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
   replaces leave their chain, and new pointers enter it.
 - **A development image has no symbol table.** Its names would be stale after a
@@ -620,8 +632,6 @@ A copy costs work proportional to the image. On ext4, only this step of a patch 
 
 ## Open decisions
 
-- **Dominance queries.** `Dominators.dominates` walks the dominator tree, so
-  a query costs its depth. A large function may need a constant-time query.
 - **Element disjointness.** All elements of a buffer share one region. The
   proof that two indices differ is not yet represented.
 - **Vectors.** SSA has no vector type.
