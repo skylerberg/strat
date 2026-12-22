@@ -55,6 +55,12 @@ stored. `translation` answers how the machine does it.
 - **A call takes its effects from the callee's signature.** `Writer.call` takes
   the callee, the arguments, and the places that each argument may point to, and
   no effects. An effect through an argument without a place is an error.
+- **An inferred footprint narrows the declared effects.** `thread` takes the
+  footprints of the callees. It cuts each declared effect down to the places that the
+  callee's footprint names, in the callee's own names, and then replaces them by the
+  places of the arguments. An effect that ends or creates memory stays as declared,
+  except a partial free of a callee that frees nothing. No address is analyzed to
+  find where an argument points.
 - **`finish` compares the body with its signature.** The two are written by
   different code. An access through a parameter's own place must lie inside a
   place whose declared access permits it, and otherwise `finish` returns
@@ -165,11 +171,13 @@ A program that the C backend compiles and this one does not is a defect.
   other case unreachable. A crash that names a compiler bug marks a proof
   that is missing.
 - The front end knows nothing of sizes, layouts, or limits of a target. A type
-  can have more elements than memory has bytes, by the length of an array.
-  Such a program compiles, and a function that needs a value of the type ends
-  as it does for any value that does not fit: the stack is exhausted.
+  can have more elements than memory has bytes, by the length of an array or
+  by records that nest. Such a program compiles, and a function whose locals
+  do not fit into memory ends as any function does whose frame is too large:
+  the stack is exhausted.
 - The distance of a call is the linker's matter. It reaches a far target
-  through a stub.
+  through a stub. An image holds at most 2 GiB, since the rows of the function
+  table hold signed distances of 32 bits.
 - Only the edges can fail: the store, and writing the image, when the disk or
   the system refuses.
 
@@ -462,20 +470,47 @@ rejects their incorrect variants, and the interpreter executes them.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
-Lowering stores the body that `emission` returns. A release then decides, from the
-callees upwards, which body each function offers to its callers. The next stage
-inlines the offered bodies, threads the result, and stores the draft for the
-relations and the passes. Its inputs are the body and the offers of the callees, so
-a changed offer threads the callers again. A
-draft that `ssa.check` rejects is a defect of the compiler and ends the build with
-its symbol and the violation.
+Lowering stores the body that `emission` returns. A release then
+works from the callees upwards. For each group of functions that call each other it
+inlines the bodies that the callees offer, threads the result with the callees'
+footprints, and infers the group's own footprints. A recursive group is threaded a
+second time with them. The summary of a function is the body that it offers and its
+footprint. A caller depends on the summary and on nothing else, so an edit that
+leaves the summary unchanged does not thread the callers again. A development build
+threads each body by itself.
 
-The driver stores the linked program, with its references and placements, in one
-compact file that each command loads. `records` keeps sorted
-keys and records in the bytes of the file and decodes a record when it is looked
-up. An edit appends a checked segment, and a file that has grown by an eighth is
-rewritten. For 25,000 units, to load, edit one function, link, and write takes 4
-to 7 ms.
+`stored_program` keeps what the next build needs in one file for each program:
+the linked program with its units and references, the placements with the
+addresses, and the baseline. The baseline names the revision of the code database
+that the program was built from. The backend stores its bytes and does not read
+them. The next build passes the baseline to the front end, which answers with the
+changed and the relocated definitions.
+
+The linked program and the placements are two sections, and each package defines
+its own format with `records`. `records` keeps sorted keys and records in the
+bytes of a section and decodes a record when it is looked up. A small edit extends
+a section by a checked segment, and a section that has grown by an eighth is
+encoded again.
+
+The image carries a stamp, and the file has the stamp in its name and in the digest
+of its format. The image alone therefore selects the program that describes it. A
+build goes through these steps:
+
+1. It reads the stamp of the image and loads the program stored for it.
+2. It compiles the change and links it, which yields an update of the image and the
+   new placements.
+3. It writes the new image to a temporary file. The old image does not change.
+4. `replace_program` writes the program for the new stamp, renames the new image
+   over the old one, and removes the programs of other stamps.
+
+The rename of the image is the only commit point. Before it, the old image names
+the old program, which still exists. After it, the new image names the new
+program. A build that changes no byte of the image keeps the stamp and replaces
+the program by a rename.
+
+If the image has no stamp, or no intact program of the same compiler is stored for
+it, the build starts from an empty program. It reuses the artifacts of `store` and
+links the whole image.
 
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
@@ -484,8 +519,47 @@ unchanged instance is neither read nor visited.
 Declared effects come from a signature. An inferred footprint comes from a body
 and only narrows them. A development build uses only declared effects, so an
 edit of a body recompiles the instances of that function and nothing else. A release build
-also uses the four relations of `relations`. Each is stored separately, so a
-changed escape does not invalidate a consumer of a range.
+also uses the summary of each callee and the two other relations of `relations`.
+Each is stored separately, so a changed escape does not invalidate a consumer of a
+range.
+
+## The image of a development build
+
+`image.render` writes a release: each segment is as long as its contents.
+`image.render_patchable` writes a development image, which a later build changes
+in place of its copy:
+
+| Part of the file | Contents | Written by a patch |
+|---|---|---|
+| Header | Load commands or program headers, the entry, the stamp | Whole |
+| Segments | Code, read-only data, and writable data, each followed by reserved zeros | The changed bytes in ELF, the changed pages of 16 KiB in Mach-O |
+| Tables | The imports, the starts of the fixup chains, and the map of the file, followed by reserved zeros | Whole |
+| Signature (Mach-O) | The hash of each page of 4 KiB | The hashes of the pages that were written |
+
+- **The map is in the image.** It lists the segments with their addresses, file
+  offsets, and lengths, and the imports in the order of their ordinals. A Mach-O
+  file locates it with `LC_NOTE`, an ELF file with a note.
+- **The stamp is `LC_UUID` or the GNU build ID.** A patch derives it from the
+  previous stamp and the bytes that it writes, so no build hashes the whole file.
+- **Reserved space is a quarter of the length and 64 KiB more.** If a segment or the
+  tables outgrow it, `PatchPlan.revise` renders the whole file again from the old
+  one, with new reserved space. The linker moves no address then.
+- **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
+  replaces leave their chain, and new pointers enter it.
+- **A development image has no symbol table.** Its names would be stale after a
+  patch.
+
+`image` reads and writes no file. A `PatchPlan` lists the ranges of the old file that
+it needs and returns the writes. `image_file` reads the ranges, clones the file,
+writes, and renames. It never changes the published file, because macOS can kill a
+process whose signed executable changes, and Linux refuses to write to a running one.
+
+| System | Copy |
+|---|---|
+| macOS | `cp -c`, a clone on APFS, else a copy |
+| Linux | `cp --reflink=auto`, a clone on Btrfs and XFS, else a copy in the kernel |
+
+A copy costs work proportional to the image. On ext4, only this step of a patch does.
 
 ## Open decisions
 
