@@ -1,0 +1,120 @@
+use backend.build
+use backend.instances
+use backend.sites
+use backend.store
+use codegen.lowered
+use compilation
+use core.identity
+use core.program
+use database
+use diagnostics.locations
+use mir.mir
+use standard.binary
+use standard.sqlite
+use support.source
+use type_properties
+use workspace
+
+public type CompilationError =
+  | Unread(error: sqlite.Error)
+  | Unbuilt(error: build.BuildError)
+
+public type CodeRevision(baseline: List[UInt8], changes: build.Changes)
+
+public fn advance_baseline(
+  code_database: mut database.Store,
+  session: workspace.DatabaseSession,
+  previous: Option[List[UInt8]],
+) -> Result[CodeRevision, sqlite.Error]
+  uses RunForever
+{
+  let known: Option[database.CodeBaseline] = match previous {
+    Some(bytes) => binary.decode[database.CodeBaseline](bytes).ok()
+    None => None
+  }
+  let update = mut code_database.advance_code_baseline(known, session.active_package_ids)?
+  let changes = match update.changes {
+    Unknown => build.Changes.Unknown
+    Known(changed, relocated) => build.Changes.Known(
+      changed: Set.from_elements(changed.copy()),
+      relocated: Set.from_elements(relocated.copy()),
+    )
+  }
+  Ok(CodeRevision(baseline: binary.encode(update.baseline), own changes))
+}
+
+public fn resolve_position(
+  definitions: program.Program,
+  sources: locations.SourceMap,
+  position: build.SourcePosition,
+) -> sites.Position
+  uses Panic
+{
+  let site = lowered.Site(
+    definition: position.definition,
+    source_definition: position.definition,
+    position: match position.node {
+      Some(number) => match source.NodeId.parse("${number}") {
+        Ok(node) => lowered.SitePosition.Node(node)
+        Err(_) => lowered.SitePosition.Definition
+      }
+      None => lowered.SitePosition.Definition
+    },
+  )
+  let resolved = compilation.resolve_position(definitions, sources, site)
+  sites.Position(file: resolved.file.copy(), line: resolved.line, column: resolved.column)
+}
+
+public fn compile_program(
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  sources: mut locations.SourceMap,
+  mir_table: mir.MirTable,
+  evaluations: mut compilation.Evaluations,
+  code_database: mut database.Store,
+  session: workspace.DatabaseSession,
+  roots: List[instances.Instance],
+  changes: build.Changes,
+  linked: mut build.LinkedProgram,
+  configuration: build.Configuration,
+) -> Result[build.Compiled, CompilationError]
+  uses store.ArtifactStore, Tasks, Panic, RunForever
+{
+  var requested = linked.list_requested_code(roots, changes, definitions, type_facts, configuration).map_error(
+    fn(error) { CompilationError.Unbuilt(error.copy()) },
+  )?
+  while true {
+    let loaded = load_code(
+      mut definitions,
+      mut type_facts,
+      mut sources,
+      mir_table.copy(),
+      mut evaluations,
+      configuration.generator.system(),
+      mut code_database,
+      session,
+      roots,
+      requested,
+      linked,
+    ).map_error(fn(error) { CompilationError.Unread(error.copy()) })?
+    let outcome = build.compile_change(
+      definitions,
+      type_facts,
+      loaded.mir_table,
+      loaded.constants,
+      roots,
+      changes,
+      mut linked,
+      resolve_position: fn(position) { resolve_position(definitions, sources, position) },
+      configuration,
+    )
+    match own outcome {
+      Ok(compiled) => return Ok(own compiled)
+      Err(UnloadedCode(missing)) => match extend_request(requested, missing) {
+        Some(extended) => requested = own extended
+        None => return Err(CompilationError.Unbuilt(build.BuildError.UnloadedCode(own missing)))
+      }
+      Err(error) => return Err(CompilationError.Unbuilt(own error))
+    }
+  }
+}

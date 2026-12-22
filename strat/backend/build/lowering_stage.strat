@@ -14,7 +14,6 @@ use backend.runtime
 use backend.ssa
 use backend.structural
 use backend.translation
-use constant_value
 use core.identity
 use core.program
 use mir.mir
@@ -37,6 +36,7 @@ type LoweredUnit(
   references: List[CodeUnit],
   dependencies: List[identity.DefinitionId],
   positions: List[SourcePosition],
+  links: UnitLinks,
 )
 
 public type CheckedBody(graph: view mir.CheckedGraph, expansion_dependencies: view List[identity.DefinitionId])
@@ -51,11 +51,7 @@ public fn find_body(
   views mir_table
   uses Panic
 {
-  let written = specialization.Instance(
-    definition: function.definition,
-    arguments: instances.to_core_arguments(function.arguments),
-  )
-  let key = specialization.canonicalize(type_facts, written)
+  let key = specialization.canonicalize(type_facts, specialize(function))
   let graph = mir_table.find_instance_body(key)?
   let expansion_dependencies: view List[identity.DefinitionId] = match mir_table.instances.get(key) {
     Some(expanded) => expanded.dependencies
@@ -68,8 +64,12 @@ fn reference_instances(references: List[instances.Instance]) -> List[CodeUnit] {
   references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
 }
 
+fn collect_unlinked(body: own LoweredBody) -> LoweredUnit {
+  LoweredUnit(own body, references: [], dependencies: [], positions: [], links: unlinked.copy())
+}
+
 fn collect_rendered(fragments: List[object.Fragment]) -> LoweredUnit {
-  LoweredUnit(body: LoweredBody.Rendered(encode_fragments(fragments)), references: [], dependencies: [], positions: [])
+  collect_unlinked(LoweredBody.Rendered(encode_fragments(fragments)))
 }
 
 fn locate_positions(
@@ -128,12 +128,14 @@ fn translate_procedure(
     Ok(translated) => own translated
     Err(error) => return Err(LoweringFailure.Translating(own error))
   }
+  let located = locate_positions(positions, owner)
   Ok(
     LoweredUnit(
       body: LoweredBody.Written(own written),
       references: reference_items(program.list_items())?,
       dependencies: dependencies.copy(),
-      positions: locate_positions(positions, owner),
+      links: link_procedure(program, located, owner),
+      positions: own located,
     ),
   )
 }
@@ -173,6 +175,7 @@ fn lower_structure(
           references: reference_instances(structure.list_instances()),
           dependencies: mut typing.take_dependencies(),
           positions: [],
+          links: unlinked.copy(),
         ),
       ),
     )
@@ -195,12 +198,18 @@ fn lower_glue(
   }
 }
 
-fn describe_data(value: layout.Layout, datum: data.Datum, dependencies: List[identity.DefinitionId]) -> LoweredUnit {
+fn describe_data(
+  value: layout.Layout,
+  datum: data.Datum,
+  dependencies: List[identity.DefinitionId],
+  links: own UnitLinks,
+) -> LoweredUnit {
   LoweredUnit(
     body: LoweredBody.Datum(layout: value.copy(), datum: datum.copy()),
     references: reference_instances(datum.list_instances()),
     dependencies: dependencies.copy(),
     positions: [],
+    own links,
   )
 }
 
@@ -210,21 +219,32 @@ fn lower_table(
   instance: instances.Instance.ProviderTable | instances.Instance.LockedProviderTable | instances.Instance.TestTable | instances.Instance.MethodTable,
 ) -> Result[LoweredUnit, LoweringFailure] {
   match glue.resolve_table(mut typing, instance) {
-    Ok(resolved) => Ok(describe_data(resolved.table.layout, resolved.table.datum, resolved.dependencies))
+    Ok(resolved) => {
+      let links = match resolved.capability {
+        Some(capability) => UnitLinks.Table(capability)
+        None => unlinked.copy()
+      }
+      Ok(describe_data(resolved.table.layout, resolved.table.datum, resolved.dependencies, own links))
+    }
     Err(error) => Err(LoweringFailure.Gluing(own error))
   }
 }
 
 fn lower_constant(
   typing: mut representation.Types,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  constants: Map[identity.DefinitionId, Constant],
   constant: identity.DefinitionId,
-) -> Result[LoweredUnit, LoweringFailure] {
-  let value = constants.get(constant).ok_or(LoweringFailure.MissingBody(constant))?
+) -> Result[LoweredUnit, Unlowered] {
+  let value = match constants.get(constant) {
+    Some(Evaluated(value)) => value
+    Some(Unfinished(site)) => return Err(Unlowered.Unevaluated(site))
+    Some(Failed) => return Err(Unlowered.Unevaluated(None))
+    None => return Err(Unlowered.Unloaded)
+  }
   let _ = mut typing.take_dependencies()
   match mut typing.encode_constant(constant, value) {
-    Ok(encoded) => Ok(describe_data(encoded.layout, encoded.datum, mut typing.take_dependencies()))
-    Err(error) => Err(LoweringFailure.Typing(own error))
+    Ok(encoded) => Ok(describe_data(encoded.layout, encoded.datum, mut typing.take_dependencies(), unlinked.copy()))
+    Err(error) => Err(Unlowered.Failing(LoweringFailure.Typing(own error)))
   }
 }
 
@@ -238,7 +258,14 @@ fn lower_program_function(
   }
 }
 
-type LoweredInstance(unit: CodeUnit, outcome: Result[Option[LoweredUnit], LoweringFailure])
+type LoweredInstance(unit: CodeUnit, outcome: Result[Option[LoweredUnit], Unlowered])
+
+fn accept_lowered[Value: Storable](outcome: own Result[Value, LoweringFailure]) -> Result[Value, Unlowered] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(failure) => Err(Unlowered.Failing(own failure))
+  }
+}
 
 fn lower_instance(
   typing: mut representation.Types,
@@ -272,13 +299,13 @@ fn lower_function(
 {
   let Some(body) = find_body(type_facts, mir_table, function) else {
     return requested.map(fn(unit) {
-      LoweredInstance(unit: unit.copy(), outcome: Err(LoweringFailure.MissingBody(function.definition)))
+      LoweredInstance(unit: unit.copy(), outcome: Err(Unlowered.Unloaded))
     })
   }
   let elaborated = elaboration.elaborate_function(definitions, type_facts, mut typing, body.graph, function, system)
   var lowered: List[LoweredInstance] = []
   for instance in elaborated.graph.list_entries() {
-    let outcome = lower_instance(mut typing, elaborated, body.expansion_dependencies, instance, system)
+    let outcome = accept_lowered(lower_instance(mut typing, elaborated, body.expansion_dependencies, instance, system))
     mut lowered.push(LoweredInstance(unit: CodeUnit.Instance(instance.copy()), own outcome))
   }
   lowered
@@ -332,7 +359,7 @@ fn lower_work(
   definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
   mir_table: mir.CheckedTable,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  constants: Map[identity.DefinitionId, Constant],
   typing: mut representation.Types,
   work: LoweringWork,
   system: libc.System,
@@ -352,20 +379,18 @@ fn lower_work(
 
 fn lower_unit(
   definitions: program.Program.Typed,
-  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  constants: Map[identity.DefinitionId, Constant],
   typing: mut representation.Types,
   unit: CodeUnit,
   system: libc.System,
   counts_blocks: Bool,
-) -> Result[Option[LoweredUnit], LoweringFailure]
+) -> Result[Option[LoweredUnit], Unlowered]
   uses Panic, RunForever
 {
   match unit {
     MachineRoutine(_) => Ok(None)
     Text(text) => Ok(Some(collect_rendered([data.render_text(text)])))
-    Literal(rendered, ..) => Ok(
-      Some(LoweredUnit(body: LoweredBody.Rendered(rendered.copy()), references: [], dependencies: [], positions: [])),
-    )
+    Literal(rendered, ..) => Ok(Some(collect_unlinked(LoweredBody.Rendered(rendered.copy()))))
     RuntimeObject(static_object) => Ok(Some(collect_rendered([runtime.render_static_object(static_object, system)])))
     Routine(routine) => match runtime.lower_routine(routine, system, counts_blocks) {
       Ok(lowered) => {
@@ -373,19 +398,24 @@ fn lower_unit(
           Written(body) => LoweredBody.Written(body.copy())
           Assembled(draft) => LoweredBody.Routine(draft.copy())
         }
-        Ok(Some(LoweredUnit(own body, references: [], dependencies: [], positions: [])))
+        Ok(Some(collect_unlinked(own body)))
       }
-      Err(error) => Err(LoweringFailure.LoweringRuntime(own error))
+      Err(error) => Err(Unlowered.Failing(LoweringFailure.LoweringRuntime(own error)))
     }
-    InitializeSeeds => lower_program_function(mut typing, routines.ProgramFunction.InitializeSeeds)
-    RunScheduler => lower_program_function(mut typing, routines.ProgramFunction.RunScheduler)
-    FinishTask => lower_program_function(mut typing, routines.ProgramFunction.FinishTask)
-    BeginBlocking => lower_program_function(mut typing, routines.ProgramFunction.BeginBlocking)
-    EndBlocking => lower_program_function(mut typing, routines.ProgramFunction.EndBlocking)
+    InitializeSeeds =>
+      accept_lowered(lower_program_function(mut typing, routines.ProgramFunction.InitializeSeeds))
+    RunScheduler =>
+      accept_lowered(lower_program_function(mut typing, routines.ProgramFunction.RunScheduler))
+    FinishTask =>
+      accept_lowered(lower_program_function(mut typing, routines.ProgramFunction.FinishTask))
+    BeginBlocking =>
+      accept_lowered(lower_program_function(mut typing, routines.ProgramFunction.BeginBlocking))
+    EndBlocking =>
+      accept_lowered(lower_program_function(mut typing, routines.ProgramFunction.EndBlocking))
     Instance(instance) => Ok(
       Some(match instance {
-        Function(function) | Lambda(enclosing: function, ..) | Task(enclosing: function, ..) =>
-          return Err(LoweringFailure.MissingBody(function.definition))
+        Function(_) | Lambda(..) | Task(..) =>
+          return Err(Unlowered.Unloaded)
         FunctionAdapter(..)
         | ProviderEntry(..)
         | LockedProviderEntry(..)
@@ -395,9 +425,9 @@ fn lower_unit(
         | ProgramEntry(_)
         | TestEntry(_)
         | TestGroup(..)
-        | TestProgram(_) => lower_glue(definitions, mut typing, instance, system)?
+        | TestProgram(_) => accept_lowered(lower_glue(definitions, mut typing, instance, system))?
         MethodTable(_) | ProviderTable(..) | LockedProviderTable(_) | TestTable(_) =>
-          lower_table(definitions, mut typing, instance)?
+          accept_lowered(lower_table(definitions, mut typing, instance))?
         Constant(constant) => lower_constant(mut typing, constants, constant)?
       }),
     )
