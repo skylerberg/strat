@@ -235,18 +235,17 @@ The form decides what the types hold:
   statement holds its id, and the printed form writes the path out.
 - **A value is a number.** Its layout is an entry of the procedure, which its
   definition writes. An operand holds the number only.
-- **A callee is an entry of the procedure:** the item or import that it names, or
-  neither if its address is computed, and its interface. A call holds the callee's id,
-  its arguments, and for a computed callee the address. Statements that call are then
-  no larger than the others.
+- **A callee is an entry of the procedure:** a function, with its name and its
+  interface, or the interface alone if the address is computed. A call holds the
+  function's id, or the address and the id of its interface.
 - **An item is an entry of the procedure.** What a unit references is the list in the
   head, and no walk over the statements finds it.
 - **A list of operands belongs to the procedure**, not to its statement, which holds
   where its operands start and how many there are. A record of ten fields does not set
   the size of an addition.
 
-This is the form that the types change to. Today a place, a value, and an element hold
-a whole layout, a call holds its whole callee, and a step holds an offset.
+This is the form that the types change to. Callees have it. Today a place, a value,
+and an element hold a whole layout, and a step holds an offset.
 
 ## Rules
 
