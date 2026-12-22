@@ -1,0 +1,222 @@
+use backend.store
+use backend.symbol
+
+type CallGraph(callers: Map[symbol.Symbol, Set[symbol.Symbol]], units: Map[symbol.Symbol, RegionUnit])
+
+fn CallGraph.from_units(units: Map[symbol.Symbol, RegionUnit]) -> CallGraph {
+  var graph = CallGraph(callers: [:], units: [:])
+  for symbol, unit in units {
+    mut graph.include(symbol, unit)
+  }
+  graph
+}
+
+fn CallGraph.include(mut self, symbol: symbol.Symbol, unit: RegionUnit) {
+  mut self.units.insert(symbol, unit.copy())
+  for callee in unit.callees {
+    mut self.callers.get_or_insert(callee, default: []).insert(symbol)
+  }
+}
+
+fn CallGraph.list_callers(self, callee: symbol.Symbol, linked: List[symbol.Symbol]) -> List[symbol.Symbol] {
+  var callers = linked.copy()
+  if self.callers.get(callee) is Some(included) {
+    mut callers.append(included.map(fn(caller) { caller }))
+  }
+  callers.sorted_unique()
+}
+
+fn reaches(
+  origin: symbol.Symbol,
+  destination: symbol.Symbol,
+  list_callees: fn(symbol.Symbol) -> Result[List[symbol.Symbol], Interruption],
+  list_callers: fn(symbol.Symbol) -> Result[List[symbol.Symbol], Interruption],
+) -> Result[Bool, Interruption]
+  uses RunForever
+{
+  var descendants: Set[symbol.Symbol] = [origin]
+  var ancestors: Set[symbol.Symbol] = [destination]
+  var descending = [origin]
+  var ascending = [destination]
+  if origin == destination {
+    return Ok(true)
+  }
+  while !descending.is_empty() && !ascending.is_empty() {
+    for callee in list_callees(mut descending.pop())? {
+      if ancestors.contains(callee) {
+        return Ok(true)
+      }
+      if mut descendants.insert_new(callee) {
+        mut descending.push(callee)
+      }
+    }
+    for caller in list_callers(mut ascending.pop())? {
+      if descendants.contains(caller) {
+        return Ok(true)
+      }
+      if mut ancestors.insert_new(caller) {
+        mut ascending.push(caller)
+      }
+    }
+  }
+  Ok(false)
+}
+
+fn list_current_callees(
+  starts: Map[symbol.Symbol, RegionUnit],
+  linked: LinkedProgram,
+  caller: symbol.Symbol,
+) -> Result[List[symbol.Symbol], Interruption] {
+  if starts.get(caller) is Some(unit) {
+    return Ok(unit.callees.copy())
+  }
+  match linked.find_unit(caller)? {
+    Some(unit) => Ok(unit.callees.copy())
+    None => Ok([])
+  }
+}
+
+fn list_current_callers(
+  graph: CallGraph,
+  linked: LinkedProgram,
+  callee: symbol.Symbol,
+) -> Result[List[symbol.Symbol], Interruption] {
+  Ok(graph.list_callers(callee, linked.list_referrers(callee)?))
+}
+
+fn list_added_cycles(
+  starts: Map[symbol.Symbol, RegionUnit],
+  linked: LinkedProgram,
+) -> Result[Set[symbol.Symbol], Interruption]
+  uses RunForever
+{
+  let graph = CallGraph.from_units(starts)
+  let list_callees = fn(caller: symbol.Symbol) { list_current_callees(starts, linked, caller) }
+  let list_callers = fn(callee: symbol.Symbol) { list_current_callers(graph, linked, callee) }
+  var cyclic: Set[symbol.Symbol] = []
+  for symbol, unit in starts {
+    let Some(previous) = linked.find_unit(symbol)? else {
+      continue
+    }
+    for callee in unit.callees {
+      if callee != symbol
+        && !previous.callees.contains(callee)
+        && reaches(callee, symbol, list_callees, list_callers)?
+      {
+        for ancestor in traverse_references([symbol], list_next: list_callers)? {
+          mut cyclic.insert(ancestor)
+        }
+        break
+      }
+    }
+  }
+  Ok(own cyclic)
+}
+
+type Propagation[Relation](
+  table: RelationTable[Relation],
+  previous: Map[symbol.Symbol, LinkedRelation],
+  entered: Map[symbol.Symbol, RegionUnit],
+  groups: Map[symbol.Symbol, List[symbol.Symbol]],
+)
+
+fn list_recursive_groups(levels: List[List[List[symbol.Symbol]]]) -> Map[symbol.Symbol, List[symbol.Symbol]] {
+  var groups: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
+  for level in levels {
+    for group in level {
+      for member in group {
+        mut groups.insert(member, if group.length() > 1 { group.sorted() } else { [] })
+      }
+    }
+  }
+  groups
+}
+
+fn list_members(symbol: symbol.Symbol, group: List[symbol.Symbol]) -> List[symbol.Symbol] {
+  var members = [symbol]
+  mut members.append_items(group)
+  members.sorted_unique()
+}
+
+internal fn propagate[Relation: Decomposable + Constructible + Copyable + Storable](
+  kind: StageKind,
+  starts: Map[symbol.Symbol, RegionUnit],
+  list_callers: fn(symbol.Symbol) -> Result[List[symbol.Symbol], Interruption],
+  list_group: fn(symbol.Symbol) -> Result[List[symbol.Symbol], Interruption],
+  describe: fn(symbol.Symbol) -> Result[Option[RegionUnit], Interruption],
+  find_previous: fn(List[symbol.Symbol]) -> Result[Map[symbol.Symbol, LinkedRelation], Interruption],
+  evicted: Set[symbol.Symbol],
+  configurations: ConfigurationDigests,
+  infer: (fn(List[StaleGroup], Map[symbol.Symbol, Relation]) -> Result[Map[symbol.Symbol, Relation], Interruption]
+    views nothing
+    uses generic Granted
+    modifies captures),
+) -> Result[Propagation[Relation], Interruption]
+  uses store.ArtifactStore, RunForever, generic Granted
+{
+  var pending = starts.copy()
+  for symbol in starts.keys() {
+    for member in list_group(symbol)? {
+      if !pending.contains_key(member) && describe(member)? is Some(unit) {
+        mut pending.insert(member, unit.copy())
+      }
+    }
+  }
+  var graph = CallGraph.from_units(pending)
+  var table: RelationTable[Relation] = RelationTable.empty()
+  var previous: Map[symbol.Symbol, LinkedRelation] = [:]
+  var groups: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
+  while !pending.is_empty() {
+    let calls = arrange_calls(pending)
+    for symbol, relation in find_previous(calls.mentioned)? {
+      mut previous.insert(symbol, relation)
+    }
+    for member, group in list_recursive_groups(calls.levels) {
+      mut groups.insert(member, group.copy())
+    }
+    var outputs: Map[symbol.Symbol, Option[store.Digest]] = [:]
+    for symbol in pending.keys() {
+      mut outputs.insert(symbol, table.find_digest(symbol, previous))
+    }
+    table = infer_by_level(
+      kind,
+      calls.levels,
+      calls.contents,
+      calls.callees,
+      previous,
+      own table,
+      evicted,
+      configurations,
+      infer,
+    )?
+    var next: Map[symbol.Symbol, RegionUnit] = [:]
+    for callee, output in outputs {
+      if table.find_digest(callee, previous) == output {
+        continue
+      }
+      for caller in graph.list_callers(callee, list_callers(callee)?) {
+        if pending.contains_key(caller) || next.contains_key(caller) {
+          continue
+        }
+        let group = match groups.get(caller) {
+          Some(known) => known.copy()
+          None => list_group(caller)?
+        }
+        for member in list_members(caller, group) {
+          let unit = match graph.units.get(member) {
+            Some(included) => Some(included.copy())
+            None => describe(member)?
+          }
+          if unit is Some(present) && !next.contains_key(member) {
+            mut next.insert(member, present.copy())
+          }
+        }
+      }
+    }
+    for symbol, unit in next {
+      mut graph.include(symbol, unit)
+    }
+    pending = own next
+  }
+  Ok(Propagation(own table, own previous, entered: own graph.units, own groups))
+}

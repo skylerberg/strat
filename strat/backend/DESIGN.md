@@ -513,7 +513,7 @@ If the image has no stamp, or no intact program of the same compiler is stored f
 it, the build starts from an empty program. It reuses the artifacts of `store` and
 links the whole image.
 
-A build costs work proportional to the change. Discovery starts at the changed
+A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
 
@@ -529,6 +529,18 @@ edit of a body recompiles the instances of that function and nothing else. A rel
 also uses the summary of each callee and the two other relations of `relations`.
 Each is stored separately, so a changed escape does not invalidate a consumer of a
 range.
+
+A release starts at the changed functions and works towards their callers. A caller
+enters when the output digest of a callee's relation changes, and not before. The
+summaries propagate first, along the calls of the written bodies. The escapes and
+the result ranges follow, along the calls of the threaded code, because an inlined
+body brings calls into a function that its source does not contain. The linked
+program therefore indexes the callers in threaded code.
+
+A function enters together with its recursive group, which the linked unit records.
+An added call can create a group. The build then searches from the callee downwards
+and from the caller upwards in turn, and stops when one side is exhausted. If the two
+meet, all transitive callers of the caller enter.
 
 ## The image of a development build
 
