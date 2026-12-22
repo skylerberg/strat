@@ -440,11 +440,19 @@ These paths have no `end`: one that stops the program, and any path for a parame
 captured local, a drop flag, or a temporary that `description` adds. Their storage lasts as
 long as the function, which costs bytes and is never wrong.
 
-A slot that is no local of the graph states its lifetime where `lowering` reserves it.
+A slot that is no local of the graph states its lifetime where it is reserved.
 `Lifetime.Statement` is for a value that one statement builds in memory and consumes:
 `Writer.end_statement` ends it. `Lifetime.Function` is for what outlives the statement: an
-environment, a record of evidence, the storage of a parameter, and the element that the
-head of a loop pulls. `Lifetime.Local` is for a local, which `end` names.
+environment, a record of evidence, the storage of a parameter, the element that the head
+of a loop pulls, and the header of a range that `locate` builds. `Lifetime.Local` is for a
+local, which `end` names.
+
+**A function that returns a location reserves no slot for the statement.** A statement
+consumes a value, but a caller can keep a location: `Bind` stores the one that `locate`
+returns. No type states this yet. `Value.Stored` holds a `Location`, and `Storage` keeps
+one of the same type. Two types would, one that a statement can only consume and one that
+is made only from a slot of a local or of the function. That step belongs with the place
+of a loaded pointer, because both let `ssa` and `lowering` say how long memory is valid.
 
 ## Information between layers
 
