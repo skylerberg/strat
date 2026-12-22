@@ -78,11 +78,27 @@ stored. `translation` answers how the machine does it.
   error.
 - **An access can name several places.** They are the alternatives that it may
   touch, and the partition puts them into one region.
-- **`Adopt` moves contents only out of a region of its own.** Two conditions must
-  hold, and the postcondition of `separate_moves` states both: the memory and its
-  owner each lie in a region of one object with one owner, and no step uses the
-  region of the memory again before a step establishes it. Otherwise the partition puts
-  the memory and its owner into one region, and nothing moves.
+- **A step ends a region only when no other name reaches it later.** `Adopt`,
+  `Free`, `Discard`, and a call that consumes memory end a region of one object with
+  one owner. A region can hold a second name of the same memory. If a later step uses
+  that name, the region keeps its contents: `Free` becomes a call of the buffer
+  routine, `Discard` does nothing, a call creates the region again, and the
+  partition puts the memory and the owner of an `Adopt` into one region. After an
+  `Adopt`, a use of the same name counts as well, until a step establishes the
+  memory. No step therefore reads the empty contents of memory that has another name.
+- **Inlining is substitution, and it cannot fail.** `inline` works on bodies, before
+  memory has regions. It renames values, slots, and blocks, replaces a place under a
+  parameter by the places that the argument may point to, and replaces a place under
+  a result by the places that the caller gave the result. An argument with several
+  referents gives an access several places. An access through an argument that names
+  no memory cannot run, and gets memory of its own. The slots of the callee are
+  discarded at each of its returns.
+- **What to inline is a policy of `build`.** `inline` asks once for each call. The
+  answer is a body, or the call remains. `build` offers the body of a function
+  without a loop or recursion, with at most 40 instructions, to its callers. The
+  offered body has its own calls inlined, unless it then has more than 80
+  instructions. The inlined bodies of one caller have at most 1000.
+- **A runtime routine is not inlined.** It is built as SSA, so it has no body.
 - **Only `finish` can fail.** It reports a block without an end, heap memory that
   is neither freed nor reached from the result, an access to memory that `adopt`
   moved, an effect without a place, and an undeclared effect.
@@ -254,7 +270,7 @@ An optimization answers a cause of slow code, not a slow program.
    the six programs of the first measurements are never held out.
 3. A profitability decision uses the cost model: the target's costs, the number
    of live values, block frequency, and code size. A constant that a pass picks
-   for itself is a defect. The budgets of `UnrollLoops` and `InlineCalls` and the
+   for itself is a defect. The budgets of `UnrollLoops`, the three bounds of inlining, and the
    free strides of `ReduceStrength` are such defects.
 4. A legality decision uses no chosen number, except a search limit that can
    only keep code as it was.
@@ -398,7 +414,7 @@ looks up each return address, so only a panic pays for its trace.
   never returns, so its call can be the last instruction: a return address can
   equal the end of its function, and an entry's offset can equal its length. An update patches only
   the rows of the functions that it places. A panic scans the rows.
-- A function that calls `ReadFramePointer` is never inlined, and its call is
+- A routine that calls `ReadFramePointer` has no body to inline, and its call is
   never a tail call, because the walk would lose a caller.
 - A walk ends at a zero frame pointer. It can end early at a foreign frame that
   keeps no frame pointer.
@@ -422,8 +438,11 @@ rejects their incorrect variants, and the interpreter executes them.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
-Lowering stores the body that `emission` returns. A stage of its own threads the
-new bodies in parallel, and stores the drafts for the relations and the passes. A
+Lowering stores the body that `emission` returns. A release then decides, from the
+callees upwards, which body each function offers to its callers. The next stage
+inlines the offered bodies, threads the result, and stores the draft for the
+relations and the passes. Its inputs are the body and the offers of the callees, so
+a changed offer threads the callers again. A
 draft that `ssa.check` rejects is a defect of the compiler and ends the build with
 its symbol and the violation.
 

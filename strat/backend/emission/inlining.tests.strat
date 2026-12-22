@@ -1,0 +1,344 @@
+use backend.examples
+use backend.interpreter
+use backend.optimization
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+
+let callee_symbol: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 90)
+
+fn begin_callee(parameters: List[scalar.Scalar], results: List[scalar.Scalar]) -> Entry
+  ensures result.parameters.length() == parameters.length()
+{
+  begin_function(callee_symbol, parameters, results, reaches_memory: fn(type) { type is Pointer })
+}
+
+fn finish_body(writer: own Writer) -> Body
+  uses Panic
+{
+  match own writer.finish() {
+    Ok(written) => own written
+    Err(_) => Panic.crash("the writer reports an error")
+  }
+}
+
+fn call_body(
+  writer: mut Writer,
+  callee: Body,
+  arguments: List[Argument],
+  results: List[List[ssa.Place]],
+) -> List[ssa.ValueId]
+  uses Panic
+{
+  let called = ssa.Callee.Declared(callee.function().copy())
+  if !ssa.accepts(called, argument_count: arguments.length(), result_count: results.length()) {
+    Panic.crash("the call does not match its callee")
+  }
+  mut writer.call(called, arguments, results, origin: Some(call_origin))
+}
+
+let call_origin: ssa.Origin = ssa.Origin(sites: examples.entry_symbol, index: 5)
+let callee_origin: ssa.Origin = ssa.Origin(sites: callee_symbol, index: 3)
+
+fn point_to(memory: Memory) -> Argument {
+  Argument.Pointing(value: memory.address, referents: [ssa.Referent.Start(memory.place.copy())])
+}
+
+fn inline_body(caller: Body, callee: Body) -> Body {
+  inline(caller, choose: fn(called) {
+    if callee.function() == called { Some(callee.copy()) } else { None }
+  })
+}
+
+fn optimize_inlined(caller: Body, callee: Body) -> ssa.Draft
+  uses Panic
+{
+  let inlined = inline_body(caller, callee)
+  if inlined.list_callees().contains(callee_symbol) {
+    Panic.crash("a call of the callee remains")
+  }
+  let Ok(function) = ssa.check(thread(inlined)) else {
+    Panic.crash("the inlined body is not well formed")
+  }
+  let optimized = optimization.optimize(
+    own function,
+    optimization.list_passes(is_release: true),
+    footprints: [:],
+    escapes: [:],
+    result_ranges: [:],
+  )
+  if !optimized.defects.is_empty() {
+    Panic.crash("a pass is rejected")
+  }
+  optimized.function.draft().copy()
+}
+
+fn evaluate(caller: Body, callee: Body, arguments: List[UInt64]) -> List[UInt64]
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let results = run(optimize_inlined(caller, callee), mut memory, arguments)
+  if !memory.live_blocks().is_empty() {
+    Panic.crash("the program leaks a block")
+  }
+  results
+}
+
+fn reserve_word(writer: mut Writer) -> Memory {
+  mut writer.reserve(ssa.Slot(bytes: 8, alignment: 8))
+}
+
+fn behind(owner: Memory, address: ssa.ValueId) -> Memory {
+  var path = owner.place.path.copy()
+  mut path.append_items([signature.PathStep.Bytes(offset: 0, length: 8), signature.PathStep.Pointee])
+  Memory(address, place: ssa.Place(root: owner.place.root, own path, extent: signature.Extent.Exact))
+}
+
+fn field_of(owner: Memory) -> Memory {
+  var path = owner.place.path.copy()
+  mut path.push(signature.PathStep.Bytes(offset: 0, length: 8))
+  Memory(address: owner.address, place: ssa.Place(root: owner.place.root, own path, extent: signature.Extent.Exact))
+}
+
+fn parameter_memory(parameters: List[ssa.ValueId], index: UInt64) -> Memory
+  requires index < parameters.length()
+{
+  Memory(address: parameters[index], place: parameter_place(index))
+}
+
+fn increment_parameter() -> Body
+  uses Panic
+{
+  let entry = begin_callee([word], results: [word])
+  var writer = own entry.writer
+  let result = increment(mut writer, entry.parameters[0])
+  mut writer.return_values([result])
+  finish_body(own writer)
+}
+
+test "a result of an inlined call is the value that its callee returns" uses Panic, RunForever {
+  let callee = increment_parameter()
+  let entry = begin([word], results: [word])
+  var writer = own entry.writer
+  let first = call_body(mut writer, callee, [Argument.Plain(entry.parameters[0])], [[]])[0]
+  let second = call_body(mut writer, callee, [Argument.Plain(first)], [[]])[0]
+  mut writer.return_values([increment(mut writer, second)])
+  assert evaluate(finish_body(own writer), callee, [4]) == [7]
+}
+
+test "a call without a chosen body remains" uses Panic {
+  let callee = increment_parameter()
+  let entry = begin([word], results: [word])
+  var writer = own entry.writer
+  mut writer.return_values(call_body(mut writer, callee, [Argument.Plain(entry.parameters[0])], [[]]))
+  let caller = finish_body(own writer)
+  assert inline(caller, choose: fn(_) { None }) == caller
+}
+
+test "code after a callee that never returns is dropped" uses Panic {
+  let entry = begin_callee([], results: [])
+  var ending = own entry.writer
+  mut ending.end_unreachable()
+  let callee = finish_body(own ending)
+  let outer = begin([], results: [])
+  var writer = own outer.writer
+  let _ = call_body(mut writer, callee, [], [])
+  mut writer.return_values([])
+  let draft = thread(inline_body(finish_body(own writer), callee))
+  assert ssa.check(draft.copy()) is Ok(_)
+  assert !draft.blocks.any(fn(block) { block.terminator is Return(..) })
+}
+
+test "an inlined step names its own site and then the site of the call" uses Panic {
+  let entry = begin_callee([], results: [])
+  var inner = own entry.writer
+  let block = mut inner.allocate(number(mut inner, 8), alignment: 8, origin: Some(callee_origin))
+  mut inner.free(block, origin: None)
+  mut inner.return_values([])
+  let callee = finish_body(own inner)
+  let outer = begin([], results: [])
+  var writer = own outer.writer
+  let _ = call_body(mut writer, callee, [], [])
+  mut writer.return_values([])
+  let draft = thread(inline_body(finish_body(own writer), callee))
+  let origins = draft.blocks.flat_map(fn(inlined) {
+    inlined.steps.filter(fn(located) { located.step is Allocate(..) }).map(fn(located) { located.origins.copy() })
+  })
+  assert origins == [[callee_origin, call_origin]]
+}
+
+fn store_through_parameter_body() -> Body
+  uses Panic
+{
+  let entry = begin_callee([pointer], results: [])
+  var writer = own entry.writer
+  mut writer.store(parameter_memory(entry.parameters, 0), number(mut writer, 9))
+  mut writer.return_values([])
+  finish_body(own writer)
+}
+
+test "a store through an argument that may name two slots reaches a later load of either" uses Panic, RunForever {
+  let callee = store_through_parameter_body()
+  let entry = begin([], results: [word, word])
+  var writer = own entry.writer
+  let first = reserve_word(mut writer)
+  let second = reserve_word(mut writer)
+  mut writer.store(first, number(mut writer, 1))
+  mut writer.store(second, number(mut writer, 2))
+  let either = Argument.Pointing(
+    value: second.address,
+    referents: [ssa.Referent.Start(first.place.copy()), ssa.Referent.Start(second.place.copy())],
+  )
+  let _ = call_body(mut writer, callee, [either], [])
+  let results = [mut writer.load(word, first), mut writer.load(word, second)]
+  mut writer.return_values(results)
+  assert evaluate(finish_body(own writer), callee, []) == [1, 9]
+}
+
+test "a store through an argument that names no memory is well formed" uses Panic {
+  let callee = store_through_parameter_body()
+  let entry = begin([pointer], results: [])
+  var writer = own entry.writer
+  let nowhere = Argument.Pointing(value: entry.parameters[0], referents: [])
+  let _ = call_body(mut writer, callee, [nowhere], [])
+  mut writer.return_values([])
+  assert ssa.check(thread(inline_body(finish_body(own writer), callee))) is Ok(_)
+}
+
+fn write_through_slot() -> Body
+  uses Panic
+{
+  let entry = begin_callee([word], results: [word])
+  var writer = own entry.writer
+  let slot = reserve_word(mut writer)
+  mut writer.store(slot, entry.parameters[0])
+  mut writer.return_values([mut writer.load(word, slot)])
+  finish_body(own writer)
+}
+
+test "a slot of a callee inlined into a loop is promoted" uses Panic {
+  let callee = write_through_slot()
+  let entry = begin([word], results: [])
+  var writer = own entry.writer
+  let loop = mut writer.start_loop([entry.parameters[0]], [word])
+  let next = call_body(mut writer, callee, [Argument.Plain(loop.parameters[0])], [[]])[0]
+  let arms = mut writer.branch(is_below(mut writer, next, number(mut writer, 9)))
+  mut writer.resume(arms.yes)
+  mut writer.repeat(loop.loop, [next])
+  mut writer.resume(arms.no)
+  mut writer.return_values([])
+  let draft = optimize_inlined(finish_body(own writer), callee)
+  assert !draft.values.any(fn(value) { value is Computed(SlotAddress(_)) })
+}
+
+fn move_block() -> Body
+  uses Panic
+{
+  let entry = begin_callee([pointer, pointer], results: [])
+  var writer = own entry.writer
+  let target = parameter_memory(entry.parameters, 0)
+  let source = parameter_memory(entry.parameters, 1)
+  let block = mut writer.load(pointer, field_of(source))
+  mut writer.store(field_of(target), block)
+  mut writer.adopt(behind(source, block).place, owner: behind(target, block).place)
+  mut writer.return_values([])
+  finish_body(own writer)
+}
+
+test "memory that a callee moves by copying its pointer belongs to the new owner" uses Panic, RunForever {
+  let callee = move_block()
+  let entry = begin([word], results: [word])
+  var writer = own entry.writer
+  let source = reserve_word(mut writer)
+  let target = reserve_word(mut writer)
+  let block = allocate_word(mut writer)
+  mut writer.store(block, entry.parameters[0])
+  mut writer.store(field_of(source), block.address)
+  mut writer.adopt(block.place, owner: behind(source, block.address).place)
+  let _ = call_body(mut writer, callee, [point_to(target), point_to(source)], [])
+  let received = behind(target, address: mut writer.load(pointer, field_of(target)))
+  let loaded = mut writer.load(word, received)
+  mut writer.free(received, origin: None)
+  mut writer.return_values([loaded])
+  assert evaluate(finish_body(own writer), callee, [7]) == [7]
+}
+
+fn replace_owned_block() -> Body
+  uses Panic
+{
+  let entry = begin_callee([pointer], results: [])
+  var writer = own entry.writer
+  let owner = parameter_memory(entry.parameters, 0)
+  let old = behind(owner, address: mut writer.load(pointer, field_of(owner)))
+  mut writer.free(old, origin: None)
+  let fresh = allocate_word(mut writer)
+  mut writer.store(fresh, number(mut writer, 8))
+  mut writer.store(field_of(owner), fresh.address)
+  mut writer.adopt(fresh.place, owner: old.place)
+  mut writer.return_values([])
+  finish_body(own writer)
+}
+
+fn write_allocation_routine() -> ssa.Draft
+  uses Panic
+{
+  let entry = enter(signature.allocate_buffer())
+  var writer = own entry.writer
+  let block = mut writer.allocate(entry.parameters[0], alignment: 8, origin: None)
+  mut writer.adopt(
+    block.place,
+    owner: ssa.Place(
+      root: ssa.RegionRoot.ResultMemory(0),
+      path: [signature.PathStep.Elements],
+      extent: signature.Extent.Exact,
+    ),
+  )
+  mut writer.return_values([block.address])
+  accept(own writer)
+}
+
+fn write_free_routine() -> ssa.Draft
+  uses Panic
+{
+  let entry = enter(signature.free_buffer())
+  var writer = own entry.writer
+  let elements = ssa.Place(
+    root: ssa.RegionRoot.ParameterMemory(0),
+    path: [signature.PathStep.Elements],
+    extent: signature.Extent.Exact,
+  )
+  mut writer.free(Memory(address: entry.parameters[0], place: own elements), origin: None)
+  mut writer.return_values([])
+  accept(own writer)
+}
+
+test "a callee that replaces one of two blocks in a region leaves the other unchanged" uses Panic, RunForever {
+  let callee = replace_owned_block()
+  let entry = begin([word], results: [word])
+  var writer = own entry.writer
+  let first = reserve_word(mut writer)
+  let second = reserve_word(mut writer)
+  for owner in [first, second] {
+    let block = allocate_word(mut writer)
+    mut writer.store(block, entry.parameters[0])
+    mut writer.store(field_of(owner), block.address)
+    mut writer.adopt(block.place, owner: behind(owner, block.address).place)
+  }
+  mut writer.relate(behind(first, first.address).place, behind(second, second.address).place)
+  let _ = call_body(mut writer, callee, [point_to(first)], [])
+  let loaded = mut writer.load(word, behind(second, address: mut writer.load(pointer, field_of(second))))
+  for owner in [first, second] {
+    mut writer.free(behind(owner, address: mut writer.load(pointer, field_of(owner))), origin: None)
+  }
+  mut writer.return_values([loaded])
+  var memory = interpreter.Memory.empty()
+  let draft = optimize_inlined(finish_body(own writer), callee)
+  let functions = [
+    examples.entry_symbol: draft.copy(),
+    signature.allocate_buffer().symbol: write_allocation_routine(),
+    signature.free_buffer().symbol: write_free_routine(),
+  ]
+  let results = interpreter.run(functions, no_foreign, mut memory, examples.entry_symbol, [7])
+  assert results == Ok([7])
+}

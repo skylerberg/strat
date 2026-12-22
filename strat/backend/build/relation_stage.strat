@@ -1,3 +1,4 @@
+use backend.emission
 use backend.relations
 use backend.schedule
 use backend.ssa
@@ -221,8 +222,7 @@ internal fn infer_by_level[Relation: Decomposable + Constructible + Copyable + S
 fn infer_loaded_groups[Relation: Copyable + Storable](
   groups: List[List[symbol.Symbol]],
   callee_relations: Map[symbol.Symbol, Relation],
-  contents: Map[symbol.Symbol, store.Digest],
-  threaded: Map[symbol.Symbol, ssa.Function],
+  threading: Threading,
   configurations: ConfigurationDigests,
   infer: (fn(group: relations.Group, callee_relations: Map[symbol.Symbol, Relation]) -> List[Relation]
     ensures result.length() == group.length()),
@@ -234,7 +234,7 @@ fn infer_loaded_groups[Relation: Copyable + Storable](
     mut symbols.append_items(group)
   }
   var functions: Map[symbol.Symbol, ssa.Function] = [:]
-  for function in load_functions(symbols, contents, threaded, configurations)? {
+  for function in threading.load_functions(symbols, configurations)? {
     mut functions.insert(function.symbol(), own function)
   }
   var inferred: Map[symbol.Symbol, Relation] = [:]
@@ -257,7 +257,9 @@ type InferredRelations(
   footprints: RelationTable[ssa.Footprint],
   escapes: RelationTable[relations.Escapes],
   result_ranges: RelationTable[relations.ResultRanges],
-  inline_bodies: RelationTable[Option[relations.InlineBody]],
+  inline_bodies: RelationTable[Option[emission.Body]],
+  threaded: Map[symbol.Symbol, LinkedRelation],
+  threaded_callees: Map[symbol.Symbol, List[symbol.Symbol]],
 )
 
 fn InferredRelations.none() -> InferredRelations {
@@ -266,6 +268,8 @@ fn InferredRelations.none() -> InferredRelations {
     escapes: RelationTable.empty(),
     result_ranges: RelationTable.empty(),
     inline_bodies: RelationTable.empty(),
+    threaded: [:],
+    threaded_callees: [:],
   )
 }
 
@@ -290,15 +294,24 @@ fn InferredRelations.find(
   let Some(inline_body) = self.inline_bodies.digests.get(symbol) else {
     return Ok(None)
   }
-  let inlined_callees = match self.inline_bodies.values.get(symbol) {
-    Some(Some(body)) => list_direct_callees(body.draft)
-    Some(None) => []
-    None => match previous {
-      Some(retained) => retained.inlined_callees.copy()
-      None => []
-    }
+  let Some(threaded) = self.threaded.get(symbol) else {
+    return Ok(None)
   }
-  Ok(Some(LinkedRelations(footprint, escapes, result_ranges, inline_body, own inlined_callees)))
+  let Some(threaded_callees) = self.threaded_callees.get(symbol) else {
+    return Ok(None)
+  }
+  Ok(
+    Some(
+      LinkedRelations(
+        footprint,
+        escapes,
+        result_ranges,
+        inline_body,
+        threaded,
+        threaded_callees: threaded_callees.copy(),
+      ),
+    ),
+  )
 }
 
 fn select_previous(
@@ -315,15 +328,14 @@ fn select_previous(
   Ok(own previous)
 }
 
-fn infer_relations(
-  region: Map[symbol.Symbol, RegionUnit],
-  linked: LinkedProgram,
-  evicted: Set[symbol.Symbol],
-  threaded: Map[symbol.Symbol, ssa.Function],
-  configurations: ConfigurationDigests,
-) -> Result[InferredRelations, Interruption]
-  uses store.ArtifactStore
-{
+type RegionCalls(
+  contents: Map[symbol.Symbol, store.Digest],
+  callees: Map[symbol.Symbol, List[symbol.Symbol]],
+  mentioned: List[symbol.Symbol],
+  levels: List[List[List[symbol.Symbol]]],
+)
+
+fn arrange_calls(region: Map[symbol.Symbol, RegionUnit]) -> RegionCalls {
   var contents: Map[symbol.Symbol, store.Digest] = [:]
   var callees: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
   var nodes: List[schedule.Node] = []
@@ -341,82 +353,64 @@ fn infer_relations(
     mut mentioned.append_items(unit.callees)
   }
   let levels = arrange_levels(schedule.order_groups(nodes), callees)
+  RegionCalls(own contents, own callees, own mentioned, own levels)
+}
+
+fn infer_relations(
+  region: Map[symbol.Symbol, RegionUnit],
+  offers: Offers,
+  threading: Threading,
+  linked: LinkedProgram,
+  evicted: Set[symbol.Symbol],
+  configurations: ConfigurationDigests,
+) -> Result[InferredRelations, Interruption]
+  uses store.ArtifactStore
+{
+  let calls = arrange_calls(region)
   let footprints = infer_by_level[ssa.Footprint](
     StageKind.FootprintStage,
-    levels,
-    contents,
-    callees,
-    select_previous(mentioned, linked, fn(relations) { relations.footprint })?,
+    calls.levels,
+    calls.contents,
+    calls.callees,
+    select_previous(calls.mentioned, linked, fn(relations) { relations.footprint })?,
     evicted,
     configurations,
     infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, ssa.Footprint]) {
-      infer_loaded_groups(groups, callee_relations, contents, threaded, configurations, relations.infer_footprints)
+      infer_loaded_groups(groups, callee_relations, threading, configurations, relations.infer_footprints)
     },
   )?
   let escapes = infer_by_level[relations.Escapes](
     StageKind.EscapeStage,
-    levels,
-    contents,
-    callees,
-    select_previous(mentioned, linked, fn(relations) { relations.escapes })?,
+    calls.levels,
+    calls.contents,
+    calls.callees,
+    select_previous(calls.mentioned, linked, fn(relations) { relations.escapes })?,
     evicted,
     configurations,
     infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, relations.Escapes]) {
-      infer_loaded_groups(groups, callee_relations, contents, threaded, configurations, relations.infer_escapes)
+      infer_loaded_groups(groups, callee_relations, threading, configurations, relations.infer_escapes)
     },
   )?
   let result_ranges = infer_by_level[relations.ResultRanges](
     StageKind.RangeStage,
-    levels,
-    contents,
-    callees,
-    select_previous(mentioned, linked, fn(relations) { relations.result_ranges })?,
+    calls.levels,
+    calls.contents,
+    calls.callees,
+    select_previous(calls.mentioned, linked, fn(relations) { relations.result_ranges })?,
     evicted,
     configurations,
     infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, relations.ResultRanges]) {
-      infer_loaded_groups(groups, callee_relations, contents, threaded, configurations, relations.infer_result_ranges)
+      infer_loaded_groups(groups, callee_relations, threading, configurations, relations.infer_result_ranges)
     },
   )?
-  var singletons: List[List[symbol.Symbol]] = []
-  for symbol in region.keys() {
-    mut singletons.push([symbol])
-  }
-  let inline_bodies = infer_by_level[Option[relations.InlineBody]](
-    StageKind.InlineStage,
-    levels: [own singletons],
-    contents,
-    callees: [:],
-    select_previous(mentioned, linked, fn(relations) { relations.inline_body })?,
-    evicted,
-    configurations,
-    infer: fn(groups: List[List[symbol.Symbol]], callee_relations: Map[symbol.Symbol, Option[relations.InlineBody]]) {
-      infer_loaded_groups(
-        groups,
-        callee_relations,
-        contents,
-        threaded,
-        configurations,
-        infer: fn(group: relations.Group, _: Map[symbol.Symbol, Option[relations.InlineBody]]) {
-          group.map(relations.select_inline_body)
-        },
-      )
-    },
-  )?
-  Ok(InferredRelations(own footprints, own escapes, own result_ranges, own inline_bodies))
-}
-
-fn list_visible_callees(
-  callees: List[symbol.Symbol],
-  inferred: InferredRelations,
-  linked: LinkedProgram,
-) -> Result[List[symbol.Symbol], Interruption]
-  uses RunForever
-{
-  let visible = traverse_references(callees, list_next: fn(callee) {
-    match inferred.find(callee, linked)? {
-      Some(relations) => Ok(relations.inlined_callees.copy())
-      None => Ok([])
-    }
-  })?
-  Ok(visible.map(fn(callee) { callee }).sorted())
+  Ok(
+    InferredRelations(
+      own footprints,
+      own escapes,
+      own result_ranges,
+      inline_bodies: offers.table.copy(),
+      threaded: threading.relations.copy(),
+      threaded_callees: threading.callees.copy(),
+    ),
+  )
 }
