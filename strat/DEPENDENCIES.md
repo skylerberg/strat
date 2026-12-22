@@ -57,10 +57,11 @@ lists what a checked definition names, written over its own type parameters:
 | Constant | The constant |
 | Operation | The comparison, hash, encoding or copy, and its operand type |
 | Provide | The implementation, its capability, its arguments, and whether tasks share it under a lock |
+| Capability method | The capability and the slot of the method that a call reaches through it |
 | Foreign | The operation of the C library or another native library |
 | Invariant | The type whose invariant a reflected construction checks |
 | Type | A declared type of a local or an expression |
-| Mention | A declaration that the typed definition does not show, such as a capability method |
+| Mention | A declaration that the typed definition does not show, such as the declaration of a capability method |
 
 A copy holds the type of its result, so a copy of a view that owns its result
 holds the viewed type. A literal that becomes an owned value and an array filled
