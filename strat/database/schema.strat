@@ -6,7 +6,7 @@ use standard.sqlite
 use support.language
 use support.profile
 
-let payload_format_version: UInt64 = 58
+let payload_format_version: UInt64 = 62
 let meta_schema_digest_key: String = "schema_digest"
 let meta_last_gc_at_key: String = "last_gc_at"
 let meta_seeded_prefix: String = "seeded:"
@@ -33,10 +33,8 @@ type DependencyKind =
   | ReferenceClosure
   | NonAbortingClosure
   | Evaluation
-  | Lookup
   | Provides
   | Cost
-  | SignatureLookup
   | BodyLookup
 
 fn DependencyKind.code(self) -> Int64
@@ -52,10 +50,8 @@ fn DependencyKind.code(self) -> Int64
     ReferenceClosure => 9
     NonAbortingClosure => 10
     Evaluation => 11
-    Lookup => 12
     Provides => 13
     Cost => 15
-    SignatureLookup => 16
     BodyLookup => 17
   }
 }
@@ -71,10 +67,8 @@ fn read_dependency_kind(row: sqlite.Row, column: UInt64) -> Result[DependencyKin
     9 => Ok(DependencyKind.ReferenceClosure)
     10 => Ok(DependencyKind.NonAbortingClosure)
     11 => Ok(DependencyKind.Evaluation)
-    12 => Ok(DependencyKind.Lookup)
     13 => Ok(DependencyKind.Provides)
     15 => Ok(DependencyKind.Cost)
-    16 => Ok(DependencyKind.SignatureLookup)
     17 => Ok(DependencyKind.BodyLookup)
     _ => Err(corrupt_row_error("invalid dependency kind"))
   }
@@ -87,7 +81,7 @@ fn dependency_codes(kinds: List[DependencyKind]) -> String {
 let interface_inputs: List[DependencyKind] = [DependencyKind.Interface]
 let core_inputs: List[DependencyKind] = [DependencyKind.Interface, DependencyKind.BodyReference]
 let lookup_edges: List[DependencyKind] = [
-  DependencyKind.Provides, DependencyKind.SignatureLookup, DependencyKind.BodyLookup,
+  DependencyKind.Provides, DependencyKind.BodyLookup,
 ]
 let proof_inputs: List[DependencyKind] = [
   DependencyKind.Contract, DependencyKind.Body, DependencyKind.ReferenceClosure, DependencyKind.Cost, DependencyKind.NonAbortingClosure,
@@ -384,6 +378,53 @@ fn stage_sql(stage: String, columns: List[String]) -> String {
   """
 }
 
+let core_columns: List[String] = ["interface_hash", "interface", "header", "body"]
+let analysis_columns: List[String] = [
+  "is_checked", "instantiations", "evaluations", "body_hash", "contract", "ownership_facts",
+]
+
+let next_revision_sql: String = "(SELECT value + 1 FROM revision)"
+
+let mark_code_sql: String = "UPDATE declaration SET code_revision = ${next_revision_sql} WHERE rowid = NEW.rowid;"
+
+let code_revision_sql: String =
+  """
+  CREATE TABLE revision (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL);
+  INSERT INTO revision (id, value) VALUES (1, 0);
+  CREATE INDEX index_code_revision ON declaration (package_id, code_revision, def_id);
+  CREATE TRIGGER mark_inserted_code AFTER INSERT ON declaration
+  WHEN NEW.code_revision IS NULL BEGIN ${mark_code_sql} END;
+  CREATE TRIGGER mark_replaced_code AFTER UPDATE OF core_id, analysis_id ON declaration
+  WHEN NEW.core_id IS NOT OLD.core_id OR NEW.analysis_id IS NOT OLD.analysis_id BEGIN ${mark_code_sql} END;
+  CREATE TRIGGER mark_stale_code AFTER UPDATE OF analysis_status ON declaration
+  WHEN NEW.analysis_status != 0 BEGIN ${mark_code_sql} END;
+  CREATE TRIGGER discard_code AFTER UPDATE OF code_revision ON declaration
+  WHEN NEW.code_revision IS NULL BEGIN
+    ${mark_code_sql}
+    UPDATE profile_artifact SET lowered = NULL, item_set_id = NULL
+    WHERE package_id = NEW.package_id AND def_id = NEW.def_id;
+  END;
+
+  CREATE TABLE removed_declaration (
+    package_id INTEGER NOT NULL REFERENCES package(id) ON DELETE CASCADE,
+    def_id BLOB NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (package_id, def_id)
+  ) WITHOUT ROWID;
+  CREATE TRIGGER record_removed_declaration AFTER DELETE ON declaration
+  WHEN EXISTS (SELECT 1 FROM package WHERE id = OLD.package_id) BEGIN
+    INSERT OR REPLACE INTO removed_declaration (package_id, def_id, revision)
+    VALUES (OLD.package_id, OLD.def_id, ${next_revision_sql});
+  END;
+
+  CREATE TRIGGER mark_inserted_file AFTER INSERT ON file WHEN NEW.revision IS NULL BEGIN
+    UPDATE file SET revision = ${next_revision_sql} WHERE rowid = NEW.rowid;
+  END;
+  CREATE TRIGGER mark_replaced_file AFTER UPDATE OF source_hash, path ON file BEGIN
+    UPDATE file SET revision = ${next_revision_sql} WHERE rowid = NEW.rowid;
+  END;
+  """
+
 let create_schema_sql: String =
   """
   CREATE TABLE meta (
@@ -421,6 +462,7 @@ let create_schema_sql: String =
     path TEXT NOT NULL,
     source_hash BLOB NOT NULL,
     content_id INTEGER NOT NULL REFERENCES file_content(id),
+    revision INTEGER,
     PRIMARY KEY (package_id, file_id),
     UNIQUE (package_id, path)
   );
@@ -459,6 +501,7 @@ let create_schema_sql: String =
     needs_proof INTEGER NOT NULL DEFAULT 1,
     run_sites_hash BLOB,
     may_change_run_sites INTEGER NOT NULL DEFAULT 0,
+    code_revision INTEGER,
     PRIMARY KEY (package_id, def_id),
     FOREIGN KEY (package_id, file_id) REFERENCES file(package_id, file_id)
   );
@@ -490,7 +533,7 @@ let create_schema_sql: String =
     header BLOB NOT NULL,
     body BLOB NOT NULL
   );
-  ${stage_sql("core", ["interface_hash", "interface", "header", "body"])}
+  ${stage_sql("core", core_columns)}
 
   CREATE TABLE analysis_result (
     id INTEGER PRIMARY KEY,
@@ -501,7 +544,7 @@ let create_schema_sql: String =
     contract BLOB NOT NULL,
     ownership_facts BLOB
   );
-  ${stage_sql("analysis", ["is_checked", "instantiations", "evaluations", "body_hash", "contract", "ownership_facts"])}
+  ${stage_sql("analysis", analysis_columns)}
 
   CREATE INDEX index_unchecked_analysis ON analysis_result (id)
     WHERE is_checked = 0;
@@ -552,6 +595,7 @@ let create_schema_sql: String =
     FROM profile_artifact artifact CROSS JOIN lowered_item item
     WHERE artifact.rowid = NEW.rowid AND item.item_set_id = OLD.item_set_id AND OLD.lowered IS NEW.lowered;
   END;
+  ${code_revision_sql}
   CREATE TABLE dependency_set (id INTEGER PRIMARY KEY);
   ${release_result_sql("declaration", "dependency_set_id", "dependency_set")}
   CREATE TRIGGER detach_dependencies AFTER UPDATE OF dependency_set_id ON declaration
@@ -600,7 +644,7 @@ fn detach_dependencies_sql(edge: String) -> String {
   """
 }
 
-let package_tables: List[String] = ["file", "declaration", "profile_artifact"]
+let package_tables: List[String] = ["file", "declaration", "profile_artifact", "removed_declaration"]
 
 fn schema_digest_for(format_version: UInt64) -> List[UInt8] {
   var encoder = binary.Encoder.new()
