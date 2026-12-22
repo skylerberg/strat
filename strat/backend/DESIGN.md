@@ -83,7 +83,7 @@ executable graph, with the operations that `description` uses for MIR.
 ## The data of a program
 
 `compilation_input.StaticData` states what a program stores in read-only memory: a
-constant, a table of words, a key, or the tests. `data.render_entry` writes it as
+constant, a table of words, or the tests. `data.render_entry` writes it as
 fragments, from the layouts that `type_layouts` makes of the entry's types. Rendering
 has no error, because an entry that cannot be written cannot be made:
 
