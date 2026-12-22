@@ -1,3 +1,4 @@
+use support.language
 use standard.numbers.integers
 use support.format
 use core.identity
@@ -61,7 +62,6 @@ public type FileRecord(
   path: String,
   source_hash: List[UInt8],
   source: String,
-  file_inputs: List[UInt8],
   source_index: List[UInt8],
 )
 
@@ -76,7 +76,6 @@ public type LoweredItem(
 public type FileMetaRow(
   file_id: identity.FileId,
   path: String,
-  file_inputs: List[UInt8],
   source_index: List[UInt8],
 )
 
@@ -85,7 +84,7 @@ public type DeclaredBundle(
   files: List[FileMetaRow],
 )
 
-public type FileStamp(file_id: identity.FileId, source_hash: List[UInt8])
+public type FileStamp(file_id: identity.FileId, source_hash: List[UInt8], complete: Bool)
 
 public type FileSourceRow(
   file_id: identity.FileId,
@@ -935,10 +934,10 @@ fn read_file_stamp(row: sqlite.Row) -> Result[(UInt64, FileStamp), sqlite.Error]
   let package_id = row_uint64(row, column: 0)?
   let file_id = row_file_id(row, column: 1)?
   let source_hash = row_blob(row, column: 2)?
-  Ok((package_id, FileStamp(file_id, own source_hash)))
+  Ok((package_id, FileStamp(file_id, own source_hash, complete: row_uint64(row, column: 3)? == 1)))
 }
 
-public fn Store.file_inputs(
+public fn Store.file_indexes(
   mut self,
   package_id: UInt64,
   files: List[identity.FileId],
@@ -949,7 +948,7 @@ public fn Store.file_inputs(
   provide Sql from mut self.database {
     Sql.file_metadata(
       """
-      SELECT file_id, path, file_inputs, source_index FROM stored_file
+      SELECT file_id, path, source_index FROM stored_file
       WHERE package_id = ?1 AND file_id IN (SELECT c0 FROM strat_rows(?2))
       """,
       [sqlite.Value.Integer(value: package_id.to_signed_bits()), file_ids_value(files)],
@@ -968,13 +967,38 @@ public fn Store.prelude_members(mut self, package_id: UInt64) -> Result[List[Sta
   }
 }
 
-public fn Store.package_headers(mut self, package_id: UInt64) -> Result[List[StageBlob], sqlite.Error]
+public fn Store.declaration_count(mut self, package_ids: List[UInt64]) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  match query_one_checked(
+    mut self.database,
+    sql: "SELECT count(*) FROM declaration WHERE package_id IN (SELECT c0 FROM strat_rows(?1))",
+    arguments: [package_ids_value(package_ids)],
+    read: fn(row) { row_uint64(row, column: 0) },
+  )? {
+    Some(count) => Ok(count)
+    None => Err(corrupt_row_error("Missing declaration count"))
+  }
+}
+
+public fn Store.package_declarations(mut self, package_ids: List[UInt64]) -> Result[List[PackageDeclaration], sqlite.Error]
   uses RunForever
 {
   provide Sql from mut self.database {
-    Sql.blobs(
-      "SELECT def_id, header FROM declaration JOIN core_result ON core_id = id WHERE package_id = ?1 AND invalid = 0",
-      [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    Sql.declarations(
+      "SELECT package_id, def_id FROM declaration WHERE package_id IN (SELECT c0 FROM strat_rows(?1))",
+      [package_ids_value(package_ids)],
+    )
+  }
+}
+
+public fn Store.test_ids(mut self, package_ids: List[UInt64]) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  provide Sql from mut self.database {
+    Sql.identifiers(
+      "SELECT def_id FROM declaration WHERE package_id IN (SELECT c0 FROM strat_rows(?1)) AND kind = ${definition_kind_code(language.DefinitionKind.Test)}",
+      [package_ids_value(package_ids)],
     )
   }
 }
@@ -991,7 +1015,12 @@ public fn Store.file_stamps(
   }
   let files = provide Sql from mut self.database {
     Sql.file_stamps(
-      "SELECT package_id, file_id, source_hash FROM file WHERE package_id IN (SELECT c0 FROM strat_rows(?1))",
+      """
+      SELECT package_id, file_id, source_hash, NOT EXISTS (
+        SELECT 1 FROM declaration d
+        WHERE d.package_id = file.package_id AND d.file_id = file.file_id AND (d.invalid OR d.core_id IS NULL)
+      ) FROM file WHERE package_id IN (SELECT c0 FROM strat_rows(?1))
+      """,
       [package_ids_value(package_ids)],
     )
   }?
@@ -1972,8 +2001,7 @@ public fn Store.list_package_modules(
 fn read_file_metadata(row: sqlite.Row) -> Result[FileMetaRow, sqlite.Error] {
   let file_id = row_file_id(row, column: 0)?
   let path = row_text(row, column: 1)?
-  let file_inputs = row_blob(row, column: 2)?
-  Ok(FileMetaRow(file_id, own path, own file_inputs, source_index: row_blob(row, column: 3)?))
+  Ok(FileMetaRow(file_id, own path, source_index: row_blob(row, column: 2)?))
 }
 
 let selected_declarations_sql: String =
@@ -1993,7 +2021,7 @@ let selected_metadata_sql: String =
     CROSS JOIN declaration d ON d.def_id = seed.def_id
     WHERE d.package_id IN temp.active_package AND d.file_id IS NOT NULL
   )
-  SELECT f.file_id, f.path, f.file_inputs, f.source_index
+  SELECT f.file_id, f.path, f.source_index
   FROM wanted
   CROSS JOIN stored_file f USING (package_id, file_id)
   ORDER BY f.file_id ASC
@@ -2013,37 +2041,53 @@ public fn Store.read_declared_bundle(
   mut self,
   active_package_ids: List[UInt64],
   definition_ids: List[identity.DefinitionId],
+  replaced: List[identity.FileId],
 ) -> Result[DeclaredBundle, sqlite.Error]
   uses RunForever
 {
   if active_package_ids.is_empty() || definition_ids.is_empty() {
     return Ok(DeclaredBundle(definition_ids: [], files: []))
   }
-  mut self.read_batch(fn() { load_declarations(active_package_ids, definition_ids) })
+  mut self.read_batch(fn() { load_declarations(active_package_ids, definition_ids, replaced) })
 }
 
 fn load_declarations(
   package_ids: List[UInt64],
   ids: List[identity.DefinitionId],
+  replaced: List[identity.FileId],
 ) -> Result[DeclaredBundle, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 7
 {
-  seed_declarations(ids)?
   select_packages(package_ids)?
+  if replaced.is_empty() {
+    seed_declarations(ids)?
+  } else {
+    let _ = Sql.execute(
+      """
+      INSERT OR IGNORE INTO temp.seed_declaration (def_id)
+      SELECT decl.def_id FROM strat_rows(?1) wanted
+      CROSS JOIN declaration decl ON decl.def_id = wanted.c0
+      WHERE decl.package_id IN temp.active_package
+        AND decl.file_id NOT IN (SELECT c0 FROM strat_rows(?2))
+      """,
+      [definition_ids_value(ids), file_ids_value(replaced)],
+    )?
+  }
   load_selected_declarations()
 }
 
 public fn Store.list_module_top_level_declared(
   mut self,
   modules: Map[UInt64, List[String]],
+  replaced: List[identity.FileId],
 ) -> Result[DeclaredBundle, sqlite.Error]
   uses RunForever
 {
   if modules.is_empty() {
     return Ok(DeclaredBundle(definition_ids: [], files: []))
   }
-  mut self.read_batch(fn() { load_modules(modules) })
+  mut self.read_batch(fn() { load_modules(modules, replaced) })
 }
 
 let module_declarations_sql: String =
@@ -2055,9 +2099,10 @@ let module_declarations_sql: String =
     ON decl.package_id = wanted.c0
     AND decl.module = CAST(wanted.c1 AS TEXT)
     AND decl.kind IN (1, 2, 3, 4, 5, 6)
+    AND decl.file_id NOT IN (SELECT c0 FROM strat_rows(?2))
   """
 
-fn load_modules(modules: Map[UInt64, List[String]]) -> Result[DeclaredBundle, sqlite.Error]
+fn load_modules(modules: Map[UInt64, List[String]], replaced: List[identity.FileId]) -> Result[DeclaredBundle, sqlite.Error]
   uses Sql
   cost calls(Sql) <= 7
 {
@@ -2071,7 +2116,7 @@ fn load_modules(modules: Map[UInt64, List[String]]) -> Result[DeclaredBundle, sq
       mut batch.end_row()
     }
   }
-  let _ = Sql.execute(module_declarations_sql, [own batch.argument()])?
+  let _ = Sql.execute(module_declarations_sql, [own batch.argument(), file_ids_value(replaced)])?
   select_packages(package_ids)?
   load_selected_declarations()
 }
