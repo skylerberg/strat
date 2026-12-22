@@ -2101,6 +2101,12 @@ test "cost bounds" {
   Top-level `proof let` defines a specification constant; local `proof let` and
   `proof var` are readable by subsequent `proof` blocks and loop invariants in
   the same scope. Runtime code cannot read them.
+- **`choose` / `proof choose`**: existential elimination in `theorem` bodies,
+  `proof` blocks, and (with the `proof` prefix) function bodies.
+  `choose x: T where P(x)` or `choose x in domain where P(x)` proves
+  `exists ... => P(x)` and introduces an erased binding `x` satisfying the
+  domain and `P(x)` for the rest of the block. Runtime code cannot read the
+  chosen binding.
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
