@@ -764,5 +764,368 @@ internal fn hoist_invariants(function: own ssa.Function) -> Result[ssa.Function,
     index += 1
   }
   let code = ssa.compact(ssa.Code(values: own opened.code.values, own blocks))
+  let hoisted = (own opened.shell).close(own code)?
+  reduce_induction_addresses(own hoisted)
+}
+
+type HeaderEdges(entries: List[ssa.Edge], back_edges: List[ssa.Edge])
+
+type InductionVariable(header: ssa.BlockId, position: UInt64, step: Int64)
+
+type AddressKey(
+  header: ssa.BlockId,
+  base: ssa.ValueId,
+  index: ssa.ValueId,
+  stride: UInt64,
+  offset: Int64,
+)
+
+type ReducedAddress(
+  header: ssa.BlockId,
+  index_position: UInt64,
+  base: ssa.ValueId,
+  stride: UInt64,
+  offset: Int64,
+  step_bytes: Int64,
+  originals: List[ssa.ValueId],
+)
+
+type AddedPointer(
+  parameter: ssa.ValueId,
+  index_position: UInt64,
+  base: ssa.ValueId,
+  stride: UInt64,
+  offset: Int64,
+  next: ssa.ValueId,
+)
+
+fn collect_header_edges(blocks: List[ssa.Block]) -> Map[ssa.BlockId, HeaderEdges] {
+  var edges_by_header: Map[ssa.BlockId, HeaderEdges] = [:]
+  for source_index, block in blocks.enumerate() {
+    for edge in block.terminator.edges() {
+      if edge.target.index > 0 {
+        let grouped = mut edges_by_header.get_or_insert(edge.target, default: HeaderEdges(entries: [], back_edges: []))
+        if source_index < edge.target.index {
+          mut grouped.entries.push(copy edge)
+        } else {
+          mut grouped.back_edges.push(copy edge)
+        }
+      }
+    }
+  }
+  edges_by_header
+}
+
+fn constant_step(values: List[ssa.Value], parameter: ssa.ValueId, argument: ssa.ValueId) -> Option[Int64] {
+  let Some(Computed(Binary(operator: OnIntegers(operator: Add, width: Bits64), left, right))) =
+    values.get(argument.index)
+  else {
+    return None
+  }
+  let bits = if left == parameter {
+    addresses.constant_of(values, right)?
+  } else if right == parameter {
+    addresses.constant_of(values, left)?
+  } else {
+    return None
+  }
+  let step = bits.to_signed_bits()
+  if step == 0 { None } else { Some(step) }
+}
+
+fn common_back_edge_step(
+  values: List[ssa.Value],
+  parameter: ssa.ValueId,
+  position: UInt64,
+  back_edges: List[ssa.Edge],
+) -> Option[Int64] {
+  var agreed: Option[Int64] = None
+  for edge in back_edges {
+    let argument = edge.arguments.get(position)?
+    let step = constant_step(values, parameter, argument)?
+    match agreed {
+      None => agreed = Some(step)
+      Some(expected) if expected != step => return None
+      Some(_) => {}
+    }
+  }
+  agreed
+}
+
+fn find_induction_variables(draft: ssa.Draft) -> Map[ssa.ValueId, InductionVariable] {
+  let edges_by_header = collect_header_edges(draft.blocks)
+  var variables: Map[ssa.ValueId, InductionVariable] = [:]
+  for header, grouped in edges_by_header {
+    if grouped.entries.is_empty() || grouped.back_edges.is_empty() {
+      continue
+    }
+    let Some(block) = draft.blocks.get(header.index) else {
+      continue
+    }
+    for position, parameter in block.parameters.enumerate() {
+      if ssa.find_scalar_type(draft.values, parameter) == Some(scalar.Scalar.Integer(scalar.Width.Bits64))
+        && common_back_edge_step(draft.values, parameter, position, grouped.back_edges) is Some(step)
+      {
+        mut variables.insert(parameter, InductionVariable(header, position, step))
+      }
+    }
+  }
+  variables
+}
+
+fn find_loop_uses(
+  draft: ssa.Draft,
+  nest: ssa.LoopNest,
+  active_headers: Set[ssa.BlockId],
+) -> Map[ssa.BlockId, Set[ssa.ValueId]] {
+  var used_by_header: Map[ssa.BlockId, Set[ssa.ValueId]] = [:]
+  for block_index, block in draft.blocks.enumerate() {
+    let headers = nest.list_headers(ssa.BlockId(block_index)).filter(fn(header) { active_headers.contains(header) })
+    if headers.is_empty() {
+      continue
+    }
+    var direct: List[ssa.ValueId] = []
+    for step in block.steps {
+      mut direct.append(step.operands())
+    }
+    mut direct.append(block.terminator.operands())
+    for edge in block.terminator.edges() {
+      mut direct.append_items(edge.arguments)
+    }
+    for header in headers {
+      let used = mut used_by_header.get_or_insert(header, default: [])
+      for value in direct {
+        mut used.insert(value)
+      }
+    }
+  }
+  var remaining = draft.values.length()
+  while remaining > 0
+    invariant remaining <= draft.values.length()
+    decreases remaining
+  {
+    let index = remaining - 1
+    let identifier = ssa.ValueId(index)
+    if draft.values[index] is Computed(operation) {
+      let operands = operation.operands()
+      for header in active_headers {
+        if used_by_header.get(header) is Some(used) && used.contains(identifier) {
+          let target = mut used_by_header.get_or_insert(header, default: [])
+          for operand in operands {
+            mut target.insert(operand.value)
+          }
+        }
+      }
+    }
+    remaining = index
+  }
+  used_by_header
+}
+
+fn checked_step_bytes(step: Int64, stride: UInt64) -> Option[Int64] {
+  let signed_stride = stride.to_signed_bits()
+  if signed_stride <= 0 {
+    return None
+  }
+  integers.checked_multiply(step, signed_stride)
+}
+
+fn append_edge_arguments(
+  values: mut List[ssa.Value],
+  zero: ssa.ValueId,
+  added_by_header: Map[ssa.BlockId, List[AddedPointer]],
+  source: ssa.BlockId,
+  edge: ssa.Edge,
+) -> ssa.Edge {
+  let Some(added) = added_by_header.get(edge.target) else {
+    return copy edge
+  }
+  var arguments = copy edge.arguments
+  let is_entry = source.index < edge.target.index
+  for item in added {
+    if is_entry {
+      if edge.arguments.get(item.index_position) is Some(initial_index) {
+        let initial_pointer = if addresses.constant_of(values, initial_index) == Some(0) {
+          if item.offset == 0 {
+            item.base
+          } else {
+            let shifted = ssa.ValueId(values.length())
+            mut values.push(
+              ssa.Value.Computed(
+                ssa.Operation.ElementAddress(base: item.base, index: zero, stride: 1, offset: item.offset),
+              ),
+            )
+            shifted
+          }
+        } else {
+          let computed = ssa.ValueId(values.length())
+          mut values.push(
+            ssa.Value.Computed(
+              ssa.Operation.ElementAddress(
+                base: item.base,
+                index: initial_index,
+                stride: item.stride,
+                offset: item.offset,
+              ),
+            ),
+          )
+          computed
+        }
+        mut arguments.push(initial_pointer)
+      }
+    } else {
+      mut arguments.push(item.next)
+    }
+  }
+  ssa.Edge(target: edge.target, own arguments)
+}
+
+fn append_terminator_arguments(
+  values: mut List[ssa.Value],
+  zero: ssa.ValueId,
+  added_by_header: Map[ssa.BlockId, List[AddedPointer]],
+  source: ssa.BlockId,
+  terminator: ssa.Terminator,
+) -> ssa.Terminator {
+  match terminator {
+    Jump(edge) => ssa.Terminator.Jump(append_edge_arguments(mut values, zero, added_by_header, source, edge))
+    Branch(condition, yes, no) => ssa.Terminator.Branch(
+      condition,
+      yes: append_edge_arguments(mut values, zero, added_by_header, source, yes),
+      no: append_edge_arguments(mut values, zero, added_by_header, source, no),
+    )
+    Switch(value, cases, otherwise) => {
+      var updated_cases: List[ssa.SwitchCase] = List.with_capacity(cases.length())
+      for switch_case in cases {
+        mut updated_cases.push(
+          ssa.SwitchCase(
+            value: switch_case.value,
+            edge: append_edge_arguments(mut values, zero, added_by_header, source, switch_case.edge),
+          ),
+        )
+      }
+      ssa.Terminator.Switch(
+        value,
+        cases: own updated_cases,
+        otherwise: append_edge_arguments(mut values, zero, added_by_header, source, otherwise),
+      )
+    }
+    Return(..) | Unreachable(_) => copy terminator
+  }
+}
+
+fn reduce_induction_addresses(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
+  let draft = function.draft()
+  let induction_variables = find_induction_variables(draft)
+  if induction_variables.is_empty() {
+    return Ok(own function)
+  }
+  var active_headers: Set[ssa.BlockId] = []
+  for _, induction in induction_variables {
+    mut active_headers.insert(induction.header)
+  }
+  let nest = function.find_loops()
+  let used_by_header = find_loop_uses(draft, nest, active_headers)
+  let dominators = function.dominators()
+  var homes = find_homes(draft)
+  var candidates: List[ReducedAddress] = []
+  var by_key: Map[AddressKey, UInt64] = [:]
+  for index, value in draft.values.enumerate() {
+    if value is Computed(ElementAddress(base, index: induction_index, stride, offset))
+      && stride > 1
+      && induction_variables.get(induction_index) is Some(induction)
+      && used_by_header.get(induction.header) is Some(used)
+      && used.contains(ssa.ValueId(index))
+      && checked_step_bytes(induction.step, stride) is Some(step_bytes)
+      && mut homes.find(draft.values, base) is Some(base_home)
+      && base_home.index < induction.header.index
+      && induction.header.index < dominators.block_count()
+      && dominators.dominates(base_home, block: induction.header)
+    {
+      let key = AddressKey(header: induction.header, base, index: induction_index, stride, offset)
+      match by_key.get(key) {
+        Some(position) if position < candidates.length() => mut candidates[position].originals.push(ssa.ValueId(index))
+        _ => {
+          let position = candidates.length()
+          mut by_key.insert(key, position)
+          mut candidates.push(
+            ReducedAddress(
+              header: induction.header,
+              index_position: induction.position,
+              base,
+              stride,
+              offset,
+              step_bytes,
+              originals: [ssa.ValueId(index)],
+            ),
+          )
+        }
+      }
+    }
+  }
+  if candidates.is_empty() {
+    return Ok(own function)
+  }
+  let opened = (own function).open()
+  var values = own opened.code.values
+  let zero = ssa.ValueId(values.length())
+  mut values.push(
+    ssa.Value.Computed(ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits64), bits: 0)),
+  )
+  var added_by_header: Map[ssa.BlockId, List[AddedPointer]] = [:]
+  var renaming = ssa.Renaming.empty()
+  for candidate in candidates {
+    let pointer = ssa.ValueId(values.length())
+    mut values.push(ssa.Value.Parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer)))
+    let next_pointer = ssa.ValueId(values.length())
+    mut values.push(
+      ssa.Value.Computed(
+        ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: candidate.step_bytes),
+      ),
+    )
+    mut added_by_header
+      .get_or_insert(candidate.header, default: [])
+      .push(
+        AddedPointer(
+          parameter: pointer,
+          index_position: candidate.index_position,
+          base: candidate.base,
+          stride: candidate.stride,
+          offset: candidate.offset,
+          next: next_pointer,
+        ),
+      )
+    for original in candidate.originals {
+      mut renaming.insert(original, pointer)
+    }
+  }
+  var blocks: List[ssa.Block] = List.with_capacity(opened.code.blocks.length())
+  var block_index: UInt64 = 0
+  for block in own opened.code.blocks
+    invariant block_index == visited.length()
+  {
+    var parameters = own block.parameters
+    if added_by_header.get(ssa.BlockId(block_index)) is Some(added) {
+      for item in added {
+        mut parameters.push(item.parameter)
+      }
+    }
+    let terminator = append_terminator_arguments(
+      mut values,
+      zero,
+      added_by_header,
+      source: ssa.BlockId(block_index),
+      terminator: block.terminator,
+    )
+    mut blocks.push(ssa.Block(own parameters, steps: own block.steps, own terminator))
+    block_index += 1
+  }
+  let rename_use = fn(value: ssa.ValueId) { renaming.rename(value) }
+  let keep_definition = fn(value: ssa.ValueId) { value }
+  let renamed_values = values.map(fn(value) { ssa.rename_value(value, rename_use) })
+  let renamed_blocks = blocks.map(fn(block) {
+    ssa.rename_block(block, rename_use, rename_definition: keep_definition)
+  })
+  let code = ssa.compact(ssa.Code(values: own renamed_values, blocks: own renamed_blocks))
   (own opened.shell).close(own code)
 }
