@@ -77,9 +77,6 @@ stored. `translation` answers how the machine does it.
    consumed one.
 8. The target of an `Aggregate` or `Variant` does not overlap its operands.
 
-`resolution`, `expansion`, `glue`, and `translation` replace the package
-`lowering`, which stays as the reference until they pass the same tests.
-
 ## Rules
 
 1. Only `instances`, `elaboration`, `resolution`, `glue`, `foreign`, `runtime`,
@@ -222,7 +219,7 @@ the refined value. A division takes a refined divisor, and an indexed access
 takes a refined address. `Refine` is pinned below the branch that justifies
 it, so no dependent operation can move above that branch.
 
-`lowering` must therefore refine every address that is valid only under a
+`translation` must therefore refine every address that is valid only under a
 condition, because a pass can move a load out of a loop whose body never runs.
 An address that is valid whenever its operands are defined, such as a field of
 a parameter, needs no refinement.
@@ -266,13 +263,13 @@ places each pure operation at its uses.
 
 - **Every part of a value that travels in registers is written.** A variant
   without a payload has zeros in the parts that it does not use, so SSA has no
-  undefined value. This applies wherever a sum is constructed: in `lowering`,
+  undefined value. This applies wherever a sum is constructed: in `translation`,
   `structural`, and `data`.
 - **`structural.Component`** depends on the operation. Drop ignores `Trivial`,
   `Bytes`, and `Scalar`. Copy moves the bytes of `Bytes` and `Scalar`.
   Equality, order, and hash accept `Scalar` for a scalar and reject `Bytes`,
   so a nested aggregate is `Calls`. A view, a shared value, and a handle have
-  no `Subject`, and `lowering` emits their operations.
+  no `Subject`, and `glue` writes their operations.
 
 ## Control flow
 
@@ -380,34 +377,6 @@ body. A development build uses only declared footprints, so an edit of a body
 recompiles the instances of that function and nothing else. A release build
 also uses the four relations of `relations`. Each is stored separately, so a
 changed escape does not invalidate a consumer of a range.
-
-## Work packages
-
-A package can be implemented against the interfaces of the others. "Needs"
-lists the packages whose implementation its tests call.
-
-| Work package | Needs | Complete when |
-|---|---|---|
-| `layout`, `convention` | | Fields do not overlap, niches encode every variant, and the postconditions prove |
-| `registers` | | `check` proves `is_valid`, and `spill_everything` always passes it |
-| `object`, `linker`, `schedule` | | A change patches only its fragments and their referrers, with a cost bound that states so |
-| `image` | `linker` | The host loads and runs an image in each format |
-| `foreign` | | Every libc function and binding has an entry, and the layouts match the C headers |
-| `runtime` | `foreign` | Every routine passes `ssa.check` and runs in the interpreter |
-| `store` | | The SQLite implementation and `MemoryArtifacts` pass the same tests |
-| `regions` | | Partitions are disjoint, and every access has a region |
-| `rules` | `meaning` | Every rewrite has a theorem over `meaning` |
-| `relations` | `ssa` | Recursive groups reach a fixpoint with a proven measure |
-| `optimization`, one per module | `ssa`, `meaning` | Each pass preserves the interpreter's result on the hand-lowered functions |
-| `structural`, `data`, `sites` | `layout`, `ssa` | Drop, copy, equality, order, and hash run in the interpreter |
-| `arm64` | `registers`, `ssa` | The hand-lowered functions run as machine code |
-| `x86_64` | `registers`, `ssa` | The same, on Linux |
-| `instances`, `lowering` | `layout`, `regions`, `structural` | Real MIR runs in the interpreter |
-| `build` | all of the above | `integration-tests/codegen/` passes through the driver |
-| `wasm` | `ssa` | Deferred until a native target passes the integration tests |
-
-`scalar`, `symbol`, `meaning`, `ssa`, `interpreter`, and `examples` are
-implemented.
 
 ## Open decisions
 
