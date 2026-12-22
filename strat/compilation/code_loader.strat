@@ -1,0 +1,167 @@
+use core
+use core.identity
+use core.program
+use core.types
+use database
+use diagnostics.locations
+use mir.mir
+use operations
+use specialization
+use standard.sqlite
+use standard_library.libc
+use type_properties
+use workspace
+
+public type CodeRequest =
+  | Body(instance: specialization.Instance)
+  | Operation(call: core.OperationCall)
+  | Provider(implementation: identity.DefinitionId, arguments: List[types.Argument])
+
+fn list_argument_definitions(arguments: List[types.Argument]) -> List[identity.DefinitionId] {
+  arguments.flat_map(fn(argument) {
+    match argument {
+      Type(value) => type_properties.list_named_definitions(value)
+      Capability(_) => []
+    }
+  })
+}
+
+fn CodeRequest.list_definitions(self) -> List[identity.DefinitionId] {
+  match self {
+    Body(instance) => {
+      var definitions = list_argument_definitions(instance.arguments)
+      mut definitions.push(instance.definition)
+      definitions
+    }
+    Operation(call) => type_properties.list_named_definitions(call.subject)
+    Provider(implementation, arguments) => {
+      var definitions = list_argument_definitions(arguments)
+      mut definitions.push(implementation)
+      definitions
+    }
+  }
+}
+
+fn CodeRequest.list_instances(self, definitions: program.Program.Typed) -> List[specialization.Instance]
+  uses Panic, RunForever
+{
+  match self {
+    Body(instance) => [instance.copy()]
+    Operation(call) => operations.calls(definitions, call).filter_map(fn(target) {
+      match target {
+        Function(callee, instantiation) =>
+          Some(specialization.Instance(definition: callee, arguments: instantiation.copy()))
+        Operation(_) => None
+      }
+    })
+    Provider(implementation, arguments) => {
+      let provider = definitions.read_provider_interface(implementation)
+      provider.slots.map(fn(method) { specialization.Instance(definition: method, arguments: arguments.copy()) })
+    }
+  }
+}
+
+fn load_unknown_instances(
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  mir_table: mut mir.MirTable,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  requested: List[specialization.Instance],
+  loaded: mut Set[specialization.Instance],
+  is_known: fn(specialization.Instance) -> Bool,
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var signatures: List[identity.DefinitionId] = []
+  var bodies: List[identity.DefinitionId] = []
+  var frontier = requested.copy()
+  var is_requested = true
+  while !frontier.is_empty() {
+    var instances: List[specialization.Instance] = []
+    for reached in frontier {
+      let instance = specialization.canonicalize(type_facts, reached)
+      mut signatures.push(instance.definition)
+      mut signatures.append(list_argument_definitions(instance.arguments))
+      if (is_requested || !is_known(instance)) && mut loaded.insert_new(instance.copy()) {
+        mut instances.push(own instance)
+      }
+    }
+    is_requested = false
+    mut signatures.sort_unique()
+    workspace.load_root_signatures(mut store, session, signatures, mut core_definitions, mut type_facts)?
+    signatures = []
+    let wave = instances.map(fn(instance) { instance.definition }).sorted_unique()
+    workspace.load_body_requirements(mut store, session, wave, mut core_definitions, mut type_facts)?
+    mut bodies.append_items(wave)
+    frontier = lower_instances(
+      mut core_definitions,
+      type_facts,
+      mut mir_table,
+      mut store,
+      session,
+      instances,
+      for_evaluation: false,
+      mut signatures,
+    )?
+  }
+  mut signatures.sort_unique()
+  workspace.load_root_signatures(mut store, session, signatures, mut core_definitions, mut type_facts)?
+  mut bodies.sort_unique()
+  Ok(own bodies)
+}
+
+public fn load_unknown_code(
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  mir_table: own mir.MirTable,
+  evaluations: mut Evaluations,
+  system: libc.System,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  requests: List[CodeRequest],
+  is_known: fn(specialization.Instance) -> Bool,
+) -> Result[RunClosure, sqlite.Error]
+  uses Panic, RunForever
+{
+  var reached_table = own mir_table
+  if evaluations.system != system {
+    evaluations = Evaluations.empty(system)
+  }
+  let named = requests.flat_map(fn(request) { request.list_definitions() }).sorted_unique()
+  workspace.load_root_signatures(mut store, session, named, mut core_definitions, mut type_facts)?
+  var requested = requests.flat_map(fn(request) { request.list_instances(core_definitions) })
+  var loaded: Set[specialization.Instance] = []
+  var definitions: List[identity.DefinitionId] = []
+  var positioned: List[identity.DefinitionId] = []
+  while !requested.is_empty() {
+    let reached = load_unknown_instances(
+      mut core_definitions,
+      mut type_facts,
+      mut reached_table,
+      mut store,
+      session,
+      requested,
+      mut loaded,
+      is_known,
+    )?
+    requested = evaluate_constants(
+      mut core_definitions,
+      mut type_facts,
+      mut reached_table,
+      mut evaluations,
+      mut store,
+      session,
+      reached,
+      mut positioned,
+    )?
+    mut requested.retain(fn(instance) { !is_known(specialization.canonicalize(type_facts, instance)) })
+    mut definitions.append(own reached)
+  }
+  mut positioned.append_items(definitions)
+  mut positioned.sort_unique()
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, positioned)?
+  mut definitions.sort_unique()
+  Ok(RunClosure(own definitions, instances: own loaded, mir_table: own reached_table))
+}
