@@ -676,8 +676,6 @@ in another form:
   conversion to an integer becomes `Compute` where its operands are first available,
   because a generator may move any other pure operation above a branch. A constant
   operand needs no claim, so its operation stays a pure one.
-- **`is_inbounds` states that an address does not wrap.** It holds for a constant
-  displacement within the extent of its base.
 
 Every operator names the type of its operands, and `meaning` defines its
 result. Arithmetic wraps, and a shift counts its amount modulo the width. An
