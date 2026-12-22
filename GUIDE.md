@@ -308,14 +308,25 @@ can require `Plain` or `Copyable` when it needs to copy a value.
   `Character`, and records/sum types/arrays built solely from `Plain` types).
   `Plain` values copy implicitly.
 - **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
-  containing them). Copied only where `.copy()` is written.
+  containing them). Write `copy value` to copy one explicitly.
 - **Non-`Copyable`**: unique resources such as open file handles.
+
+The prefix in `copy item.name` copies the field. Use `(copy item).name` to
+copy the record first. A call such as `copy(item)` with no intervening space
+calls a function named `copy`. The compiler still accepts the implicit
+`.copy()` method during the bootstrap transition.
+
+Use `==` and `!=` for equality. Use `Ordered.compare(a, b)` for three-way
+comparison, `Ordered.min(a, b)`, `Ordered.max(a, b)`, and
+`Ordered.clamp(value, low, high)` for selection, and `Hash.hash(value, state)`
+for hashing. Proofs use `Encode.encoding(value)`. A method declared on
+the carrier can use any of these names without changing these operations.
 
 Storing a value in a `var`, an `own` parameter, a record field, a collection
 element, or a return value requires ownership. A temporary such as a literal
 or call result already provides an owned value. A field of a fresh owned
 record can transfer its value directly. For a non-`Plain` place (a
-variable, field, or element), write `own` to move the value or `.copy()` to
+variable, field, or element), write `own` to move the value or `copy` to
 copy it.
 
 ```strat
@@ -328,7 +339,7 @@ fn collect_names(first: own String, second: own String) -> List[String] {
 
 test "copy and move" {
   var first: List[Int64] = [1, 2]
-  var second = first.copy()
+  var second = copy first
   mut second.push(3)
   assert first == [1, 2] && second == [1, 2, 3]
   assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
@@ -409,7 +420,7 @@ fn tail(items: List[Int64]) -> view List[Int64]
 
 fn first_name(names: List[String]) -> Option[String] {
   match names.get(0) {
-    Some(name) => Some(name.copy())
+    Some(name) => Some(copy name)
     None => None
   }
 }
@@ -760,6 +771,15 @@ freely to `U`. Passing a base value where a refinement is expected requires a
 proof of the refinement's invariants—established by an `if` guard, early return,
 or contract—while `mut` parameters require the exact refined type.
 
+Named refinements share the method namespace of their carrier, the type
+that remains after widening through all refinements and variants. Only the
+carrier's defining module can declare its methods. Other modules can define
+refinements of the carrier. For a refinement `Child` of `Base`, declare
+`fn Base.read(self: Child)` and call it as `value.read()` or
+`Base.read(value)`. A restriction also works with `mut self` and `own self`.
+The compiler selects the method by name before checking the receiver.
+Two refinements of the same carrier cannot overload a method.
+
 ```strat
 type Positive: Int64
   invariant self > 0
@@ -1004,14 +1024,14 @@ type Setting(name: String, value: UInt64)
 fn parse_setting(line: String) -> Result[Setting, SettingError] {
   let parts = line.split_at_most("=", parts: 2)
   if parts.length() != 2 {
-    return Err(SettingError.MissingEquals(line.copy()))
+    return Err(SettingError.MissingEquals(copy line))
   }
   let name = parts[0].trim()
   let text = parts[1].trim()
   let value = UInt64.parse(text).map_error(fn(_) {
-    SettingError.BadNumber(name: name.copy(), text: text.copy())
+    SettingError.BadNumber(name: copy name, text: copy text)
   })?
-  Ok(Setting(name: name.copy(), value))
+  Ok(Setting(name: copy name, value))
 }
 
 test "Result and ?" {
@@ -1072,10 +1092,15 @@ test "Panic helpers" uses Panic {
 
 Every effect is a capability declared in `uses` and propagated up to `main`.
 `main` receives real runtime implementations for its declared capabilities;
-tests supply fakes via `provide impl { body }` (use `provide mut impl` when the
-implementation mutates state; providing a type provides every capability it
-implements). Providing an implementation requires any capabilities that the
-implementation itself declares in `uses`.
+tests supply fakes via `provide Clock from clock { body }`. List each
+capability before `from`. A group such as `FileRead, FileWrite from mut disk`
+evaluates the implementation once and borrows it once. Separate groups with
+commas. Only the selected implementations determine the required access and
+the capabilities the enclosing scope must supply through their `uses` clauses.
+Implementing `Tasks` on the same type does not grant a method access to `Tasks`.
+
+The compiler still accepts `provide clock { body }` during the transition.
+This form selects every capability implemented by the value.
 
 A `provide` block holds each implementation for the entire block. A named
 implementation is borrowed for reading, `mut` borrows it exclusively, and
@@ -1130,14 +1155,14 @@ fn stamp(message: String) -> String
 test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new(input: [])
-  let size = provide mut disk, mut screen {
+  let size = provide FileRead, FileWrite from mut disk, Console from mut screen {
     archive("notes.txt")
   }
   assert size == Ok(5)
   assert disk.text(files.Path.new("notes.txt.bak")) == Some("hello")
   assert screen.captured_output() == "archived notes.txt\n"
   let clock = time.FixedClock(time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000))
-  assert (provide clock { stamp("started") }) == "1700000000 started"
+  assert (provide Clock from clock { stamp("started") }) == "1700000000 started"
 }
 ```
 
@@ -1164,7 +1189,7 @@ fn count_lines(name: String) -> Result[UInt64, SystemError]
 
 test "file handle" uses Panic, RunForever {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
-  let counted = provide mut disk {
+  let counted = provide FileRead, Handles from mut disk {
     count_lines("a.txt")
   }
   assert counted == Ok(2)
@@ -1194,7 +1219,7 @@ impl capability Inventory for StockRoom {
 
   fn take(mut self, item: String) -> Bool {
     if self.counts.get(item) is Some(count) && count > 0 {
-      self.counts[item.copy()] = count - 1
+      self.counts[copy item] = count - 1
       true
     } else {
       false
@@ -1219,8 +1244,8 @@ fn restock_report(item: String) -> String
 
 test "custom and narrowing capability" {
   var room = StockRoom(counts: ["apple": 2])
-  assert (provide mut room { restock_report("apple") }) == "took apple"
-  assert (provide mut room { provide ReadOnly() { restock_report("apple") } }) == "left: 1"
+  assert (provide Inventory from mut room { restock_report("apple") }) == "took apple"
+  assert (provide Inventory from mut room { provide Inventory from ReadOnly() { restock_report("apple") } }) == "left: 1"
 }
 ```
 
@@ -1352,12 +1377,12 @@ test "lists" {
 ### Strings
 
 `String` is growable UTF-8 text. Slices such as `trim()` or `split()` return
-`view String` (comparable directly with `String`; `.copy()` allocates a new
+`view String` (comparable directly with `String`; `copy` allocates a new
 `String`).
 
 - **String literals are static constants:** `let name = "Ada"` binds a view
   (zero allocation) and cannot be moved with `own`; pass `"Ada"` directly or
-  `name.copy()` where an owned `String` is needed, or bind with `var`.
+  `copy name` where an owned `String` is needed, or bind with `var`.
 - **No `+` operator and no indexing:** build text with `"${...}"` interpolation
   or `mut text.push(...)` / `push_character`. `length()` is byte length; use
   `bytes()`, `characters()`, `graphemes()`, and `character_count()` for text
@@ -1394,7 +1419,7 @@ interpolations), `url.Url`, `json.Value`, `files.Glob`, `processes.Command`,
 `is_valid_template` and `from_template` (whose parameter fixes the
 interpolation type). Each interpolation follows the rules for an element
 of `Template.interpolations`. When the element type is `String`, use
-`${own name}` to move a string from a binding or `${name.copy()}` to keep it.
+`${own name}` to move a string from a binding or `${copy name}` to keep it.
 An element of type `view String` borrows the string.
 
 ```strat
@@ -1436,7 +1461,7 @@ fn count_words(text: String) -> Map[String, UInt64]
 {
   var counts: Map[String, UInt64] = [:]
   for word in text.split_whitespace() {
-    mut counts.update(word.copy(), default: 0, change: fn(count) { count += 1 })
+    mut counts.update(copy word, default: 0, change: fn(count) { count += 1 })
   }
   counts
 }
@@ -1445,7 +1470,7 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   var groups: Map[String, List[String]] = [:]
   for word in words {
     let key = word.to_lowercase()
-    mut groups.get_or_insert(own key, default: []).push(word.copy())
+    mut groups.get_or_insert(own key, default: []).push(copy word)
   }
   groups
 }
@@ -1484,7 +1509,7 @@ fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element]
     if best is Some(current) && current >= item {
       continue
     }
-    best = Some(item.copy())
+    best = Some(copy item)
   }
   best
 }
@@ -1679,8 +1704,10 @@ test "a lambda reads one field while the call mutates another" {
 
 - **`uses generic Granted`** declares a capability parameter instantiated from
   the passed callback's effects (every `generic Granted` in the same signature
-  refers to the same set). Because `RunForever` is a capability, higher-order
-  functions get *polymorphic termination* automatically.
+  refers to the same set). A capability parameter shadows module types and
+  capabilities of the same name in capability positions. Because `RunForever`
+  is a capability, higher-order functions get *polymorphic termination*
+  automatically.
 - **Callback contracts:** a function-typed parameter can declare `requires` and
   `ensures`, and the enclosing function's `ensures` can reference a callback's
   postcondition relation via `callback.ensures(input, output)` (use a direct
@@ -1727,7 +1754,7 @@ fn mapped(value: Option[Int64], transform: (fn(Int64) -> Int64 uses generic Gran
 
 test "lambdas, capability parameters, and callback contracts" {
   var screen = console.CapturedConsole.new(input: [])
-  provide mut screen {
+  provide Console from mut screen {
     visit_all(["a", "b"], visit: fn(name) { Console.print_line(name) })
   }
   assert screen.captured_output() == "a\nb\n"
@@ -1804,8 +1831,8 @@ test "concurrent reads and channels" uses Panic, RunForever {
   var disk = files.MemoryFiles.new()
     .with_text(files.Path.new("a"), contents: "abc")
     .with_text(files.Path.new("b"), contents: "de")
-  assert (provide mut disk, tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
-  assert (provide tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
+  assert (provide FileRead from mut disk, Tasks from tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
+  assert (provide Tasks from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
 }
 ```
 
@@ -1814,6 +1841,10 @@ test "concurrent reads and channels" uses Panic, RunForever {
 ### Specifications
 
 Clauses, invariants, and proofs use Strat's specification language.
+In specifications, the built-in functions `log`, `power`, and `potential` take
+precedence over module declarations. Local bindings still take precedence
+over these functions except in the callee position of a cost bound.
+Executable code resolves these names as ordinary values.
 
 | Form | Meaning |
 |---|---|
@@ -1908,6 +1939,18 @@ clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
 `potential(value)`, and `time(callback)`.
+
+An operation on a type parameter can have a variable cost. In a cost bound,
+`Equal.time[Element]` bounds the time for one equality comparison. For
+example, a linear search has time bound
+`O(items.length() * Equal.time[Element])`. The caller can omit the comparison
+factor when the element type has constant-time equality.
+
+`Ordered.time[T]`, `Hash.time[T]`, and `Copyable.time[T]` bound the time for
+one comparison, hash, and copy respectively. Each bound also supports
+`allocations` and `allocated_bytes` for the corresponding resource. A
+callback parameter uses `time(visit)`, `allocations(visit)`, or
+`allocated_bytes(visit)`.
 
 A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
 parameter names its value at return, and `old(...)` names its value at entry.

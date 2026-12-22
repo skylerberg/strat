@@ -12,9 +12,9 @@ use support.number_literal
 use support.source
 use syntax
 use type_checker.checking
-use type_checker.elaborator
 use type_checker.inference_diagnostics
 use type_checker.operators
+use type_checker.parsed
 use type_checker.resolve
 use type_properties
 
@@ -540,8 +540,9 @@ fn check_qualified_bound_call(
     return make_hole_expression(mut tables, origin)
   }
   let signature = method_signature(program.definitions, method_definition)
+  let result_hint: Option[types.Type] = if state.context.is_specification() && expected is Some(Integer) { None } else { expected.copy() }
   check_direct_signature_call(
-    expected,
+    expected: result_hint,
     program,
     env,
     mut tables,
@@ -815,38 +816,6 @@ fn check_specification_function_call(
         return make_expression(mut tables, origin, expression_type: types.Type.Integer, kind: core.ExpressionKind.Integer(value: math.BigInteger.zero()))
       }
       let operand_expr = arguments[0].value
-      if operand_expr.syntax is Member(base, name: method_name) | TypeMember(base, name: method_name) {
-        let self_ty = match elaborator.find_bounded_type(env.resolved, env.self_type, base) {
-          Some(ty) => Some(own ty)
-          None => if base.syntax is SelfTypeValue { env.self_type.copy() } else { None }
-        }
-        if own self_ty is Some(bounded_type) {
-          let lookup = check_receiver(program, env, mut tables, bounded_type, method_name.id, method_name.syntax.text, qualified: true)
-          if lookup is Selected(callee, ..) {
-            return make_expression(
-              mut tables,
-              origin,
-              expression_type: types.Type.Integer,
-              kind: core.ExpressionKind.Specification(
-                term: core.SpecificationTerm.MethodCost(
-                  metric,
-                  callee: callee.copy(),
-                  self_type: own bounded_type,
-                ),
-              ),
-            )
-          } else {
-            mut tables.report(
-              inference_diagnostics.InferenceDiagnostic.NoBoundMethod(
-                origin: method_name.id,
-                type_value: own bounded_type,
-                name: method_name.syntax.text.copy(),
-              ),
-            )
-          }
-          return make_expression(mut tables, origin, expression_type: types.Type.Integer, kind: core.ExpressionKind.Integer(value: math.BigInteger.zero()))
-        }
-      }
       let is_local_operand = match operand_expr.syntax {
         ValueName(name) => env.resolved.find_target(name) is Some(Local(_))
         _ => false
@@ -1234,6 +1203,13 @@ fn check_prefix_expression(
   let origin = core.Origin.Written(node_id: origin_id)
   let in_spec = state.context.is_specification()
   match operator {
+    Copy => {
+      let value = check_expression(program, env, mut tables, mut state, written: operand, expected)
+      let subject = types.strip_wrappers(value.expression_type).copy()
+      check_bound(program, env, mut tables, origin: origin_id, subject, bound: language.Bound.Copyable, of_type: None)
+      make_copy(program, env, mut tables, call_id: origin_id, receiver: subject,
+        operand: core.Operand.from_expression(own value, mode: language.Mode.Read))
+    }
     Not => {
       let checked = check_expression(program, env, mut tables, mut state, written: operand, expected: Some(types.bool_type()))
       let coerced = coerce_expression(program.definitions, program.type_facts, env.bounds, mut tables, own checked, expected: types.bool_type(), context: MismatchContext.Standard, in_specification: in_spec)
@@ -3356,7 +3332,7 @@ fn check_match_expression(
   )
 }
 
-internal fn find_provided_capabilities(
+fn find_provided_capabilities(
   program: ProgramView,
   tables: mut CheckTables,
   env: Scope,
@@ -3416,7 +3392,7 @@ fn check_provide_expression(
   tables: mut CheckTables,
   state: mut BodyState,
   origin_id: source.NodeId,
-  implementations: List[syntax.Node[syntax.Expression]],
+  implementations: List[syntax.Implementation],
   body: syntax.Node[syntax.Block],
   expected: Option[types.Type],
 ) -> core.Expression
@@ -3424,7 +3400,9 @@ fn check_provide_expression(
 {
   let origin = core.Origin.Written(node_id: origin_id)
   var core_impls: List[core.Implementation] = List.with_capacity(implementations.length())
-  for implementation in implementations {
+  var selected: Set[identity.DefinitionId] = []
+  for group in implementations {
+    let implementation = group.value
     let (written_mode, inner) = strip_mode_expression(env.resolved, implementation)
     let mode = match written_mode {
       Some((Mut, _)) => language.Mode.Mut
@@ -3441,13 +3419,43 @@ fn check_provide_expression(
       )
     }
     let impl_type = type_properties.normalize(program.type_facts, env.bounds, checked.expression_type)
-    if types.find_head(types.strip_wrappers(impl_type)) is Some(head) {
-      mut tables.lookups.insert(head)
-    }
-    let provides = if !types.contains_hole(impl_type) {
-      find_provided_capabilities(program, mut tables, env, impl_type)
-    } else {
-      []
+    var provides: List[core.Provided] = []
+    if !types.contains_hole(impl_type) && !(impl_type is Never) {
+      let candidates = find_provided_capabilities(program, mut tables, env, impl_type)
+      if group.capabilities.is_empty() {
+        if types.find_head(types.strip_wrappers(impl_type)) is Some(head) {
+          mut tables.lookups.insert(head)
+        }
+        if candidates.is_empty() {
+          mut tables.report(inference_diagnostics.InferenceDiagnostic.NotAnImplementation(
+            implementation: implementation.id, type_value: impl_type.copy(),
+          ))
+        }
+        provides = own candidates
+      } else {
+        for path in group.capabilities {
+          let Some(Definition(kind: Capability, definition)) = env.resolved.find_target(path.syntax.name) else {
+            if env.resolved.find_target(path.syntax.name) is Some(_) {
+              mut tables.report(inference_diagnostics.InferenceDiagnostic.NotACapability(
+                origin: path.id, written: parsed.cover_qualified_name(path.syntax),
+              ))
+            }
+            continue
+          }
+          if selected.contains(definition) {
+            mut tables.report(inference_diagnostics.InferenceDiagnostic.DuplicateSelection(origin: path.id, name: path.syntax.show()))
+            continue
+          }
+          mut selected.insert(definition)
+          let Some(provider) = candidates.find(fn(candidate) { candidate.capability == definition }) else {
+            mut tables.report(inference_diagnostics.InferenceDiagnostic.MissingImplementation(
+              origin: path.id, name: path.syntax.show(), type_value: impl_type.copy(),
+            ))
+            continue
+          }
+          mut provides.push(provider.copy())
+        }
+      }
     }
     mut core_impls.push(
       core.Implementation(
