@@ -171,10 +171,13 @@ the tools.
 
 CI is the full gate. It builds the compiler with the latest release. With that
 compiler it proves the standard library and the compiler, and runs the tests of
-the standard library, the compiler, the integration tests, and the tools. It checks,
+the standard library, the compiler, and the integration tests. It checks,
 proves, and tests each `strat` block of the Markdown documents at the root of
-the repository and in `site/` as a package of its own. Do not repeat it on the development
-machine, which every session shares.
+the repository and in `site/` as a package of its own. The Tools workflow
+covers `tools/`, without proofs. A pull request runs the tests of each tool
+that it changes, and one that changes `strat/` checks every other tool. A push
+to `main` that changes either runs the tests of every tool. Do not repeat CI on
+the development machine, which every session shares.
 
 Every build of the compiler proves it. The latest release proves the compiler
 against the release's standard library, and the compiler that the release
