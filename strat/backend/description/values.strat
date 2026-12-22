@@ -1,0 +1,183 @@
+use backend.compilation_input
+use backend.executable
+use core.identity
+use core.types
+use mir.mir
+use specialization
+
+fn FunctionDraft.construct(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  scope: Scope,
+  type: compilation_input.TypeId,
+  variant: Option[UInt64],
+  fields: List[mir.ConstructField],
+  is_consumed: Bool,
+) -> Result[executable.Value, Inconsistency]
+  uses Panic, RunForever
+{
+  let field_types = match variant, mut self.types.read_form(declared, type)? {
+    None, Record(described) => described
+    Some(index), Sum(variants) => require(copy variants.get(index))?.fields
+    None, Primitive(Unit) => return Ok(executable.Value.Use(executable.Operand.Empty))
+    _, _ => return Err(Inconsistency.Malformed)
+  }
+  var values: List[executable.FieldValue] = List.with_capacity(fields.length())
+  for field in fields {
+    let index = field.field.index
+    let expected = require(copy field_types.get(index))?
+    let used = mut self.use_operand(declared, mut body.head, scope, field.value, expected, is_consumed)?
+    let value = self.settle(mut body, mut block, own used, expected)?
+    mut values.push(executable.FieldValue(field: index, own value))
+  }
+  Ok(
+    match variant {
+      Some(index) => executable.Value.Variant(type, variant: index, fields: own values)
+      None => executable.Value.Record(type, fields: own values)
+    },
+  )
+}
+
+fn FunctionDraft.construct_target(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  scope: Scope,
+  target: compilation_input.TypeId,
+  variant: Option[UInt64],
+  fields: List[mir.ConstructField],
+) -> Result[executable.Value, Inconsistency]
+  uses Panic, RunForever
+{
+  let View(viewed, ..) = mut self.types.read_form(declared, target)? else {
+    return mut self.construct(declared, mut body, mut block, scope, target, variant, fields, is_consumed: true)
+  }
+  let value = mut self.construct(declared, mut body, mut block, scope, viewed, variant, fields, is_consumed: false)?
+  let held = mut body.hold(mut block, own value, viewed, sources: [])?
+  Ok(executable.Value.Use(self.settle(mut body, mut block, executable.Value.Use(executable.Operand.View(held.place)), target)?))
+}
+
+fn list_tuple_fields(elements: List[mir.Operand]) -> List[mir.ConstructField] {
+  var fields: List[mir.ConstructField] = List.with_capacity(elements.length())
+  for index, element in elements.enumerate() {
+    mut fields.push(mir.ConstructField(field: types.FieldIndex(index), value: copy element))
+  }
+  fields
+}
+
+fn FunctionDraft.refer_to_function(
+  mut self,
+  declared: Declared,
+  scope: Scope,
+  target: compilation_input.TypeId,
+  definition: identity.DefinitionId,
+  instantiation: List[types.Argument],
+) -> Result[executable.Value, Inconsistency]
+  uses Panic, RunForever
+{
+  let Function(type) = require(copy self.types.named.get(target.index))? else {
+    return Err(Inconsistency.Malformed)
+  }
+  let Function(form) = mut self.types.read_form(declared, target)? else {
+    return Err(Inconsistency.Malformed)
+  }
+  let written = declared.definitions.read_signature(definition)
+  let arguments = instantiation.map(fn(argument) {
+    specialization.substitute_argument(declared.type_facts, scope.substitution, argument)
+  })
+  let instance = specialization.canonicalize(declared.type_facts, specialization.Instance(definition, own arguments))
+  let substitution = written.make_substitution(instance.arguments)
+  let conditional = list_conditional(types.substitute_capabilities(substitution, written.uses))
+  let absent = conditional.filter(fn(capability) { !form.capabilities.contains(capability) })
+  let signature = mut self.types.describe_signature(declared, write_closure(type), types.Substitution.default(), absent: [])
+  let function = specialization.FunctionName(own instance, own absent)
+  let adapter = specialization.Named.Adapter(own function, own type)
+  Ok(executable.Value.Function(mut self.data.add(adapter, compilation_input.Content.Code(own signature))))
+}
+
+fn FunctionDraft.clone(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  scope: Scope,
+  operand: mir.Operand,
+  target: compilation_input.TypeId,
+) -> Result[executable.Value, Inconsistency]
+  uses Panic, RunForever
+{
+  let located = mut self.locate_operand(declared, mut body.head, scope, operand)?
+  let fitted = mut self.fit(declared, mut body.head, located, target)?
+  mut body.note_address(fitted.place, executable.Addressing.Viewed)
+  Ok(
+    if fitted.is_converted {
+      executable.Value.ConvertClone(place: fitted.place, type: target)
+    } else {
+      executable.Value.Clone(fitted.place)
+    },
+  )
+}
+
+fn FunctionDraft.evaluate(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  scope: Scope,
+  target: compilation_input.TypeId,
+  value: mir.Rvalue,
+) -> Result[executable.Value, Inconsistency]
+  uses Panic, RunForever
+{
+  match value {
+    Copy(operand) if !self.types.is_plain(target)? => mut self.clone(declared, mut body, scope, operand, target)
+    Operand(operand) | ToView(value: operand) | Copy(operand) => {
+      let used = mut self.use_operand(declared, mut body.head, scope, operand, target, is_consumed: true)?
+      if used is ConvertView(place, ..) {
+        mut body.note_address(place, executable.Addressing.Viewed)
+        return Ok(own used)
+      }
+      Ok(executable.Value.Use(self.settle(mut body, mut block, own used, target)?))
+    }
+    Operation(expression) =>
+      Ok(executable.Value.Scalar(mut self.compute(declared, mut body.head, scope, expression, target)?))
+    Compare(comparison, left, right) => {
+      let first = mut self.read_scalar(declared, mut body.head, scope, left)?
+      let second = mut self.read_scalar(declared, mut body.head, scope, right)?
+      Ok(executable.Value.Scalar(test_order(select_order_test(comparison), own first, own second)?))
+    }
+    Not(operand) => {
+      let condition = mut self.read_condition(declared, mut body.head, scope, operand)?
+      Ok(executable.Value.Scalar(executable.ScalarExpression.Not(own condition)))
+    }
+    Construct(variant, fields, ..) => {
+      let index = variant.map(fn(chosen) { chosen.index })
+      mut self.construct_target(declared, mut body, mut block, scope, target, index, fields)
+    }
+    Tuple(elements) =>
+      mut self.construct_target(declared, mut body, mut block, scope, target, variant: None, list_tuple_fields(elements))
+    Array(elements) => {
+      let Array(element, ..) = mut self.types.read_form(declared, target)? else {
+        return Err(Inconsistency.Malformed)
+      }
+      var operands: List[executable.Operand] = List.with_capacity(elements.length())
+      for item in elements {
+        mut operands.push(mut self.consume(declared, mut body, mut block, scope, item, element)?)
+      }
+      Ok(executable.Value.Array(element, elements: own operands))
+    }
+    FunctionValue(function, instantiation) =>
+      mut self.refer_to_function(declared, scope, target, function, instantiation)
+    Lambda(body: index, captures) => {
+      var captured: List[executable.Captured] = List.with_capacity(captures.length())
+      for capture in captures {
+        let place = mut self.locate(declared, mut body.head, scope, capture.place)?.place
+        mut body.note_address(place, executable.Addressing.Borrowed)
+        mut captured.push(executable.Captured(place, access: capture.access))
+      }
+      Ok(executable.Value.Lambda(lambda: executable.LambdaId(index), captures: own captured))
+    }
+  }
+}
