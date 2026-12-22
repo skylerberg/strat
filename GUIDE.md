@@ -169,21 +169,23 @@ Integer literals default to `Int64` unless given an expected type, as in
 | `Never` | Uninhabited type of diverging expressions (`return`, `break`, `continue`) |
 | `Array[Element, count]` | Fixed-size inline array; literal `[a, b, c]` when an array type is expected |
 
-**Integer types never convert implicitly.** Conversions are explicit methods on
-the target type: `from_integer` (proven in range, or panicking under
-`uses Panic`), `try_from_integer` (returns `Result`), `to_float64` /
-`to_float32`, and `Int64.try_from_float64`:
+**Integer types never convert implicitly.** Use `standard.numbers.integers`
+for conversions. `from_integer` requires a proof that the value fits or the
+`Panic` capability. `try_from_integer` returns a `Result`. The module also
+provides `to_float64`, `to_float32`, and `try_from_float64`.
 
 ```strat
+use standard.numbers.integers
+
 test "primitives and conversions" {
   let mask: UInt8 = 0b1010_0101
   let color: UInt32 = 0xFF8800
   let permissions: UInt16 = 0o755
-  let wide = UInt64.from_integer(mask)
+  let wide = integers.from_integer[UInt64, UInt8](mask)
   let flags: Array[Bool, 3] = [true, false, true]
   assert color == 16746496 && permissions == 493
-  assert wide == 165 && wide.to_float64() == 165.0
-  assert UInt8.try_from_integer(wide * 2).is_err()
+  assert wide == 165 && integers.to_float64(wide) == 165.0
+  assert integers.try_from_integer[UInt8, UInt64](wide * 2).is_err()
   assert Character"é" != Character"e" && flags[2]
 }
 ```
@@ -204,6 +206,8 @@ main.strat:2:3: error[prover.overflow]: `left + right` may overflow `UInt8`. It 
 Choose the contract or operation that fits the caller's needs:
 
 ```strat
+use standard.numbers.integers
+
 fn add_in_range(left: UInt8, right: UInt8) -> UInt8
   requires left + right <= UInt8.maximum
 {
@@ -211,11 +215,11 @@ fn add_in_range(left: UInt8, right: UInt8) -> UInt8
 }
 
 fn add_checked(left: UInt8, right: UInt8) -> Option[UInt8] {
-  left.checked_add(right)
+  integers.checked_add(left, right)
 }
 
 fn add_clamped(left: UInt8, right: UInt8) -> UInt8 {
-  left.saturating_add(right)
+  integers.saturating_add(left, right)
 }
 
 fn add_or_panic(left: UInt8, right: UInt8) -> UInt8
@@ -315,10 +319,11 @@ The prefix in `copy item.name` copies the field. Use `(copy item).name` to
 copy the record first. A call such as `copy(item)` with no intervening space
 calls a function named `copy`.
 
-Use `==` and `!=` for equality. Use `Ordered.compare(a, b)` for three-way
-comparison, `Ordered.min(a, b)`, `Ordered.max(a, b)`, and
-`Ordered.clamp(value, low, high)` for selection, and `Hash.hash(value, state)`
-for hashing. Proofs use `Encode.encoding(value)`. A method declared on
+Use `==` and `!=` for equality. Import `standard.ordering` and
+`standard.hashing` for the following functions. Use `ordering.compare(a, b)` for three-way
+comparison, `ordering.min(a, b)`, `ordering.max(a, b)`, and
+`ordering.clamp(value, low, high)` for selection, and `hashing.hash(value, state)`
+for hashing. Proofs use `hashing.encoding(value)`. A method declared on
 the carrier can use any of these names without changing these operations.
 
 Storing a value in a `var`, an `own` parameter, a record field, a collection
@@ -589,6 +594,8 @@ qualified (`Rectangle.area(frame)`). A method without `self` is an associated
 function such as `Rectangle.square(10)`. Each method on a type has a unique name.
 
 ```strat
+use standard.numbers.integers
+
 type Rectangle(width: UInt32, height: UInt32)
 
 fn Rectangle.square(size: UInt32) -> Rectangle {
@@ -596,7 +603,7 @@ fn Rectangle.square(size: UInt32) -> Rectangle {
 }
 
 fn Rectangle.area(self) -> UInt64 {
-  UInt64.from_integer(self.width) * UInt64.from_integer(self.height)
+  integers.from_integer[UInt64, UInt32](self.width) * integers.from_integer[UInt64, UInt32](self.height)
 }
 
 fn Rectangle.rotate(mut self) {
@@ -626,6 +633,8 @@ written unqualified. Postfix `?` unwraps `Some`/`Ok` or returns `None`/`Err`
 early from the enclosing function:
 
 ```strat
+use standard.numbers.integers
+
 type Expression =
   | Number(value: Int64)
   | indirect Sum(left: Expression, right: Expression)
@@ -634,8 +643,8 @@ type Expression =
 fn Expression.evaluate(self) -> Option[Int64] {
   match self {
     Number(value) => Some(value)
-    Sum(left, right) => left.evaluate()?.checked_add(right.evaluate()?)
-    Product(left, right) => left.evaluate()?.checked_multiply(right.evaluate()?)
+    Sum(left, right) => integers.checked_add(left.evaluate()?, right.evaluate()?)
+    Product(left, right) => integers.checked_multiply(left.evaluate()?, right.evaluate()?)
   }
 }
 
@@ -673,6 +682,8 @@ test "sum types and Option" {
 - Plain `let`, `var`, `for`, and lambda parameters require irrefutable patterns.
 
 ```strat
+use standard.numbers.integers
+
 fn classify(left: Int64, right: Int64) -> String {
   match left, right {
     0, 0 => "both zero"
@@ -694,7 +705,7 @@ fn double_first(numbers: List[Int64]) -> Option[Int64] {
   let Some(first) = numbers.get(0) else {
     return None
   }
-  first.checked_multiply(2)
+  integers.checked_multiply(first, 2)
 }
 
 test "patterns, is, and let else" {
@@ -1495,8 +1506,9 @@ test "maps, sets, and deque" uses Panic {
   Calls infer type arguments from the expected result type and arguments
   left-to-right; pass them explicitly when context is ambiguous
   (`List[String].with_capacity(8)`).
-- **Conditional method bounds** attach directly to a generic type's method
-  signature (`Pair[Value: Ordered].larger`).
+- Methods inherit the bounds of the type's parameters by position. For
+  `Map[Key: Hash, Value]`, a method on `Map[K, V]` can hash a `K`. A method
+  can add bounds. For example, `Map[K, V: Equal]` also permits equality on `V`.
 
 ```strat
 fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
@@ -1537,11 +1549,11 @@ Both `Ordered` and `Hash` imply `Equal`, so either bound lets generic code
 use `==`. A bound permits an operation. A generic function can use `==` on a
 `Hash` parameter without calling `hash`.
 
-The receiver type determines which method a name denotes. For example,
-`x.absolute()` calls the signed integer method when `x` has type `Int64`
-and the floating-point method when it has type `Float64`. In generic code,
-the bounds on the receiver must identify the method. Defining a method
-named `equal` does not change the meaning of `==`.
+Method lookup uses the carrier type’s namespace. Bounds constrain type
+arguments and never add methods. For example, import `standard.numbers.signed`
+and call `signed.absolute(x)` for a signed integer. For a floating-point
+value, import `standard.numbers.float_math` and call `float_math.absolute(x)`.
+Defining a method named `equal` leaves the meaning of `==` unchanged.
 
 String interpolation accepts `String` and primitive values. Custom types
 format themselves through ordinary methods.
@@ -1552,7 +1564,7 @@ format themselves through ordinary methods.
 |---|---|---|
 | `Equal` | `==`, `!=` | Structural equality |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
-| `Hash` | `hash`, map keys and set elements | Structural hashing |
+| `Hash` | `hash`, proof-only `encoding`, map keys and set elements | Structural hashing |
 | `Decomposable` | Inspect a value with `reflect` | Each runtime field, or the base of a refinement, is decomposable |
 | `Constructible` | Initialize fields or a base with `construct` | Each field, or the base, is constructible and construction can check the invariants |
 
