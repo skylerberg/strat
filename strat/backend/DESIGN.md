@@ -515,6 +515,29 @@ also uses the summary of each callee and the two other relations of `relations`.
 Each is stored separately, so a changed escape does not invalidate a consumer of a
 range.
 
+## The address space
+
+`linker` divides the address space into regions. A region has a section and a
+length, and its start is the sum of the lengths before it, so regions cannot overlap.
+`AddressSpace` states the origin, the page size, and the limit of a target.
+
+- **A release has exact regions.** `arrange_release` reserves every block before it
+  computes an address, so a region is as long as its blocks.
+- **A development image has reserved regions.** `arrange` adds a quarter of the length
+  and 64 KiB. A later link appends a region when no region has room, and no address
+  moves.
+- **A stub serves the callers of its own region.** An arm64 code region is shorter
+  than the reach of `Arm64Branch26`, so each call reaches its stub. The stub reaches
+  every address of the image. x86-64 calls reach the whole image without a stub.
+- **A development image has a stub for each region and callee from the start.** Its calls are
+  direct until the callee moves. The link then writes the stub again and
+  relinks the direct callers. A changed caller whose region has no room for its new stubs
+  moves to another region.
+- **The entry of an image is a stub at the origin.** It branches to the entry function, so
+  the entry's address never changes.
+- **Damaged placements are `None`.** The caller links the whole program again from an
+  empty `LinkedProgram`.
+
 ## The image of a development build
 
 `image.render` writes a release: each segment is as long as its contents.
