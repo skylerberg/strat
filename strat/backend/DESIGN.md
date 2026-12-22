@@ -199,11 +199,8 @@ packages of this table are the parts of that pass.
   referents gives an access several places. An access through an argument that names
   no memory cannot run, and gets memory of its own. The slots of the callee are
   discarded at each of its returns.
-- **What to inline is a policy of `build`.** `inline` asks once for each call. The
-  answer is a body, or the call remains. `build` offers the body of a function
-  without a loop or recursion, with at most 40 instructions, to its callers. The
-  offered body has its own calls inlined, unless it then has more than 80
-  instructions. The inlined bodies of one caller have at most 1000.
+- **What to inline is a policy of the caller of `inline`.** It is asked once for each
+  call. The answer is a body, or the call remains. No stage calls `inline` yet.
 - **Inlining loses little disjointness.** On the harness's 76 functions and 12
   programs, an inlined callee keeps 15,461 pairs of memory apart of which one is
   written, and 1,397 of them (9 %) share a region of the caller. There are
@@ -621,7 +618,7 @@ An optimization answers a cause of slow code, not a slow program.
    the six programs of the first measurements are never held out.
 3. A profitability decision uses the cost model: the target's costs, the number
    of live values, block frequency, and code size. A constant that a pass picks
-   for itself is a defect. The three bounds of inlining are such defects.
+   for itself is a defect.
 4. A legality decision uses no chosen number, except a search limit that can
    only keep code as it was.
 
