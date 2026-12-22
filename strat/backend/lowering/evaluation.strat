@@ -1,0 +1,148 @@
+use backend.compilation_input
+use backend.convention
+use backend.emission
+use backend.executable
+use backend.expansion
+use backend.layout
+use backend.numbers
+use backend.scalar
+use backend.ssa
+use backend.values
+
+let less_variant: UInt64 = 0
+let equal_variant: UInt64 = 1
+let greater_variant: UInt64 = 2
+
+fn consume_fields(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  types: List[compilation_input.TypeId],
+  fields: List[executable.FieldValue],
+) -> Result[List[values.Component], LoweringError] {
+  var by_index: Map[UInt64, values.Component] = [:]
+  for field in fields {
+    let expected = known(copy types.get(field.field))?
+    let value = consume(names, mut writer, bindings, mut failures, mut sites, field.value, expected)?
+    mut by_index.insert(field.field, own value)
+  }
+  var components: List[values.Component] = List.with_capacity(types.length())
+  for index in 0..types.length() {
+    mut components.push((mut by_index.take(index)).unwrap_or(copy_value(values.Value.Nothing)))
+  }
+  Ok(own components)
+}
+
+fn construct_variant(
+  names: Names,
+  writer: mut emission.Writer,
+  sum: compilation_input.TypeId,
+  variant: UInt64,
+  components: own List[values.Component],
+  origin: ssa.Origin,
+) -> Result[values.Value, LoweringError] {
+  let layouts = names.types.layouts()
+  let produced = names.types.find(sum)?
+  if !names.types.find_variant(sum, variant)?.is_boxed {
+    return accept(values.construct_variant(layouts, mut writer, produced, variant, components))
+  }
+  let contents = names.types.find_box(sum, variant)?
+  let held = move_value(accept(values.construct_record(layouts, mut writer, contents, components))?)
+  let box = accept(expansion.allocate_box(layouts, mut writer, held, contents, origin))?
+  let pointer = move_value(values.Value.Scalar(held: own box, type: scalar.Scalar.Pointer))
+  accept(values.construct_variant(layouts, mut writer, produced, variant, [own pointer]))
+}
+
+fn construct_ordering(
+  names: Names,
+  writer: mut emission.Writer,
+  ordering: compilation_input.TypeId,
+  is_less: ssa.ValueId,
+  is_equal: ssa.ValueId,
+) -> Result[values.Value, LoweringError] {
+  let layouts = names.types.layouts()
+  let produced = names.types.find(ordering)?
+  let less = accept(values.construct_variant(layouts, mut writer, produced, less_variant, []))?
+  let equal = accept(values.construct_variant(layouts, mut writer, produced, equal_variant, []))?
+  let greater = accept(values.construct_variant(layouts, mut writer, produced, greater_variant, []))?
+  let at_least = accept(values.select(layouts, mut writer, is_equal, yes: equal, no: greater))?
+  accept(values.select(layouts, mut writer, is_less, yes: less, no: at_least))
+}
+
+fn evaluate(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  value: executable.Value,
+  type: compilation_input.TypeId,
+  origin: ssa.Origin,
+) -> Result[values.Component, LoweringError] {
+  let layouts = names.types.layouts()
+  match value {
+    Use(operand) => consume(names, mut writer, bindings, mut failures, mut sites, operand, expected: type)
+    Scalar(expression) => {
+      let computed = evaluate_scalar(names, mut writer, bindings, mut failures, mut sites, expression, origin)?
+      let held = values.hold_number(computed)
+      Ok(copy_value(values.Value.Scalar(own held, type: find_scalar(expression.type()))))
+    }
+    Record(type: constructed, fields) => {
+      let Record(types) = names.types.find_form(constructed)? else {
+        return Err(LoweringError.MismatchedForm)
+      }
+      let components = consume_fields(names, mut writer, bindings, mut failures, mut sites, types, fields)?
+      let record = names.types.find(constructed)?
+      Ok(move_value(accept(values.construct_record(layouts, mut writer, record, components))?))
+    }
+    Variant(type: constructed, variant, fields) => {
+      let types = names.types.find_variant(constructed, variant)?.fields
+      let components = consume_fields(names, mut writer, bindings, mut failures, mut sites, types, fields)?
+      Ok(move_value(construct_variant(names, mut writer, constructed, variant, own components, origin)?))
+    }
+    Array(element, elements) => {
+      var components: List[values.Component] = List.with_capacity(elements.length())
+      for item in elements {
+        mut components.push(consume(names, mut writer, bindings, mut failures, mut sites, item, expected: element)?)
+      }
+      let array = names.types.find(type)?
+      Ok(move_value(accept(values.construct_record(layouts, mut writer, array, components))?))
+    }
+    Order(type: ordering, left, right) => {
+      let numeric = find_numeric(left.type)
+      let first = read_number(names, mut writer, bindings, mut failures, mut sites, left)?
+      let second = read_number(names, mut writer, bindings, mut failures, mut sites, right)?
+      let equal = numbers.OrderComparison.Equal
+      let is_equal = numbers.compare_in_order(mut writer, equal, numeric, left: first, right: second)
+      let less = numbers.OrderComparison.Less
+      let is_less = numbers.compare_in_order(mut writer, less, numeric, left: first, right: second)
+      Ok(move_value(construct_ordering(names, mut writer, ordering, is_less, is_equal)?))
+    }
+    Function(adapter) => {
+      let code = values.address_static(mut writer, names.find_symbol(adapter)?)
+      let environment = accept(expansion.write_environment(mut writer, []))?
+      Ok(move_value(construct_function(names, mut writer, type, own code, own environment)?))
+    }
+    Clone(_) | ConvertClone(..) => Err(LoweringError.Unwritten("a clone"))
+    ConvertView(..) => Err(LoweringError.Unwritten("a conversion of a view"))
+    Lambda(..) => Err(LoweringError.Unwritten("a lambda"))
+    EqualValues(..) | OrderValues(..) => Err(LoweringError.Unwritten("a structural comparison"))
+  }
+}
+
+fn construct_function(
+  names: Names,
+  writer: mut emission.Writer,
+  type: compilation_input.TypeId,
+  code: own values.Held,
+  environment: own values.Held,
+) -> Result[values.Value, LoweringError] {
+  let pointer = scalar.Scalar.Pointer
+  let words = [
+    copy_value(values.Value.Scalar(held: own code, type: pointer)),
+    copy_value(values.Value.Scalar(held: own environment, type: pointer)),
+  ]
+  accept(values.construct_record(names.types.layouts(), mut writer, names.types.find(type)?, words))
+}

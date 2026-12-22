@@ -1,0 +1,273 @@
+use backend.emission
+use backend.executable
+use backend.expansion
+use backend.layout
+use backend.routines
+use backend.scalar
+use backend.ssa
+use backend.values
+use core.types
+use standard_library.well_known
+
+fn assign_local(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  local: executable.LocalId,
+  value: values.Value,
+) -> Result[Unit, LoweringError] {
+  if bindings.find_register(names, local)? is Some(_) {
+    let Scalar(held, ..) = value else {
+      return Err(LoweringError.MismatchedForm)
+    }
+    mut bindings.assign(mut writer, local, held)
+    return Ok(Unit)
+  }
+  let storage = known(copy bindings.storage.get(local.index))?
+  accept(values.write_value(names.types.layouts(), mut writer, storage, value, is_move: true))
+}
+
+fn hold_in_memory(
+  names: Names,
+  writer: mut emission.Writer,
+  value: values.Value,
+  contents: layout.Layout,
+) -> Result[values.Location, LoweringError] {
+  if value is Stored(location, ..) {
+    return Ok(location)
+  }
+  let location = values.reserve_storage(mut writer, contents)
+  accept(values.write_value(names.types.layouts(), mut writer, location, value, is_move: true))?
+  Ok(location)
+}
+
+fn count_iterations(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  flow: mut Flow,
+  head: UInt64,
+  part: executable.LocalId,
+  range: executable.Counting,
+  body: executable.BlockId,
+  after: executable.BlockId,
+) -> Result[Unit, LoweringError] {
+  let first = read_number(names, mut writer, bindings, mut failures, mut sites, range.start.value)?
+  let stop = read_number(names, mut writer, bindings, mut failures, mut sites, range.stop.value)?
+  let counting = expansion.Counting(
+    stop,
+    type: find_integer(range.start.type),
+    is_inclusive: range.is_inclusive,
+    skips_surrogates: range.start.value.type is Character,
+  )
+  let start = Some(CountedStart(counting, first))
+  let opened = mut flow.open_loop(names, mut writer, mut bindings.registers, head, start)?
+  let counter = opened.ok_or(LoweringError.MismatchedForm)?
+  let arms = mut writer.branch(counting.has_next(mut writer, counter))
+  mut writer.resume(arms.no)
+  mut flow.jump(writer, after, copy bindings.registers)
+  mut writer.resume(arms.yes)
+  let type = scalar.Scalar.Integer(counting.type.width)
+  let position = values.Value.Scalar(held: values.hold_number(counter.position), type)
+  assign_local(names, mut writer, mut bindings, part, position)?
+  mut flow.jump(writer, body, copy bindings.registers)
+  Ok(Unit)
+}
+
+fn pull_iterations(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: mut Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  flow: mut Flow,
+  head: UInt64,
+  part: executable.LocalId,
+  cursor: executable.PlaceId,
+  next: executable.CalleeId,
+  body: executable.BlockId,
+  after: executable.BlockId,
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let _ = mut flow.open_loop(names, mut writer, mut bindings.registers, head, counted: None)?
+  let arguments = [executable.Passing.Mutable(cursor)]
+  let pulled = call(names, mut writer, bindings, mut failures, mut sites, next, arguments, origin)?
+  let option_type = names.head.find_callee(next).ok_or(LoweringError.UnknownName)?.signature.result
+  let contents = names.types.find(option_type)?
+  let option = hold_in_memory(names, mut writer, pulled, contents)?
+  let some = types.well_known_variant_index(well_known.Variant.OptionSome).index
+  let targets: List[Option[UInt64]] = [Some(0), Some(1)]
+  for arm in accept(values.switch_variant(names.types.layouts(), mut writer, option, contents, targets))? {
+    mut writer.resume(arm.point)
+    if arm.target != Some(some) {
+      mut flow.jump(writer, after, copy bindings.registers)
+      continue
+    }
+    let element = locate_variant_field(names, mut writer, option, option_type, variant: some, field: 0)?
+    let previous = copy bindings.registers
+    if names.find_local(part)?.kind is Bound {
+      mut bindings.storage.insert(part.index, element)
+    } else {
+      let value = Reached.Memory(element).read(mut writer, names.types.find(names.find_local(part)?.type)?)?
+      assign_local(names, mut writer, mut bindings, part, value)?
+    }
+    mut flow.jump(writer, body, copy bindings.registers)
+    bindings.registers = own previous
+  }
+  Ok(Unit)
+}
+
+fn switch_integer(
+  writer: mut emission.Writer,
+  flow: mut Flow,
+  registers: Map[UInt64, values.Held],
+  subject: ssa.ValueId,
+  choice: executable.IntegerSwitch,
+) {
+  var bits: List[UInt64] = []
+  var targets: List[executable.BlockId] = []
+  for tested, target in choice.cases
+    invariant bits.length() == targets.length()
+  {
+    mut bits.push(tested)
+    mut targets.push(target)
+  }
+  let selection = mut writer.switch(subject, bits)
+  for point, target in selection.cases.zip(targets) {
+    mut writer.resume(point)
+    mut flow.jump(writer, target, copy registers)
+  }
+  mut writer.resume(selection.otherwise)
+  mut flow.jump(writer, choice.default, copy registers)
+}
+
+fn end_block[End](
+  names: Names,
+  writer: mut emission.Writer,
+  texts: mut expansion.Texts,
+  bindings: mut Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  flow: mut Flow,
+  index: UInt64,
+  terminator: executable.Terminator[End],
+  origin: ssa.Origin,
+  leave: fn(mut emission.Writer, Bindings, mut expansion.Failures, mut Sites, End) -> Result[Unit, LoweringError],
+) -> Result[Unit, LoweringError] {
+  let layouts = names.types.layouts()
+  match terminator {
+    Goto(target) | EnterLoop(header: target) => mut flow.jump(writer, target, copy bindings.registers)
+    ContinueLoop(head) => return flow.repeat(mut writer, bindings.registers, head)
+    Branch(condition, yes, no) => {
+      let holds = read_number(names, mut writer, bindings, mut failures, mut sites, condition.value)?
+      let arms = mut writer.branch(holds)
+      mut writer.resume(arms.yes)
+      mut flow.jump(writer, yes, copy bindings.registers)
+      mut writer.resume(arms.no)
+      mut flow.jump(writer, no, copy bindings.registers)
+    }
+    SwitchVariant(choice) => {
+      let sum = locate_stored(names, mut writer, bindings, mut failures, mut sites, choice.sum)?
+      for arm in accept(values.switch_variant(layouts, mut writer, sum.location, sum.layout, choice.targets))? {
+        mut writer.resume(arm.point)
+        match arm.target {
+          Some(target) => mut flow.jump(writer, target, copy bindings.registers)
+          None => mut writer.end_unreachable()
+        }
+      }
+    }
+    SwitchInteger(choice) => {
+      let subject = read_number(names, mut writer, bindings, mut failures, mut sites, choice.subject.value)?
+      switch_integer(mut writer, mut flow, bindings.registers, subject, choice)
+    }
+    Loop(part, iteration: Range(range), body, after) => return count_iterations(
+      names,
+      mut writer,
+      mut bindings,
+      mut failures,
+      mut sites,
+      mut flow,
+      head: index,
+      part,
+      range,
+      body,
+      after,
+    )
+    Loop(part, iteration: Pull(cursor, next), body, after) => return pull_iterations(
+      names,
+      mut writer,
+      mut bindings,
+      mut failures,
+      mut sites,
+      mut flow,
+      head: index,
+      part,
+      cursor,
+      next,
+      body,
+      after,
+      origin,
+    )
+    CallWithoutReturn(callee, arguments) => {
+      let _ = call(names, mut writer, bindings, mut failures, mut sites, callee, arguments, origin)?
+    }
+    Panic(message) => {
+      let text = locate_stored(names, mut writer, bindings, mut failures, mut sites, message)?
+      return accept(expansion.report_text(layouts, mut writer, text, origin))
+    }
+    Todo => {
+      let message = expansion.define_text(mut writer, mut texts, "todo reached")
+      return accept(expansion.report(layouts, mut writer, routines.Routine.ReachTodo, own message, origin))
+    }
+    Unreachable => mut writer.end_unreachable()
+    RunGroup(..) => return Err(LoweringError.Unwritten("a group of tasks"))
+    Leave(end) => return leave(mut writer, bindings, mut failures, mut sites, end)
+  }
+  Ok(Unit)
+}
+
+fn lower_region[End](
+  names: Names,
+  writer: mut emission.Writer,
+  texts: mut expansion.Texts,
+  bindings: mut Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  region: executable.Region[End],
+  leave: fn(mut emission.Writer, Bindings, mut expansion.Failures, mut Sites, End) -> Result[Unit, LoweringError],
+) -> Result[Unit, LoweringError] {
+  let blocks = region.blocks()
+  var flow = Flow.create(names, bindings, blocks)?
+  for index, block in blocks.enumerate() {
+    if index > 0 {
+      let Some(departures) = mut flow.departures.take(index) else {
+        continue
+      }
+      bindings.registers = join_departures(names, mut writer, departures)?
+    }
+    if flow.headers.contains(index) {
+      let _ = mut flow.open_loop(names, mut writer, mut bindings.registers, head: index, counted: None)?
+    }
+    for statement in block.statements {
+      let origin = mut sites.enter(statement.origin.node())
+      lower_statement(names, mut writer, mut bindings, mut failures, mut sites, statement.kind, origin)?
+    }
+    let origin = mut sites.enter(block.terminator_origin.node())
+    end_block(
+      names,
+      mut writer,
+      mut texts,
+      mut bindings,
+      mut failures,
+      mut sites,
+      mut flow,
+      index,
+      block.terminator,
+      origin,
+      leave,
+    )?
+  }
+  Ok(Unit)
+}

@@ -12,6 +12,7 @@ fn BlockDraft.write(mut self, kind: own executable.StatementKind) {
 type BaseLocal =
   | Direct(local: executable.LocalId)
   | Behind(local: executable.LocalId)
+  | Constant
   | Elsewhere
 
 fn find_base(places: executable.Places, place: executable.PlaceId) -> BaseLocal
@@ -26,7 +27,8 @@ fn find_base(places: executable.Places, place: executable.PlaceId) -> BaseLocal
         current = base
       }
       Root(Local(local)) => return if is_behind { BaseLocal.Behind(local) } else { BaseLocal.Direct(local) }
-      Root(Constant(_) | Literal(_)) => return BaseLocal.Elsewhere
+      Root(Constant(_) | Literal(_)) => return BaseLocal.Constant
+      Root(Receiver) => return BaseLocal.Elsewhere
     }
   }
   BaseLocal.Elsewhere
@@ -53,20 +55,22 @@ fn BodyDraft.note_address(mut self, place: executable.PlaceId, addressing: execu
 fn BodyDraft.list_lent(self, place: executable.PlaceId) -> List[executable.Dependency]
   uses RunForever
 {
-  let nowhere = executable.Origin(root: executable.Root.Static, path: [])
+  let read_from = fn(root: executable.Root) {
+    let origin = executable.Origin(root, path: [])
+    [executable.Dependency(path: [], own origin, access: executable.SourceAccess.Read)]
+  }
   match find_base(self.head.places(), place) {
     Direct(local) | Behind(local) => match self.locals.get(local.index) {
       Some(drafted) => copy drafted.lent
       None => []
     }
-    Elsewhere => [executable.Dependency(path: [], origin: own nowhere, access: executable.SourceAccess.Read)]
+    Constant => read_from(executable.Root.Static)
+    Elsewhere => read_from(executable.Root.External)
   }
 }
 
-fn BodyDraft.hold(
+fn BodyDraft.add_local(
   mut self,
-  block: mut BlockDraft,
-  value: own executable.Value,
   type: compilation_input.TypeId,
   sources: List[executable.PlaceId],
 ) -> Result[Located, Inconsistency]
@@ -90,7 +94,19 @@ fn BodyDraft.hold(
   )
   mut self.locals.push(DraftLocal(own local, own lent))
   mut self.temporaries.push(id)
-  let located = add_root(mut self.head, executable.RootSource.Local(id), type)?
+  add_root(mut self.head, executable.RootSource.Local(id), type)
+}
+
+fn BodyDraft.hold(
+  mut self,
+  block: mut BlockDraft,
+  value: own executable.Value,
+  type: compilation_input.TypeId,
+  sources: List[executable.PlaceId],
+) -> Result[Located, Inconsistency]
+  uses RunForever
+{
+  let located = mut self.add_local(type, sources)?
   mut block.write(executable.StatementKind.Assign(target: located.place, own value))
   Ok(located)
 }
@@ -157,6 +173,42 @@ fn FunctionDraft.read(
   self.settle(mut body, mut block, own value, expected)
 }
 
+fn FunctionDraft.pass_located(
+  mut self,
+  declared: Declared,
+  body: mut BodyDraft,
+  block: mut BlockDraft,
+  located: Located,
+  parameter: compilation_input.Parameter,
+) -> Result[executable.Passing, Inconsistency]
+  uses Panic, RunForever
+{
+  let type = parameter.type
+  if parameter.mode is Mut {
+    let fitted = mut self.fit(declared, mut body.head, located, type)?
+    if fitted.is_converted {
+      return Err(Inconsistency.Malformed)
+    }
+    mut body.note_address(fitted.place, executable.Addressing.Borrowed)
+    return Ok(executable.Passing.Mutable(fitted.place))
+  }
+  let is_consumed = parameter.mode is Own
+  let form = mut self.types.read_form(declared, type)?
+  if is_consumed || form is View(..) | Mutable(_) | Primitive(Unit) {
+    let used = mut self.use_place(declared, mut body.head, located, type, is_consumed)?
+    return Ok(executable.Passing.Passed(self.settle(mut body, mut block, own used, type)?))
+  }
+  let fitted = mut self.fit(declared, mut body.head, located, type)?
+  mut body.note_address(fitted.place, executable.Addressing.Viewed)
+  if !fitted.is_converted {
+    return Ok(executable.Passing.Viewed(fitted.place))
+  }
+  let conversion = executable.Value.ConvertView(place: fitted.place, type)
+  let held = mut body.hold(mut block, own conversion, type, [fitted.place])?
+  mut body.note_address(held.place, executable.Addressing.Viewed)
+  Ok(executable.Passing.Viewed(held.place))
+}
+
 fn FunctionDraft.pass(
   mut self,
   declared: Declared,
@@ -168,40 +220,14 @@ fn FunctionDraft.pass(
 ) -> Result[executable.Passing, Inconsistency]
   uses Panic, RunForever
 {
-  let type = parameter.type
-  let form = mut self.types.read_form(declared, type)?
-  let Some(place) = find_operand_place(operand) else {
-    return if parameter.mode is Mut {
-      Err(Inconsistency.Malformed)
-    } else {
-      Ok(executable.Passing.Passed(mut self.consume(declared, mut body, mut block, scope, operand, type)?))
-    }
+  let form = mut self.types.read_form(declared, parameter.type)?
+  let is_erased = !(parameter.mode is Mut) && form is Primitive(Unit)
+  if !is_erased && find_operand_place(operand) is Some(place) {
+    let located = mut self.locate(declared, mut body.head, scope, place)?
+    return mut self.pass_located(declared, mut body, mut block, located, parameter)
   }
-  match parameter.mode {
-    Own => Ok(executable.Passing.Passed(mut self.consume(declared, mut body, mut block, scope, operand, type)?))
-    Mut => {
-      let located = mut self.locate(declared, mut body.head, scope, place)?
-      let fitted = mut self.fit(declared, mut body.head, located, type)?
-      if fitted.is_converted {
-        return Err(Inconsistency.Malformed)
-      }
-      mut body.note_address(fitted.place, executable.Addressing.Borrowed)
-      Ok(executable.Passing.Mutable(fitted.place))
-    }
-    Read if form is View(..) | Mutable(_) | Primitive(Unit) =>
-      Ok(executable.Passing.Passed(mut self.read(declared, mut body, mut block, scope, operand, type)?))
-    Read => {
-      let located = mut self.locate(declared, mut body.head, scope, place)?
-      let fitted = mut self.fit(declared, mut body.head, located, type)?
-      let viewed = if fitted.is_converted {
-        mut body.note_address(fitted.place, executable.Addressing.Viewed)
-        let conversion = executable.Value.ConvertView(place: fitted.place, type)
-        mut body.hold(mut block, own conversion, type, [fitted.place])?.place
-      } else {
-        fitted.place
-      }
-      mut body.note_address(viewed, executable.Addressing.Viewed)
-      Ok(executable.Passing.Viewed(viewed))
-    }
+  if parameter.mode is Mut {
+    return Err(Inconsistency.Malformed)
   }
+  Ok(executable.Passing.Passed(mut self.consume(declared, mut body, mut block, scope, operand, parameter.type)?))
 }

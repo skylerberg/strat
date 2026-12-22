@@ -1,0 +1,184 @@
+use backend.compilation_input
+use backend.convention
+use backend.layout
+use backend.signature
+use standard.numbers.integers
+use support.language
+
+fn access_of(mode: language.Mode) -> convention.Access {
+  match mode {
+    Read => convention.Access.Read
+    Mut => convention.Access.Change
+    Own => convention.Access.Consume
+  }
+}
+
+fn receive(
+  layouts: layout.Layouts,
+  value: layout.Layout,
+  access: convention.Access,
+) -> Result[convention.Parameter, LoweringError] {
+  if !layouts.holds(value) {
+    return Err(LoweringError.UnknownType)
+  }
+  convention.receive(layouts, value, access).ok_or(LoweringError.MismatchedForm)
+}
+
+fn reaches_memory(layouts: layout.Layouts, parameter: convention.Parameter) -> Bool {
+  match parameter {
+    Pointer(..) => true
+    Value(layout: value, access) => layouts.holds(value)
+      && (layouts.any_pointer(value, fn(_) { true }) || convention.passes_by_address(layouts, value, access))
+  }
+}
+
+fn holds_mutable_borrow(target: layout.PointerKind) -> Bool {
+  match target {
+    Mutable(_) | Environment => true
+    Elements(hold, beneath) | Box(hold, beneath) | Shared(hold, beneath) => hold is Owned && beneath.borrowed is Mutable
+    View(_) | Code | Raw => false
+  }
+}
+
+fn borrows_mutably(target: layout.PointerKind) -> Bool {
+  target is Mutable(_)
+}
+
+fn borrows_otherwise(target: layout.PointerKind) -> Bool {
+  !(target is Mutable(_)) && convention.needs_provenance(target)
+}
+
+type Received(parameters: List[convention.Parameter], first: UInt64)
+
+fn Received.list_evidence(self, described: compilation_input.Signature) -> List[UInt64] {
+  if described.entry is Method {
+    return [0]
+  }
+  var hidden: List[UInt64] = []
+  for index in 0..self.parameters.length() {
+    if index >= self.first && index - self.first >= described.parameters.length() {
+      mut hidden.push(index)
+    }
+  }
+  hidden
+}
+
+fn Received.list_positions(
+  self,
+  described: compilation_input.Signature,
+  source: compilation_input.ResultSource,
+) -> List[convention.BorrowSource] {
+  match source {
+    Storage(parameter) => match integers.checked_add(self.first, parameter) {
+      Some(index) => [convention.BorrowSource.Storage(index)]
+      None => []
+    }
+    Contents(parameter) => match integers.checked_add(self.first, parameter) {
+      Some(index) => [convention.BorrowSource.Contents(index)]
+      None => []
+    }
+    Environment => [convention.BorrowSource.Storage(0)]
+    Evidence => self.list_evidence(described).map(fn(index) { convention.BorrowSource.Storage(index) })
+  }
+}
+
+fn Received.describe_sources(
+  self,
+  layouts: layout.Layouts,
+  described: compilation_input.Signature,
+  sources: List[compilation_input.ResultSource],
+) -> convention.Provenance {
+  let borrowed = sources.flat_map(fn(source) { self.list_positions(described, source) }).filter(fn(source) {
+    self.parameters.get(source.parameter()) is Some(parameter) && reaches_memory(layouts, parameter)
+  })
+  if borrowed.is_empty() { convention.Provenance.External } else { convention.Provenance.Borrowed(own borrowed) }
+}
+
+fn Received.lends_mutable_borrow(self, layouts: layout.Layouts, position: UInt64) -> Bool {
+  integers.checked_add(self.first, position) is Some(index)
+    && self.parameters.get(index) is Some(Value(layout: value, ..))
+    && layouts.holds(value)
+    && layouts.any_pointer(value, holds_mutable_borrow)
+}
+
+fn Received.list_mutable_sources(
+  self,
+  layouts: layout.Layouts,
+  described: compilation_input.Signature,
+) -> List[compilation_input.ResultSource] {
+  described.sources.flat_map(fn(source) {
+    match source {
+      Environment | Evidence => [source]
+      Storage(position) if described.parameters.get(position) is Some(parameter) && parameter.mode is Mut => [source]
+      Storage(position) | Contents(position) => if self.lends_mutable_borrow(layouts, position) {
+        [compilation_input.ResultSource.Contents(position)]
+      } else {
+        []
+      }
+    }
+  })
+}
+
+fn describe_produced(
+  types: Types,
+  described: compilation_input.Signature,
+  received: Received,
+) -> Result[convention.Produced, LoweringError] {
+  if types.find_form(described.result)? is Never {
+    return Ok(convention.Produced.Diverges)
+  }
+  let layouts = types.layouts()
+  let value = types.find(described.result)?
+  if !layouts.holds(value) {
+    return Err(LoweringError.UnknownType)
+  }
+  if !convention.is_borrowing(layouts, value) {
+    return Ok(convention.return_from(value, convention.Provenance.Fresh))
+  }
+  let mutable_provenance: Option[convention.Provenance] = if layouts.any_pointer(value, borrows_mutably) {
+    Some(received.describe_sources(layouts, described, received.list_mutable_sources(layouts, described)))
+  } else {
+    None
+  }
+  if mutable_provenance is Some(only) && !layouts.any_pointer(value, borrows_otherwise) {
+    return Ok(convention.return_from(value, copy only))
+  }
+  let provenance = received.describe_sources(layouts, described, described.sources)
+  Ok(convention.Produced.Returns(layout: value, own provenance, own mutable_provenance))
+}
+
+fn describe_interface(
+  types: Types,
+  described: compilation_input.Signature,
+) -> Result[convention.Interface, LoweringError] {
+  let layouts = types.layouts()
+  let read = convention.Access.Read
+  var parameters: List[convention.Parameter] = []
+  if described.entry is Method | Closure {
+    mut parameters.push(receive(layouts, convention.environment_layout, read)?)
+  }
+  let first = parameters.length()
+  for parameter in described.parameters {
+    mut parameters.push(receive(layouts, types.find(parameter.type)?, access_of(parameter.mode))?)
+  }
+  match described.entry {
+    Direct => for _ in described.capabilities {
+      mut parameters.push(receive(layouts, convention.environment_layout, read)?)
+    }
+    Closure => mut parameters.push(receive(layouts, convention.capability_table, read)?)
+    Method => {}
+  }
+  let received = Received(own parameters, first)
+  let produced = describe_produced(types, described, received)?
+  if !convention.parameters_are_known(received.parameters, produced) {
+    return Err(LoweringError.MismatchedForm)
+  }
+  Ok(
+    convention.Interface(
+      convention: signature.Convention.Native,
+      parameters: own received.parameters,
+      own produced,
+      external: convention.ExternalAccess.Write,
+    ),
+  )
+}
