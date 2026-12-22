@@ -489,6 +489,44 @@ edit of a body recompiles the instances of that function and nothing else. A rel
 also uses the four relations of `relations`. Each is stored separately, so a
 changed escape does not invalidate a consumer of a range.
 
+## The image of a development build
+
+`image.render` writes a release: each segment is as long as its contents.
+`image.render_patchable` writes a development image, which a later build changes
+in place of its copy:
+
+| Part of the file | Contents | Written by a patch |
+|---|---|---|
+| Header | Load commands or program headers, the entry, the stamp | Whole |
+| Segments | Code, read-only data, and writable data, each followed by reserved zeros | The changed bytes in ELF, the changed pages of 16 KiB in Mach-O |
+| Tables | The imports, the starts of the fixup chains, and the map of the file, followed by reserved zeros | Whole |
+| Signature (Mach-O) | The hash of each page of 4 KiB | The hashes of the pages that were written |
+
+- **The map is in the image.** It lists the segments with their addresses, file
+  offsets, and lengths, and the imports in the order of their ordinals. A Mach-O
+  file locates it with `LC_NOTE`, an ELF file with a note.
+- **The stamp is `LC_UUID` or the GNU build ID.** A patch derives it from the
+  previous stamp and the bytes that it writes, so no build hashes the whole file.
+- **Reserved space is a quarter of the length and 64 KiB more.** If a segment or the
+  tables outgrow it, `PatchPlan.revise` renders the whole file again from the old
+  one, with new reserved space. The linker moves no address then.
+- **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
+  replaces leave their chain, and new pointers enter it.
+- **A development image has no symbol table.** Its names would be stale after a
+  patch.
+
+`image` reads and writes no file. A `PatchPlan` lists the ranges of the old file that
+it needs and returns the writes. `image_file` reads the ranges, clones the file,
+writes, and renames. It never changes the published file, because macOS can kill a
+process whose signed executable changes, and Linux refuses to write to a running one.
+
+| System | Copy |
+|---|---|
+| macOS | `cp -c`, a clone on APFS, else a copy |
+| Linux | `cp --reflink=auto`, a clone on Btrfs and XFS, else a copy in the kernel |
+
+A copy costs work proportional to the image. On ext4, only this step of a patch does.
+
 ## Open decisions
 
 - **Dominance queries.** `Dominators.dominates` walks the dominator tree, so
