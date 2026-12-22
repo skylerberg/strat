@@ -28,11 +28,13 @@ internal fn make_artifact[Output: Decomposable](inputs: store.Digest, output: Ou
   store.Artifact(inputs, output: store.Digest.of(payload), own payload)
 }
 
-type Job[Input, Output](input: Input, output: Option[Output])
+type Job[Input, Output] =
+  | Waiting(input: Input)
+  | Finished(output: Output)
 
 internal fn run_in_parallel[Input: Storable, Output: Storable](
   inputs: own List[Input],
-  run: (fn(Input) -> Output uses generic Granted),
+  run: (fn(own Input) -> Output uses generic Granted),
 ) -> List[Output]
   uses Tasks, generic Granted
   ensures result.length() == inputs.length()
@@ -41,19 +43,23 @@ internal fn run_in_parallel[Input: Storable, Output: Storable](
   for input in own inputs
     invariant jobs.length() == visited.length()
   {
-    mut jobs.push(Job(own input, output: None))
+    mut jobs.push(Job.Waiting(own input))
   }
   concurrent for job in mut jobs {
-    job.output = Some(run(job.input))
+    let current = own job
+    job = match own current {
+      Waiting(input) => Job.Finished(run(own input))
+      Finished(output) => Job.Finished(own output)
+    }
   }
   var outputs: List[Output] = []
   for job in own jobs
     invariant outputs.length() == visited.length()
   {
-    match own job.output {
-      Some(output) => mut outputs.push(own output)
-      None => mut outputs.push(run(job.input))
-    }
+    mut outputs.push(match own job {
+      Finished(output) => own output
+      Waiting(input) => run(own input)
+    })
   }
   own outputs
 }
@@ -95,45 +101,66 @@ fn fail_storing(error: store.StoreError) -> Interruption {
   Interruption.Failed(BuildError.Storing(error.copy()))
 }
 
-internal fn run_cached[Input: Storable, Output: Copyable + Storable](
+type StoredResult(task: StageTask, artifact: store.Artifact)
+
+type RestoredResult[Output](task: StageTask, digest: store.Digest, output: Option[Output])
+
+type PendingResult[Input](task: StageTask, input: Input)
+
+type ComputedResult[Output](task: StageTask, payload: List[UInt8], digest: store.Digest, output: Output)
+
+internal fn run_cached[Input: Storable, Output: Storable](
   tasks: List[StageTask],
   load: (fn(stale: List[symbol.Symbol]) -> Result[List[Input], Interruption]
     views nothing
     uses generic Granted
     ensures result is Ok(inputs) ==> inputs.length() == stale.length()
     modifies captures),
-  run: (fn(Input) -> Output uses Panic),
+  run: (fn(own Input) -> Output uses Panic),
   encode: fn(Output) -> List[UInt8],
   decode: fn(List[UInt8]) -> Option[Output],
 ) -> Result[List[StageResult[Output]], Interruption]
   uses store.ArtifactStore, Tasks, Panic, generic Granted
 {
-  let artifacts = read_artifacts(tasks.map(fn(task) { task.key }))?
-  var results: List[StageResult[Output]] = []
+  var artifacts = read_artifacts(tasks.map(fn(task) { task.key }))?
+  var stored: List[StoredResult] = []
   var stale: List[StageTask] = []
   for task in tasks {
-    if artifacts.get(task.key.symbol) is Some(artifact) && artifact.inputs == task.inputs {
-      if decode(artifact.payload) is Some(output) {
-        let produced = Produced(digest: artifact.output, output: output.copy())
-        mut results.push(StageResult(symbol: task.key.symbol, own produced))
-        continue
-      }
+    match mut artifacts.take(task.key.symbol) {
+      Some(artifact) if artifact.inputs == task.inputs => mut stored.push(StoredResult(task, own artifact))
+      _ => mut stale.push(task)
     }
-    mut stale.push(task)
+  }
+  var results: List[StageResult[Output]] = []
+  let restored = run_in_parallel(own stored, run: fn(result) {
+    RestoredResult(task: result.task, digest: result.artifact.output, output: decode(result.artifact.payload))
+  })
+  for (task, digest, output) in own restored {
+    match own output {
+      Some(decoded) =>
+        mut results.push(StageResult(symbol: task.key.symbol, produced: Produced(digest, output: own decoded)))
+      None => mut stale.push(task)
+    }
   }
   if stale.is_empty() {
     return Ok(own results)
   }
   let inputs = load(stale.map(fn(task) { task.key.symbol }))?
-  let outputs = run_in_parallel(own inputs, run)
-  var entries: List[(store.Key, store.Artifact)] = []
-  for task, output in stale.zip(outputs) {
+  var pending: List[PendingResult[Input]] = []
+  for input in own inputs
+    invariant pending.length() == visited.length()
+  {
+    mut pending.push(PendingResult(task: stale[pending.length()], own input))
+  }
+  let computed = run_in_parallel(own pending, run: fn(result) {
+    let output = run(own result.input)
     let payload = encode(output)
-    let artifact = store.Artifact(inputs: task.inputs, output: store.Digest.of(payload), own payload)
-    mut results.push(
-      StageResult(symbol: task.key.symbol, produced: Produced(digest: artifact.output, output: output.copy())),
-    )
-    mut entries.push((task.key, own artifact))
+    ComputedResult(task: result.task, digest: store.Digest.of(payload), own payload, own output)
+  })
+  var entries: List[(store.Key, store.Artifact)] = []
+  for (task, payload, digest, output) in own computed {
+    mut entries.push((task.key, store.Artifact(inputs: task.inputs, output: digest, own payload)))
+    mut results.push(StageResult(symbol: task.key.symbol, produced: Produced(digest, own output)))
   }
   write_artifacts(entries)?
   Ok(own results)
