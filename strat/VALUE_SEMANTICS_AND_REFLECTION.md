@@ -98,19 +98,6 @@ Reject unsupported or unproved cases. Never turn a missing proof into an
 axiom. Add negative examples with an inconsistent comparator, encoding or
 hash. Verify that modifying an algorithm invalidates the affected proofs.
 
-### Retain structural codecs through this PR
-
-Keep binary and tree codecs and the current generated bodies temporarily.
-Keep custom formats explicit. Preserve runtime invariant checks, permitted
-variants, ownership, malformed-input errors, termination and progress.
-Successful binary reads consume input. Tree reads cannot increase the
-remaining work. Establish these facts from checked contracts. Check that
-decoding an inverted Span fails and that real Core bodies round-trip.
-
-Finish the bootstrap, smoke test, compiler and library proofs, integration
-tests and tool checks before merging. The separate migration of strat-lint
-must not reintroduce frontend tables. Do not begin reflection in this PR.
-
 ## 2. Give collections language semantics
 
 After #3227, move List, Map and Set into the language. Their logical models
@@ -233,31 +220,26 @@ and construction. Preserve the existing wire format or explicitly version
 and invalidate incompatible databases and archives.
 
 [Intrinsic constraints](https://github.com/skylerberg/strat/pull/3237)
-builds on the released reflection support. The draft
-[library codecs](https://github.com/skylerberg/strat/pull/3232) removes
-all four codec operations, their bounds, generated bodies and helper lookup.
-The compiler uses ordinary binary library functions for persistence.
+and [library codecs](https://github.com/skylerberg/strat/pull/3232)
+removed the four codec operations, their bounds, generated bodies and helper
+lookup. The compiler uses ordinary binary library functions for persistence.
 
-## Remaining checks
+### Compatibility and verification
 
-The codec tests exercise heterogeneous records, sum tags, checked
-construction, opaque fields and partial initialization.
+An unchanged type retains its binary representation. A desugared Core origin
+encodes the variant tag, the node number as a varint and the desugaring tag.
+The Core member loops and termination proof records changed shape. Database
+payload format 56 invalidates the previous stores and package archives.
 
-- Check recursive instantiations where a reflected field is wrapped in a
-  larger type. A view alone is idempotent. A list of views can still grow.
-- A binary record header can consume zero bytes before its first field.
-  Prove progress by comparing the remaining input first, then the depth of
-  inline fields. A recursive path through a variant tag or a collection
-  length must consume input before repeating. Tree readers also need a
-  descent argument for wrappers that pass the current node to a child.
-- Construction of a type with a runtime invariant needs a failure path
-  that drops the initialized fields. The prover may assume the invariant
-  only on the successful path.
+A recursive call can wrap a reflected field type in a larger type. The
+instantiation checker rejects growth around a cycle. A view alone is
+idempotent. A list of views can still grow.
 
-Before merging the library codecs, check both directions of compatibility
-between the released and reflected binary implementations. Include Core
-definitions with opaque identifiers and nested sums. Check the same edited
-project using a local database, a shared package and an imported archive.
+A binary record can consume zero bytes before its first field. The termination
+checker tracks both remaining input and the depth of inline fields. A cycle
+through an indirect payload needs a separate decrease. The binary decoder
+consumes a variant tag or collection length. The tree decoder tracks the
+weight of the remaining nodes and reader frames.
 
 ## Bootstrap and release order
 
