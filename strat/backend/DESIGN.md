@@ -125,6 +125,12 @@ out, and where evidence and captured values are stored. `translation` answers ho
   without a loop or recursion, with at most 40 instructions, to its callers. The
   offered body has its own calls inlined, unless it then has more than 80
   instructions. The inlined bodies of one caller have at most 1000.
+- **Inlining loses little disjointness.** On the harness's 76 functions and 12
+  programs, an inlined callee keeps 15,461 pairs of memory apart of which one is
+  written, and 1,397 of them (9 %) share a region of the caller. There are
+  therefore no alias scopes. None of 66,401 steps that end a region kept it because
+  another name is used later, so that rule stays coarse. Inlining makes the bodies
+  2.04 times as large before optimization.
 - **A runtime routine is inlined by the same policy.** Only `Panic` has no body
   and always remains a call.
 - **Only `finish` can fail.** It reports a block without an end, heap memory that
@@ -396,8 +402,14 @@ that nothing uses can have no home. `blocks_are_typed`,
 `computed_values_are_typed`, and `entry_takes_the_parameters` state that types
 match: every operand of `Step.operands` is a scalar, every contents operand names
 a region, and the arguments of an edge, a call, and a `Return` agree in number and
-type with what receives them. The checker is tested for guarded operands and the
-linearity of contents, and does not state them as postconditions.
+type with what receives them. `computed_values_are_guarded` states that a divisor is
+a constant or has the claim of a `Refine` step that excludes zero, and the same for
+a conversion to an integer; the claim is found at the home of the value.
+`regions_are_separate` states that no two regions name overlapping places.
+`contents_are_linear` states that contents are linear: each step takes the current
+contents of a region, the contents that an edge does not pass agree on both sides,
+and an exit lists every change that outlives the function. `Function.trace` is an
+erased field with the contents that each block inherits, enters with, and leaves.
 
 `ssa.check` cannot see that two regions name the same memory, because an
 address carries no region. Disjointness is a claim of the partition, and each
