@@ -57,7 +57,7 @@ lists what a checked definition names, written over its own type parameters:
 | Function value | The function, its arguments and its type as a value |
 | Constant | The constant |
 | Operation | The comparison, hash, encoding or copy, and its operand type |
-| Provide | The implementation, its capability, its arguments, and whether tasks can use it |
+| Provide | The implementation, its capability, its arguments, and whether tasks share it under a lock |
 | Foreign | The operation of the C library or another native library |
 | Invariant | The type whose invariant a reflected construction checks |
 | Type | A declared type of a local or an expression |
