@@ -1,0 +1,262 @@
+use backend.data
+use backend.elaboration
+use backend.glue
+use backend.instances
+use backend.layout
+use backend.object
+use backend.representation
+use backend.resolution
+use backend.routines
+use backend.runtime
+use backend.ssa
+use backend.structural
+use backend.translation
+use constant_value
+use core.identity
+use core.program
+use mir.mir
+use standard_library.libc
+use type_properties
+
+public type SourcePosition(definition: identity.DefinitionId, node: Option[UInt64])
+
+type LoweredBody =
+  | Code(draft: ssa.Draft)
+  | Datum(layout: layout.Layout, datum: data.Datum)
+  | Rendered(rendered: List[UInt8])
+
+type LoweredUnit(
+  body: LoweredBody,
+  references: List[CodeUnit],
+  dependencies: List[identity.DefinitionId],
+  positions: List[SourcePosition],
+)
+
+let static_data: ssa.Place = ssa.Place(root: ssa.RegionRoot.StaticData, path: [], extent: ssa.Extent.Exact)
+
+fn find_body(mir_table: mir.MirTable, unit: CodeUnit) -> Option[view mir.Graph]
+  views mir_table
+{
+  match unit {
+    Instance(Function(function) | Lambda(enclosing: function, ..)) => mir_table.find_body_graph(function.definition)
+    _ => None
+  }
+}
+
+fn find_owner(instance: instances.Instance.Function | instances.Instance.Lambda) -> identity.DefinitionId {
+  match instance {
+    Function(function) | Lambda(enclosing: function, ..) => function.definition
+  }
+}
+
+fn reference_instances(references: List[instances.Instance]) -> List[CodeUnit] {
+  references.map(fn(reference) { CodeUnit.Instance(reference.copy()) })
+}
+
+fn collect_rendered(fragments: List[object.Fragment]) -> LoweredUnit {
+  LoweredUnit(body: LoweredBody.Rendered(encode_fragments(fragments)), references: [], dependencies: [], positions: [])
+}
+
+fn translate_resolved(
+  resolved: representation.Resolved,
+  owner: Option[identity.DefinitionId],
+) -> Result[LoweredUnit, Refusal] {
+  let draft = match translation.translate(resolved.body) {
+    Ok(translated) => own translated
+    Err(error) => return Err(Refusal.Translating(own error))
+  }
+  var references = reference_instances(resolved.references)
+  mut references.append(resolved.texts.map(fn(text) { CodeUnit.Text(text.copy()) }))
+  var positions: List[SourcePosition] = []
+  if owner is Some(definition) {
+    for position in resolved.positions {
+      let node: Option[UInt64] = match position {
+        Some(written) => Some(written.number())
+        None => None
+      }
+      mut positions.push(SourcePosition(definition, node))
+    }
+  }
+  Ok(
+    LoweredUnit(
+      body: LoweredBody.Code(own draft),
+      own references,
+      dependencies: resolved.dependencies.copy(),
+      own positions,
+    ),
+  )
+}
+
+fn lower_structure(
+  typing: mut representation.Types,
+  instance: instances.Instance.Structural,
+) -> Result[Option[LoweredUnit], Refusal] {
+  let _ = mut typing.take_dependencies()
+  let described = mut typing.describe_structural(instance.operation, instance.subject).map_error(fn(error) {
+    Refusal.Typing(error.copy())
+  })?
+  let Some(structure) = described else {
+    return Ok(None)
+  }
+  let name = instances.symbol_of(instance)
+  let lowered = match instance.operation {
+    Hash => structural.lower_hash(
+      name,
+      structure.subject,
+      structure.layout,
+      hash_writer: instances.symbol_of(representation.hash_writer),
+      writer_reads: [static_data.copy()],
+      native_pointer_width,
+    )
+    Drop | Copy | Equal | Compare =>
+      structural.lower_structural(name, instance.operation, structure.subject, structure.layout, native_pointer_width)
+  }
+  match own lowered {
+    Ok(draft) => Ok(
+      Some(
+        LoweredUnit(
+          body: LoweredBody.Code(own draft),
+          references: reference_instances(structure.references),
+          dependencies: mut typing.take_dependencies(),
+          positions: [],
+        ),
+      ),
+    )
+    Err(error) => Err(Refusal.Structuring(own error))
+  }
+}
+
+fn lower_glue(
+  definitions: program.Program.Typed,
+  typing: mut representation.Types,
+  instance: instances.Instance.FunctionAdapter | instances.Instance.ProviderEntry | instances.Instance.LockedProviderEntry | instances.Instance.Structural | instances.Instance.Debug | instances.Instance.Callback | instances.Instance.ProgramEntry | instances.Instance.TestEntry | instances.Instance.TestProgram,
+  system: libc.System,
+) -> Result[LoweredUnit, Refusal] {
+  if instance is Structural(..) && lower_structure(mut typing, instance)? is Some(structure) {
+    return Ok(structure.copy())
+  }
+  match glue.resolve_glue(definitions, mut typing, instance, system) {
+    Ok(resolved) => translate_resolved(resolved, owner: None)
+    Err(error) => Err(Refusal.Gluing(own error))
+  }
+}
+
+fn lower_table(
+  definitions: program.Program.Typed,
+  typing: mut representation.Types,
+  instance: instances.Instance.ProviderTable | instances.Instance.LockedProviderTable | instances.Instance.TestTable | instances.Instance.MethodTable,
+) -> Result[LoweredUnit, Refusal] {
+  match glue.resolve_table(definitions, mut typing, instance) {
+    Ok(resolved) => Ok(
+      LoweredUnit(
+        body: LoweredBody.Datum(layout: resolved.table.layout.copy(), datum: resolved.table.datum.copy()),
+        references: reference_instances(resolved.references),
+        dependencies: resolved.dependencies.copy(),
+        positions: [],
+      ),
+    )
+    Err(error) => Err(Refusal.Gluing(own error))
+  }
+}
+
+fn lower_constant(
+  typing: mut representation.Types,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  constant: identity.DefinitionId,
+) -> Result[LoweredUnit, Refusal] {
+  let value = constants.get(constant).ok_or(Refusal.MissingBody(constant))?
+  let _ = mut typing.take_dependencies()
+  match mut typing.encode_constant(constant, value) {
+    Ok(encoded) => Ok(
+      LoweredUnit(
+        body: LoweredBody.Datum(layout: encoded.layout.copy(), datum: encoded.datum.copy()),
+        references: [],
+        dependencies: mut typing.take_dependencies(),
+        positions: [],
+      ),
+    )
+    Err(error) => Err(Refusal.Typing(own error))
+  }
+}
+
+fn lower_program_function(
+  typing: mut representation.Types,
+  function: routines.ProgramFunction.InitializeSeeds | routines.ProgramFunction.RunScheduler | routines.ProgramFunction.FinishTask | routines.ProgramFunction.BeginBlocking | routines.ProgramFunction.EndBlocking,
+) -> Result[Option[LoweredUnit], Refusal] {
+  match glue.resolve_program_function(mut typing, function) {
+    Ok(resolved) => Ok(Some(translate_resolved(resolved, owner: None)?))
+    Err(error) => Err(Refusal.Gluing(own error))
+  }
+}
+
+fn lower_function(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  typing: mut representation.Types,
+  graph: mir.Graph,
+  instance: instances.Instance.Function | instances.Instance.Lambda,
+  system: libc.System,
+) -> Result[LoweredUnit, Refusal]
+  uses Panic, RunForever
+{
+  let elaborated = match elaboration.elaborate(definitions, type_facts, graph, instance) {
+    Ok(specialized) => own specialized
+    Err(error) => return Err(Refusal.Elaborating(own error))
+  }
+  match resolution.resolve(mut typing, elaborated.graph, elaborated.substitution, instance, system) {
+    Ok(resolved) => translate_resolved(resolved, owner: Some(find_owner(instance)))
+    Err(error) => Err(Refusal.Resolving(own error))
+  }
+}
+
+fn lower_unit(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.MirTable,
+  constants: Map[identity.DefinitionId, constant_value.ConstantValue],
+  typing: mut representation.Types,
+  unit: CodeUnit,
+  system: libc.System,
+  counts_blocks: Bool,
+) -> Result[Option[LoweredUnit], Refusal]
+  uses Panic, RunForever
+{
+  match unit {
+    MachineRoutine(_) => Ok(None)
+    Text(text) => Ok(Some(collect_rendered([data.render_text(text)])))
+    RuntimeObject(static_object) => match runtime.render_static_object(static_object, system) {
+      Ok(rendered) => Ok(Some(collect_rendered([own rendered])))
+      Err(error) => Err(Refusal.LoweringRuntime(own error))
+    }
+    Routine(routine) => match runtime.lower_routine(routine, system, counts_blocks) {
+      Ok(draft) =>
+        Ok(Some(LoweredUnit(body: LoweredBody.Code(own draft), references: [], dependencies: [], positions: [])))
+      Err(error) => Err(Refusal.LoweringRuntime(own error))
+    }
+    InitializeSeeds => lower_program_function(mut typing, routines.ProgramFunction.InitializeSeeds)
+    RunScheduler => lower_program_function(mut typing, routines.ProgramFunction.RunScheduler)
+    FinishTask => lower_program_function(mut typing, routines.ProgramFunction.FinishTask)
+    BeginBlocking => lower_program_function(mut typing, routines.ProgramFunction.BeginBlocking)
+    EndBlocking => lower_program_function(mut typing, routines.ProgramFunction.EndBlocking)
+    Instance(instance) => Ok(
+      Some(match instance {
+        Function(..) | Lambda(..) => match find_body(mir_table, unit) {
+          Some(graph) => lower_function(definitions, type_facts, mut typing, graph, instance, system)?
+          None => return Err(Refusal.MissingBody(find_owner(instance)))
+        }
+        FunctionAdapter(..)
+        | ProviderEntry(..)
+        | LockedProviderEntry(..)
+        | Structural(..)
+        | Debug(_)
+        | Callback(_)
+        | ProgramEntry(_)
+        | TestEntry(_)
+        | TestProgram(_) => lower_glue(definitions, mut typing, instance, system)?
+        MethodTable(_) | ProviderTable(..) | LockedProviderTable(_) | TestTable(_) =>
+          lower_table(definitions, mut typing, instance)?
+        Constant(constant) => lower_constant(mut typing, constants, constant)?
+      }),
+    )
+  }
+}
