@@ -3,10 +3,9 @@ use backend.ssa
 
 type Departure(current: Map[ssa.RegionId, ssa.ValueId], ending: Ending)
 
-type BlockEntry(sources: List[UInt64], touched: Touched)
-
-type Analysis(blocks: List[TracedBlock], partition: regions.Partition, outputs: Set[UInt64], entries: List[BlockEntry])
-  invariant entries.length() == blocks.length()
+type Analysis(blocks: List[TracedBlock], flow: List[BlockFlow], owned: OwnedRegions, touched: List[Touched])
+  invariant flow.length() == blocks.length() && touched.length() == blocks.length()
+  invariant blocks_are_covered(owned.partition, blocks)
 
 type RegionParameters(by_block: List[List[ssa.RegionId]])
 
@@ -33,34 +32,14 @@ fn Writer.into_body(own self) -> Result[Body, EmissionError] {
   Ok(Body(signature: own self.signature, builder: own self.builder, own blocks, relations: own self.relations))
 }
 
-fn describe_entries(blocks: List[TracedBlock], partition: regions.Partition, outputs: Set[UInt64]) -> List[BlockEntry]
-  ensures result.length() == blocks.length()
-{
-  let successors = blocks.map(fn(block) { block.ending.successors() })
-  let predecessors = list_predecessors(successors)
-  var entries: List[BlockEntry] = []
-  for index in 0..blocks.length()
-    invariant entries.length() == index
-  {
-    let loop = find_loop(successors, predecessors[index], head: index)
-    mut entries.push(
-      BlockEntry(
-        sources: predecessors[index].filter(fn(source) { source < index }),
-        touched: list_touched(partition, blocks, loop, outputs),
-      ),
-    )
-  }
-  entries
-}
-
 fn analyze(body: Body) -> Analysis
   ensures result.blocks.length() == body.blocks.length()
 {
   let blocks = trace_blocks(body.blocks)
-  let outputs = list_output_parameters(body.signature)
-  let partition = make_partition(blocks, body.relations, outputs)
-  let entries = describe_entries(blocks, partition, outputs)
-  Analysis(own blocks, own partition, own outputs, own entries)
+  let flow = trace_flow(blocks)
+  let owned = make_partition(blocks, flow, body.relations, list_output_parameters(body.signature))
+  let touched = list_touched(owned, blocks, flow)
+  Analysis(own blocks, own flow, own owned, own touched)
 }
 
 fn all_equal(items: List[Option[ssa.ValueId]]) -> Bool {
@@ -90,16 +69,22 @@ fn meet(
   (own met, own parameters)
 }
 
-fn Assembler.enter_block(mut self, entry: BlockEntry, departures: List[Departure]) -> List[ssa.RegionId]
+fn Assembler.enter_block(
+  mut self,
+  sources: List[UInt64],
+  touched: Touched,
+  region_count: UInt64,
+  departures: List[Departure],
+) -> List[ssa.RegionId]
   ensures self.block_count() == old(self.block_count())
 {
-  let arriving = entry.sources.filter_map(fn(source) {
+  let arriving = sources.filter_map(fn(source) {
     match departures.get(source) {
       Some(departure) => Some(departure.current.copy())
       None => None
     }
   })
-  let (met, parameters) = meet(arriving, entry.touched, self.partition.regions().length())
+  let (met, parameters) = meet(arriving, touched, region_count)
   self.current = own met
   for region in parameters
     invariant self.block_count() == old(self.block_count())
@@ -110,10 +95,9 @@ fn Assembler.enter_block(mut self, entry: BlockEntry, departures: List[Departure
   parameters
 }
 
-fn Assembler.enter_function(mut self)
+fn Assembler.enter_function(mut self, held_regions: List[ssa.Region])
   ensures self.block_count() == old(self.block_count())
 {
-  let held_regions = self.partition.regions().copy()
   for index, held in held_regions.enumerate()
     invariant self.block_count() == old(self.block_count())
   {
@@ -139,12 +123,12 @@ fn is_result(region: ssa.Region) -> Bool {
 
 fn Assembler.list_returned(
   mut self,
+  held_regions: List[ssa.Region],
   initial: Map[ssa.RegionId, ssa.ValueId],
   departures: List[Departure],
 ) -> List[ssa.ValueId]
   ensures self.block_count() == old(self.block_count())
 {
-  let held_regions = self.partition.regions().copy()
   var returned: List[ssa.ValueId] = []
   for index, held in held_regions.enumerate()
     invariant self.block_count() == old(self.block_count())
@@ -161,9 +145,9 @@ fn Assembler.list_returned(
   returned
 }
 
-fn Assembler.list_escaping(self) -> List[ssa.ValueId] {
+fn Assembler.list_escaping(self, held_regions: List[ssa.Region]) -> List[ssa.ValueId] {
   var escaping: List[ssa.ValueId] = []
-  for index, held in self.partition.regions().enumerate() {
+  for index, held in held_regions.enumerate() {
     if held.places.any(fn(place) { place.root is External })
       && self.current.get(ssa.RegionId(index)) is Some(contents)
     {
@@ -179,14 +163,15 @@ fn edge_to(target: ssa.BlockId) -> ssa.Edge {
 
 fn Assembler.leave_block(
   mut self,
+  held_regions: List[ssa.Region],
   ending: Ending,
   initial: Map[ssa.RegionId, ssa.ValueId],
   departures: List[Departure],
   parameters: RegionParameters,
-)
+) -> ssa.Terminator
   ensures self.block_count() == old(self.block_count())
 {
-  let terminator = match ending {
+  match ending {
     Jump(target, arguments) => {
       var passed = arguments.copy()
       let joined: List[ssa.RegionId] = match parameters.by_block.get(target.index) {
@@ -207,71 +192,75 @@ fn Assembler.leave_block(
       otherwise: edge_to(otherwise),
     )
     Return(values) =>
-      ssa.Terminator.Return(values: values.copy(), contents: mut self.list_returned(initial, departures))
-    Unreachable => ssa.Terminator.Unreachable(contents: self.list_escaping())
+      ssa.Terminator.Return(values: values.copy(), contents: mut self.list_returned(held_regions, initial, departures))
+    Unreachable => ssa.Terminator.Unreachable(contents: self.list_escaping(held_regions))
   }
-  mut self.builder.finish_block(self.block, own terminator)
 }
 
-fn thread(body: own Body, analysis: Analysis) -> Result[ssa.Draft, EmissionError]
+fn Assembler.perform_block(mut self, owned: OwnedRegions, block: TracedBlock)
+  requires block_is_covered(owned.partition, block)
+  ensures self.block_count() == old(self.block_count())
+{
+  for index in 0..block.steps.length()
+    invariant self.block_count() == old(self.block_count())
+  {
+    mut self.perform(owned, block.steps[index])
+  }
+}
+
+fn thread(body: own Body, analysis: Analysis) -> ssa.Draft
   requires analysis.blocks.length() == body.blocks.length()
 {
   let block_count = body.blocks.length()
+  let held_regions = analysis.owned.regions()
   var builder = own body.builder
-  for region in analysis.partition.regions()
+  for region in held_regions
     invariant builder.block_count() == block_count
   {
     let _ = mut builder.add_region(region.copy())
   }
-  if block_count == 0 {
-    return Err(EmissionError.UnfinishedBlock(ssa.BlockId(0)))
-  }
-  var assembler = Assembler(
-    own builder,
-    partition: analysis.partition.copy(),
-    outputs: analysis.outputs.copy(),
-    block: ssa.BlockId(0),
-    current: [:],
-  )
-  mut assembler.enter_function()
+  var assembler = Assembler(own builder, block: ssa.BlockId(0), current: [:])
+  mut assembler.enter_function(held_regions)
   let initial = assembler.current.copy()
   var departures: List[Departure] = []
   var parameters = RegionParameters(by_block: [])
-  for index, block in analysis.blocks.enumerate()
+  for index in 0..block_count
     invariant assembler.block_count() == block_count
-    invariant departures.length() == visited.length()
+    invariant departures.length() == index
   {
     assembler.block = ssa.BlockId(index)
     if index == 0 {
       mut parameters.by_block.push([])
     } else {
-      mut parameters.by_block.push(mut assembler.enter_block(analysis.entries[index], departures))
+      mut parameters.by_block.push(
+        mut assembler.enter_block(
+          analysis.flow[index].sources,
+          analysis.touched[index],
+          region_count: held_regions.length(),
+          departures,
+        ),
+      )
     }
-    for traced in block.steps
-      invariant assembler.block_count() == block_count
-    {
-      mut assembler.perform(traced)?
-    }
-    mut departures.push(Departure(current: assembler.current.copy(), ending: block.ending.copy()))
+    mut assembler.perform_block(analysis.owned, analysis.blocks[index])
+    mut departures.push(Departure(current: assembler.current.copy(), ending: analysis.blocks[index].ending.copy()))
   }
+  var terminators: List[ssa.Terminator] = []
   for index, departure in departures.enumerate()
     invariant assembler.block_count() == block_count
+    invariant terminators.length() == visited.length()
   {
     assembler.block = ssa.BlockId(index)
     assembler.current = departure.current.copy()
-    mut assembler.leave_block(departure.ending, initial, departures, parameters)
+    mut terminators.push(mut assembler.leave_block(held_regions, departure.ending, initial, departures, parameters))
   }
-  match own assembler.builder.into_draft() {
-    Ok(draft) => Ok(own draft)
-    Err(unfinished) => Err(EmissionError.UnfinishedBlock(unfinished.block))
-  }
+  (own assembler.builder).terminate(terminators)
 }
 
 public fn Writer.finish(own self) -> Result[ssa.Draft, EmissionError] {
   let external_parameters = list_external_parameters(self.signature)
   let body = (own self).into_body()?
   let analysis = analyze(body)
-  require_declared(body.signature, analysis.partition, analysis.blocks, external_parameters)?
+  require_declared(body.signature, analysis.owned.partition, analysis.blocks, external_parameters)?
   check_ownership(analysis)?
-  thread(own body, analysis)
+  Ok(thread(own body, analysis))
 }

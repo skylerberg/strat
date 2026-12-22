@@ -31,13 +31,15 @@ fn list_forward_targets(terminator: mir.Terminator) -> List[UInt64] {
     Branch(yes, no, ..) => [yes, no]
     Switch(choice) => choice.list_targets()
     SwitchInteger(choice) => choice.list_targets()
+    For(head) if head.loop.schedule is Concurrent(_) => list_group_exits(Some(head.after), head.resumption)
     For(head) => [head.body.entry, head.after]
-    Fork(..) | BranchEnd(_) | IterationEnd(_) | Return(_) | Cancel(..) | Unreachable | Todo => []
+    Fork(join, resumption, ..) => list_group_exits(join, resumption)
+    BranchEnd(_) | IterationEnd(_) | Return(_) | Cancel(..) | Unreachable | Todo => []
   }
 }
 
-fn list_reached_blocks(body: mir.GraphBody) -> List[UInt64] {
-  var reached: Set[UInt64] = [mir.entry_block]
+fn list_reached_blocks(body: mir.GraphBody, entry: UInt64) -> List[UInt64] {
+  var reached: Set[UInt64] = [entry]
   var blocks: List[UInt64] = []
   for index, block in body.blocks.enumerate() {
     if !reached.contains(index) {
@@ -51,8 +53,8 @@ fn list_reached_blocks(body: mir.GraphBody) -> List[UInt64] {
   blocks
 }
 
-fn label_blocks(output: mut Output, body: mir.GraphBody, reached: List[UInt64]) -> LabeledGraph {
-  var blocks = BlockLabels(ids: [mir.entry_block: output.writer.block()], labels: [:])
+fn label_blocks(output: mut Output, body: mir.GraphBody, entry: UInt64, reached: List[UInt64]) -> LabeledGraph {
+  var blocks = BlockLabels(ids: [entry: output.writer.block()], labels: [:])
   var loop_heads: Map[UInt64, procedure.Label] = [:]
   var loop_of_region: Map[UInt64, procedure.LoopId] = [:]
   for index in reached {
@@ -68,7 +70,7 @@ fn label_blocks(output: mut Output, body: mir.GraphBody, reached: List[UInt64]) 
       mut loop_of_region.insert(header.entry, opened.loop)
       mut blocks.add(header.entry, own opened.head)
     }
-    if block.terminator is For(head) {
+    if block.terminator is For(head) && head.loop.schedule is Sequential {
       let opened = mut output.writer.open_loop(innermost)
       mut loop_of_region.insert(head.body.entry, opened.loop)
       mut loop_heads.insert(index, own opened.head)
@@ -113,6 +115,8 @@ fn resolve_integer_switch(
   accept(procedure.switch_integer(subject.value, width, own cases, rest))
 }
 
+type Frame(entry: UInt64, tasks: List[TaskRegion], group: Option[procedure.Operand])
+
 fn resolve_block_end(
   typing: mut representation.Types,
   scope: mut Scope,
@@ -121,6 +125,8 @@ fn resolve_block_end(
   loops: mut Map[UInt64, OpenLoop],
   index: UInt64,
   terminator: mir.Terminator,
+  locals: List[mir.LocalInfo],
+  frame: Frame,
   produced: instances.Type,
 ) -> Result[procedure.Terminator, ResolutionError] {
   match terminator {
@@ -144,15 +150,21 @@ fn resolve_block_end(
       mut output.fail(routines.Routine.ReachTodo, "todo reached", site)
     }
     IterationEnd(loop_block) => {
-      let open = loops.get(loop_block).ok_or(ResolutionError.UnknownBlock(loop_block))?
-      match open {
-        Pulling(head) => Ok(procedure.Terminator.Jump(head))
-        Counting(counted) => end_iteration(mut output, counted)
+      match loops.get(loop_block) {
+        Some(Pulling(head)) => Ok(procedure.Terminator.Jump(head))
+        Some(Counting(counted)) => end_iteration(mut output, counted)
+        None if frame.group is Some(_) => Ok(procedure.Terminator.Return(procedure.Operand.Empty))
+        None => Err(ResolutionError.UnknownBlock(loop_block))
       }
     }
+    For(head) if head.loop.schedule is Concurrent(_) => {
+      let task = find_task(frame.tasks, head.body.entry)?
+      run_concurrent_loop(mut typing, mut scope, mut output, locals, task, head)?
+      leave_group(mut typing, scope, mut output, graph.blocks, Some(head.after), head.resumption)
+    }
     For(head) => {
-      if head.loop.schedule is Concurrent(_) || head.resumption is Some(_) {
-        return Err(ResolutionError.Unhandled(Construct.ConcurrentLoop))
+      if head.resumption is Some(_) {
+        return Err(ResolutionError.Unhandled(Construct.Resumption))
       }
       let label = mut graph.loop_heads.take(index)
       let head_label = own label.ok_or(ResolutionError.UnknownBlock(index))?
@@ -177,7 +189,16 @@ fn resolve_block_end(
       mut loops.insert(index, started.open.copy())
       Ok(started.terminator.copy())
     }
-    Fork(..) | BranchEnd(_) | Cancel(..) => Err(ResolutionError.Unhandled(Construct.TaskGroup))
+    Fork(branches, join, resumption, ..) => {
+      run_branches(mut typing, scope, mut output, frame.tasks, branches)?
+      leave_group(mut typing, scope, mut output, graph.blocks, join, resumption)
+    }
+    BranchEnd(_) => Ok(procedure.Terminator.Return(procedure.Operand.Empty))
+    Cancel(winner, number, returned, ..) => {
+      let group = frame.group.copy().ok_or(ResolutionError.OutsideTask)?
+      cancel_group(mut typing, scope, mut output, group, winner, number, returned)?
+      Ok(procedure.Terminator.Return(procedure.Operand.Empty))
+    }
   }
 }
 
@@ -186,11 +207,12 @@ fn resolve_graph(
   scope: mut Scope,
   output: mut Output,
   body: mir.GraphBody,
+  frame: Frame,
   produced: instances.Type,
 ) -> Result[procedure.Terminator, ResolutionError] {
-  let reached = list_reached_blocks(body)
-  var entering: Map[UInt64, List[List[Evidence]]] = [mir.entry_block: scope.evidence.copy()]
-  var graph = label_blocks(mut output, body, reached)
+  let reached = list_reached_blocks(body, frame.entry)
+  var entering: Map[UInt64, List[List[Evidence]]] = [frame.entry: scope.evidence.copy()]
+  var graph = label_blocks(mut output, body, frame.entry, reached)
   var loops: Map[UInt64, OpenLoop] = [:]
   var last: Option[procedure.Terminator] = None
   for index in reached {
@@ -209,8 +231,19 @@ fn resolve_graph(
     }
     mut output.enter_statement(block.terminator_origin.node())
     last = Some(
-      resolve_block_end(mut typing, mut scope, mut output, mut graph, mut loops, index, block.terminator, produced)?,
+      resolve_block_end(
+        mut typing,
+        mut scope,
+        mut output,
+        mut graph,
+        mut loops,
+        index,
+        block.terminator,
+        body.locals,
+        frame,
+        produced,
+      )?,
     )
   }
-  own last.ok_or(ResolutionError.UnknownBlock(mir.entry_block))
+  own last.ok_or(ResolutionError.UnknownBlock(frame.entry))
 }
