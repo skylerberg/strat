@@ -755,10 +755,8 @@ divides into three parts:
 Native code keeps a frame pointer in every function that makes a call, so that a
 panic can walk the stack.
 
-A frame can begin after the entry, but always before the first call.
-`registers.place_frames` decides where, from an accepted allocation, and proves
-that every block that uses a spill slot or a preserved register has one. A
-generator names only the blocks that call or address the stack.
+A function has a frame from its entry if it calls, addresses its stack, spills a
+value, or saves a register. No other function has one.
 
 A generator implements `Allocate` and `Free` as calls of
 `symbol.buffer_routine_symbol`, with the size and alignment or with the address.
@@ -856,15 +854,12 @@ baseline names the revision that was compiled.
 length, and its start is the sum of the lengths before it, so regions cannot overlap.
 `AddressSpace` states the origin, the page size, and the limit of a target.
 
-- **A release has exact regions.** `arrange_release` reserves every block before it
-  computes an address, so a region is as long as its blocks.
-- **A development image has reserved regions.** `arrange` adds a quarter of the length
-  and 64 KiB. A later link appends a region when no region has room, and no address
-  moves.
+- **Each region has reserved space.** `arrange` adds a quarter of the length and
+  64 KiB. A later link appends a region when no region has room, and no address moves.
 - **A stub serves the callers of its own region.** An arm64 code region is shorter
   than the reach of `Arm64Branch26`, so each call reaches its stub. The stub reaches
   every address of the image. x86-64 calls reach the whole image without a stub.
-- **A development image has a stub for each region and callee from the start.** Its calls are
+- **An image has a stub for each region and callee from the start.** Its calls are
   direct until the callee moves. The link then writes the stub again and
   relinks the direct callers. A changed caller whose region has no room for its new stubs
   moves to another region.
@@ -877,12 +872,11 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
 - **Rows that cannot be read are `DamagedPlacements`.** `stored_program` then asks for
   the code of the whole program and links it without the rows.
 
-## The image of a development build
+## The image
 
 Each region of the linker is one segment of the file, and the file holds the whole
-region. `image.render` writes a release, whose regions have no reserved space.
-`image.render_patchable` writes a development image, which a later build changes
-in place of its copy:
+region. `image.render` writes the first image of a program, and a later build changes
+a copy of it in place:
 
 | Part of the file | Contents | Written by a patch |
 |---|---|---|
@@ -903,8 +897,8 @@ in place of its copy:
   patch reads the hashes of the old file and hashes only the pages that it writes.
 - **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
   replaces leave their chain, and new pointers enter it.
-- **A development image has no symbol table.** Its names would be stale after a
-  patch.
+- **An image has no symbol table and no section table.** The names would be stale
+  after a patch, and no loader reads the sections.
 
 `image` reads and writes no file. A `PatchPlan` lists the ranges of the old file that
 it needs and returns the writes. `image_file` reads the ranges, clones the file,
