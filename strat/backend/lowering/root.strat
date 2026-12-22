@@ -1310,6 +1310,99 @@ fn finish(
   }
 }
 
+fn list_task_captured(graph: executable.Graph, body: executable.EnclosingBody) -> Set[UInt64] {
+  var captured: Set[UInt64] = []
+  for part in graph.list_parts() {
+    if part is Task(body: enclosing, ..) && enclosing == body && graph.find_entry(part) is Some(Task(enclosed)) {
+      if enclosed.group.winner is Some(winner) {
+        mut captured.insert(winner.index)
+      }
+      for slot in enclosed.task.environment {
+        if slot is Local(local) {
+          mut captured.insert(local.index)
+        }
+      }
+      for block in enclosed.task.region.blocks() {
+        if block.terminator is Leave(Cancel(payload: Some(payload), ..)) {
+          mut captured.insert(payload.slot.index)
+        }
+      }
+    }
+  }
+  captured
+}
+
+fn find_root_local(head: executable.Head, place: executable.PlaceId) -> Option[executable.LocalId]
+  decreases place.order()
+{
+  let entry = head.places().find(place)?
+  match entry.source {
+    Root(Local(local)) => Some(local)
+    Root(Constant(_) | Literal(_)) => None
+    Selected(base, ..) => find_root_local(head, base)
+  }
+}
+
+fn find_direct_local(head: executable.Head, operand: executable.Operand) -> Option[executable.LocalId] {
+  let place = match operand {
+    Move(place) | Copy(place) => place
+    Empty | Constant(_) | View(_) | Borrow(_) => return None
+  }
+  match head.places().find(place)?.source {
+    Root(Local(local)) => Some(local)
+    Root(Constant(_) | Literal(_)) | Selected(..) => None
+  }
+}
+
+fn find_returned_local(
+  body: executable.Body,
+  signature: compilation_input.Signature,
+  environment: List[executable.LocalId],
+  owned: List[executable.LocalId],
+  task_captured: Set[UInt64],
+) -> Option[executable.LocalId] {
+  var candidate: Option[executable.LocalId] = None
+  for block in body.region.blocks() {
+    if block.terminator is Leave(Return(operand)) {
+      let returned = find_direct_local(body.head, operand)?
+      match candidate {
+        Some(existing) if existing != returned => return None
+        Some(_) => {}
+        None => candidate = Some(returned)
+      }
+    }
+  }
+  let local = candidate?
+  if body.parameters.contains(local)
+    || environment.contains(local)
+    || !owned.contains(local)
+    || task_captured.contains(local.index)
+  {
+    return None
+  }
+  let declared = body.locals.get(local.index)?
+  if !(declared.kind is Stored) || declared.type != signature.result {
+    return None
+  }
+  for block in body.region.blocks() {
+    if block.terminator is Loop(part, ..) && part == local {
+      return None
+    }
+    for statement in block.statements {
+      match statement.kind {
+        Drop(place) | FreeBox(sum: place, ..) if find_root_local(body.head, place) == Some(local) => return None
+        Assign(value: Lambda(captures, ..), ..) =>
+          if captures.any(fn(place) { find_root_local(body.head, place) == Some(local) }) {
+            return None
+          }
+        Bind(local: bound, ..) | BindReceiver(local: bound) if bound == local => return None
+        _ => {}
+      }
+    }
+  }
+  Some(local)
+}
+
 fn lower_body(
   names: Names,
   item: symbol.Symbol,
@@ -1318,6 +1411,7 @@ fn lower_body(
   signature: compilation_input.Signature,
   environment: List[executable.LocalId],
   owned: List[executable.LocalId],
+  task_captured: Set[UInt64],
 ) -> Result[LoweredFunction, LoweringError] {
   let layouts = names.types.layouts()
   let opened = accept(values.open_function(layouts, item, describe_interface(names.types, signature)?))?
@@ -1349,6 +1443,14 @@ fn lower_body(
   var sites = Sites(owner: sites.sites_symbol(item), nodes: [])
   let origin = mut sites.enter(find_first_node(body.region)?)
   receive_hidden(names.types, mut writer, mut evidence, signature, hidden, origin)?
+  if result_address is Some(address)
+    && returned is Some(contents)
+    && contents.size > 0
+    && find_returned_local(body, signature, environment, owned, task_captured) is Some(local)
+  {
+    let return_location = values.locate_memory(mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), address))
+    mut storage.bind_returned(local, return_location)
+  }
   declare_locals(names, mut writer, mut storage, owned)?
   var failures = expansion.Failures.create(are_checked: signature.can_panic)
   var texts = expansion.Texts.empty()
@@ -1365,6 +1467,10 @@ fn lower_body(
     fn(writer, storage, evidence, end, _) {
       let Return(value) = end
       let contents = returned.ok_or(LoweringError.MismatchedForm)?
+      if storage.returned is Some(local) && find_direct_local(names.head, value) == Some(local) {
+        mut writer.return_values([])
+        return Ok(Unit)
+      }
       let result = consume(names, mut writer, storage, value, expected: signature.result)?
       accept(values.return_value(layouts, mut writer, contents, result_address, result.value))
     },
@@ -1461,14 +1567,24 @@ public fn lower_part(
     Root, Root(body, signature) => {
       let enclosing = executable.EnclosingBody.Root
       let names = Names(types, head: body.head, locals: body.locals, data, function, body: enclosing)
-      lower_body(names, item, system, body, signature, environment: [], owned: list_body_locals(graph, body, enclosing))
+      lower_body(
+        names,
+        item,
+        system,
+        body,
+        signature,
+        environment: [],
+        owned: list_body_locals(graph, body, enclosing),
+        task_captured: list_task_captured(graph, enclosing),
+      )
     }
     Lambda(index), Lambda(lambda) => {
       let body = lambda.body
       let enclosing = executable.EnclosingBody.Lambda(index)
       let names = Names(types, head: body.head, locals: body.locals, data, function, body: enclosing)
       let owned = list_body_locals(graph, body, enclosing)
-      lower_body(names, item, system, body, lambda.signature, lambda.environment, owned)
+      let task_captured = list_task_captured(graph, enclosing)
+      lower_body(names, item, system, body, lambda.signature, lambda.environment, owned, task_captured)
     }
     Task(body, ..), Task(enclosed) => {
       let names = Names(types, head: enclosed.body.head, locals: enclosed.body.locals, data, function, body)
@@ -3244,7 +3360,9 @@ fn is_direct_local_place(
   let entry = names.find_place(place)?
   match entry.source {
     Root(Local(local)) => {
-      if names.find_local(local)?.kind is Stored && storage.slots.contains_key(local.index) {
+      if names.find_local(local)?.kind is Stored
+        && (storage.slots.contains_key(local.index) || storage.returned == Some(local))
+      {
         Ok(Some(local))
       } else {
         Ok(None)
@@ -3349,10 +3467,19 @@ fn lower_statement(
   Ok(Completion.Completes)
 }
 
-type Storage(locations: Map[UInt64, values.Location], slots: Map[UInt64, emission.PlaceId])
+type Storage(
+  locations: Map[UInt64, values.Location],
+  slots: Map[UInt64, emission.PlaceId],
+  returned: Option[executable.LocalId],
+)
 
 fn Storage.empty() -> Storage {
-  Storage(locations: [:], slots: [:])
+  Storage(locations: [:], slots: [:], returned: None)
+}
+
+fn Storage.bind_returned(mut self, local: executable.LocalId, location: values.Location) {
+  mut self.locations.insert(local.index, location)
+  self.returned = Some(local)
 }
 
 fn Storage.reserve(
