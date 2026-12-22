@@ -141,6 +141,112 @@ out, and where evidence and captured values are stored. `translation` answers ho
   is neither freed nor reached from the result, an access to memory that `adopt`
   moved, and an undeclared effect.
 
+## The printed form of a procedure
+
+A procedure is written like an executable graph, one line for each statement. The
+head names what several lines use: layouts, items, callees, places, and locals. What a
+line does not say, its statement does not hold.
+
+```text
+fn sum_lengths(texts: List[String]) -> UInt64 {
+  var total: UInt64 = 0
+  for index in 0..texts.length() {
+    total = total + texts[index].length()
+  }
+  total
+}
+```
+
+```text
+fn i0 (p0: read %1) -> %0
+  layouts   %0 = i64
+            %1 = {%2}
+            %2 = view buffer of %3
+            %3 = {%4}
+            %4 = owned buffer of %5
+            %5 = i8
+            %6 = ptr to nothing
+            %7 = view buffer of %5
+  items     i0 = sum_lengths
+            i1 = List[String].length
+            i2 = String.length
+            i3 = routine Panic
+            i4 = "index out of bounds"
+            i5 = "arithmetic overflow"
+  callees   c0 = i1 (read %1) -> %0
+            c1 = i2 (read %3) -> %0
+            c2 = i3 (%6, %0, %6) -> never
+  locals    p0: %1 in register   holds incoming p0
+            l0: %0 in register
+            l1: %0 in register
+  loops     w0 at b1
+b0:
+  l0 = 0                                                    @2
+  v0: %0 = call c0 (copy p0)                                @3
+  l1 = 0                                                    @3
+  jump b1                                                   @3
+b1 in w0:
+  v1: %0 = copy l1                                          @3
+  v2: %5 = less.u64 v1, v0                                  @3
+  branch v2, b2, b5                                         @3
+b2 in w0:
+  v3: %0 = index p0.0, v1 else b3                           @4
+  v4: %0 = call c1 (in p0.0[v3])                            @4
+  v5: %0 = add.u64 copy l0, v4 else b4                      @4
+  l0 = v5                                                   @4
+  v6: %0 = wrapping_add.64 v1, 1                            @3
+  l1 = v6                                                   @3
+  jump b1                                                   @3
+b3:
+  v7: %7 = text i4                                          @4
+  v8: %6 = copy v7.address                                  @4
+  v9: %0 = copy v7.length                                   @4
+  v10: %6 = site @4                                         @4
+  diverge c2 (v8, v9, v10)                                  @4
+b4:
+  v11: %7 = text i5                                         @4
+  v12: %6 = copy v11.address                                @4
+  v13: %0 = copy v11.length                                 @4
+  v14: %6 = site @4                                         @4
+  diverge c2 (v12, v13, v14)                                @4
+b5:
+  return copy l0                                            @6
+```
+
+| Written | Meaning |
+|---|---|
+| `v3: %0 = ...` | The definition of a value. Its layout stands here and nowhere else |
+| `p0.0`, `l2.v1.0`, `l2.*` | A field, a field of a variant, and what a pointer points at |
+| `p0.0[v3]` | An element. `v3` is the result of an `index`, so the place needs no check |
+| `v7.address`, `v7.length` | A field of the header of a buffer |
+| `copy l0`, `move l0`, `v4`, `1` | An operand |
+| `in p0.0[v3]` | An argument that is passed in place |
+| `else b3` | The block that a failed check goes to. A check that is proven has no `else` |
+| `call v5 as c1 (...)` | A call of a computed address with the interface of `c1` |
+| `holds l1`, `behind external` | The origins of the pointers in a local, and of those behind them |
+
+The form decides what the types hold:
+
+- **A layout is an entry of the table of layouts.** A place, a value, a parameter, and
+  an element hold its id. A comparison of two layouts is a comparison of two ids.
+- **A step holds no offset and no size.** `.0` is field 0 of the layout of its base,
+  and that layout states the offset. Whoever needs the offset has the table.
+- **A place is an entry of the procedure**, a root or a step from an earlier place. A
+  statement holds its id, and the printed form writes the path out.
+- **A value is a number.** Its layout is an entry of the procedure, which its
+  definition writes. An operand holds the number only.
+- **A callee is an entry of the procedure:** a function, with its name and its
+  interface, or the interface alone if the address is computed. A call holds the
+  function's id, or the address and the id of its interface.
+- **An item is an entry of the procedure.** What a unit references is the list in the
+  head, and no walk over the statements finds it.
+- **A list of operands belongs to the procedure**, not to its statement, which holds
+  where its operands start and how many there are. A record of ten fields does not set
+  the size of an addition.
+
+This is the form that the types change to. Callees have it. Today a place, a value,
+and an element hold a whole layout, and a step holds an offset.
+
 ## Rules
 
 1. Only `instances`, `elaboration`, `resolution`, `glue`, `foreign`, `runtime`,

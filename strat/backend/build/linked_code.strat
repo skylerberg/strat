@@ -1,0 +1,255 @@
+use backend.linker
+use backend.object
+use backend.records
+use backend.store
+use backend.symbol
+use standard.binary
+
+type CodePart = Body | Sites
+
+type CodeKey(symbol: symbol.Symbol, part: CodePart)
+
+type CodeUpdate(symbol: symbol.Symbol, part: CodePart, artifact: Option[GeneratedArtifact])
+
+type StoredCodeArtifact(inputs: store.Digest, fragments: List[UInt64])
+
+type StoredPlacement(digest: store.Digest, owners: List[UInt64])
+
+let code_format: StateFormat = StateFormat(part: "linked code", table_count: 3)
+let body_code_table: UInt64 = 0
+let site_code_table: UInt64 = 1
+let placed_fragment_table: UInt64 = 2
+
+fn CodePart.table(self) -> UInt64 {
+  match self {
+    Body => body_code_table
+    Sites => site_code_table
+  }
+}
+
+fn CodePart.other(self) -> CodePart {
+  match self {
+    Body => CodePart.Sites
+    Sites => CodePart.Body
+  }
+}
+
+internal type LinkedCode(state: records.Records, configuration: Option[store.Digest])
+
+type CodeMetadata(configuration: Option[store.Digest])
+
+internal fn LinkedCode.empty() -> LinkedCode {
+  LinkedCode(state: records.Records.empty(code_format.table_count), configuration: None)
+}
+
+fn LinkedCode.find(self, key: CodeKey) -> Result[Option[LinkedArtifact], Interruption] {
+  match find_record[StoredCodeArtifact](self.state, key.part.table(), symbol_key(key.symbol))? {
+    Some((inputs, fragments)) => Ok(Some(LinkedArtifact(inputs, fragments: restore_symbols(self.state, fragments)?)))
+    None => Ok(None)
+  }
+}
+
+fn LinkedCode.find_code(self, symbol: symbol.Symbol) -> Result[Option[LinkedArtifact], Interruption] {
+  self.find(CodeKey(symbol, part: CodePart.Body))
+}
+
+fn LinkedCode.find_sites(self, symbol: symbol.Symbol) -> Result[Option[LinkedArtifact], Interruption] {
+  self.find(CodeKey(symbol, part: CodePart.Sites))
+}
+
+fn LinkedCode.find_placed(self, fragment: symbol.Symbol) -> Result[Option[LinkedFragment], Interruption] {
+  match find_record[StoredPlacement](self.state, placed_fragment_table, symbol_key(fragment))? {
+    Some((digest, owners)) =>
+      Ok(Some(LinkedFragment(digest, owners: Set.from_elements(restore_symbols(self.state, owners)?))))
+    None => Ok(None)
+  }
+}
+
+type PlacementDraft(
+  fragments: Map[symbol.Symbol, Option[LinkedFragment]],
+  placed: List[object.Fragment],
+  removed: List[symbol.Symbol],
+)
+
+fn PlacementDraft.take(
+  mut self,
+  code: LinkedCode,
+  fragment: symbol.Symbol,
+) -> Result[Option[LinkedFragment], Interruption] {
+  match mut self.fragments.take(fragment) {
+    Some(drafted) => Ok(own drafted)
+    None => code.find_placed(fragment)
+  }
+}
+
+fn PlacementDraft.place(
+  mut self,
+  code: LinkedCode,
+  owner: symbol.Symbol,
+  fragment: own object.Fragment,
+) -> Result[Unit, Interruption] {
+  let digest = digest_of(fragment)
+  let identity = fragment.symbol
+  var linked = (mut self.take(code, identity)?).unwrap_or(LinkedFragment(digest, owners: []))
+  if linked.owners.is_empty() || linked.digest != digest {
+    mut self.placed.push(own fragment)
+  }
+  linked.digest = digest
+  mut linked.owners.insert(owner)
+  mut self.fragments.insert(identity, Some(own linked))
+  Ok(Unit)
+}
+
+fn PlacementDraft.release(
+  mut self,
+  code: LinkedCode,
+  owner: symbol.Symbol,
+  fragment: symbol.Symbol,
+) -> Result[Unit, Interruption] {
+  let Some(linked) = mut self.take(code, fragment)? else {
+    return Ok(Unit)
+  }
+  var remaining = own linked
+  mut remaining.owners.remove(owner)
+  if remaining.owners.is_empty() {
+    mut self.removed.push(fragment)
+    mut self.fragments.insert(fragment, None)
+  } else {
+    mut self.fragments.insert(fragment, Some(own remaining))
+  }
+  Ok(Unit)
+}
+
+type FragmentOwner(owner: symbol.Symbol, fragment: symbol.Symbol)
+
+fn lists_fragment(artifact: Option[LinkedArtifact], fragment: symbol.Symbol) -> Bool {
+  artifact is Some(present) && present.fragments.contains(fragment)
+}
+
+fn LinkedCode.list_released(
+  self,
+  replaced: Map[CodeKey, Option[LinkedArtifact]],
+) -> Result[List[FragmentOwner], Interruption] {
+  var released: List[FragmentOwner] = []
+  for key, current in replaced {
+    let Some(previous) = self.find(key)? else {
+      continue
+    }
+    let other = CodeKey(symbol: key.symbol, part: key.part.other())
+    for fragment in previous.fragments {
+      if lists_fragment(current, fragment) {
+        continue
+      }
+      let is_shared = match replaced.get(other) {
+        Some(updated) => lists_fragment(updated, fragment)
+        None => lists_fragment(self.find(other)?, fragment)
+      }
+      if !is_shared {
+        mut released.push(FragmentOwner(owner: key.symbol, fragment))
+      }
+    }
+  }
+  Ok(own released)
+}
+
+type AppliedCode(code: LinkedCode, change: linker.Change)
+
+fn LinkedCode.apply(
+  own self,
+  configuration: store.Digest,
+  updates: own List[CodeUpdate],
+  unreached: Set[symbol.Symbol],
+) -> Result[AppliedCode, Interruption] {
+  var placement = PlacementDraft(fragments: [:], placed: [], removed: [])
+  var replaced: Map[CodeKey, Option[LinkedArtifact]] = [:]
+  for (symbol, part, artifact) in own updates {
+    let key = CodeKey(symbol, part)
+    match own artifact {
+      Some(generated) => {
+        let fragments = generated.fragments.map(fn(fragment) { fragment.symbol })
+        mut replaced.insert(key, Some(LinkedArtifact(inputs: generated.inputs, own fragments)))
+        for fragment in own generated.fragments {
+          mut placement.place(self, owner: symbol, own fragment)?
+        }
+      }
+      None => mut replaced.insert(key, None)
+    }
+  }
+  for symbol in unreached {
+    mut replaced.insert(CodeKey(symbol, part: CodePart.Body), None)
+    mut replaced.insert(CodeKey(symbol, part: CodePart.Sites), None)
+  }
+  for (owner, fragment) in self.list_released(replaced)? {
+    mut placement.release(self, owner, fragment)?
+  }
+  var draft = StateDraft.empty()
+  for key, artifact in replaced {
+    let contents: List[UInt8] = match artifact {
+      Some(present) => binary.encode(
+        StoredCodeArtifact(
+          inputs: present.inputs,
+          fragments: mut draft.identify_symbols(self.state, present.fragments)?,
+        ),
+      )
+      None => []
+    }
+    mut draft.write(self.state, key.part.table(), symbol_key(key.symbol), own contents)?
+  }
+  for fragment, linked in placement.fragments {
+    let contents: List[UInt8] = match linked {
+      Some(present) => binary.encode(
+        StoredPlacement(digest: present.digest, owners: mut draft.identify_set(self.state, present.owners)?),
+      )
+      None => []
+    }
+    mut draft.write(self.state, placed_fragment_table, symbol_key(fragment), own contents)?
+  }
+  let metadata = binary.encode(CodeMetadata(configuration: Some(configuration)))
+  let state = draft.finish(self.state, metadata, code_format)?
+  let (placed, removed, ..) = own placement
+  Ok(
+    AppliedCode(
+      code: LinkedCode(own state, configuration: Some(configuration)),
+      change: linker.Change(own placed, own removed),
+    ),
+  )
+}
+
+fn LinkedCode.list_replacements(
+  self,
+  rebuilt: LinkedCode,
+  placed: own List[object.Fragment],
+) -> Result[linker.Change, Interruption] {
+  var changed: List[object.Fragment] = []
+  for fragment in own placed {
+    let is_placed = match self.find_placed(fragment.symbol)?, rebuilt.find_placed(fragment.symbol)? {
+      Some(previous), Some(current) => previous.digest == current.digest
+      _, _ => false
+    }
+    if !is_placed {
+      mut changed.push(own fragment)
+    }
+  }
+  var removed: List[symbol.Symbol] = []
+  for fragment in list_recorded_symbols(self.state, placed_fragment_table)? {
+    if !has_record(rebuilt.state, placed_fragment_table, symbol_key(fragment))? {
+      mut removed.push(fragment)
+    }
+  }
+  Ok(linker.Change(placed: own changed, own removed))
+}
+
+fn LinkedCode.contents(self) -> view List[UInt8]
+  views self
+{
+  self.state.contents()
+}
+
+fn LinkedCode.open(bytes: own List[UInt8]) -> Result[LinkedCode, Interruption] {
+  if bytes.is_empty() {
+    return Ok(LinkedCode.empty())
+  }
+  let state = open_state(own bytes, code_format)?
+  let metadata: CodeMetadata = read_metadata(state)?
+  Ok(LinkedCode(own state, configuration: metadata.configuration))
+}
