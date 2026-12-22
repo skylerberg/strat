@@ -5,10 +5,7 @@ use backend.symbol
 
 type RenderedWord(bits: UInt32, reference: Option[WordReference], call_sites: List[ssa.Origin])
 
-type RenderedBody(words: List[RenderedWord], exit_register: UInt32)
-  invariant exit_register < 32
-
-type RenderedBlock(words: List[RenderedWord], exit_register: UInt32, epilogue: List[UInt32])
+type RenderedBlock(words: List[RenderedWord], exit: CodeExit, exit_register: UInt32, epilogue: view List[UInt32])
   invariant exit_register < 32
 
 type PlacedBlock(block: UInt64, endings: List[Ending], start: UInt64)
@@ -56,29 +53,68 @@ fn list_exit_reads(exit: Exit) -> registers.Reads {
   }
 }
 
-fn describe_block(block: MachineBlock, ranks: List[UInt64], loop_depth: UInt64) -> registers.Block
+type CodeStep(words: List[Word], call_sites: List[ssa.Origin], uses_stack: Bool, is_call: Bool)
+
+type CodeExit =
+  | Goto(target: UInt64)
+  | Conditional(test: Test[Unit], yes: UInt64, no: UInt64)
+  | Table(targets: List[UInt64])
+  | Leave
+  | Stop
+
+type CodeBlock(steps: List[CodeStep], exit: CodeExit)
+
+type MachineCode(blocks: List[CodeBlock], order: List[UInt64])
+  invariant forall i in 0..order.length() => order[i] < blocks.length()
+
+type SeparatedStep(operands: registers.Step, code: CodeStep)
+
+fn separate_instruction(located: own LocatedInstruction) -> SeparatedStep {
+  let (instruction, origins) = own located
+  let is_call = instruction.is_call()
+  let (operands, fixed, clobbers, words, uses_stack) = own instruction
+  SeparatedStep(
+    operands: registers.Step(registers: own operands, places: [], own fixed, own clobbers),
+    code: CodeStep(own words, call_sites: own origins, uses_stack, is_call),
+  )
+}
+
+fn forget_register(test: Test[registers.VirtualRegister]) -> Test[Unit] {
+  match test {
+    OnFlags(condition) => Test.OnFlags(condition)
+    OnZero(size, is_zero, ..) => Test.OnZero(register: Unit, size, is_zero)
+    OnBit(bit, is_set, ..) => Test.OnBit(register: Unit, bit, is_set)
+  }
+}
+
+type SeparatedBlock(rank: UInt64, operands: registers.Block, code: CodeBlock)
+
+fn separate_block(block: own MachineBlock, ranks: List[UInt64], rank: UInt64, loop_depth: UInt64) -> SeparatedBlock
   requires exit_targets_below(block.exit, count: ranks.length())
 {
-  let parameters = block.parameters
-  var steps = block.code.map(fn(located) {
-    registers.Step(
-      registers: copy located.instruction.operands,
-      places: [],
-      fixed: copy located.instruction.fixed,
-      clobbers: copy located.instruction.clobbers,
-    )
-  })
-  match block.exit {
+  let reads = list_exit_reads(block.exit)
+  let (parameters, code: located, exit, ..) = own block
+  var steps: List[registers.Step] = []
+  var code: List[CodeStep] = []
+  for instruction in own located {
+    let (operands, code: step) = separate_instruction(own instruction)
+    mut steps.push(own operands)
+    mut code.push(own step)
+  }
+  let operands, code_exit = match own exit {
     Goto(target, arguments) => {
-      let successor = registers.Successor(block: ranks[target], arguments: copy arguments)
-      registers.Block.jump(parameters, own steps, own successor, loop_depth)
+      let successor = registers.Successor(block: ranks[target], own arguments)
+      (registers.Block.jump(own parameters, own steps, own successor, loop_depth), CodeExit.Goto(target))
     }
-    Conditional(yes, no, ..) => {
+    Conditional(test, yes, no) => {
       let successors = [
         registers.Successor(block: ranks[yes], arguments: []),
         registers.Successor(block: ranks[no], arguments: []),
       ]
-      registers.Block.branch(parameters, own steps, list_exit_reads(block.exit), own successors, loop_depth)
+      (
+        registers.Block.branch(own parameters, own steps, reads, own successors, loop_depth),
+        CodeExit.Conditional(test: forget_register(test), yes, no),
+      )
     }
     Table(targets, ..) => {
       var listed: Set[UInt64] = []
@@ -89,75 +125,115 @@ fn describe_block(block: MachineBlock, ranks: List[UInt64], loop_depth: UInt64) 
           mut successors.push(registers.Successor(block: ranks[target], arguments: []))
         }
       }
-      registers.Block.branch(parameters, own steps, list_exit_reads(block.exit), own successors, loop_depth)
+      (
+        registers.Block.branch(own parameters, own steps, reads, own successors, loop_depth),
+        CodeExit.Table(own targets),
+      )
     }
     Leave(operands) => {
-      mut steps.push(registers.Step(registers: [], places: [], fixed: copy operands, clobbers: []))
-      registers.Block.leave(parameters, own steps, loop_depth)
+      mut steps.push(registers.Step(registers: [], places: [], fixed: own operands, clobbers: []))
+      (registers.Block.leave(own parameters, own steps, loop_depth), CodeExit.Leave)
     }
-    Stop => registers.Block.leave(parameters, own steps, loop_depth)
+    Stop => (registers.Block.leave(own parameters, own steps, loop_depth), CodeExit.Stop)
   }
+  SeparatedBlock(rank, own operands, code: CodeBlock(steps: own code, exit: own code_exit))
 }
 
-fn rank_blocks(program: Program) -> List[UInt64]
-  ensures result.length() == program.blocks.length()
+fn rank_blocks(order: List[UInt64], count: UInt64) -> List[UInt64]
+  requires forall i in 0..order.length() => order[i] < count
+  ensures result.length() == count
 {
-  var ranks = List.filled[UInt64](0, count: program.blocks.length())
-  for rank, block in program.order.enumerate()
-    invariant ranks.length() == program.blocks.length()
+  var ranks = List.filled[UInt64](0, count)
+  for rank, block in order.enumerate()
+    invariant ranks.length() == count
   {
     ranks[block] = rank
   }
   ranks
 }
 
-fn describe_problem(program: Program) -> registers.Problem
-  ensures result.blocks.length() == program.order.length()
-{
-  let ranks = rank_blocks(program)
-  var blocks: List[registers.Block] = []
-  for index in program.order
-    invariant blocks.length() == visited.length()
+type RankedBlock(rank: UInt64, operands: registers.Block, needs_frame: Bool)
+
+type Separation(problem: registers.Problem, needs_frame: List[Bool], code: MachineCode)
+  invariant needs_frame.length() == problem.blocks.length()
+
+fn separate(program: own Program) -> Separation {
+  let ranks = rank_blocks(program.order, count: program.blocks.length())
+  let (classes, blocks, order, depths, ..) = own program
+  let count = blocks.length()
+  var ranked: List[RankedBlock] = []
+  var code: List[CodeBlock] = []
+  for block in own blocks
+    invariant code.length() == visited.length() && ranks.length() == count && depths.length() == count
   {
-    mut blocks.push(describe_block(program.blocks[index], ranks, loop_depth: program.depths[index]))
+    let index = code.length()
+    let (rank, operands, code: separated) = separate_block(
+      own block,
+      ranks,
+      rank: ranks[index],
+      loop_depth: depths[index],
+    )
+    mut ranked.push(RankedBlock(rank, own operands, needs_frame: needs_frame(separated)))
+    mut code.push(own separated)
   }
-  registers.Problem(
-    classes: copy program.classes,
-    own blocks,
-    general: list_general_registers(),
-    floating_point: list_float_registers(),
+  mut ranked.sort_by_key(fn(block) { block.rank })
+  var operands: List[registers.Block] = []
+  var needs: List[Bool] = []
+  for block in own ranked
+    invariant operands.length() == needs.length()
+  {
+    mut needs.push(block.needs_frame)
+    mut operands.push(own block.operands)
+  }
+  Separation(
+    problem: registers.Problem(
+      own classes,
+      blocks: own operands,
+      general: list_general_registers(),
+      floating_point: list_float_registers(),
+    ),
+    needs_frame: own needs,
+    code: MachineCode(blocks: own code, own order),
   )
 }
 
-fn render_block(
-  block: MachineBlock,
+fn render_steps(
+  steps: own List[CodeStep],
   rank: UInt64,
   locations: List[registers.StepLocations],
   insertions: Map[registers.MovePoint, List[registers.Move]],
   spill_start: UInt64,
-) -> Option[RenderedBody]
+) -> Option[List[RenderedWord]]
   requires spill_start <= 3 * largest_frame
 {
   var words: List[RenderedWord] = []
-  for index, located in block.code.enumerate() {
-    let point = registers.MovePoint(block: rank, before_step: index)
-    mut words.append(render_moves(insertions, point, spill_start)?)
+  var index: UInt64 = 0
+  for step in own steps {
+    mut words.append(render_moves(insertions, registers.MovePoint(block: rank, before_step: index), spill_start)?)
     let assigned = locations.get(index)?.registers
-    let call_sites = if located.instruction.is_call() { copy located.origins } else { [] }
-    for word in located.instruction.words {
-      mut words.push(
-        RenderedWord(bits: word.encode(assigned)?, reference: copy word.reference, call_sites: copy call_sites),
-      )
+    var call_sites = own step.call_sites
+    for word in own step.words {
+      let bits = word.encode(assigned)?
+      mut words.push(RenderedWord(bits, reference: own word.reference, call_sites: own call_sites))
+      call_sites = []
     }
+    index = index.checked_add(1)?
   }
-  let point = registers.MovePoint(block: rank, before_step: block.code.length())
-  mut words.append(render_moves(insertions, point, spill_start)?)
-  let exit_register = if block.exit is Conditional(test: OnZero(..) | OnBit(..), ..) | Table(..) {
-    register_number(locations.get(block.code.length())?.registers.first()?)
-  } else {
-    0
+  mut words.append(render_moves(insertions, registers.MovePoint(block: rank, before_step: index), spill_start)?)
+  Some(own words)
+}
+
+fn CodeExit.reads_register(self) -> Bool {
+  match self {
+    Conditional(test: OnZero(..) | OnBit(..), ..) | Table(_) => true
+    Conditional(test: OnFlags(_), ..) | Goto(_) | Leave | Stop => false
   }
-  Some(RenderedBody(own words, exit_register))
+}
+
+fn render_exit_register(exit: CodeExit, locations: List[registers.StepLocations]) -> Option[UInt32]
+  ensures result is Some(register) ==> register < 32
+{
+  if exit.reads_register() { Some(register_number(locations.last()?.registers.first()?)) } else { Some(0) }
 }
 
 fn render_moves(
@@ -197,16 +273,15 @@ fn list_saved_registers(
   saved
 }
 
-fn find_destinations(program: Program, rendered: List[RenderedBlock]) -> List[UInt64]
-  requires rendered.length() == program.blocks.length()
-  ensures result.length() == program.blocks.length()
+fn find_destinations(rendered: List[RenderedBlock]) -> List[UInt64]
+  ensures result.length() == rendered.length()
 {
   var destinations: List[UInt64] = []
-  for index, block in program.blocks.enumerate()
+  for index, block in rendered.enumerate()
     invariant destinations.length() == visited.length()
   {
     let destination = match block.exit {
-      Goto(target, ..) if target < index && rendered[index].words.is_empty() => destinations[target]
+      Goto(target) if target < index && block.words.is_empty() => destinations[target]
       _ => index
     }
     mut destinations.push(destination)
@@ -214,37 +289,42 @@ fn find_destinations(program: Program, rendered: List[RenderedBlock]) -> List[UI
   destinations
 }
 
-fn arrange_blocks(program: Program, destinations: List[UInt64]) -> List[UInt64]
-  requires destinations.length() == program.blocks.length()
-  ensures forall i in 0..result.length() => result[i] < program.blocks.length()
+fn arrange_blocks(rendered: List[RenderedBlock], order: List[UInt64], destinations: List[UInt64]) -> List[UInt64]
+  requires destinations.length() == rendered.length()
+  requires forall i in 0..order.length() => order[i] < rendered.length()
+  ensures forall i in 0..result.length() => result[i] < rendered.length()
 {
   var arranged: List[UInt64] = []
   var unlikely: List[UInt64] = []
-  for position, block in program.order.enumerate()
-    invariant forall i in 0..arranged.length() => arranged[i] < program.blocks.length()
-    invariant forall i in 0..unlikely.length() => unlikely[i] < program.blocks.length()
+  for position, block in order.enumerate()
+    invariant forall i in 0..arranged.length() => arranged[i] < rendered.length()
+    invariant forall i in 0..unlikely.length() => unlikely[i] < rendered.length()
   {
     if destinations[block] != block {
       continue
     }
-    if position > 0 && program.blocks[block].exit is Stop {
+    if position > 0 && rendered[block].exit is Stop {
       mut unlikely.push(block)
     } else {
       mut arranged.push(block)
     }
   }
-  var placed = rotate_loops(program, destinations, arranged)
+  var placed = rotate_loops(rendered, destinations, arranged)
   for index in unlikely
-    invariant forall i in 0..placed.length() => placed[i] < program.blocks.length()
+    invariant forall i in 0..placed.length() => placed[i] < rendered.length()
   {
     mut placed.push(index)
   }
   placed
 }
 
-fn find_rotated_headers(program: Program, destinations: List[UInt64], arranged: List[UInt64]) -> Map[UInt64, UInt64]
-  requires destinations.length() == program.blocks.length()
-  requires forall i in 0..arranged.length() => arranged[i] < program.blocks.length()
+fn find_rotated_headers(
+  rendered: List[RenderedBlock],
+  destinations: List[UInt64],
+  arranged: List[UInt64],
+) -> Map[UInt64, UInt64]
+  requires destinations.length() == rendered.length()
+  requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
 {
   var positions: Map[UInt64, UInt64] = [:]
   for position, block in arranged.enumerate() {
@@ -252,12 +332,12 @@ fn find_rotated_headers(program: Program, destinations: List[UInt64], arranged: 
   }
   var latches: Map[UInt64, UInt64] = [:]
   for position, block in arranged.enumerate() {
-    if program.blocks[block].exit is Goto(target, ..)
+    if rendered[block].exit is Goto(target)
       && destinations.get(target) is Some(header)
       && positions.get(header) is Some(header_position)
       && 0 < header_position
       && header_position < position
-      && program.blocks.get(header) is Some(header_block)
+      && rendered.get(header) is Some(header_block)
       && header_block.exit is Conditional(..)
     {
       mut latches.insert(header, block)
@@ -266,16 +346,16 @@ fn find_rotated_headers(program: Program, destinations: List[UInt64], arranged: 
   latches
 }
 
-fn rotate_loops(program: Program, destinations: List[UInt64], arranged: List[UInt64]) -> List[UInt64]
-  requires destinations.length() == program.blocks.length()
-  requires forall i in 0..arranged.length() => arranged[i] < program.blocks.length()
-  ensures forall i in 0..result.length() => result[i] < program.blocks.length()
+fn rotate_loops(rendered: List[RenderedBlock], destinations: List[UInt64], arranged: List[UInt64]) -> List[UInt64]
+  requires destinations.length() == rendered.length()
+  requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
+  ensures forall i in 0..result.length() => result[i] < rendered.length()
 {
-  let latches = find_rotated_headers(program, destinations, arranged)
+  let latches = find_rotated_headers(rendered, destinations, arranged)
   var headers: Map[UInt64, UInt64] = [:]
   for header in arranged
     invariant forall latch: UInt64 =>
-      headers.model().contains_key(latch) ==> headers.model().get(latch) < program.blocks.length()
+      headers.model().contains_key(latch) ==> headers.model().get(latch) < rendered.length()
   {
     if latches.get(header) is Some(latch) {
       mut headers.insert(latch, header)
@@ -283,7 +363,7 @@ fn rotate_loops(program: Program, destinations: List[UInt64], arranged: List[UIn
   }
   var rotated: List[UInt64] = []
   for block in arranged
-    invariant forall i in 0..rotated.length() => rotated[i] < program.blocks.length()
+    invariant forall i in 0..rotated.length() => rotated[i] < rendered.length()
   {
     if latches.contains_key(block) {
       continue
@@ -297,39 +377,37 @@ fn rotate_loops(program: Program, destinations: List[UInt64], arranged: List[UIn
 }
 
 fn expand_block(
-  program: Program,
   rendered: List[RenderedBlock],
   destinations: List[UInt64],
   index: UInt64,
   next: Option[UInt64],
   measure: fn(UInt64) -> UInt64,
 ) -> List[Ending]
-  requires index < program.blocks.length() && rendered.length() == program.blocks.length()
+  requires index < rendered.length()
 {
+  let block = rendered[index]
   expand_exit(
-    program.blocks[index].exit,
-    register: rendered[index].exit_register,
+    block.exit,
+    register: block.exit_register,
     next,
-    epilogue: rendered[index].epilogue,
+    epilogue: block.epilogue,
     resolve: fn(target) { (copy destinations.get(target)).unwrap_or(target) },
     measure,
   )
 }
 
 fn find_latest_starts(
-  program: Program,
   rendered: List[RenderedBlock],
   arranged: List[UInt64],
   destinations: List[UInt64],
 ) -> Option[Map[UInt64, UInt64]]
-  requires rendered.length() == program.blocks.length()
-  requires forall i in 0..arranged.length() => arranged[i] < program.blocks.length()
+  requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
 {
   var starts: Map[UInt64, UInt64] = [:]
   var position: UInt64 = 0
   for index in arranged {
     mut starts.insert(index, position)
-    let endings = expand_block(program, rendered, destinations, index, next: None, measure: fn(_) { UInt64.maximum })
+    let endings = expand_block(rendered, destinations, index, next: None, measure: fn(_) { UInt64.maximum })
     position = position.checked_add(rendered[index].words.length())?.checked_add(endings.length())?
   }
   Some(own starts)
@@ -345,26 +423,24 @@ fn find_distance(starts: Map[UInt64, UInt64], source: UInt64, target: UInt64, so
   }
 }
 
-fn place_blocks(program: Program, rendered: List[RenderedBlock]) -> Option[List[PlacedBlock]]
-  requires rendered.length() == program.blocks.length()
-  ensures result is Some(placed) ==> (forall i in 0..placed.length() => placed[i].block < program.blocks.length())
+fn place_blocks(rendered: List[RenderedBlock], order: List[UInt64]) -> Option[List[PlacedBlock]]
+  requires forall i in 0..order.length() => order[i] < rendered.length()
+  ensures result is Some(placed) ==> (forall i in 0..placed.length() => placed[i].block < rendered.length())
 {
-  let destinations = find_destinations(program, rendered)
-  let arranged = arrange_blocks(program, destinations)
-  let latest_starts = find_latest_starts(program, rendered, arranged, destinations)?
+  let destinations = find_destinations(rendered)
+  let arranged = arrange_blocks(rendered, order, destinations)
+  let latest_starts = find_latest_starts(rendered, arranged, destinations)?
   var placed: List[PlacedBlock] = []
   var start: UInt64 = 0
   for position, block in arranged.enumerate()
-    invariant forall i in 0..placed.length() => placed[i].block < program.blocks.length()
+    invariant forall i in 0..placed.length() => placed[i].block < rendered.length()
   {
     let next = copy arranged.get(position + 1)
     let length = rendered[block].words.length()
     let source_length = length.checked_add(
-      expand_block(program, rendered, destinations, index: block, next: None, measure: fn(_) {
-        UInt64.maximum
-      }).length(),
+      expand_block(rendered, destinations, index: block, next: None, measure: fn(_) { UInt64.maximum }).length(),
     )?
-    let endings = expand_block(program, rendered, destinations, index: block, next, measure: fn(target) {
+    let endings = expand_block(rendered, destinations, index: block, next, measure: fn(target) {
       find_distance(latest_starts, source: block, target, source_length)
     })
     let end = start.checked_add(length)?.checked_add(endings.length())?
@@ -438,42 +514,49 @@ fn group_insertions(insertions: List[registers.InsertedMoves]) -> Map[registers.
   groups
 }
 
+let frameless_epilogue: List[UInt32] = [return_to_caller]
+
 fn emit_program(
-  program: Program,
+  code: own MachineCode,
   problem: registers.Problem,
+  needs_frame: List[Bool],
   allocation: registers.Allocation,
   frame: Frame,
   function: symbol.Symbol,
 ) -> Option[Assembly]
-  requires problem.blocks.length() == program.order.length()
+  requires needs_frame.length() == problem.blocks.length()
 {
   let proposal = allocation.accepted()
-  let preserved = list_preserved_registers()
-  let placement = registers.place_frames(problem, allocation, preserved, needs_frame: list_frame_needs(program))
+  let placement = registers.place_frames(problem, allocation, list_preserved_registers(), needs_frame)
   let prologue = encode_prologue(frame)
   let epilogue = encode_epilogue(frame)
-  let ranks = rank_blocks(program)
+  let ranks = rank_blocks(code.order, count: code.blocks.length())
   let insertions = group_insertions(proposal.moves)
+  let (blocks, order) = own code
+  let count = blocks.length()
   var rendered: List[RenderedBlock] = []
-  for index, block in program.blocks.enumerate()
-    invariant rendered.length() == visited.length()
+  for (steps, exit) in own blocks
+    invariant rendered.length() == visited.length() && ranks.length() == count
   {
-    let rank = ranks[index]
-    let body = render_block(block, rank, locations: proposal.operands.get(rank)?, insertions, frame.spill_start)?
+    let rank = ranks[rendered.length()]
+    let locations = proposal.operands.get(rank)?
+    let exit_register = render_exit_register(exit, locations)?
     var words: List[RenderedWord] = []
     if placement.begins.get(rank) == Some(true) {
       words = prologue.map(fn(bits) { RenderedWord(bits, reference: None, call_sites: []) })
     }
-    mut words.append_items(body.words)
+    mut words.append(render_steps(own steps, rank, locations, insertions, frame.spill_start)?)
+    let is_framed = placement.framed.get(rank) == Some(true)
     mut rendered.push(
       RenderedBlock(
         own words,
-        exit_register: body.exit_register,
-        epilogue: if placement.framed.get(rank) == Some(true) { copy epilogue } else { [return_to_caller] },
+        own exit,
+        exit_register,
+        epilogue: if is_framed { epilogue } else { frameless_epilogue },
       ),
     )
   }
-  let reaching = reach_callees(program, own rendered, limit: object.longest_branching_fragment)
-  let placed = place_blocks(program, reaching)?
+  let reaching = reach_callees(own rendered, limit: object.longest_branching_fragment)
+  let placed = place_blocks(reaching, order)?
   assemble(reaching, placed, function)
 }
