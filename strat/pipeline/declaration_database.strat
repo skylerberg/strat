@@ -3,8 +3,6 @@ use core.identity
 use core.types
 use database
 use declarations.names
-use standard.binary
-use standard.ordering
 use standard.sqlite
 use standard_library.well_known
 use support.grant
@@ -15,65 +13,6 @@ use type_checker.parsed
 use type_checker.resolve
 use type_checker.visibility
 use workspace
-
-type FileIndex(
-  file_path: path.FilePath,
-  namespace: resolve.Namespace,
-  items: List[names.DeclaredItem],
-)
-
-type FileDependencies(
-  modules: List[path.ModulePath],
-  visible: List[path.Package],
-  lookups: List[resolve.Lookup],
-)
-
-fn file_dependencies(namespace: own resolve.Namespace, visible: List[path.Package]) -> FileDependencies {
-  FileDependencies(
-    modules: namespace.imports.map(fn(entry) { copy entry.module_path }),
-    visible: if namespace.imports.is_empty() { [] } else { copy visible },
-    lookups: own namespace.lookups,
-  )
-}
-
-fn FileDependencies.is_current(self, symbols: resolve.SymbolTable, visible: List[path.Package]) -> Bool {
-  (self.modules.is_empty() || self.visible == visible)
-    && self.modules.all(fn(module) { symbols.module_exists(module) })
-    && self.lookups.all(fn(lookup) { symbols.find_entry(lookup.module_path, lookup.entry.name).contains(lookup.entry) })
-}
-
-type CachedFile(dependencies: FileDependencies, items: List[names.DeclaredItem])
-
-fn cached_files(
-  store: mut database.Store,
-  package_id: UInt64,
-  unchanged: Set[identity.FileId],
-) -> Result[Map[identity.FileId, CachedFile], sqlite.Error]
-  uses Panic, RunForever
-{
-  var files: Map[identity.FileId, CachedFile] = [:]
-  if unchanged.is_empty() { return Ok(own files) }
-  var headers: Map[identity.DefinitionId, core.Declaration] = [:]
-  for row in mut store.package_headers(package_id)? {
-    mut headers.insert(row.definition_id, workspace.decode_header(row)?)
-  }
-  for row in mut store.file_inputs(package_id, unchanged.map(fn(id) { id }))? {
-    let index = workspace.decode_source_index(row.source_index)?
-    let Ok(dependencies) = binary.decode[FileDependencies](row.file_inputs) else {
-      return Err(database.corrupt_row_error("Invalid source dependencies"))
-    }
-    var items: List[names.DeclaredItem] = []
-    for entry in index.definitions {
-      let Some(declaration) = mut headers.take(entry.key) else { continue }
-      mut items.push(names.DeclaredItem(own declaration, location: copy entry.value, capability_parameters: []))
-    }
-    if items.length() == index.definitions.length() {
-      mut items.sort_by_stable(fn(left, right) { ordering.compare(left.location.span.start, right.location.span.start) })
-      mut files.insert(row.file_id, CachedFile(own dependencies, own items))
-    }
-  }
-  Ok(own files)
-}
 
 fn parse_package_module_path(package: path.Package, module_name: String) -> Option[path.ModulePath] {
   let Some(parts) = path.parse_names(module_name) else {
@@ -160,11 +99,10 @@ fn install_headers(
   }
   for row in mut store.load_headers(package_ids, missing)? {
     let declaration = workspace.decode_header(row)?
-    let Some(location) = file_table.sources.definition_locations.get(declaration.id) else {
+    if !file_table.sources.definition_locations.contains(declaration.id) {
       return Err(database.corrupt_row_error("Missing location for Core header"))
     }
-    let item = names.DeclaredItem(own declaration, location: copy location, capability_parameters: [])
-    mut installed.push(names.install_declaration(mut file_table.sources, mut declaration_table, entry: own item))
+    mut installed.push(names.install_header(mut file_table.sources, mut declaration_table, own declaration))
   }
   Ok(own installed)
 }
@@ -219,28 +157,29 @@ fn load_stored_declarations(
 
 fn load_stored_modules_top_level(
   store: mut database.Store,
-  prebuilt: Map[path.Package, UInt64],
+  stored_packages: Map[path.Package, UInt64],
   loaded_modules: mut Set[path.ModulePath],
   symbol_table: mut resolve.SymbolTable,
   file_table: mut parsed.Files,
   declaration_table: mut names.DeclarationTable,
   modules: List[path.ModulePath],
+  replaced: Set[identity.FileId],
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  if prebuilt.is_empty() || modules.is_empty() {
+  if stored_packages.is_empty() || modules.is_empty() {
     return Ok(Unit)
   }
   var modules_by_package: Map[UInt64, List[String]] = Map.with_capacity(4)
   for module_path in modules {
-    if prebuilt.get(module_path.package) is Some(package_id) {
+    if stored_packages.get(module_path.package) is Some(package_id) {
       if mut loaded_modules.insert_new(copy module_path) {
         mut modules_by_package.get_or_insert(package_id, default: []).push("${module_path.to_string()}")
       }
     }
   }
   if !modules_by_package.is_empty() {
-    let bundle = mut store.list_module_top_level_declared(modules_by_package)?
+    let bundle = mut store.list_module_top_level_declared(modules_by_package, replaced.map(fn(id) { id }))?
     var ids: List[UInt64] = []
     for id in modules_by_package.keys() { mut ids.push(id) }
     let _ = install_headers(
@@ -249,7 +188,7 @@ fn load_stored_modules_top_level(
       bundle,
     )?
     for id in bundle.definition_ids {
-      insert_stored_symbol_entry(mut symbol_table, declaration_table.program.read_declaration(id))
+      if declaration_table.program.find_declaration(id) is Some(declaration) { insert_stored_symbol_entry(mut symbol_table, declaration) }
     }
   }
   Ok(Unit)
@@ -258,14 +197,14 @@ fn load_stored_modules_top_level(
 
 fn load_stored_items_by_paths(
   store: mut database.Store,
-  prebuilt: Map[path.Package, UInt64],
+  stored_packages: Map[path.Package, UInt64],
   file_table: mut parsed.Files,
   declaration_table: mut names.DeclarationTable,
   item_paths: List[path.ItemPath],
 ) -> Result[List[identity.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
-  if prebuilt.is_empty() || item_paths.is_empty() {
+  if stored_packages.is_empty() || item_paths.is_empty() {
     return Ok([])
   }
   var package_ids: Set[UInt64] = Set.with_capacity(2)
@@ -276,7 +215,7 @@ fn load_stored_items_by_paths(
       continue
     }
     let module_path = well_known.locate_home_module(item_path)
-    if prebuilt.get(module_path.package) is Some(package_id) {
+    if stored_packages.get(module_path.package) is Some(package_id) {
       mut package_ids.insert(package_id)
       mut ids.push(id)
     }
@@ -298,7 +237,7 @@ fn load_stored_items_by_paths(
 
 fn load_frontend_standard_roots(
   store: mut database.Store,
-  prebuilt: Map[path.Package, UInt64],
+  stored_packages: Map[path.Package, UInt64],
   package_graph: visibility.PackageGraph,
   package_grants: List[checking.PackageGrantEntry],
   symbol_table: mut resolve.SymbolTable,
@@ -307,7 +246,7 @@ fn load_frontend_standard_roots(
 ) -> Result[Unit, sqlite.Error]
   uses Panic, RunForever
 {
-  if prebuilt.is_empty() {
+  if stored_packages.is_empty() {
     return Ok(Unit)
   }
   var item_paths: List[path.ItemPath] = resolve.list_prelude_type_paths()
@@ -331,7 +270,7 @@ fn load_frontend_standard_roots(
   }
   let installed = load_stored_items_by_paths(
     mut store,
-    prebuilt,
+    stored_packages,
     mut file_table,
     mut declaration_table,
     item_paths,
@@ -340,26 +279,4 @@ fn load_frontend_standard_roots(
     insert_stored_symbol_entry(mut symbol_table, declaration_table.program.read_declaration(id))
   }
   Ok(Unit)
-}
-
-fn collect_import_modules(
-  modules: List[ModuleInput],
-) -> List[path.ModulePath] {
-  var imported: List[path.ModulePath] = []
-  var seen: Set[path.ModulePath] = Set.with_capacity(16)
-  for module in modules {
-    for file in module.files {
-      if file.cached is Some(cached) {
-        for module in cached.dependencies.modules {
-          if mut seen.insert_new(copy module) { mut imported.push(copy module) }
-        }
-      }
-      for entry in file.namespace.imports {
-        if mut seen.insert_new(copy entry.module_path) {
-          mut imported.push(copy entry.module_path)
-        }
-      }
-    }
-  }
-  own imported
 }
