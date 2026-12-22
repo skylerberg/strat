@@ -1,0 +1,169 @@
+use backend.build
+use backend.image
+use backend.image_file
+use backend.linker
+use backend.object
+use backend.store
+use backend.symbol
+use standard.files
+
+public type PublishError =
+  | FailedAccess(error: SystemError)
+  | FailedBuild(error: build.BuildError)
+  | FailedLink(error: linker.LinkError)
+  | FailedStage(error: image_file.ImageFileError)
+
+public type Publication = Patched | Rendered
+
+fn load_program(executable: files.Path, compiler: store.Digest) -> Result[Option[StoredProgram], SystemError]
+  uses FileRead, Handles
+{
+  match image_file.read_stamp(executable)? {
+    Some(stamp) => StoredProgram.load(executable, compiler, stamp)
+    None => Ok(None)
+  }
+}
+
+fn accept_link[Value](outcome: own Result[Value, linker.LinkError]) -> Result[Value, PublishError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(PublishError.FailedLink(own error))
+  }
+}
+
+fn needs_rendering(error: image_file.ImageFileError) -> Bool {
+  match error {
+    NotPatchable | ReplacedMeanwhile | FailedRendering(DamagedImage) => true
+    _ => false
+  }
+}
+
+fn publish_patch(
+  executable: files.Path,
+  linked: build.LinkedProgram,
+  previous: linker.StoredPlacements,
+  change: own linker.Change,
+  entry: symbol.Symbol,
+  baseline: List[UInt8],
+  compiler: store.Digest,
+  clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Granted),
+) -> Result[Option[Publication], PublishError]
+  uses FileRead, FileWrite, Handles, Random, generic Granted
+{
+  let Some(relinked) = accept_link(link_change(previous, own change, entry, compiler))? else {
+    return Ok(None)
+  }
+  let (entry_address, spaces, update, ..) = relinked.linked
+  match image_file.stage_patch(executable, entry_address, spaces, update, clone) {
+    Ok(staged) => {
+      publish_staged(executable, staged, linked, relinked.placements, baseline, compiler)?
+      Ok(Some(Publication.Patched))
+    }
+    Err(error) if needs_rendering(error) => Ok(None)
+    Err(error) => Err(PublishError.FailedStage(error.copy()))
+  }
+}
+
+fn publish_rendering(
+  executable: files.Path,
+  format: image.Format,
+  space: linker.AddressSpace,
+  linked: build.LinkedProgram,
+  fragments: own List[object.Fragment],
+  entry: symbol.Symbol,
+  baseline: List[UInt8],
+  compiler: store.Digest,
+) -> Result[Publication, PublishError]
+  uses FileRead, FileWrite, Handles, Random
+{
+  let (linked: arranged, placements) = accept_link(link_program(space, own fragments, entry, compiler))?
+  let contents = image.Contents(
+    entry: arranged.entry_address,
+    spaces: arranged.spaces.copy(),
+    update: arranged.update.copy(),
+  )
+  let staged = image_file.stage_image(executable, format, contents).map_error(fn(error) {
+    PublishError.FailedStage(error.copy())
+  })?
+  publish_staged(executable, staged, linked, placements, baseline, compiler)?
+  Ok(Publication.Rendered)
+}
+
+public type Compilation(change: linker.Change, baseline: List[UInt8])
+
+public fn publish_build(
+  executable: files.Path,
+  format: image.Format,
+  space: linker.AddressSpace,
+  entry: symbol.Symbol,
+  compiler: store.Digest,
+  compile: (fn(mut build.LinkedProgram, Option[List[UInt8]]) -> Result[Compilation, build.BuildError]
+    uses generic Compiling
+    modifies captures),
+  clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Cloning),
+) -> Result[Publication, PublishError]
+  uses FileRead, FileWrite, Handles, Random, generic Compiling, generic Cloning
+{
+  let stored = load_program(executable, compiler).map_error(fn(error) { PublishError.FailedAccess(error) })?
+  if own stored is Some(program) {
+    var (linked, placements, baseline) = own program
+    match compile(mut linked, Some(own baseline)) {
+      Ok(compiled) => {
+        let patched = publish_patch(
+          executable,
+          linked,
+          placements,
+          own compiled.change,
+          entry,
+          compiled.baseline,
+          compiler,
+          clone,
+        )?
+        if patched is Some(publication) {
+          return Ok(publication)
+        }
+      }
+      Err(DamagedProgram) => {}
+      Err(error) => return Err(PublishError.FailedBuild(own error))
+    }
+  }
+  var linked = build.LinkedProgram.empty()
+  let (change, baseline) = compile(mut linked, None).map_error(fn(error) { PublishError.FailedBuild(error.copy()) })?
+  publish_rendering(executable, format, space, linked, own change.placed, entry, baseline, compiler)
+}
+
+fn publish_staged(
+  executable: files.Path,
+  staged: image_file.StagedImage,
+  linked: build.LinkedProgram,
+  placements: EncodedPlacements,
+  baseline: List[UInt8],
+  compiler: store.Digest,
+) -> Result[Unit, PublishError]
+  uses FileRead, FileWrite, Handles, Random
+{
+  let published = replace_staged(executable, staged, linked, placements, baseline, compiler)
+  if published is Err(_) {
+    let _ = staged.discard()
+  }
+  published
+}
+
+fn replace_staged(
+  executable: files.Path,
+  staged: image_file.StagedImage,
+  linked: build.LinkedProgram,
+  placements: EncodedPlacements,
+  baseline: List[UInt8],
+  compiler: store.Digest,
+) -> Result[Unit, PublishError]
+  uses FileRead, FileWrite, Handles, Random
+{
+  let stamp = staged.stamp()
+  let encoded = encode_program(linked, placements, baseline, compiler, stamp).map_error(fn(error) {
+    PublishError.FailedBuild(error.copy())
+  })?
+  replace_program(executable, stamp, encoded, replace_image: fn() { staged.publish() }).map_error(fn(error) {
+    PublishError.FailedAccess(error)
+  })
+}

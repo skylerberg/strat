@@ -1,0 +1,174 @@
+use backend.build
+use backend.image
+use backend.image_file
+use backend.linker
+use standard.checksum
+use standard.files
+use standard.random
+
+fn copy_file(from: files.Path, to: files.Path) -> Result[Unit, image_file.ImageFileError]
+  uses FileRead, FileWrite
+{
+  match FileRead.read(from) {
+    Ok(bytes) => FileWrite.write(to, bytes).map_error(fn(error) { image_file.ImageFileError.FailedAccess(error) })
+    Err(error) => Err(image_file.ImageFileError.FailedAccess(error))
+  }
+}
+
+let image_space: linker.AddressSpace = linker.AddressSpace(
+  machine: linker.Machine.X8664,
+  origin: 0x41_0000,
+  page: 0x1000,
+  limit: 0x100_0000,
+)
+
+fn publish(change: linker.Change, whole: linker.Change, baseline: List[UInt8]) -> Publication
+  uses FileRead, FileWrite, Handles, Panic, Random
+{
+  let outcome = publish_build(
+    image_path(),
+    image.Format.Elf(image.ElfMachine.X8664),
+    image_space,
+    entry,
+    compiler,
+    compile: fn(_, stored_baseline) {
+      let compiled = if stored_baseline is Some(_) { change.copy() } else { whole.copy() }
+      Ok(Compilation(change: own compiled, baseline: baseline.copy()))
+    },
+    clone: copy_file,
+  )
+  (own outcome).ok().expect("the change is published")
+}
+
+fn publish_entry(length: UInt64, baseline: List[UInt8]) -> Publication
+  uses FileRead, FileWrite, Handles, Panic, Random
+  requires length <= 0x2_0000
+{
+  publish(place_entry(length), whole: place_entry(length), baseline)
+}
+
+fn read_baseline() -> Option[List[UInt8]]
+  uses FileRead, Handles, Panic
+{
+  match load_program(image_path(), compiler) {
+    Ok(Some(stored)) => Some(stored.baseline.copy())
+    Ok(None) => None
+    Err(_) => Panic.crash("the program is unreadable")
+  }
+}
+
+test "a published change is loaded by the stamp of the patched image" uses Panic {
+  var memory = files.MemoryFiles.new()
+  provide mut memory, random.SeededRandom.new(1) {
+    assert publish_entry(16, baseline: [1]) is Rendered
+    assert publish_entry(24, baseline: [2]) is Patched
+    assert read_baseline() == Some([2])
+  }
+  assert memory.paths().length() == 2
+}
+
+test "a build without a change keeps the stamp and replaces the baseline" uses Panic {
+  var memory = files.MemoryFiles.new()
+  provide mut memory, random.SeededRandom.new(1) {
+    let _ = publish_entry(16, baseline: [1])
+    let stamp = image_file.read_stamp(image_path())
+    let nothing = linker.Change(placed: [], removed: [])
+    assert publish(nothing, whole: place_entry(16), baseline: [2]) is Patched
+    assert image_file.read_stamp(image_path()) == stamp && read_baseline() == Some([2])
+  }
+}
+
+test "a change that appends a region is a patch" uses Panic {
+  var memory = files.MemoryFiles.new()
+  provide mut memory, random.SeededRandom.new(1) {
+    let _ = publish_entry(16, baseline: [1])
+    assert publish_entry(0x2_0000, baseline: [2]) is Patched
+    assert publish_entry(24, baseline: [3]) is Patched
+    assert read_baseline() == Some([3])
+  }
+}
+
+fn is_damaged(placements: List[UInt8]) -> Bool {
+  match linker.StoredPlacements.open(placements.copy(), format_high: compiler.high, format_low: compiler.low) {
+    Some(opened) => link_change(opened, place_entry(24), entry, compiler) is Ok(None)
+    None => false
+  }
+}
+
+fn replace_byte(encoded: List[UInt8], index: UInt64) -> List[UInt8]
+  requires 24 <= index && index < encoded.length()
+{
+  var damaged = encoded.copy()
+  damaged[index] = 0xFF
+  let checked = checksum.xxh64(damaged[24..])
+  for position, byte in checked.to_little_endian_bytes().enumerate() {
+    damaged[16 + position] = byte
+  }
+  damaged
+}
+
+fn damage_placements() -> List[UInt8]
+  uses Panic
+{
+  let linked = link_program(image_space, place_entry(16).placed, entry, compiler).ok().expect("the program links")
+  let intact = linked.placements.bytes
+  for index in 24..intact.length() {
+    let damaged = replace_byte(intact, index)
+    if is_damaged(damaged) {
+      return damaged
+    }
+  }
+  Panic.crash("no byte of the placements is read during a link")
+}
+
+fn store_damaged_program()
+  uses FileRead, FileWrite, Handles, Panic, Random
+{
+  let stamp = image_file.read_stamp(image_path()).ok().expect("a readable image").expect("a stamp")
+  let damaged = EncodedPlacements(damage_placements())
+  let encoded = encode_program(build.LinkedProgram.empty(), damaged, baseline: [1], compiler, stamp)
+  let bytes = (own encoded).ok().expect("the program encodes")
+  replace_program(image_path(), stamp, bytes, replace_image: fn() { Ok(Unit) }).ok().expect("the program is stored")
+}
+
+test "damaged placements render the whole image" uses Panic {
+  var memory = files.MemoryFiles.new()
+  provide mut memory, random.SeededRandom.new(1) {
+    let _ = publish_entry(16, baseline: [1])
+    store_damaged_program()
+    assert read_baseline() == Some([1])
+    assert publish_entry(24, baseline: [2]) is Rendered
+    assert read_baseline() == Some([2])
+  }
+}
+
+test "a damaged linked program renders the whole image" uses Panic {
+  var memory = files.MemoryFiles.new()
+  provide mut memory, random.SeededRandom.new(1) {
+    let _ = publish_entry(16, baseline: [1])
+    let outcome = publish_build(
+      image_path(),
+      image.Format.Elf(image.ElfMachine.X8664),
+      image_space,
+      entry,
+      compiler,
+      compile: fn(_, stored_baseline) {
+        if stored_baseline is Some(_) {
+          Err(build.BuildError.DamagedProgram)
+        } else {
+          Ok(Compilation(change: place_entry(24), baseline: [2]))
+        }
+      },
+      clone: copy_file,
+    )
+    assert outcome is Ok(Rendered)
+    assert read_baseline() == Some([2])
+  }
+}
+
+test "an executable without a stamp has no stored program" uses Panic {
+  var memory = files.MemoryFiles.new().with_bytes(image_path(), contents: [1, 2, 3])
+  provide mut memory {
+    assert read_baseline() is None
+  }
+}

@@ -54,11 +54,16 @@ out, and where evidence and captured values are stored. `translation` answers ho
 - **Hidden parameters have fixed positions.** The environment of a closure and the
   evidence record of a method come first. The evidence of a direct call and the
   capability table of a closure come after the declared parameters.
-- **`emission.Writer` builds SSA for every function but the routines.**
-  `translation` and `structural` use it, and see no region, contents value, or
-  block under construction. `runtime` uses `ssa.Builder`, so `finish` does not
-  compare a routine with its signature. The tests of `runtime` do, through
-  `interpreter.run_checking_effects`.
+- **`emission.Writer` builds every function but `Panic`.**
+  `translation`, `structural`, and `runtime` use it, and see no region, contents
+  value, or block under construction. `runtime` builds `Panic` with
+  `ssa.Builder`, because a call of `ReadFramePointer` must stay in the function
+  that makes it.
+- **A routine names memory of the runtime `External`.** The records of threads,
+  tasks, and coroutines, and the slots whose addresses C receives, are one
+  region. An access through a parameter names the parameter, so `finish`
+  compares it with the signature. `RunRoot` never accesses its environment
+  itself, and relates it to `External`, because the task that it runs does.
 - **An access is described once.** An operation of the writer names the place
   that it touches. `thread` partitions the places that were used into regions
   and gives each region its contents along every path. `relate` states that two
@@ -118,7 +123,8 @@ out, and where evidence and captured values are stored. `translation` answers ho
   without a loop or recursion, with at most 40 instructions, to its callers. The
   offered body has its own calls inlined, unless it then has more than 80
   instructions. The inlined bodies of one caller have at most 1000.
-- **A runtime routine is not inlined.** It is built as SSA, so it has no body.
+- **A runtime routine is inlined by the same policy.** Only `Panic` has no body
+  and always remains a call.
 - **Only `finish` can fail.** It reports a block without an end, heap memory that
   is neither freed nor reached from the result, an access to memory that `adopt`
   moved, an effect without a place, and an undeclared effect.
@@ -373,9 +379,18 @@ therefore follow from one pass, and `ssa.check` rejects any other graph.
 
 `ssa.check` establishes that each value has one definition that dominates its
 uses, that types match, that guarded operands are proven, and that contents
-are linear. The checker is tested for these properties and does not state them
-as postconditions. `Function.draft` does state that every reference is in
-range, so a pass can index a checked function without `Panic`.
+are linear. `Function.draft` states that every reference is in range, so a pass
+can index a checked function without `Panic`. `Function.homes` gives the point
+where each value becomes available. The theorem `uses_are_available` states for a
+block that the home of each scalar operand precedes its use in a step, a
+terminator, or an edge. A proof names it where it needs the fact, so the
+quantifiers stay out of the context of every other proof.
+`computed_values_follow_their_operands` states that a computed value is available
+no earlier than its operands, and `definitions_are_homes` that the home of a
+parameter is the start of its block and the home of an output the point after its
+step. The order of homes is transitive. A computed value
+that nothing uses can have no home. The checker is tested for the other
+properties and does not state them as postconditions.
 
 `ssa.check` cannot see that two regions name the same memory, because an
 address carries no region. Disjointness is a claim of the partition, and each
@@ -396,7 +411,7 @@ divides into three parts:
   that C headers define for each target. A test compares them with the headers,
   and it is the only use of a C compiler.
 - **Operations that Strat cannot express** are the routines of `runtime`,
-  which it builds as SSA. A signal handler, a thread's entry point, and `main`
+  which it writes with `emission.Writer`. A signal handler, a thread's entry point, and `main`
   have the foreign calling convention.
 - **Machine routines** switch stacks, start a stack, and check the features of
   the processor. Each native generator emits its own.
@@ -438,8 +453,11 @@ looks up each return address, so only a panic pays for its trace.
   never returns, so its call can be the last instruction: a return address can
   equal the end of its function, and an entry's offset can equal its length. An update patches only
   the rows of the functions that it places. A panic scans the rows.
-- A routine that calls `ReadFramePointer` has no body to inline, and its call is
-  never a tail call, because the walk would lose a caller.
+- `Panic` is the only caller of `ReadFramePointer`. It has no body to inline, and
+  its call is never a tail call, because the walk would lose a caller.
+- `ResizeBuffer` calls `Panic` when a size overflows. The routine has no row, so
+  a walk passes over an innermost frame without a row. Any other frame without a
+  row is foreign and ends the walk, because its frame pointer can hold any value.
 - A walk ends at a zero frame pointer. It can end early at a foreign frame that
   keeps no frame pointer.
 
@@ -500,13 +518,34 @@ the old program, which still exists. After it, the new image names the new
 program. A build that changes no byte of the image keeps the stamp and replaces
 the program by a rename.
 
+The program is written without a sync. A loss of power can lose its bytes, and the
+checksums of the header and the sections then reject the file, so the next build is
+a full one.
+
 If the image has no stamp, or no intact program of the same compiler is stored for
 it, the build starts from an empty program. It reuses the artifacts of `store` and
 links the whole image.
 
-A build costs work proportional to the change. Discovery starts at the changed
+`publish_build` does these steps. It takes the compilation as a function, which it
+calls again with an empty program when the linked program, the placements, or the
+image is damaged. The compilation returns the new
+baseline with the change, so the baseline names the revision that was compiled.
+
+The linked program has five indexes: the units of a definition's body, its readers,
+the units with positions in it, the referrers of a symbol, and its callers in
+threaded code. An edit records the added and the removed units of an entry without
+reading it. A lookup and the store of the program combine the stored entry with
+that record.
+
+A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
+
+A relocated definition moves in its file and keeps its body. The linked unit names
+the record of its lowering by digest. The build reads the positions from that
+record and renders the sites of the unit again. It computes no key and lowers
+nothing. If the store holds another record, the build settles the unit as a changed
+one.
 
 Declared effects come from a signature. An inferred footprint comes from a body
 and only narrows them. A development build uses only declared effects, so an
@@ -515,9 +554,45 @@ also uses the summary of each callee and the two other relations of `relations`.
 Each is stored separately, so a changed escape does not invalidate a consumer of a
 range.
 
+A release starts at the changed functions and works towards their callers. A caller
+enters when the output digest of a callee's relation changes, and not before. The
+summaries propagate first, along the calls of the written bodies. The escapes and
+the result ranges follow, along the calls of the threaded code, because an inlined
+body brings calls into a function that its source does not contain. The linked
+program therefore indexes the callers in threaded code.
+
+A function enters together with its recursive group, which the linked unit records.
+An added call can create a group. The build then searches from the callee downwards
+and from the caller upwards in turn, and stops when one side is exhausted. If the two
+meet, all transitive callers of the caller enter.
+
+## The address space
+
+`linker` divides the address space into regions. A region has a section and a
+length, and its start is the sum of the lengths before it, so regions cannot overlap.
+`AddressSpace` states the origin, the page size, and the limit of a target.
+
+- **A release has exact regions.** `arrange_release` reserves every block before it
+  computes an address, so a region is as long as its blocks.
+- **A development image has reserved regions.** `arrange` adds a quarter of the length
+  and 64 KiB. A later link appends a region when no region has room, and no address
+  moves.
+- **A stub serves the callers of its own region.** An arm64 code region is shorter
+  than the reach of `Arm64Branch26`, so each call reaches its stub. The stub reaches
+  every address of the image. x86-64 calls reach the whole image without a stub.
+- **A development image has a stub for each region and callee from the start.** Its calls are
+  direct until the callee moves. The link then writes the stub again and
+  relinks the direct callers. A changed caller whose region has no room for its new stubs
+  moves to another region.
+- **The entry of an image is a stub at the origin.** It branches to the entry function, so
+  the entry's address never changes.
+- **Damaged placements are `None`.** The caller links the whole program again from an
+  empty `LinkedProgram`.
+
 ## The image of a development build
 
-`image.render` writes a release: each segment is as long as its contents.
+Each region of the linker is one segment of the file, and the file holds the whole
+region. `image.render` writes a release, whose regions have no reserved space.
 `image.render_patchable` writes a development image, which a later build changes
 in place of its copy:
 
@@ -528,14 +603,16 @@ in place of its copy:
 | Tables | The imports, the starts of the fixup chains, and the map of the file, followed by reserved zeros | Whole |
 | Signature (Mach-O) | The hash of each page of 4 KiB | The hashes of the pages that were written |
 
-- **The map is in the image.** It lists the segments with their addresses, file
-  offsets, and lengths, and the imports in the order of their ordinals. A Mach-O
+- **The map is in the image.** It lists the segments with their addresses and
+  lengths, and the imports in the order of their ordinals. The file offset of a segment
+  follows from the lengths before it. A Mach-O
   file locates it with `LC_NOTE`, an ELF file with a note.
 - **The stamp is `LC_UUID` or the GNU build ID.** A patch derives it from the
   previous stamp and the bytes that it writes, so no build hashes the whole file.
-- **Reserved space is a quarter of the length and 64 KiB more.** If a segment or the
-  tables outgrow it, `PatchPlan.revise` renders the whole file again from the old
-  one, with new reserved space. The linker moves no address then.
+- **Growth is a patch.** A region that the linker appends takes the place of the
+  tables, and the tables are written again behind it. They have reserved space of their
+  own, and move only when they outgrow it. If the signature of a Mach-O file moves, the
+  patch reads the hashes of the old file and hashes only the pages that it writes.
 - **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
   replaces leave their chain, and new pointers enter it.
 - **A development image has no symbol table.** Its names would be stale after a
@@ -555,8 +632,6 @@ A copy costs work proportional to the image. On ext4, only this step of a patch 
 
 ## Open decisions
 
-- **Dominance queries.** `Dominators.dominates` walks the dominator tree, so
-  a query costs its depth. A large function may need a constant-time query.
 - **Element disjointness.** All elements of a buffer share one region. The
   proof that two indices differ is not yet represented.
 - **Vectors.** SSA has no vector type.

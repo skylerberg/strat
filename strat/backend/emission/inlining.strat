@@ -9,14 +9,23 @@ type Label =
   | Inlined(site: CallSite, block: UInt64)
   | Resumed(site: CallSite)
 
-fn label_blocks(blocks: List[Block], chosen: Map[CallSite, Body]) -> Map[Label, ssa.BlockId] {
+type InlinedCall(callee: Body, arguments: List[Argument], results: List[Produced], origins: List[ssa.Origin])
+  invariant callee.parameters.length() == arguments.length()
+
+type PlannedStep =
+  | Retained(located: LocatedStep)
+  | Inlined(call: InlinedCall)
+
+type PlannedBlock(parameters: List[ssa.ValueId], steps: List[PlannedStep], ending: Ending)
+
+fn label_blocks(blocks: List[PlannedBlock]) -> Map[Label, ssa.BlockId] {
   var labels: List[Label] = []
   for index, block in blocks.enumerate() {
     mut labels.push(Label.Written(index))
-    for position in 0..block.steps.length() {
-      let site = CallSite(block: index, position)
-      if chosen.get(site) is Some(callee) {
-        for inner in 1..callee.blocks.length() {
+    for position, step in block.steps.enumerate() {
+      if step is Inlined(call) {
+        let site = CallSite(block: index, position)
+        for inner in 1..call.callee.blocks.length() {
           mut labels.push(Label.Inlined(site, block: inner))
         }
         mut labels.push(Label.Resumed(site))
@@ -76,9 +85,10 @@ fn Splicer.finish_block(mut self, ending: own Ending)
   self.steps = []
 }
 
-fn Splicer.import_callee(mut self, callee: Body, arguments: List[Argument], results: List[Produced]) -> Substitution
+fn Splicer.import_callee(mut self, call: InlinedCall) -> Substitution
   ensures self.block_count() == old(self.block_count())
 {
+  let callee = call.callee
   var slots: Map[ssa.SlotId, ssa.SlotId] = [:]
   for index, slot in callee.slots.enumerate() {
     mut slots.insert(ssa.SlotId(index), ssa.SlotId(self.slots.length()))
@@ -87,10 +97,10 @@ fn Splicer.import_callee(mut self, callee: Body, arguments: List[Argument], resu
   var substitution = Substitution(
     values: ssa.Renaming.empty(),
     own slots,
-    arguments: arguments.copy(),
-    results: results.copy(),
+    arguments: call.arguments.copy(),
+    results: call.results.copy(),
   )
-  for parameter, argument in callee.blocks[0].parameters.zip(arguments) {
+  for parameter, argument in callee.parameters.zip(call.arguments) {
     mut substitution.values.insert(parameter, argument.value())
   }
   for index, value in callee.values.enumerate() {
@@ -128,17 +138,11 @@ fn Splicer.end_slots(mut self, callee: Body, substitution: Substitution)
   }
 }
 
-fn Splicer.inline_call(
-  mut self,
-  site: CallSite,
-  callee: Body,
-  arguments: List[Argument],
-  results: List[Produced],
-  origins: List[ssa.Origin],
-)
+fn Splicer.inline_call(mut self, site: CallSite, call: InlinedCall)
   ensures self.block_count() >= old(self.block_count())
 {
-  let substitution = mut self.import_callee(callee, arguments, results)
+  let callee = call.callee
+  let substitution = mut self.import_callee(call)
   let rename = fn(value: ssa.ValueId) { substitution.values.rename(value) }
   for index, block in callee.blocks.enumerate()
     invariant self.block_count() >= old(self.block_count())
@@ -151,7 +155,7 @@ fn Splicer.inline_call(
     {
       if substitution.name_step(located.step) is Some(step) {
         var inlined_origins = located.origins.copy()
-        mut inlined_origins.append_items(origins)
+        mut inlined_origins.append_items(call.origins)
         mut self.steps.push(LocatedStep(step: step.copy(), origins: own inlined_origins))
       }
     }
@@ -167,27 +171,59 @@ fn Splicer.inline_call(
       mut self.finish_block(own redirected)
     }
   }
-  mut self.receive_results(results)
+  mut self.receive_results(call.results)
 }
 
-fn choose_bodies(
+fn plan_step(
+  located: LocatedStep,
+  choose: (fn(callee: signature.Function.Defined) -> Option[Body]
+    uses generic Granted
+    ensures result is Some(chosen) ==> chosen.function() == callee
+    modifies captures),
+) -> PlannedStep
+  uses generic Granted
+{
+  if located.step is Call(callee: Declared(called), arguments, results)
+    && called is Defined(..)
+    && choose(called) is Some(callee)
+  {
+    proof {
+      signature.equal_signatures_take_equally_many(callee.function().signature, called.signature)
+    }
+    PlannedStep.Inlined(
+      InlinedCall(
+        callee: callee.copy(),
+        arguments: arguments.copy(),
+        results: results.copy(),
+        origins: located.origins.copy(),
+      ),
+    )
+  } else {
+    PlannedStep.Retained(located.copy())
+  }
+}
+
+fn plan_blocks(
   blocks: List[Block],
   choose: (fn(callee: signature.Function.Defined) -> Option[Body]
     uses generic Granted
     ensures result is Some(chosen) ==> chosen.function() == callee
     modifies captures),
-) -> Map[CallSite, Body]
+) -> List[PlannedBlock]
   uses generic Granted
+  ensures result.length() == blocks.length()
 {
-  var chosen: Map[CallSite, Body] = [:]
-  for index, block in blocks.enumerate() {
-    for position, located in block.steps.enumerate() {
-      if located.step is Call(callee: Declared(called), ..) && called is Defined(..) && choose(called) is Some(body) {
-        mut chosen.insert(CallSite(block: index, position), body.copy())
-      }
+  var planned: List[PlannedBlock] = []
+  for block in blocks
+    invariant planned.length() == visited.length()
+  {
+    var steps: List[PlannedStep] = []
+    for located in block.steps {
+      mut steps.push(plan_step(located, choose))
     }
+    mut planned.push(PlannedBlock(parameters: block.parameters.copy(), own steps, ending: block.ending.copy()))
   }
-  chosen
+  planned
 }
 
 fn drop_unreachable_blocks(blocks: List[Block]) -> List[Block]
@@ -236,12 +272,12 @@ public fn inline(
 ) -> Body
   uses generic Granted
 {
-  let chosen = choose_bodies(body.blocks, choose)
-  if chosen.is_empty() {
+  let planned = plan_blocks(body.blocks, choose)
+  if !planned.any(fn(block) { block.steps.any(fn(step) { step is Inlined(_) }) }) {
     return body.copy()
   }
   var splicer = Splicer(
-    labels: label_blocks(body.blocks, chosen),
+    labels: label_blocks(planned),
     slots: body.slots.copy(),
     relations: body.relations.copy(),
     values: body.values.copy(),
@@ -249,18 +285,16 @@ public fn inline(
     parameters: [],
     steps: [],
   )
-  for index, block in body.blocks.enumerate()
+  for index, block in planned.enumerate()
     invariant splicer.block_count() >= visited.length()
   {
     splicer.parameters = block.parameters.copy()
-    for position, located in block.steps.enumerate()
+    for position, step in block.steps.enumerate()
       invariant splicer.block_count() >= index
     {
-      let site = CallSite(block: index, position)
-      if located.step is Call(arguments, results, ..) && chosen.get(site) is Some(callee) {
-        mut splicer.inline_call(site, callee, arguments, results, located.origins)
-      } else {
-        mut splicer.steps.push(located.copy())
+      match step {
+        Inlined(call) => mut splicer.inline_call(CallSite(block: index, position), call)
+        Retained(located) => mut splicer.steps.push(located.copy())
       }
     }
     let target_of = fn(target: ssa.BlockId) { splicer.find_label(Label.Written(target.index), original: target) }
@@ -269,6 +303,7 @@ public fn inline(
   }
   Body(
     function: body.function.copy(),
+    parameters: body.parameters.copy(),
     slots: splicer.slots.copy(),
     relations: splicer.relations.copy(),
     values: splicer.values.copy(),
