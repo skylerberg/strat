@@ -25,7 +25,9 @@ let functions_per_batch: UInt64 = 512
 
 type DiscoveredUnit(symbol: symbol.Symbol, unit: CodeUnit, declarations: List[identity.DefinitionId])
 
-type LoweredFunction(name: String, outcome: Result[FinishedUnit, Unlowered])
+type AwaitedUnit =
+  | Settled(settled: SettledUnit)
+  | Unlowered(failure: UnloweredUnit)
 
 public opaque type Discovery(
   configuration: Configuration,
@@ -35,7 +37,7 @@ public opaque type Discovery(
   frontier: List[DiscoveredUnit],
   batch: List[DiscoveredUnit],
   moved: List[symbol.Symbol],
-  lowered: Map[symbol.Symbol, LoweredFunction],
+  awaited: Map[symbol.Symbol, AwaitedUnit],
   settlement: Settlement,
 )
 
@@ -56,7 +58,7 @@ fn Discovery.create(configuration: Configuration, roots: own Set[symbol.Symbol],
     frontier: [],
     batch: [],
     moved: [],
-    lowered: [:],
+    awaited: [:],
     settlement: Settlement.empty(),
   )
 }
@@ -185,10 +187,14 @@ public fn Discovery.next_request(mut self, state: ProgramState) -> Result[Option
   var functions: Set[specialization.Instance] = []
   var constants: List[identity.DefinitionId] = []
   var declarations: List[identity.DefinitionId] = []
+  var positioned: List[identity.DefinitionId] = []
   for pending in self.batch {
     mut declarations.append_items(pending.declarations)
-    if self.lowered.contains_key(pending.symbol) {
+    if self.awaited.contains_key(pending.symbol) {
       continue
+    }
+    if pending.unit is Instance(instance) && find_position_owner(instance) is Some(owner) {
+      mut positioned.push(owner)
     }
     match pending.unit {
       Instance(Constant(constant)) => mut constants.push(constant)
@@ -197,7 +203,6 @@ public fn Discovery.next_request(mut self, state: ProgramState) -> Result[Option
       }
     }
   }
-  var positioned: List[identity.DefinitionId] = []
   for symbol in self.moved {
     if finish_build(state.dependencies.find_edges(symbol))? is Some(edges) {
       mut positioned.append(own edges.positioned)
@@ -215,49 +220,62 @@ public fn Discovery.next_request(mut self, state: ProgramState) -> Result[Option
   )
 }
 
-fn Discovery.find_current_records(
-  mut self,
-  state: ProgramState,
+type CurrentUnit(symbol: symbol.Symbol, unit: CodeUnit, record: UnitRecord, record_digest: store.Digest)
+
+fn Discovery.list_current_units(
+  self,
   configurations: ConfigurationDigests,
   digest_inputs: (fn(CodeUnit, List[identity.DefinitionId]) -> store.Digest uses Panic, RunForever modifies captures),
-) -> Result[Map[symbol.Symbol, UnitRecord], Interruption]
-  uses store.ArtifactStore, Tasks, Panic, RunForever
+) -> Result[List[CurrentUnit], Interruption]
+  uses store.ArtifactStore, Panic, RunForever
 {
-  let symbols = self.batch.map(fn(pending) { pending.symbol })
+  var symbols: List[symbol.Symbol] = []
+  for pending in self.batch {
+    if !self.awaited.contains_key(pending.symbol) {
+      mut symbols.push(pending.symbol)
+    }
+  }
   let stored = read_artifacts(make_keys(symbols, StageKind.RecordStage, configurations))?
-  var records: Map[symbol.Symbol, UnitRecord] = [:]
-  var expected: List[ExpectedPart] = []
+  var current: List[CurrentUnit] = []
   for (symbol, unit, ..) in self.batch {
     if stored.get(symbol) is Some(artifact)
       && binary.decode[UnitRecord](artifact.payload) is Ok(record)
       && digest_inputs(unit, record.dependencies) == artifact.inputs
     {
-      if record.content is Some(content) {
-        let is_separate = is_separate_unit(unit, self.configuration.profile)
-        let is_present = if is_separate {
-          has_code(state.code, symbol, digest_code_inputs(content, configurations))?
-        } else {
-          state.dependencies.find_edges(symbol)? is Some(edges) && edges.content == Some(content)
-        }
-        if !is_present {
-          mut expected.push(ExpectedPart(symbol, content, is_separate))
-        }
-      }
-      mut records.insert(symbol, own record)
+      mut current.push(CurrentUnit(symbol, unit: copy unit, own record, record_digest: artifact.output))
     }
   }
-  for (symbol, stored: part) in own restore_parts(own expected, configurations)? {
-    match own part {
-      Code(compiled) => mut self.settlement.code.insert(symbol, own compiled)
-      Body => {}
-      Missing => mut records.remove(symbol)
-    }
-  }
-  Ok(own records)
+  Ok(own current)
 }
 
-fn Discovery.take_lowered(mut self, symbol: symbol.Symbol) -> Option[LoweredFunction] {
-  mut self.lowered.take(symbol)
+fn Discovery.restore_missing_parts(
+  self,
+  current: List[CurrentUnit],
+  state: ProgramState,
+  configurations: ConfigurationDigests,
+) -> Result[Map[symbol.Symbol, StoredPart], Interruption]
+  uses store.ArtifactStore, Tasks
+{
+  var expected: List[ExpectedPart] = []
+  for (symbol, unit, record, ..) in current {
+    let Some(content) = record.content else {
+      continue
+    }
+    let is_separate = is_separate_unit(unit, self.configuration.profile)
+    let is_present = if is_separate {
+      has_code(state.code, symbol, digest_code_inputs(content, configurations))?
+    } else {
+      state.dependencies.find_edges(symbol)? is Some(edges) && edges.content == Some(content)
+    }
+    if !is_present {
+      mut expected.push(ExpectedPart(symbol, content, is_separate))
+    }
+  }
+  var restored: Map[symbol.Symbol, StoredPart] = [:]
+  for (symbol, stored) in own restore_parts(own expected, configurations)? {
+    mut restored.insert(symbol, own stored)
+  }
+  Ok(own restored)
 }
 
 fn Discovery.settle_batch(
@@ -277,75 +295,83 @@ fn Discovery.settle_batch(
   for symbol in mut self.settlement.settle_moved(moved, state, configurations, resolve_position)? {
     mut self.include_linked(symbol, state.dependencies)?
   }
-  var records = mut self.find_current_records(state, configurations, digest_inputs)?
-  let stale = self.batch.filter(fn(pending) {
-    !records.contains_key(pending.symbol) && !self.lowered.contains_key(pending.symbol)
-  }).map(fn(pending) { copy pending.unit })
+  let current = self.list_current_units(configurations, digest_inputs)?
+  var restored = self.restore_missing_parts(current, state, configurations)?
+  for (symbol, unit, record, record_digest) in own current {
+    let code = match mut restored.take(symbol) {
+      Some(Missing) => continue
+      Some(Code(compiled)) => Some(own compiled)
+      Some(Body) | None => None
+    }
+    mut self.settlement.digest_dependencies(record.dependencies, digest_declared)
+    let settled = settle_record(
+      symbol,
+      own unit,
+      own record,
+      record_digest,
+      own code,
+      rejection: None,
+      state.code,
+      symbol_of,
+      resolve_position,
+    )?
+    mut self.awaited.insert(symbol, AwaitedUnit.Settled(own settled))
+  }
+  let stale = self.batch.filter(fn(pending) { !self.awaited.contains_key(pending.symbol) }).map(fn(pending) {
+    copy pending.unit
+  })
   let has_linked_code = fn(symbol: symbol.Symbol, inputs: store.Digest) {
     has_code(state.code, symbol, inputs) is Ok(true)
   }
-  for (symbol, name, outcome) in own lower_units(
-    own stale,
-    self.configuration,
-    configurations,
-    has_linked_code,
-    lower,
-  )? {
-    mut self.lowered.insert(symbol, LoweredFunction(own name, own outcome))
+  let parts = lower_units(own stale, self.configuration, configurations, has_linked_code, lower)?
+  var entries: List[KeyedArtifact] = []
+  for (symbol, name, unit, outcome) in own parts {
+    match own outcome {
+      Ok((record, code, rejection)) => {
+        let artifact = make_artifact(digest_inputs(unit, record.dependencies), record)
+        let record_digest = artifact.output
+        if rejection is None {
+          mut entries.push(KeyedArtifact(key: make_key(symbol, StageKind.RecordStage, configurations), own artifact))
+        }
+        mut self.settlement.digest_dependencies(record.dependencies, digest_declared)
+        let settled = settle_record(
+          symbol,
+          own unit,
+          own record,
+          record_digest,
+          own code,
+          own rejection,
+          state.code,
+          symbol_of,
+          resolve_position,
+        )?
+        mut self.awaited.insert(symbol, AwaitedUnit.Settled(own settled))
+      }
+      Err(cause) => {
+        let failure = UnloweredUnit(symbol, own name, own unit, own cause)
+        mut self.awaited.insert(symbol, AwaitedUnit.Unlowered(own failure))
+      }
+    }
   }
-  var entries: List[(store.Key, store.Artifact)] = []
+  write_keyed(own entries)?
+  mut self.admit_batch(state.dependencies)
+}
+
+fn Discovery.admit_batch(mut self, dependencies: DependencyIndex) -> Result[Unit, Interruption] {
   let batch = own self.batch
   self.batch = []
-  for (symbol, unit, ..) in own batch {
-    let record = match mut records.take(symbol) {
-      Some(current) => own current
-      None => match mut self.take_lowered(symbol) {
-        Some((outcome: Ok(finished), ..)) => {
-          if own finished.code is Some(compiled) {
-            mut self.settlement.code.insert(symbol, own compiled)
-          }
-          match own finished.rejection {
-            Some(rejection) => mut self.settlement.rejected.push(RejectedUnit(symbol, own rejection))
-            None => {
-              let inputs = digest_inputs(unit, finished.record.dependencies)
-              mut entries.push(
-                (make_key(symbol, StageKind.RecordStage, configurations), make_artifact(inputs, finished.record)),
-              )
-            }
-          }
-          own finished.record
+  for pending in batch {
+    match mut self.awaited.take(pending.symbol) {
+      Some(Settled(settled)) => for (symbol, unit) in own (mut self.settlement.admit(own settled)) {
+        if !dependencies.has_unit(symbol)? {
+          mut self.include(symbol, own unit, declarations: [])
         }
-        Some((name, outcome: Err(cause))) => {
-          mut self.settlement.failures.push(UnloweredUnit(symbol, own name, own unit, own cause))
-          continue
-        }
-        None => return Err(Interruption.Evicted([symbol]))
       }
+      Some(Unlowered(failure)) => mut self.settlement.failures.push(own failure)
+      None => return Err(Interruption.Evicted([pending.symbol]))
     }
-    let record_digest = digest_of(record)
-    var settled = own record
-    let referenced_units = own settled.references
-    settled.references = []
-    var references: List[symbol.Symbol] = []
-    for reference in own referenced_units {
-      let referenced = symbol_of(reference)
-      mut references.push(referenced)
-      if !state.dependencies.has_unit(referenced)? {
-        mut self.include(referenced, own reference, declarations: [])
-      }
-    }
-    mut self.settlement.settle_unit(
-      symbol,
-      own unit,
-      own settled,
-      record_digest,
-      own references,
-      state.code,
-      digest_declared,
-      resolve_position,
-    )?
   }
-  write_artifacts(entries)
+  Ok(Unit)
 }
 
 public fn Discovery.lower(
