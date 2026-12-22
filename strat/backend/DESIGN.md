@@ -6,43 +6,54 @@ Each package's types and public functions are final enough to implement
 against. A body that is `todo` is unimplemented.
 
 ```text
-MIR ─► elaboration ─► resolution ─► body ─► translation ─► ssa ─► optimization ─► ssa
-            instances ─┘   │  glue ───┘         │                                  │
-                           └─► expansion        │                           ┌──────┼──────┐
-                                                │                         arm64  x86_64  wasm
-                           structural, runtime ─┴─► emission                └──┬───┘
-                                                                            object ─► linker ─► image
+MIR ─► elaboration ─► resolution ─► procedure ─► translation ─► ssa ─► optimization ─► ssa
+            instances ─┘   │  glue ───┘              │                                  │
+                           ├─► expansion             │                           ┌──────┼──────┐
+                           └─► evidence              │                         arm64  x86_64  wasm
+                                structural, runtime ─┴─► emission                └──┬───┘
+                                                                                 object ─► linker ─► image
 ```
 
 ## From MIR to SSA
 
-`body` is a program format of its own: plain data with layouts, byte offsets,
-symbols, and explicit checks, and no type of the front end. It separates two
-questions. `resolution` answers what a program means: which function a call
+`procedure` is a program format of its own: values with layouts, places, and
+operations that name their failures, with no type of the front end. It separates
+two questions. `resolution` answers what a program means: which function a call
 reaches, how a type is laid out, and where evidence and captured values are
 stored. `translation` answers how the machine does it.
 
 | Package | Input | Output | Never imports |
 |---|---|---|---|
-| `resolution` | An elaborated MIR graph and an instance | `body.Body` | `ssa`, `emission`, `regions` |
-| `glue` | An instance without a MIR body | `body.Body` | `mir`, `ssa`, `emission` |
-| `translation` | `body.Body` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
-| `expansion` | One buffer or foreign operation | Statements of `body` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
+| `resolution` | An elaborated MIR graph and an instance | `procedure.Procedure` | `ssa`, `emission`, `regions` |
+| `glue` | An instance without a MIR body | `procedure.Procedure`, or a `Datum` for a table | `mir`, `ssa`, `emission` |
+| `expansion` | One foreign or runtime operation | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
+| `evidence` | The parts of an evidence record or a capability table | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
+| `translation` | `procedure.Procedure` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
 | `emission` | Calls of `Writer` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
 - **Capabilities and closures are not special after `resolution`.** Evidence is
   a record in a local, a closure is a record of a code address and an
-  environment, and a call through either is a `body.Callee`.
-- **Decisions are in the program.** No table beside a `Body` says what a
-  statement means.
-- **Intrinsics are ordinary statements.** `expansion` writes a push, for example,
-  as a resize when the buffer is full and two assignments. `body.Primitive` holds
-  only what statements cannot express: allocation, copying a range, and atomic
-  access.
+  environment, and a call through either is a `procedure.Callee`.
+- **Decisions are in the program.** No table beside a `Procedure` says what an
+  operation means.
+- **A procedure names items, not symbols.** An `Item` is an instance, a text, a
+  literal, or a part of the runtime. `Procedure.list_items` and
+  `Datum.list_instances` derive what a unit references, so a unit cannot name
+  what it does not reference.
+- **A check belongs to its operation.** `Checked` holds an operation with the block
+  that it continues at when it fails, or states that it is proven not to fail.
+- **A local declares what it depends on.** `Dependencies` lists the origins of the
+  memory that the local's pointers reach. The writer rejects a store of a pointer
+  whose origin the local does not declare.
+- **An operation on a buffer is one effect.** `translation` writes a push,
+  for example, as a resize when the buffer is full and a store. `expansion`
+  writes the operations that call C or the runtime.
 - **An address converted to an integer is exposed.** `translation` relates the
   memory that it reaches to `External`, and an access through an integer address
   is an access to `External`.
-- **An environment or provider is the first entry of `Body.parameters`.**
+- **Hidden parameters have fixed positions.** The environment of a closure and the
+  evidence record of a method come first. The evidence of a direct call and the
+  capability table of a closure come after the declared parameters.
 - **`emission.Writer` builds SSA for every function but the routines.**
   `translation` and `structural` use it, and see no region, contents value, or
   block under construction. `runtime` uses `ssa.Builder`, so `finish` does not
@@ -58,7 +69,10 @@ stored. `translation` answers how the machine does it.
 - **An inferred footprint narrows the declared effects.** `thread` takes the
   footprints of the callees. It cuts each declared effect down to the places that the
   callee's footprint names, in the callee's own names, and then replaces them by the
-  places of the arguments. An effect that ends or creates memory stays as declared,
+  places of the arguments. The access is the weaker of the declared and the inferred
+  one. A footprint records one access for a whole region, so a place that the callee
+  only reads is listed as written if the callee writes other memory of its region.
+  An effect that ends or creates memory stays as declared,
   except a partial free of a callee that frees nothing. No address is analyzed to
   find where an argument points.
 - **`finish` compares the body with its signature.** The two are written by
@@ -109,27 +123,6 @@ stored. `translation` answers how the machine does it.
   is neither freed nor reached from the result, an access to memory that `adopt`
   moved, an effect without a place, and an undeclared effect.
 
-### Rules of `body`
-
-1. The producer starts blocks in the order of MIR, and a block's index is its
-   position in that order. A jump to an equal or lower index is a back edge.
-2. A check is a comparison, a `Branch`, and a block that calls a failure routine
-   and ends in `Unreachable`. A divisor and a float converted to an integer are
-   valid where the statement stands.
-3. A place is dereferenceable for the size of its layout. A place that can lie
-   past the end, such as the start of a slice, has an empty layout.
-4. Storing an address, or copying a value that contains one, relates the memory
-   behind both. No table states loans.
-5. `Call.borrowed` lists the places that the result can point into.
-   `Call.retained` lists the places whose address the callee keeps, which are
-   then `External`.
-6. `Pointee` states what a callee does to the memory behind an argument's
-   pointers. `Consume` applies to one object, so it never covers memory that the
-   argument only views. `Change` includes freeing a part.
-7. An argument passed by address reads a place, and the callee can overwrite a
-   consumed one.
-8. The target of an `Aggregate` or `Variant` does not overlap its operands.
-
 ## Rules
 
 1. Only `instances`, `elaboration`, `resolution`, `glue`, `foreign`, `runtime`,
@@ -176,7 +169,9 @@ A program that the C backend compiles and this one does not is a defect.
   do not fit into memory ends as any function does whose frame is too large:
   the stack is exhausted.
 - The distance of a call is the linker's matter. It reaches a far target
-  through a stub. An image holds at most 2 GiB, since the rows of the function
+  through a stub. An arm64 function longer than `object.longest_branching_fragment`
+  has no `Arm64Branch26`: its calls go through a register that holds the address,
+  and so do its jumps that a branch does not reach. An image holds at most 2 GiB, since the rows of the function
   table hold signed distances of 32 bits.
 - Only the edges can fail: the store, and writing the image, when the disk or
   the system refuses.
@@ -202,10 +197,7 @@ type between the two layers is wrong, and the type is what changes.
 
 | Fact | Known in | Lost in | Reconstructed by |
 |---|---|---|---|
-| The variants that a `match` selects among | MIR | `body` | `FormSwitches` |
-| Which operation a check guards | MIR | `body` | The check patterns of `SimplifyExpressions` |
-| The places that a view borrows from | The ownership checker | MIR | `translation` and `regions`, from stored addresses |
-| Which static objects a program changes | `runtime` | `body.Root.Static` | `expansion`, which exposes their addresses |
+| Which operation a check guards | `procedure` | `ssa` | The check patterns of `SimplifyExpressions` |
 | Proven ranges, orders, and disjointness | The prover | The prover's stored result | `SimplifyExpressions`, in part |
 
 Each row is a defect to remove.
@@ -479,12 +471,38 @@ footprint. A caller depends on the summary and on nothing else, so an edit that
 leaves the summary unchanged does not thread the callers again. A development build
 threads each body by itself.
 
-The driver stores the linked program, with its references and placements, in one
-compact file that each command loads. `records` keeps sorted
-keys and records in the bytes of the file and decodes a record when it is looked
-up. An edit appends a checked segment, and a file that has grown by an eighth is
-rewritten. For 25,000 units, to load, edit one function, link, and write takes 4
-to 7 ms.
+`stored_program` keeps what the next build needs in one file for each program:
+the linked program with its units and references, the placements with the
+addresses, and the baseline. The baseline names the revision of the code database
+that the program was built from. The backend stores its bytes and does not read
+them. The next build passes the baseline to the front end, which answers with the
+changed and the relocated definitions.
+
+The linked program and the placements are two sections, and each package defines
+its own format with `records`. `records` keeps sorted keys and records in the
+bytes of a section and decodes a record when it is looked up. A small edit extends
+a section by a checked segment, and a section that has grown by an eighth is
+encoded again.
+
+The image carries a stamp, and the file has the stamp in its name and in the digest
+of its format. The image alone therefore selects the program that describes it. A
+build goes through these steps:
+
+1. It reads the stamp of the image and loads the program stored for it.
+2. It compiles the change and links it, which yields an update of the image and the
+   new placements.
+3. It writes the new image to a temporary file. The old image does not change.
+4. `replace_program` writes the program for the new stamp, renames the new image
+   over the old one, and removes the programs of other stamps.
+
+The rename of the image is the only commit point. Before it, the old image names
+the old program, which still exists. After it, the new image names the new
+program. A build that changes no byte of the image keeps the stamp and replaces
+the program by a rename.
+
+If the image has no stamp, or no intact program of the same compiler is stored for
+it, the build starts from an empty program. It reuses the artifacts of `store` and
+links the whole image.
 
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
@@ -496,6 +514,44 @@ edit of a body recompiles the instances of that function and nothing else. A rel
 also uses the summary of each callee and the two other relations of `relations`.
 Each is stored separately, so a changed escape does not invalidate a consumer of a
 range.
+
+## The image of a development build
+
+`image.render` writes a release: each segment is as long as its contents.
+`image.render_patchable` writes a development image, which a later build changes
+in place of its copy:
+
+| Part of the file | Contents | Written by a patch |
+|---|---|---|
+| Header | Load commands or program headers, the entry, the stamp | Whole |
+| Segments | Code, read-only data, and writable data, each followed by reserved zeros | The changed bytes in ELF, the changed pages of 16 KiB in Mach-O |
+| Tables | The imports, the starts of the fixup chains, and the map of the file, followed by reserved zeros | Whole |
+| Signature (Mach-O) | The hash of each page of 4 KiB | The hashes of the pages that were written |
+
+- **The map is in the image.** It lists the segments with their addresses, file
+  offsets, and lengths, and the imports in the order of their ordinals. A Mach-O
+  file locates it with `LC_NOTE`, an ELF file with a note.
+- **The stamp is `LC_UUID` or the GNU build ID.** A patch derives it from the
+  previous stamp and the bytes that it writes, so no build hashes the whole file.
+- **Reserved space is a quarter of the length and 64 KiB more.** If a segment or the
+  tables outgrow it, `PatchPlan.revise` renders the whole file again from the old
+  one, with new reserved space. The linker moves no address then.
+- **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
+  replaces leave their chain, and new pointers enter it.
+- **A development image has no symbol table.** Its names would be stale after a
+  patch.
+
+`image` reads and writes no file. A `PatchPlan` lists the ranges of the old file that
+it needs and returns the writes. `image_file` reads the ranges, clones the file,
+writes, and renames. It never changes the published file, because macOS can kill a
+process whose signed executable changes, and Linux refuses to write to a running one.
+
+| System | Copy |
+|---|---|
+| macOS | `cp -c`, a clone on APFS, else a copy |
+| Linux | `cp --reflink=auto`, a clone on Btrfs and XFS, else a copy in the kernel |
+
+A copy costs work proportional to the image. On ext4, only this step of a patch does.
 
 ## Open decisions
 

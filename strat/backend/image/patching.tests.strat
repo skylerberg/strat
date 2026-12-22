@@ -1,0 +1,256 @@
+use backend.linker
+use backend.object
+use backend.symbol
+use standard.cryptography
+
+type LoadedImage(entry: UInt64, imports: List[linker.ImportSlot], segments: List[Segment], fixups: Map[UInt64, Fixup])
+
+let nothing: linker.Update = linker.Update(patches: [], imports: [], pointers: [], call_slots: [])
+
+fn read_ranges(file: List[UInt8], ranges: List[ByteRange]) -> List[List[UInt8]]
+  uses Panic
+{
+  ranges.map(fn(range) { file[range.offset..range.offset + range.length].copy() })
+}
+
+fn open_image(file: List[UInt8]) -> PatchableImage
+  uses Panic
+{
+  let header = read_header(file).expect("the file has a stamp")
+  let record = header.record.expect("the file has a map")
+  header.open(file[record.offset..record.offset + record.length]).expect("the map is intact")
+}
+
+fn trim_zeros(bytes: List[UInt8]) -> List[UInt8] {
+  var length = bytes.length()
+  while length > 0 && bytes[length - 1] == 0
+    invariant length <= bytes.length()
+    decreases length
+  {
+    length -= 1
+  }
+  bytes[..length].copy()
+}
+
+fn load_image(file: List[UInt8]) -> LoadedImage
+  uses Panic
+{
+  let map = open_image(file).map
+  let segments = map.segments.map(fn(segment) {
+    Segment(space: segment.space.copy(), bytes: file[segment.offset..segment.offset + segment.length].copy())
+  })
+  var fixups: Map[UInt64, Fixup] = [:]
+  if map.format is MachO {
+    let room = map.room_offset().ok().expect("the room has an offset")
+    let page_starts = read_page_starts(file[room..], segment_count: segments.length()).expect("the chains start")
+    for segment, starts in segments.zip(page_starts) {
+      for page, start in starts.enumerate() {
+        read_chain(segment, page * mach_o_page, start, mut fixups).expect("the chain ends in its page")
+      }
+    }
+  }
+  let trimmed = segments.map(fn(segment) { Segment(space: segment.space.copy(), bytes: trim_zeros(segment.bytes)) })
+  LoadedImage(entry: map.entry, imports: map.imports.copy(), segments: own trimmed, own fixups)
+}
+
+fn plan_change(file: List[UInt8], entry: UInt64, update: linker.Update) -> PatchPlan
+  uses Panic
+{
+  open_image(file).plan(entry, update).ok().expect("the update is valid").expect("the update changes the image")
+}
+
+fn revise(file: List[UInt8], entry: UInt64, update: linker.Update) -> ImageRevision
+  uses Panic
+{
+  let plan = plan_change(file, entry, update)
+  let contents = read_ranges(file, plan.list_ranges().ok().expect("the ranges are known"))
+  plan.revise(contents).ok().expect("the image accepts the update")
+}
+
+fn apply_revision(file: List[UInt8], revision: ImageRevision) -> List[UInt8]
+  uses Panic
+{
+  match revision {
+    Replaced(bytes, ..) => bytes.copy()
+    Patched(writes, ..) => {
+      var patched = file.copy()
+      for write in writes {
+        write_at(mut patched, write.offset, write.bytes)
+      }
+      if patched.length() != file.length() {
+        Panic.crash("a patch changed the length of the file")
+      }
+      patched
+    }
+  }
+}
+
+fn patchable(format: Format, contents: Contents) -> List[UInt8]
+  uses Panic
+{
+  render_patchable(format, contents).ok().expect("the contents render")
+}
+
+fn hold_same_program(first: List[UInt8], second: List[UInt8]) -> Bool
+  uses Panic
+{
+  load_image(first) == load_image(second)
+}
+
+fn join_updates(first: linker.Update, second: linker.Update) -> linker.Update {
+  var joined = first.copy()
+  mut joined.patches.append_items(second.patches)
+  mut joined.imports.append_items(second.imports)
+  mut joined.pointers.append_items(second.pointers)
+  joined
+}
+
+fn extend(contents: Contents, change: linker.Update) -> Contents {
+  contents.copy() with (update: join_updates(contents.update, change))
+}
+
+fn import_of(name: String, address: UInt64) -> linker.ImportSlot {
+  linker.ImportSlot(symbol: symbol.Import(library: None, name: name.copy(), version: None), address)
+}
+
+fn patch_byte(address: UInt64) -> linker.Update {
+  nothing.copy() with (patches: [linker.Patch(address, bytes: [1])])
+}
+
+fn small_change(format: Format) -> linker.Update
+  uses Panic
+{
+  let spaces = list_spaces(format)
+  let code = spaces[0].start
+  let read_only = spaces[1].start
+  let writable = spaces[2].start
+  linker.Update(
+    patches: [
+      linker.Patch(address: code + 0x3FFE, bytes: [21, 22, 23, 24]),
+      linker.Patch(address: read_only + 0x4010, bytes: (code + 4).to_little_endian_bytes().to_list()),
+      linker.Patch(address: writable + 0x5000, bytes: [8]),
+    ],
+    imports: [import_of("read", writable + 0x5008)],
+    pointers: [read_only + 0x4010],
+    call_slots: [],
+  )
+}
+
+fn is_patched_like_rendered(format: Format) -> Bool
+  uses Panic
+{
+  let contents = contents_of(format)
+  let change = small_change(format)
+  let file = patchable(format, contents)
+  let revision = revise(file, contents.entry, change)
+  let joined = extend(contents, change)
+  revision is Patched(..) && hold_same_program(apply_revision(file, revision), patchable(format, joined))
+}
+
+test "a patched Mach-O file holds the program that a rendered one holds" uses Panic {
+  assert is_patched_like_rendered(Format.MachO)
+}
+
+test "a patched arm64 ELF file holds the program that a rendered one holds" uses Panic {
+  assert is_patched_like_rendered(arm64_linux)
+}
+
+test "a patched ELF file differs from a rendered one only in its stamp" uses Panic {
+  let contents = contents_of(x86_linux)
+  let change = patch_byte(contents.entry).copy() with (imports: [import_of("read", contents.spaces[2].start + 0x100)])
+  let file = patchable(x86_linux, contents)
+  let patched = apply_revision(file, revise(file, contents.entry, change))
+  var rendered_file = patchable(x86_linux, extend(contents, change))
+  write_at(mut rendered_file, elf_stamp_offset, patched[elf_stamp_offset..elf_stamp_offset + 16])
+  assert patched == rendered_file
+}
+
+test "bytes that replace a pointer remove it from the chain of its page" uses Panic {
+  let contents = contents_of(Format.MachO)
+  let pointer = contents.update.pointers[0]
+  let file = patchable(Format.MachO, contents)
+  assert load_image(file).fixups.contains_key(pointer)
+  let patched = load_image(apply_revision(file, revise(file, contents.entry, patch_byte(pointer + 4))))
+  assert !patched.fixups.contains_key(pointer)
+  assert patched.fixups.length() == 2
+}
+
+test "the signature of a patched Mach-O file hashes each of its pages" uses Panic {
+  let contents = contents_of(Format.MachO)
+  let file = patchable(Format.MachO, contents)
+  let patched = apply_revision(file, revise(file, contents.entry, small_change(Format.MachO)))
+  let signature = half_word_at(patched, find_command(patched, 0x1D, skipped: 0) + 8)
+  assert patched[signature + hashes_start..] == hash_pages(patched[..signature])
+}
+
+test "a patch gives the image another stamp" uses Panic {
+  for format in [Format.MachO, x86_linux] {
+    let contents = contents_of(format)
+    let file = patchable(format, contents)
+    let revision = revise(file, contents.entry, small_change(format))
+    let Patched(stamp, ..) = revision else {
+      Panic.crash("expected a patch")
+    }
+    assert read_header(apply_revision(file, revision)).expect("the file has a stamp").stamp == stamp
+    assert read_header(file).expect("the file has a stamp").stamp != stamp
+  }
+}
+
+test "an update without a change needs no patch" uses Panic {
+  let contents = contents_of(Format.MachO)
+  assert open_image(patchable(Format.MachO, contents)).plan(contents.entry, nothing) is Ok(None)
+}
+
+test "an entry that moves is a patch" uses Panic {
+  for format in [Format.MachO, x86_linux] {
+    let contents = contents_of(format)
+    let file = patchable(format, contents)
+    let moved = contents.entry - 4
+    let patched = apply_revision(file, revise(file, moved, nothing))
+    assert hold_same_program(patched, patchable(format, own contents with (entry: moved)))
+  }
+}
+
+test "a segment that outgrows its reserved space moves the segments after it" uses Panic {
+  for format in [Format.MachO, x86_linux, arm64_linux] {
+    let contents = contents_of(format)
+    let file = patchable(format, contents)
+    let change = join_updates(patch_byte(contents.entry + 0x4_0000), small_change(format))
+    let revision = revise(file, contents.entry, change)
+    assert revision is Replaced(..)
+    let joined = extend(contents, change)
+    assert hold_same_program(apply_revision(file, revision), patchable(format, joined))
+  }
+}
+
+test "imports that outgrow their room replace the file" uses Panic {
+  let long_name = String.from_utf8_lossy(List.filled(0x61, count: 0x2_0000))
+  for format in [Format.MachO, x86_linux] {
+    let contents = contents_of(format)
+    let file = patchable(format, contents)
+    let change = nothing.copy() with (imports: [import_of(long_name, contents.spaces[2].start + 0x1000)])
+    let revision = revise(file, contents.entry, change)
+    assert revision is Replaced(..)
+    let joined = extend(contents, change)
+    assert hold_same_program(apply_revision(file, revision), patchable(format, joined))
+  }
+}
+
+test "a patch outside the spaces is an error" uses Panic {
+  let contents = contents_of(x86_linux)
+  let file = patchable(x86_linux, contents)
+  let plan = plan_change(file, contents.entry, patch_byte(0x7000_0000))
+  let read = read_ranges(file, plan.list_ranges().ok().expect("the ranges are known"))
+  assert plan.revise(read) == Err(RenderError.OutsideSpaces(0x7000_0000))
+}
+
+test "an executable that is not rendered for patches has a stamp and no map" uses Panic {
+  for format in [Format.MachO, x86_linux] {
+    assert read_header(rendered(format)) is Some(header) && header.record is None
+  }
+}
+
+test "a file of another program has no stamp" {
+  assert read_header([1, 2, 3]) is None
+  assert read_header(List.filled(0, count: 0x1000)) is None
+}

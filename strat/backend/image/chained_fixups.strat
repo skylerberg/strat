@@ -43,12 +43,14 @@ fn collect_imports(slots: List[linker.ImportSlot]) -> Result[ImportTable, Render
 
 fn collect_fixups(
   segments: List[Segment],
+  first_ordinal: UInt64,
   imports: List[linker.ImportSlot],
   pointers: List[UInt64],
 ) -> Result[List[FixupSlot], RenderError] {
   var slots: List[FixupSlot] = []
   for index in 0..imports.length() {
-    mut slots.push(FixupSlot(address: imports[index].address, fixup: Fixup.Bind(narrow(index)?)))
+    let ordinal = first_ordinal.checked_add(index).ok_or(RenderError.TooLarge)?
+    mut slots.push(FixupSlot(address: imports[index].address, fixup: Fixup.Bind(narrow(ordinal)?)))
   }
   for address in pointers {
     let Some(index) = find_segment(segments, address) else {
@@ -63,7 +65,6 @@ fn collect_fixups(
     }
     mut slots.push(FixupSlot(address, fixup: Fixup.Rebase(target - mach_o_base)))
   }
-  mut slots.sort_by_key(fn(slot) { slot.address })
   Ok(own slots)
 }
 
@@ -80,10 +81,11 @@ fn encode_fixup(fixup: Fixup, stride: UInt64) -> Result[UInt64, RenderError] {
 
 fn chain_segment(segment: mut Segment, slots: List[FixupSlot]) -> Result[List[UInt16], RenderError] {
   var page_starts: List[UInt16] = []
-  for index in 0..slots.length() {
+  let first = bisect(slots, is_before: fn(slot) { slot.address < segment.space.start })
+  for index in first..slots.length() {
     let address = slots[index].address
     if !segment.contains(address) {
-      continue
+      break
     }
     let offset = address - segment.space.start
     if offset % 8 != 0 || segment.bytes.length() - offset < 8 || (index > 0 && slots[index - 1].address == address) {
@@ -110,17 +112,39 @@ fn chain_segment(segment: mut Segment, slots: List[FixupSlot]) -> Result[List[UI
   Ok(own page_starts)
 }
 
+fn chain_segments(segments: mut List[Segment], slots: List[FixupSlot]) -> Result[List[List[UInt16]], RenderError] {
+  var page_starts: List[List[UInt16]] = List.with_capacity(segments.length())
+  for segment in mut segments {
+    mut page_starts.push(chain_segment(mut segment, slots)?)
+  }
+  Ok(own page_starts)
+}
+
+let fixups_header: UInt32 = 32
+
+let starts_header: UInt64 = 22
+
+fn bound_fixups(segments: List[MappedSegment], imports: ImportTable) -> Option[UInt64] {
+  var length = segments.length().checked_add(3)?.checked_multiply(4)?.checked_add(UInt64.from_integer(fixups_header))?
+  for segment in segments {
+    if !(segment.space.section is Code) {
+      let page_count = segment.length / mach_o_page + 1
+      length = length.checked_add(starts_header + 2)?.checked_add(page_count.checked_multiply(2)?)?
+    }
+  }
+  length.checked_add(imports.entries.length().checked_multiply(4)?)?.checked_add(imports.names.bytes.length())
+}
+
 fn encode_fixups(
-  segments: mut List[Segment],
-  slots: List[FixupSlot],
+  segments: List[MappedSegment],
+  starts_by_segment: List[List[UInt16]],
   imports: ImportTable,
 ) -> Result[List[UInt8], RenderError] {
   var starts = binary.Encoder.new()
   var offsets: List[UInt32] = [0]
   let table_length = narrow(segments.length())?.checked_multiply(4).ok_or(RenderError.TooLarge)?
   let first_offset = table_length.checked_add(12).ok_or(RenderError.TooLarge)?
-  for segment in mut segments {
-    let page_starts = chain_segment(mut segment, slots)?
+  for segment, page_starts in segments.zip(starts_by_segment) {
     if page_starts.is_empty() {
       mut offsets.push(0)
       continue
@@ -129,7 +153,7 @@ fn encode_fixups(
       return Err(RenderError.TooLarge)
     }
     mut offsets.push(first_offset.checked_add(narrow(starts.length())?).ok_or(RenderError.TooLarge)?)
-    mut starts.uint32(UInt32.from_integer(22 + 2 * page_starts.length()), order: little)
+    mut starts.uint32(UInt32.from_integer(starts_header + 2 * page_starts.length()), order: little)
     mut starts.uint16(UInt16.from_integer(mach_o_page), order: little)
     mut starts.uint16(6, order: little)
     mut starts.uint64(segment.space.start - mach_o_base, order: little)
@@ -147,16 +171,107 @@ fn encode_fixups(
   append_half_words(mut body, [narrow(offsets.length())?])
   append_half_words(mut body, offsets)
   mut body.bytes(starts.written())
-  let header_length: UInt32 = 32
-  let imports_offset = header_length.checked_add(narrow(body.length())?).ok_or(RenderError.TooLarge)?
+  let imports_offset = fixups_header.checked_add(narrow(body.length())?).ok_or(RenderError.TooLarge)?
   append_half_words(mut body, imports.entries)
-  let names_offset = header_length.checked_add(narrow(body.length())?).ok_or(RenderError.TooLarge)?
+  let names_offset = fixups_header.checked_add(narrow(body.length())?).ok_or(RenderError.TooLarge)?
   mut body.bytes(imports.names.bytes)
   var encoder = binary.Encoder.new()
   append_half_words(
     mut encoder,
-    [0, header_length, imports_offset, names_offset, narrow(imports.entries.length())?, 1, 0, 0],
+    [0, fixups_header, imports_offset, names_offset, narrow(imports.entries.length())?, 1, 0, 0],
   )
   mut encoder.bytes(body.written())
   Ok(own encoder.finish())
+}
+
+fn read_page_starts(fixups: List[UInt8], segment_count: UInt64) -> Option[List[List[UInt16]]] {
+  let header = UInt64.from_integer(fixups_header)
+  if header > fixups.length() {
+    return None
+  }
+  let body = fixups[header..]
+  var offsets = binary.Decoder.new(body)
+  if UInt64.from_integer(mut offsets.uint32(little).ok()?) != segment_count.checked_add(2)? {
+    return None
+  }
+  let _ = mut offsets.uint32(little).ok()?
+  var starts_by_segment: List[List[UInt16]] = []
+  for _ in 0..segment_count {
+    let offset = UInt64.from_integer(mut offsets.uint32(little).ok()?)
+    var page_starts: List[UInt16] = []
+    if offset != 0 {
+      if offset > body.length() {
+        return None
+      }
+      var starts = binary.Decoder.new(body[offset..])
+      mut starts.skip(starts_header - 2).ok()?
+      let page_count = mut starts.uint16(little).ok()?
+      for _ in 0..page_count {
+        mut page_starts.push(mut starts.uint16(little).ok()?)
+      }
+    }
+    mut starts_by_segment.push(own page_starts)
+  }
+  Some(own starts_by_segment)
+}
+
+fn decode_fixup(word: UInt64) -> Fixup {
+  if word >= 0x8000_0000_0000_0000 {
+    Fixup.Bind(UInt32.from_integer(word & 0xFF_FFFF))
+  } else {
+    Fixup.Rebase(word & 0xF_FFFF_FFFF)
+  }
+}
+
+fn read_chain(
+  segment: Segment,
+  page_offset: UInt64,
+  page_start: UInt16,
+  slots: mut Map[UInt64, Fixup],
+) -> Option[Unit] {
+  if page_start == 0xFFFF {
+    return Some(Unit)
+  }
+  var offset = page_offset.checked_add(UInt64.from_integer(page_start))?
+  for _ in 0..mach_o_page / 8 {
+    let word = read_word(segment.bytes, offset)?
+    mut slots.insert(segment.space.start.checked_add(offset)?, decode_fixup(word))
+    let stride = (word >> 51) & 0xFFF
+    if stride == 0 {
+      return Some(Unit)
+    }
+    offset = offset.checked_add(stride * 4)?
+  }
+  None
+}
+
+fn revise_slots(
+  format: Format,
+  segments: List[Segment],
+  first_ordinal: UInt64,
+  update: linker.Update,
+  previous: own Map[UInt64, Fixup],
+) -> Result[List[FixupSlot], RenderError] {
+  if format is Elf(_) {
+    return Ok([])
+  }
+  var retained = own previous
+  for patch in update.patches {
+    let end = patch.address.checked_add(patch.bytes.length()).ok_or(RenderError.TooLarge)?
+    for word in patch.address / 8..(end / 8).checked_add(1).ok_or(RenderError.TooLarge)? {
+      let address = word.checked_multiply(8).ok_or(RenderError.TooLarge)?
+      if address < end {
+        mut retained.remove(address)
+      }
+    }
+  }
+  for slot in update.imports {
+    mut retained.remove(slot.address)
+  }
+  var slots = collect_fixups(segments, first_ordinal, update.imports, update.pointers)?
+  for address, fixup in retained {
+    mut slots.push(FixupSlot(address, fixup))
+  }
+  mut slots.sort_by_key(fn(slot) { slot.address })
+  Ok(own slots)
 }
