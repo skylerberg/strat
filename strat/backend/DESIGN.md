@@ -947,7 +947,8 @@ a copy of it in place:
 |---|---|---|
 | Header | Load commands or program headers, the entry, the stamp | Whole |
 | Segments | Code, read-only data, and writable data, each followed by reserved zeros | The changed bytes in ELF, the changed pages of 16 KiB in Mach-O |
-| Tables | The imports, the starts of the fixup chains, and the map of the file, followed by reserved zeros | Whole |
+| Tables | The imports, the starts of the fixup chains, the section headers of ELF, and the map of the file, followed by reserved zeros | Whole |
+| Symbols | An entry for each function, and the names, each followed by reserved zeros | The changed bytes in ELF, the changed pages of 4 KiB in Mach-O |
 | Signature (Mach-O) | The hash of each page of 4 KiB | The hashes of the pages that were written |
 
 - **The map is in the image.** It lists the segments with their addresses and
@@ -962,8 +963,15 @@ a copy of it in place:
   patch reads the hashes of the old file and hashes only the pages that it writes.
 - **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
   replaces leave their chain, and new pointers enter it.
-- **An image has no symbol table and no section table.** The names would be stale
-  after a patch, and no loader reads the sections.
+- **An image names its functions.** The linker gives each code fragment an entry, which
+  keeps its index while the function exists, and a place for its name, which is that of
+  the fragment. A patch writes the entries of the functions that move, enter, leave, or
+  change their length, and the names that are new. The entries and the names have a
+  reserve of their own behind the tables, and are copied as a whole if they outgrow it or
+  if a region takes their place. An unused name keeps its bytes until the next full build.
+- **An ELF image has the section headers that tools need.** An entry of a function names
+  its section, `perf` looks for the build ID in a section, and `readelf` expects the
+  dynamic tables in one.
 
 `image` reads and writes no file. A `PatchPlan` lists the ranges of the old file that
 it needs and returns the writes. `image_file` reads the ranges, clones the file,
@@ -985,3 +993,5 @@ A copy costs work proportional to the image. On ext4, only this step of a patch 
 - **Pass correctness.** `ssa.check` proves that a draft is well formed. It
   does not prove that a pass preserves behavior. Only the rules of `rules`
   carry that proof, and the interpreter tests the rest.
+- **`strip`.** It refuses a Mach-O image and breaks an ELF image, because the header page,
+  the map, and the reserves lie in no section.
