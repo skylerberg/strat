@@ -11,9 +11,7 @@ type Reached =
   | Held(local: UInt64)
   | Static
 
-type Binding(reached: Reached, mode: language.Mode)
-
-type Bindings(by_local: Map[UInt64, List[Binding]])
+type Bindings(by_local: Map[UInt64, List[Reached]])
 
 type Location = Owned | Copied | Elsewhere
 
@@ -65,10 +63,11 @@ fn find_reached(
   let Local(origin) = source.root else {
     return Ok(Reached.Static)
   }
-  let place = adapt(locate(mut typing, scope, source)?, scope.find_local(bound)?.type)?
+  let known = scope.find_local(bound)?
+  let place = adapt(locate(mut typing, scope, source)?, known.contents())?
   match find_location(mut typing, place)? {
-    Owned | Copied => Ok(Reached.Storage(origin))
-    Elsewhere => Ok(Reached.Held(origin))
+    Owned => Ok(Reached.Storage(origin))
+    Copied | Elsewhere => Ok(Reached.Held(origin))
   }
 }
 
@@ -79,12 +78,12 @@ fn list_bindings(
 ) -> Result[Bindings, Inconsistency]
   uses RunForever
 {
-  var by_local: Map[UInt64, List[Binding]] = [:]
+  var by_local: Map[UInt64, List[Reached]] = [:]
   for block in body.blocks {
     for statement in block.statements {
-      if statement.kind is Basic(Bind(local, source, mode, ..)) && !scope.is_erased(mir.Place.local(local)) {
+      if statement.kind is Basic(Bind(local, source, ..)) && !scope.is_erased(mir.Place.local(local)) {
         let reached = find_reached(mut typing, scope, local, source)?
-        mut by_local.get_or_insert(local, default: []).push(Binding(own reached, mode))
+        mut by_local.get_or_insert(local, default: []).push(own reached)
       }
     }
   }
@@ -109,8 +108,8 @@ fn Bindings.list_storage(self, recorded: mir.BodyDependencies, source: mir.Sourc
       mut storage.push(copy root)
       continue
     }
-    for binding in bindings {
-      match binding.reached {
+    for reached in bindings {
+      match reached {
         Storage(origin) => mut pending.push(mir.SourceRoot.Storage(origin))
         Held(origin) => if recorded.locals.get(origin) is Some(known) {
           for dependency in known.held {
@@ -154,44 +153,59 @@ fn Bindings.rename_dependencies(
   renamed
 }
 
-fn Bindings.list_origins(
-  self,
-  recorded: mir.BodyDependencies,
-  ids: Map[UInt64, UInt64],
-  local: UInt64,
-) -> List[mir.Dependency]
-  uses RunForever
-{
-  var origins: List[mir.Dependency] = []
-  for root in self.list_storage(recorded, mir.SourceRoot.Storage(local)) {
-    if rename_root(ids, root) is Some(stored) {
-      let origin = mir.Source(root: copy stored, path: [])
-      mut origins.push(mir.Dependency(path: [], source: own origin, access: mir.SourceAccess.Mut))
+fn list_bound_modes(body: mir.GraphBody) -> Map[UInt64, language.Mode] {
+  var modes: Map[UInt64, language.Mode] = [:]
+  for block in body.blocks {
+    for statement in block.statements {
+      if statement.kind is Basic(Bind(local, mode, ..)) && copy modes.get(local) != Some(language.Mode.Mut) {
+        mut modes.insert(local, mode)
+      }
     }
   }
-  origins
+  modes
 }
 
-fn Bindings.classify(
-  self,
+fn know_local(
+  id: executable.LocalId,
+  contents: own instances.Type,
+  mode: Option[language.Mode],
+  is_rebound: Bool,
+) -> KnownLocal {
+  match mode {
+    None => KnownLocal(id, type: own contents, holding: Holding.Value)
+    Some(_) if !is_rebound => KnownLocal(id, type: own contents, holding: Holding.Place)
+    Some(Mut) => KnownLocal(id, type: instances.Type.Mutable(own contents), holding: Holding.Borrow)
+    Some(_) if contents is View(_) => KnownLocal(id, type: own contents, holding: Holding.Value)
+    Some(_) => KnownLocal(id, type: instances.Type.View(own contents), holding: Holding.Borrow)
+  }
+}
+
+fn list_dependencies(
+  typing: mut representation.Types,
+  bindings: Bindings,
   recorded: mir.BodyDependencies,
   ids: Map[UInt64, UInt64],
-  local: UInt64,
-  is_rebound: Bool,
-) -> executable.LocalKind
+  index: UInt64,
+  local: KnownLocal,
+) -> Result[mir.LocalDependencies, Inconsistency]
   uses RunForever
 {
-  let Some(bindings) = self.by_local.get(local) else {
-    return executable.LocalKind.Stored
+  let known = require(recorded.locals.get(index))?
+  let behind = bindings.rename_dependencies(recorded, ids, known.behind)
+  let contents = bindings.rename_dependencies(recorded, ids, known.held)
+  if !(local.holding is Borrow) {
+    return Ok(mir.LocalDependencies(held: own contents, own behind))
   }
-  if !is_rebound {
-    return executable.LocalKind.Bound
-  }
-  let is_mutable = bindings.any(fn(binding) { binding.mode is Mut })
-  executable.LocalKind.Rebound(
-    mode: if is_mutable { language.Mode.Mut } else { language.Mode.Read },
-    origins: self.list_origins(recorded, ids, local),
+  let place = mir.Dependency(
+    path: [],
+    source: mir.Source(root: mir.SourceRoot.Storage(index), path: []),
+    access: if local.type is Mutable(_) { mir.SourceAccess.Mut } else { mir.SourceAccess.Read },
   )
+  var held = bindings.rename_dependencies(recorded, ids, [own place])
+  if local.type is View(viewed) && accept_type(mut typing.find_view(viewed))? is Copied(_) {
+    mut held.append(contents.filter(fn(dependency) { !held.contains(dependency) }))
+  }
+  Ok(mir.LocalDependencies(own held, own behind))
 }
 
 type DeclaredLocals(locals: List[executable.Local], scope: Scope)
@@ -225,25 +239,24 @@ fn declare_locals(
     system,
   )
   let ids = number_locals(body)
+  let modes = list_bound_modes(body)
   for local, id in ids {
-    let type = scope.instantiate(mut typing, require(body.locals.get(local))?.local_type)?
-    mut scope.locals.insert(local, KnownLocal(id: executable.LocalId(id), own type))
+    let info = require(body.locals.get(local))?
+    let contents = scope.instantiate(mut typing, info.local_type)?
+    let is_rebound = info.has_several_bindings || exported.contains(local)
+    let known = know_local(executable.LocalId(id), own contents, mode: copy modes.get(local), is_rebound)
+    mut scope.locals.insert(local, own known)
   }
   let bindings = list_bindings(mut typing, scope, body)?
   var locals: List[executable.Local] = []
-  for local, info in body.locals.enumerate() {
+  for index, info in body.locals.enumerate() {
     if !is_runtime(info) {
       continue
     }
-    let known = require(recorded.locals.get(local))?
-    let is_rebound = info.has_several_bindings || exported.contains(local)
-    let kind = bindings.classify(recorded, ids, local, is_rebound)
-    let dependencies = mir.LocalDependencies(
-      held: bindings.rename_dependencies(recorded, ids, known.held),
-      behind: bindings.rename_dependencies(recorded, ids, known.behind),
-    )
-    let type = copy scope.find_local(local)?.type
-    mut locals.push(executable.Local(own kind, own type, own dependencies, origin: info.origin))
+    let known = scope.find_local(index)?
+    let dependencies = list_dependencies(mut typing, bindings, recorded, ids, index, known)?
+    let kind = if known.holding is Place { executable.LocalKind.Bound } else { executable.LocalKind.Stored }
+    mut locals.push(executable.Local(own kind, type: copy known.type, own dependencies, origin: info.origin))
   }
   Ok(DeclaredLocals(own locals, own scope))
 }
