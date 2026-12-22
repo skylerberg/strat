@@ -67,10 +67,11 @@ fn pass_value(
       } else {
         own value
       }
-      let Stored(location, layout: contents) = passed else {
-        return Err(ValueError.MismatchedValue)
+      match passed {
+        Nothing | Scalar(..) => Err(ValueError.MismatchedValue)
+        Stored(location, layout: contents) => Ok([pass_address(mut writer, location, contents)?])
+        Built(temporary, layout: contents) => Ok([pass_address(mut writer, temporary.location, contents)?])
       }
-      Ok([pass_address(mut writer, location, contents)?])
     }
   }
 }
@@ -102,54 +103,6 @@ fn name_results(
     mut named.push(own pointed)
   }
   Ok(own named)
-}
-
-fn call(
-  layouts: layout.Layouts,
-  writer: mut emission.Writer,
-  callee: own emission.Callee,
-  arguments: own List[List[emission.Argument]],
-  produced: layout.Layout,
-  lifetime: emission.Lifetime,
-  origin: Option[ssa.Origin],
-) -> Result[Value, ValueError] {
-  let no_address: Option[emission.Argument] = None
-  match pass_result(layouts, produced)? {
-    Erased => {
-      let _ = emit_call(mut writer, own callee, convention.order_arguments(no_address, arguments), [], origin)?
-      Ok(Value.Nothing)
-    }
-    ByAddress => {
-      let target = reserve_storage(mut writer, produced, lifetime)
-      let address = pass_address(mut writer, target, produced)?
-      let ordered = convention.order_arguments(Some(own address), arguments)
-      let _ = emit_call(mut writer, own callee, own ordered, [], origin)?
-      Ok(Value.Stored(location: own target, layout: produced))
-    }
-    InRegisters(parts) => {
-      let target = reserve_storage(mut writer, produced, lifetime)
-      let named = name_results(mut writer, parts, target)?
-      let ordered = convention.order_arguments(no_address, arguments)
-      let results = emit_call(mut writer, own callee, own ordered, own named, origin)?
-      for index, part in parts.enumerate() {
-        let value = (copy results.get(index)).ok_or(ValueError.MismatchedValue)?
-        target.field(part.offset)?.store(mut writer, part.scalar, hold_number(value))?
-      }
-      read_stored(mut writer, target, produced)
-    }
-  }
-}
-
-fn call_without_return(
-  writer: mut emission.Writer,
-  callee: own emission.Callee,
-  arguments: own List[List[emission.Argument]],
-  origin: Option[ssa.Origin],
-) -> Result[Unit, ValueError] {
-  let no_address: Option[emission.Argument] = None
-  let _ = emit_call(mut writer, own callee, convention.order_arguments(no_address, arguments), [], origin)?
-  mut writer.end_unreachable()
-  Ok(Unit)
 }
 
 public fn return_value(
@@ -185,15 +138,21 @@ public type CallTarget =
   | Imported(symbol: symbol.Import)
   | Address(code: ssa.ValueId)
 
-public fn call_described(
+type ArrangedCall(
+  target: CallTarget,
+  signature: signature.Signature,
+  arguments: List[List[emission.Argument]],
+  origin: ssa.Origin,
+)
+
+fn arrange_call(
   layouts: layout.Layouts,
   writer: mut emission.Writer,
   target: own CallTarget,
   interface: convention.Interface,
   arguments: own List[Value],
-  lifetime: emission.Lifetime,
   origin: ssa.Origin,
-) -> Result[Value, ValueError] {
+) -> Result[ArrangedCall, ValueError] {
   if !interface.is_in(layouts) {
     return Err(ValueError.UnknownLayout)
   }
@@ -210,17 +169,85 @@ public fn call_described(
     mut passed.push(pass_value(layouts, mut writer, own argument, parameter, arranged.passing)?)
     index = integers.checked_add(index, 1).ok_or(ValueError.TooLarge)?
   }
-  let called = copy lowered.signature
-  let callee = match own target {
+  Ok(ArrangedCall(own target, signature: copy lowered.signature, arguments: own passed, origin))
+}
+
+fn ArrangedCall.emit(
+  self,
+  writer: mut emission.Writer,
+  result_address: own Option[emission.Argument],
+  results: own List[List[emission.PlaceId]],
+) -> Result[List[ssa.ValueId], ValueError] {
+  let called = copy self.signature
+  let callee = match self.target {
     Defined(symbol) => emission.Callee.Declared(signature.Function.Defined(symbol, signature: own called))
-    Imported(symbol) => emission.Callee.Declared(signature.Function.Imported(own symbol, signature: own called))
+    Imported(symbol) =>
+      emission.Callee.Declared(signature.Function.Imported(symbol: copy symbol, signature: own called))
     Address(code) => emission.Callee.Address(address: code, signature: own called)
   }
-  match interface.produced {
-    Returns(layout: produced, ..) => call(layouts, mut writer, own callee, own passed, produced, lifetime, Some(origin))
-    Diverges => {
-      call_without_return(mut writer, own callee, own passed, Some(origin))?
-      Ok(Value.Nothing)
+  let ordered = convention.order_arguments(result_address, self.arguments)
+  emit_call(mut writer, own callee, own ordered, own results, Some(self.origin))
+}
+
+fn ArrangedCall.write_result(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  produced: layout.Layout,
+  target: Location,
+) -> Result[Unit, ValueError] {
+  match pass_result(layouts, produced)? {
+    Erased => {
+      let _ = self.emit(mut writer, result_address: None, results: [])?
+    }
+    ByAddress => {
+      let address = pass_address(mut writer, target, produced)?
+      let _ = self.emit(mut writer, Some(own address), results: [])?
+    }
+    InRegisters(parts) => {
+      let named = name_results(mut writer, parts, target)?
+      let results = self.emit(mut writer, result_address: None, own named)?
+      for index, part in parts.enumerate() {
+        let value = (copy results.get(index)).ok_or(ValueError.MismatchedValue)?
+        target.field(part.offset)?.store(mut writer, part.scalar, hold_number(value))?
+      }
     }
   }
+  Ok(Unit)
+}
+
+public fn call_described(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: own CallTarget,
+  interface: convention.Interface,
+  arguments: own List[Value],
+  origin: ssa.Origin,
+) -> Result[Value, ValueError] {
+  let call = arrange_call(layouts, mut writer, own target, interface, own arguments, origin)?
+  let Returns(layout: produced, ..) = interface.produced else {
+    let _ = call.emit(mut writer, result_address: None, results: [])?
+    mut writer.end_unreachable()
+    return Ok(Value.Nothing)
+  }
+  let built = build_value(mut writer, produced, fn(writer, target) {
+    call.write_result(layouts, mut writer, produced, target)
+  })?
+  read_value(mut writer, own built)
+}
+
+public fn call_into(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: own CallTarget,
+  interface: convention.Interface,
+  arguments: own List[Value],
+  origin: ssa.Origin,
+  destination: Location,
+) -> Result[Unit, ValueError] {
+  let call = arrange_call(layouts, mut writer, own target, interface, own arguments, origin)?
+  let Returns(layout: produced, ..) = interface.produced else {
+    return Err(ValueError.MismatchedValue)
+  }
+  call.write_result(layouts, mut writer, produced, destination)
 }

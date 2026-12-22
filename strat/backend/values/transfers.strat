@@ -12,6 +12,15 @@ fn relate_pointees(writer: mut emission.Writer, first: List[Pointee], second: Li
   }
 }
 
+fn list_objects(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  location: Location,
+  stored: layout.Layout,
+) -> Result[List[emission.PlaceId], ValueError] {
+  Ok(list_pointees(layouts, mut writer, stored, location.position)?.map(fn(pointee) { pointee.object }))
+}
+
 fn list_referents(
   layouts: layout.Layouts,
   writer: mut emission.Writer,
@@ -23,8 +32,8 @@ fn list_referents(
       Some(referent) => Ok([referent])
       None => Ok([])
     }
-    Stored(location, layout: stored) =>
-      Ok(list_pointees(layouts, mut writer, stored, location.position)?.map(fn(pointee) { pointee.object }))
+    Stored(location, layout: stored) => list_objects(layouts, mut writer, location, stored)
+    Built(temporary, layout: stored) => list_objects(layouts, mut writer, temporary.location, stored)
   }
 }
 
@@ -63,38 +72,67 @@ public fn write_value(
       }
       target.store(mut writer, type, held)
     }
-    Stored(location, layout: stored) => {
-      let bytes = numbers.make_constant(mut writer, meaning.word, bits: stored.size)
-      let read = location.access(mut writer, stored.size)?
-      let overwritten = target.access(mut writer, stored.size)?
-      mut writer.copy_bytes(overwritten, read, bytes)
-      relate_pointees(
-        mut writer,
-        list_pointees(layouts, mut writer, stored, target.position)?,
-        list_pointees(layouts, mut writer, stored, location.position)?,
-      )
-      Ok(Unit)
-    }
+    Stored(location, layout: stored) => copy_memory(layouts, mut writer, target, location, stored)
+    Built(temporary, layout: stored) => copy_memory(layouts, mut writer, target, temporary.location, stored)
+  }
+}
+
+fn copy_memory(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: Location,
+  source: Location,
+  stored: layout.Layout,
+) -> Result[Unit, ValueError] {
+  let bytes = numbers.make_constant(mut writer, meaning.word, bits: stored.size)
+  let read = source.access(mut writer, stored.size)?
+  let overwritten = target.access(mut writer, stored.size)?
+  mut writer.copy_bytes(overwritten, read, bytes)
+  relate_pointees(
+    mut writer,
+    list_pointees(layouts, mut writer, stored, target.position)?,
+    list_pointees(layouts, mut writer, stored, source.position)?,
+  )
+  Ok(Unit)
+}
+
+fn find_layout(value: Value) -> Option[layout.Layout] {
+  match value {
+    Nothing | Scalar(..) => None
+    Stored(layout: stored, ..) | Built(layout: stored, ..) => Some(stored)
   }
 }
 
 fn copy_value(layouts: layout.Layouts, writer: mut emission.Writer, value: own Value) -> Result[Value, ValueError] {
-  let Stored(layout: stored, ..) = value else {
+  let Some(stored) = find_layout(value) else {
     return Ok(own value)
   }
-  let target = reserve_storage(mut writer, stored, emission.Lifetime.Statement)
-  write_value(layouts, mut writer, target, value, is_move: false)?
-  Ok(Value.Stored(location: own target, layout: stored))
+  build_value(mut writer, stored, fn(writer, target) {
+    write_value(layouts, mut writer, target, value, is_move: false)
+  })
 }
 
-fn read_stored(writer: mut emission.Writer, location: Location, contents: layout.Layout) -> Result[Value, ValueError] {
-  if contents.size == 0 {
-    return Ok(Value.Nothing)
+fn load_scalar(
+  writer: mut emission.Writer,
+  location: Location,
+  stored: layout.Layout,
+) -> Result[Option[Value], ValueError] {
+  if stored.size == 0 {
+    return Ok(Some(Value.Nothing))
   }
-  match contents.scalar() {
-    Some(type) => Ok(Value.Scalar(held: location.load(mut writer, type)?, type))
-    None => Ok(Value.Stored(location, layout: contents))
+  match stored.scalar() {
+    Some(type) => Ok(Some(Value.Scalar(held: location.load(mut writer, type)?, type)))
+    None => Ok(None)
   }
+}
+
+public fn read_value(writer: mut emission.Writer, value: own Value) -> Result[Value, ValueError] {
+  let scalar: Option[Value] = match value {
+    Nothing | Scalar(..) => None
+    Stored(location, layout: stored) => load_scalar(mut writer, location, stored)?
+    Built(temporary, layout: stored) => load_scalar(mut writer, temporary.location, stored)?
+  }
+  Ok((own scalar).unwrap_or(own value))
 }
 
 public fn load_value(
@@ -103,7 +141,30 @@ public fn load_value(
   location: Location,
   contents: layout.Layout,
 ) -> Result[Value, ValueError] {
-  copy_value(layouts, mut writer, read_stored(mut writer, location, contents)?)
+  let read = read_value(mut writer, Value.Stored(location: copy location, layout: contents))?
+  copy_value(layouts, mut writer, own read)
+}
+
+public fn lend_value[Failure](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: Value,
+  contents: layout.Layout,
+  use_memory: fn(mut emission.Writer, Location) -> Result[Unit, Failure],
+) -> Result[Result[Unit, Failure], ValueError] {
+  match value {
+    Stored(location, ..) => Ok(use_memory(mut writer, location))
+    Built(temporary, ..) => Ok(use_memory(mut writer, temporary.location))
+    Nothing | Scalar(..) => {
+      let built = build_value(mut writer, contents, fn(writer, target) {
+        write_value(layouts, mut writer, target, value, is_move: true)
+      })?
+      let Built(temporary, ..) = built else {
+        return Err(ValueError.MismatchedValue)
+      }
+      Ok(use_memory(mut writer, temporary.location))
+    }
+  }
 }
 
 public fn join_referents(
@@ -127,15 +188,8 @@ public fn select(
   yes: Value,
   no: Value,
 ) -> Result[Value, ValueError] {
-  match yes, no {
-    Nothing, Nothing => Ok(Value.Nothing)
-    Scalar(held: first, type), Scalar(held: second, ..) => {
-      let value = mut writer.compute(ssa.Operation.Select(type, condition, yes: first.value, no: second.value))
-      let referent = join_referents(mut writer, first.referent, second.referent)
-      Ok(Value.Scalar(held: Held(value, referent), type))
-    }
-    Stored(layout: stored, ..), Stored(..) => {
-      let target = reserve_storage(mut writer, stored, emission.Lifetime.Statement)
+  if find_layout(yes) is Some(stored) && find_layout(no) is Some(_) {
+    return build_value(mut writer, stored, fn(writer, target) {
       let arms = mut writer.branch(condition)
       mut writer.resume(arms.yes)
       write_value(layouts, mut writer, target, yes, is_move: false)?
@@ -143,7 +197,15 @@ public fn select(
       mut writer.resume(arms.no)
       write_value(layouts, mut writer, target, no, is_move: false)?
       let _ = mut writer.join([own chosen, writer.leave([])], types: [])
-      Ok(Value.Stored(location: own target, layout: stored))
+      Ok(Unit)
+    })
+  }
+  match yes, no {
+    Nothing, Nothing => Ok(Value.Nothing)
+    Scalar(held: first, type), Scalar(held: second, ..) => {
+      let value = mut writer.compute(ssa.Operation.Select(type, condition, yes: first.value, no: second.value))
+      let referent = join_referents(mut writer, first.referent, second.referent)
+      Ok(Value.Scalar(held: Held(value, referent), type))
     }
     _, _ => Err(ValueError.MismatchedValue)
   }
@@ -179,14 +241,21 @@ fn split_parts(
       }
       Ok([held.value])
     }
-    Stored(location, ..) => {
-      var values: List[ssa.ValueId] = []
-      for part in parts {
-        mut values.push(location.field(part.offset)?.load(mut writer, part.scalar)?.value)
-      }
-      Ok(own values)
-    }
+    Stored(location, ..) => load_parts(mut writer, location, parts)
+    Built(temporary, ..) => load_parts(mut writer, temporary.location, parts)
   }
+}
+
+fn load_parts(
+  writer: mut emission.Writer,
+  location: Location,
+  parts: List[layout.RegisterPart],
+) -> Result[List[ssa.ValueId], ValueError] {
+  var values: List[ssa.ValueId] = []
+  for part in parts {
+    mut values.push(location.field(part.offset)?.load(mut writer, part.scalar)?.value)
+  }
+  Ok(own values)
 }
 
 fn list_part_referents(
@@ -195,12 +264,14 @@ fn list_part_referents(
   value: Value,
   part: layout.RegisterPart,
 ) -> Result[List[emission.PlaceId], ValueError] {
-  let Stored(location, ..) = value else {
-    return list_referents(layouts, mut writer, value)
+  let position = match value {
+    Nothing | Scalar(..) => return list_referents(layouts, mut writer, value)
+    Stored(location, ..) => location.position
+    Built(temporary, ..) => temporary.location.position
   }
   var referents: List[emission.PlaceId] = []
   for held in part.pointers {
-    mut referents.push(locate_pointee(mut writer, held, location.position)?)
+    mut referents.push(locate_pointee(mut writer, held, position)?)
   }
   Ok(own referents)
 }

@@ -143,7 +143,7 @@ packages of this table are the parts of that pass.
 | `structural` | The copy, drop, comparison, or hash of a type's stored parts | `executable` |
 | `emission` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
-- **A value is nothing, a scalar, or a location.** `values.Value` holds a scalar with
+- **A value is nothing, a scalar, stored memory, or built memory.** `values.Value` holds a scalar with
   its referent, the place that it points to if it is a pointer. An SSA value does not
   say what it points to, and a store of a pointer has to relate the two.
 - **A check is written by the operation that needs it.** `expansion` branches to the
@@ -447,12 +447,13 @@ environment, a record of evidence, the storage of a parameter, the element that 
 of a loop pulls, and the header of a range that `locate` builds. `Lifetime.Local` is for a
 local, which `end` names.
 
-**A function that returns a location reserves no slot for the statement.** A statement
-consumes a value, but a caller can keep a location: `Bind` stores the one that `locate`
-returns. No type states this yet. `Value.Stored` holds a `Location`, and `Storage` keeps
-one of the same type. Two types would, one that a statement can only consume and one that
-is made only from a slot of a local or of the function. That step belongs with the place
-of a loaded pointer, because both let `ssa` and `lowering` say how long memory is valid.
+**A value that a statement built is not a location.** A statement consumes a value, but a
+caller can keep a location: `Bind` stores the one that `locate` returns. The types keep
+the two apart. `values.build_value` reserves a slot for the statement, lends its location to
+the closure that fills it, and returns `Value.Built`, whose `Temporary` only `values` can
+open. A `Location` comes from a slot of a local or of the function, from another location,
+or from an address by `locate_memory`. `lend_value` lends the memory of a value to a closure
+in the same way. A closure could still copy the location that it is lent.
 
 ## Information between layers
 
