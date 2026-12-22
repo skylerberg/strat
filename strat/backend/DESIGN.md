@@ -458,11 +458,19 @@ of type `Contents(region)`, so memory needs no separate analysis.
   the memory behind the pointers in them. A region lists every place that was
   merged into it, so a footprint derived from it omits none. A footprint also
   consists of places.
-- **Regions come from ownership.** `regions.partition` receives the access
-  paths of a function. A path steps through fields, owned pointees, and
+- **Regions come from ownership.** `regions.divide` receives the places that a
+  function uses. A path steps through fields, owned pointees, and
   elements, so memory reached through one `mut` parameter is disjoint from
   memory reached through another at every depth. When a returned view can
   borrow from two places, the partition merges their regions.
+- **A partition has three steps, and each place takes part in each step once.**
+  `divide` compares the places of one root with each other and gives cells that do
+  not overlap; places of two roots are never compared. `relate` joins two cells in a
+  disjoint set and compares nothing. `number_regions` goes over the cells once and
+  gives each class a number. A place keeps its cell, so its region is one lookup.
+- **Disjointness follows from the cells.** The cells are pairwise apart, and a
+  region is a set of cells, so two regions never overlap, whatever is joined.
+  `ssa.check` tests the regions of a draft the same way, one root at a time.
 - **`External` is a region.** Input and output, a panic, and divergence write
   its contents. No instruction carries an effect flag.
 - **One rule decides liveness.** A step is dead when nothing uses its outputs
