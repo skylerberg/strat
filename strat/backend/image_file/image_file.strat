@@ -1,0 +1,285 @@
+use backend.image
+use backend.linker
+use backend.store
+use standard.environment
+use standard.files
+use standard.processes
+use standard.streams
+
+public type ImageFileError =
+  | FailedAccess(error: SystemError)
+  | FailedRendering(error: image.RenderError)
+  | FailedClone(message: String)
+  | NotPatchable
+  | ReplacedMeanwhile
+
+type Unpublished(temporary: files.Path, executable: files.Path)
+
+public opaque type StagedImage(stamp: store.Digest, unpublished: Option[Unpublished])
+
+public fn StagedImage.stamp(self) -> store.Digest {
+  self.stamp
+}
+
+public fn StagedImage.publish(self) -> Result[Unit, SystemError]
+  uses FileWrite
+{
+  match self.unpublished {
+    Some(staged) => FileWrite.rename(staged.temporary, to: staged.executable)
+    None => Ok(Unit)
+  }
+}
+
+public fn StagedImage.discard(self) -> Result[Unit, SystemError]
+  uses FileWrite
+{
+  match self.unpublished {
+    Some(staged) => FileWrite.remove(staged.temporary)
+    None => Ok(Unit)
+  }
+}
+
+fn accept_access[Value](outcome: own Result[Value, SystemError]) -> Result[Value, ImageFileError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(ImageFileError.FailedAccess(error))
+  }
+}
+
+fn accept_rendering[Value](outcome: own Result[Value, image.RenderError]) -> Result[Value, ImageFileError] {
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(ImageFileError.FailedRendering(own error))
+  }
+}
+
+fn read_range(reader: mut files.FileReader, range: image.ByteRange) -> Result[List[UInt8], SystemError]
+  uses Handles
+{
+  let _ = mut reader.seek(streams.Position.FromStart(range.offset))?
+  var bytes: List[UInt8] = []
+  while bytes.length() < range.length
+    invariant bytes.length() <= range.length
+    decreases range.length - bytes.length()
+  {
+    if mut reader.read(mut bytes, limit: range.length - bytes.length())? == 0 {
+      return Err(SystemError.UnexpectedEnd)
+    }
+  }
+  Ok(own bytes)
+}
+
+fn write_range(file: mut files.File, offset: UInt64, bytes: List[UInt8]) -> Result[Unit, SystemError]
+  uses Handles
+{
+  var written: UInt64 = 0
+  while written < bytes.length()
+    invariant written <= bytes.length()
+    decreases bytes.length() - written
+  {
+    let position = offset.checked_add(written).ok_or(SystemError.InvalidInput)?
+    let count = mut file.write_at(position, bytes[written..])?
+    if count == 0 {
+      return Err(SystemError.NothingWritten)
+    }
+    written += count
+  }
+  Ok(Unit)
+}
+
+fn read_image_header(reader: mut files.FileReader) -> Result[Option[image.ImageHeader], SystemError]
+  uses Handles
+{
+  match read_range(mut reader, image.ByteRange(offset: 0, length: image.header_length)) {
+    Ok(bytes) => Ok(image.read_header(bytes))
+    Err(UnexpectedEnd) => Ok(None)
+    Err(error) => Err(error)
+  }
+}
+
+public fn read_stamp(executable: files.Path) -> Result[Option[store.Digest], SystemError]
+  uses FileRead, Handles
+{
+  var reader = match FileRead.open(executable) {
+    Ok(opened) => own opened
+    Err(NotFound) => return Ok(None)
+    Err(error) => return Err(error)
+  }
+  let outcome = read_image_header(mut reader)
+  let closed = own reader.close()
+  let header = outcome?
+  closed?
+  Ok(header.map(fn(present) { present.stamp }))
+}
+
+fn name_temporary(executable: files.Path) -> Result[files.Path, SystemError]
+  uses Random
+{
+  let name = executable.file_name().ok_or(SystemError.InvalidInput)?
+  let suffix = Random.next().format(radix: 16, minimum_digits: 16, uppercase: false)
+  Ok(executable.with_file_name(".${name}.${suffix}.tmp"))
+}
+
+fn write_file(path: files.Path, mode: files.WriteMode, writes: List[image.Write]) -> Result[Unit, SystemError]
+  uses FileWrite, Handles
+{
+  var file = FileWrite.open(path, mode)?
+  var outcome: Result[Unit, SystemError] = Ok(Unit)
+  for write in writes {
+    if outcome is Ok(_) {
+      outcome = write_range(mut file, write.offset, write.bytes)
+    }
+  }
+  if outcome is Ok(_) {
+    outcome = mut file.synchronize()
+  }
+  let closed = own file.close()
+  outcome?
+  closed
+}
+
+fn write_image(temporary: files.Path, bytes: List[UInt8]) -> Result[Unit, SystemError]
+  uses FileWrite, Handles
+{
+  write_file(temporary, files.WriteMode.Replace, [image.Write(offset: 0, bytes: bytes.copy())])?
+  FileWrite.set_permissions(temporary, files.Permissions.from_mode(0o755))
+}
+
+fn stage(
+  executable: files.Path,
+  write: (fn(files.Path) -> Result[store.Digest, ImageFileError] uses generic Granted),
+) -> Result[StagedImage, ImageFileError]
+  uses FileWrite, Random, generic Granted
+{
+  let temporary = accept_access(name_temporary(executable))?
+  match write(temporary) {
+    Ok(stamp) =>
+      Ok(StagedImage(stamp, unpublished: Some(Unpublished(temporary: temporary.copy(), executable: executable.copy()))))
+    Err(error) => {
+      let _ = FileWrite.remove(temporary)
+      Err(error.copy())
+    }
+  }
+}
+
+public fn stage_image(
+  executable: files.Path,
+  format: image.Format,
+  contents: image.Contents,
+) -> Result[StagedImage, ImageFileError]
+  uses FileWrite, Handles, Random
+{
+  let bytes = accept_rendering(image.render_patchable(format, contents))?
+  let header = image.read_header(bytes).ok_or(ImageFileError.NotPatchable)?
+  stage(executable, write: fn(temporary) {
+    accept_access(write_image(temporary, bytes))?
+    Ok(header.stamp)
+  })
+}
+
+type PlannedPatch(stamp: store.Digest, plan: Option[image.PatchPlan])
+
+fn plan_patch(
+  reader: mut files.FileReader,
+  entry: UInt64,
+  update: linker.Update,
+) -> Result[PlannedPatch, ImageFileError]
+  uses Handles
+{
+  let header = accept_access(read_image_header(mut reader))?.ok_or(ImageFileError.NotPatchable)?
+  let range = header.record.ok_or(ImageFileError.NotPatchable)?
+  let record = accept_access(read_range(mut reader, range))?
+  let opened = header.open(record).ok_or(ImageFileError.NotPatchable)?
+  Ok(PlannedPatch(stamp: header.stamp, plan: accept_rendering(opened.plan(entry, update))?))
+}
+
+fn read_ranges(
+  reader: mut files.FileReader,
+  stamp: store.Digest,
+  ranges: List[image.ByteRange],
+) -> Result[List[List[UInt8]], ImageFileError]
+  uses Handles
+{
+  let header = accept_access(read_image_header(mut reader))?
+  if !(header is Some(present) && present.stamp == stamp) {
+    return Err(ImageFileError.ReplacedMeanwhile)
+  }
+  var contents: List[List[UInt8]] = List.with_capacity(ranges.length())
+  for range in ranges {
+    mut contents.push(accept_access(read_range(mut reader, range))?)
+  }
+  Ok(own contents)
+}
+
+fn write_revision(
+  temporary: files.Path,
+  stamp: store.Digest,
+  plan: image.PatchPlan,
+) -> Result[store.Digest, ImageFileError]
+  uses FileRead, FileWrite, Handles
+{
+  let ranges = accept_rendering(plan.list_ranges())?
+  var reader = accept_access(FileRead.open(temporary))?
+  let outcome = read_ranges(mut reader, stamp, ranges)
+  let closed = accept_access(own reader.close())
+  let contents = outcome?
+  closed?
+  match accept_rendering(plan.revise(contents))? {
+    Patched(stamp: revised, writes) => {
+      accept_access(write_file(temporary, files.WriteMode.Update, writes))?
+      Ok(revised)
+    }
+    Replaced(stamp: revised, bytes) => {
+      accept_access(write_image(temporary, bytes))?
+      Ok(revised)
+    }
+  }
+}
+
+public fn stage_patch(
+  executable: files.Path,
+  entry: UInt64,
+  update: linker.Update,
+  clone: (fn(files.Path, files.Path) -> Result[Unit, ImageFileError] uses generic Granted),
+) -> Result[StagedImage, ImageFileError]
+  uses FileRead, FileWrite, Handles, Random, generic Granted
+{
+  var reader = accept_access(FileRead.open(executable))?
+  let outcome = plan_patch(mut reader, entry, update)
+  let closed = accept_access(own reader.close())
+  let planned = outcome?
+  closed?
+  let Some(plan) = planned.plan else {
+    return Ok(StagedImage(stamp: planned.stamp, unpublished: None))
+  }
+  stage(executable, write: fn(temporary) {
+    clone(executable, temporary)?
+    write_revision(temporary, planned.stamp, plan)
+  })
+}
+
+fn choose_clone_option(system: environment.OperatingSystem) -> Option[String] {
+  match system {
+    MacOs => Some("-c")
+    Linux => Some("--reflink=auto")
+    Windows | FreeBsd | Other => None
+  }
+}
+
+public fn clone_file(from: files.Path, to: files.Path) -> Result[Unit, ImageFileError]
+  uses Environment, Processes
+{
+  let source = from.text().ok_or(ImageFileError.FailedAccess(SystemError.InvalidInput))?
+  let destination = to.text().ok_or(ImageFileError.FailedAccess(SystemError.InvalidInput))?
+  var command = processes.Command.new("/bin/cp")
+  if choose_clone_option(Environment.platform().operating_system) is Some(option) {
+    command = own command.argument(option)
+  }
+  command = own command.arguments(["--", source.copy(), destination.copy()]).error_output(processes.Redirect.Capture)
+  let finished = accept_access(Processes.run(command))?
+  if finished.status.is_success() {
+    Ok(Unit)
+  } else {
+    Err(ImageFileError.FailedClone(String.from_utf8_lossy(finished.error_output)))
+  }
+}
