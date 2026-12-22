@@ -1207,8 +1207,12 @@ test "file handle" uses Panic, RunForever {
 
 ### Custom and narrowing capabilities
 
-Any type can implement a standard capability (for example, `impl capability Random for
-LoadedDie`) or a user-defined `capability`. Capability declarations omit bodies
+Declare each `impl capability` in the module that defines the implementing
+type. A type can implement each standard or user-defined capability once.
+To implement a capability for a type from another module, define a local
+wrapper type and implement the capability for the wrapper.
+
+Capability declarations omit bodies
 and `self`; implementations add `self` or `mut self`. Inside an implementation
 that declares `uses Cap`, calling `Cap.method(...)` delegates to the next outer
 provider (narrowing, like `files.FilesWithin`). Capability methods return once
