@@ -1,6 +1,17 @@
+use core.identity
 use mir.mir
 
-type TaskRegion(task: mir.Task, entry: UInt64, captures: List[UInt64])
+type TaskRegion(
+  index: UInt64,
+  task: mir.Task,
+  entry: UInt64,
+  captures: List[UInt64],
+  capabilities: List[identity.DefinitionId],
+)
+
+type BodyOwner =
+  | Root
+  | Lambda(index: UInt64)
 
 fn list_nested_regions(terminator: mir.Terminator) -> List[mir.RegionId] {
   match terminator {
@@ -110,21 +121,153 @@ fn list_captures(
   captures
 }
 
-fn list_tasks(body: mir.GraphBody, entry_locals: List[UInt64]) -> List[TaskRegion] {
-  let named = body.blocks.map(list_named_locals)
-  let describe = fn(task: own mir.Task, region: mir.RegionId) {
-    TaskRegion(own task, entry: region.entry, captures: list_captures(body, named, entry_locals, region))
+fn list_group_exits(next: Option[UInt64], resumption: Option[mir.Resumption]) -> List[UInt64] {
+  var targets: List[UInt64] = []
+  if next is Some(block) {
+    mut targets.push(block)
   }
-  var tasks: List[TaskRegion] = []
-  for block in body.blocks {
-    match block.terminator {
-      Fork(fork, branches, ..) => for index, region in branches.enumerate() {
-        mut tasks.push(describe(mir.Task.Branch(mir.BranchId(fork, index)), region))
+  if resumption is Some(resumed) {
+    for exit in resumed.exits {
+      mut targets.push(exit.resume)
+    }
+  }
+  targets
+}
+
+fn trace_provisions(
+  statements: List[mir.GraphStatement],
+  entering: own List[List[identity.DefinitionId]],
+) -> List[List[identity.DefinitionId]] {
+  var provided = own entering
+  for statement in statements {
+    match statement.kind {
+      ProvideStart(provided: providers, ..) => mut provided.push(
+        providers.flat_map(fn(provider) { provider.provides.map(fn(binding) { binding.capability }) }),
+      )
+      ProvideEnd => {
+        let _ = mut provided.try_pop()
       }
-      For(head) if head.loop.schedule is Concurrent(_) =>
-        mut tasks.push(describe(mir.Task.Iteration(head.loop.node), head.body))
       _ => {}
     }
   }
-  tasks
+  provided
+}
+
+fn list_distinct(provided: List[List[identity.DefinitionId]]) -> List[identity.DefinitionId] {
+  var distinct: List[identity.DefinitionId] = []
+  for capabilities in provided {
+    for capability in capabilities {
+      if !distinct.contains(capability) {
+        mut distinct.push(capability)
+      }
+    }
+  }
+  distinct
+}
+
+fn list_entry_capabilities(
+  body: mir.GraphBody,
+  received: List[identity.DefinitionId],
+) -> Map[UInt64, List[identity.DefinitionId]] {
+  var entering: Map[UInt64, List[List[identity.DefinitionId]]] = [mir.entry_block: [received.copy()]]
+  var capabilities: Map[UInt64, List[identity.DefinitionId]] = [:]
+  for index, block in body.blocks.enumerate() {
+    let Some(provided) = entering.get(index).copy() else {
+      continue
+    }
+    mut capabilities.insert(index, list_distinct(provided))
+    let leaving = trace_provisions(block.statements, own provided)
+    for target in list_forward_targets(block.terminator) {
+      mut entering.insert(target, leaving.copy())
+    }
+    for nested in list_nested_regions(block.terminator) {
+      mut entering.insert(nested.entry, leaving.copy())
+    }
+  }
+  capabilities
+}
+
+type TaskEntry(task: mir.Task, region: mir.RegionId)
+
+fn list_task_entries(body: mir.GraphBody) -> List[TaskEntry] {
+  var entries: List[TaskEntry] = []
+  for block in body.blocks {
+    match block.terminator {
+      Fork(fork, branches, ..) => for index, region in branches.enumerate() {
+        mut entries.push(TaskEntry(task: mir.Task.Branch(mir.BranchId(fork, index)), region))
+      }
+      For(head) if head.loop.schedule is Concurrent(_) =>
+        mut entries.push(TaskEntry(task: mir.Task.Iteration(head.loop.node), region: head.body))
+      _ => {}
+    }
+  }
+  entries
+}
+
+fn list_tasks(
+  body: mir.GraphBody,
+  entry_locals: List[UInt64],
+  received: List[identity.DefinitionId],
+  preceding: UInt64,
+) -> Result[List[TaskRegion], ResolutionError] {
+  let named = body.blocks.map(list_named_locals)
+  let capabilities = list_entry_capabilities(body, received)
+  var tasks: List[TaskRegion] = []
+  for position, entered in list_task_entries(body).enumerate() {
+    let entry = entered.region.entry
+    let index = preceding.checked_add(position).ok_or(ResolutionError.UnknownBlock(entry))?
+    if capabilities.get(entry) is Some(visible) {
+      mut tasks.push(
+        TaskRegion(
+          index,
+          task: entered.task.copy(),
+          entry,
+          captures: list_captures(body, named, entry_locals, entered.region),
+          capabilities: visible.copy(),
+        ),
+      )
+    }
+  }
+  Ok(own tasks)
+}
+
+fn list_body_tasks(
+  graph: mir.Graph,
+  owner: BodyOwner,
+  received: List[identity.DefinitionId],
+) -> Result[List[TaskRegion], ResolutionError] {
+  let Lambda(index) = owner else {
+    return list_tasks(graph.root, mir.list_entry_locals(graph.root, []), received, preceding: 0)
+  }
+  let lambda = graph.lambdas.get(index).ok_or(ResolutionError.UnknownLambda(index))?
+  var preceding = list_task_entries(graph.root).length()
+  for position, earlier in graph.lambdas.enumerate() {
+    if position >= index {
+      break
+    }
+    let count = list_task_entries(earlier.body).length()
+    preceding = preceding.checked_add(count).ok_or(ResolutionError.UnknownLambda(index))?
+  }
+  list_tasks(lambda.body, mir.list_entry_locals(lambda.body, lambda.captures), received, preceding)
+}
+
+fn find_task_owner(graph: mir.Graph, index: UInt64) -> Result[BodyOwner, ResolutionError] {
+  var remaining = index
+  let count = list_task_entries(graph.root).length()
+  if remaining < count {
+    return Ok(BodyOwner.Root)
+  }
+  remaining -= count
+  for lambda_index, lambda in graph.lambdas.enumerate() {
+    let lambda_count = list_task_entries(lambda.body).length()
+    if remaining < lambda_count {
+      return Ok(BodyOwner.Lambda(lambda_index))
+    }
+    remaining -= lambda_count
+  }
+  Err(ResolutionError.UnknownTask(index))
+}
+
+fn find_task(tasks: List[TaskRegion], entry: UInt64) -> Result[TaskRegion, ResolutionError] {
+  tasks.find(fn(task) { task.entry == entry }).copy().ok_or(ResolutionError.UnknownBlock(entry))
 }
