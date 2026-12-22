@@ -275,13 +275,13 @@ fn Draft.close(
   )
 }
 
-fn lower_checked(
+fn lower_tested(
   declarations: compilation_input.TypeDeclarations,
   data: List[compilation_input.Data],
   graph: executable.Graph,
   symbol: symbol.Symbol,
   part: executable.Part,
-) -> ssa.Function
+) -> LoweredFunction
   uses Panic
 {
   let types = match type_layouts.Types.create(declarations) {
@@ -292,18 +292,37 @@ fn lower_checked(
     }
   }
   match lower_part(types, data, graph, symbol, part, linux) {
-    Ok(lowered) => match ssa.check(emission.thread(copy lowered.body)) {
-      Ok(function) => own function
-      Err(violation) => {
-        let _ = echo violation
-        Panic.crash("the draft is rejected")
-      }
-    }
+    Ok(lowered) => own lowered
     Err(error) => {
       let _ = echo error
       Panic.crash("the function is not lowered")
     }
   }
+}
+
+fn check_tested(body: own emission.Body) -> ssa.Function
+  uses Panic
+{
+  match ssa.check(emission.thread(own body)) {
+    Ok(function) => own function
+    Err(violation) => {
+      let _ = echo violation
+      Panic.crash("the draft is rejected")
+    }
+  }
+}
+
+fn lower_checked(
+  declarations: compilation_input.TypeDeclarations,
+  data: List[compilation_input.Data],
+  graph: executable.Graph,
+  symbol: symbol.Symbol,
+  part: executable.Part,
+) -> ssa.Function
+  uses Panic
+{
+  let lowered = lower_tested(declarations, data, graph, symbol, part)
+  check_tested(own lowered.body)
 }
 
 type Outcome =
@@ -317,20 +336,32 @@ fn run_import(imported: symbol.Import, arguments: List[UInt64], memory: mut inte
   match imported.name.text {
     "allocate_buffer" => [mut memory.allocate(arguments[0])]
     "resize_buffer" => [mut memory.allocate(arguments[2].wrapping_multiply(arguments[3]))]
-    other => Panic.crash("the function calls ${other}")
+    "free_buffer" => {
+      if mut memory.free(arguments[0]) is Err(_) {
+        Panic.crash("the block is not allocated")
+      }
+      []
+    }
+    name => Panic.crash("the function calls ${name}")
   }
 }
 
-fn allocate_by_import(routine: routines.Routine.AllocateBuffer | routines.Routine.ResizeBuffer) -> ssa.Function
+fn run_by_import(
+  routine: routines.Routine.AllocateBuffer | routines.Routine.ResizeBuffer | routines.Routine.FreeBuffer,
+) -> ssa.Function
   uses Panic
 {
-  let imported = if routine is AllocateBuffer { "allocate_buffer" } else { "resize_buffer" }
+  let name = match routine {
+    AllocateBuffer => "allocate_buffer"
+    ResizeBuffer => "resize_buffer"
+    FreeBuffer => "free_buffer"
+  }
   let layouts = layout.Layouts.create(scalar.PointerWidth.Bits64)
   let interface = routines.describe_routine(routine)
   let written = match accept(values.open_function(layouts, routines.routine_symbol(routine), interface)) {
     Ok(opened) => {
       var writer = own opened.writer
-      let called = symbol.Import(library: None, name: symbol.LinkName(copy imported), version: None)
+      let called = symbol.Import(library: None, name: symbol.LinkName(own name), version: None)
       let origin = ssa.Origin(sites: called_symbol, index: 0)
       let target = values.CallTarget.Imported(own called)
       match values.call_described(layouts, mut writer, own target, interface, own opened.parameters, origin) {
@@ -338,7 +369,11 @@ fn allocate_by_import(routine: routines.Routine.AllocateBuffer | routines.Routin
           mut writer.return_values([held.value])
           own writer.finish()
         }
-        _ => Panic.crash("the import returns no address")
+        Ok(Nothing) => {
+          mut writer.return_values([])
+          own writer.finish()
+        }
+        _ => Panic.crash("the call of the import is rejected")
       }
     }
     Err(_) => Panic.crash("the routine has no interface")
@@ -351,6 +386,8 @@ fn allocate_by_import(routine: routines.Routine.AllocateBuffer | routines.Routin
     Err(_) => Panic.crash("the function is not finished")
   }
 }
+
+type Run(outcome: Outcome, live_blocks: UInt64)
 
 fn run_in(
   memory: mut interpreter.Memory,
@@ -366,27 +403,29 @@ fn run_in(
   interpreter.run_checking_effects(linked, run_import, mut memory, tested_symbol, arguments)
 }
 
-fn run(functions: List[ssa.Function], tables: List[object.Fragment], arguments: List[UInt64]) -> Outcome
+fn run(functions: List[ssa.Function], tables: List[object.Fragment], arguments: List[UInt64]) -> Run
   uses Panic, RunForever
 {
   var memory = interpreter.Memory.empty()
   mut memory.load_fragments(tables)
-  match run_in(mut memory, functions, arguments) {
+  let outcome = match run_in(mut memory, functions, arguments) {
     Ok(results) if results.length() == 1 => Outcome.Returned(results[0])
-    Err(UnknownFunction(called)) if called == routines.routine_symbol(routines.Routine.Panic) => Outcome.Panicked
-    Err(UnknownFunction(called)) => Outcome.Called(called)
+    Err(UnknownFunction(symbol: called, ..)) if called == routines.routine_symbol(routines.Routine.Panic) =>
+      Outcome.Panicked
+    Err(UnknownFunction(symbol: called, ..)) => Outcome.Called(called)
     Ok(_) => Panic.crash("the function returns no single word")
     Err(fault) => {
       let _ = echo copy fault
       Panic.crash("the function faults")
     }
   }
+  Run(own outcome, live_blocks: memory.live_blocks().length())
 }
 
 fn expect_outcome(functions: List[ssa.Function], arguments: List[UInt64], expected: Outcome)
   uses Panic, RunForever
 {
-  expect_linked(functions, tables: [], arguments, expected)
+  expect_linked(functions, tables: [], arguments, expected, frees_blocks: false)
 }
 
 fn expect_linked(
@@ -394,15 +433,19 @@ fn expect_linked(
   tables: List[object.Fragment],
   arguments: List[UInt64],
   expected: Outcome,
+  frees_blocks: Bool,
 )
   uses Panic, RunForever
 {
   let passes = optimization.list_passes(is_release: true)
   for linked in [copy functions, functions.map(fn(function) { optimization.optimize(copy function, passes) })] {
-    let outcome = run(linked, tables, arguments)
-    if outcome != expected {
-      let _ = echo outcome
+    let ended = run(linked, tables, arguments)
+    if ended.outcome != expected {
+      let _ = echo ended.outcome
       Panic.crash("the function has another outcome")
+    }
+    if frees_blocks && ended.live_blocks > 0 {
+      Panic.crash("the function leaves a block allocated")
     }
   }
 }
