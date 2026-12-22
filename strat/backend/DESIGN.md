@@ -893,13 +893,17 @@ calls again with an empty program when the linked program, the placements, or th
 image is damaged. The compilation returns the new
 baseline with the change, so the baseline names the revision that was compiled.
 
-The linked program has five indexes: the units of a definition's body, its readers,
-the units with positions in it, the referrers of a symbol, and its callers. The
-callers of a release are the units that call the symbol in their written body or in
-their threaded code. A runtime routine calls program functions that it does not
-reference, so the callers are not a part of the referrers. An edit records the added and the removed units of an entry without
-reading it. A lookup and the store of the program combine the stored entry with
-that record.
+The linked program has four indexes: the units of a definition's body, its readers,
+the units with positions in it, and the callers of a symbol. The callers of a release
+are the units that call the symbol in their written body or in their threaded code. An
+edit rewrites an entry only when a unit enters or leaves it.
+
+Of the units that reference a symbol, and of the units that own a fragment, the
+program holds only the number. The edges of a unit before and after an edit say how
+the number changes, so an edit costs work proportional to the edges of the edited
+units and not to the number of units that share a symbol or a fragment. A runtime
+routine calls program functions that it does not reference, so a caller does not
+count as a referrer.
 
 A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
