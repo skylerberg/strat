@@ -59,8 +59,6 @@ public fn read_header(bytes: List[UInt8]) -> Option[ImageHeader] {
   }
 }
 
-let empty_symbols_length: UInt64 = 16
-
 public opaque type PatchableImage(stamp: Digest, map: ImageMap)
 
 public fn ImageHeader.open(self, record: List[UInt8]) -> Option[PatchableImage] {
@@ -80,6 +78,7 @@ public opaque type PatchPlan(
   revised: ImageMap,
   update: view linker.Update,
   method: PatchMethod,
+  symbols: SymbolPatch,
 )
 
 public type ImagePatch(stamp: Digest, writes: List[Write])
@@ -141,7 +140,8 @@ public fn PatchableImage.plan(
   views update
 {
   let (stamp, map: previous) = own self
-  if update.patches.is_empty() && update.imports.is_empty() {
+  let keeps_symbols = update.symbols.entries.is_empty() && update.symbols.names.is_empty()
+  if update.patches.is_empty() && update.imports.is_empty() && keeps_symbols {
     return Ok(None)
   }
   let segments = map_regions(previous.format, regions)?
@@ -156,30 +156,32 @@ public fn PatchableImage.plan(
     own segments,
     own imports,
     room: previous.room,
+    symbols: previous.symbols.revise(previous.format, update.symbols)?,
   )
   let room = extended.measure_room()?
   let revised = own extended with (room)
+  let symbols = plan_symbols(previous, revised, update.symbols)?
   let method = match previous.format {
     MachO => PatchMethod.WritePages(
       pages: list_pages(revised, update, retained_count: previous.segments.length())?,
-      moves_signature: previous.end_of_room()? != revised.end_of_room()?,
+      moves_signature: previous.place_symbols()?.end != revised.place_symbols()?.end,
     )
     Elf(machine) => PatchMethod.WriteBytes(machine)
   }
-  Ok(Some(PatchPlan(stamp, own previous, own revised, update, own method)))
+  Ok(Some(PatchPlan(stamp, own previous, own revised, update, own method, own symbols)))
 }
 
 fn ImageMap.locate_hashes(self) -> Result[UInt64, RenderError] {
-  let signature = integers.checked_add(self.end_of_room()?, empty_symbols_length).ok_or(RenderError.TooLarge)?
-  integers.checked_add(signature, hashes_start).ok_or(RenderError.TooLarge)
+  add(self.place_symbols()?.end, hashes_start)
 }
 
 public fn PatchPlan.list_ranges(self) -> Result[List[ByteRange], RenderError] {
   let WritePages(pages, moves_signature) = self.method else {
-    return Ok([])
+    return Ok(self.symbols.list_ranges())
   }
   let room = self.previous.room_offset()?
-  var ranges = [ByteRange(offset: room, length: self.previous.room)]
+  var ranges = self.symbols.list_ranges()
+  mut ranges.push(ByteRange(offset: room, length: self.previous.room))
   if moves_signature {
     mut ranges.push(ByteRange(offset: self.previous.locate_hashes()?, length: room / hash_page * 32))
   }
@@ -225,7 +227,15 @@ fn PatchPlan.write_appended(self, writes: mut List[Write]) {
   }
 }
 
-fn PatchPlan.patch_bytes(self, machine: ElfMachine) -> Result[ImagePatch, RenderError] {
+fn PatchPlan.write_symbols(self, contents: List[List[UInt8]]) -> Result[List[Write], RenderError] {
+  self.symbols.write(self.previous, self.revised, self.update.symbols, contents)
+}
+
+fn PatchPlan.patch_bytes(
+  self,
+  machine: ElfMachine,
+  symbol_contents: List[List[UInt8]],
+) -> Result[ImagePatch, RenderError] {
   let (header, room) = frame_elf(self.revised, machine)?
   let room_offset = self.revised.room_offset()?
   var writes: List[Write] = []
@@ -239,6 +249,7 @@ fn PatchPlan.patch_bytes(self, machine: ElfMachine) -> Result[ImagePatch, Render
   for slot in self.update.imports {
     mut writes.push(locate_write(self.revised, slot.address, copy empty_slot)?)
   }
+  mut writes.append(self.write_symbols(symbol_contents)?)
   let stamp = derive_stamp(self.stamp, writes, header)
   mut writes.push(Write(offset: 0, bytes: own header))
   mut writes.push(Write(offset: elf_stamp_offset, bytes: encode_stamp(stamp)))
@@ -331,6 +342,7 @@ fn PatchPlan.patch_contents(
   pages: List[ContentPage],
   fixups: List[UInt8],
   contents: List[List[UInt8]],
+  symbol_contents: List[List[UInt8]],
 ) -> Result[SignedContents, RenderError] {
   let mapped = self.revised.segments
   let Some(stored_starts) = self.read_starts(fixups) else {
@@ -369,6 +381,7 @@ fn PatchPlan.patch_contents(
   }
   let signed_length = linking.signed_length()?
   mut writes.push(Write(offset: linking.offset, bytes: own linking.bytes))
+  mut writes.append(self.write_symbols(symbol_contents)?)
   let stamp = derive_stamp(self.stamp, writes, header)
   write_at(mut header, mach_o_stamp_offset, encode_stamp(stamp))
   mut writes.push(Write(offset: 0, bytes: own header))
@@ -408,11 +421,17 @@ fn PatchPlan.patch_pages(
   moves_signature: Bool,
   contents: List[List[UInt8]],
 ) -> Result[ImagePatch, RenderError] {
-  let first_page: UInt64 = if moves_signature { 2 } else { 1 }
+  let symbol_count = self.symbols.list_ranges().length()
+  let first_page = add(symbol_count, if moves_signature { 2 } else { 1 })?
   if contents.length() < first_page {
     return Err(RenderError.DamagedImage)
   }
-  let signed = self.patch_contents(pages, fixups: contents[0], contents: contents[first_page..])?
+  let signed = self.patch_contents(
+    pages,
+    fixups: contents[symbol_count],
+    contents: contents[first_page..],
+    symbol_contents: contents[..symbol_count],
+  )?
   let (writes: page_writes, signed_length, stamp) = own signed
   var writes = own page_writes
   if moves_signature {
@@ -476,6 +495,6 @@ fn replace_page_start(
 public fn PatchPlan.revise(self, contents: List[List[UInt8]]) -> Result[ImagePatch, RenderError] {
   match self.method {
     WritePages(pages, moves_signature) => self.patch_pages(pages, moves_signature, contents)
-    WriteBytes(machine) => self.patch_bytes(machine)
+    WriteBytes(machine) => self.patch_bytes(machine, symbol_contents: contents)
   }
 }
