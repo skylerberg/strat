@@ -1,0 +1,147 @@
+use backend.build
+use backend.image_file
+use backend.stored_program
+use compilation
+use database
+use native_compilation
+use packages.project
+use packages.standard_sources
+use pipeline
+use standard.environment
+use standard.files
+use standard.json
+use standard.sqlite
+use standard_library.libc
+use support.format
+use support.x86_64_level
+use type_properties
+use workspace
+
+let program_name: String = "program"
+let busy_limit_ms: UInt64 = 10_000
+
+fn describe_reported(reported: List[workspace.Reported]) -> String {
+  let messages = reported.map(fn(entry) { "${entry.file.to_string()}: ${entry.diagnostic.message}" })
+  "the program does not check: ${format.join(messages, separator: "; ")}"
+}
+
+fn describe_store_error(error: sqlite.Error) -> String {
+  "the code database fails: ${format.sqlite_error(error)}"
+}
+
+fn describe_build_failure(failure: stored_program.BuildFailure[sqlite.Error]) -> String {
+  match failure {
+    Uncompiled(error) => describe_store_error(error)
+    Unpublished(error) => "the program is not published: ${json.encode(error)}"
+  }
+}
+
+fn load_checkout_standard() -> Result[project.Package, String]
+  uses Environment, FileRead, RunForever
+{
+  var directory = Environment.current_directory().map_error(fn(error) { format.system_error(error) })?
+  while !files.is_present(directory.join("standard").join("core").join("core.strat")) {
+    directory = directory.parent().ok_or("no directory above the current one holds the standard library")?
+  }
+  let standard = directory.join("standard")
+  let checkout = environment.FixedEnvironment.new(
+    Environment.platform(),
+    current_directory: own directory,
+  ).with_variable("STRAT_STANDARD", value: standard.text().ok_or("the path of the standard library is not text")?)
+  provide Environment from checkout {
+    standard_sources.load_standard_package()
+  }
+}
+
+fn load_packages(location: files.Path) -> Result[List[project.Package], String]
+  uses FileRead, RunForever
+{
+  let loaded = if files.is_present(location.join(project.manifest_file())) {
+    project.discover_project(location)
+  } else {
+    project.load_single_file(location).map(fn(single) { Some(own single) })
+  }
+  match loaded {
+    Ok(Some(present)) => Ok(copy present.packages)
+    Ok(None) => Err("no project is at ${format.path(location)}")
+    Err(error) => Err("cannot read ${format.path(location)}: ${format.system_error(error)}")
+  }
+}
+
+fn build_program(location: files.Path, directory: files.Path, database_path: files.Path) -> Result[Unit, String]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever
+{
+  let system = libc.from_platform(Environment.platform())?
+  let compiler_version = "trial"
+  var packages = [load_checkout_standard()?]
+  mut packages.append(load_packages(location)?)
+  var store = database.Store.open(database_path, busy_timeout_ms: busy_limit_ms).map_error(fn(error) {
+    describe_store_error(error)
+  })?
+  let context = pipeline.DatabaseContext(
+    workspace_root: format.path(location),
+    compiler_version: copy compiler_version,
+    prebuilt_packages: [:],
+    now: 0,
+  )
+  let target_packages = packages.map(fn(package) { copy package.name })
+  let checked = pipeline.check_program(packages, target_packages, mut store, context, report_progress: fn(_) {})
+  var definitions, sources, entries, session, checked_count = match own checked {
+    Checked(definitions, sources, entries, checked_count, session) =>
+      (own definitions, own sources, own entries, own session, checked_count)
+    Failed(errors) => return Err(describe_reported(errors.diagnostics))
+    StoreError(error) => return Err(describe_store_error(error))
+  }
+  let main = (copy entries.mains.first()).ok_or("the program has no main")?
+  var type_facts = type_properties.derive(definitions)
+  let outcome = compilation.lower_and_check(
+    mut definitions,
+    mut type_facts,
+    mut sources,
+    can_publish: true,
+    system,
+    checked_count,
+    proves: false,
+    run: Some(compilation.RunTarget(entries: [main], includes_tests: false)),
+    mut store,
+    session,
+    report_progress: fn(_) {},
+  )
+  let lowered = match own outcome {
+    LoweredInDatabase(lowered) => own lowered
+    MirStoreError(error) => return Err(describe_store_error(error))
+  }
+  if !lowered.diagnostics.is_empty() {
+    return Err(describe_reported(lowered.diagnostics))
+  }
+  var evaluations = own lowered.evaluations
+  let target = build.Target(system, x86_64_level: x86_64_level.default)
+  let published = build.build[sqlite.Error](
+    directory,
+    name: program_name,
+    compiler_version,
+    target,
+    build.Goal.Program,
+    compile: fn(previous) modifies definitions, type_facts, sources, evaluations, store {
+      native_compilation.compile_program(
+        mut store,
+        session,
+        mut definitions,
+        mut type_facts,
+        mut sources,
+        mut evaluations,
+        system,
+        main,
+        previous,
+        compile: fn(known, located, named, described) {
+          native_compilation.compile_entry(target, known, located, named, described)
+        },
+      )
+    },
+    clone: image_file.clone_file,
+  )
+  match own published {
+    Ok(_) => Ok(Unit)
+    Err(failure) => Err(describe_build_failure(failure))
+  }
+}
