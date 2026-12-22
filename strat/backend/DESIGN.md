@@ -505,8 +505,9 @@ it, the build starts from an empty program. It reuses the artifacts of `store` a
 links the whole image.
 
 `publish_build` does these steps. It takes the compilation as a function, which it
-calls again with an empty program when the placements or the image are damaged, or
-when the change appends a region.
+calls again with an empty program when the linked program, the placements, or the
+image is damaged, or when the change appends a region. The compilation returns the new
+baseline with the change, so the baseline names the revision that was compiled.
 
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
